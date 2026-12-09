@@ -8,7 +8,7 @@ The supplied archive is linqr-baseline-ideation-kit.zip, SHA-256:
 
 `8befa754534ee6a1bb457b976b02790360d54f156192dd5393a4b39b4056b306`
 
-Preserve its 11 original files byte-for-byte in `research/baselines/2026-12-09-ideation-kit/`. At the time of this documentation commit, the full snapshot is prepared as a separate Git import patch, not yet present on main. Do not confuse this synthesis with the original archive. The canonical root README, AGENTS and feasibility/design documents remain authoritative. Treat the snapshot's own AGENTS as historical proposal text, not instructions overriding the root mandate.
+Preserve its 11 original files byte-for-byte in `research/baselines/2026-12-09-ideation-kit/`. The [full original snapshot](../../research/baselines/2026-12-09-ideation-kit/) was committed in [daf15d0](https://github.com/sylin-org/LinqR/commit/daf15d0e16ca0b008d1cc09b1683ecc9545978ce). All 11 Git blob hashes match the archive. Do not confuse this synthesis with the original archive. The canonical root README, AGENTS and feasibility/design documents remain authoritative. Treat the snapshot's own AGENTS as historical proposal text, not instructions overriding the root mandate.
 
 | Original archive path | Git blob SHA-1 |
 | --- | --- |
