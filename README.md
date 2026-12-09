@@ -33,6 +33,7 @@ Rust does not expose ordinary closure bodies as expression trees. How to achieve
 ## Start here
 
 - [Initial feasibility charter](docs/initial-feasibility.md): goals, hypotheses, candidate architectures, experiments, and exit criteria.
+- [Design specification: hyper-terse, hyper-semantic](docs/design/semantic-density.md): source-directed execution, destination-directed materialization, native interoperability, and explicit effects.
 - [Agent instructions](AGENTS.md): mandate for independent exploration, evidence, and engineering judgment.
 
 The current milestone is to establish what is feasible, identify the limits, and produce a defensible architecture recommendation. The next phase requires a separate decision. No API, crate topology, runtime, provider, or implementation strategy is frozen.
