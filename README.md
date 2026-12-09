@@ -30,6 +30,20 @@ let todos = Todo::query(|t| !t.done).await?;
 
 Rust does not expose ordinary closure bodies as expression trees. How to achieve this ergonomics safely is a central research question, not a solved feature.
 
+## Leading research baseline
+
+The December 9, 2026 baseline ideation kit advances LinqR from ergonomic query syntax toward a typed, portable set-intent algebra. Its principal candidate is **concolic multi-probe proxy execution + canonical PlanIR**, paired with destination-directed demand and explicit native execution boundaries.
+
+```rust
+// Candidate syntax, not a released API.
+let items: Vec<Product> = db.products.query(|p| p.available).await?;
+let count: usize = db.products.query(|p| p.available).await?;
+let exists: bool = db.products.query(|p| p.available).await?;
+let local: Vec<Product> = catalog.query(|p| p.available).into();
+```
+
+See [baseline architecture and verification mandate](docs/architecture/baseline-ideation.md) for the imported kit's provenance, proposed scope, evidence limits and next experiments. The initial feasibility phase remains in force.
+
 ## Start here
 
 - [Initial feasibility charter](docs/initial-feasibility.md): goals, hypotheses, candidate architectures, experiments, and exit criteria.

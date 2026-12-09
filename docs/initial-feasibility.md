@@ -26,6 +26,12 @@ No claim of productivity improvement, portability, performance or feature parity
 
 The companion [design specification: hyper-terse, hyper-semantic](design/semantic-density.md) expands the ergonomics and interoperability objectives. Include its native round-trip, implicit entry and destination-directed materialization experiments in F02–F05; its examples remain hypotheses.
 
+## 2a. December 9 baseline refinement
+
+The supplied baseline ideation kit introduces an ambitious candidate for expression capture and destination-directed execution: concolic multi-probe evaluation of generated proxies, MDD reduction, a flat PlanIR arena, associated-type-driven derives, and demand-based materialization through IntoFuture and From. It also expands the long-term research horizon to portable plans, codecs, schema-bound policy, query observers, continuous queries and set mutations.
+
+The [baseline architecture and verification mandate](architecture/baseline-ideation.md) records the concrete scope, proposed E1–E6 spikes, original source provenance, correctness gaps and priority tests. It is the leading architecture candidate for F02–F05. Keep F01 and the original exit criteria; do not consider prior art, native iterator interoperability, actual-provider testing or security proof optional. The original kit's selected-architecture language, performance estimates and purity claims are not verified facts. Production implementation is still out of scope.
+
 ## 3. Experience targets — not approved APIs
 
 All samples are aspirational pseudocode; none has been compiled.

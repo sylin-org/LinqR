@@ -8,6 +8,15 @@ Read [README.md](README.md), [the feasibility charter](docs/initial-feasibility.
 
 Your job is to determine whether a standalone Rust-native LINQ can offer low cognitive load, familiar LINQ semantics, typed inspectable queries, deferred execution and interchangeable providers. A negative or conditional result is valuable. Do not treat the example APIs as approved or already implemented.
 
+## Leading baseline and immediate priorities
+
+Read [baseline architecture and verification mandate](docs/architecture/baseline-ideation.md). The December 9 ideation kit is the leading candidate to investigate, not an exemption from adversarial feasibility testing. Preserve its original snapshot when importing it; do not overwrite the canonical project documents with its unverified claims.
+
+1. Reproduce the supplied standalone Rust spike with stable rustc; record compiler, commands and actual results.
+2. Prioritize correctness of multi-probe closure capture and destination-directed demand. Prove or reject the purity, active-field discovery, and cache-key assumptions. A shared Fn bound is not a purity guarantee.
+3. Verify real-provider equivalence, bound parameters, pagination/count/existence preservation, deterministic canonicalization and failure/refusal behavior before advancing.
+4. Compare the concolic candidate against explicit capture and native local closure pipelines. Preserve alternatives if the candidate fails or requires restrictions. Performance targets are hypotheses until measured.
+
 ## Working agreement
 
 - Research prior art and upstream semantics first. Pin source revisions and toolchain/dependency versions. Verify licenses before copying or adapting anything.

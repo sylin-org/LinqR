@@ -115,6 +115,23 @@ fn example(/* source */) {
 
 This is a stretch goal. Stable Rust has no general assignment-based implicit conversion, and procedural macros do not have access to resolved compiler types or inferred destination types. A macro may recognize a supported syntactic pattern and emit a generic terminal whose type is subsequently inferred; it cannot simply ask the compiler which conversion to perform. Test aliases, generic destinations, unannotated bindings, inference, type mismatches, accidental rewrites, and scope boundaries. Prefer explicit collect() if the stretch goal adds significant fragility or ambiguity. Do not inject hidden await, error suppression, blocking I/O or unrestricted remote execution.
 
+## 4a. Leading candidate: native terminal inference and demand
+
+The December 9 baseline ideation kit supplies a promising stable-Rust candidate that may avoid assignment rewriting altogether: a concrete BoundQuery carrying destination type information, inferred at the explicit effect boundary using IntoFuture for asynchronous sources or From/Into for synchronous ones.
+
+```rust
+// Unverified proposed surface.
+let available: Vec<Product> = catalog.query(|p| p.available).into();
+let available: Vec<Product> = db.products.query(|p| p.available).await?;
+let first: Option<Product> = db.products.query(|p| p.available).await?;
+let count: usize = db.products.query(|p| p.available).await?;
+let exists: bool = db.products.query(|p| p.available).await?;
+```
+
+This extends destination-directed materialization into destination-directed **demand**: a provider may use a collection projection, first-element plan, count or existence operation rather than fetching and hydrating unnecessary rows. Demand must preserve every preceding operation, including filters, skip/take, ordering, distinctness, grouping and cardinality. A take(0) plan must remain empty for every destination. Scalar destinations must not change query semantics. Fallible local conversions must retain an explicit error path; From is infallible. Detached plans must remain independently composable and inspectable without execution or an unnecessarily early destination commitment.
+
+The kit proposes concolic multi-probe evaluation to capture unadorned proxy closures. This is a testable alternative to call-site syntax rewriting, not arbitrary closure reflection or a proven purity mechanism. See the [baseline architecture and verification mandate](../architecture/baseline-ideation.md). Keep native Iterator and Stream interoperability, direct collect(), explicit expression capture and other credible alternatives in the feasibility comparisons.
+
 ## 5. Implicit entry, explicit effects, seamless exit
 
 Query operators compose intent; execution boundaries must remain predictable.
