@@ -24,6 +24,8 @@ Success is a defensible feasibility decision, including a negative or conditiona
 
 No claim of productivity improvement, portability, performance or feature parity is made at this stage. These must be measured.
 
+The companion [design specification: hyper-terse, hyper-semantic](design/semantic-density.md) expands the ergonomics and interoperability objectives. Include its native round-trip, implicit entry and destination-directed materialization experiments in F02–F05; its examples remain hypotheses.
+
 ## 3. Experience targets — not approved APIs
 
 All samples are aspirational pseudocode; none has been compiled.
