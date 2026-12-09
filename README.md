@@ -32,7 +32,7 @@ Rust does not expose ordinary closure bodies as expression trees. How to achieve
 
 ## Leading research baseline
 
-The December 9, 2026 baseline ideation kit advances LinqR from ergonomic query syntax toward a typed, portable set-intent algebra. Its principal candidate is **concolic multi-probe proxy execution + canonical PlanIR**, paired with destination-directed demand and explicit native execution boundaries.
+The December 9, 2026 **v2 baseline ideation kit** is the leading research candidate. It advances LinqR from ergonomic query syntax toward a typed, portable set-intent algebra with three independently valuable layers: semantic compression, destination-directed demand, and a universal PlanIR. Its principal candidate is **concolic multi-probe proxy execution + canonical PlanIR**, paired with destination-directed demand and explicit native execution boundaries.
 
 ```rust
 // Candidate syntax, not a released API.
@@ -43,6 +43,10 @@ let local: Vec<Product> = catalog.query(|p| p.available).into();
 ```
 
 See [baseline architecture and verification mandate](docs/architecture/baseline-ideation.md) for the imported kit's provenance, proposed scope, evidence limits and next experiments. The initial feasibility phase remains in force.
+
+V2 introduces a [draft semantic contract](docs/architecture/semantic-contract.md) for bags, nullability, ordering, canonicalization, provider conformance and strict-by-default pushdown. Its [vision](VISION.md) describes the long-term ecosystem ambition. The concolic Determinism Canary is a heuristic, not proof of purity; compile-time proxy typing is not proof of translatability. None of the prototypes has yet been independently executed here.
+
+Preserved research snapshots: [v1](research/baselines/2026-12-09-ideation-kit/) and [v2](research/baselines/2026-12-09-ideation-kit-v2/). Both retain the original files. The active documents in the repository root and docs/ govern feasibility; the archived mandates are historical.
 
 ## Start here
 

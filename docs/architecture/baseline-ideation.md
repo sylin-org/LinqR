@@ -1,6 +1,6 @@
 # December 9 baseline ideation kit — architecture and verification mandate
 
-Status: initial feasibility, leading candidate, not an approved production architecture.
+Status: initial feasibility. This document records v1 provenance and the common verification mandate; v2 is the leading candidate. Neither is an approved production architecture.
 
 ## Provenance and snapshot
 
@@ -23,6 +23,12 @@ Preserve its 11 original files byte-for-byte in `research/baselines/2026-12-09-i
 | docs/initial-feasibility.md | a13e4e8a93407e5acff7d280caf3356af6c8ecc1 |
 | docs/strategy/emergent-capabilities.md | 8dafb8a0ed7882caf5b3362e23bc08bf91272846 |
 | examples/linqr_spike.rs | 905c5f3a2b2e8b5d1adfdf1d92c9ed038b028903 |
+
+## V2 — leading baseline
+
+Archive: linqr-baseline-ideation-kit-v2.zip, SHA-256 `2af9da0b23e06ecd070b71dfdc776a79fdf29f651a919e7a7d8653037752c3d7`. The [full v2 snapshot](../../research/baselines/2026-12-09-ideation-kit-v2/) was committed in [a59a657](https://github.com/sylin-org/LinqR/commit/a59a657d280d91c5d2f7d4b27687a40c2165ba46); all 13 original blobs (182,503 bytes) were verified against the archive. V1 remains intact. V2's [master index](../../research/baselines/2026-12-09-ideation-kit-v2/docs/INDEX.md) links to its complete source and proposals.
+
+New active guidance: [Vision](../../VISION.md), [semantic contract](semantic-contract.md), and [v2 verification notes](v2-verification.md). The v1 architecture and E1–E6 mapping below remain useful history and context; apply the v2 verification notes where the proposals differ. The v2 prototype is still an isolated, unexecuted research spike, not production code.
 
 ## Architectural candidate
 

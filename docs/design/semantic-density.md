@@ -132,6 +132,12 @@ This extends destination-directed materialization into destination-directed **de
 
 The kit proposes concolic multi-probe evaluation to capture unadorned proxy closures. This is a testable alternative to call-site syntax rewriting, not arbitrary closure reflection or a proven purity mechanism. See the [baseline architecture and verification mandate](../architecture/baseline-ideation.md). Keep native Iterator and Stream interoperability, direct collect(), explicit expression capture and other credible alternatives in the feasibility comparisons.
 
+## 4b. V2: three separable layers, one semantic contract
+
+V2 refines the concolic frontend with a replay canary, probe budgets, canonical decision ordering and an explicit capture escape hatch. These are candidate mechanisms; a matching replay cannot prove purity or full capture coverage. Read the [active semantic contract](../architecture/semantic-contract.md) and the [v2 design proposal](../../research/baselines/2026-12-09-ideation-kit-v2/docs/design/semantic-density.md).
+
+Treat semantic compression, destination-directed demand, and portable PlanIR as separate layers, not a single all-or-nothing implementation. Demand is an explicit logical terminal meaning, not permission to alter the result of prior operators. Vec preserves multiplicity; a set destination deduplicates only under a documented equality contract; first, count, exists and exact-one consume the same logical result. Native local iteration must preserve its observable sequence semantics. Remote execution must remain explicitly fallible and asynchronous. An infallible From bridge must not swallow capture, conversion or evaluation errors.
+
 ## 5. Implicit entry, explicit effects, seamless exit
 
 Query operators compose intent; execution boundaries must remain predictable.

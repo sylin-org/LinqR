@@ -10,12 +10,21 @@ Your job is to determine whether a standalone Rust-native LINQ can offer low cog
 
 ## Leading baseline and immediate priorities
 
-Read [baseline architecture and verification mandate](docs/architecture/baseline-ideation.md). The December 9 ideation kit is the leading candidate to investigate, not an exemption from adversarial feasibility testing. Preserve its original snapshot when importing it; do not overwrite the canonical project documents with its unverified claims.
+Read [baseline architecture and verification mandate](docs/architecture/baseline-ideation.md). The December 9 v2 ideation kit is the leading candidate to investigate, not an exemption from adversarial feasibility testing. Read [VISION.md](VISION.md), the active [semantic contract](docs/architecture/semantic-contract.md), and the [v2 master index](research/baselines/2026-12-09-ideation-kit-v2/docs/INDEX.md). V1 is preserved for comparison; v2's original files are immutable research provenance. Active root instructions take precedence. Preserve its original snapshot when importing it; do not overwrite the canonical project documents with its unverified claims.
 
 1. Reproduce the supplied standalone Rust spike with stable rustc; record compiler, commands and actual results.
 2. Prioritize correctness of multi-probe closure capture and destination-directed demand. Prove or reject the purity, active-field discovery, and cache-key assumptions. A shared Fn bound is not a purity guarantee.
 3. Verify real-provider equivalence, bound parameters, pagination/count/existence preservation, deterministic canonicalization and failure/refusal behavior before advancing.
 4. Compare the concolic candidate against explicit capture and native local closure pipelines. Preserve alternatives if the candidate fails or requires restrictions. Performance targets are hypotheses until measured.
+
+## V2 verification priorities
+
+- Compile and run both baselines unchanged; record the actual output and any failing assertion. Put fixes and counterexamples in separate research spikes.
+- Treat the Determinism Canary as a best-effort rejection heuristic, never a proof of purity or a security boundary. Test the baseline-false masking case, arbitrary side effects, cached captured values, active field discovery and hard probe caps. Require an independently defensible capture subset or explicit expression construction for sound portable queries.
+- Implement the semantic contract independently of the capture frontend. Cross-check two-valued nullable predicates in nested boolean/scalar contexts, ordered vs unordered bags, limit preservation, overflow, float policy, collation and missing document fields. Resolve canonicalization-key discrepancies before signing or caching plans.
+- Strict pushdown is the remote default. Opt-in residual execution must enforce row, transfer-byte and time limits, cancellation, authorization, and logical operator order. The supplied spike models only the row budget. No security predicate may become a residual filter.
+- Evaluate existing portable IRs and query planners (including Substrait and DataFusion) before inventing a wire standard. Compare semantics, extensibility, licensing and no_std constraints. A narrower Rust query frontend remains worthwhile if a universal IR is better reused than built.
+- Preserve the three layers as independently testable propositions. If concolic capture fails, do not abandon the IR or destination-directed execution; use a sound explicit frontend. Do not freeze a public format, cryptographic permit scheme, provider ABI or crate topology during this phase.
 
 ## Working agreement
 

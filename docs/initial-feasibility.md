@@ -1,6 +1,6 @@
 # LinqR — initial feasibility charter
 
-Status: v0.1 · December 9, 2026 · Research authorization, not implementation specification.
+Status: v0.2 · December 9, 2026 · Initial feasibility, v2 leading candidate; research authorization, not production implementation specification.
 
 ## 1. Purpose
 
@@ -31,6 +31,12 @@ The companion [design specification: hyper-terse, hyper-semantic](design/semanti
 The supplied baseline ideation kit introduces an ambitious candidate for expression capture and destination-directed execution: concolic multi-probe evaluation of generated proxies, MDD reduction, a flat PlanIR arena, associated-type-driven derives, and demand-based materialization through IntoFuture and From. It also expands the long-term research horizon to portable plans, codecs, schema-bound policy, query observers, continuous queries and set mutations.
 
 The [baseline architecture and verification mandate](architecture/baseline-ideation.md) records the concrete scope, proposed E1–E6 spikes, original source provenance, correctness gaps and priority tests. It is the leading architecture candidate for F02–F05. Keep F01 and the original exit criteria; do not consider prior art, native iterator interoperability, actual-provider testing or security proof optional. The original kit's selected-architecture language, performance estimates and purity claims are not verified facts. Production implementation is still out of scope.
+
+## 2b. V2 semantic and architectural refinement
+
+The [immutable v2 snapshot](../research/baselines/2026-12-09-ideation-kit-v2/) introduces the long-term [Universal Set-Intent Substrate vision](../VISION.md) and a formal [semantic contract](architecture/semantic-contract.md). Treat three layers as independently valuable and independently falsifiable: semantic compression, destination-directed demand, and portable PlanIR. The v2 concolic candidate adds a baseline replay Determinism Canary, hard probe limits, normalized MDD variable order, and explicit capture fallback. Canary success is not a correctness certificate; neither typed proxies nor a finite probe budget establish arbitrary host-language purity or exhaustive semantic capture.
+
+Phase 1 retains F01–F05 and the previous exit criteria, now with explicit semantic conformance: bag multiplicity, local sequence versus remote unordered semantics, nullable two-valued comparisons in all expression contexts, arithmetic boundaries, canonicalization relative to a versioned algebra, declared provider divergences, and strict-by-default pushdown with opt-in row/byte/time budgets. Compare existing portable plans (e.g. Substrait) and query engines (e.g. DataFusion) as part of prior art. Reproduce v2 before changing it, then use separate counterexample spikes; investigate the canary masking failure, scalar take(0) widening, and incomplete residual budgets before advancing. The source snapshot is evidence of a proposal, not measured conformance.
 
 ## 3. Experience targets — not approved APIs
 
