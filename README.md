@@ -1,0 +1,40 @@
+# LinqR — Language Integrated Query for Rust
+
+*One query. Any provider.*
+
+**Scope: initial feasibility · Research phase · No implementation or compatibility claims.**
+
+LinqR explores a standalone, Rust-native implementation of the capabilities and semantics of Microsoft's Language Integrated Query (LINQ), with idiomatic Rust ergonomics and broad functional parity as the long-term ambition.
+
+The central idea is that a query is a first-class, strongly typed value representing intent, independent of how or when it is executed. A query should be composable, inspectable, and executable by interchangeable providers: native Rust collections, relational databases, document stores, and other suitable sources.
+
+The motivating use case is a future Rust-native [Koan Framework](https://github.com/sylin-org/koan-framework), but LinqR must be independently useful. It is not intended to be another ORM or a collection of iterator aliases.
+
+## Desired experience (unimplemented)
+
+```rust
+// Illustrative syntax, not a working API.
+let query = source
+    .filter(|t| !t.done && t.priority >= min)
+    .order_by_descending(|t| t.priority)
+    .take(25);
+
+let results = query.to_list().await?;
+```
+
+A downstream entity framework could aspire to:
+
+```rust
+let todos = Todo::query(|t| !t.done).await?;
+```
+
+Rust does not expose ordinary closure bodies as expression trees. How to achieve this ergonomics safely is a central research question, not a solved feature.
+
+## Start here
+
+- [Initial feasibility charter](docs/initial-feasibility.md): goals, hypotheses, candidate architectures, experiments, and exit criteria.
+- [Agent instructions](AGENTS.md): mandate for independent exploration, evidence, and engineering judgment.
+
+The current milestone is to establish what is feasible, identify the limits, and produce a defensible architecture recommendation. The next phase requires a separate decision. No API, crate topology, runtime, provider, or implementation strategy is frozen.
+
+No package is published and no production readiness, performance advantage, or LINQ parity is asserted. Licensing is to be confirmed before incorporating third-party code or publishing a release.
