@@ -2,7 +2,7 @@
 
 ## Current mandate: initial feasibility
 
-Read [README.md](README.md) and [the feasibility charter](docs/initial-feasibility.md) before starting. This is a research project, not a request to ship a predetermined implementation.
+Read [README.md](README.md), [the feasibility charter](docs/initial-feasibility.md), and [the semantic-density design specification](docs/design/semantic-density.md) before starting. This is a research project, not a request to ship a predetermined implementation.
 
 **The desired outcomes are requirements for investigation; the proposed mechanics are hypotheses.**
 
