@@ -199,6 +199,18 @@ impl<T: Queryable, K, I> Group<T, K, I> {
         Sum { expr: self.lower(f), _value: PhantomData }
     }
 
+    /// The mean of a numeric expression over the group's non-null values, or `None` if there is
+    /// none. Integers are averaged as `f64`.
+    pub fn avg<P, F>(&self, f: F) -> Avg
+    where
+        P: IntoSelect<T>,
+        P::Out: Measure,
+        <P::Out as Measure>::Base: Summable,
+        F: Fn(&T::Proxy) -> P,
+    {
+        Avg { expr: self.lower(f) }
+    }
+
     /// The smallest non-null value of an expression over the group, or `None` if there is none.
     pub fn min<P, F>(&self, f: F) -> Extreme<<P::Out as Measure>::Base>
     where
@@ -237,7 +249,7 @@ macro_rules! measure {
         }
     )+};
 }
-measure!(u64, i64, bool, String, i8, i16, i32, u8, u16, u32, char, Vec<u8>);
+measure!(u64, i64, bool, String, i8, i16, i32, u8, u16, u32, char, Vec<u8>, f64, f32);
 impl<C: ColumnType> Measure for Option<C> {
     type Base = C;
 }
@@ -261,6 +273,12 @@ macro_rules! narrow_summable {
     )+};
 }
 narrow_summable!(i8, i16, i32, u8, u16, u32);
+impl Summable for f64 {
+    type Total = f64;
+}
+impl Summable for f32 {
+    type Total = f64;
+}
 
 /// The type a sum is held in.
 pub trait SumTotal: ColumnType + Copy {
@@ -277,6 +295,17 @@ impl SumTotal for i64 {
             Scalar::U64(v) => i64::try_from(*v).ok().and_then(|v| self.checked_add(v)),
             other => panic!("expected an integer, got {:?}", other.kind()),
         }
+    }
+}
+impl SumTotal for f64 {
+    const ZERO: Self = 0.0;
+    fn add(self, value: &Scalar) -> Option<Self> {
+        let next = match value {
+            Scalar::Null => self,
+            Scalar::F64(v) => self + v.0,
+            other => panic!("expected a float, got {:?}", other.kind()),
+        };
+        next.is_finite().then_some(next)
     }
 }
 impl SumTotal for u64 {
@@ -354,6 +383,34 @@ impl<T: Queryable, I, V: SumTotal> GroupShape<T, I> for Sum<V> {
     }
     fn finish(&self, acc: V, _key: &[Scalar]) -> V {
         acc
+    }
+}
+
+/// `g.avg(..)`.
+pub struct Avg {
+    expr: ExprId,
+}
+impl<T: Queryable, I> GroupShape<T, I> for Avg {
+    type Acc = (f64, u64);
+    type Out = Option<f64>;
+    fn init(&self) -> (f64, u64) {
+        (0.0, 0)
+    }
+    fn observe(&self, acc: &mut (f64, u64), arena: &PlanArena, row: &T) {
+        let v = match value(arena, self.expr, row) {
+            Scalar::Null => return,
+            Scalar::I64(v) => v as f64,
+            Scalar::U64(v) => v as f64,
+            Scalar::F64(v) => v.0,
+            other => panic!("expected a number, got {:?}", other.kind()),
+        };
+        *acc = (acc.0 + v, acc.1 + 1);
+    }
+    fn finish(&self, acc: (f64, u64), _key: &[Scalar]) -> Option<f64> {
+        (acc.1 > 0).then(|| {
+            let mean = acc.0 / acc.1 as f64;
+            if mean.is_finite() { mean } else { Err(EvalError::ArithmeticOverflow).expect("in-memory query succeeded") }
+        })
     }
 }
 

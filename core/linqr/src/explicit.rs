@@ -72,6 +72,20 @@ macro_rules! narrow_int_operand {
     )+};
 }
 narrow_int_operand!(i8, i16, i32, u8, u16, u32);
+macro_rules! float_operand {
+    ($($t:ty),+) => {$(
+        impl Operand<$t> for Cap<'_, $t> {
+            fn into_ex(self, a: &mut PlanArena) -> Ex<$t> { Ex::new(a.bind_param(Scalar::F64(Real(f64::from(*self.0))))) }
+        }
+        impl Operand<Option<$t>> for Cap<'_, Option<$t>> {
+            fn into_ex(self, a: &mut PlanArena) -> Ex<Option<$t>> {
+                Ex::new(a.bind_param(self.0.map_or(Scalar::Null, |v| Scalar::F64(Real(f64::from(v))))))
+            }
+        }
+        impl OrdSem for $t {}
+    )+};
+}
+float_operand!(f64, f32);
 impl Operand<char> for Cap<'_, char> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<char> { Ex::new(a.bind_param(Scalar::Str(self.0.to_string()))) }
 }
@@ -123,7 +137,7 @@ macro_rules! plain_eq {
         }
     )*};
 }
-plain_eq!(i64, u64, String, i8, i16, i32, u8, u16, u32, char, Vec<u8>);
+plain_eq!(i64, u64, String, i8, i16, i32, u8, u16, u32, char, Vec<u8>, f64, f32);
 // Unit enums get `Operand` and `EqSem` from `#[derive(Queryable)]`.
 impl EqSem for bool {
     fn eq(a: &mut PlanArena, l: Ex<bool>, r: Ex<bool>) -> ExprId {

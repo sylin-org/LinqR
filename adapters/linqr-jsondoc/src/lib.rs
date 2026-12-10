@@ -233,13 +233,17 @@ fn int(v: &Value) -> Option<i128> {
 fn value_eq(a: &Value, b: &Value) -> bool {
     match (int(a), int(b)) {
         (Some(x), Some(y)) => x == y,
+        _ if a.is_number() && b.is_number() => a.as_f64() == b.as_f64(),
         _ => a == b,
     }
 }
 
 fn value_cmp(a: &Value, b: &Value) -> Option<Ordering> {
     match (a, b) {
-        (Value::Number(_), Value::Number(_)) => Some(int(a)?.cmp(&int(b)?)),
+        (Value::Number(_), Value::Number(_)) => match (int(a), int(b)) {
+            (Some(x), Some(y)) => Some(x.cmp(&y)),
+            _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+        },
         (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
         (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
         // Lowercase hex of equal-width digits orders exactly as the bytes do.
@@ -377,6 +381,8 @@ fn bind(p: &Scalar) -> Value {
         Scalar::Str(s) => json!(s),
         Scalar::Sym(v) => json!(v.name()),
         Scalar::Bytes(b) => json!({ BYTES_KEY: to_hex(b) }),
+        // Finite by the time it is bound; the store and the pipeline refuse the rest.
+        Scalar::F64(v) => json!(v.0),
         Scalar::List(items) => Value::Array(items.iter().map(bind).collect()),
     }
 }
@@ -386,7 +392,12 @@ fn unbind(v: Value) -> Scalar {
         Value::Null => Scalar::Null,
         Value::Bool(b) => Scalar::Bool(b),
         Value::String(s) => Scalar::Str(s),
-        Value::Number(n) => n.as_i64().map(Scalar::I64).or(n.as_u64().map(Scalar::U64)).expect("an integer"),
+        Value::Number(n) => n
+            .as_i64()
+            .map(Scalar::I64)
+            .or(n.as_u64().map(Scalar::U64))
+            .or(n.as_f64().map(|v| Scalar::F64(Real(v))))
+            .expect("a number"),
         ref bytes if bytes_hex(bytes).is_some() => Scalar::Bytes(from_hex(bytes_hex(bytes).expect("checked"))),
         other => panic!("a projected value is never {other}"),
     }
@@ -402,6 +413,10 @@ pub enum DocOutput {
 }
 
 pub fn run_pipeline(art: &JsonDocArtifact, docs: &[Value], params: &[Scalar]) -> Result<DocOutput, DriverError> {
+    // JSON has no NaN and no infinity.
+    if params.iter().any(Scalar::non_finite) {
+        return Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat));
+    }
     let params: Vec<Value> = params.iter().map(bind).collect();
     let mut cur: Vec<&Value> = docs.iter().collect();
     for stage in &art.stages {
@@ -496,6 +511,9 @@ pub struct JsonDocStore<T> {
 impl<T: DocEntity> JsonDocStore<T> {
     /// One document per row, shaped by the entity's schema.
     pub fn new(seed: &[T]) -> Result<Self, DriverError> {
+        if seed.iter().any(|row| row.leaf_scalars().iter().any(Scalar::non_finite)) {
+            return Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat));
+        }
         Ok(Self { docs: seed.iter().map(to_document).collect(), _entity: PhantomData })
     }
     pub fn docs(&self) -> &[Value] {

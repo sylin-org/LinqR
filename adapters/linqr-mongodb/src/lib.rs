@@ -70,6 +70,9 @@ pub struct MongoArtifact {
     pub pipeline: Vec<Tpl>,
     /// Number of projected values per row; `None` when the pipeline yields whole documents.
     pub projected: Option<usize>,
+    /// For each projected value, whether its type is a float. The server answers integer
+    /// arithmetic that overflows with a double; only a float slot may hold one.
+    pub float_slots: Vec<bool>,
 }
 
 /// Escapes every character that is special in a PCRE pattern.
@@ -97,6 +100,9 @@ fn bind_scalar(s: &Scalar) -> Result<Bson, DriverError> {
         Scalar::Str(s) => Bson::String(s.clone()),
         Scalar::Sym(v) => Bson::String(v.name().to_owned()),
         Scalar::Bytes(b) => Bson::Binary(mongodb::bson::Binary { subtype: mongodb::bson::spec::BinarySubtype::Generic, bytes: b.clone() }),
+        // The server would store and order NaN and the infinities; the query's meaning has neither.
+        Scalar::F64(v) if !v.is_finite() => return Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat)),
+        Scalar::F64(v) => Bson::Double(v.0),
         Scalar::List(items) => Bson::Array(items.iter().map(bind_scalar).collect::<Result<_, _>>()?),
     })
 }
@@ -396,6 +402,7 @@ impl PlanCompiler for MongoCompiler {
         }
 
         let mut projected = None;
+        let mut float_slots = Vec::new();
         match &tpl.demand {
             TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => {
                 if matches!(tpl.demand, TerminalDemand::First(_)) {
@@ -408,6 +415,7 @@ impl PlanCompiler for MongoCompiler {
                         fields.extend(es.iter().enumerate().map(|(i, e)| (format!("c{i}"), cx.agg(*e))));
                         out.push(d([("$project", Tpl::Doc(fields))]));
                         projected = Some(es.len());
+                        float_slots = es.iter().map(|e| tpl.ty(*e).kind == ValueKind::F64).collect();
                     }
                 }
             }
@@ -418,7 +426,7 @@ impl PlanCompiler for MongoCompiler {
                 out.push(d([("$project", d([("_id", lit(1))]))]));
             }
         }
-        Ok(MongoArtifact { pipeline: out, projected })
+        Ok(MongoArtifact { pipeline: out, projected, float_slots })
     }
 }
 
@@ -446,6 +454,14 @@ fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     std::thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
+/// `scalar_of`, refusing a double where the value's type is not a float.
+fn typed_scalar_of(v: Option<&Bson>, float: bool) -> Result<Scalar, DriverError> {
+    match scalar_of(v)? {
+        Scalar::F64(_) if !float => Err(engine("a double is not a value of a column that is not a float")),
+        other => Ok(other),
+    }
+}
+
 fn scalar_of(v: Option<&Bson>) -> Result<Scalar, DriverError> {
     Ok(match v {
         None | Some(Bson::Null) | Some(Bson::Undefined) => Scalar::Null,
@@ -454,6 +470,7 @@ fn scalar_of(v: Option<&Bson>) -> Result<Scalar, DriverError> {
         Some(Bson::Int64(n)) => Scalar::I64(*n),
         Some(Bson::String(s)) => Scalar::Str(s.clone()),
         Some(Bson::Binary(b)) => Scalar::Bytes(b.bytes.clone()),
+        Some(Bson::Double(v)) => Scalar::F64(Real(*v)),
         Some(other) => return Err(engine(format!("a projected value is never {other}"))),
     })
 }
@@ -493,7 +510,7 @@ pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, DriverError> {
         for seg in parents {
             cur = cur.and_then(|d| d.get_document(seg).ok());
         }
-        values.push(scalar_of(cur.and_then(|d| d.get(last)))?);
+        values.push(typed_scalar_of(cur.and_then(|d| d.get(last)), col.ty == ColType::F64)?);
     }
     Ok(T::from_row(&mut values.into_iter()))
 }
@@ -574,7 +591,7 @@ impl<T: MongoEntity> MongoCollection<T> {
                 Some(width) => {
                     let mut row = Vec::with_capacity(width);
                     for i in 0..width {
-                        row.push(scalar_of(doc.get(format!("c{i}")))?);
+                        row.push(typed_scalar_of(doc.get(format!("c{i}")), art.float_slots[i])?);
                     }
                     Out::from_row(&mut row.into_iter())
                 }

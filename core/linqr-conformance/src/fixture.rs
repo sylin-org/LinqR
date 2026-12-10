@@ -77,3 +77,13 @@ pub struct Reading {
     pub digest: Vec<u8>,
     pub extra: Option<Vec<u8>>,
 }
+
+/// Fourth fixture entity: float columns. It has no `Eq` or `Ord`, as no type holding a float does;
+/// the kit compares rows by their column values.
+#[derive(Queryable, Clone, Debug, PartialEq)]
+pub struct Measurement {
+    pub id: u64,
+    pub ratio: f64,
+    pub level: f32,
+    pub drift: Option<f64>,
+}

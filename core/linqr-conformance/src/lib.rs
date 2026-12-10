@@ -14,7 +14,7 @@
 
 pub mod fixture;
 
-use fixture::{Priority, Product, Reading, Tier, WorkItem, WorkMeta};
+use fixture::{Measurement, Priority, Product, Reading, Tier, WorkItem, WorkMeta};
 use linqr::driver::*;
 use linqr::q;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +46,10 @@ pub enum CapabilityTag {
     BytesEquality,
     /// Sorting by a byte string is byte-wise, a prefix before a longer string.
     BytesOrder,
+    /// `f64` and `f32` columns compare and sort by numeric value, with `-0.0` equal to `0.0`.
+    FloatOrder,
+    /// NaN and the infinities are refused, in the data and as a bound value.
+    NonFiniteFloatGuard,
 }
 
 impl CapabilityTag {
@@ -67,6 +71,8 @@ impl CapabilityTag {
         CapabilityTag::CharColumn,
         CapabilityTag::BytesEquality,
         CapabilityTag::BytesOrder,
+        CapabilityTag::FloatOrder,
+        CapabilityTag::NonFiniteFloatGuard,
     ];
 }
 
@@ -108,9 +114,14 @@ impl TckReport {
     }
 }
 
-/// An entity the kit can seed any driver with: `Ord` for bag comparison, `Debug` for reports.
-pub trait TckEntity: Queryable + Ord + std::fmt::Debug {}
-impl<T: Queryable + Ord + std::fmt::Debug> TckEntity for T {}
+/// An entity the kit can seed any driver with. Rows are compared by their column values, so the
+/// entity needs no `Eq` or `Ord`; `Debug` is for reports.
+pub trait TckEntity: Queryable + std::fmt::Debug {}
+impl<T: Queryable + std::fmt::Debug> TckEntity for T {}
+
+fn column_values<T: Queryable>(rows: &[T]) -> Vec<Vec<Scalar>> {
+    rows.iter().map(Queryable::leaf_scalars).collect()
+}
 
 /// Abstract driver under test by `linqr-conformance`.
 pub trait ConformanceTarget {
@@ -289,6 +300,19 @@ fn tck_readings() -> Vec<Reading> {
     ]
 }
 
+fn tck_measurements() -> Vec<Measurement> {
+    let m = |id, ratio, level, drift| Measurement { id, ratio, level, drift };
+    vec![
+        m(1, -2.5, 1.5, None),
+        m(2, -0.0, 0.1, Some(2.5)),
+        m(3, 0.0, -3.25, Some(-1e300)),
+        m(4, 1e-300, f32::MAX, Some(0.0)),
+        m(5, 0.1, 0.1, None),
+        m(6, 1e300, f32::MIN_POSITIVE, Some(2.5)),
+        m(7, 3.0, 1.5, Some(f64::MAX)),
+    ]
+}
+
 fn key_ids<T: TckEntity>(rows: &[T]) -> Vec<Scalar> {
     match T::KEY {
         Some(k) => rows.iter().map(|r| r.field_scalar(k)).collect(),
@@ -309,7 +333,7 @@ fn check_rows<D: ConformanceTarget, T: TckEntity>(
     let order_state = plan.order_state(OrderState::UnorderedBag);
     let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
     outcomes.push(match driver.execute_rows(seed, &tpl, &params) {
-        Ok(actual) if rows_match_by_order_state(&expected, &actual, order_state) => TckOutcome::Verified(cap),
+        Ok(actual) if rows_match_by_order_state(&column_values(&expected), &column_values(&actual), order_state) => TckOutcome::Verified(cap),
         Ok(actual) => TckOutcome::Failed {
             case_name,
             capability: cap,
@@ -477,7 +501,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         );
         match driver.execute_rows(&nul_seed, &tpl, &params) {
             Ok(actual) => {
-                if rows_match_by_order_state(&expected, &actual, OrderState::UnorderedBag) {
+                if rows_match_by_order_state(&column_values(&expected), &column_values(&actual), OrderState::UnorderedBag) {
                     outcomes.push(TckOutcome::Verified(CapabilityTag::EmbeddedNulDomainGuard));
                 } else {
                     outcomes.push(TckOutcome::Failed {
@@ -585,6 +609,59 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         Reading::plan().query(|r| r.id >= 1).order_by(|r| ((r.digest, SortDir::Desc), r.id)),
     );
 
+    // 18. FloatOrder: numeric comparison and order across magnitudes, both widths, and both zeros.
+    let measurements = tck_measurements();
+    check_rows(driver, &mut outcomes, &measurements,
+        "float_filter_and_sort",
+        CapabilityTag::FloatOrder,
+        Measurement::plan().query(|m| m.ratio > 0.0 && m.level <= 1.5).order_by(|m| ((m.ratio, SortDir::Desc), m.id)),
+    );
+    check_rows(driver, &mut outcomes, &measurements,
+        "float_negative_zero_equals_zero",
+        CapabilityTag::FloatOrder,
+        Measurement::plan().query(|m| m.ratio == 0.0 || m.level == 0.1f32).order_by(|m| ((m.level, SortDir::Asc), m.id)),
+    );
+    check_rows(driver, &mut outcomes, &measurements,
+        "float_nullable_and_explicit",
+        CapabilityTag::FloatOrder,
+        Measurement::plan().query(q!(|m| m.drift == Some(2.5) || m.drift.is_none() || m.ratio < -1.0)).order_by(|m| ((m.drift, SortDir::Desc), m.id)),
+    );
+    check_rows(driver, &mut outcomes, &measurements,
+        "float_sort_by_ratio",
+        CapabilityTag::FloatOrder,
+        Measurement::plan().query(|m| m.id >= 1).order_by(|m| ((m.ratio, SortDir::Asc), (m.id, SortDir::Desc))),
+    );
+
+    // 19. NonFiniteFloatGuard: a driver must refuse NaN and infinity, never store or compare them.
+    {
+        let refused = |case_name: &'static str, seed: &[Measurement], plan: Plan<Measurement>| {
+            assert_eq!(eval_unfused_rows(None, &plan, seed).err(), Some(EvalError::NonFiniteFloat), "the reference refuses {case_name}");
+            let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+            match driver.execute_rows(seed, &tpl, &params) {
+                Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat)) => TckOutcome::Verified(CapabilityTag::NonFiniteFloatGuard),
+                Err(DriverError::Unsupported(_)) | Err(DriverError::DataDomain(_)) => TckOutcome::Unsupported(CapabilityTag::NonFiniteFloatGuard),
+                Ok(_) => TckOutcome::Failed {
+                    case_name,
+                    capability: CapabilityTag::NonFiniteFloatGuard,
+                    reason: "the driver accepted a float that is not finite".into(),
+                },
+                Err(other) => TckOutcome::Failed {
+                    case_name,
+                    capability: CapabilityTag::NonFiniteFloatGuard,
+                    reason: format!("unexpected engine error: {other:?}"),
+                },
+            }
+        };
+        let mut with_nan = tck_measurements();
+        with_nan[2].ratio = f64::NAN;
+        let mut with_infinity = tck_measurements();
+        with_infinity[4].drift = Some(f64::NEG_INFINITY);
+        let (nan, clean) = (f64::NAN, tck_measurements());
+        outcomes.push(refused("nan_in_the_data", &with_nan, Measurement::plan().query(|m| m.ratio >= 0.0)));
+        outcomes.push(refused("infinity_in_the_data", &with_infinity, Measurement::plan().query(|m| m.drift.is_some()).order_by(|m| (m.drift, m.id))));
+        outcomes.push(refused("nan_as_a_bound_value", &clean, Measurement::plan().query(|m| m.ratio > nan)));
+    }
+
     // Compute the verified capability matrix and check the mandatory baseline.
     let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();
     for o in outcomes.iter() {
@@ -648,8 +725,8 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         }
         Ok(())
     };
-    caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath, IntegerWidths, CharColumn, BytesEquality], false)?;
-    caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort, IntegerWidths, CharColumn, BytesOrder], false)?;
+    caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath, IntegerWidths, CharColumn, BytesEquality, FloatOrder], false)?;
+    caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort, IntegerWidths, CharColumn, BytesOrder, FloatOrder], false)?;
     caught(run_conformance_suite(&OffsetIgnoringDriver(driver.clone())), &[WindowTakeOffset, WindowedCount, WindowedExists], false)?;
     // Ordering enums by stored name breaks the two enum-order capabilities and nothing else.
     caught(run_conformance_suite(&LexicalEnumSortDriver(driver.clone())), &[EnumDeclarationOrderSort, EnumOrderedComparison], true)?;

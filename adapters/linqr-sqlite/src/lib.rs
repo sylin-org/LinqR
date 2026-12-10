@@ -303,6 +303,9 @@ fn validate_and_bind_params(
         if p.contains_nul() {
             return Err(DriverError::DataDomain(DataDomainError::EmbeddedNul { param_index: idx }));
         }
+        if p.non_finite() {
+            return Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat));
+        }
         if let Scalar::U64(u) = p {
             if *u > i64::MAX as u64 {
                 return Err(DriverError::DataDomain(DataDomainError::UnsignedOverflow { value: *u }));
@@ -321,6 +324,7 @@ fn validate_and_bind_params(
                 Scalar::Str(s) => SqlValue::Text(s.clone()),
                 Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
                 Scalar::Bytes(b) => SqlValue::Blob(b.clone()),
+                Scalar::F64(v) => SqlValue::Real(v.0),
                 Scalar::List(_) => unreachable!("List must bind via JsonArray"),
             },
             BindRecipe::LikePrefixEscaped(pid) => {
@@ -372,6 +376,7 @@ fn scalar_to_sql(s: Scalar) -> SqlValue {
         Scalar::Str(t) => SqlValue::Text(t),
         Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
         Scalar::Bytes(b) => SqlValue::Blob(b),
+        Scalar::F64(v) => SqlValue::Real(v.0),
         Scalar::List(_) => unreachable!("a column value is never a list"),
     }
 }
@@ -384,9 +389,7 @@ fn read_scalars(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Vec<Scala
                 SqlValue::Integer(v) => Scalar::I64(v),
                 SqlValue::Text(t) => Scalar::Str(t),
                 SqlValue::Blob(b) => Scalar::Bytes(b),
-                other => {
-                    return Err(rusqlite::Error::InvalidColumnType(i, "unsupported".into(), other.data_type()))
-                }
+                SqlValue::Real(v) => Scalar::F64(Real(v)),
             })
         })
         .collect()
@@ -404,6 +407,10 @@ impl<T: Queryable> SqliteStore<T> {
                 let v = r.field_scalar(FieldId(f as u16));
                 if v.contains_nul() {
                     return Err(DriverError::DataDomain(DataDomainError::EmbeddedNul { param_index: idx }));
+                }
+                // SQLite stores NaN as NULL.
+                if v.non_finite() {
+                    return Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat));
                 }
                 if let Scalar::U64(u) = v {
                     if u > i64::MAX as u64 {
@@ -424,6 +431,7 @@ impl<T: Queryable> SqliteStore<T> {
                     ColType::U64 | ColType::I64 | ColType::Bool => "INTEGER",
                     ColType::Text | ColType::Sym => "TEXT",
                     ColType::Bytes => "BLOB",
+                    ColType::F64 => "REAL",
                 };
                 let constraint = if Some(FieldId(i as u16)) == schema.key {
                     "PRIMARY KEY"

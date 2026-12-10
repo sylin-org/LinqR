@@ -24,7 +24,7 @@ fn last_ident(ty: &Type) -> Option<String> {
 }
 
 fn is_supported_scalar(name: &str) -> bool {
-    matches!(name, "u64" | "i64" | "String" | "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "char")
+    matches!(name, "u64" | "i64" | "String" | "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "char" | "f64" | "f32")
 }
 
 fn classify(ty: &Type, force_val: bool) -> Result<Kind> {

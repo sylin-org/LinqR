@@ -23,6 +23,8 @@ pub enum ColType {
     Sym,
     /// A byte string.
     Bytes,
+    /// A 64-bit float.
+    F64,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +50,7 @@ impl ColumnDef {
             ColType::Text => ValueKind::Str,
             ColType::Sym => ValueKind::Enum(EnumMeta { variants: self.variants.unwrap_or(&[]) }),
             ColType::Bytes => ValueKind::Bytes,
+            ColType::F64 => ValueKind::F64,
         };
         ValueType::of(kind, self.nullable)
     }
@@ -167,6 +170,29 @@ macro_rules! narrow_int_column {
     )+};
 }
 narrow_int_column!(i8, i16, i32, u8, u16, u32);
+
+impl ColumnType for f64 {
+    const COL: ColType = ColType::F64;
+    fn to_scalar(&self) -> Scalar { Scalar::F64(crate::ir::Real(*self)) }
+    fn dup(&self) -> Self { *self }
+    fn from_scalar(s: Scalar) -> Self {
+        match s {
+            Scalar::F64(v) => v.0,
+            Scalar::I64(v) => v as f64,
+            Scalar::U64(v) => v as f64,
+            other => panic!("expected f64 scalar, got {:?}", other.kind()),
+        }
+    }
+}
+/// Stored as `f64`: every `f32` widens to one exactly and narrows back to itself.
+impl ColumnType for f32 {
+    const COL: ColType = ColType::F64;
+    fn to_scalar(&self) -> Scalar { Scalar::F64(crate::ir::Real(f64::from(*self))) }
+    fn dup(&self) -> Self { *self }
+    fn from_scalar(s: Scalar) -> Self {
+        f64::from_scalar(s) as f32
+    }
+}
 
 /// One Unicode scalar value, stored as a one-character string.
 impl ColumnType for char {

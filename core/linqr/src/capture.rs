@@ -254,6 +254,68 @@ macro_rules! narrow_int_val {
 }
 narrow_int_val!(i8, i16, i32, u8, u16, u32);
 
+// Floats: equality and order by numeric value. Arithmetic on them is not defined yet.
+macro_rules! float_val {
+    ($($t:ty),+) => {$(
+        impl LinqField for $t {
+            type Proxy = Val<$t>;
+            const BRANCH_STATES: usize = 1;
+        }
+        impl IntoScalar for $t {
+            fn into_scalar(self) -> Scalar { Scalar::F64(Real(f64::from(self))) }
+        }
+        impl Val<$t> {
+            fn cmp_float(self, op: CmpOp, k: $t) -> bool {
+                let rhs = driver_bind_param(Scalar::F64(Real(f64::from(k))));
+                driver_decide(driver_intern(ExprNode::Cmp(op, self.id, rhs)))
+            }
+        }
+        impl PartialEq<$t> for Val<$t> {
+            fn eq(&self, other: &$t) -> bool { self.cmp_float(CmpOp::Eq, *other) }
+            fn ne(&self, other: &$t) -> bool { !self.eq(other) }
+        }
+        impl PartialOrd<$t> for Val<$t> {
+            fn partial_cmp(&self, other: &$t) -> Option<Ordering> {
+                if self.lt(other) { Some(Ordering::Less) }
+                else if self.eq(other) { Some(Ordering::Equal) }
+                else { Some(Ordering::Greater) }
+            }
+            fn ge(&self, other: &$t) -> bool { self.cmp_float(CmpOp::Ge, *other) }
+            fn lt(&self, other: &$t) -> bool { !self.ge(other) }
+            fn gt(&self, other: &$t) -> bool { self.cmp_float(CmpOp::Gt, *other) }
+            fn le(&self, other: &$t) -> bool { !self.gt(other) }
+        }
+        impl PartialEq<Val<$t>> for $t {
+            fn eq(&self, other: &Val<$t>) -> bool { other.eq(self) }
+            fn ne(&self, other: &Val<$t>) -> bool { other.ne(self) }
+        }
+        impl PartialOrd<Val<$t>> for $t {
+            fn partial_cmp(&self, other: &Val<$t>) -> Option<Ordering> {
+                if self.lt(other) { Some(Ordering::Less) }
+                else if self.eq(other) { Some(Ordering::Equal) }
+                else { Some(Ordering::Greater) }
+            }
+            fn lt(&self, other: &Val<$t>) -> bool { other.gt(self) }
+            fn le(&self, other: &Val<$t>) -> bool { other.ge(self) }
+            fn gt(&self, other: &Val<$t>) -> bool { other.lt(self) }
+            fn ge(&self, other: &Val<$t>) -> bool { other.le(self) }
+        }
+        impl PartialEq<Option<$t>> for Val<Option<$t>> {
+            fn eq(&self, other: &Option<$t>) -> bool {
+                match other {
+                    None => self.is_none(),
+                    Some(v) => {
+                        let rhs = driver_bind_param(Scalar::F64(Real(f64::from(*v))));
+                        driver_decide(driver_intern(ExprNode::EqNullable(self.id, rhs)))
+                    }
+                }
+            }
+            fn ne(&self, other: &Option<$t>) -> bool { !self.eq(other) }
+        }
+    )+};
+}
+float_val!(f64, f32);
+
 // `char` is stored and compared as a one-character string. Like `String`, it has equality and a
 // sort order (code point order) but no `<` in a predicate.
 impl LinqField for char {

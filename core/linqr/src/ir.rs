@@ -19,6 +19,8 @@ pub const MAX_TOTAL_DECISIONS: usize = 2_048;
 pub enum EvalError {
     DivisionByZero,
     ArithmeticOverflow,
+    /// A float that is NaN or infinite was read. Neither is a value of a float column.
+    NonFiniteFloat,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub enum Unsupported {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataDomainError {
     EmbeddedNul { param_index: usize },
+    /// A float that is NaN or infinite. Neither is a value of a float column.
+    NonFiniteFloat,
     UnsignedOverflow { value: u64 },
 }
 
@@ -86,6 +90,40 @@ pub enum ScalarKind {
     Sym(&'static [&'static str]),
     List,
     Bytes,
+    F64,
+}
+
+/// A float as the engine compares it: by numeric value, with `-0.0` equal to `0.0`. NaN and the
+/// infinities are not values of a float column; reading one is an error, so their place in this
+/// order is never observed by a query.
+#[derive(Clone, Copy, Debug)]
+pub struct Real(pub f64);
+impl Real {
+    pub fn is_finite(self) -> bool {
+        self.0.is_finite()
+    }
+}
+impl PartialEq for Real {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for Real {}
+impl PartialOrd for Real {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Real {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.partial_cmp(&other.0).unwrap_or_else(|| self.0.total_cmp(&other.0))
+    }
+}
+impl std::hash::Hash for Real {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // `-0.0 == 0.0`, so both hash as `0.0`.
+        (if self.0 == 0.0 { 0.0f64 } else { self.0 }).to_bits().hash(state)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -101,6 +139,8 @@ pub enum Scalar {
     List(Vec<Scalar>),
     /// A byte string. Ordered byte-wise; a prefix sorts before a longer string.
     Bytes(Vec<u8>),
+    /// A 64-bit float. `f32` columns are widened to it exactly.
+    F64(Real),
 }
 
 impl Scalar {
@@ -114,6 +154,24 @@ impl Scalar {
             Scalar::Sym(v) => ScalarKind::Sym(v.variants),
             Scalar::List(_) => ScalarKind::List,
             Scalar::Bytes(_) => ScalarKind::Bytes,
+            Scalar::F64(_) => ScalarKind::F64,
+        }
+    }
+
+    /// True for a NaN or infinite float, directly or inside a list.
+    pub fn non_finite(&self) -> bool {
+        match self {
+            Scalar::F64(v) => !v.is_finite(),
+            Scalar::List(items) => items.iter().any(|x| x.non_finite()),
+            _ => false,
+        }
+    }
+
+    fn finite(self) -> Result<Scalar, EvalError> {
+        if self.non_finite() {
+            Err(EvalError::NonFiniteFloat)
+        } else {
+            Ok(self)
         }
     }
 
@@ -183,6 +241,7 @@ pub enum ValueKind {
     /// A parameter holding a list (the right-hand side of `InSet`).
     List,
     Bytes,
+    F64,
 }
 
 /// The static type of an expression: what it is, and whether it can be null.
@@ -255,6 +314,7 @@ impl PlanArena {
                 ScalarKind::U64 => ValueType::of(ValueKind::U64, false),
                 ScalarKind::Str => ValueType::of(ValueKind::Str, false),
                 ScalarKind::Bytes => ValueType::of(ValueKind::Bytes, false),
+                ScalarKind::F64 => ValueType::of(ValueKind::F64, false),
                 ScalarKind::Sym(variants) => ValueType::of(ValueKind::Enum(EnumMeta { variants }), false),
                 ScalarKind::List => ValueType::of(ValueKind::List, false),
             },
@@ -1128,8 +1188,8 @@ pub fn lower_to_physical<T: Queryable>(
 pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &R) -> Result<Scalar, EvalError> {
     Ok(match &nodes[id.0 as usize].op {
         ExprNode::ConstBool(b) => Scalar::Bool(*b),
-        ExprNode::Field(fid) => row.field_scalar(*fid),
-        ExprNode::Param(pid) => params[pid.0 as usize].clone(),
+        ExprNode::Field(fid) => row.field_scalar(*fid).finite()?,
+        ExprNode::Param(pid) => params[pid.0 as usize].clone().finite()?,
         ExprNode::Not(x) => match eval_expr(nodes, params, *x, row)? {
             Scalar::Bool(b) => Scalar::Bool(!b),
             _ => unreachable!(),
@@ -1244,6 +1304,7 @@ fn cmp_non_null(a: &Scalar, b: &Scalar) -> Option<Ordering> {
         (Scalar::Bool(x), Scalar::Bool(y)) => x.partial_cmp(y),
         (Scalar::Sym(x), Scalar::Sym(y)) => x.ord.partial_cmp(&y.ord), // declaration order, as Rust `Ord`
         (Scalar::Bytes(x), Scalar::Bytes(y)) => x.partial_cmp(y), // byte-wise; a prefix sorts first
+        (Scalar::F64(x), Scalar::F64(y)) => x.partial_cmp(y),
         _ => None,
     }
 }
