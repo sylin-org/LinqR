@@ -20,6 +20,7 @@ pub mod explicit;
 pub mod group;
 pub mod ir;
 pub mod query;
+pub mod value;
 
 pub mod driver {
     pub use crate::ir::*;
@@ -34,6 +35,7 @@ pub mod prelude {
     pub use crate::collections::{IntoSource, RetainQuery};
     pub use crate::group::{GroupBy, Groups};
     pub use crate::query::{LinqSource, Query};
+    pub use crate::value::{Date, Timestamp, Uuid};
     pub use linqr_macros::{q, Projection, Queryable};
 }
 
@@ -41,3 +43,4 @@ pub use entity::{ColumnType, FromRow, ProxyOf, Queryable, QueryableEnum};
 pub use ir::{DriverError, Plan, SortDir};
 pub use linqr_macros::{q, Projection, Queryable};
 pub use query::{LinqSource, Query};
+pub use value::{Date, Timestamp, Uuid};

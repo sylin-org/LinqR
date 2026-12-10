@@ -74,6 +74,7 @@ assert_eq!(Ticket::TABLE, "tickets");
 assert_eq!(Ticket::schema().columns.len(), 8); // `meta` contributes its three columns
 ```
 
+- A field is a column when its type is one of the column types below, or `Option` of one.
 - The table or collection is the type name in snake case, plural (`WorkItem` is `work_items`).
 - A field named `id` is the unique key.
 - A field whose type derives `Queryable` is one column if it is an enum, and a nested value whose
@@ -89,6 +90,25 @@ Ordinary derives are added when your own code needs them, as for any Rust type. 
 puts `Clone, Copy` on its enum because its closures use a priority by value
 (`.order_by(|t| t.meta.priority)`); `==` on an enum inside an unadorned closure needs `PartialEq`.
 `q!` needs neither.
+
+### Column types
+
+| Rust type | Meaning | Compare | Notes |
+| --- | --- | --- | --- |
+| `bool` | | `==` | |
+| `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64` | integer | `==` `<` | `i64` also has `+ - * /`; a `u64` above `i64::MAX` is refused by SQLite and MongoDB |
+| `f64`, `f32` | float | `==` `<` | NaN and the infinities are refused; `-0.0` equals `0.0`; no arithmetic yet |
+| `String`, `char` | text | `==` | sorts in code point order; `String` has `starts_with`, `len`, `chars().count()`, `trim` |
+| `Vec<u8>` | byte string | `==` | sorts byte-wise, a prefix first |
+| `Timestamp` | an instant, to the microsecond, UTC | `==` `<` | `linqr::Timestamp` |
+| `Date` | a calendar day | `==` `<` | `linqr::Date` |
+| `Uuid` | 16 bytes | `==` `<` | `linqr::Uuid`; sorts as its bytes |
+| a `#[derive(Queryable)]` enum | one of its variants | `==` `<` | declaration order |
+
+Every type sorts, groups and projects, and each is a column on its own or inside `Option`.
+`Timestamp`, `Date` and `Uuid` are small value types defined by `linqr`, because the standard
+library has no portable form for them; `linqr` still depends on no date or UUID crate. `usize`,
+`isize`, `i128` and `u128` are not column types.
 
 ## Tour
 
@@ -349,8 +369,8 @@ async fn main() -> Result<(), DriverError> {
 
 ### What the tour shows
 
-- **Entities are plain structs.** `#[derive(Queryable)]` supports `bool`, `u64`, `i64`, `String`,
-  `Option<_>` of those, unit enums and one level of nested value struct, both of which derive
+- **Entities are plain structs.** `#[derive(Queryable)]` supports the column types listed above,
+  `Option<_>` of them, unit enums and one level of nested value struct, both of which derive
   `Queryable` themselves.
 - **Two frontends, one API.** `.query`, `.order_by` and `.select` each take a closure. An
   unadorned closure returns `bool`, sort keys or a projection made of proxy fields and is captured
@@ -413,6 +433,7 @@ instead. The results below were produced with a local `mongod` 9.0.2.
 | SQLite: scoping, cache isolation, domain guards, certification | `adapters/linqr-sqlite/tests/provider.rs` | 5 pass |
 | Collections: sources, destinations, clone counts, plan reuse, node types, bare entities | `core/linqr/tests/collections.rs` | 10 pass |
 | Grouping: order, navigation, destinations, keys, aggregates, both frontends | `core/linqr/tests/grouping.rs` | 10 pass |
+| Column types: widths, char, bytes, floats, instants, days, UUIDs, in both frontends and in groups | `core/linqr/tests/types.rs` | 8 pass |
 | Documents: certification | `adapters/linqr-jsondoc/tests/conformance.rs` | 1 pass |
 | MongoDB: emitted pipelines, value-free cache, bind-time guards | `adapters/linqr-mongodb/tests/compiler.rs` | 12 pass, no server needed |
 | MongoDB: certification, scoping, raw server behaviours, arithmetic limits | `adapters/linqr-mongodb/tests/live.rs` | 5 pass against `mongod` 9.0.2 |
@@ -446,6 +467,21 @@ around it, and requires each to be caught.
 | `EnumDeclarationOrderSort` |  | verified | verified | verified |
 | `EnumOrderedComparison` |  | verified | verified | verified |
 | `NestedValuePath` |  | verified | verified | verified |
+| `IntegerWidths` |  | verified | verified | verified |
+| `CharColumn` |  | verified | verified | verified |
+| `BytesEquality` |  | verified | verified | verified |
+| `BytesOrder` |  | verified | verified | refused: the server orders binary data by length first |
+| `FloatOrder` |  | verified | verified | verified |
+| `NonFiniteFloatGuard` |  | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value |
+| `TimestampOrder` |  | verified | verified | verified |
+| `SubMillisecondTimestamps` |  | verified | verified | refused: a BSON date holds milliseconds |
+| `DateOrder` |  | verified | verified | verified |
+| `UuidColumn` |  | verified | verified | verified |
+
+How each adapter stores them: SQLite uses `INTEGER`, `REAL`, `TEXT` and `BLOB` (a timestamp is
+microseconds, a date is days, a UUID is 16 bytes). The document engine uses numbers and strings,
+with a byte string as `{"$bytes": "<hex>"}` and a UUID as its canonical text. MongoDB uses its
+native double, date and binary types; a `Date` is stored as that day's midnight.
 
 ### Measured cost of capture
 
@@ -473,6 +509,12 @@ query pays for capture, lowering and execution only.
 
 ## Limits
 
+- Column types not yet supported: `std::time::Duration`, decimals, list fields (`Vec<T>` other
+  than `Vec<u8>`), and the types of the `chrono`, `time` and `uuid` crates. A value read from an
+  engine that is out of range for its Rust type (300 in an `i8` column) is a panic, not an error.
+- The property tests do not generate the newer column types; they are covered by the conformance
+  kit and by `core/linqr/tests/types.rs`.
+- No arithmetic on floats or on integers other than `i64`; no `<` on `String`, `char` or bytes.
 - Grouping runs on in-memory sources only. Adapter handles have no `group_by`, a grouped
   query is not part of `Plan`, and no stage can follow a group projection. There is no join.
 - Providers: standard collections, SQLite (in-memory databases in the tests), an in-process JSON

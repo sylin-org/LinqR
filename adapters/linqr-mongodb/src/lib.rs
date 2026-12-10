@@ -103,6 +103,15 @@ fn bind_scalar(s: &Scalar) -> Result<Bson, DriverError> {
         // The server would store and order NaN and the infinities; the query's meaning has neither.
         Scalar::F64(v) if !v.is_finite() => return Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat)),
         Scalar::F64(v) => Bson::Double(v.0),
+        // A BSON date holds milliseconds. A finer instant is refused, never rounded.
+        Scalar::Timestamp(micros) if micros % 1_000 != 0 => {
+            return Err(DriverError::DataDomain(DataDomainError::TimestampPrecision { micros: *micros }))
+        }
+        Scalar::Timestamp(micros) => Bson::DateTime(bson::DateTime::from_millis(micros / 1_000)),
+        // A day is its midnight, so the stored value is a date to every other client too.
+        Scalar::Date(days) => Bson::DateTime(bson::DateTime::from_millis(i64::from(*days) * 86_400_000)),
+        // Same length and subtype for every value, so the server's binary order is byte order.
+        Scalar::Uuid(v) => Bson::Binary(bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: v.to_be_bytes().to_vec() }),
         Scalar::List(items) => Bson::Array(items.iter().map(bind_scalar).collect::<Result<_, _>>()?),
     })
 }
@@ -469,6 +478,9 @@ fn scalar_of(v: Option<&Bson>) -> Result<Scalar, DriverError> {
         Some(Bson::Int32(n)) => Scalar::I64(i64::from(*n)),
         Some(Bson::Int64(n)) => Scalar::I64(*n),
         Some(Bson::String(s)) => Scalar::Str(s.clone()),
+        Some(Bson::DateTime(t)) => Scalar::Timestamp(
+            t.timestamp_millis().checked_mul(1_000).ok_or_else(|| engine("a stored date is out of range"))?,
+        ),
         Some(Bson::Binary(b)) => Scalar::Bytes(b.bytes.clone()),
         Some(Bson::Double(v)) => Scalar::F64(Real(*v)),
         Some(other) => return Err(engine(format!("a projected value is never {other}"))),

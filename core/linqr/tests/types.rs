@@ -136,3 +136,98 @@ fn a_bound_infinity_is_an_error() {
     let ceiling = f64::INFINITY;
     let _: Vec<&Sample> = rows.query(q!(|s| s.weight < ceiling)).into();
 }
+
+#[derive(Queryable)]
+struct Visit {
+    id: u64,
+    at: Timestamp,
+    day: Date,
+    session: Uuid,
+    left: Option<Timestamp>,
+}
+
+fn visits() -> Vec<Visit> {
+    let day = |y, m, d| Date::from_ymd(y, m, d).unwrap();
+    let visit = |id, micros, day, session, left: Option<i64>| Visit {
+        id,
+        at: Timestamp::from_micros(micros),
+        day,
+        session: Uuid::from_u128(session),
+        left: left.map(Timestamp::from_micros),
+    };
+    vec![
+        visit(1, 1_700_000_000_000_001, day(2023, 11, 14), 7, None),
+        visit(2, -1, day(1969, 12, 31), u128::MAX, Some(0)),
+        visit(3, 1_700_000_000_000_000, day(2024, 2, 29), 1 << 120, Some(1_700_000_000_500_000)),
+        visit(4, 0, day(1970, 1, 1), 7, None),
+    ]
+}
+
+#[test]
+fn the_value_types_are_plain_values() {
+    // A date is a day count with a calendar view; there is no 2023-02-29.
+    let leap = Date::from_ymd(2024, 2, 29).unwrap();
+    assert_eq!(leap.ymd(), (2024, 2, 29));
+    assert_eq!(leap.to_string(), "2024-02-29");
+    assert_eq!(Date::from_ymd(1970, 1, 1), Some(Date::from_days(0)));
+    assert_eq!(Date::from_ymd(1969, 12, 31).map(Date::days), Some(-1));
+    assert_eq!(Date::from_ymd(2023, 2, 29), None);
+    assert_eq!(Date::from_ymd(2023, 13, 1), None);
+    for days in [-800_000, -1, 0, 59, 60, 365, 19_782, 2_932_896] {
+        let (y, m, d) = Date::from_days(days).ymd();
+        assert_eq!(Date::from_ymd(y, m, d), Some(Date::from_days(days)));
+    }
+
+    // An instant is microseconds since the epoch, and knows the UTC day it falls on.
+    let t = Timestamp::from_micros(1_700_000_000_123_456);
+    assert_eq!(t.to_string(), "2023-11-14T22:13:20.123456Z");
+    assert_eq!(Timestamp::from_micros(-1).to_string(), "1969-12-31T23:59:59.999999Z");
+    assert_eq!(Timestamp::from_micros(-1).date(), Date::from_days(-1));
+    assert_eq!(Timestamp::from_millis(5), Some(Timestamp::from_micros(5_000)));
+    assert_eq!(Timestamp::from_secs(i64::MAX), None);
+    assert_eq!(leap.start().date(), leap);
+    let system = std::time::SystemTime::from(t);
+    assert_eq!(Timestamp::try_from(system), Ok(t));
+    assert!(Timestamp::try_from(system + std::time::Duration::from_nanos(100)).is_err(), "finer than a microsecond is refused, not rounded");
+
+    // A UUID is 16 bytes, written the canonical way and ordered as those bytes.
+    let u = Uuid::parse_str("01234567-89ab-cdef-0123-456789abcdef").unwrap();
+    assert_eq!(u.to_string(), "01234567-89ab-cdef-0123-456789abcdef");
+    assert_eq!(Uuid::parse_str("0123456789ABCDEF0123456789abcdef"), Some(u));
+    assert_eq!(Uuid::from_bytes(u.to_bytes()), u);
+    assert_eq!(Uuid::parse_str("01234567-89ab-cdef-0123-456789abcdeg"), None);
+    assert_eq!(Uuid::parse_str("01234567+89ab-cdef-0123-456789abcdef"), None);
+    assert!(Uuid::from_u128(1 << 120) > Uuid::from_u128(u128::MAX >> 8));
+}
+
+#[test]
+fn instants_days_and_uuids_compare_in_both_frontends() {
+    let rows = visits();
+    let (epoch, since) = (Timestamp::EPOCH, Timestamp::from_micros(1_700_000_000_000_000));
+    let ids = |rows: &[&Visit]| rows.iter().map(|v| v.id).collect::<Vec<_>>();
+
+    let recent: Vec<&Visit> = rows.query(|v| v.at > since || v.at < epoch).order_by(|v| (v.at, SortDir::Desc)).into();
+    let recent_q: Vec<&Visit> = rows.query(q!(|v| v.at > since || v.at < epoch)).order_by(q!(|v| (v.at, SortDir::Desc))).into();
+    assert_eq!(ids(&recent), [1, 2], "one microsecond apart is apart");
+    assert_eq!(ids(&recent_q), ids(&recent));
+
+    let first = Date::from_ymd(1970, 1, 1).unwrap();
+    let old: Vec<&Visit> = rows.query(|v| v.day <= first).order_by(|v| v.day).into();
+    assert_eq!(ids(&old), [2, 4]);
+
+    let session = Uuid::from_u128(7);
+    let same: Vec<&Visit> = rows.query(|v| v.session == session).into();
+    assert_eq!(ids(&same), [1, 4]);
+    let by_session: Vec<&Visit> = rows.order_by(|v| (v.session, v.id)).into();
+    assert_eq!(ids(&by_session), [1, 4, 3, 2]);
+
+    let open: Vec<&Visit> = rows.query(|v| v.left.is_none() || v.left == Some(epoch)).into();
+    assert_eq!(ids(&open), [1, 2, 4]);
+
+    let per_session: Groups<Uuid, &Visit> = rows.group_by(|v| v.session).into();
+    assert_eq!(per_session.get(&session).len(), 2);
+    let spans: Vec<(Date, Option<Timestamp>, Option<Timestamp>)> =
+        rows.query(|v| v.at >= epoch).group_by(|v| v.day).select(|g| (g.key, g.min(|v| v.at), g.max(|v| v.left))).into();
+    assert_eq!(spans[0], (Date::from_ymd(2023, 11, 14).unwrap(), Some(Timestamp::from_micros(1_700_000_000_000_001)), None));
+    assert_eq!(spans.len(), 3);
+}

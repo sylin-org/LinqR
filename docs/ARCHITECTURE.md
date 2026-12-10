@@ -79,7 +79,37 @@ the enum itself, so Rust's own rules apply to it there: `match` and `matches!` w
 `==` needs `PartialEq`, and using the field by value as a sort key or projection needs `Copy`.
 `q!` goes through typed accessors and needs none of them.
 
-Supported column types: `bool`, `u64`, `i64`, `String`, unit enums, and `Option` of those.
+### Column types
+
+A column type implements `ColumnType`: a storage class (`ColType`), and conversions to and from
+`Scalar`. Several Rust types share a class where the stored form is the same and only the Rust
+type differs:
+
+| `ColType` | `Scalar` | Rust types |
+| --- | --- | --- |
+| `Bool` | `Bool` | `bool` |
+| `I64` | `I64` | `i64`, and `i8` `i16` `i32` `u8` `u16` `u32` (range-checked when decoded) |
+| `U64` | `U64` | `u64` |
+| `F64` | `F64(Real)` | `f64`, `f32` (widened exactly) |
+| `Text` | `Str` | `String`, `char` |
+| `Bytes` | `Bytes` | `Vec<u8>` |
+| `Timestamp` | `Timestamp(i64)` | `linqr::Timestamp`, microseconds since the Unix epoch |
+| `Date` | `Date(i32)` | `linqr::Date`, days since 1970-01-01 |
+| `Uuid` | `Uuid(u128)` | `linqr::Uuid`, the big-endian value of its bytes |
+| `Sym` | `Sym` | a `#[derive(Queryable)]` enum |
+
+`Scalar` is totally ordered, and that order is the meaning of a sort and of a group key. `Real`
+orders floats by value with `-0.0` equal to `0.0`. NaN and the infinities are not column values:
+`eval_expr` returns `EvalError::NonFiniteFloat` when it reads one from a row or a parameter, and
+adapters return `DataDomainError::NonFiniteFloat`.
+
+The derive recognizes the built-in scalar types by name. `Timestamp`, `Date` and `Uuid` are not
+on that list: they implement `Field`, as enums do, so any type that implements `Field` and
+`ColumnType` is a column without a change to the derive (`core/linqr/src/value.rs`).
+
+An adapter that reads values back without their column type relies on `from_scalar` accepting
+the stored form: an integer for a timestamp, 16 bytes or canonical text for a UUID, a midnight
+instant for a date.
 
 ## 2. Capture
 

@@ -14,9 +14,10 @@
 
 pub mod fixture;
 
-use fixture::{Measurement, Priority, Product, Reading, Tier, WorkItem, WorkMeta};
+use fixture::{Event, Measurement, Priority, Product, Reading, Tier, WorkItem, WorkMeta};
 use linqr::driver::*;
 use linqr::q;
+use linqr::{Date, Timestamp, Uuid};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,6 +51,14 @@ pub enum CapabilityTag {
     FloatOrder,
     /// NaN and the infinities are refused, in the data and as a bound value.
     NonFiniteFloatGuard,
+    /// Instants compare and sort chronologically, before and after 1970.
+    TimestampOrder,
+    /// An instant finer than a millisecond is stored and read back exactly.
+    SubMillisecondTimestamps,
+    /// Calendar days compare and sort chronologically.
+    DateOrder,
+    /// UUIDs have equality and sort as their bytes.
+    UuidColumn,
 }
 
 impl CapabilityTag {
@@ -73,6 +82,10 @@ impl CapabilityTag {
         CapabilityTag::BytesOrder,
         CapabilityTag::FloatOrder,
         CapabilityTag::NonFiniteFloatGuard,
+        CapabilityTag::TimestampOrder,
+        CapabilityTag::SubMillisecondTimestamps,
+        CapabilityTag::DateOrder,
+        CapabilityTag::UuidColumn,
     ];
 }
 
@@ -310,6 +323,27 @@ fn tck_measurements() -> Vec<Measurement> {
         m(5, 0.1, 0.1, None),
         m(6, 1e300, f32::MIN_POSITIVE, Some(2.5)),
         m(7, 3.0, 1.5, Some(f64::MAX)),
+    ]
+}
+
+fn tck_events() -> Vec<Event> {
+    let ms = |millis| Timestamp::from_millis(millis).expect("in range");
+    let day = |y, m, d| Date::from_ymd(y, m, d).expect("a real day");
+    let event = |id, at, day, token: u128, ended: Option<Timestamp>, parent: Option<u128>| Event {
+        id,
+        at,
+        day,
+        token: Uuid::from_u128(token),
+        ended,
+        parent: parent.map(Uuid::from_u128),
+    };
+    vec![
+        event(1, ms(0), day(1970, 1, 1), 0, None, None),
+        event(2, ms(-86_400_001), day(1969, 12, 30), u128::MAX, Some(ms(-1)), Some(0)),
+        event(3, ms(1_700_000_000_123), day(2023, 11, 14), 0x0000_0000_0000_0000_ff00_0000_0000_0000, Some(ms(1_700_000_000_124)), None),
+        event(4, ms(1_700_000_000_123), day(2024, 2, 29), 0xff00_0000_0000_0000_0000_0000_0000_0000, None, Some(u128::MAX)),
+        event(5, ms(253_402_300_799_999), day(9999, 12, 31), 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef, Some(ms(0)), Some(1)),
+        event(6, ms(-62_135_596_800_000), day(1, 1, 1), 1, Some(ms(-62_135_596_800_000)), None),
     ]
 }
 
@@ -662,6 +696,60 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         outcomes.push(refused("nan_as_a_bound_value", &clean, Measurement::plan().query(|m| m.ratio > nan)));
     }
 
+    // 20. TimestampOrder: chronological across the epoch, to the millisecond.
+    let events = tck_events();
+    let (pivot, epoch) = (Timestamp::from_millis(1_700_000_000_123).expect("in range"), Timestamp::EPOCH);
+    check_rows(driver, &mut outcomes, &events,
+        "timestamp_filter_and_sort",
+        CapabilityTag::TimestampOrder,
+        Event::plan().query(|e| e.at < epoch || e.at >= pivot).order_by(|e| ((e.at, SortDir::Desc), e.id)),
+    );
+    check_rows(driver, &mut outcomes, &events,
+        "timestamp_nullable_and_explicit",
+        CapabilityTag::TimestampOrder,
+        Event::plan().query(q!(|e| e.ended == Some(epoch) || e.ended.is_none() || e.at == pivot)).order_by(|e| ((e.ended, SortDir::Asc), e.id)),
+    );
+
+    // 21. SubMillisecondTimestamps: microseconds are kept. An engine that cannot keep them refuses.
+    {
+        let mut fine = tck_events();
+        fine[0].at = Timestamp::from_micros(1);
+        fine[2].at = Timestamp::from_micros(1_700_000_000_123_456);
+        fine[3].ended = Some(Timestamp::from_micros(-1));
+        let cut = Timestamp::from_micros(1_700_000_000_123_455);
+        check_rows(driver, &mut outcomes, &fine,
+            "timestamp_microseconds_survive",
+            CapabilityTag::SubMillisecondTimestamps,
+            Event::plan().query(|e| e.at > cut || e.at == Timestamp::from_micros(1)).order_by(|e| ((e.at, SortDir::Asc), e.id)),
+        );
+    }
+
+    // 22. DateOrder: days compare as days, across leap days and year boundaries.
+    let (leap, first) = (Date::from_ymd(2024, 2, 29).expect("a leap day"), Date::from_ymd(1970, 1, 1).expect("the epoch"));
+    check_rows(driver, &mut outcomes, &events,
+        "date_filter_and_sort",
+        CapabilityTag::DateOrder,
+        Event::plan().query(|e| e.day <= first || e.day == leap).order_by(|e| ((e.day, SortDir::Desc), e.id)),
+    );
+    check_rows(driver, &mut outcomes, &events,
+        "date_explicit_sort",
+        CapabilityTag::DateOrder,
+        Event::plan().query(q!(|e| e.day > first)).order_by(q!(|e| (e.day, e.id))),
+    );
+
+    // 23. UuidColumn: equality, and byte order (the high byte decides, not the low one).
+    let (nil, max) = (Uuid::NIL, Uuid::from_u128(u128::MAX));
+    check_rows(driver, &mut outcomes, &events,
+        "uuid_equality",
+        CapabilityTag::UuidColumn,
+        Event::plan().query(|e| e.token == nil || e.parent == Some(max) || e.token == max),
+    );
+    check_rows(driver, &mut outcomes, &events,
+        "uuid_byte_order_sort",
+        CapabilityTag::UuidColumn,
+        Event::plan().query(q!(|e| e.token >= nil)).order_by(|e| ((e.token, SortDir::Desc), e.id)),
+    );
+
     // Compute the verified capability matrix and check the mandatory baseline.
     let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();
     for o in outcomes.iter() {
@@ -725,8 +813,8 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         }
         Ok(())
     };
-    caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath, IntegerWidths, CharColumn, BytesEquality, FloatOrder], false)?;
-    caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort, IntegerWidths, CharColumn, BytesOrder, FloatOrder], false)?;
+    caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath, IntegerWidths, CharColumn, BytesEquality, FloatOrder, TimestampOrder, DateOrder, UuidColumn], false)?;
+    caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort, IntegerWidths, CharColumn, BytesOrder, FloatOrder, TimestampOrder, SubMillisecondTimestamps, DateOrder, UuidColumn], false)?;
     caught(run_conformance_suite(&OffsetIgnoringDriver(driver.clone())), &[WindowTakeOffset, WindowedCount, WindowedExists], false)?;
     // Ordering enums by stored name breaks the two enum-order capabilities and nothing else.
     caught(run_conformance_suite(&LexicalEnumSortDriver(driver.clone())), &[EnumDeclarationOrderSort, EnumOrderedComparison], true)?;

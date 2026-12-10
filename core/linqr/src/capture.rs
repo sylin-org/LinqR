@@ -88,7 +88,7 @@ pub(crate) fn driver_alloc_param_id(val: Scalar) -> ParamId {
     DRIVER.with(|d| d.borrow_mut().arena.alloc_param_id(val))
 }
 
-fn driver_decide(atom: ExprId) -> bool {
+pub(crate) fn driver_decide(atom: ExprId) -> bool {
     DRIVER.with(|d| {
         let mut ctx = d.borrow_mut();
         ctx.total_decisions += 1;

@@ -36,6 +36,8 @@ pub enum DataDomainError {
     EmbeddedNul { param_index: usize },
     /// A float that is NaN or infinite. Neither is a value of a float column.
     NonFiniteFloat,
+    /// A timestamp finer than the engine can store.
+    TimestampPrecision { micros: i64 },
     UnsignedOverflow { value: u64 },
 }
 
@@ -91,6 +93,9 @@ pub enum ScalarKind {
     List,
     Bytes,
     F64,
+    Timestamp,
+    Date,
+    Uuid,
 }
 
 /// A float as the engine compares it: by numeric value, with `-0.0` equal to `0.0`. NaN and the
@@ -141,6 +146,12 @@ pub enum Scalar {
     Bytes(Vec<u8>),
     /// A 64-bit float. `f32` columns are widened to it exactly.
     F64(Real),
+    /// An instant: microseconds since 1970-01-01T00:00:00Z.
+    Timestamp(i64),
+    /// A calendar day: days since 1970-01-01.
+    Date(i32),
+    /// A UUID, as the big-endian value of its 16 bytes.
+    Uuid(u128),
 }
 
 impl Scalar {
@@ -155,6 +166,9 @@ impl Scalar {
             Scalar::List(_) => ScalarKind::List,
             Scalar::Bytes(_) => ScalarKind::Bytes,
             Scalar::F64(_) => ScalarKind::F64,
+            Scalar::Timestamp(_) => ScalarKind::Timestamp,
+            Scalar::Date(_) => ScalarKind::Date,
+            Scalar::Uuid(_) => ScalarKind::Uuid,
         }
     }
 
@@ -242,6 +256,9 @@ pub enum ValueKind {
     List,
     Bytes,
     F64,
+    Timestamp,
+    Date,
+    Uuid,
 }
 
 /// The static type of an expression: what it is, and whether it can be null.
@@ -315,6 +332,9 @@ impl PlanArena {
                 ScalarKind::Str => ValueType::of(ValueKind::Str, false),
                 ScalarKind::Bytes => ValueType::of(ValueKind::Bytes, false),
                 ScalarKind::F64 => ValueType::of(ValueKind::F64, false),
+                ScalarKind::Timestamp => ValueType::of(ValueKind::Timestamp, false),
+                ScalarKind::Date => ValueType::of(ValueKind::Date, false),
+                ScalarKind::Uuid => ValueType::of(ValueKind::Uuid, false),
                 ScalarKind::Sym(variants) => ValueType::of(ValueKind::Enum(EnumMeta { variants }), false),
                 ScalarKind::List => ValueType::of(ValueKind::List, false),
             },
@@ -1305,6 +1325,9 @@ fn cmp_non_null(a: &Scalar, b: &Scalar) -> Option<Ordering> {
         (Scalar::Sym(x), Scalar::Sym(y)) => x.ord.partial_cmp(&y.ord), // declaration order, as Rust `Ord`
         (Scalar::Bytes(x), Scalar::Bytes(y)) => x.partial_cmp(y), // byte-wise; a prefix sorts first
         (Scalar::F64(x), Scalar::F64(y)) => x.partial_cmp(y),
+        (Scalar::Timestamp(x), Scalar::Timestamp(y)) => x.partial_cmp(y),
+        (Scalar::Date(x), Scalar::Date(y)) => x.partial_cmp(y),
+        (Scalar::Uuid(x), Scalar::Uuid(y)) => x.partial_cmp(y),
         _ => None,
     }
 }

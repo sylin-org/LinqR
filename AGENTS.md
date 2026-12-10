@@ -59,6 +59,13 @@ engines; the core is what the project is measured by.
   and division by zero are errors. SQLite arithmetic is not yet verified at those limits, and
   MongoDB does not report overflow (see the roadmap); do not claim parity there.
 - A value an engine cannot represent is a `DataDomainError`, never a truncated or coerced value.
+- Floats order by numeric value and `-0.0` equals `0.0`. NaN and the infinities are not column
+  values: reading one is an error in the reference evaluators and in every adapter.
+- A `Timestamp` is microseconds, UTC. An adapter whose engine keeps less refuses the finer value.
+- Byte strings and UUIDs order byte-wise. An adapter whose engine orders them otherwise refuses
+  the sort.
+- A new column type gets a conformance capability, and its storage in each adapter is recorded in
+  the README's matrix.
 
 ## Working rules
 

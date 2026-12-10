@@ -6,7 +6,7 @@
 //! `Queryable` is the only derive the engine needs. The others are here because the kit and the
 //! tests clone, compare, sort and print these rows.
 
-use linqr::Queryable;
+use linqr::{Date, Queryable, Timestamp, Uuid};
 
 #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
@@ -86,4 +86,15 @@ pub struct Measurement {
     pub ratio: f64,
     pub level: f32,
     pub drift: Option<f64>,
+}
+
+/// Fifth fixture entity: instants, calendar days and UUIDs.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Event {
+    pub id: u64,
+    pub at: Timestamp,
+    pub day: Date,
+    pub token: Uuid,
+    pub ended: Option<Timestamp>,
+    pub parent: Option<Uuid>,
 }

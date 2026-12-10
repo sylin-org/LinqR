@@ -25,6 +25,12 @@ pub enum ColType {
     Bytes,
     /// A 64-bit float.
     F64,
+    /// An instant: microseconds since the Unix epoch, UTC.
+    Timestamp,
+    /// A calendar day: days since 1970-01-01.
+    Date,
+    /// A UUID: 16 bytes.
+    Uuid,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +57,9 @@ impl ColumnDef {
             ColType::Sym => ValueKind::Enum(EnumMeta { variants: self.variants.unwrap_or(&[]) }),
             ColType::Bytes => ValueKind::Bytes,
             ColType::F64 => ValueKind::F64,
+            ColType::Timestamp => ValueKind::Timestamp,
+            ColType::Date => ValueKind::Date,
+            ColType::Uuid => ValueKind::Uuid,
         };
         ValueType::of(kind, self.nullable)
     }

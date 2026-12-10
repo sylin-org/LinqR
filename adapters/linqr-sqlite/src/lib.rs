@@ -325,6 +325,7 @@ fn validate_and_bind_params(
                 Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
                 Scalar::Bytes(b) => SqlValue::Blob(b.clone()),
                 Scalar::F64(v) => SqlValue::Real(v.0),
+                Scalar::Timestamp(_) | Scalar::Date(_) | Scalar::Uuid(_) => scalar_to_sql(params[pid.0 as usize].clone()),
                 Scalar::List(_) => unreachable!("List must bind via JsonArray"),
             },
             BindRecipe::LikePrefixEscaped(pid) => {
@@ -377,6 +378,11 @@ fn scalar_to_sql(s: Scalar) -> SqlValue {
         Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
         Scalar::Bytes(b) => SqlValue::Blob(b),
         Scalar::F64(v) => SqlValue::Real(v.0),
+        // Microseconds and days as integers; a UUID as its 16 bytes, which `memcmp` orders as
+        // the query does.
+        Scalar::Timestamp(micros) => SqlValue::Integer(micros),
+        Scalar::Date(days) => SqlValue::Integer(i64::from(days)),
+        Scalar::Uuid(v) => SqlValue::Blob(v.to_be_bytes().to_vec()),
         Scalar::List(_) => unreachable!("a column value is never a list"),
     }
 }
@@ -432,6 +438,8 @@ impl<T: Queryable> SqliteStore<T> {
                     ColType::Text | ColType::Sym => "TEXT",
                     ColType::Bytes => "BLOB",
                     ColType::F64 => "REAL",
+                    ColType::Timestamp | ColType::Date => "INTEGER",
+                    ColType::Uuid => "BLOB",
                 };
                 let constraint = if Some(FieldId(i as u16)) == schema.key {
                     "PRIMARY KEY"

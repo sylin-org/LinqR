@@ -383,6 +383,10 @@ fn bind(p: &Scalar) -> Value {
         Scalar::Bytes(b) => json!({ BYTES_KEY: to_hex(b) }),
         // Finite by the time it is bound; the store and the pipeline refuse the rest.
         Scalar::F64(v) => json!(v.0),
+        // Microseconds and days as numbers; a UUID as its canonical text, which orders as its bytes.
+        Scalar::Timestamp(micros) => json!(micros),
+        Scalar::Date(days) => json!(days),
+        Scalar::Uuid(v) => json!(linqr::Uuid::from_u128(*v).to_string()),
         Scalar::List(items) => Value::Array(items.iter().map(bind).collect()),
     }
 }

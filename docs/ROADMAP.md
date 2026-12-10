@@ -10,9 +10,21 @@ findings for the core.
 
 ### 1. Column types
 
-Entities hold `bool`, `u64`, `i64`, `String`, unit enums and `Option` of those. Floats, dates and
-times, UUIDs, bytes and decimals are missing, and each needs a defined meaning (ordering, null
-handling, equality of floats) verified by the conformance kit before an adapter maps it.
+Integer widths, floats, `char`, byte strings, instants, calendar days and UUIDs exist
+([ADR 0011](adr/0011-column-types.md)). Remaining:
+
+- **A way for a conversion to fail.** `ColumnType::to_scalar` cannot refuse a value. A type whose
+  values do not all have an exact stored form needs that first: `std::time::Duration` and
+  `SystemTime` (nanoseconds, a wider range), and the date-time types of `chrono` and `time`.
+- **Crate features.** Optional, off by default: `uuid`, `chrono`, `time`, mapping those crates'
+  types onto the kinds the core already defines. A separate crate cannot do this, because of
+  the orphan rule.
+- **Decimals**, through a feature only: they need real arithmetic.
+- **List fields** (`Vec<T>`, sets) with `len`, `contains`, `any` and `all`.
+- **Float arithmetic**, and arithmetic on integers other than `i64`.
+- **Decoding errors.** A stored value out of range for its Rust type panics in `from_scalar`; it
+  should be a `DataDomainError`.
+- **Property tests** over the newer types.
 
 Done when: each new type has a capability with a mutant that fails it.
 
