@@ -154,16 +154,134 @@ pub enum ExprNode {
     },
 }
 
+/// The variant table of a unit enum, in declaration order. Type information, never a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EnumMeta {
+    pub variants: &'static [&'static str],
+}
+
+impl EnumMeta {
+    /// Declaration position of a variant name.
+    pub fn rank(&self, name: &str) -> Option<usize> {
+        self.variants.iter().position(|v| *v == name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValueKind {
+    /// The type of a bare `NULL` (a `None` parameter).
+    Null,
+    Bool,
+    I64,
+    U64,
+    Str,
+    Enum(EnumMeta),
+    /// A parameter holding a list (the right-hand side of `InSet`).
+    List,
+}
+
+/// The static type of an expression: what it is, and whether it can be null.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ValueType {
+    pub kind: ValueKind,
+    pub nullable: bool,
+}
+
+impl ValueType {
+    pub const BOOL: ValueType = ValueType { kind: ValueKind::Bool, nullable: false };
+
+    pub const fn of(kind: ValueKind, nullable: bool) -> Self {
+        Self { kind, nullable }
+    }
+    /// The enum's variant table, when this is an enum-typed expression.
+    pub fn enum_meta(&self) -> Option<EnumMeta> {
+        match self.kind {
+            ValueKind::Enum(m) => Some(m),
+            _ => None,
+        }
+    }
+    pub fn is_enum(&self) -> bool {
+        matches!(self.kind, ValueKind::Enum(_))
+    }
+}
+
+/// An expression node with its type. The type is assigned once, when the node is interned, so a
+/// driver reads it in constant time and never infers it from a subtree.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TypedNode {
+    pub ty: ValueType,
+    pub op: ExprNode,
+}
+
 #[derive(Clone, Default)]
 pub struct PlanArena {
-    pub nodes: Vec<ExprNode>,
+    pub nodes: Vec<TypedNode>,
     pub params: Vec<Scalar>,
     dedup: HashMap<ExprNode, ExprId>,
+    /// The entity's schema: the source of column types. `None` only for a placeholder arena.
+    schema: Option<&'static Schema>,
+    /// `Field(i)` -> its node, so that building a proxy interns column handles without hashing.
+    field_ids: Vec<Option<ExprId>>,
 }
 
 impl PlanArena {
+    pub fn for_schema(schema: &'static Schema) -> Self {
+        Self { schema: Some(schema), field_ids: vec![None; schema.columns.len()], ..Self::default() }
+    }
+
+    pub fn ty(&self, id: ExprId) -> ValueType {
+        self.nodes[id.0 as usize].ty
+    }
+
+    fn type_of(&self, node: &ExprNode) -> ValueType {
+        let merge = |a: ValueType, b: ValueType| ValueType {
+            kind: if a.kind == ValueKind::Null { b.kind } else { a.kind },
+            nullable: a.nullable || b.nullable,
+        };
+        match node {
+            ExprNode::Field(f) => {
+                let schema = self.schema.expect("an arena that holds column references has a schema");
+                schema.col(*f).value_type()
+            }
+            ExprNode::Param(p) => match self.params[p.0 as usize].kind() {
+                ScalarKind::Null => ValueType::of(ValueKind::Null, true),
+                ScalarKind::Bool => ValueType::of(ValueKind::Bool, false),
+                ScalarKind::I64 => ValueType::of(ValueKind::I64, false),
+                ScalarKind::U64 => ValueType::of(ValueKind::U64, false),
+                ScalarKind::Str => ValueType::of(ValueKind::Str, false),
+                ScalarKind::Sym(variants) => ValueType::of(ValueKind::Enum(EnumMeta { variants }), false),
+                ScalarKind::List => ValueType::of(ValueKind::List, false),
+            },
+            ExprNode::Arith(_, l, r) => merge(self.ty(*l), self.ty(*r)),
+            ExprNode::Coalesce(l, r) => {
+                let (l, r) = (self.ty(*l), self.ty(*r));
+                ValueType { kind: merge(l, r).kind, nullable: l.nullable && r.nullable }
+            }
+            ExprNode::Trim(x) => ValueType::of(ValueKind::Str, self.ty(*x).nullable),
+            ExprNode::ByteLen(x) | ExprNode::CharCount(x) => ValueType::of(ValueKind::U64, self.ty(*x).nullable),
+            ExprNode::CaseWhen { arms, else_expr } => {
+                arms.iter().fold(self.ty(*else_expr), |acc, &(_, v)| merge(self.ty(v), acc))
+            }
+            ExprNode::ConstBool(_)
+            | ExprNode::Not(_)
+            | ExprNode::And(_)
+            | ExprNode::Or(_)
+            | ExprNode::Cmp(..)
+            | ExprNode::IsNull(_)
+            | ExprNode::IsNotNull(_)
+            | ExprNode::EqNullable(..)
+            | ExprNode::NeNullable(..)
+            | ExprNode::StartsWith(..)
+            | ExprNode::InSet(..) => ValueType::BOOL,
+        }
+    }
+
     pub fn intern(&mut self, node: ExprNode) -> ExprId {
-        if let Some(&id) = self.dedup.get(&node) {
+        if let ExprNode::Field(f) = node {
+            if let Some(Some(id)) = self.field_ids.get(f.0 as usize) {
+                return *id;
+            }
+        } else if let Some(&id) = self.dedup.get(&node) {
             return id;
         }
         assert!(
@@ -171,7 +289,14 @@ impl PlanArena {
             "MAX_ARENA_NODES ({MAX_ARENA_NODES}) exceeded — intra-probe expression ceiling tripped"
         );
         let id = ExprId(self.nodes.len() as u16);
-        self.nodes.push(node.clone());
+        let ty = self.type_of(&node);
+        if let ExprNode::Field(f) = node {
+            // Column references are found through `field_ids`; they stay out of the hash map.
+            self.field_ids[f.0 as usize] = Some(id);
+            self.nodes.push(TypedNode { ty, op: node });
+            return id;
+        }
+        self.nodes.push(TypedNode { ty, op: node.clone() });
         self.dedup.insert(node, id);
         id
     }
@@ -192,7 +317,7 @@ impl PlanArena {
     }
 
     pub fn node(&self, id: ExprId) -> &ExprNode {
-        &self.nodes[id.0 as usize]
+        &self.nodes[id.0 as usize].op
     }
 
     pub fn param(&self, pid: ParamId) -> &Scalar {
@@ -598,7 +723,7 @@ impl<T: Queryable> Default for Plan<T> {
 impl<T: Queryable> Plan<T> {
     pub fn new() -> Self {
         Self {
-            arena: PlanArena::default(),
+            arena: PlanArena::for_schema(T::schema()),
             stages: Vec::new(),
             projections: Vec::new(),
             mask: 0,
@@ -608,6 +733,16 @@ impl<T: Queryable> Plan<T> {
 
     pub fn schema(&self) -> &'static Schema {
         T::schema()
+    }
+
+    /// The expression arena the stages and projections refer to.
+    pub fn arena(&self) -> &PlanArena {
+        &self.arena
+    }
+
+    /// Projected expressions; empty for a query that yields its entity.
+    pub fn projections(&self) -> &[ExprId] {
+        &self.projections
     }
 
     pub fn stages(&self) -> &[LogicalStage] {
@@ -731,7 +866,7 @@ pub enum TerminalDemand {
 #[derive(Clone, PartialEq, Eq, Hash)] // comparable, so it can key the artifact cache
 pub struct PhysicalTemplate {
     pub schema: &'static Schema,
-    pub nodes: Vec<ExprNode>,
+    pub nodes: Vec<TypedNode>,
     pub param_kinds: Vec<ScalarKind>,
     pub blocks: Vec<QueryBlock>, // Ordered inner-to-outer pipeline blocks (len >= 1)
     pub demand: TerminalDemand,
@@ -739,29 +874,12 @@ pub struct PhysicalTemplate {
 
 impl PhysicalTemplate {
     pub fn node(&self, id: ExprId) -> &ExprNode {
-        &self.nodes[id.0 as usize]
+        &self.nodes[id.0 as usize].op
     }
 
-    /// The variant table of an enum-typed expression, in declaration order; `None` for any other
-    /// type. A provider that stores enums as text needs this wherever order matters (sort keys,
-    /// `<`/`>=`), because the text order is not the declaration order.
-    pub fn sym_variants(&self, id: ExprId) -> Option<&'static [&'static str]> {
-        match self.node(id) {
-            ExprNode::Field(f) => {
-                let c = self.schema.col(*f);
-                if c.ty == ColType::Sym { c.variants } else { None }
-            }
-            ExprNode::Param(p) => match self.param_kinds[p.0 as usize] {
-                ScalarKind::Sym(v) => Some(v),
-                _ => None,
-            },
-            ExprNode::Coalesce(l, r) => self.sym_variants(*l).or_else(|| self.sym_variants(*r)),
-            ExprNode::CaseWhen { arms, else_expr } => arms
-                .iter()
-                .find_map(|&(_, v)| self.sym_variants(v))
-                .or_else(|| self.sym_variants(*else_expr)),
-            _ => None,
-        }
+    /// The type of an expression, as recorded when it was built.
+    pub fn ty(&self, id: ExprId) -> ValueType {
+        self.nodes[id.0 as usize].ty
     }
 }
 
@@ -836,7 +954,7 @@ pub fn lower_to_physical<T: Queryable>(
     user_plan: &Plan<T>,
     demand: TerminalDemand,
 ) -> (PhysicalTemplate, Vec<Scalar>) {
-    let mut arena = PlanArena::default();
+    let mut arena = PlanArena::for_schema(T::schema());
     let mut ordered_stages: Vec<LogicalStage> = Vec::new();
     let unique_key = T::KEY;
 
@@ -1001,8 +1119,8 @@ pub fn lower_to_physical<T: Queryable>(
 // Expression evaluator, oracle A (`eval_unfused`) and oracle B (`eval_fused`)
 // ============================================================================
 
-pub fn eval_expr<R: Queryable>(nodes: &[ExprNode], params: &[Scalar], id: ExprId, row: &R) -> Result<Scalar, EvalError> {
-    Ok(match &nodes[id.0 as usize] {
+pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &R) -> Result<Scalar, EvalError> {
+    Ok(match &nodes[id.0 as usize].op {
         ExprNode::ConstBool(b) => Scalar::Bool(*b),
         ExprNode::Field(fid) => row.field_scalar(*fid),
         ExprNode::Param(pid) => params[pid.0 as usize].clone(),
@@ -1132,20 +1250,20 @@ fn cmp_for_sort(a: &Scalar, b: &Scalar) -> Ordering {
     }
 }
 
-fn sort_rows_by_keys<R: Queryable>(
-    rows: &mut Vec<R>,
-    nodes: &[ExprNode],
+fn sort_rows_by_keys<R: Queryable, I: std::borrow::Borrow<R>>(
+    rows: &mut Vec<I>,
+    nodes: &[TypedNode],
     params: &[Scalar],
     keys: &[SortSpec],
 ) -> Result<(), EvalError> {
     if keys.is_empty() {
         return Ok(());
     }
-    let mut keyed: Vec<(Vec<Scalar>, R)> = Vec::with_capacity(rows.len());
+    let mut keyed: Vec<(Vec<Scalar>, I)> = Vec::with_capacity(rows.len());
     for r in rows.drain(..) {
         let mut vals = Vec::with_capacity(keys.len());
         for k in keys {
-            vals.push(eval_expr(nodes, params, k.expr, &r)?);
+            vals.push(eval_expr(nodes, params, k.expr, r.borrow())?);
         }
         keyed.push((vals, r));
     }
@@ -1165,47 +1283,55 @@ fn sort_rows_by_keys<R: Queryable>(
     Ok(())
 }
 
-/// Oracle A (ground truth): a naive, step-by-step unfused stage interpreter.
-/// Executes each `LogicalStage` in sequence on the rows, with no stage fusion.
+/// The reference meaning of a plan: each `LogicalStage` applied in sequence, with no fusion.
+/// Clones every surviving row; see `eval_unfused_items` for the form that does not.
 pub fn eval_unfused_rows<T: Queryable>(
     mandatory_scope: Option<&Plan<T>>,
     plan: &Plan<T>,
     dataset: &[T],
 ) -> Result<Vec<T>, EvalError> {
-    let mut rows: Vec<T> = dataset.to_vec();
+    let kept = eval_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>())?;
+    Ok(kept.into_iter().cloned().collect())
+}
+
+/// `eval_unfused_rows` over items that are, or borrow, the entity: `&T` for a borrowed collection,
+/// `T` for an owned one. Items are filtered, reordered and windowed by move; none is cloned.
+pub fn eval_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
+    mandatory_scope: Option<&Plan<T>>,
+    plan: &Plan<T>,
+    items: Vec<I>,
+) -> Result<Vec<I>, EvalError> {
+    let mut rows = items;
+    let keep = |arena: &PlanArena, fid: ExprId, rows: Vec<I>| -> Result<Vec<I>, EvalError> {
+        let mut next = Vec::with_capacity(rows.len());
+        for r in rows {
+            if eval_expr(&arena.nodes, &arena.params, fid, r.borrow())? == Scalar::Bool(true) {
+                next.push(r);
+            }
+        }
+        Ok(next)
+    };
 
     if let Some(scope) = mandatory_scope {
         for st in &scope.stages {
             if let LogicalStage::Filter(fid) = st {
-                let mut next = Vec::new();
-                for r in rows {
-                    if eval_expr(&scope.arena.nodes, &scope.arena.params, *fid, &r)? == Scalar::Bool(true) {
-                        next.push(r);
-                    }
-                }
-                rows = next;
+                rows = keep(&scope.arena, *fid, rows)?;
             }
         }
     }
 
     for stage in &plan.stages {
         match stage {
-            LogicalStage::Filter(fid) => {
-                let mut next = Vec::new();
-                for r in rows {
-                    if eval_expr(&plan.arena.nodes, &plan.arena.params, *fid, &r)? == Scalar::Bool(true) {
-                        next.push(r);
-                    }
-                }
-                rows = next;
-            }
+            LogicalStage::Filter(fid) => rows = keep(&plan.arena, *fid, rows)?,
             // Order law: a sort stage is one stable sort of the current sequence, nothing more.
-            // The oracle keeps no state between stages, so `skip(0)` is an identity by construction.
+            // No state is kept between stages, so `skip(0)` is an identity by construction.
             LogicalStage::Sort(keys) => {
                 sort_rows_by_keys(&mut rows, &plan.arena.nodes, &plan.arena.params, keys)?;
             }
-            LogicalStage::Skip(n) => rows = rows.into_iter().skip(*n).collect(),
-            LogicalStage::Take(n) => rows = rows.into_iter().take(*n).collect(),
+            LogicalStage::Skip(n) => {
+                rows.drain(..(*n).min(rows.len()));
+            }
+            LogicalStage::Take(n) => rows.truncate(*n),
         }
     }
 

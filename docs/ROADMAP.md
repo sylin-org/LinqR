@@ -3,46 +3,42 @@
 Engineering items for the next phase. Each one comes from a measurement or a workaround in the
 current code. Nothing here is implemented.
 
-## 1. Typed IR arena
+## 1. An asynchronous driver contract
 
-Replace the untyped node list with `TypedNode { ty: ValueType, op: ExprNode }`.
+`DriverSource` is synchronous and the futures a provider handle returns are already complete.
+`linqr-mongodb` therefore uses the driver's blocking API on a helper thread, and awaiting a query
+blocks the calling thread for the round trip. Give the contract an asynchronous `fetch` so a
+networked provider can use its native async client.
 
-Today a driver that needs an expression's type re-derives it. Both compilers call
-`PhysicalTemplate::sym_variants`, which walks a subtree (field, parameter kind, `Coalesce`,
-`CaseWhen`) to decide whether a sort key or comparison operand is an enum and must be ranked.
-Nullability is inferred the same way. A type on every node removes the walk, makes the rule
-uniform across providers, and lets lowering reject an ill-typed tree once.
+Done when: `linqr-mongodb` awaits the server without blocking a runtime thread, and the SQLite
+and document providers are unchanged for callers.
 
-Done when: `sym_variants` is gone, both providers read `ty`, and the conformance results are
-unchanged.
+## 2. Cheaper capture for unadorned predicates
 
-## 2. One-probe fast path for `Val<T>` sort keys
+A filter closure costs 6 to 30 µs to capture, against 0.3 to 2 µs for `q!`, because every static
+state builds a decision diagram. Sort keys and projections that do not branch already skip the
+diagram. A predicate cannot use the same test (its result is a `bool` on every run), but states
+that record identical comparison sequences could share one sub-diagram.
 
-An unadorned `order_by` closure is run once per static state so that native `bool` and enum
-fields can be sort keys. For a key made only of `Val<T>` columns that work is wasted: capture of
-a three-key ordering was measured at about 6 µs with enumeration and about 0.8 µs with a
-single run, back to back on one machine.
-
-Detect on the first probe that every slot is a non-branching `Val<T>` expression and stop there.
-Keep full enumeration for `bool` keys, enum keys and conditional keys.
-
-Done when: the `order_by, 3 keys` benchmark returns to about 0.8 µs and the property tests pass.
+Done when: the `filter` rows of the benchmark improve and the property tests pass.
 
 ## 3. Schema and frontend polish
 
 - `const` static schema slices in place of the schema built on first use.
 - `Option<Nested>`: null-propagating paths for an optional nested struct.
 - Sort tuples wider than three keys.
+- Ordered comparison on `Option` columns in the frontends. The template and all providers already
+  define it (a null operand makes it false); only hand-built templates reach it today.
 - A sealed `#[diagnostic::on_unimplemented]` message for an invalid `.select()` slot in an
   unadorned closure, which is reported today against `QueryableEnum`.
 - `len()` and `chars().count()` in `q!`.
 
-## 4. Rich collections and networked providers
+## 4. Collections and networked providers
 
 - Quantifiers over nested collections: `.any(..)` and `.all(..)`.
+- Owned sources for sets and maps, and `retain_query` for `BTreeSet` and the map types.
+- Lazy filtering for in-memory queries without a sort: stages run when the iterator is created.
 - A live Postgres provider (`tokio-postgres`), including `pgvector` operators.
-- A live MongoDB provider. Computed and enum-rank sort keys need a synthetic
-  `$addFields` + `$sort` + `$unset` sequence, because `$sort` accepts field paths only.
 
 Each provider is certified with `linqr-conformance` and added to the property tests before it
 is listed in the README.
@@ -52,7 +48,7 @@ is listed in the README.
 - Wire codecs for plans.
 - Cryptographic query permits.
 
-Both depend on a stable, typed plan format (item 1) and are not scheduled.
+Both depend on a stable plan format and are not scheduled.
 
 ## Known verification gaps
 
@@ -61,7 +57,18 @@ Recorded so they are not mistaken for verified behavior.
 - **Arithmetic limits in SQL.** The reference evaluators and the document provider use checked
   `i64` arithmetic. `linqr-sqlite` emits plain SQL operators; overflow and division by zero have
   not been compared with the reference. Generated test values stay far from the limits.
-- **Real document stores.** The document pipeline has run only in the in-process interpreter.
-- **`serde` renames.** The document provider assumes field names equal schema paths.
-- **Index use.** The `CASE` rank used to order enums in SQLite is not measured against an index.
+- **Arithmetic overflow in MongoDB.** The server continues in floating point when a 64-bit
+  integer overflows. A projected overflow is refused when the row is decoded; one inside a
+  predicate is not detected, where the reference reports an error. Division by zero is an error
+  on the server. A quotient above 2^53 loses precision, because `$divide` yields a double.
+- **MongoDB deployments.** The live suite has run against one standalone `mongod` 9.0.2. Replica
+  sets, sharded clusters (where `$sort` and `$match` order guarantees differ), collations other
+  than the default, and earlier server versions are untested.
+- **MongoDB index use.** Predicates lowered to `$expr`, and enum sort keys ranked through
+  `$addFields`, are not measured against an index.
+- **MongoDB source order.** A window with no `order_by` sorts by `_id`. That is insertion order
+  for `insert_ordered` and only approximately so for driver-generated `ObjectId`s.
+- **`serde` renames.** The document and MongoDB providers assume field names equal schema paths
+  and enums serialize as their variant names.
+- **Index use in SQLite.** The `CASE` rank used to order enums is not measured against an index.
 - **Unique combinations.** Sort normalization knows the single-column key only.

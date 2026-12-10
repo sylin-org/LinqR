@@ -1,0 +1,687 @@
+//! A MongoDB provider for `linqr`.
+//!
+//! `MongoCompiler` lowers a value-free `PhysicalTemplate` to an aggregation pipeline whose
+//! parameter slots are filled at bind time. BSON is used through `mongodb::bson` only.
+//!
+//! Four properties of the engine shape the lowering:
+//!
+//! * `$sort` takes field paths, not expressions. A key that is a plain non-enum column is sorted
+//!   directly; an enum (ordered by declaration rank) or computed key is materialised with
+//!   `$addFields`, sorted, and removed with `$unset`.
+//! * `$sort` is not stable. Every sort therefore ends with the keys of the order already
+//!   established and then `_id`, and a window over an unsorted stream sorts by `_id` first, so
+//!   "source order" means ascending `_id`.
+//! * Inside `$expr`, null and missing sort below every number, so `{$lt: ["$discount", 50]}` is
+//!   true for a null discount. Predicates use query operators where they can (those compare
+//!   within one type); where `$expr` is needed, every nullable comparison operand is guarded
+//!   with `{$gt: [x, null]}`.
+//! * Inside `$expr`, a string starting with `$` is a field path and a bare `true` in `$project`
+//!   means "include". Parameters and constants are wrapped in `$literal`.
+//!
+//! The handles block the calling thread: the driver's synchronous API runs each command on a
+//! scoped helper thread, so a query can also be awaited from inside an async runtime.
+
+use linqr::driver::*;
+use linqr::query::IntoFilter;
+use linqr::{LinqSource, Plan, Queryable};
+use mongodb::bson::{self, Bson, Document};
+use serde::{de::DeserializeOwned, Serialize};
+use std::future::{ready, Ready};
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+/// Name prefix of the temporary sort-key fields.
+pub const SORT_FIELD_PREFIX: &str = "__linqr_s";
+
+// ============================================================================
+// Artifact: a pipeline with parameter slots
+// ============================================================================
+
+/// A BSON value with holes. Holds operators, paths and structural constants, never a query value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tpl {
+    Lit(Bson),
+    Doc(Vec<(String, Tpl)>),
+    Arr(Vec<Tpl>),
+    /// The parameter's value as BSON.
+    Param(ParamId),
+    /// The string parameter as an anchored, escaped regular expression: `^prefix`.
+    PrefixRegex(ParamId),
+}
+
+fn d<const N: usize>(pairs: [(&str, Tpl); N]) -> Tpl {
+    Tpl::Doc(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+}
+fn arr<const N: usize>(items: [Tpl; N]) -> Tpl {
+    Tpl::Arr(items.into())
+}
+fn lit(v: impl Into<Bson>) -> Tpl {
+    Tpl::Lit(v.into())
+}
+fn null() -> Tpl {
+    Tpl::Lit(Bson::Null)
+}
+/// `x` is neither null nor missing.
+fn present(x: Tpl) -> Tpl {
+    d([("$gt", arr([x, null()]))])
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MongoArtifact {
+    pub pipeline: Vec<Tpl>,
+    /// Number of projected values per row; `None` when the pipeline yields whole documents.
+    pub projected: Option<usize>,
+}
+
+/// Escapes every character that is special in a PCRE pattern.
+pub fn escape_regex_prefix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    out.push('^');
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '^' | '$' | '.' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '#' | '/') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn bind_scalar(s: &Scalar) -> Result<Bson, DriverError> {
+    Ok(match s {
+        Scalar::Null => Bson::Null,
+        Scalar::Bool(b) => Bson::Boolean(*b),
+        Scalar::I64(n) => Bson::Int64(*n),
+        // BSON has no unsigned 64-bit integer.
+        Scalar::U64(u) => Bson::Int64(
+            i64::try_from(*u).map_err(|_| DriverError::DataDomain(DataDomainError::UnsignedOverflow { value: *u }))?,
+        ),
+        Scalar::Str(s) => Bson::String(s.clone()),
+        Scalar::Sym(v) => Bson::String(v.name().to_owned()),
+        Scalar::List(items) => Bson::Array(items.iter().map(bind_scalar).collect::<Result<_, _>>()?),
+    })
+}
+
+impl Tpl {
+    fn bind(&self, params: &[Scalar]) -> Result<Bson, DriverError> {
+        Ok(match self {
+            Tpl::Lit(b) => b.clone(),
+            Tpl::Doc(pairs) => {
+                let mut doc = Document::new();
+                for (k, v) in pairs {
+                    doc.insert(k.clone(), v.bind(params)?);
+                }
+                Bson::Document(doc)
+            }
+            Tpl::Arr(items) => Bson::Array(items.iter().map(|i| i.bind(params)).collect::<Result<_, _>>()?),
+            Tpl::Param(p) => bind_scalar(&params[p.0 as usize])?,
+            Tpl::PrefixRegex(p) => {
+                let Scalar::Str(raw) = &params[p.0 as usize] else {
+                    return Err(DriverError::Engine("a prefix parameter is a string".into()));
+                };
+                // A BSON regular expression is a C string: it cannot carry a NUL.
+                if raw.contains('\0') {
+                    return Err(DriverError::DataDomain(DataDomainError::EmbeddedNul { param_index: p.0 as usize }));
+                }
+                Bson::RegularExpression(bson::Regex { pattern: escape_regex_prefix(raw), options: String::new() })
+            }
+        })
+    }
+}
+
+impl MongoArtifact {
+    /// The pipeline with every parameter slot filled.
+    pub fn bind(&self, params: &[Scalar]) -> Result<Vec<Document>, DriverError> {
+        self.pipeline
+            .iter()
+            .map(|stage| match stage.bind(params)? {
+                Bson::Document(doc) => Ok(doc),
+                other => Err(DriverError::Engine(format!("a pipeline stage is a document, not {other}"))),
+            })
+            .collect()
+    }
+}
+
+// ============================================================================
+// Compiler
+// ============================================================================
+
+pub struct MongoCompiler;
+
+struct Cx<'t> {
+    tpl: &'t PhysicalTemplate,
+}
+
+impl Cx<'_> {
+    fn path(&self, f: FieldId) -> String {
+        self.tpl.schema.col(f).path.join(".")
+    }
+    fn nullable(&self, id: ExprId) -> bool {
+        self.tpl.ty(id).nullable
+    }
+
+    /// An aggregation expression with the two-valued, null-as-absent meaning of the node.
+    fn agg(&self, id: ExprId) -> Tpl {
+        let many = |op: &str, v: &[ExprId]| d([(op, Tpl::Arr(v.iter().map(|x| self.agg(*x)).collect()))]);
+        match self.tpl.node(id) {
+            ExprNode::ConstBool(b) => d([("$literal", lit(*b))]),
+            ExprNode::Field(f) => lit(format!("${}", self.path(*f))),
+            ExprNode::Param(p) => d([("$literal", Tpl::Param(*p))]),
+            ExprNode::Not(x) => d([("$not", arr([self.agg(*x)]))]),
+            ExprNode::And(v) => many("$and", v),
+            ExprNode::Or(v) => many("$or", v),
+            ExprNode::Cmp(op, l, r) => {
+                let (name, ordered) = match op {
+                    CmpOp::Eq => ("$eq", false),
+                    CmpOp::Ne => ("$ne", false),
+                    CmpOp::Lt => ("$lt", true),
+                    CmpOp::Le => ("$lte", true),
+                    CmpOp::Gt => ("$gt", true),
+                    CmpOp::Ge => ("$gte", true),
+                };
+                let side = |x: ExprId| if ordered { self.ranked(x) } else { self.agg(x) };
+                // Null sorts below every value here, so a null operand must be excluded first.
+                let mut parts: Vec<Tpl> =
+                    [*l, *r].into_iter().filter(|x| self.nullable(*x)).map(|x| present(self.agg(x))).collect();
+                parts.push(d([(name, arr([side(*l), side(*r)]))]));
+                if parts.len() == 1 { parts.pop().expect("one part") } else { d([("$and", Tpl::Arr(parts))]) }
+            }
+            ExprNode::Arith(op, l, r) => {
+                let (a, b) = (self.agg(*l), self.agg(*r));
+                match op {
+                    ArithOp::Add => d([("$add", arr([a, b]))]),
+                    ArithOp::Sub => d([("$subtract", arr([a, b]))]),
+                    ArithOp::Mul => d([("$multiply", arr([a, b]))]),
+                    // `$divide` yields a double. Truncating division is (a - a mod b) / b, which
+                    // is exact, converted back to a 64-bit integer.
+                    ArithOp::Div => {
+                        let rem = d([("$mod", arr([a.clone(), b.clone()]))]);
+                        d([("$toLong", d([("$divide", arr([d([("$subtract", arr([a, rem]))]), b]))]))])
+                    }
+                }
+            }
+            ExprNode::IsNull(x) => d([("$lte", arr([self.agg(*x), null()]))]),
+            ExprNode::IsNotNull(x) => present(self.agg(*x)),
+            ExprNode::EqNullable(l, r) => d([("$eq", arr([self.null_or(*l), self.null_or(*r)]))]),
+            ExprNode::NeNullable(l, r) => d([("$ne", arr([self.null_or(*l), self.null_or(*r)]))]),
+            ExprNode::Coalesce(l, r) => d([("$ifNull", arr([self.agg(*l), self.agg(*r)]))]),
+            ExprNode::Trim(x) => d([("$trim", d([("input", self.agg(*x)), ("chars", lit(" "))]))]),
+            // Both length operators raise an error on null.
+            ExprNode::ByteLen(x) => self.unless_null(*x, "$strLenBytes"),
+            ExprNode::CharCount(x) => self.unless_null(*x, "$strLenCP"),
+            ExprNode::StartsWith(x, p) => {
+                d([("$regexMatch", d([("input", self.agg(*x)), ("regex", Tpl::PrefixRegex(*p))]))])
+            }
+            ExprNode::InSet(f, p) => {
+                d([("$in", arr([lit(format!("${}", self.path(*f))), d([("$literal", Tpl::Param(*p))])]))])
+            }
+            ExprNode::CaseWhen { arms, else_expr } => {
+                let branches =
+                    arms.iter().map(|(c, v)| d([("case", self.agg(*c)), ("then", self.agg(*v))])).collect();
+                d([("$switch", d([("branches", Tpl::Arr(branches)), ("default", self.agg(*else_expr))]))])
+            }
+        }
+    }
+
+    /// Missing fields read as null, so that null-safe equality sees one "no value".
+    fn null_or(&self, id: ExprId) -> Tpl {
+        if self.nullable(id) { d([("$ifNull", arr([self.agg(id), null()]))]) } else { self.agg(id) }
+    }
+
+    fn unless_null(&self, x: ExprId, op: &str) -> Tpl {
+        let value = d([(op, self.agg(x))]);
+        if self.nullable(x) { d([("$cond", arr([present(self.agg(x)), value, null()]))]) } else { value }
+    }
+
+    /// An enum-typed expression as its declaration rank, wherever order matters.
+    fn ranked(&self, id: ExprId) -> Tpl {
+        let ty = self.tpl.ty(id);
+        let Some(meta) = ty.enum_meta() else { return self.agg(id) };
+        let names = Bson::Array(meta.variants.iter().map(|v| Bson::String((*v).to_owned())).collect());
+        let rank = d([("$indexOfArray", arr([Tpl::Lit(names), self.agg(id)]))]);
+        if ty.nullable { d([("$cond", arr([present(self.agg(id)), rank, null()]))]) } else { rank }
+    }
+
+    /// A `$match` document. Query operators compare within one BSON type, which is the
+    /// two-valued behaviour wanted; anything they cannot express goes through `$expr`.
+    fn matcher(&self, id: ExprId) -> Tpl {
+        let field = |x: ExprId| match self.tpl.node(x) {
+            ExprNode::Field(f) => Some(self.path(*f)),
+            _ => None,
+        };
+        let param = |x: ExprId| match self.tpl.node(x) {
+            ExprNode::Param(p) => Some(*p),
+            _ => None,
+        };
+        let on = |path: String, op: &str, value: Tpl| Tpl::Doc(vec![(path, d([(op, value)]))]);
+        let many = |op: &str, v: &[ExprId]| d([(op, Tpl::Arr(v.iter().map(|x| self.matcher(*x)).collect()))]);
+
+        match self.tpl.node(id) {
+            ExprNode::ConstBool(true) => Tpl::Doc(Vec::new()),
+            ExprNode::And(v) => return many("$and", v),
+            ExprNode::Or(v) => return many("$or", v),
+            ExprNode::Not(x) => return d([("$nor", arr([self.matcher(*x)]))]),
+            ExprNode::Field(f) => return Tpl::Doc(vec![(self.path(*f), lit(true))]),
+            ExprNode::Cmp(op, l, r) => {
+                let sides = match (field(*l), param(*r), param(*l), field(*r)) {
+                    (Some(path), Some(p), ..) => Some((path, *op, p, *l, *r)),
+                    (_, _, Some(p), Some(path)) => Some((path, flip(*op), p, *r, *l)),
+                    _ => None,
+                };
+                if let Some((path, op, p, field_id, param_id)) = sides {
+                    let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
+                    let null_param = self.tpl.ty(param_id).kind == ValueKind::Null;
+                    if !(ordered && self.tpl.ty(field_id).is_enum()) && !null_param {
+                        return match op {
+                            CmpOp::Eq => on(path, "$eq", Tpl::Param(p)),
+                            // `$ne` alone also matches null and missing.
+                            CmpOp::Ne => on(path, "$nin", arr([Tpl::Param(p), null()])),
+                            CmpOp::Lt => on(path, "$lt", Tpl::Param(p)),
+                            CmpOp::Le => on(path, "$lte", Tpl::Param(p)),
+                            CmpOp::Gt => on(path, "$gt", Tpl::Param(p)),
+                            CmpOp::Ge => on(path, "$gte", Tpl::Param(p)),
+                        };
+                    }
+                }
+                d([("$expr", self.agg(id))])
+            }
+            ExprNode::IsNull(x) => match field(*x) {
+                Some(path) => Tpl::Doc(vec![(path, null())]),
+                None => d([("$expr", self.agg(id))]),
+            },
+            ExprNode::IsNotNull(x) => match field(*x) {
+                Some(path) => on(path, "$ne", null()),
+                None => d([("$expr", self.agg(id))]),
+            },
+            // `{$eq: null}` matches null and missing; `{$ne: v}` matches them when v is a value.
+            ExprNode::EqNullable(l, r) | ExprNode::NeNullable(l, r) => {
+                let op = if matches!(self.tpl.node(id), ExprNode::EqNullable(..)) { "$eq" } else { "$ne" };
+                match (field(*l), param(*r), param(*l), field(*r)) {
+                    (Some(path), Some(p), ..) | (_, _, Some(p), Some(path)) => on(path, op, Tpl::Param(p)),
+                    _ => d([("$expr", self.agg(id))]),
+                }
+            }
+            ExprNode::InSet(f, p) => on(self.path(*f), "$in", Tpl::Param(*p)),
+            ExprNode::StartsWith(x, p) => match field(*x) {
+                Some(path) => on(path, "$regex", Tpl::PrefixRegex(*p)),
+                None => d([("$expr", self.agg(id))]),
+            },
+            _ => d([("$expr", self.agg(id))]),
+        }
+    }
+
+    /// `$sort` on `keys`, then `_id`. Enum and computed keys go through temporary fields.
+    fn sort(&self, keys: &[SortSpec], out: &mut Vec<Tpl>) {
+        let (mut computed, mut spec, mut seen) = (Vec::new(), Vec::new(), Vec::<String>::new());
+        for (i, k) in keys.iter().enumerate() {
+            let name = match self.tpl.node(k.expr) {
+                ExprNode::Field(f) if !self.tpl.ty(k.expr).is_enum() => self.path(*f),
+                _ => {
+                    let name = format!("{SORT_FIELD_PREFIX}{i}");
+                    computed.push((name.clone(), self.ranked(k.expr)));
+                    name
+                }
+            };
+            // A path may appear once in a sort specification; the first occurrence decides.
+            if !seen.contains(&name) {
+                seen.push(name.clone());
+                spec.push((name, lit(if k.dir == SortDir::Asc { 1 } else { -1 })));
+            }
+        }
+        spec.push(("_id".to_owned(), lit(1)));
+        let temporaries: Vec<Tpl> = computed.iter().map(|(name, _)| lit(name.clone())).collect();
+        if !computed.is_empty() {
+            out.push(d([("$addFields", Tpl::Doc(computed))]));
+        }
+        out.push(d([("$sort", Tpl::Doc(spec))]));
+        if !temporaries.is_empty() {
+            out.push(d([("$unset", Tpl::Arr(temporaries))]));
+        }
+    }
+}
+
+fn flip(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        same => same,
+    }
+}
+
+impl PlanCompiler for MongoCompiler {
+    type Artifact = MongoArtifact;
+
+    fn compile(tpl: &PhysicalTemplate) -> Result<MongoArtifact, Unsupported> {
+        let cx = Cx { tpl };
+        let mut out = Vec::new();
+        // The order the stream is known to be in, most significant key first. Each later sort
+        // appends it, which makes that sort stable with respect to the stream it receives.
+        let mut established: Vec<SortSpec> = Vec::new();
+        let mut in_id_order = false;
+
+        // Blocks are already a linear pipeline: match, sort, window, in the order written.
+        for block in &tpl.blocks {
+            if let Some(f) = block.filter {
+                out.push(d([("$match", cx.matcher(f))]));
+            }
+            if let PhysicalOrdering::By(keys) = &block.ordering {
+                let mut all = keys.clone();
+                all.extend(established.iter().filter(|e| !keys.iter().any(|k| k.expr == e.expr)).cloned());
+                cx.sort(&all, &mut out);
+                established = all;
+            }
+            if block.window != PhysicalWindow::Unbounded && established.is_empty() && !in_id_order {
+                out.push(d([("$sort", d([("_id", lit(1))]))]));
+                in_id_order = true;
+            }
+            let count = |n: usize| lit(n as i64);
+            match block.window {
+                PhysicalWindow::Unbounded => {}
+                // `$limit` must be positive, so "no rows" is a filter nothing passes.
+                PhysicalWindow::Empty => out.push(d([("$match", d([("_id", d([("$exists", lit(false))]))]))])),
+                PhysicalWindow::Take(n) => out.push(d([("$limit", count(n.get()))])),
+                PhysicalWindow::Offset { skip, take } => {
+                    out.push(d([("$skip", count(skip.get()))]));
+                    if let Some(t) = take {
+                        out.push(d([("$limit", count(t.get()))]));
+                    }
+                }
+            }
+        }
+
+        let mut projected = None;
+        match &tpl.demand {
+            TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => {
+                if matches!(tpl.demand, TerminalDemand::First(_)) {
+                    out.push(d([("$limit", lit(1i64))]));
+                }
+                match shape {
+                    ProjectionShape::AllEntityColumns => out.push(d([("$project", d([("_id", lit(0))]))])),
+                    ProjectionShape::Exprs(es) => {
+                        let mut fields = vec![("_id".to_owned(), lit(0))];
+                        fields.extend(es.iter().enumerate().map(|(i, e)| (format!("c{i}"), cx.agg(*e))));
+                        out.push(d([("$project", Tpl::Doc(fields))]));
+                        projected = Some(es.len());
+                    }
+                }
+            }
+            // No document reaches `$count` for an empty input; the reader treats that as zero.
+            TerminalDemand::Count => out.push(d([("$count", lit("n"))])),
+            TerminalDemand::Exists => {
+                out.push(d([("$limit", lit(1i64))]));
+                out.push(d([("$project", d([("_id", lit(1))]))]));
+            }
+        }
+        Ok(MongoArtifact { pipeline: out, projected })
+    }
+}
+
+static MONGO_CACHE: ArtifactCache<MongoArtifact> = ArtifactCache::new();
+
+/// Returns the compiled pipeline and whether it was a cache hit.
+pub fn compile_cached_mongo(tpl: &PhysicalTemplate) -> Result<(Arc<MongoArtifact>, bool), Unsupported> {
+    MONGO_CACHE.get_or_compile::<MongoCompiler>(tpl)
+}
+
+// ============================================================================
+// Collection handles
+// ============================================================================
+
+/// What the provider needs of an entity beyond `Queryable`: a `serde` shape whose field names
+/// are the struct's and whose enums are stored as their variant names.
+pub trait MongoEntity: Queryable + Serialize + DeserializeOwned {}
+impl<T: Queryable + Serialize + DeserializeOwned> MongoEntity for T {}
+
+fn engine(e: impl std::fmt::Display) -> DriverError {
+    DriverError::Engine(e.to_string())
+}
+
+/// The driver's synchronous API must not run on an async runtime's thread.
+fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    std::thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn scalar_of(v: Option<&Bson>) -> Result<Scalar, DriverError> {
+    Ok(match v {
+        None | Some(Bson::Null) | Some(Bson::Undefined) => Scalar::Null,
+        Some(Bson::Boolean(b)) => Scalar::Bool(*b),
+        Some(Bson::Int32(n)) => Scalar::I64(i64::from(*n)),
+        Some(Bson::Int64(n)) => Scalar::I64(*n),
+        Some(Bson::String(s)) => Scalar::Str(s.clone()),
+        Some(other) => return Err(engine(format!("a projected value is never {other}"))),
+    })
+}
+
+/// The entity as a document. `None` is written as an explicit null.
+pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, DriverError> {
+    for leaf in row.leaf_scalars() {
+        if let Scalar::U64(value) = leaf {
+            if value > i64::MAX as u64 {
+                return Err(DriverError::DataDomain(DataDomainError::UnsignedOverflow { value }));
+            }
+        }
+    }
+    bson::to_document(row).map_err(engine)
+}
+
+/// A queryable handle to one entity's collection: `tickets.query(|t| ..).await?`.
+pub struct MongoCollection<T> {
+    coll: mongodb::sync::Collection<Document>,
+    _entity: PhantomData<fn() -> T>,
+}
+impl<T> Clone for MongoCollection<T> {
+    fn clone(&self) -> Self {
+        Self { coll: self.coll.clone(), _entity: PhantomData }
+    }
+}
+
+impl<T: MongoEntity> MongoCollection<T> {
+    pub fn new(coll: mongodb::sync::Collection<Document>) -> Self {
+        Self { coll, _entity: PhantomData }
+    }
+
+    pub fn collection(&self) -> &mongodb::sync::Collection<Document> {
+        &self.coll
+    }
+
+    /// Appends `rows`, numbering `_id` from the collection's current size so that source order
+    /// (ascending `_id`) is insertion order.
+    pub fn insert_ordered(&self, rows: &[T]) -> Result<(), DriverError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut docs = Vec::with_capacity(rows.len());
+        for row in rows {
+            docs.push(to_document(row)?);
+        }
+        off_runtime(|| {
+            let base = self.coll.count_documents(Document::new()).run().map_err(engine)? as i64;
+            for (i, doc) in docs.iter_mut().enumerate() {
+                doc.insert("_id", base + i as i64);
+            }
+            self.coll.insert_many(docs).run().map(|_| ()).map_err(engine)
+        })
+    }
+
+    /// A handle that can only see the documents matching `f`. The scope is held privately, kept
+    /// apart from the caller's stages, and becomes the pipeline's first `$match`.
+    pub fn scoped<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(&self, f: F) -> ScopedMongoCollection<T> {
+        ScopedMongoCollection { inner: self.clone(), mandatory_scope: Plan::new().query(f) }
+    }
+
+    fn run(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Document>, DriverError> {
+        let pipeline = art.bind(params)?;
+        off_runtime(|| {
+            let cursor = self.coll.aggregate(pipeline).run().map_err(engine)?;
+            cursor.map(|doc| doc.map_err(engine)).collect()
+        })
+    }
+
+    /// Runs a row-returning pipeline and hydrates entities.
+    pub fn exec_rows(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<T>, DriverError> {
+        self.run(art, params)?.into_iter().map(|doc| bson::from_document(doc).map_err(engine)).collect()
+    }
+
+    /// Entity rows (hydrated with `Deserialize`) or projected rows (decoded value by value).
+    pub fn exec_out<Out: FromRow>(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Out>, DriverError> {
+        let docs = self.run(art, params)?;
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            out.push(match art.projected {
+                Some(width) => {
+                    let mut row = Vec::with_capacity(width);
+                    for i in 0..width {
+                        row.push(scalar_of(doc.get(format!("c{i}")))?);
+                    }
+                    Out::from_row(&mut row.into_iter())
+                }
+                None => {
+                    let row: T = bson::from_document(doc).map_err(engine)?;
+                    Out::from_entity(&row).expect("an un-projected query yields its entity")
+                }
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn exec_count(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<usize, DriverError> {
+        match self.run(art, params)?.first().map(|doc| doc.get("n")) {
+            None => Ok(0),
+            Some(Some(Bson::Int32(n))) => Ok(*n as usize),
+            Some(Some(Bson::Int64(n))) => Ok(*n as usize),
+            Some(other) => Err(engine(format!("unexpected count result {other:?}"))),
+        }
+    }
+
+    pub fn exec_exists(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<bool, DriverError> {
+        Ok(!self.run(art, params)?.is_empty())
+    }
+
+    fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &Plan<T>, demand: TerminalDemand) -> Result<Vec<Out>, DriverError> {
+        let (tpl, params) = lower_to_physical(scope, plan, demand);
+        self.exec_out(&compile_cached_mongo(&tpl)?.0, &params)
+    }
+    fn counted(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<usize, DriverError> {
+        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Count);
+        self.exec_count(&compile_cached_mongo(&tpl)?.0, &params)
+    }
+    fn any(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<bool, DriverError> {
+        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists);
+        self.exec_exists(&compile_cached_mongo(&tpl)?.0, &params)
+    }
+}
+
+/// Document-scoped capability handle. `mandatory_scope` is private: a query built on this handle
+/// cannot read, replace or widen it.
+pub struct ScopedMongoCollection<T: Queryable> {
+    inner: MongoCollection<T>,
+    mandatory_scope: Plan<T>,
+}
+impl<T: Queryable> Clone for ScopedMongoCollection<T> {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone(), mandatory_scope: self.mandatory_scope.clone() }
+    }
+}
+
+macro_rules! mongo_source {
+    ($handle:ident, |$this:ident| $coll:expr, $scope:expr) => {
+        // Implemented for `&handle`, so `db.query(..)` borrows the handle instead of consuming it.
+        impl<T: MongoEntity> LinqSource for &$handle<T> {
+            type Entity = T;
+        }
+        impl<T: MongoEntity> DriverSource for &$handle<T> {
+            fn fetch<Out: FromRow>(&self, plan: &Plan<T>, demand: TerminalDemand) -> Result<Vec<Out>, DriverError> {
+                let $this = *self;
+                $coll.rows($scope, plan, demand)
+            }
+            fn count(&self, plan: &Plan<T>) -> Result<usize, DriverError> {
+                let $this = *self;
+                $coll.counted($scope, plan)
+            }
+            fn exists(&self, plan: &Plan<T>) -> Result<bool, DriverError> {
+                let $this = *self;
+                $coll.any($scope, plan)
+            }
+        }
+        impl<T: MongoEntity> Terminals for &$handle<T> {
+            type Count = Ready<Result<usize, DriverError>>;
+            type Exists = Ready<Result<bool, DriverError>>;
+            fn run_count(self, plan: Plan<T>) -> Self::Count {
+                ready(DriverSource::count(&self, &plan))
+            }
+            fn run_exists(self, plan: Plan<T>) -> Self::Exists {
+                ready(DriverSource::exists(&self, &plan))
+            }
+        }
+    };
+}
+mongo_source!(MongoCollection, |c| c, None);
+mongo_source!(ScopedMongoCollection, |c| c.inner, Some(&c.mandatory_scope));
+
+// ============================================================================
+// Locating a server for the live test suites
+// ============================================================================
+
+/// How the workspace's live suites find a MongoDB server.
+pub mod live {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    pub const URI_ENV: &str = "LINQR_TEST_MONGODB_URI";
+    pub const LOCAL_URI: &str = "mongodb://127.0.0.1:27017";
+
+    /// `LINQR_TEST_MONGODB_URI` when set; otherwise the local default if something accepts a TCP
+    /// connection on `127.0.0.1:27017` within 150 ms; otherwise `None`.
+    pub fn discover_uri() -> Option<String> {
+        if let Ok(uri) = std::env::var(URI_ENV) {
+            if !uri.trim().is_empty() {
+                return Some(uri);
+            }
+        }
+        let local = SocketAddr::from(([127, 0, 0, 1], 27017));
+        TcpStream::connect_timeout(&local, Duration::from_millis(150)).ok().map(|_| LOCAL_URI.to_owned())
+    }
+
+    /// A scratch database for one test process. Collections are dropped by the tests that make
+    /// them; a database with no collections no longer exists on the server.
+    pub fn scratch_database(uri: &str) -> Result<mongodb::sync::Database, String> {
+        let client = mongodb::sync::Client::with_uri_str(uri).map_err(|e| e.to_string())?;
+        let db = client.database(&format!("linqr_test_{}", std::process::id()));
+        db.run_command(mongodb::bson::doc! { "ping": 1 }).run().map_err(|e| e.to_string())?;
+        Ok(db)
+    }
+
+    /// A uniquely named collection holding `rows`, dropped with the value.
+    pub struct Scratch<T: crate::MongoEntity>(pub crate::MongoCollection<T>);
+
+    impl<T: crate::MongoEntity> Scratch<T> {
+        pub fn seeded(db: &mongodb::sync::Database, rows: &[T]) -> Result<Self, linqr::driver::DriverError> {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let name = format!("c{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            let scratch = Scratch(crate::MongoCollection::new(db.collection(&name)));
+            scratch.0.insert_ordered(rows)?;
+            Ok(scratch)
+        }
+    }
+
+    impl<T: crate::MongoEntity> Drop for Scratch<T> {
+        fn drop(&mut self) {
+            let _ = self.0.collection().drop().run();
+        }
+    }
+
+    /// The scratch database of this process, connected once. Prints a notice and returns `None`
+    /// when no server is reachable; panics when one is reachable but unusable.
+    pub fn database() -> Option<&'static mongodb::sync::Database> {
+        static DB: std::sync::OnceLock<Option<mongodb::sync::Database>> = std::sync::OnceLock::new();
+        DB.get_or_init(|| {
+            let Some(uri) = discover_uri() else {
+                eprintln!("SKIPPED: no MongoDB at {LOCAL_URI} and {URI_ENV} is not set");
+                return None;
+            };
+            Some(scratch_database(&uri).unwrap_or_else(|why| panic!("MongoDB at {uri} is unusable: {why}")))
+        })
+        .as_ref()
+    }
+}

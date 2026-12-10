@@ -13,6 +13,7 @@ use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_conformance::rows_match_by_order_state;
 use linqr_jsondoc::*;
+use linqr_mongodb::{live, MongoCompiler};
 use linqr_sqlite::*;
 use proptest::prelude::*;
 use std::sync::Arc;
@@ -348,6 +349,25 @@ proptest! {
         prop_assert_eq!(sql_ex, !oracle_a.is_empty());
         prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), oracle_a.len());
         prop_assert_eq!(docs.exec_exists(&JsonDocCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !oracle_a.is_empty());
+
+        // A live MongoDB server, when one is reachable: both frontends' plans, count and exists.
+        if let Some(db) = live::database() {
+            let mongo = live::Scratch::seeded(db, &dataset).unwrap();
+            let art = MongoCompiler::compile(&tpl_rows).unwrap();
+            let mongo_c = mongo.0.exec_rows(&art, &params_rows).unwrap();
+            let mongo_q = mongo.0.exec_rows(&MongoCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+            prop_assert!(
+                rows_match_by_order_state(&oracle_a, &mongo_c, order_state),
+                "Unfused (A) != MongoDB for steps={steps:?}, pipeline={:?}",
+                art.bind(&params_rows)
+            );
+            prop_assert!(
+                rows_match_by_order_state(&oracle_a, &mongo_q, order_state),
+                "closure plan != q! plan (MongoDB) for steps={steps:?}"
+            );
+            prop_assert_eq!(mongo.0.exec_count(&MongoCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), oracle_a.len());
+            prop_assert_eq!(mongo.0.exec_exists(&MongoCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !oracle_a.is_empty());
+        }
     }
 }
 
@@ -514,5 +534,17 @@ proptest! {
         prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), reference.len());
         prop_assert_eq!(store.exec_artifact_scalar_u64(&SqliteCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap() != 0, !reference.is_empty());
         prop_assert_eq!(docs.exec_exists(&JsonDocCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !reference.is_empty());
+
+        // 5. a live MongoDB server, when one is reachable: closure plan and q! plan
+        if let Some(db) = live::database() {
+            let mongo = live::Scratch::seeded(db, &dataset).unwrap();
+            let art = MongoCompiler::compile(&tpl).unwrap();
+            let got = mongo.0.exec_rows(&art, &params).unwrap();
+            let got_q = mongo.0.exec_rows(&MongoCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+            prop_assert!(same(&reference, &got), "reference != MongoDB for {steps:?}, pipeline={:?}", art.bind(&params));
+            prop_assert!(same(&reference, &got_q), "reference != MongoDB (q!) for {steps:?}");
+            prop_assert_eq!(mongo.0.exec_count(&MongoCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), reference.len());
+            prop_assert_eq!(mongo.0.exec_exists(&MongoCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !reference.is_empty());
+        }
     }
 }

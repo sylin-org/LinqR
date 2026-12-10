@@ -838,7 +838,7 @@ where
 {
     DRIVER.with(|d| {
         let mut ctx = d.borrow_mut();
-        ctx.arena = arena.clone();
+        ctx.arena = std::mem::take(arena);
         ctx.choices.clear();
         ctx.prefix_atoms.clear();
         ctx.cursor = 0;
@@ -855,7 +855,7 @@ where
     let trace = Trace::<T, F, MapOut> { arity, f, map_out, dim_exprs, _entity: PhantomData };
     let mut picks = vec![0usize; T::static_dims().len()];
     let roots = trace.step_static(0, &mut picks, mdd);
-    *arena = DRIVER.with(|d| d.borrow().arena.clone());
+    *arena = DRIVER.with(|d| std::mem::take(&mut d.borrow_mut().arena));
     roots
 }
 
@@ -895,22 +895,94 @@ impl<E: QueryableEnum> Leaf for E {
     fn term(&self) -> LeafTerm { LeafTerm::Expr(driver_bind_param(Scalar::Sym(self.to_sym()))) }
 }
 
+/// Fast path for sort keys and projections that do not branch: `|p| (p.category, p.id)`.
+///
+/// The closure is still run once per combination of the entity's native fields, because a closure
+/// can branch on a native `bool` without leaving any trace in its result type
+/// (`|p| if p.featured { p.price } else { p.id }`), so one run cannot prove independence. Each run
+/// is only a proxy build and a call, though: when every run returns the same column expressions
+/// and makes no comparison, those expressions are the answer and no decision diagram is built.
+/// Returns `None` as soon as a run yields a native value, a comparison, or a different result.
+fn capture_uniform<T, Out, F, Extract>(arena: &mut PlanArena, arity: usize, f: &F, extract: &Extract) -> Option<Vec<ExprId>>
+where
+    T: Queryable,
+    F: Fn(&T::Proxy) -> Out,
+    Extract: Fn(&Out, &mut dyn FnMut(LeafTerm)),
+{
+    let dims = T::static_dims();
+    DRIVER.with(|d| {
+        let mut ctx = d.borrow_mut();
+        ctx.arena = std::mem::take(arena);
+        ctx.choices.clear();
+        ctx.prefix_atoms.clear();
+        ctx.total_decisions = 0;
+    });
+    let mut picks = vec![0usize; dims.len()];
+    let mut first: Vec<ExprId> = Vec::with_capacity(arity);
+    let mut seeded = false;
+    let uniform = 'probe: loop {
+        let proxy = DRIVER.with(|d| {
+            let mut ctx = d.borrow_mut();
+            ctx.cursor = 0;
+            ctx.recorded_atoms.clear();
+            T::make_proxy(&mut ctx.arena, &picks)
+        });
+        let out = f(&proxy);
+        if DRIVER.with(|d| !d.borrow().recorded_atoms.is_empty()) {
+            break false;
+        }
+        // The first run fills `first`; later runs are compared against it in place.
+        let (mut same, mut at) = (true, 0);
+        extract(&out, &mut |term| {
+            match term {
+                LeafTerm::Expr(e) if !seeded => first.push(e),
+                LeafTerm::Expr(e) => same &= first.get(at) == Some(&e),
+                LeafTerm::Bool(_) => same = false,
+            }
+            at += 1;
+        });
+        if !same {
+            break false;
+        }
+        seeded = true;
+        // Next combination, odometer style.
+        let mut i = dims.len();
+        loop {
+            if i == 0 {
+                break 'probe true;
+            }
+            i -= 1;
+            picks[i] += 1;
+            if picks[i] < dims[i].states() {
+                break;
+            }
+            picks[i] = 0;
+        }
+    };
+    *arena = DRIVER.with(|d| std::mem::take(&mut d.borrow_mut().arena));
+    if uniform { Some(first) } else { None }
+}
+
 /// Probes `f` over every path and reduces each of its `arity` output slots to one expression.
 pub fn capture_values<T, Out, F, Extract>(arena: &mut PlanArena, arity: usize, f: F, extract: Extract) -> Vec<ExprId>
 where
     T: Queryable,
     F: Fn(&T::Proxy) -> Out,
-    Extract: Fn(&Out) -> Vec<LeafTerm>,
+    Extract: Fn(&Out, &mut dyn FnMut(LeafTerm)),
 {
+    if let Some(uniform) = capture_uniform::<T, _, _, _>(arena, arity, &f, &extract) {
+        return uniform;
+    }
     let mut mdd = MddTable::new();
     let roots = trace_mdds::<T, _, _, _>(arena, &mut mdd, arity, &f, &|out: &Out, tbl: &mut MddTable| {
-        extract(out)
-            .into_iter()
-            .map(|t| match t {
+        let mut ids = Vec::with_capacity(arity);
+        extract(out, &mut |t| {
+            ids.push(match t {
                 LeafTerm::Bool(b) => if b { tbl.true_id() } else { tbl.false_id() },
                 LeafTerm::Expr(e) => tbl.intern(MddNode::ExprTerm(e)),
             })
-            .collect()
+        });
+        ids
     });
     roots.into_iter().map(|r| mdd.to_value_expr(r, arena)).collect()
 }

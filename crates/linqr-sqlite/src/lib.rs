@@ -152,7 +152,7 @@ impl SqliteCompiler {
         binds: &mut Vec<BindRecipe>,
     ) -> Result<String, Unsupported> {
         let sql = Self::render_expr(tpl, id, col_prefix, binds)?;
-        Ok(match tpl.sym_variants(id) {
+        Ok(match tpl.ty(id).enum_meta().map(|m| m.variants) {
             None => sql,
             Some(variants) => {
                 let mut out = format!("CASE {sql}");

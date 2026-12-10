@@ -20,7 +20,7 @@ LinqR draws the same line for set queries:
 
 - A domain crate depends on `linqr`, derives `Queryable`, and states its queries. It compiles as
   pure Rust, with no database driver and no serialization framework behind it.
-- A provider crate (`linqr-sqlite`, `linqr-jsondoc`) implements the driver contract: compile a
+- A provider crate (`linqr-sqlite`, `linqr-jsondoc`, `linqr-mongodb`) implements the driver contract: compile a
   value-free template into an artifact, bind parameters, execute.
 - A conformance crate holds the meaning. A provider is correct when it agrees with the reference
   evaluator on every case, and the kit must be shown able to fail against it.

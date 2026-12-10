@@ -26,9 +26,9 @@
 use crate::capture::*;
 use crate::explicit::{run_explicit, Ex, ExShape, ExSortKeys, Q};
 use crate::ir::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::{ready, IntoFuture, Ready};
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
 
 impl<T> Val<T> {
@@ -58,18 +58,38 @@ impl SingleSortKey for SortSpec {
 pub trait IntoSortKeys {
     const ARITY: usize;
     fn keys(&self) -> Vec<(LeafTerm, SortDir)>;
+    /// Hands each key to `sink`, primary first. Tuples override this to avoid allocating.
+    fn visit(&self, sink: &mut dyn FnMut(LeafTerm, SortDir)) {
+        for (term, dir) in self.keys() {
+            sink(term, dir);
+        }
+    }
 }
 impl<K: SingleSortKey> IntoSortKeys for K {
     const ARITY: usize = 1;
     fn keys(&self) -> Vec<(LeafTerm, SortDir)> { vec![self.key()] }
+    fn visit(&self, sink: &mut dyn FnMut(LeafTerm, SortDir)) {
+        let (term, dir) = self.key();
+        sink(term, dir);
+    }
 }
 impl<K1: SingleSortKey, K2: SingleSortKey> IntoSortKeys for (K1, K2) {
     const ARITY: usize = 2;
     fn keys(&self) -> Vec<(LeafTerm, SortDir)> { vec![self.0.key(), self.1.key()] }
+    fn visit(&self, sink: &mut dyn FnMut(LeafTerm, SortDir)) {
+        for (term, dir) in [self.0.key(), self.1.key()] {
+            sink(term, dir);
+        }
+    }
 }
 impl<K1: SingleSortKey, K2: SingleSortKey, K3: SingleSortKey> IntoSortKeys for (K1, K2, K3) {
     const ARITY: usize = 3;
     fn keys(&self) -> Vec<(LeafTerm, SortDir)> { vec![self.0.key(), self.1.key(), self.2.key()] }
+    fn visit(&self, sink: &mut dyn FnMut(LeafTerm, SortDir)) {
+        for (term, dir) in [self.0.key(), self.1.key(), self.2.key()] {
+            sink(term, dir);
+        }
+    }
 }
 
 /// What an unadorned projection closure returns: one leaf, a tuple of up to six, or a
@@ -78,6 +98,12 @@ pub trait SelectShape {
     type Out: FromRow;
     const ARITY: usize;
     fn terms(&self) -> Vec<LeafTerm>;
+    /// Hands each slot to `sink` in order. Tuples override this to avoid allocating.
+    fn visit(&self, sink: &mut dyn FnMut(LeafTerm)) {
+        for term in self.terms() {
+            sink(term);
+        }
+    }
 }
 impl<L: Leaf> SelectShape for L
 where
@@ -86,6 +112,7 @@ where
     type Out = L::Out;
     const ARITY: usize = 1;
     fn terms(&self) -> Vec<LeafTerm> { vec![self.term()] }
+    fn visit(&self, sink: &mut dyn FnMut(LeafTerm)) { sink(self.term()) }
 }
 macro_rules! tuple_select_shape {
     ($n:expr; $($t:ident . $i:tt),+) => {
@@ -96,6 +123,7 @@ macro_rules! tuple_select_shape {
             type Out = ($($t::Out,)+);
             const ARITY: usize = $n;
             fn terms(&self) -> Vec<LeafTerm> { vec![$(self.$i.term()),+] }
+            fn visit(&self, sink: &mut dyn FnMut(LeafTerm)) { $(sink(self.$i.term());)+ }
         }
     };
 }
@@ -138,17 +166,24 @@ pub trait IntoOrder<T: Queryable>: Sized {
 impl<T: Queryable, K: IntoSortKeys> IntoOrder<T> for K {
     fn lower<F: Fn(&T::Proxy) -> K>(arena: &mut PlanArena, f: F) -> Vec<SortSpec> {
         // Directions are plain Rust values in the key; they must be the same on every path.
-        let dirs = std::cell::RefCell::new(None::<Vec<SortDir>>);
-        let exprs = capture_values::<T, K, F, _>(arena, K::ARITY, f, |k| {
-            let (terms, d): (Vec<LeafTerm>, Vec<SortDir>) = k.keys().into_iter().unzip();
-            let mut seen = dirs.borrow_mut();
-            match &*seen {
-                None => *seen = Some(d),
-                Some(prev) => assert!(*prev == d, "a sort direction must not depend on the row"),
-            }
-            terms
+        let dirs = std::cell::RefCell::new(Vec::<SortDir>::with_capacity(K::ARITY));
+        let seeded = std::cell::Cell::new(false);
+        let exprs = capture_values::<T, K, F, _>(arena, K::ARITY, f, |k, sink| {
+            let mut dirs = dirs.borrow_mut();
+            let (first, mut i) = (!seeded.get(), 0);
+            k.visit(&mut |term, dir| {
+                if first {
+                    dirs.push(dir);
+                } else {
+                    assert!(dirs[i] == dir, "a sort direction must not depend on the row");
+                }
+                i += 1;
+                sink(term);
+            });
+            seeded.set(true);
         });
-        let dirs = dirs.into_inner().expect("the ordering closure ran at least once");
+        let dirs = dirs.into_inner();
+        assert!(seeded.get(), "the ordering closure ran at least once");
         exprs.into_iter().zip(dirs).map(|(expr, dir)| SortSpec { expr, dir }).collect()
     }
 }
@@ -169,7 +204,7 @@ pub trait IntoSelect<T: Queryable>: Sized {
 impl<T: Queryable, P: SelectShape> IntoSelect<T> for P {
     type Out = P::Out;
     fn lower<F: Fn(&T::Proxy) -> P>(arena: &mut PlanArena, f: F) -> Vec<ExprId> {
-        capture_values::<T, P, F, _>(arena, P::ARITY, f, |p| p.terms())
+        capture_values::<T, P, F, _>(arena, P::ARITY, f, |p, sink| p.visit(sink))
     }
 }
 impl<T: Queryable, V: ExShape> IntoSelect<T> for Q<V> {
@@ -207,6 +242,25 @@ impl<T: Queryable> Plan<T> {
 
     pub fn take(mut self, n: usize) -> Self {
         self.stages.push(LogicalStage::Take(n));
+        self
+    }
+
+    /// Appends the stages of another detached plan, in order.
+    pub fn then(mut self, other: &Plan<T>) -> Self {
+        for stage in &other.stages {
+            let stage = match stage {
+                LogicalStage::Filter(e) => LogicalStage::Filter(self.arena.import_expr(&other.arena, *e)),
+                LogicalStage::Sort(keys) => LogicalStage::Sort(
+                    keys.iter()
+                        .map(|k| SortSpec { expr: self.arena.import_expr(&other.arena, k.expr), dir: k.dir })
+                        .collect(),
+                ),
+                LogicalStage::Skip(n) => LogicalStage::Skip(*n),
+                LogicalStage::Take(n) => LogicalStage::Take(*n),
+            };
+            self.stages.push(stage);
+        }
+        self.refresh_mask();
         self
     }
 
@@ -262,8 +316,12 @@ pub struct Query<S: LinqSource, Out, Dest = ()> {
 }
 
 impl<S: LinqSource, Out, Dest> Query<S, Out, Dest> {
-    fn start(source: S, plan: Plan<S::Entity>) -> Self {
+    pub(crate) fn start(source: S, plan: Plan<S::Entity>) -> Self {
         Query { source, plan, _marker: PhantomData }
+    }
+
+    pub(crate) fn into_parts(self) -> (S, Plan<S::Entity>) {
+        (self.source, self.plan)
     }
 
     /// Read-only inspection of the user's logical plan.
@@ -313,17 +371,17 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new().take(n))
     }
 
+    /// Runs a detached plan on this source: `source.apply(&spec)`. The same `Plan<T>` value can be
+    /// applied to a slice, a set, or any provider handle.
+    fn apply<Dest>(self, plan: &Plan<Self::Entity>) -> Query<Self, Self::Entity, Dest> {
+        Query::start(self, plan.clone())
+    }
+
     fn skip<Dest>(self, n: usize) -> Query<Self, Self::Entity, Dest> {
         Query::start(self, Plan::new().skip(n))
     }
 }
 
-impl<T: Queryable> LinqSource for &[T] {
-    type Entity = T;
-}
-impl<T: Queryable> LinqSource for &Vec<T> {
-    type Entity = T;
-}
 
 impl<S: LinqSource, Dest> Query<S, S::Entity, Dest> {
     /// Appends an ordered `Filter` stage. Takes an unadorned closure or `q!(|p| ..)`.
@@ -400,6 +458,12 @@ impl<S: LinqSource, Dest> Query<S, S::Entity, Dest> {
         }
     }
 
+    /// Appends the stages of a detached plan to this query.
+    pub fn apply(mut self, plan: &Plan<S::Entity>) -> Self {
+        self.plan = self.plan.then(plan);
+        self
+    }
+
     /// See `Plan::order_by` for the ordering law.
     pub fn order_by<K, F>(mut self, f: F) -> Self
     where
@@ -465,85 +529,6 @@ impl<S: Terminals, Out> Query<S, Out, ()> {
 }
 
 // ============================================================================
-// Sync in-memory materializers (RFC 2451 `From` + direct `IntoIterator`)
-// ============================================================================
-
-pub trait SyncSliceSource: LinqSource {
-    fn slice(&self) -> &[Self::Entity];
-}
-impl<T: Queryable> SyncSliceSource for &[T] {
-    fn slice(&self) -> &[T] { self }
-}
-impl<T: Queryable> SyncSliceSource for &Vec<T> {
-    fn slice(&self) -> &[T] { self.as_slice() }
-}
-
-fn mem_rows<S: SyncSliceSource>(source: &S, plan: &Plan<S::Entity>) -> Vec<S::Entity> {
-    eval_unfused_rows(None, plan, source.slice()).expect("in-memory query succeeded")
-}
-
-impl<T: Queryable> Terminals for &[T] {
-    type Count = usize;
-    type Exists = bool;
-    fn run_count(self, plan: Plan<T>) -> usize { mem_rows(&self, &plan).len() }
-    fn run_exists(self, plan: Plan<T>) -> bool { !mem_rows(&self, &plan).is_empty() }
-}
-impl<T: Queryable> Terminals for &Vec<T> {
-    type Count = usize;
-    type Exists = bool;
-    fn run_count(self, plan: Plan<T>) -> usize { mem_rows(&self, &plan).len() }
-    fn run_exists(self, plan: Plan<T>) -> bool { !mem_rows(&self, &plan).is_empty() }
-}
-
-/// Evaluates the plan's projection for one row (the row's own columns when there is none).
-pub(crate) fn project_row<T: Queryable, Out: FromRow>(plan: &Plan<T>, row: &T) -> Out {
-    if plan.projections.is_empty() {
-        if let Some(same) = Out::from_entity(row) {
-            return same;
-        }
-        return Out::from_row(&mut row.leaf_scalars().into_iter());
-    }
-    let mut vals = plan
-        .projections
-        .iter()
-        .map(|&e| eval_expr(&plan.arena.nodes, &plan.arena.params, e, row).expect("projection evaluated"));
-    Out::from_row(&mut vals)
-}
-
-fn mem_out<S: SyncSliceSource, Out: FromRow>(source: &S, plan: &Plan<S::Entity>) -> Vec<Out> {
-    mem_rows(source, plan).iter().map(|r| project_row(plan, r)).collect()
-}
-
-impl<S: SyncSliceSource, Out: FromRow> From<Query<S, Out, Vec<Out>>> for Vec<Out> {
-    fn from(q: Query<S, Out, Vec<Out>>) -> Vec<Out> {
-        mem_out(&q.source, &q.plan)
-    }
-}
-
-impl<S: SyncSliceSource, Out: FromRow> From<Query<S, Out, Option<Out>>> for Option<Out> {
-    fn from(q: Query<S, Out, Option<Out>>) -> Option<Out> {
-        mem_out(&q.source, &q.plan).into_iter().next()
-    }
-}
-
-impl<S: SyncSliceSource, K: ColumnType + Eq + Hash, V: ColumnType> From<Query<S, (K, V), HashMap<K, V>>>
-    for HashMap<K, V>
-{
-    fn from(q: Query<S, (K, V), HashMap<K, V>>) -> HashMap<K, V> {
-        mem_out::<S, (K, V)>(&q.source, &q.plan).into_iter().collect()
-    }
-}
-
-// Direct `for` loop via `IntoIterator` on `Dest = ()`: no `.into()` and no annotation needed.
-impl<S: SyncSliceSource, Out: FromRow> IntoIterator for Query<S, Out, ()> {
-    type Item = Out;
-    type IntoIter = std::vec::IntoIter<Out>;
-    fn into_iter(self) -> Self::IntoIter {
-        mem_out(&self.source, &self.plan).into_iter()
-    }
-}
-
-// ============================================================================
 // Driver-backed sources
 // ============================================================================
 
@@ -581,10 +566,22 @@ impl<Out: FromRow> Collect<Out> for Option<Out> {
         Ok(source.fetch(plan, TerminalDemand::First(ALL))?.into_iter().next())
     }
 }
-impl<K: ColumnType + Eq + Hash, V: ColumnType> Collect<(K, V)> for HashMap<K, V> {
-    fn collect<S: DriverSource>(source: &S, plan: &Plan<S::Entity>) -> Result<Self, DriverError> {
-        Ok(source.fetch::<(K, V)>(plan, TerminalDemand::Rows(ALL))?.into_iter().collect())
-    }
+/// Every other container is "all rows, collected".
+macro_rules! collect_all {
+    ($(impl[$($g:tt)*] $out:ty => $dest:ty;)+) => {$(
+        impl<$($g)*> Collect<$out> for $dest {
+            fn collect<S: DriverSource>(source: &S, plan: &Plan<S::Entity>) -> Result<Self, DriverError> {
+                Ok(source.fetch::<$out>(plan, TerminalDemand::Rows(ALL))?.into_iter().collect())
+            }
+        }
+    )+};
+}
+collect_all! {
+    impl[Out: FromRow] Out => VecDeque<Out>;
+    impl[Out: FromRow + Eq + Hash, H: BuildHasher + Default] Out => HashSet<Out, H>;
+    impl[Out: FromRow + Ord] Out => BTreeSet<Out>;
+    impl[K: ColumnType + Eq + Hash, V: ColumnType, H: BuildHasher + Default] (K, V) => HashMap<K, V, H>;
+    impl[K: ColumnType + Ord, V: ColumnType] (K, V) => BTreeMap<K, V>;
 }
 
 /// `let rows: Vec<_> = db.query(..).await?`. The future is ready on first poll and is

@@ -4,8 +4,8 @@ Language-integrated set queries for Rust.
 
 LinqR is a stateless, provider-neutral semantic layer for set queries. You describe a filter, an
 ordering, a window and a projection over a plain Rust struct; LinqR turns that into a typed,
-inspectable plan and runs it with the same meaning over an in-memory slice, a SQLite table or a
-collection of JSON documents.
+inspectable plan and runs it with the same meaning over a standard Rust collection, a SQLite
+table, a collection of JSON documents or a MongoDB collection.
 
 It is not an ORM. LinqR owns no entity lifecycle, tracks no changes, loads nothing lazily and
 issues no DDL. It reads sets and returns values.
@@ -20,6 +20,7 @@ published; depend on them by path or git.
 | `linqr` | every crate that declares or queries entities | `linqr-macros` only: pure Rust, no storage engine, no `serde` |
 | `linqr-sqlite` | persistence crates that talk to SQLite | `linqr`, `rusqlite` (bundled) |
 | `linqr-jsondoc` | persistence crates that hold JSON documents | `linqr`, `serde`, `serde_json` |
+| `linqr-mongodb` | persistence crates that talk to MongoDB | `linqr`, `mongodb` (BSON through `mongodb::bson`), `serde` |
 | `linqr-conformance` | a driver's `[dev-dependencies]` | `linqr`, `serde` |
 | `linqr-macros` | nowhere directly; `linqr` re-exports it | `syn`, `quote`, `proc-macro2` |
 
@@ -33,6 +34,7 @@ linqr = "0.1"
 linqr = "0.1"
 linqr-sqlite = "0.1"
 linqr-jsondoc = "0.1"
+linqr-mongodb = "0.1"
 
 # A driver crate certifies itself in its tests.
 [dev-dependencies]
@@ -49,7 +51,7 @@ use linqr::prelude::*;
 use linqr_jsondoc::{AsyncJsonDocDb, JsonDocStore};
 use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 // Enums compare in declaration order (Rust `Ord`) on every engine, not by stored name.
@@ -141,6 +143,40 @@ async fn main() -> Result<(), DriverError> {
     }
     assert_eq!(seen[1], Summary { id: 2, priority: Priority::Critical, weight: 16 });
 
+    // --- Standard collections ------------------------------------------------------------------
+    // A borrowed collection yields references into itself: no row is cloned.
+    let open_refs: Vec<&Ticket> = tickets.query(|t| t.open).order_by(|t| (t.points, SortDir::Desc)).into();
+    let cheapest: Option<&Ticket> = tickets.order_by(|t| t.points).into();
+    assert_eq!(open_refs.iter().map(|t| t.id).collect::<Vec<_>>(), [5, 2, 1, 4]);
+    assert_eq!(cheapest.map(|t| t.id), Some(3));
+
+    // Arrays, `VecDeque`, sets and maps are sources too; a map is queried through its values.
+    let by_id: HashMap<u64, Ticket> = tickets.iter().map(|t| (t.id, t.clone())).collect();
+    let critical: Vec<&Ticket> = by_id.query(|t| t.meta.priority == Priority::Critical).order_by(|t| t.id).into();
+    assert_eq!(critical.len(), 2);
+
+    // A detached plan is a value: `.apply(&plan)` runs it on any source.
+    let backlog: Plan<Ticket> =
+        Ticket::plan().query(|t| t.open).order_by(|t| ((t.meta.priority, SortDir::Desc), t.id)).take(3);
+    let from_vec: Vec<&Ticket> = tickets.apply(&backlog).into();
+    let from_map: Vec<&Ticket> = by_id.apply(&backlog).into();
+    assert_eq!(from_vec, from_map);
+
+    // More destinations, and a query used directly as an iterator.
+    let points: BTreeMap<u64, i64> = tickets.query(|t| !t.open).select(|t| (t.id, t.points)).into();
+    let queue: VecDeque<u64> = tickets.apply(&backlog).select(|t| t.id).into();
+    let total: i64 = tickets.query(|t| t.open).select(|t| t.points).into_iter().sum();
+    assert_eq!(points, BTreeMap::from([(3, 1)]));
+    assert_eq!(queue, [2, 5, 4]);
+    assert_eq!(total, 29);
+
+    // In-place filtering returns how many rows it removed. An owned source moves the surviving
+    // rows into the result, so neither needs `Clone`.
+    let mut working = tickets.clone();
+    assert_eq!(working.retain_query(|t| t.open), 1);
+    let large: Vec<Ticket> = working.into_source().query(|t| t.points >= 8).into();
+    assert_eq!(ids(&large), [2, 5]);
+
     // --- The same query on three engines -------------------------------------------------------
     let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&tickets)?));
     let docs = AsyncJsonDocDb::new(Arc::new(JsonDocStore::new(&tickets)?));
@@ -164,6 +200,8 @@ async fn main() -> Result<(), DriverError> {
     assert_eq!(in_memory, from_sqlite);
     assert_eq!(in_memory, from_docs);
     assert_eq!(sqlite.query(|t| t.open).count().await?, 4);
+    let backlog_in_sqlite: Vec<Ticket> = sqlite.apply(&backlog).await?;
+    assert_eq!(ids(&backlog_in_sqlite), [2, 5, 4]);
     assert!(docs.query(q!(|t| t.meta.priority == Priority::Low)).exists().await?);
 
     // --- Row-level scoping ---------------------------------------------------------------------
@@ -175,6 +213,38 @@ async fn main() -> Result<(), DriverError> {
     assert_eq!(ids(&widened), [1, 2, 3, 4]);
     assert_eq!(ids(&first_two), [2, 1]);
     assert_eq!(docs.scoped(|t| t.tenant_id == 99).query(|_| true).count().await?, 1);
+    Ok(())
+}
+```
+
+### MongoDB
+
+The same calls on a MongoDB collection. This block is compiled by the test run but not executed;
+`crates/linqr-mongodb/tests/live.rs` runs the provider against a server.
+
+```rust,no_run
+use linqr::prelude::*;
+use linqr_mongodb::MongoCollection;
+use mongodb::bson::Document;
+use serde::{Deserialize, Serialize};
+
+#[derive(Queryable, Serialize, Deserialize, Clone, Debug)]
+struct Ticket { id: u64, tenant_id: u64, title: String, open: bool, points: i64, assignee: Option<String> }
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), DriverError> {
+    let client = mongodb::sync::Client::with_uri_str("mongodb://127.0.0.1:27017").expect("a valid URI");
+    let tickets = MongoCollection::<Ticket>::new(client.database("app").collection::<Document>("tickets"));
+
+    // The scope becomes the pipeline's first `$match`; the caller's stages follow in order.
+    let tenant = tickets.scoped(|t| t.tenant_id == 42);
+    let urgent: Vec<Ticket> = tenant
+        .query(|t| t.open && t.assignee != Some("bot") && t.title.starts_with("fix"))
+        .order_by(|t| ((t.points, SortDir::Desc), t.id))
+        .take(10)
+        .await?;
+    let open = tenant.query(|t| t.open).count().await?;
+    println!("{} of {open} open tickets are urgent", urgent.len());
     Ok(())
 }
 ```
@@ -193,9 +263,22 @@ async fn main() -> Result<(), DriverError> {
   Sort tuples hold up to three keys; a key is a column or `(column, SortDir)`.
 - **Stages are ordered.** `take(2).query(f)` and `query(f).take(2)` are different queries, and
   every engine honors the difference.
-- **Destinations.** `Vec<T>`, `Option<T>`, `HashMap<K, V>` and `for` loops are chosen by type;
-  `.count()` and `.exists()` are explicit. Slices answer immediately (`.into()`), provider handles
-  are awaited, and `JsonDocStore` can also be queried synchronously (`.to_vec()?`, `.first()?`).
+- **Sources.** `&[T]`, `&Vec<T>`, `&[T; N]`, `&VecDeque<T>`, `&HashSet<T>`, `&BTreeSet<T>`, the
+  values of `&HashMap<K, T>` and `&BTreeMap<K, T>`, owned `Vec<T>` / `VecDeque<T>` through
+  `.into_source()`, and provider handles. Hash-based collections have no order of their own, so
+  a window over one needs an `order_by` that ends in the unique key to select the same rows
+  every time; `Plan::has_nondeterministic_window` reports the case.
+- **Destinations.** `Vec`, `VecDeque`, `Option`, `HashSet`, `BTreeSet`, `HashMap`, `BTreeMap`
+  and `for` loops are chosen by type; `.count()` and `.exists()` are explicit. In-memory sources
+  answer immediately (`.into()`), provider handles are awaited, and `JsonDocStore` can also be
+  queried synchronously (`.to_vec()?`, `.first()?`).
+- **Borrowing.** A query over a borrowed collection that has no projection can be collected as
+  `Vec<&T>`, `VecDeque<&T>`, `Option<&T>`, `HashSet<&T>` or `BTreeSet<&T>` without cloning a row.
+  Asking for owned rows clones each surviving row once; an owned source moves them.
+- **Plans are values.** `Entity::plan()` builds a detached `Plan<T>`; `.apply(&plan)` runs it on a
+  collection or a provider handle, or appends it to a query that already has stages.
+- **In-place filtering.** `retain_query` on `Vec`, `VecDeque` and `HashSet` keeps the rows a
+  predicate accepts and returns the number removed.
 - **Projections.** One value, a tuple of up to six, or a `#[derive(Projection)]` struct.
 - **Scoping.** `db.scoped(|p| ..)` returns a handle whose filter runs ahead of stage 0.
 
@@ -203,7 +286,7 @@ async fn main() -> Result<(), DriverError> {
 
 | | Unadorned closure | `q!` |
 | --- | --- | --- |
-| How it is captured | run once per branch combination of the entity's `bool`/enum fields, plus replays for data-dependent branches | rewritten at compile time, run once |
+| How it is captured | run once per branch combination of the entity's `bool`/enum fields, plus replays for data-dependent branches; sort keys and projections that turn out not to branch skip the decision diagram | rewritten at compile time, run once |
 | Control flow | any pure Rust | `&&` `||` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals, `let`, calls to helper functions |
 | Literal in one branch of a computed value | needs `.into()` (both branches must have one Rust type) | as written |
 | Closure body side effects | observed many times; a value that changes between runs panics | observed once; captured expressions are evaluated eagerly |
@@ -215,7 +298,12 @@ async fn main() -> Result<(), DriverError> {
 cargo test --workspace                                            # everything, including this README
 PROPTEST_CASES=20000 cargo test -p linqr-integration --test algebra proptest
 cargo bench -p linqr-integration                                  # capture and end-to-end timings
+cargo test -p linqr-mongodb --test live -- --include-ignored      # fails without a MongoDB server
 ```
+
+The MongoDB tests that need a server look for one at `LINQR_TEST_MONGODB_URI`, then at
+`127.0.0.1:27017`. Without one they print `SKIPPED` and pass; the last command above fails
+instead. The results below were produced with a local `mongod` 9.0.2.
 
 | What | Where | Result |
 | --- | --- | --- |
@@ -223,14 +311,18 @@ cargo bench -p linqr-integration                                  # capture and 
 | Compile-fail probes with recorded diagnostics | `crates/linqr/tests/ui`, `crates/linqr-sqlite/tests/ui` | 11 + 1 probes |
 | Conformance kit self-check | `crates/linqr-conformance/tests/kit.rs` | 2 pass |
 | SQLite: scoping, cache isolation, domain guards, certification | `crates/linqr-sqlite/tests/provider.rs` | 5 pass |
+| Collections: sources, destinations, clone counts, plan reuse, node types | `crates/linqr/tests/collections.rs` | 10 pass |
 | Documents: certification | `crates/linqr-jsondoc/tests/conformance.rs` | 1 pass |
+| MongoDB: emitted pipelines, value-free cache, bind-time guards | `crates/linqr-mongodb/tests/compiler.rs` | 12 pass, no server needed |
+| MongoDB: certification, scoping, raw server behaviours, arithmetic limits | `crates/linqr-mongodb/tests/live.rs` | 5 pass against `mongod` 9.0.2 |
 | Cross-provider behavior | `integration/tests` | 27 pass |
-| Six-way property equivalence, two entities | `integration/tests/algebra.rs` | 20,000 cases each pass |
+| Property equivalence across engines, two entities | `integration/tests/algebra.rs` | 20,000 cases each pass |
 
 The property tests build every generated pipeline with both frontends and require one answer from
 six executions: the stage-by-stage reference evaluator (closure plan and `q!` plan), the fused
 template evaluator, SQLite (both plans) and the document provider (both plans), plus count and
-existence on both providers. For the nested entity every sort ends in the unique key, so results
+existence on both providers. When a MongoDB server is reachable it is a further oracle: both
+plans, count and existence. For the nested entity every sort ends in the unique key, so results
 are compared as exact sequences.
 
 ### Conformance matrix
@@ -238,21 +330,21 @@ are compared as exact sequences.
 `certify` runs the suite against a driver, then against five deliberately broken drivers wrapped
 around it, and requires each to be caught.
 
-| Capability | Mandatory | `linqr-sqlite` | `linqr-jsondoc` |
-| --- | --- | --- | --- |
-| `BasicFilter` | yes | verified | verified |
-| `NullableTwoValuedEq` | yes | verified | verified |
-| `TotalOrderSort` | yes | verified | verified |
-| `WindowTakeOffset` | yes | verified | verified |
-| `WindowedCount` | yes | verified | verified |
-| `WindowedExists` | yes | verified | verified |
-| `MultiBlockStageBarrier` | | verified | verified |
-| `Utf8ByteLen` | | verified | verified |
-| `UnicodeCharCount` | | verified | verified |
-| `EmbeddedNulDomainGuard` | | verified by rejecting the value | verified by executing it |
-| `EnumDeclarationOrderSort` | | verified | verified |
-| `EnumOrderedComparison` | | verified | verified |
-| `NestedValuePath` | | verified | verified |
+| Capability | Mandatory | `linqr-sqlite` | `linqr-jsondoc` | `linqr-mongodb` (live) |
+| --- | --- | --- | --- | --- |
+| `BasicFilter` | yes | verified | verified | verified |
+| `NullableTwoValuedEq` | yes | verified | verified | verified |
+| `TotalOrderSort` | yes | verified | verified | verified |
+| `WindowTakeOffset` | yes | verified | verified | verified |
+| `WindowedCount` | yes | verified | verified | verified |
+| `WindowedExists` | yes | verified | verified | verified |
+| `MultiBlockStageBarrier` |  | verified | verified | verified |
+| `Utf8ByteLen` |  | verified | verified | verified |
+| `UnicodeCharCount` |  | verified | verified | verified |
+| `EmbeddedNulDomainGuard` |  | verified by rejecting the value | verified by executing it | verified by executing it |
+| `EnumDeclarationOrderSort` |  | verified | verified | verified |
+| `EnumOrderedComparison` |  | verified | verified | verified |
+| `NestedValuePath` |  | verified | verified | verified |
 
 ### Measured cost of capture
 
@@ -261,30 +353,37 @@ full table. Times are per call and are the spread of three runs; expect about 20
 
 | Building a plan | Unadorned closure | `q!` |
 | --- | --- | --- |
-| filter, 1 comparison | 9 µs | 0.27 µs |
-| filter, 2 bools + 3 comparisons | 12 µs | 2.5 µs |
-| filter, or-heavy, 4 comparisons | 41–52 µs | 2.7 µs |
-| `order_by`, 3 keys | 8–10 µs | 0.3 µs |
-| `select`, `match` with guard | 12–17 µs | 2 µs |
+| filter, 1 comparison | 6–7 µs | 0.3 µs |
+| filter, 2 bools + 3 comparisons | 8–10 µs | 1.8–2.4 µs |
+| filter, or-heavy, 4 comparisons | 31–40 µs | 1.8–2.6 µs |
+| `order_by`, 3 column keys | 1.05–1.4 µs | 0.2–0.3 µs |
+| `order_by`, enum + bool + id | 5.5–7 µs | 0.2–0.3 µs |
+| `select`, `match` with guard | 8–11 µs | 1.4–1.9 µs |
 
 | End to end: build, lower, cached artifact, execute `count` over 200 rows | Unadorned closure | `q!` |
 | --- | --- | --- |
-| SQLite, in memory | 26 µs | 17–20 µs |
-| Document provider | 46 µs | 35 µs |
+| SQLite, in memory | 18–27 µs | 13–19 µs |
+| Document provider | 34–54 µs | 32–47 µs |
+
+MongoDB is not in the benchmark: a round trip to a server dominates everything above.
 
 Capture is microseconds either way. Compiled artifacts are cached by plan shape, so a repeated
 query pays for capture, lowering and execution only.
 
 ## Limits
 
-- Providers: in-memory slices, SQLite (in-memory databases in the tests) and an in-process JSON
-  document engine. The document pipeline is MongoDB-style but has not been run against MongoDB.
+- Providers: standard collections, SQLite (in-memory databases in the tests), an in-process JSON
+  document engine, and MongoDB (one standalone `mongod` 9.0.2 in the tests).
+- The MongoDB handles block the calling thread for each round trip, and the server does not
+  report 64-bit integer overflow; see the [roadmap](docs/ROADMAP.md).
+- `Queryable` requires `Clone`, so every entity is cloneable even where no query clones it.
 - One table or collection per entity. No joins, grouping or aggregates other than count and
   existence.
 - One level of nested value struct; no `Option<Nested>`, nested collections or nested keys.
 - Enums are stored as their variant name; ordering them in SQL uses a `CASE` rank expression.
-- The document provider takes its document shape from `serde` and its paths from Rust field
-  names; a `serde(rename)` on an entity makes the two disagree and nothing detects it.
+- The document and MongoDB providers take their document shape from `serde` and their paths
+  from Rust field names; a `serde(rename)` on an entity makes the two disagree and nothing
+  detects it.
 
 ## Documentation
 

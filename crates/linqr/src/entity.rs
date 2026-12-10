@@ -35,6 +35,21 @@ pub struct ColumnDef {
     pub variants: Option<&'static [&'static str]>,
 }
 
+impl ColumnDef {
+    /// The column's static type, as expression nodes carry it.
+    pub fn value_type(&self) -> crate::ir::ValueType {
+        use crate::ir::{EnumMeta, ValueKind, ValueType};
+        let kind = match self.ty {
+            ColType::U64 => ValueKind::U64,
+            ColType::I64 => ValueKind::I64,
+            ColType::Bool => ValueKind::Bool,
+            ColType::Text => ValueKind::Str,
+            ColType::Sym => ValueKind::Enum(EnumMeta { variants: self.variants.unwrap_or(&[]) }),
+        };
+        ValueType::of(kind, self.nullable)
+    }
+}
+
 /// Value-free description of an entity: table, leaf columns in `FieldId` order, and the unique key.
 #[derive(Debug)]
 pub struct Schema {
@@ -95,7 +110,7 @@ impl SymVal {
 }
 
 /// A Rust type that can be a column.
-pub trait ColumnType: Sized {
+pub trait ColumnType: Sized + 'static {
     const COL: ColType;
     const NULLABLE: bool = false;
     const VARIANTS: Option<&'static [&'static str]> = None;
@@ -192,7 +207,7 @@ pub trait QueryableEnum: Copy + Eq + 'static {
 
 /// A value a query can yield per row: an entity, one column value, a tuple of up to six column
 /// values, or a `#[derive(Projection)]` struct. Decoded from the row's scalars, left to right.
-pub trait FromRow: Sized {
+pub trait FromRow: Sized + 'static {
     const WIDTH: usize;
     fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self;
     /// `Some(clone)` when `row` already is a `Self` (an un-projected query over the entity), so

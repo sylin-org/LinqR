@@ -1,0 +1,16 @@
+[package]
+name = "linqr-mongodb"
+description = "MongoDB aggregation-pipeline provider for linqr."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+linqr.workspace = true
+mongodb.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+linqr-conformance.workspace = true

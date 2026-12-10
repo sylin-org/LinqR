@@ -65,8 +65,10 @@ decided once: enum order, string length, value ranges, nested data and row autho
 - Scoping: `sealed_row_scope_defeats_or_broadening_and_take_slot_leakage` in
   `crates/linqr-sqlite/tests/provider.rs` shows that `.or(|_| true)` stays inside the tenant and
   that `take(2)` selects among the tenant's rows, not the table's.
-- Cost: the template is untyped. Enum ranking and nullability are re-derived by each compiler
-  from the subtree (`PhysicalTemplate::sym_variants`). See the roadmap, item 1.
+- Node types (kind, nullability, enum variant table) are carried on every node; see
+  [ADR 0007](0007-typed-ir-native-collections-and-mongodb-lowering.md).
 - Cost: the SQL rank expression may prevent use of an index on an enum column. Not measured.
 - Gap: checked integer arithmetic is defined by the reference evaluators and implemented by the
   document provider. SQLite's behavior at overflow and division by zero is not yet verified.
+  MongoDB raises an error on division by zero and continues in floating point on overflow
+  (`arithmetic_at_the_limits_is_an_error_or_a_recorded_gap`).

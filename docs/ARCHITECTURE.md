@@ -23,6 +23,7 @@ template between them are plain values.
 | `crates/linqr-conformance` | `linqr-conformance` | capability cases, comparison by order state, mutant drivers, `certify`, fixture entities |
 | `crates/linqr-sqlite` | `linqr-sqlite` | `SqliteCompiler`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb` |
 | `crates/linqr-jsondoc` | `linqr-jsondoc` | `JsonDocCompiler`, pipeline interpreter, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb` |
+| `crates/linqr-mongodb` | `linqr-mongodb` | `MongoCompiler`, `MongoArtifact`, `MongoCollection`, `ScopedMongoCollection`, server discovery for the live suites |
 | `integration` | `linqr-integration` | cross-provider tests, property tests, benchmarks, the README doctest |
 
 `linqr` depends on `linqr-macros` and nothing else. Providers depend on `linqr` and their engine.
@@ -84,6 +85,12 @@ handle that records operations into the plan arena.
 3. The outcomes form a multi-valued decision diagram: `Binary` nodes for comparisons, `Multi`
    nodes for enum fields. The reducer turns it into one canonical expression. For sort keys and
    projections each slot is reduced separately, and a computed value becomes a `CaseWhen`.
+4. Sort keys and projections take a shortcut when they do not branch. The closure is still run
+   for every static state, because a branch on a native `bool` leaves no trace in the result
+   (`|p| if p.featured { p.price } else { p.id }` returns a column handle either way). If every
+   run makes no comparison and returns the same column expressions, those are the answer and no
+   decision diagram is built. A run costs a proxy build and a call: column handles come from a
+   per-arena table indexed by field, and each run's result is compared in place.
 
 Safeguards: a captured value that differs between two runs of the same path panics
 (`Nondeterministic inline closure drift detected`); decisions are capped per probe (64) and in
@@ -102,7 +109,9 @@ parameter type, so the result can be bound to a `let` and reused.
 
 A plan is an expression arena, an ordered list of stages and an optional projection.
 
-- `PlanArena` interns `ExprNode`s (hash-consed, `u16` ids). `And` / `Or` operands are flattened,
+- `PlanArena` interns `ExprNode`s (hash-consed, `u16` ids) and stores each as a `TypedNode`
+  whose `ValueType` (kind and nullability; for an enum, its variant table) is computed once, when
+  the node is interned, from the schema, the parameter kinds and the operand types. `And` / `Or` operands are flattened,
   deduplicated and sorted by structural comparison of interned nodes, without allocating keys.
   Commuted conjunctions, De Morgan forms and mirrored comparisons intern to the same node.
 - Values never appear in nodes. A captured value becomes `ExprNode::Param(ParamId)`; equal values
@@ -141,9 +150,22 @@ that includes the unique key). The classification decides how results are compar
 
 `linqr` contains two independent in-memory evaluators:
 
-- `eval_unfused_rows` applies the logical stages one at a time. It defines the meaning and is
-  what slice sources execute.
+- `eval_unfused_rows` applies the logical stages one at a time. It defines the meaning.
+  `eval_unfused_items` is the same interpreter over items that are or borrow the entity (`&T` or
+  `T`): rows are filtered, sorted and windowed by move and none is cloned. In-memory sources
+  execute it.
 - `eval_fused_rows` interprets a `PhysicalTemplate`. Agreement between the two checks the fuser.
+
+### In-memory sources
+
+`linqr::collections` implements `MemSource` for borrowed collections (`Item = &T`) and for
+`Owned<Vec<T>>` / `Owned<VecDeque<T>>` (`Item = T`, built with `.into_source()`). Each source
+declares the `OrderState` of its iteration order: `TotalOrder` for sequences and ordered
+collections, `UnorderedBag` for hash-based ones. A query over a `MemSource` is an iterator
+(`MemIter`): stages run when it is created, and each item is projected, moved or cloned when it
+is requested. Borrowed destinations (`Vec<&T>` and the like) exist only for `Item = &T` and an
+un-projected query, which is how the type system keeps a projection from being collected as
+references. `retain_query` evaluates the filter stages of a one-stage plan per element.
 
 ## 6. Drivers
 
@@ -170,8 +192,9 @@ trait DriverSource: LinqSource {
 
 The handle lowers the plan itself. A scoped handle passes its private scope to
 `lower_to_physical`; the scope is never handed to `linqr` or to the caller. `linqr` supplies the
-rest for any `DriverSource`: awaiting a query into `Vec`, `Option` or `HashMap` (`Collect`), and
-the blocking `.to_vec()` / `.first()`.
+rest for any `DriverSource`: awaiting a query into `Vec`, `VecDeque`, `Option`, `HashSet`,
+`BTreeSet`, `HashMap` or `BTreeMap` (`Collect`), the blocking `.to_vec()` / `.first()`, and
+`.apply(&plan)`.
 
 ### `linqr-sqlite`
 
@@ -190,11 +213,52 @@ MongoDB style. Blocks map to stages one to one. A separate interpreter runs the 
 `serde_json::Value` documents; it shares no evaluation code with `linqr`. Entity rows are
 hydrated with `serde::Deserialize`, projected rows are decoded value by value.
 
-### What the template does not carry
+### `linqr-mongodb`
 
-The node list is untyped. A driver that needs to know whether an expression is an enum (to rank
-it) or nullable asks `PhysicalTemplate::sym_variants`, which walks the subtree. A typed node list
-is the first item of the [roadmap](ROADMAP.md).
+`MongoCompiler` renders an aggregation pipeline as a tree of BSON values with parameter slots
+(`Tpl`); `MongoArtifact::bind` fills the slots. The rules, each pinned against a real server by
+`the_server_behaviours_the_lowering_is_built_around` in `crates/linqr-mongodb/tests/live.rs`:
+
+- **Predicates.** A comparison of a column with a parameter becomes a query operator
+  (`{price: {$gte: p}}`), which compares within one BSON type and so is already two-valued.
+  `!=` is `$nin: [p, null]`, because `$ne` alone matches null. Nullable equality is `$eq` / `$ne`,
+  which treat null and a missing field as the same "no value". Everything else (arithmetic,
+  `trim`, lengths, column-to-column comparison, `CaseWhen`, ordered enum comparison) goes through
+  `$expr`, where null sorts below every number: there each nullable operand is first guarded with
+  `{$gt: [x, null]}`, using the operand's node type.
+- **Literals.** Inside `$expr` a string that starts with `$` is a field path, and in `$project` a
+  bare `true` means "include". Parameters and constants are wrapped in `$literal`.
+- **Sorting.** `$sort` accepts field paths only. A plain non-enum column is sorted directly. An
+  enum key (ranked with `$indexOfArray` over the variant table from the node type) or a computed
+  key is written to `__linqr_s<n>` with `$addFields`, sorted, and removed with `$unset`.
+- **Order.** `$sort` is not stable. Every sort ends with the keys of the order already
+  established and then `_id`; a window over a stream nothing has sorted sorts by `_id` first.
+  Source order is therefore ascending `_id`. `MongoCollection::insert_ordered` numbers `_id` in
+  insertion order.
+- **Stages.** Blocks become `$match`, `$sort`, `$skip`, `$limit` in sequence, with no
+  sub-pipelines. `$limit` rejects zero, so an empty window is a `$match` nothing passes. `Count`
+  appends `$count` (no output document means zero); `Exists` appends `$limit: 1` and a projection
+  of `_id`.
+- **Text.** `starts_with` binds its parameter as an anchored, escaped regular expression. A BSON
+  regular expression is a C string, so a prefix with an embedded NUL is refused with
+  `DataDomainError::EmbeddedNul`; an ordinary string value with a NUL is sent and compared
+  exactly. `$strLenBytes` and `$strLenCP` raise an error on null and are wrapped in `$cond`.
+- **Integers.** BSON has no unsigned 64-bit integer: a `u64` above `i64::MAX` is refused at bind
+  and at `to_document`. Division is `(a - a mod b) / b` converted with `$toLong`, because
+  `$divide` yields a double.
+
+`MongoCollection<T>` wraps the driver's synchronous collection and runs each command on a scoped
+helper thread, so a query can be awaited inside an async runtime; the calling thread blocks until
+the server answers. `scoped` returns a `ScopedMongoCollection<T>` whose private scope is the
+pipeline's first `$match`. Rows are hydrated with `serde::Deserialize`; projected rows are
+decoded value by value.
+
+### What the template carries for drivers
+
+Every node is a `TypedNode { ty: ValueType, op: ExprNode }`. A driver reads
+`PhysicalTemplate::ty(id)` to learn in constant time whether an expression is nullable and, for
+an enum, its variant table in declaration order (`EnumMeta`, with `rank(name)`). All three
+compilers rank enum sort keys and ordered enum comparisons from it; none inspects a subtree.
 
 ## 7. Conformance
 
@@ -210,5 +274,6 @@ a seed, a template and parameters) through one case per capability and compares 
   real driver to pass and every mutant to fail on the capabilities it sabotages.
 
 The property tests in `integration/tests/algebra.rs` generate random pipelines over two entities
-and require agreement of six executions per pipeline. See
+and require agreement of six executions per pipeline, and of a live MongoDB server as well when
+one is reachable (`LINQR_TEST_MONGODB_URI`, or a listener on `127.0.0.1:27017`). See
 [ADR 0006](adr/0006-non-vacuous-tck-and-multi-oracle-verification.md).

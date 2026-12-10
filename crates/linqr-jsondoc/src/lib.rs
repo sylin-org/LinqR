@@ -101,7 +101,7 @@ impl JsonDocCompiler {
     /// An enum-typed expression as its declaration rank, wherever order matters.
     fn ranked(tpl: &PhysicalTemplate, id: ExprId) -> DocExpr {
         let inner = Self::expr(tpl, id);
-        match tpl.sym_variants(id) {
+        match tpl.ty(id).enum_meta().map(|m| m.variants) {
             Some(variants) => DocExpr::Rank(Box::new(inner), variants),
             None => inner,
         }

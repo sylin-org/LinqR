@@ -196,22 +196,16 @@ mutant!(
     /// schema whose variant tables are sorted alphabetically, which is exactly what a provider
     /// does when it sorts the text column (or the JSON string) directly.
     LexicalEnumSortDriver, "Mutant::LexicalEnumSortDriver", |tpl| {
+        // Node types carry the variant tables drivers rank by; sorting them by name is what a
+        // provider does when it orders the stored text directly.
         let mut t = tpl.clone();
-        let columns = tpl
-            .schema
-            .columns
-            .iter()
-            .map(|c| {
-                let mut c = c.clone();
-                if let Some(v) = c.variants {
-                    let mut sorted = v.to_vec();
-                    sorted.sort_unstable();
-                    c.variants = Some(Box::leak(sorted.into_boxed_slice())); // test-only driver
-                }
-                c
-            })
-            .collect();
-        t.schema = Box::leak(Box::new(Schema { table: tpl.schema.table, columns, key: tpl.schema.key }));
+        for node in &mut t.nodes {
+            if let ValueKind::Enum(meta) = node.ty.kind {
+                let mut sorted = meta.variants.to_vec();
+                sorted.sort_unstable();
+                node.ty.kind = ValueKind::Enum(EnumMeta { variants: Box::leak(sorted.into_boxed_slice()) }); // test-only driver
+            }
+        }
         t
     }
 );

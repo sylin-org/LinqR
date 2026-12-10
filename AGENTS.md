@@ -42,8 +42,8 @@ Rules for contributors and coding agents. Read [README.md](README.md) and
 - Enums order by declaration position, never by stored name.
 - `len()` is UTF-8 bytes; `chars().count()` is Unicode scalar values.
 - Integer arithmetic is checked in the reference evaluators and the document provider: overflow
-  and division by zero are errors. SQLite arithmetic is not yet verified at those limits (see the
-  roadmap); do not claim parity there.
+  and division by zero are errors. SQLite arithmetic is not yet verified at those limits, and
+  MongoDB does not report overflow (see the roadmap); do not claim parity there.
 - A value an engine cannot represent is a `DataDomainError`, never a truncated or coerced value.
 
 ## Working rules
@@ -67,7 +67,12 @@ Rules for contributors and coding agents. Read [README.md](README.md) and
 cargo test --workspace
 PROPTEST_CASES=20000 cargo test -p linqr-integration --test algebra proptest
 cargo build --workspace --all-targets      # zero warnings
+cargo test -p linqr-mongodb --test live -- --include-ignored   # fails without a MongoDB server
 ```
+
+The live MongoDB tests look for a server at `LINQR_TEST_MONGODB_URI`, then at `127.0.0.1:27017`.
+Without one they print `SKIPPED` and pass, so a plain `cargo test --workspace` is not evidence
+about MongoDB; the last command above is.
 
 Keep `integration/tests/algebra.proptest-regressions` under version control and never edit it by
 hand. After an intentional diagnostic change, re-record with `TRYBUILD=overwrite` and read the
