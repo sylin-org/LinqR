@@ -1,0 +1,14 @@
+[package]
+name = "linqr-q-macro"
+version = "0.0.0"
+edition = "2021"
+description = "Spike: explicit q! predicate capture for the LinqR foundation plan"
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+quote = "1"
+proc-macro2 = "1"

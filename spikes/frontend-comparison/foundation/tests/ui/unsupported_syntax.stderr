@@ -1,0 +1,5 @@
+error: q!: this expression form is not supported in a query predicate
+ --> tests/ui/unsupported_syntax.rs:4:43
+  |
+4 |     let _ = Product::plan().filter(q!(|p| if p.available { p.price > 5 } else { false }));
+  |                                           ^^
