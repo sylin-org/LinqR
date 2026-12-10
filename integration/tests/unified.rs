@@ -6,10 +6,7 @@
 //!   4. `#[derive(Queryable)]` + `#[derive(Queryable)]`: a second entity with no hand-written
 //!      proxy, field table or row mapping, queried through both frontends.
 
-use linqr::ir::{
-    eval_fused_rows, eval_unfused_rows, lower_to_physical, PhysicalOrdering, ProjectionShape, TerminalDemand,
-};
-use linqr::driver::*;
+use linqr_storage::*;
 use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_sqlite::*;
@@ -295,7 +292,6 @@ enum Priority {
 }
 
 #[derive(Queryable, Clone, Debug, PartialEq)]
-#[linqr(table = "support_tickets")]
 struct Ticket {
     #[linqr(key)]
     number: u64,
@@ -438,14 +434,14 @@ async fn second_entity_through_both_frontends() -> anyhow::Result<()> {
 #[test]
 fn derive_emits_schema_and_caps_static_states() {
     let schema = Ticket::schema();
-    assert_eq!(schema.table, "support_tickets");
-    assert_eq!(schema.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec![
+    assert_eq!(schema.entity, "Ticket");
+    assert_eq!(schema.columns.iter().map(|c| c.path.join(".")).collect::<Vec<_>>(), vec![
         "number", "title", "status", "priority", "escalated", "points", "assignee", "due_in_days"
     ]);
     assert_eq!(schema.key, Some(Ticket::F_NUMBER));
     assert!(schema.columns[6].nullable && !schema.columns[0].nullable);
     // status (3) x priority (2) x escalated (2) native states; the derive asserts <= 64 at compile time.
     assert_eq!(Ticket::static_dims().iter().map(|d| d.states()).product::<usize>(), 12);
-    assert_eq!(Product::schema().table, "products");
+    assert_eq!(linqr_sqlite::table_name(Product::schema()), "products");
     assert_eq!(Product::static_dims().len(), 3, "adult_only is #[linqr(val)]");
 }

@@ -59,7 +59,7 @@ decided once: enum order, string length, value ranges, nested data and row autho
 - Enum order: `enum_order_is_rust_declaration_order_on_every_engine`; conformance capabilities
   `EnumDeclarationOrderSort` and `EnumOrderedComparison`; `LexicalEnumSortDriver` fails exactly
   those two on both providers.
-- String lengths and the NUL guard: `Utf8ByteLen`, `UnicodeCharCount`, `EmbeddedNulDomainGuard`
+- String lengths and the NUL guard: `Utf8ByteLen`, `UnicodeCharCount`, `NulInText`
   (SQLite verifies by refusing, documents by executing).
 - Nested mapping: `nested_struct_is_flat_in_sqlite_and_nested_in_documents`; `NestedValuePath`.
 - Scoping: `sealed_row_scope_defeats_or_broadening_and_take_slot_leakage` in

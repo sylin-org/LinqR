@@ -1,8 +1,8 @@
-warning: unused import: `linqr_conformance::fixture::*`
+warning: unused import: `linqr_fixture::*`
  --> tests/ui/too_many_native_fields.rs:2:5
   |
-2 | use linqr_conformance::fixture::*;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+2 | use linqr_fixture::*;
+  |     ^^^^^^^^^^^^^^^^
   |
   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
 

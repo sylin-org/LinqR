@@ -14,7 +14,7 @@
 //! unless the destination container requires it.
 //!
 //! Nothing runs until a result is asked for, and grouping then reads its whole input, like a
-//! sort. Grouping is implemented for in-memory sources only; a provider handle has no `group_by`.
+//! sort. Grouping is implemented for in-memory sources only.
 
 use crate::collections::{run, MemSource};
 use crate::entity::{ColumnType, FromRow, Queryable};

@@ -13,29 +13,37 @@ issues no DDL. It reads sets and returns values.
 Status: `0.1.0`, the executable semantic foundation. The API is unstable and the crates are not
 published; depend on them by path or git.
 
-## Core and adapters
+## Core, storage and adapters
 
-The repository has two tiers.
+The repository has three tiers, each depending only on the ones before it.
 
-**Core** (`core/`) is LinqR: declaring entities, both query frontends, plans, in-memory execution
-over standard collections, the driver contract, and the conformance kit that defines when a
-driver is correct. It is pure Rust with no storage engine behind it.
+**Core** (`core/`) is LinqR, and it is only about intent: declaring entities, both query
+frontends, the plan, what a plan means, and running it over standard Rust collections. It knows
+nothing about storage. A crate that never touches a database uses all of it.
 
 | Crate | Use it in | Depends on |
 | --- | --- | --- |
 | `linqr` | every crate that declares or queries entities | `linqr-macros` only |
-| `linqr-conformance` | a driver's `[dev-dependencies]` | `linqr` |
 | `linqr-macros` | nowhere directly; `linqr` re-exports it | `syn`, `quote`, `proc-macro2` |
+| `linqr-fixture` | the workspace's own tests | `linqr` |
 
-**Adapters** (`adapters/`) connect the core to an engine. They are an addition to the project,
-not the project: each is written against the public driver contract only, the same contract a
-third party would use, and each exists to exercise and refine the core as much as to be used.
+**Storage** (`storage/`) translates intent for engines. Everything that exists because a plan is
+to be run somewhere else is here, and nothing here names a particular engine.
+
+| Crate | What it is | Depends on |
+| --- | --- | --- |
+| `linqr-storage` | lowering a plan to a physical template, the adapter contract, the one error type | `linqr` |
+| `linqr-conformance` | the kit that decides whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
+| `linqr-relational` | what relational adapters share: table and column naming, `#[relational(..)]` | `linqr` |
+
+**Adapters** (`adapters/`) connect one engine each. An adapter decides everything about its
+engine: how values are stored and read back, what it refuses, and why.
 
 | Crate | Engine | Depends on | Standing |
 | --- | --- | --- | --- |
-| `linqr-sqlite` | SQLite | `linqr`, `rusqlite` (bundled) | certified; in-memory databases in the tests |
-| `linqr-mongodb` | MongoDB | `linqr`, `mongodb` (BSON through `mongodb::bson`) | certified against one standalone `mongod` 9.0.2 |
-| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr`, `serde_json` | certified; a second reference engine for tests, not a store to deploy |
+| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified; in-memory databases in the tests |
+| `linqr-mongodb` | MongoDB | `linqr-storage`, `mongodb` (BSON through `mongodb::bson`) | certified against one standalone `mongod` 9.0.2 |
+| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `serde_json` | certified; a second reference engine for tests, not a store to deploy |
 
 ```toml
 # A domain crate: entities, query specifications, in-memory execution. Core only.
@@ -48,7 +56,9 @@ linqr = "0.1"
 linqr-sqlite = "0.1"
 linqr-mongodb = "0.1"
 
-# A driver crate certifies itself in its tests.
+# An adapter crate builds on the storage layer and certifies itself in its tests.
+[dependencies]
+linqr-storage = "0.1"
 [dev-dependencies]
 linqr-conformance = "0.1"
 ```
@@ -56,7 +66,7 @@ linqr-conformance = "0.1"
 ## Declaring entities
 
 One derive, on structs and on unit enums alike. Nothing else is required: no `Clone`, no
-`serde`, no attribute for the table name or for a nested struct.
+`serde`, no attribute for a nested struct, and nothing about storage.
 
 ```rust
 use linqr::prelude::*;
@@ -70,19 +80,44 @@ struct Audit { updated_at: i64, priority: Priority, reviewer: Option<String> }
 #[derive(Queryable)]
 struct Ticket { id: u64, tenant_id: u64, title: String, open: bool, points: i64, meta: Audit }
 
-assert_eq!(Ticket::TABLE, "tickets");
+assert_eq!(Ticket::schema().entity, "Ticket");
 assert_eq!(Ticket::schema().columns.len(), 8); // `meta` contributes its three columns
 ```
 
 - A field is a column when its type is one of the column types below, or `Option` of one.
-- The table or collection is the type name in snake case, plural (`WorkItem` is `work_items`).
 - A field named `id` is the unique key.
 - A field whose type derives `Queryable` is one column if it is an enum, and a nested value whose
   columns are inlined if it is a struct: `meta_priority` in SQLite, `{"meta": {"priority": ..}}`
   in documents.
-- Enums are stored as their variant name and compare in declaration order on every engine.
+- Enums compare in declaration order on every engine.
 
-Three overrides exist for the cases the defaults do not cover: `#[linqr(table = "people")]`,
+An entity says nothing about where it is stored. Table, collection and column names are chosen
+by the adapter. Relational adapters use the type name in snake case, plural (`WorkItem` is
+`work_items`) and a nested field's path joined with `_`; the MongoDB adapter is given its
+collection when it connects.
+
+Where a name has to be written beside the type, the attribute belongs to whoever reads it. For
+relational adapters that is `linqr-relational`:
+
+```rust
+use linqr::prelude::*;
+use linqr_relational::relational;
+
+#[relational(table = "people")]
+#[derive(Queryable)]
+struct Person {
+    id: u64,
+    #[relational(column = "full_name")]
+    name: String,
+}
+
+assert_eq!(linqr_relational::table_name(Person::schema()), "people");
+```
+
+The attribute goes above the derive. It changes nothing about the type or its queries; an
+adapter that is not relational ignores it.
+
+Two overrides exist for the cases the defaults do not cover:
 `#[linqr(key)]` on a key that is not called `id`, and `#[linqr(val)]` on a rarely queried `bool`
 or enum field (see the frontend table below).
 
@@ -155,7 +190,7 @@ fn ids<'a>(rows: impl IntoIterator<Item = &'a Ticket>) -> Vec<u64> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), DriverError> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = seed();
     let min = 4;
 
@@ -351,8 +386,8 @@ use linqr_mongodb::MongoCollection;
 struct Ticket { id: u64, tenant_id: u64, title: String, open: bool, points: i64, assignee: Option<String> }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), DriverError> {
-    let tickets = MongoCollection::<Ticket>::connect("mongodb://127.0.0.1:27017", "app", Ticket::TABLE)?;
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let tickets = MongoCollection::<Ticket>::connect("mongodb://127.0.0.1:27017", "app", "tickets")?;
 
     // The scope becomes the pipeline's first `$match`; the caller's stages follow in order.
     let tenant = tickets.scoped(|t| t.tenant_id == 42);
@@ -429,7 +464,7 @@ instead. The results below were produced with a local `mongod` 9.0.2.
 | --- | --- | --- |
 | Capture, canonical form, replay drift trap, amplification ceilings | `core/linqr/tests/capture.rs` | 5 pass |
 | Compile-fail probes with recorded diagnostics | `core/linqr/tests/ui`, `adapters/linqr-sqlite/tests/ui` | 11 + 1 probes |
-| Conformance kit self-check | `core/linqr-conformance/tests/kit.rs` | 2 pass |
+| Conformance kit self-check | `storage/linqr-conformance/tests/kit.rs` | 2 pass |
 | SQLite: scoping, cache isolation, domain guards, certification | `adapters/linqr-sqlite/tests/provider.rs` | 5 pass |
 | Collections: sources, destinations, clone counts, plan reuse, node types, bare entities | `core/linqr/tests/collections.rs` | 10 pass |
 | Grouping: order, navigation, destinations, keys, aggregates, both frontends | `core/linqr/tests/grouping.rs` | 10 pass |
@@ -449,8 +484,9 @@ are compared as exact sequences.
 
 ### Conformance matrix
 
-`certify` runs the suite against a driver, then against five deliberately broken drivers wrapped
-around it, and requires each to be caught.
+`certify` runs the suite against an adapter, then against five deliberately broken ones wrapped
+around it, and requires each to be caught. A refusal is an honest outcome whatever its reason;
+the kit looks only at whether an adapter refused, failed or answered, never at why.
 
 | Capability | Mandatory | `linqr-sqlite` | `linqr-jsondoc` | `linqr-mongodb` (live) |
 | --- | --- | --- | --- | --- |
@@ -463,7 +499,7 @@ around it, and requires each to be caught.
 | `MultiBlockStageBarrier` |  | verified | verified | verified |
 | `Utf8ByteLen` |  | verified | verified | verified |
 | `UnicodeCharCount` |  | verified | verified | verified |
-| `EmbeddedNulDomainGuard` |  | verified by rejecting the value | verified by executing it | verified by executing it |
+| `NulInText` |  | verified by rejecting the value | verified by executing it | verified by executing it |
 | `EnumDeclarationOrderSort` |  | verified | verified | verified |
 | `EnumOrderedComparison` |  | verified | verified | verified |
 | `NestedValuePath` |  | verified | verified | verified |
@@ -506,6 +542,35 @@ MongoDB is not in the benchmark: a round trip to a server dominates everything a
 
 Capture is microseconds either way. Compiled artifacts are cached by plan shape, so a repeated
 query pays for capture, lowering and execution only.
+
+## Errors
+
+A query over a collection can fail only as the query itself fails: `EvalError` (integer
+overflow, division by zero, a non-finite float).
+
+Every adapter returns the same type, `linqr_storage::StorageError`. It says what kind of failure
+happened, and carries the adapter's own reason inside as its source, the way an inner exception
+does:
+
+- `Unsupported(reason)`: the adapter cannot express this query, and says so.
+- `Value(reason)`: it cannot hold, bind or return this value exactly.
+- `Eval(..)`: the query itself fails, as it would in memory.
+- `Engine(reason)`: the engine reported a failure.
+
+```rust,ignore
+match db.query(|p| p.name.starts_with(prefix)).await {
+    Ok(rows) => use_rows(rows),
+    Err(e) if e.is_refusal() => {
+        // Any adapter: it declined. This engine in particular:
+        if let Some(SqliteRefusal::EmbeddedNul { .. }) = e.reason::<SqliteRefusal>() { .. }
+    }
+    Err(e) => return Err(e),
+}
+```
+
+The reasons are each adapter's own type (`SqliteRefusal`, `MongoRefusal`, `JsonDocRefusal`). A
+layer in between may wrap a reason in an error of its own; `reason::<T>()` looks through the
+chain.
 
 ## Limits
 

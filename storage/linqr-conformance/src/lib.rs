@@ -12,10 +12,10 @@
 //! The kit is generic over the entity and over the driver a mutant wraps, so the
 //! same cases and the same sabotage run against the relational and the document provider.
 
-pub mod fixture;
+pub use linqr_fixture as fixture;
 
 use fixture::{Event, Measurement, Priority, Product, Reading, Tier, WorkItem, WorkMeta};
-use linqr::driver::*;
+use linqr_storage::*;
 use linqr::q;
 use linqr::{Date, Timestamp, Uuid};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +31,7 @@ pub enum CapabilityTag {
     WindowedExists,
     Utf8ByteLen,
     UnicodeCharCount,
-    EmbeddedNulDomainGuard,
+    NulInText,
     /// Sorting by an enum follows its declaration order (Rust `Ord`), not its stored name.
     EnumDeclarationOrderSort,
     /// `<` / `>=` on an enum follows its declaration order.
@@ -72,7 +72,7 @@ impl CapabilityTag {
         CapabilityTag::WindowedExists,
         CapabilityTag::Utf8ByteLen,
         CapabilityTag::UnicodeCharCount,
-        CapabilityTag::EmbeddedNulDomainGuard,
+        CapabilityTag::NulInText,
         CapabilityTag::EnumDeclarationOrderSort,
         CapabilityTag::EnumOrderedComparison,
         CapabilityTag::NestedValuePath,
@@ -139,10 +139,9 @@ fn column_values<T: Queryable>(rows: &[T]) -> Vec<Vec<Scalar>> {
 /// Abstract driver under test by `linqr-conformance`.
 pub trait ConformanceTarget {
     const NAME: &'static str;
-
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, DriverError>;
-    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, DriverError>;
-    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, DriverError>;
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError>;
+    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError>;
+    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError>;
 }
 
 // --- Mutant 1: `RejectAllDriver` rejects everything (exercises the mandatory baseline) ---
@@ -152,14 +151,14 @@ pub struct RejectAllDriver;
 impl ConformanceTarget for RejectAllDriver {
     const NAME: &'static str = "Mutant::RejectAllDriver";
 
-    fn execute_rows<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Vec<T>, DriverError> {
-        Err(DriverError::Unsupported(Unsupported::Operator("All")))
+    fn execute_rows<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Vec<T>, StorageError> {
+        Err(StorageError::unsupported("this mutant refuses everything"))
     }
-    fn execute_count<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<usize, DriverError> {
-        Err(DriverError::Unsupported(Unsupported::Operator("All")))
+    fn execute_count<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<usize, StorageError> {
+        Err(StorageError::unsupported("this mutant refuses everything"))
     }
-    fn execute_exists<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<bool, DriverError> {
-        Err(DriverError::Unsupported(Unsupported::Operator("All")))
+    fn execute_exists<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<bool, StorageError> {
+        Err(StorageError::unsupported("this mutant refuses everything"))
     }
 }
 
@@ -173,15 +172,15 @@ macro_rules! mutant {
         impl<D: ConformanceTarget> ConformanceTarget for $name<D> {
             const NAME: &'static str = $label;
 
-            fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, DriverError> {
+            fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
                 self.0.execute_rows(seed, &sabotage(tpl), params)
             }
-            fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, DriverError> {
+            fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
                 self.0.execute_count(seed, &sabotage(tpl), params)
             }
-            fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, DriverError> {
+            fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
                 self.0.execute_exists(seed, &sabotage(tpl), params)
             }
@@ -377,7 +376,7 @@ fn check_rows<D: ConformanceTarget, T: TckEntity>(
                 key_ids(&actual)
             ),
         },
-        Err(DriverError::Unsupported(_)) | Err(DriverError::DataDomain(_)) => TckOutcome::Unsupported(cap),
+        Err(e) if e.is_refusal() => TckOutcome::Unsupported(cap),
         Err(other) => TckOutcome::Failed {
             case_name,
             capability: cap,
@@ -472,7 +471,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 capability: CapabilityTag::WindowedCount,
                 reason: format!("expected count {expected_cnt}, got {actual_cnt}"),
             }),
-            Err(DriverError::Unsupported(_)) => {
+            Err(StorageError::Unsupported(_)) => {
                 outcomes.push(TckOutcome::Unsupported(CapabilityTag::WindowedCount));
             }
             Err(e) => outcomes.push(TckOutcome::Failed {
@@ -497,7 +496,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 capability: CapabilityTag::WindowedExists,
                 reason: format!("expected exists={expected_exists}, got {actual}"),
             }),
-            Err(DriverError::Unsupported(_)) => {
+            Err(StorageError::Unsupported(_)) => {
                 outcomes.push(TckOutcome::Unsupported(CapabilityTag::WindowedExists));
             }
             Err(e) => outcomes.push(TckOutcome::Failed {
@@ -522,7 +521,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         Product::plan().query(|p| p.name.chars().count() == 6usize),
     );
 
-    // 10. EmbeddedNulDomainGuard (`"a\0b"` must either match length 3 or return an honest `DataDomainError`, never 1)
+    // 10. NulInText (`"a\0b"` must either match length 3 or return an honest refusal, never 1)
     {
         let mut nul_seed = seed.clone();
         nul_seed[0].name = "a\0b".to_owned();
@@ -536,24 +535,23 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         match driver.execute_rows(&nul_seed, &tpl, &params) {
             Ok(actual) => {
                 if rows_match_by_order_state(&column_values(&expected), &column_values(&actual), OrderState::UnorderedBag) {
-                    outcomes.push(TckOutcome::Verified(CapabilityTag::EmbeddedNulDomainGuard));
+                    outcomes.push(TckOutcome::Verified(CapabilityTag::NulInText));
                 } else {
                     outcomes.push(TckOutcome::Failed {
                         case_name: "embedded_nul_char_count",
-                        capability: CapabilityTag::EmbeddedNulDomainGuard,
+                        capability: CapabilityTag::NulInText,
                         reason: "driver silently truncated string at embedded NUL byte!".into(),
                     });
                 }
             }
-            Err(DriverError::DataDomain(DataDomainError::EmbeddedNul { .. }))
-            | Err(DriverError::Unsupported(_)) => {
+            Err(e) if e.is_refusal() => {
                 // An honest domain rejection or refusal counts: the driver guards the NUL explicitly,
-                // so EmbeddedNulDomainGuard is recorded as verified.
-                outcomes.push(TckOutcome::Verified(CapabilityTag::EmbeddedNulDomainGuard));
+                // so NulInText is recorded as verified.
+                outcomes.push(TckOutcome::Verified(CapabilityTag::NulInText));
             }
             Err(other) => outcomes.push(TckOutcome::Failed {
                 case_name: "embedded_nul_char_count",
-                capability: CapabilityTag::EmbeddedNulDomainGuard,
+                capability: CapabilityTag::NulInText,
                 reason: format!("unexpected error: {other:?}"),
             }),
         }
@@ -672,8 +670,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             assert_eq!(eval_unfused_rows(None, &plan, seed).err(), Some(EvalError::NonFiniteFloat), "the reference refuses {case_name}");
             let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
             match driver.execute_rows(seed, &tpl, &params) {
-                Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat)) => TckOutcome::Verified(CapabilityTag::NonFiniteFloatGuard),
-                Err(DriverError::Unsupported(_)) | Err(DriverError::DataDomain(_)) => TckOutcome::Unsupported(CapabilityTag::NonFiniteFloatGuard),
+                Err(StorageError::Value(_)) => TckOutcome::Verified(CapabilityTag::NonFiniteFloatGuard),
+                Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::NonFiniteFloatGuard),
                 Ok(_) => TckOutcome::Failed {
                     case_name,
                     capability: CapabilityTag::NonFiniteFloatGuard,

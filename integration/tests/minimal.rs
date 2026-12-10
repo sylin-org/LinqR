@@ -52,10 +52,14 @@ fn ids(rows: &[NewsArticle]) -> Vec<u64> {
 }
 
 #[tokio::test]
-async fn bare_entities_run_on_every_provider() -> Result<(), DriverError> {
+async fn bare_entities_run_on_every_provider() -> Result<(), Box<dyn std::error::Error>> {
     let data = articles();
-    assert_eq!(NewsArticle::TABLE, "news_articles", "snake case, plural");
-    let columns: Vec<&str> = NewsArticle::schema().columns.iter().map(|c| c.name.as_str()).collect();
+    // The entity says what it is; the SQLite adapter decides what it is called in storage.
+    let schema = NewsArticle::schema();
+    assert_eq!(schema.entity, "NewsArticle");
+    assert_eq!(schema.columns[5].path, ["byline", "author"]);
+    assert_eq!(linqr_sqlite::table_name(schema), "news_articles", "snake case, plural");
+    let columns: Vec<String> = schema.columns.iter().map(linqr_sqlite::column_name).collect();
     assert_eq!(columns, ["id", "title", "pinned", "words", "stage", "byline_author", "byline_editor"]);
 
     // One detached plan: both frontends, an enum ordered by declaration, a nested nullable path.

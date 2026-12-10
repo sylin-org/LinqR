@@ -7,7 +7,7 @@
 //!   4. concolic capture  -> plan -> live SQLite
 //!   5. `q!` capture      -> plan -> live SQLite
 
-use linqr::ir::eval_unfused_rows;
+use linqr_storage::*;
 use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_sqlite::*;

@@ -1,7 +1,7 @@
 // A projection is one value, a tuple of up to six, or a `#[derive(Projection)]` struct whose
 // fields have the declared types. Both mistakes below are ordinary trait errors.
 use linqr::prelude::*;
-use linqr_conformance::fixture::*;
+use linqr_fixture::*;
 
 #[derive(Projection)]
 struct Brief {

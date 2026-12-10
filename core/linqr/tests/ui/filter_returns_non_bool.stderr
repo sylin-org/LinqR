@@ -2,7 +2,7 @@ error[E0277]: a filter closure must return `bool`, or be written with `q!(|p| ..
  --> tests/ui/filter_returns_non_bool.rs:4:29
   |
 4 |     let _ = Product::plan().query(|p| p.price);
-  |                             ^^^^^ the trait `IntoFilter<linqr_conformance::fixture::Product>` is not implemented for `Val<i64>`
+  |                             ^^^^^ the trait `IntoFilter<linqr_fixture::Product>` is not implemented for `Val<i64>`
   |
 help: the following other types implement trait `IntoFilter<T>`
  --> src/query.rs

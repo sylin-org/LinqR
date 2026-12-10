@@ -1,12 +1,17 @@
 //! SQLite provider: live execution, the sealed row scope, cached artifacts that hold no
 //! parameter values, `LIKE` escaping and NUL guards, and certification by the conformance kit.
 
-use linqr::driver::*;
+use linqr_storage::*;
 use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_conformance::*;
 use linqr_sqlite::*;
 use std::sync::Arc;
+
+/// The adapter's reason, when the error is a refused value.
+fn refused(error: &StorageError) -> Option<&SqliteRefusal> {
+    matches!(error, StorageError::Value(_)).then(|| error.reason::<SqliteRefusal>()).flatten()
+}
 
 fn multi_tenant_seed() -> Vec<Product> {
     vec![
@@ -65,7 +70,7 @@ async fn call_site_cached_artifact_never_retains_stale_parameter_values() -> any
     let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&seed)?));
 
     // The helper runs the same query shape repeatedly with changing parameters.
-    async fn lookup_by_min_price(db: &AsyncSqliteDb<Product>, tenant: u64, min_price: i64) -> Result<Vec<u64>, DriverError> {
+    async fn lookup_by_min_price(db: &AsyncSqliteDb<Product>, tenant: u64, min_price: i64) -> Result<Vec<u64>, StorageError> {
         let rows: Vec<Product> = db
             .query(|p| p.tenant_id == tenant && p.price >= min_price)
             .order_by(|p| p.id)
@@ -97,23 +102,17 @@ async fn like_metacharacter_escaping_and_embedded_nul_domain_guard() -> anyhow::
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, 3);
 
-    // 2. An embedded NUL (`"a\0b"`) in a query parameter is rejected with `DataDomainError::EmbeddedNul`
+    // 2. An embedded NUL (`"a\0b"`) in a query parameter is rejected with `SqliteRefusal::EmbeddedNul`
     //    instead of letting SQLite C-strings silently truncate at `\0`.
-    let nul_param_res: Result<Vec<Product>, DriverError> =
+    let nul_param_res: Result<Vec<Product>, StorageError> =
         db.query(|p| p.name.starts_with("a\0b")).await;
-    assert!(matches!(
-        nul_param_res,
-        Err(DriverError::DataDomain(DataDomainError::EmbeddedNul { .. }))
-    ));
+    assert!(matches!(nul_param_res.as_ref().err().and_then(refused), Some(SqliteRefusal::EmbeddedNul { .. })));
 
     // 3. An embedded NUL in the dataset is likewise caught at the ingest boundary.
     let mut bad_seed = seed;
     bad_seed[0].name = "a\0b".into();
     let bad_open = SqliteStore::open_in_memory(&bad_seed);
-    assert!(matches!(
-        bad_open,
-        Err(DriverError::DataDomain(DataDomainError::EmbeddedNul { .. }))
-    ));
+    assert!(matches!(bad_open.as_ref().err().and_then(refused), Some(SqliteRefusal::EmbeddedNul { .. })));
 
     Ok(())
 }
@@ -125,14 +124,14 @@ struct SqliteTarget;
 impl ConformanceTarget for SqliteTarget {
     const NAME: &'static str = "linqr-sqlite";
 
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, DriverError> {
-        SqliteStore::open_in_memory(seed)?.exec_artifact_rows(&SqliteCompiler::compile(tpl)?, params)
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
+        SqliteStore::open_in_memory(seed)?.exec_artifact_rows(&SqliteCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
-    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, DriverError> {
-        Ok(SqliteStore::open_in_memory(seed)?.exec_artifact_scalar_u64(&SqliteCompiler::compile(tpl)?, params)? as usize)
+    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
+        Ok(SqliteStore::open_in_memory(seed)?.exec_artifact_scalar_u64(&SqliteCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)? as usize)
     }
-    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, DriverError> {
-        Ok(SqliteStore::open_in_memory(seed)?.exec_artifact_scalar_u64(&SqliteCompiler::compile(tpl)?, params)? != 0)
+    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
+        Ok(SqliteStore::open_in_memory(seed)?.exec_artifact_scalar_u64(&SqliteCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)? != 0)
     }
 }
 
@@ -145,4 +144,38 @@ fn sqlite_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
 #[test]
 fn compile_fail() {
     trybuild::TestCases::new().compile_fail("tests/ui/*.rs");
+}
+
+#[derive(Queryable)]
+struct Address {
+    city: String,
+}
+
+#[relational(table = "people")]
+#[derive(Queryable)]
+struct Person {
+    id: u64,
+    #[relational(column = "full_name")]
+    name: String,
+    home: Address,
+}
+
+#[tokio::test]
+async fn a_relational_attribute_names_the_table_and_columns() -> Result<(), StorageError> {
+    let person = |id, name: &str, city: &str| Person { id, name: name.into(), home: Address { city: city.into() } };
+    let seed = [person(1, "Ada", "Paris"), person(2, "Bo", "Oslo"), person(3, "Cy", "Paris")];
+    let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&seed)?));
+
+    // The query is written against the type; the names are the adapter's.
+    let found: Vec<Person> = db.query(|p| p.home.city == "Paris" && p.name != "Ada").await?;
+    assert_eq!(found.iter().map(|p| (p.id, p.name.as_str())).collect::<Vec<_>>(), [(3, "Cy")]);
+    let names: Vec<String> = db.order_by(q!(|p| (p.name, SortDir::Desc))).select(|p| p.name).await?;
+    assert_eq!(names, ["Cy", "Bo", "Ada"]);
+
+    let plan = Person::plan().query(|p| p.name == "Bo");
+    let (tpl, _) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+    let sql = SqliteCompiler::compile(&tpl).expect("supported").sql;
+    assert!(sql.contains("FROM people AS") && sql.contains("full_name") && sql.contains("home_city"), "{sql}");
+    assert!(!sql.contains("persons") && !sql.contains(" name"), "{sql}");
+    Ok(())
 }

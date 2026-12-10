@@ -1,14 +1,16 @@
-//! `linqr` is a stateless, provider-neutral semantic layer for set queries. It is not an ORM.
+//! `linqr` is Language Integrated Query for Rust: a query is a typed, inspectable value. It is
+//! not an ORM and knows nothing about storage.
 //!
 //! A query is written as a closure over an entity's proxy, either unadorned or wrapped in `q!`,
 //! and captured into a [`Plan`]: an ordered pipeline of filter, sort, skip and take stages over a
 //! hash-consed expression arena with bound parameters. [`Query`] pairs a plan with a
-//! [`LinqSource`]. Slices are sources and execute in memory; `linqr::driver` is the contract
-//! for provider authors (`PhysicalTemplate`, `QueryBlock`, `PlanCompiler`, `ArtifactCache`,
-//! `DriverSource`, `DriverError`, `lower_to_physical` and the reference evaluators).
+//! [`LinqSource`]. Rust collections are sources and execute in memory.
 //!
-//! The derives and `q!` are re-exported from `linqr-macros`. This crate holds no storage engine
-//! and does not depend on `serde`.
+//! This crate is the whole of the query language and knows nothing about storage. A source that
+//! runs a plan elsewhere implements [`query::Executor`]; how a plan is translated for an engine
+//! is the business of `linqr-storage` and the adapters built on it.
+//!
+//! The derives and `q!` are re-exported from `linqr-macros`.
 
 // Derive output names `::linqr::..`; this alias lets it compile inside this crate and its tests.
 extern crate self as linqr;
@@ -22,16 +24,11 @@ pub mod ir;
 pub mod query;
 pub mod value;
 
-pub mod driver {
-    pub use crate::ir::*;
-    pub use crate::query::{Collect, DriverSource, Terminals};
-}
-
 pub mod prelude {
     pub use crate::capture::{CharsVal, Leaf, LinqField, Val};
     pub use crate::entity::{ColumnType, FromRow, ProxyOf, Queryable, QueryableEnum};
     pub use crate::explicit::{Ex, Pred, Q};
-    pub use crate::ir::{DataDomainError, DriverError, EvalError, OrderState, Plan, Scalar, SortDir, Unsupported};
+    pub use crate::ir::{EvalError, OrderState, Plan, Scalar, SortDir};
     pub use crate::collections::{IntoSource, RetainQuery};
     pub use crate::group::{GroupBy, Groups};
     pub use crate::query::{LinqSource, Query};
@@ -40,7 +37,7 @@ pub mod prelude {
 }
 
 pub use entity::{ColumnType, FromRow, ProxyOf, Queryable, QueryableEnum};
-pub use ir::{DriverError, Plan, SortDir};
+pub use ir::{EvalError, Plan, SortDir};
 pub use linqr_macros::{q, Projection, Queryable};
 pub use query::{LinqSource, Query};
 pub use value::{Date, Timestamp, Uuid};

@@ -11,5 +11,5 @@ publish.workspace = true
 linqr-macros.workspace = true
 
 [dev-dependencies]
-linqr-conformance.workspace = true
+linqr-fixture.workspace = true
 trybuild.workspace = true

@@ -2,7 +2,7 @@
 //! is borrowed, and that the non-branching sort fast path keeps the meaning of branching closures.
 
 use linqr::collections::MemSource;
-use linqr::driver::{ExprNode, LogicalStage, OrderState, ValueKind};
+use linqr::ir::{ExprNode, LogicalStage, OrderState, ValueKind};
 use linqr::prelude::*;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -132,7 +132,7 @@ fn parcels() -> Vec<Parcel> {
 #[test]
 fn an_entity_needs_no_trait_but_queryable() {
     let data = parcels();
-    assert_eq!(Parcel::TABLE, "parcels");
+    assert_eq!(Parcel::NAME, "Parcel");
     assert_eq!(Parcel::LEAVES, 5, "the nested struct's columns are inlined without an attribute");
 
     // Borrowed output, a `match` on the bare enum, and a path through the nested struct.

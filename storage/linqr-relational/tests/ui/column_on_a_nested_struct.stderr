@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: an adapter's field option applies to a single column, not to a nested struct
+ --> tests/ui/column_on_a_nested_struct.rs:8:10
+  |
+8 | #[derive(Queryable)]
+  |          ^^^^^^^^^ evaluation of `<Person as linqr::Queryable>::push_columns::_` failed here

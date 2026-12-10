@@ -9,7 +9,7 @@
 //!
 //! The entity here is declared in this file only. Nothing below is hand-written per entity.
 
-use linqr::ir::*;
+use linqr_storage::*;
 use linqr::prelude::*;
 use linqr_conformance::TckEntity;
 use linqr_jsondoc::*;
@@ -368,7 +368,7 @@ fn nested_struct_is_flat_in_sqlite_and_nested_in_documents() {
 
     // One schema, two realizations of a path.
     let schema = Incident::schema();
-    let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    let names: Vec<String> = schema.columns.iter().map(linqr_sqlite::column_name).collect();
     assert_eq!(names, ["id", "title", "open", "score", "meta_updated_at", "meta_severity", "meta_owner"]);
     assert_eq!(schema.columns[5].path, ["meta", "severity"]);
     assert_eq!(schema.key, Some(Incident::F_ID));

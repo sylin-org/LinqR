@@ -141,7 +141,7 @@ plain_eq!(i64, u64, String, i8, i16, i32, u8, u16, u32, char, Vec<u8>, f64, f32)
 // Unit enums get `Operand` and `EqSem` from `#[derive(Queryable)]`.
 impl EqSem for bool {
     fn eq(a: &mut PlanArena, l: Ex<bool>, r: Ex<bool>) -> ExprId {
-        // (l && r) || (!l && !r), built from nodes every provider already supports.
+        // (l && r) || (!l && !r), built from nodes that already exist.
         let both = a.mk_and(l.id, r.id);
         let (nl, nr) = (a.mk_negated(l.id), a.mk_negated(r.id));
         let neither = a.mk_and(nl, nr);
@@ -163,7 +163,7 @@ impl<T> EqSem for Option<T> {
     }
 }
 
-/// Types with an ordering every evaluator and provider agrees on. Unit enums get it from
+/// Types with a defined ordering. Unit enums get it from
 /// `#[derive(Queryable)]` (declaration order).
 pub trait OrdSem {}
 impl OrdSem for i64 {}

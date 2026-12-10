@@ -1,40 +1,47 @@
 # Architecture
 
-LinqR has three parts with one-way dependencies between them:
+LinqR has three tiers with one-way dependencies between them:
 
 ```text
- frontend                      plan                               driver
- --------                      ----                               ------
- #[derive(Queryable)]   ->   Plan<T>                    ->   PlanCompiler::compile(&PhysicalTemplate)
- |p| ..   (probed)           ordered LogicalStages           artifact (SQL text, document pipeline)
- q!(|p| ..) (one run)        lower_to_physical(..)           bind &[Scalar], execute, decode rows
-                             PhysicalTemplate + &[Scalar]
+ core: intent                    storage: translation                 adapter: one engine
+ ------------                    --------------------                 -------------------
+ #[derive(Queryable)]            lower_to_physical(scope, plan, ..)   PlanCompiler::compile(&template)
+ |p| ..     (probed)             PhysicalTemplate + &[Scalar]         artifact in the engine's own form
+ q!(|p| ..) (one run)            PlanCompiler, ArtifactCache          bind, execute, decode
+ Plan<T>, its meaning            StorageError                         its own reasons, its own names
+ execution over collections      conformance kit
 ```
 
-A frontend knows nothing about engines. A driver knows nothing about closures. The plan and the
-template between them are plain values.
+The core speaks only LinqR: what is asked for, and what that means. It contains no physical
+plan, no driver contract, no storage error and no stored form of any value. The storage tier
+holds what every engine needs in order to run a plan and names no engine. An adapter decides
+everything about its own engine ([ADR 0013](adr/0013-an-agnostic-core.md)).
 
 ## Workspace
 
-Two tiers. Dependencies point from `adapters/` to `core/`, never the other way.
+Dependencies point from `adapters/` to `storage/` to `core/`, never the other way.
 
 | Path | Tier | Contents |
 | --- | --- | --- |
 | `core/linqr-macros` | core | `#[derive(Queryable)]` (structs and unit enums), `#[derive(Projection)]`, `q!` |
-| `core/linqr` | core | entity contract, both capture frontends, `Plan`, `Query`, lowering, reference evaluators, in-memory execution, driver contract |
-| `core/linqr-conformance` | core | capability cases, comparison by order state, mutant drivers, `certify`, fixture entities |
-| `adapters/linqr-sqlite` | adapter | `SqliteCompiler`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb` |
-| `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact`, `MongoCollection`, `ScopedMongoCollection`, server discovery for the live suites |
+| `core/linqr` | core | entity contract, both capture frontends, `Plan`, `Query`, the reference evaluator, in-memory execution, grouping, `Executor` |
+| `core/linqr-fixture` | core | sample entities for the workspace's tests |
+| `storage/linqr-storage` | storage | `lower_to_physical`, `PhysicalTemplate`, `QueryBlock`, `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` |
+| `storage/linqr-conformance` | storage | capability cases, comparison by order state, mutant adapters, `certify` |
+| `storage/linqr-relational` | storage | `table_name`, `column_name`, `#[relational(..)]` (in `linqr-relational-macros`) |
+| `adapters/linqr-sqlite` | adapter | `SqliteCompiler`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
+| `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact`, `MongoCollection`, `ScopedMongoCollection`, `MongoRefusal`, server discovery for the live suites |
 | `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler`, pipeline interpreter, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb`; a reference engine for tests |
-| `integration` | both | cross-adapter tests, property tests, benchmarks, the README doctest |
+| `integration` | all | cross-adapter tests, property tests, benchmarks, the README doctest |
 
-An adapter uses the public items of `linqr::driver` and nothing else. When an adapter needs
-something the contract lacks, the contract is extended deliberately, for every adapter; nothing
-is added to the core for one engine.
+`linqr` depends on `linqr-macros` and nothing else, and its tests depend on nothing outside
+`core/`. An adapter depends on `linqr-storage`, which re-exports the intermediate representation,
+and on its engine. `linqr-conformance` is a dev-dependency of each adapter.
 
-`linqr` depends on `linqr-macros` and nothing else. Providers depend on `linqr` and their engine.
-`linqr-conformance` depends on `linqr` only (public API), and is a dev-dependency of
-each provider. `linqr` uses the conformance fixtures in its own tests as a dev-dependency.
+The core exposes one seam to everything that runs a plan elsewhere: `linqr::query::Executor`.
+A source that implements it is handed the finished `Plan` and returns rows, a count or an
+existence check, with an error type of its own choosing. `linqr` supplies awaiting into
+containers (`Collect`) and the blocking terminals on top of that, and asks nothing else.
 
 Modules of `linqr`:
 
@@ -43,15 +50,14 @@ Modules of `linqr`:
 | `entity` | `Queryable`, `QueryableEnum`, `Field`, `ColumnType`, `FromRow`, `Schema`, `ColumnDef`, `ProxyOf` |
 | `capture` | the unadorned-closure frontend: `Val<T>`, the probe driver, the decision diagram and its reducer |
 | `explicit` | runtime support for `q!`: `Ex<T>`, `Q<_>`, `Pred`, operator functions |
-| `ir` | `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, `lower_to_physical`, `PhysicalTemplate`, `QueryBlock`, evaluators, errors, `PlanCompiler`, `ArtifactCache` |
-| `query` | `Query`, `LinqSource`, the `IntoFilter` / `IntoOrder` / `IntoSelect` frontend traits, slice execution, `DriverSource`, `Collect`, `Terminals` |
-| `driver` | re-export of everything a provider author needs from `ir` and `query` |
+| `ir` | `Scalar`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, the reference evaluator, `EvalError` |
+| `query` | `Query`, `LinqSource`, the `IntoFilter` / `IntoOrder` / `IntoSelect` frontend traits, slice execution, `Executor`, `Collect`, `Terminals` |
 
 ## 1. Entities and schema
 
 `#[derive(Queryable)]` generates, for `struct Ticket`:
 
-- a `Schema`: table name, one `ColumnDef` per leaf column, and the optional unique key;
+- a `Schema`: the type's name, one `ColumnDef` per leaf column, and the optional unique key;
 - `TicketProxy`, the value a query closure receives, and `TicketFields`, typed column accessors
   used by `q!`;
 - `FromRow`, the conversions between a row and its `Scalar`s, and `duplicate`, which builds an
@@ -59,9 +65,19 @@ Modules of `linqr`:
 
 `Queryable` is the only trait an entity needs. It has no `Clone`, `Copy`, `Eq` or `serde`
 supertrait: where the engine must copy a row it calls `duplicate`, and providers read and write
-rows through the schema. The table name defaults to the type name in snake case, plural; the key
-defaults to the field `id`. `#[linqr(table = "..")]`, `#[linqr(key)]` and `#[linqr(val)]`
-override the defaults.
+rows through the schema. The key defaults to the field `id`; `#[linqr(key)]` and
+`#[linqr(val)]` override the defaults.
+
+The schema describes the type, not its storage: a type name, and for each leaf a path, a value
+kind and nullability. It has no table, collection or column name. An adapter derives those
+or is given them when it is opened ([ADR 0012](adr/0012-storage-names-belong-to-adapters.md)).
+
+A schema and each of its columns also carry **notes** (`Note { owner, key, value }`). The core
+stores them and never reads them. A note is written by its owner's attribute: `#[relational(table
+= "people")]`, an attribute macro in `linqr-relational`, validates the name and rewrites itself
+into `#[linqr(note("relational", "table", "people"))]`, which the derive copies into the schema.
+`linqr_relational::table_name` and `column_name` read those notes and otherwise apply the
+default rule; `linqr-sqlite` names everything through them.
 
 A `FieldId` is a leaf index. The derive classifies a field by its type name when that is a
 built-in column type (`bool`, `u64`, `i64`, `String`, `Option<_>`). Any other type must derive
@@ -101,7 +117,7 @@ type differs:
 `Scalar` is totally ordered, and that order is the meaning of a sort and of a group key. `Real`
 orders floats by value with `-0.0` equal to `0.0`. NaN and the infinities are not column values:
 `eval_expr` returns `EvalError::NonFiniteFloat` when it reads one from a row or a parameter, and
-adapters return `DataDomainError::NonFiniteFloat`.
+adapters refuse with a reason of their own.
 
 The derive recognizes the built-in scalar types by name. `Timestamp`, `Date` and `Uuid` are not
 on that list: they implement `Field`, as enums do, so any type that implements `Field` and
@@ -242,34 +258,38 @@ references.
 
 A grouped query is not a `Plan` stage and has no physical template; adapters cannot run one.
 
-## 6. Drivers
+## 6. Storage and adapters
 
-A provider implements two things.
+`linqr-storage` gives an adapter three things.
+
+**Lowering.** `lower_to_physical(scope, plan, demand)` fuses a plan's stages into a
+`PhysicalTemplate` and its parameter values. `PhysicalTemplate::output_types()` gives the type of
+each value in a result row.
 
 **`PlanCompiler`** turns a template into an artifact:
 
 ```text
-trait PlanCompiler { type Artifact; fn compile(&PhysicalTemplate) -> Result<Artifact, Unsupported>; }
+trait PlanCompiler { type Artifact; type Refusal; fn compile(&PhysicalTemplate) -> Result<Artifact, Refusal>; }
 ```
 
 `ArtifactCache<A>` stores artifacts keyed on the template. Because the template is value-free, a
 hit is correct for any parameter values.
 
-**`DriverSource`** makes a handle queryable:
+**`StorageError`** is the error type of every adapter: `Unsupported(Reason)`, `Value(Reason)`,
+`Eval(EvalError)`, `Engine(Reason)`, where `Reason` is a boxed `std::error::Error`. The storage
+tier defines the four kinds and nothing else. Each adapter defines an error type of its own
+(`SqliteRefusal`, `MongoRefusal`, `JsonDocRefusal`) and so owns the list of what its engine
+cannot do. The reason is the error's `source()`; `StorageError::reason::<T>()` walks the chain
+and returns the first `T`, so a layer that wraps an adapter's reason does not hide it.
 
-```text
-trait DriverSource: LinqSource {
-    fn fetch<Out: FromRow>(&self, plan: &Plan<Entity>, demand: TerminalDemand) -> Result<Vec<Out>, DriverError>;
-    fn count(&self, plan: &Plan<Entity>) -> Result<usize, DriverError>;
-    fn exists(&self, plan: &Plan<Entity>) -> Result<bool, DriverError>;
-}
-```
+An adapter's handle implements the core's `Executor`. It lowers the plan itself; a scoped handle
+passes its private scope to `lower_to_physical`, and the scope is never handed to `linqr` or to
+the caller.
 
-The handle lowers the plan itself. A scoped handle passes its private scope to
-`lower_to_physical`; the scope is never handed to `linqr` or to the caller. `linqr` supplies the
-rest for any `DriverSource`: awaiting a query into `Vec`, `VecDeque`, `Option`, `HashSet`,
-`BTreeSet`, `HashMap` or `BTreeMap` (`Collect`), the blocking `.to_vec()` / `.first()`, and
-`.apply(&plan)`.
+**Stored forms belong to the adapter.** `ColumnType::from_scalar` accepts exactly the scalar
+`to_scalar` produces. What an engine returns (an integer for a `bool`, text for an enum, a BSON
+date for a calendar day) is turned back into that scalar by the adapter's own `decode`, against
+`output_types()`. A stored value that does not fit is an `Engine` error.
 
 ### `linqr-sqlite`
 
@@ -277,8 +297,8 @@ rest for any `DriverSource`: awaiting a query into `Vec`, `VecDeque`, `Option`, 
 placeholders and a list of bind recipes (direct, escaped `LIKE` prefix, JSON array for `IN`).
 Nullable equality uses `IS` / `IS NOT`. Enum-typed expressions in sort keys and ordered
 comparisons are wrapped in a `CASE .. WHEN 'Low' THEN 0 ..` rank. Values outside SQLite's
-domain (`u64` above `i64::MAX`, strings with an embedded NUL) are rejected as
-`DataDomainError` before execution.
+domain (`u64` above `i64::MAX`, strings with an embedded NUL) are refused with a
+`SqliteRefusal` before execution.
 
 ### `linqr-jsondoc`
 
@@ -317,7 +337,7 @@ the same way (`from_document`); projected rows are decoded value by value.
   of `_id`.
 - **Text.** `starts_with` binds its parameter as an anchored, escaped regular expression. A BSON
   regular expression is a C string, so a prefix with an embedded NUL is refused with
-  `DataDomainError::EmbeddedNul`; an ordinary string value with a NUL is sent and compared
+  `MongoRefusal::EmbeddedNul`; an ordinary string value with a NUL is sent and compared
   exactly. `$strLenBytes` and `$strLenCP` raise an error on null and are wrapped in `$cond`.
 - **Integers.** BSON has no unsigned 64-bit integer: a `u64` above `i64::MAX` is refused at bind
   and at `to_document`. Division is `(a - a mod b) / b` converted with `$toLong`, because

@@ -1,5 +1,5 @@
 use linqr::prelude::*;
-use linqr_conformance::fixture::*;
+use linqr_fixture::*;
 #[derive(Queryable, Clone)]
 struct Flags {
     id: u64,

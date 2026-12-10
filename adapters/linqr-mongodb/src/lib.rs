@@ -21,9 +21,38 @@
 //! The handles block the calling thread: the driver's synchronous API runs each command on a
 //! scoped helper thread, so a query can also be awaited from inside an async runtime.
 
-use linqr::driver::*;
+use linqr_storage::*;
 use linqr::query::IntoFilter;
 use linqr::{LinqSource, Plan, Queryable};
+
+/// Why this adapter declines a query or a value. These are facts about this engine. One travels
+/// inside a `StorageError` as its source: `error.reason::<MongoRefusal>()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MongoRefusal {
+    /// An operator this adapter does not translate.
+    Operator(&'static str),
+    /// A string the server would compare differently from the query.
+    EmbeddedNul { param_index: usize },
+    /// BSON has no NaN-free double; non-finite floats are not column values.
+    NonFiniteFloat,
+    /// A BSON date holds milliseconds.
+    TimestampPrecision { micros: i64 },
+    /// BSON integers are signed 64-bit.
+    UnsignedOverflow { value: u64 },
+}
+
+impl std::fmt::Display for MongoRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MongoRefusal::Operator(what) => write!(f, "this adapter does not translate `{what}`"),
+            MongoRefusal::EmbeddedNul { param_index } => write!(f, "value {param_index} has a NUL character where the server takes a C string"),
+            MongoRefusal::NonFiniteFloat => f.write_str("NaN and the infinities are not column values"),
+            MongoRefusal::TimestampPrecision { micros } => write!(f, "{micros} microseconds is finer than a BSON date, which holds milliseconds"),
+            MongoRefusal::UnsignedOverflow { value } => write!(f, "{value} does not fit BSON's signed 64-bit integer"),
+        }
+    }
+}
+impl std::error::Error for MongoRefusal {}
 use mongodb::bson::{self, Bson, Document};
 use std::future::{ready, Ready};
 use std::marker::PhantomData;
@@ -70,9 +99,8 @@ pub struct MongoArtifact {
     pub pipeline: Vec<Tpl>,
     /// Number of projected values per row; `None` when the pipeline yields whole documents.
     pub projected: Option<usize>,
-    /// For each projected value, whether its type is a float. The server answers integer
-    /// arithmetic that overflows with a double; only a float slot may hold one.
-    pub float_slots: Vec<bool>,
+    /// The type of each projected value, to decode what the server returns.
+    pub outputs: Vec<ValueType>,
 }
 
 /// Escapes every character that is special in a PCRE pattern.
@@ -88,24 +116,24 @@ pub fn escape_regex_prefix(raw: &str) -> String {
     out
 }
 
-fn bind_scalar(s: &Scalar) -> Result<Bson, DriverError> {
+fn bind_scalar(s: &Scalar) -> Result<Bson, StorageError> {
     Ok(match s {
         Scalar::Null => Bson::Null,
         Scalar::Bool(b) => Bson::Boolean(*b),
         Scalar::I64(n) => Bson::Int64(*n),
         // BSON has no unsigned 64-bit integer.
         Scalar::U64(u) => Bson::Int64(
-            i64::try_from(*u).map_err(|_| DriverError::DataDomain(DataDomainError::UnsignedOverflow { value: *u }))?,
+            i64::try_from(*u).map_err(|_| StorageError::value(MongoRefusal::UnsignedOverflow { value: *u }))?,
         ),
         Scalar::Str(s) => Bson::String(s.clone()),
         Scalar::Sym(v) => Bson::String(v.name().to_owned()),
         Scalar::Bytes(b) => Bson::Binary(mongodb::bson::Binary { subtype: mongodb::bson::spec::BinarySubtype::Generic, bytes: b.clone() }),
         // The server would store and order NaN and the infinities; the query's meaning has neither.
-        Scalar::F64(v) if !v.is_finite() => return Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat)),
+        Scalar::F64(v) if !v.is_finite() => return Err(StorageError::value(MongoRefusal::NonFiniteFloat)),
         Scalar::F64(v) => Bson::Double(v.0),
         // A BSON date holds milliseconds. A finer instant is refused, never rounded.
         Scalar::Timestamp(micros) if micros % 1_000 != 0 => {
-            return Err(DriverError::DataDomain(DataDomainError::TimestampPrecision { micros: *micros }))
+            return Err(StorageError::value(MongoRefusal::TimestampPrecision { micros: *micros }))
         }
         Scalar::Timestamp(micros) => Bson::DateTime(bson::DateTime::from_millis(micros / 1_000)),
         // A day is its midnight, so the stored value is a date to every other client too.
@@ -117,7 +145,7 @@ fn bind_scalar(s: &Scalar) -> Result<Bson, DriverError> {
 }
 
 impl Tpl {
-    fn bind(&self, params: &[Scalar]) -> Result<Bson, DriverError> {
+    fn bind(&self, params: &[Scalar]) -> Result<Bson, StorageError> {
         Ok(match self {
             Tpl::Lit(b) => b.clone(),
             Tpl::Doc(pairs) => {
@@ -131,11 +159,11 @@ impl Tpl {
             Tpl::Param(p) => bind_scalar(&params[p.0 as usize])?,
             Tpl::PrefixRegex(p) => {
                 let Scalar::Str(raw) = &params[p.0 as usize] else {
-                    return Err(DriverError::Engine("a prefix parameter is a string".into()));
+                    return Err(StorageError::engine("a prefix parameter is a string"));
                 };
                 // A BSON regular expression is a C string: it cannot carry a NUL.
                 if raw.contains('\0') {
-                    return Err(DriverError::DataDomain(DataDomainError::EmbeddedNul { param_index: p.0 as usize }));
+                    return Err(StorageError::value(MongoRefusal::EmbeddedNul { param_index: p.0 as usize }));
                 }
                 Bson::RegularExpression(bson::Regex { pattern: escape_regex_prefix(raw), options: String::new() })
             }
@@ -145,12 +173,12 @@ impl Tpl {
 
 impl MongoArtifact {
     /// The pipeline with every parameter slot filled.
-    pub fn bind(&self, params: &[Scalar]) -> Result<Vec<Document>, DriverError> {
+    pub fn bind(&self, params: &[Scalar]) -> Result<Vec<Document>, StorageError> {
         self.pipeline
             .iter()
             .map(|stage| match stage.bind(params)? {
                 Bson::Document(doc) => Ok(doc),
-                other => Err(DriverError::Engine(format!("a pipeline stage is a document, not {other}"))),
+                other => Err(StorageError::engine(format!("a pipeline stage is a document, not {other}"))),
             })
             .collect()
     }
@@ -366,8 +394,9 @@ fn flip(op: CmpOp) -> CmpOp {
 
 impl PlanCompiler for MongoCompiler {
     type Artifact = MongoArtifact;
+    type Refusal = MongoRefusal;
 
-    fn compile(tpl: &PhysicalTemplate) -> Result<MongoArtifact, Unsupported> {
+    fn compile(tpl: &PhysicalTemplate) -> Result<MongoArtifact, MongoRefusal> {
         let cx = Cx { tpl };
         let mut out = Vec::new();
         // The order the stream is known to be in, most significant key first. Each later sort
@@ -384,7 +413,7 @@ impl PlanCompiler for MongoCompiler {
                 // The server orders binary data by length before content, which is not the
                 // byte-wise order the query means.
                 if keys.iter().any(|k| tpl.ty(k.expr).kind == ValueKind::Bytes) {
-                    return Err(Unsupported::Operator("order by a byte string"));
+                    return Err(MongoRefusal::Operator("order by a byte string"));
                 }
                 let mut all = keys.clone();
                 all.extend(established.iter().filter(|e| !keys.iter().any(|k| k.expr == e.expr)).cloned());
@@ -411,7 +440,6 @@ impl PlanCompiler for MongoCompiler {
         }
 
         let mut projected = None;
-        let mut float_slots = Vec::new();
         match &tpl.demand {
             TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => {
                 if matches!(tpl.demand, TerminalDemand::First(_)) {
@@ -424,7 +452,6 @@ impl PlanCompiler for MongoCompiler {
                         fields.extend(es.iter().enumerate().map(|(i, e)| (format!("c{i}"), cx.agg(*e))));
                         out.push(d([("$project", Tpl::Doc(fields))]));
                         projected = Some(es.len());
-                        float_slots = es.iter().map(|e| tpl.ty(*e).kind == ValueKind::F64).collect();
                     }
                 }
             }
@@ -435,14 +462,14 @@ impl PlanCompiler for MongoCompiler {
                 out.push(d([("$project", d([("_id", lit(1))]))]));
             }
         }
-        Ok(MongoArtifact { pipeline: out, projected, float_slots })
+        Ok(MongoArtifact { pipeline: out, projected, outputs: tpl.output_types() })
     }
 }
 
 static MONGO_CACHE: ArtifactCache<MongoArtifact> = ArtifactCache::new();
 
 /// Returns the compiled pipeline and whether it was a cache hit.
-pub fn compile_cached_mongo(tpl: &PhysicalTemplate) -> Result<(Arc<MongoArtifact>, bool), Unsupported> {
+pub fn compile_cached_mongo(tpl: &PhysicalTemplate) -> Result<(Arc<MongoArtifact>, bool), MongoRefusal> {
     MONGO_CACHE.get_or_compile::<MongoCompiler>(tpl)
 }
 
@@ -454,8 +481,8 @@ pub fn compile_cached_mongo(tpl: &PhysicalTemplate) -> Result<(Arc<MongoArtifact
 pub trait MongoEntity: Queryable {}
 impl<T: Queryable> MongoEntity for T {}
 
-fn engine(e: impl std::fmt::Display) -> DriverError {
-    DriverError::Engine(e.to_string())
+fn engine(e: impl std::fmt::Display) -> StorageError {
+    StorageError::engine(e.to_string())
 }
 
 /// The driver's synchronous API must not run on an async runtime's thread.
@@ -464,14 +491,35 @@ fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 /// `scalar_of`, refusing a double where the value's type is not a float.
-fn typed_scalar_of(v: Option<&Bson>, float: bool) -> Result<Scalar, DriverError> {
-    match scalar_of(v)? {
-        Scalar::F64(_) if !float => Err(engine("a double is not a value of a column that is not a float")),
-        other => Ok(other),
-    }
+/// A BSON value as the value the query asked for. This is where a BSON date becomes a timestamp
+/// or a calendar day again, binary a UUID, and a string an enum variant. A double is accepted
+/// only where a float is expected: the server answers an overflowing integer expression with a
+/// double, and that must not pass for the integer.
+fn decode(ty: ValueType, v: Option<&Bson>) -> Result<Scalar, StorageError> {
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+    Ok(match (ty.kind, scalar_of(v)?) {
+        (_, Scalar::Null) => Scalar::Null,
+        (ValueKind::Bool, Scalar::Bool(v)) => Scalar::Bool(v),
+        (ValueKind::I64, Scalar::I64(v)) => Scalar::I64(v),
+        (ValueKind::U64, Scalar::I64(v)) if v >= 0 => Scalar::U64(v as u64),
+        (ValueKind::Str, Scalar::Str(v)) => Scalar::Str(v),
+        (ValueKind::Bytes, Scalar::Bytes(v)) => Scalar::Bytes(v),
+        (ValueKind::F64, Scalar::F64(v)) => Scalar::F64(v),
+        (ValueKind::Timestamp, Scalar::Timestamp(v)) => Scalar::Timestamp(v),
+        // A day is stored as its midnight.
+        (ValueKind::Date, Scalar::Timestamp(v)) if v % MICROS_PER_DAY == 0 && i32::try_from(v / MICROS_PER_DAY).is_ok() => {
+            Scalar::Date((v / MICROS_PER_DAY) as i32)
+        }
+        (ValueKind::Uuid, Scalar::Bytes(v)) if v.len() == 16 => Scalar::Uuid(u128::from_be_bytes(v.try_into().expect("16 bytes"))),
+        (ValueKind::Enum(meta), Scalar::Str(name)) => match enum_value(meta, &name) {
+            Some(value) => value,
+            None => return Err(engine(format!("`{name}` is not a variant of the stored enum"))),
+        },
+        (kind, raw) => return Err(engine(format!("a stored {:?} is not a value of type {kind:?}", raw.kind()))),
+    })
 }
 
-fn scalar_of(v: Option<&Bson>) -> Result<Scalar, DriverError> {
+fn scalar_of(v: Option<&Bson>) -> Result<Scalar, StorageError> {
     Ok(match v {
         None | Some(Bson::Null) | Some(Bson::Undefined) => Scalar::Null,
         Some(Bson::Boolean(b)) => Scalar::Bool(*b),
@@ -489,7 +537,7 @@ fn scalar_of(v: Option<&Bson>) -> Result<Scalar, DriverError> {
 
 /// The entity as a document: one value per column at its schema path, so a nested struct is a
 /// sub-document and an enum is its variant name. `None` is written as an explicit null.
-pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, DriverError> {
+pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, StorageError> {
     fn put(doc: &mut Document, path: &[&'static str], value: Bson) {
         match path {
             [last] => {
@@ -514,7 +562,7 @@ pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, DriverError> {
 }
 
 /// The entity read back from a document, column by column. A missing field reads as null.
-pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, DriverError> {
+pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, StorageError> {
     let mut values = Vec::with_capacity(T::LEAVES);
     for col in &T::schema().columns {
         let (last, parents) = col.path.split_last().expect("a column has a path");
@@ -522,7 +570,7 @@ pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, DriverError> {
         for seg in parents {
             cur = cur.and_then(|d| d.get_document(seg).ok());
         }
-        values.push(typed_scalar_of(cur.and_then(|d| d.get(last)), col.ty == ColType::F64)?);
+        values.push(decode(col.value_type(), cur.and_then(|d| d.get(last)))?);
     }
     Ok(T::from_row(&mut values.into_iter()))
 }
@@ -545,7 +593,7 @@ impl<T: MongoEntity> MongoCollection<T> {
 
     /// Connects to `uri` and opens `collection` in `database`. Safe to call inside an async
     /// runtime, unlike the driver's own synchronous constructor.
-    pub fn connect(uri: &str, database: &str, collection: &str) -> Result<Self, DriverError> {
+    pub fn connect(uri: &str, database: &str, collection: &str) -> Result<Self, StorageError> {
         off_runtime(|| {
             let client = mongodb::sync::Client::with_uri_str(uri).map_err(engine)?;
             Ok(Self::new(client.database(database).collection(collection)))
@@ -558,7 +606,7 @@ impl<T: MongoEntity> MongoCollection<T> {
 
     /// Appends `rows`, numbering `_id` from the collection's current size so that source order
     /// (ascending `_id`) is insertion order.
-    pub fn insert_ordered(&self, rows: &[T]) -> Result<(), DriverError> {
+    pub fn insert_ordered(&self, rows: &[T]) -> Result<(), StorageError> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -581,7 +629,7 @@ impl<T: MongoEntity> MongoCollection<T> {
         ScopedMongoCollection { inner: self.clone(), mandatory_scope: Plan::new().query(f) }
     }
 
-    fn run(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Document>, DriverError> {
+    fn run(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Document>, StorageError> {
         let pipeline = art.bind(params)?;
         off_runtime(|| {
             let cursor = self.coll.aggregate(pipeline).run().map_err(engine)?;
@@ -590,12 +638,12 @@ impl<T: MongoEntity> MongoCollection<T> {
     }
 
     /// Runs a row-returning pipeline and hydrates entities.
-    pub fn exec_rows(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<T>, DriverError> {
+    pub fn exec_rows(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
         self.run(art, params)?.iter().map(from_document).collect()
     }
 
     /// Entity rows (read through the schema) or projected rows (decoded value by value).
-    pub fn exec_out<Out: FromRow>(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Out>, DriverError> {
+    pub fn exec_out<Out: FromRow>(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Out>, StorageError> {
         let docs = self.run(art, params)?;
         let mut out = Vec::with_capacity(docs.len());
         for doc in docs {
@@ -603,7 +651,7 @@ impl<T: MongoEntity> MongoCollection<T> {
                 Some(width) => {
                     let mut row = Vec::with_capacity(width);
                     for i in 0..width {
-                        row.push(typed_scalar_of(doc.get(format!("c{i}")), art.float_slots[i])?);
+                        row.push(decode(art.outputs[i], doc.get(format!("c{i}")))?);
                     }
                     Out::from_row(&mut row.into_iter())
                 }
@@ -616,7 +664,7 @@ impl<T: MongoEntity> MongoCollection<T> {
         Ok(out)
     }
 
-    pub fn exec_count(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<usize, DriverError> {
+    pub fn exec_count(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<usize, StorageError> {
         match self.run(art, params)?.first().map(|doc| doc.get("n")) {
             None => Ok(0),
             Some(Some(Bson::Int32(n))) => Ok(*n as usize),
@@ -625,21 +673,21 @@ impl<T: MongoEntity> MongoCollection<T> {
         }
     }
 
-    pub fn exec_exists(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<bool, DriverError> {
+    pub fn exec_exists(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<bool, StorageError> {
         Ok(!self.run(art, params)?.is_empty())
     }
 
-    fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &Plan<T>, demand: TerminalDemand) -> Result<Vec<Out>, DriverError> {
+    fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &Plan<T>, demand: TerminalDemand) -> Result<Vec<Out>, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, demand);
-        self.exec_out(&compile_cached_mongo(&tpl)?.0, &params)
+        self.exec_out(&compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
-    fn counted(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<usize, DriverError> {
+    fn counted(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<usize, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Count);
-        self.exec_count(&compile_cached_mongo(&tpl)?.0, &params)
+        self.exec_count(&compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
-    fn any(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<bool, DriverError> {
+    fn any(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<bool, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists);
-        self.exec_exists(&compile_cached_mongo(&tpl)?.0, &params)
+        self.exec_exists(&compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
 }
 
@@ -661,28 +709,29 @@ macro_rules! mongo_source {
         impl<T: MongoEntity> LinqSource for &$handle<T> {
             type Entity = T;
         }
-        impl<T: MongoEntity> DriverSource for &$handle<T> {
-            fn fetch<Out: FromRow>(&self, plan: &Plan<T>, demand: TerminalDemand) -> Result<Vec<Out>, DriverError> {
+        impl<T: MongoEntity> Executor for &$handle<T> {
+            type Error = StorageError;
+            fn fetch<Out: FromRow>(&self, plan: &Plan<T>, fetch: Fetch) -> Result<Vec<Out>, StorageError> {
                 let $this = *self;
-                $coll.rows($scope, plan, demand)
+                $coll.rows($scope, plan, fetch.into())
             }
-            fn count(&self, plan: &Plan<T>) -> Result<usize, DriverError> {
+            fn count(&self, plan: &Plan<T>) -> Result<usize, StorageError> {
                 let $this = *self;
                 $coll.counted($scope, plan)
             }
-            fn exists(&self, plan: &Plan<T>) -> Result<bool, DriverError> {
+            fn exists(&self, plan: &Plan<T>) -> Result<bool, StorageError> {
                 let $this = *self;
                 $coll.any($scope, plan)
             }
         }
         impl<T: MongoEntity> Terminals for &$handle<T> {
-            type Count = Ready<Result<usize, DriverError>>;
-            type Exists = Ready<Result<bool, DriverError>>;
+            type Count = Ready<Result<usize, StorageError>>;
+            type Exists = Ready<Result<bool, StorageError>>;
             fn run_count(self, plan: Plan<T>) -> Self::Count {
-                ready(DriverSource::count(&self, &plan))
+                ready(Executor::count(&self, &plan))
             }
             fn run_exists(self, plan: Plan<T>) -> Self::Exists {
-                ready(DriverSource::exists(&self, &plan))
+                ready(Executor::exists(&self, &plan))
             }
         }
     };
@@ -729,7 +778,7 @@ pub mod live {
     pub struct Scratch<T: crate::MongoEntity>(pub crate::MongoCollection<T>);
 
     impl<T: crate::MongoEntity> Scratch<T> {
-        pub fn seeded(db: &mongodb::sync::Database, rows: &[T]) -> Result<Self, linqr::driver::DriverError> {
+        pub fn seeded(db: &mongodb::sync::Database, rows: &[T]) -> Result<Self, crate::StorageError> {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let name = format!("c{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             let scratch = Scratch(crate::MongoCollection::new(db.collection(&name)));

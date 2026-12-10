@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dev-dependencies]
 linqr.workspace = true
+linqr-storage.workspace = true
 linqr-sqlite.workspace = true
+linqr-relational.workspace = true
 linqr-jsondoc.workspace = true
 linqr-mongodb.workspace = true
 mongodb.workspace = true

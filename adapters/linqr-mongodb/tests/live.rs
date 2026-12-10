@@ -2,11 +2,16 @@
 //! `127.0.0.1:27017` if something listens there. Without one, each test prints a notice and
 //! passes; `cargo test -p linqr-mongodb --test live -- --ignored` fails instead.
 
-use linqr::driver::*;
+use linqr_storage::*;
 use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_conformance::*;
 use linqr_mongodb::*;
+
+/// The adapter's reason, when the error is a refused value.
+fn refused(error: &StorageError) -> Option<&MongoRefusal> {
+    matches!(error, StorageError::Value(_)).then(|| error.reason::<MongoRefusal>()).flatten()
+}
 use mongodb::bson::{doc, Document};
 use std::future::Future;
 
@@ -19,14 +24,14 @@ struct MongoTarget(&'static mongodb::sync::Database);
 impl ConformanceTarget for MongoTarget {
     const NAME: &'static str = "linqr-mongodb";
 
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, DriverError> {
-        Scratch::seeded(self.0, seed)?.0.exec_rows(&MongoCompiler::compile(tpl)?, params)
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
+        Scratch::seeded(self.0, seed)?.0.exec_rows(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
-    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, DriverError> {
-        Scratch::seeded(self.0, seed)?.0.exec_count(&MongoCompiler::compile(tpl)?, params)
+    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
+        Scratch::seeded(self.0, seed)?.0.exec_count(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
-    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, DriverError> {
-        Scratch::seeded(self.0, seed)?.0.exec_exists(&MongoCompiler::compile(tpl)?, params)
+    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
+        Scratch::seeded(self.0, seed)?.0.exec_exists(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
 }
 
@@ -127,7 +132,7 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
     let Some(db) = database() else { return };
     let c = Scratch::seeded(db, &catalog()).unwrap();
     let c = &c.0;
-    let ids = |q: Result<Vec<Product>, DriverError>| q.unwrap().into_iter().map(|p| p.id).collect::<Vec<_>>();
+    let ids = |q: Result<Vec<Product>, StorageError>| q.unwrap().into_iter().map(|p| p.id).collect::<Vec<_>>();
     macro_rules! run {
         ($q:expr) => {
             ids(block_on($q.order_by(|p| p.id)))
@@ -192,17 +197,17 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
     assert_eq!(stored, ["a\0b"], "and round-trips");
 
     // A regular expression cannot carry a NUL, so the prefix is refused before it is sent.
-    let refused: Result<Vec<Product>, DriverError> = block_on(c.query(|p| p.name.starts_with("a\0")));
-    assert!(matches!(refused, Err(DriverError::DataDomain(DataDomainError::EmbeddedNul { .. }))), "{refused:?}");
+    let refused: Result<Vec<Product>, StorageError> = block_on(c.query(|p| p.name.starts_with("a\0")));
+    assert!(matches!(refused.as_ref().err().and_then(self::refused), Some(MongoRefusal::EmbeddedNul { .. })), "{refused:?}");
 
     // BSON integers are signed 64-bit.
-    let too_big: Result<Vec<Product>, DriverError> = block_on(c.query(|p| p.id == u64::MAX));
-    assert!(matches!(too_big, Err(DriverError::DataDomain(DataDomainError::UnsignedOverflow { .. }))), "{too_big:?}");
+    let too_big: Result<Vec<Product>, StorageError> = block_on(c.query(|p| p.id == u64::MAX));
+    assert!(matches!(too_big.as_ref().err().and_then(self::refused), Some(MongoRefusal::UnsignedOverflow { .. })), "{too_big:?}");
     let mut unstorable = catalog();
     unstorable[0].id = u64::MAX;
     assert!(matches!(
-        Scratch::seeded(db, &unstorable).err(),
-        Some(DriverError::DataDomain(DataDomainError::UnsignedOverflow { value: u64::MAX }))
+        Scratch::seeded(db, &unstorable).err().as_ref().and_then(self::refused),
+        Some(MongoRefusal::UnsignedOverflow { value: u64::MAX })
     ));
 
     // Projections, containers and scalar terminals.
@@ -294,14 +299,14 @@ fn arithmetic_at_the_limits_is_an_error_or_a_recorded_gap() {
     let c = &c.0;
 
     // Division by zero is an error here as in the reference evaluator (the server raises it).
-    let by_zero: Result<Vec<Product>, DriverError> = block_on(c.query(|p| p.price / 0 > 0));
-    assert!(matches!(by_zero, Err(DriverError::Engine(_))), "{by_zero:?}");
+    let by_zero: Result<Vec<Product>, StorageError> = block_on(c.query(|p| p.price / 0 > 0));
+    assert!(matches!(by_zero, Err(StorageError::Engine(_))), "{by_zero:?}");
 
     // Overflow is not: the server continues in floating point. A projected overflow is refused
     // when the row is decoded, because a double is not an integer column value.
-    let overflow: Result<Vec<i64>, DriverError> = block_on(c.select(|p| p.price + i64::MAX));
-    assert!(matches!(overflow, Err(DriverError::Engine(_))), "{overflow:?}");
+    let overflow: Result<Vec<i64>, StorageError> = block_on(c.select(|p| p.price + i64::MAX));
+    assert!(matches!(overflow, Err(StorageError::Engine(_))), "{overflow:?}");
     // Inside a predicate it is not detected. The reference evaluator reports an error here.
-    let undetected: Result<Vec<Product>, DriverError> = block_on(c.query(|p| p.price + i64::MAX > 0));
-    assert_eq!(undetected.map(|rows| rows.len()), Ok(6), "known gap: see docs/ROADMAP.md");
+    let undetected: Result<Vec<Product>, StorageError> = block_on(c.query(|p| p.price + i64::MAX > 0));
+    assert_eq!(undetected.map(|rows| rows.len()).ok(), Some(6), "known gap: see docs/ROADMAP.md");
 }

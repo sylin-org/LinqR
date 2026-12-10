@@ -9,3 +9,5 @@ publish.workspace = true
 
 [dependencies]
 linqr.workspace = true
+linqr-storage.workspace = true
+linqr-fixture.workspace = true

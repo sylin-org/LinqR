@@ -1,0 +1,5 @@
+error: #[relational] goes above `#[derive(Queryable)]` on the same struct
+ --> tests/ui/below_the_derive.rs:6:8
+  |
+6 | struct Person {
+  |        ^^^^^^

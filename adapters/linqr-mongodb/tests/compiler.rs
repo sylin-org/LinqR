@@ -1,10 +1,15 @@
 //! `MongoCompiler` checked without a server: the pipeline it emits for a template, and what
 //! binding refuses.
 
-use linqr::driver::*;
+use linqr_storage::*;
 use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_mongodb::*;
+
+/// The adapter's reason, when the error is a refused value.
+fn refused(error: &StorageError) -> Option<&MongoRefusal> {
+    matches!(error, StorageError::Value(_)).then(|| error.reason::<MongoRefusal>()).flatten()
+}
 use mongodb::bson::{doc, Bson, Document};
 
 const ROWS: TerminalDemand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
@@ -173,8 +178,8 @@ fn values_the_wire_format_cannot_carry_are_refused_at_bind() {
     };
     // A regular expression is a C string.
     assert_eq!(
-        bind(Product::plan().query(|p| p.name.starts_with("a\0b"))).unwrap_err(),
-        DriverError::DataDomain(DataDomainError::EmbeddedNul { param_index: 0 })
+        refused(&bind(Product::plan().query(|p| p.name.starts_with("a\0b"))).unwrap_err()),
+        Some(&MongoRefusal::EmbeddedNul { param_index: 0 })
     );
     // A string value is length-prefixed and may hold a NUL.
     assert_eq!(bind(Product::plan().query(|p| p.name == "a\0b")).unwrap(), [
@@ -183,8 +188,8 @@ fn values_the_wire_format_cannot_carry_are_refused_at_bind() {
     ]);
     // There is no unsigned 64-bit integer.
     assert_eq!(
-        bind(Product::plan().query(|p| p.id == u64::MAX)).unwrap_err(),
-        DriverError::DataDomain(DataDomainError::UnsignedOverflow { value: u64::MAX })
+        refused(&bind(Product::plan().query(|p| p.id == u64::MAX)).unwrap_err()),
+        Some(&MongoRefusal::UnsignedOverflow { value: u64::MAX })
     );
     assert!(bind(Product::plan().query(|p| p.id == i64::MAX as u64)).is_ok());
 
@@ -201,7 +206,7 @@ fn values_the_wire_format_cannot_carry_are_refused_at_bind() {
         discount: Some(2),
         tag: Some("t".into()),
     };
-    assert_eq!(to_document(&row).unwrap_err(), DriverError::DataDomain(DataDomainError::UnsignedOverflow { value: u64::MAX }));
+    assert_eq!(refused(&to_document(&row).unwrap_err()), Some(&MongoRefusal::UnsignedOverflow { value: u64::MAX }));
     row.id = 7;
     row.tag = None;
     assert_eq!(to_document(&row).unwrap().get("tag"), Some(&Bson::Null), "None is stored as an explicit null");

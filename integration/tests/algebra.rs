@@ -5,10 +5,7 @@
 //!   - `SqliteCompiler` and `JsonDocCompiler` artifacts run on SQLite and on the document provider,
 //!     for plans captured by both frontends
 
-use linqr::ir::{
-    eval_fused_rows, eval_unfused_rows, lower_to_physical, ProjectionShape, TerminalDemand,
-};
-use linqr::driver::*;
+use linqr_storage::*;
 use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_conformance::rows_match_by_order_state;

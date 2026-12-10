@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted. Extended to three tiers by [ADR 0013](0013-an-agnostic-core.md).
 
 ## Context
 

@@ -21,22 +21,29 @@ LinqR draws the same line for set queries:
 - A domain crate depends on `linqr`, derives `Queryable`, and states its queries. It compiles as
   pure Rust, with no database driver and no serialization framework behind it. That one derive
   is the whole declaration: a query library should not ask a type for scaffolding.
-- An adapter crate (`linqr-sqlite`, `linqr-mongodb`) implements the driver contract: compile a
+- An adapter crate (`linqr-sqlite`, `linqr-mongodb`) builds on the storage layer: compile a
   value-free template into an artifact, bind parameters, execute.
 - A conformance crate holds the meaning. An adapter is correct when it agrees with the reference
   evaluator on every case, and the kit must be shown able to fail against it.
 
-## Core and adapters
+## Core, storage and adapters
 
-LinqR is the core: the entity declaration, the frontends, the plan, its meaning, execution over
-standard collections, the driver contract and the conformance kit. The core is complete on its
-own. A crate that never touches a database can use all of it.
+LinqR is the core, and the core speaks only LinqR: the entity declaration, the frontends, the
+plan, its meaning, and execution over standard collections. It holds nothing that exists for
+the sake of an engine: no physical plan, no storage error, no stored form of a value, no table
+name. It is complete on its own. A crate that never touches a database can use all of it.
 
-Adapters are a plus. They make the core useful against real engines, and they are how the core
+The storage layer translates that intent. It turns a plan into something an engine can run,
+defines what an adapter must provide, and holds the conformance kit that decides whether an
+adapter is right. It names no engine. Where engines of one kind share concepts, such as tables
+and columns, a crate for that kind holds them.
+
+Adapters are a plus, and each one owns everything about its engine: how values are stored, what
+it refuses, and why. They make the core useful against real engines, and they are how the core
 is tested against reality: every engine that disagrees with the reference evaluator either
-exposes a gap in the contract or confirms it. The adapters in this repository are written
-against the public contract only, so they are also the proof that someone else can write one.
-The measure of the project is the core and the contract, not the number of adapters.
+exposes a gap or confirms the meaning. The adapters in this repository use only what a third
+party could use, so they are also the proof that someone else can write one. The measure of the
+project is the core, not the number of adapters.
 
 A polyglot application then states a query once and runs it where the data lives: over a slice in
 a test, a relational table in one service, a document collection in another.

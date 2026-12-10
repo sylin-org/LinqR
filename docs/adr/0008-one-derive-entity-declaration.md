@@ -31,9 +31,9 @@ is unavoidable; the question was how small it can be.
    from the column paths and scalars the derive already exposes. `serde` is no longer a
    dependency of any provider or of the conformance kit.
 
-5. **Defaults, with three overrides.** The table is the type name in snake case, plural. The key
-   is the field `id`. `#[linqr(table = "..")]`, `#[linqr(key)]` and `#[linqr(val)]` remain as
-   overrides; the attribute namespace is the crate's name.
+5. **Defaults, with overrides.** The key is the field `id`. `#[linqr(key)]` and `#[linqr(val)]`
+   remain as overrides (the table name was a third; [ADR 0012](0012-storage-names-belong-to-adapters.md)
+   moved it to the adapter); the attribute namespace is the crate's name.
 
 ## Consequences
 

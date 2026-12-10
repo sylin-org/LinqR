@@ -23,14 +23,14 @@ Integer widths, floats, `char`, byte strings, instants, calendar days and UUIDs 
 - **List fields** (`Vec<T>`, sets) with `len`, `contains`, `any` and `all`.
 - **Float arithmetic**, and arithmetic on integers other than `i64`.
 - **Decoding errors.** A stored value out of range for its Rust type panics in `from_scalar`; it
-  should be a `DataDomainError`.
+  should be an error.
 - **Property tests** over the newer types.
 
 Done when: each new type has a capability with a mutant that fails it.
 
-### 2. An asynchronous driver contract
+### 2. An asynchronous execution seam
 
-`DriverSource` is synchronous and the futures a handle returns are already complete. A networked
+`Executor` is synchronous and the futures a handle returns are already complete. A networked
 adapter therefore blocks the calling thread for the round trip. Give the contract an
 asynchronous `fetch`.
 
@@ -112,11 +112,14 @@ Recorded so they are not mistaken for verified behavior.
 Core:
 
 - **Unique combinations.** Sort normalization knows the single-column key only.
-- **Table name inference.** The plural rule is `s`, `es` after `s`/`x`/`ch`/`sh`, and `ies` for
-  a consonant followed by `y`. Irregular nouns need `#[linqr(table = "..")]`.
 
 Adapters:
 
+- **`linqr-relational` holds naming only.** SQL rendering is still inside `linqr-sqlite`; it
+  moves when a second relational adapter shows which parts are dialect. The document adapters
+  share path handling in the same way and have no common crate yet.
+- **Names per store.** A relational name is fixed on the type by `#[relational(..)]`. One type
+  stored under two names needs a mapping given when a store is opened.
 - **Arithmetic limits in SQLite.** The reference evaluators and the document interpreter use
   checked `i64` arithmetic. `linqr-sqlite` emits plain SQL operators; overflow and division by
   zero have not been compared with the reference. Generated test values stay far from the limits.

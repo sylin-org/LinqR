@@ -3,7 +3,11 @@ resolver = "2"
 members = [
     "core/linqr",
     "core/linqr-macros",
-    "core/linqr-conformance",
+    "core/linqr-fixture",
+    "storage/linqr-storage",
+    "storage/linqr-conformance",
+    "storage/linqr-relational",
+    "storage/linqr-relational-macros",
     "adapters/linqr-sqlite",
     "adapters/linqr-jsondoc",
     "adapters/linqr-mongodb",
@@ -20,7 +24,11 @@ publish = false
 [workspace.dependencies]
 linqr = { path = "core/linqr", version = "0.1.0" }
 linqr-macros = { path = "core/linqr-macros", version = "0.1.0" }
-linqr-conformance = { path = "core/linqr-conformance", version = "0.1.0" }
+linqr-fixture = { path = "core/linqr-fixture", version = "0.1.0" }
+linqr-storage = { path = "storage/linqr-storage", version = "0.1.0" }
+linqr-conformance = { path = "storage/linqr-conformance", version = "0.1.0" }
+linqr-relational = { path = "storage/linqr-relational", version = "0.1.0" }
+linqr-relational-macros = { path = "storage/linqr-relational-macros", version = "0.1.0" }
 linqr-sqlite = { path = "adapters/linqr-sqlite", version = "0.1.0" }
 linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "0.1.0" }
 linqr-mongodb = { path = "adapters/linqr-mongodb", version = "0.1.0" }

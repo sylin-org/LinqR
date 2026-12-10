@@ -1,11 +1,9 @@
 //! Closure capture: std mirrors, canonical equivalence of rewritten predicates, the replay
 //! drift trap for non-deterministic closures, and the arena and decision amplification caps.
 
-use linqr::ir::{
-    eval_unfused_rows, lower_to_physical, ProjectionShape, TerminalDemand, MAX_ARENA_NODES,
-};
+use linqr::ir::{eval_unfused_rows, MAX_ARENA_NODES};
 use linqr::prelude::*;
-use linqr_conformance::fixture::*;
+use linqr_fixture::*;
 use std::cell::Cell;
 
 fn sample_rows() -> Vec<Product> {
@@ -56,23 +54,6 @@ fn captures_compound_rust_predicates_and_std_mirrors() {
     let dbg_str = format!("{plan:?}");
     assert!(dbg_str.contains("[REDACTED;"));
     assert!(!dbg_str.contains("INTERNAL"));
-}
-
-#[test]
-fn canonicalizes_commuted_and_demorgan_equivalent_closures() {
-    let p1 = Product::plan().query(|p| p.price >= 400 && p.category == "GPU" && p.available);
-    let p2 = Product::plan().query(|p| !(!p.available || p.price <= 399 || p.category != "GPU"));
-    let p3 = Product::plan().query(|p| 399 < p.price && p.available && p.category == "GPU");
-
-    let (tpl1, binds1) = lower_to_physical(None, &p1, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
-    let (tpl2, binds2) = lower_to_physical(None, &p2, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
-    let (tpl3, binds3) = lower_to_physical(None, &p3, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
-
-    // Equal templates share one cache entry and one compiled artifact in every provider.
-    assert!(tpl1 == tpl2, "commuted conjunction lowers to the same template");
-    assert!(tpl1 == tpl3, "mirrored comparison lowers to the same template");
-    assert_eq!(binds1, binds2);
-    assert_eq!(binds1, binds3);
 }
 
 #[test]

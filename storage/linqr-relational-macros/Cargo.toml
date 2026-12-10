@@ -1,0 +1,16 @@
+[package]
+name = "linqr-relational-macros"
+description = "The #[relational(..)] attribute. Use it through the linqr-relational crate."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"

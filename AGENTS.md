@@ -4,25 +4,39 @@ Rules for contributors and coding agents. Read [README.md](README.md) and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) first; the reasons behind these rules are in
 [docs/adr/](docs/adr/).
 
-## Two tiers
+## Three tiers
 
-`core/` is LinqR: `linqr`, `linqr-macros`, `linqr-conformance`. `adapters/` holds the engine
-adapters. Adapters are an addition to the project and the way the core is tested against real
-engines; the core is what the project is measured by.
+`core/` is LinqR: `linqr`, `linqr-macros`, and `linqr-fixture` for tests. `storage/` translates
+intent for engines: `linqr-storage`, `linqr-conformance`, `linqr-relational`. `adapters/` holds
+one crate per engine. Dependencies point from adapters to storage to core, never back. The core
+is what the project is measured by.
 
-- Nothing in `core/` depends on anything in `adapters/`.
-- An adapter uses only the public driver contract (`linqr::driver`). If it needs more, extend the
-  contract for every adapter, deliberately; do not add an engine-specific item to the core.
-- A core change is justified by the core or by the contract, never by one adapter's convenience.
+- **The core speaks only LinqR.** It describes what is asked for and what that means, and runs
+  it over Rust collections. Nothing in `core/` exists for the sake of an engine: no physical
+  plan, no driver contract, no storage error, no stored form of a value, no table, collection or
+  column name, no engine term. Its tests depend on nothing outside `core/`.
+  Guards: `cargo tree -p linqr`, `core/linqr/tests/ui/storage_name_on_entity.rs`.
+- **The core has one seam.** A source that runs a plan elsewhere implements
+  `linqr::query::Executor` and chooses its own error type. Nothing else in the core is for them.
+- **The storage tier names no engine.** It holds what every adapter needs (lowering, the
+  compile contract, the artifact cache, `StorageError` and its four kinds, the kit). What only
+  engines of one kind share goes in a crate for that kind (`linqr-relational`).
+- **An adapter owns its engine.** Its stored forms, its decoding, its names, and its reasons for
+  refusing are defined in the adapter, and reach the caller inside a `StorageError` as its source. Do not add an engine's limit to a shared enum, and do
+  not teach `ColumnType::from_scalar` a stored form.
+- **A concern is declared by whoever handles it.** Something written beside an entity for an
+  adapter uses that adapter family's own attribute (`#[relational(..)]`), which reaches the
+  schema as a `Note` the core carries and never reads.
+- A core change is justified by the core, never by an adapter's convenience.
 - What an adapter teaches about the semantics becomes a conformance capability or a recorded
   gap, so the next adapter inherits it.
-- `integration/` is the only place that spans both tiers.
+- `integration/` is the only place that spans all tiers.
 
 ## Invariants
 
 1. **`linqr` stays dependency-light.** Its only dependency is `linqr-macros`. No storage engine,
    no C library, no `serde`, no `serde_json`, no async runtime. Anything that needs one belongs in
-   an adapter crate. Check: `cargo tree -p linqr -e normal`.
+   an adapter crate. `linqr-storage` depends on `linqr` only. Check: `cargo tree -p linqr -e normal`.
 
 2. **Frontend polymorphism lives on the closure's return type.** `.query`, `.order_by` and
    `.select` are bounded as `F: Fn(&T::Proxy) -> R` with `R: IntoFilter<T>` (or `IntoOrder`,
@@ -30,7 +44,7 @@ engines; the core is what the project is measured by.
    parameter type and fails with `E0282`. Guard:
    `core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs`.
 
-3. **`PhysicalTemplate` holds no runtime value.** It carries the schema, expression nodes,
+3. **`PhysicalTemplate` holds no runtime value** (`linqr-storage`). It carries the schema, expression nodes,
    parameter kinds, blocks and demand. Parameter values travel beside it as `&[Scalar]`. Artifact
    caches are keyed on the template, so a value inside it would be retained and reused.
 
@@ -43,10 +57,10 @@ engines; the core is what the project is measured by.
    structural comparison of interned nodes. Do not introduce string keys or formatted
    fingerprints on that path.
 
-6. **Every operator and every provider is verified three ways.** A new expression node, stage or
-   provider needs: a conformance capability with a case that a sabotaged driver fails; coverage in
+6. **Every operator and every adapter is verified three ways.** A new expression node, stage or
+   adapter needs: a conformance capability with a case that a sabotaged adapter fails; coverage in
    the multi-oracle property tests (`integration/tests/algebra.rs`); and agreement of both
-   frontends. A provider is certified with `linqr_conformance::certify` in its own tests.
+   frontends. An adapter is certified with `linqr_conformance::certify` in its own tests.
 
 ## Semantics that must not drift
 
@@ -55,10 +69,11 @@ engines; the core is what the project is measured by.
 - Stages apply in the order written. A filter after `take` or `skip` is not moved before it.
 - Enums order by declaration position, never by stored name.
 - `len()` is UTF-8 bytes; `chars().count()` is Unicode scalar values.
-- Integer arithmetic is checked in the reference evaluators and the document provider: overflow
+- Integer arithmetic is checked in the reference evaluators and the document adapter: overflow
   and division by zero are errors. SQLite arithmetic is not yet verified at those limits, and
   MongoDB does not report overflow (see the roadmap); do not claim parity there.
-- A value an engine cannot represent is a `DataDomainError`, never a truncated or coerced value.
+- A value an engine cannot represent is refused (`StorageError::Value`, with the adapter's own
+  reason), never truncated or coerced.
 - Floats order by numeric value and `-0.0` equals `0.0`. NaN and the infinities are not column
   values: reading one is an error in the reference evaluators and in every adapter.
 - A `Timestamp` is microseconds, UTC. An adapter whose engine keeps less refuses the finer value.
@@ -69,16 +84,17 @@ engines; the core is what the project is measured by.
 
 ## Working rules
 
-- `linqr-conformance` uses only public `linqr` API. If the kit needs something private, the
-  driver contract is missing a piece: make it public deliberately, in `linqr::driver`.
+- `linqr-conformance` uses only the public API of `linqr` and `linqr-storage`, and judges an
+  adapter's error by its kind, never by its reason.
 - Claims match evidence. A compile pass is not runtime evidence; an in-process engine is not a
   database; a passing SQLite test is not support for another engine. Record unsupported cases.
 - Unadorned closures and `q!` stay interchangeable. A position one frontend gains, the other gains
   in the same change, or the gap is documented in the README's frontend table.
 - Diagnostics are part of the API. A change to a trait bound or macro expansion that alters a
   recorded `.stderr` is reviewed like any other behavior change.
-- An entity is declared with `#[derive(Queryable)]` and nothing else. Do not add a supertrait to
-  `Queryable` or `QueryableEnum`, a required attribute, or a provider that needs another derive.
+- For the core, an entity is declared with `#[derive(Queryable)]` and nothing else. Do not add a
+  supertrait to `Queryable` or `QueryableEnum`, or a required attribute, and every adapter runs
+  an entity that has only the derive. An adapter's own optional attribute is not part of this.
   Guards: `an_entity_needs_no_trait_but_queryable`, `integration/tests/minimal.rs`.
 - Never assert that an arbitrary Rust closure can be inspected. Capture is defined for pure
   closures over the proxy, and the replay check is a detector, not a proof of purity.

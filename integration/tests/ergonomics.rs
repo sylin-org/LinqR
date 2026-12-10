@@ -121,7 +121,7 @@ async fn destination_inference_into_iterator_and_tokio_spawn_send() -> anyhow::R
             .query(|p| p.available && p.price >= 400)
             .order_by(|p| p.id)
             .await?;
-        Ok::<Vec<u64>, DriverError>(rows.into_iter().map(|p| p.id).collect())
+        Ok::<Vec<u64>, linqr_storage::StorageError>(rows.into_iter().map(|p| p.id).collect())
     })
     .await??;
     assert_eq!(spawned, vec![1, 2]);

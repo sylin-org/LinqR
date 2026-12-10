@@ -1,6 +1,6 @@
 //! The query surface: `Query<S, Out, Dest = ()>`, the `LinqSource` entry point, the frontend
 //! traits that accept either kind of closure, the in-memory materializers for slices, and
-//! `DriverSource`, the execution contract of a provider handle.
+//! `Executor`, the one thing asked of a source that runs a plan itself.
 //!
 //! # One entry point for both frontends
 //!
@@ -372,7 +372,7 @@ pub trait LinqSource: Sized {
     }
 
     /// Runs a detached plan on this source: `source.apply(&spec)`. The same `Plan<T>` value can be
-    /// applied to a slice, a set, or any provider handle.
+    /// applied to a slice, a set, or any other source.
     fn apply<Dest>(self, plan: &Plan<Self::Entity>) -> Query<Self, Self::Entity, Dest> {
         Query::start(self, plan.clone())
     }
@@ -502,14 +502,14 @@ impl<S: LinqSource, Out> Query<S, Out, ()> {
 // ============================================================================
 //
 // Destination inference covers containers only. A row count
-// and an existence check are different queries (`COUNT(*)`, `EXISTS`), not different containers for
+// and an existence check are different queries, not different containers for
 // the same rows, so they are spelled out: `let n: usize = q.await?` and `let b: bool = q.await?`
-// do not compile (see `adapters/linqr-sqlite/tests/ui/usize_destination_removed.rs`).
+// do not compile.
 //
 // Defined on `Dest = ()` so the method call pins `Dest` and nothing is left to infer:
 // `let n = db.query(..).count().await?;` needs no annotation.
 
-/// How a source answers `.count()` / `.exists()`: immediately for slices, as a future for a database.
+/// How a source answers `.count()` / `.exists()`: immediately for a collection, as a future for a source that runs the plan elsewhere.
 pub trait Terminals: LinqSource {
     type Count;
     type Exists;
@@ -529,49 +529,53 @@ impl<S: Terminals, Out> Query<S, Out, ()> {
 }
 
 // ============================================================================
-// Driver-backed sources
+// Sources that run a plan themselves
 // ============================================================================
 
-/// A source backed by a driver. This is the whole execution contract a provider handle implements.
-///
-/// The handle receives the caller's logical plan and lowers it itself
-/// (`lower_to_physical(scope, plan, demand)`). A handle that carries a mandatory row scope passes
-/// it as `scope` there; the scope never leaves the handle and is applied ahead of stage 0.
-pub trait DriverSource: LinqSource {
-    /// Rows for `demand` (`TerminalDemand::Rows` or `TerminalDemand::First`), decoded as `Out`.
-    fn fetch<Out: FromRow>(&self, plan: &Plan<Self::Entity>, demand: TerminalDemand) -> Result<Vec<Out>, DriverError>;
-    fn count(&self, plan: &Plan<Self::Entity>) -> Result<usize, DriverError>;
-    fn exists(&self, plan: &Plan<Self::Entity>) -> Result<bool, DriverError>;
+/// How many rows a query is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fetch {
+    All,
+    First,
 }
 
-/// A container a driver-backed query can be awaited into. Implemented for `Vec`, `Option` and
-/// `HashMap` only: scalars go through `.count()` / `.exists()`.
+/// A source that is handed a finished plan and runs it itself, somewhere this crate knows
+/// nothing about, and may fail. This is the whole of what `linqr` asks of such a source: how the
+/// plan is carried out, and what its errors mean, are the source's own business.
+pub trait Executor: LinqSource {
+    type Error;
+    /// The rows of `plan`, or its projection if it has one, decoded as `Out`.
+    fn fetch<Out: FromRow>(&self, plan: &Plan<Self::Entity>, fetch: Fetch) -> Result<Vec<Out>, Self::Error>;
+    fn count(&self, plan: &Plan<Self::Entity>) -> Result<usize, Self::Error>;
+    fn exists(&self, plan: &Plan<Self::Entity>) -> Result<bool, Self::Error>;
+}
+
+/// A container such a query can be awaited into. Implemented for `Vec`, `Option`, sets and maps
+/// only: scalars go through `.count()` / `.exists()`.
 #[diagnostic::on_unimplemented(
     message = "a query cannot be awaited into `{Self}`",
     note = "await into `Vec<_>`, `Option<_>` or `HashMap<_, _>`; for a row count or an existence check call `.count()` or `.exists()`"
 )]
 pub trait Collect<Out>: Sized {
-    fn collect<S: DriverSource>(source: &S, plan: &Plan<S::Entity>) -> Result<Self, DriverError>;
+    fn collect<S: Executor>(source: &S, plan: &Plan<S::Entity>) -> Result<Self, S::Error>;
 }
 
-const ALL: ProjectionShape = ProjectionShape::AllEntityColumns; // replaced by the plan's projection, if any
-
 impl<Out: FromRow> Collect<Out> for Vec<Out> {
-    fn collect<S: DriverSource>(source: &S, plan: &Plan<S::Entity>) -> Result<Self, DriverError> {
-        source.fetch(plan, TerminalDemand::Rows(ALL))
+    fn collect<S: Executor>(source: &S, plan: &Plan<S::Entity>) -> Result<Self, S::Error> {
+        source.fetch(plan, Fetch::All)
     }
 }
 impl<Out: FromRow> Collect<Out> for Option<Out> {
-    fn collect<S: DriverSource>(source: &S, plan: &Plan<S::Entity>) -> Result<Self, DriverError> {
-        Ok(source.fetch(plan, TerminalDemand::First(ALL))?.into_iter().next())
+    fn collect<S: Executor>(source: &S, plan: &Plan<S::Entity>) -> Result<Self, S::Error> {
+        Ok(source.fetch(plan, Fetch::First)?.into_iter().next())
     }
 }
 /// Every other container is "all rows, collected".
 macro_rules! collect_all {
     ($(impl[$($g:tt)*] $out:ty => $dest:ty;)+) => {$(
         impl<$($g)*> Collect<$out> for $dest {
-            fn collect<S: DriverSource>(source: &S, plan: &Plan<S::Entity>) -> Result<Self, DriverError> {
-                Ok(source.fetch::<$out>(plan, TerminalDemand::Rows(ALL))?.into_iter().collect())
+            fn collect<S: Executor>(source: &S, plan: &Plan<S::Entity>) -> Result<Self, S::Error> {
+                Ok(source.fetch::<$out>(plan, Fetch::All)?.into_iter().collect())
             }
         }
     )+};
@@ -584,27 +588,26 @@ collect_all! {
     impl[K: ColumnType + Ord, V: ColumnType] (K, V) => BTreeMap<K, V>;
 }
 
-/// `let rows: Vec<_> = db.query(..).await?`. The future is ready on first poll and is
-/// `Send + 'static`, so a query can be awaited inside a spawned task.
+/// `let rows: Vec<_> = db.query(..).await?`. The future is ready on first poll.
 impl<S, Out, Dest> IntoFuture for Query<S, Out, Dest>
 where
-    S: DriverSource,
+    S: Executor,
     Dest: Collect<Out> + Send,
 {
-    type Output = Result<Dest, DriverError>;
-    type IntoFuture = Ready<Result<Dest, DriverError>>;
+    type Output = Result<Dest, S::Error>;
+    type IntoFuture = Ready<Result<Dest, S::Error>>;
 
     fn into_future(self) -> Self::IntoFuture {
         ready(Dest::collect(&self.source, &self.plan))
     }
 }
 
-/// Blocking terminals for driver-backed sources: `store.query(..).to_vec()?`.
-impl<S: DriverSource, Out: FromRow> Query<S, Out, ()> {
-    pub fn to_vec(self) -> Result<Vec<Out>, DriverError> {
+/// Blocking terminals: `store.query(..).to_vec()?`.
+impl<S: Executor, Out: FromRow> Query<S, Out, ()> {
+    pub fn to_vec(self) -> Result<Vec<Out>, S::Error> {
         Vec::collect(&self.source, &self.plan)
     }
-    pub fn first(self) -> Result<Option<Out>, DriverError> {
+    pub fn first(self) -> Result<Option<Out>, S::Error> {
         Option::collect(&self.source, &self.plan)
     }
 }

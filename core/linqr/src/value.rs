@@ -191,7 +191,7 @@ impl ColumnType for Timestamp {
     fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
         match s {
-            Scalar::Timestamp(v) | Scalar::I64(v) => Timestamp(v),
+            Scalar::Timestamp(v) => Timestamp(v),
             other => panic!("expected a timestamp scalar, got {:?}", other.kind()),
         }
     }
@@ -201,14 +201,10 @@ impl ColumnType for Date {
     fn to_scalar(&self) -> Scalar { Scalar::Date(self.0) }
     fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
-        let days = match s {
-            Scalar::Date(v) => i64::from(v),
-            Scalar::I64(v) => v,
-            // An engine with one date-time type hands a day back as its midnight.
-            Scalar::Timestamp(v) if v % MICROS_PER_DAY == 0 => v / MICROS_PER_DAY,
-            other => panic!("expected a date scalar, got {other:?}"),
-        };
-        Date(i32::try_from(days).unwrap_or_else(|_| panic!("{days} days is out of range for a date")))
+        match s {
+            Scalar::Date(v) => Date(v),
+            other => panic!("expected a date scalar, got {:?}", other.kind()),
+        }
     }
 }
 impl ColumnType for Uuid {
@@ -218,8 +214,6 @@ impl ColumnType for Uuid {
     fn from_scalar(s: Scalar) -> Self {
         match s {
             Scalar::Uuid(v) => Uuid(v),
-            Scalar::Bytes(b) => Uuid::from_bytes(b.try_into().unwrap_or_else(|b: Vec<u8>| panic!("a UUID has 16 bytes, got {}", b.len()))),
-            Scalar::Str(t) => Uuid::parse_str(&t).unwrap_or_else(|| panic!("`{t}` is not a UUID")),
             other => panic!("expected a UUID scalar, got {:?}", other.kind()),
         }
     }

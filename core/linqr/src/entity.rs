@@ -1,25 +1,28 @@
-//! The entity contract: everything the engine needs to know about a row type.
+//! The entity contract: everything a query needs to know about a row type.
 //!
-//! The arena, the tracer, the evaluators and the providers are generic over these traits.
+//! The arena, the tracer and the evaluator are generic over these traits.
 //! `#[derive(Queryable)]` (on structs and on unit enums) and `#[derive(Projection)]` (in
 //! `linqr-macros`) are the intended way to implement them; the workspace contains no
 //! hand-written implementation.
 //!
 //! A `FieldId` is the index of a leaf column. A nested `1:1` value struct contributes its leaves
-//! inline, each with a path (`["meta", "priority"]`). Providers choose how to realize a path:
-//! SQLite as a flattened column (`meta_priority`), the document provider as a nested object.
+//! inline, each with a path (`["meta", "priority"]`).
+//!
+//! Nothing here says where or how an entity is stored. A schema names the type and the paths of
+//! its fields; table and collection names, column names and stored types belong to an adapter.
+//! An adapter that wants something written beside the type attaches a [`Note`].
 
 use crate::ir::{ExprId, FieldId, PlanArena, Scalar};
 use std::cell::{RefCell, RefMut};
 
-/// Storage class of a column. Decides the SQLite column type and how a value is decoded.
+/// The kind of value a column holds. Several Rust types share one where they compare alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColType {
     U64,
     I64,
     Bool,
     Text,
-    /// A unit enum, stored as the variant name.
+    /// A unit enum.
     Sym,
     /// A byte string.
     Bytes,
@@ -33,19 +36,36 @@ pub enum ColType {
     Uuid,
 }
 
+/// A note attached to an entity or to one of its fields, for the adapter named in `owner`. The
+/// core carries notes and never reads them: what a key means is defined by its owner, which also
+/// supplies the attribute that writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Note {
+    pub owner: &'static str,
+    pub key: &'static str,
+    pub value: &'static str,
+}
+
+fn find_note(notes: &[Note], owner: &str, key: &str) -> Option<&'static str> {
+    notes.iter().find(|n| n.owner == owner && n.key == key).map(|n| n.value)
+}
+
 #[derive(Debug, Clone)]
 pub struct ColumnDef {
-    /// Flattened name (`meta_priority`).
-    pub name: String,
     /// Path from the root entity (`["meta", "priority"]`).
     pub path: Vec<&'static str>,
     pub ty: ColType,
     pub nullable: bool,
     /// For an enum column: its variants in declaration order.
     pub variants: Option<&'static [&'static str]>,
+    /// Notes for adapters. See [`Note`].
+    pub notes: &'static [Note],
 }
 
 impl ColumnDef {
+    pub fn note(&self, owner: &str, key: &str) -> Option<&'static str> {
+        find_note(self.notes, owner, key)
+    }
     /// The column's static type, as expression nodes carry it.
     pub fn value_type(&self) -> crate::ir::ValueType {
         use crate::ir::{EnumMeta, ValueKind, ValueType};
@@ -65,17 +85,21 @@ impl ColumnDef {
     }
 }
 
-/// Value-free description of an entity: table, leaf columns in `FieldId` order, and the unique key.
+/// Value-free description of an entity: its type name, leaf columns in `FieldId` order, and the
+/// unique key.
 #[derive(Debug)]
 pub struct Schema {
-    pub table: &'static str,
+    /// The Rust type's name (`SupportTicket`). An adapter derives a storage name from it.
+    pub entity: &'static str,
     pub columns: Vec<ColumnDef>,
     pub key: Option<FieldId>,
+    /// Notes for adapters. See [`Note`].
+    pub notes: &'static [Note],
 }
 
 impl Schema {
-    pub fn col_name(&self, f: FieldId) -> &str {
-        &self.columns[f.0 as usize].name
+    pub fn note(&self, owner: &str, key: &str) -> Option<&'static str> {
+        find_note(self.notes, owner, key)
     }
     pub fn col(&self, f: FieldId) -> &ColumnDef {
         &self.columns[f.0 as usize]
@@ -130,7 +154,8 @@ pub trait ColumnType: Sized + 'static {
     const NULLABLE: bool = false;
     const VARIANTS: Option<&'static [&'static str]> = None;
     fn to_scalar(&self) -> Scalar;
-    /// Decodes an evaluator value or a provider value (SQLite hands back integers and text).
+    /// The value this scalar holds. Exactly the scalar `to_scalar` produces is accepted: turning
+    /// what an engine stored back into that scalar is the adapter's job.
     fn from_scalar(s: Scalar) -> Self;
     /// An equal value. Entities are not required to be `Clone`; this is what copies a column.
     fn dup(&self) -> Self;
@@ -143,7 +168,6 @@ impl ColumnType for u64 {
     fn from_scalar(s: Scalar) -> Self {
         match s {
             Scalar::U64(v) => v,
-            Scalar::I64(v) => v as u64,
             other => panic!("expected u64 scalar, got {:?}", other.kind()),
         }
     }
@@ -159,7 +183,7 @@ impl ColumnType for i64 {
         }
     }
 }
-// Narrower integers share the `I64` storage class. A stored value outside the Rust type's range
+// Narrower integers share the `I64` kind. A stored value outside the Rust type's range
 // is not a value of that type; decoding it is refused.
 macro_rules! narrow_int_column {
     ($($t:ty),+) => {$(
@@ -170,7 +194,6 @@ macro_rules! narrow_int_column {
             fn from_scalar(s: Scalar) -> Self {
                 let wide = match s {
                     Scalar::I64(v) => v,
-                    Scalar::U64(v) => i64::try_from(v).unwrap_or(i64::MAX),
                     other => panic!(concat!("expected ", stringify!($t), " scalar, got {:?}"), other.kind()),
                 };
                 <$t>::try_from(wide).unwrap_or_else(|_| panic!(concat!("{} is out of range for ", stringify!($t)), wide))
@@ -187,8 +210,6 @@ impl ColumnType for f64 {
     fn from_scalar(s: Scalar) -> Self {
         match s {
             Scalar::F64(v) => v.0,
-            Scalar::I64(v) => v as f64,
-            Scalar::U64(v) => v as f64,
             other => panic!("expected f64 scalar, got {:?}", other.kind()),
         }
     }
@@ -239,7 +260,6 @@ impl ColumnType for bool {
     fn from_scalar(s: Scalar) -> Self {
         match s {
             Scalar::Bool(v) => v,
-            Scalar::I64(v) => v != 0,
             other => panic!("expected bool scalar, got {:?}", other.kind()),
         }
     }
@@ -251,7 +271,6 @@ impl ColumnType for String {
     fn from_scalar(s: Scalar) -> Self {
         match s {
             Scalar::Str(v) => v,
-            Scalar::Sym(v) => v.name().to_owned(),
             other => panic!("expected String scalar, got {:?}", other.kind()),
         }
     }
@@ -399,11 +418,12 @@ pub trait QProxy {
 /// The proxy type of an entity, for signatures that take one: `fn helper(p: &ProxyOf<Product>) -> Pred`.
 pub type ProxyOf<T> = <T as Queryable>::Proxy;
 
-/// A row type the engine can capture queries over, evaluate in memory and store.
+/// A row type queries can be captured over and evaluated in memory.
 /// Implemented by `#[derive(Queryable)]`, for root entities and for nested value structs alike.
 pub trait Queryable: FromRow + 'static {
     type Proxy: QProxy;
-    const TABLE: &'static str;
+    /// The type's name.
+    const NAME: &'static str;
     /// Leaf columns, nested structs included.
     const LEAVES: usize;
     /// Native (`bool` / enum) leaves, nested structs included.
@@ -441,7 +461,7 @@ pub trait Queryable: FromRow + 'static {
 pub fn leaf_column<C: ColumnType>(prefix: &[&'static str], name: &'static str) -> ColumnDef {
     let mut path = prefix.to_vec();
     path.push(name);
-    ColumnDef { name: path.join("_"), path, ty: C::COL, nullable: C::NULLABLE, variants: C::VARIANTS }
+    ColumnDef { path, ty: C::COL, nullable: C::NULLABLE, variants: C::VARIANTS, notes: &[] }
 }
 
 /// Placeholder id for the column handles of an inert proxy.

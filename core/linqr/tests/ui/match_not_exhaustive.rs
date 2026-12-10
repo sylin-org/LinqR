@@ -1,5 +1,5 @@
 use linqr::prelude::*;
-use linqr_conformance::fixture::*;
+use linqr_fixture::*;
 fn main() {
     let rows: Vec<Product> = Vec::new();
     let _: Vec<(u64, i64)> = rows

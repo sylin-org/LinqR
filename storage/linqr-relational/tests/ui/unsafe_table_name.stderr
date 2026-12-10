@@ -1,0 +1,5 @@
+error: a relational name is ASCII letters, digits and `_`, and does not start with a digit
+ --> tests/ui/unsafe_table_name.rs:4:22
+  |
+4 | #[relational(table = "people; DROP TABLE people")]
+  |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^

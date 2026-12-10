@@ -56,9 +56,9 @@ pub fn q(input: TokenStream) -> TokenStream {
 /// derives `Queryable`: an enum is one column, a struct is a nested `1:1` value whose columns are
 /// inlined. No other trait is required of the type.
 ///
-/// Optional overrides: `#[linqr(table = "..")]` (default: the type name in snake case, plural),
-/// `#[linqr(key)]` (default: the field `id`), and `#[linqr(val)]`, which keeps a `bool` or enum
-/// field out of the combinations an unadorned closure is probed over.
+/// Optional overrides: `#[linqr(key)]` (default: the field `id`), and `#[linqr(val)]`, which keeps a `bool` or enum
+/// field out of the combinations an unadorned closure is probed over. `#[linqr(note(..))]` is
+/// written by adapters' own attributes, not by hand.
 #[proc_macro_derive(Queryable, attributes(linqr))]
 pub fn derive_queryable(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);

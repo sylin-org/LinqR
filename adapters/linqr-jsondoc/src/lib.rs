@@ -6,9 +6,26 @@
 //! interpreter runs that pipeline. Nothing here goes through SQL, flat columns or the reference
 //! evaluator, so agreement with them is evidence about the template, not about shared code.
 
-use linqr::driver::*;
+use linqr_storage::*;
 use linqr::query::IntoFilter;
 use linqr::{LinqSource, Plan, Queryable};
+
+/// Why this adapter declines a query or a value. These are facts about this engine. One travels
+/// inside a `StorageError` as its source: `error.reason::<JsonDocRefusal>()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsonDocRefusal {
+    /// JSON has no NaN and no infinity.
+    NonFiniteFloat,
+}
+
+impl std::fmt::Display for JsonDocRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JsonDocRefusal::NonFiniteFloat => f.write_str("JSON has no NaN and no infinity"),
+        }
+    }
+}
+impl std::error::Error for JsonDocRefusal {}
 use std::future::{ready, Ready};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
@@ -57,6 +74,8 @@ pub enum DocStage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct JsonDocArtifact {
     pub stages: Vec<DocStage>,
+    /// The type of each projected value, to decode what the documents hold.
+    pub outputs: Vec<ValueType>,
 }
 
 pub struct JsonDocCompiler;
@@ -109,8 +128,9 @@ impl JsonDocCompiler {
 
 impl PlanCompiler for JsonDocCompiler {
     type Artifact = JsonDocArtifact;
+    type Refusal = JsonDocRefusal;
 
-    fn compile(tpl: &PhysicalTemplate) -> Result<JsonDocArtifact, Unsupported> {
+    fn compile(tpl: &PhysicalTemplate) -> Result<JsonDocArtifact, JsonDocRefusal> {
         let mut stages = Vec::new();
         // The template's blocks are already a linear pipeline: each becomes match, sort, window.
         for b in &tpl.blocks {
@@ -140,7 +160,7 @@ impl PlanCompiler for JsonDocCompiler {
             TerminalDemand::Count => stages.push(DocStage::Count),
             TerminalDemand::Exists => stages.push(DocStage::Exists),
         }
-        Ok(JsonDocArtifact { stages })
+        Ok(JsonDocArtifact { stages, outputs: tpl.output_types() })
     }
 }
 
@@ -218,7 +238,7 @@ impl JsonDocArtifact {
 static DOC_CACHE: ArtifactCache<JsonDocArtifact> = ArtifactCache::new();
 
 /// Returns the compiled pipeline and whether it was a cache hit.
-pub fn compile_cached_jsondoc(tpl: &PhysicalTemplate) -> Result<(Arc<JsonDocArtifact>, bool), Unsupported> {
+pub fn compile_cached_jsondoc(tpl: &PhysicalTemplate) -> Result<(Arc<JsonDocArtifact>, bool), JsonDocRefusal> {
     DOC_CACHE.get_or_compile::<JsonDocCompiler>(tpl)
 }
 
@@ -407,6 +427,36 @@ fn unbind(v: Value) -> Scalar {
     }
 }
 
+/// A JSON value as the value the query asked for. JSON has one number type and no dates, enums
+/// or UUIDs, so this is where a number becomes a timestamp or a date again, and a string an
+/// enum variant or a UUID. The stored forms are the ones `bind` writes.
+fn decode(ty: ValueType, raw: Value) -> Result<Scalar, StorageError> {
+    Ok(match (ty.kind, unbind(raw)) {
+        (_, Scalar::Null) => Scalar::Null,
+        (ValueKind::Bool, Scalar::Bool(v)) => Scalar::Bool(v),
+        (ValueKind::I64, Scalar::I64(v)) => Scalar::I64(v),
+        (ValueKind::U64, Scalar::I64(v)) if v >= 0 => Scalar::U64(v as u64),
+        (ValueKind::U64, Scalar::U64(v)) => Scalar::U64(v),
+        (ValueKind::Str, Scalar::Str(v)) => Scalar::Str(v),
+        (ValueKind::Bytes, Scalar::Bytes(v)) => Scalar::Bytes(v),
+        (ValueKind::F64, Scalar::F64(v)) => Scalar::F64(v),
+        // A float with no fraction is written, and read back, as an integer.
+        (ValueKind::F64, Scalar::I64(v)) => Scalar::F64(Real(v as f64)),
+        (ValueKind::F64, Scalar::U64(v)) => Scalar::F64(Real(v as f64)),
+        (ValueKind::Timestamp, Scalar::I64(v)) => Scalar::Timestamp(v),
+        (ValueKind::Date, Scalar::I64(v)) if i32::try_from(v).is_ok() => Scalar::Date(v as i32),
+        (ValueKind::Uuid, Scalar::Str(text)) => match linqr::Uuid::parse_str(&text) {
+            Some(uuid) => Scalar::Uuid(uuid.as_u128()),
+            None => return Err(StorageError::engine(format!("`{text}` is not a UUID"))),
+        },
+        (ValueKind::Enum(meta), Scalar::Str(name)) => match enum_value(meta, &name) {
+            Some(value) => value,
+            None => return Err(StorageError::engine(format!("`{name}` is not a variant of the stored enum"))),
+        },
+        (kind, raw) => return Err(StorageError::engine(format!("a stored {:?} is not a value of type {kind:?}", raw.kind()))),
+    })
+}
+
 pub enum DocOutput {
     /// Whole documents (no projection stage).
     Docs(Vec<Value>),
@@ -416,10 +466,10 @@ pub enum DocOutput {
     Exists(bool),
 }
 
-pub fn run_pipeline(art: &JsonDocArtifact, docs: &[Value], params: &[Scalar]) -> Result<DocOutput, DriverError> {
+pub fn run_pipeline(art: &JsonDocArtifact, docs: &[Value], params: &[Scalar]) -> Result<DocOutput, StorageError> {
     // JSON has no NaN and no infinity.
     if params.iter().any(Scalar::non_finite) {
-        return Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat));
+        return Err(StorageError::value(JsonDocRefusal::NonFiniteFloat));
     }
     let params: Vec<Value> = params.iter().map(bind).collect();
     let mut cur: Vec<&Value> = docs.iter().collect();
@@ -498,12 +548,13 @@ pub fn to_document<T: Queryable>(row: &T) -> Value {
 }
 
 /// The entity read back from a document, column by column. A missing field reads as null.
-pub fn from_document<T: Queryable>(doc: &Value) -> T {
-    let mut values = T::schema().columns.iter().map(|col| {
+pub fn from_document<T: Queryable>(doc: &Value) -> Result<T, StorageError> {
+    let mut values = Vec::with_capacity(T::LEAVES);
+    for col in &T::schema().columns {
         let v = col.path.iter().try_fold(doc, |cur, seg| cur.get(seg)).unwrap_or(&Value::Null);
-        unbind(v.clone())
-    });
-    T::from_row(&mut values)
+        values.push(decode(col.value_type(), v.clone())?);
+    }
+    Ok(T::from_row(&mut values.into_iter()))
 }
 
 /// A collection of documents for one entity type.
@@ -514,9 +565,9 @@ pub struct JsonDocStore<T> {
 
 impl<T: DocEntity> JsonDocStore<T> {
     /// One document per row, shaped by the entity's schema.
-    pub fn new(seed: &[T]) -> Result<Self, DriverError> {
+    pub fn new(seed: &[T]) -> Result<Self, StorageError> {
         if seed.iter().any(|row| row.leaf_scalars().iter().any(Scalar::non_finite)) {
-            return Err(DriverError::DataDomain(DataDomainError::NonFiniteFloat));
+            return Err(StorageError::value(JsonDocRefusal::NonFiniteFloat));
         }
         Ok(Self { docs: seed.iter().map(to_document).collect(), _entity: PhantomData })
     }
@@ -524,52 +575,56 @@ impl<T: DocEntity> JsonDocStore<T> {
         &self.docs
     }
 
-    pub fn exec_rows(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<Vec<T>, DriverError> {
+    pub fn exec_rows(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
         match run_pipeline(art, &self.docs, params)? {
-            DocOutput::Docs(docs) => Ok(docs.iter().map(from_document).collect()),
-            _ => Err(DriverError::Engine("expected a document-returning pipeline".into())),
+            DocOutput::Docs(docs) => docs.iter().map(from_document).collect(),
+            _ => Err(StorageError::engine("expected a document-returning pipeline")),
         }
     }
     /// Entity rows (read through the schema) or projected rows (decoded value by value).
-    pub fn exec_out<Out: FromRow>(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<Vec<Out>, DriverError> {
+    pub fn exec_out<Out: FromRow>(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<Vec<Out>, StorageError> {
         match run_pipeline(art, &self.docs, params)? {
-            DocOutput::Rows(rows) => {
-                Ok(rows.into_iter().map(|r| Out::from_row(&mut r.into_iter().map(unbind))).collect())
-            }
-            DocOutput::Docs(docs) => Ok(docs
+            DocOutput::Rows(rows) => rows
+                .into_iter()
+                .map(|r| {
+                    let row: Vec<Scalar> = r.into_iter().zip(&art.outputs).map(|(v, ty)| decode(*ty, v)).collect::<Result<_, _>>()?;
+                    Ok(Out::from_row(&mut row.into_iter()))
+                })
+                .collect(),
+            DocOutput::Docs(docs) => docs
                 .iter()
                 .map(|d| {
-                    let row: T = from_document(d);
-                    Out::from_entity(&row).expect("an un-projected query yields its entity")
+                    let row: T = from_document(d)?;
+                    Ok(Out::from_entity(&row).expect("an un-projected query yields its entity"))
                 })
-                .collect()),
-            _ => Err(DriverError::Engine("expected a row-returning pipeline".into())),
+                .collect(),
+            _ => Err(StorageError::engine("expected a row-returning pipeline")),
         }
     }
-    pub fn exec_count(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<usize, DriverError> {
+    pub fn exec_count(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<usize, StorageError> {
         match run_pipeline(art, &self.docs, params)? {
             DocOutput::Count(n) => Ok(n),
-            _ => Err(DriverError::Engine("expected a count pipeline".into())),
+            _ => Err(StorageError::engine("expected a count pipeline")),
         }
     }
-    pub fn exec_exists(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<bool, DriverError> {
+    pub fn exec_exists(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<bool, StorageError> {
         match run_pipeline(art, &self.docs, params)? {
             DocOutput::Exists(b) => Ok(b),
-            _ => Err(DriverError::Engine("expected an exists pipeline".into())),
+            _ => Err(StorageError::engine("expected an exists pipeline")),
         }
     }
 
-    fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &Plan<T>, demand: TerminalDemand) -> Result<Vec<Out>, DriverError> {
+    fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &Plan<T>, demand: TerminalDemand) -> Result<Vec<Out>, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, demand);
-        self.exec_out(&compile_cached_jsondoc(&tpl)?.0, &params)
+        self.exec_out(&compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
-    fn counted(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<usize, DriverError> {
+    fn counted(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<usize, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Count);
-        self.exec_count(&compile_cached_jsondoc(&tpl)?.0, &params)
+        self.exec_count(&compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
-    fn any(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<bool, DriverError> {
+    fn any(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<bool, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists);
-        self.exec_exists(&compile_cached_jsondoc(&tpl)?.0, &params)
+        self.exec_exists(&compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
 }
 
@@ -612,16 +667,17 @@ macro_rules! doc_source {
         impl<T: DocEntity> LinqSource for &$handle<T> {
             type Entity = T;
         }
-        impl<T: DocEntity> DriverSource for &$handle<T> {
-            fn fetch<Out: FromRow>(&self, plan: &Plan<T>, demand: TerminalDemand) -> Result<Vec<Out>, DriverError> {
+        impl<T: DocEntity> Executor for &$handle<T> {
+            type Error = StorageError;
+            fn fetch<Out: FromRow>(&self, plan: &Plan<T>, fetch: Fetch) -> Result<Vec<Out>, StorageError> {
                 let $this = *self;
-                $store.rows($scope, plan, demand)
+                $store.rows($scope, plan, fetch.into())
             }
-            fn count(&self, plan: &Plan<T>) -> Result<usize, DriverError> {
+            fn count(&self, plan: &Plan<T>) -> Result<usize, StorageError> {
                 let $this = *self;
                 $store.counted($scope, plan)
             }
-            fn exists(&self, plan: &Plan<T>) -> Result<bool, DriverError> {
+            fn exists(&self, plan: &Plan<T>) -> Result<bool, StorageError> {
                 let $this = *self;
                 $store.any($scope, plan)
             }
@@ -634,26 +690,26 @@ doc_source!(ScopedJsonDocDb, |db| db.store, Some(&db.mandatory_scope));
 
 // The store itself answers synchronously: `docs.query(..).to_vec()?`, `.count()?`, `.exists()?`.
 impl<T: DocEntity> Terminals for &JsonDocStore<T> {
-    type Count = Result<usize, DriverError>;
-    type Exists = Result<bool, DriverError>;
+    type Count = Result<usize, StorageError>;
+    type Exists = Result<bool, StorageError>;
     fn run_count(self, plan: Plan<T>) -> Self::Count {
-        DriverSource::count(&self, &plan)
+        Executor::count(&self, &plan)
     }
     fn run_exists(self, plan: Plan<T>) -> Self::Exists {
-        DriverSource::exists(&self, &plan)
+        Executor::exists(&self, &plan)
     }
 }
 
 macro_rules! async_terminals {
     ($($handle:ident),+) => {$(
         impl<T: DocEntity> Terminals for &$handle<T> {
-            type Count = Ready<Result<usize, DriverError>>;
-            type Exists = Ready<Result<bool, DriverError>>;
+            type Count = Ready<Result<usize, StorageError>>;
+            type Exists = Ready<Result<bool, StorageError>>;
             fn run_count(self, plan: Plan<T>) -> Self::Count {
-                ready(DriverSource::count(&self, &plan))
+                ready(Executor::count(&self, &plan))
             }
             fn run_exists(self, plan: Plan<T>) -> Self::Exists {
-                ready(DriverSource::exists(&self, &plan))
+                ready(Executor::exists(&self, &plan))
             }
         }
     )+};

@@ -1,14 +1,12 @@
-//! The intermediate representation: scalars and the hash-consed, parameterized expression
-//! arena, the ordered logical stages of a `Plan`, the stage fuser that lowers a plan to a
-//! value-free `PhysicalTemplate`, the two reference evaluators, and the driver contract
-//! (`PlanCompiler`, `ArtifactCache`).
+//! The intermediate representation: scalars, the hash-consed, parameterized expression arena,
+//! the ordered logical stages of a `Plan`, and the reference evaluator that defines what a plan
+//! means. Nothing here knows how a plan would be run anywhere but in memory.
 
 pub use crate::entity::*;
 use std::cmp::Ordering;
 use std::marker::PhantomData;
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroUsize;
 
 pub const MAX_STATIC_BRANCH_STATES: usize = 64;
 pub const MAX_ARENA_NODES: usize = 1_024;
@@ -23,48 +21,16 @@ pub enum EvalError {
     NonFiniteFloat,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Unsupported {
-    Operator(&'static str),
-    MultiBlockBarrier,
-    OffsetWindow,
-    Utf8ByteLen,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DataDomainError {
-    EmbeddedNul { param_index: usize },
-    /// A float that is NaN or infinite. Neither is a value of a float column.
-    NonFiniteFloat,
-    /// A timestamp finer than the engine can store.
-    TimestampPrecision { micros: i64 },
-    UnsignedOverflow { value: u64 },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DriverError {
-    Unsupported(Unsupported),
-    DataDomain(DataDomainError),
-    Eval(EvalError),
-    Engine(String),
-}
-
-impl From<Unsupported> for DriverError {
-    fn from(u: Unsupported) -> Self { DriverError::Unsupported(u) }
-}
-impl From<DataDomainError> for DriverError {
-    fn from(d: DataDomainError) -> Self { DriverError::DataDomain(d) }
-}
-impl From<EvalError> for DriverError {
-    fn from(e: EvalError) -> Self { DriverError::Eval(e) }
-}
-
-impl fmt::Display for DriverError {
+impl fmt::Display for EvalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        f.write_str(match self {
+            EvalError::DivisionByZero => "division by zero",
+            EvalError::ArithmeticOverflow => "integer arithmetic overflowed",
+            EvalError::NonFiniteFloat => "a float that is NaN or infinite is not a value",
+        })
     }
 }
-impl std::error::Error for DriverError {}
+impl std::error::Error for EvalError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExprId(pub u16);
@@ -139,7 +105,7 @@ pub enum Scalar {
     U64(u64),
     Str(String),
     /// A unit-enum value. Ordered by declaration
-    /// position, like the Rust enum's derived `Ord`; providers store the variant name.
+    /// position, like the Rust enum's derived `Ord`.
     Sym(SymVal),
     List(Vec<Scalar>),
     /// A byte string. Ordered byte-wise; a prefix sorts before a longer string.
@@ -186,14 +152,6 @@ impl Scalar {
             Err(EvalError::NonFiniteFloat)
         } else {
             Ok(self)
-        }
-    }
-
-    pub fn contains_nul(&self) -> bool {
-        match self {
-            Scalar::Str(s) => s.contains('\0'),
-            Scalar::List(items) => items.iter().any(|x| x.contains_nul()),
-            _ => false,
         }
     }
 }
@@ -287,7 +245,7 @@ impl ValueType {
 }
 
 /// An expression node with its type. The type is assigned once, when the node is interned, so a
-/// driver reads it in constant time and never infers it from a subtree.
+/// reader gets it in constant time and never infers it from a subtree.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TypedNode {
     pub ty: ValueType,
@@ -759,11 +717,11 @@ pub enum LogicalStage {
 /// First-class semantic ordering state of a pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderState {
-    /// Unordered multiset (e.g., SQL table with no `ORDER BY`).
+    /// Unordered multiset: a source that promises no row order.
     UnorderedBag,
-    /// Sorted by non-unique columns; the relative order of ties is unspecified across engines.
+    /// Sorted by non-unique columns; the relative order of ties is unspecified.
     PartialOrder,
-    /// Sorted by keys including a unique key (`Schema::key`), or single-engine sequence.
+    /// Sorted by keys including a unique key (`Schema::key`), or a sequence with a fixed order.
     TotalOrder,
 }
 
@@ -860,7 +818,7 @@ impl<T: Queryable> Plan<T> {
         self.mask = m;
     }
 
-    /// Computes semantic `OrderState` starting from `initial` (`UnorderedBag` for SQL, `TotalOrder` for slice).
+    /// Computes semantic `OrderState` starting from `initial` (`UnorderedBag` for a source with no row order, `TotalOrder` for a slice).
     pub fn order_state(&self, initial: OrderState) -> OrderState {
         let mut state = initial;
         for st in &self.stages {
@@ -906,303 +864,7 @@ impl<T: Queryable> Plan<T> {
 }
 
 // ============================================================================
-// Physical template (holds no parameter values) and stage fuser
-// ============================================================================
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum PhysicalOrdering {
-    Unordered,
-    By(Vec<SortSpec>), // Guaranteed non-empty when `By`
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PhysicalWindow {
-    Unbounded,
-    Empty, // `take(0)` or `take(a).skip(b)` where `b >= a`
-    Take(NonZeroUsize),
-    Offset {
-        skip: NonZeroUsize,
-        take: Option<NonZeroUsize>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct QueryBlock {
-    pub filter: Option<ExprId>,
-    pub ordering: PhysicalOrdering,
-    pub window: PhysicalWindow,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ProjectionShape {
-    AllEntityColumns,
-    Exprs(Vec<ExprId>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum TerminalDemand {
-    Rows(ProjectionShape),
-    First(ProjectionShape),
-    Count,
-    Exists,
-}
-
-/// Pure structural compilation input: AST nodes and `ParamKind`s, never runtime `Scalar` values.
-/// An artifact compiled from a `PhysicalTemplate` therefore cannot retain stale parameter values.
-#[derive(Clone, PartialEq, Eq, Hash)] // comparable, so it can key the artifact cache
-pub struct PhysicalTemplate {
-    pub schema: &'static Schema,
-    pub nodes: Vec<TypedNode>,
-    pub param_kinds: Vec<ScalarKind>,
-    pub blocks: Vec<QueryBlock>, // Ordered inner-to-outer pipeline blocks (len >= 1)
-    pub demand: TerminalDemand,
-}
-
-impl PhysicalTemplate {
-    pub fn node(&self, id: ExprId) -> &ExprNode {
-        &self.nodes[id.0 as usize].op
-    }
-
-    /// The type of an expression, as recorded when it was built.
-    pub fn ty(&self, id: ExprId) -> ValueType {
-        self.nodes[id.0 as usize].ty
-    }
-}
-
-#[derive(Default)]
-struct BlockBuilder {
-    filter: Option<ExprId>,
-    sorts: Vec<SortSpec>,
-    skip: usize,
-    take: Option<usize>,
-}
-
-impl BlockBuilder {
-    fn has_window(&self) -> bool {
-        self.skip > 0 || self.take.is_some()
-    }
-
-    fn is_noop(&self) -> bool {
-        self.filter.is_none() && self.sorts.is_empty() && !self.has_window()
-    }
-
-    fn build(self) -> QueryBlock {
-        let ordering = if self.sorts.is_empty() {
-            PhysicalOrdering::Unordered
-        } else {
-            PhysicalOrdering::By(self.sorts)
-        };
-
-        let window = match (self.skip, self.take) {
-            (_, Some(0)) => PhysicalWindow::Empty,
-            (0, None) => PhysicalWindow::Unbounded,
-            (0, Some(t)) => PhysicalWindow::Take(NonZeroUsize::new(t).unwrap()),
-            (s, None) => PhysicalWindow::Offset {
-                skip: NonZeroUsize::new(s).unwrap(),
-                take: None,
-            },
-            (s, Some(t)) => PhysicalWindow::Offset {
-                skip: NonZeroUsize::new(s).unwrap(),
-                take: NonZeroUsize::new(t),
-            },
-        };
-
-        QueryBlock {
-            filter: self.filter,
-            ordering,
-            window,
-        }
-    }
-}
-
-/// Drops sort keys that cannot change the order: a repeated expression (rows tied on its first
-/// occurrence are tied on every later one), and everything after the entity's unique key (no ties
-/// are left to break). Fallible keys are kept, so an evaluation error is never optimized away.
-fn normalize_sort_keys(arena: &PlanArena, keys: Vec<SortSpec>, unique_key: Option<FieldId>) -> Vec<SortSpec> {
-    let mut out: Vec<SortSpec> = Vec::with_capacity(keys.len());
-    let mut total = false;
-    for k in keys {
-        let fallible = arena.is_fallible(k.expr);
-        if (total || out.iter().any(|o| o.expr == k.expr)) && !fallible {
-            continue;
-        }
-        if matches!(arena.node(k.expr), ExprNode::Field(f) if Some(*f) == unique_key) {
-            total = true;
-        }
-        out.push(k);
-    }
-    out
-}
-
-/// Lowers `(optional mandatory row scope + ordered user Plan + Demand)` into `(PhysicalTemplate, Vec<Scalar>)`.
-pub fn lower_to_physical<T: Queryable>(
-    mandatory_scope: Option<&Plan<T>>,
-    user_plan: &Plan<T>,
-    demand: TerminalDemand,
-) -> (PhysicalTemplate, Vec<Scalar>) {
-    let mut arena = PlanArena::for_schema(T::schema());
-    let mut ordered_stages: Vec<LogicalStage> = Vec::new();
-    let unique_key = T::KEY;
-
-    // 1. The mandatory row-authorization scope always runs before stage 0, so `take`/`skip` cannot leak tenant counts.
-    if let Some(scope_plan) = mandatory_scope {
-        for st in &scope_plan.stages {
-            if let LogicalStage::Filter(fid) = st {
-                let imported = arena.import_expr(&scope_plan.arena, *fid);
-                ordered_stages.push(LogicalStage::Filter(imported));
-            }
-        }
-    }
-
-    // 2. Append user stages in exact call order
-    for st in &user_plan.stages {
-        match st {
-            LogicalStage::Filter(e) => {
-                ordered_stages.push(LogicalStage::Filter(arena.import_expr(&user_plan.arena, *e)));
-            }
-            LogicalStage::Sort(keys) => {
-                let mapped = keys
-                    .iter()
-                    .map(|k| SortSpec {
-                        expr: arena.import_expr(&user_plan.arena, k.expr),
-                        dir: k.dir,
-                    })
-                    .collect();
-                ordered_stages.push(LogicalStage::Sort(mapped));
-            }
-            LogicalStage::Skip(n) => ordered_stages.push(LogicalStage::Skip(*n)),
-            LogicalStage::Take(n) => ordered_stages.push(LogicalStage::Take(*n)),
-        }
-    }
-
-    let mapped_demand = match demand {
-        TerminalDemand::Rows(ProjectionShape::AllEntityColumns) => {
-            if user_plan.projections.is_empty() {
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns)
-            } else {
-                let p = user_plan.projections.iter().map(|&e| arena.import_expr(&user_plan.arena, e)).collect();
-                TerminalDemand::Rows(ProjectionShape::Exprs(p))
-            }
-        }
-        TerminalDemand::First(ProjectionShape::AllEntityColumns) => {
-            if user_plan.projections.is_empty() {
-                TerminalDemand::First(ProjectionShape::AllEntityColumns)
-            } else {
-                let p = user_plan.projections.iter().map(|&e| arena.import_expr(&user_plan.arena, e)).collect();
-                TerminalDemand::First(ProjectionShape::Exprs(p))
-            }
-        }
-        other => other,
-    };
-
-    // If `First`, append a monotonic `Take(1)` stage at the very end of the pipeline
-    if matches!(mapped_demand, TerminalDemand::First(_)) {
-        ordered_stages.push(LogicalStage::Take(1));
-    }
-
-    // 3. Stage fusion into `Vec<QueryBlock>`
-    let mut blocks: Vec<QueryBlock> = Vec::new();
-    let mut cur = BlockBuilder::default();
-
-    for stage in ordered_stages {
-        match stage {
-            LogicalStage::Filter(f) => {
-                // Barrier 1: a filter cannot be pushed ahead of an active `Skip` or `Take`.
-                // Barrier 2: if `cur.sorts` has a fallible sort key, sorting before filtering could error
-                //            on rows the filter would have eliminated, so it does not commute past a fallible sort.
-                let sort_is_fallible = cur.sorts.iter().any(|s| arena.is_fallible(s.expr));
-                if cur.has_window() || sort_is_fallible {
-                    blocks.push(cur.build());
-                    cur = BlockBuilder::default();
-                }
-                cur.filter = Some(match cur.filter {
-                    Some(prev) => arena.mk_and(prev, f),
-                    None => f,
-                });
-            }
-            LogicalStage::Sort(new_keys) => {
-                if new_keys.is_empty() {
-                    continue;
-                }
-                // Barrier: sorting after `Take` or `Skip` sorts the truncated window, not the whole table.
-                if cur.has_window() {
-                    blocks.push(cur.build());
-                    cur = BlockBuilder::default();
-                }
-                // Order law (stable stream precedence): `.order_by(A).order_by(B)` is a stable sort by B of
-                // a sequence already ordered by A, so B is the primary key and A breaks its ties.
-                // Inside one block that is `ORDER BY B.., A..`.
-                let mut merged = new_keys;
-                merged.extend(cur.sorts.drain(..));
-                cur.sorts = normalize_sort_keys(&arena, merged, unique_key);
-            }
-            LogicalStage::Skip(n) => {
-                if n == 0 {
-                    continue;
-                }
-                match cur.take {
-                    None => {
-                        cur.skip = cur.skip.saturating_add(n);
-                    }
-                    Some(rem) => {
-                        // `Take(rem)` followed by `Skip(n)`:
-                        // From `[skip .. skip + rem)`, skipping `n` leaves `[skip + n .. skip + rem)`
-                        // of length `rem.saturating_sub(n)`.
-                        let new_rem = rem.saturating_sub(n);
-                        if new_rem == 0 {
-                            cur.take = Some(0);
-                        } else {
-                            cur.skip = cur.skip.saturating_add(n);
-                            cur.take = Some(new_rem);
-                        }
-                    }
-                }
-            }
-            LogicalStage::Take(n) => {
-                cur.take = Some(cur.take.map_or(n, |rem| rem.min(n)));
-            }
-        }
-    }
-
-    if !cur.is_noop() || blocks.is_empty() {
-        blocks.push(cur.build());
-    }
-
-    // Make inherited order explicit. Under the stable-precedence
-    // law every block's row order is "own keys, then the order the rows arrived in". SQL guarantees
-    // neither a stable sort nor the row order of a derived table, so each block that windows (or is
-    // last) carries its full effective ordering: own keys first, then the keys inherited from the
-    // inner blocks. `Sort(A) -> Take(k) -> Sort(B)` becomes inner `ORDER BY A LIMIT k`, outer
-    // `ORDER BY B, A`.
-    let mut inherited: Vec<SortSpec> = Vec::new();
-    let last = blocks.len() - 1;
-    for (i, b) in blocks.iter_mut().enumerate() {
-        let mut effective: Vec<SortSpec> = match &b.ordering {
-            PhysicalOrdering::By(keys) => keys.clone(),
-            PhysicalOrdering::Unordered => Vec::new(),
-        };
-        effective.extend(inherited.iter().copied());
-        let effective = normalize_sort_keys(&arena, effective, unique_key);
-        if !effective.is_empty() && (b.window != PhysicalWindow::Unbounded || i == last) {
-            b.ordering = PhysicalOrdering::By(effective.clone());
-        }
-        inherited = effective;
-    }
-
-    let param_kinds = arena.params.iter().map(|s| s.kind()).collect();
-    let params = arena.params;
-    let template = PhysicalTemplate {
-        schema: T::schema(),
-        nodes: arena.nodes,
-        param_kinds,
-        blocks,
-        demand: mapped_demand,
-    };
-    (template, params)
-}
-
-// ============================================================================
-// Expression evaluator, oracle A (`eval_unfused`) and oracle B (`eval_fused`)
+// Expression evaluator and the reference meaning of a plan
 // ============================================================================
 
 pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &R) -> Result<Scalar, EvalError> {
@@ -1282,7 +944,7 @@ pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprI
             if v == Scalar::Null { eval_expr(nodes, params, *r, row)? } else { v }
         }
         ExprNode::Trim(x) => match eval_expr(nodes, params, *x, row)? {
-            Scalar::Str(s) => Scalar::Str(s.trim_matches(' ').to_owned()), // SQL TRIM(x) trims ASCII space ' '
+            Scalar::Str(s) => Scalar::Str(s.trim_matches(' ').to_owned()), // `trim` here removes the ASCII space only
             Scalar::Null => Scalar::Null,
             _ => unreachable!(),
         },
@@ -1341,7 +1003,8 @@ fn cmp_for_sort(a: &Scalar, b: &Scalar) -> Ordering {
     }
 }
 
-fn sort_rows_by_keys<R: Queryable, I: std::borrow::Borrow<R>>(
+/// Stable sort of `rows` by `keys`, as the reference evaluator orders them.
+pub fn sort_rows_by_keys<R: Queryable, I: std::borrow::Borrow<R>>(
     rows: &mut Vec<I>,
     nodes: &[TypedNode],
     params: &[Scalar],
@@ -1429,81 +1092,3 @@ pub fn eval_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
     Ok(rows)
 }
 
-/// Oracle B: evaluates the fused `PhysicalTemplate` + `&[Scalar]` block by block.
-pub fn eval_fused_rows<T: Queryable>(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    dataset: &[T],
-) -> Result<Vec<T>, EvalError> {
-    let mut rows: Vec<T> = dataset.iter().map(T::duplicate).collect();
-
-    for block in &template.blocks {
-        if let Some(fid) = block.filter {
-            let mut next = Vec::new();
-            for r in rows {
-                if eval_expr(&template.nodes, params, fid, &r)? == Scalar::Bool(true) {
-                    next.push(r);
-                }
-            }
-            rows = next;
-        }
-
-        if let PhysicalOrdering::By(keys) = &block.ordering {
-            sort_rows_by_keys(&mut rows, &template.nodes, params, keys)?;
-        }
-
-        rows = match block.window {
-            PhysicalWindow::Unbounded => rows,
-            PhysicalWindow::Empty => Vec::new(),
-            PhysicalWindow::Take(n) => rows.into_iter().take(n.get()).collect(),
-            PhysicalWindow::Offset { skip, take: None } => rows.into_iter().skip(skip.get()).collect(),
-            PhysicalWindow::Offset { skip, take: Some(t) } => {
-                rows.into_iter().skip(skip.get()).take(t.get()).collect()
-            }
-        };
-    }
-
-    Ok(rows)
-}
-
-// ============================================================================
-// Driver contract: template -> artifact, and the artifact cache
-// ============================================================================
-
-/// Compiles a value-free template into a provider artifact (SQL text, a document pipeline, ..).
-pub trait PlanCompiler {
-    type Artifact: Send + Sync + 'static;
-    /// Pure structural compilation: the template holds no parameter value.
-    fn compile(template: &PhysicalTemplate) -> Result<Self::Artifact, Unsupported>;
-}
-
-/// Compiled artifacts keyed on the template itself. The template is `Eq + Hash` and holds the
-/// schema, expression nodes, parameter kinds, blocks and demand, and no parameter value, so a hit
-/// is correct by construction and a cached artifact cannot retain a binding.
-pub struct ArtifactCache<A>(std::sync::OnceLock<std::sync::Mutex<HashMap<PhysicalTemplate, std::sync::Arc<A>>>>);
-
-impl<A> ArtifactCache<A> {
-    pub const fn new() -> Self {
-        Self(std::sync::OnceLock::new())
-    }
-
-    /// Returns the artifact and whether it was a cache hit.
-    pub fn get_or_compile<C: PlanCompiler<Artifact = A>>(
-        &self,
-        tpl: &PhysicalTemplate,
-    ) -> Result<(std::sync::Arc<A>, bool), Unsupported> {
-        let cache = self.0.get_or_init(Default::default);
-        if let Some(hit) = cache.lock().unwrap().get(tpl) {
-            return Ok((hit.clone(), true));
-        }
-        let compiled = std::sync::Arc::new(C::compile(tpl)?);
-        cache.lock().unwrap().insert(tpl.clone(), compiled.clone());
-        Ok((compiled, false))
-    }
-}
-
-impl<A> Default for ArtifactCache<A> {
-    fn default() -> Self {
-        Self::new()
-    }
-}

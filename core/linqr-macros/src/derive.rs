@@ -3,7 +3,7 @@
 use proc_macro2::{Span, TokenStream as Ts};
 use quote::{format_ident, quote};
 use syn::spanned::Spanned;
-use syn::{Data, DeriveInput, Error, Fields, GenericArgument, LitStr, PathArguments, Result, Type};
+use syn::{Data, DeriveInput, Error, Fields, GenericArgument, PathArguments, Result, Type};
 
 /// How a field appears in the concolic proxy.
 enum Kind {
@@ -68,10 +68,23 @@ fn classify(ty: &Type, force_val: bool) -> Result<Kind> {
 struct FieldAttrs {
     val: bool,
     key: bool,
+    notes: Vec<Ts>,
+}
+
+/// `note("owner", "key", "value")`: carried into the schema untouched. Written by an adapter's
+/// own attribute, not by hand.
+fn parse_note(m: &syn::meta::ParseNestedMeta) -> Result<Ts> {
+    let content;
+    syn::parenthesized!(content in m.input);
+    let parts = content.parse_terminated(<syn::LitStr as syn::parse::Parse>::parse, syn::Token![,])?;
+    let [owner, key, value] = parts.iter().collect::<Vec<_>>()[..] else {
+        return Err(m.error("a note is `note(\"owner\", \"key\", \"value\")`"));
+    };
+    Ok(quote! { ::linqr::entity::Note { owner: #owner, key: #key, value: #value } })
 }
 
 fn field_attrs(attrs: &[syn::Attribute]) -> Result<FieldAttrs> {
-    let mut out = FieldAttrs { val: false, key: false };
+    let mut out = FieldAttrs { val: false, key: false, notes: Vec::new() };
     for a in attrs.iter().filter(|a| a.path().is_ident("linqr")) {
         a.parse_nested_meta(|m| {
             if m.path.is_ident("val") {
@@ -79,6 +92,9 @@ fn field_attrs(attrs: &[syn::Attribute]) -> Result<FieldAttrs> {
                 Ok(())
             } else if m.path.is_ident("key") {
                 out.key = true;
+                Ok(())
+            } else if m.path.is_ident("note") {
+                out.notes.push(parse_note(&m)?);
                 Ok(())
             } else {
                 Err(m.error("unknown #[linqr(..)] field option (expected `val` or `key`)"))
@@ -98,27 +114,6 @@ fn named_fields(input: &DeriveInput, what: &str) -> Result<syn::punctuated::Punc
     Ok(named.named.clone())
 }
 
-/// `user_accounts` for `UserAccount`: snake case, then a plain English plural.
-fn default_table(name: &str) -> String {
-    let mut out = String::new();
-    for (i, ch) in name.chars().enumerate() {
-        if ch.is_uppercase() && i > 0 {
-            out.push('_');
-        }
-        out.extend(ch.to_lowercase());
-    }
-    let vowel_before_y = out.len() >= 2 && matches!(out.as_bytes()[out.len() - 2], b'a' | b'e' | b'i' | b'o' | b'u');
-    if out.ends_with('y') && !vowel_before_y {
-        out.pop();
-        out.push_str("ies");
-    } else if out.ends_with('s') || out.ends_with('x') || out.ends_with("ch") || out.ends_with("sh") {
-        out.push_str("es");
-    } else {
-        out.push('s');
-    }
-    out
-}
-
 pub fn queryable(input: &DeriveInput) -> Result<Ts> {
     if matches!(input.data, Data::Enum(_)) {
         return queryable_enum(input);
@@ -131,17 +126,18 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
     let root = quote! { ::linqr };
     let q = quote! { #root::entity::Queryable };
 
-    let mut table = default_table(&name.to_string());
+    let mut notes: Vec<Ts> = Vec::new();
     for a in input.attrs.iter().filter(|a| a.path().is_ident("linqr")) {
         a.parse_nested_meta(|m| {
-            if m.path.is_ident("table") {
-                table = m.value()?.parse::<LitStr>()?.value();
+            if m.path.is_ident("note") {
+                notes.push(parse_note(&m)?);
                 Ok(())
             } else {
-                Err(m.error("unknown #[linqr(..)] struct option (expected `table = \"..\"`)"))
+                Err(m.error("Queryable: a struct takes no #[linqr(..)] option; where an entity is stored is decided by an adapter, through that adapter's own attribute"))
             }
         })?;
     }
+    let entity = name.to_string();
 
     let mut key: Option<Ts> = None;
     let mut id_field: Option<Ts> = None;
@@ -200,6 +196,13 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
                 }
             });
             columns.push(quote! { #fld::push_columns(prefix, #col, out); });
+            if !attrs.notes.is_empty() {
+                let field_notes = &attrs.notes;
+                columns.push(quote! {
+                    const _: () = ::core::assert!(#fld::LEAVES == 1, "an adapter's field option applies to a single column, not to a nested struct");
+                    out.last_mut().unwrap().notes = &[#(#field_notes),*];
+                });
+            }
             dims.push(quote! { #fld::push_static_dims(field_base + (#lo) as u16, out); });
             dim_states.push(quote! { #fld::STATES });
             make_proxy.push(quote! {
@@ -222,6 +225,10 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
         let konst = format_ident!("F_{}", col.to_uppercase());
         field_consts.push(quote! { pub const #konst: #root::ir::FieldId = #root::ir::FieldId((#lo) as u16); });
         columns.push(quote! { out.push(#root::entity::leaf_column::<#fty>(prefix, #col)); });
+        if !attrs.notes.is_empty() {
+            let field_notes = &attrs.notes;
+            columns.push(quote! { out.last_mut().unwrap().notes = &[#(#field_notes),*]; });
+        }
         accessors.push(quote! {
             pub fn #fname(self, a: &mut #root::ir::PlanArena) -> #root::explicit::Ex<#fty> {
                 #root::explicit::Ex::new(a.intern(#root::ir::ExprNode::Field(
@@ -307,7 +314,7 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
 
         impl #q for #name {
             type Proxy = #proxy;
-            const TABLE: &'static str = #table;
+            const NAME: &'static str = #entity;
             const LEAVES: usize = #leaf_off;
             const DIMS: usize = #dim_off;
             const STATIC_STATES: usize = 1usize #(* #dim_states)*;
@@ -325,7 +332,7 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
                 S.get_or_init(|| {
                     let mut columns = ::std::vec::Vec::new();
                     <#name as #q>::push_columns(&[], &mut columns);
-                    #root::entity::Schema { table: #table, columns, key: <#name as #q>::KEY }
+                    #root::entity::Schema { entity: #entity, notes: &[#(#notes),*], columns, key: <#name as #q>::KEY }
                 })
             }
             fn static_dims() -> &'static [#root::entity::StaticDim] {
@@ -526,8 +533,7 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
             fn from_scalar(s: #root::ir::Scalar) -> Self {
                 match s {
                     #root::ir::Scalar::Sym(v) => <Self as #root::entity::QueryableEnum>::from_index(v.ord as usize),
-                    #root::ir::Scalar::Str(v) => <Self as #root::entity::QueryableEnum>::from_name(&v),
-                    other => panic!("expected an enum variant name, got {:?}", other.kind()),
+                    other => panic!("expected an enum value, got {:?}", other.kind()),
                 }
             }
             fn dup(&self) -> Self {

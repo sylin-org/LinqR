@@ -1,0 +1,63 @@
+//! What relational adapters share. Today: how an entity maps onto a table and its columns.
+//!
+//! An entity says nothing about storage. A relational adapter names the table and the columns
+//! with [`table_name`] and [`column_name`], which apply a default rule unless the entity carries
+//! a `#[relational(..)]` attribute:
+//!
+//! ```
+//! use linqr::prelude::*;
+//! use linqr_relational::relational;
+//!
+//! #[relational(table = "people")]
+//! #[derive(Queryable)]
+//! struct Person {
+//!     id: u64,
+//!     #[relational(column = "full_name")]
+//!     name: String,
+//! }
+//!
+//! let schema = Person::schema();
+//! assert_eq!(linqr_relational::table_name(schema), "people");
+//! assert_eq!(linqr_relational::column_name(&schema.columns[1]), "full_name");
+//! ```
+
+use linqr::entity::{ColumnDef, Schema};
+
+pub use linqr_relational_macros::relational;
+
+/// The owner of the notes this crate reads from a schema.
+pub const OWNER: &str = "relational";
+
+/// The table an entity is stored in: the `table` given to `#[relational(..)]`, or the type name
+/// in snake case with a plain English plural (`user_accounts` for `UserAccount`).
+pub fn table_name(schema: &Schema) -> String {
+    if let Some(table) = schema.note(OWNER, "table") {
+        return table.to_owned();
+    }
+    let mut out = String::new();
+    for (i, ch) in schema.entity.chars().enumerate() {
+        if ch.is_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.extend(ch.to_lowercase());
+    }
+    let vowel_before_y = out.len() >= 2 && matches!(out.as_bytes()[out.len() - 2], b'a' | b'e' | b'i' | b'o' | b'u');
+    if out.ends_with('y') && !vowel_before_y {
+        out.pop();
+        out.push_str("ies");
+    } else if out.ends_with('s') || out.ends_with('x') || out.ends_with("ch") || out.ends_with("sh") {
+        out.push_str("es");
+    } else {
+        out.push('s');
+    }
+    out
+}
+
+/// The column a field is stored in: the `column` given to `#[relational(..)]`, or the field's
+/// path joined with `_` (`meta_priority` for `meta.priority`).
+pub fn column_name(column: &ColumnDef) -> String {
+    match column.note(OWNER, "column") {
+        Some(name) => name.to_owned(),
+        None => column.path.join("_"),
+    }
+}

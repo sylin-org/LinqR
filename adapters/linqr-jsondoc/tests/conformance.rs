@@ -1,6 +1,6 @@
 //! Certifies the document provider with `linqr-conformance`.
 
-use linqr::driver::*;
+use linqr_storage::*;
 use linqr_conformance::*;
 use linqr_jsondoc::*;
 
@@ -11,14 +11,14 @@ struct JsonDocTarget;
 impl ConformanceTarget for JsonDocTarget {
     const NAME: &'static str = "linqr-jsondoc";
 
-    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, DriverError> {
-        JsonDocStore::new(seed)?.exec_rows(&JsonDocCompiler::compile(tpl)?, params)
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
+        JsonDocStore::new(seed)?.exec_rows(&JsonDocCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
-    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, DriverError> {
-        JsonDocStore::new(seed)?.exec_count(&JsonDocCompiler::compile(tpl)?, params)
+    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
+        JsonDocStore::new(seed)?.exec_count(&JsonDocCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
-    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, DriverError> {
-        JsonDocStore::new(seed)?.exec_exists(&JsonDocCompiler::compile(tpl)?, params)
+    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
+        JsonDocStore::new(seed)?.exec_exists(&JsonDocCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
 }
 

@@ -932,13 +932,22 @@ dependencies = [
 name = "linqr"
 version = "0.1.0"
 dependencies = [
- "linqr-conformance",
+ "linqr-fixture",
  "linqr-macros",
  "trybuild",
 ]
 
 [[package]]
 name = "linqr-conformance"
+version = "0.1.0"
+dependencies = [
+ "linqr",
+ "linqr-fixture",
+ "linqr-storage",
+]
+
+[[package]]
+name = "linqr-fixture"
 version = "0.1.0"
 dependencies = [
  "linqr",
@@ -953,7 +962,9 @@ dependencies = [
  "linqr-conformance",
  "linqr-jsondoc",
  "linqr-mongodb",
+ "linqr-relational",
  "linqr-sqlite",
+ "linqr-storage",
  "mongodb",
  "proptest",
  "serde",
@@ -967,6 +978,7 @@ version = "0.1.0"
 dependencies = [
  "linqr",
  "linqr-conformance",
+ "linqr-storage",
  "serde_json",
 ]
 
@@ -985,7 +997,26 @@ version = "0.1.0"
 dependencies = [
  "linqr",
  "linqr-conformance",
+ "linqr-storage",
  "mongodb",
+]
+
+[[package]]
+name = "linqr-relational"
+version = "0.1.0"
+dependencies = [
+ "linqr",
+ "linqr-relational-macros",
+ "trybuild",
+]
+
+[[package]]
+name = "linqr-relational-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -995,9 +1026,19 @@ dependencies = [
  "anyhow",
  "linqr",
  "linqr-conformance",
+ "linqr-relational",
+ "linqr-storage",
  "rusqlite",
  "tokio",
  "trybuild",
+]
+
+[[package]]
+name = "linqr-storage"
+version = "0.1.0"
+dependencies = [
+ "linqr",
+ "linqr-fixture",
 ]
 
 [[package]]
