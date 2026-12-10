@@ -231,3 +231,21 @@ fn instants_days_and_uuids_compare_in_both_frontends() {
     assert_eq!(spans[0], (Date::from_ymd(2023, 11, 14).unwrap(), Some(Timestamp::from_micros(1_700_000_000_000_001)), None));
     assert_eq!(spans.len(), 3);
 }
+
+#[test]
+fn an_average_is_finite_whenever_its_values_are() {
+    let mut rows = seed();
+    for (row, weight) in rows.iter_mut().zip([f64::MAX, f64::MAX, -f64::MAX, f64::MAX]) {
+        row.weight = weight;
+    }
+    // The sum of these overflows; their mean does not.
+    let high: Vec<Option<f64>> = rows.query(|s| s.weight > 0.0).group_by(|s| s.id > 100).select(|g| g.avg(|s| s.weight)).into();
+    assert_eq!(high, [Some(f64::MAX)]);
+    let mixed: Vec<Option<f64>> = rows.group_by(|s| s.id > 100).select(|g| g.avg(|s| s.weight)).into();
+    // The fallback is a running mean: finite and within rounding of the true mean, not exact.
+    let (got, want) = (mixed[0].unwrap(), f64::MAX / 2.0);
+    assert!(((got - want) / want).abs() < 1e-15, "{got} is not close to {want}");
+    // Where the sum is exact, the result is the plain quotient.
+    let plain: Vec<Option<f64>> = seed().group_by(|s| s.id > 100).select(|g| g.avg(|s| s.port)).into();
+    assert_eq!(plain, [Some((80.0 + 65535.0 + 443.0 + 8080.0) / 4.0)]);
+}

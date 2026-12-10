@@ -46,8 +46,7 @@ Remaining, in order:
   adapters can translate or refuse it through conformance capabilities.
 - Stages after a group projection: a filter on aggregate rows, ordering, windows.
 - Queries over a group's members inside a projection (`g.rows().order_by(..).take(3)`).
-- Whole-query aggregates as terminals (`.sum(..)`, `.min(..)`, `.max(..)`), and `avg` once a
-  float column type exists.
+- Whole-query aggregates as terminals (`.sum(..)`, `.min(..)`, `.max(..)`, `.avg(..)`).
 - `distinct`.
 - `any` / `all` against another source, then `join`, `left_join` and a group join returning
   `(A, Vec<B>)`, each with a mandatory scope applied to both sides before the join.
@@ -81,6 +80,10 @@ Done when: the `filter` rows of the benchmark improve and the property tests pas
 
 ### 7. Collections
 
+- **Fallible in-memory execution.** An in-memory query that fails (integer overflow in a
+  predicate or a `sum`, a non-finite float, division by zero) panics, because `.into()` cannot
+  return an error. Adapters already return `Result`. In-memory queries need a destination that
+  does the same, for filters, projections and groups alike.
 - Owned sources for sets and maps, and `retain_query` for `BTreeSet` and the map types.
 - Lazy filtering for in-memory queries without a sort: stages run when the iterator is created.
 

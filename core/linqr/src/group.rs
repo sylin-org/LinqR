@@ -390,13 +390,20 @@ impl<T: Queryable, I, V: SumTotal> GroupShape<T, I> for Sum<V> {
 pub struct Avg {
     expr: ExprId,
 }
+/// The running state of a mean. The sum is the accurate path; the running mean never leaves the
+/// range of the values, so it stands in when the sum overflows although the mean is finite.
+pub struct Mean {
+    sum: f64,
+    running: f64,
+    count: u64,
+}
 impl<T: Queryable, I> GroupShape<T, I> for Avg {
-    type Acc = (f64, u64);
+    type Acc = Mean;
     type Out = Option<f64>;
-    fn init(&self) -> (f64, u64) {
-        (0.0, 0)
+    fn init(&self) -> Mean {
+        Mean { sum: 0.0, running: 0.0, count: 0 }
     }
-    fn observe(&self, acc: &mut (f64, u64), arena: &PlanArena, row: &T) {
+    fn observe(&self, acc: &mut Mean, arena: &PlanArena, row: &T) {
         let v = match value(arena, self.expr, row) {
             Scalar::Null => return,
             Scalar::I64(v) => v as f64,
@@ -404,12 +411,15 @@ impl<T: Queryable, I> GroupShape<T, I> for Avg {
             Scalar::F64(v) => v.0,
             other => panic!("expected a number, got {:?}", other.kind()),
         };
-        *acc = (acc.0 + v, acc.1 + 1);
+        acc.count += 1;
+        acc.sum += v;
+        let n = acc.count as f64;
+        acc.running += v / n - acc.running / n;
     }
-    fn finish(&self, acc: (f64, u64), _key: &[Scalar]) -> Option<f64> {
-        (acc.1 > 0).then(|| {
-            let mean = acc.0 / acc.1 as f64;
-            if mean.is_finite() { mean } else { Err(EvalError::ArithmeticOverflow).expect("in-memory query succeeded") }
+    fn finish(&self, acc: Mean, _key: &[Scalar]) -> Option<f64> {
+        (acc.count > 0).then(|| {
+            let exact = acc.sum / acc.count as f64;
+            if exact.is_finite() { exact } else { acc.running }
         })
     }
 }
