@@ -1,4 +1,4 @@
-//! F2 — Destination Inference, `std` String Fidelity (`len` vs `chars().count()`), and Native Rust Interop.
+//! F2 — Container Destination Inference, Explicit `.count()` / `.exists()`, `std` String Fidelity (`len` vs `chars().count()`), and Native Rust Interop.
 
 use linqr_foundation::prelude::*;
 use serde::Serialize;
@@ -74,9 +74,15 @@ async fn f2_destination_inference_into_iterator_and_tokio_spawn_send() -> anyhow
     }
     assert_eq!(visited_ids, vec![2, 1]);
 
-    // 2. Destination-directed async materialization (`Vec`, `Option`, `usize`, `bool`, `HashMap<_, _>`):
-    let count: usize = db.query(|p| p.available).await?;
-    let exists: bool = db.query(|p| p.tier == Tier::Vip).await?;
+    // 2. Destination-directed async materialization for CONTAINERS (`Vec`, `Option`, `HashMap<_, _>`);
+    //    SPIKE CHANGE: scalars are explicit terminals, with no annotation to write.
+    let count = db.query(|p| p.available).count().await?;
+    let exists = db.query(|p| p.tier == Tier::Vip).exists().await?;
+    if db.query(|p| p.price > 10_000).exists().await? {
+        panic!("no product is that expensive");
+    }
+    assert_eq!(catalog.query(|p| p.available).count(), 2); // sync sources answer immediately
+    assert!(catalog.query(|p| p.tier == Tier::Vip).exists());
     let first: Option<Product> = db.query(|p| p.available).order_by(|p| p.price).await?;
     assert_eq!(count, 2);
     assert!(exists);

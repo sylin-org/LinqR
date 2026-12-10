@@ -7,10 +7,8 @@
 //!   4. concolic capture  -> plan -> live SQLite
 //!   5. `q!` capture      -> plan -> live SQLite
 
-use linqr_foundation::explicit::Predicate;
 use linqr_foundation::ir::eval_unfused_rows;
 use linqr_foundation::prelude::*;
-use linqr_foundation::q;
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -41,11 +39,11 @@ macro_rules! case {
     ($db:expr, $seed:expr, |$p:ident| $body:expr) => {{
         let native: Vec<u64> = $seed.iter().filter(|$p| $body).map(|x| x.id).collect();
         let concolic = Product::plan().query(|$p| $body);
-        let explicit = Product::plan().filter(q!(|$p| $body));
+        let explicit = Product::plan().query(q!(|$p| $body));
         let mem_c = ids(&eval_unfused_rows(None, &concolic, &$seed).unwrap());
         let mem_q = ids(&eval_unfused_rows(None, &explicit, &$seed).unwrap());
         let sql_c: Vec<Product> = $db.query(|$p| $body).await?;
-        let sql_q: Vec<Product> = $db.filter(q!(|$p| $body)).await?;
+        let sql_q: Vec<Product> = $db.query(q!(|$p| $body)).await?;
         let what = stringify!($body);
         assert_eq!(mem_c, native, "concolic/memory: {what}");
         assert_eq!(mem_q, native, "q!/memory: {what}");
@@ -86,20 +84,22 @@ async fn f5_q_keeps_native_syntax_for_every_bool_column() -> anyhow::Result<()> 
     let seed = seed();
     let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&seed)?));
     let native: Vec<u64> = seed.iter().filter(|p| !p.adult_only && p.available).map(|p| p.id).collect();
-    let rows: Vec<Product> = db.filter(q!(|p| !p.adult_only && p.available)).await?;
+    let rows: Vec<Product> = db.query(q!(|p| !p.adult_only && p.available)).await?;
     assert_eq!(ids(&rows), native);
     let native: Vec<u64> = seed.iter().filter(|p| p.available == p.featured).map(|p| p.id).collect();
-    let rows: Vec<Product> = db.filter(q!(|p| p.available == p.featured)).await?;
+    let rows: Vec<Product> = db.query(q!(|p| p.available == p.featured)).await?;
     assert_eq!(ids(&rows), native);
     Ok(())
 }
 
-// Helper predicates: plain functions returning `impl Predicate`, callable inside another `q!`.
-fn purchasable() -> impl Predicate {
-    q!(|p| p.available && !p.adult_only)
+// Helper predicates: plain functions over the proxy returning `Pred`, callable inside another `q!`
+// as `helper(p, args..)`. The body is a `q!` closure applied to the proxy (the parameter type is
+// written because nothing else gives it one here).
+fn purchasable(p: &ProxyOf<Product>) -> Pred {
+    q!(Product => |p| p.available && !p.adult_only)(p)
 }
-fn net_price_at_least(min: i64) -> impl Predicate {
-    q!(move |p| p.price - p.discount.unwrap_or(0) >= min)
+fn net_price_at_least(p: &ProxyOf<Product>, min: i64) -> Pred {
+    q!(Product => |p| p.price - p.discount.unwrap_or(0) >= min)(p)
 }
 
 #[tokio::test]
@@ -113,7 +113,7 @@ async fn f5_helper_functions_compose_inside_q() -> anyhow::Result<()> {
             .map(|p| p.id)
             .collect();
         let rows: Vec<Product> = db
-            .filter(q!(|p| purchasable(p) && net_price_at_least(p, min) && p.category == "GPU"))
+            .query(q!(|p| purchasable(p) && net_price_at_least(p, min) && p.category == "GPU"))
             .await?;
         assert_eq!(ids(&rows), native, "min={min}");
     }
@@ -136,7 +136,7 @@ fn f5_user_code_runs_once_under_q_and_many_times_under_concolic() {
         evals.set(evals.get() + 1);
         v
     };
-    let _ = Product::plan().filter(q!(|p| p.available && !p.featured && p.price >= bump(min)));
+    let _ = Product::plan().query(q!(|p| p.available && !p.featured && p.price >= bump(min)));
     println!("captured-expression evaluations: concolic closure runs = {concolic_runs}, q! = {}", evals.get());
     assert_eq!(evals.get(), 1, "q! evaluates each captured expression exactly once");
     assert!(concolic_runs > 1, "concolic capture re-runs the closure per probe");
@@ -150,7 +150,7 @@ async fn f5_same_call_site_survives_changing_and_colliding_captures() -> anyhow:
     let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&seed)?));
     for (lo, hi) in [(300i64, 600i64), (400, 400), (0, 5), (950, 950), (100, 2000)] {
         let native: Vec<u64> = seed.iter().filter(|p| p.price >= lo && p.price <= hi).map(|p| p.id).collect();
-        let via_q: Vec<Product> = db.filter(q!(|p| p.price >= lo && p.price <= hi)).await?;
+        let via_q: Vec<Product> = db.query(q!(|p| p.price >= lo && p.price <= hi)).await?;
         assert_eq!(ids(&via_q), native, "q! lo={lo} hi={hi}");
         let via_c: Vec<Product> = db.query(|p| p.price >= lo && p.price <= hi).await?;
         assert_eq!(ids(&via_c), native, "concolic lo={lo} hi={hi}");
@@ -166,7 +166,7 @@ async fn f5_same_call_site_survives_shape_change() -> anyhow::Result<()> {
     for only_featured in [false, true, false] {
         let native: Vec<u64> =
             seed.iter().filter(|p| p.available && (!only_featured || p.featured)).map(|p| p.id).collect();
-        let via_q: Vec<Product> = db.filter(q!(|p| p.available && (!only_featured || p.featured))).await?;
+        let via_q: Vec<Product> = db.query(q!(|p| p.available && (!only_featured || p.featured))).await?;
         assert_eq!(ids(&via_q), native, "q! only_featured={only_featured}");
         let via_c: Vec<Product> = db.query(|p| p.available && (!only_featured || p.featured)).await?;
         assert_eq!(ids(&via_c), native, "concolic only_featured={only_featured}");

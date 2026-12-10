@@ -1,0 +1,303 @@
+//! SPIKE ADDITION: the entity contract. Everything the engine needs to know about a row type.
+//!
+//! The archive hard-coded `Product`, `ProductProxy` and `Tier` into the arena, the tracer, the
+//! evaluator and the SQLite provider. This module is what those places are generic over now, and
+//! `#[derive(Queryable)]` / `#[derive(QueryableEnum)]` / `#[derive(Projection)]` (in
+//! `linqr-q-macro`) are the only way an implementation is written: no entity in this repository
+//! implements these traits by hand.
+//!
+//! A `FieldId` is the index of a LEAF column. A nested `1:1` value struct contributes its leaves
+//! inline, each with a path (`["meta", "priority"]`). Providers choose how to realize a path:
+//! SQLite as a flattened column (`meta_priority`), the document provider as a nested object.
+
+use crate::ir::{ExprId, FieldId, PlanArena, Scalar};
+use std::cell::{RefCell, RefMut};
+
+/// Storage class of a column. Decides the SQLite column type and how a value is decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColType {
+    U64,
+    I64,
+    Bool,
+    Text,
+    /// A unit enum, stored as the variant name.
+    Sym,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnDef {
+    /// Flattened name (`meta_priority`).
+    pub name: String,
+    /// Path from the root entity (`["meta", "priority"]`).
+    pub path: Vec<&'static str>,
+    pub ty: ColType,
+    pub nullable: bool,
+    /// For an enum column: its variants in declaration order.
+    pub variants: Option<&'static [&'static str]>,
+}
+
+/// Value-free description of an entity: table, leaf columns in `FieldId` order, and the unique key.
+#[derive(Debug)]
+pub struct Schema {
+    pub table: &'static str,
+    pub columns: Vec<ColumnDef>,
+    pub key: Option<FieldId>,
+}
+
+impl Schema {
+    pub fn col_name(&self, f: FieldId) -> &str {
+        &self.columns[f.0 as usize].name
+    }
+    pub fn col(&self, f: FieldId) -> &ColumnDef {
+        &self.columns[f.0 as usize]
+    }
+}
+// One schema value exists per entity type (a `OnceLock` static), so identity is the address.
+impl PartialEq for Schema {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for Schema {}
+impl std::hash::Hash for Schema {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self as *const Schema as usize).hash(state)
+    }
+}
+
+/// A field the concolic proxy exposes as a NATIVE Rust value (`bool`, unit enum). The tracer
+/// enumerates every combination of these, which is why their product is capped at compile time.
+#[derive(Clone, Copy, Debug)]
+pub enum StaticDim {
+    Bool(FieldId),
+    Enum(FieldId, &'static [&'static str]),
+}
+
+impl StaticDim {
+    pub fn states(&self) -> usize {
+        match self {
+            StaticDim::Bool(_) => 2,
+            StaticDim::Enum(_, v) => v.len(),
+        }
+    }
+}
+
+/// A unit-enum value: its position in declaration order plus the variant table.
+/// Ordering is by `ord`, so it matches the Rust enum's derived `Ord`, not the stored text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SymVal {
+    pub ord: u16,
+    pub variants: &'static [&'static str],
+}
+impl SymVal {
+    pub fn name(&self) -> &'static str {
+        self.variants[self.ord as usize]
+    }
+}
+
+/// A Rust type that can be a column.
+pub trait ColumnType: Sized {
+    const COL: ColType;
+    const NULLABLE: bool = false;
+    const VARIANTS: Option<&'static [&'static str]> = None;
+    fn to_scalar(&self) -> Scalar;
+    /// Decodes an evaluator value or a provider value (SQLite hands back integers and text).
+    fn from_scalar(s: Scalar) -> Self;
+}
+
+impl ColumnType for u64 {
+    const COL: ColType = ColType::U64;
+    fn to_scalar(&self) -> Scalar { Scalar::U64(*self) }
+    fn from_scalar(s: Scalar) -> Self {
+        match s {
+            Scalar::U64(v) => v,
+            Scalar::I64(v) => v as u64,
+            other => panic!("expected u64 scalar, got {:?}", other.kind()),
+        }
+    }
+}
+impl ColumnType for i64 {
+    const COL: ColType = ColType::I64;
+    fn to_scalar(&self) -> Scalar { Scalar::I64(*self) }
+    fn from_scalar(s: Scalar) -> Self {
+        match s {
+            Scalar::I64(v) => v,
+            other => panic!("expected i64 scalar, got {:?}", other.kind()),
+        }
+    }
+}
+impl ColumnType for bool {
+    const COL: ColType = ColType::Bool;
+    fn to_scalar(&self) -> Scalar { Scalar::Bool(*self) }
+    fn from_scalar(s: Scalar) -> Self {
+        match s {
+            Scalar::Bool(v) => v,
+            Scalar::I64(v) => v != 0,
+            other => panic!("expected bool scalar, got {:?}", other.kind()),
+        }
+    }
+}
+impl ColumnType for String {
+    const COL: ColType = ColType::Text;
+    fn to_scalar(&self) -> Scalar { Scalar::Str(self.clone()) }
+    fn from_scalar(s: Scalar) -> Self {
+        match s {
+            Scalar::Str(v) => v,
+            Scalar::Sym(v) => v.name().to_owned(),
+            other => panic!("expected String scalar, got {:?}", other.kind()),
+        }
+    }
+}
+impl<T: ColumnType> ColumnType for Option<T> {
+    const COL: ColType = T::COL;
+    const NULLABLE: bool = true;
+    const VARIANTS: Option<&'static [&'static str]> = T::VARIANTS;
+    fn to_scalar(&self) -> Scalar {
+        self.as_ref().map_or(Scalar::Null, T::to_scalar)
+    }
+    fn from_scalar(s: Scalar) -> Self {
+        match s {
+            Scalar::Null => None,
+            other => Some(T::from_scalar(other)),
+        }
+    }
+}
+
+/// A unit-only enum usable as a column. Implemented by `#[derive(QueryableEnum)]`.
+// An unadorned closure's sort key or projection slot may be any `QueryableEnum` (a native enum
+// proxy field), so this is the trait rustc names when a slot has some other type.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a query value",
+    label = "expected a proxy field, a column expression, or a `#[derive(QueryableEnum)]` enum",
+    note = "sort keys take up to three values and projections up to six; for more, use a `#[derive(Projection)]` struct"
+)]
+pub trait QueryableEnum: Copy + Eq + 'static {
+    /// Variant names in declaration order; the stored representation.
+    const VARIANTS: &'static [&'static str];
+    /// Every variant, in declaration order.
+    const ALL: &'static [Self];
+    fn index(self) -> usize;
+    fn as_str(self) -> &'static str {
+        Self::VARIANTS[self.index()]
+    }
+    fn to_sym(self) -> SymVal {
+        SymVal { ord: self.index() as u16, variants: Self::VARIANTS }
+    }
+    fn from_name(name: &str) -> Self {
+        match Self::VARIANTS.iter().position(|v| *v == name) {
+            Some(i) => Self::ALL[i],
+            None => panic!("unknown enum variant: {name}"),
+        }
+    }
+}
+
+/// A value a query can yield per row: an entity, one column value, a tuple of up to six column
+/// values, or a `#[derive(Projection)]` struct. Decoded from the row's scalars, left to right.
+pub trait FromRow: Sized {
+    const WIDTH: usize;
+    fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self;
+    /// `Some(clone)` when `row` already is a `Self` (an un-projected query over the entity), so
+    /// in-memory results skip the scalar round trip. Overridden by `#[derive(Queryable)]`.
+    fn from_entity(_row: &dyn std::any::Any) -> Option<Self> {
+        None
+    }
+}
+impl<C: ColumnType> FromRow for C {
+    const WIDTH: usize = 1;
+    fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self {
+        C::from_scalar(it.next().expect("row is missing a value"))
+    }
+}
+macro_rules! tuple_from_row {
+    ($n:expr; $($t:ident),+) => {
+        impl<$($t: ColumnType),+> FromRow for ($($t,)+) {
+            const WIDTH: usize = $n;
+            fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self {
+                ($($t::from_scalar(it.next().expect("row is missing a value")),)+)
+            }
+        }
+    };
+}
+tuple_from_row!(2; A, B);
+tuple_from_row!(3; A, B, C);
+tuple_from_row!(4; A, B, C, D);
+tuple_from_row!(5; A, B, C, D, E);
+tuple_from_row!(6; A, B, C, D, E, F);
+
+/// Carried by every proxy. The concolic frontend leaves it empty (its arena lives in the tracer);
+/// the explicit frontend lends the plan's arena through it for the single call of a `q!` closure.
+#[derive(Default)]
+pub struct ProxyCtx(RefCell<PlanArena>);
+
+impl ProxyCtx {
+    pub fn new(arena: PlanArena) -> Self {
+        Self(RefCell::new(arena))
+    }
+    pub fn arena(&self) -> RefMut<'_, PlanArena> {
+        self.0.borrow_mut()
+    }
+    pub fn take_arena(&self) -> PlanArena {
+        self.0.take()
+    }
+}
+
+/// The proxy type handed to query closures. Generated; `Fields` is the typed column-accessor
+/// value `q!` builds from.
+pub trait QProxy {
+    type Fields: Copy;
+    /// Accessors whose first leaf column is `FieldId(base)` (non-zero for a nested struct).
+    fn fields_at(base: u16) -> Self::Fields;
+    fn fields() -> Self::Fields {
+        Self::fields_at(0)
+    }
+    fn ctx(&self) -> &ProxyCtx;
+}
+
+/// The proxy type of an entity, for signatures that take one: `fn helper(p: &ProxyOf<Product>) -> Pred`.
+pub type ProxyOf<T> = <T as Queryable>::Proxy;
+
+/// A row type the engine can capture queries over, evaluate in memory and store.
+/// Implemented by `#[derive(Queryable)]`, for root entities and for nested value structs alike.
+pub trait Queryable: Clone + FromRow + 'static {
+    type Proxy: QProxy;
+    const TABLE: &'static str;
+    /// Leaf columns, nested structs included.
+    const LEAVES: usize;
+    /// Native (`bool` / enum) leaves, nested structs included.
+    const DIMS: usize;
+    /// Product of the native leaves' state counts; asserted `<= 64` at compile time.
+    const STATIC_STATES: usize;
+    const KEY: Option<FieldId>;
+
+    fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>);
+    fn push_static_dims(field_base: u16, out: &mut Vec<StaticDim>);
+    fn schema() -> &'static Schema;
+    fn static_dims() -> &'static [StaticDim];
+
+    /// A proxy for one concolic probe: `picks[dim_base + i]` selects the state of the i-th native
+    /// leaf; column handles are `Field(field_base + i)`.
+    fn make_proxy_at(arena: &mut PlanArena, picks: &[usize], field_base: u16, dim_base: usize) -> Self::Proxy;
+    fn make_proxy(arena: &mut PlanArena, picks: &[usize]) -> Self::Proxy {
+        Self::make_proxy_at(arena, picks, 0, 0)
+    }
+    /// A proxy that only carries `arena`, for the explicit frontend. Its column handles are never read.
+    fn inert_proxy(arena: PlanArena) -> Self::Proxy;
+    fn field_scalar(&self, f: FieldId) -> Scalar;
+
+    fn plan() -> crate::ir::Plan<Self> {
+        crate::ir::Plan::new()
+    }
+    fn leaf_scalars(&self) -> Vec<Scalar> {
+        (0..Self::LEAVES).map(|i| self.field_scalar(FieldId(i as u16))).collect()
+    }
+}
+
+/// Helpers the derive output calls.
+pub fn leaf_column<C: ColumnType>(prefix: &[&'static str], name: &'static str) -> ColumnDef {
+    let mut path = prefix.to_vec();
+    path.push(name);
+    ColumnDef { name: path.join("_"), path, ty: C::COL, nullable: C::NULLABLE, variants: C::VARIANTS }
+}
+
+/// Placeholder id for the column handles of an inert proxy.
+pub const INERT_EXPR: ExprId = ExprId(u16::MAX);

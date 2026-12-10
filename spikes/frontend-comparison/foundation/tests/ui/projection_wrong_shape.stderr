@@ -1,0 +1,95 @@
+error[E0277]: `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_foundation::fixture::Tier)` is not a query value
+  --> tests/ui/projection_wrong_shape.rs:16:10
+   |
+16 |         .select(|p| (p.id, p.tenant_id, p.price, p.price, p.available, p.featured, p.tier))
+   |          ^^^^^^ expected a proxy field, a column expression, or a `#[derive(QueryableEnum)]` enum
+   |
+   = help: the trait `QueryableEnum` is not implemented for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_foundation::fixture::Tier)`
+   = note: sort keys take up to three values and projections up to six; for more, use a `#[derive(Projection)]` struct
+help: the following other types implement trait `QueryableEnum`
+  --> src/fixture.rs
+   |
+   | #[derive(QueryableEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+   |          ^^^^^^^^^^^^^ `linqr_foundation::fixture::Tier`
+...
+   | #[derive(QueryableEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+   |          ^^^^^^^^^^^^^ `Priority`
+   = note: required for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_foundation::fixture::Tier)` to implement `Leaf`
+   = note: required for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_foundation::fixture::Tier)` to implement `SelectShape`
+   = note: this error originates in the derive macro `QueryableEnum` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_foundation::fixture::Tier): ColumnType` is not satisfied
+  --> tests/ui/projection_wrong_shape.rs:16:10
+   |
+16 |         .select(|p| (p.id, p.tenant_id, p.price, p.price, p.available, p.featured, p.tier))
+   |          ^^^^^^ the trait `ColumnType` is not implemented for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_foundation::fixture::Tier)`
+   |
+   = help: the following other types implement trait `ColumnType`:
+             Option<T>
+             Priority
+             String
+             bool
+             i64
+             linqr_foundation::fixture::Tier
+             u64
+   = note: required for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_foundation::fixture::Tier)` to implement `SelectShape`
+
+error[E0277]: the trait bound `Vec<(u64, u64, i64, i64, bool, bool, linqr_foundation::fixture::Tier)>: From<Query<&Vec<linqr_foundation::fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_foundation::fixture::Tier), _>>` is not satisfied
+  --> tests/ui/projection_wrong_shape.rs:17:10
+   |
+17 |         .into();
+   |          ^^^^ unsatisfied trait bound
+   |
+   = help: the trait `From<Query<&Vec<linqr_foundation::fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_foundation::fixture::Tier), _>>` is not implemented for `Vec<(u64, u64, i64, i64, bool, bool, linqr_foundation::fixture::Tier)>`
+   = help: the following other types implement trait `From<T>`:
+             `Vec<Out>` implements `From<Query<S, Out, Vec<Out>>>`
+             `Vec<T, A>` implements `From<BinaryHeap<T, A>>`
+             `Vec<T, A>` implements `From<Box<[T], A>>`
+             `Vec<T, A>` implements `From<VecDeque<T, A>>`
+             `Vec<T>` implements `From<&[T; N]>`
+             `Vec<T>` implements `From<&[T]>`
+             `Vec<T>` implements `From<&mut [T; N]>`
+             `Vec<T>` implements `From<&mut [T]>`
+           and $N others
+   = note: required for `Query<&Vec<linqr_foundation::fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_foundation::fixture::Tier), _>` to implement `Into<Vec<(u64, u64, i64, i64, bool, bool, linqr_foundation::fixture::Tier)>>`
+
+error[E0277]: the trait bound `BriefProj<Val<u64>, Val<String>>: SelectShape` is not satisfied
+  --> tests/ui/projection_wrong_shape.rs:20:30
+   |
+20 |     let _: Vec<Brief> = rows.select(|p| BriefProj { id: p.id, price: p.name }).into();
+   |                              ^^^^^^ unsatisfied trait bound
+   |
+help: the trait `SelectShape` is not implemented for `BriefProj<Val<u64>, Val<String>>`
+  --> tests/ui/projection_wrong_shape.rs:5:10
+   |
+ 5 | #[derive(Projection)]
+   |          ^^^^^^^^^^
+help: the trait `SelectShape` is conditionally implemented for `BriefProj<__P0, __P1>`
+  --> tests/ui/projection_wrong_shape.rs:5:10
+   |
+ 5 | #[derive(Projection)]
+   |          ^^^^^^^^^^ unsatisfied requirement introduced here: `<Val<String> as Leaf>::Out == i64`
+   = note: required for `BriefProj<Val<u64>, Val<String>>` to implement `IntoSelect<linqr_foundation::fixture::Product>`
+   = note: this error originates in the derive macro `Projection` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `Q<BriefProj<Ex<u64>, Ex<String>>>` is not a projection: return one column expression, a tuple of up to six, or a `#[derive(Projection)]` struct literal (`NameProj { .. }`)
+  --> tests/ui/projection_wrong_shape.rs:21:30
+   |
+21 |     let _: Vec<Brief> = rows.select(q!(|p| BriefProj { id: p.id, price: p.name })).into();
+   |                              ^^^^^^ the trait `IntoSelect<linqr_foundation::fixture::Product>` is not implemented for `Q<BriefProj<Ex<u64>, Ex<String>>>`
+   |
+help: the trait `IntoSelect<T>` is conditionally implemented for `Q<V>`
+  --> src/query.rs
+   |
+   | impl<T: Queryable, V: ExShape> IntoSelect<T> for Q<V> {
+   | ^^^^^^^^^^^^^^^^^^^^^^-------^^^^^^^^^^^^^^^^^^^^^^^^
+   |                       |
+   |                       unsatisfied requirement introduced here: `BriefProj<Ex<u64>, Ex<String>>: ExShape`
+note: required by a bound in `linqr_foundation::query::LinqSource::select`
+  --> src/query.rs
+   |
+   |     fn select<P, NextDest, F>(self, f: F) -> Query<Self, P::Out, NextDest>
+   |        ------ required by a bound in this associated function
+   |     where
+   |         P: IntoSelect<Self::Entity>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `LinqSource::select`

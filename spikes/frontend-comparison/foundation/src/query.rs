@@ -1,13 +1,35 @@
 //! Unified Pipeline `Query<S, Out, Dest = ()>`, Sealed `ScopedSqliteDb`, and Destination Materializers.
+//!
+//! # SPIKE CHANGE: one entry point for both frontends
+//!
+//! `.query(..)`, `.order_by(..)` and `.select(..)` each take ONE argument bounded as
+//!
+//! ```text
+//! fn query<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(self, f: F) -> Self
+//! ```
+//!
+//! and the frontend is chosen by the closure's RETURN type `R`:
+//!
+//! * an unadorned closure returns `bool` (or sort keys / a projection made of proxy fields) and is
+//!   captured by concolic probing;
+//! * `q!(|p| ..)` expands to a closure returning `Q<..>` and is run exactly once.
+//!
+//! The argument has to be bounded by `Fn` directly. rustc only gives an untyped `|p|` its
+//! parameter type when the expected type carries an `Fn*` bound it can read the signature from;
+//! it does not look through a user trait (`A: IntoFilter<T>` with one impl for closures and one
+//! for a `q!` value leaves `p` untyped and `p.available` fails with E0282 — recorded in
+//! `tests/ui/naive_arg_trait_loses_closure_inference.rs`). Putting the polymorphism on the return
+//! type keeps the `Fn` bound, so `|p| p.available && p.price >= min` needs no annotation.
 
 use crate::capture::*;
+use crate::explicit::{run_explicit, Ex, ExShape, ExSortKeys, Q};
+use crate::fixture::Product;
 use crate::ir::*;
 use crate::sqlite::*;
 use std::collections::HashMap;
 use std::future::{Future, IntoFuture};
 use std::hash::Hash;
 use std::marker::PhantomData;
-use std::panic::Location;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -17,56 +39,165 @@ impl<T> Val<T> {
     pub fn desc(self) -> SortSpec { SortSpec { expr: self.id, dir: SortDir::Desc } }
 }
 
+// SPIKE CHANGE (closure parity): a sort key or projection slot of an unadorned closure is any
+// `Leaf`: a `Val` column expression, or a NATIVE `bool` / enum proxy field. Native fields are
+// concrete values on each probe, so these closures are probed over every path like a predicate
+// and each slot is reduced by the MDD value reducer (`capture_values`). That is also what makes a
+// computed key work: `|p| if p.featured { 0.into() } else { p.price }`.
+
 pub trait SingleSortKey {
-    fn into_spec(self) -> SortSpec;
+    fn key(&self) -> (LeafTerm, SortDir);
 }
-impl<T> SingleSortKey for Val<T> {
-    fn into_spec(self) -> SortSpec { SortSpec { expr: self.id, dir: SortDir::Asc } }
+impl<L: Leaf> SingleSortKey for L {
+    fn key(&self) -> (LeafTerm, SortDir) { (self.term(), SortDir::Asc) }
 }
-impl<T> SingleSortKey for (Val<T>, SortDir) {
-    fn into_spec(self) -> SortSpec { SortSpec { expr: self.0.id, dir: self.1 } }
+impl<L: Leaf> SingleSortKey for (L, SortDir) {
+    fn key(&self) -> (LeafTerm, SortDir) { (self.0.term(), self.1) }
 }
 impl SingleSortKey for SortSpec {
-    fn into_spec(self) -> SortSpec { self }
+    fn key(&self) -> (LeafTerm, SortDir) { (LeafTerm::Expr(self.expr), self.dir) }
 }
 
 pub trait IntoSortKeys {
-    fn collect_sorts(self) -> Vec<SortSpec>;
+    const ARITY: usize;
+    fn keys(&self) -> Vec<(LeafTerm, SortDir)>;
 }
-impl<T> IntoSortKeys for Val<T> {
-    fn collect_sorts(self) -> Vec<SortSpec> { vec![self.into_spec()] }
-}
-impl<T> IntoSortKeys for (Val<T>, SortDir) {
-    fn collect_sorts(self) -> Vec<SortSpec> { vec![self.into_spec()] }
-}
-impl IntoSortKeys for SortSpec {
-    fn collect_sorts(self) -> Vec<SortSpec> { vec![self] }
+impl<K: SingleSortKey> IntoSortKeys for K {
+    const ARITY: usize = 1;
+    fn keys(&self) -> Vec<(LeafTerm, SortDir)> { vec![self.key()] }
 }
 impl<K1: SingleSortKey, K2: SingleSortKey> IntoSortKeys for (K1, K2) {
-    fn collect_sorts(self) -> Vec<SortSpec> { vec![self.0.into_spec(), self.1.into_spec()] }
+    const ARITY: usize = 2;
+    fn keys(&self) -> Vec<(LeafTerm, SortDir)> { vec![self.0.key(), self.1.key()] }
 }
 impl<K1: SingleSortKey, K2: SingleSortKey, K3: SingleSortKey> IntoSortKeys for (K1, K2, K3) {
-    fn collect_sorts(self) -> Vec<SortSpec> {
-        vec![self.0.into_spec(), self.1.into_spec(), self.2.into_spec()]
+    const ARITY: usize = 3;
+    fn keys(&self) -> Vec<(LeafTerm, SortDir)> { vec![self.0.key(), self.1.key(), self.2.key()] }
+}
+
+/// What an unadorned projection closure returns: one leaf, a tuple of up to six, or a
+/// `#[derive(Projection)]` struct's `..Proj { .. }` literal.
+pub trait SelectShape {
+    type Out: FromRow;
+    const ARITY: usize;
+    fn terms(&self) -> Vec<LeafTerm>;
+}
+impl<L: Leaf> SelectShape for L
+where
+    L::Out: ColumnType,
+{
+    type Out = L::Out;
+    const ARITY: usize = 1;
+    fn terms(&self) -> Vec<LeafTerm> { vec![self.term()] }
+}
+macro_rules! tuple_select_shape {
+    ($n:expr; $($t:ident . $i:tt),+) => {
+        impl<$($t: Leaf),+> SelectShape for ($($t,)+)
+        where
+            $($t::Out: ColumnType),+
+        {
+            type Out = ($($t::Out,)+);
+            const ARITY: usize = $n;
+            fn terms(&self) -> Vec<LeafTerm> { vec![$(self.$i.term()),+] }
+        }
+    };
+}
+tuple_select_shape!(2; A.0, B.1);
+tuple_select_shape!(3; A.0, B.1, C.2);
+tuple_select_shape!(4; A.0, B.1, C.2, D.3);
+tuple_select_shape!(5; A.0, B.1, C.2, D.3, E.4);
+tuple_select_shape!(6; A.0, B.1, C.2, D.3, E.4, F.5);
+
+// ============================================================================
+// FRONTEND TRAITS: implemented by closure RETURN types (see module docs)
+// ============================================================================
+
+/// What a filter closure may return: `bool` (unadorned closure) or `Q<Ex<bool>>` (`q!`).
+#[diagnostic::on_unimplemented(
+    message = "a filter closure must return `bool`, or be written with `q!(|p| ..)`; this one returns `{Self}`"
+)]
+pub trait IntoFilter<T: Queryable>: Sized {
+    fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> ExprId;
+}
+impl<T: Queryable> IntoFilter<T> for bool {
+    fn lower<F: Fn(&T::Proxy) -> bool>(arena: &mut PlanArena, f: F) -> ExprId {
+        capture_predicate::<T, F>(arena, f)
+    }
+}
+impl<T: Queryable> IntoFilter<T> for Q<Ex<bool>> {
+    fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> ExprId {
+        run_explicit::<T, _>(arena, f).id
     }
 }
 
-impl Product {
-    pub fn plan() -> Plan {
-        Plan::default()
+/// What an ordering closure may return: proxy-field keys (unadorned closure) or `Q<keys>` (`q!`).
+/// Keys inside one tuple are primary-to-secondary, left to right.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a sort key: return a column, `(column, SortDir)`, or a tuple of up to three of those"
+)]
+pub trait IntoOrder<T: Queryable>: Sized {
+    fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<SortSpec>;
+}
+impl<T: Queryable, K: IntoSortKeys> IntoOrder<T> for K {
+    fn lower<F: Fn(&T::Proxy) -> K>(arena: &mut PlanArena, f: F) -> Vec<SortSpec> {
+        // Directions are plain Rust values in the key; they must be the same on every path.
+        let dirs = std::cell::RefCell::new(None::<Vec<SortDir>>);
+        let exprs = capture_values::<T, K, F, _>(arena, K::ARITY, f, |k| {
+            let (terms, d): (Vec<LeafTerm>, Vec<SortDir>) = k.keys().into_iter().unzip();
+            let mut seen = dirs.borrow_mut();
+            match &*seen {
+                None => *seen = Some(d),
+                Some(prev) => assert!(*prev == d, "a sort direction must not depend on the row"),
+            }
+            terms
+        });
+        let dirs = dirs.into_inner().expect("the ordering closure ran at least once");
+        exprs.into_iter().zip(dirs).map(|(expr, dir)| SortSpec { expr, dir }).collect()
+    }
+}
+impl<T: Queryable, K: ExSortKeys> IntoOrder<T> for Q<K> {
+    fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<SortSpec> {
+        run_explicit::<T, _>(arena, f).specs()
     }
 }
 
-impl Plan {
-    pub fn query<F: Fn(&ProductProxy) -> bool>(mut self, f: F) -> Self {
-        let e = capture_predicate(&mut self.arena, f);
+/// What a projection closure may return: a `SelectShape` (unadorned closure) or `Q<shape>` (`q!`).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a projection: return one column expression, a tuple of up to six, or a `#[derive(Projection)]` struct literal (`NameProj {{ .. }}`)"
+)]
+pub trait IntoSelect<T: Queryable>: Sized {
+    type Out: FromRow;
+    fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<ExprId>;
+}
+impl<T: Queryable, P: SelectShape> IntoSelect<T> for P {
+    type Out = P::Out;
+    fn lower<F: Fn(&T::Proxy) -> P>(arena: &mut PlanArena, f: F) -> Vec<ExprId> {
+        capture_values::<T, P, F, _>(arena, P::ARITY, f, |p| p.terms())
+    }
+}
+impl<T: Queryable, V: ExShape> IntoSelect<T> for Q<V> {
+    type Out = V::Out;
+    fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<ExprId> {
+        run_explicit::<T, _>(arena, f).ids()
+    }
+}
+
+// ============================================================================
+// DETACHED PLAN BUILDER
+// ============================================================================
+
+impl<T: Queryable> Plan<T> {
+    pub fn query<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(mut self, f: F) -> Self {
+        let e = R::lower(&mut self.arena, f);
         self.stages.push(LogicalStage::Filter(e));
         self.refresh_mask();
         self
     }
 
-    pub fn order_by<K: IntoSortKeys, F: Fn(&ProductProxy) -> K>(mut self, f: F) -> Self {
-        let specs = capture_sort_specs(&mut self.arena, f, |k| k.collect_sorts());
+    /// Stable stream precedence: `.order_by(A).order_by(B)` is a stable sort by `B` of a sequence
+    /// ordered by `A`, so `B` is primary and `A` breaks its ties. There is no `.then_by()`.
+    pub fn order_by<K: IntoOrder<T>, F: Fn(&T::Proxy) -> K>(mut self, f: F) -> Self {
+        let specs = K::lower(&mut self.arena, f);
         self.stages.push(LogicalStage::Sort(specs));
         self.refresh_mask();
         self
@@ -83,7 +214,7 @@ impl Plan {
     }
 
     /// Predicate-level disjunction between two detached filter specifications (only valid when pure filters!).
-    pub fn or_plan(mut self, other: &Plan) -> Self {
+    pub fn or_plan(mut self, other: &Plan<T>) -> Self {
         assert!(
             self.stages.iter().all(|s| matches!(s, LogicalStage::Filter(_)))
                 && other.stages.iter().all(|s| matches!(s, LogicalStage::Filter(_))),
@@ -120,17 +251,26 @@ impl Plan {
     }
 }
 
+// ============================================================================
+// SOURCES
+// ============================================================================
+
 /// Unified pipeline struct — `plan` is PRIVATE so callers can never mutate or strip `ScopedSqliteDb`!
-pub struct Query<S, Out, Dest = ()> {
+/// `Out` is the element type (the entity, or a projected pair); `Dest` is the container the
+/// destination asks for (`Vec`, `Option`, `HashMap`), left as `()` until then.
+pub struct Query<S: LinqSource, Out, Dest = ()> {
     pub(crate) source: S,
-    pub(crate) plan: Plan,
-    pub(crate) call_site: &'static Location<'static>,
+    pub(crate) plan: Plan<S::Entity>,
     _marker: PhantomData<fn() -> (Out, Dest)>,
 }
 
-impl<S, Out, Dest> Query<S, Out, Dest> {
+impl<S: LinqSource, Out, Dest> Query<S, Out, Dest> {
+    fn start(source: S, plan: Plan<S::Entity>) -> Self {
+        Query { source, plan, _marker: PhantomData }
+    }
+
     /// Read-only inspection of the user's logical plan.
-    pub fn plan(&self) -> &Plan {
+    pub fn plan(&self) -> &Plan<S::Entity> {
         &self.plan
     }
 
@@ -146,99 +286,119 @@ impl<S, Out, Dest> Query<S, Out, Dest> {
 }
 
 pub trait LinqSource: Sized {
-    #[track_caller]
-    fn query<Dest, F: Fn(&ProductProxy) -> bool>(self, f: F) -> Query<Self, Product, Dest> {
-        let loc = Location::caller();
-        let plan = Plan::default().query(f);
-        Query { source: self, plan, call_site: loc, _marker: PhantomData }
+    type Entity: Queryable;
+
+    fn query<Dest, R, F>(self, f: F) -> Query<Self, Self::Entity, Dest>
+    where
+        R: IntoFilter<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
+    {
+        Query::start(self, Plan::new().query(f))
     }
 
-    /// SPIKE ADDITION: explicit-frontend entry. Takes a predicate built by `q!` (no probing).
-    #[track_caller]
-    fn filter<Dest, P: crate::explicit::Predicate>(self, p: P) -> Query<Self, Product, Dest> {
-        let loc = Location::caller();
-        let plan = Plan::default().filter(p);
-        Query { source: self, plan, call_site: loc, _marker: PhantomData }
+    fn order_by<Dest, K, F>(self, f: F) -> Query<Self, Self::Entity, Dest>
+    where
+        K: IntoOrder<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> K,
+    {
+        Query::start(self, Plan::new().order_by(f))
     }
 
-    #[track_caller]
-    fn order_by<Dest, K: IntoSortKeys, F: Fn(&ProductProxy) -> K>(self, f: F) -> Query<Self, Product, Dest> {
-        let loc = Location::caller();
-        let plan = Plan::default().order_by(f);
-        Query { source: self, plan, call_site: loc, _marker: PhantomData }
+    fn select<P, NextDest, F>(self, f: F) -> Query<Self, P::Out, NextDest>
+    where
+        P: IntoSelect<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        Query::<Self, Self::Entity, ()>::start(self, Plan::new()).select(f)
     }
 
-    #[track_caller]
-    fn take<Dest>(self, n: usize) -> Query<Self, Product, Dest> {
-        let loc = Location::caller();
-        let plan = Plan::default().take(n);
-        Query { source: self, plan, call_site: loc, _marker: PhantomData }
+    fn take<Dest>(self, n: usize) -> Query<Self, Self::Entity, Dest> {
+        Query::start(self, Plan::new().take(n))
     }
 
-    #[track_caller]
-    fn skip<Dest>(self, n: usize) -> Query<Self, Product, Dest> {
-        let loc = Location::caller();
-        let plan = Plan::default().skip(n);
-        Query { source: self, plan, call_site: loc, _marker: PhantomData }
+    fn skip<Dest>(self, n: usize) -> Query<Self, Self::Entity, Dest> {
+        Query::start(self, Plan::new().skip(n))
     }
 }
 
-impl LinqSource for &[Product] {}
-impl LinqSource for &Vec<Product> {}
-
-#[derive(Clone)]
-pub struct AsyncSqliteDb {
-    store: Arc<SqliteStore>,
+impl<T: Queryable> LinqSource for &[T] {
+    type Entity = T;
+}
+impl<T: Queryable> LinqSource for &Vec<T> {
+    type Entity = T;
 }
 
-impl AsyncSqliteDb {
-    pub fn new(store: Arc<SqliteStore>) -> Self {
+pub struct AsyncSqliteDb<T: Queryable = Product> {
+    store: Arc<SqliteStore<T>>,
+}
+impl<T: Queryable> Clone for AsyncSqliteDb<T> {
+    fn clone(&self) -> Self {
+        Self { store: self.store.clone() }
+    }
+}
+
+impl<T: Queryable> AsyncSqliteDb<T> {
+    pub fn new(store: Arc<SqliteStore<T>>) -> Self {
         Self { store }
     }
 
     /// Creates a row-authorized capability handle whose mandatory scope is sealed separately from user queries!
-    pub fn scoped<F: Fn(&ProductProxy) -> bool>(&self, f: F) -> ScopedSqliteDb {
+    pub fn scoped<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(&self, f: F) -> ScopedSqliteDb<T> {
         ScopedSqliteDb {
             store: self.store.clone(),
-            mandatory_scope: Plan::default().query(f),
+            mandatory_scope: Plan::new().query(f),
         }
     }
 }
 
 // SPIKE PATCH 5: by-value impl removed so `db.query(..)` borrows the handle instead of consuming it.
-impl LinqSource for &AsyncSqliteDb {}
+impl<T: Queryable> LinqSource for &AsyncSqliteDb<T> {
+    type Entity = T;
+}
 
 /// Sealed row-level capability handle — `mandatory_scope` is private and enforced ONLY at physical lowering!
-#[derive(Clone)]
-pub struct ScopedSqliteDb {
-    store: Arc<SqliteStore>,
-    mandatory_scope: Plan,
+pub struct ScopedSqliteDb<T: Queryable = Product> {
+    store: Arc<SqliteStore<T>>,
+    mandatory_scope: Plan<T>,
+}
+impl<T: Queryable> Clone for ScopedSqliteDb<T> {
+    fn clone(&self) -> Self {
+        Self { store: self.store.clone(), mandatory_scope: self.mandatory_scope.clone() }
+    }
 }
 
 // SPIKE PATCH 5: by-value impl removed (see AsyncSqliteDb).
-impl LinqSource for &ScopedSqliteDb {}
+impl<T: Queryable> LinqSource for &ScopedSqliteDb<T> {
+    type Entity = T;
+}
 
-impl<S, Dest> Query<S, Product, Dest> {
-    /// Appends an ordered `Filter` stage (`.query()` / `.and()` / `.where_()`).
-    pub fn query<F: Fn(&ProductProxy) -> bool>(mut self, f: F) -> Self {
+impl<S: LinqSource, Dest> Query<S, S::Entity, Dest> {
+    /// Appends an ordered `Filter` stage. Takes an unadorned closure or `q!(|p| ..)`.
+    pub fn query<R, F>(mut self, f: F) -> Self
+    where
+        R: IntoFilter<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> R,
+    {
         self.plan = self.plan.query(f);
         self
     }
 
-    pub fn and<F: Fn(&ProductProxy) -> bool>(self, f: F) -> Self {
+    pub fn and<R, F>(self, f: F) -> Self
+    where
+        R: IntoFilter<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> R,
+    {
         self.query(f)
-    }
-
-    /// SPIKE ADDITION: append a filter stage from an explicit (`q!`) predicate.
-    pub fn filter<P: crate::explicit::Predicate>(mut self, p: P) -> Self {
-        self.plan = self.plan.filter(p);
-        self
     }
 
     /// Disjoins `f` ONLY with the user's own trailing `Filter` stage (panics if called after `Take`/`Skip`,
     /// and NEVER touches `ScopedSqliteDb`'s sealed `mandatory_scope`!).
-    pub fn or<F: Fn(&ProductProxy) -> bool>(mut self, f: F) -> Self {
-        let rhs = capture_predicate(&mut self.plan.arena, f);
+    pub fn or<R, F>(mut self, f: F) -> Self
+    where
+        R: IntoFilter<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> R,
+    {
+        let rhs = R::lower(&mut self.plan.arena, f);
         match self.plan.stages.last_mut() {
             Some(LogicalStage::Filter(prev)) => {
                 let disj = self.plan.arena.intern(ExprNode::Or(vec![*prev, rhs]));
@@ -255,99 +415,99 @@ impl<S, Dest> Query<S, Product, Dest> {
         self
     }
 
-    pub fn unless<F: Fn(&ProductProxy) -> bool>(mut self, f: F) -> Self {
-        let e = capture_predicate(&mut self.plan.arena, f);
+    pub fn unless<R, F>(mut self, f: F) -> Self
+    where
+        R: IntoFilter<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> R,
+    {
+        let e = R::lower(&mut self.plan.arena, f);
         let neg = self.plan.arena.mk_negated(e);
         self.plan.stages.push(LogicalStage::Filter(neg));
         self.plan.refresh_mask();
         self
     }
 
-    pub fn when<F: Fn(&ProductProxy) -> bool>(self, cond: bool, f: F) -> Self {
+    pub fn when<R, F>(self, cond: bool, f: F) -> Self
+    where
+        R: IntoFilter<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> R,
+    {
         if cond { self.query(f) } else { self }
     }
 
-    pub fn when_some<V: Clone, F: Fn(&ProductProxy, V) -> bool>(self, opt: Option<V>, f: F) -> Self {
+    pub fn when_some<V, R, F>(self, opt: Option<V>, f: F) -> Self
+    where
+        V: Clone,
+        R: IntoFilter<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy, V) -> R,
+    {
         match opt {
             Some(v) => self.query(|p| f(p, v.clone())),
             None => self,
         }
     }
 
-    pub fn order_by<K: IntoSortKeys, F: Fn(&ProductProxy) -> K>(mut self, f: F) -> Self {
+    /// See `Plan::order_by` for the ordering law.
+    pub fn order_by<K, F>(mut self, f: F) -> Self
+    where
+        K: IntoOrder<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> K,
+    {
         self.plan = self.plan.order_by(f);
         self
     }
 }
 
-// --- Projections & Generic Pins on `Dest = ()` ---
-pub trait FromScalar: Sized {
-    fn from_scalar(s: &Scalar) -> Self;
-}
-impl FromScalar for u64 {
-    fn from_scalar(s: &Scalar) -> Self {
-        match s {
-            Scalar::U64(v) => *v,
-            Scalar::I64(v) => *v as u64,
-            _ => panic!("expected u64 scalar"),
-        }
-    }
-}
-impl FromScalar for i64 {
-    fn from_scalar(s: &Scalar) -> Self {
-        match s {
-            Scalar::I64(v) => *v,
-            _ => panic!("expected i64 scalar"),
-        }
-    }
-}
-impl FromScalar for String {
-    fn from_scalar(s: &Scalar) -> Self {
-        match s {
-            Scalar::Str(v) => v.clone(),
-            _ => panic!("expected String scalar"),
-        }
-    }
-}
-
-pub trait SelectPair {
-    type A: FromScalar + rusqlite::types::FromSql + Send + 'static;
-    type B: FromScalar + rusqlite::types::FromSql + Send + 'static;
-    fn expr_ids(&self) -> Vec<ExprId>;
-}
-
-impl<A, B> SelectPair for (Val<A>, Val<B>)
-where
-    A: FromScalar + rusqlite::types::FromSql + Send + 'static,
-    B: FromScalar + rusqlite::types::FromSql + Send + 'static,
-{
-    type A = A;
-    type B = B;
-    fn expr_ids(&self) -> Vec<ExprId> {
-        vec![self.0.id, self.1.id]
-    }
-}
-
-impl<S> Query<S, Product, ()> {
-    #[track_caller]
-    pub fn select<P: SelectPair, NextDest, F: Fn(&ProductProxy) -> P>(
-        mut self,
-        f: F,
-    ) -> Query<S, (P::A, P::B), NextDest> {
-        let loc = Location::caller();
-        let proj = capture_projections(&mut self.plan.arena, 2, f, |p| p.expr_ids());
-        self.plan.projections = proj;
+impl<S: LinqSource> Query<S, S::Entity, ()> {
+    pub fn select<P, NextDest, F>(mut self, f: F) -> Query<S, P::Out, NextDest>
+    where
+        P: IntoSelect<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> P,
+    {
+        self.plan.projections = P::lower(&mut self.plan.arena, f);
         self.plan.refresh_mask();
-        Query { source: self.source, plan: self.plan, call_site: loc, _marker: PhantomData }
+        Query::start(self.source, self.plan)
     }
 }
 
-impl<S, Out> Query<S, Out, ()> {
+// --- Generic pins on `Dest = ()` ---
+impl<S: LinqSource, Out> Query<S, Out, ()> {
     pub fn all(self) -> Query<S, Out, Vec<Out>> {
-        Query { source: self.source, plan: self.plan, call_site: self.call_site, _marker: PhantomData }
+        Query::start(self.source, self.plan)
     }
     pub fn one(self) -> Query<S, Out, Option<Out>> {
-        Query { source: self.source, plan: self.plan, call_site: self.call_site, _marker: PhantomData }
+        Query::start(self.source, self.plan)
+    }
+}
+
+// ============================================================================
+// EXPLICIT SCALAR TERMINALS: `.count()` / `.exists()`
+// ============================================================================
+//
+// SPIKE CHANGE (locked decision 3): destination inference is kept for containers only. A row count
+// and an existence check are different QUERIES (`COUNT(*)`, `EXISTS`), not different containers for
+// the same rows, so they are spelled out. The archive's `let n: usize = q.await?` and
+// `let b: bool = q.await?` are gone (see `tests/ui/usize_destination_removed.rs`).
+//
+// Defined on `Dest = ()` so the method call pins `Dest` and nothing is left to infer:
+// `let n = db.query(..).count().await?;` needs no annotation.
+
+/// How a source answers `.count()` / `.exists()`: immediately for slices, as a future for a database.
+pub trait Terminals: LinqSource {
+    type Count;
+    type Exists;
+    fn run_count(self, plan: Plan<Self::Entity>) -> Self::Count;
+    fn run_exists(self, plan: Plan<Self::Entity>) -> Self::Exists;
+}
+
+impl<S: Terminals, Out> Query<S, Out, ()> {
+    /// Number of rows the pipeline yields (after its `skip`/`take` windows).
+    pub fn count(self) -> S::Count {
+        self.source.run_count(self.plan)
+    }
+    /// Whether the pipeline yields at least one row.
+    pub fn exists(self) -> S::Exists {
+        self.source.run_exists(self.plan)
     }
 }
 
@@ -355,84 +515,78 @@ impl<S, Out> Query<S, Out, ()> {
 // SYNC IN-MEMORY MATERIALIZERS (RFC 2451 `From` + Direct `IntoIterator`)
 // ============================================================================
 
-pub trait SyncSliceSource {
-    fn slice(&self) -> &[Product];
+pub trait SyncSliceSource: LinqSource {
+    fn slice(&self) -> &[Self::Entity];
 }
-impl SyncSliceSource for &[Product] {
-    fn slice(&self) -> &[Product] { self }
+impl<T: Queryable> SyncSliceSource for &[T] {
+    fn slice(&self) -> &[T] { self }
 }
-impl SyncSliceSource for &Vec<Product> {
-    fn slice(&self) -> &[Product] { self.as_slice() }
+impl<T: Queryable> SyncSliceSource for &Vec<T> {
+    fn slice(&self) -> &[T] { self.as_slice() }
 }
 
-impl<S: SyncSliceSource> From<Query<S, Product, Vec<Product>>> for Vec<Product> {
-    fn from(q: Query<S, Product, Vec<Product>>) -> Vec<Product> {
-        eval_unfused_rows(None, &q.plan, q.source.slice()).expect("in-memory query succeeded")
+fn mem_rows<S: SyncSliceSource>(source: &S, plan: &Plan<S::Entity>) -> Vec<S::Entity> {
+    eval_unfused_rows(None, plan, source.slice()).expect("in-memory query succeeded")
+}
+
+impl<T: Queryable> Terminals for &[T] {
+    type Count = usize;
+    type Exists = bool;
+    fn run_count(self, plan: Plan<T>) -> usize { mem_rows(&self, &plan).len() }
+    fn run_exists(self, plan: Plan<T>) -> bool { !mem_rows(&self, &plan).is_empty() }
+}
+impl<T: Queryable> Terminals for &Vec<T> {
+    type Count = usize;
+    type Exists = bool;
+    fn run_count(self, plan: Plan<T>) -> usize { mem_rows(&self, &plan).len() }
+    fn run_exists(self, plan: Plan<T>) -> bool { !mem_rows(&self, &plan).is_empty() }
+}
+
+/// Evaluates the plan's projection for one row (the row's own columns when there is none).
+pub(crate) fn project_row<T: Queryable, Out: FromRow>(plan: &Plan<T>, row: &T) -> Out {
+    if plan.projections.is_empty() {
+        if let Some(same) = Out::from_entity(row) {
+            return same;
+        }
+        return Out::from_row(&mut row.leaf_scalars().into_iter());
+    }
+    let mut vals = plan
+        .projections
+        .iter()
+        .map(|&e| eval_expr(&plan.arena.nodes, &plan.arena.params, e, row).expect("projection evaluated"));
+    Out::from_row(&mut vals)
+}
+
+fn mem_out<S: SyncSliceSource, Out: FromRow>(source: &S, plan: &Plan<S::Entity>) -> Vec<Out> {
+    mem_rows(source, plan).iter().map(|r| project_row(plan, r)).collect()
+}
+
+impl<S: SyncSliceSource, Out: FromRow> From<Query<S, Out, Vec<Out>>> for Vec<Out> {
+    fn from(q: Query<S, Out, Vec<Out>>) -> Vec<Out> {
+        mem_out(&q.source, &q.plan)
     }
 }
 
-impl<S: SyncSliceSource> From<Query<S, Product, Option<Product>>> for Option<Product> {
-    fn from(q: Query<S, Product, Option<Product>>) -> Option<Product> {
-        eval_unfused_rows(None, &q.plan, q.source.slice())
-            .expect("in-memory query succeeded")
-            .into_iter()
-            .next()
+impl<S: SyncSliceSource, Out: FromRow> From<Query<S, Out, Option<Out>>> for Option<Out> {
+    fn from(q: Query<S, Out, Option<Out>>) -> Option<Out> {
+        mem_out(&q.source, &q.plan).into_iter().next()
     }
 }
 
-impl<S: SyncSliceSource> From<Query<S, Product, usize>> for usize {
-    fn from(q: Query<S, Product, usize>) -> usize {
-        eval_unfused_rows(None, &q.plan, q.source.slice())
-            .expect("in-memory query succeeded")
-            .len()
-    }
-}
-
-impl<S: SyncSliceSource> From<Query<S, Product, bool>> for bool {
-    fn from(q: Query<S, Product, bool>) -> bool {
-        !eval_unfused_rows(None, &q.plan, q.source.slice())
-            .expect("in-memory query succeeded")
-            .is_empty()
-    }
-}
-
-impl<S: SyncSliceSource, A: FromScalar, B: FromScalar> From<Query<S, (A, B), Vec<(A, B)>>>
-    for Vec<(A, B)>
-{
-    fn from(q: Query<S, (A, B), Vec<(A, B)>>) -> Vec<(A, B)> {
-        let rows = eval_unfused_rows(None, &q.plan, q.source.slice()).expect("in-memory query succeeded");
-        rows.into_iter()
-            .map(|r| {
-                let va = eval_expr(&q.plan.arena.nodes, &q.plan.arena.params, q.plan.projections[0], &r).unwrap();
-                let vb = eval_expr(&q.plan.arena.nodes, &q.plan.arena.params, q.plan.projections[1], &r).unwrap();
-                (A::from_scalar(&va), B::from_scalar(&vb))
-            })
-            .collect()
-    }
-}
-
-impl<S: SyncSliceSource, K: FromScalar + Eq + Hash, V: FromScalar>
-    From<Query<S, (K, V), HashMap<K, V>>> for HashMap<K, V>
+impl<S: SyncSliceSource, K: ColumnType + Eq + Hash, V: ColumnType> From<Query<S, (K, V), HashMap<K, V>>>
+    for HashMap<K, V>
 {
     fn from(q: Query<S, (K, V), HashMap<K, V>>) -> HashMap<K, V> {
-        let rows = eval_unfused_rows(None, &q.plan, q.source.slice()).expect("in-memory query succeeded");
-        rows.into_iter()
-            .map(|r| {
-                let vk = eval_expr(&q.plan.arena.nodes, &q.plan.arena.params, q.plan.projections[0], &r).unwrap();
-                let vv = eval_expr(&q.plan.arena.nodes, &q.plan.arena.params, q.plan.projections[1], &r).unwrap();
-                (K::from_scalar(&vk), V::from_scalar(&vv))
-            })
-            .collect()
+        mem_out::<S, (K, V)>(&q.source, &q.plan).into_iter().collect()
     }
 }
 
 // Direct `for` loop via `IntoIterator` on `Dest = ()` — ZERO `.into()` and ZERO `E0282`!
-impl<S: SyncSliceSource> IntoIterator for Query<S, Product, ()> {
-    type Item = Product;
-    type IntoIter = std::vec::IntoIter<Product>;
+impl<S: SyncSliceSource, Out: FromRow> IntoIterator for Query<S, Out, ()> {
+    type Item = Out;
+    type IntoIter = std::vec::IntoIter<Out>;
     fn into_iter(self) -> Self::IntoIter {
-        let v: Vec<Product> = self.all().into();
-        v.into_iter()
+        mem_out(&self.source, &self.plan).into_iter()
     }
 }
 
@@ -440,26 +594,18 @@ impl<S: SyncSliceSource> IntoIterator for Query<S, Product, ()> {
 // ASYNC LIVE SQLITE MATERIALIZERS (`IntoFuture` — `Send + 'static` COMPATIBLE!)
 // ============================================================================
 
-pub trait SqliteSourceHandle {
-    fn store(&self) -> &SqliteStore;
-    fn mandatory_scope(&self) -> Option<&Plan>;
+pub trait SqliteSourceHandle: LinqSource {
+    fn store(&self) -> &SqliteStore<Self::Entity>;
+    fn mandatory_scope(&self) -> Option<&Plan<Self::Entity>>;
 }
 
-impl SqliteSourceHandle for AsyncSqliteDb {
-    fn store(&self) -> &SqliteStore { &self.store }
-    fn mandatory_scope(&self) -> Option<&Plan> { None }
+impl<T: Queryable> SqliteSourceHandle for &AsyncSqliteDb<T> {
+    fn store(&self) -> &SqliteStore<T> { &self.store }
+    fn mandatory_scope(&self) -> Option<&Plan<T>> { None }
 }
-impl SqliteSourceHandle for &AsyncSqliteDb {
-    fn store(&self) -> &SqliteStore { &self.store }
-    fn mandatory_scope(&self) -> Option<&Plan> { None }
-}
-impl SqliteSourceHandle for ScopedSqliteDb {
-    fn store(&self) -> &SqliteStore { &self.store }
-    fn mandatory_scope(&self) -> Option<&Plan> { Some(&self.mandatory_scope) }
-}
-impl SqliteSourceHandle for &ScopedSqliteDb {
-    fn store(&self) -> &SqliteStore { &self.store }
-    fn mandatory_scope(&self) -> Option<&Plan> { Some(&self.mandatory_scope) }
+impl<T: Queryable> SqliteSourceHandle for &ScopedSqliteDb<T> {
+    fn store(&self) -> &SqliteStore<T> { &self.store }
+    fn mandatory_scope(&self) -> Option<&Plan<T>> { Some(&self.mandatory_scope) }
 }
 
 pub struct ReadySendFuture<T>(Option<T>);
@@ -471,122 +617,87 @@ impl<T> Future for ReadySendFuture<T> {
     }
 }
 
-pub trait AsyncSqliteExec<Out, Dest> {
-    fn run_sqlite(
-        self,
-        plan: Plan,
-        call_site: &'static Location<'static>,
-    ) -> Result<Dest, DriverError>;
+fn sqlite_scalar<S: SqliteSourceHandle>(
+    source: &S,
+    plan: &Plan<S::Entity>,
+    demand: TerminalDemand,
+) -> Result<u64, DriverError> {
+    let (tpl, params) = lower_to_physical(source.mandatory_scope(), plan, demand);
+    let (art, _) = compile_cached_sqlite(&tpl)?;
+    source.store().exec_artifact_scalar_u64(&art, &params)
 }
 
-impl<S: SqliteSourceHandle> AsyncSqliteExec<Product, Vec<Product>> for S {
-    fn run_sqlite(
-        self,
-        plan: Plan,
-        call_site: &'static Location<'static>,
-    ) -> Result<Vec<Product>, DriverError> {
-        let (tpl, params) = lower_to_physical(
-            self.mandatory_scope(),
-            &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
-        let (art, _) = compile_cached_sqlite(call_site, 1, &tpl)?;
-        self.store().exec_artifact_products(&art, &params)
+impl<T: Queryable> Terminals for &AsyncSqliteDb<T> {
+    type Count = ReadySendFuture<Result<usize, DriverError>>;
+    type Exists = ReadySendFuture<Result<bool, DriverError>>;
+    fn run_count(self, plan: Plan<T>) -> Self::Count {
+        ReadySendFuture(Some(sqlite_scalar(&self, &plan, TerminalDemand::Count).map(|n| n as usize)))
+    }
+    fn run_exists(self, plan: Plan<T>) -> Self::Exists {
+        ReadySendFuture(Some(sqlite_scalar(&self, &plan, TerminalDemand::Exists).map(|n| n != 0)))
+    }
+}
+impl<T: Queryable> Terminals for &ScopedSqliteDb<T> {
+    type Count = ReadySendFuture<Result<usize, DriverError>>;
+    type Exists = ReadySendFuture<Result<bool, DriverError>>;
+    fn run_count(self, plan: Plan<T>) -> Self::Count {
+        ReadySendFuture(Some(sqlite_scalar(&self, &plan, TerminalDemand::Count).map(|n| n as usize)))
+    }
+    fn run_exists(self, plan: Plan<T>) -> Self::Exists {
+        ReadySendFuture(Some(sqlite_scalar(&self, &plan, TerminalDemand::Exists).map(|n| n != 0)))
     }
 }
 
-impl<S: SqliteSourceHandle> AsyncSqliteExec<Product, Option<Product>> for S {
-    fn run_sqlite(
-        self,
-        plan: Plan,
-        call_site: &'static Location<'static>,
-    ) -> Result<Option<Product>, DriverError> {
-        let (tpl, params) = lower_to_physical(
-            self.mandatory_scope(),
-            &plan,
-            TerminalDemand::First(ProjectionShape::AllEntityColumns),
-        );
-        let (art, _) = compile_cached_sqlite(call_site, 2, &tpl)?;
-        Ok(self.store().exec_artifact_products(&art, &params)?.into_iter().next())
-    }
+/// A container a SQLite query can be awaited into. Implemented for `Vec`, `Option` and `HashMap`
+/// only: scalars go through `.count()` / `.exists()`.
+#[diagnostic::on_unimplemented(
+    message = "a query cannot be awaited into `{Self}`",
+    note = "await into `Vec<_>`, `Option<_>` or `HashMap<_, _>`; for a row count or an existence check call `.count()` or `.exists()`"
+)]
+pub trait SqliteDest<T: Queryable, Out>: Sized {
+    fn run<S: SqliteSourceHandle<Entity = T>>(source: &S, plan: &Plan<T>) -> Result<Self, DriverError>;
 }
 
-impl<S: SqliteSourceHandle> AsyncSqliteExec<Product, usize> for S {
-    fn run_sqlite(
-        self,
-        plan: Plan,
-        call_site: &'static Location<'static>,
-    ) -> Result<usize, DriverError> {
-        let (tpl, params) = lower_to_physical(self.mandatory_scope(), &plan, TerminalDemand::Count);
-        let (art, _) = compile_cached_sqlite(call_site, 3, &tpl)?;
-        Ok(self.store().exec_artifact_scalar_u64(&art, &params)? as usize)
-    }
-}
-
-impl<S: SqliteSourceHandle> AsyncSqliteExec<Product, bool> for S {
-    fn run_sqlite(
-        self,
-        plan: Plan,
-        call_site: &'static Location<'static>,
-    ) -> Result<bool, DriverError> {
-        let (tpl, params) = lower_to_physical(self.mandatory_scope(), &plan, TerminalDemand::Exists);
-        let (art, _) = compile_cached_sqlite(call_site, 4, &tpl)?;
-        Ok(self.store().exec_artifact_scalar_u64(&art, &params)? != 0)
-    }
-}
-
-impl<S, A, B> AsyncSqliteExec<(A, B), Vec<(A, B)>> for S
+fn sqlite_out<T, S, Out>(source: &S, plan: &Plan<T>, first: bool) -> Result<Vec<Out>, DriverError>
 where
-    S: SqliteSourceHandle,
-    A: rusqlite::types::FromSql + Send + 'static,
-    B: rusqlite::types::FromSql + Send + 'static,
+    T: Queryable,
+    S: SqliteSourceHandle<Entity = T>,
+    Out: FromRow,
 {
-    fn run_sqlite(
-        self,
-        plan: Plan,
-        call_site: &'static Location<'static>,
-    ) -> Result<Vec<(A, B)>, DriverError> {
-        let (tpl, params) = lower_to_physical(
-            self.mandatory_scope(),
-            &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
-        let (art, _) = compile_cached_sqlite(call_site, 5, &tpl)?;
-        self.store().exec_artifact_pairs(&art, &params)
+    let shape = ProjectionShape::AllEntityColumns; // replaced by the plan's projection, if any
+    let demand = if first { TerminalDemand::First(shape) } else { TerminalDemand::Rows(shape) };
+    let (tpl, params) = lower_to_physical(source.mandatory_scope(), plan, demand);
+    let (art, _) = compile_cached_sqlite(&tpl)?;
+    source.store().exec_artifact_out(&art, &params)
+}
+
+impl<T: Queryable, Out: FromRow> SqliteDest<T, Out> for Vec<Out> {
+    fn run<S: SqliteSourceHandle<Entity = T>>(source: &S, plan: &Plan<T>) -> Result<Self, DriverError> {
+        sqlite_out(source, plan, false)
     }
 }
 
-impl<S, K, V> AsyncSqliteExec<(K, V), HashMap<K, V>> for S
-where
-    S: SqliteSourceHandle,
-    K: rusqlite::types::FromSql + Eq + Hash + Send + 'static,
-    V: rusqlite::types::FromSql + Send + 'static,
-{
-    fn run_sqlite(
-        self,
-        plan: Plan,
-        call_site: &'static Location<'static>,
-    ) -> Result<HashMap<K, V>, DriverError> {
-        let (tpl, params) = lower_to_physical(
-            self.mandatory_scope(),
-            &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
-        let (art, _) = compile_cached_sqlite(call_site, 6, &tpl)?;
-        let pairs: Vec<(K, V)> = self.store().exec_artifact_pairs(&art, &params)?;
-        Ok(pairs.into_iter().collect())
+impl<T: Queryable, Out: FromRow> SqliteDest<T, Out> for Option<Out> {
+    fn run<S: SqliteSourceHandle<Entity = T>>(source: &S, plan: &Plan<T>) -> Result<Self, DriverError> {
+        Ok(sqlite_out(source, plan, true)?.into_iter().next())
+    }
+}
+
+impl<T: Queryable, K: ColumnType + Eq + Hash, V: ColumnType> SqliteDest<T, (K, V)> for HashMap<K, V> {
+    fn run<S: SqliteSourceHandle<Entity = T>>(source: &S, plan: &Plan<T>) -> Result<Self, DriverError> {
+        Ok(sqlite_out::<T, S, (K, V)>(source, plan, false)?.into_iter().collect())
     }
 }
 
 impl<S, Out, Dest> IntoFuture for Query<S, Out, Dest>
 where
-    S: AsyncSqliteExec<Out, Dest>,
-    Dest: Send,
+    S: SqliteSourceHandle,
+    Dest: SqliteDest<S::Entity, Out> + Send,
 {
     type Output = Result<Dest, DriverError>;
     type IntoFuture = ReadySendFuture<Result<Dest, DriverError>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        ReadySendFuture(Some(self.source.run_sqlite(self.plan, self.call_site)))
+        ReadySendFuture(Some(Dest::run(&self.source, &self.plan)))
     }
 }

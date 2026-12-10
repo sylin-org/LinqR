@@ -1,0 +1,7 @@
+error[E0282]: type annotations needed
+ --> tests/ui/q_bound_to_let_needs_type.rs:3:17
+  |
+3 |     let cheap = q!(|p| p.price < 300);
+  |                 ^^^^^^^^^^^^^^^^^^^^^ cannot infer type
+  |
+  = note: this error originates in the macro `q` (in Nightly builds, run with -Z macro-backtrace for more info)

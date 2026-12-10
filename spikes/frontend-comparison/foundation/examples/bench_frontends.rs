@@ -1,7 +1,6 @@
-//! Spike benchmark: concolic `.query(|p| ..)` vs explicit `.filter(q!(|p| ..))`, same plan type.
+//! Spike benchmark: concolic `.query(|p| ..)` vs explicit `.query(q!(|p| ..))`, same plan type.
 //! Run: cargo run --release --example bench_frontends
 use linqr_foundation::prelude::*;
-use linqr_foundation::q;
 use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -32,7 +31,7 @@ macro_rules! capture_bench {
         let t = Instant::now();
         for i in 0..CAPTURE_ITERS {
             let $min = black_box(i as i64 % 1000);
-            black_box(Product::plan().filter(q!(|$p| $body)));
+            black_box(Product::plan().query(q!(|$p| $body)));
         }
         let explicit = t.elapsed();
 
@@ -80,6 +79,55 @@ fn main() -> anyhow::Result<()> {
         min
     );
 
+    // Sort keys and a projection with a `match`: the positions `q!` gained in this iteration.
+    macro_rules! stage_bench {
+        ($label:expr, $method:ident, |$p:ident| $body:expr) => {{
+            let t = Instant::now();
+            for _ in 0..CAPTURE_ITERS {
+                black_box(Product::plan().$method(|$p| $body));
+            }
+            let concolic = t.elapsed();
+            let t = Instant::now();
+            for _ in 0..CAPTURE_ITERS {
+                black_box(Product::plan().$method(q!(|$p| $body)));
+            }
+            let explicit = t.elapsed();
+            println!(
+                "| {:<28} | {:>6} | {} | {} | {:>6.1}x |",
+                $label, "", per_iter(concolic, CAPTURE_ITERS), per_iter(explicit, CAPTURE_ITERS),
+                concolic.as_secs_f64() / explicit.as_secs_f64()
+            );
+        }};
+    }
+    static EMPTY: Vec<Product> = Vec::new();
+    fn db_less() -> &'static Vec<Product> { &EMPTY }
+    stage_bench!("order_by, 3 keys", order_by, |p| (p.category, (p.price, SortDir::Desc), p.id));
+    // Iteration 3: native enum / bool fields as sort keys (the unadorned closure is now probed).
+    stage_bench!("order_by, enum + bool + id", order_by, |p| ((p.tier, SortDir::Desc), p.featured, p.id));
+    {
+        let t = Instant::now();
+        for _ in 0..CAPTURE_ITERS {
+            let q: Query<_, _, ()> = db_less().select(|p| {
+                (p.id, match p.tier { Tier::Clearance => p.price / 2, Tier::Vip if p.featured => p.price - 50, _ => p.price })
+            });
+            black_box(q.plan().stages().len());
+        }
+        let concolic = t.elapsed();
+        let t = Instant::now();
+        for _ in 0..CAPTURE_ITERS {
+            let q: Query<_, _, ()> = db_less().select(q!(|p| {
+                (p.id, match p.tier { Tier::Clearance => p.price / 2, Tier::Vip if p.featured => p.price - 50, _ => p.price })
+            }));
+            black_box(q.plan().stages().len());
+        }
+        let explicit = t.elapsed();
+        println!(
+            "| {:<28} | {:>6} | {} | {} | {:>6.1}x |",
+            "select, match with guard", "", per_iter(concolic, CAPTURE_ITERS), per_iter(explicit, CAPTURE_ITERS),
+            concolic.as_secs_f64() / explicit.as_secs_f64()
+        );
+    }
+
     let seed = seed();
     let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&seed)?));
     let rt = tokio::runtime::Builder::new_current_thread().build()?;
@@ -91,7 +139,7 @@ fn main() -> anyhow::Result<()> {
         let t = Instant::now();
         for i in 0..E2E_ITERS {
             let min = black_box(i as i64 % 1000);
-            let n: usize = db.query(|p| p.available && !p.featured && p.price >= min && p.category == cat).await?;
+            let n = db.query(|p| p.available && !p.featured && p.price >= min && p.category == cat).count().await?;
             check += n;
         }
         let concolic = t.elapsed();
@@ -99,7 +147,7 @@ fn main() -> anyhow::Result<()> {
         let t = Instant::now();
         for i in 0..E2E_ITERS {
             let min = black_box(i as i64 % 1000);
-            let n: usize = db.filter(q!(|p| p.available && !p.featured && p.price >= min && p.category == cat)).await?;
+            let n = db.query(q!(|p| p.available && !p.featured && p.price >= min && p.category == cat)).count().await?;
             check_q += n;
         }
         let explicit = t.elapsed();
@@ -111,5 +159,30 @@ fn main() -> anyhow::Result<()> {
         );
         anyhow::Ok(())
     })?;
+
+    // Iteration 3: the same query on the document-tree provider (200 nested JSON documents).
+    let docs = JsonDocStore::new(&seed)?;
+    println!("\nEnd to end: capture + lower + cached pipeline + execute on the document provider (200 documents), {E2E_ITERS} iterations\n");
+    println!("| predicate | concolic | q! | ratio |");
+    println!("| --- | --- | --- | --- |");
+    let (mut check, mut check_q) = (0usize, 0usize);
+    let t = Instant::now();
+    for i in 0..E2E_ITERS {
+        let min = black_box(i as i64 % 1000);
+        check += docs.query(|p| p.available && !p.featured && p.price >= min && p.category == cat).count()?;
+    }
+    let concolic = t.elapsed();
+    let t = Instant::now();
+    for i in 0..E2E_ITERS {
+        let min = black_box(i as i64 % 1000);
+        check_q += docs.query(q!(|p| p.available && !p.featured && p.price >= min && p.category == cat)).count()?;
+    }
+    let explicit = t.elapsed();
+    assert_eq!(check, check_q, "both frontends must count the same documents");
+    println!(
+        "| count, 2 bools + 2 comparisons | {} | {} | {:.2}x |",
+        per_iter(concolic, E2E_ITERS), per_iter(explicit, E2E_ITERS),
+        concolic.as_secs_f64() / explicit.as_secs_f64()
+    );
     Ok(())
 }

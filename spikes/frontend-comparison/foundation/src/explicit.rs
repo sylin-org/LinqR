@@ -1,8 +1,12 @@
 //! SPIKE ADDITION: runtime support for the explicit `q!` frontend.
 //!
-//! `q!(|p| ...)` reads the predicate's syntax at compile time and expands to calls into this
-//! module. Nothing here executes the user's predicate more than once and nothing probes: every
+//! `q!(|p| ...)` reads the closure's syntax at compile time and expands to calls into this
+//! module. Nothing here executes the user's code more than once and nothing probes: every
 //! sub-expression is built into the same `PlanArena` the concolic frontend targets.
+//!
+//! The expansion is itself a closure `|p: &T::Proxy| -> Q<..>`. That is what lets `.query(..)`,
+//! `.order_by(..)` and `.select(..)` take either frontend through ONE `Fn(&T::Proxy) -> R` bound
+//! (see `query.rs`): the two frontends differ only in the closure's return type.
 //!
 //! Typing comes from ordinary Rust inference over `Ex<T>` (a typed handle to an arena node) and
 //! `Operand<T>` (anything usable as a `T` value: another `Ex<T>`, or a captured Rust value).
@@ -44,9 +48,6 @@ impl Operand<i64> for Cap<'_, i64> {
 impl Operand<u64> for Cap<'_, u64> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<u64> { Ex::new(a.bind_param(Scalar::U64(*self.0))) }
 }
-impl Operand<Tier> for Cap<'_, Tier> {
-    fn into_ex(self, a: &mut PlanArena) -> Ex<Tier> { Ex::new(a.bind_param(Scalar::Tier(*self.0))) }
-}
 impl Operand<String> for Cap<'_, &str> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<String> {
         Ex::new(a.bind_param(Scalar::Str((*self.0).to_owned())))
@@ -86,7 +87,8 @@ macro_rules! plain_eq {
         }
     )*};
 }
-plain_eq!(i64, u64, String, Tier);
+plain_eq!(i64, u64, String);
+// Unit enums get `Operand` and `EqSem` from `#[derive(QueryableEnum)]`.
 impl EqSem for bool {
     fn eq(a: &mut PlanArena, l: Ex<bool>, r: Ex<bool>) -> ExprId {
         // (l && r) || (!l && !r), built from nodes every provider already supports.
@@ -111,7 +113,8 @@ impl<T> EqSem for Option<T> {
     }
 }
 
-/// Types with an ordering the foundation's evaluator and SQLite lowering agree on.
+/// Types with an ordering every evaluator and provider agrees on. Unit enums get it from
+/// `#[derive(QueryableEnum)]` (declaration order).
 pub trait OrdSem {}
 impl OrdSem for i64 {}
 impl OrdSem for u64 {}
@@ -121,23 +124,113 @@ pub trait NumSem {}
 impl NumSem for i64 {}
 
 fn mk_or(a: &mut PlanArena, l: ExprId, r: ExprId) -> ExprId {
-    let mut flat = Vec::new();
-    for x in [l, r] {
-        match a.node(x).clone() {
-            ExprNode::ConstBool(true) => return a.intern(ExprNode::ConstBool(true)),
-            ExprNode::ConstBool(false) => {}
-            ExprNode::Or(existing) => flat.extend(existing),
-            _ => flat.push(x),
+    a.mk_or(l, r)
+}
+
+/// What a `q!` closure returns: the built value, tagged so the query methods can tell it from the
+/// `bool` / `Val` results of an unadorned closure.
+pub struct Q<V>(pub V);
+/// The result type of a predicate helper usable inside `q!` as `helper(p, args..)`.
+pub type Pred = Q<Ex<bool>>;
+
+/// Converts the root of a `q!` body into its built form.
+pub trait QRoot {
+    type Out;
+    fn root(self, a: &mut PlanArena) -> Self::Out;
+}
+impl<T> QRoot for Ex<T> {
+    type Out = Ex<T>;
+    fn root(self, _: &mut PlanArena) -> Ex<T> { self }
+}
+/// `q!(|_p| flag)`: a predicate that is only a captured `bool`.
+impl QRoot for Cap<'_, bool> {
+    type Out = Ex<bool>;
+    fn root(self, a: &mut PlanArena) -> Ex<bool> { self.into_ex(a) }
+}
+/// The direction in a `(p.price, SortDir::Desc)` sort key.
+impl QRoot for Cap<'_, SortDir> {
+    type Out = SortDir;
+    fn root(self, _: &mut PlanArena) -> SortDir { *self.0 }
+}
+macro_rules! tuple_qroot {
+    ($($t:ident . $i:tt),+) => {
+        impl<$($t: QRoot),+> QRoot for ($($t,)+) {
+            type Out = ($($t::Out,)+);
+            fn root(self, a: &mut PlanArena) -> Self::Out { ($(self.$i.root(a),)+) }
         }
-    }
-    if flat.is_empty() {
-        return a.intern(ExprNode::ConstBool(false));
-    }
-    if !flat.iter().any(|&e| a.is_fallible(e)) {
-        flat.sort_by_key(|&e| a.canonical_sort_key(e));
-    }
-    flat.dedup();
-    if flat.len() == 1 { flat[0] } else { a.intern(ExprNode::Or(flat)) }
+    };
+}
+tuple_qroot!(A.0, B.1);
+tuple_qroot!(A.0, B.1, C.2);
+tuple_qroot!(A.0, B.1, C.2, D.3);
+tuple_qroot!(A.0, B.1, C.2, D.3, E.4);
+tuple_qroot!(A.0, B.1, C.2, D.3, E.4, F.5);
+
+/// A projection built by `q!`: one expression, a tuple of up to six, or a
+/// `#[derive(Projection)]` struct whose fields are expressions.
+pub trait ExShape {
+    type Out: FromRow;
+    fn ids(&self) -> Vec<ExprId>;
+}
+impl<A: ColumnType> ExShape for Ex<A> {
+    type Out = A;
+    fn ids(&self) -> Vec<ExprId> { vec![self.id] }
+}
+macro_rules! tuple_ex_shape {
+    ($($t:ident . $i:tt),+) => {
+        impl<$($t: ColumnType),+> ExShape for ($(Ex<$t>,)+) {
+            type Out = ($($t,)+);
+            fn ids(&self) -> Vec<ExprId> { vec![$(self.$i.id),+] }
+        }
+    };
+}
+tuple_ex_shape!(A.0, B.1);
+tuple_ex_shape!(A.0, B.1, C.2);
+tuple_ex_shape!(A.0, B.1, C.2, D.3);
+tuple_ex_shape!(A.0, B.1, C.2, D.3, E.4);
+tuple_ex_shape!(A.0, B.1, C.2, D.3, E.4, F.5);
+
+/// Sort keys built by `q!`: `p.id`, `(p.price, SortDir::Desc)`, or a tuple of two or three of those.
+pub trait ExSortKey {
+    fn spec(self) -> SortSpec;
+}
+impl<T> ExSortKey for Ex<T> {
+    fn spec(self) -> SortSpec { SortSpec { expr: self.id, dir: SortDir::Asc } }
+}
+impl<T> ExSortKey for (Ex<T>, SortDir) {
+    fn spec(self) -> SortSpec { SortSpec { expr: self.0.id, dir: self.1 } }
+}
+pub trait ExSortKeys {
+    fn specs(self) -> Vec<SortSpec>;
+}
+impl<T> ExSortKeys for Ex<T> {
+    fn specs(self) -> Vec<SortSpec> { vec![self.spec()] }
+}
+impl<T> ExSortKeys for (Ex<T>, SortDir) {
+    fn specs(self) -> Vec<SortSpec> { vec![self.spec()] }
+}
+impl<K1: ExSortKey, K2: ExSortKey> ExSortKeys for (K1, K2) {
+    fn specs(self) -> Vec<SortSpec> { vec![self.0.spec(), self.1.spec()] }
+}
+impl<K1: ExSortKey, K2: ExSortKey, K3: ExSortKey> ExSortKeys for (K1, K2, K3) {
+    fn specs(self) -> Vec<SortSpec> { vec![self.0.spec(), self.1.spec(), self.2.spec()] }
+}
+
+/// The typed column accessors for the proxy a `q!` closure received.
+pub fn fields_of<P: QProxy>(_: &P) -> P::Fields {
+    P::fields()
+}
+/// The arena lent to a `q!` closure for the duration of its single call.
+pub fn arena_of<P: QProxy>(p: &P) -> std::cell::RefMut<'_, PlanArena> {
+    p.ctx().arena()
+}
+
+/// Runs a `q!` closure exactly once against `arena`. No probing, no replay.
+pub fn run_explicit<T: Queryable, V>(arena: &mut PlanArena, f: impl FnOnce(&T::Proxy) -> Q<V>) -> V {
+    let proxy = T::inert_proxy(std::mem::take(arena));
+    let out = f(&proxy).0;
+    *arena = proxy.ctx().take_arena();
+    out
 }
 
 /// The functions `q!` expands operators into.
@@ -181,6 +274,28 @@ pub mod ops {
     pub fn sub<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Sub, l, r) }
     pub fn mul<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Mul, l, r) }
     pub fn div<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Div, l, r) }
+
+    /// Pins an operand to an `Ex<V>` (the `else` value of an `if` / `match`).
+    pub fn value<V>(a: &mut PlanArena, x: impl Operand<V>) -> Ex<V> { x.into_ex(a) }
+
+    /// `if c { t } else { e }` and one `match` arm. Lowered to `ExprNode::CaseWhen`; when `e` is
+    /// already a CASE (an `else if`, or the remaining arms of a `match`) its arms are appended, so
+    /// a chain becomes ONE `CASE WHEN .. WHEN .. ELSE .. END` evaluated top to bottom.
+    pub fn case<V>(a: &mut PlanArena, c: impl Operand<bool>, t: impl Operand<V>, e: impl Operand<V>) -> Ex<V> {
+        let (c, t, e) = (c.into_ex(a), t.into_ex(a), e.into_ex(a));
+        let (mut arms, else_expr) = match a.node(e.id) {
+            ExprNode::CaseWhen { arms, else_expr } => (arms.clone(), *else_expr),
+            _ => (Vec::new(), e.id),
+        };
+        arms.insert(0, (c.id, t.id));
+        Ex::new(a.intern(ExprNode::CaseWhen { arms, else_expr }))
+    }
+
+    /// Never called: gives rustc a real `match` over the scrutinee's Rust type, so a `match` inside
+    /// `q!` gets the ordinary exhaustiveness and unknown-variant errors.
+    pub fn match_check<E>(_: &Ex<E>, _: impl Fn(E)) {}
+    /// Stand-in for an arm guard inside `match_check` (a guarded arm must not count as exhaustive).
+    pub fn guard() -> bool { true }
 }
 
 // Methods callable on row-dependent expressions inside `q!`. The macro forwards
@@ -208,56 +323,5 @@ impl<T> Ex<Option<T>> {
     {
         let fb = Cap(&fallback).into_ex(a);
         Ex::new(a.intern(ExprNode::Coalesce(self.id, fb.id)))
-    }
-}
-
-/// Stand-in for what a `#[derive(Queryable)]` would emit: one typed accessor per column.
-/// `p.price` inside `q!` expands to `fields.price(arena)`, so an unknown column is an ordinary
-/// "no method named ..." compile error at the column's own span.
-#[derive(Clone, Copy)]
-pub struct ProductFields;
-macro_rules! product_fields {
-    ($($name:ident : $t:ty = $fid:ident),* $(,)?) => {
-        impl ProductFields {$(
-            pub fn $name(self, a: &mut PlanArena) -> Ex<$t> {
-                Ex::new(a.intern(ExprNode::Field(Product::$fid)))
-            }
-        )*}
-    };
-}
-product_fields! {
-    id: u64 = F_ID,
-    tenant_id: u64 = F_TENANT_ID,
-    name: String = F_NAME,
-    category: String = F_CATEGORY,
-    available: bool = F_AVAILABLE,
-    featured: bool = F_FEATURED,
-    adult_only: bool = F_ADULT_ONLY,
-    tier: Tier = F_TIER,
-    price: i64 = F_PRICE,
-    discount: Option<i64> = F_DISCOUNT,
-    tag: Option<String> = F_TAG,
-}
-
-/// A reusable, composable predicate. `q!` returns one; helper functions can return
-/// `impl Predicate` and be called from inside another `q!` as `helper(p, args..)`.
-pub trait Predicate {
-    fn build(&self, a: &mut PlanArena) -> Ex<bool>;
-}
-pub struct Pred<F>(pub F);
-impl<F: Fn(&mut PlanArena) -> ExprId> Predicate for Pred<F> {
-    fn build(&self, a: &mut PlanArena) -> Ex<bool> { Ex::new((self.0)(a)) }
-}
-impl<P: Predicate + ?Sized> Predicate for &P {
-    fn build(&self, a: &mut PlanArena) -> Ex<bool> { (**self).build(a) }
-}
-
-impl Plan {
-    /// Appends a filter stage from an explicit predicate. Counterpart of `Plan::query`.
-    pub fn filter<P: Predicate>(mut self, p: P) -> Self {
-        let e = p.build(&mut self.arena).id;
-        self.stages.push(LogicalStage::Filter(e));
-        self.refresh_mask();
-        self
     }
 }

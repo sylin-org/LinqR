@@ -1,11 +1,11 @@
 error[E0599]: no method named `prise` found for struct `ProductFields` in the current scope
- --> tests/ui/unknown_column.rs:4:45
+ --> tests/ui/unknown_column.rs:3:44
   |
-4 |     let _ = Product::plan().filter(q!(|p| p.prise >= 100));
-  |                                             ^^^^^
+3 |     let _ = Product::plan().query(q!(|p| p.prise >= 100));
+  |                                            ^^^^^
   |
 help: there is a method `price` with a similar name
   |
-4 -     let _ = Product::plan().filter(q!(|p| p.prise >= 100));
-4 +     let _ = Product::plan().filter(q!(|p| p.price >= 100));
+3 -     let _ = Product::plan().query(q!(|p| p.prise >= 100));
+3 +     let _ = Product::plan().query(q!(|p| p.price >= 100));
   |

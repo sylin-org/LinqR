@@ -1,107 +1,109 @@
-   Compiling linqr-q-macro v0.0.0 (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\q-macro)
-warning: unused import: `crate::query`
-  --> foundation\src\tck.rs:12:5
-   |
-12 | use crate::query::*;
-   |     ^^^^^^^^^^^^
-   |
-   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
-
-warning: `linqr-foundation` (lib) generated 1 warning
-warning: `linqr-foundation` (lib test) generated 1 warning (1 duplicate)
-   Compiling linqr-foundation v0.1.0 (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\foundation)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.91s
-     Running unittests src\lib.rs (target\debug\deps\linqr_foundation-6fbd74729bafa5e4.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running unittests src\lib.rs (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\target\debug\deps\linqr_foundation-6fbd74729bafa5e4.exe)
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running tests\f1_capture.rs (target\debug\deps\f1_capture-72db63efeab6cda0.exe)
+     Running tests\f1_capture.rs (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\target\debug\deps\f1_capture-7c456378040655cd.exe)
 
 running 5 tests
-test f1_traps_inline_nondeterministic_value_drift_across_replay - should panic ... ok
 test f1_canonicalizes_commuted_and_demorgan_equivalent_closures ... ok
 test f1_captures_compound_rust_predicates_and_std_mirrors ... ok
+test f1_traps_inline_nondeterministic_value_drift_across_replay - should panic ... ok
 test f1_bounds_exponential_pure_dynamic_cnf_amplification - should panic ... ok
 test f1_bounds_intra_probe_arena_amplification - should panic ... ok
 
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running tests\f2_ergonomics.rs (target\debug\deps\f2_ergonomics-793a687cfc4b689f.exe)
+     Running tests\f2_ergonomics.rs (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\target\debug\deps\f2_ergonomics-3e58c6945e175441.exe)
 
 running 2 tests
-test f2_std_string_len_vs_chars_count_fidelity_across_memory_and_sqlite ... ok
 test f2_destination_inference_into_iterator_and_tokio_spawn_send ... ok
+test f2_std_string_len_vs_chars_count_fidelity_across_memory_and_sqlite ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
-     Running tests\f3_algebra.rs (target\debug\deps\f3_algebra-eba75502780773db.exe)
+     Running tests\f3_algebra.rs (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\target\debug\deps\f3_algebra-22361fd2c786f4dc.exe)
 
-running 4 tests
+running 5 tests
 test f3_checked_arithmetic_does_not_reorder_fallible_expression_ahead_of_guard ... ok
-test f3_distinguishes_take_then_filter_from_filter_then_take_across_all_three_oracles ... ok
 test f3_fuses_take_then_skip_and_preserves_take_zero_cardinality ... ok
+test f3_distinguishes_take_then_filter_from_filter_then_take_across_all_three_oracles ... ok
+test f3_proptest_six_way_equivalence_on_nested_entity ... ok
 test f3_proptest_three_oracle_equivalence ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
 
-     Running tests\f4_providers_and_tck.rs (target\debug\deps\f4_providers_and_tck-8a96069179850d3a.exe)
+     Running tests\f4_providers_and_tck.rs (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\target\debug\deps\f4_providers_and_tck-c5fbf81d043de986.exe)
 
 running 4 tests
+test f4_sealed_row_scope_defeats_or_broadening_and_take_slot_leakage ... ok
+test f4_like_metacharacter_escaping_and_embedded_nul_domain_guard ... ok
 test f4_call_site_cached_artifact_never_retains_stale_parameter_values ... ok
 test f4_tck_verifies_sqlite_and_catches_all_four_sabotaged_mutant_drivers ... ok
-test f4_like_metacharacter_escaping_and_embedded_nul_domain_guard ... ok
-test f4_sealed_row_scope_defeats_or_broadening_and_take_slot_leakage ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
-     Running tests\f5_explicit_frontend.rs (target\debug\deps\f5_explicit_frontend-1232ab334289bcaa.exe)
+     Running tests\f5_explicit_frontend.rs (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\target\debug\deps\f5_explicit_frontend-1c271f382e94e4f8.exe)
 
 running 7 tests
 test f5_user_code_runs_once_under_q_and_many_times_under_concolic ... ok
-test f5_same_call_site_survives_shape_change ... ok
+test f5_q_keeps_native_syntax_for_every_bool_column ... ok
 test f5_helper_functions_compose_inside_q ... ok
 test f5_same_call_site_survives_changing_and_colliding_captures ... ok
+test f5_same_call_site_survives_shape_change ... ok
 test f5_one_predicate_body_five_agreeing_evaluations ... ok
-test f5_q_keeps_native_syntax_for_every_bool_column ... ok
-warning: unused import: `crate::query`
-  --> E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\foundation\src\tck.rs:12:5
-   |
-12 | use crate::query::*;
-   |     ^^^^^^^^^^^^
-   |
-   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
-
-warning: `linqr-foundation` (lib) generated 1 warning
     Checking linqr-foundation-tests v0.0.0 (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\target\tests\trybuild\linqr-foundation)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.13s
 
 
-test [0m[1mtests\ui\opaque_function.rs[0m ... [0m[32mok
+test [0m[1mtests\ui\filter_returns_non_bool.rs[0m ... [0m[32mok
+[0mtest [0m[1mtests\ui\match_not_exhaustive.rs[0m ... [0m[32mok
+[0mtest [0m[1mtests\ui\naive_arg_trait_loses_closure_inference.rs[0m ... [0m[32mok
+[0mtest [0m[1mtests\ui\opaque_function.rs[0m ... [0m[32mok
+[0mtest [0m[1mtests\ui\projection_wrong_shape.rs[0m ... [0m[32mok
+[0mtest [0m[1mtests\ui\q_bound_to_let_needs_type.rs[0m ... [0m[32mok
+[0mtest [0m[1mtests\ui\too_many_native_fields.rs[0m ... [0m[32mok
 [0mtest [0m[1mtests\ui\type_mismatch.rs[0m ... [0m[32mok
 [0mtest [0m[1mtests\ui\unknown_column.rs[0m ... [0m[32mok
 [0mtest [0m[1mtests\ui\unordered_type.rs[0m ... [0m[32mok
 [0mtest [0m[1mtests\ui\unsupported_syntax.rs[0m ... [0m[32mok
+[0mtest [0m[1mtests\ui\usize_destination_removed.rs[0m ... [0m[32mok
 [0m
 
 test f5_q_rejects_bad_predicates_at_compile_time ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
 
-     Running unittests src\lib.rs (target\debug\deps\linqr_q_macro-e1b51c9e20e594ad.exe)
+     Running tests\f6_unified_frontend.rs (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\target\debug\deps\f6_unified_frontend-2fd06a0bb56bff78.exe)
 
-running 0 tests
+running 8 tests
+test f6_derive_emits_schema_and_caps_static_states ... ok
+test f6_repeated_sort_keys_are_dropped ... ok
+test f6_q_lowers_let_match_and_if_to_case_when ... ok
+test f6_ordering_crosses_a_window_barrier ... ok
+test f6_skip_zero_is_an_identity_between_sorts ... ok
+test f6_both_frontends_in_every_position_without_annotations ... ok
+test f6_later_order_by_is_primary_and_earlier_one_breaks_ties ... ok
+test f6_second_entity_through_both_frontends ... ok
 
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\f7_portability.rs (E:\repo\github\sylin-org\LinqR\spikes\frontend-comparison\target\debug\deps\f7_portability-e7f2831ebd4a1b5f.exe)
+
+running 7 tests
+test f7_document_artifacts_are_value_free_and_cached_by_template ... ok
+test f7_nested_struct_is_flat_in_sqlite_and_nested_in_documents ... ok
+test f7_select_one_value_tuples_and_named_projection_structs ... ok
+test f7_enum_order_is_rust_declaration_order_on_every_engine ... ok
+test f7_closures_sort_and_project_native_bool_and_enum_fields ... ok
+test f7_entity_qualified_q_hides_proxy_types ... ok
+test f7_document_provider_passes_the_kit_and_its_mutants_are_caught ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
    Doc-tests linqr_foundation
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-   Doc-tests linqr_q_macro
 
 running 0 tests
 

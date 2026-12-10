@@ -92,17 +92,17 @@ async fn f3_fuses_take_then_skip_and_preserves_take_zero_cardinality() {
     assert_eq!(tpl.blocks.len(), 1);
     let fused = eval_fused_rows(&tpl, &params, &data).unwrap();
     let sql_rows: Vec<Product> = db.order_by(|p| p.id).take(6).skip(2).await.unwrap();
-    let sql_cnt: usize = db.order_by(|p| p.id).take(6).skip(2).await.unwrap();
+    let sql_cnt = db.order_by(|p| p.id).take(6).skip(2).count().await.unwrap();
 
     assert_eq!(unfused, fused);
     assert_eq!(unfused, sql_rows);
     assert_eq!(sql_cnt, 4);
     assert_eq!(sql_rows.iter().map(|p| p.id).collect::<Vec<_>>(), vec![3, 4, 5, 6]);
 
-    // `.take(0)` across `Option<Product>`, `usize`, and `bool`:
+    // `.take(0)` across `Option<Product>`, `.count()`, and `.exists()`:
     let opt_zero: Option<Product> = db.query(|p| p.available).take(0).await.unwrap();
-    let cnt_zero: usize = db.query(|p| p.available).take(0).await.unwrap();
-    let bool_zero: bool = db.query(|p| p.available).take(0).await.unwrap();
+    let cnt_zero = db.query(|p| p.available).take(0).count().await.unwrap();
+    let bool_zero = db.query(|p| p.available).take(0).exists().await.unwrap();
     assert_eq!(opt_zero, None);
     assert_eq!(cnt_zero, 0);
     assert!(!bool_zero);
@@ -238,6 +238,39 @@ proptest! {
             };
         }
 
+        // SPIKE ADDITION: the same pipeline built through the explicit `q!` frontend.
+        let mut plan_q = Product::plan();
+        if has_window {
+            plan_q = plan_q.order_by(q!(|p| p.id));
+        }
+        for step in &steps {
+            plan_q = match *step {
+                OpStep::FilterAvailable => plan_q.query(q!(|p| p.available)),
+                OpStep::FilterMinPrice(m) => plan_q.query(q!(|p| p.price - p.discount.unwrap_or(0) >= m)),
+                OpStep::FilterTagNotInternal => plan_q.query(q!(|p| p.tag != Some("INTERNAL"))),
+                OpStep::FilterTierVipOrClearance => {
+                    plan_q.query(q!(|p| matches!(p.tier, Tier::Clearance | Tier::Vip)))
+                }
+                OpStep::SortPriceDesc => {
+                    if has_window {
+                        plan_q.order_by(q!(|p| ((p.price, SortDir::Desc), p.id)))
+                    } else {
+                        plan_q.order_by(q!(|p| (p.price, SortDir::Desc)))
+                    }
+                }
+                OpStep::SortCategoryAsc => {
+                    if has_window {
+                        plan_q.order_by(q!(|p| (p.category, p.id)))
+                    } else {
+                        plan_q.order_by(q!(|p| p.category))
+                    }
+                }
+                OpStep::SortIdAsc => plan_q.order_by(q!(|p| p.id)),
+                OpStep::Skip(n) => plan_q.skip(n),
+                OpStep::Take(n) => plan_q.take(n),
+            };
+        }
+
         // ORACLE A: Unfused sequential stage interpreter
         let oracle_a = eval_unfused_rows(None, &plan, &dataset).unwrap();
 
@@ -252,7 +285,7 @@ proptest! {
         // ORACLE C: Compiled Live SQLite Execution (`rusqlite`)
         let store = SqliteStore::open_in_memory(&dataset).unwrap();
         let art_rows = SqliteCompiler::compile(&tpl_rows).unwrap();
-        let oracle_c = store.exec_artifact_products(&art_rows, &params_rows).unwrap();
+        let oracle_c = store.exec_artifact_rows(&art_rows, &params_rows).unwrap();
 
         let order_state = plan.order_state(OrderState::UnorderedBag);
         prop_assert!(
@@ -265,6 +298,40 @@ proptest! {
             art_rows.sql
         );
 
+        // The `q!`-built pipeline: same rows from the reference evaluator and from live SQLite.
+        let q_mem = eval_unfused_rows(None, &plan_q, &dataset).unwrap();
+        let (tpl_q, params_q) = lower_to_physical(
+            None,
+            &plan_q,
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        );
+        let q_sql = store.exec_artifact_rows(&SqliteCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+        prop_assert!(
+            rows_match_by_order_state(&oracle_a, &q_mem, order_state),
+            "closure plan != q! plan (reference evaluator) for steps={steps:?}"
+        );
+        prop_assert!(
+            rows_match_by_order_state(&oracle_a, &q_sql, order_state),
+            "closure plan != q! plan (SQLite) for steps={steps:?}"
+        );
+
+        // SPIKE ADDITION: the document-tree provider, for both frontends' plans. With the reference
+        // pair (A, q! on the evaluator), the fused template (B) and SQLite for both frontends, that
+        // is six agreeing executions of every generated pipeline.
+        let docs = JsonDocStore::new(&dataset).unwrap();
+        let pipeline = JsonDocCompiler::compile(&tpl_rows).unwrap();
+        let doc_c = docs.exec_rows(&pipeline, &params_rows).unwrap();
+        let doc_q = docs.exec_rows(&JsonDocCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+        prop_assert!(
+            rows_match_by_order_state(&oracle_a, &doc_c, order_state),
+            "Unfused (A) != documents for steps={steps:?}, pipeline={}",
+            pipeline.to_json()
+        );
+        prop_assert!(
+            rows_match_by_order_state(&oracle_a, &doc_q, order_state),
+            "closure plan != q! plan (documents) for steps={steps:?}"
+        );
+
         // Also verify `Count` and `Exists` demands against Oracle A!
         let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count);
         let art_cnt = SqliteCompiler::compile(&tpl_cnt).unwrap();
@@ -275,5 +342,173 @@ proptest! {
         let art_ex = SqliteCompiler::compile(&tpl_ex).unwrap();
         let sql_ex = store.exec_artifact_scalar_u64(&art_ex, &p_ex).unwrap() != 0;
         prop_assert_eq!(sql_ex, !oracle_a.is_empty());
+        prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), oracle_a.len());
+        prop_assert_eq!(docs.exec_exists(&JsonDocCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !oracle_a.is_empty());
+    }
+}
+
+// ============================================================================
+// SPIKE ADDITION: 6-way equivalence over the NESTED entity (`WorkItem { meta: WorkMeta }`)
+// ============================================================================
+//
+// Every sort here ends in the unique key, so results are compared as exact SEQUENCES. That makes
+// the declaration-order enum sort, the computed key and the nested paths observable on every
+// engine, with or without a window.
+
+#[derive(Clone, Copy, Debug)]
+enum WorkStep {
+    FilterOpen,
+    FilterFresh(i64),
+    FilterUnreviewed,
+    FilterReviewerNot,
+    FilterAtLeast(usize),
+    FilterUrgentOrLow,
+    SortPriority(bool),
+    SortUpdatedDesc,
+    SortDoneThenPriority,
+    SortComputed,
+    SortId,
+    Skip(usize),
+    Take(usize),
+}
+
+fn arb_work_item(id: u64) -> impl Strategy<Value = WorkItem> {
+    (
+        prop_oneof![Just("fix".to_string()), Just("Café 🦀".to_string()), Just("".to_string())],
+        any::<bool>(),
+        -20i64..=40,
+        0i64..=6,
+        0usize..4,
+        prop::option::of(prop_oneof![Just("ana".to_string()), Just("bo".to_string())]),
+    )
+        .prop_map(move |(title, done, points, updated_at, pri, reviewer)| WorkItem {
+            id,
+            title,
+            done,
+            points,
+            meta: WorkMeta { updated_at: updated_at * 50, priority: Priority::ALL[pri], reviewer },
+        })
+}
+
+fn arb_work_step() -> impl Strategy<Value = WorkStep> {
+    prop_oneof![
+        Just(WorkStep::FilterOpen),
+        (-50i64..=300).prop_map(WorkStep::FilterFresh),
+        Just(WorkStep::FilterUnreviewed),
+        Just(WorkStep::FilterReviewerNot),
+        (0usize..4).prop_map(WorkStep::FilterAtLeast),
+        Just(WorkStep::FilterUrgentOrLow),
+        any::<bool>().prop_map(WorkStep::SortPriority),
+        Just(WorkStep::SortUpdatedDesc),
+        Just(WorkStep::SortDoneThenPriority),
+        Just(WorkStep::SortComputed),
+        Just(WorkStep::SortId),
+        (0usize..=4).prop_map(WorkStep::Skip),
+        (0usize..=6).prop_map(WorkStep::Take),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(150))]
+
+    #[test]
+    fn f3_proptest_six_way_equivalence_on_nested_entity(
+        dataset in prop::collection::vec(0u8..1, 0..=12).prop_flat_map(|slots| {
+            (0..slots.len()).map(|i| arb_work_item((i + 1) as u64)).collect::<Vec<_>>()
+        }),
+        steps in prop::collection::vec(arb_work_step(), 1..=6),
+    ) {
+        let has_window = steps.iter().any(|s| matches!(s, WorkStep::Skip(_) | WorkStep::Take(_)));
+        let (mut plan, mut plan_q) = (WorkItem::plan(), WorkItem::plan());
+        if has_window {
+            plan = plan.order_by(|w| w.id);
+            plan_q = plan_q.order_by(q!(|w| w.id));
+        }
+        for step in &steps {
+            (plan, plan_q) = match *step {
+                WorkStep::FilterOpen => (plan.query(|w| !w.done), plan_q.query(q!(|w| !w.done))),
+                WorkStep::FilterFresh(m) => (
+                    plan.query(move |w| w.meta.updated_at - w.points >= m),
+                    plan_q.query(q!(|w| w.meta.updated_at - w.points >= m)),
+                ),
+                WorkStep::FilterUnreviewed => (
+                    plan.query(|w| w.meta.reviewer.is_none()),
+                    plan_q.query(q!(|w| w.meta.reviewer.is_none())),
+                ),
+                WorkStep::FilterReviewerNot => (
+                    plan.query(|w| w.meta.reviewer != Some("ana")),
+                    plan_q.query(q!(|w| w.meta.reviewer != Some("ana"))),
+                ),
+                WorkStep::FilterAtLeast(i) => {
+                    let min = Priority::ALL[i];
+                    (plan.query(move |w| w.meta.priority >= min), plan_q.query(q!(|w| w.meta.priority >= min)))
+                }
+                WorkStep::FilterUrgentOrLow => (
+                    plan.query(|w| matches!(w.meta.priority, Priority::Critical | Priority::Low) || w.title.len() == 10usize),
+                    plan_q.query(q!(|w| matches!(w.meta.priority, Priority::Critical | Priority::Low) || w.title == "Café 🦀")),
+                ),
+                WorkStep::SortPriority(desc) => {
+                    let dir = if desc { SortDir::Desc } else { SortDir::Asc };
+                    (
+                        plan.order_by(move |w| ((w.meta.priority, dir), w.id)),
+                        plan_q.order_by(q!(|w| ((w.meta.priority, dir), w.id))),
+                    )
+                }
+                WorkStep::SortUpdatedDesc => (
+                    plan.order_by(|w| ((w.meta.updated_at, SortDir::Desc), w.id)),
+                    plan_q.order_by(q!(|w| ((w.meta.updated_at, SortDir::Desc), w.id))),
+                ),
+                WorkStep::SortDoneThenPriority => (
+                    plan.order_by(|w| (w.done, (w.meta.priority, SortDir::Desc), w.id)),
+                    plan_q.order_by(q!(|w| (w.done, (w.meta.priority, SortDir::Desc), w.id))),
+                ),
+                WorkStep::SortComputed => (
+                    plan.order_by(|w| (if w.done { 0.into() } else { w.points }, w.id)),
+                    plan_q.order_by(q!(|w| (if w.done { 0 } else { w.points }, w.id))),
+                ),
+                WorkStep::SortId => (plan.order_by(|w| w.id), plan_q.order_by(q!(|w| w.id))),
+                WorkStep::Skip(n) => (plan.skip(n), plan_q.skip(n)),
+                WorkStep::Take(n) => (plan.take(n), plan_q.take(n)),
+            };
+        }
+
+        let demand = || TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+        let order_state = plan.order_state(OrderState::UnorderedBag);
+        let same = |a: &[WorkItem], b: &[WorkItem]| rows_match_by_order_state(a, b, order_state);
+
+        // 1. reference, unfused: closure plan and q! plan
+        let reference = eval_unfused_rows(None, &plan, &dataset).unwrap();
+        let reference_q = eval_unfused_rows(None, &plan_q, &dataset).unwrap();
+        prop_assert!(same(&reference, &reference_q), "closure != q! (reference) for {steps:?}");
+
+        // 2. fused template
+        let (tpl, params) = lower_to_physical(None, &plan, demand());
+        let (tpl_q, params_q) = lower_to_physical(None, &plan_q, demand());
+        let fused = eval_fused_rows(&tpl, &params, &dataset).unwrap();
+        prop_assert!(same(&reference, &fused), "reference != fused for {steps:?}");
+
+        // 3. live SQLite, flattened columns: closure plan and q! plan
+        let store = SqliteStore::open_in_memory(&dataset).unwrap();
+        let sql = SqliteCompiler::compile(&tpl).unwrap();
+        let sqlite = store.exec_artifact_rows(&sql, &params).unwrap();
+        let sqlite_q = store.exec_artifact_rows(&SqliteCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+        prop_assert!(same(&reference, &sqlite), "reference != SQLite for {steps:?}, sql={}", sql.sql);
+        prop_assert!(same(&reference, &sqlite_q), "reference != SQLite (q!) for {steps:?}");
+
+        // 4. document tree, nested objects: closure plan and q! plan
+        let docs = JsonDocStore::new(&dataset).unwrap();
+        let pipeline = JsonDocCompiler::compile(&tpl).unwrap();
+        let doc = docs.exec_rows(&pipeline, &params).unwrap();
+        let doc_q = docs.exec_rows(&JsonDocCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+        prop_assert!(same(&reference, &doc), "reference != documents for {steps:?}, pipeline={}", pipeline.to_json());
+        prop_assert!(same(&reference, &doc_q), "reference != documents (q!) for {steps:?}");
+
+        // Count and Exists on both providers.
+        let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count);
+        let (tpl_ex, p_ex) = lower_to_physical(None, &plan_q, TerminalDemand::Exists);
+        prop_assert_eq!(store.exec_artifact_scalar_u64(&SqliteCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap() as usize, reference.len());
+        prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), reference.len());
+        prop_assert_eq!(store.exec_artifact_scalar_u64(&SqliteCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap() != 0, !reference.is_empty());
+        prop_assert_eq!(docs.exec_exists(&JsonDocCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !reference.is_empty());
     }
 }

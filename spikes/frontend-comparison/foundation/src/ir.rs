@@ -1,6 +1,8 @@
 //! Core Logical Stage Algebra, Parameterized Arena, Stage Fuser, and Dual Reference Oracles.
 
+pub use crate::entity::*;
 use std::cmp::Ordering;
+use std::marker::PhantomData;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -70,32 +72,6 @@ pub enum SortDir {
     Desc,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Tier {
-    Clearance,
-    Standard,
-    Vip,
-}
-
-impl Tier {
-    pub const ALL: [Tier; 3] = [Tier::Clearance, Tier::Standard, Tier::Vip];
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Tier::Clearance => "Clearance",
-            Tier::Standard => "Standard",
-            Tier::Vip => "Vip",
-        }
-    }
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "Clearance" => Tier::Clearance,
-            "Standard" => Tier::Standard,
-            "Vip" => Tier::Vip,
-            other => panic!("unknown Tier variant: {other}"),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarKind {
     Null,
@@ -103,7 +79,8 @@ pub enum ScalarKind {
     I64,
     U64,
     Str,
-    Tier,
+    /// A unit enum; carries the variant table (type information, not a value).
+    Sym(&'static [&'static str]),
     List,
 }
 
@@ -114,7 +91,9 @@ pub enum Scalar {
     I64(i64),
     U64(u64),
     Str(String),
-    Tier(Tier),
+    /// A unit-enum value (SPIKE: was the hard-coded `Tier(Tier)`). Ordered by declaration
+    /// position, like the Rust enum's derived `Ord`; providers store the variant NAME.
+    Sym(SymVal),
     List(Vec<Scalar>),
 }
 
@@ -126,7 +105,7 @@ impl Scalar {
             Scalar::I64(_) => ScalarKind::I64,
             Scalar::U64(_) => ScalarKind::U64,
             Scalar::Str(_) => ScalarKind::Str,
-            Scalar::Tier(_) => ScalarKind::Tier,
+            Scalar::Sym(v) => ScalarKind::Sym(v.variants),
             Scalar::List(_) => ScalarKind::List,
         }
     }
@@ -292,44 +271,134 @@ impl PlanArena {
         }
     }
 
-    pub fn canonical_sort_key(&self, id: ExprId) -> (u16, u8, u64, String) {
-        (
-            self.primary_field(id),
-            self.op_rank(id),
-            self.field_mask(id),
-            self.canonical_repr(id),
-        )
+    /// Cheap, allocation-free prefix of the canonical order: (lowest field, operator rank, field mask).
+    pub fn canonical_prefix(&self, id: ExprId) -> (u16, u8, u64) {
+        (self.primary_field(id), self.op_rank(id), self.field_mask(id))
     }
 
-    fn canonical_repr(&self, id: ExprId) -> String {
-        match self.node(id) {
-            ExprNode::ConstBool(b) => format!("B({b})"),
-            ExprNode::Field(fid) => format!("F({})", fid.0),
-            ExprNode::Param(pid) => format!("P({:?})", self.param(*pid)),
-            ExprNode::Not(x) => format!("!({})", self.canonical_repr(*x)),
-            ExprNode::And(v) => format!("AND({})", v.iter().map(|&c| self.canonical_repr(c)).collect::<Vec<_>>().join(",")),
-            ExprNode::Or(v) => format!("OR({})", v.iter().map(|&c| self.canonical_repr(c)).collect::<Vec<_>>().join(",")),
-            ExprNode::Cmp(op, l, r) => format!("CMP({op:?},{},{})", self.canonical_repr(*l), self.canonical_repr(*r)),
-            ExprNode::Arith(op, l, r) => format!("AR({op:?},{},{})", self.canonical_repr(*l), self.canonical_repr(*r)),
-            ExprNode::IsNull(x) => format!("NULL({})", self.canonical_repr(*x)),
-            ExprNode::IsNotNull(x) => format!("NNULL({})", self.canonical_repr(*x)),
-            ExprNode::EqNullable(l, r) => format!("EQN({},{})", self.canonical_repr(*l), self.canonical_repr(*r)),
-            ExprNode::NeNullable(l, r) => format!("NEN({},{})", self.canonical_repr(*l), self.canonical_repr(*r)),
-            ExprNode::Coalesce(l, r) => format!("COAL({},{})", self.canonical_repr(*l), self.canonical_repr(*r)),
-            ExprNode::Trim(x) => format!("TRIM({})", self.canonical_repr(*x)),
-            ExprNode::ByteLen(x) => format!("BLEN({})", self.canonical_repr(*x)),
-            ExprNode::CharCount(x) => format!("CLEN({})", self.canonical_repr(*x)),
-            ExprNode::StartsWith(x, pid) => format!("SW({},{:?})", self.canonical_repr(*x), self.param(*pid)),
-            ExprNode::InSet(fid, pid) => format!("IN({},{:?})", fid.0, self.param(*pid)),
-            ExprNode::CaseWhen { arms, else_expr } => {
-                let a = arms
-                    .iter()
-                    .map(|&(c, v)| format!("{}=>{}", self.canonical_repr(c), self.canonical_repr(v)))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                format!("CASE({a}|{})", self.canonical_repr(*else_expr))
+    /// Canonical total order over expressions of ONE arena. It depends only on the structure of the
+    /// two trees and on parameter VALUES, never on `ExprId`/`ParamId` numbering, so two closures that
+    /// build the same conjuncts in a different order normalize to the same list.
+    ///
+    /// Replaces the archive's `canonical_repr`, which formatted a `String` per node per comparison.
+    /// This walks the two trees in lockstep and allocates nothing.
+    pub fn cmp_canonical(&self, a: ExprId, b: ExprId) -> Ordering {
+        if a == b {
+            return Ordering::Equal; // hash-consed arena: same id <=> same tree
+        }
+        self.canonical_prefix(a)
+            .cmp(&self.canonical_prefix(b))
+            .then_with(|| self.cmp_structural(a, b))
+    }
+
+    fn variant_rank(n: &ExprNode) -> u8 {
+        match n {
+            ExprNode::ConstBool(_) => 0,
+            ExprNode::Field(_) => 1,
+            ExprNode::Param(_) => 2,
+            ExprNode::Not(_) => 3,
+            ExprNode::And(_) => 4,
+            ExprNode::Or(_) => 5,
+            ExprNode::Cmp(..) => 6,
+            ExprNode::Arith(..) => 7,
+            ExprNode::IsNull(_) => 8,
+            ExprNode::IsNotNull(_) => 9,
+            ExprNode::EqNullable(..) => 10,
+            ExprNode::NeNullable(..) => 11,
+            ExprNode::Coalesce(..) => 12,
+            ExprNode::Trim(_) => 13,
+            ExprNode::ByteLen(_) => 14,
+            ExprNode::CharCount(_) => 15,
+            ExprNode::StartsWith(..) => 16,
+            ExprNode::InSet(..) => 17,
+            ExprNode::CaseWhen { .. } => 18,
+        }
+    }
+
+    fn cmp_list(&self, x: &[ExprId], y: &[ExprId]) -> Ordering {
+        for (&i, &j) in x.iter().zip(y) {
+            let o = self.cmp_structural(i, j);
+            if o != Ordering::Equal {
+                return o;
             }
         }
+        x.len().cmp(&y.len())
+    }
+
+    pub fn cmp_structural(&self, a: ExprId, b: ExprId) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        use ExprNode as N;
+        let (na, nb) = (self.node(a), self.node(b));
+        let by_variant = Self::variant_rank(na).cmp(&Self::variant_rank(nb));
+        if by_variant != Ordering::Equal {
+            return by_variant;
+        }
+        match (na, nb) {
+            (N::ConstBool(x), N::ConstBool(y)) => x.cmp(y),
+            (N::Field(x), N::Field(y)) => x.cmp(y),
+            (N::Param(x), N::Param(y)) => self.param(*x).cmp(self.param(*y)),
+            (N::Not(x), N::Not(y))
+            | (N::IsNull(x), N::IsNull(y))
+            | (N::IsNotNull(x), N::IsNotNull(y))
+            | (N::Trim(x), N::Trim(y))
+            | (N::ByteLen(x), N::ByteLen(y))
+            | (N::CharCount(x), N::CharCount(y)) => self.cmp_structural(*x, *y),
+            (N::And(x), N::And(y)) | (N::Or(x), N::Or(y)) => self.cmp_list(x, y),
+            (N::Cmp(o1, l1, r1), N::Cmp(o2, l2, r2)) => o1
+                .cmp(o2)
+                .then_with(|| self.cmp_structural(*l1, *l2))
+                .then_with(|| self.cmp_structural(*r1, *r2)),
+            (N::Arith(o1, l1, r1), N::Arith(o2, l2, r2)) => o1
+                .cmp(o2)
+                .then_with(|| self.cmp_structural(*l1, *l2))
+                .then_with(|| self.cmp_structural(*r1, *r2)),
+            (N::EqNullable(l1, r1), N::EqNullable(l2, r2))
+            | (N::NeNullable(l1, r1), N::NeNullable(l2, r2))
+            | (N::Coalesce(l1, r1), N::Coalesce(l2, r2)) => {
+                self.cmp_structural(*l1, *l2).then_with(|| self.cmp_structural(*r1, *r2))
+            }
+            (N::StartsWith(x, p), N::StartsWith(y, q)) => {
+                self.cmp_structural(*x, *y).then_with(|| self.param(*p).cmp(self.param(*q)))
+            }
+            (N::InSet(f, p), N::InSet(g, q)) => f.cmp(g).then_with(|| self.param(*p).cmp(self.param(*q))),
+            (N::CaseWhen { arms: a1, else_expr: e1 }, N::CaseWhen { arms: a2, else_expr: e2 }) => {
+                for (&(c1, v1), &(c2, v2)) in a1.iter().zip(a2) {
+                    let o = self.cmp_structural(c1, c2).then_with(|| self.cmp_structural(v1, v2));
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                a1.len().cmp(&a2.len()).then_with(|| self.cmp_structural(*e1, *e2))
+            }
+            _ => unreachable!("variant ranks were equal"),
+        }
+    }
+
+    /// Sorts a conjunct/disjunct list into canonical order (unless a member is fallible) and dedups it.
+    pub fn canonicalize_operands(&self, flat: &mut Vec<ExprId>) {
+        if !flat.iter().any(|&e| self.is_fallible(e)) {
+            flat.sort_by(|&x, &y| self.cmp_canonical(x, y));
+        }
+        flat.dedup();
+    }
+
+    pub fn mk_or(&mut self, a: ExprId, b: ExprId) -> ExprId {
+        let mut flat = Vec::new();
+        for x in [a, b] {
+            match self.node(x) {
+                ExprNode::ConstBool(true) => return self.intern(ExprNode::ConstBool(true)),
+                ExprNode::ConstBool(false) => {}
+                ExprNode::Or(existing) => flat.extend_from_slice(existing),
+                _ => flat.push(x),
+            }
+        }
+        if flat.is_empty() {
+            return self.intern(ExprNode::ConstBool(false));
+        }
+        self.canonicalize_operands(&mut flat);
+        if flat.len() == 1 { flat[0] } else { self.intern(ExprNode::Or(flat)) }
     }
 
     pub fn mk_negated(&mut self, id: ExprId) -> ExprId {
@@ -358,21 +427,18 @@ impl PlanArena {
     pub fn mk_and(&mut self, a: ExprId, b: ExprId) -> ExprId {
         let mut flat = Vec::new();
         for x in [a, b] {
-            match self.node(x).clone() {
+            match self.node(x) {
                 ExprNode::ConstBool(false) => return self.intern(ExprNode::ConstBool(false)),
                 ExprNode::ConstBool(true) => {}
-                ExprNode::And(existing) => flat.extend(existing),
+                ExprNode::And(existing) => flat.extend_from_slice(existing),
                 _ => flat.push(x),
             }
         }
         if flat.is_empty() {
             return self.intern(ExprNode::ConstBool(true));
         }
-        // Only reorder conjuncts if neither is fallible (prevents reordering division/overflow past guards!)
-        if !flat.iter().any(|&e| self.is_fallible(e)) {
-            flat.sort_by_key(|&eid| self.canonical_sort_key(eid));
-        }
-        flat.dedup();
+        // Only reorder conjuncts if none is fallible (prevents reordering division/overflow past guards!)
+        self.canonicalize_operands(&mut flat);
         if flat.len() == 1 { flat[0] } else { self.intern(ExprNode::And(flat)) }
     }
 
@@ -484,76 +550,34 @@ pub enum OrderState {
     UnorderedBag,
     /// Sorted by non-unique columns — relative tie order is unspecified across engines!
     PartialOrder,
-    /// Sorted by keys including a unique key (`Product::F_ID`), or single-engine sequence.
+    /// Sorted by keys including a unique key (`Schema::key`), or single-engine sequence.
     TotalOrder,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Product {
-    pub id: u64, // Unique primary key (`FieldId(0)`)
-    pub tenant_id: u64,
-    pub name: String,
-    pub category: String,
-    pub available: bool,
-    pub featured: bool,
-    pub adult_only: bool,
-    pub tier: Tier,
-    pub price: i64,
-    pub discount: Option<i64>,
-    pub tag: Option<String>,
-}
-
-impl Product {
-    pub const F_ID: FieldId = FieldId(0);
-    pub const F_TENANT_ID: FieldId = FieldId(1);
-    pub const F_NAME: FieldId = FieldId(2);
-    pub const F_CATEGORY: FieldId = FieldId(3);
-    pub const F_AVAILABLE: FieldId = FieldId(4);
-    pub const F_FEATURED: FieldId = FieldId(5);
-    pub const F_ADULT_ONLY: FieldId = FieldId(6);
-    pub const F_TIER: FieldId = FieldId(7);
-    pub const F_PRICE: FieldId = FieldId(8);
-    pub const F_DISCOUNT: FieldId = FieldId(9);
-    pub const F_TAG: FieldId = FieldId(10);
-
-    pub const ALL_COLS: [&'static str; 11] = [
-        "id", "tenant_id", "name", "category", "available",
-        "featured", "adult_only", "tier", "price", "discount", "tag",
-    ];
-
-    pub fn col_name(fid: FieldId) -> &'static str {
-        Self::ALL_COLS[fid.0 as usize]
-    }
-
-    pub fn eval_field(&self, fid: FieldId) -> Scalar {
-        match fid.0 {
-            0 => Scalar::U64(self.id),
-            1 => Scalar::U64(self.tenant_id),
-            2 => Scalar::Str(self.name.clone()),
-            3 => Scalar::Str(self.category.clone()),
-            4 => Scalar::Bool(self.available),
-            5 => Scalar::Bool(self.featured),
-            6 => Scalar::Bool(self.adult_only),
-            7 => Scalar::Tier(self.tier),
-            8 => Scalar::I64(self.price),
-            9 => self.discount.map_or(Scalar::Null, Scalar::I64),
-            10 => self.tag.as_ref().map_or(Scalar::Null, |s| Scalar::Str(s.clone())),
-            _ => unreachable!("invalid Product FieldId"),
-        }
-    }
-}
-
 /// Ordered logical pipeline (`Plan`) — fields are private so callers cannot mutate or strip scopes!
-#[derive(Clone)]
-pub struct Plan {
+/// SPIKE CHANGE: typed by its entity, so `.query(|p| ..)` knows which proxy the closure takes.
+pub struct Plan<T: Queryable> {
     pub(crate) arena: PlanArena,
     pub(crate) stages: Vec<LogicalStage>,
     pub(crate) projections: Vec<ExprId>,
     pub(crate) mask: u64,
+    pub(crate) _entity: PhantomData<fn() -> T>,
+}
+
+impl<T: Queryable> Clone for Plan<T> {
+    fn clone(&self) -> Self {
+        Self {
+            arena: self.arena.clone(),
+            stages: self.stages.clone(),
+            projections: self.projections.clone(),
+            mask: self.mask,
+            _entity: PhantomData,
+        }
+    }
 }
 
 // Redacted `fmt::Debug` by construction — never leaks PII parameter values!
-impl fmt::Debug for Plan {
+impl<T: Queryable> fmt::Debug for Plan<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Plan")
             .field("stages", &self.stages.len())
@@ -563,18 +587,27 @@ impl fmt::Debug for Plan {
     }
 }
 
-impl Default for Plan {
+impl<T: Queryable> Default for Plan<T> {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Queryable> Plan<T> {
+    pub fn new() -> Self {
         Self {
             arena: PlanArena::default(),
             stages: Vec::new(),
             projections: Vec::new(),
             mask: 0,
+            _entity: PhantomData,
         }
     }
-}
 
-impl Plan {
+    pub fn schema(&self) -> &'static Schema {
+        T::schema()
+    }
+
     pub fn stages(&self) -> &[LogicalStage] {
         &self.stages
     }
@@ -613,7 +646,7 @@ impl Plan {
                     continue;
                 }
                 let includes_pk = keys.iter().any(|k| {
-                    matches!(self.arena.node(k.expr), ExprNode::Field(fid) if *fid == Product::F_ID)
+                    matches!(self.arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
                 });
                 if includes_pk || state == OrderState::TotalOrder {
                     state = OrderState::TotalOrder;
@@ -632,7 +665,7 @@ impl Plan {
             match st {
                 LogicalStage::Sort(keys) if !keys.is_empty() => {
                     let includes_pk = keys.iter().any(|k| {
-                        matches!(self.arena.node(k.expr), ExprNode::Field(fid) if *fid == Product::F_ID)
+                        matches!(self.arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
                     });
                     state = if includes_pk || state == OrderState::TotalOrder {
                         OrderState::TotalOrder
@@ -695,6 +728,7 @@ pub enum TerminalDemand {
 /// Caching `Driver::Artifact` compiled from `PhysicalTemplate` can NEVER retain stale parameter values!
 #[derive(Clone, PartialEq, Eq, Hash)] // SPIKE PATCH 7: comparable, so it can key the artifact cache
 pub struct PhysicalTemplate {
+    pub schema: &'static Schema,
     pub nodes: Vec<ExprNode>,
     pub param_kinds: Vec<ScalarKind>,
     pub blocks: Vec<QueryBlock>, // Ordered inner-to-outer pipeline blocks (len >= 1)
@@ -704,6 +738,28 @@ pub struct PhysicalTemplate {
 impl PhysicalTemplate {
     pub fn node(&self, id: ExprId) -> &ExprNode {
         &self.nodes[id.0 as usize]
+    }
+
+    /// The variant table of an enum-typed expression, in declaration order; `None` for any other
+    /// type. A provider that stores enums as text needs this wherever ORDER matters (sort keys,
+    /// `<`/`>=`), because the text order is not the declaration order.
+    pub fn sym_variants(&self, id: ExprId) -> Option<&'static [&'static str]> {
+        match self.node(id) {
+            ExprNode::Field(f) => {
+                let c = self.schema.col(*f);
+                if c.ty == ColType::Sym { c.variants } else { None }
+            }
+            ExprNode::Param(p) => match self.param_kinds[p.0 as usize] {
+                ScalarKind::Sym(v) => Some(v),
+                _ => None,
+            },
+            ExprNode::Coalesce(l, r) => self.sym_variants(*l).or_else(|| self.sym_variants(*r)),
+            ExprNode::CaseWhen { arms, else_expr } => arms
+                .iter()
+                .find_map(|&(_, v)| self.sym_variants(v))
+                .or_else(|| self.sym_variants(*else_expr)),
+            _ => None,
+        }
     }
 }
 
@@ -753,14 +809,34 @@ impl BlockBuilder {
     }
 }
 
+/// Drops sort keys that cannot change the order: a repeated expression (rows tied on its first
+/// occurrence are tied on every later one), and everything after the entity's unique key (no ties
+/// are left to break). Fallible keys are kept, so an evaluation error is never optimized away.
+fn normalize_sort_keys(arena: &PlanArena, keys: Vec<SortSpec>, unique_key: Option<FieldId>) -> Vec<SortSpec> {
+    let mut out: Vec<SortSpec> = Vec::with_capacity(keys.len());
+    let mut total = false;
+    for k in keys {
+        let fallible = arena.is_fallible(k.expr);
+        if (total || out.iter().any(|o| o.expr == k.expr)) && !fallible {
+            continue;
+        }
+        if matches!(arena.node(k.expr), ExprNode::Field(f) if Some(*f) == unique_key) {
+            total = true;
+        }
+        out.push(k);
+    }
+    out
+}
+
 /// Lowers `(optional mandatory row scope + ordered user Plan + Demand)` into `(PhysicalTemplate, Vec<Scalar>)`.
-pub fn lower_to_physical(
-    mandatory_scope: Option<&Plan>,
-    user_plan: &Plan,
+pub fn lower_to_physical<T: Queryable>(
+    mandatory_scope: Option<&Plan<T>>,
+    user_plan: &Plan<T>,
     demand: TerminalDemand,
 ) -> (PhysicalTemplate, Vec<Scalar>) {
     let mut arena = PlanArena::default();
     let mut ordered_stages: Vec<LogicalStage> = Vec::new();
+    let unique_key = T::KEY;
 
     // 1. Mandatory row-authorization scope ALWAYS executes BEFORE stage 0 (`take`/`skip` cannot leak tenant counts!)
     if let Some(scope_plan) = mandatory_scope {
@@ -847,11 +923,12 @@ pub fn lower_to_physical(
                     blocks.push(cur.build());
                     cur = BlockBuilder::default();
                 }
-                // IMPORTANT: In Rust/LINQ stage pipelines, `sort_by(A)` followed by `sort_by(B)`
-                // where `sort_by` is STABLE means `B` becomes the PRIMARY sort key and `A` is the tie-breaker!
-                // Wait: in LinqR's API, chained `.order_by(A).order_by(B)` is defined as monotonic tie-breaker
-                // refinement (`[A, B]`)! Both `eval_unfused` and Stage Fuser enforce `[A, B]` refinement!
-                cur.sorts.extend(new_keys);
+                // ORDER LAW (stable stream precedence): `.order_by(A).order_by(B)` is a stable sort by B of
+                // a sequence already ordered by A, so B is the primary key and A breaks its ties.
+                // Inside one block that is `ORDER BY B.., A..`.
+                let mut merged = new_keys;
+                merged.extend(cur.sorts.drain(..));
+                cur.sorts = normalize_sort_keys(&arena, merged, unique_key);
             }
             LogicalStage::Skip(n) => {
                 if n == 0 {
@@ -885,11 +962,12 @@ pub fn lower_to_physical(
         blocks.push(cur.build());
     }
 
-    // SPIKE PATCH 9: make inherited order explicit. A block that windows (or is last) without its own
-    // sort was relying on the row order of the inner block, and a block with its own sort was relying
-    // on a stable sort over that order. SQL guarantees neither across a derived table; SQLite returned
-    // different rows for `order_by(id).skip(2).query(tier in ..).take(2)` (found by the F3 property
-    // test). Each block now carries its full effective ordering: own keys, then inherited keys.
+    // SPIKE PATCH 9 (updated for the stable-precedence law): make inherited order explicit. Under the
+    // law every block's row order is "own keys, then the order the rows arrived in". SQL guarantees
+    // neither a stable sort nor the row order of a derived table, so each block that windows (or is
+    // last) carries its full effective ordering: own keys first, then the keys inherited from the
+    // inner blocks. `Sort(A) -> Take(k) -> Sort(B)` becomes inner `ORDER BY A LIMIT k`, outer
+    // `ORDER BY B, A`.
     let mut inherited: Vec<SortSpec> = Vec::new();
     let last = blocks.len() - 1;
     for (i, b) in blocks.iter_mut().enumerate() {
@@ -897,13 +975,8 @@ pub fn lower_to_physical(
             PhysicalOrdering::By(keys) => keys.clone(),
             PhysicalOrdering::Unordered => Vec::new(),
         };
-        for k in &inherited {
-            if !effective.iter().any(|e| e.expr == k.expr) {
-                effective.push(*k);
-            }
-        }
-        let mut seen = Vec::new();
-        effective.retain(|k| if seen.contains(&k.expr) { false } else { seen.push(k.expr); true });
+        effective.extend(inherited.iter().copied());
+        let effective = normalize_sort_keys(&arena, effective, unique_key);
         if !effective.is_empty() && (b.window != PhysicalWindow::Unbounded || i == last) {
             b.ordering = PhysicalOrdering::By(effective.clone());
         }
@@ -913,6 +986,7 @@ pub fn lower_to_physical(
     let param_kinds = arena.params.iter().map(|s| s.kind()).collect();
     let params = arena.params;
     let template = PhysicalTemplate {
+        schema: T::schema(),
         nodes: arena.nodes,
         param_kinds,
         blocks,
@@ -925,10 +999,10 @@ pub fn lower_to_physical(
 // EXPRESSION EVALUATOR + ORACLE A (`eval_unfused`) + ORACLE B (`eval_fused`)
 // ============================================================================
 
-pub fn eval_expr(nodes: &[ExprNode], params: &[Scalar], id: ExprId, row: &Product) -> Result<Scalar, EvalError> {
+pub fn eval_expr<R: Queryable>(nodes: &[ExprNode], params: &[Scalar], id: ExprId, row: &R) -> Result<Scalar, EvalError> {
     Ok(match &nodes[id.0 as usize] {
         ExprNode::ConstBool(b) => Scalar::Bool(*b),
-        ExprNode::Field(fid) => row.eval_field(*fid),
+        ExprNode::Field(fid) => row.field_scalar(*fid),
         ExprNode::Param(pid) => params[pid.0 as usize].clone(),
         ExprNode::Not(x) => match eval_expr(nodes, params, *x, row)? {
             Scalar::Bool(b) => Scalar::Bool(!b),
@@ -1021,7 +1095,7 @@ pub fn eval_expr(nodes: &[ExprNode], params: &[Scalar], id: ExprId, row: &Produc
             _ => Scalar::Bool(false),
         },
         ExprNode::InSet(fid, pid) => {
-            let actual = row.eval_field(*fid);
+            let actual = row.field_scalar(*fid);
             let Scalar::List(items) = &params[pid.0 as usize] else { unreachable!() };
             Scalar::Bool(items.contains(&actual))
         }
@@ -1042,7 +1116,7 @@ fn cmp_non_null(a: &Scalar, b: &Scalar) -> Option<Ordering> {
         (Scalar::U64(x), Scalar::U64(y)) => x.partial_cmp(y),
         (Scalar::Str(x), Scalar::Str(y)) => x.partial_cmp(y),
         (Scalar::Bool(x), Scalar::Bool(y)) => x.partial_cmp(y),
-        (Scalar::Tier(x), Scalar::Tier(y)) => x.as_str().partial_cmp(y.as_str()),
+        (Scalar::Sym(x), Scalar::Sym(y)) => x.ord.partial_cmp(&y.ord), // declaration order, as Rust `Ord`
         _ => None,
     }
 }
@@ -1056,8 +1130,8 @@ fn cmp_for_sort(a: &Scalar, b: &Scalar) -> Ordering {
     }
 }
 
-fn sort_rows_by_keys(
-    rows: &mut Vec<Product>,
+fn sort_rows_by_keys<R: Queryable>(
+    rows: &mut Vec<R>,
     nodes: &[ExprNode],
     params: &[Scalar],
     keys: &[SortSpec],
@@ -1065,7 +1139,7 @@ fn sort_rows_by_keys(
     if keys.is_empty() {
         return Ok(());
     }
-    let mut keyed: Vec<(Vec<Scalar>, Product)> = Vec::with_capacity(rows.len());
+    let mut keyed: Vec<(Vec<Scalar>, R)> = Vec::with_capacity(rows.len());
     for r in rows.drain(..) {
         let mut vals = Vec::with_capacity(keys.len());
         for k in keys {
@@ -1091,12 +1165,12 @@ fn sort_rows_by_keys(
 
 /// ORACLE A (Ground Truth): Naive step-by-step Unfused Stage Interpreter!
 /// Executes each `LogicalStage` sequentially on `Vec<Product>` with ZERO stage fusion!
-pub fn eval_unfused_rows(
-    mandatory_scope: Option<&Plan>,
-    plan: &Plan,
-    dataset: &[Product],
-) -> Result<Vec<Product>, EvalError> {
-    let mut rows: Vec<Product> = dataset.to_vec();
+pub fn eval_unfused_rows<T: Queryable>(
+    mandatory_scope: Option<&Plan<T>>,
+    plan: &Plan<T>,
+    dataset: &[T],
+) -> Result<Vec<T>, EvalError> {
+    let mut rows: Vec<T> = dataset.to_vec();
 
     if let Some(scope) = mandatory_scope {
         for st in &scope.stages {
@@ -1112,9 +1186,6 @@ pub fn eval_unfused_rows(
         }
     }
 
-    // Active accumulated sort keys inside the current un-windowed run (reset on Skip/Take barrier!)
-    let mut active_sort_chain: Vec<SortSpec> = Vec::new();
-
     for stage in &plan.stages {
         match stage {
             LogicalStage::Filter(fid) => {
@@ -1126,22 +1197,13 @@ pub fn eval_unfused_rows(
                 }
                 rows = next;
             }
+            // ORDER LAW: a sort stage is one stable sort of the current sequence, nothing more.
+            // The oracle keeps no state between stages, so `skip(0)` is an identity by construction.
             LogicalStage::Sort(keys) => {
-                active_sort_chain.extend_from_slice(keys);
-                sort_rows_by_keys(&mut rows, &plan.arena.nodes, &plan.arena.params, &active_sort_chain)?;
+                sort_rows_by_keys(&mut rows, &plan.arena.nodes, &plan.arena.params, keys)?;
             }
-            // SPIKE PATCH 8: `skip(0)` is the identity. The archive cleared the sort chain here even for 0,
-            // while the fuser ignores `Skip(0)`, so `order_by(a).skip(0).order_by(b)` meant "re-sort by b"
-            // in this oracle and "a, then b" in the fused plan (found by the F3 property test).
-            LogicalStage::Skip(0) => {}
-            LogicalStage::Skip(n) => {
-                active_sort_chain.clear();
-                rows = rows.into_iter().skip(*n).collect();
-            }
-            LogicalStage::Take(n) => {
-                active_sort_chain.clear();
-                rows = rows.into_iter().take(*n).collect();
-            }
+            LogicalStage::Skip(n) => rows = rows.into_iter().skip(*n).collect(),
+            LogicalStage::Take(n) => rows = rows.into_iter().take(*n).collect(),
         }
     }
 
@@ -1149,12 +1211,12 @@ pub fn eval_unfused_rows(
 }
 
 /// ORACLE B: Evaluates the Fused `PhysicalTemplate` + `&[Scalar]` block-by-block.
-pub fn eval_fused_rows(
+pub fn eval_fused_rows<T: Queryable>(
     template: &PhysicalTemplate,
     params: &[Scalar],
-    dataset: &[Product],
-) -> Result<Vec<Product>, EvalError> {
-    let mut rows: Vec<Product> = dataset.to_vec();
+    dataset: &[T],
+) -> Result<Vec<T>, EvalError> {
+    let mut rows: Vec<T> = dataset.to_vec();
 
     for block in &template.blocks {
         if let Some(fid) = block.filter {

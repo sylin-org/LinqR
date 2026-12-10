@@ -1,8 +1,8 @@
 error[E0277]: `Cap<'_, &str>` cannot be used as a query value of type `i64`
- --> tests/ui/type_mismatch.rs:4:36
+ --> tests/ui/type_mismatch.rs:3:35
   |
-4 |     let _ = Product::plan().filter(q!(|p| p.price >= "cheap"));
-  |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^ this side of the expression has the wrong type for the column it is combined with
+3 |     let _ = Product::plan().query(q!(|p| p.price >= "cheap"));
+  |                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^ this side of the expression has the wrong type for the column it is combined with
   |
   = help: the trait `Operand<i64>` is not implemented for `Cap<'_, &str>`
   = note: inside `q!`, a captured Rust value must have the same type as the column it meets

@@ -122,7 +122,7 @@ fn f4_tck_verifies_sqlite_and_catches_all_four_sabotaged_mutant_drivers() {
         "SqliteConformanceDriver failed TCK: {sqlite_report:?}"
     );
     assert!(sqlite_report.missing_mandatory.is_empty());
-    assert_eq!(sqlite_report.verified_capabilities.len(), 10);
+    assert_eq!(sqlite_report.verified_capabilities.len(), 13); // SPIKE: three capabilities added (enum order, enum comparison, nested path)
 
     // 2. Vacuous `RejectAllDriver` MUST FAIL compliance (caught by `MANDATORY_BASELINE_CAPABILITIES`)!
     let vacuous_report = run_conformance_suite(&RejectAllDriver);
@@ -136,7 +136,7 @@ fn f4_tck_verifies_sqlite_and_catches_all_four_sabotaged_mutant_drivers() {
     );
 
     // 3. `FilterDroppingDriver` MUST FAIL with `TckOutcome::Failed`!
-    let filter_drop_report = run_conformance_suite(&FilterDroppingDriver);
+    let filter_drop_report = run_conformance_suite(&FilterDroppingDriver(SqliteConformanceDriver));
     assert!(!filter_drop_report.is_compliant());
     assert!(filter_drop_report.outcomes.iter().any(|o| matches!(
         o,
@@ -144,7 +144,7 @@ fn f4_tck_verifies_sqlite_and_catches_all_four_sabotaged_mutant_drivers() {
     )));
 
     // 4. `SortReversingDriver` MUST FAIL with `TckOutcome::Failed` on `TotalOrderSort`!
-    let sort_rev_report = run_conformance_suite(&SortReversingDriver);
+    let sort_rev_report = run_conformance_suite(&SortReversingDriver(SqliteConformanceDriver));
     assert!(!sort_rev_report.is_compliant());
     assert!(sort_rev_report.outcomes.iter().any(|o| matches!(
         o,
@@ -152,7 +152,7 @@ fn f4_tck_verifies_sqlite_and_catches_all_four_sabotaged_mutant_drivers() {
     )));
 
     // 5. `OffsetIgnoringDriver` MUST FAIL on `WindowTakeOffset`, `WindowedCount`, AND `WindowedExists`!
-    let offset_ignore_report = run_conformance_suite(&OffsetIgnoringDriver);
+    let offset_ignore_report = run_conformance_suite(&OffsetIgnoringDriver(SqliteConformanceDriver));
     assert!(!offset_ignore_report.is_compliant());
     for expected_failed_cap in [
         CapabilityTag::WindowTakeOffset,

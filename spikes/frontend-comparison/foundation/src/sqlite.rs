@@ -3,7 +3,7 @@
 use crate::ir::*;
 use rusqlite::{types::Value as SqlValue, Connection};
 use std::collections::HashMap;
-use std::panic::Location;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Declarative parameter binding recipe — stores ZERO runtime `Scalar` values!
@@ -40,7 +40,7 @@ impl SqliteCompiler {
             ExprNode::ConstBool(true) => "1 = 1".into(),
             ExprNode::ConstBool(false) => "1 = 0".into(),
             ExprNode::Field(fid) => {
-                let col = Product::col_name(*fid);
+                let col = tpl.schema.col_name(*fid);
                 if col_prefix.is_empty() { col.to_string() } else { format!("{col_prefix}.{col}") }
             }
             ExprNode::Param(pid) => { binds.push(BindRecipe::Direct(*pid)); format!("?{}", binds.len()) },
@@ -65,11 +65,14 @@ impl SqliteCompiler {
                     CmpOp::Lt => "<", CmpOp::Le => "<=",
                     CmpOp::Gt => ">", CmpOp::Ge => ">=",
                 };
-                format!(
-                    "({} {sym} {})",
-                    Self::render_expr(tpl, *l, col_prefix, binds)?,
-                    Self::render_expr(tpl, *r, col_prefix, binds)?
-                )
+                // Enum columns are TEXT; `<` on them must follow declaration order, not the text.
+                let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
+                let (ls, rs) = if ordered {
+                    (Self::render_ranked(tpl, *l, col_prefix, binds)?, Self::render_ranked(tpl, *r, col_prefix, binds)?)
+                } else {
+                    (Self::render_expr(tpl, *l, col_prefix, binds)?, Self::render_expr(tpl, *r, col_prefix, binds)?)
+                };
+                format!("({ls} {sym} {rs})")
             }
             ExprNode::Arith(op, l, r) => {
                 let sym = match op {
@@ -116,7 +119,7 @@ impl SqliteCompiler {
                 format!(r"({lhs} LIKE {ph} ESCAPE '\')")
             }
             ExprNode::InSet(fid, pid) => {
-                let col = Product::col_name(*fid);
+                let col = tpl.schema.col_name(*fid);
                 let qualified = if col_prefix.is_empty() { col.to_string() } else { format!("{col_prefix}.{col}") };
                 let ph = { binds.push(BindRecipe::JsonArray(*pid)); format!("?{}", binds.len()) };
                 format!("({qualified} IN (SELECT value FROM json_each({ph})))")
@@ -131,6 +134,30 @@ impl SqliteCompiler {
                     ));
                 }
                 out.push_str(&format!(" ELSE {} END", Self::render_expr(tpl, *else_expr, col_prefix, binds)?));
+                out
+            }
+        })
+    }
+
+    /// SPIKE ADDITION: an enum-typed expression as its declaration-order rank, for positions where
+    /// order matters. The column holds the variant NAME, whose text order is unrelated to the Rust
+    /// enum's `Ord` (`Low < Medium < High < Critical`, but 'Critical' < 'High' < 'Low' < 'Medium').
+    /// The variant table is type information from the template, never a bound value.
+    fn render_ranked(
+        tpl: &PhysicalTemplate,
+        id: ExprId,
+        col_prefix: &str,
+        binds: &mut Vec<BindRecipe>,
+    ) -> Result<String, Unsupported> {
+        let sql = Self::render_expr(tpl, id, col_prefix, binds)?;
+        Ok(match tpl.sym_variants(id) {
+            None => sql,
+            Some(variants) => {
+                let mut out = format!("CASE {sql}");
+                for (i, v) in variants.iter().enumerate() {
+                    out.push_str(&format!(" WHEN '{v}' THEN {i}"));
+                }
+                out.push_str(" END");
                 out
             }
         })
@@ -153,7 +180,7 @@ impl SqliteCompiler {
             PhysicalOrdering::By(keys) => {
                 let mut ord_parts = Vec::with_capacity(keys.len());
                 for k in keys {
-                    let expr_sql = Self::render_expr(tpl, k.expr, alias, binds)?;
+                    let expr_sql = Self::render_ranked(tpl, k.expr, alias, binds)?;
                     let dir_sql = match k.dir {
                         SortDir::Asc => "ASC NULLS FIRST",
                         SortDir::Desc => "DESC NULLS LAST",
@@ -183,10 +210,10 @@ impl PlanCompiler for SqliteCompiler {
 
     fn compile(tpl: &PhysicalTemplate) -> Result<Self::Artifact, Unsupported> {
         let mut binds = Vec::new();
-        let all_cols = Product::ALL_COLS.join(", ");
+        let all_cols = tpl.schema.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
 
         // Build nested derived-table chain `_q0`, `_q1`, ... for multi-block pipelines!
-        let mut current_from = String::from("products AS _q0");
+        let mut current_from = format!("{} AS _q0", tpl.schema.table);
         let mut current_alias = String::from("_q0");
 
         let total_blocks = tpl.blocks.len();
@@ -238,35 +265,26 @@ impl PlanCompiler for SqliteCompiler {
 }
 
 // ============================================================================
-// CALL-SITE ARTIFACT CACHE (`#[track_caller]`) — VALUE-INDEPENDENT BY CONSTRUCTION
+// ARTIFACT CACHE — KEYED ON THE VALUE-FREE `PhysicalTemplate`
 // ============================================================================
 
-// SPIKE PATCH 7: the archive keyed this cache on (file, line, column, demand) alone. That returns the
+// SPIKE PATCH 7: the archive keyed this cache on (file, line, column, demand). That returns the
 // wrong SQL whenever one call site produces more than one plan shape: equal captured values dedup
 // into one parameter, a captured `bool` or `.when()` changes the tree, and two calls expanded from
-// one macro invocation report the same `Location`. The key is now the value-free template itself
-// (hashed, then compared for equality), so a hit is correct by construction. `loc` is kept in the
-// signature for the callers but no longer decides anything.
-type ArtifactBucket = Vec<(PhysicalTemplate, Arc<SqliteArtifact>)>;
-static ARTIFACT_CACHE: OnceLock<Mutex<HashMap<u64, ArtifactBucket>>> = OnceLock::new();
+// one macro invocation report the same `Location`. The key is the template itself (`Eq + Hash`;
+// it holds the schema, expression nodes, parameter KINDS, blocks and demand, and no parameter
+// value), so a hit is correct by construction. The call site and the demand tag are gone from the
+// signature: `#[track_caller]` is no longer needed anywhere, and the lookup formats no strings.
+static ARTIFACT_CACHE: OnceLock<Mutex<HashMap<PhysicalTemplate, Arc<SqliteArtifact>>>> = OnceLock::new();
 
-pub fn compile_cached_sqlite(
-    _loc: &'static Location<'static>,
-    demand_tag: usize,
-    tpl: &PhysicalTemplate,
-) -> Result<(Arc<SqliteArtifact>, bool), Unsupported> {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (demand_tag, tpl).hash(&mut h);
-    let key = h.finish();
+/// Returns the compiled artifact and whether it was a cache hit.
+pub fn compile_cached_sqlite(tpl: &PhysicalTemplate) -> Result<(Arc<SqliteArtifact>, bool), Unsupported> {
     let cache = ARTIFACT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(bucket) = cache.lock().unwrap().get(&key) {
-        if let Some((_, hit)) = bucket.iter().find(|(t, _)| t == tpl) {
-            return Ok((hit.clone(), true));
-        }
+    if let Some(hit) = cache.lock().unwrap().get(tpl) {
+        return Ok((hit.clone(), true));
     }
     let compiled = Arc::new(SqliteCompiler::compile(tpl)?);
-    cache.lock().unwrap().entry(key).or_default().push((tpl.clone(), compiled.clone()));
+    cache.lock().unwrap().insert(tpl.clone(), compiled.clone());
     Ok((compiled, false))
 }
 
@@ -312,7 +330,7 @@ fn validate_and_bind_params(
                 Scalar::I64(n) => SqlValue::Integer(*n),
                 Scalar::U64(u) => SqlValue::Integer(*u as i64),
                 Scalar::Str(s) => SqlValue::Text(s.clone()),
-                Scalar::Tier(t) => SqlValue::Text(t.as_str().to_owned()),
+                Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
                 Scalar::List(_) => unreachable!("List must bind via JsonArray"),
             },
             BindRecipe::LikePrefixEscaped(pid) => {
@@ -326,7 +344,7 @@ fn validate_and_bind_params(
                     match item {
                         Scalar::I64(n) => json_elems.push(n.to_string()),
                         Scalar::U64(u) => json_elems.push(u.to_string()),
-                        Scalar::Tier(t) => json_elems.push(format!("\"{}\"", t.as_str())),
+                        Scalar::Sym(t) => json_elems.push(format!("\"{}\"", t.name())),
                         Scalar::Str(s) => {
                             let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
                             json_elems.push(format!("\"{esc}\""));
@@ -342,143 +360,154 @@ fn validate_and_bind_params(
     Ok(out)
 }
 
-pub struct SqliteStore {
+/// SPIKE CHANGE: one in-memory table for any `Queryable` entity. The archive's `CREATE TABLE`,
+/// `INSERT` and row decoding were written out column by column for `Product`; they are driven by
+/// `Queryable::schema()` now. A nested `1:1` value struct is stored as flattened columns
+/// (`meta_priority`), which is what the schema's column names already are.
+pub struct SqliteStore<T: Queryable = crate::fixture::Product> {
     conn: Mutex<Connection>,
+    _entity: PhantomData<fn() -> T>,
 }
 
-impl SqliteStore {
-    pub fn open_in_memory(seed: &[Product]) -> Result<Self, DriverError> {
+fn engine(e: rusqlite::Error) -> DriverError {
+    DriverError::Engine(e.to_string())
+}
+
+fn scalar_to_sql(s: Scalar) -> SqlValue {
+    match s {
+        Scalar::Null => SqlValue::Null,
+        Scalar::Bool(b) => SqlValue::Integer(b as i64),
+        Scalar::I64(n) => SqlValue::Integer(n),
+        Scalar::U64(u) => SqlValue::Integer(u as i64),
+        Scalar::Str(t) => SqlValue::Text(t),
+        Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
+        Scalar::List(_) => unreachable!("a column value is never a list"),
+    }
+}
+
+fn read_scalars(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Vec<Scalar>> {
+    (0..n)
+        .map(|i| {
+            Ok(match row.get::<_, SqlValue>(i)? {
+                SqlValue::Null => Scalar::Null,
+                SqlValue::Integer(v) => Scalar::I64(v),
+                SqlValue::Text(t) => Scalar::Str(t),
+                other => {
+                    return Err(rusqlite::Error::InvalidColumnType(i, "unsupported".into(), other.data_type()))
+                }
+            })
+        })
+        .collect()
+}
+
+impl<T: Queryable> SqliteStore<T> {
+    pub fn open_in_memory(seed: &[T]) -> Result<Self, DriverError> {
+        let schema = T::schema();
+        let n = schema.columns.len();
         // Reject embedded NULs or u64 > i64::MAX at ingest boundary so SQLite never silently truncates C-strings!
-        for (idx, p) in seed.iter().enumerate() {
-            if p.name.contains('\0')
-                || p.category.contains('\0')
-                || p.tag.as_ref().is_some_and(|t| t.contains('\0'))
-            {
-                return Err(DriverError::DataDomain(DataDomainError::EmbeddedNul { param_index: idx }));
+        let mut rows: Vec<Vec<SqlValue>> = Vec::with_capacity(seed.len());
+        for (idx, r) in seed.iter().enumerate() {
+            let mut vals = Vec::with_capacity(n);
+            for f in 0..n {
+                let v = r.field_scalar(FieldId(f as u16));
+                if v.contains_nul() {
+                    return Err(DriverError::DataDomain(DataDomainError::EmbeddedNul { param_index: idx }));
+                }
+                if let Scalar::U64(u) = v {
+                    if u > i64::MAX as u64 {
+                        return Err(DriverError::DataDomain(DataDomainError::UnsignedOverflow { value: u }));
+                    }
+                }
+                vals.push(scalar_to_sql(v));
             }
-            if p.id > i64::MAX as u64 || p.tenant_id > i64::MAX as u64 {
-                return Err(DriverError::DataDomain(DataDomainError::UnsignedOverflow {
-                    value: p.id.max(p.tenant_id),
-                }));
-            }
+            rows.push(vals);
         }
 
-        let conn = Connection::open_in_memory().map_err(|e| DriverError::Engine(e.to_string()))?;
-        conn.execute_batch(
-            "PRAGMA case_sensitive_like = ON;
-             CREATE TABLE products (
-                 id INTEGER PRIMARY KEY,
-                 tenant_id INTEGER NOT NULL,
-                 name TEXT NOT NULL,
-                 category TEXT NOT NULL,
-                 available INTEGER NOT NULL,
-                 featured INTEGER NOT NULL,
-                 adult_only INTEGER NOT NULL,
-                 tier TEXT NOT NULL,
-                 price INTEGER NOT NULL,
-                 discount INTEGER NULL,
-                 tag TEXT NULL
-             );",
-        )
-        .map_err(|e| DriverError::Engine(e.to_string()))?;
+        let cols: Vec<String> = schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let ty = match c.ty {
+                    ColType::U64 | ColType::I64 | ColType::Bool => "INTEGER",
+                    ColType::Text | ColType::Sym => "TEXT",
+                };
+                let constraint = if Some(FieldId(i as u16)) == schema.key {
+                    "PRIMARY KEY"
+                } else if c.nullable {
+                    "NULL"
+                } else {
+                    "NOT NULL"
+                };
+                format!("{} {ty} {constraint}", c.name)
+            })
+            .collect();
+
+        let conn = Connection::open_in_memory().map_err(engine)?;
+        conn.execute_batch(&format!(
+            "PRAGMA case_sensitive_like = ON; CREATE TABLE {} ({});",
+            schema.table,
+            cols.join(", ")
+        ))
+        .map_err(engine)?;
 
         {
+            let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+            let holes: Vec<String> = (1..=n).map(|i| format!("?{i}")).collect();
             let mut stmt = conn
-                .prepare(
-                    "INSERT INTO products (
-                        id, tenant_id, name, category, available, featured,
-                        adult_only, tier, price, discount, tag
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                )
-                .map_err(|e| DriverError::Engine(e.to_string()))?;
-
-            for p in seed {
-                stmt.execute(rusqlite::params![
-                    p.id as i64,
-                    p.tenant_id as i64,
-                    p.name,
-                    p.category,
-                    if p.available { 1i64 } else { 0i64 },
-                    if p.featured { 1i64 } else { 0i64 },
-                    if p.adult_only { 1i64 } else { 0i64 },
-                    p.tier.as_str(),
-                    p.price,
-                    p.discount,
-                    p.tag,
-                ])
-                .map_err(|e| DriverError::Engine(e.to_string()))?;
+                .prepare(&format!(
+                    "INSERT INTO {} ({}) VALUES ({})",
+                    schema.table,
+                    names.join(", "),
+                    holes.join(", ")
+                ))
+                .map_err(engine)?;
+            for vals in rows {
+                stmt.execute(rusqlite::params_from_iter(vals)).map_err(engine)?;
             }
         }
 
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { conn: Mutex::new(conn), _entity: PhantomData })
     }
 
-    pub fn exec_artifact_products(
+    fn exec_scalar_rows(
         &self,
         artifact: &SqliteArtifact,
         params: &[Scalar],
-    ) -> Result<Vec<Product>, DriverError> {
+        width: usize,
+    ) -> Result<Vec<Vec<Scalar>>, DriverError> {
         let sql_params = validate_and_bind_params(artifact, params)?;
         let guard = self.conn.lock().unwrap();
-        let mut stmt = guard.prepare(&artifact.sql).map_err(|e| DriverError::Engine(e.to_string()))?;
+        let mut stmt = guard.prepare(&artifact.sql).map_err(engine)?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(sql_params), |row| {
-                Ok(Product {
-                    id: row.get::<_, i64>(0)? as u64,
-                    tenant_id: row.get::<_, i64>(1)? as u64,
-                    name: row.get(2)?,
-                    category: row.get(3)?,
-                    available: row.get::<_, i64>(4)? != 0,
-                    featured: row.get::<_, i64>(5)? != 0,
-                    adult_only: row.get::<_, i64>(6)? != 0,
-                    tier: Tier::from_str(&row.get::<_, String>(7)?),
-                    price: row.get(8)?,
-                    discount: row.get(9)?,
-                    tag: row.get(10)?,
-                })
-            })
-            .map_err(|e| DriverError::Engine(e.to_string()))?;
-
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| DriverError::Engine(e.to_string()))?);
-        }
-        Ok(out)
+            .query_map(rusqlite::params_from_iter(sql_params), |row| read_scalars(row, width))
+            .map_err(engine)?;
+        rows.map(|r| r.map_err(engine)).collect()
     }
 
-    pub fn exec_artifact_pairs<A, B>(
+    /// Runs an all-columns artifact and decodes entity rows.
+    pub fn exec_artifact_rows(&self, artifact: &SqliteArtifact, params: &[Scalar]) -> Result<Vec<T>, DriverError> {
+        self.exec_artifact_out(artifact, params)
+    }
+
+    /// Runs an artifact whose SELECT list is `Out::WIDTH` values wide: the entity, one projected
+    /// value, a tuple, or a `#[derive(Projection)]` struct.
+    pub fn exec_artifact_out<Out: FromRow>(
         &self,
         artifact: &SqliteArtifact,
         params: &[Scalar],
-    ) -> Result<Vec<(A, B)>, DriverError>
-    where
-        A: rusqlite::types::FromSql,
-        B: rusqlite::types::FromSql,
-    {
-        let sql_params = validate_and_bind_params(artifact, params)?;
-        let guard = self.conn.lock().unwrap();
-        let mut stmt = guard.prepare(&artifact.sql).map_err(|e| DriverError::Engine(e.to_string()))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(sql_params), |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|e| DriverError::Engine(e.to_string()))?;
-
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| DriverError::Engine(e.to_string()))?);
-        }
-        Ok(out)
+    ) -> Result<Vec<Out>, DriverError> {
+        let rows = self.exec_scalar_rows(artifact, params, Out::WIDTH)?;
+        Ok(rows.into_iter().map(|r| Out::from_row(&mut r.into_iter())).collect())
     }
 
-    pub fn exec_artifact_scalar_u64(
-        &self,
-        artifact: &SqliteArtifact,
-        params: &[Scalar],
-    ) -> Result<u64, DriverError> {
+    pub fn exec_artifact_scalar_u64(&self, artifact: &SqliteArtifact, params: &[Scalar]) -> Result<u64, DriverError> {
         let sql_params = validate_and_bind_params(artifact, params)?;
         let guard = self.conn.lock().unwrap();
-        let count: i64 = guard
-            .query_row(&artifact.sql, rusqlite::params_from_iter(sql_params), |row| row.get(0))
-            .map_err(|e| DriverError::Engine(e.to_string()))?;
+        let mut stmt = guard.prepare(&artifact.sql).map_err(engine)?;
+        let count: i64 = stmt
+            .query_row(rusqlite::params_from_iter(sql_params), |row| row.get(0))
+            .map_err(engine)?;
         Ok(count as u64)
     }
 }

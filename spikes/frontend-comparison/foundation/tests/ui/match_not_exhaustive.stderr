@@ -1,0 +1,19 @@
+error[E0004]: non-exhaustive patterns: `linqr_foundation::fixture::Tier::Standard` not covered
+ --> tests/ui/match_not_exhaustive.rs:6:31
+  |
+6 |         .select(q!(|p| (p.id, match p.tier { Tier::Vip => p.price, Tier::Clearance => 0 })))
+  |                               ^^^^^ pattern `linqr_foundation::fixture::Tier::Standard` not covered
+  |
+note: `linqr_foundation::fixture::Tier` defined here
+ --> src/fixture.rs
+  |
+  | pub enum Tier {
+  | ^^^^^^^^^^^^^
+  |     Clearance,
+  |     Standard,
+  |     -------- not covered
+  = note: the matched value is of type `linqr_foundation::fixture::Tier`
+help: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+  |
+6 |         .select(q!(|p| (p.id, match p.tier { Tier::Vip => p.price, Tier, linqr_foundation::fixture::Tier::Standard => todo!()::Clearance => 0 })))
+  |                                                                        ++++++++++++++++++++++++++++++++++++++++++++++++++++++
