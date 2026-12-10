@@ -242,8 +242,25 @@ fn value_cmp(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Number(_), Value::Number(_)) => Some(int(a)?.cmp(&int(b)?)),
         (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
         (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+        // Lowercase hex of equal-width digits orders exactly as the bytes do.
+        (Value::Object(_), Value::Object(_)) => Some(bytes_hex(a)?.cmp(bytes_hex(b)?)),
         _ => None,
     }
+}
+
+/// JSON has no byte string. One is stored as `{"$bytes": "<lowercase hex>"}`.
+const BYTES_KEY: &str = "$bytes";
+
+fn bytes_hex(v: &Value) -> Option<&str> {
+    v.as_object().filter(|o| o.len() == 1)?.get(BYTES_KEY)?.as_str()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_hex(hex: &str) -> Vec<u8> {
+    (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex digits")).collect()
 }
 
 fn sort_cmp(a: &Value, b: &Value) -> Ordering {
@@ -359,6 +376,7 @@ fn bind(p: &Scalar) -> Value {
         Scalar::U64(n) => json!(n),
         Scalar::Str(s) => json!(s),
         Scalar::Sym(v) => json!(v.name()),
+        Scalar::Bytes(b) => json!({ BYTES_KEY: to_hex(b) }),
         Scalar::List(items) => Value::Array(items.iter().map(bind).collect()),
     }
 }
@@ -369,6 +387,7 @@ fn unbind(v: Value) -> Scalar {
         Value::Bool(b) => Scalar::Bool(b),
         Value::String(s) => Scalar::Str(s),
         Value::Number(n) => n.as_i64().map(Scalar::I64).or(n.as_u64().map(Scalar::U64)).expect("an integer"),
+        ref bytes if bytes_hex(bytes).is_some() => Scalar::Bytes(from_hex(bytes_hex(bytes).expect("checked"))),
         other => panic!("a projected value is never {other}"),
     }
 }

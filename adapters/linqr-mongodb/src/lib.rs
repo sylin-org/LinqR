@@ -96,6 +96,7 @@ fn bind_scalar(s: &Scalar) -> Result<Bson, DriverError> {
         ),
         Scalar::Str(s) => Bson::String(s.clone()),
         Scalar::Sym(v) => Bson::String(v.name().to_owned()),
+        Scalar::Bytes(b) => Bson::Binary(mongodb::bson::Binary { subtype: mongodb::bson::spec::BinarySubtype::Generic, bytes: b.clone() }),
         Scalar::List(items) => Bson::Array(items.iter().map(bind_scalar).collect::<Result<_, _>>()?),
     })
 }
@@ -365,6 +366,11 @@ impl PlanCompiler for MongoCompiler {
                 out.push(d([("$match", cx.matcher(f))]));
             }
             if let PhysicalOrdering::By(keys) = &block.ordering {
+                // The server orders binary data by length before content, which is not the
+                // byte-wise order the query means.
+                if keys.iter().any(|k| tpl.ty(k.expr).kind == ValueKind::Bytes) {
+                    return Err(Unsupported::Operator("order by a byte string"));
+                }
                 let mut all = keys.clone();
                 all.extend(established.iter().filter(|e| !keys.iter().any(|k| k.expr == e.expr)).cloned());
                 cx.sort(&all, &mut out);
@@ -447,6 +453,7 @@ fn scalar_of(v: Option<&Bson>) -> Result<Scalar, DriverError> {
         Some(Bson::Int32(n)) => Scalar::I64(i64::from(*n)),
         Some(Bson::Int64(n)) => Scalar::I64(*n),
         Some(Bson::String(s)) => Scalar::Str(s.clone()),
+        Some(Bson::Binary(b)) => Scalar::Bytes(b.bytes.clone()),
         Some(other) => return Err(engine(format!("a projected value is never {other}"))),
     })
 }

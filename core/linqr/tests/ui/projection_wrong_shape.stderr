@@ -28,10 +28,12 @@ error[E0277]: the trait bound `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bo
              Option<T>
              Priority
              String
+             Vec<u8>
              bool
-             i64
-             linqr_conformance::fixture::Tier
-             u64
+             char
+             i16
+             i32
+           and $N others
    = note: required for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_conformance::fixture::Tier)` to implement `SelectShape`
 
 error[E0277]: the trait bound `Vec<(u64, u64, i64, i64, bool, bool, linqr_conformance::fixture::Tier)>: From<Query<&Vec<linqr_conformance::fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_conformance::fixture::Tier), _>>` is not satisfied

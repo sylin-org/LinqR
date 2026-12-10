@@ -169,6 +169,14 @@ impl Div<i64> for Val<i64> {
 
 impl Val<i64> {
     fn cmp_i64(self, op: CmpOp, k: i64) -> bool {
+        cmp_int(self.id, op, k)
+    }
+}
+
+/// A comparison of an integer column with a constant, reduced to the `Eq` / `Ge` basis so that
+/// `x > 100` and `x >= 101` record the same decision.
+fn cmp_int(id: ExprId, op: CmpOp, k: i64) -> bool {
+    {
         let (basis_op, norm_k, invert) = match op {
             CmpOp::Eq => (CmpOp::Eq, k, false),
             CmpOp::Ne => (CmpOp::Eq, k, true),
@@ -184,10 +192,120 @@ impl Val<i64> {
             }
         };
         let rhs = driver_bind_param(Scalar::I64(norm_k));
-        let atom = driver_intern(ExprNode::Cmp(basis_op, self.id, rhs));
+        let atom = driver_intern(ExprNode::Cmp(basis_op, id, rhs));
         let bit = driver_decide(atom);
         if invert { !bit } else { bit }
     }
+}
+
+// The narrower integers are stored and compared as `i64`; only the Rust type differs.
+macro_rules! narrow_int_val {
+    ($($t:ty),+) => {$(
+        impl LinqField for $t {
+            type Proxy = Val<$t>;
+            const BRANCH_STATES: usize = 1;
+        }
+        impl IntoScalar for $t {
+            fn into_scalar(self) -> Scalar { Scalar::I64(self as i64) }
+        }
+        impl PartialEq<$t> for Val<$t> {
+            fn eq(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Eq, *other as i64) }
+            fn ne(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Ne, *other as i64) }
+        }
+        impl PartialOrd<$t> for Val<$t> {
+            fn partial_cmp(&self, other: &$t) -> Option<Ordering> {
+                if self.lt(other) { Some(Ordering::Less) }
+                else if self.eq(other) { Some(Ordering::Equal) }
+                else { Some(Ordering::Greater) }
+            }
+            fn lt(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Lt, *other as i64) }
+            fn le(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Le, *other as i64) }
+            fn gt(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Gt, *other as i64) }
+            fn ge(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Ge, *other as i64) }
+        }
+        impl PartialEq<Val<$t>> for $t {
+            fn eq(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Eq, *self as i64) }
+            fn ne(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Ne, *self as i64) }
+        }
+        impl PartialOrd<Val<$t>> for $t {
+            fn partial_cmp(&self, other: &Val<$t>) -> Option<Ordering> {
+                if self.lt(other) { Some(Ordering::Less) }
+                else if self.eq(other) { Some(Ordering::Equal) }
+                else { Some(Ordering::Greater) }
+            }
+            fn lt(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Gt, *self as i64) }
+            fn le(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Ge, *self as i64) }
+            fn gt(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Lt, *self as i64) }
+            fn ge(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Le, *self as i64) }
+        }
+        impl PartialEq<Option<$t>> for Val<Option<$t>> {
+            fn eq(&self, other: &Option<$t>) -> bool {
+                match other {
+                    None => self.is_none(),
+                    Some(v) => {
+                        let rhs = driver_bind_param(Scalar::I64(*v as i64));
+                        driver_decide(driver_intern(ExprNode::EqNullable(self.id, rhs)))
+                    }
+                }
+            }
+            fn ne(&self, other: &Option<$t>) -> bool { !self.eq(other) }
+        }
+    )+};
+}
+narrow_int_val!(i8, i16, i32, u8, u16, u32);
+
+// `char` is stored and compared as a one-character string. Like `String`, it has equality and a
+// sort order (code point order) but no `<` in a predicate.
+impl LinqField for char {
+    type Proxy = Val<char>;
+    const BRANCH_STATES: usize = 1;
+}
+impl IntoScalar for char {
+    fn into_scalar(self) -> Scalar { Scalar::Str(self.to_string()) }
+}
+impl PartialEq<char> for Val<char> {
+    fn eq(&self, other: &char) -> bool {
+        let rhs = driver_bind_param(Scalar::Str(other.to_string()));
+        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Eq, self.id, rhs)))
+    }
+    fn ne(&self, other: &char) -> bool { !self.eq(other) }
+}
+impl PartialEq<Option<char>> for Val<Option<char>> {
+    fn eq(&self, other: &Option<char>) -> bool {
+        match other {
+            None => self.is_none(),
+            Some(c) => {
+                let rhs = driver_bind_param(Scalar::Str(c.to_string()));
+                driver_decide(driver_intern(ExprNode::EqNullable(self.id, rhs)))
+            }
+        }
+    }
+    fn ne(&self, other: &Option<char>) -> bool { !self.eq(other) }
+}
+
+// Bytes: equality and a sort order (byte-wise, shorter first on a common prefix).
+impl LinqField for Vec<u8> {
+    type Proxy = Val<Vec<u8>>;
+    const BRANCH_STATES: usize = 1;
+}
+impl IntoScalar for Vec<u8> {
+    fn into_scalar(self) -> Scalar { Scalar::Bytes(self) }
+}
+fn bytes_eq(id: ExprId, other: &[u8]) -> bool {
+    let rhs = driver_bind_param(Scalar::Bytes(other.to_vec()));
+    driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Eq, id, rhs)))
+}
+impl PartialEq<&[u8]> for Val<Vec<u8>> {
+    fn eq(&self, other: &&[u8]) -> bool { bytes_eq(self.id, other) }
+    fn ne(&self, other: &&[u8]) -> bool { !self.eq(other) }
+}
+impl<const N: usize> PartialEq<&[u8; N]> for Val<Vec<u8>> {
+    fn eq(&self, other: &&[u8; N]) -> bool { bytes_eq(self.id, *other) }
+    fn ne(&self, other: &&[u8; N]) -> bool { !self.eq(other) }
+}
+impl PartialEq<Vec<u8>> for Val<Vec<u8>> {
+    fn eq(&self, other: &Vec<u8>) -> bool { bytes_eq(self.id, other) }
+    fn ne(&self, other: &Vec<u8>) -> bool { !self.eq(other) }
 }
 
 impl PartialEq<i64> for Val<i64> {

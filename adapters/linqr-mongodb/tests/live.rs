@@ -42,7 +42,9 @@ fn a_mongodb_server_is_reachable() {
 fn mongodb_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let Some(db) = database() else { return };
     let report = certify(&MongoTarget(db)).unwrap_or_else(|why| panic!("{why}"));
-    assert_eq!(report.verified_capabilities.len(), CapabilityTag::ALL.len(), "{:#?}", report.outcomes);
+    // The server orders binary data by length before content; the adapter refuses that sort.
+    let expected: Vec<CapabilityTag> = CapabilityTag::ALL.iter().copied().filter(|c| *c != CapabilityTag::BytesOrder).collect();
+    assert_eq!(report.verified_capabilities.iter().copied().collect::<Vec<_>>(), expected, "{:#?}", report.outcomes);
 }
 
 fn product(id: u64, tenant_id: u64, name: &str, price: i64, discount: Option<i64>, tag: Option<&str>) -> Product {

@@ -85,6 +85,7 @@ pub enum ScalarKind {
     /// A unit enum; carries the variant table (type information, not a value).
     Sym(&'static [&'static str]),
     List,
+    Bytes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -98,6 +99,8 @@ pub enum Scalar {
     /// position, like the Rust enum's derived `Ord`; providers store the variant name.
     Sym(SymVal),
     List(Vec<Scalar>),
+    /// A byte string. Ordered byte-wise; a prefix sorts before a longer string.
+    Bytes(Vec<u8>),
 }
 
 impl Scalar {
@@ -110,6 +113,7 @@ impl Scalar {
             Scalar::Str(_) => ScalarKind::Str,
             Scalar::Sym(v) => ScalarKind::Sym(v.variants),
             Scalar::List(_) => ScalarKind::List,
+            Scalar::Bytes(_) => ScalarKind::Bytes,
         }
     }
 
@@ -178,6 +182,7 @@ pub enum ValueKind {
     Enum(EnumMeta),
     /// A parameter holding a list (the right-hand side of `InSet`).
     List,
+    Bytes,
 }
 
 /// The static type of an expression: what it is, and whether it can be null.
@@ -249,6 +254,7 @@ impl PlanArena {
                 ScalarKind::I64 => ValueType::of(ValueKind::I64, false),
                 ScalarKind::U64 => ValueType::of(ValueKind::U64, false),
                 ScalarKind::Str => ValueType::of(ValueKind::Str, false),
+                ScalarKind::Bytes => ValueType::of(ValueKind::Bytes, false),
                 ScalarKind::Sym(variants) => ValueType::of(ValueKind::Enum(EnumMeta { variants }), false),
                 ScalarKind::List => ValueType::of(ValueKind::List, false),
             },
@@ -1237,6 +1243,7 @@ fn cmp_non_null(a: &Scalar, b: &Scalar) -> Option<Ordering> {
         (Scalar::Str(x), Scalar::Str(y)) => x.partial_cmp(y),
         (Scalar::Bool(x), Scalar::Bool(y)) => x.partial_cmp(y),
         (Scalar::Sym(x), Scalar::Sym(y)) => x.ord.partial_cmp(&y.ord), // declaration order, as Rust `Ord`
+        (Scalar::Bytes(x), Scalar::Bytes(y)) => x.partial_cmp(y), // byte-wise; a prefix sorts first
         _ => None,
     }
 }

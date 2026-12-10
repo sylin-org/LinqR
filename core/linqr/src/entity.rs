@@ -21,6 +21,8 @@ pub enum ColType {
     Text,
     /// A unit enum, stored as the variant name.
     Sym,
+    /// A byte string.
+    Bytes,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +47,7 @@ impl ColumnDef {
             ColType::Bool => ValueKind::Bool,
             ColType::Text => ValueKind::Str,
             ColType::Sym => ValueKind::Enum(EnumMeta { variants: self.variants.unwrap_or(&[]) }),
+            ColType::Bytes => ValueKind::Bytes,
         };
         ValueType::of(kind, self.nullable)
     }
@@ -141,6 +144,56 @@ impl ColumnType for i64 {
         match s {
             Scalar::I64(v) => v,
             other => panic!("expected i64 scalar, got {:?}", other.kind()),
+        }
+    }
+}
+// Narrower integers share the `I64` storage class. A stored value outside the Rust type's range
+// is not a value of that type; decoding it is refused.
+macro_rules! narrow_int_column {
+    ($($t:ty),+) => {$(
+        impl ColumnType for $t {
+            const COL: ColType = ColType::I64;
+            fn to_scalar(&self) -> Scalar { Scalar::I64(*self as i64) }
+            fn dup(&self) -> Self { *self }
+            fn from_scalar(s: Scalar) -> Self {
+                let wide = match s {
+                    Scalar::I64(v) => v,
+                    Scalar::U64(v) => i64::try_from(v).unwrap_or(i64::MAX),
+                    other => panic!(concat!("expected ", stringify!($t), " scalar, got {:?}"), other.kind()),
+                };
+                <$t>::try_from(wide).unwrap_or_else(|_| panic!(concat!("{} is out of range for ", stringify!($t)), wide))
+            }
+        }
+    )+};
+}
+narrow_int_column!(i8, i16, i32, u8, u16, u32);
+
+/// One Unicode scalar value, stored as a one-character string.
+impl ColumnType for char {
+    const COL: ColType = ColType::Text;
+    fn to_scalar(&self) -> Scalar { Scalar::Str(self.to_string()) }
+    fn dup(&self) -> Self { *self }
+    fn from_scalar(s: Scalar) -> Self {
+        match s {
+            Scalar::Str(v) => {
+                let mut chars = v.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => c,
+                    _ => panic!("expected one character, got a string of {} bytes", v.len()),
+                }
+            }
+            other => panic!("expected char scalar, got {:?}", other.kind()),
+        }
+    }
+}
+impl ColumnType for Vec<u8> {
+    const COL: ColType = ColType::Bytes;
+    fn to_scalar(&self) -> Scalar { Scalar::Bytes(self.clone()) }
+    fn dup(&self) -> Self { self.clone() }
+    fn from_scalar(s: Scalar) -> Self {
+        match s {
+            Scalar::Bytes(v) => v,
+            other => panic!("expected bytes scalar, got {:?}", other.kind()),
         }
     }
 }

@@ -60,3 +60,20 @@ pub struct WorkItem {
     pub points: i64,
     pub meta: WorkMeta,
 }
+
+/// Third fixture entity: the column types beyond `bool`, `u64`, `i64`, `String` and enums.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Reading {
+    pub id: u64,
+    pub tiny: i8,
+    pub small: i16,
+    pub medium: i32,
+    pub byte: u8,
+    pub word: u16,
+    pub hits: u32,
+    pub offset: Option<i32>,
+    pub grade: char,
+    pub mark: Option<char>,
+    pub digest: Vec<u8>,
+    pub extra: Option<Vec<u8>>,
+}

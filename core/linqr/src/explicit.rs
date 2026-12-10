@@ -58,6 +58,42 @@ impl Operand<String> for Cap<'_, String> {
         Ex::new(a.bind_param(Scalar::Str(self.0.clone())))
     }
 }
+macro_rules! narrow_int_operand {
+    ($($t:ty),+) => {$(
+        impl Operand<$t> for Cap<'_, $t> {
+            fn into_ex(self, a: &mut PlanArena) -> Ex<$t> { Ex::new(a.bind_param(Scalar::I64(*self.0 as i64))) }
+        }
+        impl Operand<Option<$t>> for Cap<'_, Option<$t>> {
+            fn into_ex(self, a: &mut PlanArena) -> Ex<Option<$t>> {
+                Ex::new(a.bind_param(self.0.map_or(Scalar::Null, |v| Scalar::I64(v as i64))))
+            }
+        }
+        impl OrdSem for $t {}
+    )+};
+}
+narrow_int_operand!(i8, i16, i32, u8, u16, u32);
+impl Operand<char> for Cap<'_, char> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<char> { Ex::new(a.bind_param(Scalar::Str(self.0.to_string()))) }
+}
+impl Operand<Option<char>> for Cap<'_, Option<char>> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Option<char>> {
+        Ex::new(a.bind_param(self.0.map_or(Scalar::Null, |c| Scalar::Str(c.to_string()))))
+    }
+}
+impl Operand<Vec<u8>> for Cap<'_, Vec<u8>> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<u8>> { Ex::new(a.bind_param(Scalar::Bytes(self.0.clone()))) }
+}
+impl Operand<Vec<u8>> for Cap<'_, &[u8]> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<u8>> { Ex::new(a.bind_param(Scalar::Bytes(self.0.to_vec()))) }
+}
+impl<const N: usize> Operand<Vec<u8>> for Cap<'_, &[u8; N]> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<u8>> { Ex::new(a.bind_param(Scalar::Bytes(self.0.to_vec()))) }
+}
+impl Operand<Option<u64>> for Cap<'_, Option<u64>> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Option<u64>> {
+        Ex::new(a.bind_param(self.0.map_or(Scalar::Null, Scalar::U64)))
+    }
+}
 /// A captured `bool` is a structural constant, the same choice `.when()` makes.
 impl Operand<bool> for Cap<'_, bool> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<bool> { Ex::new(a.intern(ExprNode::ConstBool(*self.0))) }
@@ -87,7 +123,7 @@ macro_rules! plain_eq {
         }
     )*};
 }
-plain_eq!(i64, u64, String);
+plain_eq!(i64, u64, String, i8, i16, i32, u8, u16, u32, char, Vec<u8>);
 // Unit enums get `Operand` and `EqSem` from `#[derive(Queryable)]`.
 impl EqSem for bool {
     fn eq(a: &mut PlanArena, l: Ex<bool>, r: Ex<bool>) -> ExprId {

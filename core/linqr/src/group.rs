@@ -189,7 +189,7 @@ impl<T: Queryable, K, I> Group<T, K, I> {
 
     /// The sum of an integer expression over the group. Null values are skipped; a group with
     /// nothing to add sums to zero. Overflow is an error.
-    pub fn sum<P, F>(&self, f: F) -> Sum<<P::Out as Measure>::Base>
+    pub fn sum<P, F>(&self, f: F) -> Sum<<<P::Out as Measure>::Base as Summable>::Total>
     where
         P: IntoSelect<T>,
         P::Out: Measure,
@@ -237,18 +237,38 @@ macro_rules! measure {
         }
     )+};
 }
-measure!(u64, i64, bool, String);
+measure!(u64, i64, bool, String, i8, i16, i32, u8, u16, u32, char, Vec<u8>);
 impl<C: ColumnType> Measure for Option<C> {
     type Base = C;
 }
 
-/// An integer type `sum` can total.
-pub trait Summable: ColumnType + Copy {
+/// An integer type `sum` can add up. Narrower integers total as `i64`, so a sum does not
+/// overflow at the column's own width.
+pub trait Summable: ColumnType {
+    type Total: SumTotal;
+}
+impl Summable for i64 {
+    type Total = i64;
+}
+impl Summable for u64 {
+    type Total = u64;
+}
+macro_rules! narrow_summable {
+    ($($t:ty),+) => {$(
+        impl Summable for $t {
+            type Total = i64;
+        }
+    )+};
+}
+narrow_summable!(i8, i16, i32, u8, u16, u32);
+
+/// The type a sum is held in.
+pub trait SumTotal: ColumnType + Copy {
     const ZERO: Self;
     /// `None` on overflow.
     fn add(self, value: &Scalar) -> Option<Self>;
 }
-impl Summable for i64 {
+impl SumTotal for i64 {
     const ZERO: Self = 0;
     fn add(self, value: &Scalar) -> Option<Self> {
         match value {
@@ -259,7 +279,7 @@ impl Summable for i64 {
         }
     }
 }
-impl Summable for u64 {
+impl SumTotal for u64 {
     const ZERO: Self = 0;
     fn add(self, value: &Scalar) -> Option<Self> {
         match value {
@@ -323,7 +343,7 @@ pub struct Sum<V> {
     expr: ExprId,
     _value: PhantomData<fn() -> V>,
 }
-impl<T: Queryable, I, V: Summable> GroupShape<T, I> for Sum<V> {
+impl<T: Queryable, I, V: SumTotal> GroupShape<T, I> for Sum<V> {
     type Acc = V;
     type Out = V;
     fn init(&self) -> V {

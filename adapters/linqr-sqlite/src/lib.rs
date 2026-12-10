@@ -320,6 +320,7 @@ fn validate_and_bind_params(
                 Scalar::U64(u) => SqlValue::Integer(*u as i64),
                 Scalar::Str(s) => SqlValue::Text(s.clone()),
                 Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
+                Scalar::Bytes(b) => SqlValue::Blob(b.clone()),
                 Scalar::List(_) => unreachable!("List must bind via JsonArray"),
             },
             BindRecipe::LikePrefixEscaped(pid) => {
@@ -370,6 +371,7 @@ fn scalar_to_sql(s: Scalar) -> SqlValue {
         Scalar::U64(u) => SqlValue::Integer(u as i64),
         Scalar::Str(t) => SqlValue::Text(t),
         Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
+        Scalar::Bytes(b) => SqlValue::Blob(b),
         Scalar::List(_) => unreachable!("a column value is never a list"),
     }
 }
@@ -381,6 +383,7 @@ fn read_scalars(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Vec<Scala
                 SqlValue::Null => Scalar::Null,
                 SqlValue::Integer(v) => Scalar::I64(v),
                 SqlValue::Text(t) => Scalar::Str(t),
+                SqlValue::Blob(b) => Scalar::Bytes(b),
                 other => {
                     return Err(rusqlite::Error::InvalidColumnType(i, "unsupported".into(), other.data_type()))
                 }
@@ -420,6 +423,7 @@ impl<T: Queryable> SqliteStore<T> {
                 let ty = match c.ty {
                     ColType::U64 | ColType::I64 | ColType::Bool => "INTEGER",
                     ColType::Text | ColType::Sym => "TEXT",
+                    ColType::Bytes => "BLOB",
                 };
                 let constraint = if Some(FieldId(i as u16)) == schema.key {
                     "PRIMARY KEY"

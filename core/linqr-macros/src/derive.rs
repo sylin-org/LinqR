@@ -24,7 +24,7 @@ fn last_ident(ty: &Type) -> Option<String> {
 }
 
 fn is_supported_scalar(name: &str) -> bool {
-    matches!(name, "u64" | "i64" | "String")
+    matches!(name, "u64" | "i64" | "String" | "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "char")
 }
 
 fn classify(ty: &Type, force_val: bool) -> Result<Kind> {
@@ -33,6 +33,20 @@ fn classify(ty: &Type, force_val: bool) -> Result<Kind> {
         "bool" if force_val => Kind::Val,
         "bool" => Kind::NativeBool,
         n if is_supported_scalar(n) => Kind::Val,
+        "Vec" => {
+            // A byte string. Lists of other element types are not columns.
+            let bytes = matches!(ty, Type::Path(p) if matches!(
+                &p.path.segments.last().unwrap().arguments,
+                PathArguments::AngleBracketed(a) if a.args.len() == 1 && matches!(
+                    &a.args[0],
+                    GenericArgument::Type(inner) if last_ident(inner).as_deref() == Some("u8")
+                )
+            ));
+            if !bytes {
+                return Err(Error::new(ty.span(), "Queryable: the only `Vec` column is `Vec<u8>`"));
+            }
+            Kind::Val
+        }
         "Option" => {
             // Only `Option<scalar-or-enum>`; the inner type is checked by the `ColumnType` bound.
             let ok = matches!(ty, Type::Path(p) if matches!(

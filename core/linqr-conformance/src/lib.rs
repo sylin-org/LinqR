@@ -14,7 +14,7 @@
 
 pub mod fixture;
 
-use fixture::{Priority, Product, Tier, WorkItem, WorkMeta};
+use fixture::{Priority, Product, Reading, Tier, WorkItem, WorkMeta};
 use linqr::driver::*;
 use linqr::q;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +37,15 @@ pub enum CapabilityTag {
     EnumOrderedComparison,
     /// Filtering and sorting on a field of a nested `1:1` value struct.
     NestedValuePath,
+    /// `i8`..`i32` and `u8`..`u32` columns: every value of the type is stored, compared, sorted
+    /// and read back, including the type's limits.
+    IntegerWidths,
+    /// `char` columns: equality, and a sort in code point order.
+    CharColumn,
+    /// Byte-string columns: equality, with NUL bytes and the empty string kept as they are.
+    BytesEquality,
+    /// Sorting by a byte string is byte-wise, a prefix before a longer string.
+    BytesOrder,
 }
 
 impl CapabilityTag {
@@ -54,6 +63,10 @@ impl CapabilityTag {
         CapabilityTag::EnumDeclarationOrderSort,
         CapabilityTag::EnumOrderedComparison,
         CapabilityTag::NestedValuePath,
+        CapabilityTag::IntegerWidths,
+        CapabilityTag::CharColumn,
+        CapabilityTag::BytesEquality,
+        CapabilityTag::BytesOrder,
     ];
 }
 
@@ -247,6 +260,32 @@ fn tck_work_items() -> Vec<WorkItem> {
         item(4, "patch cache", false, 3, 150, Priority::High, Some("bo")),
         item(5, "audit logs", true, 13, 250, Priority::Critical, None),
         item(6, "tidy board", false, 2, 50, Priority::Low, Some("ana")),
+    ]
+}
+
+fn tck_readings() -> Vec<Reading> {
+    #[allow(clippy::too_many_arguments)]
+    let reading = |id, tiny, small, medium, byte, word, hits, offset, grade, mark, digest: &[u8], extra: Option<&[u8]>| Reading {
+        id,
+        tiny,
+        small,
+        medium,
+        byte,
+        word,
+        hits,
+        offset,
+        grade,
+        mark,
+        digest: digest.to_vec(),
+        extra: extra.map(<[u8]>::to_vec),
+    };
+    vec![
+        reading(1, i8::MIN, i16::MIN, i32::MIN, 0, 0, 0, None, 'B', None, b"", None),
+        reading(2, i8::MAX, i16::MAX, i32::MAX, u8::MAX, u16::MAX, u32::MAX, Some(i32::MIN), 'a', Some('x'), b"\x00", Some(b"")),
+        reading(3, -1, -300, 70_000, 200, 40_000, 3_000_000_000, Some(-5), '\u{e9}', Some('\u{1F600}'), b"\x00\xff", Some(b"\x01")),
+        reading(4, 0, 0, 0, 1, 256, 65_536, Some(0), 'B', Some('x'), b"\xff", None),
+        reading(5, 7, 1_000, -70_000, 128, 65_534, 1, Some(i32::MAX), '\u{1F600}', None, b"\x00\xff\x00", Some(b"\x00")),
+        reading(6, -128, 255, 1_000, 255, 1, 4_294_967_294, None, 'Z', Some('\u{e9}'), b"ab", Some(b"ab")),
     ]
 }
 
@@ -497,6 +536,55 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         WorkItem::plan().query(|w| w.meta.reviewer == Some("ana") || w.meta.priority == Priority::Low),
     );
 
+    // 14. IntegerWidths: the limits of each width survive the round trip and compare as numbers.
+    let readings = tck_readings();
+    check_rows(driver, &mut outcomes, &readings,
+        "integer_widths_signed_filter_and_sort",
+        CapabilityTag::IntegerWidths,
+        Reading::plan().query(|r| r.tiny < 0 && r.medium >= 1000).order_by(|r| ((r.small, SortDir::Desc), r.id)),
+    );
+    check_rows(driver, &mut outcomes, &readings,
+        "integer_widths_unsigned_limits",
+        CapabilityTag::IntegerWidths,
+        Reading::plan().query(|r| r.word == 65535 || r.byte > 200 || r.hits >= 3_000_000_000).order_by(|r| ((r.hits, SortDir::Desc), r.id)),
+    );
+    check_rows(driver, &mut outcomes, &readings,
+        "integer_widths_nullable_and_explicit",
+        CapabilityTag::IntegerWidths,
+        Reading::plan().query(q!(|r| r.offset == Some(-5) || r.offset.is_none() || r.small <= i16::MIN)).order_by(|r| ((r.tiny, SortDir::Asc), r.id)),
+    );
+
+    // 15. CharColumn: equality on one character, and code point order beyond ASCII.
+    check_rows(driver, &mut outcomes, &readings,
+        "char_equality",
+        CapabilityTag::CharColumn,
+        Reading::plan().query(|r| r.grade == 'B' || r.mark == Some('\u{e9}') || r.grade == '\u{1F600}'),
+    );
+    check_rows(driver, &mut outcomes, &readings,
+        "char_code_point_sort",
+        CapabilityTag::CharColumn,
+        Reading::plan().query(|r| r.id >= 1).order_by(|r| ((r.grade, SortDir::Desc), r.id)),
+    );
+
+    // 16. BytesEquality: NUL bytes and the empty string are values, and distinct from null.
+    check_rows(driver, &mut outcomes, &readings,
+        "bytes_equality_with_nul",
+        CapabilityTag::BytesEquality,
+        Reading::plan().query(|r| r.digest == b"\x00\xff" || r.digest == b""),
+    );
+    check_rows(driver, &mut outcomes, &readings,
+        "bytes_nullable_and_explicit",
+        CapabilityTag::BytesEquality,
+        Reading::plan().query(q!(|r| r.extra.is_none() || r.digest == b"ab")),
+    );
+
+    // 17. BytesOrder: byte-wise, so a prefix sorts before every longer string that starts with it.
+    check_rows(driver, &mut outcomes, &readings,
+        "bytes_bytewise_sort",
+        CapabilityTag::BytesOrder,
+        Reading::plan().query(|r| r.id >= 1).order_by(|r| ((r.digest, SortDir::Desc), r.id)),
+    );
+
     // Compute the verified capability matrix and check the mandatory baseline.
     let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();
     for o in outcomes.iter() {
@@ -560,8 +648,8 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         }
         Ok(())
     };
-    caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath], false)?;
-    caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort], false)?;
+    caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath, IntegerWidths, CharColumn, BytesEquality], false)?;
+    caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort, IntegerWidths, CharColumn, BytesOrder], false)?;
     caught(run_conformance_suite(&OffsetIgnoringDriver(driver.clone())), &[WindowTakeOffset, WindowedCount, WindowedExists], false)?;
     // Ordering enums by stored name breaks the two enum-order capabilities and nothing else.
     caught(run_conformance_suite(&LexicalEnumSortDriver(driver.clone())), &[EnumDeclarationOrderSort, EnumOrderedComparison], true)?;

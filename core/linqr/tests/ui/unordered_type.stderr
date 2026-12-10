@@ -4,24 +4,19 @@ error[E0277]: the trait bound `String: OrdSem` is not satisfied
 4 |     let _ = Product::plan().query(q!(|p| p.name >= "M"));
   |                                   ^^^^^^^^^^^^^^^^^^^^^ the trait `OrdSem` is not implemented for `String`
   |
-help: the following other types implement trait `OrdSem`
- --> $WORKSPACE/core/linqr-conformance/src/fixture.rs
-  |
-  | #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-  |          ^^^^^^^^^ `Tier`
-...
-  | #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-  |          ^^^^^^^^^ `Priority`
-  |
- ::: src/explicit.rs
-  |
-  | impl OrdSem for i64 {}
-  | ^^^^^^^^^^^^^^^^^^^ `i64`
-  | impl OrdSem for u64 {}
-  | ^^^^^^^^^^^^^^^^^^^ `u64`
+  = help: the following other types implement trait `OrdSem`:
+            Priority
+            Tier
+            i16
+            i32
+            i64
+            i8
+            u16
+            u32
+          and $N others
 note: required by a bound in `linqr::explicit::ops::ge`
  --> src/explicit.rs
   |
   |     pub fn ge<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { ord(a, CmpOp::Ge, l, r) }
   |                  ^^^^^^ required by this bound in `ge`
-  = note: this error originates in the macro `q` which comes from the expansion of the derive macro `Queryable` (in Nightly builds, run with -Z macro-backtrace for more info)
+  = note: this error originates in the macro `q` (in Nightly builds, run with -Z macro-backtrace for more info)
