@@ -36,24 +36,24 @@ error[E0277]: the trait bound `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bo
            and $N others
    = note: required for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier)` to implement `SelectShape`
 
-error[E0277]: the trait bound `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>: From<Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _>>` is not satisfied
+error[E0277]: the trait bound `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>: From<Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>>` is not satisfied
   --> tests/ui/projection_wrong_shape.rs:18:10
    |
 18 |         .into();
    |          ^^^^ unsatisfied trait bound
    |
-   = help: the trait `From<Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _>>` is not implemented for `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>`
+   = help: the trait `From<Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>>` is not implemented for `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>`
    = help: the following other types implement trait `From<T>`:
              `Vec<&T>` implements `From<Query<S, T, Vec<&T>>>`
              `Vec<(K, Vec<I>)>` implements `From<Grouped<S, K>>`
              `Vec<O>` implements `From<Aggregated<S, Sh>>`
-             `Vec<Out>` implements `From<Query<S, Out, Vec<Out>>>`
+             `Vec<Out>` implements `From<Query<S, Out, Vec<Out>, M>>`
              `Vec<T, A>` implements `From<BinaryHeap<T, A>>`
              `Vec<T, A>` implements `From<Box<[T], A>>`
              `Vec<T, A>` implements `From<VecDeque<T, A>>`
              `Vec<T>` implements `From<&[T; N]>`
            and $N others
-   = note: required for `Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _>` to implement `Into<Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>>`
+   = note: required for `Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>` to implement `Into<Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>>`
 
 error[E0277]: the trait bound `BriefProj<Val<u64>, Val<String>>: SelectShape` is not satisfied
   --> tests/ui/projection_wrong_shape.rs:21:30
@@ -74,24 +74,12 @@ help: the trait `SelectShape` is conditionally implemented for `BriefProj<__P0, 
    = note: required for `BriefProj<Val<u64>, Val<String>>` to implement `IntoSelect<linqr_fixture::Product>`
    = note: this error originates in the derive macro `Projection` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error[E0277]: `Q<BriefProj<Ex<u64>, Ex<String>>>` is not a projection: return one column expression, a tuple of up to six, or a `#[derive(Projection)]` struct literal (`NameProj { .. }`)
-  --> tests/ui/projection_wrong_shape.rs:22:30
+error[E0308]: mismatched types
+  --> tests/ui/projection_wrong_shape.rs:22:37
    |
 22 |     let _: Vec<Brief> = rows.select(q!(|p| BriefProj { id: p.id, price: p.name })).into();
-   |                              ^^^^^^ the trait `IntoSelect<linqr_fixture::Product>` is not implemented for `Q<BriefProj<Ex<u64>, Ex<String>>>`
+   |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Ex<i64>`, found `Ex<String>`
    |
-help: the trait `IntoSelect<T>` is conditionally implemented for `Q<V>`
-  --> src/query.rs
-   |
-   | impl<T: Queryable, V: ExShape> IntoSelect<T> for Q<V> {
-   | ^^^^^^^^^^^^^^^^^^^^^^-------^^^^^^^^^^^^^^^^^^^^^^^^
-   |                       |
-   |                       unsatisfied requirement introduced here: `BriefProj<Ex<u64>, Ex<String>>: ExShape`
-note: required by a bound in `linqr::LinqSource::select`
-  --> src/query.rs
-   |
-   |     fn select<P, NextDest, F>(self, f: F) -> Query<Self, P::Out, NextDest>
-   |        ------ required by a bound in this associated function
-   |     where
-   |         P: IntoSelect<Self::Entity>,
-   |            ^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `LinqSource::select`
+   = note: expected struct `Ex<i64>`
+              found struct `Ex<String>`
+   = note: this error originates in the macro `q` (in Nightly builds, run with -Z macro-backtrace for more info)

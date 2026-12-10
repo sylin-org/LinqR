@@ -1,4 +1,4 @@
-//! Grouping over in-memory sources.
+//! In-memory grouping, whole-query measures and the checked sum request.
 //!
 //! `source.group_by(|t| key)` partitions the rows a query yields. A group is a value: its key and
 //! its members. What is built from it is decided by what is asked for:
@@ -16,10 +16,10 @@
 //! Nothing runs until a result is asked for, and grouping then reads its whole input, like a
 //! sort. Grouping is implemented for in-memory sources only.
 
-use crate::collections::{run, MemSource};
+use crate::collections::{visit_selected, MemSource, prepared::{prepare, ColumnVisitor, Selection}};
 use crate::entity::{ColumnType, FromRow, Queryable};
-use crate::ir::{eval_expr, EvalError, ExprId, OrderState, Plan, PlanArena, Scalar};
-use crate::query::{IntoSelect, LinqSource, Query};
+use crate::ir::{eval_expr, EvalError, ExprId, ExprNode, FieldId, LogicalPlan, OrderState, Plan, PlanArena, Scalar};
+use crate::query::{IntoSelect, LinqSource, MeasureExpr, Query};
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -72,7 +72,7 @@ where
     P: IntoSelect<S::Entity>,
     F: Fn(&<S::Entity as Queryable>::Proxy) -> P,
 {
-    let key = P::lower(&mut plan.arena, f);
+    let key = P::lower(&mut plan.logical.data_mut().arena, f);
     Grouped { source, plan, key, _key: PhantomData }
 }
 
@@ -111,9 +111,9 @@ impl<S: MemSource, K> Grouped<S, K> {
         F: FnOnce(&Group<S::Entity, K, S::Item>) -> Sh,
     {
         let Grouped { source, mut plan, key, .. } = self;
-        let group = Group { key: Key(PhantomData), arena: RefCell::new(std::mem::take(&mut plan.arena)), _marker: PhantomData };
+        let group = Group { key: Key(PhantomData), arena: RefCell::new(std::mem::take(&mut plan.logical.data_mut().arena)), _marker: PhantomData };
         let shape = f(&group);
-        plan.arena = group.arena.into_inner();
+        plan.logical.data_mut().arena = group.arena.into_inner();
         Aggregated { source, plan, key, shape }
     }
 
@@ -134,15 +134,17 @@ pub struct Aggregated<S: MemSource, Sh> {
 }
 
 impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> Aggregated<S, Sh> {
-    fn run(self) -> Vec<Sh::Out> {
+    fn run(self) -> Vec<Sh::Out> { self.try_to_vec().expect("in-memory query succeeded") }
+
+    /// Materializes the requested group rows, reporting expression and accumulation errors.
+    pub fn try_to_vec(self) -> Result<Vec<Sh::Out>, EvalError> {
         let Aggregated { source, plan, key, shape } = self;
-        let items = run(source, &plan);
         let arena = plan.arena();
         let mut index: HashMap<Vec<Scalar>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<Scalar>, Sh::Acc)> = Vec::new();
-        for item in items {
+        visit_selected(source, &plan, |item| {
             let row: &S::Entity = item.borrow();
-            let k: Vec<Scalar> = key.iter().map(|&e| value(arena, e, row)).collect();
+            let k: Vec<Scalar> = key.iter().map(|&e| value(arena, e, row)).collect::<Result<_, _>>()?;
             let at = match index.get(&k) {
                 Some(&at) => at,
                 None => {
@@ -152,15 +154,16 @@ impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> Aggregated<S, Sh> {
                 }
             };
             let acc = &mut groups[at].1;
-            shape.observe(acc, arena, row);
+            shape.observe(acc, arena, row)?;
             shape.keep(acc, &mut Some(item));
-        }
-        groups.into_iter().map(|(k, acc)| shape.finish(acc, &k)).collect()
+            Ok(())
+        })?;
+        Ok(groups.into_iter().map(|(k, acc)| shape.finish(acc, &k)).collect())
     }
 }
 
-fn value<T: Queryable>(arena: &PlanArena, e: ExprId, row: &T) -> Scalar {
-    eval_expr(&arena.nodes, &arena.params, e, row).expect("in-memory query succeeded")
+fn value<T: Queryable>(arena: &PlanArena, e: ExprId, row: &T) -> Result<Scalar, EvalError> {
+    eval_expr(&arena.nodes, &arena.params, e, row)
 }
 
 // ============================================================================
@@ -288,6 +291,7 @@ pub trait SumTotal: ColumnType + Copy {
 }
 impl SumTotal for i64 {
     const ZERO: Self = 0;
+    #[inline]
     fn add(self, value: &Scalar) -> Option<Self> {
         match value {
             Scalar::Null => Some(self),
@@ -299,6 +303,7 @@ impl SumTotal for i64 {
 }
 impl SumTotal for f64 {
     const ZERO: Self = 0.0;
+    #[inline]
     fn add(self, value: &Scalar) -> Option<Self> {
         let next = match value {
             Scalar::Null => self,
@@ -310,6 +315,7 @@ impl SumTotal for f64 {
 }
 impl SumTotal for u64 {
     const ZERO: Self = 0;
+    #[inline]
     fn add(self, value: &Scalar) -> Option<Self> {
         match value {
             Scalar::Null => Some(self),
@@ -327,7 +333,7 @@ pub trait GroupShape<T: Queryable, I> {
     type Out;
     fn init(&self) -> Self::Acc;
     /// Sees one member of the group.
-    fn observe(&self, acc: &mut Self::Acc, arena: &PlanArena, row: &T);
+    fn observe(&self, acc: &mut Self::Acc, arena: &PlanArena, row: &T) -> Result<(), EvalError>;
     /// Offered the member itself after every slot has observed it.
     fn keep(&self, _acc: &mut Self::Acc, _item: &mut Option<I>) {}
     fn finish(&self, acc: Self::Acc, key: &[Scalar]) -> Self::Out;
@@ -345,7 +351,7 @@ impl<T: Queryable, I, K: FromRow> GroupShape<T, I> for Key<K> {
     type Acc = ();
     type Out = K;
     fn init(&self) {}
-    fn observe(&self, _acc: &mut (), _arena: &PlanArena, _row: &T) {}
+    fn observe(&self, _acc: &mut (), _arena: &PlanArena, _row: &T) -> Result<(), EvalError> { Ok(()) }
     fn finish(&self, _acc: (), key: &[Scalar]) -> K {
         K::from_row(&mut key.iter().cloned())
     }
@@ -359,8 +365,9 @@ impl<T: Queryable, I> GroupShape<T, I> for Count {
     fn init(&self) -> u64 {
         0
     }
-    fn observe(&self, acc: &mut u64, _arena: &PlanArena, _row: &T) {
+    fn observe(&self, acc: &mut u64, _arena: &PlanArena, _row: &T) -> Result<(), EvalError> {
         *acc += 1;
+        Ok(())
     }
     fn finish(&self, acc: u64, _key: &[Scalar]) -> u64 {
         acc
@@ -372,14 +379,26 @@ pub struct Sum<V> {
     expr: ExprId,
     _value: PhantomData<fn() -> V>,
 }
+trait ObserveValue<A> {
+    fn observe_value(&self, acc: &mut A, v: Scalar) -> Result<(), EvalError>;
+}
+
+impl<V: SumTotal> ObserveValue<V> for Sum<V> {
+    #[inline]
+    fn observe_value(&self, acc: &mut V, value: Scalar) -> Result<(), EvalError> {
+        *acc = acc.add(&value).ok_or(EvalError::ArithmeticOverflow)?;
+        Ok(())
+    }
+}
+
 impl<T: Queryable, I, V: SumTotal> GroupShape<T, I> for Sum<V> {
     type Acc = V;
     type Out = V;
     fn init(&self) -> V {
         V::ZERO
     }
-    fn observe(&self, acc: &mut V, arena: &PlanArena, row: &T) {
-        *acc = acc.add(&value(arena, self.expr, row)).ok_or(EvalError::ArithmeticOverflow).expect("in-memory query succeeded");
+    fn observe(&self, acc: &mut V, arena: &PlanArena, row: &T) -> Result<(), EvalError> {
+        self.observe_value(acc, value(arena, self.expr, row)?)
     }
     fn finish(&self, acc: V, _key: &[Scalar]) -> V {
         acc
@@ -397,15 +416,11 @@ pub struct Mean {
     running: f64,
     count: u64,
 }
-impl<T: Queryable, I> GroupShape<T, I> for Avg {
-    type Acc = Mean;
-    type Out = Option<f64>;
-    fn init(&self) -> Mean {
-        Mean { sum: 0.0, running: 0.0, count: 0 }
-    }
-    fn observe(&self, acc: &mut Mean, arena: &PlanArena, row: &T) {
-        let v = match value(arena, self.expr, row) {
-            Scalar::Null => return,
+impl ObserveValue<Mean> for Avg {
+    #[inline]
+    fn observe_value(&self, acc: &mut Mean, v: Scalar) -> Result<(), EvalError> {
+        let v = match v {
+            Scalar::Null => return Ok(()),
             Scalar::I64(v) => v as f64,
             Scalar::U64(v) => v as f64,
             Scalar::F64(v) => v.0,
@@ -415,6 +430,17 @@ impl<T: Queryable, I> GroupShape<T, I> for Avg {
         acc.sum += v;
         let n = acc.count as f64;
         acc.running += v / n - acc.running / n;
+        Ok(())
+    }
+}
+impl<T: Queryable, I> GroupShape<T, I> for Avg {
+    type Acc = Mean;
+    type Out = Option<f64>;
+    fn init(&self) -> Mean {
+        Mean { sum: 0.0, running: 0.0, count: 0 }
+    }
+    fn observe(&self, acc: &mut Mean, arena: &PlanArena, row: &T) -> Result<(), EvalError> {
+        self.observe_value(acc, value(arena, self.expr, row)?)
     }
     fn finish(&self, acc: Mean, _key: &[Scalar]) -> Option<f64> {
         (acc.count > 0).then(|| {
@@ -430,16 +456,11 @@ pub struct Extreme<V> {
     largest: bool,
     _value: PhantomData<fn() -> V>,
 }
-impl<T: Queryable, I, V: ColumnType> GroupShape<T, I> for Extreme<V> {
-    type Acc = Option<Scalar>;
-    type Out = Option<V>;
-    fn init(&self) -> Option<Scalar> {
-        None
-    }
-    fn observe(&self, acc: &mut Option<Scalar>, arena: &PlanArena, row: &T) {
-        let v = value(arena, self.expr, row);
+impl<V> ObserveValue<Option<Scalar>> for Extreme<V> {
+    #[inline]
+    fn observe_value(&self, acc: &mut Option<Scalar>, v: Scalar) -> Result<(), EvalError> {
         if v == Scalar::Null {
-            return;
+            return Ok(());
         }
         let replace = match acc {
             None => true,
@@ -454,6 +475,17 @@ impl<T: Queryable, I, V: ColumnType> GroupShape<T, I> for Extreme<V> {
         if replace {
             *acc = Some(v);
         }
+        Ok(())
+    }
+}
+impl<T: Queryable, I, V: ColumnType> GroupShape<T, I> for Extreme<V> {
+    type Acc = Option<Scalar>;
+    type Out = Option<V>;
+    fn init(&self) -> Option<Scalar> {
+        None
+    }
+    fn observe(&self, acc: &mut Option<Scalar>, arena: &PlanArena, row: &T) -> Result<(), EvalError> {
+        self.observe_value(acc, value(arena, self.expr, row)?)
     }
     fn finish(&self, acc: Option<Scalar>, _key: &[Scalar]) -> Option<V> {
         acc.map(V::from_scalar)
@@ -468,7 +500,7 @@ impl<T: Queryable, I> GroupShape<T, I> for Rows<I> {
     fn init(&self) -> Vec<I> {
         Vec::new()
     }
-    fn observe(&self, _acc: &mut Vec<I>, _arena: &PlanArena, _row: &T) {}
+    fn observe(&self, _acc: &mut Vec<I>, _arena: &PlanArena, _row: &T) -> Result<(), EvalError> { Ok(()) }
     fn keep(&self, acc: &mut Vec<I>, item: &mut Option<I>) {
         acc.push(item.take().expect("`g.rows()` may appear once in a group projection"));
     }
@@ -485,8 +517,9 @@ macro_rules! tuple_group_shape {
             fn init(&self) -> Self::Acc {
                 ($(self.$i.init(),)+)
             }
-            fn observe(&self, acc: &mut Self::Acc, arena: &PlanArena, row: &T) {
-                $(self.$i.observe(&mut acc.$i, arena, row);)+
+            fn observe(&self, acc: &mut Self::Acc, arena: &PlanArena, row: &T) -> Result<(), EvalError> {
+                $(self.$i.observe(&mut acc.$i, arena, row)?;)+
+                Ok(())
             }
             fn keep(&self, acc: &mut Self::Acc, item: &mut Option<I>) {
                 $(self.$i.keep(&mut acc.$i, item);)+
@@ -502,6 +535,185 @@ tuple_group_shape!(A.0, B.1, C.2);
 tuple_group_shape!(A.0, B.1, C.2, D.3);
 tuple_group_shape!(A.0, B.1, C.2, D.3, E.4);
 tuple_group_shape!(A.0, B.1, C.2, D.3, E.4, F.5);
+
+impl<S: MemSource, K: FromRow> crate::collections::DefaultVec for Grouped<S, K> {
+    type Item = (K, Vec<S::Item>);
+    fn materialize(self) -> Vec<Self::Item> { self.into() }
+}
+impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> crate::collections::DefaultVec for Aggregated<S, Sh> {
+    type Item = Sh::Out;
+    fn materialize(self) -> Vec<Self::Item> { self.run() }
+}
+
+/// A grouped projection is a deferred source for the next stage.
+impl<S, Sh> LinqSource for Aggregated<S, Sh>
+where S: MemSource, Sh: GroupShape<S::Entity, S::Item>, Sh::Out: Queryable {
+    type Entity = Sh::Out;
+}
+impl<S, Sh> MemSource for Aggregated<S, Sh>
+where S: MemSource, Sh: GroupShape<S::Entity, S::Item>, Sh::Out: Queryable {
+    type Item = Sh::Out;
+    const ORDER: OrderState = S::ORDER;
+    fn into_items(self) -> Vec<Self::Item> { self.run() }
+    fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> { self.try_to_vec() }
+}
+
+/// A source capable of producing a checked total for a captured numeric expression.
+pub trait SumSource: LinqSource {
+    type Error;
+    /// Fold the numeric expression over the ordered rows of this plan. Nulls contribute
+    /// nothing, empty input yields zero and an overflowing addition fails immediately.
+    fn run_sum<V: SumTotal>(self, plan: LogicalPlan<Self::Entity>, expr: ExprId) -> Result<V, Self::Error>;
+
+    /// A direct source field can be read without constructing a selector expression.
+    #[doc(hidden)]
+    fn run_field_sum<V: SumTotal>(self, mut plan: LogicalPlan<Self::Entity>, field: FieldId) -> Result<V, Self::Error> {
+        let expr = plan.field_expr(field);
+        self.run_sum(plan, expr)
+    }
+}
+
+/// The widened accumulator type for a numeric column or an optional numeric column.
+pub type TotalOf<C> = <<C as Measure>::Base as Summable>::Total;
+
+/// Whole-query aggregate requests.
+pub trait Aggregates: SumSource {
+    fn sum<P, F>(self, f: F) -> Result<TotalOf<P::Out>, Self::Error>
+    where
+        P: IntoSelect<Self::Entity>, P::Out: Measure,
+        <P::Out as Measure>::Base: Summable,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        Query::<Self, Self::Entity>::start(self, Plan::new()).sum(f)
+    }
+    fn avg<P, F>(self, f: F) -> Result<Option<f64>, EvalError>
+    where
+        Self: MemSource,
+        P: IntoSelect<Self::Entity>, P::Out: Measure,
+        <P::Out as Measure>::Base: Summable,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        Query::<Self, Self::Entity>::start(self, Plan::new()).avg(f)
+    }
+    fn min<P, F>(self, f: F) -> Result<Option<<P::Out as Measure>::Base>, EvalError>
+    where
+        Self: MemSource,
+        P: IntoSelect<Self::Entity>, P::Out: Measure,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        Query::<Self, Self::Entity>::start(self, Plan::new()).min(f)
+    }
+    fn max<P, F>(self, f: F) -> Result<Option<<P::Out as Measure>::Base>, EvalError>
+    where
+        Self: MemSource,
+        P: IntoSelect<Self::Entity>, P::Out: Measure,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        Query::<Self, Self::Entity>::start(self, Plan::new()).max(f)
+    }
+}
+impl<S: SumSource> Aggregates for S {}
+
+impl<S: SumSource, O: Queryable, M> Query<S, O, (), M> {
+    pub fn sum<P, F>(self, f: F) -> Result<TotalOf<P::Out>, S::Error>
+    where P: IntoSelect<O>, P::Out: Measure, <P::Out as Measure>::Base: Summable, F: Fn(&O::Proxy) -> P {
+        let (source, mut plan) = self.into_parts();
+        match plan.measure(f) {
+            MeasureExpr::SourceField(field) => source.run_field_sum(plan.logical, field),
+            MeasureExpr::Expression(expr) => source.run_sum(plan.logical, expr),
+        }
+    }
+}
+
+impl<S: MemSource> SumSource for S {
+    type Error = EvalError;
+    fn run_sum<V: SumTotal>(self, plan: LogicalPlan<S::Entity>, expr: ExprId) -> Result<V, EvalError> {
+        fold_rows(self, &plan, expr, Sum { expr, _value: PhantomData })
+    }
+
+    fn run_field_sum<V: SumTotal>(self, plan: LogicalPlan<S::Entity>, field: FieldId) -> Result<V, EvalError> {
+        let (source, selection) = prepare(self, &plan)?;
+        let mut total = V::ZERO;
+        S::Entity::visit_column(field, FoldColumn { source, selection, observe: |value: Scalar| {
+            total = total.add(&value).ok_or(EvalError::ArithmeticOverflow)?;
+            Ok(())
+        } })?;
+        Ok(total)
+    }
+}
+
+// Resolve a selector outside the batch loop. A direct read can inline into the consumer,
+// independently of the predicate that produced the selection mask.
+struct FoldColumn<'a, S: MemSource, F> {
+    source: S,
+    selection: Selection<'a, S::Entity>,
+    observe: F,
+}
+
+impl<S: MemSource, F: FnMut(Scalar) -> Result<(), EvalError>> FoldColumn<'_, S, F> {
+    fn run(mut self, read: impl Fn(&S::Entity) -> Result<Scalar, EvalError>) -> Result<(), EvalError> {
+        self.selection.blocks(self.source, |rows, mask| {
+            rows.visit(mask, |row| (self.observe)(read(row)?))?;
+            Ok(true)
+        })
+    }
+}
+
+impl<S: MemSource, F: FnMut(Scalar) -> Result<(), EvalError>> ColumnVisitor<S::Entity> for FoldColumn<'_, S, F> {
+    type Out = Result<(), EvalError>;
+    fn column<C: ColumnType>(self, read: impl Fn(&S::Entity) -> &C) -> Self::Out {
+        self.run(|row| read(row).to_scalar().finite())
+    }
+    fn indirect(self, field: crate::ir::FieldId) -> Self::Out {
+        self.run(|row| row.field_scalar(field).finite())
+    }
+}
+
+fn fold_rows<S, Sh>(source: S, plan: &LogicalPlan<S::Entity>, expr: ExprId, shape: Sh) -> Result<Sh::Out, EvalError>
+where S: MemSource, Sh: GroupShape<S::Entity, S::Item> + ObserveValue<Sh::Acc> {
+    let mut acc = shape.init();
+    let (source, selection) = prepare(source, plan)?;
+    let consumer = FoldColumn { source, selection, observe: |v| shape.observe_value(&mut acc, v) };
+    match plan.arena().node(expr) {
+        ExprNode::Field(field) => S::Entity::visit_column(*field, consumer)?,
+        _ => consumer.run(|row| value(plan.arena(), expr, row))?,
+    }
+    Ok(shape.finish(acc, &[]))
+}
+
+impl<S: MemSource, O: Queryable, M> Query<S, O, (), M> {
+    fn fold_measure<P, F, Sh>(self, f: F, shape: impl FnOnce(ExprId) -> Sh) -> Result<Sh::Out, EvalError>
+    where P: IntoSelect<O>, P::Out: Measure, F: Fn(&O::Proxy) -> P, Sh: GroupShape<S::Entity, S::Item> + ObserveValue<Sh::Acc> {
+        let (source, mut plan) = self.into_parts();
+        let expr = match plan.measure(f) {
+            MeasureExpr::SourceField(field) => plan.logical.field_expr(field),
+            MeasureExpr::Expression(expr) => expr,
+        };
+        fold_rows(source, &plan, expr, shape(expr))
+    }
+    pub fn avg<P, F>(self, f: F) -> Result<Option<f64>, EvalError>
+    where
+        P: IntoSelect<O>, P::Out: Measure,
+        <P::Out as Measure>::Base: Summable,
+        F: Fn(&<O as Queryable>::Proxy) -> P,
+    {
+        self.fold_measure(f, |expr| Avg { expr })
+    }
+    pub fn min<P, F>(self, f: F) -> Result<Option<<P::Out as Measure>::Base>, EvalError>
+    where
+        P: IntoSelect<O>, P::Out: Measure,
+        F: Fn(&<O as Queryable>::Proxy) -> P,
+    {
+        self.fold_measure(f, |expr| Extreme { expr, largest: false, _value: PhantomData })
+    }
+    pub fn max<P, F>(self, f: F) -> Result<Option<<P::Out as Measure>::Base>, EvalError>
+    where
+        P: IntoSelect<O>, P::Out: Measure,
+        F: Fn(&<O as Queryable>::Proxy) -> P,
+    {
+        self.fold_measure(f, |expr| Extreme { expr, largest: true, _value: PhantomData })
+    }
+}
 
 // ============================================================================
 // Destinations
@@ -679,6 +891,9 @@ impl<'a, T: Queryable> LinqSource for Members<'_, &'a T> {
 impl<'a, T: Queryable> MemSource for Members<'_, &'a T> {
     type Item = &'a T;
     const ORDER: OrderState = OrderState::TotalOrder;
+    fn as_rows(&self) -> Option<crate::collections::prepared::Rows<'_, T>> {
+        Some(crate::collections::prepared::Rows::Refs(self.0))
+    }
     fn into_items(self) -> Vec<&'a T> {
         self.0.to_vec()
     }

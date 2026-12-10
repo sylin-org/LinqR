@@ -110,7 +110,7 @@ fn main() -> anyhow::Result<()> {
     {
         let t = Instant::now();
         for _ in 0..CAPTURE_ITERS {
-            let q: Query<_, _, ()> = db_less().select(|p| {
+            let q: Query<_, _, (), _> = db_less().select(|p| {
                 (p.id, match p.tier { Tier::Clearance => p.price / 2, Tier::Vip if p.featured => p.price - 50, _ => p.price })
             });
             black_box(q.plan().stages().len());
@@ -118,7 +118,7 @@ fn main() -> anyhow::Result<()> {
         let concolic = t.elapsed();
         let t = Instant::now();
         for _ in 0..CAPTURE_ITERS {
-            let q: Query<_, _, ()> = db_less().select(q!(|p| {
+            let q: Query<_, _, (), _> = db_less().select(q!(|p| {
                 (p.id, match p.tier { Tier::Clearance => p.price / 2, Tier::Vip if p.featured => p.price - 50, _ => p.price })
             }));
             black_box(q.plan().stages().len());

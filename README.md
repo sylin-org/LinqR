@@ -13,6 +13,9 @@ issues no DDL. It reads sets and returns values.
 Status: `0.1.0`, the executable semantic foundation. The API is unstable and the crates are not
 published; depend on them by path or git.
 
+Look up a query in the [operator cheat sheet](docs/QUICKSHEET.md), follow the
+[worked scenarios](docs/SCENARIOS.md), or use the [database adapter manual](docs/ADAPTERS.md) to integrate an engine.
+
 ## Core, storage and adapters
 
 The repository has three tiers, each depending only on the ones before it.
@@ -145,6 +148,41 @@ Every type sorts, groups and projects, and each is a column on its own or inside
 library has no portable form for them; `linqr` still depends on no date or UUID crate. `usize`,
 `isize`, `i128` and `u128` are not column types.
 
+## Starting with a vector
+
+A vector destination asks for matching rows now. In a function marked `#[linqr::queries]`,
+the local binding can say exactly that. This example runs as a doctest.
+
+```rust
+use linqr::prelude::*;
+
+#[derive(Queryable)]
+struct Ticket { open: bool, points: i64 }
+
+#[linqr::queries]
+fn open_points(tickets: &[Ticket]) -> Result<i64, EvalError> {
+    let open_tickets: Vec<_> = tickets.query(|t| t.open);
+    let points = open_tickets.sum(|t| t.points)?;
+    Ok(points)
+}
+
+let tickets = vec![Ticket { open: true, points: 5 }, Ticket { open: false, points: 9 }];
+assert_eq!(open_points(&tickets)?, 5);
+# Ok::<(), EvalError>(())
+```
+
+Here `Vec<_>` holds references into `tickets`. An explicit `Vec<Ticket>` copies matching
+rows. With `tickets.into_source()`, the result owns the matching tickets by move. A projection
+such as `.select(|t| t.points)` yields the computed values.
+
+The attribute recognizes local vector bindings for in-memory queries, including a previously
+bound query. Within that function, `let open = tickets.query(|t| t.open).into();` also asks
+for the default vector. Plain Rust expresses the same request with
+`let open = tickets.query(|t| t.open).to_vec();`. In both forms the vector can be queried again.
+When the only result you need is the total, `tickets.query(|t| t.open).sum(|t| t.points)?`
+filters and sums the vector in one pass. For a query you intend to refine later, bind the query and call its
+terminal at the point of use.
+
 ## Tour
 
 The program below is compiled and run by `cargo test --workspace` (it is the doctest of the
@@ -166,7 +204,7 @@ struct Audit { updated_at: i64, priority: Priority, reviewer: Option<String> }
 #[derive(Queryable)]
 struct Ticket { id: u64, tenant_id: u64, title: String, open: bool, points: i64, meta: Audit }
 
-// A named projection. The derive also generates `SummaryProj`, the literal queries build.
+// A named projection. Its fields can be used in a subsequent query.
 #[derive(Projection)]
 struct Summary { id: u64, priority: Priority, weight: i64 }
 
@@ -236,14 +274,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(tickets.query(|t| t.open).count(), 4);
     assert!(!tickets.query(|t| t.points > 100).exists());
 
-    // A query is an iterator; projections are built one item at a time.
-    let total: i64 = tickets.query(|t| t.open).select(|t| t.points).into_iter().sum();
+    // Ask for the total directly, or iterate matching rows in order.
+    let total = tickets.query(|t| t.open).sum(|t| t.points)?;
     assert_eq!(total, 29);
     let mut seen = Vec::new();
     for s in tickets
         .query(|t| t.tenant_id == 42 && t.open)
         .order_by(|t| t.id)
-        .select(|t| SummaryProj { id: t.id, priority: t.meta.priority, weight: t.points * 2 })
+        .select(q!(|t| Summary { id: t.id, priority: t.meta.priority, weight: t.points * 2 }))
     {
         seen.push(s);
     }
@@ -256,7 +294,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         by_id.query(|t| matches!(t.meta.priority, Priority::Critical)).order_by(|t| t.id).into();
     assert_eq!(ids(critical), [2, 5]);
 
-    // A detached plan is a value: `.apply(&plan)` runs it on any source.
+    // Bind the same detached plan to each source. The destination requests the rows.
     let backlog: Plan<Ticket> =
         Ticket::plan().query(|t| t.open).order_by(|t| ((t.meta.priority, SortDir::Desc), t.id)).take(3);
     let from_vec: Vec<&Ticket> = tickets.apply(&backlog).into();
@@ -366,10 +404,20 @@ let totals: BTreeMap<u64, (u64, i64)> = tickets
     .select(|g| (g.key, (g.count(), g.sum(|t| t.points))))
     .into();
 assert_eq!(totals, BTreeMap::from([(42, (3, 16))]));
+
+let busiest = tickets.group_by(|t| t.tenant_id)
+    .select(|g| (g.key, g.count()))
+    .order_by(|r| (r.1.desc(), r.0))
+    .first();
+assert_eq!(busiest, Some((42, 3)));
 ```
 
-Aggregates are `count`, `sum`, `min` and `max`; each takes an expression in either frontend.
-`sum` skips nulls and is 0 when there is nothing to add; `min` and `max` are `None`. Standard
+Group and whole-query measures accept either frontend. `sum` skips nulls and yields zero for
+empty or all-null inputs. `avg`, `min` and `max` yield `None` in those cases. Whole-query
+measures and grouped `.try_to_vec()` report evaluation errors, including sum overflow.
+For a source that also implements Rust's `Ord`, `Aggregates::min(&numbers, |n| *n)` and
+`Aggregates::max(&numbers, |n| *n)` disambiguate the source methods. On a query, use
+`.min(..)` or `.max(..)` directly. Standard
 containers work as destinations too: `HashMap<K, Vec<&T>>`, `BTreeMap<K, Vec<&T>>`,
 `Vec<(K, Vec<&T>)>`, or a `for` loop over the grouped query.
 
@@ -396,11 +444,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .order_by(|t| ((t.points, SortDir::Desc), t.id))
         .take(10)
         .await?;
+    let points = tenant.query(|t| t.open).sum(|t| t.points)?;
     let open = tenant.query(|t| t.open).count().await?;
-    println!("{} of {open} open tickets are urgent", urgent.len());
+    println!("{} of {open} open tickets are urgent, with {points} points across all open tickets", urgent.len());
     Ok(())
 }
 ```
+
+The synchronous `.sum(..)?` sends one aggregation command. The server applies the tenant scope,
+filters and windows and returns a scalar. Empty input and all-null inputs total zero. Signed
+integer sums check each running total in query order. Unsigned inputs can only increase the
+total, so one decimal accumulator and a final range check suffice. Floating-point sums and
+selectors with checked arithmetic use an ordered server-side fold to preserve rounding and
+the first arithmetic error. That fold buffers its input columns and is subject to MongoDB's
+aggregation memory limits.
+
+### Joined sums on Vec and MongoDB
+
+The same query works on a pair of vectors or MongoDB collections. Each relationship
+compares one non-null field on each input. Chaining adds a binding to the end of the
+closure's parameter list, up to four visible rows.
+
+```rust
+# use linqr::prelude::*;
+# #[derive(Queryable, PartialEq)]
+# enum Status { Paid, Pending }
+# #[derive(Queryable)]
+# struct Order { id: i64, status: Status }
+# #[derive(Queryable)]
+# struct OrderItem { order_id: i64, item_value: i64, item_count: i64 }
+# let orders = vec![Order { id: 1, status: Status::Paid }, Order { id: 2, status: Status::Pending }];
+# let items = vec![
+#     OrderItem { order_id: 1, item_value: 10, item_count: 2 },
+#     OrderItem { order_id: 1, item_value: 5, item_count: 3 },
+#     OrderItem { order_id: 2, item_value: 100, item_count: 1 },
+# ];
+let paid_total = orders
+    .query(|o| o.status == Status::Paid)
+    .join(items.on(|o, i| o.id == i.order_id))
+    .sum(|_, i| i.item_value * i.item_count)?;
+assert_eq!(paid_total, 35);
+# Ok::<(), linqr::EvalError>(())
+```
+
+For MongoDB, obtain both input handles from one database binding.
+
+```rust,ignore
+use linqr_mongodb::MongoDatabase;
+
+let db = MongoDatabase::connect(uri, "shop")?;
+let orders = db.collection::<Order>("orders");
+let items = db.collection::<OrderItem>("items");
+```
+
+Each match contributes to the sum, including duplicate items. A filtered or windowed
+right-hand query can be used through `.on`. On MongoDB, each collection's sealed scope
+applies before its user stages and before matching. The adapter sends one aggregation
+with `$lookup` and the checked sum. It accepts integer, text and symbolic Boolean
+equality keys, with source order defined by ascending `_id`. Vec joins preserve left
+encounter order, then right encounter order. MongoDB reports an unsupported operation
+for explicit sorts or arithmetic in filters within a joined pipeline.
+
+Join predicates use captureless ordinary closures. A joined query supports further joins,
+`.query`, and a checked `.sum` over a numeric expression. Its filter and sum closures can
+capture values. Ordinary closure capture allows up to 256 combined native Boolean and
+enum states. Use `#[linqr(val)]` to keep unused fields out of that count.
 
 ### What the tour shows
 
@@ -413,7 +521,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   once. Both produce the same plan. `q!(Entity => |p| ..)` builds a specification that can be
   stored and reused; `ProxyOf<Entity>` names the closure argument in a helper function's signature.
 - **Stable ordering.** `.order_by(a).order_by(b)` sorts by `b`, then `a`. There is no `.then_by()`.
-  Sort tuples hold up to three keys; a key is a column or `(column, SortDir)`.
+  Sort tuples hold up to three keys. `t.priority.desc()` orders an enum in descending declaration order.
+- **Optional filters.** `tickets.when_some(minimum, |t, min| t.points >= min)` adds the filter
+  when `minimum` holds a value. `None` leaves all rows eligible.
 - **Stages are ordered.** `take(2).query(f)` and `query(f).take(2)` are different queries, and
   every engine honors the difference.
 - **Sources.** `&[T]`, `&Vec<T>`, `&[T; N]`, `&VecDeque<T>`, `&HashSet<T>`, `&BTreeSet<T>`, the
@@ -428,12 +538,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Borrowing.** A query over a borrowed collection that has no projection can be collected as
   `Vec<&T>`, `VecDeque<&T>`, `Option<&T>`, `HashSet<&T>` or `BTreeSet<&T>` without cloning a row.
   Asking for owned rows copies each surviving row once, column by column (no `Clone` impl is
-  used); an owned source moves them.
-- **Plans are values.** `Entity::plan()` builds a detached `Plan<T>`; `.apply(&plan)` runs it on a
-  collection or a provider handle, or appends it to a query that already has stages.
+  used); an owned source moves them. Direct iteration and `.first()` return the same element
+  type as `.to_vec()`. A `Vec<&T>` remains a query source over `T`.
+- **Plans are values.** `Entity::plan()` builds a detached `Plan<T>`. Use `.apply(&plan)` to bind it
+  to a collection or provider handle, or to append its stages to an existing query.
 - **In-place filtering.** `retain_query` on `Vec`, `VecDeque` and `HashSet` keeps the rows a
   predicate accepts and returns the number removed.
-- **Projections.** One value, a tuple of up to six, or a `#[derive(Projection)]` struct.
+- **Projections.** A scalar, a tuple of up to six columns, or a `#[derive(Projection)]` struct
+  can feed another filter, sort or projection. Use `|n| *n >= 30` on numbers, `|r| r.1.desc()`
+  on pairs and `|r| r.points` on named rows. Write `q!(|t| Summary { .. })` for a named literal,
+  or use `SummaryProj { .. }` in an unadorned closure. Named projection fields are column
+  handles. Up to six directly declared boolean fields can also use native conditionals, as on entities.
 - **Scoping.** `db.scoped(|p| ..)` returns a handle whose filter runs ahead of stage 0.
 
 ### Differences between the frontends
@@ -442,10 +557,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | --- | --- | --- |
 | How it is captured | run once per branch combination of the entity's `bool`/enum fields, plus replays for data-dependent branches; sort keys and projections that turn out not to branch skip the decision diagram | rewritten at compile time, run once |
 | Control flow | any pure Rust | `&&` `||` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals, `let`, calls to helper functions |
+| Multiplying two `i64` columns | `\|r\| r.unit_price * r.quantity` | `q!(\|r\| r.unit_price * r.quantity)` |
 | Literal in one branch of a computed value | needs `.into()` (both branches must have one Rust type) | as written |
 | Closure body side effects | observed many times; a value that changes between runs panics | observed once; captured expressions are evaluated eagerly |
-| Enum values | `match` and `matches!` as written; `==` needs `PartialEq` on the enum; using one by value (sort key, projection) needs `Copy` | as written, no trait needed |
+| Enum values | `match` and `matches!` as written; `==` needs `PartialEq` on the enum; `.asc()` and `.desc()` borrow the enum, using it by value needs `Copy` | as written, no trait needed |
+| Joined bindings | Flat closures for `.join`, `.query` and `.sum` | Single-source closures, including filters on either input |
 | Entity size limit | at most 64 combinations of native `bool`/enum fields; mark cold flags `#[linqr(val)]` | none |
+
+Inside a `#[linqr::queries]` function, a source with an explicit type such as
+`tickets: &Vec<Ticket>` can use a direct field reader for `tickets.query(|t| t.open)`,
+`tickets.query(|t| t.points < limit)` and `.sum(|t| t.points)`. Each invocation binds
+the current `limit`. An opaque source or expression keeps the ordinary closure behavior.
+`q!` also recognizes these shapes when the source type is inferred.
+
+A predicate can compare fields on the same row. For example, two `i64` fields support
+`lines.query(|l| l.shipped >= l.ordered)`. A selector such as
+`.sum(|l| l.unit_price * l.quantity)` checks both the integer product and the
+running total. A joined selector can also combine fields from separate bindings.
+[Joined sums](#joined-sums-on-vec-and-mongodb)
 
 ## Verification
 
@@ -458,34 +587,27 @@ cargo test -p linqr-mongodb --test live -- --include-ignored      # fails withou
 
 The MongoDB tests that need a server look for one at `LINQR_TEST_MONGODB_URI`, then at
 `127.0.0.1:27017`. Without one they print `SKIPPED` and pass; the last command above fails
-instead. The results below were produced with a local `mongod` 9.0.2.
+instead. The live conformance matrix uses a standalone `mongod` 9.0.2.
 
-| What | Where | Result |
-| --- | --- | --- |
-| Capture, canonical form, replay drift trap, amplification ceilings | `core/linqr/tests/capture.rs` | 5 pass |
-| Compile-fail probes with recorded diagnostics | `core/linqr/tests/ui`, `adapters/linqr-sqlite/tests/ui` | 11 + 1 probes |
-| Conformance kit self-check | `storage/linqr-conformance/tests/kit.rs` | 2 pass |
-| SQLite: scoping, cache isolation, domain guards, certification | `adapters/linqr-sqlite/tests/provider.rs` | 5 pass |
-| Collections: sources, destinations, clone counts, plan reuse, node types, bare entities | `core/linqr/tests/collections.rs` | 10 pass |
-| Grouping: order, navigation, destinations, keys, aggregates, both frontends | `core/linqr/tests/grouping.rs` | 10 pass |
-| Column types: widths, char, bytes, floats, instants, days, UUIDs, in both frontends and in groups | `core/linqr/tests/types.rs` | 8 pass |
-| Documents: certification | `adapters/linqr-jsondoc/tests/conformance.rs` | 1 pass |
-| MongoDB: emitted pipelines, value-free cache, bind-time guards | `adapters/linqr-mongodb/tests/compiler.rs` | 12 pass, no server needed |
-| MongoDB: certification, scoping, raw server behaviours, arithmetic limits | `adapters/linqr-mongodb/tests/live.rs` | 5 pass against `mongod` 9.0.2 |
-| Cross-provider behavior, including entities with no derive but `Queryable` | `integration/tests` | 28 pass |
-| Property equivalence across engines, two entities | `integration/tests/algebra.rs` | 20,000 cases each pass |
+| Coverage | Tests |
+| --- | --- |
+| Capture, canonical form, replay drift and compile diagnostics | `core/linqr/tests/capture.rs`, `core/linqr/tests/ui` |
+| Collection sources, destinations, plan reuse, projections and checked arithmetic | `core/linqr/tests/collections.rs`, `core/linqr/tests/vec_api.rs` |
+| Flat join bindings, stable fan-out, self-joins and checked sum | `core/linqr/tests/join_api.rs` |
+| Grouping and column types in both frontends | `core/linqr/tests/grouping.rs`, `core/linqr/tests/types.rs` |
+| Conformance and refusal behavior | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
+| MongoDB pipelines and live execution, including tenant filters and joined sums | `adapters/linqr-mongodb/tests/compiler.rs`, `adapters/linqr-mongodb/tests/live.rs` |
+| Cross-provider parity and generated query algebra | `integration/tests` |
 
-The property tests build every generated pipeline with both frontends and require one answer from
-six executions: the stage-by-stage reference evaluator (closure plan and `q!` plan), the fused
-template evaluator, SQLite (both plans) and the document provider (both plans), plus count and
-existence on both providers. When a MongoDB server is reachable it is a further oracle: both
-plans, count and existence. For the nested entity every sort ends in the unique key, so results
-are compared as exact sequences.
+The algebra tests compare the stage-by-stage evaluator, fused template evaluator, SQLite
+and the document provider over generated single-source queries. A reachable MongoDB
+server provides an additional oracle. A separate property compares Vec joins to a
+native Rust nested loop with the same filtering, windows, multiplicity and checked arithmetic.
 
 ### Conformance matrix
 
-`certify` runs the suite against an adapter, then against five deliberately broken ones wrapped
-around it, and requires each to be caught. A refusal is an honest outcome whatever its reason;
+`certify` runs the suite against an adapter, then wraps it in four deliberately broken drivers
+and checks that the suite catches their changes to verified capabilities. A refusal is an honest outcome whatever its reason;
 the kit looks only at whether an adapter refused, failed or answered, never at why.
 
 | Capability | Mandatory | `linqr-sqlite` | `linqr-jsondoc` | `linqr-mongodb` (live) |
@@ -496,6 +618,7 @@ the kit looks only at whether an adapter refused, failed or answered, never at w
 | `WindowTakeOffset` | yes | verified | verified | verified |
 | `WindowedCount` | yes | verified | verified | verified |
 | `WindowedExists` | yes | verified | verified | verified |
+| `CheckedSum` |  | unsupported | unsupported | verified |
 | `MultiBlockStageBarrier` |  | verified | verified | verified |
 | `Utf8ByteLen` |  | verified | verified | verified |
 | `UnicodeCharCount` |  | verified | verified | verified |
@@ -538,15 +661,65 @@ full table. Times are per call and are the spread of three runs; expect about 20
 | SQLite, in memory | 18–27 µs | 13–19 µs |
 | Document provider | 34–54 µs | 32–47 µs |
 
-MongoDB is not in the benchmark: a round trip to a server dominates everything above.
+The `frontends` benchmark runs locally. Each fresh query captures its expression, lowers its
+plan and binds its parameters. Storage adapters reuse compiled artifacts by plan shape.
 
-Capture is microseconds either way. Compiled artifacts are cached by plan shape, so a repeated
-query pays for capture, lowering and execution only.
+### The open-tickets benchmark
+
+The in-memory executor reads up to 64 tickets at a time. Boolean and integer predicates mark
+matching rows in a bit mask. Count uses the number of set bits. Sum visits those rows in order
+and checks each addition before advancing to the next block. The same selection handles `or`,
+`not`, additional filters, skip and take. A sort buffers its input and starts a new stream.
+For first-match requests on a vector or slice, a leading boolean field or integer comparison
+can seek directly to its first candidate. The remaining stages decide whether that row
+qualifies. Aggregates consume masks from the same executor. Both closure syntaxes share it.
+
+#### Saved plans and typed expressions on Vec
+
+These searches use `tickets.query(|t| t.points < limit).exists()`. The sum uses
+`tickets.query(|t| t.open).sum(|t| t.points)?`. Each input has 100,000 tickets.
+The saved case constructs a detached filter once and applies it to the current vector on
+every call. The `#[queries]` case keeps the ordinary closure syntax in a function whose
+argument is `tickets: &Vec<Ticket>`.
+
+| Query path | First ticket matches (ns) | No match (µs) | Checked open-ticket sum (µs) |
+| --- | ---: | ---: | ---: |
+| LinqR ordinary closure | 886.4 | 18.67 | 117.87 |
+| LinqR `q!` | 61.5 | 17.96 | 116.50 |
+| LinqR `#[queries]` | 58.1 | 17.78 | 117.01 |
+| LinqR saved filter | 35.7 | 17.55 | 118.00 |
+| Native Rust iterator | 0.6 | 29.54 | 40.25 |
+| .NET `Where().Any()` / `Where().Sum()` | 60.5 | 37.25 | 427.85 |
+| .NET direct `Any(predicate)` | 29.8 | 38.21 | — |
+| .NET saved `Where` | 41.8 | 38.15 | 626.96 |
+| C# checked `foreach` | — | — | 86.11 |
+
+Each sum returns 412,899. Each timing is the median of three release processes on
+logical CPU 2 of a Windows i7-12700KF, using rustc 1.98.1 and .NET 10.0.12.
+Each operation warms up for one second and reports the median of seven timed batches.
+
+```sh
+cargo bench --locked -p linqr-integration --bench open_tickets -- --plan-reuse
+dotnet run --file integration/benches/OpenTickets.cs -c Release -- --plan-reuse
+```
+
+Use `-- --hit-positions` for the search by match position, or `-- --query-setup` with
+Cargo to measure capture on its own.
+
+On local MongoDB 9.0.2 the checked LinqR sum took 226–287 ms for 100,000 tickets. The identical
+prebound pipeline through the Rust driver took 233–263 ms. A simple native `$match` and `$group` with
+`$sum` took 43–47 ms on these in-range values. That accumulator promotes an overflowing signed
+integer to double. LinqR detects the first overflowing addition in query order. The checked
+pipeline examined 100,000 documents and zero index keys, with one total returned to the caller.
+
+To reproduce, run `cargo bench --locked -p linqr-integration --bench open_tickets` and
+`dotnet run --file integration/benches/OpenTickets.cs -c Release`. Append `-- --mongo` to
+the Cargo command to measure the server pipelines against a running local MongoDB.
 
 ## Errors
 
-A query over a collection can fail only as the query itself fails: `EvalError` (integer
-overflow, division by zero, a non-finite float).
+A collection query reports evaluation errors through `EvalError`, including integer
+overflow, division by zero, a non-finite float, or an unsupported join predicate.
 
 Every adapter returns the same type, `linqr_storage::StorageError`. It says what kind of failure
 happened, and carries the adapter's own reason inside as its source, the way an inner exception
@@ -574,20 +747,20 @@ chain.
 
 ## Limits
 
-- Column types not yet supported: `std::time::Duration`, decimals, list fields (`Vec<T>` other
+- Unsupported column types include `std::time::Duration`, decimals, list fields (`Vec<T>` other
   than `Vec<u8>`), and the types of the `chrono`, `time` and `uuid` crates. A value read from an
   engine that is out of range for its Rust type (300 in an `i8` column) is a panic, not an error.
-- The property tests do not generate the newer column types; they are covered by the conformance
-  kit and by `core/linqr/tests/types.rs`.
+- The conformance kit and `core/linqr/tests/types.rs` cover floats, instants, dates and UUIDs.
 - No arithmetic on floats or on integers other than `i64`; no `<` on `String`, `char` or bytes.
-- Grouping runs on in-memory sources only. Adapter handles have no `group_by`, a grouped
-  query is not part of `Plan`, and no stage can follow a group projection. There is no join.
+- Grouping, `avg`, `min` and `max` run in memory. A group projection with a queryable output
+  supports further stages. MongoDB also executes whole-query `sum` on the server.
 - Providers: standard collections, SQLite (in-memory databases in the tests), an in-process JSON
   document engine, and MongoDB (one standalone `mongod` 9.0.2 in the tests).
-- The MongoDB handles block the calling thread for each round trip, and the server does not
-  report 64-bit integer overflow; see the [roadmap](docs/ROADMAP.md).
-- One table or collection per entity. No joins, grouping or aggregates other than count and
-  existence.
+- MongoDB handles block the calling thread for each round trip. MongoDB checks integer
+  overflow in sum pipelines. Ordinary MongoDB filter and projection pipelines use the
+  engine's arithmetic behavior.
+- Each provider supports single-source count and existence. MongoDB also supports checked
+  sums over one source or a chain of inner joins.
 - One level of nested value struct; no `Option<Nested>`, nested collections or nested keys.
 - Enums are stored as their variant name; ordering them in SQL uses a `CASE` rank expression.
 - Document field names are the Rust field names; there is no rename option. The document and

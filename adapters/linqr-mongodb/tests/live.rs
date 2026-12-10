@@ -27,6 +27,9 @@ impl ConformanceTarget for MongoTarget {
     fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
         Scratch::seeded(self.0, seed)?.0.exec_rows(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
+    fn execute_sum<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Scalar, StorageError> {
+        Scratch::seeded(self.0, seed)?.0.exec_sum(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+    }
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
         Scratch::seeded(self.0, seed)?.0.exec_count(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
@@ -309,4 +312,189 @@ fn arithmetic_at_the_limits_is_an_error_or_a_recorded_gap() {
     // Inside a predicate it is not detected. The reference evaluator reports an error here.
     let undetected: Result<Vec<Product>, StorageError> = block_on(c.query(|p| p.price + i64::MAX > 0));
     assert_eq!(undetected.map(|rows| rows.len()).ok(), Some(6), "known gap: see docs/ROADMAP.md");
+}
+
+#[test]
+fn compact_filters_bind_current_values_and_preserve_scope_on_saved_sums() -> Result<(), StorageError> {
+    let Some(db) = database() else { return Ok(()) };
+    #[derive(Queryable)]
+    struct Ticket { tenant: u64, score: i64, points: i64 }
+    let scratch = Scratch::seeded(db, &[
+        Ticket { tenant: 1, score: 1, points: 4 },
+        Ticket { tenant: 1, score: 5, points: 7 },
+        Ticket { tenant: 1, score: 9, points: -2 },
+        Ticket { tenant: 2, score: 15, points: 1000 },
+    ])?;
+    let all = &scratch.0;
+    let tenant = all.scoped(q!(|t| t.tenant == 1u64));
+    let plan = |floor: i64| Ticket::plan().query(q!(|t| t.score >= floor));
+    let saved = plan(6);
+    let checked = |floor: i64| tenant.query(q!(|t| t.score >= floor)).sum(q!(|t| t.points));
+    let native = |floor: i64| {
+        all.collection().aggregate([
+            doc! { "$match": { "tenant": 1i64, "score": { "$gte": floor } } },
+            doc! { "$group": { "_id": null, "total": { "$sum": "$points" } } },
+        ]).run().unwrap().next().transpose().unwrap().map_or(0, |d| d.get_i64("total").unwrap())
+    };
+    // At 10 the only match belongs to the other tenant.
+    for (floor, scoped_total, all_total) in [(6, -2, 998), (1, 9, 1009), (10, 0, 1000), (6, -2, 998)] {
+        let filter = plan(floor);
+        assert_eq!(native(floor), scoped_total);
+        assert_eq!(checked(floor)?, scoped_total);
+        assert_eq!(tenant.apply(&filter).sum(q!(|t| t.points))?, scoped_total);
+        assert_eq!(all.apply(&filter).sum(q!(|t| t.points))?, all_total);
+        assert_eq!(block_on(tenant.apply(&filter).exists())?, floor < 10);
+    }
+    assert_eq!(tenant.apply(&saved).sum(q!(|t| t.points))?, -2);
+    all.insert_ordered(&[Ticket { tenant: 1, score: 7, points: 12 }])?;
+    assert_eq!(native(6), 10);
+    assert_eq!(checked(6)?, 10);
+    assert_eq!(tenant.apply(&saved).sum(q!(|t| t.points))?, 10);
+    assert_eq!(all.apply(&saved).sum(q!(|t| t.points))?, 1010);
+    Ok(())
+}
+
+#[test]
+fn checked_sums_match_vec_including_intermediate_errors() -> Result<(), StorageError> {
+    let Some(db) = database() else { return Ok(()) };
+    #[derive(Queryable)]
+    struct Ticket { open: bool, points: Option<i64>, tenant: u64 }
+    let tickets = vec![
+        Ticket { open: true, points: Some(5), tenant: 1 },
+        Ticket { open: false, points: Some(30), tenant: 1 },
+        Ticket { open: true, points: None, tenant: 1 },
+        Ticket { open: true, points: Some(-2), tenant: 1 },
+        Ticket { open: true, points: Some(20), tenant: 2 },
+    ];
+    let scratch = Scratch::seeded(db, &tickets)?;
+    let c = &scratch.0;
+    assert_eq!(c.query(|t| t.open).sum(|t| t.points)?, tickets.query(|t| t.open).sum(|t| t.points)?);
+    assert_eq!(c.scoped(|t| t.tenant == 1).query(q!(|t| t.open)).sum(q!(|t| t.points))?, 3);
+    assert_eq!(c.query(|t| t.points == None).sum(|t| t.points)?, 0);
+    assert_eq!(c.take(0).sum(|t| t.points)?, 0);
+    c.collection().update_one(doc! { "_id": 2 }, doc! { "$unset": { "points": "" } }).run().unwrap();
+    assert_eq!(c.query(|t| t.open).sum(|t| t.points)?, 23);
+    let absent: Option<i64> = None;
+    assert_eq!(c.sum(q!(|t| if t.open { absent } else { absent }))?, 0);
+    let sorted = Ticket::plan().order_by(|t| t.points.desc()).skip(1).take(2).select(|t| t.points);
+    assert_eq!(c.apply(&sorted).sum(|p| *p)?, tickets.apply(&sorted).sum(|p| *p)?);
+
+    // Reuse the compiled query shape while the tenant parameter and persisted data change.
+    let for_tenant = |tenant| c.query(|t| t.open && t.tenant == tenant).sum(|t| t.points);
+    assert_eq!(for_tenant(1)?, 3);
+    assert_eq!(for_tenant(2)?, 20);
+    c.collection().update_one(doc! { "_id": 0 }, doc! { "$set": { "points": 7i64 } }).run().unwrap();
+    assert_eq!(for_tenant(1)?, 5);
+
+    let ints = vec![i64::MAX, 1, -1];
+    let signed = Scratch::seeded(db, &ints)?;
+    assert!(matches!(signed.0.sum(|v| *v), Err(StorageError::Eval(EvalError::ArithmeticOverflow))));
+    assert_eq!(signed.0.order_by(|v| *v).sum(|v| *v)?, i64::MAX);
+    assert_eq!(signed.0.take(1).sum(q!(|v| *v / 3))?, i64::MAX / 3);
+    assert!(matches!(signed.0.sum(q!(|v| (*v + 1) - 1)), Err(StorageError::Eval(EvalError::ArithmeticOverflow))));
+    assert!(matches!(signed.0.sum(q!(|v| *v / 0)), Err(StorageError::Eval(EvalError::DivisionByZero))));
+
+    // The expression and the accumulator fail in input order. A later zero divisor
+    // cannot mask an earlier overflowing sum. A short-circuited divisor is never read.
+    let mixed = Scratch::seeded(db, &[i64::MAX, 1, 0])?;
+    assert!(matches!(mixed.0.sum(q!(|n| if *n == 0 { 1 / *n } else { *n })),
+        Err(StorageError::Eval(EvalError::ArithmeticOverflow))));
+    assert_eq!(mixed.0.query(q!(|n| *n == 0 || 1 / *n >= 0))
+        .sum(q!(|n| if *n == 0 { 0i64 } else { 1i64 }))?, 2);
+    assert!(matches!(mixed.0.query(q!(|n| 1 / *n >= 0)).sum(|n| *n),
+        Err(StorageError::Eval(EvalError::DivisionByZero))));
+
+    let unsigned = Scratch::seeded(db, &[i64::MAX as u64, i64::MAX as u64, 1, 1])?;
+    assert_eq!(unsigned.0.take(3).sum(|v| *v)?, u64::MAX);
+    assert!(matches!(unsigned.0.sum(|v| *v), Err(StorageError::Eval(EvalError::ArithmeticOverflow))));
+
+    let floats = vec![1.0e16, 1.0, -1.0e16, f64::MAX, f64::MAX];
+    let fp = Scratch::seeded(db, &floats)?;
+    assert_eq!(fp.0.take(3).sum(|v| *v)?, floats.take(3).sum(|v| *v)?);
+    assert!(matches!(fp.0.sum(|v| *v), Err(StorageError::Eval(EvalError::ArithmeticOverflow))));
+    Ok(())
+}
+
+#[test]
+fn paid_order_sum_and_chaining_execute_on_mongodb() -> Result<(), StorageError> {
+    let Some(db) = database() else { return Ok(()) };
+    let binding = MongoDatabase::new(db.clone());
+    #[derive(Queryable, PartialEq)]
+    enum Status { Paid, Pending }
+    #[derive(Queryable)]
+    struct Order { id: i64, tenant: i64, status: Status }
+    #[derive(Queryable)]
+    struct Item { order_id: i64, tenant: i64, item_value: i64, item_count: i64 }
+    #[derive(Queryable)]
+    struct Product { id: i64 }
+
+    let order_rows = vec![
+        Order { id: 1, tenant: 2, status: Status::Paid },
+        Order { id: 1, tenant: 1, status: Status::Paid },
+        Order { id: 2, tenant: 1, status: Status::Pending },
+        Order { id: 3, tenant: 1, status: Status::Paid },
+    ];
+    let item_rows = vec![
+        Item { order_id: 1, tenant: 2, item_value: i64::MAX, item_count: 2 },
+        Item { order_id: 1, tenant: 1, item_value: 10, item_count: 2 },
+        Item { order_id: 1, tenant: 1, item_value: 5, item_count: 3 },
+        Item { order_id: 2, tenant: 1, item_value: 100, item_count: 1 },
+        Item { order_id: 99, tenant: 1, item_value: 50, item_count: 1 },
+    ];
+    let left = Scratch::seeded(db, &order_rows)?;
+    let right = Scratch::seeded(db, &item_rows)?;
+    let product = Scratch::seeded(db, &[Product { id: 10 }, Product { id: 5 }])?;
+    let orders: MongoCollection<Order> = binding.collection(left.0.collection().name());
+    let items: MongoCollection<Item> = binding.collection(right.0.collection().name());
+    let products: MongoCollection<Product> = binding.collection(product.0.collection().name());
+    let visible_orders = orders.scoped(|o| o.tenant == 1);
+    let visible_items = items.scoped(|i| i.tenant == 1);
+    let total = || visible_orders.query(|o| o.status == Status::Paid)
+        .join(visible_items.on(|o, i| o.id == i.order_id))
+        .sum(|_, i| i.item_value * i.item_count);
+    let local = order_rows.query(|o| o.tenant == 1 && o.status == Status::Paid)
+        .join(item_rows.query(|i| i.tenant == 1).on(|o, i| o.id == i.order_id))
+        .sum(|_, i| i.item_value * i.item_count)?;
+    assert_eq!(local, 35);
+    assert_eq!(total()?, local);
+    assert_eq!(visible_orders.query(|o| o.status == Status::Paid)
+        .join(visible_items.take(2).on(|o, i| o.id == i.order_id))
+        .sum(|_, i| i.item_value * i.item_count)?, 35);
+    assert_eq!(visible_orders.query(|o| o.status == Status::Pending)
+        .join(visible_items.take(2).on(|o, i| o.id == i.order_id))
+        .sum(|_, i| i.item_value * i.item_count)?, 0);
+    assert_eq!(visible_orders.take(0)
+        .join(visible_items.on(|o, i| o.id == i.order_id))
+        .sum(|_, i| i.item_value * i.item_count)?, 0);
+    items.insert_ordered(&[Queryable::duplicate(&item_rows[1])])?;
+    assert_eq!(total()?, 55);
+    assert_eq!(visible_orders.query(|o| o.status == Status::Paid)
+        .join(visible_items.on(|o, i| o.id == i.order_id))
+        .join(products.on(|_, i, p| i.item_value == p.id))
+        .query(|_, _, p| p.id > 5)
+        .sum(|_, i, p| p.id * i.item_count)?, 40);
+
+    assert!(matches!(visible_orders.query(|o| o.status == Status::Paid)
+        .join(items.on(|o, i| o.id == i.order_id))
+        .sum(|_, i| i.item_value * i.item_count),
+        Err(StorageError::Eval(EvalError::ArithmeticOverflow))));
+    assert!(matches!(visible_orders.join(right.0.on(|o, i| o.id == i.order_id))
+        .sum(|_, i| i.item_value), Err(StorageError::Unsupported(_))));
+
+    let signed_rows = |middle, last| [
+        Item { order_id: 1, tenant: 1, item_value: i64::MAX, item_count: 1 },
+        Item { order_id: 1, tenant: 1, item_value: middle, item_count: 1 },
+        Item { order_id: 1, tenant: 1, item_value: last, item_count: 1 },
+    ];
+    let overflow = Scratch::seeded(db, &signed_rows(1, -1))?;
+    let fits = Scratch::seeded(db, &signed_rows(-1, 1))?;
+    let sum_order = |name| {
+        let source: MongoCollection<Item> = binding.collection(name);
+        visible_orders.join(source.on(|o, i| o.id == i.order_id))
+            .sum(|_, i| i.item_value * i.item_count)
+    };
+    assert!(matches!(sum_order(overflow.0.collection().name()),
+        Err(StorageError::Eval(EvalError::ArithmeticOverflow))));
+    assert_eq!(sum_order(fits.0.collection().name())?, i64::MAX);
+    Ok(())
 }

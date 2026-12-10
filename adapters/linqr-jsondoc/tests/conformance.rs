@@ -25,5 +25,6 @@ impl ConformanceTarget for JsonDocTarget {
 #[test]
 fn jsondoc_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let report = certify(&JsonDocTarget).unwrap_or_else(|why| panic!("{why}"));
-    assert_eq!(report.verified_capabilities.len(), CapabilityTag::ALL.len(), "{:#?}", report.outcomes);
+    let expected: Vec<_> = CapabilityTag::ALL.iter().copied().filter(|tag| *tag != CapabilityTag::CheckedSum).collect();
+    assert_eq!(report.verified_capabilities.into_iter().collect::<Vec<_>>(), expected, "{:#?}", report.outcomes);
 }

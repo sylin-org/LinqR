@@ -1,0 +1,110 @@
+# Writing a LinqR database adapter
+
+An adapter lets a caller write `db.query(|t| t.open).count().await?` and get the count from the database. It owns the handle, storage names, value conversions, native command, and driver errors. The domain type needs only `#[derive(Queryable)]`. A small first implementation can certify with six capabilities.
+
+## What to build
+
+| Piece | First implementation | Reference |
+| --- | --- | --- |
+| Adapter crate | Add `adapters/linqr-<engine>` to the workspace. Depend on `linqr`, `linqr-storage`, and the driver. Use `linqr-relational` for relational naming if applicable. Add `linqr-conformance` as a dev dependency. | [SQLite manifest](../adapters/linqr-sqlite/Cargo.toml) |
+| Read handle | Implement `LinqSource<Entity = T>`, `Executor<Error = StorageError>`, and `Terminals` for a borrowed typed handle. A caller can reuse the handle after a query. | [SQLite handle and terminals](../adapters/linqr-sqlite/src/lib.rs) |
+| Compiler | Implement `PlanCompiler`. Its input is a `&PhysicalTemplate`. Its output is a native artifact or an adapter-defined refusal. | [Storage contract](../storage/linqr-storage/src/lib.rs) |
+| Database boundary | Bind this invocation’s values, execute the native command, and decode its result. Keep the names, driver types and stored representations in the adapter. | [MongoDB compiler and codec](../adapters/linqr-mongodb/src/lib.rs) |
+| Tests | Give the kit a cloneable `ConformanceTarget` backed by the actual engine. Exercise the public handle separately. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
+
+## Wire one query end to end
+
+1. **Handle the terminal.** `Executor::fetch<Out: FromRow>` receives `Fetch::All` or `Fetch::First`. Convert it with `fetch.into()`. Pass `TerminalDemand::Count` or `Exists` from the respective scalar methods. `Terminals::run_count` and `run_exists` can forward to those implementations. The executor contract is synchronous. Existing awaitable handles return ready futures and a network round trip can block the calling thread.
+2. **Lower once.** Call `lower_to_physical(scope, plan, demand)`. An unscoped handle passes `None`. A scoped handle owns a private filter plan and passes `Some(&self.mandatory_scope)` for **every** terminal. Lowering places it before the first user stage. Keep that predicate on the database.
+3. **Compile the structure.** Walk `template.blocks` from inner to outer. Within a block translate its filter, ordering and window. Honor `Unbounded`, `Empty`, `Take`, and `Offset`. A block boundary after a window may need a subquery or a new pipeline stage. Translate the terminal demand after the blocks. Reject any shape the engine cannot implement faithfully.
+4. **Bind and execute.** An artifact contains parameter slots. Bind the returned `Vec<Scalar>` through the driver on each execution. A cached artifact may be reused across different thresholds or tenants. Keep any connection-specific prepared statements or name mappings within their valid binding. Execute the filter, window and terminal on the database.
+5. **Decode the requested output.** For rows and first, use `template.output_types()` in projection order. Validate each stored value and convert it to the canonical `Scalar` before calling `Out::from_row`. Scalar terminals return the requested scalar. An empty result gives zero for count, false for existence, and no row for first.
+
+The following helper is usable with any adapter compiler. The returned parameters belong to this invocation.
+
+```rust
+use linqr::Queryable;
+use linqr_storage::{
+    lower_to_physical, LogicalPlan, Plan, PlanCompiler,
+    Scalar, StorageError, TerminalDemand,
+};
+
+fn prepare<T: Queryable, C: PlanCompiler>(
+    scope: Option<&Plan<T>>,
+    plan: &LogicalPlan<T>,
+    demand: TerminalDemand,
+) -> Result<(C::Artifact, Vec<Scalar>), StorageError> {
+    let (template, params) = lower_to_physical(scope, plan, demand);
+    let artifact = C::compile(&template).map_err(StorageError::unsupported)?;
+    Ok((artifact, params))
+}
+```
+
+For shared compilation, `ArtifactCache::get_or_compile::<C>(&template)` returns an `Arc` and a cache-hit flag. The template includes schema, typed expressions, parameter kinds, blocks and demand. Parameter **values** travel beside it. [Compiler and cache signatures](../storage/linqr-storage/src/lib.rs)
+
+For SQL, resolve table and column identifiers from the adapter’s mapping and quote them for its dialect. Bind captured values as parameters. For a document engine, map field paths from the schema and encode captured values as literals. Test a string beginning with `$` if the engine gives that prefix special meaning.
+
+### A query to trace in the debugger
+
+Seed tenant 7 with three rows in ID order (closed, open, open). Add an open row from another tenant with a smaller ID.
+
+```rust
+let visible = db.scoped(|t| t.tenant_id == 7)
+    .order_by(|t| t.id).take(2)
+    .query(|t| t.open).count().await?;
+```
+
+The answer is **1**. Inspect the first block for the tenant filter, sort and two-row window. The second filters by open status. Count its output. An answer of **2** can expose a moved filter or a lost window. An answer of **0** can expose a tenant scope applied too late.
+
+## Mandatory certification baseline
+
+| Capability | A test that distinguishes the right result |
+| --- | --- |
+| `BasicFilter` | Mix matching and nonmatching rows. Only matching rows survive. |
+| `NullableTwoValuedEq` | Include a missing value. `None != Some(x)` is true, including in a filter. |
+| `TotalOrderSort` | Sort tied rows by multiple keys ending in a unique key. Check the exact sequence. |
+| `WindowTakeOffset` | Skip two ordered rows and take one. Return the third, and make `take(0)` empty. |
+| `WindowedCount` | Count after a window over a larger input. Three surviving rows yield three. |
+| `WindowedExists` | Skip beyond the last match. The underlying collection has rows and the result is false. |
+
+Certification requires every baseline tag to verify and every executed case to avoid failure. An optional feature may return a documented refusal. Returning a wrong answer for an optional feature fails certification. The kit compares total order as a sequence and partial or unordered results as multisets, retaining duplicates. [Capability definitions and certification](../storage/linqr-conformance/src/lib.rs)
+
+## Optional capabilities and execution contracts
+
+| Area | What to implement or refuse |
+| --- | --- |
+| Stages | `MultiBlockStageBarrier` covers a filter or sort on the far side of a window. For example, `take(2).query(p)` tests only the first two rows. |
+| Text and enums | `Utf8ByteLen`, `UnicodeCharCount`, `NulInText`, `EnumDeclarationOrderSort`, `EnumOrderedComparison`, `CharColumn`. Specify collation. Use the variant table for enum rank. |
+| Stored values | `NestedValuePath`, `IntegerWidths`, `BytesEquality`, `BytesOrder`, `FloatOrder`, `NonFiniteFloatGuard`, `TimestampOrder`, `SubMillisecondTimestamps`, `DateOrder`, `UuidColumn`. Test writes, bound values and reads at representation boundaries. |
+| Checked sums | Implement `SumSource`, translate `TerminalDemand::Sum`, and override the kit’s `execute_sum` to claim `CheckedSum`. Check the selector and running total in query order. Empty and all-null inputs yield zero. `[i64::MAX, 1, -1]` must fail on the second addition. |
+| Joins | Implement `JoinSource` and `JoinBackend` for the supported joined sum. Verify both inputs share a compatible binding, lower each scope and input window independently before matching, preserve multiplicity and ordered arithmetic errors. Add real-engine tests. The kit has no join tag. [MongoDB join](../adapters/linqr-mongodb/src/join.rs) |
+| Grouping and other aggregates | `group_by` currently has an in-memory implementation. Provider execution of `avg`, `min` and `max` has no shared terminal demand. [Public execution contracts](ARCHITECTURE.md) |
+
+## Choose the error at the boundary
+
+| Situation | Return | Example |
+| --- | --- | --- |
+| Engine cannot implement the requested shape | `StorageError::Unsupported` | A binary sort would use length before byte value. |
+| This value cannot be represented exactly | `StorageError::Value` | A microsecond timestamp on a millisecond-only engine. |
+| Evaluating a supported expression fails | `StorageError::Eval` | A checked integer product overflows. |
+| Driver, command or database operation fails | `StorageError::Engine` | A database connection closes mid-query. |
+
+Attach the adapter’s concrete error as the reason. A caller that knows the engine can recover it with `error.reason::<YourError>()`. A database outage must remain visible as an engine failure. [Error definitions](../storage/linqr-storage/src/lib.rs)
+
+## Verify before claiming support
+
+- **Certify the actual engine.** Implement `execute_rows`, `execute_count` and `execute_exists` on the test target. Seed isolated data for each case. Use the same compiler, binder, decoder and driver as the public handle. Call `linqr_conformance::certify(&target)` and assert the advertised capability set. Certification runs deliberately broken variants against the target to check that the tests detect their faults.
+- **Test the handle too.** Run a whole-entity fetch, a scalar and tuple projection, first on empty input, and both closure frontends. Reuse one query shape with two bound values. For scoped handles, mix tenants and exercise `take`, `or`, count and existence. For joins, reuse the same key in both tenants and duplicate a matching row.
+- **Compare with the reference.** Add the engine to the generated query comparisons in `integration/tests/algebra.rs`. Exercise nulls, stable ties, windows, guarded arithmetic and error cases. Verify the deployed engine/version explicitly. A skipped live test supplies no evidence for that configuration.
+- **Record the result.** Add verified capabilities and refusals to the README matrix and known verification gaps to the roadmap. When a new semantic capability is introduced, give the kit a case that a deliberately broken implementation fails.
+
+Run these adapter suites from the repository root.
+
+```sh
+cargo test --locked -p linqr-sqlite --test provider
+cargo test --locked -p linqr-mongodb --test live -- --include-ignored
+```
+
+The second command includes a reachability test. Start a test MongoDB server locally or set `LINQR_TEST_MONGODB_URI` to its URI.
+
+[Generated comparisons](../integration/tests/algebra.rs) · [Capability matrix](../README.md#conformance-matrix) · [Verification gaps](ROADMAP.md#known-verification-gaps) · [Workspace verification commands](../AGENTS.md#before-you-finish)

@@ -125,7 +125,7 @@ fn scalar_terminals_and_projections_have_their_own_tails() {
     assert_eq!(tail(TerminalDemand::Exists), [doc! { "$limit": 1i64 }, doc! { "$project": { "_id": 1 } }]);
 
     let nothing: Vec<Product> = Vec::new();
-    let projected: Query<_, _, ()> = nothing.select(|p| (p.id, p.price * 2, p.tag));
+    let projected: Query<_, _, (), _> = nothing.select(|p| (p.id, p.price * 2, p.tag));
     let (tpl, params) = lower_to_physical(None, projected.plan(), ROWS);
     let art = MongoCompiler::compile(&tpl).unwrap();
     assert_eq!(art.projected, Some(3));
@@ -222,4 +222,27 @@ fn a_mandatory_scope_is_the_first_stage() {
     let limit = got.iter().position(|s| s.contains_key("$limit")).unwrap();
     let later = got.iter().position(|s| *s == doc! { "$match": { "tenant_id": { "$eq": 9i64 } } }).unwrap();
     assert!(later > limit, "the caller's filter stays where it was written: {got:?}");
+}
+
+#[test]
+fn sum_rebinds_parameters_and_returns_only_the_scalar() {
+    let spec = |limit: i64| Product::plan().query(move |p| p.price >= limit).select(|p| p.price);
+    let scope = Product::plan().query(|p| p.tenant_id == 42);
+    let plan = |limit| {
+        let selected = spec(limit);
+        lower_to_physical(Some(&scope), &selected,
+            TerminalDemand::Sum { expr: selected.projections()[0], total: ValueKind::I64 })
+    };
+    let (first, p1) = plan(100);
+    let (second, p2) = plan(200);
+    assert!(first == second);
+    let (art, _) = compile_cached_mongo(&first).unwrap();
+    assert!(compile_cached_mongo(&second).unwrap().1);
+    let stages = art.bind(&p1).unwrap();
+    assert_ne!(stages[0], art.bind(&p2).unwrap()[0]);
+    assert!(stages[0].contains_key("$match"));
+    assert!(stages.iter().any(|stage| stage.contains_key("$group")));
+    let output = stages.last().unwrap().get_document("$project").unwrap();
+    assert_eq!(output.get_i32("_id").unwrap(), 0);
+    assert_eq!(output.keys().collect::<Vec<_>>(), ["_id", "n"]);
 }

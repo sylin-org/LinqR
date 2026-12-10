@@ -6,8 +6,8 @@ error[E0599]: the method `group_by` exists for struct `Query<&linqr_sqlite::Asyn
   |
  ::: $WORKSPACE/core/linqr/src/query.rs
   |
-  | pub struct Query<S: LinqSource, Out, Dest = ()> {
-  | ----------------------------------------------- doesn't satisfy `_: GroupBy` or `_: MemSource`
+  | pub struct Query<S: LinqSource, Out, Dest = (), Mode = WholeRow> {
+  | ---------------------------------------------------------------- doesn't satisfy `_: GroupBy` or `_: MemSource`
   |
   = note: the following trait bounds were not satisfied:
           `&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>: MemSource`

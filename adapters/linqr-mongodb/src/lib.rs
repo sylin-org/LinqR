@@ -22,6 +22,11 @@
 //! scoped helper thread, so a query can also be awaited from inside an async runtime.
 
 use linqr_storage::*;
+mod sum;
+mod join;
+pub use join::MongoDatabase;
+
+use linqr::group::{SumSource, SumTotal};
 use linqr::query::IntoFilter;
 use linqr::{LinqSource, Plan, Queryable};
 
@@ -192,9 +197,20 @@ pub struct MongoCompiler;
 
 struct Cx<'t> {
     tpl: &'t PhysicalTemplate,
+    // Inside the ordered fold, row fields live on the current input element.
+    fold_fields: Option<&'t std::cell::RefCell<std::collections::BTreeSet<FieldId>>>,
 }
 
 impl Cx<'_> {
+    fn field(&self, f: FieldId) -> Tpl {
+        if let Some(fields) = self.fold_fields {
+            fields.borrow_mut().insert(f);
+            lit(format!("$$this.f{}", f.0))
+        } else {
+            lit(format!("${}", self.path(f)))
+        }
+    }
+    fn checked_sum(&self) -> bool { matches!(self.tpl.demand, TerminalDemand::Sum { .. }) }
     fn path(&self, f: FieldId) -> String {
         self.tpl.schema.col(f).path.join(".")
     }
@@ -207,9 +223,17 @@ impl Cx<'_> {
         let many = |op: &str, v: &[ExprId]| d([(op, Tpl::Arr(v.iter().map(|x| self.agg(*x)).collect()))]);
         match self.tpl.node(id) {
             ExprNode::ConstBool(b) => d([("$literal", lit(*b))]),
-            ExprNode::Field(f) => lit(format!("${}", self.path(*f))),
+            ExprNode::Field(f) => self.field(*f),
             ExprNode::Param(p) => d([("$literal", Tpl::Param(*p))]),
             ExprNode::Not(x) => d([("$not", arr([self.agg(*x)]))]),
+            ExprNode::And(v) | ExprNode::Or(v) if self.checked_sum() => {
+                let and = matches!(self.tpl.node(id), ExprNode::And(_));
+                v.iter().rev().fold(lit(and), |rest, &child| {
+                    let test = self.agg(child);
+                    let arms = if and { [test, rest, lit(false)] } else { [test, lit(true), rest] };
+                    d([("$cond", arr(arms))])
+                })
+            }
             ExprNode::And(v) => many("$and", v),
             ExprNode::Or(v) => many("$or", v),
             ExprNode::Cmp(op, l, r) => {
@@ -230,6 +254,7 @@ impl Cx<'_> {
             }
             ExprNode::Arith(op, l, r) => {
                 let (a, b) = (self.agg(*l), self.agg(*r));
+                if self.checked_sum() { return sum::arithmetic(*op, a, b); }
                 match op {
                     ArithOp::Add => d([("$add", arr([a, b]))]),
                     ArithOp::Sub => d([("$subtract", arr([a, b]))]),
@@ -255,7 +280,7 @@ impl Cx<'_> {
                 d([("$regexMatch", d([("input", self.agg(*x)), ("regex", Tpl::PrefixRegex(*p))]))])
             }
             ExprNode::InSet(f, p) => {
-                d([("$in", arr([lit(format!("${}", self.path(*f))), d([("$literal", Tpl::Param(*p))])]))])
+                d([("$in", arr([self.field(*f), d([("$literal", Tpl::Param(*p))])]))])
             }
             ExprNode::CaseWhen { arms, else_expr } => {
                 let branches =
@@ -300,6 +325,9 @@ impl Cx<'_> {
 
         match self.tpl.node(id) {
             ExprNode::ConstBool(true) => Tpl::Doc(Vec::new()),
+            ExprNode::And(_) | ExprNode::Or(_) if self.checked_sum() && expression_is_fallible(&self.tpl.nodes, id) => {
+                d([("$expr", self.agg(id))])
+            }
             ExprNode::And(v) => return many("$and", v),
             ExprNode::Or(v) => return many("$or", v),
             ExprNode::Not(x) => return d([("$nor", arr([self.matcher(*x)]))]),
@@ -392,32 +420,27 @@ fn flip(op: CmpOp) -> CmpOp {
     }
 }
 
-impl PlanCompiler for MongoCompiler {
-    type Artifact = MongoArtifact;
-    type Refusal = MongoRefusal;
-
-    fn compile(tpl: &PhysicalTemplate) -> Result<MongoArtifact, MongoRefusal> {
-        let cx = Cx { tpl };
-        let mut out = Vec::new();
+impl Cx<'_> {
+    fn compile_blocks(&self, out: &mut Vec<Tpl>) -> Result<Vec<SortSpec>, MongoRefusal> {
         // The order the stream is known to be in, most significant key first. Each later sort
         // appends it, which makes that sort stable with respect to the stream it receives.
         let mut established: Vec<SortSpec> = Vec::new();
         let mut in_id_order = false;
 
         // Blocks are already a linear pipeline: match, sort, window, in the order written.
-        for block in &tpl.blocks {
+        for block in &self.tpl.blocks {
             if let Some(f) = block.filter {
-                out.push(d([("$match", cx.matcher(f))]));
+                out.push(d([("$match", self.matcher(f))]));
             }
             if let PhysicalOrdering::By(keys) = &block.ordering {
                 // The server orders binary data by length before content, which is not the
                 // byte-wise order the query means.
-                if keys.iter().any(|k| tpl.ty(k.expr).kind == ValueKind::Bytes) {
+                if keys.iter().any(|k| self.tpl.ty(k.expr).kind == ValueKind::Bytes) {
                     return Err(MongoRefusal::Operator("order by a byte string"));
                 }
                 let mut all = keys.clone();
                 all.extend(established.iter().filter(|e| !keys.iter().any(|k| k.expr == e.expr)).cloned());
-                cx.sort(&all, &mut out);
+                self.sort(&all, out);
                 established = all;
             }
             if block.window != PhysicalWindow::Unbounded && established.is_empty() && !in_id_order {
@@ -439,6 +462,19 @@ impl PlanCompiler for MongoCompiler {
             }
         }
 
+        Ok(established)
+    }
+}
+
+impl PlanCompiler for MongoCompiler {
+    type Artifact = MongoArtifact;
+    type Refusal = MongoRefusal;
+
+    fn compile(tpl: &PhysicalTemplate) -> Result<MongoArtifact, MongoRefusal> {
+        let cx = Cx { tpl, fold_fields: None };
+        let mut out = Vec::new();
+        let established = cx.compile_blocks(&mut out)?;
+
         let mut projected = None;
         match &tpl.demand {
             TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => {
@@ -456,6 +492,7 @@ impl PlanCompiler for MongoCompiler {
                 }
             }
             // No document reaches `$count` for an empty input; the reader treats that as zero.
+            TerminalDemand::Sum { expr, total } => cx.sum_pipeline(*expr, *total, &established, &mut out)?,
             TerminalDemand::Count => out.push(d([("$count", lit("n"))])),
             TerminalDemand::Exists => {
                 out.push(d([("$limit", lit(1i64))]));
@@ -579,16 +616,17 @@ pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, StorageError> 
 pub struct MongoCollection<T> {
     coll: mongodb::sync::Collection<Document>,
     _entity: PhantomData<fn() -> T>,
+    join_group: Arc<()>,
 }
 impl<T> Clone for MongoCollection<T> {
     fn clone(&self) -> Self {
-        Self { coll: self.coll.clone(), _entity: PhantomData }
+        Self { coll: self.coll.clone(), _entity: PhantomData, join_group: self.join_group.clone() }
     }
 }
 
 impl<T: MongoEntity> MongoCollection<T> {
     pub fn new(coll: mongodb::sync::Collection<Document>) -> Self {
-        Self { coll, _entity: PhantomData }
+        Self { coll, _entity: PhantomData, join_group: Arc::new(()) }
     }
 
     /// Connects to `uri` and opens `collection` in `database`. Safe to call inside an async
@@ -677,15 +715,15 @@ impl<T: MongoEntity> MongoCollection<T> {
         Ok(!self.run(art, params)?.is_empty())
     }
 
-    fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &Plan<T>, demand: TerminalDemand) -> Result<Vec<Out>, StorageError> {
+    fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>, demand: TerminalDemand) -> Result<Vec<Out>, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, demand);
         self.exec_out(&compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
-    fn counted(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<usize, StorageError> {
+    fn counted(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Count);
         self.exec_count(&compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
-    fn any(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<bool, StorageError> {
+    fn any(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists);
         self.exec_exists(&compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
@@ -711,26 +749,45 @@ macro_rules! mongo_source {
         }
         impl<T: MongoEntity> Executor for &$handle<T> {
             type Error = StorageError;
-            fn fetch<Out: FromRow>(&self, plan: &Plan<T>, fetch: Fetch) -> Result<Vec<Out>, StorageError> {
+            fn fetch<Out: FromRow>(&self, plan: &LogicalPlan<T>, fetch: Fetch) -> Result<Vec<Out>, StorageError> {
                 let $this = *self;
                 $coll.rows($scope, plan, fetch.into())
             }
-            fn count(&self, plan: &Plan<T>) -> Result<usize, StorageError> {
+            fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
                 let $this = *self;
                 $coll.counted($scope, plan)
             }
-            fn exists(&self, plan: &Plan<T>) -> Result<bool, StorageError> {
+            fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
                 let $this = *self;
                 $coll.any($scope, plan)
+            }
+        }
+        impl<T: MongoEntity> SumSource for &$handle<T> {
+            type Error = StorageError;
+            fn run_sum<V: SumTotal>(self, plan: LogicalPlan<T>, expr: ExprId) -> Result<V, StorageError> {
+                let $this = self;
+                let total = match V::COL {
+                    ColType::I64 => ValueKind::I64,
+                    ColType::U64 => ValueKind::U64,
+                    ColType::F64 => ValueKind::F64,
+                    _ => return Err(StorageError::unsupported("sum output type")),
+                };
+                let (tpl, params) = lower_to_physical($scope, &plan, TerminalDemand::Sum { expr, total });
+                let (artifact, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
+                let total = $coll.exec_sum(&artifact, &params)?;
+                if total.kind() != V::ZERO.to_scalar().kind() {
+                    return Err(StorageError::unsupported("sum output type"));
+                }
+                Ok(V::from_scalar(total))
             }
         }
         impl<T: MongoEntity> Terminals for &$handle<T> {
             type Count = Ready<Result<usize, StorageError>>;
             type Exists = Ready<Result<bool, StorageError>>;
-            fn run_count(self, plan: Plan<T>) -> Self::Count {
+            fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
                 ready(Executor::count(&self, &plan))
             }
-            fn run_exists(self, plan: Plan<T>) -> Self::Exists {
+            fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
                 ready(Executor::exists(&self, &plan))
             }
         }

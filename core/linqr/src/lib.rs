@@ -19,8 +19,10 @@ pub mod capture;
 pub mod collections;
 pub mod entity;
 pub mod explicit;
+mod flat;
 pub mod group;
 pub mod ir;
+pub mod join;
 pub mod query;
 pub mod value;
 
@@ -29,15 +31,16 @@ pub mod prelude {
     pub use crate::entity::{ColumnType, FromRow, ProxyOf, Queryable, QueryableEnum};
     pub use crate::explicit::{Ex, Pred, Q};
     pub use crate::ir::{EvalError, OrderState, Plan, Scalar, SortDir};
-    pub use crate::collections::{IntoSource, RetainQuery};
-    pub use crate::group::{GroupBy, Groups};
-    pub use crate::query::{LinqSource, Query};
+    pub use crate::collections::{CollectionResults, IntoSource, RetainQuery};
+    pub use crate::group::{Aggregates, GroupBy, Groups};
+    pub use crate::join::{Join, On};
+    pub use crate::query::{LinqSource, Query, SortDirection};
     pub use crate::value::{Date, Timestamp, Uuid};
-    pub use linqr_macros::{q, Projection, Queryable};
+    pub use linqr_macros::{q, queries, Projection, Queryable};
 }
 
 pub use entity::{ColumnType, FromRow, ProxyOf, Queryable, QueryableEnum};
 pub use ir::{EvalError, Plan, SortDir};
-pub use linqr_macros::{q, Projection, Queryable};
+pub use linqr_macros::{q, queries, Projection, Queryable};
 pub use query::{LinqSource, Query};
 pub use value::{Date, Timestamp, Uuid};

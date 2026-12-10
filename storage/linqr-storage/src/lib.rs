@@ -161,6 +161,7 @@ pub enum ProjectionShape {
 pub enum TerminalDemand {
     Rows(ProjectionShape),
     First(ProjectionShape),
+    Sum { expr: ExprId, total: ValueKind },
     Count,
     Exists,
 }
@@ -195,6 +196,7 @@ impl PhysicalTemplate {
                 ProjectionShape::AllEntityColumns => self.schema.columns.iter().map(ColumnDef::value_type).collect(),
                 ProjectionShape::Exprs(exprs) => exprs.iter().map(|e| self.ty(*e)).collect(),
             },
+            TerminalDemand::Sum { total, .. } => vec![ValueType::of(*total, false)],
             TerminalDemand::Count | TerminalDemand::Exists => Vec::new(),
         }
     }
@@ -268,7 +270,7 @@ fn normalize_sort_keys(arena: &PlanArena, keys: Vec<SortSpec>, unique_key: Optio
 /// Lowers `(optional mandatory row scope + ordered user Plan + Demand)` into `(PhysicalTemplate, Vec<Scalar>)`.
 pub fn lower_to_physical<T: Queryable>(
     mandatory_scope: Option<&Plan<T>>,
-    user_plan: &Plan<T>,
+    user_plan: &LogicalPlan<T>,
     demand: TerminalDemand,
 ) -> (PhysicalTemplate, Vec<Scalar>) {
     let mut arena = PlanArena::for_schema(T::schema());
@@ -307,6 +309,7 @@ pub fn lower_to_physical<T: Queryable>(
     }
 
     let mapped_demand = match demand {
+        TerminalDemand::Sum { expr, total } => TerminalDemand::Sum { expr: arena.import_expr(user_plan.arena(), expr), total },
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns) => {
             if user_plan.projections().is_empty() {
                 TerminalDemand::Rows(ProjectionShape::AllEntityColumns)

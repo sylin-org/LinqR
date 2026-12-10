@@ -78,4 +78,4 @@ wanted, which later versions patched with separate operators (`CountBy`, `Aggreg
   (`.into_source()`).
 - Cost: a key is evaluated to scalars for every row and hashed in that form.
 - Joins are decided in principle only. Their semantics need their own record before they are
-  built.
+  built. [ADR 0015](0015-deferred-inner-joins.md) records the inner-join decision.

@@ -59,6 +59,7 @@ pub enum CapabilityTag {
     DateOrder,
     /// UUIDs have equality and sort as their bytes.
     UuidColumn,
+    CheckedSum,
 }
 
 impl CapabilityTag {
@@ -86,6 +87,7 @@ impl CapabilityTag {
         CapabilityTag::SubMillisecondTimestamps,
         CapabilityTag::DateOrder,
         CapabilityTag::UuidColumn,
+        CapabilityTag::CheckedSum,
     ];
 }
 
@@ -142,6 +144,10 @@ pub trait ConformanceTarget {
     fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError>;
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError>;
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError>;
+    fn execute_sum<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Scalar, StorageError> {
+        Err(StorageError::unsupported("checked sum"))
+    }
+
 }
 
 // --- Mutant 1: `RejectAllDriver` rejects everything (exercises the mandatory baseline) ---
@@ -175,6 +181,10 @@ macro_rules! mutant {
             fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
                 self.0.execute_rows(seed, &sabotage(tpl), params)
+            }
+            fn execute_sum<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Scalar, StorageError> {
+                let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
+                self.0.execute_sum(seed, &sabotage(tpl), params)
             }
             fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
@@ -419,6 +429,33 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     let seed = tck_seed_dataset();
     let work = tck_work_items();
     let mut outcomes: Vec<TckOutcome> = Vec::new();
+
+    let selection = WorkItem::plan().query(|w| !w.done).order_by(|w| w.id).skip(1).select(|w| w.points);
+    let (tpl, params) = lower_to_physical(None, &selection, TerminalDemand::Sum { expr: selection.projections()[0], total: ValueKind::I64 });
+    let want: i64 = work.iter().filter(|w| !w.done).skip(1).map(|w| w.points).sum();
+    outcomes.push(match driver.execute_sum(&work, &tpl, &params) {
+        Ok(Scalar::I64(n)) if n == want => TckOutcome::Verified(CapabilityTag::CheckedSum),
+        Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CheckedSum),
+        other => TckOutcome::Failed {
+            case_name: "sum_filtered_window", capability: CapabilityTag::CheckedSum, reason: format!("expected {want}, got {other:?}"),
+        },
+    });
+
+    let mut extremes = work[..3].to_vec();
+    for (row, points) in extremes.iter_mut().zip([i64::MAX, 1, -1]) {
+        row.points = points;
+    }
+    let selection = WorkItem::plan().order_by(|w| w.id).select(|w| w.points);
+    let demand = TerminalDemand::Sum { expr: selection.projections()[0], total: ValueKind::I64 };
+    let (tpl, params) = lower_to_physical(None, &selection, demand);
+    outcomes.push(match driver.execute_sum(&extremes, &tpl, &params) {
+        Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => TckOutcome::Verified(CapabilityTag::CheckedSum),
+        Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CheckedSum),
+        other => TckOutcome::Failed {
+            case_name: "sum_overflow_before_cancellation", capability: CapabilityTag::CheckedSum,
+            reason: format!("expected checked overflow before the final subtraction, got {other:?}"),
+        },
+    });
 
     // 1. BasicFilter (UnorderedBag multiset comparison)
     check_rows(driver, &mut outcomes, &seed,
@@ -811,9 +848,9 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         }
         Ok(())
     };
-    caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath, IntegerWidths, CharColumn, BytesEquality, FloatOrder, TimestampOrder, DateOrder, UuidColumn], false)?;
-    caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort, IntegerWidths, CharColumn, BytesOrder, FloatOrder, TimestampOrder, SubMillisecondTimestamps, DateOrder, UuidColumn], false)?;
-    caught(run_conformance_suite(&OffsetIgnoringDriver(driver.clone())), &[WindowTakeOffset, WindowedCount, WindowedExists], false)?;
+    caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath, IntegerWidths, CharColumn, BytesEquality, FloatOrder, TimestampOrder, DateOrder, UuidColumn, CheckedSum], false)?;
+    caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort, IntegerWidths, CharColumn, BytesOrder, FloatOrder, TimestampOrder, SubMillisecondTimestamps, DateOrder, UuidColumn, CheckedSum], false)?;
+    caught(run_conformance_suite(&OffsetIgnoringDriver(driver.clone())), &[WindowTakeOffset, WindowedCount, WindowedExists, CheckedSum], false)?;
     // Ordering enums by stored name breaks the two enum-order capabilities and nothing else.
     caught(run_conformance_suite(&LexicalEnumSortDriver(driver.clone())), &[EnumDeclarationOrderSort, EnumOrderedComparison], true)?;
     Ok(report)

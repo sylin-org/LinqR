@@ -225,6 +225,7 @@ macro_rules! value_type {
     ($($t:ty),+) => {$(
         impl Field for $t {
             type Proxy = Val<$t>;
+            fn direct_field(path: &[&str]) -> Option<FieldId> { path.is_empty().then_some(FieldId(0)) }
             type Fields = NotNested;
             type Leaf = Ex<$t>;
             const LEAVES: usize = 1;

@@ -71,6 +71,28 @@ fn traps_inline_nondeterministic_value_drift_across_replay() {
 }
 
 #[test]
+fn fresh_capture_after_interrupted_replay_uses_current_parameters() {
+    let interrupted = std::panic::catch_unwind(|| {
+        Product::plan().query(|p| {
+            if p.price >= 100 { panic!("interrupt the forced true branch"); }
+            false
+        })
+    });
+    assert!(interrupted.is_err());
+
+    let rows = sample_rows();
+    for limit in [300, 200, 1_000] {
+        let expected: Vec<_> = rows.iter()
+            .filter(|p| if p.available { p.price < limit || p.price == 400 } else { p.price >= limit })
+            .map(|p| p.id).collect();
+        let actual: Vec<u64> = rows.query(|p| {
+            if p.available { p.price < limit || p.price == 400 } else { p.price >= limit }
+        }).select(|p| p.id).into();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 #[should_panic(expected = "MAX_ARENA_NODES")]
 fn bounds_intra_probe_arena_amplification() {
     // Even within a single probe (0 decisions), an arithmetic loop cannot grow `ExprId(u16)` without bound.

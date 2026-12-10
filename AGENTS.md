@@ -16,8 +16,10 @@ is what the project is measured by.
   plan, no driver contract, no storage error, no stored form of a value, no table, collection or
   column name, no engine term. Its tests depend on nothing outside `core/`.
   Guards: `cargo tree -p linqr`, `core/linqr/tests/ui/storage_name_on_entity.rs`.
-- **The core has one seam.** A source that runs a plan elsewhere implements
-  `linqr::query::Executor` and chooses its own error type. Nothing else in the core is for them.
+- **Execution contracts carry logical intent.** `Executor` handles single-source rows,
+  count and existence. `SumSource` handles single-source sums. `JoinSource` and
+  `JoinBackend` carry deferred inputs and joined sums. Sources choose their error types.
+  Engine names, binding rules and translation belong to adapters.
 - **The storage tier names no engine.** It holds what every adapter needs (lowering, the
   compile contract, the artifact cache, `StorageError` and its four kinds, the kit). What only
   engines of one kind share goes in a crate for that kind (`linqr-relational`).
@@ -69,9 +71,9 @@ is what the project is measured by.
 - Stages apply in the order written. A filter after `take` or `skip` is not moved before it.
 - Enums order by declaration position, never by stored name.
 - `len()` is UTF-8 bytes; `chars().count()` is Unicode scalar values.
-- Integer arithmetic is checked in the reference evaluators and the document adapter: overflow
-  and division by zero are errors. SQLite arithmetic is not yet verified at those limits, and
-  MongoDB does not report overflow (see the roadmap); do not claim parity there.
+- Integer arithmetic is checked in the reference evaluators, the document adapter and MongoDB
+  sum pipelines. SQLite arithmetic limits and ordinary MongoDB filter and projection arithmetic
+  have separate verification boundaries in the roadmap.
 - A value an engine cannot represent is refused (`StorageError::Value`, with the adapter's own
   reason), never truncated or coerced.
 - Floats order by numeric value and `-0.0` equals `0.0`. NaN and the infinities are not column

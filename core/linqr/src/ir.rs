@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::marker::PhantomData;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 pub const MAX_STATIC_BRANCH_STATES: usize = 64;
 pub const MAX_ARENA_NODES: usize = 1_024;
@@ -17,6 +18,7 @@ pub const MAX_TOTAL_DECISIONS: usize = 2_048;
 pub enum EvalError {
     DivisionByZero,
     ArithmeticOverflow,
+    UnsupportedJoin(&'static str),
     /// A float that is NaN or infinite was read. Neither is a value of a float column.
     NonFiniteFloat,
 }
@@ -26,6 +28,7 @@ impl fmt::Display for EvalError {
         f.write_str(match self {
             EvalError::DivisionByZero => "division by zero",
             EvalError::ArithmeticOverflow => "integer arithmetic overflowed",
+            EvalError::UnsupportedJoin(reason) => reason,
             EvalError::NonFiniteFloat => "a float that is NaN or infinite is not a value",
         })
     }
@@ -139,6 +142,7 @@ impl Scalar {
     }
 
     /// True for a NaN or infinite float, directly or inside a list.
+    #[inline]
     pub fn non_finite(&self) -> bool {
         match self {
             Scalar::F64(v) => !v.is_finite(),
@@ -147,7 +151,8 @@ impl Scalar {
         }
     }
 
-    fn finite(self) -> Result<Scalar, EvalError> {
+    #[inline]
+    pub(crate) fn finite(self) -> Result<Scalar, EvalError> {
         if self.non_finite() {
             Err(EvalError::NonFiniteFloat)
         } else {
@@ -158,6 +163,27 @@ impl Scalar {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
+
+/// A bound, single-field predicate. Its field and operator are fixed by syntax.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum KnownFilter {
+    Flag(FieldId),
+    Signed(FieldId, CmpOp, i64),
+    Unsigned(FieldId, CmpOp, u64),
+}
+impl KnownFilter {
+    pub(crate) fn lower(self, arena: &mut PlanArena) -> ExprId {
+        let (field, op, value) = match self {
+            Self::Flag(field) => return arena.intern(ExprNode::Field(field)),
+            Self::Signed(field, op, n) => (field, op, Scalar::I64(n)),
+            Self::Unsigned(field, op, n) => (field, op, Scalar::U64(n)),
+        };
+        let left = arena.intern(ExprNode::Field(field));
+        let right = arena.bind_param(value);
+        arena.intern(ExprNode::Cmp(op, left, right))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ArithOp { Add, Sub, Mul, Div }
@@ -261,6 +287,30 @@ pub struct PlanArena {
     schema: Option<&'static Schema>,
     /// `Field(i)` -> its node, so that building a proxy interns column handles without hashing.
     field_ids: Vec<Option<ExprId>>,
+}
+
+/// Whether evaluating this expression can fail through checked integer arithmetic.
+pub fn expression_is_fallible(nodes: &[TypedNode], id: ExprId) -> bool {
+    match &nodes[id.0 as usize].op {
+        ExprNode::Arith(_, _, _) => true, // Checked i64 add/sub/mul/div can overflow or div-by-zero
+        ExprNode::Not(x)
+        | ExprNode::IsNull(x)
+        | ExprNode::IsNotNull(x)
+        | ExprNode::Trim(x)
+        | ExprNode::ByteLen(x)
+        | ExprNode::CharCount(x)
+        | ExprNode::StartsWith(x, _) => expression_is_fallible(nodes, *x),
+        ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| expression_is_fallible(nodes, c)),
+        ExprNode::Cmp(_, l, r)
+        | ExprNode::EqNullable(l, r)
+        | ExprNode::NeNullable(l, r)
+        | ExprNode::Coalesce(l, r) => expression_is_fallible(nodes, *l) || expression_is_fallible(nodes, *r),
+        ExprNode::CaseWhen { arms, else_expr } => {
+            arms.iter().any(|&(c, v)| expression_is_fallible(nodes, c) || expression_is_fallible(nodes, v))
+                || expression_is_fallible(nodes, *else_expr)
+        }
+        _ => false,
+    }
 }
 
 impl PlanArena {
@@ -407,26 +457,7 @@ impl PlanArena {
     }
 
     pub fn is_fallible(&self, id: ExprId) -> bool {
-        match self.node(id) {
-            ExprNode::Arith(_, _, _) => true, // Checked i64 add/sub/mul/div can overflow or div-by-zero
-            ExprNode::Not(x)
-            | ExprNode::IsNull(x)
-            | ExprNode::IsNotNull(x)
-            | ExprNode::Trim(x)
-            | ExprNode::ByteLen(x)
-            | ExprNode::CharCount(x)
-            | ExprNode::StartsWith(x, _) => self.is_fallible(*x),
-            ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| self.is_fallible(c)),
-            ExprNode::Cmp(_, l, r)
-            | ExprNode::EqNullable(l, r)
-            | ExprNode::NeNullable(l, r)
-            | ExprNode::Coalesce(l, r) => self.is_fallible(*l) || self.is_fallible(*r),
-            ExprNode::CaseWhen { arms, else_expr } => {
-                arms.iter().any(|&(c, v)| self.is_fallible(c) || self.is_fallible(v))
-                    || self.is_fallible(*else_expr)
-            }
-            _ => false,
-        }
+        expression_is_fallible(&self.nodes, id)
     }
 
     pub fn primary_field(&self, id: ExprId) -> u16 {
@@ -614,82 +645,105 @@ impl PlanArena {
     }
 
     pub fn import_expr(&mut self, other: &PlanArena, id: ExprId) -> ExprId {
+        self.import_mapped(other, id, &[])
+    }
+
+    pub(crate) fn import_mapped(&mut self, other: &PlanArena, id: ExprId, fields: &[ExprId]) -> ExprId {
         match other.node(id).clone() {
             ExprNode::ConstBool(b) => self.intern(ExprNode::ConstBool(b)),
-            ExprNode::Field(fid) => self.intern(ExprNode::Field(fid)),
+            ExprNode::Field(fid) if fields.is_empty() => self.intern(ExprNode::Field(fid)),
+            ExprNode::Field(fid) => fields[fid.0 as usize],
             ExprNode::Param(pid) => self.bind_param(other.param(pid).clone()),
             ExprNode::Not(x) => {
-                let nx = self.import_expr(other, x);
+                let nx = self.import_mapped(other, x, fields);
                 self.intern(ExprNode::Not(nx))
             }
             ExprNode::And(list) => {
-                let nl = list.into_iter().map(|c| self.import_expr(other, c)).collect();
+                let nl = list.into_iter().map(|c| self.import_mapped(other, c, fields)).collect();
                 self.intern(ExprNode::And(nl))
             }
             ExprNode::Or(list) => {
-                let nl = list.into_iter().map(|c| self.import_expr(other, c)).collect();
+                let nl = list.into_iter().map(|c| self.import_mapped(other, c, fields)).collect();
                 self.intern(ExprNode::Or(nl))
             }
             ExprNode::Cmp(op, l, r) => {
-                let nl = self.import_expr(other, l);
-                let nr = self.import_expr(other, r);
+                let nl = self.import_mapped(other, l, fields);
+                let nr = self.import_mapped(other, r, fields);
                 self.intern(ExprNode::Cmp(op, nl, nr))
             }
             ExprNode::Arith(op, l, r) => {
-                let nl = self.import_expr(other, l);
-                let nr = self.import_expr(other, r);
+                let nl = self.import_mapped(other, l, fields);
+                let nr = self.import_mapped(other, r, fields);
                 self.intern(ExprNode::Arith(op, nl, nr))
             }
             ExprNode::IsNull(x) => {
-                let nx = self.import_expr(other, x);
+                let nx = self.import_mapped(other, x, fields);
                 self.intern(ExprNode::IsNull(nx))
             }
             ExprNode::IsNotNull(x) => {
-                let nx = self.import_expr(other, x);
+                let nx = self.import_mapped(other, x, fields);
                 self.intern(ExprNode::IsNotNull(nx))
             }
             ExprNode::EqNullable(l, r) => {
-                let nl = self.import_expr(other, l);
-                let nr = self.import_expr(other, r);
+                let nl = self.import_mapped(other, l, fields);
+                let nr = self.import_mapped(other, r, fields);
                 self.intern(ExprNode::EqNullable(nl, nr))
             }
             ExprNode::NeNullable(l, r) => {
-                let nl = self.import_expr(other, l);
-                let nr = self.import_expr(other, r);
+                let nl = self.import_mapped(other, l, fields);
+                let nr = self.import_mapped(other, r, fields);
                 self.intern(ExprNode::NeNullable(nl, nr))
             }
             ExprNode::Coalesce(l, r) => {
-                let nl = self.import_expr(other, l);
-                let nr = self.import_expr(other, r);
+                let nl = self.import_mapped(other, l, fields);
+                let nr = self.import_mapped(other, r, fields);
                 self.intern(ExprNode::Coalesce(nl, nr))
             }
             ExprNode::Trim(x) => {
-                let nx = self.import_expr(other, x);
+                let nx = self.import_mapped(other, x, fields);
                 self.intern(ExprNode::Trim(nx))
             }
             ExprNode::ByteLen(x) => {
-                let nx = self.import_expr(other, x);
+                let nx = self.import_mapped(other, x, fields);
                 self.intern(ExprNode::ByteLen(nx))
             }
             ExprNode::CharCount(x) => {
-                let nx = self.import_expr(other, x);
+                let nx = self.import_mapped(other, x, fields);
                 self.intern(ExprNode::CharCount(nx))
             }
             ExprNode::StartsWith(t, pid) => {
-                let nt = self.import_expr(other, t);
+                let nt = self.import_mapped(other, t, fields);
                 let npid = self.alloc_param_id(other.param(pid).clone());
                 self.intern(ExprNode::StartsWith(nt, npid))
             }
             ExprNode::InSet(fid, pid) => {
+                let field = if fields.is_empty() {
+                    fid
+                } else {
+                    let expr = fields[fid.0 as usize];
+                    match self.node(expr) {
+                        ExprNode::Field(f) => *f,
+                        _ => {
+                            let Scalar::List(values) = other.param(pid) else { unreachable!() };
+                            let mut any = self.intern(ExprNode::ConstBool(false));
+                            for value in values {
+                                let rhs = self.bind_param(value.clone());
+                                let equal = self.intern(ExprNode::Cmp(CmpOp::Eq, expr, rhs));
+                                any = self.mk_or(any, equal);
+                            }
+                            return any;
+                        }
+                    }
+                };
                 let npid = self.alloc_param_id(other.param(pid).clone());
-                self.intern(ExprNode::InSet(fid, npid))
+                self.intern(ExprNode::InSet(field, npid))
             }
             ExprNode::CaseWhen { arms, else_expr } => {
                 let narms = arms
                     .into_iter()
-                    .map(|(c, v)| (self.import_expr(other, c), self.import_expr(other, v)))
+                    .map(|(c, v)| (self.import_mapped(other, c, fields), self.import_mapped(other, v, fields)))
                     .collect();
-                let nelse = self.import_expr(other, else_expr);
+                let nelse = self.import_mapped(other, else_expr, fields);
                 self.intern(ExprNode::CaseWhen { arms: narms, else_expr: nelse })
             }
         }
@@ -725,80 +779,243 @@ pub enum OrderState {
     TotalOrder,
 }
 
-/// Ordered logical pipeline. Its fields are private, so callers cannot mutate or strip scopes.
-/// It is typed by its entity, so `.query(|p| ..)` knows which proxy the closure takes.
-pub struct Plan<T: Queryable> {
+/// Identity queries can yield references into their source.
+#[derive(Clone, Copy, Debug)]
+pub struct WholeRow;
+/// A projection computes its own result values.
+#[derive(Clone, Copy, Debug)]
+pub struct Projected;
+
+/// A reusable specification, including the type and ownership of its output.
+pub struct Plan<T: Queryable, Out = T, Mode = WholeRow> {
+    pub(crate) logical: LogicalPlan<T>,
+    output: PhantomData<fn() -> (Out, Mode)>,
+}
+
+impl<T: Queryable, O, M> Clone for Plan<T, O, M> {
+    fn clone(&self) -> Self { Self::from_logical(self.logical.clone()) }
+}
+impl<T: Queryable, O, M> std::ops::Deref for Plan<T, O, M> {
+    type Target = LogicalPlan<T>;
+    fn deref(&self) -> &Self::Target { &self.logical }
+}
+impl<T: Queryable, O, M> fmt::Debug for Plan<T, O, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.logical.fmt(f) }
+}
+impl<T: Queryable, O, M> Plan<T, O, M> {
+    pub(crate) fn from_logical(logical: LogicalPlan<T>) -> Self {
+        Self { logical, output: PhantomData }
+    }
+}
+impl<T: Queryable> Default for Plan<T> {
+    fn default() -> Self { Self::new() }
+}
+impl<T: Queryable> Plan<T> {
+    pub fn new() -> Self {
+        Self::from_logical(LogicalPlan { snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
+    }
+}
+/// Read-only query instructions passed to evaluators and compilers.
+/// Clones share an immutable snapshot. Extending a shared query creates a new snapshot.
+pub struct LogicalPlan<T: Queryable> {
+    snapshot: Snapshot<T>,
+}
+
+enum Snapshot<T: Queryable> {
+    Built(Arc<PlanData<T>>),
+    Inline {
+        filter: Option<KnownFilter>,
+        // Build the tree when an inspector or another handle needs it.
+        tree: OnceLock<Arc<PlanData<T>>>,
+    },
+}
+
+pub(crate) struct PlanData<T: Queryable> {
     pub(crate) arena: PlanArena,
     pub(crate) stages: Vec<LogicalStage>,
     pub(crate) projections: Vec<ExprId>,
-    pub(crate) mask: u64,
-    pub(crate) _entity: PhantomData<fn() -> T>,
+    // A trailing disjunction may only extend a filter written since the last select.
+    pub(crate) projection_start: usize,
+    mask: u64,
+    // Provider-only plans and one-shot predicates never allocate collection execution state.
+    local: OnceLock<Box<crate::collections::prepared::Recipe<T>>>,
 }
 
-impl<T: Queryable> Clone for Plan<T> {
+impl<T: Queryable> Clone for LogicalPlan<T> {
+    fn clone(&self) -> Self {
+        let snapshot = match &self.snapshot {
+            Snapshot::Built(data) => Snapshot::Built(data.clone()),
+            Snapshot::Inline { filter, tree } => {
+                // The first detached copy establishes one logical tree for all subsequent users,
+                // including executors that inspect it. A fresh compact query still needs no tree.
+                let data = tree.get_or_init(|| Arc::new(PlanData::from_filter(*filter)));
+                Snapshot::Inline { filter: *filter, tree: OnceLock::from(data.clone()) }
+            }
+        };
+        Self { snapshot }
+    }
+}
+
+impl<T: Queryable> Clone for PlanData<T> {
     fn clone(&self) -> Self {
         Self {
             arena: self.arena.clone(),
             stages: self.stages.clone(),
             projections: self.projections.clone(),
+            projection_start: self.projection_start,
             mask: self.mask,
-            _entity: PhantomData,
+            local: OnceLock::new(),
         }
     }
 }
 
 // `fmt::Debug` is redacted by construction: it never prints parameter values, which may hold PII.
-impl<T: Queryable> fmt::Debug for Plan<T> {
+impl<T: Queryable> fmt::Debug for LogicalPlan<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Plan")
-            .field("stages", &self.stages.len())
-            .field("field_mask", &format!("0x{:04x}", self.mask))
-            .field("params", &format!("[REDACTED; {} bound]", self.arena.params.len()))
+            .field("stages", &self.data().stages.len())
+            .field("field_mask", &format!("0x{:04x}", self.data().mask))
+            .field("params", &format!("[REDACTED; {} bound]", self.data().arena.params.len()))
             .finish()
     }
 }
 
-impl<T: Queryable> Default for Plan<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T: Queryable> Plan<T> {
-    pub fn new() -> Self {
-        Self {
-            arena: PlanArena::for_schema(T::schema()),
-            stages: Vec::new(),
-            projections: Vec::new(),
-            mask: 0,
-            _entity: PhantomData,
-        }
-    }
-
+impl<T: Queryable> LogicalPlan<T> {
     pub fn schema(&self) -> &'static Schema {
         T::schema()
     }
 
     /// The expression arena the stages and projections refer to.
     pub fn arena(&self) -> &PlanArena {
-        &self.arena
+        &self.data().arena
     }
 
     /// Projected expressions; empty for a query that yields its entity.
     pub fn projections(&self) -> &[ExprId] {
-        &self.projections
+        match &self.snapshot { Snapshot::Inline { .. } => &[], Snapshot::Built(data) => &data.projections }
     }
 
     pub fn stages(&self) -> &[LogicalStage] {
-        &self.stages
+        &self.data().stages
     }
 
     pub fn params_unredacted(&self) -> &[Scalar] {
-        &self.arena.params
+        &self.data().arena.params
     }
 
     pub fn mentions(&self, fid: FieldId) -> bool {
-        (self.mask & (1u64 << fid.0)) != 0
+        (self.data().mask & (1u64 << fid.0)) != 0
+    }
+
+    pub(crate) fn from_known_filter(filter: KnownFilter) -> Self {
+        Self { snapshot: Snapshot::Inline { filter: Some(filter), tree: OnceLock::new() } }
+    }
+
+    pub(crate) fn known_filter(&self) -> Option<KnownFilter> {
+        match &self.snapshot { Snapshot::Inline { filter, .. } => *filter, Snapshot::Built(_) => None }
+    }
+
+    pub(crate) fn is_empty_plan(&self) -> bool {
+        matches!(self.snapshot, Snapshot::Inline { filter: None, .. })
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        match &self.snapshot {
+            Snapshot::Built(data) => Arc::strong_count(data) > 1,
+            Snapshot::Inline { tree, .. } => tree.get().is_some_and(|data| Arc::strong_count(data) > 1),
+        }
+    }
+
+    fn data(&self) -> &PlanData<T> {
+        match &self.snapshot {
+            Snapshot::Built(data) => data,
+            Snapshot::Inline { filter, tree } => tree.get_or_init(|| Arc::new(PlanData::from_filter(*filter))),
+        }
+    }
+
+    pub(crate) fn data_mut(&mut self) -> &mut PlanData<T> {
+        if let Snapshot::Inline { filter, tree } = &mut self.snapshot {
+            let data = tree.take().unwrap_or_else(|| Arc::new(PlanData::from_filter(*filter)));
+            self.snapshot = Snapshot::Built(data);
+        }
+        let Snapshot::Built(data) = &mut self.snapshot else { unreachable!() };
+        let data = Arc::make_mut(data);
+        data.local.take();
+        data
+    }
+
+    pub(crate) fn field_expr(&mut self, field: FieldId) -> ExprId {
+        if let Some(Some(id)) = self.arena().field_ids.get(field.0 as usize) { return *id; }
+        self.data_mut().arena.intern(ExprNode::Field(field))
+    }
+
+    pub(crate) fn projection_start(&self) -> usize {
+        match &self.snapshot { Snapshot::Inline { .. } => 0, Snapshot::Built(data) => data.projection_start }
+    }
+
+    pub(crate) fn recipe(&self) -> &crate::collections::prepared::Recipe<T> {
+        self.data().local.get_or_init(|| Box::new(crate::collections::prepared::Recipe::bind(self)))
+    }
+
+    /// Computes semantic `OrderState` starting from `initial` (`UnorderedBag` for a source with no row order, `TotalOrder` for a slice).
+    pub fn order_state(&self, initial: OrderState) -> OrderState {
+        let mut state = initial;
+        for st in &self.data().stages {
+            if let LogicalStage::Sort(keys) = st {
+                if keys.is_empty() {
+                    continue;
+                }
+                let includes_pk = keys.iter().any(|k| {
+                    matches!(self.data().arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
+                });
+                if includes_pk || state == OrderState::TotalOrder {
+                    state = OrderState::TotalOrder;
+                } else {
+                    state = OrderState::PartialOrder;
+                }
+            }
+        }
+        state
+    }
+
+    /// True if `Skip` or `Take` is applied while ordering is not `TotalOrder` (non-deterministic row selection).
+    pub fn has_nondeterministic_window(&self, initial: OrderState) -> bool {
+        let mut state = initial;
+        for st in &self.data().stages {
+            match st {
+                LogicalStage::Sort(keys) if !keys.is_empty() => {
+                    let includes_pk = keys.iter().any(|k| {
+                        matches!(self.data().arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
+                    });
+                    state = if includes_pk || state == OrderState::TotalOrder {
+                        OrderState::TotalOrder
+                    } else {
+                        OrderState::PartialOrder
+                    };
+                }
+                LogicalStage::Skip(n) if *n > 0 && state != OrderState::TotalOrder => return true,
+                LogicalStage::Take(n) if *n > 0 && state != OrderState::TotalOrder => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+impl<T: Queryable> PlanData<T> {
+    fn new() -> Self {
+        Self { arena: PlanArena::for_schema(T::schema()), stages: Vec::new(), projections: Vec::new(),
+            projection_start: 0, mask: 0, local: OnceLock::new() }
+    }
+
+    fn from_filter(filter: Option<KnownFilter>) -> Self {
+        let mut data = Self::new();
+        if let Some(filter) = filter {
+            let id = filter.lower(&mut data.arena);
+            data.stages.push(LogicalStage::Filter(id));
+            data.mask = data.arena.field_mask(id);
+        }
+        data
     }
 
     pub(crate) fn refresh_mask(&mut self) {
@@ -818,49 +1035,6 @@ impl<T: Queryable> Plan<T> {
         self.mask = m;
     }
 
-    /// Computes semantic `OrderState` starting from `initial` (`UnorderedBag` for a source with no row order, `TotalOrder` for a slice).
-    pub fn order_state(&self, initial: OrderState) -> OrderState {
-        let mut state = initial;
-        for st in &self.stages {
-            if let LogicalStage::Sort(keys) = st {
-                if keys.is_empty() {
-                    continue;
-                }
-                let includes_pk = keys.iter().any(|k| {
-                    matches!(self.arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
-                });
-                if includes_pk || state == OrderState::TotalOrder {
-                    state = OrderState::TotalOrder;
-                } else {
-                    state = OrderState::PartialOrder;
-                }
-            }
-        }
-        state
-    }
-
-    /// True if `Skip` or `Take` is applied while ordering is not `TotalOrder` (non-deterministic row selection).
-    pub fn has_nondeterministic_window(&self, initial: OrderState) -> bool {
-        let mut state = initial;
-        for st in &self.stages {
-            match st {
-                LogicalStage::Sort(keys) if !keys.is_empty() => {
-                    let includes_pk = keys.iter().any(|k| {
-                        matches!(self.arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
-                    });
-                    state = if includes_pk || state == OrderState::TotalOrder {
-                        OrderState::TotalOrder
-                    } else {
-                        OrderState::PartialOrder
-                    };
-                }
-                LogicalStage::Skip(n) if *n > 0 && state != OrderState::TotalOrder => return true,
-                LogicalStage::Take(n) if *n > 0 && state != OrderState::TotalOrder => return true,
-                _ => {}
-            }
-        }
-        false
-    }
 }
 
 // ============================================================================
@@ -868,17 +1042,21 @@ impl<T: Queryable> Plan<T> {
 // ============================================================================
 
 pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &R) -> Result<Scalar, EvalError> {
+    eval_fields(nodes, params, id, &|field| row.field_scalar(field))
+}
+
+pub(crate) fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &(impl Fn(FieldId) -> Scalar + ?Sized)) -> Result<Scalar, EvalError> {
     Ok(match &nodes[id.0 as usize].op {
         ExprNode::ConstBool(b) => Scalar::Bool(*b),
-        ExprNode::Field(fid) => row.field_scalar(*fid).finite()?,
+        ExprNode::Field(fid) => row(*fid).finite()?,
         ExprNode::Param(pid) => params[pid.0 as usize].clone().finite()?,
-        ExprNode::Not(x) => match eval_expr(nodes, params, *x, row)? {
+        ExprNode::Not(x) => match eval_fields(nodes, params, *x, row)? {
             Scalar::Bool(b) => Scalar::Bool(!b),
             _ => unreachable!(),
         },
         ExprNode::And(items) => {
             for &c in items {
-                if eval_expr(nodes, params, c, row)? == Scalar::Bool(false) {
+                if eval_fields(nodes, params, c, row)? == Scalar::Bool(false) {
                     return Ok(Scalar::Bool(false));
                 }
             }
@@ -886,15 +1064,15 @@ pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprI
         }
         ExprNode::Or(items) => {
             for &c in items {
-                if eval_expr(nodes, params, c, row)? == Scalar::Bool(true) {
+                if eval_fields(nodes, params, c, row)? == Scalar::Bool(true) {
                     return Ok(Scalar::Bool(true));
                 }
             }
             Scalar::Bool(false)
         }
         ExprNode::Cmp(op, l, r) => {
-            let lv = eval_expr(nodes, params, *l, row)?;
-            let rv = eval_expr(nodes, params, *r, row)?;
+            let lv = eval_fields(nodes, params, *l, row)?;
+            let rv = eval_fields(nodes, params, *r, row)?;
             if lv == Scalar::Null || rv == Scalar::Null {
                 return Ok(Scalar::Bool(false));
             }
@@ -910,8 +1088,8 @@ pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprI
             Scalar::Bool(res)
         }
         ExprNode::Arith(op, l, r) => {
-            let lv = eval_expr(nodes, params, *l, row)?;
-            let rv = eval_expr(nodes, params, *r, row)?;
+            let lv = eval_fields(nodes, params, *l, row)?;
+            let rv = eval_fields(nodes, params, *r, row)?;
             match (lv, rv) {
                 (Scalar::Null, _) | (_, Scalar::Null) => Scalar::Null,
                 (Scalar::I64(a), Scalar::I64(b)) => {
@@ -931,49 +1109,49 @@ pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprI
                 _ => unreachable!(),
             }
         }
-        ExprNode::IsNull(x) => Scalar::Bool(eval_expr(nodes, params, *x, row)? == Scalar::Null),
-        ExprNode::IsNotNull(x) => Scalar::Bool(eval_expr(nodes, params, *x, row)? != Scalar::Null),
+        ExprNode::IsNull(x) => Scalar::Bool(eval_fields(nodes, params, *x, row)? == Scalar::Null),
+        ExprNode::IsNotNull(x) => Scalar::Bool(eval_fields(nodes, params, *x, row)? != Scalar::Null),
         ExprNode::EqNullable(l, r) => {
-            Scalar::Bool(eval_expr(nodes, params, *l, row)? == eval_expr(nodes, params, *r, row)?)
+            Scalar::Bool(eval_fields(nodes, params, *l, row)? == eval_fields(nodes, params, *r, row)?)
         }
         ExprNode::NeNullable(l, r) => {
-            Scalar::Bool(eval_expr(nodes, params, *l, row)? != eval_expr(nodes, params, *r, row)?)
+            Scalar::Bool(eval_fields(nodes, params, *l, row)? != eval_fields(nodes, params, *r, row)?)
         }
         ExprNode::Coalesce(l, r) => {
-            let v = eval_expr(nodes, params, *l, row)?;
-            if v == Scalar::Null { eval_expr(nodes, params, *r, row)? } else { v }
+            let v = eval_fields(nodes, params, *l, row)?;
+            if v == Scalar::Null { eval_fields(nodes, params, *r, row)? } else { v }
         }
-        ExprNode::Trim(x) => match eval_expr(nodes, params, *x, row)? {
+        ExprNode::Trim(x) => match eval_fields(nodes, params, *x, row)? {
             Scalar::Str(s) => Scalar::Str(s.trim_matches(' ').to_owned()), // `trim` here removes the ASCII space only
             Scalar::Null => Scalar::Null,
             _ => unreachable!(),
         },
-        ExprNode::ByteLen(x) => match eval_expr(nodes, params, *x, row)? {
+        ExprNode::ByteLen(x) => match eval_fields(nodes, params, *x, row)? {
             Scalar::Str(s) => Scalar::U64(s.len() as u64), // Rust UTF-8 byte length
             Scalar::Null => Scalar::Null,
             _ => unreachable!(),
         },
-        ExprNode::CharCount(x) => match eval_expr(nodes, params, *x, row)? {
+        ExprNode::CharCount(x) => match eval_fields(nodes, params, *x, row)? {
             Scalar::Str(s) => Scalar::U64(s.chars().count() as u64), // Unicode scalar count (including '\0')
             Scalar::Null => Scalar::Null,
             _ => unreachable!(),
         },
-        ExprNode::StartsWith(t, pid) => match (eval_expr(nodes, params, *t, row)?, &params[pid.0 as usize]) {
+        ExprNode::StartsWith(t, pid) => match (eval_fields(nodes, params, *t, row)?, &params[pid.0 as usize]) {
             (Scalar::Str(s), Scalar::Str(prefix)) => Scalar::Bool(s.starts_with(prefix)),
             _ => Scalar::Bool(false),
         },
         ExprNode::InSet(fid, pid) => {
-            let actual = row.field_scalar(*fid);
+            let actual = row(*fid);
             let Scalar::List(items) = &params[pid.0 as usize] else { unreachable!() };
             Scalar::Bool(items.contains(&actual))
         }
         ExprNode::CaseWhen { arms, else_expr } => {
             for &(c, v) in arms {
-                if eval_expr(nodes, params, c, row)? == Scalar::Bool(true) {
-                    return eval_expr(nodes, params, v, row);
+                if eval_fields(nodes, params, c, row)? == Scalar::Bool(true) {
+                    return eval_fields(nodes, params, v, row);
                 }
             }
-            eval_expr(nodes, params, *else_expr, row)?
+            eval_fields(nodes, params, *else_expr, row)?
         }
     })
 }
@@ -1041,7 +1219,7 @@ pub fn sort_rows_by_keys<R: Queryable, I: std::borrow::Borrow<R>>(
 /// Clones every surviving row; see `eval_unfused_items` for the form that does not.
 pub fn eval_unfused_rows<T: Queryable>(
     mandatory_scope: Option<&Plan<T>>,
-    plan: &Plan<T>,
+    plan: &LogicalPlan<T>,
     dataset: &[T],
 ) -> Result<Vec<T>, EvalError> {
     let kept = eval_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>())?;
@@ -1052,7 +1230,7 @@ pub fn eval_unfused_rows<T: Queryable>(
 /// `T` for an owned one. Items are filtered, reordered and windowed by move; none is cloned.
 pub fn eval_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
     mandatory_scope: Option<&Plan<T>>,
-    plan: &Plan<T>,
+    plan: &LogicalPlan<T>,
     items: Vec<I>,
 ) -> Result<Vec<I>, EvalError> {
     let mut rows = items;
@@ -1067,20 +1245,20 @@ pub fn eval_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
     };
 
     if let Some(scope) = mandatory_scope {
-        for st in &scope.stages {
+        for st in scope.stages() {
             if let LogicalStage::Filter(fid) = st {
-                rows = keep(&scope.arena, *fid, rows)?;
+                rows = keep(scope.arena(), *fid, rows)?;
             }
         }
     }
 
-    for stage in &plan.stages {
+    for stage in plan.stages() {
         match stage {
-            LogicalStage::Filter(fid) => rows = keep(&plan.arena, *fid, rows)?,
+            LogicalStage::Filter(fid) => rows = keep(plan.arena(), *fid, rows)?,
             // Order law: a sort stage is one stable sort of the current sequence, nothing more.
             // No state is kept between stages, so `skip(0)` is an identity by construction.
             LogicalStage::Sort(keys) => {
-                sort_rows_by_keys(&mut rows, &plan.arena.nodes, &plan.arena.params, keys)?;
+                sort_rows_by_keys(&mut rows, &plan.arena().nodes, &plan.arena().params, keys)?;
             }
             LogicalStage::Skip(n) => {
                 rows.drain(..(*n).min(rows.len()));

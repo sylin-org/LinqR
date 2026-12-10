@@ -14,6 +14,7 @@ use linqr::{LinqSource, Plan, Queryable};
 /// inside a `StorageError` as its source: `error.reason::<SqliteRefusal>()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SqliteRefusal {
+    CheckedSum,
     /// SQLite's text functions stop at a NUL character.
     EmbeddedNul { param_index: usize },
     /// SQLite stores NaN as NULL.
@@ -25,6 +26,7 @@ pub enum SqliteRefusal {
 impl std::fmt::Display for SqliteRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CheckedSum => f.write_str("checked sum is not supported by this adapter"),
             SqliteRefusal::EmbeddedNul { param_index } => write!(f, "value {param_index} is text with a NUL character, which SQLite's text functions stop at"),
             SqliteRefusal::NonFiniteFloat => f.write_str("SQLite stores NaN as NULL, and LinqR has no infinite floats"),
             SqliteRefusal::UnsignedOverflow { value } => write!(f, "{value} does not fit SQLite's signed 64-bit integer"),
@@ -272,6 +274,7 @@ impl PlanCompiler for SqliteCompiler {
                 };
                 Self::render_block_subquery(tpl, last_block, &current_from, &current_alias, &select_cols, &mut binds)?
             }
+            TerminalDemand::Sum { .. } => return Err(SqliteRefusal::CheckedSum),
             TerminalDemand::Count => {
                 // `Count` respects `Skip` / `Take` windows by counting the windowed subquery.
                 if last_block.window == PhysicalWindow::Unbounded && total_blocks == 1 {
@@ -616,7 +619,7 @@ impl<T: Queryable> Clone for ScopedSqliteDb<T> {
 fn run_rows<T: Queryable, Out: FromRow>(
     store: &SqliteStore<T>,
     scope: Option<&Plan<T>>,
-    plan: &Plan<T>,
+    plan: &LogicalPlan<T>,
     demand: TerminalDemand,
 ) -> Result<Vec<Out>, StorageError> {
     let (tpl, params) = lower_to_physical(scope, plan, demand);
@@ -627,7 +630,7 @@ fn run_rows<T: Queryable, Out: FromRow>(
 fn run_scalar<T: Queryable>(
     store: &SqliteStore<T>,
     scope: Option<&Plan<T>>,
-    plan: &Plan<T>,
+    plan: &LogicalPlan<T>,
     demand: TerminalDemand,
 ) -> Result<u64, StorageError> {
     let (tpl, params) = lower_to_physical(scope, plan, demand);
@@ -643,15 +646,15 @@ macro_rules! sqlite_source {
         }
         impl<T: Queryable> Executor for &$handle<T> {
             type Error = StorageError;
-            fn fetch<Out: FromRow>(&self, plan: &Plan<T>, fetch: Fetch) -> Result<Vec<Out>, StorageError> {
+            fn fetch<Out: FromRow>(&self, plan: &LogicalPlan<T>, fetch: Fetch) -> Result<Vec<Out>, StorageError> {
                 let $this = *self;
                 run_rows(&$this.store, $scope, plan, fetch.into())
             }
-            fn count(&self, plan: &Plan<T>) -> Result<usize, StorageError> {
+            fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
                 let $this = *self;
                 run_scalar(&$this.store, $scope, plan, TerminalDemand::Count).map(|n| n as usize)
             }
-            fn exists(&self, plan: &Plan<T>) -> Result<bool, StorageError> {
+            fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
                 let $this = *self;
                 run_scalar(&$this.store, $scope, plan, TerminalDemand::Exists).map(|n| n != 0)
             }
@@ -659,10 +662,10 @@ macro_rules! sqlite_source {
         impl<T: Queryable> Terminals for &$handle<T> {
             type Count = Ready<Result<usize, StorageError>>;
             type Exists = Ready<Result<bool, StorageError>>;
-            fn run_count(self, plan: Plan<T>) -> Self::Count {
+            fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
                 ready(Executor::count(&self, &plan))
             }
-            fn run_exists(self, plan: Plan<T>) -> Self::Exists {
+            fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
                 ready(Executor::exists(&self, &plan))
             }
         }

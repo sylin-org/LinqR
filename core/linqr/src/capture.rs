@@ -65,10 +65,11 @@ impl CharsVal {
 #[derive(Default)]
 struct DriverCtx {
     arena: PlanArena,
-    choices: Vec<bool>,
-    prefix_atoms: Vec<ExprId>,
+    /// Decisions forced by the current replay path, checked as the closure reaches them.
+    prefix: Vec<(ExprId, bool)>,
     cursor: usize,
-    recorded_atoms: Vec<ExprId>,
+    /// The next fork to explore. Later decisions in this probe take their default false path.
+    next_atom: Option<ExprId>,
     total_decisions: usize,
 }
 
@@ -102,14 +103,14 @@ pub(crate) fn driver_decide(atom: ExprId) -> bool {
         );
         let idx = ctx.cursor;
         ctx.cursor += 1;
-        ctx.recorded_atoms.push(atom);
-        if idx < ctx.choices.len() {
+        if let Some(&(expected, choice)) = ctx.prefix.get(idx) {
             assert_eq!(
-                ctx.prefix_atoms[idx], atom,
+                expected, atom,
                 "Nondeterministic inline closure drift detected across replay probes"
             );
-            ctx.choices[idx]
+            choice
         } else {
+            if idx == ctx.prefix.len() { ctx.next_atom = Some(atom); }
             false
         }
     })
@@ -150,6 +151,12 @@ impl Sub<i64> for Val<i64> {
     fn sub(self, rhs: i64) -> Val<i64> {
         let r = driver_bind_param(Scalar::I64(rhs));
         Val::new(driver_intern(ExprNode::Arith(ArithOp::Sub, self.id, r)))
+    }
+}
+impl Mul<Val<i64>> for Val<i64> {
+    type Output = Val<i64>;
+    fn mul(self, rhs: Val<i64>) -> Val<i64> {
+        Val::new(driver_intern(ExprNode::Arith(ArithOp::Mul, self.id, rhs.id)))
     }
 }
 impl Mul<i64> for Val<i64> {
@@ -596,15 +603,24 @@ struct MddTable {
 
 impl MddTable {
     fn new() -> Self {
-        let mut t = Self { nodes: Vec::new(), dedup: HashMap::new() };
-        t.intern(MddNode::BoolTerm(false));
-        t.intern(MddNode::BoolTerm(true));
-        t
+        Self { nodes: vec![MddNode::BoolTerm(false), MddNode::BoolTerm(true)], dedup: HashMap::new() }
     }
     fn false_id(&self) -> MddId { MddId(0) }
     fn true_id(&self) -> MddId { MddId(1) }
 
     fn intern(&mut self, node: MddNode) -> MddId {
+        // Small diagrams already have all their keys in the node vector. Only build the
+        // second index when the diagram grows, preserving IDs across the transition.
+        const LINEAR_LIMIT: usize = 8;
+        if self.dedup.is_empty() {
+            if let Some(i) = self.nodes.iter().position(|n| n == &node) { return MddId(i as u32); }
+            if self.nodes.len() < LINEAR_LIMIT {
+                let id = MddId(self.nodes.len() as u32);
+                self.nodes.push(node);
+                return id;
+            }
+            self.dedup.extend(self.nodes.iter().cloned().enumerate().map(|(i, n)| (n, MddId(i as u32))));
+        }
         if let Some(&id) = self.dedup.get(&node) { return id; }
         let id = MddId(self.nodes.len() as u32);
         self.nodes.push(node.clone());
@@ -678,6 +694,13 @@ impl MddTable {
     }
 
     fn canonicalize_order(&mut self, root: MddId, arena: &PlanArena) -> MddId {
+        let terminal = |id: MddId| matches!(self.nodes[id.0 as usize], MddNode::BoolTerm(_) | MddNode::ExprTerm(_));
+        let already_ordered = match &self.nodes[root.0 as usize] {
+            MddNode::Binary { low, high, .. } => terminal(*low) && terminal(*high),
+            MddNode::Multi { branches, .. } => branches.iter().copied().all(terminal),
+            _ => true,
+        };
+        if already_ordered { return root; }
         let mut vars = Vec::new();
         self.collect_vars(root, &mut vars);
         // Fallible arithmetic predicates keep their order, so a guard still short-circuits a division.
@@ -918,7 +941,6 @@ impl MddTable {
 }
 
 struct Trace<'t, T: Queryable, F, MapOut> {
-    arity: usize,
     f: &'t F,
     map_out: &'t MapOut,
     /// `Field` expression per static dimension (used as the MDD variable of a native bool).
@@ -926,103 +948,93 @@ struct Trace<'t, T: Queryable, F, MapOut> {
     _entity: PhantomData<fn() -> T>,
 }
 
-impl<T, Out, F, MapOut> Trace<'_, T, F, MapOut>
+impl<T, Out, F, MapOut, Roots> Trace<'_, T, F, MapOut>
 where
     T: Queryable,
     F: Fn(&T::Proxy) -> Out,
-    MapOut: Fn(&Out, &mut MddTable) -> Vec<MddId>,
+    MapOut: Fn(&Out, &mut MddTable) -> Roots,
+    Roots: AsRef<[MddId]> + AsMut<[MddId]>,
 {
-    /// Enumerates every combination of the native (`bool` / enum) fields.
-    fn step_static(&self, idx: usize, picks: &mut Vec<usize>, mdd: &mut MddTable) -> Vec<MddId> {
-        let dims = T::static_dims();
-        if idx == dims.len() {
-            let proxy = DRIVER.with(|d| T::make_proxy(&mut d.borrow_mut().arena, picks));
-            let (mut choices, mut prefix_atoms) = (Vec::new(), Vec::new());
-            return self.step_dynamic(0, &proxy, &mut choices, &mut prefix_atoms, mdd);
+    // A predicate has one root on the stack. A projection carries one per output slot.
+    fn join_binary(mdd: &mut MddTable, cond: ExprId, mut low: Roots, high: Roots) -> Roots {
+        for (l, &h) in low.as_mut().iter_mut().zip(high.as_ref()) {
+            *l = mdd.mk_binary(cond, *l, h);
         }
-        let mut per_state: Vec<Vec<MddId>> = Vec::with_capacity(dims[idx].states());
-        for state in 0..dims[idx].states() {
-            picks[idx] = state;
-            per_state.push(self.step_static(idx + 1, picks, mdd));
-        }
-        picks[idx] = 0;
-        (0..self.arity)
-            .map(|c| match dims[idx] {
-                StaticDim::Bool(_) => mdd.mk_binary(self.dim_exprs[idx], per_state[0][c], per_state[1][c]),
-                StaticDim::Enum(field, variants) => {
-                    mdd.mk_multi(field, variants, per_state.iter().map(|r| r[c]).collect())
-                }
-            })
-            .collect()
+        low
     }
 
-    /// Replays the closure, forcing recorded comparison outcomes, until every path is explored.
-    fn step_dynamic(
-        &self,
-        depth: usize,
-        proxy: &T::Proxy,
-        choices: &mut Vec<bool>,
-        prefix_atoms: &mut Vec<ExprId>,
-        mdd: &mut MddTable,
-    ) -> Vec<MddId> {
-        DRIVER.with(|d| {
-            let mut ctx = d.borrow_mut();
-            ctx.choices.clear();
-            ctx.choices.extend_from_slice(choices);
-            ctx.prefix_atoms.clear();
-            ctx.prefix_atoms.extend_from_slice(prefix_atoms);
-            ctx.cursor = 0;
-            ctx.recorded_atoms.clear();
-        });
-
-        let out = (self.f)(proxy);
-
-        let recorded = DRIVER.with(|d| d.borrow().recorded_atoms.clone());
-        if recorded.len() <= depth {
-            return (self.map_out)(&out, mdd);
-        }
-
-        let split_atom = recorded[depth];
-        let low = if recorded.len() == depth + 1 {
-            (self.map_out)(&out, mdd)
-        } else {
-            choices.push(false);
-            prefix_atoms.push(split_atom);
-            let r = self.step_dynamic(depth + 1, proxy, choices, prefix_atoms, mdd);
-            prefix_atoms.pop();
-            choices.pop();
-            r
+    /// Enumerates every combination of the native (`bool` / enum) fields.
+    fn step_static(&self, idx: usize, picks: &mut [usize], mdd: &mut MddTable) -> Roots {
+        let dims = T::static_dims();
+        let Some(&dim) = dims.get(idx) else {
+            let proxy = DRIVER.with(|d| T::make_proxy(&mut d.borrow_mut().arena, picks));
+            return self.step_dynamic(&proxy, mdd);
         };
+        match dim {
+            StaticDim::Bool(_) => {
+                picks[idx] = 0;
+                let low = self.step_static(idx + 1, picks, mdd);
+                picks[idx] = 1;
+                let high = self.step_static(idx + 1, picks, mdd);
+                picks[idx] = 0;
+                Self::join_binary(mdd, self.dim_exprs[idx], low, high)
+            }
+            StaticDim::Enum(field, variants) => {
+                let mut per_state: Vec<_> = (0..variants.len()).map(|state| {
+                    picks[idx] = state;
+                    self.step_static(idx + 1, picks, mdd)
+                }).collect();
+                picks[idx] = 0;
+                let mut roots = per_state.pop().expect("a queryable enum has at least one variant");
+                for (slot, last) in roots.as_mut().iter_mut().enumerate() {
+                    let branches = per_state.iter().map(|r| r.as_ref()[slot]).chain(std::iter::once(*last));
+                    *last = mdd.mk_multi(field, variants, branches.collect());
+                }
+                roots
+            }
+        }
+    }
 
-        choices.push(true);
-        prefix_atoms.push(split_atom);
-        let high = self.step_dynamic(depth + 1, proxy, choices, prefix_atoms, mdd);
-        prefix_atoms.pop();
-        choices.pop();
+    /// Replays the closure, forcing each prefix until every path is explored.
+    fn step_dynamic(&self, proxy: &T::Proxy, mdd: &mut MddTable) -> Roots {
+        DRIVER.with_borrow_mut(|ctx| {
+            ctx.cursor = 0;
+            ctx.next_atom = None;
+        });
+        let out = (self.f)(proxy);
+        let (next, longer_path) = DRIVER.with_borrow(|ctx| (ctx.next_atom, ctx.cursor > ctx.prefix.len() + 1));
+        let Some(atom) = next else { return (self.map_out)(&out, mdd); };
 
-        (0..self.arity).map(|c| mdd.mk_binary(split_atom, low[c], high[c])).collect()
+        let low = if longer_path {
+            DRIVER.with_borrow_mut(|ctx| ctx.prefix.push((atom, false)));
+            let low = self.step_dynamic(proxy, mdd);
+            DRIVER.with_borrow_mut(|ctx| ctx.prefix.pop());
+            low
+        } else {
+            (self.map_out)(&out, mdd)
+        };
+        DRIVER.with_borrow_mut(|ctx| ctx.prefix.push((atom, true)));
+        let high = self.step_dynamic(proxy, mdd);
+        DRIVER.with_borrow_mut(|ctx| ctx.prefix.pop());
+        Self::join_binary(mdd, atom, low, high)
     }
 }
 
-fn trace_mdds<T, Out, F, MapOut>(
+fn trace_mdds<T, Out, F, MapOut, Roots>(
     arena: &mut PlanArena,
     mdd: &mut MddTable,
-    arity: usize,
     f: &F,
     map_out: &MapOut,
-) -> Vec<MddId>
+) -> Roots
 where
     T: Queryable,
     F: Fn(&T::Proxy) -> Out,
-    MapOut: Fn(&Out, &mut MddTable) -> Vec<MddId>,
+    MapOut: Fn(&Out, &mut MddTable) -> Roots,
+    Roots: AsRef<[MddId]> + AsMut<[MddId]>,
 {
-    DRIVER.with(|d| {
-        let mut ctx = d.borrow_mut();
+    DRIVER.with_borrow_mut(|ctx| {
         ctx.arena = std::mem::take(arena);
-        ctx.choices.clear();
-        ctx.prefix_atoms.clear();
-        ctx.cursor = 0;
-        ctx.recorded_atoms.clear();
+        ctx.prefix.clear();
         ctx.total_decisions = 0;
     });
 
@@ -1032,7 +1044,7 @@ where
             StaticDim::Bool(f) | StaticDim::Enum(f, _) => driver_intern(ExprNode::Field(f)),
         })
         .collect();
-    let trace = Trace::<T, F, MapOut> { arity, f, map_out, dim_exprs, _entity: PhantomData };
+    let trace = Trace::<T, F, MapOut> { f, map_out, dim_exprs, _entity: PhantomData };
     let mut picks = vec![0usize; T::static_dims().len()];
     let roots = trace.step_static(0, &mut picks, mdd);
     *arena = DRIVER.with(|d| std::mem::take(&mut d.borrow_mut().arena));
@@ -1041,8 +1053,8 @@ where
 
 pub fn capture_predicate<T: Queryable, F: Fn(&T::Proxy) -> bool>(arena: &mut PlanArena, f: F) -> ExprId {
     let mut mdd = MddTable::new();
-    let roots = trace_mdds::<T, _, _, _>(arena, &mut mdd, 1, &f, &|&b, tbl: &mut MddTable| {
-        vec![if b { tbl.true_id() } else { tbl.false_id() }]
+    let roots = trace_mdds::<T, _, _, _, _>(arena, &mut mdd, &f, &|&b, tbl: &mut MddTable| {
+        [if b { tbl.true_id() } else { tbl.false_id() }]
     });
     let canon = mdd.canonicalize_order(roots[0], arena);
     mdd.to_bool_expr(canon, arena)
@@ -1093,8 +1105,7 @@ where
     DRIVER.with(|d| {
         let mut ctx = d.borrow_mut();
         ctx.arena = std::mem::take(arena);
-        ctx.choices.clear();
-        ctx.prefix_atoms.clear();
+        ctx.prefix.clear();
         ctx.total_decisions = 0;
     });
     let mut picks = vec![0usize; dims.len()];
@@ -1104,11 +1115,11 @@ where
         let proxy = DRIVER.with(|d| {
             let mut ctx = d.borrow_mut();
             ctx.cursor = 0;
-            ctx.recorded_atoms.clear();
+            ctx.next_atom = None;
             T::make_proxy(&mut ctx.arena, &picks)
         });
         let out = f(&proxy);
-        if DRIVER.with(|d| !d.borrow().recorded_atoms.is_empty()) {
+        if DRIVER.with_borrow(|ctx| ctx.cursor != 0) {
             break false;
         }
         // The first run fills `first`; later runs are compared against it in place.
@@ -1154,7 +1165,7 @@ where
         return uniform;
     }
     let mut mdd = MddTable::new();
-    let roots = trace_mdds::<T, _, _, _>(arena, &mut mdd, arity, &f, &|out: &Out, tbl: &mut MddTable| {
+    let roots = trace_mdds::<T, _, _, _, _>(arena, &mut mdd, &f, &|out: &Out, tbl: &mut MddTable| {
         let mut ids = Vec::with_capacity(arity);
         extract(out, &mut |t| {
             ids.push(match t {
@@ -1162,6 +1173,7 @@ where
                 LeafTerm::Expr(e) => tbl.intern(MddNode::ExprTerm(e)),
             })
         });
+        assert_eq!(ids.len(), arity, "a captured result must supply its declared number of slots");
         ids
     });
     roots.into_iter().map(|r| mdd.to_value_expr(r, arena)).collect()

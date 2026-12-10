@@ -11,8 +11,11 @@
 //! `HashSet<&T>` and `BTreeSet<&T>` without cloning any row. `for` loops and iterator chains take
 //! the query directly; projection happens lazily, one item per `next()`.
 
+#[doc(hidden)]
+pub mod prepared;
+
 use crate::entity::{ColumnType, FromRow, Queryable};
-use crate::ir::{eval_expr, eval_unfused_items, LogicalStage, OrderState, Plan, Scalar};
+use crate::ir::{EvalError, eval_expr, LogicalPlan, OrderState, Projected, Scalar};
 use crate::query::{IntoFilter, LinqSource, Query, Terminals};
 use std::any::Any;
 use std::borrow::Borrow;
@@ -56,32 +59,127 @@ pub trait MemSource: LinqSource {
     /// arbitrary rows; `Plan::has_nondeterministic_window(S::ORDER)` reports it.
     const ORDER: OrderState;
     fn into_items(self) -> Vec<Self::Item>;
+    fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> { Ok(self.into_items()) }
+
+    /// Contiguous entity rows, when this source can lend them directly to a prepared scan.
+    #[doc(hidden)]
+    fn as_rows(&self) -> Option<prepared::Rows<'_, Self::Entity>> { None }
+
+    /// Visit source items until the consumer returns false, preserving source errors.
+    fn try_visit_until(self, mut visit: impl FnMut(Self::Item) -> Result<bool, EvalError>) -> Result<(), EvalError> {
+        let mut more = true;
+        self.try_for_each_item(|item| {
+            if more { more = visit(item)?; }
+            Ok(())
+        })
+    }
+
+    /// Test source items in order. Collections with a native iterator can stop at the first match.
+    fn any_item(self, test: impl FnMut(Self::Item) -> bool) -> bool {
+        self.try_into_items().expect("in-memory query succeeded").into_iter().any(test)
+    }
+
+    /// Visit rows in source order when a terminal can fold them directly.
+    fn try_for_each_item(self, visit: impl FnMut(Self::Item) -> Result<(), EvalError>) -> Result<(), EvalError> {
+        self.try_into_items()?.into_iter().try_for_each(visit)
+    }
+}
+
+fn visit_until<I>(items: impl IntoIterator<Item=I>, mut visit: impl FnMut(I) -> Result<bool, EvalError>) -> Result<(), EvalError> {
+    for item in items { if !visit(item)? { break; } }
+    Ok(())
 }
 
 macro_rules! borrowed_source {
-    ($(impl[$($g:tt)*] $src:ty, $order:ident, |$s:ident| $items:expr;)+) => {$(
+    ($(impl[$($g:tt)*] $src:ty, $order:ident, |$s:ident| $items:expr $(, rows = $slice:expr)?;)+) => {$(
         impl<'a, T: Queryable, $($g)*> LinqSource for &'a $src {
             type Entity = T;
         }
         impl<'a, T: Queryable, $($g)*> MemSource for &'a $src {
             type Item = &'a T;
             const ORDER: OrderState = OrderState::$order;
+            $(fn as_rows(&self) -> Option<prepared::Rows<'_, T>> {
+                let $s = *self;
+                Some(prepared::Rows::Values($slice))
+            })?
             fn into_items(self) -> Vec<&'a T> {
                 let $s = self;
-                $items
+                $items.collect()
+            }
+            fn try_visit_until(self, visit: impl FnMut(Self::Item) -> Result<bool, EvalError>) -> Result<(), EvalError> {
+                let $s = self;
+                visit_until($items, visit)
+            }
+            fn any_item(self, test: impl FnMut(Self::Item) -> bool) -> bool {
+                let $s = self;
+                $items.any(test)
+            }
+            fn try_for_each_item(self, visit: impl FnMut(Self::Item) -> Result<(), EvalError>) -> Result<(), EvalError> {
+                let $s = self;
+                $items.try_for_each(visit)
             }
         }
     )+};
 }
 borrowed_source! {
-    impl[] [T], TotalOrder, |s| s.iter().collect();
-    impl[] Vec<T>, TotalOrder, |s| s.iter().collect();
-    impl[const N: usize] [T; N], TotalOrder, |s| s.iter().collect();
-    impl[] VecDeque<T>, TotalOrder, |s| s.iter().collect();
-    impl[] BTreeSet<T>, TotalOrder, |s| s.iter().collect();
-    impl[H] HashSet<T, H>, UnorderedBag, |s| s.iter().collect();
-    impl[K] BTreeMap<K, T>, TotalOrder, |s| s.values().collect();
-    impl[K, H] HashMap<K, T, H>, UnorderedBag, |s| s.values().collect();
+    impl[] [T], TotalOrder, |s| s.iter(), rows = s;
+    impl[const N: usize] [T; N], TotalOrder, |s| s.iter(), rows = s;
+    impl[] VecDeque<T>, TotalOrder, |s| s.iter();
+    impl[] BTreeSet<T>, TotalOrder, |s| s.iter();
+    impl[H] HashSet<T, H>, UnorderedBag, |s| s.iter();
+    impl[K] BTreeMap<K, T>, TotalOrder, |s| s.values();
+    impl[K, H] HashMap<K, T, H>, UnorderedBag, |s| s.values();
+}
+
+/// A vector can hold either declared rows or references to them. Both expose the same entity.
+pub trait VecElement {
+    type Row: Queryable;
+    type Borrowed<'a>: MemItem<Self::Row> where Self: 'a;
+    fn row(&self) -> Self::Borrowed<'_>;
+    #[doc(hidden)]
+    fn as_rows(_items: &[Self]) -> Option<prepared::Rows<'_, Self::Row>> where Self: Sized { None }
+}
+impl<'row, T: Queryable> VecElement for &'row T {
+    type Row = T;
+    type Borrowed<'a> = &'row T where Self: 'a;
+    fn row(&self) -> &'row T { self }
+    fn as_rows(items: &[Self]) -> Option<prepared::Rows<'_, T>> {
+        Some(prepared::Rows::Refs(items))
+    }
+}
+macro_rules! scalar_vec_elements {
+    ($($t:ty),+) => {$(
+        impl VecElement for $t {
+            type Row = Self;
+            type Borrowed<'a> = &'a Self;
+            fn row(&self) -> &Self { self }
+            fn as_rows(items: &[Self]) -> Option<prepared::Rows<'_, Self>> { Some(prepared::Rows::Values(items)) }
+        }
+    )+};
+}
+scalar_vec_elements!(bool, char, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, String, Vec<u8>,
+    crate::Date, crate::Timestamp, crate::Uuid);
+impl<C: ColumnType> VecElement for Option<C> {
+    type Row = Self;
+    fn as_rows(items: &[Self]) -> Option<prepared::Rows<'_, Self>> { Some(prepared::Rows::Values(items)) }
+    type Borrowed<'a> = &'a Self;
+    fn row(&self) -> &Self { self }
+}
+impl<E: VecElement> LinqSource for &Vec<E> { type Entity = E::Row; }
+impl<'a, E: VecElement> MemSource for &'a Vec<E> {
+    type Item = E::Borrowed<'a>;
+    const ORDER: OrderState = OrderState::TotalOrder;
+    fn into_items(self) -> Vec<Self::Item> { self.iter().map(E::row).collect() }
+    fn as_rows(&self) -> Option<prepared::Rows<'_, Self::Entity>> { E::as_rows(self) }
+    fn any_item(self, test: impl FnMut(Self::Item) -> bool) -> bool {
+        self.iter().map(E::row).any(test)
+    }
+    fn try_visit_until(self, visit: impl FnMut(Self::Item) -> Result<bool, EvalError>) -> Result<(), EvalError> {
+        visit_until(self.iter().map(E::row), visit)
+    }
+    fn try_for_each_item(self, visit: impl FnMut(Self::Item) -> Result<(), EvalError>) -> Result<(), EvalError> {
+        self.iter().map(E::row).try_for_each(visit)
+    }
 }
 
 /// An owned collection used as a source: surviving rows are moved into the result.
@@ -94,7 +192,7 @@ pub trait IntoSource: Sized {
 }
 
 macro_rules! owned_source {
-    ($($src:ident),+) => {$(
+    ($($src:ident $(=> $slice:expr)?),+) => {$(
         impl<T: Queryable> IntoSource for $src<T> {
             fn into_source(self) -> Owned<Self> {
                 Owned(self)
@@ -106,26 +204,54 @@ macro_rules! owned_source {
         impl<T: Queryable> MemSource for Owned<$src<T>> {
             type Item = T;
             const ORDER: OrderState = OrderState::TotalOrder;
+            $(fn as_rows(&self) -> Option<prepared::Rows<'_, T>> {
+                Some(prepared::Rows::Values($slice(&self.0)))
+            })?
             fn into_items(self) -> Vec<T> {
                 self.0.into()
+            }
+            fn try_visit_until(self, visit: impl FnMut(T) -> Result<bool, EvalError>) -> Result<(), EvalError> {
+                visit_until(self.0, visit)
+            }
+            fn any_item(self, test: impl FnMut(T) -> bool) -> bool {
+                self.0.into_iter().any(test)
+            }
+            fn try_for_each_item(self, visit: impl FnMut(T) -> Result<(), EvalError>) -> Result<(), EvalError> {
+                self.0.into_iter().try_for_each(visit)
             }
         }
     )+};
 }
-owned_source!(Vec, VecDeque);
+owned_source!(Vec => Vec::as_slice, VecDeque);
 
-pub(crate) fn run<S: MemSource>(source: S, plan: &Plan<S::Entity>) -> Vec<S::Item> {
-    eval_unfused_items(None, plan, source.into_items()).expect("in-memory query succeeded")
+pub(crate) fn run<S: MemSource>(source: S, plan: &LogicalPlan<S::Entity>) -> Vec<S::Item> {
+    try_run(source, plan).expect("in-memory query succeeded")
+}
+
+pub(crate) fn try_run<S: MemSource>(source: S, plan: &LogicalPlan<S::Entity>) -> Result<Vec<S::Item>, EvalError> {
+    let (input, mut scan) = prepared::prepare(source, plan)?;
+    scan.collect(input)
+}
+
+/// Ownership-preserving consumer for grouping and collection destinations.
+pub(crate) fn visit_selected<S: MemSource>(source: S, plan: &LogicalPlan<S::Entity>,
+    visit: impl FnMut(S::Item) -> Result<(), EvalError>) -> Result<(), EvalError> {
+    let (input, mut scan) = prepared::prepare(source, plan)?;
+    scan.items(input, visit)
 }
 
 impl<S: MemSource> Terminals for S {
     type Count = usize;
     type Exists = bool;
-    fn run_count(self, plan: Plan<S::Entity>) -> usize {
-        run(self, &plan).len()
+    fn run_count(self, plan: LogicalPlan<S::Entity>) -> usize {
+        let (input, mut scan) = prepared::prepare(self, &plan).expect("in-memory query succeeded");
+        let mut n = 0;
+        scan.blocks(input, |_, mask| { n += mask.count_ones() as usize; Ok(true) }).expect("in-memory query succeeded");
+        n
     }
-    fn run_exists(self, plan: Plan<S::Entity>) -> bool {
-        !run(self, &plan).is_empty()
+    fn run_exists(self, plan: LogicalPlan<S::Entity>) -> bool {
+        let (input, mut scan) = prepared::prepare(self, &plan).expect("in-memory query succeeded");
+        scan.has_match(input).expect("in-memory query succeeded")
     }
 }
 
@@ -133,24 +259,30 @@ impl<S: MemSource> Terminals for S {
 /// created; each item is projected (or moved, or cloned) when it is asked for.
 pub struct MemIter<S: MemSource, Out> {
     items: std::vec::IntoIter<S::Item>,
-    plan: Plan<S::Entity>,
+    plan: LogicalPlan<S::Entity>,
+    values: Vec<Scalar>,
     _out: PhantomData<fn() -> Out>,
+}
+
+fn project_item<T: Queryable, I: MemItem<T>, O: FromRow>(
+    item: I, plan: &LogicalPlan<T>, values: &mut Vec<Scalar>,
+) -> Result<O, EvalError> {
+    if plan.projections().is_empty() {
+        return Ok(item.into_out());
+    }
+    let arena = plan.arena();
+    values.clear();
+    for &id in plan.projections() {
+        values.push(eval_expr(&arena.nodes, &arena.params, id, item.borrow())?);
+    }
+    Ok(O::from_row(&mut values.drain(..)))
 }
 
 impl<S: MemSource, Out: FromRow> Iterator for MemIter<S, Out> {
     type Item = Out;
     fn next(&mut self) -> Option<Out> {
         let item = self.items.next()?;
-        if self.plan.projections().is_empty() {
-            return Some(item.into_out());
-        }
-        let (arena, row) = (self.plan.arena(), item.borrow());
-        let mut vals = self
-            .plan
-            .projections()
-            .iter()
-            .map(|&e| eval_expr(&arena.nodes, &arena.params, e, row).expect("projection evaluated"));
-        Some(Out::from_row(&mut vals))
+        Some(project_item(item, &self.plan, &mut self.values).expect("projection evaluated"))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.items.size_hint()
@@ -159,13 +291,13 @@ impl<S: MemSource, Out: FromRow> Iterator for MemIter<S, Out> {
 
 impl<S: MemSource, Out: FromRow> ExactSizeIterator for MemIter<S, Out> {}
 
-fn rows<S: MemSource, Out: FromRow, Dest>(q: Query<S, Out, Dest>) -> MemIter<S, Out> {
+fn rows<S: MemSource, Out: FromRow, Dest, M>(q: Query<S, Out, Dest, M>) -> MemIter<S, Out> {
     let (source, plan) = q.into_parts();
-    MemIter { items: run(source, &plan).into_iter(), plan, _out: PhantomData }
+    MemIter { items: run(source, &plan).into_iter(), plan: plan.logical, values: Vec::new(), _out: PhantomData }
 }
 
 /// `for row in query { .. }` and `query.into_iter().map(..).sum()`.
-impl<S: MemSource, Out: FromRow> IntoIterator for Query<S, Out, ()> {
+impl<S: MemSource, Out: FromRow> IntoIterator for Query<S, Out, (), Projected> {
     type Item = Out;
     type IntoIter = MemIter<S, Out>;
     fn into_iter(self) -> MemIter<S, Out> {
@@ -173,11 +305,70 @@ impl<S: MemSource, Out: FromRow> IntoIterator for Query<S, Out, ()> {
     }
 }
 
+impl<S: MemSource> IntoIterator for Query<S, S::Entity, ()> {
+    type Item = S::Item;
+    type IntoIter = std::vec::IntoIter<S::Item>;
+    fn into_iter(self) -> Self::IntoIter {
+        let (source, plan) = self.into_parts();
+        run(source, &plan).into_iter()
+    }
+}
+
+// Grouping consumes the actual output rows (including projected group members).
+impl<S: MemSource, O: Queryable> LinqSource for Query<S, O, (), Projected> {
+    type Entity = O;
+}
+impl<S: MemSource, O: Queryable> MemSource for Query<S, O, (), Projected> {
+    type Item = O;
+    const ORDER: OrderState = S::ORDER;
+    fn into_items(self) -> Vec<O> { self.into_iter().collect() }
+    fn try_into_items(self) -> Result<Vec<O>, EvalError> {
+        let (source, plan) = self.into_parts();
+        let mut values = Vec::new();
+        let mut results = Vec::new();
+        visit_selected(source, &plan, |item| { results.push(project_item(item, &plan, &mut values)?); Ok(()) })?;
+        Ok(results)
+    }
+}
+
+/// The first item in the query's established order.
+pub trait CollectionResults: IntoIterator + Sized {
+    fn first(self) -> Option<Self::Item>;
+    fn to_vec(self) -> Vec<Self::Item> { self.into_iter().collect() }
+}
+impl<S: MemSource, O, M> CollectionResults for Query<S, O, (), M>
+where Self: IntoIterator {
+    fn first(self) -> Option<Self::Item> { self.take(1).into_iter().next() }
+}
+
+/// Default vector materialization used by the destination-directed query context.
+#[doc(hidden)]
+pub trait DefaultVec {
+    type Item;
+    fn materialize(self) -> Vec<Self::Item>;
+}
+// In the attribute expansion, method resolution can see the receiver's actual type.
+// Only a LinqR query gets the default row ownership; other expressions keep normal Into inference.
+#[doc(hidden)]
+pub struct Binding<T>(pub T);
+impl<T: DefaultVec> Binding<T> {
+    pub fn resolve(self) -> Vec<T::Item> { self.0.materialize() }
+}
+#[doc(hidden)]
+pub trait ConvertBinding<O> { fn resolve(self) -> O; }
+impl<T: Into<O>, O> ConvertBinding<O> for Binding<T> {
+    fn resolve(self) -> O { self.0.into() }
+}
+impl<S: MemSource, O, M> DefaultVec for Query<S, O, (), M>
+where Self: IntoIterator {
+    type Item = <Self as IntoIterator>::Item;
+    fn materialize(self) -> Vec<Self::Item> { self.into_iter().collect() }
+}
 // Owned destinations: the element type is the query's own `Out`.
 macro_rules! owned_dest {
     ($(impl[$($g:tt)*] $out:ty => $dest:ty;)+) => {$(
-        impl<S: MemSource, $($g)*> From<Query<S, $out, $dest>> for $dest {
-            fn from(q: Query<S, $out, $dest>) -> Self {
+        impl<S: MemSource, M, $($g)*> From<Query<S, $out, $dest, M>> for $dest {
+            fn from(q: Query<S, $out, $dest, M>) -> Self {
                 rows(q).collect()
             }
         }
@@ -191,8 +382,8 @@ owned_dest! {
     impl[K: ColumnType + Eq + Hash, V: ColumnType, H: BuildHasher + Default] (K, V) => HashMap<K, V, H>;
     impl[K: ColumnType + Ord, V: ColumnType] (K, V) => BTreeMap<K, V>;
 }
-impl<S: MemSource, Out: FromRow> From<Query<S, Out, Option<Out>>> for Option<Out> {
-    fn from(q: Query<S, Out, Option<Out>>) -> Self {
+impl<S: MemSource, Out: FromRow, M> From<Query<S, Out, Option<Out>, M>> for Option<Out> {
+    fn from(q: Query<S, Out, Option<Out>, M>) -> Self {
         rows(q).next()
     }
 }
@@ -228,16 +419,12 @@ pub trait RetainQuery<T: Queryable> {
     fn retain_query<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(&mut self, f: F) -> usize;
 }
 
-fn keeper<T: Queryable, R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(f: F) -> impl Fn(&T) -> bool {
-    let plan = Plan::<T>::new().query(f);
+fn keeper<T: Queryable>(plan: &crate::ir::Plan<T>) -> impl FnMut(&T) -> bool + '_ {
+    let mut scan = prepared::filters(plan);
     move |row: &T| {
-        plan.stages().iter().all(|stage| match stage {
-            LogicalStage::Filter(e) => {
-                let arena = plan.arena();
-                eval_expr(&arena.nodes, &arena.params, *e, row).expect("predicate evaluated") == Scalar::Bool(true)
-            }
-            _ => true,
-        })
+        let keep = scan.mask(prepared::Rows::Values(std::slice::from_ref(row))) != 0;
+        scan.finish().expect("predicate evaluated");
+        keep
     }
 }
 
@@ -245,7 +432,8 @@ macro_rules! retain_query {
     ($(impl[$($g:tt)*] [$($bound:tt)*] $coll:ty;)+) => {$(
         impl<T: Queryable $($bound)*, $($g)*> RetainQuery<T> for $coll {
             fn retain_query<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(&mut self, f: F) -> usize {
-                let (keep, before) = (keeper(f), self.len());
+                let plan = crate::ir::Plan::<T>::new().query(f);
+                let (mut keep, before) = (keeper(&plan), self.len());
                 self.retain(|row| keep(row));
                 before - self.len()
             }

@@ -3,6 +3,8 @@
 ## Status
 
 Accepted. Implemented. Extends [ADR 0009](0009-core-and-adapters.md) from two tiers to three.
+The logical execution boundary also covers [joins](0015-deferred-inner-joins.md) and
+[checked sums](0016-checked-sum-execution.md).
 
 ## Context
 

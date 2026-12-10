@@ -72,6 +72,27 @@ fn ids(rows: &[Incident]) -> Vec<u64> {
     rows.iter().map(|r| r.id).collect()
 }
 
+#[queries]
+fn scored_below(limit: i64) -> Plan<Incident> {
+    Incident::plan().query(|i| i.score < limit)
+}
+
+#[test]
+fn reused_filter_snapshots_its_binding_and_observes_each_source() {
+    let data = incidents();
+    let saved = scored_below(40);
+    for limit in [i64::MIN, 6, 95, i64::MAX, 40] {
+        let plan = scored_below(limit);
+        let expected: Vec<_> = data.iter().filter(|i| i.score < limit).map(|i| i.id).collect();
+        assert_eq!(ids(&four_engines(&data, &plan.order_by(|i| i.id))), expected);
+        assert_eq!(data.apply(&saved).count(), 2);
+    }
+    let changed = vec![Incident { score: 0, ..data[0].clone() }];
+    assert!(changed.apply(&saved).exists());
+    assert_eq!(changed.apply(&saved).sum(|i| i.score).unwrap(), 0);
+    assert_eq!(data.apply(&saved).sum(|i| i.score).unwrap(), 15);
+}
+
 /// Runs one plan on the four engines and requires the same sequence from each:
 /// unfused reference, fused template, live SQLite (flat columns), document tree (nested JSON).
 fn four_engines<T: TckEntity + PartialEq>(data: &[T], plan: &Plan<T>) -> Vec<T> {
@@ -219,6 +240,29 @@ async fn closures_sort_and_project_native_bool_and_enum_fields() -> anyhow::Resu
 // ---------------------------------------------------------------------------------------------
 // Projections: one value, tuples up to six, named structs
 // ---------------------------------------------------------------------------------------------
+
+#[test]
+fn projected_specs_use_the_same_output_fields_on_every_engine() -> anyhow::Result<()> {
+    let data = incidents();
+    let sql = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&data)?));
+    let docs = JsonDocStore::new(&data)?;
+    let threshold = 45;
+    let output = IncidentSummary::plan().query(|s| s.net_score > threshold)
+        .order_by(|s| (s.net_score.desc(), s.id)).select(q!(|s| (s.net_score, s.id)));
+    let spec = Incident::plan().order_by(|i| i.id).take(6)
+        .select(q!(|i| IncidentSummary {
+            net_score: if i.open { i.score * 2 } else { i.score }, severity: i.meta.severity, id: i.id
+        })).then(&output);
+    let expected = [(180, 2), (120, 4), (95, 5), (80, 1)];
+    assert_eq!(data.apply(&spec).to_vec(), expected);
+    assert_eq!(sql.apply(&spec).to_vec()?, expected);
+    assert_eq!(docs.apply(&spec).to_vec()?, expected);
+    if let Some(db) = linqr_mongodb::live::database() {
+        let mongo = linqr_mongodb::live::Scratch::seeded(db, &data)?;
+        assert_eq!(mongo.0.apply(&spec).to_vec()?, expected);
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn select_one_value_tuples_and_named_projection_structs() -> anyhow::Result<()> {

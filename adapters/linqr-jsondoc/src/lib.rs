@@ -14,6 +14,7 @@ use linqr::{LinqSource, Plan, Queryable};
 /// inside a `StorageError` as its source: `error.reason::<JsonDocRefusal>()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsonDocRefusal {
+    CheckedSum,
     /// JSON has no NaN and no infinity.
     NonFiniteFloat,
 }
@@ -21,6 +22,7 @@ pub enum JsonDocRefusal {
 impl std::fmt::Display for JsonDocRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CheckedSum => f.write_str("checked sum is not supported by this adapter"),
             JsonDocRefusal::NonFiniteFloat => f.write_str("JSON has no NaN and no infinity"),
         }
     }
@@ -157,6 +159,7 @@ impl PlanCompiler for JsonDocCompiler {
                 stages.push(DocStage::Project(es.iter().map(|x| Self::expr(tpl, *x)).collect()));
             }
             TerminalDemand::Rows(_) | TerminalDemand::First(_) => {} // the whole document
+            TerminalDemand::Sum { .. } => return Err(JsonDocRefusal::CheckedSum),
             TerminalDemand::Count => stages.push(DocStage::Count),
             TerminalDemand::Exists => stages.push(DocStage::Exists),
         }
@@ -614,15 +617,15 @@ impl<T: DocEntity> JsonDocStore<T> {
         }
     }
 
-    fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &Plan<T>, demand: TerminalDemand) -> Result<Vec<Out>, StorageError> {
+    fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>, demand: TerminalDemand) -> Result<Vec<Out>, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, demand);
         self.exec_out(&compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
-    fn counted(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<usize, StorageError> {
+    fn counted(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Count);
         self.exec_count(&compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
-    fn any(&self, scope: Option<&Plan<T>>, plan: &Plan<T>) -> Result<bool, StorageError> {
+    fn any(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists);
         self.exec_exists(&compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
@@ -669,15 +672,15 @@ macro_rules! doc_source {
         }
         impl<T: DocEntity> Executor for &$handle<T> {
             type Error = StorageError;
-            fn fetch<Out: FromRow>(&self, plan: &Plan<T>, fetch: Fetch) -> Result<Vec<Out>, StorageError> {
+            fn fetch<Out: FromRow>(&self, plan: &LogicalPlan<T>, fetch: Fetch) -> Result<Vec<Out>, StorageError> {
                 let $this = *self;
                 $store.rows($scope, plan, fetch.into())
             }
-            fn count(&self, plan: &Plan<T>) -> Result<usize, StorageError> {
+            fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
                 let $this = *self;
                 $store.counted($scope, plan)
             }
-            fn exists(&self, plan: &Plan<T>) -> Result<bool, StorageError> {
+            fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
                 let $this = *self;
                 $store.any($scope, plan)
             }
@@ -692,10 +695,10 @@ doc_source!(ScopedJsonDocDb, |db| db.store, Some(&db.mandatory_scope));
 impl<T: DocEntity> Terminals for &JsonDocStore<T> {
     type Count = Result<usize, StorageError>;
     type Exists = Result<bool, StorageError>;
-    fn run_count(self, plan: Plan<T>) -> Self::Count {
+    fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
         Executor::count(&self, &plan)
     }
-    fn run_exists(self, plan: Plan<T>) -> Self::Exists {
+    fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
         Executor::exists(&self, &plan)
     }
 }
@@ -705,10 +708,10 @@ macro_rules! async_terminals {
         impl<T: DocEntity> Terminals for &$handle<T> {
             type Count = Ready<Result<usize, StorageError>>;
             type Exists = Ready<Result<bool, StorageError>>;
-            fn run_count(self, plan: Plan<T>) -> Self::Count {
+            fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
                 ready(Executor::count(&self, &plan))
             }
-            fn run_exists(self, plan: Plan<T>) -> Self::Exists {
+            fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
                 ready(Executor::exists(&self, &plan))
             }
         }

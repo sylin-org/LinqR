@@ -85,9 +85,9 @@ impl syn::parse::Parse for QInput {
     }
 }
 
-/// For a plain struct of column-typed fields: generates `<Name>Proj`, which a `.select(..)`
-/// closure (unadorned or `q!`) builds to get `<Name>` rows.
-#[proc_macro_derive(Projection)]
+/// A named output row. Use `Name { .. }` in `q!` or the generated `NameProj { .. }` in an
+/// unadorned selector. Later operators can refer to the declared fields.
+#[proc_macro_derive(Projection, attributes(linqr))]
 pub fn derive_projection(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);
     derive::projection(&input).unwrap_or_else(|e| e.to_compile_error()).into()
@@ -146,6 +146,10 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
         _ => return Err(bad()),
     };
     let cx = Cx { row, locals: RefCell::default(), bound: RefCell::default(), helpers: RefCell::default() };
+    if let Some(body) = direct_body(&cx.row, &closure.body, &px, None) {
+        let capture = &closure.capture;
+        return Ok(quote! { #capture |#param| { #body } });
+    }
     let body = cx.tr(&closure.body)?;
     let root = cx.operand(&body);
     let hoist = cx.hoist(&body, "__root");
@@ -159,12 +163,110 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
             #[allow(unused_variables)]
             let #fields = ::linqr::explicit::fields_of(#px);
             #(#helpers)*
-            let mut __guard = ::linqr::explicit::arena_of(#px);
-            #[allow(unused_variables)]
-            let #arena: &mut ::linqr::ir::PlanArena = &mut *__guard;
-            #hoist
-            ::linqr::explicit::Q(::linqr::explicit::QRoot::root(#root, #arena))
+            ::linqr::explicit::with_arena(#px, |#arena| {
+                #hoist
+                ::linqr::explicit::Q(::linqr::explicit::QRoot::root(#root, #arena))
+            })
         }
+    })
+}
+
+// A direct root keeps the same Q<Ex<C>> return as the general expansion, including in helpers.
+fn direct_body(row: &Ident, body: &Expr, px: &Ident, scoped: Option<(&Ts, &ExprClosure)>) -> Option<Ts> {
+    fn ungroup(mut e: &Expr) -> &Expr {
+        loop {
+            e = match e {
+                Expr::Paren(p) => &p.expr,
+                Expr::Group(g) => &g.expr,
+                _ => return e,
+            };
+        }
+    }
+    fn field(row: &Ident, expr: &Expr) -> Option<(Ts, Ts)> {
+        let mut members = Vec::new();
+        let mut e = ungroup(expr);
+        while let Expr::Field(f) = e {
+            members.push(&f.member);
+            e = ungroup(&f.base);
+        }
+        if matches!(e, Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) && matches!(&*u.expr, Expr::Path(p) if p.path.is_ident(row))) && members.is_empty() {
+            return Some((quote! { &[] }, quote! { __fields.expr(__arena) }));
+        }
+        if !matches!(e, Expr::Path(p) if p.path.is_ident(row)) { return None; }
+        members.reverse();
+        let (last, base) = members.split_last()?;
+        let path = quote! { &[#(stringify!(#members)),*] };
+        match last {
+            Member::Named(name) => {
+                let nav: Option<Vec<_>> = base.iter().map(|m| match m {
+                    Member::Named(n) => Some(format_ident!("__{}", n, span = n.span())),
+                    _ => None,
+                }).collect();
+                let nav = nav?;
+                Some((path, quote! { __fields #(.#nav())* .#name(__arena) }))
+            }
+            Member::Unnamed(i) if base.is_empty() => Some((path, quote! { __fields.#i.expr(__arena) })),
+            _ => None,
+        }
+    }
+    let body = ungroup(body);
+    if let Some((path, access)) = field(row, body) {
+        if let Some((mode, f)) = scoped {
+            let (input, capture) = (&f.inputs, &f.capture);
+            return Some(quote! { #capture |#input| {
+                #[allow(unused_imports)] use ::linqr::explicit::scoped::{OtherSource as _, OtherRow as _};
+                (#mode).expression_mode().row(&#row).field(#path).value(|| #body)
+            } });
+        }
+        return Some(quote! {
+            ::linqr::explicit::direct_field(#px, #path, |__arena| {
+                let __fields = ::linqr::explicit::fields_of(#px); #access
+            })
+        });
+    }
+    let Expr::Binary(b) = body else { return None };
+    let ((path, access), value, reverse) = if let Some(f) = field(row, &b.left) {
+        (f, &*b.right, false)
+    } else {
+        (field(row, &b.right)?, &*b.left, true)
+    };
+    // Only simple external values. A method, block or another field retains the normal expansion.
+    let value = ungroup(value);
+    let integer_literal = |e: &Expr| matches!(e, Expr::Lit(l) if matches!(l.lit, syn::Lit::Int(_)));
+    let eligible = integer_literal(value)
+        || matches!(value, Expr::Path(p) if !p.path.is_ident(row))
+        || matches!(value, Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) && integer_literal(&u.expr));
+    if !eligible { return None; }
+    let (method, op) = match (&b.op, reverse) {
+        (BinOp::Eq(_), _) => ("eq", "Eq"),
+        (BinOp::Ne(_), _) => ("ne", "Ne"),
+        (BinOp::Lt(_), false) | (BinOp::Gt(_), true) => ("lt", "Lt"),
+        (BinOp::Le(_), false) | (BinOp::Ge(_), true) => ("le", "Le"),
+        (BinOp::Gt(_), false) | (BinOp::Lt(_), true) => ("gt", "Gt"),
+        (BinOp::Ge(_), false) | (BinOp::Le(_), true) => ("ge", "Ge"),
+        _ => return None,
+    };
+    let method = Ident::new(method, b.op.span());
+    let op = Ident::new(op, b.op.span());
+    if let Some((mode, f)) = scoped {
+        let input = &f.inputs;
+        let rhs = Ident::new("__linqr_operand", Span::mixed_site());
+        let original_op = &b.op;
+        let original_field = if reverse { &b.right } else { &b.left };
+        let original = if reverse { quote! { *#rhs #original_op #original_field } } else { quote! { #original_field #original_op *#rhs } };
+        let capture = &f.capture;
+        return Some(quote! { #capture |#input| {
+            #[allow(unused_imports)] use ::linqr::explicit::scoped::{OtherSource as _, OtherRow as _, OtherOperand as _};
+            let #rhs = &(#value);
+            let __number = ::linqr::explicit::scoped::Operand(#rhs).integer();
+            (#mode).expression_mode().row(&#row).comparison(#path, ::linqr::ir::CmpOp::#op, __number).value(|| #original)
+        } });
+    }
+    Some(quote! {
+        let __fields = ::linqr::explicit::fields_of(#px);
+        ::linqr::explicit::direct_compare(#px, #path, ::linqr::ir::CmpOp::#op,
+            ::linqr::explicit::Cap(&(#value)), |__arena| #access,
+            |__arena, __field, __value| ::linqr::explicit::ops::#method(__arena, __field, __value))
     })
 }
 
@@ -233,6 +335,15 @@ impl Cx {
 
             // `p.column`, or `p.nested.column` through a nested `1:1` value struct: every segment
             // but the last navigates the typed accessors, the last one builds the column node.
+            Expr::Field(f) if matches!(&*f.base, Expr::Path(p) if p.path.is_ident(&self.row))
+                && matches!(f.member, Member::Unnamed(_)) => {
+                let index = &f.member;
+                Ok(Tr::Row(quote! { #row_id.#index.expr(#arena_id) }))
+            }
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_))
+                && matches!(&*u.expr, Expr::Path(p) if p.path.is_ident(&self.row)) => {
+                Ok(Tr::Row(quote! { #row_id.expr(#arena_id) }))
+            }
             Expr::Field(f) => {
                 let mut segs: Vec<&Ident> = Vec::new();
                 let mut cur: &Expr = e;
@@ -274,7 +385,11 @@ impl Cx {
                     inits.push(quote! { #member: #ops_id::value(#arena_id, #o) });
                 }
                 let path = &st.path;
-                Ok(Tr::Row(quote! { { #(#lets)* #path { #(#inits,)* } } }))
+                Ok(Tr::Row(quote! { {
+                    #(#lets)*
+                    type __LinqrShape = <#path as ::linqr::explicit::ProjectionLiteral>::Shape;
+                    __LinqrShape { #(#inits,)* }
+                } }))
             }
 
             Expr::Unary(u) => match u.op {
@@ -529,5 +644,128 @@ impl Cx {
             #( let __acc = { let __n = #ops_id::eq(#arena_id, #scrutinee, #cap_id(&(#cases))); #ops_id::or(#arena_id, __acc, __n) }; )*
             __acc
         } }))
+    }
+}
+
+
+/// Enables destination-directed materialization for explicitly vector-typed query bindings.
+#[proc_macro_attribute]
+pub fn queries(args: TokenStream, item: TokenStream) -> TokenStream {
+    use syn::visit_mut::VisitMut;
+    if !args.is_empty() {
+        return syn::Error::new(Span::call_site(), "queries takes no arguments").into_compile_error().into();
+    }
+    let mut function = syn::parse_macro_input!(item as syn::ItemFn);
+    struct Bindings;
+    impl VisitMut for Bindings {
+        fn visit_item_mut(&mut self, _: &mut syn::Item) {} // A nested item has its own context.
+        fn visit_local_mut(&mut self, local: &mut syn::Local) {
+            syn::visit_mut::visit_local_mut(self, local);
+            let Some(init) = &mut local.init else { return };
+            let destination = match &local.pat {
+                Pat::Type(pat) => {
+                    let syn::Type::Path(ty) = &*pat.ty else { return };
+                    let Some(last) = ty.path.segments.last() else { return };
+                    if last.ident != "Vec" { return }
+                    let syn::PathArguments::AngleBracketed(args) = &last.arguments else { return };
+                    Some(matches!(args.args.first(), Some(syn::GenericArgument::Type(syn::Type::Infer(_)))))
+                }
+                Pat::Ident(_) => None,
+                _ => return,
+            };
+            let rhs = &*init.expr;
+            let (input, explicit_into) = match rhs {
+                Expr::MethodCall(call) if call.method == "into" && call.args.is_empty() => (&*call.receiver, true),
+                _ => (rhs, false),
+            };
+            let query_call = matches!(input, Expr::MethodCall(call) if matches!(call.method.to_string().as_str(),
+                "query" | "order_by" | "select" | "group_by" | "take" | "skip" |
+                "when_some" | "when" | "unless" | "and" | "or" | "apply"));
+            // Leave unrelated conversions and inference-sensitive expressions such as collect() alone.
+            let saved = matches!(input, Expr::Path(path) if path.path.get_ident().is_some());
+            if !(query_call || saved && destination.is_some()) { return }
+            if destination.is_none() && !explicit_into { return }
+            init.expr = if destination == Some(false) {
+                syn::parse_quote_spanned!(input.span()=> ::core::convert::Into::into(#input))
+            } else {
+                syn::parse_quote_spanned!(input.span()=> {
+                    #[allow(unused_imports)]
+                    use ::linqr::collections::ConvertBinding as _;
+                    ::linqr::collections::Binding(#input).resolve()
+                })
+            };
+        }
+    }
+    let mut scoped = ScopedCalls::default();
+    syn::visit::Visit::visit_signature(&mut scoped, &function.sig);
+    syn::visit::Visit::visit_block(&mut scoped, &function.block);
+    Bindings.visit_block_mut(&mut function.block);
+    scoped.visit_block_mut(&mut function.block);
+    quote!(#function).into()
+}
+
+/// A source witness must be usable inside a captureless closure without capturing the
+/// receiver or evaluating it again. Unambiguous type annotations and zero-argument plan
+/// constructors provide that witness. Opaque or shadowed bindings keep their original call.
+#[derive(Default)]
+struct ScopedCalls {
+    bindings: std::collections::HashMap<Ident, usize>,
+    types: std::collections::HashMap<Ident, syn::Type>,
+}
+impl<'a> syn::visit::Visit<'a> for ScopedCalls {
+    fn visit_item(&mut self, _: &'a syn::Item) {}
+    fn visit_pat_ident(&mut self, pat: &'a syn::PatIdent) {
+        *self.bindings.entry(pat.ident.clone()).or_default() += 1;
+        syn::visit::visit_pat_ident(self, pat);
+    }
+    fn visit_pat_type(&mut self, p: &'a syn::PatType) {
+        if let Pat::Ident(pat) = &*p.pat {
+            struct Inferred(bool);
+            impl<'a> syn::visit::Visit<'a> for Inferred {
+                fn visit_type_infer(&mut self, _: &'a syn::TypeInfer) { self.0 = true; }
+                fn visit_type_impl_trait(&mut self, _: &'a syn::TypeImplTrait) { self.0 = true; }
+            }
+            let mut inferred = Inferred(false);
+            syn::visit::Visit::visit_type(&mut inferred, &p.ty);
+            if !inferred.0 { self.types.insert(pat.ident.clone(), (*p.ty).clone()); }
+        }
+        syn::visit::visit_pat_type(self, p);
+    }
+}
+impl ScopedCalls {
+    fn source(&self, e: &Expr) -> Option<Ts> {
+        match e {
+            Expr::Path(p) => {
+                let name = p.path.get_ident()?;
+                if self.bindings.get(name) != Some(&1) { return None; }
+                let ty = self.types.get(name)?;
+                Some(quote! { ::linqr::explicit::scoped::witness::<#ty>() })
+            }
+            Expr::Call(c) if c.args.is_empty() && matches!(&*c.func, Expr::Path(p) if p.path.segments.len() > 1 && p.path.segments.last().is_some_and(|s| s.ident == "plan")) => {
+                let make = &c.func;
+                Some(quote! { ::linqr::explicit::scoped::returned(#make) })
+            }
+            Expr::Paren(p) => self.source(&p.expr),
+            Expr::MethodCall(c) if matches!(c.method.to_string().as_str(),
+                "query" | "and" | "or" | "skip" | "take" | "order_by") => self.source(&c.receiver),
+            _ => None,
+        }
+    }
+}
+
+impl syn::visit_mut::VisitMut for ScopedCalls {
+    fn visit_item_mut(&mut self, _: &mut syn::Item) {}
+    fn visit_expr_method_call_mut(&mut self, call: &mut syn::ExprMethodCall) {
+        let make = || {
+            if !matches!(call.method.to_string().as_str(), "query" | "and" | "or" | "sum") || call.args.len() != 1 { return None; }
+            let Expr::Closure(f) = call.args.first()? else { return None };
+            let Pat::Ident(p) = f.inputs.first()? else { return None };
+            if f.inputs.len() != 1 || f.asyncness.is_some() || !matches!(f.output, syn::ReturnType::Default) { return None; }
+            let mode = self.source(&call.receiver)?;
+            direct_body(&p.ident, &f.body, &p.ident, Some((&mode, f)))
+        };
+        let transform = make();
+        syn::visit_mut::visit_expr_method_call_mut(self, call);
+        if let Some(arg) = transform { call.args[0] = syn::parse_quote!(#arg); }
     }
 }

@@ -44,12 +44,20 @@ Remaining, in order:
 
 - Grouping as a `Plan` stage with a physical template, so a grouped plan is a detached value and
   adapters can translate or refuse it through conformance capabilities.
-- Stages after a group projection: a filter on aggregate rows, ordering, windows.
 - Queries over a group's members inside a projection (`g.rows().order_by(..).take(3)`).
-- Whole-query aggregates as terminals (`.sum(..)`, `.min(..)`, `.max(..)`, `.avg(..)`).
+- Checked `sum` for SQLite and JSON documents, and provider execution of `min`, `max` and `avg`. MongoDB executes checked `sum`.
 - `distinct`.
-- `any` / `all` against another source, then `join`, `left_join` and a group join returning
-  `(A, Vec<B>)`, each with a mandatory scope applied to both sides before the join.
+- Broaden inner joins beyond the existing Vec and MongoDB checked-sum path. Add tuple
+  descriptors, multi-binding `q!`, captured relationship predicates, composite and residual
+  conditions, and projection and whole-row materialization. Borrowed fan-out can reuse a
+  reference to a left row. An owned whole-row result needs an explicit duplication policy.
+- `any` / `all` against another source, `left_join`, and a group join returning
+  `(A, Vec<B>)`, with a mandatory scope applied to both sides before matching.
+
+Another experiment is a whole-query projection returning a count and a checked sum
+together. Both can consume the same selection mask on a vector. A capable provider could
+answer both in one round trip. Measure it against the two existing terminals requested
+separately, and specify the result when the sum overflows.
 
 ### 4. Expressions
 
@@ -67,8 +75,22 @@ the diagram. States that record identical comparison sequences could share one s
 
 Done when: the `filter` rows of the benchmark improve and the property tests pass.
 
+The [open-tickets benchmark](../README.md#the-open-tickets-benchmark) exercises shared
+field preparation, filter composition and several terminal consumers. The remaining experiments
+are reducing capture cost on tiny collections and measuring additional native predicate
+operations, including nullable comparisons and text, against their expression evaluator.
+Repeated calls from one closure site must bind current thresholds and read current rows.
+
+Caching MongoDB totals across executions would require an explicit immutable snapshot,
+source version or staleness contract.
+
 ### 6. Declaration and frontend polish
 
+- Let `source.query(&plan)` and `query.query(&plan)` accept a full detached plan while keeping
+  `source.query(|t| t.open)` inferable in ordinary Rust. A borrowed predicate already works.
+  A saved plan also carries ordering, windows, projection type and ownership. Check all four,
+  including composition after a projection. The [closure inference test](../core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs)
+  captures the failure mode of moving the bound from the closure's return type to its argument.
 - Enum proxy fields usable by value in an unadorned closure without `Copy` on the enum, and
   `==` without `PartialEq`. Both work in `q!` today.
 - A field-level rename for stored column and document names.
@@ -80,10 +102,9 @@ Done when: the `filter` rows of the benchmark improve and the property tests pas
 
 ### 7. Collections
 
-- **Fallible in-memory execution.** An in-memory query that fails (integer overflow in a
-  predicate or a `sum`, a non-finite float, division by zero) panics, because `.into()` cannot
-  return an error. Adapters already return `Result`. In-memory queries need a destination that
-  does the same, for filters, projections and groups alike.
+- **Fallible in-memory execution.** An in-memory row conversion through `.into()` can panic on a
+  fallible filter or projection. A fallible row destination could return `Result`, as
+  whole-query measures and grouped `.try_to_vec()` already do.
 - Owned sources for sets and maps, and `retain_query` for `BTreeSet` and the map types.
 - Lazy filtering for in-memory queries without a sort: stages run when the iterator is created.
 
@@ -123,10 +144,10 @@ Adapters:
 - **Arithmetic limits in SQLite.** The reference evaluators and the document interpreter use
   checked `i64` arithmetic. `linqr-sqlite` emits plain SQL operators; overflow and division by
   zero have not been compared with the reference. Generated test values stay far from the limits.
-- **Arithmetic overflow in MongoDB.** The server continues in floating point when a 64-bit
-  integer overflows. A projected overflow is refused when the row is decoded; one inside a
-  predicate is not detected, where the reference reports an error. Division by zero is an error
-  on the server. A quotient above 2^53 loses precision, because `$divide` yields a double.
+- **Arithmetic outside checked MongoDB sums.** Ordinary filter and projection pipelines rely on
+  MongoDB arithmetic. The server promotes overflowing 64-bit integers, and `$divide` yields
+  a double. Align these pipelines with the core's checked arithmetic. Joined sum pipelines
+  refuse fallible filters.
 - **MongoDB deployments.** The live suite has run against one standalone `mongod` 9.0.2. Replica
   sets, sharded clusters (where `$sort` and `$match` order guarantees differ), collations other
   than the default, and earlier server versions are untested.

@@ -202,7 +202,19 @@ proptest! {
     fn proptest_three_oracle_equivalence(
         dataset in arb_dataset(),
         steps in prop::collection::vec(arb_step(), 1..=6),
+        threshold in -500i64..=1500,
     ) {
+        let below = dataset.iter().any(|p| p.price < threshold);
+        prop_assert_eq!(dataset.query(|p| p.price < threshold).exists(), below);
+        prop_assert_eq!(dataset.query(q!(|p| p.price < threshold)).exists(), below);
+        let kept = dataset.iter().filter(|p| p.available && p.price < threshold).skip(1).take(5);
+        let total = kept.clone().map(|p| p.price).sum::<i64>();
+        let bound = Product::plan().query(|p| p.available && p.price < threshold).skip(1).take(5);
+        prop_assert_eq!(dataset.apply(&bound).count(), kept.count());
+        prop_assert_eq!(dataset.apply(&bound).sum(|p| p.price), Ok(total));
+        prop_assert_eq!(dataset.query(q!(|p| p.available && p.price < threshold)).skip(1).take(5)
+            .sum(q!(|p| p.price)), Ok(total));
+
         // The plan starts with a deterministic total order (`order_by(|p| p.id)`) whenever windows
         // appear, so row identity across arbitrary `Skip`/`Take` sequences is well-defined on SQLite;
         // without windows the results are compared as unordered multisets.
@@ -380,6 +392,7 @@ proptest! {
 enum WorkStep {
     FilterOpen,
     FilterFresh(i64),
+    FilterProductAbove(i64),
     FilterUnreviewed,
     FilterReviewerNot,
     FilterAtLeast(usize),
@@ -415,6 +428,7 @@ fn arb_work_step() -> impl Strategy<Value = WorkStep> {
     prop_oneof![
         Just(WorkStep::FilterOpen),
         (-50i64..=300).prop_map(WorkStep::FilterFresh),
+        (-6000i64..=12000).prop_map(WorkStep::FilterProductAbove),
         Just(WorkStep::FilterUnreviewed),
         Just(WorkStep::FilterReviewerNot),
         (0usize..4).prop_map(WorkStep::FilterAtLeast),
@@ -452,6 +466,10 @@ proptest! {
                     plan.query(move |w| w.meta.updated_at - w.points >= m),
                     plan_q.query(q!(|w| w.meta.updated_at - w.points >= m)),
                 ),
+                WorkStep::FilterProductAbove(m) => (
+                    plan.query(move |w| w.points * w.meta.updated_at > m),
+                    plan_q.query(q!(|w| w.points * w.meta.updated_at > m)),
+                ),
                 WorkStep::FilterUnreviewed => (
                     plan.query(|w| w.meta.reviewer.is_none()),
                     plan_q.query(q!(|w| w.meta.reviewer.is_none())),
@@ -480,8 +498,8 @@ proptest! {
                     plan_q.order_by(q!(|w| ((w.meta.updated_at, SortDir::Desc), w.id))),
                 ),
                 WorkStep::SortDoneThenPriority => (
-                    plan.order_by(|w| (w.done, (w.meta.priority, SortDir::Desc), w.id)),
-                    plan_q.order_by(q!(|w| (w.done, (w.meta.priority, SortDir::Desc), w.id))),
+                    plan.order_by(|w| (w.done, w.meta.priority.desc(), w.id)),
+                    plan_q.order_by(q!(|w| (w.done, w.meta.priority.desc(), w.id))),
                 ),
                 WorkStep::SortComputed => (
                     plan.order_by(|w| (if w.done { 0.into() } else { w.points }, w.id)),
@@ -507,6 +525,12 @@ proptest! {
         let (tpl_q, params_q) = lower_to_physical(None, &plan_q, demand());
         let fused = eval_fused_rows(&tpl, &params, &dataset).unwrap();
         prop_assert!(same(&reference, &fused), "reference != fused for {steps:?}");
+
+        let expected_points = reference.iter().map(|w| w.points).filter(|p| *p >= 0).collect::<Vec<_>>();
+        let selected = plan.clone().select(|w| w.points).query(|p| *p >= 0);
+        let selected_q = plan_q.clone().select(q!(|w| w.points)).query(q!(|p| *p >= 0));
+        prop_assert_eq!(dataset.apply(&selected).to_vec(), &expected_points[..]);
+        prop_assert_eq!(dataset.apply(&selected_q).to_vec(), &expected_points[..]);
 
         // 3. live SQLite, flattened columns: closure plan and q! plan
         let store = SqliteStore::open_in_memory(&dataset).unwrap();
@@ -536,6 +560,9 @@ proptest! {
         if let Some(db) = live::database() {
             let mongo = live::Scratch::seeded(db, &dataset).unwrap();
             let art = MongoCompiler::compile(&tpl).unwrap();
+            let sum = reference.iter().map(|row| row.points).sum::<i64>();
+            prop_assert_eq!(mongo.0.apply(&plan).sum(|w| w.points).unwrap(), sum);
+            prop_assert_eq!(mongo.0.apply(&plan_q).sum(q!(|w| w.points)).unwrap(), sum);
             let got = mongo.0.exec_rows(&art, &params).unwrap();
             let got_q = mongo.0.exec_rows(&MongoCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
             prop_assert!(same(&reference, &got), "reference != MongoDB for {steps:?}, pipeline={:?}", art.bind(&params));
@@ -543,5 +570,38 @@ proptest! {
             prop_assert_eq!(mongo.0.exec_count(&MongoCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), reference.len());
             prop_assert_eq!(mongo.0.exec_exists(&MongoCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !reference.is_empty());
         }
+    }
+}
+
+proptest! {
+    #[test]
+    fn proptest_join_matches_stable_nested_loop(
+        left in prop::collection::vec((0i64..7, any::<bool>()), 0..14),
+        right in prop::collection::vec((0i64..9, prop_oneof![(-20i64..20), Just(i64::MAX)], -1i64..4), 0..16),
+        right_limit in 0usize..16,
+    ) {
+        #[derive(Queryable)]
+        struct Order {
+            id: i64,
+            paid: bool,
+        }
+        #[derive(Queryable)]
+        struct Item {
+            order_id: i64,
+            value: i64,
+            quantity: i64,
+        }
+        let orders: Vec<_> = left.into_iter().map(|(id, paid)| Order { id, paid }).collect();
+        let items: Vec<_> = right.into_iter().map(|(order_id, value, quantity)| {
+            Item { order_id, value, quantity }
+        }).collect();
+        let expected = orders.iter().filter(|o| o.paid)
+            .flat_map(|o| items.iter().take(right_limit).filter(move |i| o.id == i.order_id))
+            .try_fold(0i64, |sum, i| sum.checked_add(i.value.checked_mul(i.quantity)?));
+        let expected = expected.ok_or(linqr::EvalError::ArithmeticOverflow);
+        let actual = orders.query(|o| o.paid)
+            .join(linqr::LinqSource::take(&items, right_limit).on(|o, i| o.id == i.order_id))
+            .sum(|_, i| i.value * i.quantity);
+        prop_assert_eq!(actual, expected);
     }
 }

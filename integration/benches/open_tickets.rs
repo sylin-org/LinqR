@@ -1,0 +1,257 @@
+//! Compare the same checked sum and early-match search against OpenTickets.cs.
+use linqr::prelude::*;
+use std::hint::black_box;
+use std::time::Instant;
+
+#[derive(Queryable)]
+#[repr(C)]
+struct Ticket {
+    points: i64,
+    open: bool,
+}
+
+fn measure(label: &str, repeats: usize, expected: i64, mut run: impl FnMut() -> i64) {
+    let warm = Instant::now();
+    while warm.elapsed().as_secs_f64() < 1.0 {
+        assert_eq!(black_box(run()), expected);
+    }
+    let mut samples = Vec::new();
+    for trial in 0..9 {
+        let start = Instant::now();
+        for _ in 0..repeats {
+            assert_eq!(black_box(run()), expected);
+        }
+        if trial >= 2 {
+            samples.push(start.elapsed().as_secs_f64() * 1e6 / repeats as f64);
+        }
+    }
+    samples.sort_by(f64::total_cmp);
+    println!("{label}: {:.4} us (median of 7 batches)", samples[3]);
+}
+
+fn tickets(n: usize) -> Vec<Ticket> {
+    (0..n).map(|i| Ticket {
+        points: (i * 7 % 17) as i64,
+        open: i * 17 % 31 < 16,
+    }).collect()
+}
+
+#[queries]
+fn scoped_exists(tickets: &Vec<Ticket>, threshold: i64) -> bool {
+    tickets.query(|t| t.points < threshold).exists()
+}
+
+#[queries]
+fn scoped_sum(tickets: &Vec<Ticket>) -> i64 {
+    tickets.query(|t| t.open).sum(|t| t.points).unwrap()
+}
+
+fn plan_reuse() {
+    let mut tickets = tickets(100_000);
+    let threshold = black_box(0i64);
+    let filter = Ticket::plan().query(|t| t.points < threshold);
+    for (name, first_points, expected, reps) in [("first", -1, 1, 100_000), ("miss", 0, 0, 100)] {
+        tickets[0].points = first_points;
+        println!("Search {name}");
+        measure("Rust any", reps, expected, || {
+            i64::from(black_box(&tickets).iter().any(|t| t.points < threshold))
+        });
+        measure("LinqR plain", reps, expected, || {
+            i64::from(black_box(&tickets).query(|t| t.points < threshold).exists())
+        });
+        measure("LinqR q!", reps, expected, || {
+            i64::from(black_box(&tickets).query(q!(|t| t.points < threshold)).exists())
+        });
+        measure("LinqR #[queries]", reps, expected, || i64::from(scoped_exists(black_box(&tickets), threshold)));
+        measure("LinqR saved", reps, expected, || i64::from(black_box(&tickets).apply(&filter).exists()));
+    }
+
+    println!("Sum open");
+    let open = Ticket::plan().query(|t| t.open);
+    let total = 412_899;
+    measure("Rust checked iterator", 50, total, || {
+        black_box(&tickets).iter().filter(|t| t.open).try_fold(0i64, |n,t| n.checked_add(t.points)).unwrap()
+    });
+    measure("LinqR plain", 50, total, || {
+        black_box(&tickets).query(|t| t.open).sum(|t| t.points).unwrap()
+    });
+    measure("LinqR q!", 50, total, || {
+        black_box(&tickets).query(q!(|t| t.open)).sum(q!(|t| t.points)).unwrap()
+    });
+    measure("LinqR #[queries]", 50, total, || scoped_sum(black_box(&tickets)));
+    measure("LinqR saved", 50, total, || black_box(&tickets).apply(&open).sum(|t| t.points).unwrap());
+}
+
+// Hold the predicate and vector fixed while moving the only negative value.
+fn hit_positions() {
+    let n = 100_000;
+    let mut tickets: Vec<_> = (0..n).map(|_| Ticket { points: 1, open: false }).collect();
+    let threshold = black_box(0i64);
+    let filter = Ticket::plan().query(|t| t.points < threshold);
+    for (name, hit) in [("first", Some(0)), ("middle", Some(n / 2)), ("last", Some(n - 1)), ("miss", None)] {
+        if let Some(i) = hit { tickets[i].points = -1; }
+        println!("Hit position {name}");
+        let reps = if hit == Some(0) { 10_000 } else { 100 };
+        let expected = i64::from(hit.is_some());
+        measure("Rust any", reps, expected, || {
+            i64::from(black_box(&tickets).iter().any(|t| t.points < threshold))
+        });
+        measure("LinqR query and exists", reps, expected, || {
+            i64::from(black_box(&tickets).query(|t| t.points < threshold).exists())
+        });
+        measure("LinqR saved filter and exists", reps, expected, || {
+            i64::from(black_box(&tickets).apply(&filter).exists())
+        });
+        if let Some(i) = hit { tickets[i].points = 1; }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().any(|arg| arg == "--plan-reuse") {
+        plan_reuse();
+        return Ok(());
+    }
+    if std::env::args().any(|arg| arg == "--query-setup") {
+        // Build and drop a detached plan without opening a source or executing a terminal.
+        let threshold = black_box(0i64);
+        measure("Capture boolean field", 10_000, 1, || {
+            black_box(Ticket::plan().query(|t| t.open)).stages().len() as i64
+        });
+        measure("Capture integer comparison", 10_000, 1, || {
+            black_box(Ticket::plan().query(|t| t.points < threshold)).stages().len() as i64
+        });
+        measure("Capture compound predicate", 10_000, 1, || {
+            black_box(Ticket::plan().query(|t| t.open && t.points < threshold)).stages().len() as i64
+        });
+        return Ok(());
+    }
+    if std::env::args().any(|arg| arg == "--hit-positions") {
+        hit_positions();
+        return Ok(());
+    }
+    for n in [100, 100_000] {
+        let tickets = tickets(n);
+        let reps = if n == 100 { 10_000 } else { 20 };
+        let expected = tickets.iter().filter(|t| t.open).map(|t| t.points).sum();
+        println!("{n} tickets, expected {expected}");
+        measure("Rust checked iterator", reps, expected, || {
+            black_box(&tickets)
+                .iter()
+                .filter(|t| t.open)
+                .try_fold(0i64, |n, t| n.checked_add(t.points))
+                .unwrap()
+        });
+        measure("LinqR query and sum", reps, expected, || {
+            black_box(&tickets).query(|t| t.open).sum(|t| t.points).unwrap()
+        });
+        measure("LinqR q! query and sum", reps, expected, || {
+            black_box(&tickets).query(q!(|t| t.open)).sum(q!(|t| t.points)).unwrap()
+        });
+        let threshold = 8;
+        let qualifying = || tickets.iter().filter(|t| t.open && t.points >= threshold);
+        let expected_count = qualifying().count() as i64;
+        let expected_total = qualifying().try_fold(0i64, |n, t| n.checked_add(t.points)).unwrap();
+        measure("Rust compound filter and sum", reps, expected_total, || {
+            black_box(&tickets).iter().filter(|t| t.open && t.points >= threshold)
+                .try_fold(0i64, |n, t| n.checked_add(t.points)).unwrap()
+        });
+        measure("LinqR compound filter and sum", reps, expected_total, || {
+            black_box(&tickets).query(|t| t.open && t.points >= threshold).sum(|t| t.points).unwrap()
+        });
+        measure("Rust compound filter and count", reps, expected_count, || {
+            black_box(&tickets).iter().filter(|t| t.open && t.points >= threshold).count() as i64
+        });
+        measure("LinqR compound filter and count", reps, expected_count, || {
+            black_box(&tickets).query(|t| t.open && t.points >= threshold).count() as i64
+        });
+        let open_filter = Ticket::plan().query(|t| t.open);
+        measure("LinqR saved filter and sum", reps, expected, || {
+            black_box(&tickets).apply(&open_filter).sum(|t| t.points).unwrap()
+        });
+        measure("Rust any, first row matches", 100_000, 1, || {
+            black_box(&tickets).iter().any(|t| t.open) as i64
+        });
+        measure("LinqR exists, first row matches", reps, 1, || {
+            black_box(&tickets).query(|t| t.open).exists() as i64
+        });
+        measure("Rust any, no negative points", reps, 0, || {
+            black_box(&tickets).iter().any(|t| t.points < 0) as i64
+        });
+        measure("LinqR exists, no negative points", reps, 0, || {
+            black_box(&tickets).query(|t| t.points < 0).exists() as i64
+        });
+        let negative = Ticket::plan().query(|t| t.points < 0);
+        measure("LinqR saved filter exists, no negative points", reps, 0, || {
+            black_box(&tickets).apply(&negative).exists() as i64
+        });
+        let [linqr::ir::LogicalStage::Filter(id)] = negative.stages() else { unreachable!() };
+        measure("Rust iterator with LinqR interpreter, no negative points", reps, 0, || {
+            let arena = black_box(negative.arena());
+            black_box(&tickets).iter().any(|t| {
+                linqr::ir::eval_expr(&arena.nodes, &arena.params, *id, t).unwrap() == Scalar::Bool(true)
+            }) as i64
+        });
+        if n == 100_000 && std::env::args().any(|arg| arg == "--mongo") {
+            use linqr_mongodb::live::{database, Scratch};
+            use linqr_mongodb::MongoCompiler;
+            use linqr_storage::{lower_to_physical, PlanCompiler, TerminalDemand, ValueKind};
+            use mongodb::bson::doc;
+            let db = database().ok_or("MongoDB unavailable")?;
+            let scratch = Scratch::seeded(db, &tickets)?;
+            let c = &scratch.0;
+            measure("MongoDB checked LinqR sum", 3, expected, || {
+                c.query(|t| t.open).sum(|t| t.points).unwrap()
+            });
+            let selected = Ticket::plan().query(|t| t.open).select(|t| t.points);
+            let demand = TerminalDemand::Sum {
+                expr: selected.projections()[0],
+                total: ValueKind::I64,
+            };
+            let (template, params) = lower_to_physical(None, &selected, demand);
+            let pipeline = MongoCompiler::compile(&template)?.bind(&params)?;
+            measure("MongoDB same checked pipeline via driver", 3, expected, || {
+                c.collection()
+                    .aggregate(pipeline.clone())
+                    .run()
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .get_i64("n")
+                    .unwrap()
+            });
+            let explain = db
+                .run_command(doc! {
+                    "explain": { "aggregate": c.collection().name(), "pipeline": pipeline, "cursor": {} },
+                    "verbosity": "executionStats"
+                })
+                .run()?;
+            if let Ok(stages) = explain.get_array("stages") {
+                if let Some(stats) = stages
+                    .iter()
+                    .filter_map(|s| s.as_document())
+                    .find_map(|s| s.get_document("$cursor").ok())
+                    .and_then(|c| c.get_document("executionStats").ok())
+                {
+                    println!(
+                        "checked sum cursor: {} documents and {} index keys examined",
+                        stats.get("totalDocsExamined").unwrap(),
+                        stats.get("totalKeysExamined").unwrap()
+                    );
+                }
+            }
+            measure("MongoDB native sum on these in-range values", 3, expected, || {
+                let mut rows = c
+                    .collection()
+                    .aggregate(vec![
+                        doc! { "$match": { "open": true } },
+                        doc! { "$group": { "_id": null, "n": { "$sum": "$points" } } },
+                    ])
+                    .run()
+                    .unwrap();
+                rows.next().unwrap().unwrap().get_i64("n").unwrap()
+            });
+        }
+    }
+    Ok(())
+}

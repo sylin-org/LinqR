@@ -24,13 +24,13 @@ Dependencies point from `adapters/` to `storage/` to `core/`, never the other wa
 | Path | Tier | Contents |
 | --- | --- | --- |
 | `core/linqr-macros` | core | `#[derive(Queryable)]` (structs and unit enums), `#[derive(Projection)]`, `q!` |
-| `core/linqr` | core | entity contract, both capture frontends, `Plan`, `Query`, the reference evaluator, in-memory execution, grouping, `Executor` |
+| `core/linqr` | core | entity contract, capture, logical plans, query and join execution contracts, in-memory execution, grouping |
 | `core/linqr-fixture` | core | sample entities for the workspace's tests |
 | `storage/linqr-storage` | storage | `lower_to_physical`, `PhysicalTemplate`, `QueryBlock`, `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` |
 | `storage/linqr-conformance` | storage | capability cases, comparison by order state, mutant adapters, `certify` |
 | `storage/linqr-relational` | storage | `table_name`, `column_name`, `#[relational(..)]` (in `linqr-relational-macros`) |
 | `adapters/linqr-sqlite` | adapter | `SqliteCompiler`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
-| `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact`, `MongoCollection`, `ScopedMongoCollection`, `MongoRefusal`, server discovery for the live suites |
+| `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact`, `MongoDatabase`, collection handles, checked sum and join pipelines, live server discovery |
 | `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler`, pipeline interpreter, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb`; a reference engine for tests |
 | `integration` | all | cross-adapter tests, property tests, benchmarks, the README doctest |
 
@@ -38,10 +38,11 @@ Dependencies point from `adapters/` to `storage/` to `core/`, never the other wa
 `core/`. An adapter depends on `linqr-storage`, which re-exports the intermediate representation,
 and on its engine. `linqr-conformance` is a dev-dependency of each adapter.
 
-The core exposes one seam to everything that runs a plan elsewhere: `linqr::query::Executor`.
-A source that implements it is handed the finished `Plan` and returns rows, a count or an
-existence check, with an error type of its own choosing. `linqr` supplies awaiting into
-containers (`Collect`) and the blocking terminals on top of that, and asks nothing else.
+`Executor` runs single-source plans for rows, count or existence. `SumSource` runs a
+single-source checked sum. `JoinSource` supplies a deferred input to a `JoinBackend`, which
+runs the joined sum. These contracts pass logical intent and let each source choose its
+error type. The core supplies container conversion and exposes the same query expressions
+to collection and provider callers.
 
 Modules of `linqr`:
 
@@ -52,6 +53,7 @@ Modules of `linqr`:
 | `explicit` | runtime support for `q!`: `Ex<T>`, `Q<_>`, `Pred`, operator functions |
 | `ir` | `Scalar`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, the reference evaluator, `EvalError` |
 | `query` | `Query`, `LinqSource`, the `IntoFilter` / `IntoOrder` / `IntoSelect` frontend traits, slice execution, `Executor`, `Collect`, `Terminals` |
+| `join` | relationship descriptors, flat binding scopes, the deferred join tree, and collection join execution |
 
 ## 1. Entities and schema
 
@@ -84,9 +86,9 @@ built-in column type (`bool`, `u64`, `i64`, `String`, `Option<_>`). Any other ty
 `Queryable` itself, which also implements `Field` for it; the containing struct's generated code
 goes through `Field`, so the trait system, not an attribute, decides whether the field is an
 enum (one column, one native proxy value) or a nested struct (its leaves inlined, its proxy
-nested). Every `ColumnDef` carries both a flattened `name` (`meta_priority`) and a `path`
-(`["meta", "priority"]`). Relational providers use the name, document providers the path. The
-expression tree refers to `FieldId` only, so it is the same tree for both.
+nested). A `ColumnDef` carries a path such as `["meta", "priority"]`. A relational adapter can
+flatten it to `meta_priority`, and a document adapter can address the nested field. Expressions
+refer to the column by `FieldId` and use the same tree on both executors.
 
 On a unit enum, `#[derive(Queryable)]` implements `QueryableEnum`: a variant table in
 declaration order, with conversion to and from a variant index. A value is a
@@ -159,6 +161,14 @@ handle that records operations into the plan arena.
    decision diagram is built. A run costs a proxy build and a call: column handles come from a
    per-arena table indexed by field, and each run's result is compared in place.
 
+During replay, the driver keeps the forced decisions in one thread-local stack and checks
+each decision against the current closure. A probe remembers the first decision past that
+stack so the next replay can explore its other outcome. A predicate returns one diagram
+root by value. Sorts and projections return a root per output slot. Diagrams of up to eight
+nodes find duplicate nodes by scanning their existing vector. Larger diagrams build a hash
+index over the same node IDs. A diagram with at most one decision level already has a
+canonical variable order. Each new query captures its own parameter values.
+
 Safeguards: a captured value that differs between two runs of the same path panics
 (`Nondeterministic inline closure drift detected`); decisions are capped per probe (64) and in
 total (2,048); the arena is capped at 1,024 nodes. The replay check detects impurity it happens
@@ -172,9 +182,29 @@ nodes. The closure runs once. Type errors are ordinary trait errors on the user'
 (`OrdSem` for ordered comparison, `ExShape` for projections). `q!(Entity => |p| ..)` writes the
 parameter type, so the result can be bound to a `let` and reused.
 
+For a direct field or a comparison of an integer field with a bound value, the capture
+can produce a field ID and an operand without allocating an arena. More complex expressions
+lower to the usual tree. The `#[linqr::queries]` attribute can also select this path inside
+ordinary closure syntax when it can establish the receiver, row and operation. An opaque
+receiver keeps its original method and closure. Field implementations with custom proxy
+semantics control whether they support direct access.
+
 ## 3. `Plan<T>`
 
-A plan is an expression arena, an ordered list of stages and an optional projection.
+`Plan<T, Out, Mode>` records the source entity and output type. An identity plan defaults to
+`Plan<T>`. Executors receive the read-only `LogicalPlan<T>` containing the expression arena,
+ordered stages and final projection. After a projection, capture uses the output schema and
+substitutes the projected field expressions back into the source arena. Detached plan composition
+uses the same substitution and rebinds captured parameters. A projected field can therefore feed
+a later filter, sort or projection on any executor.
+
+A saved plan owns a snapshot of its bound values. Applying the same plan to another source
+shares its expression tree. Adding an operator to one copy detaches it on mutation. A
+syntax-visible field predicate can instead carry just its field ID, comparison and current
+value. The collection executor can read that representation directly. When a provider or a
+later operator needs the expression tree, the plan builds it using the same typed nodes as
+the general frontend. A captured threshold belongs to that query invocation. Two calls at
+the same source location can bind different values or produce different expressions.
 
 - `PlanArena` interns `ExprNode`s (hash-consed, `u16` ids) and stores each as a `TypedNode`
   whose `ValueType` (kind and nullability; for an enum, its variant table) is computed once, when
@@ -208,10 +238,25 @@ and `CaseWhen`.
    sort nor an order-preserving subquery to produce the defined result.
 
 `PhysicalTemplate` holds the schema, the nodes, the parameter kinds, the blocks and the demand
-(`Rows`, `First`, `Count`, `Exists`). It is `Eq + Hash` and contains no parameter value.
+(`Rows`, `First`, `Count`, `Exists`, `Sum`). It is `Eq + Hash` and contains no parameter value.
 
 `Plan::order_state` classifies a result as `UnorderedBag`, `PartialOrder` or `TotalOrder` (a sort
 that includes the unique key). The classification decides how results are compared in tests.
+
+### Inner joins
+
+`JoinTree` carries a left input, a deferred right input and a captured relationship.
+Both input plans apply their filters and windows before matching. Each side has a
+separate range of field IDs, including in a self-join. Successive joins extend the range
+and public closures receive row bindings in introduction order. The expected descriptor
+type supplies the relationship closure's signature. [ADR 0015](adr/0015-deferred-inner-joins.md)
+
+The Vec executor indexes non-fallible equality keys on the right and visits each matching
+bucket in source order. It reads fields from the original items and sends each match directly
+to the checked sum. The MongoDB adapter lowers each input using its own sealed scope,
+then emits a correlated lookup. The checked fold uses the left and right document identities
+as its ordering key so that multiple items for the same order retain their order.
+[ADR 0016](adr/0016-checked-sum-execution.md)
 
 ## 5. Reference evaluators
 
@@ -219,8 +264,8 @@ that includes the unique key). The classification decides how results are compar
 
 - `eval_unfused_rows` applies the logical stages one at a time. It defines the meaning.
   `eval_unfused_items` is the same interpreter over items that are or borrow the entity (`&T` or
-  `T`): rows are filtered, sorted and windowed by move and none is copied. In-memory sources
-  execute it.
+  `T`): rows are filtered, sorted and windowed by move and none is copied. It provides an
+  independent reference for the collection executor.
 - `eval_fused_rows` interprets a `PhysicalTemplate`. Agreement between the two checks the fuser.
 
 ### In-memory sources
@@ -228,11 +273,83 @@ that includes the unique key). The classification decides how results are compar
 `linqr::collections` implements `MemSource` for borrowed collections (`Item = &T`) and for
 `Owned<Vec<T>>` / `Owned<VecDeque<T>>` (`Item = T`, built with `.into_source()`). Each source
 declares the `OrderState` of its iteration order: `TotalOrder` for sequences and ordered
-collections, `UnorderedBag` for hash-based ones. A query over a `MemSource` is an iterator
-(`MemIter`): stages run when it is created, and each item is projected, moved or duplicated when it
-is requested. Borrowed destinations (`Vec<&T>` and the like) exist only for `Item = &T` and an
-un-projected query, which is how the type system keeps a projection from being collected as
-references. `retain_query` evaluates the filter stages of a one-stage plan per element.
+collections, `UnorderedBag` for hash-based ones. Iterating a whole-row query yields the source's own
+items. Iterating a projected query constructs output values on demand. `Vec<&T>` is a source
+over the original rows and requerying it preserves their lifetimes. The function attribute
+`#[linqr::queries]` translates a vector binding into a terminal at that statement. An inferred
+element type uses the default item, and a concrete element type uses the corresponding conversion.
+`retain_query` evaluates the filter stages of a one-stage plan per element.
+
+The collection executor scans blocks of up to 64 rows. A bit in a 64-bit mask identifies a
+selected row in the current block. Boolean fields and integer comparisons have native mask
+functions. The derive memoizes the function per entity field. Scalar and tuple rows use the
+same primitives. Query preparation binds current parameters and composes masks for conjunction,
+disjunction and negation. Filters and windows consume masks in declaration order. A stable
+sort buffers its input, then scanning resumes over the ordered rows.
+
+A saved expression tree prepares its local filter operations once. Every execution gets its
+own window counters, stop state and errors, reads its current source, and starts each sort
+with a fresh buffer. On the compact predicate path a single operation fits inline in the
+scan. Both representations use the same field reader and checked accumulator.
+[ADR 0014](adr/0014-prepared-collection-queries.md)
+
+Scalar terminals tell the shared scan whether they need the first match or all matches.
+On a vector or slice longer than 64 rows, a first-match request can seek through a leading
+boolean field or integer comparison. The scan reads the typed field until the first hit, then
+passes that row once to the remaining stages. If a later stage excludes it, the ordinary
+block loop resumes at the next row. A preceding window or fallible predicate keeps its place
+in the block loop. All-match requests compile directly to the block loop. Both requests
+use the same typed reader and integer comparison. The prefix search groups 16 rows at a time
+and tests them in order. This group size is a tuning choice for the measured machine.
+Custom columns can use scalar access for their masks.
+
+Counts use the number of set bits. Existence can finish when the scan delivers its first match.
+Measures resolve a direct selector once, visit the selected rows in order and update the
+accumulator. Computed selectors use the expression evaluator on the same selected rows.
+Group builders and materializers consume the original items so owned rows move and borrowed
+rows keep their lifetime. A vector or slice lends its storage directly to scalar terminals.
+Other collections can supply bounded batches. Both frontends enter through the logical plan.
+
+A filter without a native mask evaluates its expression in row order on the active rows.
+When a terminal stops or fails, earlier potentially failing filters continue to run. An error
+in an earlier stage takes precedence even if the row occurs in a later block. A window may
+stop reading once its last row is known and its preceding filters are infallible. Database
+adapters continue to translate the same logical plan into operations on their engine.
+
+#### Related execution designs
+
+.NET 10's `Any(predicate)` scans a span when the source exposes one. A filtered list also
+implements `TryGetFirst`, so `Where(predicate).Any()` can stop at the first qualifying row.
+Its selector-based `Sum` enumerates qualifying values and checks each addition. These are
+useful controls for the two terminal demands in the Vec benchmark.
+[LINQ Any](https://github.com/dotnet/runtime/blob/v10.0.12/src/libraries/System.Linq/src/System/Linq/AnyAll.cs#L10-L78),
+[filtered lists](https://github.com/dotnet/runtime/blob/v10.0.12/src/libraries/System.Linq/src/System/Linq/Where.SpeedOpt.cs#L289-L310),
+[selector-based Sum](https://github.com/dotnet/runtime/blob/v10.0.12/src/libraries/System.Linq/src/System/Linq/Sum.cs#L212-L232).
+
+Rust's `Filter::try_fold` composes the predicate with the reducer. DuckDB's vectorized
+filter records qualifying row indexes and forwards a reference to the input chunk when all
+rows qualify. LinqR's bit mask serves the same purpose over a block of Rust structs. The
+choice of loop needs an end-to-end control. Kersten et al. measured an 8.4x SIMD speedup
+for a dense cached integer selection and 1.4x on the complete TPC-H Q6 query.
+[Rust Filter](https://doc.rust-lang.org/src/core/iter/adapters/filter.rs.html#150-165),
+[DuckDB filter](https://github.com/duckdb/duckdb/blob/v1.4.0/src/execution/operator/filter/physical_filter.cpp#L39-L49),
+[compiled and vectorized execution study](https://www.vldb.org/pvldb/vol11/p2209-kersten.pdf).
+
+Arrow's Rust filter can prepare an existing boolean mask once for reuse across several
+columns. Its documentation notes that a single consumer often cannot recover the preparation
+cost. LinqR can reuse a field reader across queries, while the row positions in a mask belong
+to the data and parameter values of one execution.
+[Arrow FilterBuilder](https://arrow.apache.org/rust/arrow/compute/struct.FilterBuilder.html#method.optimize).
+
+PostgreSQL also passes a one-row retrieval target into the planner for an `EXISTS` subquery.
+It can optimize for the cost of reaching that row. This is the same demand a local collection
+can express without exposing an execution option to its caller.
+[PostgreSQL subquery planner](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/optimizer/plan/subselect.c#L183-L223).
+
+LinqR checks integer addition in source order. A sequence of `i64::MAX, 1, -1` must fail at
+the second value. Microsoft documents how reordered additions changed observable overflow
+for some vectorized `Sum` overloads. This is a constraint on parallelizing LinqR's reducer.
+[.NET overflow compatibility note](https://learn.microsoft.com/en-us/dotnet/core/compatibility/core-libraries/8.0/enumerable-sum).
 
 ### Grouping
 
@@ -250,7 +367,9 @@ What is kept per group is decided by a `GroupShape`: `g.key`, `g.count()`, `g.su
 observes every member; only `Rows` stores the member itself. A destination that wants members
 (`Groups`, a map of `Vec`s, iteration) is the projection `(g.key, g.rows())`. The closure given
 to `.select` on a grouped query is plain builder code that runs once; the aggregate expressions
-inside it are ordinary captured closures.
+inside it are ordinary captured closures. A grouped projection with a queryable output is itself
+a deferred in-memory source. Its output can be filtered, ordered or windowed before collection.
+The whole-query measures reuse the same accumulators and return `Result`.
 
 `Groups<K, M>` is the read-only result: entries in order, an index from key scalars to entry,
 and `get` returning `Members`, a slice wrapper that is itself a source when the members are
@@ -259,6 +378,8 @@ references.
 A grouped query is not a `Plan` stage and has no physical template; adapters cannot run one.
 
 ## 6. Storage and adapters
+
+For implementation steps, required capabilities, and certification, see the [database adapter manual](ADAPTERS.md).
 
 `linqr-storage` gives an adapter three things.
 
@@ -343,6 +464,13 @@ the same way (`from_document`); projected rows are decoded value by value.
   and at `to_document`. Division is `(a - a mod b) / b` converted with `$toLong`, because
   `$divide` yields a double.
 
+A whole-query `sum` captures a numeric selector over the current row shape. Both the collection
+evaluator and the MongoDB handle implement `SumSource`. Storage remaps the selector into the physical
+template alongside its total type, so scopes and parameters retain their meaning. MongoDB uses
+Decimal128 running totals to detect signed prefix overflow, even if later rows cancel it. Unsigned
+sums use a grouped total. For floating-point sums and fallible selectors, an ordered `$reduce`
+evaluates successive additions on the server. Only its final scalar crosses the driver boundary.
+
 `MongoCollection<T>` wraps the driver's synchronous collection and runs each command on a scoped
 helper thread, so a query can be awaited inside an async runtime; the calling thread blocks until
 the server answers. `scoped` returns a `ScopedMongoCollection<T>` whose private scope is the
@@ -359,9 +487,9 @@ compilers rank enum sort keys and ordered enum comparisons from it; none inspect
 
 ## 7. Conformance
 
-`linqr-conformance` drives a `ConformanceTarget` (three methods: rows, count, exists, each given
-a seed, a template and parameters) through one case per capability and compares against
-`eval_unfused_rows`.
+`linqr-conformance` gives a `ConformanceTarget` seed rows, a template and bound parameters.
+The target implements rows, count and existence. It overrides `execute_sum` to claim checked
+sums. The kit checks results and expected errors across the cases for each capability.
 
 - Outcomes are `Verified`, `Unsupported` or `Failed`. A driver may refuse an optional capability;
   it may not refuse a mandatory one.

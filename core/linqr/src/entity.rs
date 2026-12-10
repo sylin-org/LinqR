@@ -12,8 +12,9 @@
 //! its fields; table and collection names, column names and stored types belong to an adapter.
 //! An adapter that wants something written beside the type attaches a [`Note`].
 
+use crate::collections::prepared::NativeRead;
 use crate::ir::{ExprId, FieldId, PlanArena, Scalar};
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 
 /// The kind of value a column holds. Several Rust types share one where they compare alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -150,6 +151,9 @@ impl SymVal {
 
 /// A Rust type that can be a column.
 pub trait ColumnType: Sized + 'static {
+    /// Optional direct reader with the same value and kind as `to_scalar`.
+    #[doc(hidden)]
+    const SCAN_READ: Option<NativeRead<Self>> = None;
     const COL: ColType;
     const NULLABLE: bool = false;
     const VARIANTS: Option<&'static [&'static str]> = None;
@@ -161,8 +165,23 @@ pub trait ColumnType: Sized + 'static {
     fn dup(&self) -> Self;
 }
 
+/// Only these Rust types use the built-in integer proxy comparisons. A custom column can
+/// store an integer while giving its comparison operators different units or semantics.
+#[doc(hidden)]
+pub fn is_primitive_integer<C: ColumnType>() -> bool {
+    use std::any::TypeId;
+    let ty = TypeId::of::<C>();
+    ty == TypeId::of::<i64>() || ty == TypeId::of::<u64>() ||
+        ty == TypeId::of::<i32>() || ty == TypeId::of::<u32>() ||
+        ty == TypeId::of::<i16>() || ty == TypeId::of::<u16>() ||
+        ty == TypeId::of::<i8>() || ty == TypeId::of::<u8>()
+}
+
 impl ColumnType for u64 {
+    const SCAN_READ: Option<NativeRead<Self>> =
+        Some(NativeRead::Unsigned(|v| *v));
     const COL: ColType = ColType::U64;
+    #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::U64(*self) }
     fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
@@ -173,7 +192,10 @@ impl ColumnType for u64 {
     }
 }
 impl ColumnType for i64 {
+    const SCAN_READ: Option<NativeRead<Self>> =
+        Some(NativeRead::Signed(|v| *v));
     const COL: ColType = ColType::I64;
+    #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::I64(*self) }
     fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
@@ -188,7 +210,10 @@ impl ColumnType for i64 {
 macro_rules! narrow_int_column {
     ($($t:ty),+) => {$(
         impl ColumnType for $t {
+            const SCAN_READ: Option<NativeRead<Self>> =
+                Some(NativeRead::Signed(|v| i64::from(*v)));
             const COL: ColType = ColType::I64;
+            #[inline]
             fn to_scalar(&self) -> Scalar { Scalar::I64(*self as i64) }
             fn dup(&self) -> Self { *self }
             fn from_scalar(s: Scalar) -> Self {
@@ -205,6 +230,7 @@ narrow_int_column!(i8, i16, i32, u8, u16, u32);
 
 impl ColumnType for f64 {
     const COL: ColType = ColType::F64;
+    #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::F64(crate::ir::Real(*self)) }
     fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
@@ -217,6 +243,7 @@ impl ColumnType for f64 {
 /// Stored as `f64`: every `f32` widens to one exactly and narrows back to itself.
 impl ColumnType for f32 {
     const COL: ColType = ColType::F64;
+    #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::F64(crate::ir::Real(f64::from(*self))) }
     fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
@@ -227,6 +254,7 @@ impl ColumnType for f32 {
 /// One Unicode scalar value, stored as a one-character string.
 impl ColumnType for char {
     const COL: ColType = ColType::Text;
+    #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Str(self.to_string()) }
     fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
@@ -244,6 +272,7 @@ impl ColumnType for char {
 }
 impl ColumnType for Vec<u8> {
     const COL: ColType = ColType::Bytes;
+    #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Bytes(self.clone()) }
     fn dup(&self) -> Self { self.clone() }
     fn from_scalar(s: Scalar) -> Self {
@@ -254,7 +283,10 @@ impl ColumnType for Vec<u8> {
     }
 }
 impl ColumnType for bool {
+    const SCAN_READ: Option<NativeRead<Self>> =
+        Some(NativeRead::Flag(|v| *v));
     const COL: ColType = ColType::Bool;
+    #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Bool(*self) }
     fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
@@ -266,6 +298,7 @@ impl ColumnType for bool {
 }
 impl ColumnType for String {
     const COL: ColType = ColType::Text;
+    #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Str(self.clone()) }
     fn dup(&self) -> Self { self.clone() }
     fn from_scalar(s: Scalar) -> Self {
@@ -342,6 +375,11 @@ pub trait Field: Sized + 'static {
     const LEAVES: usize;
     const DIMS: usize;
     const STATES: usize;
+    #[doc(hidden)]
+    fn direct_field(_path: &[&str]) -> Option<FieldId> { None }
+    /// An integer comparison on this proxy has the ordinary Rust primitive's meaning.
+    #[doc(hidden)]
+    fn direct_integer_field(_path: &[&str]) -> Option<FieldId> { None }
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
     fn push_static_dims(field_base: u16, out: &mut Vec<StaticDim>);
     fn make_proxy_at(arena: &mut PlanArena, picks: &[usize], field_base: u16, dim_base: usize) -> Self::Proxy;
@@ -389,30 +427,57 @@ tuple_from_row!(6; A, B, C, D, E, F);
 /// Carried by every proxy. The concolic frontend leaves it empty (its arena lives in the tracer);
 /// the explicit frontend lends the plan's arena through it for the single call of a `q!` closure.
 #[derive(Default)]
-pub struct ProxyCtx(RefCell<PlanArena>);
+pub struct ProxyCtx {
+    arena: RefCell<PlanArena>,
+    // An initial explicit capture can describe a single operation before it needs an arena.
+    initial: Cell<Option<&'static Schema>>,
+    pending: Cell<Option<crate::explicit::KnownExpr>>,
+}
 
 impl ProxyCtx {
     pub fn new(arena: PlanArena) -> Self {
-        Self(RefCell::new(arena))
+        Self { arena: RefCell::new(arena), ..Self::default() }
     }
+    pub(crate) fn begin(&self, schema: &'static Schema) {
+        self.initial.set(Some(schema));
+    }
+    pub(crate) fn initial_schema(&self) -> Option<&'static Schema> { self.initial.get() }
+    pub(crate) fn defer(&self, expr: crate::explicit::KnownExpr) -> bool {
+        if self.initial.get().is_none() || self.pending.get().is_some() { return false; }
+        self.pending.set(Some(expr));
+        true
+    }
+    pub(crate) fn pending(&self) -> Option<crate::explicit::KnownExpr> { self.pending.get() }
     pub fn arena(&self) -> RefMut<'_, PlanArena> {
-        self.0.borrow_mut()
+        let mut arena = self.arena.borrow_mut();
+        if let Some(schema) = self.initial.take() {
+            *arena = PlanArena::for_schema(schema);
+            if let Some(expr) = self.pending.take() {
+                let id = expr.lower(&mut arena);
+                debug_assert_eq!(id, expr.root());
+            }
+        }
+        arena
     }
-    pub fn take_arena(&self) -> PlanArena {
-        self.0.take()
-    }
+    pub fn take_arena(&self) -> PlanArena { std::mem::take(&mut *self.arena()) }
 }
 
 /// The proxy type handed to query closures. Generated; `Fields` is the typed column-accessor
 /// value `q!` builds from.
 pub trait QProxy {
     type Fields: Copy;
+    #[doc(hidden)]
+    fn direct_field(_path: &[&str]) -> Option<FieldId> { None }
+    #[doc(hidden)]
+    fn direct_integer_field(_path: &[&str]) -> Option<FieldId> { None }
     /// Accessors whose first leaf column is `FieldId(base)` (non-zero for a nested struct).
     fn fields_at(base: u16) -> Self::Fields;
     fn fields() -> Self::Fields {
         Self::fields_at(0)
     }
-    fn ctx(&self) -> &ProxyCtx;
+    fn with_ctx<R>(&self, f: impl FnOnce(&ProxyCtx) -> R) -> R;
+    /// Flat scalar and tuple proxies consist entirely of copyable expression handles.
+    const FLAT: bool = false;
 }
 
 /// The proxy type of an entity, for signatures that take one: `fn helper(p: &ProxyOf<Product>) -> Pred`.
@@ -446,6 +511,13 @@ pub trait Queryable: FromRow + 'static {
     /// A proxy that only carries `arena`, for the explicit frontend. Its column handles are never read.
     fn inert_proxy(arena: PlanArena) -> Self::Proxy;
     fn field_scalar(&self, f: FieldId) -> Scalar;
+    /// Optional native selection primitive for this column.
+    #[doc(hidden)]
+    fn scan_field(_: FieldId) -> Option<crate::collections::prepared::Field<Self>> { None }
+    #[doc(hidden)]
+    fn visit_column<V: crate::collections::prepared::ColumnVisitor<Self>>(field: FieldId, visitor: V) -> V::Out {
+        visitor.indirect(field)
+    }
     /// An equal row, built column by column. Entities are not required to be `Clone`.
     fn duplicate(&self) -> Self;
 

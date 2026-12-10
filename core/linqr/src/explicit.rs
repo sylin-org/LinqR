@@ -11,6 +11,9 @@
 //! Typing comes from ordinary Rust inference over `Ex<T>` (a typed handle to an arena node) and
 //! `Operand<T>` (anything usable as a `T` value: another `Ex<T>`, or a captured Rust value).
 
+#[doc(hidden)]
+pub mod scoped;
+
 use crate::ir::*;
 use std::marker::PhantomData;
 
@@ -25,6 +28,8 @@ impl<T> Clone for Ex<T> {
 impl<T> Copy for Ex<T> {}
 impl<T> Ex<T> {
     pub fn new(id: ExprId) -> Self { Self { id, _m: PhantomData } }
+    pub fn desc(self, _: &mut PlanArena) -> (Self, SortDir) { (self, SortDir::Desc) }
+    pub fn asc(self, _: &mut PlanArena) -> (Self, SortDir) { (self, SortDir::Asc) }
 }
 
 /// A captured Rust value (anything in the predicate that does not mention the row).
@@ -38,14 +43,22 @@ pub struct Cap<'a, V: ?Sized>(pub &'a V);
 )]
 pub trait Operand<T> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<T>;
+    #[doc(hidden)]
+    fn integer_filter(&self, _field: FieldId, _op: CmpOp) -> Option<KnownFilter> { None }
 }
 impl<T> Operand<T> for Ex<T> {
     fn into_ex(self, _: &mut PlanArena) -> Ex<T> { self }
 }
 impl Operand<i64> for Cap<'_, i64> {
+    fn integer_filter(&self, field: FieldId, op: CmpOp) -> Option<KnownFilter> {
+        Some(KnownFilter::Signed(field, op, *self.0))
+    }
     fn into_ex(self, a: &mut PlanArena) -> Ex<i64> { Ex::new(a.bind_param(Scalar::I64(*self.0))) }
 }
 impl Operand<u64> for Cap<'_, u64> {
+    fn integer_filter(&self, field: FieldId, op: CmpOp) -> Option<KnownFilter> {
+        Some(KnownFilter::Unsigned(field, op, *self.0))
+    }
     fn into_ex(self, a: &mut PlanArena) -> Ex<u64> { Ex::new(a.bind_param(Scalar::U64(*self.0))) }
 }
 impl Operand<String> for Cap<'_, &str> {
@@ -62,6 +75,9 @@ macro_rules! narrow_int_operand {
     ($($t:ty),+) => {$(
         impl Operand<$t> for Cap<'_, $t> {
             fn into_ex(self, a: &mut PlanArena) -> Ex<$t> { Ex::new(a.bind_param(Scalar::I64(*self.0 as i64))) }
+            fn integer_filter(&self, field: FieldId, op: CmpOp) -> Option<KnownFilter> {
+                Some(KnownFilter::Signed(field, op, *self.0 as i64))
+            }
         }
         impl Operand<Option<$t>> for Cap<'_, Option<$t>> {
             fn into_ex(self, a: &mut PlanArena) -> Ex<Option<$t>> {
@@ -198,6 +214,10 @@ impl QRoot for Cap<'_, bool> {
     fn root(self, a: &mut PlanArena) -> Ex<bool> { self.into_ex(a) }
 }
 /// The direction in a `(p.price, SortDir::Desc)` sort key.
+impl QRoot for SortDir {
+    type Out = Self;
+    fn root(self, _: &mut PlanArena) -> Self { self }
+}
 impl QRoot for Cap<'_, SortDir> {
     type Out = SortDir;
     fn root(self, _: &mut PlanArena) -> SortDir { *self.0 }
@@ -218,11 +238,16 @@ tuple_qroot!(A.0, B.1, C.2, D.3, E.4, F.5);
 
 /// A projection built by `q!`: one expression, a tuple of up to six, or a
 /// `#[derive(Projection)]` struct whose fields are expressions.
+pub trait ProjectionLiteral { type Shape; }
+
 pub trait ExShape {
+    #[doc(hidden)]
+    fn single_id(&self) -> Option<ExprId> { None }
     type Out: FromRow;
     fn ids(&self) -> Vec<ExprId>;
 }
 impl<A: ColumnType> ExShape for Ex<A> {
+    fn single_id(&self) -> Option<ExprId> { Some(self.id) }
     type Out = A;
     fn ids(&self) -> Vec<ExprId> { vec![self.id] }
 }
@@ -271,16 +296,104 @@ pub fn fields_of<P: QProxy>(_: &P) -> P::Fields {
     P::fields()
 }
 /// The arena lent to a `q!` closure for the duration of its single call.
-pub fn arena_of<P: QProxy>(p: &P) -> std::cell::RefMut<'_, PlanArena> {
-    p.ctx().arena()
+pub fn with_arena<P: QProxy, R>(p: &P, f: impl FnOnce(&mut PlanArena) -> R) -> R {
+    p.with_ctx(|ctx| f(&mut ctx.arena()))
 }
 
-/// Runs a `q!` closure exactly once against `arena`. No probing, no replay.
+// Flat proxies have no slot for a context. Scope one to the synchronous capture call,
+// restoring the outer context even when an inner capture unwinds.
+thread_local! {
+    static FLAT_CTX: std::cell::RefCell<Option<std::rc::Rc<ProxyCtx>>> = const { std::cell::RefCell::new(None) };
+}
+pub(crate) fn flat_ctx<R>(f: impl FnOnce(&ProxyCtx) -> R) -> R {
+    let ctx = FLAT_CTX.with(|slot| slot.borrow().clone()).expect("a flat query capture is active");
+    f(&ctx)
+}
+
+// Plain scalar/tuple probes have no explicit arena, while an initial explicit call
+// (including a nested one) has a context scoped to that call.
+pub(crate) fn initial_schema<P: QProxy>(p: &P) -> Option<&'static crate::entity::Schema> {
+    if P::FLAT {
+        FLAT_CTX.with_borrow(|ctx| ctx.as_ref().and_then(|ctx| ctx.initial_schema()))
+    } else {
+        p.with_ctx(|ctx| ctx.initial_schema())
+    }
+}
+
+/// Flat proxies use a scoped context. Derived proxies own the context for this call.
+fn with_proxy<T: Queryable, R>(arena: PlanArena, f: impl FnOnce(&T::Proxy, &ProxyCtx) -> R) -> R {
+    if T::Proxy::FLAT {
+        struct Restore(Option<std::rc::Rc<ProxyCtx>>);
+        impl Drop for Restore {
+            fn drop(&mut self) { FLAT_CTX.with(|slot| slot.replace(self.0.take())); }
+        }
+        let ctx = std::rc::Rc::new(ProxyCtx::new(arena));
+        let _restore = Restore(FLAT_CTX.with(|slot| slot.replace(Some(ctx.clone()))));
+        return f(&T::inert_proxy(PlanArena::default()), &ctx);
+    }
+    let proxy = T::inert_proxy(arena);
+    proxy.with_ctx(|ctx| f(&proxy, ctx))
+}
+
+/// Runs a macro closure once against the destination arena.
 pub fn run_explicit<T: Queryable, V>(arena: &mut PlanArena, f: impl FnOnce(&T::Proxy) -> Q<V>) -> V {
-    let proxy = T::inert_proxy(std::mem::take(arena));
-    let out = f(&proxy).0;
-    *arena = proxy.ctx().take_arena();
-    out
+    with_proxy::<T, _>(std::mem::take(arena), |p, ctx| {
+        let out = f(p).0;
+        *arena = ctx.take_arena();
+        out
+    })
+}
+
+#[doc(hidden)]
+pub use crate::ir::KnownFilter;
+
+#[derive(Clone, Copy)]
+pub(crate) enum KnownExpr { Field(FieldId), Compare(KnownFilter) }
+impl KnownExpr {
+    pub(crate) fn root(self) -> ExprId {
+        // The first expression in an empty arena has either one field node or field, parameter, comparison.
+        match self { Self::Field(_) => ExprId(0), Self::Compare(_) => ExprId(2) }
+    }
+    pub(crate) fn lower(self, a: &mut PlanArena) -> ExprId {
+        match self { Self::Field(f) => a.intern(ExprNode::Field(f)), Self::Compare(p) => p.lower(a) }
+    }
+}
+
+#[doc(hidden)]
+pub fn direct_field<P: QProxy, C>(p: &P, path: &[&str], lower: impl FnOnce(&mut PlanArena) -> Ex<C>) -> Q<Ex<C>> {
+    p.with_ctx(|ctx| {
+        if let Some(field) = P::direct_field(path) {
+            let expr = KnownExpr::Field(field);
+            if ctx.defer(expr) { return Q(Ex::new(expr.root())); }
+        }
+        Q(lower(&mut ctx.arena()))
+    })
+}
+
+#[doc(hidden)]
+pub fn direct_compare<P: QProxy, C, V: Operand<C>>(
+    p: &P, path: &[&str], op: CmpOp, value: V, field_expr: impl FnOnce(&mut PlanArena) -> Ex<C>,
+    lower: impl FnOnce(&mut PlanArena, Ex<C>, V) -> Ex<bool>,
+) -> Q<Ex<bool>> {
+    p.with_ctx(|ctx| {
+        if let Some(expr) = P::direct_field(path).and_then(|f| value.integer_filter(f, op)).map(KnownExpr::Compare) {
+            if ctx.defer(expr) { return Q(Ex::new(expr.root())); }
+        }
+        let mut a = ctx.arena();
+        let field = field_expr(&mut a);
+        Q(lower(&mut a, field, value))
+    })
+}
+
+/// Capture one explicit expression. An embedded helper materializes its pending root when
+/// the enclosing expression next asks for the arena, preserving ordinary expression IDs.
+pub(crate) fn initial<T: Queryable, V, R>(
+    f: impl FnOnce(&T::Proxy) -> Q<V>, finish: impl FnOnce(V, &ProxyCtx) -> R,
+) -> R {
+    with_proxy::<T, _>(PlanArena::default(), |p, ctx| {
+        ctx.begin(T::schema());
+        finish(f(p).0, ctx)
+    })
 }
 
 /// The functions `q!` expands operators into.

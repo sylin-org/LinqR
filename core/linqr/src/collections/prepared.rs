@@ -1,0 +1,387 @@
+//! Block-at-a-time selection. A bit identifies a source row in the current block.
+//! Sorts buffer their input. Filters, windows and the terminal consume a stream in stage order.
+mod block;
+mod predicate;
+
+use super::MemSource;
+use crate::entity::Queryable;
+use crate::ir::{EvalError, ExprId, LogicalPlan, LogicalStage, PlanArena, Scalar};
+pub use block::Rows;
+use block::{borrowed, drop_first, low_bits, WIDTH};
+use predicate::Predicate;
+pub use predicate::{scalar_field, ColumnVisitor, Field, NativeRead};
+
+enum Stage<T> {
+    Filter(Predicate<T>),
+    Checked(ExprId),
+    Skip(usize),
+    Take { slot: usize, can_stop: bool },
+}
+
+/// A sort consumes all preceding rows. Subsequent stages start a fresh stream over its output.
+pub(crate) enum Input<S: MemSource> {
+    Source(S),
+    Buffered(Vec<S::Item>),
+}
+impl<S: MemSource> crate::query::LinqSource for Input<S> {
+    type Entity = S::Entity;
+}
+impl<S: MemSource> MemSource for Input<S> {
+    type Item = S::Item;
+    const ORDER: crate::ir::OrderState = S::ORDER;
+    fn into_items(self) -> Vec<S::Item> {
+        self.try_into_items().expect("in-memory source succeeded")
+    }
+    fn try_into_items(self) -> Result<Vec<S::Item>, EvalError> {
+        match self {
+            Self::Source(s) => s.try_into_items(),
+            Self::Buffered(items) => Ok(items),
+        }
+    }
+    fn as_rows(&self) -> Option<Rows<'_, S::Entity>> {
+        match self {
+            Self::Source(s) => s.as_rows(),
+            Self::Buffered(_) => None,
+        }
+    }
+    fn try_visit_until(
+        self,
+        visit: impl FnMut(S::Item) -> Result<bool, EvalError>,
+    ) -> Result<(), EvalError> {
+        match self {
+            Self::Source(s) => s.try_visit_until(visit),
+            Self::Buffered(items) => super::visit_until(items, visit),
+        }
+    }
+}
+
+/// Bound operations between sort barriers. Their operands and parameter values belong to the
+/// immutable plan snapshot. No source rows or execution cursors are retained.
+pub(crate) struct Recipe<T> {
+    sorted: Vec<(Segment<T>, usize)>,
+    last: Segment<T>,
+}
+
+struct Segment<T> {
+    stages: Vec<Stage<T>>,
+    windows: Vec<usize>,
+    first_checked: Option<usize>,
+    empty: bool,
+}
+
+impl<T> Default for Segment<T> {
+    fn default() -> Self {
+        Self { stages: Vec::new(), windows: Vec::new(), first_checked: None, empty: false }
+    }
+}
+
+impl<T: Queryable> Recipe<T> {
+    pub(crate) fn bind(plan: &LogicalPlan<T>) -> Self {
+        let mut sorted = Vec::new();
+        let mut segment = Segment::default();
+        for (i, stage) in plan.stages().iter().enumerate() {
+            let op = match stage {
+                LogicalStage::Sort(_) => {
+                    sorted.push((std::mem::take(&mut segment), i));
+                    continue;
+                }
+                LogicalStage::Filter(id) => match Predicate::bind(plan.arena(), *id) {
+                    Some(p) => Stage::Filter(p),
+                    None => {
+                        segment.first_checked.get_or_insert(segment.stages.len());
+                        Stage::Checked(*id)
+                    }
+                },
+                LogicalStage::Skip(n) => {
+                    let slot = segment.windows.len();
+                    segment.windows.push(*n);
+                    Stage::Skip(slot)
+                }
+                LogicalStage::Take(n) => {
+                    let slot = segment.windows.len();
+                    segment.windows.push(*n);
+                    let can_stop = segment.first_checked.is_none();
+                    segment.empty |= can_stop && *n == 0;
+                    Stage::Take { slot, can_stop }
+                }
+            };
+            segment.stages.push(op);
+        }
+        Self { sorted, last: segment }
+    }
+}
+
+fn single_filter<T: Queryable>(plan: &LogicalPlan<T>) -> Option<Selection<'_, T>> {
+    if let Some(p) = plan.known_filter().and_then(Predicate::from_known) {
+        return Some(Selection::single(Stage::Filter(p), None));
+    }
+    // Once ordinary capture has identified a single filter, a one-shot execution
+    // can carry its stage inline, too. A shared tree amortizes binding across runs.
+    if plan.is_shared() { return None; }
+    let [LogicalStage::Filter(id)] = plan.stages() else { return None; };
+    let arena = plan.arena();
+    let stage = Predicate::bind(arena, *id).map_or(Stage::Checked(*id), Stage::Filter);
+    Some(Selection::single(stage, Some(arena)))
+}
+
+pub(crate) fn prepare<S: MemSource>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+) -> Result<(Input<S>, Selection<'_, S::Entity>), EvalError> {
+    let mut input = Input::Source(source);
+    if let Some(scan) = single_filter(plan) { return Ok((input, scan)); }
+    let recipe = plan.recipe();
+    let arena = plan.arena();
+    for (segment, sort_at) in &recipe.sorted {
+        let LogicalStage::Sort(keys) = &plan.stages()[*sort_at] else { unreachable!() };
+        let mut buffer = Selection::start(arena, segment).collect(input)?;
+        crate::ir::sort_rows_by_keys(&mut buffer, &arena.nodes, &arena.params, keys)?;
+        input = Input::Buffered(buffer);
+    }
+    Ok((input, Selection::start(arena, &recipe.last)))
+}
+
+// `retain_query` builds a filter-only plan. It can reuse the same bound predicates.
+pub(super) fn filters<T: Queryable>(plan: &LogicalPlan<T>) -> Selection<'_, T> {
+    if let Some(scan) = single_filter(plan) { return scan; }
+    let recipe = plan.recipe();
+    debug_assert!(recipe.sorted.is_empty());
+    Selection::start(plan.arena(), &recipe.last)
+}
+
+enum Stages<'a, T> {
+    Single(Stage<T>),
+    Borrowed(&'a [Stage<T>]),
+}
+
+impl<T> std::ops::Deref for Stages<'_, T> {
+    type Target = [Stage<T>];
+    fn deref(&self) -> &Self::Target {
+        match self { Self::Single(s) => std::slice::from_ref(s), Self::Borrowed(stages) => stages }
+    }
+}
+
+pub(crate) struct Selection<'a, T> {
+    arena: Option<&'a PlanArena>,
+    stages: Stages<'a, T>,
+    windows: Vec<usize>,
+    first_checked: Option<usize>,
+    // When a later stage fails or a terminal stops, earlier filters can still produce an error
+    // on a later block. Only those preceding stages are allowed to run from then on.
+    stop_before: usize,
+    error: Option<EvalError>,
+    done: bool,
+}
+
+impl<'a, T: Queryable> Selection<'a, T> {
+    fn start(arena: &'a PlanArena, segment: &'a Segment<T>) -> Self {
+        Self { arena: Some(arena), stages: Stages::Borrowed(&segment.stages),
+            windows: segment.windows.clone(), first_checked: segment.first_checked,
+            stop_before: usize::MAX, error: None, done: segment.empty }
+    }
+
+    fn single(stage: Stage<T>, arena: Option<&'a PlanArena>) -> Self {
+        let first_checked = matches!(stage, Stage::Checked(_)).then_some(0);
+        Self { arena, stages: Stages::Single(stage), windows: Vec::new(),
+            first_checked, stop_before: usize::MAX, error: None, done: false }
+    }
+
+    fn stop(&mut self, stage: usize, error: Option<EvalError>) {
+        self.stop_before = stage;
+        self.error = error;
+        self.done |= self.first_checked.map_or(true, |first| first >= stage);
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), EvalError> {
+        self.error.take().map_or(Ok(()), Err)
+    }
+
+    pub(super) fn mask(&mut self, rows: Rows<'_, T>) -> u64 {
+        self.refine::<0>(rows, low_bits(rows.len()))
+    }
+
+    fn refine<const FIRST: usize>(&mut self, rows: Rows<'_, T>, mut mask: u64) -> u64 {
+        for (i, stage) in self
+            .stages
+            .iter()
+            .enumerate()
+            .take(self.stop_before)
+            .skip(FIRST)
+        {
+            if mask == 0 {
+                break;
+            }
+            match stage {
+                Stage::Filter(p) => mask = p.select(rows, mask),
+                Stage::Checked(id) => match rows.checked_mask(mask, |row| {
+                    let arena = self.arena.expect("a checked expression has an arena");
+                    Ok(crate::ir::eval_expr(&arena.nodes, &arena.params, *id, row)? == Scalar::Bool(true))
+                }) {
+                    Ok(matched) => mask = matched,
+                    Err(error) => {
+                        self.stop(i, Some(error));
+                        return 0;
+                    }
+                },
+                Stage::Skip(slot) => {
+                    let n = &mut self.windows[*slot];
+                    if *n != 0 {
+                        let drop = (*n).min(mask.count_ones() as usize);
+                        *n -= drop;
+                        mask = drop_first(mask, drop);
+                    }
+                }
+                Stage::Take { slot, can_stop } => {
+                    let remaining = &mut self.windows[*slot];
+                    let count = mask.count_ones() as usize;
+                    if *remaining < count {
+                        mask ^= drop_first(mask, *remaining);
+                    }
+                    *remaining -= (*remaining).min(count);
+                    self.done |= *can_stop && *remaining == 0;
+                }
+            }
+        }
+        if self.stop_before == usize::MAX {
+            mask
+        } else {
+            0
+        }
+    }
+
+    fn consumed(&mut self, result: Result<bool, EvalError>) {
+        match result {
+            Ok(true) => {}
+            Ok(false) => self.stop(self.stages.len(), None),
+            Err(error) => self.stop(self.stages.len(), Some(error)),
+        }
+    }
+
+    pub(crate) fn collect<S: MemSource<Entity = T>>(
+        &mut self,
+        source: S,
+    ) -> Result<Vec<S::Item>, EvalError> {
+        if self.stages.is_empty() {
+            return source.try_into_items();
+        }
+        let mut output = Vec::new();
+        self.items(source, |item| {
+            output.push(item);
+            Ok(())
+        })?;
+        Ok(output)
+    }
+
+    /// Each block is offered to a consumer once, with its selected indices in source order.
+    pub(crate) fn blocks<S: MemSource<Entity = T>>(
+        &mut self,
+        source: S,
+        consume: impl FnMut(Rows<'_, T>, u64) -> Result<bool, EvalError>,
+    ) -> Result<(), EvalError> {
+        self.scan::<false, S>(source, consume)
+    }
+
+    pub(super) fn has_match<S: MemSource<Entity = T>>(
+        &mut self,
+        source: S,
+    ) -> Result<bool, EvalError> {
+        let mut found = false;
+        self.scan::<true, S>(source, |_, _| {
+            found = true;
+            Ok(false)
+        })?;
+        Ok(found)
+    }
+
+    fn scan<const FIRST_MATCH: bool, S: MemSource<Entity = T>>(
+        &mut self,
+        source: S,
+        mut consume: impl FnMut(Rows<'_, T>, u64) -> Result<bool, EvalError>,
+    ) -> Result<(), EvalError> {
+        if let Some(rows) = source.as_rows() {
+            let mut start = 0;
+            if FIRST_MATCH && !self.done && rows.len() > WIDTH {
+                if let Some(skip) = self.rejected_prefix(rows) {
+                    if skip == rows.len() {
+                        return self.finish();
+                    }
+                    let row = rows.slice(skip, skip + 1);
+                    start = skip + 1;
+                    // The leading filter has already selected this row. Later stages
+                    // can still exclude it, or require scanning on for an earlier error.
+                    if self.refine::<1>(row, 1) != 0 {
+                        self.consumed(consume(row, 1));
+                    }
+                }
+            }
+            for start in (start..rows.len()).step_by(WIDTH) {
+                if self.done {
+                    break;
+                }
+                let chunk = rows.slice(start, rows.len().min(start.saturating_add(WIDTH)));
+                let mask = self.mask(chunk);
+                if mask != 0 {
+                    self.consumed(consume(chunk, mask));
+                }
+            }
+            return self.finish();
+        }
+        self.batches(source, |items, mask| {
+            borrowed(items, |rows| consume(rows, mask))
+        })
+    }
+
+    // Only a leading filter can discard a source prefix without changing a window
+    // or suppressing an error from a preceding stage.
+    fn rejected_prefix(&self, rows: Rows<'_, T>) -> Option<usize> {
+        match self.stages.first()? {
+            Stage::Filter(p) => p.seek(rows),
+            _ => None,
+        }
+    }
+
+    /// Delivers original items (owned or borrowed) to materializers and grouping.
+    pub(crate) fn items<S: MemSource<Entity = T>>(
+        &mut self,
+        source: S,
+        mut visit: impl FnMut(S::Item) -> Result<(), EvalError>,
+    ) -> Result<(), EvalError> {
+        self.batches(source, |items, mask| {
+            for (i, item) in items.drain(..).enumerate() {
+                if mask & (1 << i) != 0 {
+                    visit(item)?;
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    fn batches<S: MemSource<Entity = T>>(
+        &mut self,
+        source: S,
+        mut consume: impl FnMut(&mut Vec<S::Item>, u64) -> Result<bool, EvalError>,
+    ) -> Result<(), EvalError> {
+        let mut items = Vec::with_capacity(WIDTH);
+        let mut flush = |items: &mut Vec<S::Item>| {
+            if items.is_empty() || self.done {
+                return false;
+            }
+            let mask = borrowed(items, |rows| self.mask(rows));
+            if mask != 0 {
+                self.consumed(consume(items, mask));
+            }
+            items.clear();
+            !self.done
+        };
+        source.try_visit_until(|item| {
+            items.push(item);
+            if items.len() == WIDTH {
+                Ok(flush(&mut items))
+            } else {
+                Ok(true)
+            }
+        })?;
+        flush(&mut items);
+        self.finish()
+    }
+}
