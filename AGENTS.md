@@ -56,6 +56,9 @@ Rules for contributors and coding agents. Read [README.md](README.md) and
   in the same change, or the gap is documented in the README's frontend table.
 - Diagnostics are part of the API. A change to a trait bound or macro expansion that alters a
   recorded `.stderr` is reviewed like any other behavior change.
+- An entity is declared with `#[derive(Queryable)]` and nothing else. Do not add a supertrait to
+  `Queryable` or `QueryableEnum`, a required attribute, or a provider that needs another derive.
+  Guards: `an_entity_needs_no_trait_but_queryable`, `integration/tests/minimal.rs`.
 - Never assert that an arbitrary Rust closure can be inspected. Capture is defined for pure
   closures over the proxy, and the replay check is a detector, not a proof of purity.
 - Documentation describes the code as it is. No history, no plans outside

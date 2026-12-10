@@ -1,4 +1,4 @@
-//! `#[derive(Queryable)]`, `#[derive(QueryableEnum)]` and `#[derive(Projection)]`.
+//! `#[derive(Queryable)]` (structs and unit enums) and `#[derive(Projection)]`.
 
 use proc_macro2::{Span, TokenStream as Ts};
 use quote::{format_ident, quote};
@@ -11,10 +11,9 @@ enum Kind {
     Val,
     /// A real `bool`, enumerated false/true by the tracer.
     NativeBool,
-    /// A real enum value, enumerated over its variants by the tracer.
-    NativeEnum,
-    /// A nested `1:1` value struct that itself derives `Queryable`; its leaves are inlined.
-    Nested,
+    /// Any other type: a unit enum or a nested `1:1` value struct. Which one is decided by the
+    /// type's own `Field` implementation, so the field needs no attribute.
+    Other,
 }
 
 fn last_ident(ty: &Type) -> Option<String> {
@@ -46,21 +45,20 @@ fn classify(ty: &Type, force_val: bool) -> Result<Kind> {
             Kind::Val
         }
         _ if force_val => Kind::Val,
-        // Anything else must be a `#[derive(QueryableEnum)]` enum; the generated code says so
-        // through a `QueryableEnum` bound, so a wrong type is an ordinary trait error at the field.
-        _ => Kind::NativeEnum,
+        // Anything else must derive `Queryable` itself; the generated code says so through a
+        // `Field` bound, so a wrong type is an ordinary trait error at the field.
+        _ => Kind::Other,
     })
 }
 
 struct FieldAttrs {
     val: bool,
     key: bool,
-    nested: bool,
 }
 
 fn field_attrs(attrs: &[syn::Attribute]) -> Result<FieldAttrs> {
-    let mut out = FieldAttrs { val: false, key: false, nested: false };
-    for a in attrs.iter().filter(|a| a.path().is_ident("linq")) {
+    let mut out = FieldAttrs { val: false, key: false };
+    for a in attrs.iter().filter(|a| a.path().is_ident("linqr")) {
         a.parse_nested_meta(|m| {
             if m.path.is_ident("val") {
                 out.val = true;
@@ -68,11 +66,8 @@ fn field_attrs(attrs: &[syn::Attribute]) -> Result<FieldAttrs> {
             } else if m.path.is_ident("key") {
                 out.key = true;
                 Ok(())
-            } else if m.path.is_ident("nested") {
-                out.nested = true;
-                Ok(())
             } else {
-                Err(m.error("unknown #[linq(..)] field option (expected `val`, `key` or `nested`)"))
+                Err(m.error("unknown #[linqr(..)] field option (expected `val` or `key`)"))
             }
         })?;
     }
@@ -89,7 +84,31 @@ fn named_fields(input: &DeriveInput, what: &str) -> Result<syn::punctuated::Punc
     Ok(named.named.clone())
 }
 
+/// `user_accounts` for `UserAccount`: snake case, then a plain English plural.
+fn default_table(name: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.extend(ch.to_lowercase());
+    }
+    let vowel_before_y = out.len() >= 2 && matches!(out.as_bytes()[out.len() - 2], b'a' | b'e' | b'i' | b'o' | b'u');
+    if out.ends_with('y') && !vowel_before_y {
+        out.pop();
+        out.push_str("ies");
+    } else if out.ends_with('s') || out.ends_with('x') || out.ends_with("ch") || out.ends_with("sh") {
+        out.push_str("es");
+    } else {
+        out.push('s');
+    }
+    out
+}
+
 pub fn queryable(input: &DeriveInput) -> Result<Ts> {
+    if matches!(input.data, Data::Enum(_)) {
+        return queryable_enum(input);
+    }
     let named = named_fields(input, "Queryable")?;
     let name = &input.ident;
     let vis = &input.vis;
@@ -98,14 +117,14 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
     let root = quote! { ::linqr };
     let q = quote! { #root::entity::Queryable };
 
-    let mut table = format!("{}s", name.to_string().to_lowercase());
-    for a in input.attrs.iter().filter(|a| a.path().is_ident("linq")) {
+    let mut table = default_table(&name.to_string());
+    for a in input.attrs.iter().filter(|a| a.path().is_ident("linqr")) {
         a.parse_nested_meta(|m| {
             if m.path.is_ident("table") {
                 table = m.value()?.parse::<LitStr>()?.value();
                 Ok(())
             } else {
-                Err(m.error("unknown #[linq(..)] struct option (expected `table = \"..\"`)"))
+                Err(m.error("unknown #[linqr(..)] struct option (expected `table = \"..\"`)"))
             }
         })?;
     }
@@ -123,6 +142,7 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
     let mut inert_proxy = Vec::new();
     let mut to_scalar = Vec::new();
     let mut from_row = Vec::new();
+    let mut duplicate = Vec::new();
 
     // Leaf-column and native-dimension offsets of the current field, as constant expressions:
     // a nested struct contributes `<Nested as Queryable>::LEAVES` / `::DIMS`, known only to rustc.
@@ -136,52 +156,53 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
         let attrs = field_attrs(&f.attrs)?;
         let col = fname.to_string();
         let (lo, d) = (leaf_off.clone(), dim_off.clone());
-        let kind = if attrs.nested { Kind::Nested } else { classify(fty, attrs.val)? };
+        let kind = classify(fty, attrs.val)?;
+        let fld = quote! { <#fty as #root::entity::Field> };
 
         if attrs.key {
             if key.is_some() {
-                return Err(Error::new(f.span(), "Queryable: more than one #[linq(key)] field"));
-            }
-            if attrs.nested {
-                return Err(Error::new(f.span(), "Queryable: a nested struct cannot be the key"));
+                return Err(Error::new(f.span(), "Queryable: more than one #[linqr(key)] field"));
             }
             key = Some(lo.clone());
         }
-        if fname == "id" && !attrs.nested {
+        if fname == "id" {
             id_field = Some(lo.clone());
         }
         from_row.push(quote! { #fname: <#fty as #root::entity::FromRow>::from_row(__it), });
 
-        if let Kind::Nested = kind {
-            let n = quote! { <#fty as #q>::LEAVES };
-            proxy_fields.push(quote! { #fvis #fname: <#fty as #q>::Proxy, });
+        if let Kind::Other = kind {
+            let n = quote! { #fld::LEAVES };
+            let nav = format_ident!("__{}", fname);
+            let konst = format_ident!("F_{}", col.to_uppercase());
+            field_consts.push(quote! { pub const #konst: #root::ir::FieldId = #root::ir::FieldId((#lo) as u16); });
+            proxy_fields.push(quote! { #fvis #fname: #fld::Proxy, });
             accessors.push(quote! {
-                pub fn #fname(self) -> <<#fty as #q>::Proxy as #root::entity::QProxy>::Fields {
-                    <<#fty as #q>::Proxy as #root::entity::QProxy>::fields_at(self.__base + (#lo) as u16)
+                pub fn #fname(self, a: &mut #root::ir::PlanArena) -> #fld::Leaf {
+                    #fld::leaf_at(a, self.__base + (#lo) as u16)
+                }
+                #[doc(hidden)]
+                pub fn #nav(self) -> #fld::Fields {
+                    #fld::fields_at(self.__base + (#lo) as u16)
                 }
             });
-            columns.push(quote! {
-                {
-                    let mut __p = prefix.to_vec();
-                    __p.push(#col);
-                    <#fty as #q>::push_columns(&__p, out);
-                }
-            });
-            dims.push(quote! { <#fty as #q>::push_static_dims(field_base + (#lo) as u16, out); });
-            dim_states.push(quote! { <#fty as #q>::STATIC_STATES });
+            columns.push(quote! { #fld::push_columns(prefix, #col, out); });
+            dims.push(quote! { #fld::push_static_dims(field_base + (#lo) as u16, out); });
+            dim_states.push(quote! { #fld::STATES });
             make_proxy.push(quote! {
-                #fname: <#fty as #q>::make_proxy_at(arena, picks, field_base + (#lo) as u16, dim_base + (#d)),
+                #fname: #fld::make_proxy_at(arena, picks, field_base + (#lo) as u16, dim_base + (#d)),
             });
-            inert_proxy.push(quote! { #fname: <#fty as #q>::inert_proxy(#root::ir::PlanArena::default()), });
+            inert_proxy.push(quote! { #fname: #fld::inert_proxy(), });
             to_scalar.push(quote! {
                 if __i >= (#lo) && __i < (#lo) + #n {
-                    return #q::field_scalar(&self.#fname, #root::ir::FieldId((__i - (#lo)) as u16));
+                    return #root::entity::Field::scalar_at(&self.#fname, __i - (#lo));
                 }
             });
+            duplicate.push(quote! { #fname: #root::entity::Field::duplicate(&self.#fname), });
             leaf_off = quote! { #lo + #n };
-            dim_off = quote! { #d + <#fty as #q>::DIMS };
+            dim_off = quote! { #d + #fld::DIMS };
             continue;
         }
+        duplicate.push(quote! { #fname: #root::entity::ColumnType::dup(&self.#fname), });
 
         let fid = quote! { #root::ir::FieldId(field_base + (#lo) as u16) };
         let konst = format_ident!("F_{}", col.to_uppercase());
@@ -215,19 +236,7 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
                 dim_states.push(quote! { 2usize });
                 dim_off = quote! { #d + 1usize };
             }
-            Kind::NativeEnum => {
-                proxy_fields.push(quote! { #fvis #fname: #fty, });
-                make_proxy.push(quote! {
-                    #fname: <#fty as #root::entity::QueryableEnum>::ALL[picks[dim_base + (#d)]],
-                });
-                inert_proxy.push(quote! { #fname: <#fty as #root::entity::QueryableEnum>::ALL[0], });
-                dims.push(quote! {
-                    out.push(#root::entity::StaticDim::Enum(#fid, <#fty as #root::entity::QueryableEnum>::VARIANTS));
-                });
-                dim_states.push(quote! { <#fty as #root::entity::QueryableEnum>::ALL.len() });
-                dim_off = quote! { #d + 1usize };
-            }
-            Kind::Nested => unreachable!(),
+            Kind::Other => unreachable!(),
         }
     }
 
@@ -238,7 +247,7 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
     };
     let too_many = format!(
         "`{name}` has too many native bool/enum fields: the concolic tracer enumerates every combination \
-         and is capped at 64. Mark cold ones #[linq(val)]."
+         and is capped at 64. Mark cold ones #[linqr(val)]."
     );
 
     Ok(quote! {
@@ -278,7 +287,7 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
                 Self { #(#from_row)* }
             }
             fn from_entity(row: &dyn ::core::any::Any) -> ::core::option::Option<Self> {
-                row.downcast_ref::<Self>().cloned()
+                row.downcast_ref::<Self>().map(#q::duplicate)
             }
         }
 
@@ -331,6 +340,39 @@ pub fn queryable(input: &DeriveInput) -> Result<Ts> {
                 #(#to_scalar)*
                 unreachable!("invalid FieldId({})", __i)
             }
+            fn duplicate(&self) -> Self {
+                Self { #(#duplicate)* }
+            }
+        }
+
+        // What a struct that holds this one as a field needs: its leaves are inlined there.
+        impl #root::entity::Field for #name {
+            type Proxy = #proxy;
+            type Fields = #fields_ty;
+            type Leaf = #root::entity::NotAColumn;
+            const LEAVES: usize = <#name as #q>::LEAVES;
+            const DIMS: usize = <#name as #q>::DIMS;
+            const STATES: usize = <#name as #q>::STATIC_STATES;
+            fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut ::std::vec::Vec<#root::entity::ColumnDef>) {
+                let mut __p = prefix.to_vec();
+                __p.push(name);
+                <#name as #q>::push_columns(&__p, out);
+            }
+            fn push_static_dims(field_base: u16, out: &mut ::std::vec::Vec<#root::entity::StaticDim>) {
+                <#name as #q>::push_static_dims(field_base, out);
+            }
+            fn make_proxy_at(arena: &mut #root::ir::PlanArena, picks: &[usize], field_base: u16, dim_base: usize) -> #proxy {
+                <#name as #q>::make_proxy_at(arena, picks, field_base, dim_base)
+            }
+            fn inert_proxy() -> #proxy {
+                <#name as #q>::inert_proxy(#root::ir::PlanArena::default())
+            }
+            fn fields_at(base: u16) -> #fields_ty { #fields_ty { __base: base } }
+            fn leaf_at(_: &mut #root::ir::PlanArena, _: u16) -> #root::entity::NotAColumn { #root::entity::NotAColumn }
+            fn scalar_at(&self, i: usize) -> #root::ir::Scalar {
+                #q::field_scalar(self, #root::ir::FieldId(i as u16))
+            }
+            fn duplicate(&self) -> Self { #q::duplicate(self) }
         }
 
         const _: () = ::core::assert!(
@@ -395,29 +437,65 @@ pub fn projection(input: &DeriveInput) -> Result<Ts> {
 
 pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
     let Data::Enum(data) = &input.data else {
-        return Err(Error::new(input.span(), "QueryableEnum can only be derived for an enum"));
+        return Err(Error::new(input.span(), "Queryable can only be derived for a struct with named fields or a unit enum"));
     };
     if data.variants.is_empty() {
-        return Err(Error::new(input.span(), "QueryableEnum needs at least one variant"));
+        return Err(Error::new(input.span(), "Queryable: an enum needs at least one variant"));
     }
     for v in &data.variants {
         if !matches!(v.fields, Fields::Unit) {
-            return Err(Error::new(v.span(), "QueryableEnum supports unit variants only"));
+            return Err(Error::new(v.span(), "Queryable: an enum may have unit variants only"));
         }
     }
     let name = &input.ident;
     let root = quote! { ::linqr };
     let idents: Vec<_> = data.variants.iter().map(|v| &v.ident).collect();
     let names: Vec<String> = idents.iter().map(|i| i.to_string()).collect();
-    let indexes = 0..idents.len();
+    let indexes: Vec<usize> = (0..idents.len()).collect();
+    let count = idents.len();
 
     Ok(quote! {
         impl #root::entity::QueryableEnum for #name {
             const VARIANTS: &'static [&'static str] = &[#(#names),*];
             const ALL: &'static [Self] = &[#(#name::#idents),*];
-            fn index(self) -> usize {
+            fn index(&self) -> usize {
                 match self { #(#name::#idents => #indexes,)* }
             }
+            fn from_index(i: usize) -> Self {
+                match i {
+                    #(#indexes => #name::#idents,)*
+                    _ => panic!("enum variant index {i} is out of range"),
+                }
+            }
+        }
+
+        // What a struct that holds this enum as a field needs: one column, one native dimension.
+        impl #root::entity::Field for #name {
+            type Proxy = Self;
+            type Fields = #root::entity::NotNested;
+            type Leaf = #root::explicit::Ex<Self>;
+            const LEAVES: usize = 1;
+            const DIMS: usize = 1;
+            const STATES: usize = #count;
+            fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut ::std::vec::Vec<#root::entity::ColumnDef>) {
+                out.push(#root::entity::leaf_column::<Self>(prefix, name));
+            }
+            fn push_static_dims(field_base: u16, out: &mut ::std::vec::Vec<#root::entity::StaticDim>) {
+                out.push(#root::entity::StaticDim::Enum(
+                    #root::ir::FieldId(field_base),
+                    <Self as #root::entity::QueryableEnum>::VARIANTS,
+                ));
+            }
+            fn make_proxy_at(_: &mut #root::ir::PlanArena, picks: &[usize], _: u16, dim_base: usize) -> Self {
+                <Self as #root::entity::QueryableEnum>::from_index(picks[dim_base])
+            }
+            fn inert_proxy() -> Self { <Self as #root::entity::QueryableEnum>::from_index(0) }
+            fn fields_at(_: u16) -> #root::entity::NotNested { #root::entity::NotNested }
+            fn leaf_at(a: &mut #root::ir::PlanArena, base: u16) -> #root::explicit::Ex<Self> {
+                #root::explicit::Ex::new(a.intern(#root::ir::ExprNode::Field(#root::ir::FieldId(base))))
+            }
+            fn scalar_at(&self, _: usize) -> #root::ir::Scalar { #root::entity::ColumnType::to_scalar(self) }
+            fn duplicate(&self) -> Self { #root::entity::ColumnType::dup(self) }
         }
 
         impl #root::entity::ColumnType for #name {
@@ -425,14 +503,17 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
             const VARIANTS: ::core::option::Option<&'static [&'static str]> =
                 ::core::option::Option::Some(<Self as #root::entity::QueryableEnum>::VARIANTS);
             fn to_scalar(&self) -> #root::ir::Scalar {
-                #root::ir::Scalar::Sym(#root::entity::QueryableEnum::to_sym(*self))
+                #root::ir::Scalar::Sym(#root::entity::QueryableEnum::to_sym(self))
             }
             fn from_scalar(s: #root::ir::Scalar) -> Self {
                 match s {
-                    #root::ir::Scalar::Sym(v) => <Self as #root::entity::QueryableEnum>::ALL[v.ord as usize],
+                    #root::ir::Scalar::Sym(v) => <Self as #root::entity::QueryableEnum>::from_index(v.ord as usize),
                     #root::ir::Scalar::Str(v) => <Self as #root::entity::QueryableEnum>::from_name(&v),
                     other => panic!("expected an enum variant name, got {:?}", other.kind()),
                 }
+            }
+            fn dup(&self) -> Self {
+                <Self as #root::entity::QueryableEnum>::from_index(#root::entity::QueryableEnum::index(self))
             }
         }
 

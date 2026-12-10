@@ -18,7 +18,7 @@ template between them are plain values.
 
 | Path | Crate | Contents |
 | --- | --- | --- |
-| `crates/linqr-macros` | `linqr-macros` | `#[derive(Queryable)]`, `#[derive(QueryableEnum)]`, `#[derive(Projection)]`, `q!` |
+| `crates/linqr-macros` | `linqr-macros` | `#[derive(Queryable)]` (structs and unit enums), `#[derive(Projection)]`, `q!` |
 | `crates/linqr` | `linqr` | entity contract, both capture frontends, `Plan`, `Query`, lowering, reference evaluators, in-memory execution, driver contract |
 | `crates/linqr-conformance` | `linqr-conformance` | capability cases, comparison by order state, mutant drivers, `certify`, fixture entities |
 | `crates/linqr-sqlite` | `linqr-sqlite` | `SqliteCompiler`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb` |
@@ -27,14 +27,14 @@ template between them are plain values.
 | `integration` | `linqr-integration` | cross-provider tests, property tests, benchmarks, the README doctest |
 
 `linqr` depends on `linqr-macros` and nothing else. Providers depend on `linqr` and their engine.
-`linqr-conformance` depends on `linqr` (public API only) and `serde`, and is a dev-dependency of
+`linqr-conformance` depends on `linqr` only (public API), and is a dev-dependency of
 each provider. `linqr` uses the conformance fixtures in its own tests as a dev-dependency.
 
 Modules of `linqr`:
 
 | Module | Contents |
 | --- | --- |
-| `entity` | `Queryable`, `QueryableEnum`, `ColumnType`, `FromRow`, `Schema`, `ColumnDef`, `ProxyOf` |
+| `entity` | `Queryable`, `QueryableEnum`, `Field`, `ColumnType`, `FromRow`, `Schema`, `ColumnDef`, `ProxyOf` |
 | `capture` | the unadorned-closure frontend: `Val<T>`, the probe driver, the decision diagram and its reducer |
 | `explicit` | runtime support for `q!`: `Ex<T>`, `Q<_>`, `Pred`, operator functions |
 | `ir` | `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, `lower_to_physical`, `PhysicalTemplate`, `QueryBlock`, evaluators, errors, `PlanCompiler`, `ArtifactCache` |
@@ -48,15 +48,30 @@ Modules of `linqr`:
 - a `Schema`: table name, one `ColumnDef` per leaf column, and the optional unique key;
 - `TicketProxy`, the value a query closure receives, and `TicketFields`, typed column accessors
   used by `q!`;
-- `FromRow` and the conversions between a row and its `Scalar`s.
+- `FromRow`, the conversions between a row and its `Scalar`s, and `duplicate`, which builds an
+  equal row column by column.
 
-A `FieldId` is a leaf index. A `#[linq(nested)]` field inlines the nested struct's leaves, and
-every `ColumnDef` carries both a flattened `name` (`meta_priority`) and a `path`
+`Queryable` is the only trait an entity needs. It has no `Clone`, `Copy`, `Eq` or `serde`
+supertrait: where the engine must copy a row it calls `duplicate`, and providers read and write
+rows through the schema. The table name defaults to the type name in snake case, plural; the key
+defaults to the field `id`. `#[linqr(table = "..")]`, `#[linqr(key)]` and `#[linqr(val)]`
+override the defaults.
+
+A `FieldId` is a leaf index. The derive classifies a field by its type name when that is a
+built-in column type (`bool`, `u64`, `i64`, `String`, `Option<_>`). Any other type must derive
+`Queryable` itself, which also implements `Field` for it; the containing struct's generated code
+goes through `Field`, so the trait system, not an attribute, decides whether the field is an
+enum (one column, one native proxy value) or a nested struct (its leaves inlined, its proxy
+nested). Every `ColumnDef` carries both a flattened `name` (`meta_priority`) and a `path`
 (`["meta", "priority"]`). Relational providers use the name, document providers the path. The
 expression tree refers to `FieldId` only, so it is the same tree for both.
 
-`#[derive(QueryableEnum)]` gives a unit enum a variant table in declaration order. A value is a
-`Scalar::Sym { ord, variants }` and compares by `ord`.
+On a unit enum, `#[derive(Queryable)]` implements `QueryableEnum`: a variant table in
+declaration order, with conversion to and from a variant index. A value is a
+`Scalar::Sym { ord, variants }` and compares by `ord`. In an unadorned closure the proxy field is
+the enum itself, so Rust's own rules apply to it there: `match` and `matches!` work on any enum,
+`==` needs `PartialEq`, and using the field by value as a sort key or projection needs `Copy`.
+`q!` goes through typed accessors and needs none of them.
 
 Supported column types: `bool`, `u64`, `i64`, `String`, unit enums, and `Option` of those.
 
@@ -79,7 +94,7 @@ handle that records operations into the plan arena.
 
 1. The closure is run once for every combination of the entity's native fields (the static
    states). The derive rejects an entity with more than 64 such combinations at compile time;
-   `#[linq(val)]` turns a cold flag into a `Val<bool>` to keep it out of the product.
+   `#[linqr(val)]` turns a cold flag into a `Val<bool>` to keep it out of the product.
 2. A comparison on `Val`s yields a real `bool`. Each such result is a dynamic decision: the driver
    records it and re-runs the closure with the other outcome until every reachable path is seen.
 3. The outcomes form a multi-valued decision diagram: `Binary` nodes for comparisons, `Multi`
@@ -152,7 +167,7 @@ that includes the unique key). The classification decides how results are compar
 
 - `eval_unfused_rows` applies the logical stages one at a time. It defines the meaning.
   `eval_unfused_items` is the same interpreter over items that are or borrow the entity (`&T` or
-  `T`): rows are filtered, sorted and windowed by move and none is cloned. In-memory sources
+  `T`): rows are filtered, sorted and windowed by move and none is copied. In-memory sources
   execute it.
 - `eval_fused_rows` interprets a `PhysicalTemplate`. Agreement between the two checks the fuser.
 
@@ -162,7 +177,7 @@ that includes the unique key). The classification decides how results are compar
 `Owned<Vec<T>>` / `Owned<VecDeque<T>>` (`Item = T`, built with `.into_source()`). Each source
 declares the `OrderState` of its iteration order: `TotalOrder` for sequences and ordered
 collections, `UnorderedBag` for hash-based ones. A query over a `MemSource` is an iterator
-(`MemIter`): stages run when it is created, and each item is projected, moved or cloned when it
+(`MemIter`): stages run when it is created, and each item is projected, moved or duplicated when it
 is requested. Borrowed destinations (`Vec<&T>` and the like) exist only for `Item = &T` and an
 un-projected query, which is how the type system keeps a projection from being collected as
 references. `retain_query` evaluates the filter stages of a one-stage plan per element.
@@ -210,8 +225,9 @@ domain (`u64` above `i64::MAX`, strings with an embedded NUL) are rejected as
 `JsonDocCompiler` renders a list of `Match`, `Sort`, `Skip`, `Limit`, `Project`, `Count` and
 `Exists` stages over a `DocExpr` tree with dotted paths; `JsonDocArtifact::to_json` prints it in
 MongoDB style. Blocks map to stages one to one. A separate interpreter runs the pipeline over
-`serde_json::Value` documents; it shares no evaluation code with `linqr`. Entity rows are
-hydrated with `serde::Deserialize`, projected rows are decoded value by value.
+`serde_json::Value` documents; it shares no evaluation code with `linqr`. Documents are built
+from the schema (`to_document`: one value per column at its path) and entity rows are read back
+the same way (`from_document`); projected rows are decoded value by value.
 
 ### `linqr-mongodb`
 
@@ -250,7 +266,8 @@ hydrated with `serde::Deserialize`, projected rows are decoded value by value.
 `MongoCollection<T>` wraps the driver's synchronous collection and runs each command on a scoped
 helper thread, so a query can be awaited inside an async runtime; the calling thread blocks until
 the server answers. `scoped` returns a `ScopedMongoCollection<T>` whose private scope is the
-pipeline's first `$match`. Rows are hydrated with `serde::Deserialize`; projected rows are
+pipeline's first `$match`. Documents are written and read through the schema, as in
+`linqr-jsondoc`; projected rows are
 decoded value by value.
 
 ### What the template carries for drivers

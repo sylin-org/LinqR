@@ -942,7 +942,6 @@ name = "linqr-conformance"
 version = "0.1.0"
 dependencies = [
  "linqr",
- "serde",
 ]
 
 [[package]]
@@ -968,7 +967,6 @@ version = "0.1.0"
 dependencies = [
  "linqr",
  "linqr-conformance",
- "serde",
  "serde_json",
 ]
 
@@ -988,7 +986,6 @@ dependencies = [
  "linqr",
  "linqr-conformance",
  "mongodb",
- "serde",
 ]
 
 [[package]]

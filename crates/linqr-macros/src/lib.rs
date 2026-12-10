@@ -45,26 +45,24 @@ pub fn q(input: TokenStream) -> TokenStream {
     }
 }
 
-/// Generates, for a struct with named fields: `<Name>Proxy` (what unadorned closures receive),
-/// `<Name>Fields` (typed column accessors `q!` builds from), `F_<FIELD>` ids, and
-/// `impl Queryable` (schema, proxy construction, row <-> scalar conversion).
+/// The one declaration an entity needs.
 ///
-/// Field types: `u64`, `i64`, `String`, `bool`, `Option<_>` of those, and any
-/// `#[derive(QueryableEnum)]` enum. `bool` and enum fields are native values in the proxy (so
-/// `p.available && ..` and `match p.tier` work unadorned) and are enumerated by the tracer;
-/// `#[linq(val)]` opts one out. `#[linq(key)]` marks the unique key (default: the field `id`),
-/// `#[linq(table = "..")]` names the table (default: lower-cased type name + `s`).
-#[proc_macro_derive(Queryable, attributes(linq))]
+/// On a struct with named fields it generates `<Name>Proxy` (what unadorned closures receive),
+/// `<Name>Fields` (typed column accessors `q!` builds from), `F_<FIELD>` ids, and
+/// `impl Queryable` (schema, proxy construction, row <-> scalar conversion). On a unit-only enum
+/// it makes the enum a column type, stored by variant name and ordered by declaration.
+///
+/// Field types: `u64`, `i64`, `String`, `bool`, `Option<_>` of those, and any other type that
+/// derives `Queryable`: an enum is one column, a struct is a nested `1:1` value whose columns are
+/// inlined. No other trait is required of the type.
+///
+/// Optional overrides: `#[linqr(table = "..")]` (default: the type name in snake case, plural),
+/// `#[linqr(key)]` (default: the field `id`), and `#[linqr(val)]`, which keeps a `bool` or enum
+/// field out of the combinations an unadorned closure is probed over.
+#[proc_macro_derive(Queryable, attributes(linqr))]
 pub fn derive_queryable(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);
     derive::queryable(&input).unwrap_or_else(|e| e.to_compile_error()).into()
-}
-
-/// For a unit-only enum that is `Copy + Eq`: stored by variant name, comparable inside `q!`.
-#[proc_macro_derive(QueryableEnum)]
-pub fn derive_queryable_enum(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as syn::DeriveInput);
-    derive::queryable_enum(&input).unwrap_or_else(|e| e.to_compile_error()).into()
 }
 
 /// `q!(|p| ..)`, or `q!(Entity => |p| ..)` for a spec that is not passed straight to a query
@@ -255,7 +253,7 @@ impl Cx {
                     return self.unsupported(e, "field access on anything but the row (p.column, p.nested.column)");
                 }
                 let last = segs.remove(0);
-                let nav = segs.iter().rev();
+                let nav = segs.iter().rev().map(|n| format_ident!("__{}", n, span = n.span()));
                 let _ = f;
                 Ok(Tr::Row(quote_spanned! { last.span()=> #row_id #(.#nav())* .#last(#arena_id) }))
             }

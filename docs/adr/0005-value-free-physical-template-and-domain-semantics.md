@@ -37,7 +37,7 @@ decided once: enum order, string length, value ranges, nested data and row autho
    document provider holds both and answers.
 
 6. **A nested value struct is one schema with two addresses.** Each leaf column has a flattened
-   name and a path. `#[linq(nested)]` maps to flattened columns in SQLite and to a nested object
+   name and a path. A nested struct maps to flattened columns in SQLite and to a nested object
    in documents. Expressions refer to the leaf by `FieldId` only.
 
 7. **Row authorization is applied before stage 0.** `db.scoped(f)` returns a handle holding a

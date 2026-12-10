@@ -33,7 +33,7 @@ Three concerns are being mixed: how a query is written, what it means, and how a
 ## Consequences and evidence
 
 - `cargo tree -p linqr -e normal` lists `linqr-macros`, `syn`, `quote`, `proc-macro2` and their
-  dependencies. `rusqlite`, `serde` and `serde_json` appear only under the provider crates.
+  dependencies. `rusqlite`, `serde_json` and `mongodb` appear only under the provider crates.
 - `linqr-conformance` compiles against the public API of `linqr` alone. The kit needed no
   crate-private item, which is the test that a third-party driver author has what they need.
 - Both providers are built on the same two traits. The orphan rule forces this shape: a provider
@@ -41,7 +41,7 @@ Three concerns are being mixed: how a query is written, what it means, and how a
   collection once for every `DriverSource`, and a provider supplies `fetch`, `count`, `exists`.
 - One template runs on a relational engine and a document engine with no change to its
   expression nodes (`integration/tests/portability.rs`).
-- Cost: provider handles are separate types (`AsyncSqliteDb`, `AsyncJsonDocDb`), and entity types
-  need `serde` derives only when they are stored as documents.
+- Cost: provider handles are separate types (`AsyncSqliteDb`, `AsyncJsonDocDb`,
+  `MongoCollection`).
 - Cost: `linqr` uses the conformance fixtures in its own tests, a dev-dependency cycle that Cargo
   permits for integration tests but that rules out unit tests inside `linqr` using those fixtures.

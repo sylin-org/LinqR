@@ -11,7 +11,7 @@ thread_local! {
     static CLONES: Cell<usize> = const { Cell::new(0) };
 }
 
-#[derive(QueryableEnum, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Kind {
     Bug,
     Feature,
@@ -94,12 +94,79 @@ fn borrowed_sources_yield_references_without_cloning_any_row() {
     assert_eq!(clones(), 0, "no query above cloned a row");
 }
 
+// Declared with `Queryable` and nothing else: not `Clone`, not `Copy`, not `PartialEq`, not `Debug`.
+#[derive(Queryable)]
+enum Level {
+    Low,
+    High,
+}
+
+#[derive(Queryable)]
+struct Origin {
+    region: String,
+    level: Level,
+}
+
+#[derive(Queryable)]
+struct Parcel {
+    id: u64,
+    label: String,
+    fragile: bool,
+    origin: Origin,
+}
+
+fn parcels() -> Vec<Parcel> {
+    let mk = |id, label: &str, fragile, region: &str, level| Parcel {
+        id,
+        label: label.into(),
+        fragile,
+        origin: Origin { region: region.into(), level },
+    };
+    vec![
+        mk(1, "books", false, "north", Level::Low),
+        mk(2, "glass", true, "south", Level::High),
+        mk(3, "tools", false, "south", Level::High),
+    ]
+}
+
 #[test]
-fn owned_destinations_from_a_borrowed_source_clone_each_surviving_row_once() {
-    let data = items();
-    let open: Vec<Item> = data.query(|i| !i.done).into();
-    assert_eq!(ids(&open), [1, 2, 4]);
-    assert_eq!(clones(), 3, "three rows survived, three clones");
+fn an_entity_needs_no_trait_but_queryable() {
+    let data = parcels();
+    assert_eq!(Parcel::TABLE, "parcels");
+    assert_eq!(Parcel::LEAVES, 5, "the nested struct's columns are inlined without an attribute");
+
+    // Borrowed output, a `match` on the bare enum, and a path through the nested struct.
+    let urgent: Vec<&Parcel> = data
+        .query(|p| match p.origin.level {
+            Level::High => !p.fragile || p.origin.region == "south",
+            Level::Low => false,
+        })
+        .order_by(q!(|p| (p.origin.level, p.id)))
+        .into();
+    assert_eq!(urgent.iter().map(|p| p.id).collect::<Vec<_>>(), [2, 3]);
+
+    // `q!` compares the enum without `PartialEq`; the closure form uses `matches!`.
+    let by_macro: Vec<&Parcel> = data.query(q!(|p| p.origin.level == Level::High && p.fragile)).into();
+    let by_closure: Vec<&Parcel> = data.query(|p| matches!(p.origin.level, Level::High) && p.fragile).into();
+    assert_eq!(by_macro.len(), 1);
+    assert!(std::ptr::eq(by_macro[0], by_closure[0]));
+
+    // Owned rows from a borrowed source are rebuilt column by column: no `Clone` involved.
+    let copies: Vec<Parcel> = data.query(|p| p.origin.region == "south").order_by(|p| p.id).into();
+    assert_eq!(copies.len(), 2);
+    assert_eq!((copies[0].id, copies[0].label.as_str(), copies[0].origin.region.as_str()), (2, "glass", "south"));
+    assert!(matches!(copies[1].origin.level, Level::High));
+    assert_ne!(copies[0].label.as_ptr(), data[1].label.as_ptr(), "a copy owns its own text");
+
+    // An owned source moves: the surviving row's heap buffer is the original one.
+    let buffer = data[2].label.as_ptr();
+    let mut moved: Vec<Parcel> = data.into_source().query(|p| !p.fragile).order_by(|p| (p.id, SortDir::Desc)).into();
+    assert_eq!(moved.iter().map(|p| p.id).collect::<Vec<_>>(), [3, 1]);
+    assert_eq!(moved[0].label.as_ptr(), buffer, "moved, not copied");
+
+    assert_eq!(moved.retain_query(|p| p.origin.region == "north"), 1);
+    let labels: Vec<String> = moved.select(|p| p.label).into();
+    assert_eq!(labels, ["books"]);
 }
 
 #[test]

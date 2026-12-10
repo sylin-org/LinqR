@@ -7,11 +7,11 @@ error[E0277]: the trait bound `String: OrdSem` is not satisfied
 help: the following other types implement trait `OrdSem`
  --> $WORKSPACE/crates/linqr-conformance/src/fixture.rs
   |
-  | #[derive(QueryableEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-  |          ^^^^^^^^^^^^^ `Tier`
+  | #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+  |          ^^^^^^^^^ `Tier`
 ...
-  | #[derive(QueryableEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-  |          ^^^^^^^^^^^^^ `Priority`
+  | #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+  |          ^^^^^^^^^ `Priority`
   |
  ::: src/explicit.rs
   |
@@ -24,4 +24,4 @@ note: required by a bound in `linqr::explicit::ops::ge`
   |
   |     pub fn ge<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { ord(a, CmpOp::Ge, l, r) }
   |                  ^^^^^^ required by this bound in `ge`
-  = note: this error originates in the macro `q` which comes from the expansion of the derive macro `QueryableEnum` (in Nightly builds, run with -Z macro-backtrace for more info)
+  = note: this error originates in the macro `q` which comes from the expansion of the derive macro `Queryable` (in Nightly builds, run with -Z macro-backtrace for more info)

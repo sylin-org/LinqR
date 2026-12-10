@@ -1,7 +1,7 @@
 //! The entity contract: everything the engine needs to know about a row type.
 //!
 //! The arena, the tracer, the evaluators and the providers are generic over these traits.
-//! `#[derive(Queryable)]`, `#[derive(QueryableEnum)]` and `#[derive(Projection)]` (in
+//! `#[derive(Queryable)]` (on structs and on unit enums) and `#[derive(Projection)]` (in
 //! `linqr-macros`) are the intended way to implement them; the workspace contains no
 //! hand-written implementation.
 //!
@@ -117,11 +117,14 @@ pub trait ColumnType: Sized + 'static {
     fn to_scalar(&self) -> Scalar;
     /// Decodes an evaluator value or a provider value (SQLite hands back integers and text).
     fn from_scalar(s: Scalar) -> Self;
+    /// An equal value. Entities are not required to be `Clone`; this is what copies a column.
+    fn dup(&self) -> Self;
 }
 
 impl ColumnType for u64 {
     const COL: ColType = ColType::U64;
     fn to_scalar(&self) -> Scalar { Scalar::U64(*self) }
+    fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
         match s {
             Scalar::U64(v) => v,
@@ -133,6 +136,7 @@ impl ColumnType for u64 {
 impl ColumnType for i64 {
     const COL: ColType = ColType::I64;
     fn to_scalar(&self) -> Scalar { Scalar::I64(*self) }
+    fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
         match s {
             Scalar::I64(v) => v,
@@ -143,6 +147,7 @@ impl ColumnType for i64 {
 impl ColumnType for bool {
     const COL: ColType = ColType::Bool;
     fn to_scalar(&self) -> Scalar { Scalar::Bool(*self) }
+    fn dup(&self) -> Self { *self }
     fn from_scalar(s: Scalar) -> Self {
         match s {
             Scalar::Bool(v) => v,
@@ -154,6 +159,7 @@ impl ColumnType for bool {
 impl ColumnType for String {
     const COL: ColType = ColType::Text;
     fn to_scalar(&self) -> Scalar { Scalar::Str(self.clone()) }
+    fn dup(&self) -> Self { self.clone() }
     fn from_scalar(s: Scalar) -> Self {
         match s {
             Scalar::Str(v) => v,
@@ -169,6 +175,9 @@ impl<T: ColumnType> ColumnType for Option<T> {
     fn to_scalar(&self) -> Scalar {
         self.as_ref().map_or(Scalar::Null, T::to_scalar)
     }
+    fn dup(&self) -> Self {
+        self.as_ref().map(T::dup)
+    }
     fn from_scalar(s: Scalar) -> Self {
         match s {
             Scalar::Null => None,
@@ -177,32 +186,64 @@ impl<T: ColumnType> ColumnType for Option<T> {
     }
 }
 
-/// A unit-only enum usable as a column. Implemented by `#[derive(QueryableEnum)]`.
+/// A unit-only enum usable as a column. Implemented by `#[derive(Queryable)]` on an enum.
+/// Nothing else is required of the type: not `Copy`, not `Eq`.
 // An unadorned closure's sort key or projection slot may be any `QueryableEnum` (a native enum
 // proxy field), so this is the trait rustc names when a slot has some other type.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a query value",
-    label = "expected a proxy field, a column expression, or a `#[derive(QueryableEnum)]` enum",
+    label = "expected a proxy field, a column expression, or a `#[derive(Queryable)]` enum",
     note = "sort keys take up to three values and projections up to six; for more, use a `#[derive(Projection)]` struct"
 )]
-pub trait QueryableEnum: Copy + Eq + 'static {
+pub trait QueryableEnum: Sized + 'static {
     /// Variant names in declaration order; the stored representation.
     const VARIANTS: &'static [&'static str];
     /// Every variant, in declaration order.
     const ALL: &'static [Self];
-    fn index(self) -> usize;
-    fn as_str(self) -> &'static str {
+    fn index(&self) -> usize;
+    fn from_index(i: usize) -> Self;
+    fn as_str(&self) -> &'static str {
         Self::VARIANTS[self.index()]
     }
-    fn to_sym(self) -> SymVal {
+    fn to_sym(&self) -> SymVal {
         SymVal { ord: self.index() as u16, variants: Self::VARIANTS }
     }
     fn from_name(name: &str) -> Self {
         match Self::VARIANTS.iter().position(|v| *v == name) {
-            Some(i) => Self::ALL[i],
+            Some(i) => Self::from_index(i),
             None => panic!("unknown enum variant: {name}"),
         }
     }
+}
+
+/// What `Field::Fields` is for a field that is not a nested struct.
+#[derive(Clone, Copy)]
+pub struct NotNested;
+/// What `Field::Leaf` is for a nested struct: it has columns, but is not one.
+pub struct NotAColumn;
+
+/// A field whose type the derive cannot classify by name: a unit enum (one column) or a nested
+/// `1:1` value struct (its leaves inline). Both derive `Queryable`, which implements this, so the
+/// struct that contains the field needs no attribute to say which one it is.
+pub trait Field: Sized + 'static {
+    /// The field in an unadorned closure's proxy: the enum itself, or the nested struct's proxy.
+    type Proxy;
+    /// `q!` navigation into a nested struct.
+    type Fields: Copy;
+    /// `q!` column handle of an enum.
+    type Leaf;
+    const LEAVES: usize;
+    const DIMS: usize;
+    const STATES: usize;
+    fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
+    fn push_static_dims(field_base: u16, out: &mut Vec<StaticDim>);
+    fn make_proxy_at(arena: &mut PlanArena, picks: &[usize], field_base: u16, dim_base: usize) -> Self::Proxy;
+    fn inert_proxy() -> Self::Proxy;
+    fn fields_at(base: u16) -> Self::Fields;
+    fn leaf_at(arena: &mut PlanArena, base: u16) -> Self::Leaf;
+    /// The value of this field's `i`-th leaf.
+    fn scalar_at(&self, i: usize) -> Scalar;
+    fn duplicate(&self) -> Self;
 }
 
 /// A value a query can yield per row: an entity, one column value, a tuple of up to six column
@@ -210,7 +251,7 @@ pub trait QueryableEnum: Copy + Eq + 'static {
 pub trait FromRow: Sized + 'static {
     const WIDTH: usize;
     fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self;
-    /// `Some(clone)` when `row` already is a `Self` (an un-projected query over the entity), so
+    /// `Some(copy)` when `row` already is a `Self` (an un-projected query over the entity), so
     /// in-memory results skip the scalar round trip. Overridden by `#[derive(Queryable)]`.
     fn from_entity(_row: &dyn std::any::Any) -> Option<Self> {
         None
@@ -272,7 +313,7 @@ pub type ProxyOf<T> = <T as Queryable>::Proxy;
 
 /// A row type the engine can capture queries over, evaluate in memory and store.
 /// Implemented by `#[derive(Queryable)]`, for root entities and for nested value structs alike.
-pub trait Queryable: Clone + FromRow + 'static {
+pub trait Queryable: FromRow + 'static {
     type Proxy: QProxy;
     const TABLE: &'static str;
     /// Leaf columns, nested structs included.
@@ -297,6 +338,8 @@ pub trait Queryable: Clone + FromRow + 'static {
     /// A proxy that only carries `arena`, for the explicit frontend. Its column handles are never read.
     fn inert_proxy(arena: PlanArena) -> Self::Proxy;
     fn field_scalar(&self, f: FieldId) -> Scalar;
+    /// An equal row, built column by column. Entities are not required to be `Clone`.
+    fn duplicate(&self) -> Self;
 
     fn plan() -> crate::ir::Plan<Self> {
         crate::ir::Plan::new()

@@ -19,9 +19,9 @@ published; depend on them by path or git.
 | --- | --- | --- |
 | `linqr` | every crate that declares or queries entities | `linqr-macros` only: pure Rust, no storage engine, no `serde` |
 | `linqr-sqlite` | persistence crates that talk to SQLite | `linqr`, `rusqlite` (bundled) |
-| `linqr-jsondoc` | persistence crates that hold JSON documents | `linqr`, `serde`, `serde_json` |
-| `linqr-mongodb` | persistence crates that talk to MongoDB | `linqr`, `mongodb` (BSON through `mongodb::bson`), `serde` |
-| `linqr-conformance` | a driver's `[dev-dependencies]` | `linqr`, `serde` |
+| `linqr-jsondoc` | persistence crates that hold JSON documents | `linqr`, `serde_json` |
+| `linqr-mongodb` | persistence crates that talk to MongoDB | `linqr`, `mongodb` (BSON through `mongodb::bson`) |
+| `linqr-conformance` | a driver's `[dev-dependencies]` | `linqr` |
 | `linqr-macros` | nowhere directly; `linqr` re-exports it | `syn`, `quote`, `proc-macro2` |
 
 ```toml
@@ -41,6 +41,43 @@ linqr-mongodb = "0.1"
 linqr-conformance = "0.1"
 ```
 
+## Declaring entities
+
+One derive, on structs and on unit enums alike. Nothing else is required: no `Clone`, no
+`serde`, no attribute for the table name or for a nested struct.
+
+```rust
+use linqr::prelude::*;
+
+#[derive(Queryable)]
+enum Priority { Low, Medium, High, Critical }
+
+#[derive(Queryable)]
+struct Audit { updated_at: i64, priority: Priority, reviewer: Option<String> }
+
+#[derive(Queryable)]
+struct Ticket { id: u64, tenant_id: u64, title: String, open: bool, points: i64, meta: Audit }
+
+assert_eq!(Ticket::TABLE, "tickets");
+assert_eq!(Ticket::schema().columns.len(), 8); // `meta` contributes its three columns
+```
+
+- The table or collection is the type name in snake case, plural (`WorkItem` is `work_items`).
+- A field named `id` is the unique key.
+- A field whose type derives `Queryable` is one column if it is an enum, and a nested value whose
+  columns are inlined if it is a struct: `meta_priority` in SQLite, `{"meta": {"priority": ..}}`
+  in documents.
+- Enums are stored as their variant name and compare in declaration order on every engine.
+
+Three overrides exist for the cases the defaults do not cover: `#[linqr(table = "people")]`,
+`#[linqr(key)]` on a key that is not called `id`, and `#[linqr(val)]` on a rarely queried `bool`
+or enum field (see the frontend table below).
+
+Ordinary derives are added when your own code needs them, as for any Rust type. The tour below
+puts `Clone, Copy` on its enum because its closures use a priority by value
+(`.order_by(|t| t.meta.priority)`); `==` on an enum inside an unadorned closure needs `PartialEq`.
+`q!` needs neither.
+
 ## Tour
 
 The program below is compiled and run by `cargo test --workspace` (it is the doctest of the
@@ -50,33 +87,20 @@ The program below is compiled and run by `cargo test --workspace` (it is the doc
 use linqr::prelude::*;
 use linqr_jsondoc::{AsyncJsonDocDb, JsonDocStore};
 use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
-// Enums compare in declaration order (Rust `Ord`) on every engine, not by stored name.
-#[derive(QueryableEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Queryable, Clone, Copy)]
 enum Priority { Low, Medium, High, Critical }
 
-#[derive(Queryable, Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Queryable)]
 struct Audit { updated_at: i64, priority: Priority, reviewer: Option<String> }
 
-// `#[linq(nested)]`: flattened columns in SQLite (`meta_priority`), a nested object in documents.
-// The `serde` derives are needed by `linqr-jsondoc` only.
-#[derive(Queryable, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[linq(table = "tickets")]
-struct Ticket {
-    id: u64,
-    tenant_id: u64,
-    title: String,
-    open: bool,
-    points: i64,
-    #[linq(nested)]
-    meta: Audit,
-}
+#[derive(Queryable)]
+struct Ticket { id: u64, tenant_id: u64, title: String, open: bool, points: i64, meta: Audit }
 
 // A named projection. The derive also generates `SummaryProj`, the literal queries build.
-#[derive(Projection, Debug, PartialEq)]
+#[derive(Projection)]
 struct Summary { id: u64, priority: Priority, weight: i64 }
 
 fn ticket(id: u64, tenant_id: u64, title: &str, open: bool, points: i64, priority: Priority) -> Ticket {
@@ -84,55 +108,70 @@ fn ticket(id: u64, tenant_id: u64, title: &str, open: bool, points: i64, priorit
     Ticket { id, tenant_id, title: title.into(), open, points, meta }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), DriverError> {
-    let tickets = vec![
+fn seed() -> Vec<Ticket> {
+    vec![
         ticket(1, 42, "rotate keys", true, 5, Priority::Medium),
         ticket(2, 42, "fix login", true, 8, Priority::Critical),
         ticket(3, 42, "update docs", false, 1, Priority::Low),
         ticket(4, 42, "patch cache", true, 3, Priority::High),
         ticket(5, 99, "other tenant", true, 13, Priority::Critical),
-    ];
-    let ids = |rows: &[Ticket]| rows.iter().map(|t| t.id).collect::<Vec<_>>();
+    ]
+}
+
+fn ids<'a>(rows: impl IntoIterator<Item = &'a Ticket>) -> Vec<u64> {
+    rows.into_iter().map(|t| t.id).collect()
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), DriverError> {
+    let tickets = seed();
     let min = 4;
 
     // --- Two frontends, the same methods -------------------------------------------------------
     // An unadorned closure: plain Rust, full completion and rustfmt. `q!`: the same body, captured
     // in a single run. Captured values (`min`) become bound parameters in both.
-    let by_closure: Vec<Ticket> = tickets.query(|t| t.open && t.points >= min).into();
-    let by_macro: Vec<Ticket> = tickets.query(q!(|t| t.open && t.points >= min)).into();
-    assert_eq!(ids(&by_closure), [1, 2, 5]);
-    assert_eq!(by_closure, by_macro);
+    let by_closure: Vec<&Ticket> = tickets.query(|t| t.open && t.points >= min).into();
+    let by_macro: Vec<&Ticket> = tickets.query(q!(|t| t.open && t.points >= min)).into();
+    assert_eq!(ids(by_closure), [1, 2, 5]);
+    assert_eq!(ids(by_macro), [1, 2, 5]);
 
     // A detached, reusable specification names its entity; no proxy type appears.
     let urgent = q!(Ticket => |t| t.meta.priority >= Priority::High);
-    let urgent_open: Vec<Ticket> = tickets.query(&urgent).query(|t| t.open).into();
-    assert_eq!(ids(&urgent_open), [2, 4, 5]);
+    let urgent_open: Vec<&Ticket> = tickets.query(&urgent).query(|t| t.open).into();
+    assert_eq!(ids(urgent_open), [2, 4, 5]);
 
     // --- Ordering ------------------------------------------------------------------------------
     // `.order_by` is a stable sort of the stream it receives: the latest call is the primary key
     // and earlier calls break its ties. A tuple lists keys primary first.
-    let stacked: Vec<Ticket> = tickets.order_by(|t| t.id).order_by(|t| (t.meta.priority, SortDir::Desc)).into();
-    let composite: Vec<Ticket> = tickets.order_by(|t| ((t.meta.priority, SortDir::Desc), t.id)).into();
-    assert_eq!(ids(&stacked), [2, 5, 4, 1, 3]);
-    assert_eq!(stacked, composite);
+    let stacked: Vec<&Ticket> = tickets.order_by(|t| t.id).order_by(|t| (t.meta.priority, SortDir::Desc)).into();
+    let composite: Vec<&Ticket> = tickets.order_by(|t| ((t.meta.priority, SortDir::Desc), t.id)).into();
+    assert_eq!(ids(stacked), [2, 5, 4, 1, 3]);
+    assert_eq!(ids(composite), [2, 5, 4, 1, 3]);
 
     // Stages run in the order written: the two cheapest tickets, then the open ones among them.
-    let cheap_then_open: Vec<Ticket> = tickets.order_by(|t| t.points).take(2).query(|t| t.open).into();
-    assert_eq!(ids(&cheap_then_open), [4]);
+    let cheap_then_open: Vec<&Ticket> = tickets.order_by(|t| t.points).take(2).query(|t| t.open).into();
+    assert_eq!(ids(cheap_then_open), [4]);
 
     // --- Destinations --------------------------------------------------------------------------
-    // The container is chosen by the destination type. Row counts and existence checks are
-    // different queries, so they are spelled out.
-    let top: Option<Ticket> = tickets.order_by(|t| (t.points, SortDir::Desc)).into();
+    // The container is chosen by the destination type. A borrowed collection can hand back
+    // references into itself (no row is copied) or owned rows. Row counts and existence checks
+    // are different queries, so they are spelled out.
+    let top: Option<&Ticket> = tickets.order_by(|t| (t.points, SortDir::Desc)).into();
+    let owned: Vec<Ticket> = tickets.query(|t| !t.open).into();
     let titles: HashMap<u64, String> = tickets.query(|t| !t.open).select(|t| (t.id, t.title)).into();
+    let points: BTreeMap<u64, i64> = tickets.query(|t| !t.open).select(|t| (t.id, t.points)).into();
     let weights: Vec<i64> = tickets.order_by(|t| t.id).select(q!(|t| if t.open { t.points * 2 } else { 0 })).into();
     assert_eq!(top.map(|t| t.id), Some(5));
+    assert_eq!(ids(&owned), [3]);
     assert_eq!(titles, HashMap::from([(3, "update docs".to_string())]));
+    assert_eq!(points, BTreeMap::from([(3, 1)]));
     assert_eq!(weights, [10, 16, 0, 6, 26]);
     assert_eq!(tickets.query(|t| t.open).count(), 4);
     assert!(!tickets.query(|t| t.points > 100).exists());
 
+    // A query is an iterator; projections are built one item at a time.
+    let total: i64 = tickets.query(|t| t.open).select(|t| t.points).into_iter().sum();
+    assert_eq!(total, 29);
     let mut seen = Vec::new();
     for s in tickets
         .query(|t| t.tenant_id == 42 && t.open)
@@ -141,38 +180,28 @@ async fn main() -> Result<(), DriverError> {
     {
         seen.push(s);
     }
-    assert_eq!(seen[1], Summary { id: 2, priority: Priority::Critical, weight: 16 });
+    assert!(seen[1].id == 2 && seen[1].weight == 16 && matches!(seen[1].priority, Priority::Critical));
 
     // --- Standard collections ------------------------------------------------------------------
-    // A borrowed collection yields references into itself: no row is cloned.
-    let open_refs: Vec<&Ticket> = tickets.query(|t| t.open).order_by(|t| (t.points, SortDir::Desc)).into();
-    let cheapest: Option<&Ticket> = tickets.order_by(|t| t.points).into();
-    assert_eq!(open_refs.iter().map(|t| t.id).collect::<Vec<_>>(), [5, 2, 1, 4]);
-    assert_eq!(cheapest.map(|t| t.id), Some(3));
-
     // Arrays, `VecDeque`, sets and maps are sources too; a map is queried through its values.
-    let by_id: HashMap<u64, Ticket> = tickets.iter().map(|t| (t.id, t.clone())).collect();
-    let critical: Vec<&Ticket> = by_id.query(|t| t.meta.priority == Priority::Critical).order_by(|t| t.id).into();
-    assert_eq!(critical.len(), 2);
+    let by_id: HashMap<u64, Ticket> = seed().into_iter().map(|t| (t.id, t)).collect();
+    let critical: Vec<&Ticket> =
+        by_id.query(|t| matches!(t.meta.priority, Priority::Critical)).order_by(|t| t.id).into();
+    assert_eq!(ids(critical), [2, 5]);
 
     // A detached plan is a value: `.apply(&plan)` runs it on any source.
     let backlog: Plan<Ticket> =
         Ticket::plan().query(|t| t.open).order_by(|t| ((t.meta.priority, SortDir::Desc), t.id)).take(3);
     let from_vec: Vec<&Ticket> = tickets.apply(&backlog).into();
     let from_map: Vec<&Ticket> = by_id.apply(&backlog).into();
-    assert_eq!(from_vec, from_map);
-
-    // More destinations, and a query used directly as an iterator.
-    let points: BTreeMap<u64, i64> = tickets.query(|t| !t.open).select(|t| (t.id, t.points)).into();
     let queue: VecDeque<u64> = tickets.apply(&backlog).select(|t| t.id).into();
-    let total: i64 = tickets.query(|t| t.open).select(|t| t.points).into_iter().sum();
-    assert_eq!(points, BTreeMap::from([(3, 1)]));
+    assert_eq!(ids(from_vec), [2, 5, 4]);
+    assert_eq!(ids(from_map), [2, 5, 4]);
     assert_eq!(queue, [2, 5, 4]);
-    assert_eq!(total, 29);
 
     // In-place filtering returns how many rows it removed. An owned source moves the surviving
-    // rows into the result, so neither needs `Clone`.
-    let mut working = tickets.clone();
+    // rows into the result.
+    let mut working = seed();
     assert_eq!(working.retain_query(|t| t.open), 1);
     let large: Vec<Ticket> = working.into_source().query(|t| t.points >= 8).into();
     assert_eq!(ids(&large), [2, 5]);
@@ -181,7 +210,7 @@ async fn main() -> Result<(), DriverError> {
     let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&tickets)?));
     let docs = AsyncJsonDocDb::new(Arc::new(JsonDocStore::new(&tickets)?));
 
-    let in_memory: Vec<Ticket> = tickets
+    let in_memory: Vec<&Ticket> = tickets
         .query(|t| t.open && t.meta.reviewer.is_none())
         .order_by(|t| ((t.meta.priority, SortDir::Desc), t.id))
         .skip(1)
@@ -196,13 +225,13 @@ async fn main() -> Result<(), DriverError> {
         .order_by(|t| ((t.meta.priority, SortDir::Desc), t.id))
         .skip(1)
         .await?;
-    assert_eq!(ids(&in_memory), [5, 4, 1]);
-    assert_eq!(in_memory, from_sqlite);
-    assert_eq!(in_memory, from_docs);
+    assert_eq!(ids(in_memory), [5, 4, 1]);
+    assert_eq!(ids(&from_sqlite), [5, 4, 1]);
+    assert_eq!(ids(&from_docs), [5, 4, 1]);
     assert_eq!(sqlite.query(|t| t.open).count().await?, 4);
+    assert!(docs.query(q!(|t| t.meta.priority == Priority::Low)).exists().await?);
     let backlog_in_sqlite: Vec<Ticket> = sqlite.apply(&backlog).await?;
     assert_eq!(ids(&backlog_in_sqlite), [2, 5, 4]);
-    assert!(docs.query(q!(|t| t.meta.priority == Priority::Low)).exists().await?);
 
     // --- Row-level scoping ---------------------------------------------------------------------
     // A scoped handle holds a mandatory filter that is applied before the caller's first stage.
@@ -225,16 +254,13 @@ The same calls on a MongoDB collection. This block is compiled by the test run b
 ```rust,no_run
 use linqr::prelude::*;
 use linqr_mongodb::MongoCollection;
-use mongodb::bson::Document;
-use serde::{Deserialize, Serialize};
 
-#[derive(Queryable, Serialize, Deserialize, Clone, Debug)]
+#[derive(Queryable)]
 struct Ticket { id: u64, tenant_id: u64, title: String, open: bool, points: i64, assignee: Option<String> }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), DriverError> {
-    let client = mongodb::sync::Client::with_uri_str("mongodb://127.0.0.1:27017").expect("a valid URI");
-    let tickets = MongoCollection::<Ticket>::new(client.database("app").collection::<Document>("tickets"));
+    let tickets = MongoCollection::<Ticket>::connect("mongodb://127.0.0.1:27017", "app", Ticket::TABLE)?;
 
     // The scope becomes the pipeline's first `$match`; the caller's stages follow in order.
     let tenant = tickets.scoped(|t| t.tenant_id == 42);
@@ -252,8 +278,8 @@ async fn main() -> Result<(), DriverError> {
 ### What the tour shows
 
 - **Entities are plain structs.** `#[derive(Queryable)]` supports `bool`, `u64`, `i64`, `String`,
-  `Option<_>` of those, unit enums with `#[derive(QueryableEnum)]`, and one level of
-  `#[linq(nested)]` value structs. A field named `id` (or marked `#[linq(key)]`) is the unique key.
+  `Option<_>` of those, unit enums and one level of nested value struct, both of which derive
+  `Queryable` themselves.
 - **Two frontends, one API.** `.query`, `.order_by` and `.select` each take a closure. An
   unadorned closure returns `bool`, sort keys or a projection made of proxy fields and is captured
   by running it once per branch combination. `q!(|p| ..)` is rewritten at compile time and runs
@@ -274,7 +300,8 @@ async fn main() -> Result<(), DriverError> {
   queried synchronously (`.to_vec()?`, `.first()?`).
 - **Borrowing.** A query over a borrowed collection that has no projection can be collected as
   `Vec<&T>`, `VecDeque<&T>`, `Option<&T>`, `HashSet<&T>` or `BTreeSet<&T>` without cloning a row.
-  Asking for owned rows clones each surviving row once; an owned source moves them.
+  Asking for owned rows copies each surviving row once, column by column (no `Clone` impl is
+  used); an owned source moves them.
 - **Plans are values.** `Entity::plan()` builds a detached `Plan<T>`; `.apply(&plan)` runs it on a
   collection or a provider handle, or appends it to a query that already has stages.
 - **In-place filtering.** `retain_query` on `Vec`, `VecDeque` and `HashSet` keeps the rows a
@@ -290,7 +317,8 @@ async fn main() -> Result<(), DriverError> {
 | Control flow | any pure Rust | `&&` `||` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals, `let`, calls to helper functions |
 | Literal in one branch of a computed value | needs `.into()` (both branches must have one Rust type) | as written |
 | Closure body side effects | observed many times; a value that changes between runs panics | observed once; captured expressions are evaluated eagerly |
-| Entity size limit | at most 64 combinations of native `bool`/enum fields; mark cold flags `#[linq(val)]` | none |
+| Enum values | `match` and `matches!` as written; `==` needs `PartialEq` on the enum; using one by value (sort key, projection) needs `Copy` | as written, no trait needed |
+| Entity size limit | at most 64 combinations of native `bool`/enum fields; mark cold flags `#[linqr(val)]` | none |
 
 ## Verification
 
@@ -311,11 +339,11 @@ instead. The results below were produced with a local `mongod` 9.0.2.
 | Compile-fail probes with recorded diagnostics | `crates/linqr/tests/ui`, `crates/linqr-sqlite/tests/ui` | 11 + 1 probes |
 | Conformance kit self-check | `crates/linqr-conformance/tests/kit.rs` | 2 pass |
 | SQLite: scoping, cache isolation, domain guards, certification | `crates/linqr-sqlite/tests/provider.rs` | 5 pass |
-| Collections: sources, destinations, clone counts, plan reuse, node types | `crates/linqr/tests/collections.rs` | 10 pass |
+| Collections: sources, destinations, clone counts, plan reuse, node types, bare entities | `crates/linqr/tests/collections.rs` | 10 pass |
 | Documents: certification | `crates/linqr-jsondoc/tests/conformance.rs` | 1 pass |
 | MongoDB: emitted pipelines, value-free cache, bind-time guards | `crates/linqr-mongodb/tests/compiler.rs` | 12 pass, no server needed |
 | MongoDB: certification, scoping, raw server behaviours, arithmetic limits | `crates/linqr-mongodb/tests/live.rs` | 5 pass against `mongod` 9.0.2 |
-| Cross-provider behavior | `integration/tests` | 27 pass |
+| Cross-provider behavior, including entities with no derive but `Queryable` | `integration/tests` | 28 pass |
 | Property equivalence across engines, two entities | `integration/tests/algebra.rs` | 20,000 cases each pass |
 
 The property tests build every generated pipeline with both frontends and require one answer from
@@ -376,14 +404,12 @@ query pays for capture, lowering and execution only.
   document engine, and MongoDB (one standalone `mongod` 9.0.2 in the tests).
 - The MongoDB handles block the calling thread for each round trip, and the server does not
   report 64-bit integer overflow; see the [roadmap](docs/ROADMAP.md).
-- `Queryable` requires `Clone`, so every entity is cloneable even where no query clones it.
 - One table or collection per entity. No joins, grouping or aggregates other than count and
   existence.
 - One level of nested value struct; no `Option<Nested>`, nested collections or nested keys.
 - Enums are stored as their variant name; ordering them in SQL uses a `CASE` rank expression.
-- The document and MongoDB providers take their document shape from `serde` and their paths
-  from Rust field names; a `serde(rename)` on an entity makes the two disagree and nothing
-  detects it.
+- Document field names are the Rust field names; there is no rename option. The document and
+  MongoDB providers read and write rows through the schema and do not use `serde`.
 
 ## Documentation
 

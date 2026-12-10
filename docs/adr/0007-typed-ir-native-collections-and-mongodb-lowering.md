@@ -39,7 +39,7 @@ strings are reinterpreted as paths, and integer operators change type.
 3. **Collections are sources; borrowing is the default.** A borrowed collection yields `&T`
    items and an owned one (`.into_source()`) yields `T`. One interpreter, `eval_unfused_items`,
    filters, sorts and windows either by move. Destinations decide the rest: `Vec<&T>` and its
-   relatives take the references, `Vec<T>` from a borrowed source clones each surviving row once,
+   relatives take the references, `Vec<T>` from a borrowed source copies each surviving row once,
    `Vec<T>` from an owned source moves. `.into_source()` is a named method because `vec.query(..)`
    already means "by reference" and must leave the collection usable. Each source declares the
    `OrderState` of its iteration order. `.apply(&plan)` runs a detached `Plan<T>` on any source.
@@ -69,9 +69,9 @@ strings are reinterpreted as paths, and integer operators change type.
   six runs. A literal single run measured 1.4 µs before the per-run costs were removed, so
   the 0.8 µs once measured for one run is not reached; the remaining cost is one proxy build
   and call per static state (twelve for the fixture entity).
-- Evidence, collections: `crates/linqr/tests/collections.rs` counts `Clone` calls: zero for
-  borrowed outputs, projections, iteration, owned sources and `retain_query`; exactly one per
-  surviving row for owned output from a borrowed source.
+- Evidence, collections: `crates/linqr/tests/collections.rs`. Borrowed outputs point into the
+  source; an owned source hands back the original heap buffers; no entity `Clone` impl is ever
+  called (see [ADR 0008](0008-one-derive-entity-declaration.md)).
 - Evidence, MongoDB: `crates/linqr-mongodb/tests/compiler.rs` (12 offline tests) and
   `crates/linqr-mongodb/tests/live.rs` against `mongod` 9.0.2: all 13 capabilities verified, all
   five mutants caught, scope isolation, and one test that pins each raw server behaviour the

@@ -88,7 +88,7 @@ macro_rules! plain_eq {
     )*};
 }
 plain_eq!(i64, u64, String);
-// Unit enums get `Operand` and `EqSem` from `#[derive(QueryableEnum)]`.
+// Unit enums get `Operand` and `EqSem` from `#[derive(Queryable)]`.
 impl EqSem for bool {
     fn eq(a: &mut PlanArena, l: Ex<bool>, r: Ex<bool>) -> ExprId {
         // (l && r) || (!l && !r), built from nodes every provider already supports.
@@ -114,7 +114,7 @@ impl<T> EqSem for Option<T> {
 }
 
 /// Types with an ordering every evaluator and provider agrees on. Unit enums get it from
-/// `#[derive(QueryableEnum)]` (declaration order).
+/// `#[derive(Queryable)]` (declaration order).
 pub trait OrdSem {}
 impl OrdSem for i64 {}
 impl OrdSem for u64 {}

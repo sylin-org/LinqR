@@ -32,10 +32,10 @@ pub mod prelude {
     pub use crate::ir::{DataDomainError, DriverError, EvalError, OrderState, Plan, Scalar, SortDir, Unsupported};
     pub use crate::collections::{IntoSource, RetainQuery};
     pub use crate::query::{LinqSource, Query};
-    pub use linqr_macros::{q, Projection, Queryable, QueryableEnum};
+    pub use linqr_macros::{q, Projection, Queryable};
 }
 
 pub use entity::{ColumnType, FromRow, ProxyOf, Queryable, QueryableEnum};
 pub use ir::{DriverError, Plan, SortDir};
-pub use linqr_macros::{q, Projection, Queryable, QueryableEnum};
+pub use linqr_macros::{q, Projection, Queryable};
 pub use query::{LinqSource, Query};

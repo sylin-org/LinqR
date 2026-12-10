@@ -10,7 +10,6 @@ use linqr::driver::*;
 use linqr::query::IntoFilter;
 use linqr::{LinqSource, Plan, Queryable};
 use std::future::{ready, Ready};
-use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::marker::PhantomData;
@@ -441,12 +440,32 @@ pub fn run_pipeline(art: &JsonDocArtifact, docs: &[Value], params: &[Scalar]) ->
 // Store and query sources
 // ============================================================================
 
-/// What the document provider needs of an entity beyond `Queryable`: a `serde` shape.
-pub trait DocEntity: Queryable + Serialize + DeserializeOwned {}
-impl<T: Queryable + Serialize + DeserializeOwned> DocEntity for T {}
+/// Every `Queryable` entity is a document entity: the document shape comes from the schema.
+pub trait DocEntity: Queryable {}
+impl<T: Queryable> DocEntity for T {}
 
-fn engine(e: serde_json::Error) -> DriverError {
-    DriverError::Engine(e.to_string())
+/// The entity as a document tree: one value per column at its schema path, so a nested struct is
+/// a nested object and an enum is its variant name.
+pub fn to_document<T: Queryable>(row: &T) -> Value {
+    let mut doc = Value::Object(Default::default());
+    for (col, value) in T::schema().columns.iter().zip(row.leaf_scalars()) {
+        let (last, parents) = col.path.split_last().expect("a column has a path");
+        let mut cur = &mut doc;
+        for seg in parents {
+            cur = cur.as_object_mut().expect("an object").entry(*seg).or_insert_with(|| Value::Object(Default::default()));
+        }
+        cur.as_object_mut().expect("an object").insert((*last).to_owned(), bind(&value));
+    }
+    doc
+}
+
+/// The entity read back from a document, column by column. A missing field reads as null.
+pub fn from_document<T: Queryable>(doc: &Value) -> T {
+    let mut values = T::schema().columns.iter().map(|col| {
+        let v = col.path.iter().try_fold(doc, |cur, seg| cur.get(seg)).unwrap_or(&Value::Null);
+        unbind(v.clone())
+    });
+    T::from_row(&mut values)
 }
 
 /// A collection of documents for one entity type.
@@ -456,10 +475,9 @@ pub struct JsonDocStore<T> {
 }
 
 impl<T: DocEntity> JsonDocStore<T> {
-    /// Documents are whatever `serde` makes of the entity: nested structs stay nested objects.
+    /// One document per row, shaped by the entity's schema.
     pub fn new(seed: &[T]) -> Result<Self, DriverError> {
-        let docs = seed.iter().map(serde_json::to_value).collect::<Result<_, _>>().map_err(engine)?;
-        Ok(Self { docs, _entity: PhantomData })
+        Ok(Self { docs: seed.iter().map(to_document).collect(), _entity: PhantomData })
     }
     pub fn docs(&self) -> &[Value] {
         &self.docs
@@ -467,23 +485,23 @@ impl<T: DocEntity> JsonDocStore<T> {
 
     pub fn exec_rows(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<Vec<T>, DriverError> {
         match run_pipeline(art, &self.docs, params)? {
-            DocOutput::Docs(docs) => docs.into_iter().map(|d| serde_json::from_value(d).map_err(engine)).collect(),
+            DocOutput::Docs(docs) => Ok(docs.iter().map(from_document).collect()),
             _ => Err(DriverError::Engine("expected a document-returning pipeline".into())),
         }
     }
-    /// Entity rows (hydrated with `Deserialize`) or projected rows (decoded value by value).
+    /// Entity rows (read through the schema) or projected rows (decoded value by value).
     pub fn exec_out<Out: FromRow>(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<Vec<Out>, DriverError> {
         match run_pipeline(art, &self.docs, params)? {
             DocOutput::Rows(rows) => {
                 Ok(rows.into_iter().map(|r| Out::from_row(&mut r.into_iter().map(unbind))).collect())
             }
-            DocOutput::Docs(docs) => docs
-                .into_iter()
+            DocOutput::Docs(docs) => Ok(docs
+                .iter()
                 .map(|d| {
-                    let row: T = serde_json::from_value(d).map_err(engine)?;
-                    Ok(Out::from_entity(&row).expect("an un-projected query yields its entity"))
+                    let row: T = from_document(d);
+                    Out::from_entity(&row).expect("an un-projected query yields its entity")
                 })
-                .collect(),
+                .collect()),
             _ => Err(DriverError::Engine("expected a row-returning pipeline".into())),
         }
     }

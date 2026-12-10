@@ -10,7 +10,6 @@ publish.workspace = true
 [dependencies]
 linqr.workspace = true
 mongodb.workspace = true
-serde.workspace = true
 
 [dev-dependencies]
 linqr-conformance.workspace = true

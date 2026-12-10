@@ -80,7 +80,7 @@ async fn one_predicate_body_five_agreeing_evaluations() -> anyhow::Result<()> {
 }
 
 /// Predicates the concolic proxy cannot express in native syntax, because the column is a
-/// `Val<bool>` there (`#[linq(val)]`). `q!` takes them as written.
+/// `Val<bool>` there (`#[linqr(val)]`). `q!` takes them as written.
 #[tokio::test]
 async fn q_keeps_native_syntax_for_every_bool_column() -> anyhow::Result<()> {
     let seed = seed();

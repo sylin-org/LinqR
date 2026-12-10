@@ -14,12 +14,11 @@ use linqr::prelude::*;
 use linqr_conformance::TckEntity;
 use linqr_jsondoc::*;
 use linqr_sqlite::*;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Declaration order `Low < Medium < High < Critical`; name order is Critical, High, Low, Medium.
-#[derive(QueryableEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Severity {
     Low,
     Medium,
@@ -27,21 +26,19 @@ enum Severity {
     Critical,
 }
 
-#[derive(Queryable, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Audit {
     updated_at: i64,
     severity: Severity,
     owner: Option<String>,
 }
 
-#[derive(Queryable, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[linq(table = "incidents")]
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Incident {
     id: u64,
     title: String,
     open: bool,
     score: i64,
-    #[linq(nested)]
     meta: Audit,
 }
 

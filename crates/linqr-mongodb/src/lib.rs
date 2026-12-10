@@ -25,7 +25,6 @@ use linqr::driver::*;
 use linqr::query::IntoFilter;
 use linqr::{LinqSource, Plan, Queryable};
 use mongodb::bson::{self, Bson, Document};
-use serde::{de::DeserializeOwned, Serialize};
 use std::future::{ready, Ready};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -428,10 +427,9 @@ pub fn compile_cached_mongo(tpl: &PhysicalTemplate) -> Result<(Arc<MongoArtifact
 // Collection handles
 // ============================================================================
 
-/// What the provider needs of an entity beyond `Queryable`: a `serde` shape whose field names
-/// are the struct's and whose enums are stored as their variant names.
-pub trait MongoEntity: Queryable + Serialize + DeserializeOwned {}
-impl<T: Queryable + Serialize + DeserializeOwned> MongoEntity for T {}
+/// Every `Queryable` entity is a MongoDB entity: the document shape comes from the schema.
+pub trait MongoEntity: Queryable {}
+impl<T: Queryable> MongoEntity for T {}
 
 fn engine(e: impl std::fmt::Display) -> DriverError {
     DriverError::Engine(e.to_string())
@@ -453,16 +451,44 @@ fn scalar_of(v: Option<&Bson>) -> Result<Scalar, DriverError> {
     })
 }
 
-/// The entity as a document. `None` is written as an explicit null.
+/// The entity as a document: one value per column at its schema path, so a nested struct is a
+/// sub-document and an enum is its variant name. `None` is written as an explicit null.
 pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, DriverError> {
-    for leaf in row.leaf_scalars() {
-        if let Scalar::U64(value) = leaf {
-            if value > i64::MAX as u64 {
-                return Err(DriverError::DataDomain(DataDomainError::UnsignedOverflow { value }));
+    fn put(doc: &mut Document, path: &[&'static str], value: Bson) {
+        match path {
+            [last] => {
+                doc.insert(*last, value);
             }
+            [head, rest @ ..] => {
+                if !doc.contains_key(*head) {
+                    doc.insert(*head, Document::new());
+                }
+                if let Some(Bson::Document(inner)) = doc.get_mut(*head) {
+                    put(inner, rest, value);
+                }
+            }
+            [] => {}
         }
     }
-    bson::to_document(row).map_err(engine)
+    let mut doc = Document::new();
+    for (col, value) in T::schema().columns.iter().zip(row.leaf_scalars()) {
+        put(&mut doc, &col.path, bind_scalar(&value)?);
+    }
+    Ok(doc)
+}
+
+/// The entity read back from a document, column by column. A missing field reads as null.
+pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, DriverError> {
+    let mut values = Vec::with_capacity(T::LEAVES);
+    for col in &T::schema().columns {
+        let (last, parents) = col.path.split_last().expect("a column has a path");
+        let mut cur = Some(doc);
+        for seg in parents {
+            cur = cur.and_then(|d| d.get_document(seg).ok());
+        }
+        values.push(scalar_of(cur.and_then(|d| d.get(last)))?);
+    }
+    Ok(T::from_row(&mut values.into_iter()))
 }
 
 /// A queryable handle to one entity's collection: `tickets.query(|t| ..).await?`.
@@ -479,6 +505,15 @@ impl<T> Clone for MongoCollection<T> {
 impl<T: MongoEntity> MongoCollection<T> {
     pub fn new(coll: mongodb::sync::Collection<Document>) -> Self {
         Self { coll, _entity: PhantomData }
+    }
+
+    /// Connects to `uri` and opens `collection` in `database`. Safe to call inside an async
+    /// runtime, unlike the driver's own synchronous constructor.
+    pub fn connect(uri: &str, database: &str, collection: &str) -> Result<Self, DriverError> {
+        off_runtime(|| {
+            let client = mongodb::sync::Client::with_uri_str(uri).map_err(engine)?;
+            Ok(Self::new(client.database(database).collection(collection)))
+        })
     }
 
     pub fn collection(&self) -> &mongodb::sync::Collection<Document> {
@@ -520,10 +555,10 @@ impl<T: MongoEntity> MongoCollection<T> {
 
     /// Runs a row-returning pipeline and hydrates entities.
     pub fn exec_rows(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<T>, DriverError> {
-        self.run(art, params)?.into_iter().map(|doc| bson::from_document(doc).map_err(engine)).collect()
+        self.run(art, params)?.iter().map(from_document).collect()
     }
 
-    /// Entity rows (hydrated with `Deserialize`) or projected rows (decoded value by value).
+    /// Entity rows (read through the schema) or projected rows (decoded value by value).
     pub fn exec_out<Out: FromRow>(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Out>, DriverError> {
         let docs = self.run(art, params)?;
         let mut out = Vec::with_capacity(docs.len());
@@ -537,7 +572,7 @@ impl<T: MongoEntity> MongoCollection<T> {
                     Out::from_row(&mut row.into_iter())
                 }
                 None => {
-                    let row: T = bson::from_document(doc).map_err(engine)?;
+                    let row: T = from_document(&doc)?;
                     Out::from_entity(&row).expect("an un-projected query yields its entity")
                 }
             });
@@ -646,10 +681,12 @@ pub mod live {
     /// A scratch database for one test process. Collections are dropped by the tests that make
     /// them; a database with no collections no longer exists on the server.
     pub fn scratch_database(uri: &str) -> Result<mongodb::sync::Database, String> {
-        let client = mongodb::sync::Client::with_uri_str(uri).map_err(|e| e.to_string())?;
-        let db = client.database(&format!("linqr_test_{}", std::process::id()));
-        db.run_command(mongodb::bson::doc! { "ping": 1 }).run().map_err(|e| e.to_string())?;
-        Ok(db)
+        crate::off_runtime(|| {
+            let client = mongodb::sync::Client::with_uri_str(uri).map_err(|e| e.to_string())?;
+            let db = client.database(&format!("linqr_test_{}", std::process::id()));
+            db.run_command(mongodb::bson::doc! { "ping": 1 }).run().map_err(|e| e.to_string())?;
+            Ok(db)
+        })
     }
 
     /// A uniquely named collection holding `rows`, dropped with the value.
@@ -667,7 +704,7 @@ pub mod live {
 
     impl<T: crate::MongoEntity> Drop for Scratch<T> {
         fn drop(&mut self) {
-            let _ = self.0.collection().drop().run();
+            let _ = crate::off_runtime(|| self.0.collection().drop().run());
         }
     }
 

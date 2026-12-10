@@ -1291,7 +1291,7 @@ pub fn eval_unfused_rows<T: Queryable>(
     dataset: &[T],
 ) -> Result<Vec<T>, EvalError> {
     let kept = eval_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>())?;
-    Ok(kept.into_iter().cloned().collect())
+    Ok(kept.into_iter().map(T::duplicate).collect())
 }
 
 /// `eval_unfused_rows` over items that are, or borrow, the entity: `&T` for a borrowed collection,
@@ -1344,7 +1344,7 @@ pub fn eval_fused_rows<T: Queryable>(
     params: &[Scalar],
     dataset: &[T],
 ) -> Result<Vec<T>, EvalError> {
-    let mut rows: Vec<T> = dataset.to_vec();
+    let mut rows: Vec<T> = dataset.iter().map(T::duplicate).collect();
 
     for block in &template.blocks {
         if let Some(fid) = block.filter {

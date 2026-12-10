@@ -3,7 +3,7 @@
 //!   1. One `.query` / `.order_by` / `.select` taking either an unadorned closure or `q!(..)`.
 //!   2. `order_by` law: stable stream precedence, no `.then_by()`.
 //!   3. Containers by destination, `.count()` / `.exists()` by name.
-//!   4. `#[derive(Queryable)]` + `#[derive(QueryableEnum)]`: a second entity with no hand-written
+//!   4. `#[derive(Queryable)]` + `#[derive(Queryable)]`: a second entity with no hand-written
 //!      proxy, field table or row mapping, queried through both frontends.
 
 use linqr::ir::{
@@ -281,23 +281,23 @@ async fn q_lowers_let_match_and_if_to_case_when() -> anyhow::Result<()> {
 // A second entity, derive output only
 // ---------------------------------------------------------------------------------------------
 
-#[derive(QueryableEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
     Open,
     Pending,
     Closed,
 }
 
-#[derive(QueryableEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
 enum Priority {
     Low,
     High,
 }
 
 #[derive(Queryable, Clone, Debug, PartialEq)]
-#[linq(table = "support_tickets")]
+#[linqr(table = "support_tickets")]
 struct Ticket {
-    #[linq(key)]
+    #[linqr(key)]
     number: u64,
     title: String,
     status: Status,
@@ -447,5 +447,5 @@ fn derive_emits_schema_and_caps_static_states() {
     // status (3) x priority (2) x escalated (2) native states; the derive asserts <= 64 at compile time.
     assert_eq!(Ticket::static_dims().iter().map(|d| d.states()).product::<usize>(), 12);
     assert_eq!(Product::schema().table, "products");
-    assert_eq!(Product::static_dims().len(), 3, "adult_only is #[linq(val)]");
+    assert_eq!(Product::static_dims().len(), 3, "adult_only is #[linqr(val)]");
 }

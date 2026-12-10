@@ -95,9 +95,9 @@ impl TckReport {
     }
 }
 
-/// An entity the kit can seed any driver with: `serde` for document providers, `Ord` for bag comparison.
-pub trait TckEntity: Queryable + serde::Serialize + serde::de::DeserializeOwned + Ord + std::fmt::Debug {}
-impl<T: Queryable + serde::Serialize + serde::de::DeserializeOwned + Ord + std::fmt::Debug> TckEntity for T {}
+/// An entity the kit can seed any driver with: `Ord` for bag comparison, `Debug` for reports.
+pub trait TckEntity: Queryable + Ord + std::fmt::Debug {}
+impl<T: Queryable + Ord + std::fmt::Debug> TckEntity for T {}
 
 /// Abstract driver under test by `linqr-conformance`.
 pub trait ConformanceTarget {

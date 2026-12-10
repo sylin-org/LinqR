@@ -31,6 +31,9 @@ Done when: the `filter` rows of the benchmark improve and the property tests pas
   define it (a null operand makes it false); only hand-built templates reach it today.
 - A sealed `#[diagnostic::on_unimplemented]` message for an invalid `.select()` slot in an
   unadorned closure, which is reported today against `QueryableEnum`.
+- Enum proxy fields usable by value in an unadorned closure without `Copy` on the enum, and
+  `==` without `PartialEq`. Both work in `q!` today.
+- A field-level rename for stored column and document names.
 - `len()` and `chars().count()` in `q!`.
 
 ## 4. Collections and networked providers
@@ -68,7 +71,7 @@ Recorded so they are not mistaken for verified behavior.
   `$addFields`, are not measured against an index.
 - **MongoDB source order.** A window with no `order_by` sorts by `_id`. That is insertion order
   for `insert_ordered` and only approximately so for driver-generated `ObjectId`s.
-- **`serde` renames.** The document and MongoDB providers assume field names equal schema paths
-  and enums serialize as their variant names.
+- **Table name inference.** The plural rule is `s`, `es` after `s`/`x`/`ch`/`sh`, and `ies` for
+  a consonant followed by `y`. Irregular nouns need `#[linqr(table = "..")]`.
 - **Index use in SQLite.** The `CASE` rank used to order enums is not measured against an index.
 - **Unique combinations.** Sort normalization knows the single-column key only.
