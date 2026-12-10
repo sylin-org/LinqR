@@ -1,5 +1,0 @@
-error: q!: a function call on column values (pass the row itself to a predicate helper instead) is not supported in a query predicate
- --> tests/ui/opaque_function.rs:4:42
-  |
-4 |     let _ = Product::plan().query(q!(|p| discounted(p.price) >= 100));
-  |                                          ^^^^^^^^^^

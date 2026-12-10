@@ -1,0 +1,16 @@
+[package]
+name = "linqr-macros"
+description = "Derives and the q! macro for linqr. Use them through the linqr crate."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+quote = "1"
+proc-macro2 = "1"

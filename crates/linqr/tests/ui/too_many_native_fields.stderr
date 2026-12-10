@@ -1,0 +1,13 @@
+warning: unused import: `linqr_conformance::fixture::*`
+ --> tests/ui/too_many_native_fields.rs:2:5
+  |
+2 | use linqr_conformance::fixture::*;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+error[E0080]: evaluation panicked: `Flags` has too many native bool/enum fields: the concolic tracer enumerates every combination and is capped at 64. Mark cold ones #[linq(val)].
+ --> tests/ui/too_many_native_fields.rs:3:10
+  |
+3 | #[derive(Queryable, Clone)]
+  |          ^^^^^^^^^ evaluation of `_` failed here

@@ -1,51 +1,76 @@
-# AGENTS.md — LinqR
+# AGENTS.md
 
-## Current mandate: initial feasibility
+Rules for contributors and coding agents. Read [README.md](README.md) and
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) first; the reasons behind these rules are in
+[docs/adr/](docs/adr/).
 
-Read [README.md](README.md), [the feasibility charter](docs/initial-feasibility.md), and [the semantic-density design specification](docs/design/semantic-density.md) before starting. This is a research project, not a request to ship a predetermined implementation.
+## Invariants
 
-**The desired outcomes are requirements for investigation; the proposed mechanics are hypotheses.**
+1. **`linqr` stays dependency-light.** Its only dependency is `linqr-macros`. No storage engine,
+   no C library, no `serde`, no `serde_json`, no async runtime. Anything that needs one belongs in
+   a provider crate. Check: `cargo tree -p linqr -e normal`.
 
-Your job is to determine whether a standalone Rust-native LINQ can offer low cognitive load, familiar LINQ semantics, typed inspectable queries, deferred execution and interchangeable providers. A negative or conditional result is valuable. Do not treat the example APIs as approved or already implemented.
+2. **Frontend polymorphism lives on the closure's return type.** `.query`, `.order_by` and
+   `.select` are bounded as `F: Fn(&T::Proxy) -> R` with `R: IntoFilter<T>` (or `IntoOrder`,
+   `IntoSelect`). Do not move the trait onto the argument: an untyped `|p|` then loses its
+   parameter type and fails with `E0282`. Guard:
+   `crates/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs`.
 
-## Leading baseline and immediate priorities
+3. **`PhysicalTemplate` holds no runtime value.** It carries the schema, expression nodes,
+   parameter kinds, blocks and demand. Parameter values travel beside it as `&[Scalar]`. Artifact
+   caches are keyed on the template, so a value inside it would be retained and reused.
 
-Read [baseline architecture and verification mandate](docs/architecture/baseline-ideation.md). The December 9 v2 ideation kit is the leading candidate to investigate, not an exemption from adversarial feasibility testing. Read [VISION.md](VISION.md), the active [semantic contract](docs/architecture/semantic-contract.md), and the [v2 master index](research/baselines/2026-12-09-ideation-kit-v2/docs/INDEX.md). V1 is preserved for comparison; v2's original files are immutable research provenance. Active root instructions take precedence. Preserve its original snapshot when importing it; do not overwrite the canonical project documents with its unverified claims.
+4. **A mandatory scope stays sealed.** `Scoped*` handles keep `mandatory_scope` private and pass
+   it to `lower_to_physical`, which applies it ahead of stage 0. No public API returns, replaces
+   or combines it with user stages. A security predicate is never evaluated after a window and
+   never on the client.
 
-1. Reproduce the supplied standalone Rust spike with stable rustc; record compiler, commands and actual results.
-2. Prioritize correctness of multi-probe closure capture and destination-directed demand. Prove or reject the purity, active-field discovery, and cache-key assumptions. A shared Fn bound is not a purity guarantee.
-3. Verify real-provider equivalence, bound parameters, pagination/count/existence preservation, deterministic canonicalization and failure/refusal behavior before advancing.
-4. Compare the concolic candidate against explicit capture and native local closure pipelines. Preserve alternatives if the candidate fails or requires restrictions. Performance targets are hypotheses until measured.
+5. **Canonicalization allocates nothing.** `PlanArena` orders and deduplicates operands by
+   structural comparison of interned nodes. Do not introduce string keys or formatted
+   fingerprints on that path.
 
-## V2 verification priorities
+6. **Every operator and every provider is verified three ways.** A new expression node, stage or
+   provider needs: a conformance capability with a case that a sabotaged driver fails; coverage in
+   the multi-oracle property tests (`integration/tests/algebra.rs`); and agreement of both
+   frontends. A provider is certified with `linqr_conformance::certify` in its own tests.
 
-- Compile and run both baselines unchanged; record the actual output and any failing assertion. Put fixes and counterexamples in separate research spikes.
-- Treat the Determinism Canary as a best-effort rejection heuristic, never a proof of purity or a security boundary. Test the baseline-false masking case, arbitrary side effects, cached captured values, active field discovery and hard probe caps. Require an independently defensible capture subset or explicit expression construction for sound portable queries.
-- Implement the semantic contract independently of the capture frontend. Cross-check two-valued nullable predicates in nested boolean/scalar contexts, ordered vs unordered bags, limit preservation, overflow, float policy, collation and missing document fields. Resolve canonicalization-key discrepancies before signing or caching plans.
-- Strict pushdown is the remote default. Opt-in residual execution must enforce row, transfer-byte and time limits, cancellation, authorization, and logical operator order. The supplied spike models only the row budget. No security predicate may become a residual filter.
-- Evaluate existing portable IRs and query planners (including Substrait and DataFusion) before inventing a wire standard. Compare semantics, extensibility, licensing and no_std constraints. A narrower Rust query frontend remains worthwhile if a universal IR is better reused than built.
-- Preserve the three layers as independently testable propositions. If concolic capture fails, do not abandon the IR or destination-directed execution; use a sound explicit frontend. Do not freeze a public format, cryptographic permit scheme, provider ABI or crate topology during this phase.
+## Semantics that must not drift
 
-## Working agreement
+- Predicates are two-valued. `None != Some(x)` is true; a comparison with a null operand is false.
+- `.order_by(a).order_by(b)` is a stable sort by `b` of a stream ordered by `a`.
+- Stages apply in the order written. A filter after `take` or `skip` is not moved before it.
+- Enums order by declaration position, never by stored name.
+- `len()` is UTF-8 bytes; `chars().count()` is Unicode scalar values.
+- Integer arithmetic is checked in the reference evaluators and the document provider: overflow
+  and division by zero are errors. SQLite arithmetic is not yet verified at those limits (see the
+  roadmap); do not claim parity there.
+- A value an engine cannot represent is a `DataDomainError`, never a truncated or coerced value.
 
-- Research prior art and upstream semantics first. Pin source revisions and toolchain/dependency versions. Verify licenses before copying or adapting anything.
-- Challenge every proposed design, including macro-based capture, attribute rewriting, provider interfaces, implicit context and crate boundaries. Try alternatives, including ones not listed in the charter. Prefer a simpler sound Rust solution over syntactic imitation.
-- Work autonomously on reversible local experiments, tests and documentation. Do not ask the owner to choose between hypotheses before you have evidence. Parallelize independent investigations if your harness supports it.
-- Keep spikes isolated; do not prematurely establish a permanent public API, production workspace, mandatory async runtime, ORM dependency or driver strategy.
-- Make claims only at the level demonstrated. A compile pass is not runtime evidence; a mock is not a database; a passing SQLite test is not universal provider support. Record failures and unsupported cases.
-- Keep ordinary local closures distinct from inspectable provider predicates. Never claim arbitrary Rust closure introspection. Preserve typing, parameter safety, null/ordering/cardinality semantics, scope isolation and honest execution costs.
-- Do not silently materialize unbounded remote results, push pagination past an unresolved filter, or move security predicates into residual evaluation. Prefer explicit rejection and actionable diagnostics.
-- LinqR is independent of Koan. Koan is a valuable downstream ergonomic target, not a dependency or authority over the generic library.
-- Avoid publishing crates, incurring paid resources, changing licenses, making destructive changes or touching production services without explicit authorization. No release or compatibility claims during initial feasibility.
+## Working rules
 
-## Evidence and handoff
+- `linqr-conformance` uses only public `linqr` API. If the kit needs something private, the
+  driver contract is missing a piece: make it public deliberately, in `linqr::driver`.
+- Claims match evidence. A compile pass is not runtime evidence; an in-process engine is not a
+  database; a passing SQLite test is not support for another engine. Record unsupported cases.
+- Unadorned closures and `q!` stay interchangeable. A position one frontend gains, the other gains
+  in the same change, or the gap is documented in the README's frontend table.
+- Diagnostics are part of the API. A change to a trait bound or macro expansion that alters a
+  recorded `.stderr` is reviewed like any other behavior change.
+- Never assert that an arbitrary Rust closure can be inspected. Capture is defined for pure
+  closures over the proxy, and the replay check is a detector, not a proof of purity.
+- Documentation describes the code as it is. No history, no plans outside
+  [docs/ROADMAP.md](docs/ROADMAP.md).
 
-Start from the research questions and suggested experiments in the charter. Revise them if doing so improves the investigation. Each completed experiment should record the question, candidate design, source references, reproduction command, environment, expected and observed outcome, known limitations and next decision.
+## Before you finish
 
-Suggested paths: research/landscape.md, research/compatibility-matrix.md, research/feasibility.md, research/decisions/, and spikes/. These are suggestions, not a compulsory directory structure. Keep the findings navigable and avoid duplicating authority.
+```sh
+cargo test --workspace
+PROPTEST_CASES=20000 cargo test -p linqr-integration --test algebra proptest
+cargo build --workspace --all-targets      # zero warnings
+```
 
-Finish with a short decision report: go / conditional go / redesign / reuse / no-go, the evidence for it, the best competing option, remaining uncertainty, the most serious risk, and a bounded proposal for the next phase. Do not transition to production implementation merely because a spike succeeds.
+Keep `integration/tests/algebra.proptest-regressions` under version control and never edit it by
+hand. After an intentional diagnostic change, re-record with `TRYBUILD=overwrite` and read the
+diff.
 
-## First task
-
-Read the charter. Survey actual existing Rust implementations and the pinned .NET LINQ contract, then devise the smallest competing compile-tested experiments capable of falsifying the proposed ergonomic and provider abstractions. Capture the results before selecting the architecture.
+Do not publish crates, change licensing, or tag releases without the maintainer's instruction.

@@ -1,5 +1,0 @@
-error[E0080]: evaluation panicked: `Flags` has too many native bool/enum fields: the concolic tracer enumerates every combination and is capped at 64. Mark cold ones #[linq(val)].
- --> tests/ui/too_many_native_fields.rs:2:10
-  |
-2 | #[derive(Queryable, Clone)]
-  |          ^^^^^^^^^ evaluation of `_` failed here

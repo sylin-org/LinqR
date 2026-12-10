@@ -1,0 +1,19 @@
+error[E0277]: `Cap<'_, &str>` cannot be used as a query value of type `i64`
+ --> tests/ui/type_mismatch.rs:4:35
+  |
+4 |     let _ = Product::plan().query(q!(|p| p.price >= "cheap"));
+  |                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^ this side of the expression has the wrong type for the column it is combined with
+  |
+  = help: the trait `Operand<i64>` is not implemented for `Cap<'_, &str>`
+  = note: inside `q!`, a captured Rust value must have the same type as the column it meets
+help: the trait `Operand<i64>` is implemented for `Cap<'_, i64>`
+ --> src/explicit.rs
+  |
+  | impl Operand<i64> for Cap<'_, i64> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `linqr::explicit::ops::ge`
+ --> src/explicit.rs
+  |
+  |     pub fn ge<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { ord(a, CmpOp::Ge, l, r) }
+  |                                                                         ^^^^^^^^^^ required by this bound in `ge`
+  = note: this error originates in the macro `q` (in Nightly builds, run with -Z macro-backtrace for more info)

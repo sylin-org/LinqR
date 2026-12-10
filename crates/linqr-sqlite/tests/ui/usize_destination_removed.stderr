@@ -1,0 +1,24 @@
+error[E0277]: a query cannot be awaited into `usize`
+ --> tests/ui/usize_destination_removed.rs:5:46
+  |
+5 |     let n: usize = db.query(|p| p.available).await.unwrap();
+  |                                              ^^^^^ the trait `Collect<linqr_conformance::fixture::Product>` is not implemented for `usize`
+  |
+  = note: await into `Vec<_>`, `Option<_>` or `HashMap<_, _>`; for a row count or an existence check call `.count()` or `.exists()`
+help: the following other types implement trait `Collect<Out>`
+ --> $WORKSPACE/crates/linqr/src/query.rs
+  |
+  | impl<Out: FromRow> Collect<Out> for Vec<Out> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Vec<Out>` implements `Collect<Out>`
+...
+  | impl<Out: FromRow> Collect<Out> for Option<Out> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Option<Out>` implements `Collect<Out>`
+...
+  | impl<K: ColumnType + Eq + Hash, V: ColumnType> Collect<(K, V)> for HashMap<K, V> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `HashMap<K, V>` implements `Collect<(K, V)>`
+  = note: required for `Query<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::fixture::Product>, linqr_conformance::fixture::Product, usize>` to implement `IntoFuture`
+help: remove the `.await`
+  |
+5 -     let n: usize = db.query(|p| p.available).await.unwrap();
+5 +     let n: usize = db.query(|p| p.available).unwrap();
+  |

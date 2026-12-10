@@ -1,0 +1,23 @@
+[package]
+name = "linqr-integration"
+description = "Cross-provider tests, property tests and benchmarks for the linqr workspace."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+linqr.workspace = true
+linqr-sqlite.workspace = true
+linqr-jsondoc.workspace = true
+linqr-conformance.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+proptest.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+
+[[bench]]
+name = "frontends"
+harness = false

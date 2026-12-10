@@ -1,56 +1,62 @@
-# LinqR — The Universal Set-Intent Substrate
+# Vision
 
-> The cost of generating complexity has collapsed. The cost of understanding it has not.
+## Thesis
 
-**Long-term vision; immediate scope: initial feasibility.** Adapted from the [original v2 vision manifesto](research/baselines/2026-12-09-ideation-kit-v2/VISION.md), preserved unmodified in the research baseline.
+Most application code that touches data says the same few things: which rows, in what order, how
+many, and which fields. That intent is small. The code that carries it is not: query builders,
+driver calls, hand-written SQL, document filters and row mapping repeat it once per storage engine,
+each with its own rules for nulls, ordering and paging.
 
-## 1. Attention conservation in the agentic era
+LinqR makes the intent a value. A query is a typed, inspectable, immutable plan built from
+ordinary Rust, with one defined meaning. Engines are interchangeable consumers of that value.
 
-Cheap code generation does not make code cheap to read, verify, secure, diff or maintain. Boilerplate is recurring cognitive debt. Low-entropy mechanism tokens compete with domain invariants for attention, whether the reader is a person or an AI agent.
+## The role model is `serde`
 
-LinqR aims to reduce that tax by representing data intent in native Rust syntax and supplying disciplined abstractions for query composition, execution and interoperability. Rust's compiler is an ally: use it to enforce domain types and safe boundaries, not force developers to reason over incidental generic machinery. We will measure cognitive economy rather than assume that shorter source is easier to understand.
+`serde` separates what a type is from how a format encodes it. A domain crate derives two traits
+and never learns which formats exist; a format crate implements one contract and never learns
+which types exist.
 
-## 2. The ecosystem opportunity: an LLVM-like contract for data intent
+LinqR draws the same line for set queries:
 
-A query representation can be useful independently of its originating language or storage engine. The candidate PlanIR separates query frontends from provider execution, with a semantic contract, capability negotiation and explicit trust boundaries.
+- A domain crate depends on `linqr`, derives `Queryable`, and states its queries. It compiles as
+  pure Rust, with no database driver and no serialization framework behind it.
+- A provider crate (`linqr-sqlite`, `linqr-jsondoc`) implements the driver contract: compile a
+  value-free template into an artifact, bind parameters, execute.
+- A conformance crate holds the meaning. A provider is correct when it agrees with the reference
+  evaluator on every case, and the kit must be shown able to fail against it.
 
-```text
-   Rust closures       JSON / URL         MCP tools
-          \                 |                 /
-            +---------------+---------------+
-                            |
-                     Validated PlanIR
-                  Typed set-intent contract
-                            |
-           +----------------+----------------+
-           |                |                |
-      SQL engines     Document/KV      Arrow / memory
-```
+A polyglot application then states a query once and runs it where the data lives: over a slice in
+a test, a relational table in one service, a document collection in another.
 
-A shared IR could reduce the integration surface from M-by-N frontend/backend translations toward M+N adapters for the common supported algebra. It does not remove per-provider conformance, schema mapping, security or extension work. The LLVM comparison is a design analogy, not a claim that LinqR is the first query IR or will achieve equivalent adoption. Study and reuse existing standards and engines when justified.
+## Attention is the scarce resource
 
-## 3. Three independently valuable innovations
+Code is cheap to produce and expensive to read, review and secure. This matters more when agents
+write much of it. A query written as a Rust closure over a struct is short, type-checked, and
+carries no mechanism. A reviewer, human or model, reads the predicate and nothing else.
 
-| Layer | Candidate | Standalone value |
-| --- | --- | --- |
-| Semantic compression | Idiomatic closures/proxies, explicit fallback frontends | Domain signal, fewer incidental tokens, native collection interoperability |
-| Destination-directed demand | From/Into and IntoFuture; typed terminal demand | Request the information needed, not needless rows or object hydration |
-| Universal set-intent IR | Typed, inspectable, versioned logical plans and conformance profiles | Provider independence, policy validation, reuse, potential transport and analysis |
+The same property makes plans useful to tools. A plan can be compared, cached by shape, checked
+against a policy, restricted by a mandatory scope, or refused, before anything executes. An agent
+that composes plans cannot inject SQL, and cannot widen a row scope it was handed.
 
-None requires the others to succeed. Explicit capture can target the same IR if concolic tracing is unsuitable. Native local query bridges can be useful without remote providers. The IR should not depend on Rust closure internals.
+## Principles
 
-## 4. Engineering candor
+1. **Stateless.** A query reads a set and returns values. Nothing is tracked afterwards.
+2. **One meaning.** Null handling, ordering, windows, string length and enum order are defined
+   once and verified on every engine. Where an engine cannot honor the meaning, it refuses.
+3. **Values in, never text.** Captured values are bound parameters. A compiled artifact holds no
+   value, so a cached artifact cannot leak or reuse one.
+4. **Honest costs.** A filter after a window is a different query, not an optimization target.
+   Nothing is silently fetched and filtered on the client.
+5. **Evidence over assertion.** A capability exists when the conformance kit verifies it and a
+   sabotaged driver fails it.
 
-- Type-checking against a proxy helps validate field and operation types; arbitrary Rust host code can still type-check. A replay canary may reject some nondeterminism but cannot prove purity or translation soundness.
-- Aim for unchanged query intent across compatible sources; preserve ownership, failure and asynchronous effect boundaries. No universal zero-rewrite promise.
-- Strict remote pushdown is the default; explicitly authorized residual work must be bounded by rows, bytes and time and preserve operator order and security scope.
-- Conformance is defined relative to a versioned semantic contract and provider profile. Differential tests establish evidence, not absolute equivalence.
-- Canonical bytes, cryptographic permits, portable wire formats and no_std support are proposed capabilities, not shipped guarantees. Keep the IR contract independent of any particular capture algorithm or in-memory arena layout.
+## Non-goals
 
-## 5. Progression
-
-LINQ for Rust → native interoperability → hyper-terse, hyper-semantic syntax → destination-directed demand → universal set-intent representation → storage-provider ecosystem contract.
-
-**One query. Any compatible provider. Maximum domain signal, minimal scaffolding.**
-
-Read the [initial feasibility charter](docs/initial-feasibility.md), [semantic contract](docs/architecture/semantic-contract.md), and [agent mandate](AGENTS.md). The next decision depends on reproducible feasibility evidence.
+- An ORM: no identity map, change tracking, lazy loading, relationships as object graphs,
+  migrations or DDL.
+- A SQL builder: no engine-specific syntax in user code and no raw-text escape hatch in a plan.
+- A query optimizer or execution engine. Providers delegate to the engine they wrap.
+- Introspection of arbitrary Rust closures. Capture works for pure closures over the entity's
+  proxy; `q!` covers a defined expression grammar.
+- A wire format or permit scheme today. Both are possible extensions of a value-semantic plan
+  and are listed in the [roadmap](docs/ROADMAP.md), not promised.

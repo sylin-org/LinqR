@@ -1,4 +1,0 @@
-use linqr_foundation::prelude::*;
-fn main() {
-    let _ = Product::plan().query(|p| p.price);
-}

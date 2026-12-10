@@ -1,0 +1,15 @@
+[package]
+name = "linqr"
+description = "A stateless, provider-neutral semantic layer for set queries: typed plans, two capture frontends, in-memory execution and the driver contract."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+linqr-macros.workspace = true
+
+[dev-dependencies]
+linqr-conformance.workspace = true
+trybuild.workspace = true

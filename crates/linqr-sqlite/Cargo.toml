@@ -1,0 +1,18 @@
+[package]
+name = "linqr-sqlite"
+description = "SQLite provider for linqr (bundled rusqlite)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+linqr.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+linqr-conformance.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+trybuild.workspace = true
