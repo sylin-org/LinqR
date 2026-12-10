@@ -1,0 +1,598 @@
+//! Grouping over in-memory sources.
+//!
+//! `source.group_by(|t| key)` partitions the rows a query yields. A group is a value: its key and
+//! its members. What is built from it is decided by what is asked for:
+//!
+//! * a destination (`Groups<K, _>`, `HashMap<K, Vec<_>>`, `BTreeMap<K, Vec<_>>`,
+//!   `Vec<(K, Vec<_>)>`, or iteration) receives every group with its members;
+//! * `.select(|g| (g.key, g.count(), g.sum(|t| t.points)))` folds each group into one row. A
+//!   member list exists only when the projection asks for one with `g.rows()`.
+//!
+//! Groups appear in the order their key first appears in the stream; members keep the stream's
+//! order. `None` is a key like any other. A key is compared as the query engine compares values
+//! (an enum by declaration position), so a key type needs no `Eq`, `Hash` or `Ord` of its own
+//! unless the destination container requires it.
+//!
+//! Nothing runs until a result is asked for, and grouping then reads its whole input, like a
+//! sort. Grouping is implemented for in-memory sources only; a provider handle has no `group_by`.
+
+use crate::collections::{run, MemSource};
+use crate::entity::{ColumnType, FromRow, Queryable};
+use crate::ir::{eval_expr, EvalError, ExprId, OrderState, Plan, PlanArena, Scalar};
+use crate::query::{IntoSelect, LinqSource, Query};
+use std::borrow::Borrow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{BuildHasher, Hash};
+use std::marker::PhantomData;
+use std::ops::Deref;
+
+// ============================================================================
+// Keys
+// ============================================================================
+
+/// A group key: one column value, or a tuple of up to three.
+pub trait GroupKey: FromRow {
+    /// The key as the engine compares it.
+    fn key_scalars(&self, out: &mut Vec<Scalar>);
+}
+impl<C: ColumnType> GroupKey for C {
+    fn key_scalars(&self, out: &mut Vec<Scalar>) {
+        out.push(self.to_scalar());
+    }
+}
+macro_rules! tuple_group_key {
+    ($($t:ident . $i:tt),+) => {
+        impl<$($t: ColumnType),+> GroupKey for ($($t,)+) {
+            fn key_scalars(&self, out: &mut Vec<Scalar>) {
+                $(out.push(self.$i.to_scalar());)+
+            }
+        }
+    };
+}
+tuple_group_key!(A.0, B.1);
+tuple_group_key!(A.0, B.1, C.2);
+
+// ============================================================================
+// The grouped query
+// ============================================================================
+
+/// A query whose rows are partitioned by a key. Built by `group_by`; consumed by a destination,
+/// by iteration, or by `.select(..)`.
+pub struct Grouped<S: MemSource, K> {
+    source: S,
+    plan: Plan<S::Entity>,
+    key: Vec<ExprId>,
+    _key: PhantomData<fn() -> K>,
+}
+
+fn start<S, P, F>(source: S, mut plan: Plan<S::Entity>, f: F) -> Grouped<S, P::Out>
+where
+    S: MemSource,
+    P: IntoSelect<S::Entity>,
+    F: Fn(&<S::Entity as Queryable>::Proxy) -> P,
+{
+    let key = P::lower(&mut plan.arena, f);
+    Grouped { source, plan, key, _key: PhantomData }
+}
+
+/// `source.group_by(|t| key)` on any in-memory source. The key closure is a projection: an
+/// unadorned closure or `q!(|t| ..)`, returning one column expression or a tuple.
+pub trait GroupBy: MemSource {
+    fn group_by<P, F>(self, f: F) -> Grouped<Self, P::Out>
+    where
+        P: IntoSelect<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        start(self, Plan::new(), f)
+    }
+}
+impl<S: MemSource> GroupBy for S {}
+
+impl<S: MemSource> Query<S, S::Entity, ()> {
+    /// Groups the rows this query yields. Stages written before it run before the grouping.
+    pub fn group_by<P, F>(self, f: F) -> Grouped<S, P::Out>
+    where
+        P: IntoSelect<S::Entity>,
+        F: Fn(&<S::Entity as Queryable>::Proxy) -> P,
+    {
+        let (source, plan) = self.into_parts();
+        start(source, plan, f)
+    }
+}
+
+impl<S: MemSource, K> Grouped<S, K> {
+    /// Folds each group into one row. The closure receives the group and returns one slot or a
+    /// tuple of slots (tuples may nest): `g.key`, `g.count()`, `g.sum(..)`, `g.min(..)`,
+    /// `g.max(..)`, `g.rows()`. It runs once, when the query is built.
+    pub fn select<Sh, F>(self, f: F) -> Aggregated<S, Sh>
+    where
+        Sh: GroupShape<S::Entity, S::Item>,
+        F: FnOnce(&Group<S::Entity, K, S::Item>) -> Sh,
+    {
+        let Grouped { source, mut plan, key, .. } = self;
+        let group = Group { key: Key(PhantomData), arena: RefCell::new(std::mem::take(&mut plan.arena)), _marker: PhantomData };
+        let shape = f(&group);
+        plan.arena = group.arena.into_inner();
+        Aggregated { source, plan, key, shape }
+    }
+
+    fn with_members(self) -> Aggregated<S, (Key<K>, Rows<S::Item>)>
+    where
+        K: FromRow,
+    {
+        self.select(|g| (g.key, g.rows()))
+    }
+}
+
+/// A grouped query folded to one row per group.
+pub struct Aggregated<S: MemSource, Sh> {
+    source: S,
+    plan: Plan<S::Entity>,
+    key: Vec<ExprId>,
+    shape: Sh,
+}
+
+impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> Aggregated<S, Sh> {
+    fn run(self) -> Vec<Sh::Out> {
+        let Aggregated { source, plan, key, shape } = self;
+        let items = run(source, &plan);
+        let arena = plan.arena();
+        let mut index: HashMap<Vec<Scalar>, usize> = HashMap::new();
+        let mut groups: Vec<(Vec<Scalar>, Sh::Acc)> = Vec::new();
+        for item in items {
+            let row: &S::Entity = item.borrow();
+            let k: Vec<Scalar> = key.iter().map(|&e| value(arena, e, row)).collect();
+            let at = match index.get(&k) {
+                Some(&at) => at,
+                None => {
+                    index.insert(k.clone(), groups.len());
+                    groups.push((k, shape.init()));
+                    groups.len() - 1
+                }
+            };
+            let acc = &mut groups[at].1;
+            shape.observe(acc, arena, row);
+            shape.keep(acc, &mut Some(item));
+        }
+        groups.into_iter().map(|(k, acc)| shape.finish(acc, &k)).collect()
+    }
+}
+
+fn value<T: Queryable>(arena: &PlanArena, e: ExprId, row: &T) -> Scalar {
+    eval_expr(&arena.nodes, &arena.params, e, row).expect("in-memory query succeeded")
+}
+
+// ============================================================================
+// What a group projection is made of
+// ============================================================================
+
+/// The group a `.select(|g| ..)` closure receives.
+pub struct Group<T: Queryable, K, I> {
+    /// The group's key.
+    pub key: Key<K>,
+    arena: RefCell<PlanArena>,
+    _marker: PhantomData<fn() -> (T, I)>,
+}
+
+impl<T: Queryable, K, I> Group<T, K, I> {
+    fn lower<P: IntoSelect<T>, F: Fn(&T::Proxy) -> P>(&self, f: F) -> ExprId {
+        let ids = P::lower(&mut self.arena.borrow_mut(), f);
+        assert!(ids.len() == 1, "an aggregate takes one column expression");
+        ids[0]
+    }
+
+    /// How many rows the group has.
+    pub fn count(&self) -> Count {
+        Count
+    }
+
+    /// The sum of an integer expression over the group. Null values are skipped; a group with
+    /// nothing to add sums to zero. Overflow is an error.
+    pub fn sum<P, F>(&self, f: F) -> Sum<<P::Out as Measure>::Base>
+    where
+        P: IntoSelect<T>,
+        P::Out: Measure,
+        <P::Out as Measure>::Base: Summable,
+        F: Fn(&T::Proxy) -> P,
+    {
+        Sum { expr: self.lower(f), _value: PhantomData }
+    }
+
+    /// The smallest non-null value of an expression over the group, or `None` if there is none.
+    pub fn min<P, F>(&self, f: F) -> Extreme<<P::Out as Measure>::Base>
+    where
+        P: IntoSelect<T>,
+        P::Out: Measure,
+        F: Fn(&T::Proxy) -> P,
+    {
+        Extreme { expr: self.lower(f), largest: false, _value: PhantomData }
+    }
+
+    /// The largest non-null value of an expression over the group, or `None` if there is none.
+    pub fn max<P, F>(&self, f: F) -> Extreme<<P::Out as Measure>::Base>
+    where
+        P: IntoSelect<T>,
+        P::Out: Measure,
+        F: Fn(&T::Proxy) -> P,
+    {
+        Extreme { expr: self.lower(f), largest: true, _value: PhantomData }
+    }
+
+    /// The group's members, in the stream's order: `&T` from a borrowed source, `T` from an
+    /// owned one. May appear once in a projection.
+    pub fn rows(&self) -> Rows<I> {
+        Rows(PhantomData)
+    }
+}
+
+/// A value an aggregate can be taken over: a column type, or `Option` of one.
+pub trait Measure: ColumnType {
+    type Base: ColumnType;
+}
+macro_rules! measure {
+    ($($t:ty),+) => {$(
+        impl Measure for $t {
+            type Base = $t;
+        }
+    )+};
+}
+measure!(u64, i64, bool, String);
+impl<C: ColumnType> Measure for Option<C> {
+    type Base = C;
+}
+
+/// An integer type `sum` can total.
+pub trait Summable: ColumnType + Copy {
+    const ZERO: Self;
+    /// `None` on overflow.
+    fn add(self, value: &Scalar) -> Option<Self>;
+}
+impl Summable for i64 {
+    const ZERO: Self = 0;
+    fn add(self, value: &Scalar) -> Option<Self> {
+        match value {
+            Scalar::Null => Some(self),
+            Scalar::I64(v) => self.checked_add(*v),
+            Scalar::U64(v) => i64::try_from(*v).ok().and_then(|v| self.checked_add(v)),
+            other => panic!("expected an integer, got {:?}", other.kind()),
+        }
+    }
+}
+impl Summable for u64 {
+    const ZERO: Self = 0;
+    fn add(self, value: &Scalar) -> Option<Self> {
+        match value {
+            Scalar::Null => Some(self),
+            Scalar::U64(v) => self.checked_add(*v),
+            Scalar::I64(v) => u64::try_from(*v).ok().and_then(|v| self.checked_add(v)),
+            other => panic!("expected an integer, got {:?}", other.kind()),
+        }
+    }
+}
+
+/// One slot of a group projection, or a tuple of slots. `Acc` is the state kept per group while
+/// the rows are read; only `Rows` keeps the rows themselves.
+pub trait GroupShape<T: Queryable, I> {
+    type Acc;
+    type Out;
+    fn init(&self) -> Self::Acc;
+    /// Sees one member of the group.
+    fn observe(&self, acc: &mut Self::Acc, arena: &PlanArena, row: &T);
+    /// Offered the member itself after every slot has observed it.
+    fn keep(&self, _acc: &mut Self::Acc, _item: &mut Option<I>) {}
+    fn finish(&self, acc: Self::Acc, key: &[Scalar]) -> Self::Out;
+}
+
+/// `g.key`.
+pub struct Key<K>(PhantomData<fn() -> K>);
+impl<K> Clone for Key<K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<K> Copy for Key<K> {}
+impl<T: Queryable, I, K: FromRow> GroupShape<T, I> for Key<K> {
+    type Acc = ();
+    type Out = K;
+    fn init(&self) {}
+    fn observe(&self, _acc: &mut (), _arena: &PlanArena, _row: &T) {}
+    fn finish(&self, _acc: (), key: &[Scalar]) -> K {
+        K::from_row(&mut key.iter().cloned())
+    }
+}
+
+/// `g.count()`.
+pub struct Count;
+impl<T: Queryable, I> GroupShape<T, I> for Count {
+    type Acc = u64;
+    type Out = u64;
+    fn init(&self) -> u64 {
+        0
+    }
+    fn observe(&self, acc: &mut u64, _arena: &PlanArena, _row: &T) {
+        *acc += 1;
+    }
+    fn finish(&self, acc: u64, _key: &[Scalar]) -> u64 {
+        acc
+    }
+}
+
+/// `g.sum(..)`.
+pub struct Sum<V> {
+    expr: ExprId,
+    _value: PhantomData<fn() -> V>,
+}
+impl<T: Queryable, I, V: Summable> GroupShape<T, I> for Sum<V> {
+    type Acc = V;
+    type Out = V;
+    fn init(&self) -> V {
+        V::ZERO
+    }
+    fn observe(&self, acc: &mut V, arena: &PlanArena, row: &T) {
+        *acc = acc.add(&value(arena, self.expr, row)).ok_or(EvalError::ArithmeticOverflow).expect("in-memory query succeeded");
+    }
+    fn finish(&self, acc: V, _key: &[Scalar]) -> V {
+        acc
+    }
+}
+
+/// `g.min(..)` and `g.max(..)`.
+pub struct Extreme<V> {
+    expr: ExprId,
+    largest: bool,
+    _value: PhantomData<fn() -> V>,
+}
+impl<T: Queryable, I, V: ColumnType> GroupShape<T, I> for Extreme<V> {
+    type Acc = Option<Scalar>;
+    type Out = Option<V>;
+    fn init(&self) -> Option<Scalar> {
+        None
+    }
+    fn observe(&self, acc: &mut Option<Scalar>, arena: &PlanArena, row: &T) {
+        let v = value(arena, self.expr, row);
+        if v == Scalar::Null {
+            return;
+        }
+        let replace = match acc {
+            None => true,
+            Some(best) => {
+                if self.largest {
+                    v > *best
+                } else {
+                    v < *best
+                }
+            }
+        };
+        if replace {
+            *acc = Some(v);
+        }
+    }
+    fn finish(&self, acc: Option<Scalar>, _key: &[Scalar]) -> Option<V> {
+        acc.map(V::from_scalar)
+    }
+}
+
+/// `g.rows()`.
+pub struct Rows<I>(PhantomData<fn() -> I>);
+impl<T: Queryable, I> GroupShape<T, I> for Rows<I> {
+    type Acc = Vec<I>;
+    type Out = Vec<I>;
+    fn init(&self) -> Vec<I> {
+        Vec::new()
+    }
+    fn observe(&self, _acc: &mut Vec<I>, _arena: &PlanArena, _row: &T) {}
+    fn keep(&self, acc: &mut Vec<I>, item: &mut Option<I>) {
+        acc.push(item.take().expect("`g.rows()` may appear once in a group projection"));
+    }
+    fn finish(&self, acc: Vec<I>, _key: &[Scalar]) -> Vec<I> {
+        acc
+    }
+}
+
+macro_rules! tuple_group_shape {
+    ($($t:ident . $i:tt),+) => {
+        impl<T: Queryable, I, $($t: GroupShape<T, I>),+> GroupShape<T, I> for ($($t,)+) {
+            type Acc = ($($t::Acc,)+);
+            type Out = ($($t::Out,)+);
+            fn init(&self) -> Self::Acc {
+                ($(self.$i.init(),)+)
+            }
+            fn observe(&self, acc: &mut Self::Acc, arena: &PlanArena, row: &T) {
+                $(self.$i.observe(&mut acc.$i, arena, row);)+
+            }
+            fn keep(&self, acc: &mut Self::Acc, item: &mut Option<I>) {
+                $(self.$i.keep(&mut acc.$i, item);)+
+            }
+            fn finish(&self, acc: Self::Acc, key: &[Scalar]) -> Self::Out {
+                ($(self.$i.finish(acc.$i, key),)+)
+            }
+        }
+    };
+}
+tuple_group_shape!(A.0, B.1);
+tuple_group_shape!(A.0, B.1, C.2);
+tuple_group_shape!(A.0, B.1, C.2, D.3);
+tuple_group_shape!(A.0, B.1, C.2, D.3, E.4);
+tuple_group_shape!(A.0, B.1, C.2, D.3, E.4, F.5);
+
+// ============================================================================
+// Destinations
+// ============================================================================
+
+impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> IntoIterator for Aggregated<S, Sh> {
+    type Item = Sh::Out;
+    type IntoIter = std::vec::IntoIter<Sh::Out>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.run().into_iter()
+    }
+}
+
+impl<O, S: MemSource, Sh: GroupShape<S::Entity, S::Item, Out = O>> From<Aggregated<S, Sh>> for Vec<O> {
+    fn from(a: Aggregated<S, Sh>) -> Self {
+        a.run()
+    }
+}
+impl<O, S: MemSource, Sh: GroupShape<S::Entity, S::Item, Out = O>> From<Aggregated<S, Sh>> for VecDeque<O> {
+    fn from(a: Aggregated<S, Sh>) -> Self {
+        a.run().into()
+    }
+}
+impl<A: Eq + Hash, B, H: BuildHasher + Default, S: MemSource, Sh: GroupShape<S::Entity, S::Item, Out = (A, B)>>
+    From<Aggregated<S, Sh>> for HashMap<A, B, H>
+{
+    fn from(a: Aggregated<S, Sh>) -> Self {
+        a.run().into_iter().collect()
+    }
+}
+impl<A: Ord, B, S: MemSource, Sh: GroupShape<S::Entity, S::Item, Out = (A, B)>> From<Aggregated<S, Sh>> for BTreeMap<A, B> {
+    fn from(a: Aggregated<S, Sh>) -> Self {
+        a.run().into_iter().collect()
+    }
+}
+
+/// `for (key, members) in source.group_by(..)`.
+impl<S: MemSource, K: FromRow> IntoIterator for Grouped<S, K> {
+    type Item = (K, Vec<S::Item>);
+    type IntoIter = std::vec::IntoIter<(K, Vec<S::Item>)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.with_members().run().into_iter()
+    }
+}
+impl<I, K: FromRow, S: MemSource<Item = I>> From<Grouped<S, K>> for Vec<(K, Vec<I>)> {
+    fn from(g: Grouped<S, K>) -> Self {
+        g.with_members().run()
+    }
+}
+impl<I, K: FromRow + Eq + Hash, H: BuildHasher + Default, S: MemSource<Item = I>> From<Grouped<S, K>> for HashMap<K, Vec<I>, H> {
+    fn from(g: Grouped<S, K>) -> Self {
+        g.with_members().run().into_iter().collect()
+    }
+}
+impl<I, K: FromRow + Ord, S: MemSource<Item = I>> From<Grouped<S, K>> for BTreeMap<K, Vec<I>> {
+    fn from(g: Grouped<S, K>) -> Self {
+        g.with_members().run().into_iter().collect()
+    }
+}
+impl<I, K: GroupKey, S: MemSource<Item = I>> From<Grouped<S, K>> for Groups<K, I> {
+    fn from(g: Grouped<S, K>) -> Self {
+        let entries = g.with_members().run();
+        let index = entries.iter().enumerate().map(|(at, (k, _))| (scalars(k), at)).collect();
+        Groups { entries, index }
+    }
+}
+
+fn scalars<K: GroupKey>(key: &K) -> Vec<Scalar> {
+    let mut out = Vec::with_capacity(K::WIDTH);
+    key.key_scalars(&mut out);
+    out
+}
+
+// ============================================================================
+// `Groups`: the grouped result
+// ============================================================================
+
+/// The groups of a query, in order of first appearance, with lookup by key. Read-only: it hands
+/// out its keys and members and has no method that changes them.
+pub struct Groups<K, M> {
+    entries: Vec<(K, Vec<M>)>,
+    index: HashMap<Vec<Scalar>, usize>,
+}
+
+impl<K, M> Groups<K, M> {
+    /// How many groups there are.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The keys, in order of first appearance.
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    /// Every group, in order of first appearance.
+    pub fn iter(&self) -> GroupsIter<'_, K, M> {
+        GroupsIter(self.entries.iter())
+    }
+}
+
+impl<K: GroupKey, M> Groups<K, M> {
+    /// The members of the group with this key. A key that has no group has no members: the
+    /// result is empty, not an error.
+    pub fn get(&self, key: &K) -> Members<'_, M> {
+        Members(self.index.get(&scalars(key)).map_or(&[], |&at| &self.entries[at].1))
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.index.contains_key(&scalars(key))
+    }
+}
+
+pub struct GroupsIter<'g, K, M>(std::slice::Iter<'g, (K, Vec<M>)>);
+impl<'g, K, M> Iterator for GroupsIter<'g, K, M> {
+    type Item = (&'g K, Members<'g, M>);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(k, members)| (k, Members(members)))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+impl<K, M> ExactSizeIterator for GroupsIter<'_, K, M> {}
+
+impl<'g, K, M> IntoIterator for &'g Groups<K, M> {
+    type Item = (&'g K, Members<'g, M>);
+    type IntoIter = GroupsIter<'g, K, M>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl<K, M> IntoIterator for Groups<K, M> {
+    type Item = (K, Vec<M>);
+    type IntoIter = std::vec::IntoIter<(K, Vec<M>)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+/// The members of one group: a slice, in the stream's order. Members that are references are
+/// also a query source, so a group can be queried again: `groups.get(&k).query(|t| t.open)`.
+pub struct Members<'g, M>(&'g [M]);
+impl<M> Clone for Members<'_, M> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<M> Copy for Members<'_, M> {}
+impl<'g, M> Members<'g, M> {
+    pub fn as_slice(&self) -> &'g [M] {
+        self.0
+    }
+}
+impl<M> Deref for Members<'_, M> {
+    type Target = [M];
+    fn deref(&self) -> &[M] {
+        self.0
+    }
+}
+impl<'g, M> IntoIterator for Members<'g, M> {
+    type Item = &'g M;
+    type IntoIter = std::slice::Iter<'g, M>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+impl<'a, T: Queryable> LinqSource for Members<'_, &'a T> {
+    type Entity = T;
+}
+impl<'a, T: Queryable> MemSource for Members<'_, &'a T> {
+    type Item = &'a T;
+    const ORDER: OrderState = OrderState::TotalOrder;
+    fn into_items(self) -> Vec<&'a T> {
+        self.0.to_vec()
+    }
+}

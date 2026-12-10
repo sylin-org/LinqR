@@ -3,7 +3,7 @@
 ## Thesis
 
 Most application code that touches data says the same few things: which rows, in what order, how
-many, and which fields. That intent is small. The code that carries it is not: query builders,
+many, which fields, and how they group and combine. That intent is small. The code that carries it is not: query builders,
 driver calls, hand-written SQL, document filters and row mapping repeat it once per storage engine,
 each with its own rules for nulls, ordering and paging.
 
@@ -21,10 +21,22 @@ LinqR draws the same line for set queries:
 - A domain crate depends on `linqr`, derives `Queryable`, and states its queries. It compiles as
   pure Rust, with no database driver and no serialization framework behind it. That one derive
   is the whole declaration: a query library should not ask a type for scaffolding.
-- A provider crate (`linqr-sqlite`, `linqr-jsondoc`, `linqr-mongodb`) implements the driver contract: compile a
+- An adapter crate (`linqr-sqlite`, `linqr-mongodb`) implements the driver contract: compile a
   value-free template into an artifact, bind parameters, execute.
-- A conformance crate holds the meaning. A provider is correct when it agrees with the reference
+- A conformance crate holds the meaning. An adapter is correct when it agrees with the reference
   evaluator on every case, and the kit must be shown able to fail against it.
+
+## Core and adapters
+
+LinqR is the core: the entity declaration, the frontends, the plan, its meaning, execution over
+standard collections, the driver contract and the conformance kit. The core is complete on its
+own. A crate that never touches a database can use all of it.
+
+Adapters are a plus. They make the core useful against real engines, and they are how the core
+is tested against reality: every engine that disagrees with the reference evaluator either
+exposes a gap in the contract or confirms it. The adapters in this repository are written
+against the public contract only, so they are also the proof that someone else can write one.
+The measure of the project is the core and the contract, not the number of adapters.
 
 A polyglot application then states a query once and runs it where the data lives: over a slice in
 a test, a relational table in one service, a document collection in another.

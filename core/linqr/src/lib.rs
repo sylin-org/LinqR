@@ -17,6 +17,7 @@ pub mod capture;
 pub mod collections;
 pub mod entity;
 pub mod explicit;
+pub mod group;
 pub mod ir;
 pub mod query;
 
@@ -31,6 +32,7 @@ pub mod prelude {
     pub use crate::explicit::{Ex, Pred, Q};
     pub use crate::ir::{DataDomainError, DriverError, EvalError, OrderState, Plan, Scalar, SortDir, Unsupported};
     pub use crate::collections::{IntoSource, RetainQuery};
+    pub use crate::group::{GroupBy, Groups};
     pub use crate::query::{LinqSource, Query};
     pub use linqr_macros::{q, Projection, Queryable};
 }

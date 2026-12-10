@@ -114,7 +114,7 @@ macro_rules! owned_source {
 }
 owned_source!(Vec, VecDeque);
 
-fn run<S: MemSource>(source: S, plan: &Plan<S::Entity>) -> Vec<S::Item> {
+pub(crate) fn run<S: MemSource>(source: S, plan: &Plan<S::Entity>) -> Vec<S::Item> {
     eval_unfused_items(None, plan, source.into_items()).expect("in-memory query succeeded")
 }
 

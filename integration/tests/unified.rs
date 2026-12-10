@@ -176,7 +176,7 @@ async fn both_frontends_in_every_position_without_annotations() -> anyhow::Resul
     assert_eq!(ids(&rows), vec![2, 4]);
 
     // A `q!` value bound to a name first has no call to take its parameter type from, so the
-    // type is written once (crates/linqr/tests/ui/q_bound_to_let_needs_type.rs is the untyped version).
+    // type is written once (core/linqr/tests/ui/q_bound_to_let_needs_type.rs is the untyped version).
     let cheap = q!(|p: &ProductProxy| p.price < 300);
     assert_eq!(db.query(&cheap).count().await?, 2);
     assert_eq!(data.query(&cheap).query(|p| p.available).count(), 0);

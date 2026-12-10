@@ -55,7 +55,7 @@ decided once: enum order, string length, value ranges, nested data and row autho
   (`document_artifacts_are_value_free_and_cached_by_template` in
   `integration/tests/portability.rs`).
 - Commuted, De Morgan and mirrored forms of one predicate lower to equal templates
-  (`canonicalizes_commuted_and_demorgan_equivalent_closures` in `crates/linqr/tests/capture.rs`).
+  (`canonicalizes_commuted_and_demorgan_equivalent_closures` in `core/linqr/tests/capture.rs`).
 - Enum order: `enum_order_is_rust_declaration_order_on_every_engine`; conformance capabilities
   `EnumDeclarationOrderSort` and `EnumOrderedComparison`; `LexicalEnumSortDriver` fails exactly
   those two on both providers.
@@ -63,7 +63,7 @@ decided once: enum order, string length, value ranges, nested data and row autho
   (SQLite verifies by refusing, documents by executing).
 - Nested mapping: `nested_struct_is_flat_in_sqlite_and_nested_in_documents`; `NestedValuePath`.
 - Scoping: `sealed_row_scope_defeats_or_broadening_and_take_slot_leakage` in
-  `crates/linqr-sqlite/tests/provider.rs` shows that `.or(|_| true)` stays inside the tenant and
+  `adapters/linqr-sqlite/tests/provider.rs` shows that `.or(|_| true)` stays inside the tenant and
   that `take(2)` selects among the tenant's rows, not the table's.
 - Node types (kind, nullability, enum variant table) are carried on every node; see
   [ADR 0007](0007-typed-ir-native-collections-and-mongodb-lowering.md).

@@ -1,0 +1,19 @@
+error[E0599]: the method `group_by` exists for struct `Query<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::fixture::Product>, linqr_conformance::fixture::Product, _>`, but its trait bounds were not satisfied
+ --> tests/ui/group_by_is_in_memory_only.rs:5:39
+  |
+5 |     let _ = db.query(|p| p.available).group_by(|p| p.tenant_id);
+  |                                       ^^^^^^^^ method cannot be called due to unsatisfied trait bounds
+  |
+ ::: $WORKSPACE/core/linqr/src/query.rs
+  |
+  | pub struct Query<S: LinqSource, Out, Dest = ()> {
+  | ----------------------------------------------- doesn't satisfy `_: GroupBy` or `_: MemSource`
+  |
+  = note: the following trait bounds were not satisfied:
+          `&linqr_sqlite::AsyncSqliteDb<linqr_conformance::fixture::Product>: MemSource`
+          `Query<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::fixture::Product>, linqr_conformance::fixture::Product, _>: MemSource`
+          which is required by `Query<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::fixture::Product>, linqr_conformance::fixture::Product, _>: linqr::group::GroupBy`
+          `&Query<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::fixture::Product>, linqr_conformance::fixture::Product, _>: MemSource`
+          which is required by `&Query<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::fixture::Product>, linqr_conformance::fixture::Product, _>: linqr::group::GroupBy`
+          `&mut Query<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::fixture::Product>, linqr_conformance::fixture::Product, _>: MemSource`
+          which is required by `&mut Query<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::fixture::Product>, linqr_conformance::fixture::Product, _>: linqr::group::GroupBy`

@@ -62,18 +62,18 @@ strings are reinterpreted as paths, and integer operators change type.
 ## Consequences
 
 - Evidence, types: `every_expression_node_carries_its_type` in
-  `crates/linqr/tests/collections.rs`; `LexicalEnumSortDriver` now sabotages node types and is
+  `core/linqr/tests/collections.rs`; `LexicalEnumSortDriver` now sabotages node types and is
   still caught on all three providers.
 - Evidence, fast path: `the_sort_fast_path_does_not_change_what_a_branching_closure_means`.
   Capture of a three-key `order_by` closure: about 6 µs before, 1.05 to 1.4 µs after across
   six runs. A literal single run measured 1.4 µs before the per-run costs were removed, so
   the 0.8 µs once measured for one run is not reached; the remaining cost is one proxy build
   and call per static state (twelve for the fixture entity).
-- Evidence, collections: `crates/linqr/tests/collections.rs`. Borrowed outputs point into the
+- Evidence, collections: `core/linqr/tests/collections.rs`. Borrowed outputs point into the
   source; an owned source hands back the original heap buffers; no entity `Clone` impl is ever
   called (see [ADR 0008](0008-one-derive-entity-declaration.md)).
-- Evidence, MongoDB: `crates/linqr-mongodb/tests/compiler.rs` (12 offline tests) and
-  `crates/linqr-mongodb/tests/live.rs` against `mongod` 9.0.2: all 13 capabilities verified, all
+- Evidence, MongoDB: `adapters/linqr-mongodb/tests/compiler.rs` (12 offline tests) and
+  `adapters/linqr-mongodb/tests/live.rs` against `mongod` 9.0.2: all 13 capabilities verified, all
   five mutants caught, scope isolation, and one test that pins each raw server behaviour the
   laws depend on. Both property tests include the live server as an oracle.
 - Cost: `FromRow` and `ColumnType` are `'static`, which moving a row out of an owned source

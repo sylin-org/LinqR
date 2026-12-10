@@ -20,7 +20,7 @@
 //! parameter type when the expected type carries an `Fn*` bound it can read the signature from;
 //! it does not look through a user trait (`A: IntoFilter<T>` with one impl for closures and one
 //! for a `q!` value leaves `p` untyped and `p.available` fails with E0282; see
-//! `crates/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs`). Putting the polymorphism on the return
+//! `core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs`). Putting the polymorphism on the return
 //! type keeps the `Fn` bound, so `|p| p.available && p.price >= min` needs no annotation.
 
 use crate::capture::*;
@@ -504,7 +504,7 @@ impl<S: LinqSource, Out> Query<S, Out, ()> {
 // Destination inference covers containers only. A row count
 // and an existence check are different queries (`COUNT(*)`, `EXISTS`), not different containers for
 // the same rows, so they are spelled out: `let n: usize = q.await?` and `let b: bool = q.await?`
-// do not compile (see `crates/linqr-sqlite/tests/ui/usize_destination_removed.rs`).
+// do not compile (see `adapters/linqr-sqlite/tests/ui/usize_destination_removed.rs`).
 //
 // Defined on `Dest = ()` so the method call pins `Dest` and nothing is left to infer:
 // `let n = db.query(..).count().await?;` needs no annotation.

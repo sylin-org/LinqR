@@ -40,9 +40,9 @@ works. And an example-based suite covers only the pipelines someone thought of.
 ## Consequences and evidence
 
 - `RejectAllDriver` is not compliant and is missing the whole baseline
-  (`crates/linqr-conformance/tests/kit.rs`).
+  (`core/linqr-conformance/tests/kit.rs`).
 - Both providers are certified in their own test suites
-  (`crates/linqr-sqlite/tests/provider.rs`, `crates/linqr-jsondoc/tests/conformance.rs`) and
+  (`adapters/linqr-sqlite/tests/provider.rs`, `adapters/linqr-jsondoc/tests/conformance.rs`) and
   verify all 13 capabilities.
 - Every mutant is caught on both providers. The lexical-enum mutant fails exactly
   `EnumDeclarationOrderSort` and `EnumOrderedComparison`.

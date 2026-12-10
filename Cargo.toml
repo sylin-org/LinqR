@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/linqr",
-    "crates/linqr-macros",
-    "crates/linqr-conformance",
-    "crates/linqr-sqlite",
-    "crates/linqr-jsondoc",
-    "crates/linqr-mongodb",
+    "core/linqr",
+    "core/linqr-macros",
+    "core/linqr-conformance",
+    "adapters/linqr-sqlite",
+    "adapters/linqr-jsondoc",
+    "adapters/linqr-mongodb",
     "integration",
 ]
 
@@ -18,12 +18,12 @@ repository = "https://github.com/sylin-org/LinqR"
 publish = false
 
 [workspace.dependencies]
-linqr = { path = "crates/linqr", version = "0.1.0" }
-linqr-macros = { path = "crates/linqr-macros", version = "0.1.0" }
-linqr-conformance = { path = "crates/linqr-conformance", version = "0.1.0" }
-linqr-sqlite = { path = "crates/linqr-sqlite", version = "0.1.0" }
-linqr-jsondoc = { path = "crates/linqr-jsondoc", version = "0.1.0" }
-linqr-mongodb = { path = "crates/linqr-mongodb", version = "0.1.0" }
+linqr = { path = "core/linqr", version = "0.1.0" }
+linqr-macros = { path = "core/linqr-macros", version = "0.1.0" }
+linqr-conformance = { path = "core/linqr-conformance", version = "0.1.0" }
+linqr-sqlite = { path = "adapters/linqr-sqlite", version = "0.1.0" }
+linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "0.1.0" }
+linqr-mongodb = { path = "adapters/linqr-mongodb", version = "0.1.0" }
 mongodb = { version = "3.10.2", features = ["sync"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -16,15 +16,21 @@ template between them are plain values.
 
 ## Workspace
 
-| Path | Crate | Contents |
+Two tiers. Dependencies point from `adapters/` to `core/`, never the other way.
+
+| Path | Tier | Contents |
 | --- | --- | --- |
-| `crates/linqr-macros` | `linqr-macros` | `#[derive(Queryable)]` (structs and unit enums), `#[derive(Projection)]`, `q!` |
-| `crates/linqr` | `linqr` | entity contract, both capture frontends, `Plan`, `Query`, lowering, reference evaluators, in-memory execution, driver contract |
-| `crates/linqr-conformance` | `linqr-conformance` | capability cases, comparison by order state, mutant drivers, `certify`, fixture entities |
-| `crates/linqr-sqlite` | `linqr-sqlite` | `SqliteCompiler`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb` |
-| `crates/linqr-jsondoc` | `linqr-jsondoc` | `JsonDocCompiler`, pipeline interpreter, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb` |
-| `crates/linqr-mongodb` | `linqr-mongodb` | `MongoCompiler`, `MongoArtifact`, `MongoCollection`, `ScopedMongoCollection`, server discovery for the live suites |
-| `integration` | `linqr-integration` | cross-provider tests, property tests, benchmarks, the README doctest |
+| `core/linqr-macros` | core | `#[derive(Queryable)]` (structs and unit enums), `#[derive(Projection)]`, `q!` |
+| `core/linqr` | core | entity contract, both capture frontends, `Plan`, `Query`, lowering, reference evaluators, in-memory execution, driver contract |
+| `core/linqr-conformance` | core | capability cases, comparison by order state, mutant drivers, `certify`, fixture entities |
+| `adapters/linqr-sqlite` | adapter | `SqliteCompiler`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb` |
+| `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact`, `MongoCollection`, `ScopedMongoCollection`, server discovery for the live suites |
+| `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler`, pipeline interpreter, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb`; a reference engine for tests |
+| `integration` | both | cross-adapter tests, property tests, benchmarks, the README doctest |
+
+An adapter uses the public items of `linqr::driver` and nothing else. When an adapter needs
+something the contract lacks, the contract is extended deliberately, for every adapter; nothing
+is added to the core for one engine.
 
 `linqr` depends on `linqr-macros` and nothing else. Providers depend on `linqr` and their engine.
 `linqr-conformance` depends on `linqr` only (public API), and is a dev-dependency of
@@ -182,6 +188,30 @@ is requested. Borrowed destinations (`Vec<&T>` and the like) exist only for `Ite
 un-projected query, which is how the type system keeps a projection from being collected as
 references. `retain_query` evaluates the filter stages of a one-stage plan per element.
 
+### Grouping
+
+`linqr::group` implements `group_by` for in-memory sources. `Grouped<S, K>` holds the source, the
+plan of the stages written before it, and the key's expression nodes, lowered into the plan's
+arena by the same projection capture `.select` uses (so both frontends work and a key may be a
+tuple or computed).
+
+Execution runs the plan, then reads the surviving rows once. Each row's key is evaluated to
+scalars and looked up in a hash index; keys are therefore compared as the engine compares values
+and a key type needs no trait of its own. Groups are kept in order of first appearance.
+
+What is kept per group is decided by a `GroupShape`: `g.key`, `g.count()`, `g.sum(..)`,
+`g.min(..)`, `g.max(..)`, `g.rows()`, or a tuple of those. Each slot has an accumulator that
+observes every member; only `Rows` stores the member itself. A destination that wants members
+(`Groups`, a map of `Vec`s, iteration) is the projection `(g.key, g.rows())`. The closure given
+to `.select` on a grouped query is plain builder code that runs once; the aggregate expressions
+inside it are ordinary captured closures.
+
+`Groups<K, M>` is the read-only result: entries in order, an index from key scalars to entry,
+and `get` returning `Members`, a slice wrapper that is itself a source when the members are
+references.
+
+A grouped query is not a `Plan` stage and has no physical template; adapters cannot run one.
+
 ## 6. Drivers
 
 A provider implements two things.
@@ -233,7 +263,7 @@ the same way (`from_document`); projected rows are decoded value by value.
 
 `MongoCompiler` renders an aggregation pipeline as a tree of BSON values with parameter slots
 (`Tpl`); `MongoArtifact::bind` fills the slots. The rules, each pinned against a real server by
-`the_server_behaviours_the_lowering_is_built_around` in `crates/linqr-mongodb/tests/live.rs`:
+`the_server_behaviours_the_lowering_is_built_around` in `adapters/linqr-mongodb/tests/live.rs`:
 
 - **Predicates.** A comparison of a column with a parameter becomes a query operator
   (`{price: {$gte: p}}`), which compares within one BSON type and so is already two-valued.

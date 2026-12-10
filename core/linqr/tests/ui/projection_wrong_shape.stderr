@@ -7,7 +7,7 @@ error[E0277]: `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_confor
    = help: the trait `QueryableEnum` is not implemented for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_conformance::fixture::Tier)`
    = note: sort keys take up to three values and projections up to six; for more, use a `#[derive(Projection)]` struct
 help: the following other types implement trait `QueryableEnum`
-  --> $WORKSPACE/crates/linqr-conformance/src/fixture.rs
+  --> $WORKSPACE/core/linqr-conformance/src/fixture.rs
    |
    | #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
    |          ^^^^^^^^^ `linqr_conformance::fixture::Tier`
@@ -43,13 +43,13 @@ error[E0277]: the trait bound `Vec<(u64, u64, i64, i64, bool, bool, linqr_confor
    = help: the trait `From<Query<&Vec<linqr_conformance::fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_conformance::fixture::Tier), _>>` is not implemented for `Vec<(u64, u64, i64, i64, bool, bool, linqr_conformance::fixture::Tier)>`
    = help: the following other types implement trait `From<T>`:
              `Vec<&T>` implements `From<Query<S, T, Vec<&T>>>`
+             `Vec<(K, Vec<I>)>` implements `From<Grouped<S, K>>`
+             `Vec<O>` implements `From<Aggregated<S, Sh>>`
              `Vec<Out>` implements `From<Query<S, Out, Vec<Out>>>`
              `Vec<T, A>` implements `From<BinaryHeap<T, A>>`
              `Vec<T, A>` implements `From<Box<[T], A>>`
              `Vec<T, A>` implements `From<VecDeque<T, A>>`
              `Vec<T>` implements `From<&[T; N]>`
-             `Vec<T>` implements `From<&[T]>`
-             `Vec<T>` implements `From<&mut [T; N]>`
            and $N others
    = note: required for `Query<&Vec<linqr_conformance::fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_conformance::fixture::Tier), _>` to implement `Into<Vec<(u64, u64, i64, i64, bool, bool, linqr_conformance::fixture::Tier)>>`
 

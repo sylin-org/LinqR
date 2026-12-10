@@ -4,17 +4,31 @@ Rules for contributors and coding agents. Read [README.md](README.md) and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) first; the reasons behind these rules are in
 [docs/adr/](docs/adr/).
 
+## Two tiers
+
+`core/` is LinqR: `linqr`, `linqr-macros`, `linqr-conformance`. `adapters/` holds the engine
+adapters. Adapters are an addition to the project and the way the core is tested against real
+engines; the core is what the project is measured by.
+
+- Nothing in `core/` depends on anything in `adapters/`.
+- An adapter uses only the public driver contract (`linqr::driver`). If it needs more, extend the
+  contract for every adapter, deliberately; do not add an engine-specific item to the core.
+- A core change is justified by the core or by the contract, never by one adapter's convenience.
+- What an adapter teaches about the semantics becomes a conformance capability or a recorded
+  gap, so the next adapter inherits it.
+- `integration/` is the only place that spans both tiers.
+
 ## Invariants
 
 1. **`linqr` stays dependency-light.** Its only dependency is `linqr-macros`. No storage engine,
    no C library, no `serde`, no `serde_json`, no async runtime. Anything that needs one belongs in
-   a provider crate. Check: `cargo tree -p linqr -e normal`.
+   an adapter crate. Check: `cargo tree -p linqr -e normal`.
 
 2. **Frontend polymorphism lives on the closure's return type.** `.query`, `.order_by` and
    `.select` are bounded as `F: Fn(&T::Proxy) -> R` with `R: IntoFilter<T>` (or `IntoOrder`,
    `IntoSelect`). Do not move the trait onto the argument: an untyped `|p|` then loses its
    parameter type and fails with `E0282`. Guard:
-   `crates/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs`.
+   `core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs`.
 
 3. **`PhysicalTemplate` holds no runtime value.** It carries the schema, expression nodes,
    parameter kinds, blocks and demand. Parameter values travel beside it as `&[Scalar]`. Artifact

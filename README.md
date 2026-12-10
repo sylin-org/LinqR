@@ -4,8 +4,8 @@ Language-integrated set queries for Rust.
 
 LinqR is a stateless, provider-neutral semantic layer for set queries. You describe a filter, an
 ordering, a window and a projection over a plain Rust struct; LinqR turns that into a typed,
-inspectable plan and runs it with the same meaning over a standard Rust collection, a SQLite
-table, a collection of JSON documents or a MongoDB collection.
+inspectable plan and runs it over standard Rust collections. Adapters run the same plan, with
+the same meaning, on SQLite and MongoDB.
 
 It is not an ORM. LinqR owns no entity lifecycle, tracks no changes, loads nothing lazily and
 issues no DDL. It reads sets and returns values.
@@ -13,27 +13,39 @@ issues no DDL. It reads sets and returns values.
 Status: `0.1.0`, the executable semantic foundation. The API is unstable and the crates are not
 published; depend on them by path or git.
 
-## Crates
+## Core and adapters
+
+The repository has two tiers.
+
+**Core** (`core/`) is LinqR: declaring entities, both query frontends, plans, in-memory execution
+over standard collections, the driver contract, and the conformance kit that defines when a
+driver is correct. It is pure Rust with no storage engine behind it.
 
 | Crate | Use it in | Depends on |
 | --- | --- | --- |
-| `linqr` | every crate that declares or queries entities | `linqr-macros` only: pure Rust, no storage engine, no `serde` |
-| `linqr-sqlite` | persistence crates that talk to SQLite | `linqr`, `rusqlite` (bundled) |
-| `linqr-jsondoc` | persistence crates that hold JSON documents | `linqr`, `serde_json` |
-| `linqr-mongodb` | persistence crates that talk to MongoDB | `linqr`, `mongodb` (BSON through `mongodb::bson`) |
+| `linqr` | every crate that declares or queries entities | `linqr-macros` only |
 | `linqr-conformance` | a driver's `[dev-dependencies]` | `linqr` |
 | `linqr-macros` | nowhere directly; `linqr` re-exports it | `syn`, `quote`, `proc-macro2` |
 
+**Adapters** (`adapters/`) connect the core to an engine. They are an addition to the project,
+not the project: each is written against the public driver contract only, the same contract a
+third party would use, and each exists to exercise and refine the core as much as to be used.
+
+| Crate | Engine | Depends on | Standing |
+| --- | --- | --- | --- |
+| `linqr-sqlite` | SQLite | `linqr`, `rusqlite` (bundled) | certified; in-memory databases in the tests |
+| `linqr-mongodb` | MongoDB | `linqr`, `mongodb` (BSON through `mongodb::bson`) | certified against one standalone `mongod` 9.0.2 |
+| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr`, `serde_json` | certified; a second reference engine for tests, not a store to deploy |
+
 ```toml
-# A domain crate: entities, query specifications, in-memory execution. Pure Rust.
+# A domain crate: entities, query specifications, in-memory execution. Core only.
 [dependencies]
 linqr = "0.1"
 
-# A persistence crate adds the providers it needs.
+# A persistence crate adds the adapters it needs.
 [dependencies]
 linqr = "0.1"
 linqr-sqlite = "0.1"
-linqr-jsondoc = "0.1"
 linqr-mongodb = "0.1"
 
 # A driver crate certifies itself in its tests.
@@ -246,10 +258,70 @@ async fn main() -> Result<(), DriverError> {
 }
 ```
 
+### Grouping
+
+`group_by` partitions the rows of an in-memory query. A group is a key and its members; the
+destination, or a projection, decides what is built from it.
+
+```rust
+use linqr::prelude::*;
+use std::collections::BTreeMap;
+
+#[derive(Queryable)]
+enum Priority { Low, High }
+
+#[derive(Queryable)]
+struct Ticket { id: u64, tenant_id: u64, open: bool, points: i64, priority: Priority }
+
+fn ticket(id: u64, tenant_id: u64, open: bool, points: i64, priority: Priority) -> Ticket {
+    Ticket { id, tenant_id, open, points, priority }
+}
+
+let tickets = vec![
+    ticket(1, 42, true, 5, Priority::Low),
+    ticket(2, 42, true, 8, Priority::High),
+    ticket(3, 99, false, 1, Priority::Low),
+    ticket(4, 42, false, 3, Priority::High),
+];
+
+// Groups with their members. Groups come in order of first appearance, members in the
+// stream's order, and nothing is copied: the members are references into `tickets`.
+let by_tenant: Groups<u64, &Ticket> = tickets.group_by(|t| t.tenant_id).into();
+assert_eq!(by_tenant.keys().copied().collect::<Vec<_>>(), [42, 99]);
+for (tenant, members) in &by_tenant {
+    assert!(members.iter().all(|t| t.tenant_id == *tenant));
+}
+
+// A group is a slice, and a key with no group is an empty one.
+assert_eq!(by_tenant.get(&42).len(), 3);
+assert!(by_tenant.get(&7).is_empty());
+
+// A group is also a source: query it like any collection.
+let open: Vec<&Ticket> = by_tenant.get(&42).query(|t| t.open).order_by(|t| (t.points, SortDir::Desc)).into();
+assert_eq!(open.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 1]);
+
+// The key needs no `Eq`, `Hash` or `Ord`: here it is a bare enum.
+let by_priority: Groups<Priority, &Ticket> = tickets.group_by(q!(|t| t.priority)).into();
+assert_eq!(by_priority.get(&Priority::High).len(), 2);
+
+// A projection folds each group into one row. No member list is built unless `g.rows()` asks.
+let totals: BTreeMap<u64, (u64, i64)> = tickets
+    .query(|t| t.points > 1)
+    .group_by(|t| t.tenant_id)
+    .select(|g| (g.key, (g.count(), g.sum(|t| t.points))))
+    .into();
+assert_eq!(totals, BTreeMap::from([(42, (3, 16))]));
+```
+
+Aggregates are `count`, `sum`, `min` and `max`; each takes an expression in either frontend.
+`sum` skips nulls and is 0 when there is nothing to add; `min` and `max` are `None`. Standard
+containers work as destinations too: `HashMap<K, Vec<&T>>`, `BTreeMap<K, Vec<&T>>`,
+`Vec<(K, Vec<&T>)>`, or a `for` loop over the grouped query.
+
 ### MongoDB
 
 The same calls on a MongoDB collection. This block is compiled by the test run but not executed;
-`crates/linqr-mongodb/tests/live.rs` runs the provider against a server.
+`adapters/linqr-mongodb/tests/live.rs` runs the provider against a server.
 
 ```rust,no_run
 use linqr::prelude::*;
@@ -335,14 +407,15 @@ instead. The results below were produced with a local `mongod` 9.0.2.
 
 | What | Where | Result |
 | --- | --- | --- |
-| Capture, canonical form, replay drift trap, amplification ceilings | `crates/linqr/tests/capture.rs` | 5 pass |
-| Compile-fail probes with recorded diagnostics | `crates/linqr/tests/ui`, `crates/linqr-sqlite/tests/ui` | 11 + 1 probes |
-| Conformance kit self-check | `crates/linqr-conformance/tests/kit.rs` | 2 pass |
-| SQLite: scoping, cache isolation, domain guards, certification | `crates/linqr-sqlite/tests/provider.rs` | 5 pass |
-| Collections: sources, destinations, clone counts, plan reuse, node types, bare entities | `crates/linqr/tests/collections.rs` | 10 pass |
-| Documents: certification | `crates/linqr-jsondoc/tests/conformance.rs` | 1 pass |
-| MongoDB: emitted pipelines, value-free cache, bind-time guards | `crates/linqr-mongodb/tests/compiler.rs` | 12 pass, no server needed |
-| MongoDB: certification, scoping, raw server behaviours, arithmetic limits | `crates/linqr-mongodb/tests/live.rs` | 5 pass against `mongod` 9.0.2 |
+| Capture, canonical form, replay drift trap, amplification ceilings | `core/linqr/tests/capture.rs` | 5 pass |
+| Compile-fail probes with recorded diagnostics | `core/linqr/tests/ui`, `adapters/linqr-sqlite/tests/ui` | 11 + 1 probes |
+| Conformance kit self-check | `core/linqr-conformance/tests/kit.rs` | 2 pass |
+| SQLite: scoping, cache isolation, domain guards, certification | `adapters/linqr-sqlite/tests/provider.rs` | 5 pass |
+| Collections: sources, destinations, clone counts, plan reuse, node types, bare entities | `core/linqr/tests/collections.rs` | 10 pass |
+| Grouping: order, navigation, destinations, keys, aggregates, both frontends | `core/linqr/tests/grouping.rs` | 10 pass |
+| Documents: certification | `adapters/linqr-jsondoc/tests/conformance.rs` | 1 pass |
+| MongoDB: emitted pipelines, value-free cache, bind-time guards | `adapters/linqr-mongodb/tests/compiler.rs` | 12 pass, no server needed |
+| MongoDB: certification, scoping, raw server behaviours, arithmetic limits | `adapters/linqr-mongodb/tests/live.rs` | 5 pass against `mongod` 9.0.2 |
 | Cross-provider behavior, including entities with no derive but `Queryable` | `integration/tests` | 28 pass |
 | Property equivalence across engines, two entities | `integration/tests/algebra.rs` | 20,000 cases each pass |
 
@@ -400,6 +473,8 @@ query pays for capture, lowering and execution only.
 
 ## Limits
 
+- Grouping runs on in-memory sources only. Adapter handles have no `group_by`, a grouped
+  query is not part of `Plan`, and no stage can follow a group projection. There is no join.
 - Providers: standard collections, SQLite (in-memory databases in the tests), an in-process JSON
   document engine, and MongoDB (one standalone `mongod` 9.0.2 in the tests).
 - The MongoDB handles block the calling thread for each round trip, and the server does not
@@ -415,6 +490,6 @@ query pays for capture, lowering and execution only.
 
 - [VISION.md](VISION.md): why this exists and what it will not become.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the crates and the pipeline from closure to artifact.
-- [docs/ROADMAP.md](docs/ROADMAP.md): the next engineering items.
+- [docs/ROADMAP.md](docs/ROADMAP.md): the next engineering items, core and adapters separately.
 - [docs/adr/](docs/adr/): the decisions behind the design, each with its evidence.
 - [AGENTS.md](AGENTS.md): rules for contributors and coding agents.

@@ -498,6 +498,10 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
             fn duplicate(&self) -> Self { #root::entity::ColumnType::dup(self) }
         }
 
+        impl #root::group::Measure for #name {
+            type Base = Self;
+        }
+
         impl #root::entity::ColumnType for #name {
             const COL: #root::entity::ColType = #root::entity::ColType::Sym;
             const VARIANTS: ::core::option::Option<&'static [&'static str]> =

@@ -5,7 +5,7 @@ error[E0277]: the trait bound `String: OrdSem` is not satisfied
   |                                   ^^^^^^^^^^^^^^^^^^^^^ the trait `OrdSem` is not implemented for `String`
   |
 help: the following other types implement trait `OrdSem`
- --> $WORKSPACE/crates/linqr-conformance/src/fixture.rs
+ --> $WORKSPACE/core/linqr-conformance/src/fixture.rs
   |
   | #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
   |          ^^^^^^^^^ `Tier`

@@ -40,11 +40,11 @@ function signatures, so generated proxy names stay out of user code.
 
 - The alternative fails to compile. With the trait on the argument (`A: IntoFilter<T>`, one impl
   for closures and one for a macro value), `|p| p.available` is rejected with `E0282`:
-  `crates/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs` records the diagnostic.
+  `core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs` records the diagnostic.
 - A `q!` closure bound to a `let` without an entity has no expected type and is rejected:
-  `crates/linqr/tests/ui/q_bound_to_let_needs_type.rs`. The entity form is the remedy.
+  `core/linqr/tests/ui/q_bound_to_let_needs_type.rs`. The entity form is the remedy.
 - A filter returning something else gets a dedicated message
-  (`crates/linqr/tests/ui/filter_returns_non_bool.rs`).
+  (`core/linqr/tests/ui/filter_returns_non_bool.rs`).
 - Both frontends produce equal plans for the same body, checked on every generated pipeline of
   the property tests and in `integration/tests/frontends.rs`
   (`one_predicate_body_five_agreeing_evaluations`).
@@ -63,7 +63,7 @@ Trade-offs:
 - Closures accept any pure control flow; `q!` accepts `if`, `match` on unit enums and literals,
   `let` and helper calls. Each further form needs a rewrite rule.
 - A closure's cost grows with the entity's native `bool` / enum fields (capped at 64
-  combinations, enforced at compile time: `crates/linqr/tests/ui/too_many_native_fields.rs`).
+  combinations, enforced at compile time: `core/linqr/tests/ui/too_many_native_fields.rs`).
   `q!` cost does not.
 - Closures observe side effects many times and panic on a value that changes between runs
   (`traps_inline_nondeterministic_value_drift_across_replay`). That check is a detector, not a
@@ -71,5 +71,5 @@ Trade-offs:
   short-circuit would have skipped.
 - Blanket impls that make closures ergonomic cost diagnostic precision: a wrong projection slot in
   an unadorned closure is reported against `QueryableEnum`
-  (`crates/linqr/tests/ui/projection_wrong_shape.rs`); the `q!` error for the same mistake names
+  (`core/linqr/tests/ui/projection_wrong_shape.rs`); the `q!` error for the same mistake names
   the projection.

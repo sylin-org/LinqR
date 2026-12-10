@@ -38,7 +38,7 @@ count is `COUNT(*)` and an existence check is `EXISTS`, different queries with d
 ## Consequences and evidence
 
 - Awaiting into a scalar does not compile, and the diagnostic points to the remedy:
-  `crates/linqr-sqlite/tests/ui/usize_destination_removed.rs` ("a query cannot be awaited into
+  `adapters/linqr-sqlite/tests/ui/usize_destination_removed.rs` ("a query cannot be awaited into
   `usize`", with a note naming `.count()` and `.exists()`).
 - A windowed count counts the window, and a windowed existence check respects the offset, on both
   providers (`WindowedCount` and `WindowedExists` conformance capabilities; the offset-ignoring

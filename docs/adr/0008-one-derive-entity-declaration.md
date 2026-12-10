@@ -37,7 +37,7 @@ is unavoidable; the question was how small it can be.
 
 ## Consequences
 
-- Evidence: `an_entity_needs_no_trait_but_queryable` (`crates/linqr/tests/collections.rs`) and
+- Evidence: `an_entity_needs_no_trait_but_queryable` (`core/linqr/tests/collections.rs`) and
   `integration/tests/minimal.rs` declare entities with the one derive and run them in memory, on
   SQLite, on the document provider and on live MongoDB, with a nested struct, an enum and an
   `Option` read back from each engine.

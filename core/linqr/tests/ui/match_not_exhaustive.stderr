@@ -5,7 +5,7 @@ error[E0004]: non-exhaustive patterns: `linqr_conformance::fixture::Tier::Standa
   |                               ^^^^^ pattern `linqr_conformance::fixture::Tier::Standard` not covered
   |
 note: `linqr_conformance::fixture::Tier` defined here
- --> $WORKSPACE/crates/linqr-conformance/src/fixture.rs
+ --> $WORKSPACE/core/linqr-conformance/src/fixture.rs
   |
   | pub enum Tier {
   | ^^^^^^^^^^^^^

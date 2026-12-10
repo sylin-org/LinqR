@@ -1,65 +1,110 @@
 # Roadmap
 
-Engineering items for the next phase. Each one comes from a measurement or a workaround in the
-current code. Nothing here is implemented.
+Engineering items for the next phase, in two tracks. Each one comes from a measurement or a
+workaround in the current code. Nothing here is implemented.
 
-## 1. An asynchronous driver contract
+The core track is the project's progress. The adapter track is optional breadth, and a source of
+findings for the core.
 
-`DriverSource` is synchronous and the futures a provider handle returns are already complete.
-`linqr-mongodb` therefore uses the driver's blocking API on a helper thread, and awaiting a query
-blocks the calling thread for the round trip. Give the contract an asynchronous `fetch` so a
-networked provider can use its native async client.
+## Core
 
-Done when: `linqr-mongodb` awaits the server without blocking a runtime thread, and the SQLite
-and document providers are unchanged for callers.
+### 1. Column types
 
-## 2. Cheaper capture for unadorned predicates
+Entities hold `bool`, `u64`, `i64`, `String`, unit enums and `Option` of those. Floats, dates and
+times, UUIDs, bytes and decimals are missing, and each needs a defined meaning (ordering, null
+handling, equality of floats) verified by the conformance kit before an adapter maps it.
 
-A filter closure costs 6 to 30 µs to capture, against 0.3 to 2 µs for `q!`, because every static
-state builds a decision diagram. Sort keys and projections that do not branch already skip the
-diagram. A predicate cannot use the same test (its result is a `bool` on every run), but states
-that record identical comparison sequences could share one sub-diagram.
+Done when: each new type has a capability with a mutant that fails it.
+
+### 2. An asynchronous driver contract
+
+`DriverSource` is synchronous and the futures a handle returns are already complete. A networked
+adapter therefore blocks the calling thread for the round trip. Give the contract an
+asynchronous `fetch`.
+
+Done when: an adapter can await its engine without blocking a runtime thread, and existing
+handles are unchanged for callers.
+
+### 3. Grouping, aggregates and joins
+
+In scope ([ADR 0010](adr/0010-groups-as-values.md)). Grouping exists for in-memory sources.
+Remaining, in order:
+
+- Grouping as a `Plan` stage with a physical template, so a grouped plan is a detached value and
+  adapters can translate or refuse it through conformance capabilities.
+- Stages after a group projection: a filter on aggregate rows, ordering, windows.
+- Queries over a group's members inside a projection (`g.rows().order_by(..).take(3)`).
+- Whole-query aggregates as terminals (`.sum(..)`, `.min(..)`, `.max(..)`), and `avg` once a
+  float column type exists.
+- `distinct`.
+- `any` / `all` against another source, then `join`, `left_join` and a group join returning
+  `(A, Vec<B>)`, each with a mandatory scope applied to both sides before the join.
+
+### 4. Expressions
+
+- Text: `contains`, `ends_with`, case-insensitive comparison.
+- Ordered comparison on `Option` columns in the frontends. The template already defines it (a
+  null operand makes it false); only hand-built templates reach it today.
+- Quantifiers over nested collections: `.any(..)` and `.all(..)`.
+- `len()` and `chars().count()` in `q!`.
+
+### 5. Cheaper capture for unadorned predicates
+
+A filter closure costs 6 to 40 µs to capture, against 0.3 to 2.6 µs for `q!`, because every
+static state builds a decision diagram. Sort keys and projections that do not branch already skip
+the diagram. States that record identical comparison sequences could share one sub-diagram.
 
 Done when: the `filter` rows of the benchmark improve and the property tests pass.
 
-## 3. Schema and frontend polish
+### 6. Declaration and frontend polish
 
-- `const` static schema slices in place of the schema built on first use.
-- `Option<Nested>`: null-propagating paths for an optional nested struct.
-- Sort tuples wider than three keys.
-- Ordered comparison on `Option` columns in the frontends. The template and all providers already
-  define it (a null operand makes it false); only hand-built templates reach it today.
-- A sealed `#[diagnostic::on_unimplemented]` message for an invalid `.select()` slot in an
-  unadorned closure, which is reported today against `QueryableEnum`.
 - Enum proxy fields usable by value in an unadorned closure without `Copy` on the enum, and
   `==` without `PartialEq`. Both work in `q!` today.
 - A field-level rename for stored column and document names.
-- `len()` and `chars().count()` in `q!`.
+- `Option<Nested>`: null-propagating paths for an optional nested struct.
+- Sort tuples wider than three keys.
+- `const` static schema slices in place of the schema built on first use.
+- A sealed `#[diagnostic::on_unimplemented]` message for an invalid `.select()` slot in an
+  unadorned closure, which is reported today against `QueryableEnum`.
 
-## 4. Collections and networked providers
+### 7. Collections
 
-- Quantifiers over nested collections: `.any(..)` and `.all(..)`.
 - Owned sources for sets and maps, and `retain_query` for `BTreeSet` and the map types.
 - Lazy filtering for in-memory queries without a sort: stages run when the iterator is created.
-- A live Postgres provider (`tokio-postgres`), including `pgvector` operators.
 
-Each provider is certified with `linqr-conformance` and added to the property tests before it
-is listed in the README.
-
-## 5. Horizon
+### 8. Horizon
 
 - Wire codecs for plans.
 - Cryptographic query permits.
 
 Both depend on a stable plan format and are not scheduled.
 
+## Adapters
+
+- **PostgreSQL** (`tokio-postgres`), including `pgvector` operators. The first adapter that
+  needs the asynchronous contract (core item 2).
+- **MongoDB**: replica sets and sharded clusters, a native async client once the contract allows
+  it, and overflow detection inside predicates.
+- **SQLite**: on-disk databases, and arithmetic verified at the integer limits.
+
+An adapter is certified with `linqr-conformance` and added to the property tests before it is
+listed in the README.
+
 ## Known verification gaps
 
 Recorded so they are not mistaken for verified behavior.
 
-- **Arithmetic limits in SQL.** The reference evaluators and the document provider use checked
-  `i64` arithmetic. `linqr-sqlite` emits plain SQL operators; overflow and division by zero have
-  not been compared with the reference. Generated test values stay far from the limits.
+Core:
+
+- **Unique combinations.** Sort normalization knows the single-column key only.
+- **Table name inference.** The plural rule is `s`, `es` after `s`/`x`/`ch`/`sh`, and `ies` for
+  a consonant followed by `y`. Irregular nouns need `#[linqr(table = "..")]`.
+
+Adapters:
+
+- **Arithmetic limits in SQLite.** The reference evaluators and the document interpreter use
+  checked `i64` arithmetic. `linqr-sqlite` emits plain SQL operators; overflow and division by
+  zero have not been compared with the reference. Generated test values stay far from the limits.
 - **Arithmetic overflow in MongoDB.** The server continues in floating point when a 64-bit
   integer overflows. A projected overflow is refused when the row is decoded; one inside a
   predicate is not detected, where the reference reports an error. Division by zero is an error
@@ -71,7 +116,4 @@ Recorded so they are not mistaken for verified behavior.
   `$addFields`, are not measured against an index.
 - **MongoDB source order.** A window with no `order_by` sorts by `_id`. That is insertion order
   for `insert_ordered` and only approximately so for driver-generated `ObjectId`s.
-- **Table name inference.** The plural rule is `s`, `es` after `s`/`x`/`ch`/`sh`, and `ies` for
-  a consonant followed by `y`. Irregular nouns need `#[linqr(table = "..")]`.
-- **Index use in SQLite.** The `CASE` rank used to order enums is not measured against an index.
-- **Unique combinations.** Sort normalization knows the single-column key only.
+- **SQLite index use.** The `CASE` rank used to order enums is not measured against an index.
