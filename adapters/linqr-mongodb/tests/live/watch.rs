@@ -1,7 +1,6 @@
 use linqr::prelude::*;
 use linqr::watch::RunFacts;
 use linqr_mongodb::{live, to_document, AsyncMongoCollection};
-use linqr_storage::StorageError;
 use mongodb::bson::{doc, Bson, Document};
 use mongodb::event::{command::CommandEvent, EventHandler};
 use mongodb::options::ClientOptions;
@@ -33,7 +32,7 @@ fn require_send<F: Future + Send>(future: F) -> F {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn watched_queries_dispatch_real_cursor_batches() -> Result<(), StorageError> {
+async fn watched_queries_dispatch_real_cursor_batches() -> Result<(), Box<dyn std::error::Error>> {
     let Some(uri) = live::discover_uri() else {
         eprintln!(
             "SKIPPED: no MongoDB at {} and {} is not set",
@@ -185,6 +184,39 @@ async fn watched_queries_dispatch_real_cursor_batches() -> Result<(), StorageErr
                 &[]
             }
         );
+    }
+
+    for counted in [false, true] {
+        let source = if counted {
+            scope.clone().with_exact_output_total()
+        } else {
+            scope.clone()
+        };
+        let mut pages = source.apply(&plan).paging();
+        assert_eq!(
+            (pages.position(), pages.total(), pages.percent()),
+            (0, None, None)
+        );
+        assert_eq!(pages.pull(3).await?, Some(vec![(6, 30), (4, 26), (7, 52)]));
+        assert_eq!(
+            (pages.position(), pages.total(), pages.percent()),
+            (3, counted.then_some(4), counted.then_some(75))
+        );
+        assert_eq!(pages.pull(2).await?, Some(vec![(5, 48)]));
+        assert_eq!(pages.pull(2).await?, None);
+        assert_eq!(
+            (pages.position(), pages.total(), pages.percent()),
+            (4, counted.then_some(4), counted.then_some(100))
+        );
+        let events = std::mem::take(&mut *trace.lock().unwrap());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Aggregate { .. }))
+                .count(),
+            1
+        );
+        assert!(events.contains(&Event::GetMore));
     }
 
     raw.update_one(doc! { "id": 5i64 }, doc! { "$set": { "score": 12i64 } })

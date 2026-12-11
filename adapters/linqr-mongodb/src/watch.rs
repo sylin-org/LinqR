@@ -2,6 +2,7 @@ use super::{
     arr, compile_cached_mongo, d, decode_out, engine, lit, Cx, MongoArtifact, MongoCompiler,
     MongoEntity, MongoRefusal, Tpl,
 };
+use linqr::paging::{AsyncPager, AsyncRows, OpenRows, PagingSource};
 use linqr::query::IntoFilter;
 use linqr::watch::{Progress, RunFacts, WatchSource, Watcher};
 use linqr::{LinqSource, Plan};
@@ -133,12 +134,11 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
         }
     }
 
-    async fn run<Out: FromRow>(
+    async fn open<Out>(
         &self,
         scope: Option<&Plan<T>>,
         plan: &LogicalPlan<T>,
-        watcher: Watcher<'_, Out>,
-    ) -> Result<Progress, StorageError> {
+    ) -> Result<(RunFacts, MongoRows<T, Out>), StorageError> {
         let (tpl, params) = lower_to_physical(
             scope,
             plan,
@@ -162,28 +162,68 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
             Some(size) => facts.with_batch_size(size.get()),
             None => facts,
         };
-        let mut observer = if self.exact_output_total {
-            if !cursor.advance().await.map_err(engine)? {
-                return Ok(watcher.begin(with_batch(RunFacts::output(0))).finish());
-            }
-            let first = cursor.deserialize_current().map_err(engine)?;
-            let mut observer = watcher.begin(with_batch(RunFacts::output(output_total(&first)?)));
-            observer.emit(decode_out::<T, Out>(&artifact, payload(&first)?)?);
-            observer
-        } else {
-            watcher.begin(with_batch(RunFacts::unknown()))
-        };
-
-        while cursor.advance().await.map_err(engine)? {
-            let doc = cursor.deserialize_current().map_err(engine)?;
-            let row = if self.exact_output_total {
-                payload(&doc)?
+        let (facts, first, exhausted) = if self.exact_output_total {
+            if cursor.advance().await.map_err(engine)? {
+                let doc = cursor.deserialize_current().map_err(engine)?;
+                (RunFacts::output(output_total(&doc)?), Some(doc), false)
             } else {
-                &doc
-            };
-            observer.emit(decode_out::<T, Out>(&artifact, row)?);
+                (RunFacts::output(0), None, true)
+            }
+        } else {
+            (RunFacts::unknown(), None, false)
+        };
+        Ok((
+            with_batch(facts),
+            MongoRows {
+                cursor,
+                artifact,
+                first,
+                exhausted,
+                counted: self.exact_output_total,
+                row: PhantomData,
+            },
+        ))
+    }
+
+    async fn run<Out: FromRow>(
+        &self,
+        scope: Option<&Plan<T>>,
+        plan: &LogicalPlan<T>,
+        watcher: Watcher<'_, Out>,
+    ) -> Result<Progress, StorageError> {
+        let (facts, mut rows) = self.open(scope, plan).await?;
+        let mut observer = watcher.begin(facts);
+        while let Some(row) = rows.next().await? {
+            observer.emit(row);
         }
         Ok(observer.finish())
+    }
+}
+
+#[doc(hidden)]
+pub struct MongoRows<T, Out> {
+    cursor: mongodb::Cursor<Document>,
+    artifact: std::sync::Arc<MongoArtifact>,
+    first: Option<Document>,
+    exhausted: bool,
+    counted: bool,
+    row: PhantomData<fn() -> (T, Out)>,
+}
+
+impl<T: MongoEntity, Out: FromRow> AsyncRows for MongoRows<T, Out> {
+    type Row = Out;
+    type Error = StorageError;
+
+    async fn next(&mut self) -> Result<Option<Out>, StorageError> {
+        let doc = match self.first.take() {
+            Some(first) => first,
+            None if !self.exhausted && self.cursor.advance().await.map_err(engine)? => {
+                self.cursor.deserialize_current().map_err(engine)?
+            }
+            None => return Ok(None),
+        };
+        let row = if self.counted { payload(&doc)? } else { &doc };
+        decode_out::<T, Out>(&self.artifact, row).map(Some)
     }
 }
 
@@ -230,11 +270,33 @@ impl<T: MongoEntity> ScopedAsyncMongoCollection<T> {
 }
 
 type MongoWatch<'a> = Pin<Box<dyn Future<Output = Result<Progress, StorageError>> + Send + 'a>>;
+type MongoPager<'a, T, O> =
+    AsyncPager<OpenRows<'a, MongoRows<T, O>, StorageError>, MongoRows<T, O>>;
 
 macro_rules! mongo_watch_source {
     ($handle:ident, |$this:ident| $collection:expr, $scope:expr) => {
         impl<T: MongoEntity> LinqSource for &$handle<T> {
             type Entity = T;
+        }
+
+        impl<T: MongoEntity, Out: FromRow, M> PagingSource<Out, M> for &$handle<T> {
+            type Pager<'a>
+                = MongoPager<'a, T, Out>
+            where
+                Self: 'a,
+                M: 'a;
+
+            fn open_pager<'a>(self, plan: Plan<T, Out, M>) -> Self::Pager<'a>
+            where
+                Self: 'a,
+                Out: 'a,
+                M: 'a,
+            {
+                let $this = self;
+                AsyncPager::new(Box::pin(
+                    async move { $collection.open($scope, &plan).await },
+                ))
+            }
         }
 
         impl<T: MongoEntity, Out: FromRow, M> WatchSource<Out, M> for &$handle<T> {

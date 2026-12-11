@@ -45,6 +45,91 @@ fn seed() -> Vec<Post> {
     ]
 }
 
+#[test]
+fn whole_query_summary_scans_once_and_counts_nulls() {
+    use linqr::collections::MemSource;
+    use std::cell::Cell;
+
+    struct Visited<'a> {
+        posts: &'a [Post],
+        passes: &'a Cell<usize>,
+        visits: &'a Cell<usize>,
+    }
+    impl LinqSource for Visited<'_> { type Entity = Post; }
+    impl<'a> MemSource for Visited<'a> {
+        type Item = &'a Post;
+        const ORDER: OrderState = OrderState::TotalOrder;
+
+        fn try_visit_until(self, mut visit: impl FnMut(Self::Item) -> Result<bool, EvalError>) -> Result<(), EvalError> {
+            self.passes.set(self.passes.get() + 1);
+            for post in self.posts {
+                self.visits.set(self.visits.get() + 1);
+                if !visit(post)? { break; }
+            }
+            Ok(())
+        }
+
+        fn into_items(self) -> Vec<Self::Item> {
+            panic!("a summary without ordering does not need to materialize the input")
+        }
+    }
+
+    let posts = seed();
+    let passes = Cell::new(0);
+    let visits = Cell::new(0);
+    let source = Visited { posts: &posts, passes: &passes, visits: &visits };
+    let result = source.query(|p| p.words >= 100).skip(1).take(2)
+        .summarize(|g| (g.count(), g.sum(|p| p.score)));
+    assert_eq!(result, Ok((2, -2)));
+    assert_eq!(passes.get(), 1);
+    assert_eq!(visits.get(), posts.len());
+    assert_eq!(Vec::<Post>::new().summarize(|g| (g.count(), g.sum(|p| p.score))), Ok((0, 0)));
+    assert_eq!(posts.query(|p| p.id == 2).summarize(|g| (g.count(), g.sum(|p| p.score))), Ok((1, 0)));
+
+    assert_eq!(
+        posts.query(|p| p.pinned).select(|p| p.words).summarize(|g| (g.count(), g.sum(|p| *p + 1))),
+        Ok((2, 1442)),
+    );
+    let plan = Post::plan().query(|p| p.pinned).select(|p| p.words);
+    assert_eq!(posts.apply(&plan).summarize(|g| (g.count(), g.sum(|p| *p))), Ok((2, 1440)));
+    let mut changed = seed();
+    changed[2].words = -8;
+    assert_eq!(changed.apply(&plan).summarize(|g| (g.count(), g.sum(|p| *p))), Ok((2, 632)));
+}
+
+#[test]
+fn whole_query_summary_checks_every_ordered_prefix() {
+    let mut posts = seed();
+    let posts = &mut posts[..3];
+    for (post, score) in posts.iter_mut().zip([i64::MAX, 1, -1]) {
+        post.score = Some(score);
+    }
+    assert_eq!(
+        (&*posts).order_by(|p| p.id).summarize(|g| (g.count(), g.sum(q!(|p| p.score)))),
+        Err(EvalError::ArithmeticOverflow),
+    );
+    assert_eq!(
+        (&*posts).order_by(|p| (p.id, SortDir::Desc)).summarize(|g| (g.count(), g.sum(q!(|p| p.score)))),
+        Ok((3, i64::MAX)),
+    );
+}
+
+#[test]
+fn whole_query_arithmetic_binds_current_parameters_and_preserves_operand_order() {
+    let posts = seed();
+    let plan = Post::plan().query(|p| p.pinned);
+    let summary = |base| posts.apply(&plan)
+        .summarize(|g| (g.count(), g.sum(q!(|p| base - p.words))));
+    assert_eq!(summary(1_000i64), Ok((2, 560)));
+    assert_eq!(summary(25), Ok((2, -1_390)));
+    assert_eq!(summary(i64::MIN), Err(EvalError::ArithmeticOverflow));
+
+    let zero = 0i64;
+    let divide = |p: &ProxyOf<Post>| q!(Post => |p| p.words / zero)(p);
+    assert_eq!(posts.apply(&plan).sum(divide), Err(EvalError::DivisionByZero));
+    assert_eq!(posts.apply(&plan).take(0).sum(divide), Ok(0));
+}
+
 fn ids<'a>(rows: impl IntoIterator<Item = &'a &'a Post>) -> Vec<u64> {
     rows.into_iter().map(|p| p.id).collect()
 }

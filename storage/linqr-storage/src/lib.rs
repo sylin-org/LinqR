@@ -162,6 +162,7 @@ pub enum TerminalDemand {
     Rows(ProjectionShape),
     First(ProjectionShape),
     Sum { expr: ExprId, total: ValueKind },
+    Summary { expr: ExprId, total: ValueKind },
     Count,
     Exists,
 }
@@ -197,6 +198,7 @@ impl PhysicalTemplate {
                 ProjectionShape::Exprs(exprs) => exprs.iter().map(|e| self.ty(*e)).collect(),
             },
             TerminalDemand::Sum { total, .. } => vec![ValueType::of(*total, false)],
+            TerminalDemand::Summary { total, .. } => vec![ValueType::of(ValueKind::U64, false), ValueType::of(*total, false)],
             TerminalDemand::Count | TerminalDemand::Exists => Vec::new(),
         }
     }
@@ -310,6 +312,7 @@ pub fn lower_to_physical<T: Queryable>(
 
     let mapped_demand = match demand {
         TerminalDemand::Sum { expr, total } => TerminalDemand::Sum { expr: arena.import_expr(user_plan.arena(), expr), total },
+        TerminalDemand::Summary { expr, total } => TerminalDemand::Summary { expr: arena.import_expr(user_plan.arena(), expr), total },
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns) => {
             if user_plan.projections().is_empty() {
                 TerminalDemand::Rows(ProjectionShape::AllEntityColumns)
@@ -435,6 +438,26 @@ pub fn lower_to_physical<T: Queryable>(
     (template, params)
 }
 
+/// Counts up to `bound` rows after the scope and every user stage.
+pub fn lower_bounded_count<T: Queryable>(
+    scope: Option<&Plan<T>>,
+    plan: &LogicalPlan<T>,
+    bound: usize,
+) -> (PhysicalTemplate, Vec<Scalar>) {
+    let (mut template, params) = lower_to_physical(scope, plan, TerminalDemand::Count);
+    let last = template.blocks.last_mut().expect("lowering produces at least one block");
+    last.window = match (last.window, NonZeroUsize::new(bound)) {
+        (_, None) | (PhysicalWindow::Empty, _) => PhysicalWindow::Empty,
+        (PhysicalWindow::Unbounded, Some(bound)) => PhysicalWindow::Take(bound),
+        (PhysicalWindow::Take(take), Some(bound)) => PhysicalWindow::Take(take.min(bound)),
+        (PhysicalWindow::Offset { skip, take }, Some(bound)) => PhysicalWindow::Offset {
+            skip,
+            take: Some(take.map_or(bound, |take| take.min(bound))),
+        },
+    };
+    (template, params)
+}
+
 /// Oracle B: evaluates the fused `PhysicalTemplate` + `&[Scalar]` block by block.
 pub fn eval_fused_rows<T: Queryable>(
     template: &PhysicalTemplate,
@@ -470,6 +493,39 @@ pub fn eval_fused_rows<T: Queryable>(
     }
 
     Ok(rows)
+}
+
+/// Evaluates a summary over the population left by the fused blocks, in its resulting order.
+pub fn eval_fused_summary<T: Queryable>(
+    template: &PhysicalTemplate,
+    params: &[Scalar],
+    dataset: &[T],
+) -> Result<(u64, Scalar), StorageError> {
+    use linqr::group::SumTotal;
+
+    let TerminalDemand::Summary { expr, total } = template.demand else {
+        return Err(StorageError::unsupported("expected a summary demand"));
+    };
+    let input = template.ty(expr).kind;
+    if input != total && input != ValueKind::Null {
+        return Err(StorageError::unsupported("summary output type does not match its expression"));
+    }
+    fn checked<V: SumTotal>(values: impl Iterator<Item = Result<Scalar, EvalError>>) -> Result<Scalar, EvalError> {
+        let mut sum = V::ZERO;
+        for value in values {
+            sum = sum.add(&value?).ok_or(EvalError::ArithmeticOverflow)?;
+        }
+        Ok(sum.to_scalar())
+    }
+    let rows = eval_fused_rows(template, params, dataset)?;
+    let values = rows.iter().map(|row| eval_expr(&template.nodes, params, expr, row));
+    let sum = match total {
+        ValueKind::I64 => checked::<i64>(values),
+        ValueKind::U64 => checked::<u64>(values),
+        ValueKind::F64 => checked::<f64>(values),
+        _ => return Err(StorageError::unsupported("summary of a non-numeric expression")),
+    }?;
+    Ok((rows.len() as u64, sum))
 }
 
 // ============================================================================

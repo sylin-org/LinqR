@@ -84,6 +84,15 @@ count on the same cursor supplies the run total after adjusting for its final li
 Closing the receiver stops delivery and signals SQLite to
 interrupt any statement still running. [SQLite watch implementation](../adapters/linqr-sqlite/src/watch.rs)
 
+### Pulling from one execution
+
+An adapter with an asynchronous cursor can implement `PagingSource`. Construct an
+`AsyncPager` with an opening future returning the source's `RunFacts` and an `AsyncRows`
+reader. Reuse the opening and decoding paths for watched execution. Keep driver batches
+inside the cursor. The pager counts a page when it delivers it and drops the cursor
+when a pull fails or is interrupted. A total belongs to the entire selected result
+and is available only when opening establishes it. [SQLite reader](../adapters/linqr-sqlite/src/watch.rs) · [MongoDB reader](../adapters/linqr-mongodb/src/watch.rs)
+
 ## Mandatory certification baseline
 
 | Capability | A test that distinguishes the right result |

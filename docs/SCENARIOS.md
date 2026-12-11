@@ -121,3 +121,74 @@ count three results, so each delivered ID advances their percentage. An open fee
 as tickets arrive. Its percentage callback stays silent. Closing the feed completes the watch
 and returns the arrival and result counts. Use `take(n)` to finish after `n` matches while the
 sender is still open.
+
+## 8. Pull the next page when the caller asks
+
+```rust
+let mut pages = tickets.query(|t| t.open)
+    .order_by(|t| (t.points.desc(), t.id))
+    .take(3)
+    .select(|t| t.id)
+    .paging();
+
+assert_eq!(pages.pull(2)?, Some(vec![3, 4]));
+assert_eq!(pages.position(), 2);
+assert_eq!(pages.pull(2)?, Some(vec![2]));
+assert_eq!(pages.pull(2)?, None);
+```
+
+The filter leaves three tickets. The limit applies across the whole traversal. A SQLite or
+MongoDB pager uses the same query with `.await?` on each pull. Those adapters can supply an
+exact selected total through `.with_exact_output_total()`. A local filter can also leave
+the total unknown even when the input length is known.
+
+## 9. Count the backlog and its points in one result
+
+```rust
+let (count, points) = tickets.query(|t| t.open)
+    .summarize(|g| (g.count(), g.sum(|t| t.points)))?;
+assert_eq!((count, points), (3, 21));
+```
+
+Both values describe the same selected rows. An empty result yields `(0, 0)`.
+A checked overflow fails the summary. Vec uses one scan and MongoDB can answer with
+one ordered aggregation.
+
+## 10. Find paid orders waiting for their first item
+
+```rust
+let waiting = orders.query(|o| o.status == Status::Paid)
+    .without(items.on(|o, i| o.id == i.order_id))
+    .select(|o| o.id)
+    .to_vec();
+```
+
+`without` keeps each paid order that has no matching item. `with` keeps each paid order
+that has a match, including an order with several matching items exactly once per left
+occurrence. Vec and MongoDB both support this relationship filter. The MongoDB inputs
+share a database binding and accept the same key and input-stage restrictions as joined
+sums. [Joined-sum restrictions](../README.md#joined-sums-on-vec-and-mongodb)
+
+For repeated in-memory checks over the same right rows, keep a shared indexed view:
+
+```rust
+let indexed = items.indexed();
+let supplied = orders.with(indexed.on(|o, i| o.id == i.order_id)).count();
+let waiting = orders.without(indexed.on(|o, i| o.id == i.order_id)).count();
+```
+
+The first execution builds the key set on demand. The next execution reuses it and
+evaluates its left input again. Keep the borrowed right values fixed for the view's
+lifetime. To reuse a filtered or windowed right input, materialize that selection first
+and call `indexed()` on the result. Floating-point keys use the regular checked comparison.
+
+## 11. Give a calculation a name
+
+```rust
+let line_value = |i: &ProxyOf<OrderItem>| i.item_value * i.item_count;
+let values = items.select(&line_value).to_vec();
+let total = items.sum(&line_value)?;
+```
+
+The same closure selects each line value or feeds the checked sum. A named `q!` closure
+works in both positions as well. [Capture and rebinding tests](../integration/tests/named_scalar.rs)

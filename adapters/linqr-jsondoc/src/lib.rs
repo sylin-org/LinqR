@@ -159,7 +159,7 @@ impl PlanCompiler for JsonDocCompiler {
                 stages.push(DocStage::Project(es.iter().map(|x| Self::expr(tpl, *x)).collect()));
             }
             TerminalDemand::Rows(_) | TerminalDemand::First(_) => {} // the whole document
-            TerminalDemand::Sum { .. } => return Err(JsonDocRefusal::CheckedSum),
+            TerminalDemand::Sum { .. } | TerminalDemand::Summary { .. } => return Err(JsonDocRefusal::CheckedSum),
             TerminalDemand::Count => stages.push(DocStage::Count),
             TerminalDemand::Exists => stages.push(DocStage::Exists),
         }

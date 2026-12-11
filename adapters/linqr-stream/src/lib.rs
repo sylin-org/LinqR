@@ -24,7 +24,9 @@
 //! ```
 
 use futures_core::Stream;
-use linqr::streaming::StreamingSelection;
+use linqr::cardinality::{Cardinality, CardinalitySource};
+use linqr::ir::LogicalPlan;
+use linqr::streaming::{StreamingSelection, StreamingStages};
 use linqr::watch::{Progress, RunFacts, RunObserver, WatchSource, Watcher};
 use linqr::{EvalError, FromRow, LinqSource, Plan, Queryable};
 use std::fmt;
@@ -32,7 +34,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-/// A source that owns its stream for the lifetime of a watch.
+// Keep a permanently ready upstream from monopolizing the runtime.
+const ROWS_PER_POLL: usize = 64;
+
+/// A source that owns its stream for the lifetime of a run.
 pub struct Feed<S> {
     stream: S,
 }
@@ -151,8 +156,6 @@ where
                 .begin(RunFacts::stream())
         });
 
-        // A permanently ready upstream must still give the runtime a chance to run other tasks.
-        const ROWS_PER_POLL: usize = 64;
         for _ in 0..ROWS_PER_POLL {
             if selection.is_done() {
                 return this.resolve(None);
@@ -175,5 +178,93 @@ where
         }
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+impl<S: Stream> CardinalitySource for Feed<S>
+where
+    S::Item: Queryable,
+{
+    type Decision = FeedDecision<S>;
+
+    fn run_cardinality(self, plan: LogicalPlan<S::Item>, question: Cardinality) -> Self::Decision {
+        FeedDecision {
+            stream: Some(Box::pin(self.stream)),
+            stages: (question.bound() != 0)
+                .then(|| StreamingStages::new(plan))
+                .flatten(),
+            question,
+            selected: 0,
+        }
+    }
+}
+
+/// Future that polls a feed until the cardinality question has an answer.
+pub struct FeedDecision<S: Stream>
+where
+    S::Item: Queryable,
+{
+    stream: Option<Pin<Box<S>>>,
+    stages: Option<StreamingStages<S::Item>>,
+    question: Cardinality,
+    selected: usize,
+}
+
+impl<S: Stream> FeedDecision<S>
+where
+    S::Item: Queryable,
+{
+    fn poll_decision(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, FeedError>> {
+        let stream = self
+            .stream
+            .as_mut()
+            .expect("feed was polled after completion");
+        if let Some(answer) = self.question.decisive(self.selected) {
+            return Poll::Ready(Ok(answer));
+        }
+        let Some(stages) = self.stages.as_mut() else {
+            return Poll::Ready(Err(FeedError::UnsupportedSort));
+        };
+        for _ in 0..ROWS_PER_POLL {
+            if stages.is_done() {
+                break;
+            }
+            let row = match stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(row)) => row,
+                Poll::Ready(None) => return Poll::Ready(Ok(self.question.finish(self.selected))),
+                Poll::Pending => return Poll::Pending,
+            };
+            match stages.accept(&row) {
+                Ok(true) => {
+                    self.selected += 1;
+                    if let Some(answer) = self.question.decisive(self.selected) {
+                        return Poll::Ready(Ok(answer));
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => return Poll::Ready(Err(FeedError::Evaluation(error))),
+            }
+        }
+        if stages.is_done() {
+            return Poll::Ready(Ok(self.question.finish(self.selected)));
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+impl<S: Stream> Future for FeedDecision<S>
+where
+    S::Item: Queryable,
+{
+    type Output = Result<bool, FeedError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let result = this.poll_decision(cx);
+        if result.is_ready() {
+            this.stream = None;
+        }
+        result
     }
 }

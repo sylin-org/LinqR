@@ -284,7 +284,7 @@ impl SqliteCompiler {
                 }
                 Self::render_block_subquery(tpl, last_block, &current_from, &current_alias, &select_cols, &mut binds)?
             }
-            TerminalDemand::Sum { .. } => return Err(SqliteRefusal::CheckedSum),
+            TerminalDemand::Sum { .. } | TerminalDemand::Summary { .. } => return Err(SqliteRefusal::CheckedSum),
             TerminalDemand::Count => {
                 // `Count` respects `Skip` / `Take` windows by counting the windowed subquery.
                 if last_block.window == PhysicalWindow::Unbounded && total_blocks == 1 {
@@ -674,6 +674,27 @@ fn run_scalar<T: Queryable>(
     store.exec_artifact_scalar_u64(&art, &params)
 }
 
+fn run_cardinality<T: Queryable>(
+    store: &SqliteStore<T>,
+    scope: Option<&Plan<T>>,
+    plan: &LogicalPlan<T>,
+    question: linqr::cardinality::Cardinality,
+) -> Result<bool, StorageError> {
+    let bound = question.bound();
+    if let Some(answer) = question.decisive(0) {
+        return Ok(answer);
+    }
+    // SQLite's LIMIT takes a signed 64-bit integer.
+    let (template, params) = if i64::try_from(bound).is_ok() {
+        lower_bounded_count(scope, plan, bound)
+    } else {
+        lower_to_physical(scope, plan, TerminalDemand::Count)
+    };
+    let (artifact, _) = compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
+    let selected = store.exec_artifact_scalar_u64(&artifact, &params)?;
+    Ok(question.finish(usize::try_from(selected).unwrap_or(usize::MAX)))
+}
+
 macro_rules! sqlite_source {
     ($handle:ident, |$this:ident| $scope:expr) => {
         // Implemented for `&handle`, so `db.query(..)` borrows the handle instead of consuming it.
@@ -693,6 +714,18 @@ macro_rules! sqlite_source {
             fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
                 let $this = *self;
                 run_scalar(&$this.store, $scope, plan, TerminalDemand::Exists).map(|n| n != 0)
+            }
+        }
+        impl<T: Queryable> linqr::cardinality::CardinalitySource for &$handle<T> {
+            type Decision = Ready<Result<bool, StorageError>>;
+
+            fn run_cardinality(
+                self,
+                plan: LogicalPlan<T>,
+                question: linqr::cardinality::Cardinality,
+            ) -> Self::Decision {
+                let $this = self;
+                ready(run_cardinality(&$this.store, $scope, &plan, question))
             }
         }
         impl<T: Queryable> Terminals for &$handle<T> {

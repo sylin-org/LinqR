@@ -128,16 +128,21 @@ pub(crate) fn prepare<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
 ) -> Result<(Input<S>, Selection<'_, S::Entity>), EvalError> {
-    prepare_with(source, plan, |scan, input| scan.collect(input))
+    prepare_with(source, plan, true, |scan, input| scan.collect(input))
 }
 
 fn prepare_with<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
+    allow_inline: bool,
     mut collect: impl FnMut(&mut Selection<'_, S::Entity>, Input<S>) -> Result<Vec<S::Item>, EvalError>,
 ) -> Result<(Input<S>, Selection<'_, S::Entity>), EvalError> {
     let mut input = Input::Source(source);
-    if let Some(scan) = single_filter(plan) { return Ok((input, scan)); }
+    if allow_inline {
+        if let Some(scan) = single_filter(plan) {
+            return Ok((input, scan));
+        }
+    }
     let recipe = plan.recipe();
     let arena = plan.arena();
     for (segment, sort_at) in &recipe.sorted {
@@ -161,7 +166,7 @@ pub(super) fn observe<S: MemSource>(
     plan: &LogicalPlan<S::Entity>,
     mut event: impl FnMut(ScanEvent<S::Item>) -> Result<(), EvalError>,
 ) -> Result<(), EvalError> {
-    let (input, mut scan) = prepare_with(source, plan, |scan, input| match input {
+    let (input, mut scan) = prepare_with(source, plan, true, |scan, input| match input {
         Input::Source(source) => {
             let mut buffer = Vec::new();
             scan.visit_items::<true, S>(source, |step| match step {
@@ -176,6 +181,63 @@ pub(super) fn observe<S: MemSource>(
         Input::Source(source) => scan.visit_items::<true, S>(source, event),
         Input::Buffered(_) => scan.visit_items::<false, _>(input, event),
     }
+}
+
+/// Retains the mutable scan state between pulls. Each call borrows its immutable recipe
+/// from the plan, so a pager can own the plan and resume without self-references.
+pub(super) struct ScanPosition {
+    windows: Vec<usize>,
+    stop_before: usize,
+    error: Option<EvalError>,
+    done: bool,
+}
+
+impl ScanPosition {
+    fn from_scan<T>(scan: Selection<'_, T>) -> Self {
+        Self {
+            windows: scan.windows,
+            stop_before: scan.stop_before,
+            error: scan.error,
+            done: scan.done,
+        }
+    }
+
+    pub(super) fn next_block<T: Queryable, I: super::MemItem<T>>(
+        &mut self,
+        plan: &LogicalPlan<T>,
+        input: &mut dyn Iterator<Item = I>,
+        block: &mut Vec<I>,
+    ) -> Result<Option<u64>, EvalError> {
+        if self.done {
+            return self.error.take().map_or(Ok(None), Err);
+        }
+        block.extend(input.take(WIDTH));
+        if block.is_empty() {
+            self.done = true;
+            return self.error.take().map_or(Ok(None), Err);
+        }
+        let segment = &plan.recipe().last;
+        let mut scan = Selection {
+            arena: Some(plan.arena()),
+            stages: Stages::Borrowed(&segment.stages),
+            windows: std::mem::take(&mut self.windows),
+            first_checked: segment.first_checked,
+            stop_before: self.stop_before,
+            error: self.error.take(),
+            done: self.done,
+        };
+        let mask = borrowed(block, |rows| scan.mask(rows));
+        *self = Self::from_scan(scan);
+        Ok(Some(mask))
+    }
+}
+
+pub(super) fn prepare_paging<S: MemSource>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+) -> Result<(Input<S>, ScanPosition), EvalError> {
+    let (input, scan) = prepare_with(source, plan, false, |scan, input| scan.collect(input))?;
+    Ok((input, ScanPosition::from_scan(scan)))
 }
 
 // `retain_query` builds a filter-only plan. It can reuse the same bound predicates.

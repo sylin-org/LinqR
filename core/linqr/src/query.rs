@@ -24,6 +24,7 @@
 //! type keeps the `Fn` bound, so `|p| p.available && p.price >= min` needs no annotation.
 
 use crate::capture::*;
+use crate::cardinality::{Cardinality, CardinalitySource};
 use crate::explicit::{run_explicit, Ex, ExShape, ExSortKeys, Q};
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -673,6 +674,24 @@ impl<S: Terminals, Out, M> Query<S, Out, (), M> {
     /// Whether the pipeline yields at least one row.
     pub fn exists(self) -> S::Exists {
         self.source.run_exists(self.plan.logical)
+    }
+}
+
+// ============================================================================
+// Bounded cardinality decisions
+// ============================================================================
+
+impl<S: CardinalitySource, Out, M> Query<S, Out, (), M> {
+    /// Whether at least `n` rows qualify after the query's stages.
+    /// A zero threshold succeeds without reading the source.
+    pub fn at_least(self, n: usize) -> S::Decision {
+        self.source.run_cardinality(self.plan.logical, Cardinality::AtLeast(n))
+    }
+
+    /// Whether exactly one row qualifies after the query's stages.
+    /// Equal projected values still count as separate rows.
+    pub fn is_unique(self) -> S::Decision {
+        self.source.run_cardinality(self.plan.logical, Cardinality::ExactlyOne)
     }
 }
 

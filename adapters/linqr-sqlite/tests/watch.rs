@@ -108,3 +108,25 @@ async fn dropping_a_watch_leaves_the_store_available() -> anyhow::Result<()> {
     assert_eq!(progress.yielded, 2);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn scoped_pager_opens_one_selected_result_and_releases_it_on_drop() -> anyhow::Result<()> {
+    let db = tickets(100)?;
+    let source = db.scoped(|t| t.open).with_exact_output_total();
+    let plan = Ticket::plan()
+        .order_by(|t| t.id)
+        .skip(1)
+        .take(40)
+        .select(|t| t.id);
+    let mut pages = source.apply(&plan).paging();
+    assert_eq!(pages.pull(1).await?, Some(vec![4]));
+    assert_eq!(
+        (pages.position(), pages.total(), pages.percent()),
+        (1, Some(40), Some(2))
+    );
+    drop(pages);
+
+    let mut another = source.apply(&plan).paging();
+    assert_eq!(another.pull(2).await?, Some(vec![4, 6]));
+    Ok(())
+}

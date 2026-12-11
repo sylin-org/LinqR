@@ -29,6 +29,7 @@ pub enum CapabilityTag {
     MultiBlockStageBarrier,
     WindowedCount,
     WindowedExists,
+    BoundedCount,
     Utf8ByteLen,
     UnicodeCharCount,
     NulInText,
@@ -60,6 +61,7 @@ pub enum CapabilityTag {
     /// UUIDs have equality and sort as their bytes.
     UuidColumn,
     CheckedSum,
+    CountAndCheckedSum,
 }
 
 impl CapabilityTag {
@@ -71,6 +73,7 @@ impl CapabilityTag {
         CapabilityTag::MultiBlockStageBarrier,
         CapabilityTag::WindowedCount,
         CapabilityTag::WindowedExists,
+        CapabilityTag::BoundedCount,
         CapabilityTag::Utf8ByteLen,
         CapabilityTag::UnicodeCharCount,
         CapabilityTag::NulInText,
@@ -88,6 +91,7 @@ impl CapabilityTag {
         CapabilityTag::DateOrder,
         CapabilityTag::UuidColumn,
         CapabilityTag::CheckedSum,
+        CapabilityTag::CountAndCheckedSum,
     ];
 }
 
@@ -147,6 +151,9 @@ pub trait ConformanceTarget {
     fn execute_sum<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Scalar, StorageError> {
         Err(StorageError::unsupported("checked sum"))
     }
+    fn execute_summary<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<(u64, Scalar), StorageError> {
+        Err(StorageError::unsupported("count with checked sum"))
+    }
 
 }
 
@@ -185,6 +192,10 @@ macro_rules! mutant {
             fn execute_sum<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Scalar, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
                 self.0.execute_sum(seed, &sabotage(tpl), params)
+            }
+            fn execute_summary<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<(u64, Scalar), StorageError> {
+                let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
+                self.0.execute_summary(seed, &sabotage(tpl), params)
             }
             fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
@@ -231,6 +242,21 @@ mutant!(
         for b in &mut t.blocks {
             if let PhysicalWindow::Offset { take, .. } = b.window {
                 b.window = take.map_or(PhysicalWindow::Unbounded, PhysicalWindow::Take);
+            }
+        }
+        t
+    }
+);
+
+mutant!(
+    /// Drops windows before the final block of a count.
+    EarlierCountWindowDroppingDriver, "Mutant::EarlierCountWindowDroppingDriver", |tpl| {
+        let mut t = tpl.clone();
+        if matches!(t.demand, TerminalDemand::Count) {
+            if let Some((_, preceding)) = t.blocks.split_last_mut() {
+                for block in preceding {
+                    block.window = PhysicalWindow::Unbounded;
+                }
             }
         }
         t
@@ -395,6 +421,27 @@ fn check_rows<D: ConformanceTarget, T: TckEntity>(
     });
 }
 
+fn check_bounded_count<D: ConformanceTarget>(
+    driver: &D,
+    seed: &[Product],
+    case_name: &'static str,
+    scope: Option<&Plan<Product>>,
+    plan: &Plan<Product>,
+    bound: usize,
+) -> TckOutcome {
+    let expected = eval_unfused_rows(scope, plan, seed).unwrap().len().min(bound);
+    let (template, params) = lower_bounded_count(scope, plan, bound);
+    match driver.execute_count(seed, &template, &params) {
+        Ok(actual) if actual == expected => TckOutcome::Verified(CapabilityTag::BoundedCount),
+        Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::BoundedCount),
+        other => TckOutcome::Failed {
+            case_name,
+            capability: CapabilityTag::BoundedCount,
+            reason: format!("expected bounded count {expected}, got {other:?}"),
+        },
+    }
+}
+
 fn tck_seed_dataset() -> Vec<Product> {
     vec![
         Product {
@@ -454,6 +501,19 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         other => TckOutcome::Failed {
             case_name: "sum_overflow_before_cancellation", capability: CapabilityTag::CheckedSum,
             reason: format!("expected checked overflow before the final subtraction, got {other:?}"),
+        },
+    });
+
+    let selection = WorkItem::plan().query(|w| !w.done).order_by(|w| w.id).skip(1).take(2).select(|w| w.points);
+    let demand = TerminalDemand::Summary { expr: selection.projections()[0], total: ValueKind::I64 };
+    let (tpl, params) = lower_to_physical(None, &selection, demand);
+    let want = eval_fused_summary(&tpl, &params, &work).expect("valid summary fixture");
+    outcomes.push(match driver.execute_summary(&work, &tpl, &params) {
+        Ok(result) if result == want => TckOutcome::Verified(CapabilityTag::CountAndCheckedSum),
+        Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CountAndCheckedSum),
+        other => TckOutcome::Failed {
+            case_name: "summary_filtered_window", capability: CapabilityTag::CountAndCheckedSum,
+            reason: format!("expected {want:?}, got {other:?}"),
         },
     });
 
@@ -543,6 +603,19 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             }),
         }
     }
+
+    let scope = Product::plan().query(|p| p.id >= 2u64 && p.id <= 3u64);
+    let plan = Product::plan()
+        .order_by(|p| p.id)
+        .take(1)
+        .query(|p| p.featured || p.id == 3u64);
+    outcomes.push(check_bounded_count(
+        driver, &seed, "bounded_count_respects_scope_and_preceding_window", Some(&scope), &plan, 2,
+    ));
+    let plan = Product::plan().order_by(|p| p.id).take(5).query(|p| p.id >= 3u64);
+    outcomes.push(check_bounded_count(
+        driver, &seed, "bounded_count_caps_final_qualified_rows", None, &plan, 2,
+    ));
 
     // 8. Utf8ByteLen (`"Café 🦀".len() == 10` UTF-8 bytes)
     check_rows(driver, &mut outcomes, &seed,
@@ -850,7 +923,8 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
     };
     caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath, IntegerWidths, CharColumn, BytesEquality, FloatOrder, TimestampOrder, DateOrder, UuidColumn, CheckedSum], false)?;
     caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort, IntegerWidths, CharColumn, BytesOrder, FloatOrder, TimestampOrder, SubMillisecondTimestamps, DateOrder, UuidColumn, CheckedSum], false)?;
-    caught(run_conformance_suite(&OffsetIgnoringDriver(driver.clone())), &[WindowTakeOffset, WindowedCount, WindowedExists, CheckedSum], false)?;
+    caught(run_conformance_suite(&OffsetIgnoringDriver(driver.clone())), &[WindowTakeOffset, WindowedCount, WindowedExists, CheckedSum, CountAndCheckedSum], false)?;
+    caught(run_conformance_suite(&EarlierCountWindowDroppingDriver(driver.clone())), &[BoundedCount], false)?;
     // Ordering enums by stored name breaks the two enum-order capabilities and nothing else.
     caught(run_conformance_suite(&LexicalEnumSortDriver(driver.clone())), &[EnumDeclarationOrderSort, EnumOrderedComparison], true)?;
     Ok(report)

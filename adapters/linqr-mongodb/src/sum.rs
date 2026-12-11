@@ -110,6 +110,22 @@ fn numeric(x: Tpl, ty: ValueType) -> Tpl {
 }
 
 impl Cx<'_> {
+    fn sum_group(&self, mut totals: Vec<(String, Tpl)>, out: &mut Vec<Tpl>) {
+        totals.push(("_id".to_owned(), null()));
+        if matches!(self.tpl.demand, TerminalDemand::Summary { .. }) {
+            totals.push(("count".to_owned(), d([("$sum", lit(1i64))])));
+        }
+        out.push(d([("$group", Tpl::Doc(totals))]));
+    }
+
+    fn sum_projection(&self, answer: Tpl, out: &mut Vec<Tpl>) {
+        let mut fields = vec![("_id".to_owned(), lit(0)), ("n".to_owned(), answer)];
+        if matches!(self.tpl.demand, TerminalDemand::Summary { .. }) {
+            fields.push(("count".to_owned(), lit(1)));
+        }
+        out.push(d([("$project", Tpl::Doc(fields))]));
+    }
+
     pub(super) fn sum_pipeline(
         &self,
         expr: ExprId,
@@ -130,10 +146,7 @@ impl Cx<'_> {
         }
 
         let mut projection = vec![("v".to_owned(), numeric(self.agg(expr), ty))];
-        let mut totals = vec![
-            ("_id".to_owned(), null()),
-            ("n".to_owned(), d([("$sum", lit("$v"))])),
-        ];
+        let mut totals = vec![("n".to_owned(), d([("$sum", lit("$v"))]))];
         let answer = match ty.kind {
             ValueKind::I64 => {
                 // Re-establish the effective order inside the window, including the adapter's
@@ -180,8 +193,8 @@ impl Cx<'_> {
                 )
             }
         };
-        out.push(d([("$group", Tpl::Doc(totals))]));
-        out.push(d([("$project", d([("_id", lit(0)), ("n", answer)]))]));
+        self.sum_group(totals, out);
+        self.sum_projection(answer, out);
         Ok(())
     }
 
@@ -205,10 +218,7 @@ impl Cx<'_> {
                 .map(|f| (format!("f{}", f.0), self.field(f)))
                 .collect(),
         );
-        out.push(d([(
-            "$group",
-            d([("_id", null()), ("items", d([("$push", item)]))]),
-        )]));
+        self.sum_group(vec![("items".to_owned(), d([("$push", item)]))], out);
         let current = lit("$$value");
         let next = op("$add", current.clone(), lit("$$element"));
         let (zero, add) = match ty.kind {
@@ -246,7 +256,7 @@ impl Cx<'_> {
         } else {
             fold
         };
-        out.push(d([("$project", d([("_id", lit(0)), ("n", answer)]))]));
+        self.sum_projection(answer, out);
     }
 }
 
@@ -275,6 +285,23 @@ impl<T: MongoEntity> MongoCollection<T> {
         };
         read_sum(&self.coll, art.bind(params)?, ty.kind, false)
     }
+
+    /// Executes one aggregation producing a count and checked sum.
+    pub fn exec_summary(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<(u64, Scalar), StorageError> {
+        let [count_ty, sum_ty] = art.outputs.as_slice() else {
+            return Err(engine("expected two summary outputs"));
+        };
+        if *count_ty != ValueType::of(ValueKind::U64, false) {
+            return Err(engine("expected an unsigned summary count"));
+        }
+        let result = read_measure(&self.coll, art.bind(params)?, false)?;
+        let count = match result.as_ref().map(|row| row.get("count")) {
+            None => 0,
+            Some(Some(Bson::Int64(n))) => u64::try_from(*n).map_err(engine)?,
+            _ => return Err(engine("unexpected summary count")),
+        };
+        Ok((count, decode_sum(result.as_ref(), sum_ty.kind)?))
+    }
 }
 
 pub(super) fn read_sum(
@@ -283,14 +310,18 @@ pub(super) fn read_sum(
     kind: ValueKind,
     joined: bool,
 ) -> Result<Scalar, StorageError> {
-    let result = off_runtime(|| {
+    decode_sum(read_measure(coll, pipeline, joined)?.as_ref(), kind)
+}
+
+fn read_measure(
+    coll: &mongodb::sync::Collection<Document>,
+    pipeline: Vec<Document>,
+    joined: bool,
+) -> Result<Option<Document>, StorageError> {
+    off_runtime(|| {
         let mut aggregate = coll.aggregate(pipeline);
         if joined {
-            aggregate = aggregate.collation(
-                mongodb::options::Collation::builder()
-                    .locale("simple")
-                    .build(),
-            );
+            aggregate = aggregate.collation(simple_collation());
         }
         aggregate
             .run()
@@ -298,8 +329,11 @@ pub(super) fn read_sum(
             .next()
             .transpose()
             .map_err(sum_error)
-    })?;
-    match (kind, result.as_ref().map(|r| r.get("n"))) {
+    })
+}
+
+fn decode_sum(result: Option<&Document>, kind: ValueKind) -> Result<Scalar, StorageError> {
+    match (kind, result.map(|r| r.get("n"))) {
         (ValueKind::I64, None) => Ok(Scalar::I64(0)),
         (ValueKind::U64, None) => Ok(Scalar::U64(0)),
         (ValueKind::F64, None) => Ok(Scalar::F64(Real(0.0))),

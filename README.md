@@ -669,7 +669,9 @@ the kit looks only at whether an adapter refused, failed or answered, never at w
 | `WindowTakeOffset` | yes | verified | verified | verified |
 | `WindowedCount` | yes | verified | verified | verified |
 | `WindowedExists` | yes | verified | verified | verified |
+| `BoundedCount` |  | verified | verified | verified |
 | `CheckedSum` |  | unsupported | unsupported | verified |
+| `CountAndCheckedSum` |  | unsupported | unsupported | verified |
 | `MultiBlockStageBarrier` |  | verified | verified | verified |
 | `Utf8ByteLen` |  | verified | verified | verified |
 | `UnicodeCharCount` |  | verified | verified | verified |
@@ -818,6 +820,8 @@ chain.
   MongoDB providers read and write rows through the schema and do not use `serde`.
 
 ## Documentation
+
+- [Pulling pages and summarizing a query](docs/SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks)
 
 - [LINQ and LinqR capability matrix](docs/LINQ-COMPARISON.md)
 - [Epic 02 implementation backlog](docs/ROADMAP.md#epic-02--portable-query-intent-and-pull-based-paging)

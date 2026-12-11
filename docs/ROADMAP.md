@@ -6,7 +6,8 @@ are identified where they supply the starting point for a task.
 The core track is the project's progress. The adapter track is optional breadth, and a source of
 findings for the core.
 
-The active implementation backlog is [Epic 02](#epic-02--portable-query-intent-and-pull-based-paging).
+The [Epic 02 task index](#epic-02--portable-query-intent-and-pull-based-paging) tracks the
+query-intent and paging work.
 
 ## Core
 
@@ -71,7 +72,7 @@ should mean before it becomes part of the public API.
 
 #### Pulling pages from one execution
 
-Proposed API for an ordered query over a finite source:
+An ordered query over a finite source can be pulled in pages. [Paging decision](adr/0018-pull-pages-from-one-execution.md)
 
 ```rust
 let mut pages = ranked.paging();
@@ -82,7 +83,7 @@ while let Some(page) = pages.pull(20).await? {
 
 Each pager owns its position. For a positive request size, a successful pull yields a
 nonempty page of at most that size, or `None` at exhaustion. Vec uses the synchronous
-spelling `pages.pull(20)`. With 23 rows, pulls of 10, 10 and 50 should yield 10, 10 and 3
+spelling `pages.pull(20)?`. With 23 rows, pulls of 10, 10 and 50 yield 10, 10 and 3
 rows in order, followed by `None`. An existing `take` bounds the entire query across pulls.
 
 Paging uses the same [run observer and startup facts](../core/linqr/src/watch.rs) as streaming.
@@ -168,8 +169,16 @@ Both depend on a stable plan format and are not scheduled.
 
 ## Epic 02 — Portable query intent and pull-based paging
 
-**Status:** planned. **Starting implementation:** [`25dc455`](https://github.com/sylin-org/LinqR/commit/25dc45521526eaf0ae39657b31b95b6474dbb831).
+**Status:** implemented. **Starting implementation:** [`25dc455`](https://github.com/sylin-org/LinqR/commit/25dc45521526eaf0ae39657b31b95b6474dbb831).
 Workers start from the coordinator's current integration revision, including this epic.
+
+**Execution decisions.** A zero-sized pull returns `PageError::ZeroSize` before opening or
+advancing the source. An asynchronous pager reports unknown total and percentage before its
+first successful open. Failure or interruption during a pull closes that traversal and
+keeps the delivered position. For repeatable ranking, specify a total order. An unordered
+source can still be read through a single traversal in its execution order. Vec cardinality
+decisions preserve the existing checked-filter error order. Live feeds stop when an answer
+becomes decisive. The named scalar work uses the existing closure bound and `ProxyOf`.
 
 **Outcome.** A caller can pull a ranked query a page at a time, ask whether enough rows
 qualify or a match is unique, filter by the presence of related rows, request several

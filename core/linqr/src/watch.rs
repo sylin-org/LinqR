@@ -83,6 +83,11 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// Percentage of selected rows delivered, when their exact total was supplied at startup.
+    pub fn output_percent(&self) -> Option<u8> {
+        Some(self.percent_of(self.yielded, self.facts.output_total?))
+    }
+
     /// Uses results against an exact output total, otherwise input against its exact total.
     /// An exact empty run moves from 0 to 100 on successful completion.
     pub fn percent(&self) -> Option<u8> {
@@ -90,7 +95,11 @@ impl Progress {
             Some(total) => (self.yielded, total),
             None => (self.seen?, self.facts.input_total?),
         };
-        Some(if total == 0 {
+        Some(self.percent_of(done, total))
+    }
+
+    fn percent_of(&self, done: u64, total: u64) -> u8 {
+        if total == 0 {
             if self.finished {
                 100
             } else {
@@ -98,7 +107,7 @@ impl Progress {
             }
         } else {
             ((u128::from(done.min(total)) * 100) / u128::from(total)) as u8
-        })
+        }
     }
 }
 
@@ -148,6 +157,10 @@ pub struct RunObserver<'a, Item> {
 }
 
 impl<Item> RunObserver<'_, Item> {
+    pub(crate) fn progress(&self) -> Progress {
+        self.progress
+    }
+
     /// Records newly examined input when the source announced an observable input at startup.
     pub fn advance_input(&mut self, count: u64) {
         let Some(seen) = &mut self.progress.seen else {
@@ -163,7 +176,11 @@ impl<Item> RunObserver<'_, Item> {
         if let Some(each) = &mut self.callbacks.each {
             each(item);
         }
-        self.progress.yielded = self.progress.yielded.saturating_add(1);
+        self.advance_output(1);
+    }
+
+    pub(crate) fn advance_output(&mut self, count: u64) {
+        self.progress.yielded = self.progress.yielded.saturating_add(count);
         if self.progress.facts.output_total.is_some() {
             self.notify_percent();
         }
@@ -181,9 +198,13 @@ impl<Item> RunObserver<'_, Item> {
     }
 
     pub fn finish(mut self) -> Progress {
+        self.complete();
+        self.progress
+    }
+
+    pub(crate) fn complete(&mut self) {
         self.progress.finished = true;
         self.notify_percent();
-        self.progress
     }
 }
 

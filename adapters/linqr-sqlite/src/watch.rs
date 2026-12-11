@@ -5,6 +5,7 @@ use super::{
     SqlValue, SqliteArtifact, SqliteCompiler, SqliteRefusal, SqliteStore, StorageError,
     TerminalDemand,
 };
+use linqr::paging::{AsyncPager, AsyncRows, OpenRows, PagingSource};
 use linqr::watch::{Progress, RunFacts, WatchSource, Watcher};
 use std::future::Future;
 use std::pin::Pin;
@@ -149,13 +150,12 @@ fn read<T: Queryable>(
     Ok(())
 }
 
-async fn run<T: Queryable, Out: FromRow>(
+async fn open<T: Queryable, Out>(
     store: &Arc<SqliteStore<T>>,
     scope: Option<&Plan<T>>,
     plan: &LogicalPlan<T>,
     exact_output_total: bool,
-    watcher: Watcher<'_, Out>,
-) -> Result<Progress, StorageError> {
+) -> Result<(RunFacts, SqliteRows<Out>), StorageError> {
     let runtime = Handle::try_current()
         .map_err(|_| StorageError::engine("SQLite watches require a Tokio runtime"))?;
     let selection = Statement::compile(scope, plan, exact_output_total)?;
@@ -163,7 +163,7 @@ async fn run<T: Queryable, Out: FromRow>(
     let cancel = CancelOnDrop::default();
     let cancelled = Arc::clone(&cancel.0);
     let (start_tx, start_rx) = oneshot::channel();
-    let (row_tx, mut rows) = mpsc::channel(32);
+    let (row_tx, rows) = mpsc::channel(32);
     let store = Arc::clone(store);
     let worker =
         runtime.spawn_blocking(move || read(store, selection, cancelled, start_tx, row_tx));
@@ -173,21 +173,85 @@ async fn run<T: Queryable, Out: FromRow>(
             .map_err(|err| StorageError::engine(err.to_string()))??;
         return Err(StorageError::engine("SQLite reader closed before startup"));
     };
-    let mut observer = watcher.begin(facts);
-    while let Some(row) = rows.recv().await {
-        let decoded = decode_row(row, &outputs.outputs)?;
-        observer.emit(Out::from_row(&mut decoded.into_iter()));
+    Ok((
+        facts,
+        SqliteRows {
+            rows,
+            worker: Some(worker),
+            outputs,
+            _cancel: cancel,
+            row: std::marker::PhantomData,
+        },
+    ))
+}
+
+#[doc(hidden)]
+pub struct SqliteRows<Out> {
+    rows: mpsc::Receiver<Vec<Scalar>>,
+    worker: Option<tokio::task::JoinHandle<Result<(), StorageError>>>,
+    outputs: Arc<SqliteArtifact>,
+    _cancel: CancelOnDrop,
+    row: std::marker::PhantomData<fn() -> Out>,
+}
+
+impl<Out: FromRow> AsyncRows for SqliteRows<Out> {
+    type Row = Out;
+    type Error = StorageError;
+
+    async fn next(&mut self) -> Result<Option<Out>, StorageError> {
+        if let Some(row) = self.rows.recv().await {
+            let decoded = decode_row(row, &self.outputs.outputs)?;
+            return Ok(Some(Out::from_row(&mut decoded.into_iter())));
+        }
+        if let Some(worker) = self.worker.take() {
+            worker
+                .await
+                .map_err(|err| StorageError::engine(err.to_string()))??;
+        }
+        Ok(None)
     }
-    worker
-        .await
-        .map_err(|err| StorageError::engine(err.to_string()))??;
+}
+
+async fn run<T: Queryable, Out: FromRow>(
+    store: &Arc<SqliteStore<T>>,
+    scope: Option<&Plan<T>>,
+    plan: &LogicalPlan<T>,
+    exact_output_total: bool,
+    watcher: Watcher<'_, Out>,
+) -> Result<Progress, StorageError> {
+    let (facts, mut rows) = open(store, scope, plan, exact_output_total).await?;
+    let mut observer = watcher.begin(facts);
+    while let Some(row) = rows.next().await? {
+        observer.emit(row);
+    }
     Ok(observer.finish())
 }
 
 type SqliteWatch<'a> = Pin<Box<dyn Future<Output = Result<Progress, StorageError>> + Send + 'a>>;
+type SqlitePager<'a, O> = AsyncPager<OpenRows<'a, SqliteRows<O>, StorageError>, SqliteRows<O>>;
 
 macro_rules! sqlite_watch_source {
     ($handle:ident, |$db:ident| $scope:expr) => {
+        impl<T: Queryable, Out: FromRow, M> PagingSource<Out, M> for &$handle<T> {
+            type Pager<'a>
+                = SqlitePager<'a, Out>
+            where
+                Self: 'a,
+                M: 'a;
+
+            fn open_pager<'a>(self, plan: Plan<T, Out, M>) -> Self::Pager<'a>
+            where
+                Self: 'a,
+                Out: 'a,
+                M: 'a,
+            {
+                let $db = self;
+                AsyncPager::new(Box::pin(async move {
+                    open(&$db.store, $scope, &plan, $db.exact_output_total).await
+                }))
+            }
+        }
+
         impl<T: Queryable, Out: FromRow, M> WatchSource<Out, M> for &$handle<T> {
             type Item = Out;
             type Error = StorageError;

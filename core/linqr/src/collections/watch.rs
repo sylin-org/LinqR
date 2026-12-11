@@ -3,7 +3,7 @@ use crate::entity::FromRow;
 use crate::ir::{EvalError, LogicalPlan, LogicalStage, Plan, Projected, WholeRow};
 use crate::watch::{Progress, RunFacts, WatchSource, Watcher};
 
-fn facts<S: MemSource>(source: &S, plan: &LogicalPlan<S::Entity>) -> RunFacts {
+pub(super) fn facts<S: MemSource>(source: &S, plan: &LogicalPlan<S::Entity>) -> RunFacts {
     let input = source.exact_len();
     let mut upper = input;
     let mut exact = input.is_some();

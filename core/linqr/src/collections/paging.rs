@@ -1,0 +1,89 @@
+use super::{prepared, project_item, watch, MemSource};
+use crate::entity::FromRow;
+use crate::ir::{EvalError, LogicalPlan, Plan, Projected, WholeRow};
+use crate::paging::{Pager, PagingSource};
+use std::collections::VecDeque;
+
+type Rows<'a, T> = Box<dyn Iterator<Item = Result<T, EvalError>> + 'a>;
+
+fn pager<'a, S: MemSource + 'a, Out: 'a>(
+    source: S,
+    plan: LogicalPlan<S::Entity>,
+    mut project: impl FnMut(S::Item, &LogicalPlan<S::Entity>) -> Result<Out, EvalError> + 'a,
+) -> Pager<Rows<'a, Out>>
+where
+    S::Item: 'a,
+{
+    let facts = watch::facts(&source, &plan);
+    let mut source = Some(source);
+    let mut scan = None;
+    let mut block = Vec::new();
+    let mut selected = VecDeque::new();
+    let reader = std::iter::from_fn(move || {
+        if let Some(source) = source.take() {
+            let opened = prepared::prepare_paging(source, &plan).and_then(|(input, position)| {
+                let rows = match input {
+                    prepared::Input::Source(source) => source.page_items()?,
+                    prepared::Input::Buffered(rows) => Box::new(rows.into_iter()),
+                };
+                Ok((rows, position))
+            });
+            match opened {
+                Ok(opened) => scan = Some(opened),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        let (rows, position) = scan.as_mut()?;
+        loop {
+            if let Some(item) = selected.pop_front() {
+                return Some(project(item, &plan));
+            }
+            let mask = match position.next_block(&plan, rows.as_mut(), &mut block) {
+                Ok(Some(mask)) => mask,
+                Ok(None) => return None,
+                Err(error) => return Some(Err(error)),
+            };
+            selected.extend(
+                block
+                    .drain(..)
+                    .enumerate()
+                    .filter_map(|(index, item)| (mask & (1 << index) != 0).then_some(item)),
+            );
+        }
+    });
+    Pager::new(facts, Box::new(reader))
+}
+
+impl<S: MemSource> PagingSource<S::Entity, WholeRow> for S {
+    type Pager<'a>
+        = Pager<Rows<'a, S::Item>>
+    where
+        Self: 'a;
+
+    fn open_pager<'a>(self, plan: Plan<S::Entity>) -> Self::Pager<'a>
+    where
+        Self: 'a,
+        S::Entity: 'a,
+    {
+        pager(self, plan.logical, |item, _| Ok(item))
+    }
+}
+
+impl<S: MemSource, Out: FromRow> PagingSource<Out, Projected> for S {
+    type Pager<'a>
+        = Pager<Rows<'a, Out>>
+    where
+        Self: 'a,
+        Out: 'a;
+
+    fn open_pager<'a>(self, plan: Plan<S::Entity, Out, Projected>) -> Self::Pager<'a>
+    where
+        Self: 'a,
+        Out: 'a,
+    {
+        let mut scratch = Vec::new();
+        pager(self, plan.logical, move |item, plan| {
+            project_item(item, plan, &mut scratch)
+        })
+    }
+}

@@ -188,6 +188,20 @@ impl KnownFilter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ArithOp { Add, Sub, Mul, Div }
 
+impl ArithOp {
+    #[inline]
+    pub(crate) fn checked(self, left: i64, right: i64) -> Result<i64, EvalError> {
+        match self {
+            Self::Add => left.checked_add(right),
+            Self::Sub => left.checked_sub(right),
+            Self::Mul => left.checked_mul(right),
+            Self::Div if right == 0 => return Err(EvalError::DivisionByZero),
+            Self::Div => left.checked_div(right),
+        }
+        .ok_or(EvalError::ArithmeticOverflow)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExprNode {
     ConstBool(bool),
@@ -1092,20 +1106,7 @@ pub(crate) fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, ro
             let rv = eval_fields(nodes, params, *r, row)?;
             match (lv, rv) {
                 (Scalar::Null, _) | (_, Scalar::Null) => Scalar::Null,
-                (Scalar::I64(a), Scalar::I64(b)) => {
-                    let v = match op {
-                        ArithOp::Add => a.checked_add(b).ok_or(EvalError::ArithmeticOverflow)?,
-                        ArithOp::Sub => a.checked_sub(b).ok_or(EvalError::ArithmeticOverflow)?,
-                        ArithOp::Mul => a.checked_mul(b).ok_or(EvalError::ArithmeticOverflow)?,
-                        ArithOp::Div => {
-                            if b == 0 {
-                                return Err(EvalError::DivisionByZero);
-                            }
-                            a.checked_div(b).ok_or(EvalError::ArithmeticOverflow)?
-                        }
-                    };
-                    Scalar::I64(v)
-                }
+                (Scalar::I64(a), Scalar::I64(b)) => Scalar::I64(op.checked(a, b)?),
                 _ => unreachable!(),
             }
         }

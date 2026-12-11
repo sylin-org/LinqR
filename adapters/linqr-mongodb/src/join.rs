@@ -1,5 +1,8 @@
 use super::*;
-use linqr::join::{JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree};
+use linqr::join::{
+    JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, RelationshipBackend,
+};
+use mongodb::bson::doc;
 
 /// Opens collections that can participate in one native MongoDB join.
 #[derive(Clone)]
@@ -28,6 +31,7 @@ impl MongoDatabase {
             coll: self.database.collection(name),
             _entity: PhantomData,
             join_group: self.join_group.clone(),
+            simple_collation: false,
         }
     }
 }
@@ -36,7 +40,7 @@ impl MongoDatabase {
 pub struct MongoJoin {
     collection: mongodb::sync::Collection<Document>,
     group: Arc<()>,
-    source: Box<dyn FnOnce() -> Result<Vec<Document>, StorageError> + Send>,
+    source: Box<dyn Fn() -> Result<Vec<Document>, StorageError> + Send>,
 }
 
 fn refusal(reason: &'static str) -> StorageError {
@@ -128,7 +132,6 @@ struct Pipeline {
 }
 
 fn compile(tree: JoinTree<MongoJoin>) -> Result<Pipeline, StorageError> {
-    use mongodb::bson::doc;
     match tree {
         JoinTree::Invalid(error) => Err(error.into()),
         JoinTree::Source(MongoJoin {
@@ -162,45 +165,166 @@ fn compile(tree: JoinTree<MongoJoin>) -> Result<Pipeline, StorageError> {
             on,
             left_width,
         } => {
-            let (left_key, right_key) = on.equality_keys(left_width)?;
+            let keys = on.equality_keys(left_width)?;
             let mut input = compile(*left)?;
-            if !Arc::ptr_eq(&input.group, &right.group) {
-                return Err(refusal(
-                    "joining MongoDB handles from different database bindings",
-                ));
-            }
-            let column = on.schema.col(left_key);
-            if !matches!(
-                column.ty,
-                ColType::I64 | ColType::U64 | ColType::Text | ColType::Bool
-            ) {
-                return Err(refusal("MongoDB join key type"));
-            }
-            let left_path = column.path[1..].join(".");
-            let right_path =
-                on.schema.col(FieldId(right_key.0 + left_width as u16)).path[1..].join(".");
-            let mut foreign = (right.source)()?;
-            foreign.push(doc! { "$match": { "$expr": { "$and": [
-                { "$ne": [ { "$ifNull": [ "$$key", Bson::Null ] }, Bson::Null ] },
-                { "$eq": [ format!("${right_path}"), "$$key" ] }
-            ] } } });
+            let lookup = lookup(&input.group, &right, &on, left_width, keys, false)?;
 
             // Wrap user documents before adding fields. Unwind immediately after lookup;
             // the server can coalesce these stages without building an intermediate array.
             input.stages.extend([
                 doc! { "$replaceWith": { "left": "$$ROOT" } },
-                doc! { "$lookup": {
-                    "from": right.collection.name(),
-                    "let": { "key": format!("$left.{left_path}") },
-                    "pipeline": foreign,
-                    "as": "right",
-                } },
+                lookup,
                 doc! { "$unwind": "$right" },
                 // Each pair has its own position, even when one left row has many matches.
                 doc! { "$set": { "_id": { "left": "$left._id", "right": "$right._id" } } },
             ]);
             Ok(input)
         }
+    }
+}
+
+fn lookup(
+    group: &Arc<()>,
+    right: &MongoJoin,
+    on: &JoinExpression,
+    left_width: usize,
+    (left_key, right_key): (FieldId, FieldId),
+    existence_only: bool,
+) -> Result<Document, StorageError> {
+    if !Arc::ptr_eq(group, &right.group) {
+        return Err(refusal(
+            "joining MongoDB handles from different database bindings",
+        ));
+    }
+    let column = on.schema.col(left_key);
+    if !matches!(
+        column.ty,
+        ColType::I64 | ColType::U64 | ColType::Text | ColType::Bool
+    ) {
+        return Err(refusal("MongoDB join key type"));
+    }
+    let left_path = column.path[1..].join(".");
+    let right_path = on.schema.col(FieldId(right_key.0 + left_width as u16)).path[1..].join(".");
+    let mut foreign = (right.source)()?;
+    foreign.push(doc! { "$match": { "$expr": { "$and": [
+        { "$ne": [ { "$ifNull": [ "$$key", Bson::Null ] }, Bson::Null ] },
+        { "$eq": [ format!("${right_path}"), "$$key" ] }
+    ] } } });
+    if existence_only {
+        foreign.extend([
+            doc! { "$limit": 1 },
+            doc! { "$project": { "_id": 0, "matched": { "$literal": true } } },
+        ]);
+    }
+    Ok(doc! { "$lookup": {
+        "from": right.collection.name(),
+        "let": { "key": format!("$left.{left_path}") },
+        "pipeline": foreign,
+        "as": "right",
+    } })
+}
+
+#[doc(hidden)]
+pub struct MongoRelated<T> {
+    left: MongoJoin,
+    right: MongoJoin,
+    on: Result<JoinExpression, EvalError>,
+    presence: bool,
+    entity: PhantomData<fn() -> T>,
+}
+
+impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for MongoJoin {
+    type Filtered = MongoRelated<S::Entity>;
+
+    fn related(
+        left: S,
+        plan: LogicalPlan<S::Entity>,
+        right: Self,
+        on: Result<JoinExpression, EvalError>,
+        presence: bool,
+    ) -> Self::Filtered {
+        MongoRelated {
+            left: left.join_leaf(plan),
+            right,
+            on,
+            presence,
+            entity: PhantomData,
+        }
+    }
+}
+
+impl<T: MongoEntity> MongoRelated<T> {
+    fn execute<R>(
+        &self,
+        plan: &LogicalPlan<T>,
+        demand: TerminalDemand,
+        terminal: impl FnOnce(&MongoCollection<T>, &MongoArtifact, &[Scalar]) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        let on = self
+            .on
+            .as_ref()
+            .map_err(|error| StorageError::from(error.clone()))?;
+        let keys = on.equality_keys(T::LEAVES)?;
+        let mut stages = (self.left.source)()?;
+        stages.extend([
+            doc! { "$replaceWith": { "left": "$$ROOT" } },
+            lookup(&self.left.group, &self.right, on, T::LEAVES, keys, true)?,
+            doc! { "$match": { "right.0": { "$exists": self.presence } } },
+            doc! { "$replaceWith": "$left" },
+        ]);
+        let (template, params) = lower_to_physical(None, plan, demand);
+        let (outer, _) = compile_cached_mongo(&template).map_err(StorageError::unsupported)?;
+        let mut pipeline: Vec<_> = stages.into_iter().map(lit).collect();
+        pipeline.extend(outer.pipeline.iter().cloned());
+        let artifact = MongoArtifact {
+            pipeline,
+            outputs: outer.outputs.clone(),
+            projected: outer.projected,
+        };
+        let collection = MongoCollection {
+            coll: self.left.collection.clone(),
+            join_group: self.left.group.clone(),
+            _entity: PhantomData,
+            simple_collation: true,
+        };
+        terminal(&collection, &artifact, &params)
+    }
+}
+
+impl<T: MongoEntity> LinqSource for MongoRelated<T> {
+    type Entity = T;
+}
+
+impl<T: MongoEntity> Executor for MongoRelated<T> {
+    type Error = StorageError;
+
+    fn fetch<Out: FromRow>(
+        &self,
+        plan: &LogicalPlan<T>,
+        fetch: Fetch,
+    ) -> Result<Vec<Out>, StorageError> {
+        self.execute(plan, fetch.into(), MongoCollection::exec_out)
+    }
+
+    fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
+        self.execute(plan, TerminalDemand::Count, MongoCollection::exec_count)
+    }
+
+    fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
+        self.execute(plan, TerminalDemand::Exists, MongoCollection::exec_exists)
+    }
+}
+
+impl<T: MongoEntity> Terminals for MongoRelated<T> {
+    type Count = Ready<Result<usize, StorageError>>;
+    type Exists = Ready<Result<bool, StorageError>>;
+
+    fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
+        ready(Executor::count(&self, &plan))
+    }
+
+    fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
+        ready(Executor::exists(&self, &plan))
     }
 }
 

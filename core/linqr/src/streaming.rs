@@ -1,7 +1,7 @@
 //! Incremental evaluation of a plan over an ordered sequence of arriving rows.
 
 use crate::entity::{FromRow, Queryable};
-use crate::ir::{eval_expr, EvalError, ExprId, LogicalStage, Plan, Scalar};
+use crate::ir::{eval_expr, EvalError, ExprId, LogicalPlan, LogicalStage, Plan, Scalar};
 
 enum StreamStage {
     Filter(ExprId),
@@ -9,17 +9,16 @@ enum StreamStage {
     Take(usize),
 }
 
-/// Runs the ordered single-row stages of a plan on arrivals. Each open input owns its
-/// window counters. A sort requires access to the whole input and is refused at opening.
-pub struct StreamingSelection<T: Queryable, Out, M> {
-    plan: Plan<T, Out, M>,
+/// Filters arrivals in stage order and keeps the counters for this execution's windows.
+pub struct StreamingStages<T: Queryable> {
+    plan: LogicalPlan<T>,
     stages: Vec<StreamStage>,
-    values: Vec<Scalar>,
     done: bool,
 }
 
-impl<T: Queryable, Out: FromRow, M> StreamingSelection<T, Out, M> {
-    pub fn new(plan: Plan<T, Out, M>) -> Option<Self> {
+impl<T: Queryable> StreamingStages<T> {
+    /// A sort requires access to the whole input and is refused at opening.
+    pub fn new(plan: LogicalPlan<T>) -> Option<Self> {
         let mut stages = Vec::with_capacity(plan.stages().len());
         let mut done = false;
         for stage in plan.stages() {
@@ -33,19 +32,16 @@ impl<T: Queryable, Out: FromRow, M> StreamingSelection<T, Out, M> {
                 LogicalStage::Sort(_) => return None,
             });
         }
-        Some(Self {
-            plan,
-            stages,
-            values: Vec::new(),
-            done,
-        })
+        Some(Self { plan, stages, done })
     }
 
     pub fn is_done(&self) -> bool {
         self.done
     }
 
-    fn accept(&mut self, row: &T) -> Result<bool, EvalError> {
+    /// Whether an arrival qualifies. The final projection is evaluated only by callers
+    /// that return the row's value.
+    pub fn accept(&mut self, row: &T) -> Result<bool, EvalError> {
         if self.done {
             return Ok(false);
         }
@@ -70,11 +66,32 @@ impl<T: Queryable, Out: FromRow, M> StreamingSelection<T, Out, M> {
         }
         Ok(true)
     }
+}
+
+/// Runs the ordered single-row stages and projects each selected arrival.
+pub struct StreamingSelection<T: Queryable, Out, M> {
+    stages: StreamingStages<T>,
+    values: Vec<Scalar>,
+    output: std::marker::PhantomData<fn() -> (Out, M)>,
+}
+
+impl<T: Queryable, Out: FromRow, M> StreamingSelection<T, Out, M> {
+    pub fn new(plan: Plan<T, Out, M>) -> Option<Self> {
+        Some(Self {
+            stages: StreamingStages::new(plan.logical)?,
+            values: Vec::new(),
+            output: std::marker::PhantomData,
+        })
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.stages.is_done()
+    }
 
     /// Pass one arrival through every stage. A failed evaluation ends the run.
     pub fn push(&mut self, item: T) -> Result<Option<Out>, EvalError> {
-        if self.accept(&item)? {
-            crate::collections::project_item(item, &self.plan, &mut self.values).map(Some)
+        if self.stages.accept(&item)? {
+            crate::collections::project_item(item, &self.stages.plan, &mut self.values).map(Some)
         } else {
             Ok(None)
         }

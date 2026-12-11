@@ -13,10 +13,12 @@
 
 #[doc(hidden)]
 pub mod prepared;
+mod paging;
 mod watch;
 
 use crate::entity::{ColumnType, FromRow, Queryable};
 use crate::ir::{EvalError, eval_expr, LogicalPlan, OrderState, Projected, Scalar};
+use crate::cardinality::{Cardinality, CardinalitySource};
 use crate::query::{IntoFilter, LinqSource, Query, Terminals};
 use std::any::Any;
 use std::borrow::Borrow;
@@ -61,6 +63,12 @@ pub trait MemSource: LinqSource {
     const ORDER: OrderState;
     fn into_items(self) -> Vec<Self::Item>;
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> { Ok(self.into_items()) }
+
+    #[doc(hidden)]
+    fn page_items<'a>(self) -> Result<Box<dyn Iterator<Item = Self::Item> + 'a>, EvalError>
+    where Self: 'a, Self::Item: 'a {
+        Ok(Box::new(self.try_into_items()?.into_iter()))
+    }
 
     /// Contiguous entity rows, when this source can lend them directly to a prepared scan.
     #[doc(hidden)]
@@ -111,6 +119,11 @@ macro_rules! borrowed_source {
             fn into_items(self) -> Vec<&'a T> {
                 let $s = self;
                 $items.collect()
+            }
+            fn page_items<'p>(self) -> Result<Box<dyn Iterator<Item = Self::Item> + 'p>, EvalError>
+            where Self: 'p, Self::Item: 'p {
+                let $s = self;
+                Ok(Box::new($items))
             }
             fn try_visit_until(self, visit: impl FnMut(Self::Item) -> Result<bool, EvalError>) -> Result<(), EvalError> {
                 let $s = self;
@@ -177,6 +190,10 @@ impl<'a, E: VecElement> MemSource for &'a Vec<E> {
     const ORDER: OrderState = OrderState::TotalOrder;
     fn exact_len(&self) -> Option<usize> { Some(self.len()) }
     fn into_items(self) -> Vec<Self::Item> { self.iter().map(E::row).collect() }
+    fn page_items<'p>(self) -> Result<Box<dyn Iterator<Item = Self::Item> + 'p>, EvalError>
+    where Self: 'p, Self::Item: 'p {
+        Ok(Box::new(self.iter().map(E::row)))
+    }
     fn as_rows(&self) -> Option<prepared::Rows<'_, Self::Entity>> { E::as_rows(self) }
     fn any_item(self, test: impl FnMut(Self::Item) -> bool) -> bool {
         self.iter().map(E::row).any(test)
@@ -217,6 +234,10 @@ macro_rules! owned_source {
             })?
             fn into_items(self) -> Vec<T> {
                 self.0.into()
+            }
+            fn page_items<'a>(self) -> Result<Box<dyn Iterator<Item = T> + 'a>, EvalError>
+            where Self: 'a {
+                Ok(Box::new(self.0.into_iter()))
             }
             fn try_visit_until(self, visit: impl FnMut(T) -> Result<bool, EvalError>) -> Result<(), EvalError> {
                 visit_until(self.0, visit)
@@ -260,6 +281,24 @@ impl<S: MemSource> Terminals for S {
     fn run_exists(self, plan: LogicalPlan<S::Entity>) -> bool {
         let (input, mut scan) = prepared::prepare(self, &plan).expect("in-memory query succeeded");
         scan.has_match(input).expect("in-memory query succeeded")
+    }
+}
+
+impl<S: MemSource> CardinalitySource for S {
+    type Decision = bool;
+
+    fn run_cardinality(self, plan: LogicalPlan<S::Entity>, question: Cardinality) -> bool {
+        let cap = question.bound();
+        if cap == 0 {
+            return true;
+        }
+        let (input, mut scan) = prepared::prepare(self, &plan).expect("in-memory query succeeded");
+        let mut selected = 0usize;
+        scan.blocks(input, |_, mask| {
+            selected = selected.saturating_add(mask.count_ones() as usize).min(cap);
+            Ok(selected < cap)
+        }).expect("in-memory query succeeded");
+        question.finish(selected)
     }
 }
 

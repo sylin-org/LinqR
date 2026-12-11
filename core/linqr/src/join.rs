@@ -1,4 +1,4 @@
-//! Deferred inner joins. Each predicate uses a schema with separate field ranges
+//! Deferred joins and relationship filters. Each predicate uses a schema with separate field ranges
 //! for the two inputs, including when both occurrences have the same entity type.
 use crate::capture::{capture_predicate, Val};
 use crate::collections::{try_run, MemSource};
@@ -7,9 +7,9 @@ use crate::ir::*;
 use crate::query::{LinqSource, Query};
 use std::any::TypeId;
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Right input with a predicate whose signature is supplied by the consuming join.
 pub struct Relationship<I, P, F> {
@@ -34,6 +34,15 @@ pub trait Join<D>: Sized {
     fn join(self, relationship: D) -> Self::Output;
 }
 
+/// Filters the left input by the existence of a match in the right input.
+pub trait With<D>: Sized {
+    type Output;
+    /// Keeps every left occurrence that has at least one related row.
+    fn with(self, relationship: D) -> Self::Output;
+    /// Keeps every left occurrence that has no related rows.
+    fn without(self, relationship: D) -> Self::Output;
+}
+
 /// Source integration for joined queries.
 #[doc(hidden)]
 pub trait JoinSource: LinqSource {
@@ -45,21 +54,28 @@ pub trait JoinSource: LinqSource {
 pub trait JoinInput: Sized {
     type Row: Queryable;
     type Backend: JoinBackend;
-    fn into_join_leaf(self) -> Self::Backend;
+    type Source: JoinSource<Entity = Self::Row, Backend = Self::Backend>;
+    fn into_join_parts(self) -> (Self::Source, LogicalPlan<Self::Row>);
+    fn into_join_leaf(self) -> Self::Backend {
+        let (source, plan) = self.into_join_parts();
+        source.join_leaf(plan)
+    }
 }
 impl<S: JoinSource> JoinInput for S {
     type Row = S::Entity;
     type Backend = S::Backend;
-    fn into_join_leaf(self) -> S::Backend {
-        self.join_leaf(S::Entity::plan().logical)
+    type Source = S;
+    fn into_join_parts(self) -> (S, LogicalPlan<Self::Row>) {
+        (self, S::Entity::plan().logical)
     }
 }
 impl<S: JoinSource> JoinInput for Query<S, S::Entity> {
     type Row = S::Entity;
     type Backend = S::Backend;
-    fn into_join_leaf(self) -> S::Backend {
+    type Source = S;
+    fn into_join_parts(self) -> (S, LogicalPlan<Self::Row>) {
         let (source, plan) = self.into_parts();
-        source.join_leaf(plan.logical)
+        (source, plan.logical)
     }
 }
 
@@ -98,6 +114,20 @@ pub enum JoinTree<B> {
 pub trait JoinBackend: Sized {
     type Error: From<EvalError>;
     fn sum<V: SumTotal>(tree: JoinTree<Self>, measure: JoinExpression) -> Result<V, Self::Error>;
+}
+
+/// Source integration for relationship filters that preserve the left row type.
+#[doc(hidden)]
+pub trait RelationshipBackend<S: JoinSource<Backend = Self>>: JoinBackend {
+    type Filtered: LinqSource<Entity = S::Entity>;
+
+    fn related(
+        left: S,
+        plan: LogicalPlan<S::Entity>,
+        right: Self,
+        on: Result<JoinExpression, EvalError>,
+        presence: bool,
+    ) -> Self::Filtered;
 }
 
 /// A deferred query over two or more row bindings.
@@ -271,6 +301,43 @@ where
     }
 }
 
+impl<I, J, L, R, P> With<Relationship<J, P, fn(&L::Proxy, &P) -> bool>> for I
+where
+    I: JoinInput<Row = L>,
+    I::Backend: RelationshipBackend<I::Source>,
+    J: JoinInput<Row = R, Backend = I::Backend>,
+    L: Queryable,
+    R: Queryable<Proxy = P>,
+{
+    type Output = Query<<I::Backend as RelationshipBackend<I::Source>>::Filtered, L>;
+
+    fn with(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool>) -> Self::Output {
+        related(self, relationship, true)
+    }
+
+    fn without(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool>) -> Self::Output {
+        related(self, relationship, false)
+    }
+}
+
+fn related<I, J, L, R, P>(
+    left: I,
+    right: Relationship<J, P, fn(&L::Proxy, &P) -> bool>,
+    presence: bool,
+) -> Query<<I::Backend as RelationshipBackend<I::Source>>::Filtered, L>
+where
+    I: JoinInput<Row = L>,
+    I::Backend: RelationshipBackend<I::Source>,
+    J: JoinInput<Row = R, Backend = I::Backend>,
+    L: Queryable,
+    R: Queryable<Proxy = P>,
+{
+    let on = predicate::<Pair<L, R>>(|p| (right.predicate)(&p.0, &p.1));
+    let (left, plan) = left.into_join_parts();
+    let source = I::Backend::related(left, plan, right.input.into_join_leaf(), on, presence);
+    Query::start(source, L::plan())
+}
+
 impl<B, T, const N: usize> Joined<B, T, N> {
     fn append(
         left: JoinTree<B>,
@@ -367,7 +434,69 @@ struct Rows<'a> {
 }
 
 #[doc(hidden)]
-pub struct MemoryJoin<'a>(Box<dyn FnOnce() -> Result<Rows<'a>, EvalError> + 'a>);
+pub struct MemoryJoin<'a> {
+    read: Box<dyn FnOnce() -> Result<Rows<'a>, EvalError> + 'a>,
+    indexes: Option<&'a RelationshipIndexes>,
+}
+
+type RelationshipIndex = Arc<HashSet<Scalar>>;
+type RelationshipIndexes = Mutex<HashMap<FieldId, RelationshipIndex>>;
+
+/// An immutable in-memory right input with lazily built relationship key indexes.
+pub struct Indexed<S> {
+    source: S,
+    indexes: RelationshipIndexes,
+}
+
+/// Reuse right-side key indexes across relationship filters.
+pub trait IndexRelationships: MemSource + Copy {
+    /// Retain a shared view of the source. Its row values must stay fixed while indexed.
+    fn indexed(self) -> Indexed<Self> {
+        Indexed { source: self, indexes: Mutex::default() }
+    }
+}
+
+impl<S: MemSource + Copy> IndexRelationships for S {}
+
+impl<S: MemSource> LinqSource for &Indexed<S> {
+    type Entity = S::Entity;
+}
+
+impl<'a, S: MemSource + Copy + 'a> JoinSource for &'a Indexed<S> {
+    type Backend = MemoryJoin<'a>;
+
+    fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
+        let unmodified = plan.is_empty_plan();
+        let mut leaf = memory_leaf(self.source, plan);
+        if unmodified {
+            leaf.indexes = Some(&self.indexes);
+        }
+        leaf
+    }
+}
+
+impl MemoryJoin<'_> {
+    fn keys(self, field: FieldId) -> Result<RelationshipIndex, EvalError> {
+        let build = || {
+            let rows = (self.read)()?;
+            Ok(Arc::new((0..rows.len)
+                .map(|i| (rows.read)(i, field))
+                .filter(|key| *key != Scalar::Null)
+                .collect()))
+        };
+        if let Some(indexes) = self.indexes {
+            let mut indexes = indexes.lock().expect("relationship index lock");
+            if let Some(index) = indexes.get(&field) {
+                return Ok(Arc::clone(index));
+            }
+            let index = build()?;
+            indexes.insert(field, Arc::clone(&index));
+            Ok(index)
+        } else {
+            build()
+        }
+    }
+}
 
 impl<'a, E: crate::collections::VecElement + 'a> JoinSource for &'a Vec<E> {
     type Backend = MemoryJoin<'a>;
@@ -385,13 +514,89 @@ fn memory_leaf<'a, S: MemSource + 'a>(source: S, plan: LogicalPlan<S::Entity>) -
 where
     S::Item: 'a,
 {
-    MemoryJoin(Box::new(move || {
+    let read = Box::new(move || {
         let items = try_run(source, &plan)?;
         Ok(Rows {
             len: items.len(),
             read: Box::new(move |i, field| items[i].borrow().field_scalar(field)),
         })
-    }))
+    });
+    MemoryJoin { read, indexes: None }
+}
+
+#[doc(hidden)]
+pub struct MemoryRelated<'a, S: MemSource> {
+    left: S,
+    plan: LogicalPlan<S::Entity>,
+    right: MemoryJoin<'a>,
+    on: Result<JoinExpression, EvalError>,
+    presence: bool,
+}
+
+impl<'a, S: JoinSource<Backend = MemoryJoin<'a>> + MemSource> RelationshipBackend<S>
+    for MemoryJoin<'a>
+{
+    type Filtered = MemoryRelated<'a, S>;
+
+    fn related(
+        left: S,
+        plan: LogicalPlan<S::Entity>,
+        right: Self,
+        on: Result<JoinExpression, EvalError>,
+        presence: bool,
+    ) -> Self::Filtered {
+        MemoryRelated {
+            left,
+            plan,
+            right,
+            on,
+            presence,
+        }
+    }
+}
+
+impl<S: MemSource> LinqSource for MemoryRelated<'_, S> {
+    type Entity = S::Entity;
+}
+
+impl<S: MemSource> MemSource for MemoryRelated<'_, S> {
+    type Item = S::Item;
+    const ORDER: OrderState = S::ORDER;
+
+    fn into_items(self) -> Vec<Self::Item> {
+        self.try_into_items().expect("in-memory query succeeded")
+    }
+
+    fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
+        let on = self.on?;
+        let left_width = S::Entity::LEAVES;
+        let (left_key, right_key) = on.equality_keys(left_width)?;
+        if matches!(on.schema.col(left_key).ty, ColType::F64) {
+            let rows = (self.right.read)()?;
+            let left = try_run(self.left, &self.plan)?;
+            let mut selected = Vec::new();
+            for item in left {
+                let read_left = |field| item.borrow().field_scalar(field);
+                let mut matched = false;
+                for i in 0..rows.len {
+                    let read_right = |field| (rows.read)(i, field);
+                    let row = |field| read_pair(&read_left, &read_right, left_width, field);
+                    if on.evaluate(&row)? == Scalar::Bool(true) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched == self.presence {
+                    selected.push(item);
+                }
+            }
+            return Ok(selected);
+        }
+        let keys = self.right.keys(right_key)?;
+        let mut left = try_run(self.left, &self.plan)?;
+        left.retain(|item| keys.contains(&item.borrow().field_scalar(left_key)) == self.presence);
+        Ok(left)
+    }
 }
 
 impl JoinBackend for MemoryJoin<'_> {
@@ -411,7 +616,7 @@ impl JoinTree<MemoryJoin<'_>> {
     fn visit(self, pass: &mut Visit<'_>) -> Result<(), EvalError> {
         match self {
             Self::Invalid(error) => Err(error),
-            Self::Source(MemoryJoin(rows)) => {
+            Self::Source(MemoryJoin { read: rows, .. }) => {
                 let rows = rows()?;
                 for i in 0..rows.len {
                     pass(&|field| (rows.read)(i, field))?;
@@ -426,7 +631,7 @@ impl JoinTree<MemoryJoin<'_>> {
             }),
             Self::Inner {
                 left,
-                right: MemoryJoin(rows),
+                right: MemoryJoin { read: rows, .. },
                 on,
                 left_width,
             } => {

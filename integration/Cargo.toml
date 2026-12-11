@@ -31,3 +31,7 @@ harness = false
 [[bench]]
 name = "open_tickets"
 harness = false
+
+[[bench]]
+name = "epic_02"
+harness = false

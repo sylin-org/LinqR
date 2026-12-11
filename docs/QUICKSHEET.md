@@ -26,12 +26,15 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | Operator | What it does | Example |
 | --- | --- | --- |
 | `exists` | Whether any row survives. Vec can stop at the first hit. | `open.exists()` |
+| `at_least` | Whether at least the requested number of rows survive. | `open.at_least(2)` |
+| `is_unique` | Whether exactly one row survives. Duplicate projected values still represent separate rows. | `tickets.query(\|t\| t.id == id).is_unique()` |
 | `count` | Number of surviving rows, including the effect of a window. | `open.take(3).count()` |
 | `first` | First result in query order, or `None`. | `open.order_by(\|t\| t.id).first()` |
 | `to_vec` | Collect results. A borrowed Vec yields row references by default. | `open.to_vec()` |
 | `into` | Collect into the requested destination type. | `let rows: Vec<&Ticket> = open.into();` |
 | `for … in` | Visit each in-memory result in query order. | `for ticket in open { visit(ticket); }` |
 | `sum` | Checked total on collections and MongoDB. Skips nulls and totals zero on empty input. | `open.sum(\|t\| t.points)?` |
+| `summarize` | Return the count and checked sum of one population on collections and MongoDB. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` |
 | `min` | Smallest present value in memory, or `None`. | `open.min(\|t\| t.points)?` |
 | `max` | Largest present value in memory, or `None`. | `open.max(\|t\| t.points)?` |
 | `avg` | Mean of present values in memory as `Option<f64>`. | `open.avg(\|t\| t.points)?` |
@@ -53,6 +56,18 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | `with_batch_size` | Request a MongoDB cursor batch size and expose it in the startup facts. | `let source = db.with_batch_size(NonZeroU32::new(100).unwrap());` |
 | `with_exact_output_total` | Ask a SQLite or MongoDB async handle to count this watch's result before delivering rows. | `let counted = db.with_exact_output_total();` |
 
+## Pull pages
+
+| Operator | What it does | Example |
+| --- | --- | --- |
+| `paging` | Keep one traversal open over a Vec, SQLite, or MongoDB query. | `let mut pages = open.order_by(\|t\| t.id).paging();` |
+| `pull` | Deliver up to the requested number of rows, or `None` at exhaustion. | `pages.pull(20)?` on Vec, `pages.pull(20).await?` on SQLite and MongoDB |
+| `position` / `total` / `percent` | Read delivered rows, exact selected count when available, and percent of that count delivered. | `(pages.position(), pages.total(), pages.percent())` |
+
+Cardinality decisions return a Boolean on collections. Await them on feeds and database
+handles, where errors can be returned. An open feed answers when it reaches a decisive bound
+or when its input closes.
+
 ## Name and combine queries
 
 | Operator | What it does | Example |
@@ -63,6 +78,7 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | `or_plan` | Combine two filter-only plans by logical OR. | `backlog.or_plan(&urgent)` |
 | `plan()` | Inspect the plan attached to a query. | `open.plan().stages()` |
 | `q!` | Write an explicit single-source expression, or name a reusable predicate. | `let urgent = q!(Ticket => \|t\| t.points >= 8);` |
+| Named scalar | Reuse a function or closure over the entity proxy in a projection or aggregate. | `let points = \|t: &ProxyOf<Ticket>\| t.points * rate; tickets.sum(&points)?` |
 
 ## Groups and joins
 
@@ -79,6 +95,8 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `keys` / `iter` | Visit the keys or the key/member pairs in encounter order. | `groups.keys()` or `groups.iter()` |
 | `len` / `is_empty` | Count groups or check whether there are any. | `groups.len()` or `groups.is_empty()` |
 | `join` / `on` | Inner join on equality across two non-null keys. Every matching pair contributes. Available on Vec and MongoDB. | `orders.join(items.on(\|o, i\| o.id == i.order_id))` |
+| `with` / `without` | Keep each left row that has a match or has no match. Available on Vec and MongoDB. | `orders.without(items.on(\|o, i\| o.id == i.order_id))` |
+| `indexed` | Borrow a fixed in-memory right input and reuse its relationship key index across calls. | `let keys = items.indexed(); orders.with(keys.on(\|o, i\| o.id == i.order_id))` |
 | `query` / `sum` | Filter joined bindings or compute a checked total across matches. | `joined.query(\|_, i\| i.item_count > 0).sum(\|_, i\| i.item_value * i.item_count)?` |
 
 ## Inside a row expression

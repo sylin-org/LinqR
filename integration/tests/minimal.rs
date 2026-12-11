@@ -105,6 +105,84 @@ async fn one_watched_plan_runs_on_vec_live_channel_and_databases() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyhow::Result<()> {
+    let plan = NewsArticle::plan().order_by(|a| (a.pinned.desc(), a.id))
+        .skip(1).take(3).select(|a| a.id);
+    let data = articles();
+    let mut local = data.apply(&plan).paging();
+    let first = local.pull(1)?;
+    let rest = local.pull(4)?;
+    assert_eq!((first.as_deref(), rest.as_deref()), (Some(&[4][..]), Some(&[1, 3][..])));
+    assert_eq!((local.position(), local.total(), local.percent()), (3, Some(3), Some(100)));
+
+    let sql = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&data)?));
+    for counted in [false, true] {
+        let sql = if counted { sql.clone().with_exact_output_total() } else { sql.clone() };
+        let mut cursor = sql.apply(&plan).paging();
+        assert_eq!((cursor.position(), cursor.total()), (0, None));
+        assert_eq!(cursor.pull(1).await?, first);
+        assert_eq!((cursor.position(), cursor.total(), cursor.percent()), (1, counted.then_some(3), counted.then_some(33)));
+        assert_eq!(cursor.pull(4).await?, rest);
+        assert_eq!(cursor.pull(1).await?, None);
+        assert_eq!((cursor.position(), cursor.total(), cursor.percent()), (3, counted.then_some(3), counted.then_some(100)));
+    }
+    if let Some(db) = live::database() {
+        let scratch = live::Scratch::seeded(db, &data)?;
+        let uri = live::discover_uri().expect("scratch database is available");
+        let mongo = linqr_mongodb::AsyncMongoCollection::<NewsArticle>::connect(
+            &uri, db.name(), scratch.0.collection().name(),
+        ).await?.with_exact_output_total();
+        let mut cursor = mongo.apply(&plan).paging();
+        assert_eq!(cursor.pull(1).await?, first);
+        assert_eq!(cursor.pull(4).await?, rest);
+        assert_eq!(cursor.pull(1).await?, None);
+        assert_eq!((cursor.position(), cursor.total(), cursor.percent()), (3, Some(3), Some(100)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_partial_pull_closes_the_cursor_without_delivering_rows() {
+    use linqr::paging::{AsyncPager, AsyncRows, PageError};
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Poll;
+
+    struct Rows {
+        first: Option<u32>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl AsyncRows for Rows {
+        type Row = u32;
+        type Error = Infallible;
+
+        async fn next(&mut self) -> Result<Option<u32>, Infallible> {
+            match self.first.take() {
+                Some(row) => Ok(Some(row)),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    impl Drop for Rows {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let rows = Rows { first: Some(1), dropped: dropped.clone() };
+    let mut pages = AsyncPager::new(std::future::ready(Ok((RunFacts::output(2), rows))));
+    let mut pull = Box::pin(pages.pull(2));
+    assert_eq!(futures_util::poll!(&mut pull), Poll::Pending);
+    drop(pull);
+    assert!(dropped.load(Ordering::Relaxed));
+    assert_eq!((pages.position(), pages.total(), pages.percent()), (0, Some(2), Some(0)));
+    assert_eq!(pages.pull(1).await, Err(PageError::Closed));
+}
+
+#[tokio::test]
 async fn bare_entities_run_on_every_provider() -> Result<(), Box<dyn std::error::Error>> {
     let data = articles();
     // The entity says what it is; the SQLite adapter decides what it is called in storage.

@@ -199,7 +199,7 @@ impl<T: Queryable, K, I> Group<T, K, I> {
         <P::Out as Measure>::Base: Summable,
         F: Fn(&T::Proxy) -> P,
     {
-        Sum { expr: self.lower(f), _value: PhantomData }
+        Sum { measure: MeasureExpr::Expression(self.lower(f)), _value: PhantomData }
     }
 
     /// The mean of a numeric expression over the group's non-null values, or `None` if there is
@@ -376,7 +376,7 @@ impl<T: Queryable, I> GroupShape<T, I> for Count {
 
 /// `g.sum(..)`.
 pub struct Sum<V> {
-    expr: ExprId,
+    measure: MeasureExpr,
     _value: PhantomData<fn() -> V>,
 }
 trait ObserveValue<A> {
@@ -398,7 +398,11 @@ impl<T: Queryable, I, V: SumTotal> GroupShape<T, I> for Sum<V> {
         V::ZERO
     }
     fn observe(&self, acc: &mut V, arena: &PlanArena, row: &T) -> Result<(), EvalError> {
-        self.observe_value(acc, value(arena, self.expr, row)?)
+        let selected = match self.measure {
+            MeasureExpr::SourceField(field) => row.field_scalar(field).finite()?,
+            MeasureExpr::Expression(expr) => value(arena, expr, row)?,
+        };
+        self.observe_value(acc, selected)
     }
     fn finish(&self, acc: V, _key: &[Scalar]) -> V {
         acc
@@ -576,8 +580,61 @@ pub trait SumSource: LinqSource {
 /// The widened accumulator type for a numeric column or an optional numeric column.
 pub type TotalOf<C> = <<C as Measure>::Base as Summable>::Total;
 
+/// A source capable of returning a count and checked sum over the same selected rows.
+pub trait SummarySource: SumSource {
+    fn run_summary<V: SumTotal>(
+        self,
+        plan: LogicalPlan<Self::Entity>,
+        expr: ExprId,
+    ) -> Result<(u64, V), Self::Error>;
+
+    #[doc(hidden)]
+    fn run_field_summary<V: SumTotal>(
+        self,
+        mut plan: LogicalPlan<Self::Entity>,
+        field: FieldId,
+    ) -> Result<(u64, V), Self::Error> {
+        let expr = plan.field_expr(field);
+        self.run_summary(plan, expr)
+    }
+}
+
+/// Measures available to a whole-query `summarize` closure.
+pub struct Summary<'a, T: Queryable, O = T, M = crate::ir::WholeRow> {
+    plan: RefCell<&'a mut Plan<T, O, M>>,
+}
+
+impl<T: Queryable, O: Queryable, M> Summary<'_, T, O, M> {
+    /// Counts every selected row, including those with null sum values.
+    pub fn count(&self) -> Count {
+        Count
+    }
+
+    /// Adds the non-null values of the selector with checked arithmetic.
+    pub fn sum<P, F>(&self, f: F) -> Sum<TotalOf<P::Out>>
+    where
+        P: IntoSelect<O>,
+        P::Out: Measure,
+        <P::Out as Measure>::Base: Summable,
+        F: Fn(&O::Proxy) -> P,
+    {
+        Sum { measure: self.plan.borrow_mut().measure(f), _value: PhantomData }
+    }
+}
+
 /// Whole-query aggregate requests.
 pub trait Aggregates: SumSource {
+    /// Returns a count and checked sum over the same rows. An empty input yields two zeros.
+    fn summarize<V: SumTotal>(
+        self,
+        build: impl FnOnce(&Summary<'_, Self::Entity>) -> (Count, Sum<V>),
+    ) -> Result<(u64, V), Self::Error>
+    where
+        Self: SummarySource,
+    {
+        Query::<Self, Self::Entity>::start(self, Plan::new()).summarize(build)
+    }
+
     fn sum<P, F>(self, f: F) -> Result<TotalOf<P::Out>, Self::Error>
     where
         P: IntoSelect<Self::Entity>, P::Out: Measure,
@@ -625,42 +682,104 @@ impl<S: SumSource, O: Queryable, M> Query<S, O, (), M> {
     }
 }
 
+impl<S: SummarySource, O: Queryable, M> Query<S, O, (), M> {
+    /// Returns `(count, sum)` over the population remaining after the query's stages.
+    /// The result of an empty population is `(0, 0)` in the requested numeric types.
+    pub fn summarize<V: SumTotal>(
+        self,
+        build: impl FnOnce(&Summary<'_, S::Entity, O, M>) -> (Count, Sum<V>),
+    ) -> Result<(u64, V), S::Error> {
+        let (source, mut plan) = self.into_parts();
+        let (_, sum) = build(&Summary { plan: RefCell::new(&mut plan) });
+        match sum.measure {
+            MeasureExpr::SourceField(field) => source.run_field_summary(plan.logical, field),
+            MeasureExpr::Expression(expr) => source.run_summary(plan.logical, expr),
+        }
+    }
+}
+
+impl<S: MemSource> SummarySource for S {
+    fn run_summary<V: SumTotal>(self, plan: LogicalPlan<S::Entity>, expr: ExprId) -> Result<(u64, V), EvalError> {
+        fold_sum::<_, V, true>(self, &plan, MeasureExpr::Expression(expr))
+    }
+
+    fn run_field_summary<V: SumTotal>(self, plan: LogicalPlan<S::Entity>, field: FieldId) -> Result<(u64, V), EvalError> {
+        fold_sum::<_, V, true>(self, &plan, MeasureExpr::SourceField(field))
+    }
+}
+
 impl<S: MemSource> SumSource for S {
     type Error = EvalError;
     fn run_sum<V: SumTotal>(self, plan: LogicalPlan<S::Entity>, expr: ExprId) -> Result<V, EvalError> {
-        fold_rows(self, &plan, expr, Sum { expr, _value: PhantomData })
+        fold_sum::<_, V, false>(self, &plan, MeasureExpr::Expression(expr)).map(|(_, sum)| sum)
     }
 
     fn run_field_sum<V: SumTotal>(self, plan: LogicalPlan<S::Entity>, field: FieldId) -> Result<V, EvalError> {
-        let (source, selection) = prepare(self, &plan)?;
-        let mut total = V::ZERO;
-        S::Entity::visit_column(field, FoldColumn { source, selection, observe: |value: Scalar| {
-            total = total.add(&value).ok_or(EvalError::ArithmeticOverflow)?;
-            Ok(())
-        } })?;
-        Ok(total)
+        fold_sum::<_, V, false>(self, &plan, MeasureExpr::SourceField(field)).map(|(_, sum)| sum)
     }
 }
 
 // Resolve a selector outside the batch loop. A direct read can inline into the consumer,
 // independently of the predicate that produced the selection mask.
-struct FoldColumn<'a, S: MemSource, F> {
+struct FoldColumn<'a, S: MemSource, F, const COUNT: bool> {
     source: S,
     selection: Selection<'a, S::Entity>,
     observe: F,
 }
 
-impl<S: MemSource, F: FnMut(Scalar) -> Result<(), EvalError>> FoldColumn<'_, S, F> {
-    fn run(mut self, read: impl Fn(&S::Entity) -> Result<Scalar, EvalError>) -> Result<(), EvalError> {
+impl<S: MemSource, F: FnMut(Scalar) -> Result<(), EvalError>, const COUNT: bool> FoldColumn<'_, S, F, COUNT> {
+    fn measure(self, plan: &LogicalPlan<S::Entity>, measure: MeasureExpr) -> Result<u64, EvalError> {
+        match measure {
+            MeasureExpr::SourceField(field) => S::Entity::visit_column(field, self),
+            MeasureExpr::Expression(expr) => {
+                let arena = plan.arena();
+                match arena.node(expr) {
+                    ExprNode::Field(field) => S::Entity::visit_column(*field, self),
+                    ExprNode::Arith(op, left, right) => {
+                        // Bind one field and one current parameter before entering the scan.
+                        let binding = match (arena.node(*left), arena.node(*right)) {
+                            (ExprNode::Field(field), ExprNode::Param(param)) => Some((*field, *param, true)),
+                            (ExprNode::Param(param), ExprNode::Field(field)) => Some((*field, *param, false)),
+                            _ => None,
+                        };
+                        if let Some((field, parameter, field_on_left)) = binding {
+                            if let Scalar::I64(argument) = arena.params[parameter.0 as usize] {
+                                let FoldColumn { source, selection, mut observe } = self;
+                                return S::Entity::visit_column(field, FoldColumn::<_, _, COUNT> {
+                                    source,
+                                    selection,
+                                    observe: |value| observe(match value {
+                                        Scalar::I64(n) if field_on_left => Scalar::I64(op.checked(n, argument)?),
+                                        Scalar::I64(n) => Scalar::I64(op.checked(argument, n)?),
+                                        Scalar::Null => Scalar::Null,
+                                        _ => unreachable!("checked arithmetic has an integer operand"),
+                                    }),
+                                });
+                            }
+                        }
+                        self.run(|row| value(arena, expr, row))
+                    }
+                    _ => self.run(|row| value(arena, expr, row)),
+                }
+            }
+        }
+    }
+
+    fn run(mut self, read: impl Fn(&S::Entity) -> Result<Scalar, EvalError>) -> Result<u64, EvalError> {
+        let mut count = 0;
         self.selection.blocks(self.source, |rows, mask| {
+            if COUNT {
+                count += u64::from(mask.count_ones());
+            }
             rows.visit(mask, |row| (self.observe)(read(row)?))?;
             Ok(true)
-        })
+        })?;
+        Ok(count)
     }
 }
 
-impl<S: MemSource, F: FnMut(Scalar) -> Result<(), EvalError>> ColumnVisitor<S::Entity> for FoldColumn<'_, S, F> {
-    type Out = Result<(), EvalError>;
+impl<S: MemSource, F: FnMut(Scalar) -> Result<(), EvalError>, const COUNT: bool> ColumnVisitor<S::Entity> for FoldColumn<'_, S, F, COUNT> {
+    type Out = Result<u64, EvalError>;
     fn column<C: ColumnType>(self, read: impl Fn(&S::Entity) -> &C) -> Self::Out {
         self.run(|row| read(row).to_scalar().finite())
     }
@@ -669,15 +788,27 @@ impl<S: MemSource, F: FnMut(Scalar) -> Result<(), EvalError>> ColumnVisitor<S::E
     }
 }
 
+fn fold_sum<S: MemSource, V: SumTotal, const COUNT: bool>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+    measure: MeasureExpr,
+) -> Result<(u64, V), EvalError> {
+    let (source, selection) = prepare(source, plan)?;
+    let mut total = V::ZERO;
+    let consumer = FoldColumn::<_, _, COUNT> { source, selection, observe: |value: Scalar| {
+        total = total.add(&value).ok_or(EvalError::ArithmeticOverflow)?;
+        Ok(())
+    } };
+    let count = consumer.measure(plan, measure)?;
+    Ok((count, total))
+}
+
 fn fold_rows<S, Sh>(source: S, plan: &LogicalPlan<S::Entity>, expr: ExprId, shape: Sh) -> Result<Sh::Out, EvalError>
 where S: MemSource, Sh: GroupShape<S::Entity, S::Item> + ObserveValue<Sh::Acc> {
     let mut acc = shape.init();
     let (source, selection) = prepare(source, plan)?;
-    let consumer = FoldColumn { source, selection, observe: |v| shape.observe_value(&mut acc, v) };
-    match plan.arena().node(expr) {
-        ExprNode::Field(field) => S::Entity::visit_column(*field, consumer)?,
-        _ => consumer.run(|row| value(plan.arena(), expr, row))?,
-    }
+    let consumer = FoldColumn::<_, _, false> { source, selection, observe: |v| shape.observe_value(&mut acc, v) };
+    consumer.measure(plan, MeasureExpr::Expression(expr))?;
     Ok(shape.finish(acc, &[]))
 }
 

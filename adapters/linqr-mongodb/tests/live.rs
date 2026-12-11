@@ -19,6 +19,10 @@ use live::{database, Scratch};
 
 #[path = "live/watch.rs"]
 mod watch;
+#[path = "live/summary.rs"]
+mod summary;
+#[path = "live/relationships.rs"]
+mod relationships;
 
 /// The adapter the conformance kit drives: a fresh collection per case.
 #[derive(Clone)]
@@ -32,6 +36,9 @@ impl ConformanceTarget for MongoTarget {
     }
     fn execute_sum<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Scalar, StorageError> {
         Scratch::seeded(self.0, seed)?.0.exec_sum(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+    }
+    fn execute_summary<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<(u64, Scalar), StorageError> {
+        Scratch::seeded(self.0, seed)?.0.exec_summary(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
         Scratch::seeded(self.0, seed)?.0.exec_count(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)

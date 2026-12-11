@@ -16,6 +16,7 @@
 extern crate self as linqr;
 
 pub mod capture;
+pub mod cardinality;
 pub mod collections;
 pub mod entity;
 pub mod explicit;
@@ -23,6 +24,7 @@ mod flat;
 pub mod group;
 pub mod ir;
 pub mod join;
+pub mod paging;
 pub mod query;
 pub mod streaming;
 pub mod value;
@@ -35,7 +37,7 @@ pub mod prelude {
     pub use crate::ir::{EvalError, OrderState, Plan, Scalar, SortDir};
     pub use crate::collections::{CollectionResults, IntoSource, RetainQuery};
     pub use crate::group::{Aggregates, GroupBy, Groups};
-    pub use crate::join::{Join, On};
+    pub use crate::join::{IndexRelationships, Join, On, With};
     pub use crate::query::{LinqSource, Query, SortDirection};
     pub use crate::value::{Date, Timestamp, Uuid};
     pub use crate::watch::{Progress, RunFacts};

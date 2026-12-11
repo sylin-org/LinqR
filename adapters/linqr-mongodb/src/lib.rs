@@ -28,7 +28,7 @@ mod watch;
 pub use join::MongoDatabase;
 pub use watch::{AsyncMongoCollection, ScopedAsyncMongoCollection};
 
-use linqr::group::{SumSource, SumTotal};
+use linqr::group::{SumSource, SumTotal, SummarySource};
 use linqr::query::IntoFilter;
 use linqr::{LinqSource, Plan, Queryable};
 
@@ -212,7 +212,7 @@ impl Cx<'_> {
             lit(format!("${}", self.path(f)))
         }
     }
-    fn checked_sum(&self) -> bool { matches!(self.tpl.demand, TerminalDemand::Sum { .. }) }
+    fn checked_sum(&self) -> bool { matches!(self.tpl.demand, TerminalDemand::Sum { .. } | TerminalDemand::Summary { .. }) }
     fn path(&self, f: FieldId) -> String {
         self.tpl.schema.col(f).path.join(".")
     }
@@ -518,7 +518,9 @@ impl MongoCompiler {
                 }
             }
             // No document reaches `$count` for an empty input; the reader treats that as zero.
-            TerminalDemand::Sum { expr, total } => cx.sum_pipeline(*expr, *total, &established, &mut out)?,
+            TerminalDemand::Sum { expr, total } | TerminalDemand::Summary { expr, total } => {
+                cx.sum_pipeline(*expr, *total, &established, &mut out)?;
+            }
             TerminalDemand::Count => out.push(d([("$count", lit("n"))])),
             TerminalDemand::Exists => {
                 out.push(d([("$limit", lit(1i64))]));
@@ -664,16 +666,17 @@ pub struct MongoCollection<T> {
     coll: mongodb::sync::Collection<Document>,
     _entity: PhantomData<fn() -> T>,
     join_group: Arc<()>,
+    simple_collation: bool,
 }
 impl<T> Clone for MongoCollection<T> {
     fn clone(&self) -> Self {
-        Self { coll: self.coll.clone(), _entity: PhantomData, join_group: self.join_group.clone() }
+        Self { coll: self.coll.clone(), _entity: PhantomData, join_group: self.join_group.clone(), simple_collation: self.simple_collation }
     }
 }
 
 impl<T: MongoEntity> MongoCollection<T> {
     pub fn new(coll: mongodb::sync::Collection<Document>) -> Self {
-        Self { coll, _entity: PhantomData, join_group: Arc::new(()) }
+        Self { coll, _entity: PhantomData, join_group: Arc::new(()), simple_collation: false }
     }
 
     /// Connects to `uri` and opens `collection` in `database`. Safe to call inside an async
@@ -717,7 +720,11 @@ impl<T: MongoEntity> MongoCollection<T> {
     fn run(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Document>, StorageError> {
         let pipeline = art.bind(params)?;
         off_runtime(|| {
-            let cursor = self.coll.aggregate(pipeline).run().map_err(engine)?;
+            let mut aggregate = self.coll.aggregate(pipeline);
+            if self.simple_collation {
+                aggregate = aggregate.collation(simple_collation());
+            }
+            let cursor = aggregate.run().map_err(engine)?;
             cursor.map(|doc| doc.map_err(engine)).collect()
         })
     }
@@ -753,10 +760,34 @@ impl<T: MongoEntity> MongoCollection<T> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Count);
         self.exec_count(&compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
+    fn cardinality(
+        &self,
+        scope: Option<&Plan<T>>,
+        plan: &LogicalPlan<T>,
+        question: linqr::cardinality::Cardinality,
+    ) -> Result<bool, StorageError> {
+        if let Some(answer) = question.decisive(0) {
+            return Ok(answer);
+        }
+        let bound = question.bound();
+        // MongoDB's $limit takes a signed 64-bit integer.
+        let selected = if i64::try_from(bound).is_ok() {
+            let (template, params) = lower_bounded_count(scope, plan, bound);
+            let (artifact, _) = compile_cached_mongo(&template).map_err(StorageError::unsupported)?;
+            self.exec_count(&artifact, &params)?
+        } else {
+            self.counted(scope, plan)?
+        };
+        Ok(question.finish(selected))
+    }
     fn any(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists);
         self.exec_exists(&compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?.0, &params)
     }
+}
+
+fn simple_collation() -> mongodb::options::Collation {
+    mongodb::options::Collation::builder().locale("simple").build()
 }
 
 /// Document-scoped capability handle. `mandatory_scope` is private: a query built on this handle
@@ -796,12 +827,7 @@ macro_rules! mongo_source {
             type Error = StorageError;
             fn run_sum<V: SumTotal>(self, plan: LogicalPlan<T>, expr: ExprId) -> Result<V, StorageError> {
                 let $this = self;
-                let total = match V::COL {
-                    ColType::I64 => ValueKind::I64,
-                    ColType::U64 => ValueKind::U64,
-                    ColType::F64 => ValueKind::F64,
-                    _ => return Err(StorageError::unsupported("sum output type")),
-                };
+                let total = sum_output_kind::<V>()?;
                 let (tpl, params) = lower_to_physical($scope, &plan, TerminalDemand::Sum { expr, total });
                 let (artifact, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
                 let total = $coll.exec_sum(&artifact, &params)?;
@@ -809,6 +835,31 @@ macro_rules! mongo_source {
                     return Err(StorageError::unsupported("sum output type"));
                 }
                 Ok(V::from_scalar(total))
+            }
+        }
+        impl<T: MongoEntity> SummarySource for &$handle<T> {
+            fn run_summary<V: SumTotal>(self, plan: LogicalPlan<T>, expr: ExprId) -> Result<(u64, V), StorageError> {
+                let $this = self;
+                let total = sum_output_kind::<V>()?;
+                let (tpl, params) = lower_to_physical($scope, &plan, TerminalDemand::Summary { expr, total });
+                let (artifact, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
+                let (count, total) = $coll.exec_summary(&artifact, &params)?;
+                if total.kind() != V::ZERO.to_scalar().kind() {
+                    return Err(StorageError::unsupported("sum output type"));
+                }
+                Ok((count, V::from_scalar(total)))
+            }
+        }
+        impl<T: MongoEntity> linqr::cardinality::CardinalitySource for &$handle<T> {
+            type Decision = Ready<Result<bool, StorageError>>;
+
+            fn run_cardinality(
+                self,
+                plan: LogicalPlan<T>,
+                question: linqr::cardinality::Cardinality,
+            ) -> Self::Decision {
+                let $this = self;
+                ready($coll.cardinality($scope, &plan, question))
             }
         }
         impl<T: MongoEntity> Terminals for &$handle<T> {
@@ -825,6 +876,15 @@ macro_rules! mongo_source {
 }
 mongo_source!(MongoCollection, |c| c, None);
 mongo_source!(ScopedMongoCollection, |c| c.inner, Some(&c.mandatory_scope));
+
+fn sum_output_kind<V: SumTotal>() -> Result<ValueKind, StorageError> {
+    match V::COL {
+        ColType::I64 => Ok(ValueKind::I64),
+        ColType::U64 => Ok(ValueKind::U64),
+        ColType::F64 => Ok(ValueKind::F64),
+        _ => Err(StorageError::unsupported("sum output type")),
+    }
+}
 
 // ============================================================================
 // Locating a server for the live test suites

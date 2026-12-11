@@ -212,6 +212,15 @@ proptest! {
         let bound = Product::plan().query(|p| p.available && p.price < threshold).skip(1).take(5);
         prop_assert_eq!(dataset.apply(&bound).count(), kept.count());
         prop_assert_eq!(dataset.apply(&bound).sum(|p| p.price), Ok(total));
+        let population = dataset.iter().filter(|p| p.available && p.price < threshold).skip(1).take(5);
+        let expected_summary = (population.clone().count() as u64, population.filter_map(|p| p.discount).sum::<i64>());
+        prop_assert_eq!(dataset.apply(&bound).summarize(|g| (g.count(), g.sum(|p| p.discount))), Ok(expected_summary));
+        prop_assert_eq!(dataset.query(q!(|p| p.available && p.price < threshold)).skip(1).take(5)
+            .summarize(|g| (g.count(), g.sum(q!(|p| p.discount)))), Ok(expected_summary));
+        let selection = bound.clone().select(|p| p.discount);
+        let demand = TerminalDemand::Summary { expr: selection.projections()[0], total: ValueKind::I64 };
+        let (template, params) = lower_to_physical(None, &selection, demand);
+        prop_assert_eq!(eval_fused_summary(&template, &params, &dataset).unwrap(), (expected_summary.0, Scalar::I64(expected_summary.1)));
         // One detached projection, two independently opened executions and their own startup facts.
         let projected = bound.select(|p| p.id);
         let expected_ids: Vec<_> = dataset.iter().filter(|p| p.available && p.price < threshold)
@@ -379,6 +388,18 @@ proptest! {
         prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), oracle_a.len());
         prop_assert_eq!(docs.exec_exists(&JsonDocCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !oracle_a.is_empty());
 
+        let bound = (threshold.unsigned_abs() % 9) as usize;
+        let expected = oracle_a.len();
+        prop_assert_eq!(dataset.apply(&plan).at_least(bound), expected >= bound);
+        prop_assert_eq!(dataset.apply(&plan_q).at_least(bound), expected >= bound);
+        prop_assert_eq!(dataset.apply(&plan).is_unique(), expected == 1);
+        prop_assert_eq!(dataset.apply(&plan_q).is_unique(), expected == 1);
+        let (bounded, args) = lower_bounded_count(None, &plan, bound);
+        let sql = SqliteCompiler::compile(&bounded).unwrap();
+        prop_assert_eq!(eval_fused_rows(&bounded, &args, &dataset).unwrap().len(), expected.min(bound));
+        prop_assert_eq!(store.exec_artifact_scalar_u64(&sql, &args).unwrap() as usize, expected.min(bound));
+        prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&bounded).unwrap(), &args).unwrap(), expected.min(bound));
+
         // A live MongoDB server, when one is reachable: both frontends' plans, count and exists.
         if let Some(db) = live::database() {
             let mongo = live::Scratch::seeded(db, &dataset).unwrap();
@@ -394,6 +415,8 @@ proptest! {
                 rows_match_by_order_state(&oracle_a, &mongo_q, order_state),
                 "closure plan != q! plan (MongoDB) for steps={steps:?}"
             );
+            let bounded_command = MongoCompiler::compile(&bounded).unwrap();
+            prop_assert_eq!(mongo.0.exec_count(&bounded_command, &args).unwrap(), expected.min(bound));
             prop_assert_eq!(mongo.0.exec_count(&MongoCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), oracle_a.len());
             prop_assert_eq!(mongo.0.exec_exists(&MongoCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !oracle_a.is_empty());
         }
@@ -623,5 +646,40 @@ proptest! {
             .join(linqr::LinqSource::take(&items, right_limit).on(|o, i| o.id == i.order_id))
             .sum(|_, i| i.value * i.quantity);
         prop_assert_eq!(actual, expected);
+
+        let (with, without): (Vec<_>, Vec<_>) = orders.iter().filter(|o| o.paid)
+            .partition(|o| items.iter().take(right_limit).any(|i| o.id == i.order_id));
+        let indexed = items[..right_limit.min(items.len())].indexed();
+        let related = |available| {
+            let orders = orders.query(|o| o.paid);
+            let matches: fn(&ProxyOf<Order>, &ProxyOf<Item>) -> bool = |o, i| o.id == i.order_id;
+            let on = linqr::LinqSource::take(&items, right_limit).on(matches);
+            if available { orders.with(on).to_vec() } else { orders.without(on).to_vec() }
+        };
+        for (available, expected) in [(true, with), (false, without)] {
+            let actual = related(available);
+            prop_assert_eq!(actual.len(), expected.len());
+            prop_assert!(actual.into_iter().zip(&expected).all(|(a, e)| std::ptr::eq(a, *e)));
+            let query = orders.query(|o| o.paid);
+            let cached = if available {
+                query.with(indexed.on(|o, i| o.id == i.order_id)).to_vec()
+            } else {
+                query.without(indexed.on(|o, i| o.id == i.order_id)).to_vec()
+            };
+            prop_assert_eq!(cached.len(), expected.len());
+            prop_assert!(cached.into_iter().zip(expected).all(|(a, e)| std::ptr::eq(a, e)));
+        }
+
+        let mut pages = orders.query(q!(|o| o.paid)).order_by(|o| o.id)
+            .take(right_limit).select(q!(|o| o.id)).paging();
+        let mut paged = Vec::new();
+        while let Some(page) = pages.pull(1 + items.len() % 5).unwrap() {
+            paged.extend(page);
+            prop_assert_eq!(pages.position(), paged.len() as u64);
+        }
+        let mut expected_ids: Vec<_> = orders.iter().filter(|o| o.paid).map(|o| o.id).collect();
+        expected_ids.sort();
+        expected_ids.truncate(right_limit);
+        prop_assert_eq!(paged, expected_ids);
     }
 }
