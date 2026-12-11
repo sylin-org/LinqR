@@ -157,20 +157,109 @@ impl<Ctx> Guard<Ctx> {
         demand: GuardDemand,
         context: &Ctx,
     ) -> Result<(), Denied> {
+        self.check_demand_with_ops(plan, demand, &[], context)
+    }
+
+    /// Checks a whole-query aggregate request (`sum`, `min`, `max`, `avg`, `summarize`), charging
+    /// [`ColumnUsage::Project`] for each referenced measure column while keeping unreferenced
+    /// columns unprojected.
+    pub fn check_aggregate<T: Queryable>(
+        &self,
+        plan: &LogicalPlan<T>,
+        ops: &[linqr::ir::AggregateOp],
+        context: &Ctx,
+    ) -> Result<(), Denied> {
+        self.check_demand_with_ops(plan, GuardDemand::ScalarAggregate, ops, context)
+    }
+
+    fn check_demand_with_ops<T: Queryable>(
+        &self,
+        plan: &LogicalPlan<T>,
+        demand: GuardDemand,
+        ops: &[linqr::ir::AggregateOp],
+        context: &Ctx,
+    ) -> Result<(), Denied> {
         let mut touches = BTreeSet::new();
         let arena = plan.arena();
+        let group_specs: Vec<&linqr::ir::GroupSpec> = plan
+            .stages()
+            .iter()
+            .filter_map(|s| match s {
+                LogicalStage::Group(spec) => Some(spec),
+                _ => None,
+            })
+            .collect();
+        fn visit_resolved(
+            arena: &linqr::ir::PlanArena,
+            groups: &[&linqr::ir::GroupSpec],
+            id: linqr::ir::ExprId,
+            usage: ColumnUsage,
+            touches: &mut BTreeSet<(u16, ColumnUsage)>,
+        ) {
+            use linqr::ir::{ExprNode, GroupSlot};
+            match arena.node(id) {
+                ExprNode::Field(fid) | ExprNode::InSet(fid, _) => {
+                    touches.insert((fid.0, usage));
+                }
+                ExprNode::GroupSlot { generation, slot, .. } => {
+                    if let Some(spec) = groups.iter().find(|g| g.generation == *generation) {
+                        if let Some(gs) = spec.slots.get(*slot as usize) {
+                            match gs {
+                                GroupSlot::Key(k) => {
+                                    visit_resolved(arena, groups, spec.keys[*k], usage, touches);
+                                }
+                                GroupSlot::Aggregate(op) => {
+                                    if let Some(expr) = op.expr() {
+                                        visit_resolved(arena, groups, expr, usage, touches);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ExprNode::Not(x)
+                | ExprNode::IsNull(x)
+                | ExprNode::IsNotNull(x)
+                | ExprNode::Trim(x)
+                | ExprNode::ByteLen(x)
+                | ExprNode::CharCount(x)
+                | ExprNode::StartsWith(x, _) => visit_resolved(arena, groups, *x, usage, touches),
+                ExprNode::And(items) | ExprNode::Or(items) => {
+                    for &c in items {
+                        visit_resolved(arena, groups, c, usage, touches);
+                    }
+                }
+                ExprNode::Cmp(_, l, r)
+                | ExprNode::Arith(_, l, r)
+                | ExprNode::EqNullable(l, r)
+                | ExprNode::NeNullable(l, r)
+                | ExprNode::Coalesce(l, r) => {
+                    visit_resolved(arena, groups, *l, usage, touches);
+                    visit_resolved(arena, groups, *r, usage, touches);
+                }
+                ExprNode::CaseWhen { arms, else_expr } => {
+                    for &(c, v) in arms {
+                        visit_resolved(arena, groups, c, usage, touches);
+                        visit_resolved(arena, groups, v, usage, touches);
+                    }
+                    visit_resolved(arena, groups, *else_expr, usage, touches);
+                }
+                ExprNode::ConstBool(_) | ExprNode::Param(_) => {}
+            }
+        }
         for stage in plan.stages() {
             match stage {
                 LogicalStage::Filter(expr) => {
-                    arena.visit_fields(*expr, &mut |id| {
-                        touches.insert((id.0, ColumnUsage::Filter));
-                    });
+                    visit_resolved(arena, &group_specs, *expr, ColumnUsage::Filter, &mut touches);
                 }
                 LogicalStage::Sort(keys) => {
                     for key in keys {
-                        arena.visit_fields(key.expr, &mut |id| {
-                            touches.insert((id.0, ColumnUsage::Sort));
-                        });
+                        visit_resolved(arena, &group_specs, key.expr, ColumnUsage::Sort, &mut touches);
+                    }
+                }
+                LogicalStage::Group(spec) => {
+                    for &key in &spec.keys {
+                        visit_resolved(arena, &group_specs, key, ColumnUsage::Sort, &mut touches);
                     }
                 }
                 LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
@@ -183,10 +272,13 @@ impl<Ctx> Guard<Ctx> {
                 }
             } else {
                 for &expr in plan.projections() {
-                    arena.visit_fields(expr, &mut |id| {
-                        touches.insert((id.0, ColumnUsage::Project));
-                    });
+                    visit_resolved(arena, &group_specs, expr, ColumnUsage::Project, &mut touches);
                 }
+            }
+        }
+        for op in ops {
+            if let Some(expr) = op.expr() {
+                visit_resolved(arena, &group_specs, expr, ColumnUsage::Project, &mut touches);
             }
         }
         for &(id, usage) in &touches {

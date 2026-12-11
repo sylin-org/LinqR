@@ -35,11 +35,11 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | `to_vec` | Collect results. A borrowed Vec yields row references by default. | `open.to_vec()` |
 | `into` | Collect into the requested destination type. | `let rows: Vec<&Ticket> = open.into();` |
 | `for … in` | Visit each in-memory result in query order. | `for ticket in open { visit(ticket); }` |
-| `sum` | Checked total on collections (`?`), `MongoCollection` (`?`), and async `AsyncSqliteDb`, `AsyncMongoCollection` and `Feed` (`.await?`). Skips nulls and totals zero on empty input. | `open.sum(\|t\| t.points)?` or `db.query(\|t\| t.open).sum(\|t\| t.points).await?` |
-| `summarize` | Return the count and checked sum of one population. Use the async spelling below for SQLite and native async MongoDB. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` |
-| `min` | Smallest present value in memory, or `None`. | `open.min(\|t\| t.points)?` |
-| `max` | Largest present value in memory, or `None`. | `open.max(\|t\| t.points)?` |
-| `avg` | Mean of present values in memory as `Option<f64>`. | `open.avg(\|t\| t.points)?` |
+| `sum` | Checked total on collections (`?`), `MongoCollection` (`?`), `JsonDocStore` (`?`), and async `AsyncSqliteDb`, `AsyncMongoCollection`, `AsyncJsonDocDb`, and `Feed` (`.await?`). Skips nulls and totals zero on empty input. | `open.sum(\|t\| t.points)?` or `db.query(\|t\| t.open).sum(\|t\| t.points).await?` |
+| `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query into a tuple or `#[derive(Projection)]` struct. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points), g.avg(\|t\| t.points)))?` |
+| `min` | Smallest present value (declaration order for enums), or `None`, across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore`. | `open.min(\|t\| t.points)?` or `db.query(\|t\| t.open).min(\|t\| t.points).await?` |
+| `max` | Largest present value (declaration order for enums), or `None`, across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore`. | `open.max(\|t\| t.points)?` or `db.query(\|t\| t.open).max(\|t\| t.points).await?` |
+| `avg` | Overflow-safe mean of present values as `Option<f64>` across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore`. | `open.avg(\|t\| t.points)?` or `db.query(\|t\| t.open).avg(\|t\| t.points).await?` |
 | `all` | Request all provider rows as a Vec. | `db.query(\|t\| t.open).all().await?` |
 | `one` | Request the first provider row as an `Option`. | `db.query(\|t\| t.open).one().await?` |
 | `await` | Fetch a provider result. Provider counts and existence checks also use `.await?`. MongoDB’s checked sum uses `?` directly. | `let rows: Vec<Ticket> = db.query(\|t\| t.open).await?;` |
@@ -60,13 +60,13 @@ Keep the row type and saved plan in code that depends on `linqr`. The example us
 | Either database | `let totals = db.apply(&backlog).summarize(\|g\| (g.count(), g.sum(\|t\| t.points))).await?;` Run inside a Tokio runtime. |
 
 Define `let backlog = Ticket::plan().query(|t| t.open);` once. Totals are `(u64, i64)`.
-Null points contribute to the count. Empty input returns `(0, 0)`. SQLite supports signed
-integer summaries with infallible query expressions. If accumulation order affects overflow,
-specify a total order in the plan. For a named handler, take `&Plan<Ticket>` and
-`&AsyncSqliteDb<Ticket>` or `&AsyncMongoCollection<Ticket>`, and return
-`Result<(u64, i64), linqr_storage::StorageError>`. Use the adapter and `linqr-storage` crates
-as dependencies when naming those types. For a standalone `#[tokio::main]` example, enable
-Tokio's `macros` and `rt-multi-thread` features.
+Null points contribute to the count. Empty input returns `(0, 0)`. You can include `g.min(..)`,
+`g.max(..)`, and `g.avg(..)` in the same `.summarize(|g| ..)` call across collections, `Feed`,
+SQLite, and MongoDB. If accumulation order affects integer overflow, specify a total order in the
+plan. For a named handler, take `&Plan<Ticket>` and `&AsyncSqliteDb<Ticket>` or
+`&AsyncMongoCollection<Ticket>`, and return `Result<(u64, i64), linqr_storage::StorageError>`.
+Use the adapter and `linqr-storage` crates as dependencies when naming those types. For a
+standalone `#[tokio::main]` example, enable Tokio's `macros` and `rt-multi-thread` features.
 
 ## Watch a run
 
@@ -111,8 +111,8 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `group_by` | In memory, partition rows by key in order of first appearance. | `let by_owner = tickets.group_by(\|t\| t.owner);` |
-| `select` | Produce one result per group. Group measures include `count`, `sum`, `avg`, `min` and `max`. | `by_owner.select(\|g\| (g.key, g.sum(\|t\| t.points)))` |
+| `group_by` | Partition rows by one or more key expressions. Portable measure projections push down server-side on SQLite, PostgreSQL/SQLx, MongoDB, and `JsonDocStore`; `Feed` refuses `group_by` upfront without polling. | `let by_owner = tickets.group_by(\|t\| t.owner);` |
+| `select` | Produce one result per group (`g.key`, `g.count()`, `g.sum(..)`, `g.avg(..)`, `g.min(..)`, `g.max(..)`, or in-memory `g.rows()`) into a value, tuple, or `#[derive(Projection)]` struct. | `by_owner.select(\|g\| (g.key, g.sum(\|t\| t.points)))` |
 | `key` / `rows` | Read a group’s key or request its members in encounter order. | `by_owner.select(\|g\| (g.key, g.rows()))` |
 | `try_to_vec` | Collect a grouped projection and propagate evaluation errors. | `by_owner.select(\|g\| g.sum(\|t\| t.points)).try_to_vec()?` |
 | `get` / `as_slice` | Look up the members for a key. An absent key yields an empty slice. | `groups.get(&owner).as_slice()` |

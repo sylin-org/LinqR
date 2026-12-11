@@ -223,6 +223,7 @@ pub fn prepend_scope_logical<T: Queryable>(
             ),
             LogicalStage::Skip(n) => LogicalStage::Skip(*n),
             LogicalStage::Take(n) => LogicalStage::Take(*n),
+            LogicalStage::Group(spec) => LogicalStage::Group(spec.import_into(&mut data.arena, user_plan.arena())),
         });
     }
     if !user_plan.projections().is_empty() {
@@ -237,20 +238,19 @@ pub fn prepend_scope_logical<T: Queryable>(
     out.logical
 }
 
-/// Prepends `scope` onto `user_plan` and remaps an `ExprId` from `user_plan.arena()` into the
-/// merged plan's arena (for `SumSource` / `SummarySource` expressions on scoped streams).
+/// Prepends `scope` onto `user_plan` and remaps a list of [`crate::ir::AggregateOp`] expressions
+/// from `user_plan.arena()` into the merged plan's arena.
 #[doc(hidden)]
-pub fn prepend_scope_logical_expr<T: Queryable>(
+pub fn prepend_scope_logical_ops<T: Queryable>(
     scope: &Filter<T>,
     user_plan: &LogicalPlan<T>,
-    expr: crate::ir::ExprId,
-) -> (LogicalPlan<T>, crate::ir::ExprId) {
+    ops: &[crate::ir::AggregateOp],
+) -> (LogicalPlan<T>, Vec<crate::ir::AggregateOp>) {
     let mut merged = prepend_scope_plan(scope, &Plan::<T>::from_logical(user_plan.clone()));
-    let mapped = merged
-        .logical
-        .data_mut()
-        .arena
-        .import_expr(user_plan.arena(), expr);
+    let mapped = ops
+        .iter()
+        .map(|op| op.import_into(&mut merged.logical.data_mut().arena, user_plan.arena()))
+        .collect();
     merged.logical.data_mut().refresh_mask();
     (merged.logical, mapped)
 }

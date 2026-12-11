@@ -509,6 +509,32 @@ pub fn projection(input: &DeriveInput) -> Result<Ts> {
             type Out = Self;
             fn root(self, _: &mut #root::ir::PlanArena) -> Self { self }
         }
+
+        // Group and whole-query aggregate shapes: `StageRollupProj { stage: g.key, deals: g.count(), .. }`.
+        impl<#(#params: #root::group::PortableGroupShape<Out = #tys>),*> #root::group::SlotKind for #proj<#(#params),*> {
+            type Kind = #root::group::PortableKind;
+        }
+        impl<#(#params: #root::group::PortableGroupShape<Out = #tys>),*> #root::group::PortableGroupShape for #proj<#(#params),*> {
+            type Out = #name;
+            fn push_slots(
+                &self,
+                intern_field: &mut dyn ::std::ops::FnMut(#root::ir::FieldId) -> #root::ir::ExprId,
+                num_keys: usize,
+                out: &mut ::std::vec::Vec<#root::ir::GroupSlot>,
+            ) {
+                #(#root::group::PortableGroupShape::push_slots(&self.#names, intern_field, num_keys, out);)*
+            }
+        }
+        impl<#(#params: #root::group::SummaryShape<Out = #tys>),*> #root::group::SummaryShape for #proj<#(#params),*> {
+            type Out = #name;
+            fn push_ops(
+                &self,
+                intern_field: &mut dyn ::std::ops::FnMut(#root::ir::FieldId) -> #root::ir::ExprId,
+                out: &mut ::std::vec::Vec<#root::ir::AggregateOp>,
+            ) {
+                #(#root::group::SummaryShape::push_ops(&self.#names, intern_field, out);)*
+            }
+        }
     })
 }
 

@@ -194,5 +194,20 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
         "where_sql={}",
         where_builder.sql()
     );
+
+    // Server-side `GROUP BY ... HAVING` emission for both headless SQLite and PostgreSQL:
+    let grouped = Record::plan()
+        .query(|r| r.tenant == 42)
+        .group_by(|r| r.name)
+        .select(|g| (g.key, g.count(), g.min(|r| r.points), g.max(|r| r.points), g.avg(|r| r.points)))
+        .query(|r| r.1 >= 2)
+        .order_by(|r| r.0);
+    let sqlite_grouped = compile_sqlite(&grouped)?;
+    assert!(sqlite_grouped.sql().contains("GROUP BY _q0.name COLLATE BINARY"), "sql={}", sqlite_grouped.sql());
+    assert!(sqlite_grouped.sql().contains("AVG(CAST(_q0.points AS REAL))"), "sql={}", sqlite_grouped.sql());
+
+    let pg_grouped = compile_postgres(&grouped)?;
+    assert!(pg_grouped.sql().contains("GROUP BY (_q0.name COLLATE \"C\")"), "sql={}", pg_grouped.sql());
+    assert!(pg_grouped.sql().contains("AVG(CAST(_q0.points AS DOUBLE PRECISION))"), "sql={}", pg_grouped.sql());
     Ok(())
 }

@@ -185,7 +185,7 @@ impl Scalar {
     }
 
     #[inline]
-    pub(crate) fn checked(self) -> Result<Scalar, EvalError> {
+    pub fn checked(self) -> Result<Scalar, EvalError> {
         self.validate()?;
         Ok(self)
     }
@@ -295,6 +295,151 @@ pub enum ExprNode {
         arms: Vec<(ExprId, ExprId)>,
         else_expr: ExprId,
     },
+    /// Reference to an output slot of a preceding [`LogicalStage::Group`].
+    GroupSlot {
+        generation: u16,
+        slot: u16,
+        ty: ValueType,
+    },
+}
+
+/// One scalar aggregate fold over a whole query or one group's members.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AggregateOp {
+    Count,
+    Sum { expr: ExprId, total: ValueKind },
+    Min { expr: ExprId },
+    Max { expr: ExprId },
+    Avg { expr: ExprId },
+}
+
+impl AggregateOp {
+    #[inline]
+    pub fn expr(self) -> Option<ExprId> {
+        match self {
+            Self::Count => None,
+            Self::Sum { expr, .. }
+            | Self::Min { expr }
+            | Self::Max { expr }
+            | Self::Avg { expr } => Some(expr),
+        }
+    }
+
+    pub fn output_type_nodes(self, nodes: &[TypedNode]) -> ValueType {
+        match self {
+            Self::Count => ValueType::of(ValueKind::U64, false),
+            Self::Sum { total, .. } => ValueType::of(total, false),
+            Self::Min { expr } | Self::Max { expr } => {
+                ValueType::of(nodes[expr.0 as usize].ty.kind, true)
+            }
+            Self::Avg { .. } => ValueType::of(ValueKind::F64, true),
+        }
+    }
+
+    pub fn output_type(self, arena: &PlanArena) -> ValueType {
+        self.output_type_nodes(&arena.nodes)
+    }
+
+    pub fn empty_scalar(self) -> Scalar {
+        match self {
+            Self::Count => Scalar::U64(0),
+            Self::Sum { total: ValueKind::I64, .. } => Scalar::I64(0),
+            Self::Sum { total: ValueKind::U64, .. } => Scalar::U64(0),
+            Self::Sum { total: ValueKind::F64, .. } => Scalar::F64(Real(0.0)),
+            Self::Sum { total, .. } => panic!("unsupported sum total kind: {total:?}"),
+            Self::Min { .. } | Self::Max { .. } | Self::Avg { .. } => Scalar::Null,
+        }
+    }
+
+    pub fn import_mapped(
+        self,
+        dst: &mut PlanArena,
+        src: &PlanArena,
+        fields: &[ExprId],
+    ) -> Self {
+        match self {
+            Self::Count => Self::Count,
+            Self::Sum { expr, total } => Self::Sum {
+                expr: dst.import_mapped(src, expr, fields),
+                total,
+            },
+            Self::Min { expr } => Self::Min {
+                expr: dst.import_mapped(src, expr, fields),
+            },
+            Self::Max { expr } => Self::Max {
+                expr: dst.import_mapped(src, expr, fields),
+            },
+            Self::Avg { expr } => Self::Avg {
+                expr: dst.import_mapped(src, expr, fields),
+            },
+        }
+    }
+
+    pub fn import_into(self, dst: &mut PlanArena, src: &PlanArena) -> Self {
+        self.import_mapped(dst, src, &[])
+    }
+}
+
+/// One scalar output column produced by [`GroupSpec`]: either a group key component or an aggregate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GroupSlot {
+    Key(usize),
+    Aggregate(AggregateOp),
+}
+
+impl GroupSlot {
+    pub fn output_type_nodes(self, nodes: &[TypedNode], keys: &[ExprId]) -> ValueType {
+        match self {
+            Self::Key(idx) => nodes[keys[idx].0 as usize].ty,
+            Self::Aggregate(op) => op.output_type_nodes(nodes),
+        }
+    }
+
+    pub fn output_type(self, arena: &PlanArena, keys: &[ExprId]) -> ValueType {
+        self.output_type_nodes(&arena.nodes, keys)
+    }
+}
+
+/// Stage descriptor partitioning surviving rows by `keys` and folding each partition into `slots`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GroupSpec {
+    pub generation: u16,
+    pub keys: Vec<ExprId>,
+    pub slots: Vec<GroupSlot>,
+}
+
+impl GroupSpec {
+    pub fn import_mapped(
+        &self,
+        dst: &mut PlanArena,
+        src: &PlanArena,
+        fields: &[ExprId],
+    ) -> Self {
+        let keys = self
+            .keys
+            .iter()
+            .map(|&k| dst.import_mapped(src, k, fields))
+            .collect();
+        let slots = self
+            .slots
+            .iter()
+            .map(|&slot| match slot {
+                GroupSlot::Key(i) => GroupSlot::Key(i),
+                GroupSlot::Aggregate(op) => {
+                    GroupSlot::Aggregate(op.import_mapped(dst, src, fields))
+                }
+            })
+            .collect();
+        Self {
+            generation: self.generation,
+            keys,
+            slots,
+        }
+    }
+
+    pub fn import_into(&self, dst: &mut PlanArena, src: &PlanArena) -> Self {
+        self.import_mapped(dst, src, &[])
+    }
 }
 
 /// The variant table of a unit enum, in declaration order. Type information, never a value.
@@ -440,6 +585,7 @@ impl PlanArena {
             ExprNode::CaseWhen { arms, else_expr } => {
                 arms.iter().fold(self.ty(*else_expr), |acc, &(_, v)| merge(self.ty(v), acc))
             }
+            ExprNode::GroupSlot { ty, .. } => *ty,
             ExprNode::ConstBool(_)
             | ExprNode::Not(_)
             | ExprNode::And(_)
@@ -539,7 +685,7 @@ impl PlanArena {
                 }
                 self.visit_fields(*else_expr, visit);
             }
-            ExprNode::ConstBool(_) | ExprNode::Param(_) => {}
+            ExprNode::ConstBool(_) | ExprNode::Param(_) | ExprNode::GroupSlot { .. } => {}
         }
     }
 
@@ -576,7 +722,11 @@ impl PlanArena {
                     arms.iter().any(|&(c, v)| walk(nodes, c) || walk(nodes, v))
                         || walk(nodes, *else_expr)
                 }
-                ExprNode::ConstBool(_) | ExprNode::Field(_) | ExprNode::Param(_) | ExprNode::InSet(..) => false,
+                ExprNode::ConstBool(_)
+                | ExprNode::Field(_)
+                | ExprNode::Param(_)
+                | ExprNode::InSet(..)
+                | ExprNode::GroupSlot { .. } => false,
             }
         }
         walk(&self.nodes, id)
@@ -636,6 +786,7 @@ impl PlanArena {
             ExprNode::StartsWith(..) => 16,
             ExprNode::InSet(..) => 17,
             ExprNode::CaseWhen { .. } => 18,
+            ExprNode::GroupSlot { .. } => 19,
         }
     }
 
@@ -696,6 +847,10 @@ impl PlanArena {
                 }
                 a1.len().cmp(&a2.len()).then_with(|| self.cmp_structural(*e1, *e2))
             }
+            (
+                N::GroupSlot { generation: g1, slot: s1, .. },
+                N::GroupSlot { generation: g2, slot: s2, .. },
+            ) => (g1, s1).cmp(&(g2, s2)),
             _ => unreachable!("variant ranks were equal"),
         }
     }
@@ -796,70 +951,86 @@ impl PlanArena {
     }
 
     pub(crate) fn import_mapped(&mut self, other: &PlanArena, id: ExprId, fields: &[ExprId]) -> ExprId {
+        self.import_mapped_shifted(other, id, fields, 0)
+    }
+
+    pub(crate) fn import_mapped_shifted(
+        &mut self,
+        other: &PlanArena,
+        id: ExprId,
+        fields: &[ExprId],
+        gen_offset: u16,
+    ) -> ExprId {
         match other.node(id).clone() {
             ExprNode::ConstBool(b) => self.intern(ExprNode::ConstBool(b)),
             ExprNode::Field(fid) if fields.is_empty() => self.intern(ExprNode::Field(fid)),
             ExprNode::Field(fid) => fields[fid.0 as usize],
             ExprNode::Param(pid) => self.bind_param(other.param(pid).clone()),
             ExprNode::Not(x) => {
-                let nx = self.import_mapped(other, x, fields);
+                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
                 self.intern(ExprNode::Not(nx))
             }
             ExprNode::And(list) => {
-                let nl = list.into_iter().map(|c| self.import_mapped(other, c, fields)).collect();
+                let nl = list
+                    .into_iter()
+                    .map(|c| self.import_mapped_shifted(other, c, fields, gen_offset))
+                    .collect();
                 self.intern(ExprNode::And(nl))
             }
             ExprNode::Or(list) => {
-                let nl = list.into_iter().map(|c| self.import_mapped(other, c, fields)).collect();
+                let nl = list
+                    .into_iter()
+                    .map(|c| self.import_mapped_shifted(other, c, fields, gen_offset))
+                    .collect();
                 self.intern(ExprNode::Or(nl))
             }
             ExprNode::Cmp(op, l, r) => {
-                let nl = self.import_mapped(other, l, fields);
-                let nr = self.import_mapped(other, r, fields);
+                let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
+                let nr = self.import_mapped_shifted(other, r, fields, gen_offset);
                 self.intern(ExprNode::Cmp(op, nl, nr))
             }
             ExprNode::Arith(op, l, r) => {
-                let nl = self.import_mapped(other, l, fields);
-                let nr = self.import_mapped(other, r, fields);
+                let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
+                let nr = self.import_mapped_shifted(other, r, fields, gen_offset);
                 self.intern(ExprNode::Arith(op, nl, nr))
             }
             ExprNode::IsNull(x) => {
-                let nx = self.import_mapped(other, x, fields);
+                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
                 self.intern(ExprNode::IsNull(nx))
             }
             ExprNode::IsNotNull(x) => {
-                let nx = self.import_mapped(other, x, fields);
+                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
                 self.intern(ExprNode::IsNotNull(nx))
             }
             ExprNode::EqNullable(l, r) => {
-                let nl = self.import_mapped(other, l, fields);
-                let nr = self.import_mapped(other, r, fields);
+                let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
+                let nr = self.import_mapped_shifted(other, r, fields, gen_offset);
                 self.intern(ExprNode::EqNullable(nl, nr))
             }
             ExprNode::NeNullable(l, r) => {
-                let nl = self.import_mapped(other, l, fields);
-                let nr = self.import_mapped(other, r, fields);
+                let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
+                let nr = self.import_mapped_shifted(other, r, fields, gen_offset);
                 self.intern(ExprNode::NeNullable(nl, nr))
             }
             ExprNode::Coalesce(l, r) => {
-                let nl = self.import_mapped(other, l, fields);
-                let nr = self.import_mapped(other, r, fields);
+                let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
+                let nr = self.import_mapped_shifted(other, r, fields, gen_offset);
                 self.intern(ExprNode::Coalesce(nl, nr))
             }
             ExprNode::Trim(x) => {
-                let nx = self.import_mapped(other, x, fields);
+                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
                 self.intern(ExprNode::Trim(nx))
             }
             ExprNode::ByteLen(x) => {
-                let nx = self.import_mapped(other, x, fields);
+                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
                 self.intern(ExprNode::ByteLen(nx))
             }
             ExprNode::CharCount(x) => {
-                let nx = self.import_mapped(other, x, fields);
+                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
                 self.intern(ExprNode::CharCount(nx))
             }
             ExprNode::StartsWith(t, pid) => {
-                let nt = self.import_mapped(other, t, fields);
+                let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
                 let npid = self.alloc_param_id(other.param(pid).clone());
                 self.intern(ExprNode::StartsWith(nt, npid))
             }
@@ -888,10 +1059,22 @@ impl PlanArena {
             ExprNode::CaseWhen { arms, else_expr } => {
                 let narms = arms
                     .into_iter()
-                    .map(|(c, v)| (self.import_mapped(other, c, fields), self.import_mapped(other, v, fields)))
+                    .map(|(c, v)| {
+                        (
+                            self.import_mapped_shifted(other, c, fields, gen_offset),
+                            self.import_mapped_shifted(other, v, fields, gen_offset),
+                        )
+                    })
                     .collect();
-                let nelse = self.import_mapped(other, else_expr, fields);
+                let nelse = self.import_mapped_shifted(other, else_expr, fields, gen_offset);
                 self.intern(ExprNode::CaseWhen { arms: narms, else_expr: nelse })
+            }
+            ExprNode::GroupSlot { generation, slot, ty } => {
+                self.intern(ExprNode::GroupSlot {
+                    generation: generation + gen_offset,
+                    slot,
+                    ty,
+                })
             }
         }
     }
@@ -913,6 +1096,7 @@ pub enum LogicalStage {
     Sort(Vec<SortSpec>),
     Skip(usize),
     Take(usize),
+    Group(GroupSpec),
 }
 
 /// First-class semantic ordering state of a pipeline.
@@ -1096,6 +1280,13 @@ impl<T: Queryable> LogicalPlan<T> {
             && self.stages().iter().all(|stage| matches!(stage, LogicalStage::Filter(_)))
     }
 
+    /// True if any stage in this plan performs a `group_by` fold.
+    pub fn has_group(&self) -> bool {
+        self.stages()
+            .iter()
+            .any(|stage| matches!(stage, LogicalStage::Group(_)))
+    }
+
     pub(crate) fn from_known_filter(filter: KnownFilter) -> Self {
         Self { snapshot: Snapshot::Inline { filter: Some(filter), tree: OnceLock::new() } }
     }
@@ -1149,19 +1340,48 @@ impl<T: Queryable> LogicalPlan<T> {
     /// Computes semantic `OrderState` starting from `initial` (`UnorderedBag` for a source with no row order, `TotalOrder` for a slice).
     pub fn order_state(&self, initial: OrderState) -> OrderState {
         let mut state = initial;
+        let mut post_group_unique: Option<Option<(u16, Vec<u16>)>> = None;
         for st in &self.data().stages {
-            if let LogicalStage::Sort(keys) = st {
-                if keys.is_empty() {
-                    continue;
+            match st {
+                LogicalStage::Group(spec) => {
+                    let unique_slots: Option<Vec<u16>> = (0..spec.keys.len())
+                        .map(|ki| {
+                            spec.slots
+                                .iter()
+                                .position(|s| *s == GroupSlot::Key(ki))
+                                .map(|pos| pos as u16)
+                        })
+                        .collect();
+                    post_group_unique = Some(unique_slots.map(|slots| (spec.generation, slots)));
+                    state = if initial == OrderState::TotalOrder && state == OrderState::TotalOrder {
+                        OrderState::TotalOrder
+                    } else {
+                        OrderState::UnorderedBag
+                    };
                 }
-                let includes_pk = keys.iter().any(|k| {
-                    matches!(self.data().arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
-                });
-                if includes_pk || state == OrderState::TotalOrder {
-                    state = OrderState::TotalOrder;
-                } else {
-                    state = OrderState::PartialOrder;
+                LogicalStage::Sort(keys) if !keys.is_empty() => {
+                    let includes_pk = match &post_group_unique {
+                        None => keys.iter().any(|k| {
+                            matches!(self.data().arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
+                        }),
+                        Some(Some((gen, req_slots))) => req_slots.iter().all(|req| {
+                            keys.iter().any(|k| {
+                                matches!(
+                                    self.data().arena.node(k.expr),
+                                    ExprNode::GroupSlot { generation, slot, .. }
+                                        if *generation == *gen && *slot == *req
+                                )
+                            })
+                        }),
+                        Some(None) => false,
+                    };
+                    state = if includes_pk || state == OrderState::TotalOrder {
+                        OrderState::TotalOrder
+                    } else {
+                        OrderState::PartialOrder
+                    };
                 }
+                _ => {}
             }
         }
         state
@@ -1170,12 +1390,41 @@ impl<T: Queryable> LogicalPlan<T> {
     /// True if `Skip` or `Take` is applied while ordering is not `TotalOrder` (non-deterministic row selection).
     pub fn has_nondeterministic_window(&self, initial: OrderState) -> bool {
         let mut state = initial;
+        let mut post_group_unique: Option<Option<(u16, Vec<u16>)>> = None;
         for st in &self.data().stages {
             match st {
+                LogicalStage::Group(spec) => {
+                    let unique_slots: Option<Vec<u16>> = (0..spec.keys.len())
+                        .map(|ki| {
+                            spec.slots
+                                .iter()
+                                .position(|s| *s == GroupSlot::Key(ki))
+                                .map(|pos| pos as u16)
+                        })
+                        .collect();
+                    post_group_unique = Some(unique_slots.map(|slots| (spec.generation, slots)));
+                    state = if initial == OrderState::TotalOrder && state == OrderState::TotalOrder {
+                        OrderState::TotalOrder
+                    } else {
+                        OrderState::UnorderedBag
+                    };
+                }
                 LogicalStage::Sort(keys) if !keys.is_empty() => {
-                    let includes_pk = keys.iter().any(|k| {
-                        matches!(self.data().arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
-                    });
+                    let includes_pk = match &post_group_unique {
+                        None => keys.iter().any(|k| {
+                            matches!(self.data().arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
+                        }),
+                        Some(Some((gen, req_slots))) => req_slots.iter().all(|req| {
+                            keys.iter().any(|k| {
+                                matches!(
+                                    self.data().arena.node(k.expr),
+                                    ExprNode::GroupSlot { generation, slot, .. }
+                                        if *generation == *gen && *slot == *req
+                                )
+                            })
+                        }),
+                        Some(None) => false,
+                    };
                     state = if includes_pk || state == OrderState::TotalOrder {
                         OrderState::TotalOrder
                     } else {
@@ -1230,6 +1479,18 @@ impl<T: Queryable> PlanData<T> {
                     for key in keys { self.arena.visit_fields(key.expr, &mut visit); }
                 }
                 LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
+                LogicalStage::Group(spec) => {
+                    for &key in &spec.keys {
+                        self.arena.visit_fields(key, &mut visit);
+                    }
+                    for slot in &spec.slots {
+                        if let GroupSlot::Aggregate(op) = slot {
+                            if let Some(expr) = op.expr() {
+                                self.arena.visit_fields(expr, &mut visit);
+                            }
+                        }
+                    }
+                }
             }
         }
         for &expr in &self.projections {
@@ -1248,17 +1509,48 @@ pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprI
 }
 
 pub(crate) fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &(impl Fn(FieldId) -> Scalar + ?Sized)) -> Result<Scalar, EvalError> {
+    eval_row(nodes, params, id, row, &|_, _| unreachable!("group slot evaluated against base entity row"))
+}
+
+pub fn eval_group_row(
+    nodes: &[TypedNode],
+    params: &[Scalar],
+    id: ExprId,
+    generation: u16,
+    slots: &[Scalar],
+) -> Result<Scalar, EvalError> {
+    eval_row(
+        nodes,
+        params,
+        id,
+        &|_| unreachable!("base entity field evaluated against post-group row"),
+        &|g, s| {
+            debug_assert_eq!(g, generation);
+            slots[s as usize].clone()
+        },
+    )
+}
+
+pub(crate) fn eval_row(
+    nodes: &[TypedNode],
+    params: &[Scalar],
+    id: ExprId,
+    row: &(impl Fn(FieldId) -> Scalar + ?Sized),
+    group_slot: &(impl Fn(u16, u16) -> Scalar + ?Sized),
+) -> Result<Scalar, EvalError> {
+    let rec = |child| eval_row(nodes, params, child, row, group_slot);
     Ok(match &nodes[id.0 as usize].op {
         ExprNode::ConstBool(b) => Scalar::Bool(*b),
         ExprNode::Field(fid) => row(*fid).checked()?,
+        ExprNode::GroupSlot { generation, slot, .. } => group_slot(*generation, *slot).checked()?,
         ExprNode::Param(pid) => params[pid.0 as usize].clone().checked()?,
-        ExprNode::Not(x) => match eval_fields(nodes, params, *x, row)? {
+        ExprNode::Not(x) => match rec(*x)? {
             Scalar::Bool(b) => Scalar::Bool(!b),
             _ => unreachable!(),
         },
         ExprNode::And(items) => {
             for &c in items {
-                if eval_fields(nodes, params, c, row)? == Scalar::Bool(false) {
+                if rec(c)? == Scalar::Bool(false) {
                     return Ok(Scalar::Bool(false));
                 }
             }
@@ -1266,15 +1558,15 @@ pub(crate) fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, ro
         }
         ExprNode::Or(items) => {
             for &c in items {
-                if eval_fields(nodes, params, c, row)? == Scalar::Bool(true) {
+                if rec(c)? == Scalar::Bool(true) {
                     return Ok(Scalar::Bool(true));
                 }
             }
             Scalar::Bool(false)
         }
         ExprNode::Cmp(op, l, r) => {
-            let lv = eval_fields(nodes, params, *l, row)?;
-            let rv = eval_fields(nodes, params, *r, row)?;
+            let lv = rec(*l)?;
+            let rv = rec(*r)?;
             if lv == Scalar::Null || rv == Scalar::Null {
                 return Ok(Scalar::Bool(false));
             }
@@ -1290,44 +1582,40 @@ pub(crate) fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, ro
             Scalar::Bool(res)
         }
         ExprNode::Arith(op, l, r) => {
-            let lv = eval_fields(nodes, params, *l, row)?;
-            let rv = eval_fields(nodes, params, *r, row)?;
+            let lv = rec(*l)?;
+            let rv = rec(*r)?;
             match (lv, rv) {
                 (Scalar::Null, _) | (_, Scalar::Null) => Scalar::Null,
                 (Scalar::I64(a), Scalar::I64(b)) => Scalar::I64(op.checked(a, b)?),
                 _ => unreachable!(),
             }
         }
-        ExprNode::IsNull(x) => Scalar::Bool(eval_fields(nodes, params, *x, row)? == Scalar::Null),
-        ExprNode::IsNotNull(x) => Scalar::Bool(eval_fields(nodes, params, *x, row)? != Scalar::Null),
-        ExprNode::EqNullable(l, r) => {
-            Scalar::Bool(eval_fields(nodes, params, *l, row)? == eval_fields(nodes, params, *r, row)?)
-        }
-        ExprNode::NeNullable(l, r) => {
-            Scalar::Bool(eval_fields(nodes, params, *l, row)? != eval_fields(nodes, params, *r, row)?)
-        }
+        ExprNode::IsNull(x) => Scalar::Bool(rec(*x)? == Scalar::Null),
+        ExprNode::IsNotNull(x) => Scalar::Bool(rec(*x)? != Scalar::Null),
+        ExprNode::EqNullable(l, r) => Scalar::Bool(rec(*l)? == rec(*r)?),
+        ExprNode::NeNullable(l, r) => Scalar::Bool(rec(*l)? != rec(*r)?),
         ExprNode::Coalesce(l, r) => {
-            let v = eval_fields(nodes, params, *l, row)?;
-            if v == Scalar::Null { eval_fields(nodes, params, *r, row)? } else { v }
+            let v = rec(*l)?;
+            if v == Scalar::Null { rec(*r)? } else { v }
         }
-        ExprNode::Trim(x) => match eval_fields(nodes, params, *x, row)? {
-            Scalar::Str(s) => Scalar::Str(s.trim_matches(' ').to_owned()), // `trim` here removes the ASCII space only
+        ExprNode::Trim(x) => match rec(*x)? {
+            Scalar::Str(s) => Scalar::Str(s.trim_matches(' ').to_owned()),
             Scalar::Null => Scalar::Null,
             _ => unreachable!(),
         },
-        ExprNode::ByteLen(x) => match eval_fields(nodes, params, *x, row)? {
-            Scalar::Str(s) => Scalar::U64(s.len() as u64), // Rust UTF-8 byte length
+        ExprNode::ByteLen(x) => match rec(*x)? {
+            Scalar::Str(s) => Scalar::U64(s.len() as u64),
             Scalar::Null => Scalar::Null,
             _ => unreachable!(),
         },
-        ExprNode::CharCount(x) => match eval_fields(nodes, params, *x, row)? {
-            Scalar::Str(s) => Scalar::U64(s.chars().count() as u64), // Unicode scalar count (including '\0')
+        ExprNode::CharCount(x) => match rec(*x)? {
+            Scalar::Str(s) => Scalar::U64(s.chars().count() as u64),
             Scalar::Null => Scalar::Null,
             _ => unreachable!(),
         },
         ExprNode::StartsWith(t, pid) => {
             params[pid.0 as usize].validate()?;
-            match (eval_fields(nodes, params, *t, row)?, &params[pid.0 as usize]) {
+            match (rec(*t)?, &params[pid.0 as usize]) {
                 (Scalar::Str(s), Scalar::Str(prefix)) => Scalar::Bool(s.starts_with(prefix)),
                 _ => Scalar::Bool(false),
             }
@@ -1341,13 +1629,331 @@ pub(crate) fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, ro
         }
         ExprNode::CaseWhen { arms, else_expr } => {
             for &(c, v) in arms {
-                if eval_fields(nodes, params, c, row)? == Scalar::Bool(true) {
-                    return eval_fields(nodes, params, v, row);
+                if rec(c)? == Scalar::Bool(true) {
+                    return rec(v);
                 }
             }
-            eval_fields(nodes, params, *else_expr, row)?
+            rec(*else_expr)?
         }
     })
+}
+
+/// Shared reference accumulator for [`AggregateOp`] across collections, streams, and reference evaluators.
+#[derive(Clone, Debug)]
+pub enum AggregateAcc {
+    Count(u64),
+    SumI64(i64),
+    SumU64(u64),
+    SumF64(f64),
+    Min(Option<Scalar>),
+    Max(Option<Scalar>),
+    Avg { sum: f64, running: f64, count: u64 },
+}
+
+impl AggregateAcc {
+    pub fn from_op(op: AggregateOp) -> Self {
+        match op {
+            AggregateOp::Count => Self::Count(0),
+            AggregateOp::Sum { total: ValueKind::I64, .. } => Self::SumI64(0),
+            AggregateOp::Sum { total: ValueKind::U64, .. } => Self::SumU64(0),
+            AggregateOp::Sum { total: ValueKind::F64, .. } => Self::SumF64(0.0),
+            AggregateOp::Sum { total, .. } => panic!("unsupported sum total kind: {total:?}"),
+            AggregateOp::Min { .. } => Self::Min(None),
+            AggregateOp::Max { .. } => Self::Max(None),
+            AggregateOp::Avg { .. } => Self::Avg { sum: 0.0, running: 0.0, count: 0 },
+        }
+    }
+
+    #[inline]
+    pub fn step_scalar(&mut self, value: Scalar) -> Result<(), EvalError> {
+        if matches!(self, Self::Count(_)) {
+            if let Self::Count(n) = self {
+                *n += 1;
+            }
+            return Ok(());
+        }
+        value.validate()?;
+        if value == Scalar::Null {
+            return Ok(());
+        }
+        match self {
+            Self::Count(_) => unreachable!(),
+            Self::SumI64(acc) => {
+                let addend = match value {
+                    Scalar::I64(v) => v,
+                    Scalar::U64(v) => i64::try_from(v).map_err(|_| EvalError::ArithmeticOverflow)?,
+                    other => panic!("expected integer scalar, got {:?}", other.kind()),
+                };
+                *acc = acc.checked_add(addend).ok_or(EvalError::ArithmeticOverflow)?;
+            }
+            Self::SumU64(acc) => {
+                let addend = match value {
+                    Scalar::U64(v) => v,
+                    Scalar::I64(v) => u64::try_from(v).map_err(|_| EvalError::ArithmeticOverflow)?,
+                    other => panic!("expected unsigned integer scalar, got {:?}", other.kind()),
+                };
+                *acc = acc.checked_add(addend).ok_or(EvalError::ArithmeticOverflow)?;
+            }
+            Self::SumF64(acc) => {
+                let Scalar::F64(v) = value else {
+                    panic!("expected float scalar, got {:?}", value.kind());
+                };
+                let next = *acc + v.0;
+                if !next.is_finite() {
+                    return Err(EvalError::ArithmeticOverflow);
+                }
+                *acc = next;
+            }
+            Self::Min(best) => {
+                if best.as_ref().is_none_or(|b| value < *b) {
+                    *best = Some(value);
+                }
+            }
+            Self::Max(best) => {
+                if best.as_ref().is_none_or(|b| value > *b) {
+                    *best = Some(value);
+                }
+            }
+            Self::Avg { sum, running, count } => {
+                let v = match value {
+                    Scalar::I64(n) => n as f64,
+                    Scalar::U64(n) => n as f64,
+                    Scalar::F64(r) => r.0,
+                    other => panic!("expected numeric scalar, got {:?}", other.kind()),
+                };
+                *count += 1;
+                *sum += v;
+                let n = *count as f64;
+                *running += v / n - *running / n;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Scalar {
+        match self {
+            Self::Count(n) => Scalar::U64(n),
+            Self::SumI64(n) => Scalar::I64(n),
+            Self::SumU64(n) => Scalar::U64(n),
+            Self::SumF64(v) => Scalar::F64(Real(v)),
+            Self::Min(best) | Self::Max(best) => best.unwrap_or(Scalar::Null),
+            Self::Avg { sum, running, count } => {
+                if count == 0 {
+                    Scalar::Null
+                } else {
+                    let exact = sum / count as f64;
+                    Scalar::F64(Real(if exact.is_finite() { exact } else { running }))
+                }
+            }
+        }
+    }
+}
+
+/// Encounter-order partitioner and accumulator for [`GroupSpec`].
+pub struct GroupFold<'a> {
+    nodes: &'a [TypedNode],
+    params: &'a [Scalar],
+    spec: &'a GroupSpec,
+    agg_ops: Vec<AggregateOp>,
+    index: HashMap<Vec<Scalar>, usize>,
+    groups: Vec<(Vec<Scalar>, Vec<AggregateAcc>)>,
+}
+
+impl<'a> GroupFold<'a> {
+    pub fn new(nodes: &'a [TypedNode], params: &'a [Scalar], spec: &'a GroupSpec) -> Self {
+        let agg_ops = spec
+            .slots
+            .iter()
+            .filter_map(|slot| match slot {
+                GroupSlot::Key(_) => None,
+                GroupSlot::Aggregate(op) => Some(*op),
+            })
+            .collect();
+        Self {
+            nodes,
+            params,
+            spec,
+            agg_ops,
+            index: HashMap::new(),
+            groups: Vec::new(),
+        }
+    }
+
+    pub fn observe_entity<R: Queryable>(&mut self, row: &R) -> Result<(), EvalError> {
+        self.observe_with(
+            &|fid| row.field_scalar(fid),
+            &|_, _| unreachable!("group slot evaluated against base entity"),
+        )
+    }
+
+    pub fn observe_group_row(&mut self, generation: u16, row: &[Scalar]) -> Result<(), EvalError> {
+        self.observe_with(
+            &|_| unreachable!("base field evaluated against grouped row"),
+            &|g, s| {
+                debug_assert_eq!(g, generation);
+                row[s as usize].clone()
+            },
+        )
+    }
+
+    fn observe_with(
+        &mut self,
+        field: &(impl Fn(FieldId) -> Scalar + ?Sized),
+        group_slot: &(impl Fn(u16, u16) -> Scalar + ?Sized),
+    ) -> Result<(), EvalError> {
+        let mut key = Vec::with_capacity(self.spec.keys.len());
+        for &k_id in &self.spec.keys {
+            key.push(eval_row(self.nodes, self.params, k_id, field, group_slot)?);
+        }
+        let at = match self.index.get(&key) {
+            Some(&at) => at,
+            None => {
+                let accs = self.agg_ops.iter().copied().map(AggregateAcc::from_op).collect();
+                let idx = self.groups.len();
+                self.index.insert(key.clone(), idx);
+                self.groups.push((key, accs));
+                idx
+            }
+        };
+        let accs = &mut self.groups[at].1;
+        for (acc, &op) in accs.iter_mut().zip(&self.agg_ops) {
+            match op.expr() {
+                None => acc.step_scalar(Scalar::Null)?,
+                Some(expr) => {
+                    let val = eval_row(self.nodes, self.params, expr, field, group_slot)?;
+                    acc.step_scalar(val)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Vec<Vec<Scalar>> {
+        let slots = &self.spec.slots;
+        self.groups
+            .into_iter()
+            .map(|(key, accs)| {
+                let mut acc_iter = accs.into_iter();
+                let mut out = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    match slot {
+                        GroupSlot::Key(idx) => out.push(key[*idx].clone()),
+                        GroupSlot::Aggregate(_) => {
+                            out.push(acc_iter.next().expect("matching aggregate slot").finish());
+                        }
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+}
+
+pub fn sort_scalar_rows_by_keys(
+    rows: &mut Vec<Vec<Scalar>>,
+    nodes: &[TypedNode],
+    params: &[Scalar],
+    generation: u16,
+    keys: &[SortSpec],
+) -> Result<(), EvalError> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut keyed: Vec<(Vec<Scalar>, Vec<Scalar>)> = Vec::with_capacity(rows.len());
+    for r in rows.drain(..) {
+        let mut vals = Vec::with_capacity(keys.len());
+        for k in keys {
+            vals.push(eval_group_row(nodes, params, k.expr, generation, &r)?);
+        }
+        keyed.push((vals, r));
+    }
+    keyed.sort_by(|(va, _), (vb, _)| {
+        for (i, k) in keys.iter().enumerate() {
+            let ord = cmp_for_sort(&va[i], &vb[i]);
+            if ord != Ordering::Equal {
+                return match k.dir {
+                    SortDir::Asc => ord,
+                    SortDir::Desc => ord.reverse(),
+                };
+            }
+        }
+        Ordering::Equal
+    });
+    *rows = keyed.into_iter().map(|(_, r)| r).collect();
+    Ok(())
+}
+
+/// Evaluates post-group stages (`Filter`, `Sort`, `Skip`, `Take`, or chained `Group`) and optional
+/// final `projections` over grouped scalar tuples. Returns `(active_generation, rows)`.
+pub fn eval_post_group_stages(
+    nodes: &[TypedNode],
+    params: &[Scalar],
+    stages: &[LogicalStage],
+    mut generation: u16,
+    mut rows: Vec<Vec<Scalar>>,
+) -> Result<(u16, Vec<Vec<Scalar>>), EvalError> {
+    for stage in stages {
+        match stage {
+            LogicalStage::Filter(fid) => {
+                let mut next = Vec::with_capacity(rows.len());
+                for r in rows {
+                    if eval_group_row(nodes, params, *fid, generation, &r)? == Scalar::Bool(true) {
+                        next.push(r);
+                    }
+                }
+                rows = next;
+            }
+            LogicalStage::Sort(keys) => {
+                sort_scalar_rows_by_keys(&mut rows, nodes, params, generation, keys)?;
+            }
+            LogicalStage::Skip(n) => {
+                rows.drain(..(*n).min(rows.len()));
+            }
+            LogicalStage::Take(n) => {
+                rows.truncate(*n);
+            }
+            LogicalStage::Group(spec) => {
+                let mut fold = GroupFold::new(nodes, params, spec);
+                for r in &rows {
+                    fold.observe_group_row(generation, r)?;
+                }
+                rows = fold.finish();
+                generation = spec.generation;
+            }
+        }
+    }
+    Ok((generation, rows))
+}
+
+pub fn project_group_rows(
+    nodes: &[TypedNode],
+    params: &[Scalar],
+    generation: u16,
+    rows: Vec<Vec<Scalar>>,
+    projections: &[ExprId],
+) -> Result<Vec<Vec<Scalar>>, EvalError> {
+    if projections.is_empty() {
+        return Ok(rows);
+    }
+    let is_identity = rows.first().is_none_or(|r| r.len() == projections.len())
+        && projections.iter().enumerate().all(|(i, &id)| {
+            matches!(
+                nodes[id.0 as usize].op,
+                ExprNode::GroupSlot { generation: g, slot: s, .. }
+                    if g == generation && usize::from(s) == i
+            )
+        });
+    if is_identity {
+        return Ok(rows);
+    }
+    rows.into_iter()
+        .map(|r| {
+            projections
+                .iter()
+                .map(|&p| eval_group_row(nodes, params, p, generation, &r))
+                .collect()
+        })
+        .collect()
 }
 
 fn cmp_non_null(a: &Scalar, b: &Scalar) -> Option<Ordering> {
@@ -1356,8 +1962,8 @@ fn cmp_non_null(a: &Scalar, b: &Scalar) -> Option<Ordering> {
         (Scalar::U64(x), Scalar::U64(y)) => x.partial_cmp(y),
         (Scalar::Str(x), Scalar::Str(y)) => x.partial_cmp(y),
         (Scalar::Bool(x), Scalar::Bool(y)) => x.partial_cmp(y),
-        (Scalar::Sym(x), Scalar::Sym(y)) => x.ord.partial_cmp(&y.ord), // declaration order, as Rust `Ord`
-        (Scalar::Bytes(x), Scalar::Bytes(y)) => x.partial_cmp(y), // byte-wise; a prefix sorts first
+        (Scalar::Sym(x), Scalar::Sym(y)) => x.ord.partial_cmp(&y.ord),
+        (Scalar::Bytes(x), Scalar::Bytes(y)) => x.partial_cmp(y),
         (Scalar::F64(x), Scalar::F64(y)) => x.partial_cmp(y),
         (Scalar::Timestamp(x), Scalar::Timestamp(y)) => x.partial_cmp(y),
         (Scalar::Date(x), Scalar::Date(y)) => x.partial_cmp(y),
@@ -1369,7 +1975,7 @@ fn cmp_non_null(a: &Scalar, b: &Scalar) -> Option<Ordering> {
 fn cmp_for_sort(a: &Scalar, b: &Scalar) -> Ordering {
     match (a, b) {
         (Scalar::Null, Scalar::Null) => Ordering::Equal,
-        (Scalar::Null, _) => Ordering::Less, // `NULLS FIRST` in Asc, `NULLS LAST` in Desc (reversed)
+        (Scalar::Null, _) => Ordering::Less,
         (_, Scalar::Null) => Ordering::Greater,
         _ => cmp_non_null(a, b).unwrap_or(Ordering::Equal),
     }
@@ -1409,7 +2015,7 @@ pub fn sort_rows_by_keys<R: Queryable, I: std::borrow::Borrow<R>>(
     Ok(())
 }
 
-/// The reference meaning of a plan: each `LogicalStage` applied in sequence, with no fusion.
+/// The reference meaning of a whole-row plan: each `LogicalStage` applied in sequence, with no fusion.
 /// Clones every surviving row; see `eval_unfused_items` for the form that does not.
 pub fn eval_unfused_rows<T: Queryable>(
     mandatory_scope: Option<&Plan<T>>,
@@ -1418,6 +2024,123 @@ pub fn eval_unfused_rows<T: Queryable>(
 ) -> Result<Vec<T>, EvalError> {
     let kept = eval_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>())?;
     Ok(kept.into_iter().map(T::duplicate).collect())
+}
+
+/// The reference meaning of any `LogicalPlan` (including `Group` stages and projections),
+/// returning one `Vec<Scalar>` per output row.
+pub fn eval_unfused_projected<T: Queryable>(
+    mandatory_scope: Option<&Plan<T>>,
+    plan: &LogicalPlan<T>,
+    dataset: &[T],
+) -> Result<Vec<Vec<Scalar>>, EvalError> {
+    let arena = plan.arena();
+    if let Some(group_pos) = plan
+        .stages()
+        .iter()
+        .position(|s| matches!(s, LogicalStage::Group(_)))
+    {
+        let mut prefix = Plan::<T>::new();
+        {
+            let p = prefix.logical.data_mut();
+            p.arena = arena.clone();
+            p.stages = plan.stages()[..group_pos].to_vec();
+            p.refresh_mask();
+        }
+        let items = eval_unfused_items(mandatory_scope, &prefix, dataset.iter().collect::<Vec<&T>>())?;
+        let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
+            unreachable!()
+        };
+        let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
+        for item in items {
+            fold.observe_entity(item)?;
+        }
+        let (gen, grouped) = eval_post_group_stages(
+            &arena.nodes,
+            &arena.params,
+            &plan.stages()[group_pos + 1..],
+            spec.generation,
+            fold.finish(),
+        )?;
+        project_group_rows(&arena.nodes, &arena.params, gen, grouped, plan.projections())
+    } else {
+        let items = eval_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>())?;
+        items
+            .into_iter()
+            .map(|row| {
+                if plan.projections().is_empty() {
+                    row.leaf_scalars()
+                        .into_iter()
+                        .map(Scalar::checked)
+                        .collect()
+                } else {
+                    plan.projections()
+                        .iter()
+                        .map(|&p| eval_expr(&arena.nodes, &arena.params, p, row))
+                        .collect()
+                }
+            })
+            .collect()
+    }
+}
+
+/// The reference meaning of a whole-query aggregate tuple (`ops`) over `plan` (including after a `Group` stage).
+pub fn eval_unfused_aggregate<T: Queryable>(
+    mandatory_scope: Option<&Plan<T>>,
+    plan: &LogicalPlan<T>,
+    ops: &[AggregateOp],
+    dataset: &[T],
+) -> Result<Vec<Scalar>, EvalError> {
+    let arena = plan.arena();
+    let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
+    if let Some(group_pos) = plan
+        .stages()
+        .iter()
+        .position(|s| matches!(s, LogicalStage::Group(_)))
+    {
+        let mut prefix = Plan::<T>::new();
+        {
+            let p = prefix.logical.data_mut();
+            p.arena = arena.clone();
+            p.stages = plan.stages()[..group_pos].to_vec();
+            p.refresh_mask();
+        }
+        let items = eval_unfused_items(mandatory_scope, &prefix, dataset.iter().collect::<Vec<&T>>())?;
+        let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
+            unreachable!()
+        };
+        let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
+        for item in items {
+            fold.observe_entity(item)?;
+        }
+        let (gen, grouped) = eval_post_group_stages(
+            &arena.nodes,
+            &arena.params,
+            &plan.stages()[group_pos + 1..],
+            spec.generation,
+            fold.finish(),
+        )?;
+        for row in &grouped {
+            for (acc, &op) in accs.iter_mut().zip(ops) {
+                match op.expr() {
+                    None => acc.step_scalar(Scalar::Null)?,
+                    Some(expr) => {
+                        acc.step_scalar(eval_group_row(&arena.nodes, &arena.params, expr, gen, row)?)?
+                    }
+                }
+            }
+        }
+    } else {
+        let items = eval_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>())?;
+        for row in items {
+            for (acc, &op) in accs.iter_mut().zip(ops) {
+                match op.expr() {
+                    None => acc.step_scalar(Scalar::Null)?,
+                    Some(expr) => acc.step_scalar(eval_expr(&arena.nodes, &arena.params, expr, row)?)?,
+                }
+            }
+        }
+    }
+    Ok(accs.into_iter().map(AggregateAcc::finish).collect())
 }
 
 /// `eval_unfused_rows` over items that are, or borrow, the entity: `&T` for a borrowed collection,
@@ -1449,8 +2172,6 @@ pub fn eval_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
     for stage in plan.stages() {
         match stage {
             LogicalStage::Filter(fid) => rows = keep(plan.arena(), *fid, rows)?,
-            // Order law: a sort stage is one stable sort of the current sequence, nothing more.
-            // No state is kept between stages, so `skip(0)` is an identity by construction.
             LogicalStage::Sort(keys) => {
                 sort_rows_by_keys(&mut rows, &plan.arena().nodes, &plan.arena().params, keys)?;
             }
@@ -1458,6 +2179,9 @@ pub fn eval_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
                 rows.drain(..(*n).min(rows.len()));
             }
             LogicalStage::Take(n) => rows.truncate(*n),
+            LogicalStage::Group(_) => {
+                panic!("eval_unfused_items yields ungrouped entity items; use eval_unfused_projected for grouped plans");
+            }
         }
     }
 

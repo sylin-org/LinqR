@@ -1,4 +1,5 @@
 use super::*;
+use linqr::group::SumTotal;
 use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, RelationshipBackend,
 };
@@ -59,6 +60,9 @@ fn join_source<T: MongoEntity>(
         source: Box::new(move || {
             let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
             let (template, params) = lower_to_physical(scope.as_ref(), &plan, demand);
+            if !template.groups.is_empty() {
+                return Err(refusal("grouping within a joined MongoDB source"));
+            }
             if template
                 .blocks
                 .iter()
@@ -76,10 +80,10 @@ fn join_source<T: MongoEntity>(
             }
             let cx = Cx {
                 tpl: &template,
-                fold_fields: None,
+                fold: None,
             };
             let mut pipeline = Vec::new();
-            cx.compile_blocks(&mut pipeline)
+            cx.compile_block_slice(&template.blocks, &mut pipeline)
                 .map_err(StorageError::unsupported)?;
             bind_stages(pipeline, &params)
         }),
@@ -108,6 +112,7 @@ fn bind_stages(stages: Vec<Tpl>, params: &[Scalar]) -> Result<Vec<Document>, Sto
         pipeline: stages,
         outputs: Vec::new(),
         projected: None,
+        empty_defaults: None,
     }
     .bind(params)
 }
@@ -117,11 +122,12 @@ fn expression_template(expr: &JoinExpression, total: ValueKind) -> PhysicalTempl
         schema: expr.schema,
         nodes: expr.arena.nodes.clone(),
         param_kinds: Vec::new(),
+        groups: Vec::new(),
         blocks: Vec::new(),
-        demand: TerminalDemand::Sum {
+        demand: TerminalDemand::Aggregate(vec![AggregateOp::Sum {
             expr: expr.root,
             total,
-        },
+        }]),
     }
 }
 
@@ -151,7 +157,7 @@ fn compile(tree: JoinTree<MongoJoin>) -> Result<Pipeline, StorageError> {
             let template = expression_template(&filter, ValueKind::I64);
             let cx = Cx {
                 tpl: &template,
-                fold_fields: None,
+                fold: None,
             };
             input.stages.extend(bind_stages(
                 vec![d([("$match", cx.matcher(filter.root))])],
@@ -280,6 +286,7 @@ impl<T: MongoEntity> MongoRelated<T> {
             pipeline,
             outputs: outer.outputs.clone(),
             projected: outer.projected,
+            empty_defaults: outer.empty_defaults.clone(),
         };
         let collection = MongoCollection {
             coll: self.left.collection.clone(),
@@ -355,15 +362,25 @@ impl JoinBackend for MongoJoin {
         let template = expression_template(&measure, total);
         let cx = Cx {
             tpl: &template,
-            fold_fields: None,
+            fold: None,
         };
         let mut stages = Vec::new();
-        cx.sum_pipeline(measure.root, total, &[], &mut stages)
+        let op = AggregateOp::Sum {
+            expr: measure.root,
+            total,
+        };
+        cx.compile_aggregate_demand(&[op], &[], &mut stages)
             .map_err(StorageError::unsupported)?;
         input
             .stages
             .extend(bind_stages(stages, &measure.arena.params)?);
-        let val = sum::read_sum(&input.collection, input.stages, total, true)?;
+        let val = sum::read_single_aggregate(
+            &input.collection,
+            input.stages,
+            ValueType::of(total, false),
+            op.empty_scalar(),
+            true,
+        )?;
         V::try_from_scalar(val).map_err(StorageError::engine)
     }
 }

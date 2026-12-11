@@ -68,11 +68,11 @@ The result is `Some(3)`. The plan selects one ticket before the caller asks for 
 ```rust
 let workload = tickets.query(|t| t.open)
     .group_by(|t| t.owner)
-    .select(|g| (g.key, (g.count(), g.sum(|t| t.points))))
-    .try_to_vec()?;
+    .select(|g| (g.key, g.count(), g.sum(|t| t.points)))
+    .to_vec();
 ```
 
-**Result** · `[(7, (2, 13)), (9, (1, 8))]`. Each output row contains an owner, a ticket count, and a point total. Groups appear in the order their keys first occur among the open tickets. This is an in-memory query.
+**Result** · `[(7, 2, 13), (9, 1, 8)]`. Each output row contains an owner, a ticket count, and a point total. On in-memory collections groups appear in first-appearance order; the same detached `Ticket::plan().query(|t| t.open).group_by(|t| t.owner).select(|g| (g.key, g.count(), g.sum(|t| t.points))).order_by(|r| r.0)` runs server-side on SQLite and MongoDB.
 
 ## 6. What is the value of all paid order items?
 
@@ -159,8 +159,8 @@ let totals = db.apply(&backlog)
     .summarize(|g| (g.count(), g.sum(|t| t.points))).await?;
 ```
 
-SQLite supports signed integer summaries over infallible expressions. Specify a total order
-when intermediate overflow can depend on the order of addition. See the
+You can combine `g.count()`, `g.sum(..)`, `g.min(..)`, `g.max(..)`, and `g.avg(..)` in one `.summarize(|g| ..)` call across collections, `Feed`, SQLite, and MongoDB. Specify a total order
+when intermediate integer overflow can depend on the order of addition. See the
 [quicksheet](QUICKSHEET.md#move-a-summary-to-a-database) for handle setup.
 
 Both values describe the same selected rows. An empty result yields `(0, 0)`.

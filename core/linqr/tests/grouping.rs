@@ -332,3 +332,103 @@ fn a_projection_holds_one_member_list() {
     let posts = seed();
     let _: Vec<(Vec<&Post>, Vec<&Post>)> = posts.group_by(|p| p.author).select(|g| (g.rows(), g.rows())).into();
 }
+
+#[test]
+fn whole_query_extremes_avg_and_multi_measure_summarize_across_vec_and_slices() {
+    let posts = seed();
+    let slice: &[Post] = &posts[..];
+
+    assert_eq!(posts.min(|p| p.words), Ok(Some(10)));
+    assert_eq!(slice.max(|p| p.words), Ok(Some(800)));
+    assert_eq!(slice.min(|p| p.score), Ok(Some(-2)));
+    assert_eq!(slice.max(|p| p.score), Ok(Some(9)));
+    assert_eq!(slice.avg(|p| p.score), Ok(Some(3.0)));
+    assert!(matches!(slice.min(|p| p.stage.dup()), Ok(Some(Stage::Draft))));
+    assert!(matches!(slice.max(q!(|p| p.stage)), Ok(Some(Stage::Live))));
+
+    // Empty population and all-null measure population:
+    let empty: &[Post] = &[];
+    assert_eq!(
+        empty.summarize(|g| (g.count(), g.sum(|p| p.words), g.min(|p| p.words), g.max(|p| p.words), g.avg(|p| p.words))),
+        Ok((0, 0, None, None, None)),
+    );
+    assert_eq!(
+        slice.query(|p| p.author == 9).summarize(|g| (
+            g.count(),
+            g.sum(|p| p.score),
+            g.min(|p| p.score),
+            g.max(|p| p.score),
+            g.avg(|p| p.score),
+        )),
+        Ok((1, 0, None, None, None)),
+    );
+
+    let full = slice.summarize(|g| (
+        g.count(),
+        g.sum(|p| p.words),
+        g.min(|p| p.words),
+        g.max(|p| p.words),
+        g.avg(|p| p.score),
+    ));
+    assert_eq!(full, Ok((6, 1920, Some(10), Some(800), Some(3.0))));
+}
+
+#[test]
+fn detached_grouped_plan_supports_post_group_having_window_watch_paging_and_composition() {
+    let posts = seed();
+    let slice: &[Post] = &posts[..];
+
+    let leaderboard = Post::plan()
+        .query(|p| p.words >= 10)
+        .group_by(|p| (p.author, p.pinned))
+        .select(|g| (g.key, g.count(), g.sum(|p| p.words), g.avg(|p| p.words)))
+        .query(|r| r.2 >= 60)
+        .order_by(|r| ((r.2, SortDir::Desc), r.0.0));
+
+    let from_vec: Vec<((u64, bool), u64, i64, Option<f64>)> = posts.apply(&leaderboard).into();
+    let from_slice: Vec<((u64, bool), u64, i64, Option<f64>)> = slice.apply(&leaderboard).into();
+    assert_eq!(
+        from_vec,
+        vec![
+            ((7, true), 1, 800, Some(800.0)),
+            ((3, true), 1, 640, Some(640.0)),
+            ((7, false), 2, 310, Some(155.0)),
+            ((3, false), 1, 120, Some(120.0)),
+        ],
+    );
+    assert_eq!(from_slice, from_vec);
+    assert_eq!(slice.apply(&leaderboard).count(), 4);
+    assert!(slice.apply(&leaderboard).skip(3).exists());
+    assert!(!slice.apply(&leaderboard).skip(4).exists());
+
+    // Watch and paging over a grouped query:
+    let mut watched = Vec::new();
+    let progress = slice
+        .apply(&leaderboard)
+        .take(3)
+        .watch()
+        .on_each(|row| watched.push(row.2))
+        .run()
+        .expect("grouped watch succeeded");
+    assert_eq!(watched, vec![800, 640, 310]);
+    assert_eq!(progress.yielded, 3);
+
+    let mut pager = slice.apply(&leaderboard).paging();
+    let page1 = pager.pull(2).unwrap().unwrap();
+    let page2 = pager.pull(2).unwrap().unwrap();
+    assert_eq!(page1.len(), 2);
+    assert_eq!(page2.len(), 2);
+    assert_eq!(pager.total(), None);
+    assert_eq!(pager.position(), 4);
+    assert!(pager.pull(2).unwrap().is_none());
+
+    // Second-level grouping composed via `.then(..)` across both frontends:
+    let by_author_totals = Plan::<((u64, bool), u64, i64, Option<f64>)>::new()
+        .group_by(q!(|r| r.0.0))
+        .select(|g| (g.key, g.sum(|r| r.2)))
+        .order_by(|r| r.0);
+    let rolled_up = leaderboard.then(&by_author_totals);
+    let per_author: Vec<(u64, i64)> = slice.apply(&rolled_up).into();
+    assert_eq!(per_author, vec![(3, 760), (7, 1110)]);
+    assert!(!rolled_up.describe().is_empty());
+}

@@ -9,7 +9,7 @@ use crate::ir::{EvalError, ExprId, LogicalPlan, LogicalStage, PlanArena, Scalar}
 pub use block::Rows;
 use block::{borrowed, drop_first, low_bits, WIDTH};
 use predicate::Predicate;
-pub use predicate::{scalar_field, ColumnVisitor, Field, NativeRead};
+pub use predicate::{scalar_field, scalar_field_by_col, ColumnVisitor, Field, NativeRead};
 
 enum Stage<T> {
     Filter(Predicate<T>),
@@ -103,6 +103,9 @@ impl<T: Queryable> Recipe<T> {
                     let can_stop = segment.first_checked.is_none();
                     segment.empty |= can_stop && *n == 0;
                     Stage::Take { slot, can_stop }
+                }
+                LogicalStage::Group(_) => {
+                    unreachable!("grouped plans execute via try_eval_grouped_scalars")
                 }
             };
             segment.stages.push(op);

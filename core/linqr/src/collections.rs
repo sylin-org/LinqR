@@ -269,16 +269,103 @@ pub(crate) fn visit_selected<S: MemSource>(source: S, plan: &LogicalPlan<S::Enti
     scan.items(input, visit)
 }
 
+pub(crate) fn prefix_before_group<T: Queryable>(
+    plan: &LogicalPlan<T>,
+    group_pos: usize,
+) -> LogicalPlan<T> {
+    let mut prefix = crate::ir::Plan::<T>::new();
+    let p = prefix.logical.data_mut();
+    p.arena = plan.arena().clone();
+    p.stages = plan.stages()[..group_pos].to_vec();
+    p.refresh_mask();
+    prefix.logical
+}
+
+pub(crate) fn try_eval_grouped_observed<S: MemSource>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+    mut on_scanned: impl FnMut(usize),
+) -> Result<Vec<Vec<Scalar>>, EvalError> {
+    use crate::ir::{eval_post_group_stages, project_group_rows, GroupFold, LogicalStage};
+    let group_pos = plan
+        .stages()
+        .iter()
+        .position(|s| matches!(s, LogicalStage::Group(_)))
+        .expect("grouped plan");
+    let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
+        unreachable!()
+    };
+    let arena = plan.arena();
+    let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
+    let prefix = prefix_before_group(plan, group_pos);
+    prepared::observe(source, &prefix, |event| {
+        match event {
+            prepared::ScanEvent::Scanned(n) => on_scanned(n),
+            prepared::ScanEvent::Selected(item) => fold.observe_entity(item.borrow())?,
+        }
+        Ok(())
+    })?;
+    let (gen, grouped) = eval_post_group_stages(
+        &arena.nodes,
+        &arena.params,
+        &plan.stages()[group_pos + 1..],
+        spec.generation,
+        fold.finish(),
+    )?;
+    project_group_rows(&arena.nodes, &arena.params, gen, grouped, plan.projections())
+}
+
+pub(crate) fn try_eval_grouped_scalars<S: MemSource>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+) -> Result<Vec<Vec<Scalar>>, EvalError> {
+    use crate::ir::{eval_post_group_stages, project_group_rows, GroupFold, LogicalStage};
+    let group_pos = plan
+        .stages()
+        .iter()
+        .position(|s| matches!(s, LogicalStage::Group(_)))
+        .expect("grouped plan");
+    let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
+        unreachable!()
+    };
+    let arena = plan.arena();
+    let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
+    if group_pos == 0 {
+        source.try_for_each_item(|item| fold.observe_entity(item.borrow()))?;
+    } else {
+        let prefix = prefix_before_group(plan, group_pos);
+        visit_selected(source, &prefix, |item| fold.observe_entity(item.borrow()))?;
+    }
+    let (gen, grouped) = eval_post_group_stages(
+        &arena.nodes,
+        &arena.params,
+        &plan.stages()[group_pos + 1..],
+        spec.generation,
+        fold.finish(),
+    )?;
+    project_group_rows(&arena.nodes, &arena.params, gen, grouped, plan.projections())
+}
+
 impl<S: MemSource> Terminals for S {
     type Count = usize;
     type Exists = bool;
     fn run_count(self, plan: LogicalPlan<S::Entity>) -> usize {
+        if plan.has_group() {
+            return try_eval_grouped_scalars(self, &plan)
+                .expect("in-memory query succeeded")
+                .len();
+        }
         let (input, mut scan) = prepared::prepare_unordered(self, &plan).expect("in-memory query succeeded");
         let mut n = 0;
         scan.blocks(input, |_, mask| { n += mask.count_ones() as usize; Ok(true) }).expect("in-memory query succeeded");
         n
     }
     fn run_exists(self, plan: LogicalPlan<S::Entity>) -> bool {
+        if plan.has_group() {
+            return !try_eval_grouped_scalars(self, &plan)
+                .expect("in-memory query succeeded")
+                .is_empty();
+        }
         let (input, mut scan) = prepared::prepare_unordered(self, &plan).expect("in-memory query succeeded");
         scan.has_match(input).expect("in-memory query succeeded")
     }
@@ -292,6 +379,12 @@ impl<S: MemSource> CardinalitySource for S {
         if cap == 0 {
             return true;
         }
+        if plan.has_group() {
+            let selected = try_eval_grouped_scalars(self, &plan)
+                .expect("in-memory query succeeded")
+                .len();
+            return question.finish(selected);
+        }
         let (input, mut scan) = prepared::prepare_unordered(self, &plan).expect("in-memory query succeeded");
         let mut selected = 0usize;
         scan.blocks(input, |_, mask| {
@@ -302,12 +395,19 @@ impl<S: MemSource> CardinalitySource for S {
     }
 }
 
+enum MemIterInner<S: MemSource> {
+    Items {
+        items: std::vec::IntoIter<S::Item>,
+        plan: LogicalPlan<S::Entity>,
+        values: Vec<Scalar>,
+    },
+    Grouped(std::vec::IntoIter<Vec<Scalar>>),
+}
+
 /// The rows of an in-memory query. Filtering, sorting and windowing are done when the iterator is
 /// created; each item is projected (or moved, or cloned) when it is asked for.
 pub struct MemIter<S: MemSource, Out> {
-    items: std::vec::IntoIter<S::Item>,
-    plan: LogicalPlan<S::Entity>,
-    values: Vec<Scalar>,
+    inner: MemIterInner<S>,
     _out: PhantomData<fn() -> Out>,
 }
 
@@ -328,11 +428,22 @@ pub(crate) fn project_item<T: Queryable, I: MemItem<T>, O: FromRow>(
 impl<S: MemSource, Out: FromRow> Iterator for MemIter<S, Out> {
     type Item = Out;
     fn next(&mut self) -> Option<Out> {
-        let item = self.items.next()?;
-        Some(project_item(item, &self.plan, &mut self.values).expect("projection evaluated"))
+        match &mut self.inner {
+            MemIterInner::Items { items, plan, values } => {
+                let item = items.next()?;
+                Some(project_item(item, plan, values).expect("projection evaluated"))
+            }
+            MemIterInner::Grouped(rows) => {
+                let row = rows.next()?;
+                Some(Out::from_row(&mut row.into_iter()))
+            }
+        }
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.items.size_hint()
+        match &self.inner {
+            MemIterInner::Items { items, .. } => items.size_hint(),
+            MemIterInner::Grouped(rows) => rows.size_hint(),
+        }
     }
 }
 
@@ -340,7 +451,20 @@ impl<S: MemSource, Out: FromRow> ExactSizeIterator for MemIter<S, Out> {}
 
 fn rows<S: MemSource, Out: FromRow, Dest, M>(q: Query<S, Out, Dest, M>) -> MemIter<S, Out> {
     let (source, plan) = q.into_parts();
-    MemIter { items: run(source, &plan).into_iter(), plan: plan.logical, values: Vec::new(), _out: PhantomData }
+    let inner = if plan.has_group() {
+        MemIterInner::Grouped(
+            try_eval_grouped_scalars(source, &plan)
+                .expect("in-memory query succeeded")
+                .into_iter(),
+        )
+    } else {
+        MemIterInner::Items {
+            items: run(source, &plan).into_iter(),
+            plan: plan.logical,
+            values: Vec::new(),
+        }
+    };
+    MemIter { inner, _out: PhantomData }
 }
 
 /// `for row in query { .. }` and `query.into_iter().map(..).sum()`.
@@ -370,11 +494,36 @@ impl<S: MemSource, O: Queryable> MemSource for Query<S, O, (), Projected> {
     const ORDER: OrderState = S::ORDER;
     fn into_items(self) -> Vec<O> { self.into_iter().collect() }
     fn try_into_items(self) -> Result<Vec<O>, EvalError> {
+        self.try_to_vec()
+    }
+}
+
+impl<S: MemSource, Out: FromRow> Query<S, Out, (), Projected> {
+    /// Materializes projected or grouped in-memory rows, returning [`EvalError`] on failure.
+    pub fn try_to_vec(self) -> Result<Vec<Out>, EvalError> {
         let (source, plan) = self.into_parts();
+        if plan.has_group() {
+            let rows = try_eval_grouped_scalars(source, &plan)?;
+            return Ok(rows
+                .into_iter()
+                .map(|r| Out::from_row(&mut r.into_iter()))
+                .collect());
+        }
         let mut values = Vec::new();
         let mut results = Vec::new();
-        visit_selected(source, &plan, |item| { results.push(project_item(item, &plan, &mut values)?); Ok(()) })?;
+        visit_selected(source, &plan, |item| {
+            results.push(project_item(item, &plan, &mut values)?);
+            Ok(())
+        })?;
         Ok(results)
+    }
+}
+
+impl<S: MemSource, M: crate::ir::WholeRowMode> Query<S, S::Entity, (), M> {
+    /// Materializes selected in-memory items, returning [`EvalError`] on failure.
+    pub fn try_to_vec(self) -> Result<Vec<S::Item>, EvalError> {
+        let (source, plan) = self.into_parts();
+        try_run(source, &plan)
     }
 }
 
@@ -429,8 +578,8 @@ owned_dest! {
     impl[Out: FromRow] Out => VecDeque<Out>;
     impl[Out: FromRow + Eq + Hash, H: BuildHasher + Default] Out => HashSet<Out, H>;
     impl[Out: FromRow + Ord] Out => BTreeSet<Out>;
-    impl[K: ColumnType + Eq + Hash, V: ColumnType, H: BuildHasher + Default] (K, V) => HashMap<K, V, H>;
-    impl[K: ColumnType + Ord, V: ColumnType] (K, V) => BTreeMap<K, V>;
+    impl[K: FromRow + Eq + Hash, V: FromRow, H: BuildHasher + Default] (K, V) => HashMap<K, V, H>;
+    impl[K: FromRow + Ord, V: FromRow] (K, V) => BTreeMap<K, V>;
 }
 impl<S: MemSource, Out: FromRow, M> From<Query<S, Out, Option<Out>, M>> for Option<Out> {
     fn from(q: Query<S, Out, Option<Out>, M>) -> Self {

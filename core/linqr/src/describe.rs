@@ -110,6 +110,42 @@ impl<T: Queryable> LogicalPlan<T> {
                 LogicalStage::Take(count) => {
                     write!(result, " | take {count}").unwrap();
                 }
+                LogicalStage::Group(spec) => {
+                    result.push_str(" | group [");
+                    for (index, key) in spec.keys.iter().enumerate() {
+                        if index > 0 {
+                            result.push_str(", ");
+                        }
+                        result.push_str(&expr(*key));
+                    }
+                    result.push_str("] => (");
+                    for (index, slot) in spec.slots.iter().enumerate() {
+                        if index > 0 {
+                            result.push_str(", ");
+                        }
+                        match slot {
+                            crate::ir::GroupSlot::Key(k) => {
+                                write!(result, "key[{k}]").unwrap();
+                            }
+                            crate::ir::GroupSlot::Aggregate(op) => match op {
+                                crate::ir::AggregateOp::Count => result.push_str("count()"),
+                                crate::ir::AggregateOp::Sum { expr: e, .. } => {
+                                    write!(result, "sum({})", expr(*e)).unwrap();
+                                }
+                                crate::ir::AggregateOp::Min { expr: e } => {
+                                    write!(result, "min({})", expr(*e)).unwrap();
+                                }
+                                crate::ir::AggregateOp::Max { expr: e } => {
+                                    write!(result, "max({})", expr(*e)).unwrap();
+                                }
+                                crate::ir::AggregateOp::Avg { expr: e } => {
+                                    write!(result, "avg({})", expr(*e)).unwrap();
+                                }
+                            },
+                        }
+                    }
+                    result.push(')');
+                }
             }
         }
         if !self.projections().is_empty() {
@@ -135,6 +171,9 @@ fn format_expression(
     let write_expr = |out: &mut String, id| format_expression(out, arena, id, field, parameter);
     match arena.node(id) {
         ExprNode::Field(id) => out.push_str(&field(*id)),
+        ExprNode::GroupSlot { generation, slot, .. } => {
+            write!(out, "$g{generation}_{slot}").unwrap()
+        }
         ExprNode::Param(id) => out.push_str(&parameter(*id)),
         ExprNode::ConstBool(value) => write!(out, "{value}").unwrap(),
         ExprNode::InSet(id, param) => {

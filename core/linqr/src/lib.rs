@@ -40,7 +40,7 @@ pub mod prelude {
     pub use crate::ir::{EvalError, Filter, OrderState, Plan, Predicate, Projected, Scalar, SortDir, WholeRow};
     pub use crate::cardinality::CardinalitySource;
     pub use crate::collections::{CollectionResults, IntoSource, RetainQuery};
-    pub use crate::group::{Aggregates, GroupBy, Groups, Summarize};
+    pub use crate::group::{AggregateSource, Aggregates, GroupBy, Groups, Summarize};
     pub use crate::join::{IndexRelationships, Join, On, With};
     pub use crate::paging::PagingExt;
     pub use crate::query::{LinqSource, Query, SortDirection};
@@ -52,7 +52,8 @@ pub mod prelude {
 
 pub use describe::ScalarPresenter;
 pub use entity::{ColumnType, DecodeError, EncodeError, FromRow, ProxyOf, Queryable, QueryableEnum};
-pub use ir::{EvalError, Filter, Plan, Predicate, Projected, SortDir, WholeRow};
+pub use group::AggregateSource;
+pub use ir::{AggregateOp, EvalError, Filter, GroupSlot, GroupSpec, Plan, Predicate, Projected, SortDir, WholeRow};
 pub use linqr_macros::{q, queries, Projection, Queryable};
 pub use query::{AsyncExecutor, BoxFuture, LinqSource, PlanAlgebraError, Query};
 pub use scoped::{ScopeExt, Scoped};

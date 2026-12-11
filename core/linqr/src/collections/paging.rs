@@ -83,6 +83,22 @@ impl<S: MemSource, Out: FromRow> PagingSource<Out, Projected> for S {
         Self: 'a,
         Out: 'a,
     {
+        if plan.has_group() {
+            let facts = watch::facts(&self, &plan);
+            let mut source = Some((self, plan.logical));
+            let mut iter: Option<std::vec::IntoIter<Vec< crate::ir::Scalar >>> = None;
+            let reader = std::iter::from_fn(move || {
+                if let Some((src, logical)) = source.take() {
+                    match super::try_eval_grouped_scalars(src, &logical) {
+                        Ok(rows) => iter = Some(rows.into_iter()),
+                        Err(err) => return Some(Err(err)),
+                    }
+                }
+                let row = iter.as_mut()?.next()?;
+                Some(Ok(Out::from_row(&mut row.into_iter())))
+            });
+            return Pager::new(facts, Box::new(reader));
+        }
         let mut scratch = Vec::new();
         pager(self, plan.logical, move |item, plan| {
             project_item(item, plan, &mut scratch)

@@ -70,6 +70,10 @@ pub enum CapabilityTag {
     UuidColumn,
     CheckedSum,
     CountAndCheckedSum,
+    /// Whole-query `min`, `max` (including declaration-order enums), `avg`, and multi-measure `summarize`.
+    WholeQueryExtremesAndAvg,
+    /// Server-side `group_by` with single, nullable, enum, and composite keys, measures, and post-group `HAVING` / `ORDER BY` / windows.
+    GroupByAggregate,
 }
 
 impl CapabilityTag {
@@ -101,6 +105,8 @@ impl CapabilityTag {
         CapabilityTag::UuidColumn,
         CapabilityTag::CheckedSum,
         CapabilityTag::CountAndCheckedSum,
+        CapabilityTag::WholeQueryExtremesAndAvg,
+        CapabilityTag::GroupByAggregate,
     ];
 }
 
@@ -157,13 +163,12 @@ pub trait ConformanceTarget {
     fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError>;
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError>;
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError>;
-    fn execute_sum<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Scalar, StorageError> {
-        Err(StorageError::unsupported("checked sum"))
+    fn execute_aggregate<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+        Err(StorageError::unsupported("whole-query aggregate"))
     }
-    fn execute_summary<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<(u64, Scalar), StorageError> {
-        Err(StorageError::unsupported("count with checked sum"))
+    fn execute_projected<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        Err(StorageError::unsupported("projected or grouped rows"))
     }
-
 }
 
 // --- Mutant 1: `RejectAllDriver` rejects everything (exercises the mandatory baseline) ---
@@ -198,13 +203,13 @@ macro_rules! mutant {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
                 self.0.execute_rows(seed, &sabotage(tpl), params)
             }
-            fn execute_sum<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Scalar, StorageError> {
+            fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
-                self.0.execute_sum(seed, &sabotage(tpl), params)
+                self.0.execute_aggregate(seed, &sabotage(tpl), params)
             }
-            fn execute_summary<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<(u64, Scalar), StorageError> {
+            fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
-                self.0.execute_summary(seed, &sabotage(tpl), params)
+                self.0.execute_projected(seed, &sabotage(tpl), params)
             }
             fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
@@ -219,11 +224,29 @@ macro_rules! mutant {
 }
 
 mutant!(
-    /// Mutant 2: silently ignores every filter.
+    /// Mutant 2: silently ignores every filter (both pre-group and post-group).
     FilterDroppingDriver, "Mutant::FilterDroppingDriver", |tpl| {
         let mut t = tpl.clone();
+        for seg in &mut t.groups {
+            for b in &mut seg.blocks {
+                b.filter = None;
+            }
+        }
         for b in &mut t.blocks {
             b.filter = None;
+        }
+        t
+    }
+);
+
+mutant!(
+    /// Silently ignores post-group (`HAVING`) filters while preserving pre-group `WHERE` filters.
+    HavingDroppingDriver, "Mutant::HavingDroppingDriver", |tpl| {
+        let mut t = tpl.clone();
+        if !t.groups.is_empty() {
+            for b in &mut t.blocks {
+                b.filter = None;
+            }
         }
         t
     }
@@ -249,6 +272,15 @@ mutant!(
     /// Mutant 3: flips `Asc` <-> `Desc`.
     SortReversingDriver, "Mutant::SortReversingDriver", |tpl| {
         let mut t = tpl.clone();
+        for seg in &mut t.groups {
+            for b in &mut seg.blocks {
+                if let PhysicalOrdering::By(keys) = &mut b.ordering {
+                    for k in keys {
+                        k.dir = if k.dir == SortDir::Asc { SortDir::Desc } else { SortDir::Asc };
+                    }
+                }
+            }
+        }
         for b in &mut t.blocks {
             if let PhysicalOrdering::By(keys) = &mut b.ordering {
                 for k in keys {
@@ -264,6 +296,13 @@ mutant!(
     /// Mutant 4: honors `Take` while silently dropping the `skip` of an `Offset`.
     OffsetIgnoringDriver, "Mutant::OffsetIgnoringDriver", |tpl| {
         let mut t = tpl.clone();
+        for seg in &mut t.groups {
+            for b in &mut seg.blocks {
+                if let PhysicalWindow::Offset { take, .. } = b.window {
+                    b.window = take.map_or(PhysicalWindow::Unbounded, PhysicalWindow::Take);
+                }
+            }
+        }
         for b in &mut t.blocks {
             if let PhysicalWindow::Offset { take, .. } = b.window {
                 b.window = take.map_or(PhysicalWindow::Unbounded, PhysicalWindow::Take);
@@ -503,13 +542,22 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     let mut outcomes: Vec<TckOutcome> = Vec::new();
 
     let selection = WorkItem::plan().query(|w| !w.done).order_by(|w| w.id).skip(1).select(|w| w.points);
-    let (tpl, params) = lower_to_physical(None, &selection, TerminalDemand::Sum { expr: selection.projections()[0], total: ValueKind::I64 });
+    let (tpl, params) = lower_to_physical(
+        None,
+        &selection,
+        TerminalDemand::Aggregate(vec![AggregateOp::Sum {
+            expr: selection.projections()[0],
+            total: ValueKind::I64,
+        }]),
+    );
     let want: i64 = work.iter().filter(|w| !w.done).skip(1).map(|w| w.points).sum();
-    outcomes.push(match driver.execute_sum(&work, &tpl, &params) {
-        Ok(Scalar::I64(n)) if n == want => TckOutcome::Verified(CapabilityTag::CheckedSum),
+    outcomes.push(match driver.execute_aggregate(&work, &tpl, &params) {
+        Ok(vals) if vals == [Scalar::I64(want)] => TckOutcome::Verified(CapabilityTag::CheckedSum),
         Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CheckedSum),
         other => TckOutcome::Failed {
-            case_name: "sum_filtered_window", capability: CapabilityTag::CheckedSum, reason: format!("expected {want}, got {other:?}"),
+            case_name: "sum_filtered_window",
+            capability: CapabilityTag::CheckedSum,
+            reason: format!("expected [I64({want})], got {other:?}"),
         },
     });
 
@@ -518,29 +566,270 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         row.points = points;
     }
     let selection = WorkItem::plan().order_by(|w| w.id).select(|w| w.points);
-    let demand = TerminalDemand::Sum { expr: selection.projections()[0], total: ValueKind::I64 };
+    let demand = TerminalDemand::Aggregate(vec![AggregateOp::Sum {
+        expr: selection.projections()[0],
+        total: ValueKind::I64,
+    }]);
     let (tpl, params) = lower_to_physical(None, &selection, demand);
-    outcomes.push(match driver.execute_sum(&extremes, &tpl, &params) {
-        Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => TckOutcome::Verified(CapabilityTag::CheckedSum),
+    outcomes.push(match driver.execute_aggregate(&extremes, &tpl, &params) {
+        Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
+            TckOutcome::Verified(CapabilityTag::CheckedSum)
+        }
         Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CheckedSum),
         other => TckOutcome::Failed {
-            case_name: "sum_overflow_before_cancellation", capability: CapabilityTag::CheckedSum,
+            case_name: "sum_overflow_before_cancellation",
+            capability: CapabilityTag::CheckedSum,
             reason: format!("expected checked overflow before the final subtraction, got {other:?}"),
         },
     });
 
-    let selection = WorkItem::plan().query(|w| !w.done).order_by(|w| w.id).skip(1).take(2).select(|w| w.points);
-    let demand = TerminalDemand::Summary { expr: selection.projections()[0], total: ValueKind::I64 };
+    let selection = WorkItem::plan()
+        .query(|w| !w.done)
+        .order_by(|w| w.id)
+        .skip(1)
+        .take(2)
+        .select(|w| w.points);
+    let demand = TerminalDemand::Aggregate(vec![
+        AggregateOp::Count,
+        AggregateOp::Sum {
+            expr: selection.projections()[0],
+            total: ValueKind::I64,
+        },
+    ]);
     let (tpl, params) = lower_to_physical(None, &selection, demand);
-    let want = eval_fused_summary(&tpl, &params, &work).expect("valid summary fixture");
-    outcomes.push(match driver.execute_summary(&work, &tpl, &params) {
+    let want = eval_fused_aggregate(&tpl, &params, &work).expect("valid summary fixture");
+    outcomes.push(match driver.execute_aggregate(&work, &tpl, &params) {
         Ok(result) if result == want => TckOutcome::Verified(CapabilityTag::CountAndCheckedSum),
         Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CountAndCheckedSum),
         other => TckOutcome::Failed {
-            case_name: "summary_filtered_window", capability: CapabilityTag::CountAndCheckedSum,
+            case_name: "summary_filtered_window",
+            capability: CapabilityTag::CountAndCheckedSum,
             reason: format!("expected {want:?}, got {other:?}"),
         },
     });
+
+    // WholeQueryExtremesAndAvg: `min`, `max` (including declaration-order enums & empty/null populations),
+    // `avg`, and multi-measure `summarize`.
+    {
+        let check_agg = |outcomes: &mut Vec<TckOutcome>,
+                         case_name: &'static str,
+                         data: &[WorkItem],
+                         plan: &LogicalPlan<WorkItem>,
+                         ops: Vec<AggregateOp>| {
+            let expected =
+                eval_unfused_aggregate(None, plan, &ops, data).expect("reference aggregate succeeded");
+            let (tpl, params) = lower_to_physical(None, plan, TerminalDemand::Aggregate(ops));
+            assert_eq!(
+                eval_fused_aggregate(&tpl, &params, data).expect("fused aggregate succeeded"),
+                expected,
+            );
+            outcomes.push(match driver.execute_aggregate(data, &tpl, &params) {
+                Ok(actual) if actual == expected => {
+                    TckOutcome::Verified(CapabilityTag::WholeQueryExtremesAndAvg)
+                }
+                Err(e) if e.is_refusal() => {
+                    TckOutcome::Unsupported(CapabilityTag::WholeQueryExtremesAndAvg)
+                }
+                other => TckOutcome::Failed {
+                    case_name,
+                    capability: CapabilityTag::WholeQueryExtremesAndAvg,
+                    reason: format!("expected {expected:?}, got {other:?}"),
+                },
+            });
+        };
+
+        // 1. Multi-measure filtered extremes & exact power-of-two average (`5 + 8 + 3 + 2 = 18`, count 4, avg 4.5),
+        //    plus declaration-order enum `Min`/`Max` (`Low` and `Critical`; lexical order would yield `Critical` and `Medium`).
+        let open_proj = WorkItem::plan()
+            .query(|w| !w.done)
+            .select(|w| (w.points, w.meta.priority, w.meta.reviewer));
+        let p_pts = open_proj.projections()[0];
+        let p_pri = open_proj.projections()[1];
+        let p_rev = open_proj.projections()[2];
+        check_agg(
+            &mut outcomes,
+            "whole_query_open_extremes_enum_and_avg",
+            &work,
+            &open_proj,
+            vec![
+                AggregateOp::Count,
+                AggregateOp::Min { expr: p_pts },
+                AggregateOp::Max { expr: p_pts },
+                AggregateOp::Avg { expr: p_pts },
+                AggregateOp::Min { expr: p_pri },
+                AggregateOp::Max { expr: p_pri },
+                AggregateOp::Min { expr: p_rev },
+                AggregateOp::Max { expr: p_rev },
+            ],
+        );
+
+        // 2. Empty population (`count = 0`, `min/max/avg = Null`).
+        let empty_proj = WorkItem::plan()
+            .query(|w| w.id > 9_999)
+            .select(|w| (w.points, w.meta.priority));
+        check_agg(
+            &mut outcomes,
+            "whole_query_empty_extremes_and_avg",
+            &work,
+            &empty_proj,
+            vec![
+                AggregateOp::Count,
+                AggregateOp::Min { expr: empty_proj.projections()[0] },
+                AggregateOp::Max { expr: empty_proj.projections()[0] },
+                AggregateOp::Avg { expr: empty_proj.projections()[0] },
+                AggregateOp::Min { expr: empty_proj.projections()[1] },
+            ],
+        );
+
+        // 3. Non-empty population where the nullable measure is all-null (`count = 3`, `min/max = Null`).
+        let all_null_rev = WorkItem::plan()
+            .query(|w| w.meta.reviewer.is_none())
+            .select(|w| w.meta.reviewer);
+        check_agg(
+            &mut outcomes,
+            "whole_query_all_null_measure_extremes",
+            &work,
+            &all_null_rev,
+            vec![
+                AggregateOp::Count,
+                AggregateOp::Min { expr: all_null_rev.projections()[0] },
+                AggregateOp::Max { expr: all_null_rev.projections()[0] },
+            ],
+        );
+    }
+
+    // GroupByAggregate: single, nullable, enum, and composite keys + measures + post-group HAVING, ORDER BY, windows, Count & Exists.
+    {
+        let check_grouped = |outcomes: &mut Vec<TckOutcome>,
+                             case_name: &'static str,
+                             data: &[WorkItem],
+                             plan: &LogicalPlan<WorkItem>,
+                             order_state: OrderState| {
+            let expected =
+                eval_unfused_projected(None, plan, data).expect("reference grouped query succeeded");
+            let (tpl, params) = lower_to_physical(
+                None,
+                plan,
+                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            );
+            assert_eq!(
+                eval_fused_projected(&tpl, &params, data).expect("fused grouped query succeeded"),
+                expected,
+            );
+            outcomes.push(match driver.execute_projected(data, &tpl, &params) {
+                Ok(actual) if rows_match_by_order_state(&expected, &actual, order_state) => {
+                    TckOutcome::Verified(CapabilityTag::GroupByAggregate)
+                }
+                Err(e) if e.is_refusal() => {
+                    TckOutcome::Unsupported(CapabilityTag::GroupByAggregate)
+                }
+                other => TckOutcome::Failed {
+                    case_name,
+                    capability: CapabilityTag::GroupByAggregate,
+                    reason: format!("expected {expected:?}, got {other:?}"),
+                },
+            });
+        };
+
+        // 1. Group by `done` with `count`, `min`, `max`, `avg`, and declaration-order enum extremes,
+        //    followed by post-group `HAVING` (`count >= 3`) and total-order `ORDER BY`.
+        let by_done = WorkItem::plan()
+            .group_by(|w| w.done)
+            .select(|g| {
+                (
+                    g.key,
+                    g.count(),
+                    g.min(|w| w.points),
+                    g.max(|w| w.points),
+                    g.avg(|w| w.points),
+                    (g.min(|w| w.meta.priority), g.max(|w| w.meta.priority)),
+                )
+            })
+            .query(|r| r.1 >= 3)
+            .order_by(|r| r.0);
+        check_grouped(
+            &mut outcomes,
+            "group_by_bool_having_and_enum_extremes",
+            &work,
+            &by_done,
+            by_done.order_state(OrderState::UnorderedBag),
+        );
+
+        // 2. Group by nullable `Option<String>` (`None` forms its own group) + `sum` + post-group sort + skip/take window.
+        let by_reviewer = WorkItem::plan()
+            .query(|w| w.points >= 2)
+            .group_by(|w| w.meta.reviewer)
+            .select(|g| (g.key, g.count(), g.sum(|w| w.points), g.max(|w| w.points)))
+            .order_by(|r| ((r.1, SortDir::Desc), r.0))
+            .skip(1)
+            .take(2);
+        check_grouped(
+            &mut outcomes,
+            "group_by_nullable_reviewer_windowed",
+            &work,
+            &by_reviewer,
+            by_reviewer.order_state(OrderState::UnorderedBag),
+        );
+
+        // 3. Checked per-group integer overflow before cancellation (`[i64::MAX, 1, -1]` in ascending `id` order).
+        let mut group_extremes = work[..3].to_vec();
+        for (row, points) in group_extremes.iter_mut().zip([i64::MAX, 1, -1]) {
+            row.done = false;
+            row.points = points;
+        }
+        let overflow_group = WorkItem::plan()
+            .order_by(|w| w.id)
+            .group_by(|w| w.done)
+            .select(|g| (g.key, g.sum(|w| w.points)));
+        assert_eq!(
+            eval_unfused_projected(None, &overflow_group, &group_extremes),
+            Err(EvalError::ArithmeticOverflow),
+        );
+        let (ov_tpl, ov_params) = lower_to_physical(
+            None,
+            &overflow_group,
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        );
+        assert_eq!(
+            eval_fused_projected(&ov_tpl, &ov_params, &group_extremes),
+            Err(EvalError::ArithmeticOverflow),
+        );
+        outcomes.push(match driver.execute_projected(&group_extremes, &ov_tpl, &ov_params) {
+            Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
+                TckOutcome::Verified(CapabilityTag::GroupByAggregate)
+            }
+            Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::GroupByAggregate),
+            other => TckOutcome::Failed {
+                case_name: "group_by_checked_sum_overflow",
+                capability: CapabilityTag::GroupByAggregate,
+                reason: format!("expected per-group checked overflow, got {other:?}"),
+            },
+        });
+
+        // 4. Group by composite key `(done, priority)` + post-group `Count` and `Exists`.
+        let by_composite = WorkItem::plan()
+            .group_by(|w| (w.done, w.meta.priority))
+            .select(|g| (g.key, g.count()))
+            .query(q!(|r| r.0.0 || r.1 >= 1));
+        check_grouped(
+            &mut outcomes,
+            "group_by_composite_key",
+            &work,
+            &by_composite,
+            by_composite.order_state(OrderState::UnorderedBag),
+        );
+        let expected_group_cnt = eval_unfused_projected(None, &by_composite, &work).unwrap().len();
+        let (cnt_tpl, cnt_params) = lower_to_physical(None, &by_composite, TerminalDemand::Count);
+        outcomes.push(match driver.execute_count(&work, &cnt_tpl, &cnt_params) {
+            Ok(c) if c == expected_group_cnt => TckOutcome::Verified(CapabilityTag::GroupByAggregate),
+            Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::GroupByAggregate),
+            other => TckOutcome::Failed {
+                case_name: "group_by_post_group_count",
+                capability: CapabilityTag::GroupByAggregate,
+                reason: format!("expected count {expected_group_cnt}, got {other:?}"),
+            },
+        });
+    }
 
     // 1. BasicFilter (UnorderedBag multiset comparison)
     check_rows(driver, &mut outcomes, &seed,
@@ -969,12 +1258,68 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         }
         Ok(())
     };
-    caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath, IntegerWidths, CharColumn, BytesEquality, FloatOrder, TimestampOrder, DateOrder, UuidColumn, CheckedSum], false)?;
+    caught(
+        run_conformance_suite(&FilterDroppingDriver(driver.clone())),
+        &[
+            BasicFilter,
+            NullableTwoValuedEq,
+            NestedValuePath,
+            IntegerWidths,
+            CharColumn,
+            BytesEquality,
+            FloatOrder,
+            TimestampOrder,
+            DateOrder,
+            UuidColumn,
+            CheckedSum,
+            WholeQueryExtremesAndAvg,
+            GroupByAggregate,
+        ],
+        false,
+    )?;
+    caught(run_conformance_suite(&HavingDroppingDriver(driver.clone())), &[GroupByAggregate], true)?;
     caught(run_conformance_suite(&MembershipIgnoringDriver(driver.clone())), &[InSet], true)?;
-    caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort, IntegerWidths, CharColumn, BytesOrder, FloatOrder, TimestampOrder, SubMillisecondTimestamps, DateOrder, UuidColumn, CheckedSum], false)?;
-    caught(run_conformance_suite(&OffsetIgnoringDriver(driver.clone())), &[WindowTakeOffset, WindowedCount, WindowedExists, CheckedSum, CountAndCheckedSum], false)?;
+    caught(
+        run_conformance_suite(&SortReversingDriver(driver.clone())),
+        &[
+            TotalOrderSort,
+            EnumDeclarationOrderSort,
+            IntegerWidths,
+            CharColumn,
+            BytesOrder,
+            FloatOrder,
+            TimestampOrder,
+            SubMillisecondTimestamps,
+            DateOrder,
+            UuidColumn,
+            CheckedSum,
+            GroupByAggregate,
+        ],
+        false,
+    )?;
+    caught(
+        run_conformance_suite(&OffsetIgnoringDriver(driver.clone())),
+        &[
+            WindowTakeOffset,
+            WindowedCount,
+            WindowedExists,
+            CheckedSum,
+            CountAndCheckedSum,
+            GroupByAggregate,
+        ],
+        false,
+    )?;
     caught(run_conformance_suite(&EarlierCountWindowDroppingDriver(driver.clone())), &[BoundedCount], false)?;
-    // Ordering enums by stored name breaks the two enum-order capabilities and nothing else.
-    caught(run_conformance_suite(&LexicalEnumSortDriver(driver.clone())), &[EnumDeclarationOrderSort, EnumOrderedComparison], true)?;
+    // Ordering enums by stored name breaks enum-order sort/comparison/extremes and nothing else.
+    caught(
+        run_conformance_suite(&LexicalEnumSortDriver(driver.clone())),
+        &[
+            EnumDeclarationOrderSort,
+            EnumOrderedComparison,
+            WholeQueryExtremesAndAvg,
+            GroupByAggregate,
+        ],
+        true,
+    )?;
     Ok(report)
 }

@@ -12,6 +12,7 @@
 //!
 //! The intermediate representation is re-exported, so an adapter needs this crate and `linqr`.
 
+pub use linqr::group::{AggregateSource, Aggregates, Summarize};
 pub use linqr::ir::*;
 pub use linqr::query::{
     AsyncExecutor, BoxFuture, Collect, CollectFuture, Executor, Fetch, SyncFetchFuture, Terminals,
@@ -164,10 +165,16 @@ pub enum ProjectionShape {
 pub enum TerminalDemand {
     Rows(ProjectionShape),
     First(ProjectionShape),
-    Sum { expr: ExprId, total: ValueKind },
-    Summary { expr: ExprId, total: ValueKind },
+    Aggregate(Vec<AggregateOp>),
     Count,
     Exists,
+}
+
+/// A pipeline of fused [`QueryBlock`]s feeding a [`GroupSpec`] partition-and-fold barrier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GroupSegment {
+    pub blocks: Vec<QueryBlock>,
+    pub group: GroupSpec,
 }
 
 /// Pure structural compilation input: AST nodes and `ParamKind`s, never runtime `Scalar` values.
@@ -177,7 +184,10 @@ pub struct PhysicalTemplate {
     pub schema: &'static Schema,
     pub nodes: Vec<TypedNode>,
     pub param_kinds: Vec<ScalarKind>,
-    pub blocks: Vec<QueryBlock>, // Ordered inner-to-outer pipeline blocks (len >= 1)
+    /// Zero or more `(blocks -> GroupSpec)` barriers executed inner-to-outer ahead of `blocks`.
+    pub groups: Vec<GroupSegment>,
+    /// Post-group (or ungrouped) pipeline blocks (len >= 1).
+    pub blocks: Vec<QueryBlock>,
     pub demand: TerminalDemand,
 }
 
@@ -191,17 +201,26 @@ impl PhysicalTemplate {
         self.nodes[id.0 as usize].ty
     }
 
-    /// The type of each value in a row of the result, in order: the projection's expressions, or
-    /// the entity's columns. Empty for a count or an existence check. An adapter decodes what
-    /// its engine returns against these.
+    /// The type of each value in a row of the result, in order: the projection's expressions,
+    /// the last group's output slots, whole-query aggregate outputs, or the entity's columns.
+    /// Empty for a count or an existence check. An adapter decodes what its engine returns against these.
     pub fn output_types(&self) -> Vec<ValueType> {
         match &self.demand {
             TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => match shape {
-                ProjectionShape::AllEntityColumns => self.schema.columns.iter().map(ColumnDef::value_type).collect(),
+                ProjectionShape::AllEntityColumns => match self.groups.last() {
+                    Some(seg) => seg
+                        .group
+                        .slots
+                        .iter()
+                        .map(|s| s.output_type_nodes(&self.nodes, &seg.group.keys))
+                        .collect(),
+                    None => self.schema.columns.iter().map(ColumnDef::value_type).collect(),
+                },
                 ProjectionShape::Exprs(exprs) => exprs.iter().map(|e| self.ty(*e)).collect(),
             },
-            TerminalDemand::Sum { total, .. } => vec![ValueType::of(*total, false)],
-            TerminalDemand::Summary { total, .. } => vec![ValueType::of(ValueKind::U64, false), ValueType::of(*total, false)],
+            TerminalDemand::Aggregate(ops) => {
+                ops.iter().map(|op| op.output_type_nodes(&self.nodes)).collect()
+            }
             TerminalDemand::Count | TerminalDemand::Exists => Vec::new(),
         }
     }
@@ -253,23 +272,168 @@ impl BlockBuilder {
     }
 }
 
+enum UniqueDomain<'a> {
+    Entity(Option<FieldId>),
+    Group(&'a GroupSpec),
+}
+
 /// Drops sort keys that cannot change the order: a repeated expression (rows tied on its first
-/// occurrence are tied on every later one), and everything after the entity's unique key (no ties
-/// are left to break). Fallible keys are kept, so an evaluation error is never optimized away.
-fn normalize_sort_keys(arena: &PlanArena, keys: Vec<SortSpec>, unique_key: Option<FieldId>) -> Vec<SortSpec> {
+/// occurrence are tied on every later one), and everything after the domain's unique key (the
+/// entity's unique key before grouping, or all projected group keys after a `Group` barrier).
+/// Fallible keys are kept, so an evaluation error is never optimized away.
+fn normalize_sort_keys(
+    arena: &PlanArena,
+    keys: Vec<SortSpec>,
+    domain: &UniqueDomain<'_>,
+) -> Vec<SortSpec> {
     let mut out: Vec<SortSpec> = Vec::with_capacity(keys.len());
-    let mut total = false;
+    let mut total = matches!(domain, UniqueDomain::Group(spec) if spec.keys.is_empty());
+    let mut covered_group_keys = match domain {
+        UniqueDomain::Entity(_) => Vec::new(),
+        UniqueDomain::Group(spec) => vec![false; spec.keys.len()],
+    };
     for k in keys {
         let fallible = arena.is_fallible(k.expr);
         if (total || out.iter().any(|o| o.expr == k.expr)) && !fallible {
             continue;
         }
-        if matches!(arena.node(k.expr), ExprNode::Field(f) if Some(*f) == unique_key) {
-            total = true;
+        match domain {
+            UniqueDomain::Entity(unique_key) => {
+                if matches!(arena.node(k.expr), ExprNode::Field(f) if Some(*f) == *unique_key) {
+                    total = true;
+                }
+            }
+            UniqueDomain::Group(spec) => {
+                if let ExprNode::GroupSlot { generation, slot, .. } = arena.node(k.expr) {
+                    if *generation == spec.generation {
+                        if let Some(GroupSlot::Key(idx)) = spec.slots.get(*slot as usize) {
+                            covered_group_keys[*idx] = true;
+                            if covered_group_keys.iter().all(|&c| c) {
+                                total = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
         out.push(k);
     }
     out
+}
+
+fn fuse_stage_slice(
+    arena: &mut PlanArena,
+    stages: Vec<LogicalStage>,
+    domain: UniqueDomain<'_>,
+    order_sensitive: bool,
+) -> Vec<QueryBlock> {
+    let mut blocks: Vec<QueryBlock> = Vec::new();
+    let mut cur = BlockBuilder::default();
+
+    for stage in stages {
+        match stage {
+            LogicalStage::Filter(f) => {
+                let sort_is_fallible = cur.sorts.iter().any(|s| arena.is_fallible(s.expr));
+                if cur.has_window() || sort_is_fallible {
+                    blocks.push(cur.build());
+                    cur = BlockBuilder::default();
+                }
+                cur.filter = Some(match cur.filter {
+                    Some(prev) => arena.mk_and(prev, f),
+                    None => f,
+                });
+            }
+            LogicalStage::Sort(new_keys) => {
+                if new_keys.is_empty() {
+                    continue;
+                }
+                if cur.has_window() {
+                    blocks.push(cur.build());
+                    cur = BlockBuilder::default();
+                }
+                let mut merged = new_keys;
+                merged.extend(cur.sorts.drain(..));
+                cur.sorts = normalize_sort_keys(arena, merged, &domain);
+            }
+            LogicalStage::Skip(n) => {
+                if n == 0 {
+                    continue;
+                }
+                match cur.take {
+                    None => {
+                        cur.skip = cur.skip.saturating_add(n);
+                    }
+                    Some(rem) => {
+                        let new_rem = rem.saturating_sub(n);
+                        if new_rem == 0 {
+                            cur.take = Some(0);
+                        } else {
+                            cur.skip = cur.skip.saturating_add(n);
+                            cur.take = Some(new_rem);
+                        }
+                    }
+                }
+            }
+            LogicalStage::Take(n) => {
+                cur.take = Some(cur.take.map_or(n, |rem| rem.min(n)));
+            }
+            LogicalStage::Group(_) => unreachable!("Group barriers split stage slices beforehand"),
+        }
+    }
+
+    if !cur.is_noop() || blocks.is_empty() {
+        blocks.push(cur.build());
+    }
+
+    // Make inherited order explicit across inner-to-outer blocks within this segment.
+    let mut inherited: Vec<SortSpec> = Vec::new();
+    let last = blocks.len() - 1;
+    for (i, b) in blocks.iter_mut().enumerate() {
+        let own_can_error = match &b.ordering {
+            PhysicalOrdering::By(keys) => keys.iter().any(|k| arena.can_error(k.expr)),
+            PhysicalOrdering::Unordered => false,
+        };
+        let mut effective: Vec<SortSpec> = match &b.ordering {
+            PhysicalOrdering::By(keys) => keys.clone(),
+            PhysicalOrdering::Unordered => Vec::new(),
+        };
+        effective.extend(inherited.iter().copied());
+        let effective = normalize_sort_keys(arena, effective, &domain);
+        let needs_order = b.window != PhysicalWindow::Unbounded
+            || own_can_error
+            || (i == last && order_sensitive);
+        if !effective.is_empty() && needs_order {
+            b.ordering = PhysicalOrdering::By(effective.clone());
+        } else {
+            b.ordering = PhysicalOrdering::Unordered;
+        }
+        inherited = effective;
+    }
+
+    blocks
+}
+
+fn group_is_order_sensitive(arena: &PlanArena, spec: &GroupSpec) -> bool {
+    spec.keys.iter().any(|&k| arena.can_error(k))
+        || spec.slots.iter().any(|s| match s {
+            GroupSlot::Key(_) | GroupSlot::Aggregate(AggregateOp::Count) => false,
+            GroupSlot::Aggregate(AggregateOp::Sum { .. } | AggregateOp::Avg { .. }) => true,
+            GroupSlot::Aggregate(AggregateOp::Min { expr } | AggregateOp::Max { expr }) => {
+                arena.can_error(*expr)
+            }
+        })
+}
+
+fn demand_is_order_sensitive(arena: &PlanArena, demand: &TerminalDemand) -> bool {
+    match demand {
+        TerminalDemand::Count | TerminalDemand::Exists => false,
+        TerminalDemand::Rows(_) | TerminalDemand::First(_) => true,
+        TerminalDemand::Aggregate(ops) => ops.iter().any(|op| match op {
+            AggregateOp::Count => false,
+            AggregateOp::Sum { .. } | AggregateOp::Avg { .. } => true,
+            AggregateOp::Min { expr } | AggregateOp::Max { expr } => arena.can_error(*expr),
+        }),
+    }
 }
 
 /// Lowers `(optional mandatory row scope + ordered user Plan + Demand)` into `(PhysicalTemplate, Vec<Scalar>)`.
@@ -292,7 +456,7 @@ pub fn lower_to_physical<T: Queryable>(
         }
     }
 
-    // 2. Append user stages in exact call order
+    // 2. Append user stages in exact call order.
     for st in user_plan.stages() {
         match st {
             LogicalStage::Filter(e) => {
@@ -310,134 +474,112 @@ pub fn lower_to_physical<T: Queryable>(
             }
             LogicalStage::Skip(n) => ordered_stages.push(LogicalStage::Skip(*n)),
             LogicalStage::Take(n) => ordered_stages.push(LogicalStage::Take(*n)),
+            LogicalStage::Group(spec) => {
+                ordered_stages.push(LogicalStage::Group(
+                    spec.import_into(&mut arena, user_plan.arena()),
+                ));
+            }
         }
     }
 
     let mapped_demand = match demand {
-        TerminalDemand::Sum { expr, total } => TerminalDemand::Sum { expr: arena.import_expr(user_plan.arena(), expr), total },
-        TerminalDemand::Summary { expr, total } => TerminalDemand::Summary { expr: arena.import_expr(user_plan.arena(), expr), total },
+        TerminalDemand::Aggregate(ops) => TerminalDemand::Aggregate(
+            ops.into_iter()
+                .map(|op| op.import_into(&mut arena, user_plan.arena()))
+                .collect(),
+        ),
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns) => {
             if user_plan.projections().is_empty() {
                 TerminalDemand::Rows(ProjectionShape::AllEntityColumns)
             } else {
-                let p = user_plan.projections().iter().map(|&e| arena.import_expr(user_plan.arena(), e)).collect();
+                let p = user_plan
+                    .projections()
+                    .iter()
+                    .map(|&e| arena.import_expr(user_plan.arena(), e))
+                    .collect();
                 TerminalDemand::Rows(ProjectionShape::Exprs(p))
             }
+        }
+        TerminalDemand::Rows(ProjectionShape::Exprs(exprs)) => {
+            let p = exprs
+                .into_iter()
+                .map(|e| arena.import_expr(user_plan.arena(), e))
+                .collect();
+            TerminalDemand::Rows(ProjectionShape::Exprs(p))
         }
         TerminalDemand::First(ProjectionShape::AllEntityColumns) => {
             if user_plan.projections().is_empty() {
                 TerminalDemand::First(ProjectionShape::AllEntityColumns)
             } else {
-                let p = user_plan.projections().iter().map(|&e| arena.import_expr(user_plan.arena(), e)).collect();
+                let p = user_plan
+                    .projections()
+                    .iter()
+                    .map(|&e| arena.import_expr(user_plan.arena(), e))
+                    .collect();
                 TerminalDemand::First(ProjectionShape::Exprs(p))
             }
         }
-        other => other,
+        TerminalDemand::First(ProjectionShape::Exprs(exprs)) => {
+            let p = exprs
+                .into_iter()
+                .map(|e| arena.import_expr(user_plan.arena(), e))
+                .collect();
+            TerminalDemand::First(ProjectionShape::Exprs(p))
+        }
+        TerminalDemand::Count => TerminalDemand::Count,
+        TerminalDemand::Exists => TerminalDemand::Exists,
     };
 
-    // If `First`, append a monotonic `Take(1)` stage at the very end of the pipeline
+    // If `First`, append a monotonic `Take(1)` stage at the very end of the pipeline.
     if matches!(mapped_demand, TerminalDemand::First(_)) {
         ordered_stages.push(LogicalStage::Take(1));
     }
 
-    // 3. Stage fusion into `Vec<QueryBlock>`
-    let mut blocks: Vec<QueryBlock> = Vec::new();
-    let mut cur = BlockBuilder::default();
-
+    // 3. Partition at `Group` barriers and fuse each segment into `Vec<QueryBlock>`.
+    let mut groups: Vec<GroupSegment> = Vec::new();
+    let mut pending: Vec<LogicalStage> = Vec::new();
     for stage in ordered_stages {
-        match stage {
-            LogicalStage::Filter(f) => {
-                // Barrier 1: a filter cannot be pushed ahead of an active `Skip` or `Take`.
-                // Barrier 2: if `cur.sorts` has a fallible sort key, sorting before filtering could error
-                //            on rows the filter would have eliminated, so it does not commute past a fallible sort.
-                let sort_is_fallible = cur.sorts.iter().any(|s| arena.is_fallible(s.expr));
-                if cur.has_window() || sort_is_fallible {
-                    blocks.push(cur.build());
-                    cur = BlockBuilder::default();
-                }
-                cur.filter = Some(match cur.filter {
-                    Some(prev) => arena.mk_and(prev, f),
-                    None => f,
-                });
-            }
-            LogicalStage::Sort(new_keys) => {
-                if new_keys.is_empty() {
-                    continue;
-                }
-                // Barrier: sorting after `Take` or `Skip` sorts the truncated window, not the whole table.
-                if cur.has_window() {
-                    blocks.push(cur.build());
-                    cur = BlockBuilder::default();
-                }
-                // Order law (stable stream precedence): `.order_by(A).order_by(B)` is a stable sort by B of
-                // a sequence already ordered by A, so B is the primary key and A breaks its ties.
-                // Inside one block that is `ORDER BY B.., A..`.
-                let mut merged = new_keys;
-                merged.extend(cur.sorts.drain(..));
-                cur.sorts = normalize_sort_keys(&arena, merged, unique_key);
-            }
-            LogicalStage::Skip(n) => {
-                if n == 0 {
-                    continue;
-                }
-                match cur.take {
-                    None => {
-                        cur.skip = cur.skip.saturating_add(n);
-                    }
-                    Some(rem) => {
-                        // `Take(rem)` followed by `Skip(n)`:
-                        // From `[skip .. skip + rem)`, skipping `n` leaves `[skip + n .. skip + rem)`
-                        // of length `rem.saturating_sub(n)`.
-                        let new_rem = rem.saturating_sub(n);
-                        if new_rem == 0 {
-                            cur.take = Some(0);
-                        } else {
-                            cur.skip = cur.skip.saturating_add(n);
-                            cur.take = Some(new_rem);
-                        }
-                    }
-                }
-            }
-            LogicalStage::Take(n) => {
-                cur.take = Some(cur.take.map_or(n, |rem| rem.min(n)));
-            }
-        }
-    }
-
-    if !cur.is_noop() || blocks.is_empty() {
-        blocks.push(cur.build());
-    }
-
-    // Make inherited order explicit. Under the stable-precedence
-    // law every block's row order is "own keys, then the order the rows arrived in". SQL guarantees
-    // neither a stable sort nor the row order of a derived table, so each block that windows (or is
-    // last) carries its full effective ordering: own keys first, then the keys inherited from the
-    // inner blocks. `Sort(A) -> Take(k) -> Sort(B)` becomes inner `ORDER BY A LIMIT k`, outer
-    // `ORDER BY B, A`.
-    let order_sensitive = !matches!(mapped_demand, TerminalDemand::Count | TerminalDemand::Exists);
-    let mut inherited: Vec<SortSpec> = Vec::new();
-    let last = blocks.len() - 1;
-    for (i, b) in blocks.iter_mut().enumerate() {
-        let own_can_error = match &b.ordering {
-            PhysicalOrdering::By(keys) => keys.iter().any(|k| arena.can_error(k.expr)),
-            PhysicalOrdering::Unordered => false,
-        };
-        let mut effective: Vec<SortSpec> = match &b.ordering {
-            PhysicalOrdering::By(keys) => keys.clone(),
-            PhysicalOrdering::Unordered => Vec::new(),
-        };
-        effective.extend(inherited.iter().copied());
-        let effective = normalize_sort_keys(&arena, effective, unique_key);
-        let needs_order = b.window != PhysicalWindow::Unbounded
-            || own_can_error
-            || (i == last && order_sensitive);
-        if !effective.is_empty() && needs_order {
-            b.ordering = PhysicalOrdering::By(effective.clone());
+        if let LogicalStage::Group(spec) = stage {
+            let segment_stages = std::mem::take(&mut pending);
+            let order_sens = group_is_order_sensitive(&arena, &spec);
+            let seg_blocks = match groups.last() {
+                None => fuse_stage_slice(
+                    &mut arena,
+                    segment_stages,
+                    UniqueDomain::Entity(unique_key),
+                    order_sens,
+                ),
+                Some(prev) => fuse_stage_slice(
+                    &mut arena,
+                    segment_stages,
+                    UniqueDomain::Group(&prev.group),
+                    order_sens,
+                ),
+            };
+            groups.push(GroupSegment {
+                blocks: seg_blocks,
+                group: spec,
+            });
         } else {
-            b.ordering = PhysicalOrdering::Unordered;
+            pending.push(stage);
         }
-        inherited = effective;
     }
+
+    let final_order_sens = demand_is_order_sensitive(&arena, &mapped_demand);
+    let blocks = match groups.last() {
+        None => fuse_stage_slice(
+            &mut arena,
+            pending,
+            UniqueDomain::Entity(unique_key),
+            final_order_sens,
+        ),
+        Some(prev) => fuse_stage_slice(
+            &mut arena,
+            pending,
+            UniqueDomain::Group(&prev.group),
+            final_order_sens,
+        ),
+    };
 
     let param_kinds = arena.params.iter().map(|s| s.kind()).collect();
     let params = arena.params;
@@ -445,6 +587,7 @@ pub fn lower_to_physical<T: Queryable>(
         schema: T::schema(),
         nodes: arena.nodes,
         param_kinds,
+        groups,
         blocks,
         demand: mapped_demand,
     };
@@ -471,74 +614,193 @@ pub fn lower_bounded_count<T: Queryable>(
     (template, params)
 }
 
-/// Oracle B: evaluates the fused `PhysicalTemplate` + `&[Scalar]` block by block.
-pub fn eval_fused_rows<T: Queryable>(
-    template: &PhysicalTemplate,
+fn apply_window<R>(rows: Vec<R>, window: PhysicalWindow) -> Vec<R> {
+    match window {
+        PhysicalWindow::Unbounded => rows,
+        PhysicalWindow::Empty => Vec::new(),
+        PhysicalWindow::Take(n) => rows.into_iter().take(n.get()).collect(),
+        PhysicalWindow::Offset { skip, take: None } => rows.into_iter().skip(skip.get()).collect(),
+        PhysicalWindow::Offset {
+            skip,
+            take: Some(t),
+        } => rows.into_iter().skip(skip.get()).take(t.get()).collect(),
+    }
+}
+
+fn eval_entity_blocks<T: Queryable>(
+    nodes: &[TypedNode],
     params: &[Scalar],
+    blocks: &[QueryBlock],
     dataset: &[T],
 ) -> Result<Vec<T>, EvalError> {
     let mut rows: Vec<T> = dataset.iter().map(T::duplicate).collect();
-
-    for block in &template.blocks {
+    for block in blocks {
         if let Some(fid) = block.filter {
             let mut next = Vec::new();
             for r in rows {
-                if eval_expr(&template.nodes, params, fid, &r)? == Scalar::Bool(true) {
+                if eval_expr(nodes, params, fid, &r)? == Scalar::Bool(true) {
                     next.push(r);
                 }
             }
             rows = next;
         }
-
         if let PhysicalOrdering::By(keys) = &block.ordering {
-            sort_rows_by_keys(&mut rows, &template.nodes, params, keys)?;
+            sort_rows_by_keys(&mut rows, nodes, params, keys)?;
         }
-
-        rows = match block.window {
-            PhysicalWindow::Unbounded => rows,
-            PhysicalWindow::Empty => Vec::new(),
-            PhysicalWindow::Take(n) => rows.into_iter().take(n.get()).collect(),
-            PhysicalWindow::Offset { skip, take: None } => rows.into_iter().skip(skip.get()).collect(),
-            PhysicalWindow::Offset { skip, take: Some(t) } => {
-                rows.into_iter().skip(skip.get()).take(t.get()).collect()
-            }
-        };
+        rows = apply_window(rows, block.window);
     }
-
     Ok(rows)
 }
 
-/// Evaluates a summary over the population left by the fused blocks, in its resulting order.
-pub fn eval_fused_summary<T: Queryable>(
+fn eval_group_blocks(
+    nodes: &[TypedNode],
+    params: &[Scalar],
+    generation: u16,
+    blocks: &[QueryBlock],
+    mut rows: Vec<Vec<Scalar>>,
+) -> Result<Vec<Vec<Scalar>>, EvalError> {
+    for block in blocks {
+        if let Some(fid) = block.filter {
+            let mut next = Vec::new();
+            for r in rows {
+                if eval_group_row(nodes, params, fid, generation, &r)? == Scalar::Bool(true) {
+                    next.push(r);
+                }
+            }
+            rows = next;
+        }
+        if let PhysicalOrdering::By(keys) = &block.ordering {
+            sort_scalar_rows_by_keys(&mut rows, nodes, params, generation, keys)?;
+        }
+        rows = apply_window(rows, block.window);
+    }
+    Ok(rows)
+}
+
+fn eval_grouped_population<T: Queryable>(
     template: &PhysicalTemplate,
     params: &[Scalar],
     dataset: &[T],
-) -> Result<(u64, Scalar), StorageError> {
-    use linqr::group::SumTotal;
-
-    let TerminalDemand::Summary { expr, total } = template.demand else {
-        return Err(StorageError::unsupported("expected a summary demand"));
-    };
-    let input = template.ty(expr).kind;
-    if input != total && input != ValueKind::Null {
-        return Err(StorageError::unsupported("summary output type does not match its expression"));
+) -> Result<(u16, Vec<Vec<Scalar>>), EvalError> {
+    let first_seg = template.groups.first().expect("template has at least one group");
+    let entities = eval_entity_blocks(&template.nodes, params, &first_seg.blocks, dataset)?;
+    let mut fold = GroupFold::new(&template.nodes, params, &first_seg.group);
+    for entity in &entities {
+        fold.observe_entity(entity)?;
     }
-    fn checked<V: SumTotal>(values: impl Iterator<Item = Result<Scalar, EvalError>>) -> Result<Scalar, EvalError> {
-        let mut sum = V::ZERO;
-        for value in values {
-            sum = sum.add(&value?).ok_or(EvalError::ArithmeticOverflow)?;
+    let mut cur_rows = fold.finish();
+    let mut cur_gen = first_seg.group.generation;
+    for seg in &template.groups[1..] {
+        cur_rows = eval_group_blocks(&template.nodes, params, cur_gen, &seg.blocks, cur_rows)?;
+        let mut next_fold = GroupFold::new(&template.nodes, params, &seg.group);
+        for row in &cur_rows {
+            next_fold.observe_group_row(cur_gen, row)?;
         }
-        Ok(sum.to_scalar())
+        cur_rows = next_fold.finish();
+        cur_gen = seg.group.generation;
     }
-    let rows = eval_fused_rows(template, params, dataset)?;
-    let values = rows.iter().map(|row| eval_expr(&template.nodes, params, expr, row));
-    let sum = match total {
-        ValueKind::I64 => checked::<i64>(values),
-        ValueKind::U64 => checked::<u64>(values),
-        ValueKind::F64 => checked::<f64>(values),
-        _ => return Err(StorageError::unsupported("summary of a non-numeric expression")),
-    }?;
-    Ok((rows.len() as u64, sum))
+    cur_rows = eval_group_blocks(&template.nodes, params, cur_gen, &template.blocks, cur_rows)?;
+    Ok((cur_gen, cur_rows))
+}
+
+/// Oracle B (whole-entity): evaluates an ungrouped `PhysicalTemplate` + `&[Scalar]` block by block.
+pub fn eval_fused_rows<T: Queryable>(
+    template: &PhysicalTemplate,
+    params: &[Scalar],
+    dataset: &[T],
+) -> Result<Vec<T>, EvalError> {
+    assert!(
+        template.groups.is_empty(),
+        "grouped templates yield projected scalar rows; call eval_fused_projected"
+    );
+    eval_entity_blocks(&template.nodes, params, &template.blocks, dataset)
+}
+
+/// Oracle B (count): counts surviving rows of `template` across ungrouped and grouped pipelines.
+pub fn eval_fused_count<T: Queryable>(
+    template: &PhysicalTemplate,
+    params: &[Scalar],
+    dataset: &[T],
+) -> Result<usize, EvalError> {
+    if template.groups.is_empty() {
+        Ok(eval_entity_blocks(&template.nodes, params, &template.blocks, dataset)?.len())
+    } else {
+        Ok(eval_grouped_population(template, params, dataset)?.1.len())
+    }
+}
+
+/// Oracle B (projected/grouped rows): evaluates `template` over `dataset` and returns one
+/// `Vec<Scalar>` per output row according to the template's [`ProjectionShape`].
+pub fn eval_fused_projected<T: Queryable>(
+    template: &PhysicalTemplate,
+    params: &[Scalar],
+    dataset: &[T],
+) -> Result<Vec<Vec<Scalar>>, EvalError> {
+    let shape = match &template.demand {
+        TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => shape,
+        _ => &ProjectionShape::AllEntityColumns,
+    };
+    if template.groups.is_empty() {
+        let rows = eval_entity_blocks(&template.nodes, params, &template.blocks, dataset)?;
+        rows.into_iter()
+            .map(|row| match shape {
+                ProjectionShape::AllEntityColumns => row
+                    .leaf_scalars()
+                    .into_iter()
+                    .map(Scalar::checked)
+                    .collect(),
+                ProjectionShape::Exprs(exprs) => exprs
+                    .iter()
+                    .map(|&e| eval_expr(&template.nodes, params, e, &row))
+                    .collect(),
+            })
+            .collect()
+    } else {
+        let (gen, rows) = eval_grouped_population(template, params, dataset)?;
+        match shape {
+            ProjectionShape::AllEntityColumns => Ok(rows),
+            ProjectionShape::Exprs(exprs) => {
+                project_group_rows(&template.nodes, params, gen, rows, exprs)
+            }
+        }
+    }
+}
+
+/// Oracle B (aggregates): evaluates `TerminalDemand::Aggregate(ops)` over the population left by
+/// the fused blocks (ungrouped or grouped), in its resulting order.
+pub fn eval_fused_aggregate<T: Queryable>(
+    template: &PhysicalTemplate,
+    params: &[Scalar],
+    dataset: &[T],
+) -> Result<Vec<Scalar>, StorageError> {
+    let TerminalDemand::Aggregate(ops) = &template.demand else {
+        return Err(StorageError::unsupported("expected an aggregate demand"));
+    };
+    let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
+    if template.groups.is_empty() {
+        let rows = eval_entity_blocks(&template.nodes, params, &template.blocks, dataset)?;
+        for row in &rows {
+            for (acc, &op) in accs.iter_mut().zip(ops) {
+                match op.expr() {
+                    None => acc.step_scalar(Scalar::Null)?,
+                    Some(expr) => acc.step_scalar(eval_expr(&template.nodes, params, expr, row)?)?,
+                }
+            }
+        }
+    } else {
+        let (gen, rows) = eval_grouped_population(template, params, dataset)?;
+        for row in &rows {
+            for (acc, &op) in accs.iter_mut().zip(ops) {
+                match op.expr() {
+                    None => acc.step_scalar(Scalar::Null)?,
+                    Some(expr) => {
+                        acc.step_scalar(eval_group_row(&template.nodes, params, expr, gen, row)?)?
+                    }
+                }
+            }
+        }
+    }
+    Ok(accs.into_iter().map(AggregateAcc::finish).collect())
 }
 
 // ============================================================================
@@ -634,6 +896,77 @@ mod tests {
                 .blocks
                 .iter()
                 .any(|b| matches!(b.ordering, PhysicalOrdering::By(_)))
+        );
+    }
+
+    #[test]
+    fn lower_to_physical_splits_group_segments_and_matches_unfused_oracle() {
+        let seed = vec![
+            Product {
+                id: 1,
+                tenant_id: 7,
+                name: "A".into(),
+                category: "GPU".into(),
+                available: true,
+                featured: false,
+                adult_only: false,
+                tier: linqr_fixture::Tier::Vip,
+                price: 400,
+                discount: Some(10),
+                tag: None,
+            },
+            Product {
+                id: 2,
+                tenant_id: 7,
+                name: "B".into(),
+                category: "GPU".into(),
+                available: true,
+                featured: true,
+                adult_only: false,
+                tier: linqr_fixture::Tier::Standard,
+                price: 600,
+                discount: None,
+                tag: None,
+            },
+            Product {
+                id: 3,
+                tenant_id: 9,
+                name: "C".into(),
+                category: "CPU".into(),
+                available: true,
+                featured: false,
+                adult_only: false,
+                tier: linqr_fixture::Tier::Vip,
+                price: 500,
+                discount: Some(50),
+                tag: None,
+            },
+        ];
+
+        let scope = Product::plan().query(|p| p.tenant_id == 7);
+        let grouped = Product::plan()
+            .query(|p| p.available)
+            .group_by(|p| p.category.clone())
+            .select(|g| (g.key, g.count(), g.sum(|p| p.price), g.avg(|p| p.price)))
+            .query(|r| r.1 >= 1)
+            .order_by(|r| (r.0.clone(), r.2));
+
+        let (tpl, params) = lower_to_physical(
+            Some(&scope),
+            &grouped,
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        );
+        assert_eq!(tpl.groups.len(), 1);
+        assert_eq!(tpl.blocks.len(), 1);
+        // Post-group `r.0` covers the unique group key, so trailing tie-breaker `r.2` is normalized away!
+        if let PhysicalOrdering::By(keys) = &tpl.blocks[0].ordering {
+            assert_eq!(keys.len(), 1);
+        } else {
+            panic!("expected post-group ordering");
+        }
+        assert_eq!(
+            eval_fused_projected(&tpl, &params, &seed),
+            eval_unfused_projected(Some(&scope), &grouped, &seed),
         );
     }
 }

@@ -29,12 +29,12 @@ depends directly on core for plan evaluation and watcher dispatch.
 | `core/linqr-fixture` | core | sample entities for the workspace's tests |
 | `rules/linqr-rules` | rules | single-pass `#[rules]` (in `linqr-rules-macros`), shared-arena `Policy<T>` (`merge`), `PolicyExt`, `Validate<T>`, `triage`, `audit_slice` / `audit_async`, `explain` / `explain_with`, `compliant_filter` / `violating_filter` |
 | `guard/linqr-guard` | guard | `#[guard(..)]` (in `linqr-guard-macros`), `Guard<Ctx>`, `GuardDemand`, `Guarded<S, Ctx>`, `GuardContributor<Ctx>`, plan access checks, value veiling `ScalarPresenter` |
-| `storage/linqr-storage` | storage | `lower_to_physical` (with demand-driven dead-sort and projection pruning), `PhysicalTemplate`, `QueryBlock`, `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` |
-| `storage/linqr-conformance` | storage | capability cases, comparison by order state, mutant adapters, `certify`, schema-driven row generation |
-| `storage/linqr-relational` | storage | `table_name`, `column_name`, `#[relational(..)]` (in `linqr-relational-macros`), dialect-aware `SqlChunk` compilation (`SqliteHeadless`, `SqliteChecked`, `Postgres`), `BindRecipe` parameter binding |
-| `adapters/linqr-sqlite` | adapter | `SqliteCompiler` (checked `i64` arithmetic and `SumSource`), headless SQL / `WHERE` compilation, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
-| `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact` (pipelines and `$expr` validators), `MongoDatabase`, sync and native async collection handles, checked sum and join pipelines |
-| `adapters/linqr-stream` | stream source | `Feed<S>` drives a caller-supplied asynchronous stream in arrival order across container, count/exists/cardinality, checked `sum`/`summarize`, watched, and micro-batch `paging` terminals |
+| `storage/linqr-storage` | storage | `lower_to_physical` (with `GroupSegment` lowering and demand-driven dead-sort and projection pruning), `PhysicalTemplate`, `QueryBlock`, `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` / `eval_fused_projected` / `eval_fused_aggregate` |
+| `storage/linqr-conformance` | storage | 29 capability cases, comparison by order state, 7 mutant adapters, `certify`, schema-driven row generation |
+| `storage/linqr-relational` | storage | `table_name`, `column_name`, `#[relational(..)]` (in `linqr-relational-macros`), dialect-aware `SqlChunk` compilation (`SqliteHeadless`, `SqliteChecked`, `Postgres`) including `GROUP BY` and aggregate demands, `BindRecipe` parameter binding |
+| `adapters/linqr-sqlite` | adapter | `SqliteCompiler` (checked `i64` arithmetic, `GROUP BY`, and `AggregateSource`), headless SQL / `WHERE` compilation, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
+| `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact` (pipelines, `$group`, and `$expr` validators), `MongoDatabase`, sync and native async collection handles, `AggregateSource` and join pipelines |
+| `adapters/linqr-stream` | stream source | `Feed<S>` drives a caller-supplied asynchronous stream in arrival order across container, count/exists/cardinality, single-pass `AggregateSource` (`sum`, `min`, `max`, `avg`, `summarize`), watched, and micro-batch `paging` terminals |
 | `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler`, pipeline interpreter, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb`; a reference engine for tests |
 | `adapters/linqr-sqlx` | bridge | compiles and pushes typed SQLite and PostgreSQL statements and `WHERE` predicates directly from `linqr-relational` chunks into `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` |
 | `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` adapter mapping structural `&ColumnDef` clause metadata onto `garde` field paths (Rust 1.87+) |
@@ -45,8 +45,10 @@ depends directly on core for plan evaluation and watcher dispatch.
 `core/`. An adapter depends on `linqr-storage`, which re-exports the intermediate representation,
 and on its engine. `linqr-conformance` is a dev-dependency of each adapter.
 
-`Executor` runs single-source plans for rows, count or existence. `SumSource` runs a
-single-source checked sum. `JoinSource` supplies a deferred input to a `JoinBackend`, which
+`Executor` and `AsyncExecutor` run single-source plans (including grouped projections) for rows,
+count or existence. `AggregateSource` folds one or more `AggregateOp`s (`Count`, `Sum`, `Min`,
+`Max`, `Avg`) over a single source for `.sum(..)`, `.min(..)`, `.max(..)`, `.avg(..)`, and
+`.summarize(..)`. `JoinSource` supplies a deferred input to a `JoinBackend`, which
 runs the joined sum. These contracts pass logical intent and let each source choose its
 error type. The core supplies container conversion and exposes the same query expressions
 to collection and provider callers.
@@ -60,6 +62,7 @@ Modules of `linqr`:
 | `explicit` | runtime support for `q!`: `Ex<T>`, `Q<_>`, `Pred`, operator functions |
 | `ir` | `Scalar`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, the reference evaluator, `EvalError` |
 | `query` | `Query`, `LinqSource`, the `IntoFilter` / `IntoOrder` / `IntoSelect` frontend traits, slice execution, `Executor`, `Collect`, `Terminals` |
+| `group` | `AggregateSource`, `Aggregates`, `PortableGroupShape`, `SummaryShape`, `GroupShape`, `Groups`, in-memory and plan-lowered `group_by` |
 | `join` | relationship descriptors, flat binding scopes, the deferred join tree, and collection join execution |
 
 ## 1. Entities and schema
@@ -229,12 +232,12 @@ the same source location can bind different values or produce different expressi
   Commuted conjunctions, De Morgan forms and mirrored comparisons intern to the same node.
 - Values never appear in nodes. A captured value becomes `ExprNode::Param(ParamId)`; equal values
   share one parameter.
-- `LogicalStage` is `Filter`, `Sort`, `Skip` or `Take`, kept in call order.
+- `LogicalStage` is `Filter`, `Sort`, `Skip`, `Take` or `Group(GroupSpec)`, kept in call order.
 - `Debug` for a plan redacts parameter values.
 
-`ExprNode` covers boolean connectives, comparisons, checked integer arithmetic, null tests,
-two-valued nullable equality, `Coalesce`, `Trim`, `ByteLen`, `CharCount`, `StartsWith`, `InSet`
-and `CaseWhen`.
+`ExprNode` covers column `Field`s, post-group `GroupSlot { generation, slot, ty }` references,
+boolean connectives, comparisons, checked integer arithmetic, null tests, two-valued nullable
+equality, `Coalesce`, `Trim`, `ByteLen`, `CharCount`, `StartsWith`, `InSet` and `CaseWhen`.
 
 ### Plan algebra and inspection
 
@@ -277,8 +280,11 @@ events to caller-owned contributors. Both crates depend on the core independentl
    keys inherited from inner blocks. An engine therefore needs neither a stable sort nor an
    order-preserving subquery to produce the defined result.
 
-`PhysicalTemplate` holds the schema, the nodes, the parameter kinds, the blocks and the demand
-(`Rows`, `First`, `Count`, `Exists`, `Sum`). It is `Eq + Hash` and contains no parameter value.
+`PhysicalTemplate` holds the schema, the nodes, the parameter kinds, any `GroupSegment`s
+(`blocks` before each `GroupSpec` barrier), the trailing `blocks`, and the demand
+(`Rows`, `First`, `Count`, `Exists`, `Aggregate(Vec<AggregateOp>)`). Post-group sort normalization
+recognizes when all projected group keys of the active `GroupSpec` are covered (`UniqueDomain::Group`).
+The template is `Eq + Hash` and contains no parameter value.
 
 `Plan::order_state` classifies a result as `UnorderedBag`, `PartialOrder` or `TotalOrder` (a sort
 that includes the unique key). The classification decides how results are compared in tests.
@@ -391,31 +397,27 @@ the second value. Microsoft documents how reordered additions changed observable
 for some vectorized `Sum` overloads. This is a constraint on parallelizing LinqR's reducer.
 [.NET overflow compatibility note](https://learn.microsoft.com/en-us/dotnet/core/compatibility/core-libraries/8.0/enumerable-sum).
 
-### Grouping
+### Grouping and unified aggregates
 
-`linqr::group` implements `group_by` for in-memory sources. `Grouped<S, K>` holds the source, the
-plan of the stages written before it, and the key's expression nodes, lowered into the plan's
-arena by the same projection capture `.select` uses (so both frontends work and a key may be a
-tuple or computed).
+`linqr::group` splits grouping at compile time by `SlotKind` ([ADR 0026](adr/0026-unified-aggregates-and-group-pushdown.md)):
 
-Execution runs the plan, then reads the surviving rows once. Each row's key is evaluated to
-scalars and looked up in a hash index; keys are therefore compared as the engine compares values
-and a key type needs no trait of its own. Groups are kept in order of first appearance.
+- **Portable shapes (`PortableKind` / `PortableGroupShape`):** projections composed of `g.key`,
+  `g.count()`, `g.sum(..)`, `g.min(..)`, `g.max(..)`, and `g.avg(..)` (as a single measure, a tuple
+  of up to six slots, or a `#[derive(Projection)]` struct) lower into `LogicalStage::Group(GroupSpec)`
+  and `ExprNode::GroupSlot { generation, slot, ty }` inside `Plan<T, Out, Projected>` and
+  `Query<S, Out, NextDest, Projected>`. Any `LinqSource` can build and chain post-group `.query`,
+  `.order_by`, `.skip`, `.take`, `.select`, and `.then` stages (with `PlanArena::import_mapped_shifted`
+  preventing generation collisions across composed grouped plans). Database and document adapters
+  compile `GroupSegment`s server-side, while `linqr-stream::Feed` refuses `LogicalStage::Group`
+  upfront with `FeedError::UnsupportedGroup` before polling the stream.
+- **Member-retaining shapes (`RowsKind` / `GroupShape`):** `g.rows()` and direct collection into
+  `Groups<K, _>`, `HashMap<K, Vec<_>>`, or `BTreeMap<K, Vec<_>>` remain compile-time restricted to
+  `S: MemSource`, preserving borrowed `&T` lifetimes and zero-copy member slices.
 
-What is kept per group is decided by a `GroupShape`: `g.key`, `g.count()`, `g.sum(..)`,
-`g.min(..)`, `g.max(..)`, `g.rows()`, or a tuple of those. Each slot has an accumulator that
-observes every member; only `Rows` stores the member itself. A destination that wants members
-(`Groups`, a map of `Vec`s, iteration) is the projection `(g.key, g.rows())`. The closure given
-to `.select` on a grouped query is plain builder code that runs once; the aggregate expressions
-inside it are ordinary captured closures. A grouped projection with a queryable output is itself
-a deferred in-memory source. Its output can be filtered, ordered or windowed before collection.
-The whole-query measures reuse the same accumulators and return `Result`.
-
-`Groups<K, M>` is the read-only result: entries in order, an index from key scalars to entry,
-and `get` returning `Members`, a slice wrapper that is itself a source when the members are
-references.
-
-A grouped query is not a `Plan` stage and has no physical template; adapters cannot run one.
+Whole-query `.sum(..)`, `.min(..)`, `.max(..)`, `.avg(..)`, and multi-measure `.summarize(|g| ..)`
+route through `AggregateSource` (`Vec<AggregateOp>`). On `Vec<T>` and `&[T]`, single-field `.sum`
+retains its `SumRead` register fast path; general single-pass folds use `AggregateAcc` (with
+Welford's overflow-safe running mean for `Avg` and declaration-order comparison for enum extremes).
 
 ## 6. Storage and adapters
 
@@ -433,18 +435,19 @@ polling upstream. The core evaluates expressions and owns the observer. The Mong
 owns count acquisition, and the stream adapter owns polling and releases the stream on drop.
 [Watcher semantics](adr/0017-observing-query-execution.md)
 
-### Summary execution
+### Aggregate execution
 
-The summary terminal captures a count and checked sum over one population. The source supplies
-the result type. Collections return a result directly and use the same typed scan as a standalone
-sum. Async database handles return a future. The storage template carries the summary demand and
-the selector, and each adapter compiles a single engine-side aggregate.
+`AggregateSource` folds one or more `AggregateOp`s (`Count`, `Sum`, `Min`, `Max`, `Avg`) over one
+selected population. Collections return `Result<Out, EvalError>` directly; `Feed` folds the stream
+in $O(1)$ memory and returns `FeedAggregate`; `MongoCollection` and `JsonDocStore` execute
+synchronously; and `AsyncSqliteDb`, `AsyncJsonDocDb`, and `AsyncMongoCollection` return futures.
+Storage lowers the demand to `TerminalDemand::Aggregate(Vec<AggregateOp>)`, and each adapter
+compiles a single engine-side statement or pipeline.
 
-SQLite evaluates signed integer summaries on a Tokio blocking worker. Each window preserves
-the selected order with rowid as the final tie breaker. The aggregate consumes rows in the
-effective order and converts SQLite's integer overflow to an evaluation error. MongoDB's native
-async handle uses the same checked aggregation compiler and result decoder as its synchronous
-handle.
+SQLite evaluates checked aggregates (`_linqr_sum_i64`, `_linqr_sum_u64`, `_linqr_sum_f64`,
+`_linqr_avg`, and declaration-order `CASE` enum extremes) on a Tokio blocking worker, preserving
+row order across windows with `rowid` as tie breaker. MongoDB's sync and native async handles share
+one checked aggregation compiler and scalar decoder.
 
 ### Storage translation
 
@@ -488,13 +491,17 @@ date for a calendar day) is turned back into that scalar by the adapter's own `d
 dialects ([ADR 0025](adr/0025-structured-relational-chunks-and-checked-sql-execution.md)):
 
 - `SqliteChecked` emits `_linqr_add`, `_linqr_sub`, `_linqr_mul`, `_linqr_div`, `_linqr_sum_i64`,
-  and `_linqr_sum_f64` calls registered on managed `SqliteStore` connections, preserving checked
-  `i64` arithmetic and standalone `SumSource` execution across all 27 conformance capabilities.
+  `_linqr_sum_u64`, `_linqr_sum_f64`, and `_linqr_avg` calls registered on managed `SqliteStore`
+  connections, together with derived `GROUP BY` subqueries and declaration-order enum extremes,
+  certified across all 29 conformance capabilities.
 - `SqliteHeadless` emits standard SQLite syntax (`json_each` membership, `INSTR` prefix matching,
-  `IS` / `IS NOT` nullable equality) for caller-owned connections without custom functions, and
-  refuses fallible predicates in `WHERE`-fragment compilation.
+  `IS` / `IS NOT` nullable equality, `GROUP BY`, `AVG(CAST(.. AS REAL))`) for caller-owned
+  connections without custom functions, and refuses fallible predicates in `WHERE`-fragment
+  compilation.
 - `Postgres` emits `$1`..`$N` placeholders, `IS NOT DISTINCT FROM`, `= ANY($N)` typed array binds,
-  explicit `NULLS FIRST` / `NULLS LAST`, `OCTET_LENGTH`, and `starts_with`.
+  explicit `NULLS FIRST` / `NULLS LAST`, `OCTET_LENGTH`, `starts_with`, single-evaluation `__gk*`
+  pre-projections for computed `GROUP BY` keys, `BOOL_AND` / `BOOL_OR` boolean extremes, and
+  `AVG(CAST(.. AS DOUBLE PRECISION))`.
 
 `linqr-sqlx` walks `ChunkList` directly to push SQL fragments and typed parameter binds into
 `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without re-lexing SQL text or
@@ -503,12 +510,12 @@ depending on `rusqlite`. `AsyncSqliteDb` and `ScopedSqliteDb` execute queries on
 
 ### `linqr-jsondoc`
 
-`JsonDocCompiler` renders a list of `Match`, `Sort`, `Skip`, `Limit`, `Project`, `Count` and
-`Exists` stages over a `DocExpr` tree with dotted paths; `JsonDocArtifact::to_json` prints it in
-MongoDB style. Blocks map to stages one to one. A separate interpreter runs the pipeline over
+`JsonDocCompiler` renders a list of `Match`, `Sort`, `Skip`, `Limit`, `Group`, `Project`,
+`Aggregate`, `Count` and `Exists` stages over a `DocExpr` tree with dotted paths;
+`JsonDocArtifact::to_json` prints it in MongoDB style. A separate interpreter runs the pipeline over
 `serde_json::Value` documents; it shares no evaluation code with `linqr`. Documents are built
 from the schema (`to_document`: one value per column at its path) and entity rows are read back
-the same way (`from_document`); projected rows are decoded value by value.
+the same way (`from_document`); projected and aggregate rows are decoded value by value.
 
 ### `linqr-mongodb`
 
@@ -544,17 +551,22 @@ the same way (`from_document`); projected rows are decoded value by value.
   and at `to_document`. Division is `(a - a mod b) / b` converted with `$toLong`, because
   `$divide` yields a double.
 
-A whole-query `sum` captures a numeric selector over the current row shape. Both the collection
-evaluator and the MongoDB handle implement `SumSource`. Storage remaps the selector into the physical
-template alongside its total type, so scopes and parameters retain their meaning. MongoDB uses
-Decimal128 running totals to detect signed prefix overflow, even if later rows cancel it. Unsigned
-sums use a grouped total. For floating-point sums and fallible selectors, an ordered `$reduce`
-evaluates successive additions on the server. Only its final scalar crosses the driver boundary.
+Whole-query aggregates (`TerminalDemand::Aggregate`) and `GroupSegment`s share one server-side
+accumulator compiler across `MongoCollection<T>` and `AsyncMongoCollection<T>` (`AggregateSource`).
+Signed integer sums use `$setWindowFields` (with `partitionBy: "$__gk"` on grouped pipelines) and
+Decimal128 running prefix totals to detect intermediate `i64` overflow without buffering documents
+into arrays, even if later rows cancel it. Unsigned sums and integer `Avg` use Decimal128 grouped
+totals. Floating-point sums, fallible selectors, and overflow-safe `F64` Welford `Avg` use an
+ordered `$push` + `$reduce` fold on the server. Enum `Min`/`Max` rank variants with `$indexOfArray`
+and reconstruct variant names via `$arrayElemAt`, while `Min`/`Max` on `Vec<u8>` is refused with
+`MongoRefusal::Operator`. Ungrouped `TerminalDemand::Aggregate` pipelines synthesize default empty
+scalars (`0` for `Count`/`Sum`, `Null` for `Min`/`Max`/`Avg`) when zero documents match.
 
 `MongoCollection<T>` wraps the driver's synchronous collection, while `AsyncMongoCollection<T>`
 and `ScopedAsyncMongoCollection<T>` execute every container (`.all()`, `.one()`, `.await`),
-scalar (`.count()`, `.exists()`), cardinality (`.at_least()`, `.is_unique()`), checked `.sum(..)` /
-`.summarize(..)`, `.watch()`, and `.paging()` terminal natively on the driver's asynchronous
+scalar (`.count()`, `.exists()`), cardinality (`.at_least()`, `.is_unique()`), `AggregateSource`
+(`.sum(..)`, `.min(..)`, `.max(..)`, `.avg(..)`, `.summarize(..)`), grouped `.group_by(..)`,
+`.watch()`, and `.paging()` terminal natively on the driver's asynchronous
 collection without blocking Tokio worker threads. Documents are written and read through the
 schema, as in `linqr-jsondoc`; projected rows are decoded value by value.
 
@@ -596,8 +608,10 @@ compilers rank enum sort keys and ordered enum comparisons from it; none inspect
 ## 7. Conformance
 
 `linqr-conformance` gives a `ConformanceTarget` seed rows, a template and bound parameters.
-The target implements rows, count and existence. It overrides `execute_sum` to claim checked
-sums. The kit checks results and expected errors across the cases for each capability.
+The target implements rows, count and existence, and overrides `execute_aggregate` and
+`execute_projected` to certify `CheckedSum`, `CountAndCheckedSum`, `WholeQueryExtremesAndAvg`, and
+`GroupByAggregate`. The kit checks results, expected errors, and 7 sabotage mutants across all 29
+capabilities.
 
 - Outcomes are `Verified`, `Unsupported` or `Failed`. A driver may refuse an optional capability;
   it may not refuse a mandatory one.

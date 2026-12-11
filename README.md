@@ -425,8 +425,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Grouping
 
-`group_by` partitions the rows of an in-memory query. A group is a key and its members; the
-destination, or a projection, decides what is built from it.
+`group_by` partitions rows by one or more key expressions. On in-memory collections a group can
+retain its member rows (`Groups<K, _>` or `g.rows()`). When `.select(|g| ..)` folds each group into
+keys and scalar measures (`g.key`, `g.count()`, `g.sum(..)`, `g.min(..)`, `g.max(..)`, `g.avg(..)`)
+in a tuple or `#[derive(Projection)]` struct, the grouping lowers into the plan itself (`LogicalStage::Group`)
+and executes server-side on SQLite, `linqr-sqlx` (SQLite and PostgreSQL), MongoDB, and the JSON
+document engine, supporting post-group `.query`, `.order_by`, `.skip`, `.take`, `.watch`, and
+`.paging`. Unbounded `Feed` streams refuse `group_by` upfront with `FeedError::UnsupportedGroup`
+before polling upstream.
 
 ```rust
 use linqr::prelude::*;
@@ -484,12 +490,14 @@ let busiest = tickets.group_by(|t| t.tenant_id)
 assert_eq!(busiest, Some((42, 3)));
 ```
 
-Group and whole-query measures accept either frontend. `sum` skips nulls and yields zero for
-empty or all-null inputs. `avg`, `min` and `max` yield `None` in those cases. Whole-query
-measures and grouped `.try_to_vec()` report evaluation errors, including sum overflow.
+Group and whole-query measures (`sum`, `min`, `max`, `avg`, and multi-measure `summarize`) accept
+either frontend and execute across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore` through
+`AggregateSource`. `sum` skips nulls and yields zero for empty or all-null inputs. `avg`, `min` and
+`max` yield `None` in those cases, and enum extremes follow Rust declaration order on every engine.
+Whole-query measures and grouped executions report evaluation errors, including checked sum overflow.
 For a source that also implements Rust's `Ord`, `Aggregates::min(&numbers, |n| *n)` and
 `Aggregates::max(&numbers, |n| *n)` disambiguate the source methods. On a query, use
-`.min(..)` or `.max(..)` directly. Standard
+`.min(..)` or `.max(..)` directly. Standard in-memory
 containers work as destinations too: `HashMap<K, Vec<&T>>`, `BTreeMap<K, Vec<&T>>`,
 `Vec<(K, Vec<&T>)>`, or a `for` loop over the grouped query.
 
@@ -722,8 +730,10 @@ the kit looks only at whether an adapter refused, failed or answered, never at w
 | `WindowedCount` | yes | verified | verified | verified |
 | `WindowedExists` | yes | verified | verified | verified |
 | `BoundedCount` |  | verified | verified | verified |
-| `CheckedSum` |  | verified | unsupported | verified |
-| `CountAndCheckedSum` |  | verified (signed integers) | unsupported | verified |
+| `CheckedSum` |  | verified | verified | verified |
+| `CountAndCheckedSum` |  | verified | verified | verified |
+| `WholeQueryExtremesAndAvg` |  | verified | verified | verified |
+| `GroupByAggregate` |  | verified | verified | verified |
 | `MultiBlockStageBarrier` |  | verified | verified | verified |
 | `Utf8ByteLen` |  | verified | verified | verified |
 | `UnicodeCharCount` |  | verified | verified | verified |
@@ -745,7 +755,8 @@ the kit looks only at whether an adapter refused, failed or answered, never at w
 How each adapter stores them: SQLite uses `INTEGER`, `REAL`, `TEXT` and `BLOB` (a timestamp is
 microseconds, a date is days, a UUID is 16 bytes). The document engine uses numbers and strings,
 with a byte string as `{"$bytes": "<hex>"}` and a UUID as its canonical text. MongoDB uses its
-native double, date and binary types; a `Date` is stored as that day's midnight.
+native double, date and binary types; a `Date` is stored as that day's midnight, and `min`/`max`
+on `Vec<u8>` byte strings is refused for the same length-first binary ordering reason as `BytesOrder`.
 
 ### Measured cost of capture
 
@@ -858,19 +869,25 @@ chain.
   off-by-default Cargo features on `linqr`.
 - The conformance kit and `core/linqr/tests/types.rs` cover floats, instants, dates and UUIDs.
 - No arithmetic on floats or on integers other than `i64`; no `<` on `String`, `char` or bytes.
-- Grouping, `avg`, `min` and `max` run in memory. A group projection with a queryable output
-  supports further stages. SQLite, MongoDB, and `linqr-stream` also execute checked whole-query
-  `sum` and `summarize`.
+- Whole-query `sum`, `min`, `max`, `avg`, and multi-measure `summarize` execute across collections,
+  `linqr-stream` feeds, SQLite, the JSON document engine, and MongoDB through `AggregateSource`.
+  Portable `group_by(..).select(..)` shapes (`g.key`, `g.count()`, `g.sum`, `g.min`, `g.max`,
+  `g.avg` into tuples or `#[derive(Projection)]` structs) lower into the plan and push down
+  server-side on SQLite, `linqr-sqlx` (SQLite and PostgreSQL), the JSON document engine, and
+  MongoDB, supporting post-group filters, sorts, windows, watching, and paging. Member-retaining
+  shapes (`g.rows()`, `Groups<K, _>`) remain compile-time restricted to in-memory collections, and
+  `Feed` refuses `group_by` upfront with `FeedError::UnsupportedGroup` without polling upstream.
 - Providers: standard collections, live `Stream` feeds, SQLite (in-memory databases in the tests),
   an in-process JSON document engine, and MongoDB (one standalone `mongod` 9.0.2 in the tests).
 - `AsyncMongoCollection` executes async commands natively on Tokio, and `AsyncSqliteDb` offloads
   blocking SQLite work onto `spawn_blocking` when a Tokio runtime is active; synchronous
   `MongoCollection` blocks the calling thread per round trip. Managed SQLite stores check `i64`
-  arithmetic across filters, sorts, projections, and sums; MongoDB checks integer overflow in
-  sum pipelines while ordinary MongoDB filter and projection pipelines use server arithmetic.
-- Each provider supports single-source rows, count, existence, bounded cardinality, watching, and
-  paging. SQLite, MongoDB, and `linqr-stream` support single-source checked sums; MongoDB also
-  supports checked sums and presence/absence filters over inner joins.
+  arithmetic across filters, sorts, projections, and aggregates; MongoDB checks integer overflow in
+  sum and group-sum pipelines while ordinary MongoDB filter and projection pipelines use server arithmetic.
+- Each provider supports single-source rows, count, existence, bounded cardinality, unified
+  aggregates (`sum`, `min`, `max`, `avg`, `summarize`), watching, and paging, and database/document
+  providers execute portable `group_by` pipelines server-side. MongoDB also supports checked sums
+  and presence/absence filters over inner joins.
 - One level of nested value struct; no `Option<Nested>`, nested collections or nested keys.
 - Enums are stored as their variant name; ordering them in SQL uses a `CASE` rank expression.
 - Document field names are the Rust field names; there is no rename option. The document and

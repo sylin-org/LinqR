@@ -12,7 +12,7 @@ pub(super) fn facts<S: MemSource>(source: &S, plan: &LogicalPlan<S::Entity>) -> 
     } else if !plan.is_empty_plan() {
         for stage in plan.stages() {
             match stage {
-                LogicalStage::Filter(_) => exact = false,
+                LogicalStage::Filter(_) | LogicalStage::Group(_) => exact = false,
                 LogicalStage::Sort(_) => {}
                 LogicalStage::Skip(n) => upper = upper.map(|limit| limit.saturating_sub(*n)),
                 LogicalStage::Take(n) => upper = Some(upper.map_or(*n, |limit| limit.min(*n))),
@@ -91,6 +91,16 @@ impl<S: MemSource, Out: FromRow> WatchSource<Out, Projected> for S {
         Self: 'a,
         Out: 'a,
     {
+        if plan.has_group() {
+            let mut observer = watcher.begin(facts(&self, &plan));
+            let rows = super::try_eval_grouped_observed(self, &plan, |n| {
+                observer.advance_input(n as u64);
+            })?;
+            for row in rows {
+                observer.emit(Out::from_row(&mut row.into_iter()));
+            }
+            return Ok(observer.finish());
+        }
         let mut values = Vec::new();
         run(self, &plan, watcher, |item| {
             project_item(item, &plan, &mut values)

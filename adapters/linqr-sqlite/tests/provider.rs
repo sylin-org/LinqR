@@ -133,14 +133,13 @@ impl ConformanceTarget for SqliteTarget {
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
         Ok(SqliteStore::open_in_memory(seed)?.exec_artifact_scalar_u64(&SqliteCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)? != 0)
     }
-    fn execute_sum<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Scalar, StorageError> {
+    fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
         let artifact = SqliteCompiler::compile(tpl).map_err(StorageError::unsupported)?;
-        SqliteStore::open_in_memory(seed)?.exec_artifact_sum(&artifact, params)
+        SqliteStore::open_in_memory(seed)?.exec_artifact_aggregate(&artifact, params)
     }
-    fn execute_summary<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<(u64, Scalar), StorageError> {
+    fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let artifact = SqliteCompiler::compile(tpl).map_err(StorageError::unsupported)?;
-        let (count, sum) = SqliteStore::open_in_memory(seed)?.exec_artifact_summary(&artifact, params)?;
-        Ok((count, Scalar::I64(sum)))
+        SqliteStore::open_in_memory(seed)?.exec_artifact_projected(&artifact, params)
     }
 }
 

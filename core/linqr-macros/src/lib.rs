@@ -205,7 +205,9 @@ fn direct_body(row: &Ident, body: &Expr, px: &Ident, scoped: Option<(&Ts, &ExprC
                 let nav = nav?;
                 Some((path, quote! { __fields #(.#nav())* .#name(__arena) }))
             }
-            Member::Unnamed(i) if base.is_empty() => Some((path, quote! { __fields.#i.expr(__arena) })),
+            Member::Unnamed(i) if base.iter().all(|m| matches!(m, Member::Unnamed(_))) => {
+                Some((path, quote! { __fields #(.#base)* .#i.expr(__arena) }))
+            }
             _ => None,
         }
     }
@@ -335,27 +337,19 @@ impl Cx {
 
             // `p.column`, or `p.nested.column` through a nested `1:1` value struct: every segment
             // but the last navigates the typed accessors, the last one builds the column node.
-            Expr::Field(f) if matches!(&*f.base, Expr::Path(p) if p.path.is_ident(&self.row))
-                && matches!(f.member, Member::Unnamed(_)) => {
-                let index = &f.member;
-                Ok(Tr::Row(quote! { #row_id.#index.expr(#arena_id) }))
-            }
             Expr::Unary(u) if matches!(u.op, UnOp::Deref(_))
                 && matches!(&*u.expr, Expr::Path(p) if p.path.is_ident(&self.row)) => {
                 Ok(Tr::Row(quote! { #row_id.expr(#arena_id) }))
             }
             Expr::Field(f) => {
-                let mut segs: Vec<&Ident> = Vec::new();
+                let mut members: Vec<&Member> = Vec::new();
                 let mut cur: &Expr = e;
                 let rooted = loop {
                     match cur {
-                        Expr::Field(ef) => match &ef.member {
-                            Member::Named(n) => {
-                                segs.push(n);
-                                cur = &ef.base;
-                            }
-                            Member::Unnamed(_) => break false,
-                        },
+                        Expr::Field(ef) => {
+                            members.push(&ef.member);
+                            cur = &ef.base;
+                        }
                         Expr::Path(p) => break p.path.is_ident(&self.row),
                         _ => break false,
                     }
@@ -363,8 +357,19 @@ impl Cx {
                 if !rooted {
                     return self.unsupported(e, "field access on anything but the row (p.column, p.nested.column)");
                 }
-                let last = segs.remove(0);
-                let nav = segs.iter().rev().map(|n| format_ident!("__{}", n, span = n.span()));
+                members.reverse();
+                if members.iter().all(|m| matches!(m, Member::Unnamed(_))) {
+                    return Ok(Tr::Row(quote! { #row_id #(.#members)* .expr(#arena_id) }));
+                }
+                if !members.iter().all(|m| matches!(m, Member::Named(_))) {
+                    return self.unsupported(e, "mixed named and tuple field access");
+                }
+                let (last_member, base_members) = members.split_last().expect("at least one segment");
+                let Member::Named(last) = last_member else { unreachable!() };
+                let nav = base_members.iter().map(|m| match m {
+                    Member::Named(n) => format_ident!("__{}", n, span = n.span()),
+                    Member::Unnamed(_) => unreachable!(),
+                });
                 let _ = f;
                 Ok(Tr::Row(quote_spanned! { last.span()=> #row_id #(.#nav())* .#last(#arena_id) }))
             }

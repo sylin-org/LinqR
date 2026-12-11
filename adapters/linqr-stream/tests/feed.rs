@@ -347,4 +347,61 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
     );
     assert_eq!(pager.position(), 3);
     assert_eq!(pager.pull(2).now_or_never().unwrap().unwrap(), None);
+
+    // 4. Unified whole-stream aggregates (`min`, `max`, `avg`, 5-measure `summarize`) and zero-poll `UnsupportedGroup` refusal:
+    let min_amt = Feed::new(make_stream())
+        .scoped(|e| e.tenant == 42)
+        .min(|e| e.amount)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    let max_amt = Feed::new(make_stream())
+        .scoped(|e| e.tenant == 42)
+        .max(|e| e.amount)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    let avg_amt = Feed::new(make_stream())
+        .scoped(|e| e.tenant == 42)
+        .avg(|e| e.amount)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(min_amt, Some(10));
+    assert_eq!(max_amt, Some(40));
+    assert_eq!(avg_amt, Some(25.0));
+
+    let five = Feed::new(make_stream())
+        .scoped(|e| e.tenant == 42)
+        .summarize(|g| (
+            g.count(),
+            g.sum(|e| e.amount),
+            g.min(|e| e.amount),
+            g.max(|e| e.amount),
+            g.avg(|e| e.amount),
+        ))
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(five, (3, 75, Some(10), Some(40), Some(25.0)));
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_probe = polls.clone();
+    let unpolled = stream::poll_fn(move |_| {
+        polls_probe.fetch_add(1, Ordering::SeqCst);
+        Poll::Ready(Some(OrderEvent {
+            id: 1,
+            tenant: 42,
+            amount: 10,
+        }))
+    });
+    let grouped_err: Result<Vec<(u64, u64)>, FeedError> = Feed::new(unpolled)
+        .group_by(|e| e.tenant)
+        .select(|g| (g.key, g.count()))
+        .all()
+        .into_future()
+        .now_or_never()
+        .unwrap();
+    assert_eq!(grouped_err, Err(FeedError::UnsupportedGroup));
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
 }

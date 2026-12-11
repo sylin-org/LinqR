@@ -437,7 +437,17 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     pub fn then<N, Next: ComposeMode<M>>(mut self, other: &Plan<O, N, Next>) -> Plan<T, N, Next::Output> {
         let plan = self.logical.data_mut();
         let start = plan.stages.len();
-        let mut import = |id| plan.arena.import_mapped(other.arena(), id, &plan.projections);
+        let gen_offset = plan
+            .stages
+            .iter()
+            .filter_map(|s| match s {
+                LogicalStage::Group(spec) => Some(spec.generation + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let mut import =
+            |id| plan.arena.import_mapped_shifted(other.arena(), id, &plan.projections, gen_offset);
         for stage in other.stages() {
             plan.stages.push(match stage {
                 LogicalStage::Filter(id) => LogicalStage::Filter(import(*id)),
@@ -446,6 +456,38 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
                 }).collect()),
                 LogicalStage::Skip(n) => LogicalStage::Skip(*n),
                 LogicalStage::Take(n) => LogicalStage::Take(*n),
+                LogicalStage::Group(spec) => {
+                    let keys = spec.keys.iter().map(|&k| import(k)).collect();
+                    let slots = spec
+                        .slots
+                        .iter()
+                        .map(|&slot| match slot {
+                            crate::ir::GroupSlot::Key(i) => crate::ir::GroupSlot::Key(i),
+                            crate::ir::GroupSlot::Aggregate(op) => {
+                                crate::ir::GroupSlot::Aggregate(match op {
+                                    crate::ir::AggregateOp::Count => crate::ir::AggregateOp::Count,
+                                    crate::ir::AggregateOp::Sum { expr, total } => {
+                                        crate::ir::AggregateOp::Sum { expr: import(expr), total }
+                                    }
+                                    crate::ir::AggregateOp::Min { expr } => {
+                                        crate::ir::AggregateOp::Min { expr: import(expr) }
+                                    }
+                                    crate::ir::AggregateOp::Max { expr } => {
+                                        crate::ir::AggregateOp::Max { expr: import(expr) }
+                                    }
+                                    crate::ir::AggregateOp::Avg { expr } => {
+                                        crate::ir::AggregateOp::Avg { expr: import(expr) }
+                                    }
+                                })
+                            }
+                        })
+                        .collect();
+                    LogicalStage::Group(crate::ir::GroupSpec {
+                        generation: spec.generation + gen_offset,
+                        keys,
+                        slots,
+                    })
+                }
             });
         }
         if !other.projections().is_empty() {
@@ -1093,8 +1135,8 @@ collect_all! {
     impl[Out: FromRow] Out => VecDeque<Out>;
     impl[Out: FromRow + Eq + Hash, H: BuildHasher + Default] Out => HashSet<Out, H>;
     impl[Out: FromRow + Ord] Out => BTreeSet<Out>;
-    impl[K: ColumnType + Eq + Hash, V: ColumnType, H: BuildHasher + Default] (K, V) => HashMap<K, V, H>;
-    impl[K: ColumnType + Ord, V: ColumnType] (K, V) => BTreeMap<K, V>;
+    impl[K: FromRow + Eq + Hash, V: FromRow, H: BuildHasher + Default] (K, V) => HashMap<K, V, H>;
+    impl[K: FromRow + Ord, V: FromRow] (K, V) => BTreeMap<K, V>;
 }
 
 /// `let rows: Vec<_> = db.query(..).await?`.

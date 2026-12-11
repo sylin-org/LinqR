@@ -29,7 +29,7 @@ impl<T: Queryable> StreamingStages<T> {
                     done |= n == 0;
                     StreamStage::Take(n)
                 }
-                LogicalStage::Sort(_) => return None,
+                LogicalStage::Sort(_) | LogicalStage::Group(_) => return None,
             });
         }
         Some(Self { plan, stages, done })

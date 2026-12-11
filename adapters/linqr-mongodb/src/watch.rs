@@ -1,16 +1,15 @@
 use super::{
-    arr, compile_cached_mongo, d, decode_out, engine, lit, Cx, MongoArtifact, MongoCompiler,
-    MongoEntity, MongoRefusal, Tpl,
+    arr, compile_cached_mongo, d, decode_out, engine, lit, sum::mongo_error, Cx, MongoArtifact,
+    MongoCompiler, MongoEntity, MongoRefusal, Tpl,
 };
-use linqr::group::{SumSource, SumTotal, SummarySource};
+use linqr::group::AggregateSource;
 use linqr::paging::{AsyncPager, AsyncRows, OpenRows, PagingSource};
 use linqr::query::IntoFilter;
 use linqr::watch::{Progress, RunFacts, WatchSource, Watcher};
 use linqr::{LinqSource, Plan};
-use linqr_storage::ExprId;
 use linqr_storage::{
-    lower_bounded_count, lower_to_physical, ArtifactCache, AsyncExecutor, BoxFuture, Fetch,
-    FromRow, LogicalPlan, PhysicalTemplate, PlanCompiler, ProjectionShape, Scalar, SortSpec,
+    lower_bounded_count, lower_to_physical, AggregateOp, ArtifactCache, AsyncExecutor, BoxFuture,
+    Fetch, FromRow, LogicalPlan, PhysicalTemplate, PlanCompiler, ProjectionShape, Scalar, SortSpec,
     StorageError, TerminalDemand, Terminals, TryMapFuture,
 };
 use mongodb::bson::{Bson, Document};
@@ -42,13 +41,24 @@ pub(super) fn counted_projection(
     out: &mut Vec<Tpl>,
 ) -> Option<usize> {
     let (row, projected) = match shape {
-        ProjectionShape::AllEntityColumns => (
-            d([(
-                "$unsetField",
-                d([("field", lit("_id")), ("input", lit("$$ROOT"))]),
-            )]),
-            None,
-        ),
+        ProjectionShape::AllEntityColumns => {
+            if let Some(last_seg) = cx.tpl.groups.last() {
+                let g = last_seg.group.generation;
+                let width = last_seg.group.slots.len();
+                let doc_fields: Vec<(String, Tpl)> = (0..width)
+                    .map(|i| (format!("c{i}"), lit(format!("$__g{g}_{i}"))))
+                    .collect();
+                (Tpl::Doc(doc_fields), Some(width))
+            } else {
+                (
+                    d([(
+                        "$unsetField",
+                        d([("field", lit("_id")), ("input", lit("$$ROOT"))]),
+                    )]),
+                    None,
+                )
+            }
+        }
         ProjectionShape::Exprs(es) => (Tpl::Doc(cx.projected_fields(es).collect()), Some(es.len())),
     };
     // Retain the established sort keys beside the payload. The window stage does not promise to
@@ -173,10 +183,10 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
         if let Some(size) = self.batch_size {
             aggregate = aggregate.batch_size(size.get());
         }
-        let mut cursor = aggregate.await.map_err(engine)?;
+        let mut cursor = aggregate.await.map_err(mongo_error)?;
         let mut docs = Vec::new();
-        while cursor.advance().await.map_err(engine)? {
-            docs.push(cursor.deserialize_current().map_err(engine)?);
+        while cursor.advance().await.map_err(mongo_error)? {
+            docs.push(cursor.deserialize_current().map_err(mongo_error)?);
         }
         Ok(docs)
     }
@@ -260,15 +270,15 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
             None => aggregate,
         }
         .await
-        .map_err(engine)?;
+        .map_err(mongo_error)?;
 
         let with_batch = |facts: RunFacts| match self.batch_size {
             Some(size) => facts.with_batch_size(size.get()),
             None => facts,
         };
         let (facts, first, exhausted) = if self.exact_output_total {
-            if cursor.advance().await.map_err(engine)? {
-                let doc = cursor.deserialize_current().map_err(engine)?;
+            if cursor.advance().await.map_err(mongo_error)? {
+                let doc = cursor.deserialize_current().map_err(mongo_error)?;
                 (RunFacts::output(output_total(&doc)?), Some(doc), false)
             } else {
                 (RunFacts::output(0), None, true)
@@ -321,8 +331,8 @@ impl<T: MongoEntity, Out: FromRow> AsyncRows for MongoRows<T, Out> {
     async fn next(&mut self) -> Result<Option<Out>, StorageError> {
         let doc = match self.first.take() {
             Some(first) => first,
-            None if !self.exhausted && self.cursor.advance().await.map_err(engine)? => {
-                self.cursor.deserialize_current().map_err(engine)?
+            None if !self.exhausted && self.cursor.advance().await.map_err(mongo_error)? => {
+                self.cursor.deserialize_current().map_err(mongo_error)?
             }
             None => return Ok(None),
         };
@@ -381,7 +391,6 @@ impl<T: MongoEntity> ScopedAsyncMongoCollection<T> {
     }
 }
 
-type MongoSummary<'a, V> = Pin<Box<dyn Future<Output = Result<(u64, V), StorageError>> + Send + 'a>>;
 type MongoWatch<'a> = Pin<Box<dyn Future<Output = Result<Progress, StorageError>> + Send + 'a>>;
 type MongoPager<'a, T, O> =
     AsyncPager<OpenRows<'a, MongoRows<T, O>, StorageError>, MongoRows<T, O>>;
@@ -453,46 +462,32 @@ macro_rules! mongo_watch_source {
             }
         }
 
-        impl<'a, T: MongoEntity> SumSource for &'a $handle<T> {
-            type SumResult<V: SumTotal> = BoxFuture<'a, Result<V, StorageError>>;
+        impl<'a, T: MongoEntity> AggregateSource for &'a $handle<T> {
+            type AggregateResult<Out: FromRow> = TryMapFuture<
+                BoxFuture<'a, Result<Vec<Scalar>, StorageError>>,
+                fn(Vec<Scalar>) -> Result<Out, StorageError>,
+            >;
 
-            fn run_sum<V: SumTotal>(self, plan: LogicalPlan<T>, expr: ExprId) -> Self::SumResult<V> {
-                Box::pin(async move {
+            fn run_aggregate<Out: FromRow>(
+                self,
+                plan: LogicalPlan<T>,
+                ops: Vec<AggregateOp>,
+            ) -> Self::AggregateResult<Out> {
+                let fut: BoxFuture<'a, Result<Vec<Scalar>, StorageError>> = Box::pin(async move {
                     let $this = self;
-                    let total = super::sum_output_kind::<V>()?;
                     let scope = $scope;
-                    let (tpl, params) = lower_to_physical(scope, &plan, TerminalDemand::Sum { expr, total });
+                    let (tpl, params) = lower_to_physical(scope, &plan, TerminalDemand::Aggregate(ops));
                     let (artifact, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
-                    let value = super::sum::async_sum(
+                    super::sum::async_aggregate(
                         &$collection.coll,
                         &artifact,
                         &params,
                         scope.is_some(),
                     )
-                    .await?;
-                    if value.kind() != V::ZERO.to_scalar().kind() {
-                        return Err(StorageError::unsupported("sum output type"));
-                    }
-                    V::try_from_scalar(value).map_err(StorageError::engine)
-                })
-            }
-        }
-
-        impl<'a, T: MongoEntity> SummarySource for &'a $handle<T> {
-            type SummaryResult<V: SumTotal> = MongoSummary<'a, V>;
-
-            fn run_summary<V: SumTotal>(self, plan: LogicalPlan<T>, expr: ExprId) -> Self::SummaryResult<V> {
-                Box::pin(async move {
-                    let $this = self;
-                    let total = super::sum_output_kind::<V>()?;
-                    let scope = $scope;
-                    let (tpl, params) = lower_to_physical(scope, &plan, TerminalDemand::Summary { expr, total });
-                    let (artifact, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
-                    let (count, value) = super::sum::async_summary(
-                        &$collection.coll, &artifact, &params, scope.is_some(),
-                    ).await?;
-                    let val = V::try_from_scalar(value).map_err(StorageError::engine)?;
-                    Ok((count, val))
+                    .await
+                });
+                TryMapFuture::new(fut, |scalars| {
+                    Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
                 })
             }
         }

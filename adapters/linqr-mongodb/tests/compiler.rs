@@ -261,8 +261,14 @@ fn sum_rebinds_parameters_and_returns_only_the_scalar() {
     let scope = Product::plan().query(|p| p.tenant_id == 42);
     let plan = |limit| {
         let selected = spec(limit);
-        lower_to_physical(Some(&scope), &selected,
-            TerminalDemand::Sum { expr: selected.projections()[0], total: ValueKind::I64 })
+        lower_to_physical(
+            Some(&scope),
+            &selected,
+            TerminalDemand::Aggregate(vec![AggregateOp::Sum {
+                expr: selected.projections()[0],
+                total: ValueKind::I64,
+            }]),
+        )
     };
     let (first, p1) = plan(100);
     let (second, p2) = plan(200);
@@ -275,24 +281,41 @@ fn sum_rebinds_parameters_and_returns_only_the_scalar() {
     assert!(stages.iter().any(|stage| stage.contains_key("$group")));
     let output = stages.last().unwrap().get_document("$project").unwrap();
     assert_eq!(output.get_i32("_id").unwrap(), 0);
-    assert_eq!(output.keys().collect::<Vec<_>>(), ["_id", "n"]);
+    assert_eq!(output.keys().collect::<Vec<_>>(), ["_id", "c0"]);
 }
 
 #[test]
 fn summary_reuses_its_artifact_and_binds_current_parameters() {
     let physical = |threshold, offset, summarize| {
-        let plan = Product::plan().query(q!(|p| p.price >= threshold)).order_by(q!(|p| p.id)).skip(1).take(2)
+        let plan = Product::plan()
+            .query(q!(|p| p.price >= threshold))
+            .order_by(q!(|p| p.id))
+            .skip(1)
+            .take(2)
             .select(q!(|p| p.price + offset));
         let expr = plan.projections()[0];
         let total = ValueKind::I64;
-        let demand = if summarize { TerminalDemand::Summary { expr, total } } else { TerminalDemand::Sum { expr, total } };
+        let demand = if summarize {
+            TerminalDemand::Aggregate(vec![
+                AggregateOp::Count,
+                AggregateOp::Sum { expr, total },
+            ])
+        } else {
+            TerminalDemand::Aggregate(vec![AggregateOp::Sum { expr, total }])
+        };
         lower_to_physical(None, &plan, demand)
     };
     let (first, params1) = physical(100i64, 5i64, true);
     let (rebound, params2) = physical(200i64, 10i64, true);
     let (sum, _) = physical(100i64, 5i64, false);
     assert!(first == rebound && first != sum);
-    assert_eq!(first.output_types(), [ValueType::of(ValueKind::U64, false), ValueType::of(ValueKind::I64, false)]);
+    assert_eq!(
+        first.output_types(),
+        [
+            ValueType::of(ValueKind::U64, false),
+            ValueType::of(ValueKind::I64, false),
+        ]
+    );
     let (artifact, _) = compile_cached_mongo(&first).unwrap();
     let (cached, hit) = compile_cached_mongo(&rebound).unwrap();
     assert!(hit && std::sync::Arc::ptr_eq(&artifact, &cached));
@@ -303,5 +326,7 @@ fn summary_reuses_its_artifact_and_binds_current_parameters() {
     let group = stages1.iter().position(|s| s.contains_key("$group")).unwrap();
     assert!(stages1[..group].iter().any(|s| s.contains_key("$skip")));
     assert!(stages1[..group].iter().any(|s| s.contains_key("$limit")));
-    assert!(stages1[group].get_document("$group").unwrap().contains_key("count"));
+    assert!(stages1[group].get_document("$group").unwrap().contains_key("__a0"));
+    let output = stages1.last().unwrap().get_document("$project").unwrap();
+    assert_eq!(output.keys().collect::<Vec<_>>(), ["_id", "c0", "c1"]);
 }

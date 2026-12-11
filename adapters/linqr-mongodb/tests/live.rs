@@ -36,11 +36,11 @@ impl ConformanceTarget for MongoTarget {
     fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
         Scratch::seeded(self.0, seed)?.0.exec_rows(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
-    fn execute_sum<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Scalar, StorageError> {
-        Scratch::seeded(self.0, seed)?.0.exec_sum(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+    fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+        Scratch::seeded(self.0, seed)?.0.exec_aggregate(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
-    fn execute_summary<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<(u64, Scalar), StorageError> {
-        Scratch::seeded(self.0, seed)?.0.exec_summary(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+    fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        Scratch::seeded(self.0, seed)?.0.exec_projected(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
         Scratch::seeded(self.0, seed)?.0.exec_count(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
@@ -172,6 +172,7 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
                 typed(ExprNode::Cmp(CmpOp::Lt, ExprId(0), ExprId(1)), ValueType::BOOL),
             ],
             param_kinds: params.iter().map(Scalar::kind).collect(),
+            groups: Vec::new(),
             blocks: vec![QueryBlock { filter: Some(ExprId(2)), ordering: PhysicalOrdering::Unordered, window: PhysicalWindow::Unbounded }],
             demand: TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
         };

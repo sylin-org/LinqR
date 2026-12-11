@@ -202,6 +202,102 @@ impl rusqlite::functions::Aggregate<i64, i64> for CheckedSumI64 {
     }
 }
 
+struct CheckedSumU64;
+impl rusqlite::functions::Aggregate<u64, SqlValue> for CheckedSumU64 {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<u64> {
+        Ok(0)
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut u64,
+    ) -> rusqlite::Result<()> {
+        use rusqlite::types::ValueRef;
+        match ctx.get_raw(0) {
+            ValueRef::Null => Ok(()),
+            ValueRef::Integer(n) => {
+                let u = u64::try_from(n).map_err(|_| {
+                    rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+                })?;
+                *acc = acc.checked_add(u).ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+                })?;
+                Ok(())
+            }
+            other => Err(rusqlite::Error::UserFunctionError(
+                format!("expected unsigned integer in _linqr_sum_u64, got {other:?}").into(),
+            )),
+        }
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<u64>,
+    ) -> rusqlite::Result<SqlValue> {
+        let total = acc.unwrap_or(0);
+        if let Ok(signed) = i64::try_from(total) {
+            Ok(SqlValue::Integer(signed))
+        } else {
+            Ok(SqlValue::Text(total.to_string()))
+        }
+    }
+}
+
+struct CheckedAvg;
+impl rusqlite::functions::Aggregate<AggregateAcc, SqlValue> for CheckedAvg {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<AggregateAcc> {
+        Ok(AggregateAcc::from_op(AggregateOp::Avg { expr: ExprId(0) }))
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut AggregateAcc,
+    ) -> rusqlite::Result<()> {
+        use rusqlite::types::ValueRef;
+        let scalar = match ctx.get_raw(0) {
+            ValueRef::Null => Scalar::Null,
+            ValueRef::Integer(n) => Scalar::I64(n),
+            ValueRef::Real(v) => {
+                if !v.is_finite() {
+                    return Err(rusqlite::Error::UserFunctionError(
+                        SQLITE_NON_FINITE_MARKER.into(),
+                    ));
+                }
+                Scalar::F64(Real(v))
+            }
+            other => {
+                return Err(rusqlite::Error::UserFunctionError(
+                    format!("expected number in _linqr_avg, got {other:?}").into(),
+                ))
+            }
+        };
+        acc.step_scalar(scalar).map_err(|err| match err {
+            EvalError::NonFiniteFloat => {
+                rusqlite::Error::UserFunctionError(SQLITE_NON_FINITE_MARKER.into())
+            }
+            EvalError::ArithmeticOverflow => {
+                rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+            }
+            other => rusqlite::Error::UserFunctionError(other.to_string().into()),
+        })
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<AggregateAcc>,
+    ) -> rusqlite::Result<SqlValue> {
+        match acc.map(AggregateAcc::finish) {
+            None | Some(Scalar::Null) => Ok(SqlValue::Null),
+            Some(Scalar::F64(v)) => Ok(SqlValue::Real(v.0)),
+            other => unreachable!("unexpected avg output: {other:?}"),
+        }
+    }
+}
+
 struct CheckedSumF64;
 impl rusqlite::functions::Aggregate<f64, f64> for CheckedSumF64 {
     fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<f64> {
@@ -287,7 +383,11 @@ fn register_checked_functions(conn: &Connection) -> Result<(), StorageError> {
 
     conn.create_aggregate_function("_linqr_sum_i64", 1, flags, CheckedSumI64)
         .map_err(engine)?;
+    conn.create_aggregate_function("_linqr_sum_u64", 1, flags, CheckedSumU64)
+        .map_err(engine)?;
     conn.create_aggregate_function("_linqr_sum_f64", 1, flags, CheckedSumF64)
+        .map_err(engine)?;
+    conn.create_aggregate_function("_linqr_avg", 1, flags, CheckedAvg)
         .map_err(engine)?;
     Ok(())
 }
@@ -375,6 +475,10 @@ fn decode(ty: ValueType, raw: Scalar) -> Result<Scalar, StorageError> {
         (ValueKind::Bool, Scalar::I64(v)) => Scalar::Bool(v != 0),
         (ValueKind::I64, Scalar::I64(v)) => Scalar::I64(v),
         (ValueKind::U64, Scalar::I64(v)) if v >= 0 => Scalar::U64(v as u64),
+        (ValueKind::U64, Scalar::Str(text)) => text
+            .parse::<u64>()
+            .map(Scalar::U64)
+            .map_err(|_| StorageError::engine(format!("`{text}` is not an unsigned 64-bit integer")))?,
         (ValueKind::Str, Scalar::Str(v)) => Scalar::Str(v),
         (ValueKind::Bytes, Scalar::Bytes(v)) => Scalar::Bytes(v),
         (ValueKind::F64, Scalar::F64(v)) => Scalar::F64(v),
@@ -514,36 +618,24 @@ impl<T: Queryable> SqliteStore<T> {
         Ok(count as u64)
     }
 
-    /// Executes a checked sum artifact (`_linqr_sum_i64` or `_linqr_sum_f64`) and decodes its scalar total.
-    pub fn exec_artifact_sum(
+    /// Runs an artifact and returns decoded scalar rows (for projected or grouped pipelines).
+    pub fn exec_artifact_projected(
         &self,
         artifact: &SqliteArtifact,
         params: &[Scalar],
-    ) -> Result<Scalar, StorageError> {
-        let [ty] = artifact.outputs.as_slice() else {
-            return Err(StorageError::engine("expected one sum output"));
-        };
-        let sql_params = validate_and_bind_params(&artifact.binds, params)?;
-        let guard = self.conn.lock().unwrap();
-        let mut stmt = guard.prepare(&artifact.sql).map_err(engine)?;
-        match ty.kind {
-            ValueKind::I64 => {
-                let sum: i64 = stmt
-                    .query_row(rusqlite::params_from_iter(sql_params), |row| row.get(0))
-                    .map_err(engine)?;
-                Ok(Scalar::I64(sum))
-            }
-            ValueKind::F64 => {
-                let sum: f64 = stmt
-                    .query_row(rusqlite::params_from_iter(sql_params), |row| row.get(0))
-                    .map_err(engine)?;
-                if !sum.is_finite() {
-                    return Err(EvalError::NonFiniteFloat.into());
-                }
-                Ok(Scalar::F64(Real(sum)))
-            }
-            _ => Err(StorageError::unsupported(SqliteRefusal::CheckedSum)),
-        }
+    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        self.exec_scalar_rows(artifact, params, artifact.outputs.len())
+    }
+
+    /// Executes a whole-query aggregate artifact (`TerminalDemand::Aggregate`) and decodes its single scalar row.
+    pub fn exec_artifact_aggregate(
+        &self,
+        artifact: &SqliteArtifact,
+        params: &[Scalar],
+    ) -> Result<Vec<Scalar>, StorageError> {
+        let mut rows = self.exec_scalar_rows(artifact, params, artifact.outputs.len())?;
+        rows.pop()
+            .ok_or_else(|| StorageError::engine("aggregate query returned zero rows"))
     }
 }
 

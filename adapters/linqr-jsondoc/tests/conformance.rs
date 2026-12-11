@@ -20,12 +20,18 @@ impl ConformanceTarget for JsonDocTarget {
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
         JsonDocStore::new(seed)?.exec_exists(&JsonDocCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
+    fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+        JsonDocStore::new(seed)?.exec_aggregate(&JsonDocCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+    }
+    fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        JsonDocStore::new(seed)?.exec_projected(&JsonDocCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+    }
 }
 
 #[test]
 fn jsondoc_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let report = certify(&JsonDocTarget).unwrap_or_else(|why| panic!("{why}"));
-    let expected: Vec<_> = CapabilityTag::ALL.iter().copied().filter(|tag| !matches!(tag, CapabilityTag::CheckedSum | CapabilityTag::CountAndCheckedSum)).collect();
+    let expected: Vec<_> = CapabilityTag::ALL.to_vec();
     assert_eq!(report.verified_capabilities.into_iter().collect::<Vec<_>>(), expected, "{:#?}", report.outcomes);
 }
 

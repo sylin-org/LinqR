@@ -787,13 +787,11 @@ impl<C: ColumnType> FromRow for C {
     }
 }
 macro_rules! tuple_from_row {
-    ($n:expr; $($t:ident),+) => {
-        impl<$($t: ColumnType),+> FromRow for ($($t,)+) {
-            const WIDTH: usize = $n;
+    ($($t:ident),+) => {
+        impl<$($t: FromRow),+> FromRow for ($($t,)+) {
+            const WIDTH: usize = 0 $(+ $t::WIDTH)+;
             fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
-                Ok(($($t::try_from_scalar(
-                    it.next().ok_or_else(|| DecodeError("row is missing a value".into()))?,
-                )?,)+))
+                Ok(($($t::try_from_row(it)?,)+))
             }
             fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self {
                 Self::try_from_row(it).unwrap_or_else(|e| panic!("{e}"))
@@ -801,11 +799,11 @@ macro_rules! tuple_from_row {
         }
     };
 }
-tuple_from_row!(2; A, B);
-tuple_from_row!(3; A, B, C);
-tuple_from_row!(4; A, B, C, D);
-tuple_from_row!(5; A, B, C, D, E);
-tuple_from_row!(6; A, B, C, D, E, F);
+tuple_from_row!(A, B);
+tuple_from_row!(A, B, C);
+tuple_from_row!(A, B, C, D);
+tuple_from_row!(A, B, C, D, E);
+tuple_from_row!(A, B, C, D, E, F);
 
 /// Carried by every proxy. The concolic frontend leaves it empty (its arena lives in the tracer);
 /// the explicit frontend lends the plan's arena through it for the single call of a `q!` closure.

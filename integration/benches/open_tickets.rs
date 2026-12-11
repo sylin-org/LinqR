@@ -194,7 +194,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if n == 100_000 && std::env::args().any(|arg| arg == "--mongo") {
             use linqr_mongodb::live::{database, Scratch};
             use linqr_mongodb::MongoCompiler;
-            use linqr_storage::{lower_to_physical, PlanCompiler, TerminalDemand, ValueKind};
+            use linqr_storage::{
+                lower_to_physical, AggregateOp, PlanCompiler, TerminalDemand, ValueKind,
+            };
             use mongodb::bson::doc;
             let db = database().ok_or("MongoDB unavailable")?;
             let scratch = Scratch::seeded(db, &tickets)?;
@@ -203,10 +205,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 c.query(|t| t.open).sum(|t| t.points).unwrap()
             });
             let selected = Ticket::plan().query(|t| t.open).select(|t| t.points);
-            let demand = TerminalDemand::Sum {
+            let demand = TerminalDemand::Aggregate(vec![AggregateOp::Sum {
                 expr: selected.projections()[0],
                 total: ValueKind::I64,
-            };
+            }]);
             let (template, params) = lower_to_physical(None, &selected, demand);
             let pipeline = MongoCompiler::compile(&template)?.bind(&params)?;
             measure("MongoDB same checked pipeline via driver", 3, expected, || {
@@ -217,7 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .next()
                     .unwrap()
                     .unwrap()
-                    .get_i64("n")
+                    .get_i64("c0")
                     .unwrap()
             });
             let explain = db

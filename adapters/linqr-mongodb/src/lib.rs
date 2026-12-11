@@ -28,7 +28,7 @@ mod watch;
 pub use join::MongoDatabase;
 pub use watch::{AsyncMongoCollection, ScopedAsyncMongoCollection};
 
-use linqr::group::{SumSource, SumTotal, SummarySource};
+use linqr::group::AggregateSource;
 use linqr::query::IntoFilter;
 use linqr::{LinqSource, Plan, Queryable};
 
@@ -117,6 +117,8 @@ pub struct MongoArtifact {
     pub projected: Option<usize>,
     /// The type of each projected value, to decode what the server returns.
     pub outputs: Vec<ValueType>,
+    /// Default scalar tuple synthesized when an ungrouped `TerminalDemand::Aggregate` pipeline matches zero documents.
+    pub empty_defaults: Option<Vec<Scalar>>,
 }
 
 /// Escapes every character that is special in a PCRE pattern.
@@ -239,7 +241,7 @@ impl MongoArtifact {
                 }
             }
         }
-        Cx { tpl: &template, fold_fields: None }.matcher(filter).bind_document(&params)
+        Cx { tpl: &template, fold: None }.matcher(filter).bind_document(&params)
     }
 }
 
@@ -249,22 +251,38 @@ impl MongoArtifact {
 
 pub struct MongoCompiler;
 
+#[derive(Default)]
+pub(crate) struct FoldCaptures {
+    pub(crate) fields: std::collections::BTreeSet<FieldId>,
+    pub(crate) group_slots: std::collections::BTreeSet<(u16, u16)>,
+}
+
 struct Cx<'t> {
     tpl: &'t PhysicalTemplate,
-    // Inside the ordered fold, row fields live on the current input element.
-    fold_fields: Option<&'t std::cell::RefCell<std::collections::BTreeSet<FieldId>>>,
+    // Inside an ordered `$reduce` fold, row fields and group slots live on the current array element `$$this`.
+    fold: Option<&'t std::cell::RefCell<FoldCaptures>>,
 }
 
 impl Cx<'_> {
     fn field(&self, f: FieldId) -> Tpl {
-        if let Some(fields) = self.fold_fields {
-            fields.borrow_mut().insert(f);
+        if let Some(cap) = self.fold {
+            cap.borrow_mut().fields.insert(f);
             lit(format!("$$this.f{}", f.0))
         } else {
             lit(format!("${}", self.path(f)))
         }
     }
-    fn checked_sum(&self) -> bool { matches!(self.tpl.demand, TerminalDemand::Sum { .. } | TerminalDemand::Summary { .. }) }
+    fn group_slot(&self, generation: u16, slot: u16) -> Tpl {
+        if let Some(cap) = self.fold {
+            cap.borrow_mut().group_slots.insert((generation, slot));
+            lit(format!("$$this.g{generation}_{slot}"))
+        } else {
+            lit(format!("$__g{generation}_{slot}"))
+        }
+    }
+    fn checked_eval(&self) -> bool {
+        !self.tpl.groups.is_empty() || matches!(self.tpl.demand, TerminalDemand::Aggregate(_))
+    }
     fn path(&self, f: FieldId) -> String {
         self.tpl.schema.col(f).path.join(".")
     }
@@ -278,9 +296,10 @@ impl Cx<'_> {
         match self.tpl.node(id) {
             ExprNode::ConstBool(b) => d([("$literal", lit(*b))]),
             ExprNode::Field(f) => self.field(*f),
+            ExprNode::GroupSlot { generation, slot, .. } => self.group_slot(*generation, *slot),
             ExprNode::Param(p) => d([("$literal", Tpl::Param(*p))]),
             ExprNode::Not(x) => d([("$not", arr([self.agg(*x)]))]),
-            ExprNode::And(v) | ExprNode::Or(v) if self.checked_sum() => {
+            ExprNode::And(v) | ExprNode::Or(v) if self.checked_eval() => {
                 let and = matches!(self.tpl.node(id), ExprNode::And(_));
                 v.iter().rev().fold(lit(and), |rest, &child| {
                     let test = self.agg(child);
@@ -308,13 +327,18 @@ impl Cx<'_> {
             }
             ExprNode::Arith(op, l, r) => {
                 let (a, b) = (self.agg(*l), self.agg(*r));
-                if self.checked_sum() { return sum::arithmetic(*op, a, b); }
+                if self.checked_eval() && self.tpl.ty(id).kind == ValueKind::I64 {
+                    return sum::arithmetic(*op, a, b);
+                }
                 match op {
                     ArithOp::Add => d([("$add", arr([a, b]))]),
                     ArithOp::Sub => d([("$subtract", arr([a, b]))]),
                     ArithOp::Mul => d([("$multiply", arr([a, b]))]),
-                    // `$divide` yields a double. Truncating division is (a - a mod b) / b, which
-                    // is exact, converted back to a 64-bit integer.
+                    // `$divide` yields a double. For 64-bit integers, truncating division is
+                    // (a - a mod b) / b, converted back to a 64-bit integer.
+                    ArithOp::Div if self.tpl.ty(id).kind == ValueKind::F64 => {
+                        d([("$divide", arr([a, b]))])
+                    }
                     ArithOp::Div => {
                         let rem = d([("$mod", arr([a.clone(), b.clone()]))]);
                         d([("$toLong", d([("$divide", arr([d([("$subtract", arr([a, rem]))]), b]))]))])
@@ -380,6 +404,7 @@ impl Cx<'_> {
     fn matcher(&self, id: ExprId) -> Tpl {
         let field = |x: ExprId| match self.tpl.node(x) {
             ExprNode::Field(f) => Some(self.path(*f)),
+            ExprNode::GroupSlot { generation, slot, .. } => Some(format!("__g{generation}_{slot}")),
             _ => None,
         };
         let param = |x: ExprId| match self.tpl.node(x) {
@@ -391,13 +416,16 @@ impl Cx<'_> {
 
         match self.tpl.node(id) {
             ExprNode::ConstBool(true) => Tpl::Doc(Vec::new()),
-            ExprNode::And(_) | ExprNode::Or(_) if self.checked_sum() && expression_is_fallible(&self.tpl.nodes, id) => {
+            ExprNode::And(_) | ExprNode::Or(_) if self.checked_eval() && expression_is_fallible(&self.tpl.nodes, id) => {
                 d([("$expr", self.agg(id))])
             }
             ExprNode::And(v) => return many("$and", v),
             ExprNode::Or(v) => return many("$or", v),
             ExprNode::Not(x) => return d([("$nor", arr([self.matcher(*x)]))]),
             ExprNode::Field(f) => return Tpl::Doc(vec![(self.path(*f), lit(true))]),
+            ExprNode::GroupSlot { generation, slot, .. } => {
+                return Tpl::Doc(vec![(format!("__g{generation}_{slot}"), lit(true))]);
+            }
             ExprNode::Cmp(op, l, r) => {
                 let sides = match (field(*l), param(*r), param(*l), field(*r)) {
                     (Some(path), Some(p), ..) => Some((path, *op, p, *l, *r)),
@@ -452,6 +480,9 @@ impl Cx<'_> {
         for (i, k) in keys.iter().enumerate() {
             let direct = match self.tpl.node(k.expr) {
                 ExprNode::Field(f) if !self.tpl.ty(k.expr).is_enum() => Some(self.path(*f)),
+                ExprNode::GroupSlot { generation, slot, .. } if !self.tpl.ty(k.expr).is_enum() => {
+                    Some(format!("__g{generation}_{slot}"))
+                }
                 _ => None,
             };
             let temporary = format!("{SORT_FIELD_PREFIX}{i}");
@@ -501,14 +532,14 @@ fn flip(op: CmpOp) -> CmpOp {
 }
 
 impl Cx<'_> {
-    fn compile_blocks(&self, out: &mut Vec<Tpl>) -> Result<Vec<SortSpec>, MongoRefusal> {
+    fn compile_block_slice(&self, blocks: &[QueryBlock], out: &mut Vec<Tpl>) -> Result<Vec<SortSpec>, MongoRefusal> {
         // The order the stream is known to be in, most significant key first. Each later sort
         // appends it, which makes that sort stable with respect to the stream it receives.
         let mut established: Vec<SortSpec> = Vec::new();
         let mut in_id_order = false;
 
         // Blocks are already a linear pipeline: match, sort, window, in the order written.
-        for block in &self.tpl.blocks {
+        for block in blocks {
             if let Some(f) = block.filter {
                 out.push(d([("$match", self.matcher(f))]));
             }
@@ -557,11 +588,16 @@ impl PlanCompiler for MongoCompiler {
 
 impl MongoCompiler {
     fn compile_with_output_total(tpl: &PhysicalTemplate, exact_output_total: bool) -> Result<MongoArtifact, MongoRefusal> {
-        let cx = Cx { tpl, fold_fields: None };
+        let cx = Cx { tpl, fold: None };
         let mut out = Vec::new();
-        let established = cx.compile_blocks(&mut out)?;
+        for seg in &tpl.groups {
+            let seg_order = cx.compile_block_slice(&seg.blocks, &mut out)?;
+            cx.compile_group_stage(&seg.group, &seg_order, &mut out)?;
+        }
+        let established = cx.compile_block_slice(&tpl.blocks, &mut out)?;
 
         let mut projected = None;
+        let mut empty_defaults = None;
         match &tpl.demand {
             TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => {
                 if matches!(tpl.demand, TerminalDemand::First(_)) {
@@ -571,7 +607,20 @@ impl MongoCompiler {
                     projected = watch::counted_projection(&cx, shape, &established, &mut out);
                 } else {
                     match shape {
-                        ProjectionShape::AllEntityColumns => out.push(d([("$project", d([("_id", lit(0))]))])),
+                        ProjectionShape::AllEntityColumns => {
+                            if let Some(last_seg) = tpl.groups.last() {
+                                let g = last_seg.group.generation;
+                                let width = last_seg.group.slots.len();
+                                let mut fields = vec![("_id".to_owned(), lit(0))];
+                                for i in 0..width {
+                                    fields.push((format!("c{i}"), lit(format!("$__g{g}_{i}"))));
+                                }
+                                out.push(d([("$project", Tpl::Doc(fields))]));
+                                projected = Some(width);
+                            } else {
+                                out.push(d([("$project", d([("_id", lit(0))]))]));
+                            }
+                        }
                         ProjectionShape::Exprs(es) => {
                             let mut fields = vec![("_id".to_owned(), lit(0))];
                             fields.extend(cx.projected_fields(es));
@@ -581,9 +630,10 @@ impl MongoCompiler {
                     }
                 }
             }
-            // No document reaches `$count` for an empty input; the reader treats that as zero.
-            TerminalDemand::Sum { expr, total } | TerminalDemand::Summary { expr, total } => {
-                cx.sum_pipeline(*expr, *total, &established, &mut out)?;
+            TerminalDemand::Aggregate(ops) => {
+                cx.compile_aggregate_demand(ops, &established, &mut out)?;
+                projected = Some(ops.len());
+                empty_defaults = Some(ops.iter().map(|op| op.empty_scalar()).collect());
             }
             TerminalDemand::Count => out.push(d([("$count", lit("n"))])),
             TerminalDemand::Exists => {
@@ -591,7 +641,12 @@ impl MongoCompiler {
                 out.push(d([("$project", d([("_id", lit(1))]))]));
             }
         }
-        Ok(MongoArtifact { pipeline: out, projected, outputs: tpl.output_types() })
+        Ok(MongoArtifact {
+            pipeline: out,
+            projected,
+            outputs: tpl.output_types(),
+            empty_defaults,
+        })
     }
 }
 
@@ -631,6 +686,7 @@ fn decode(ty: ValueType, v: Option<&Bson>) -> Result<Scalar, StorageError> {
         (ValueKind::Bool, Scalar::Bool(v)) => Scalar::Bool(v),
         (ValueKind::I64, Scalar::I64(v)) => Scalar::I64(v),
         (ValueKind::U64, Scalar::I64(v)) if v >= 0 => Scalar::U64(v as u64),
+        (ValueKind::U64, Scalar::Str(s)) => s.parse::<u64>().map(Scalar::U64).map_err(engine)?,
         (ValueKind::Str, Scalar::Str(v)) => Scalar::Str(v),
         (ValueKind::Bytes, Scalar::Bytes(v)) => Scalar::Bytes(v),
         (ValueKind::F64, Scalar::F64(v)) => Scalar::F64(v),
@@ -808,8 +864,8 @@ impl<T: MongoEntity> MongoCollection<T> {
             if self.simple_collation {
                 aggregate = aggregate.collation(simple_collation());
             }
-            let cursor = aggregate.run().map_err(engine)?;
-            cursor.map(|doc| doc.map_err(engine)).collect()
+            let cursor = aggregate.run().map_err(sum::mongo_error)?;
+            cursor.map(|doc| doc.map_err(sum::mongo_error)).collect()
         })
     }
 
@@ -834,6 +890,34 @@ impl<T: MongoEntity> MongoCollection<T> {
 
     pub fn exec_exists(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<bool, StorageError> {
         Ok(!self.run(art, params)?.is_empty())
+    }
+
+    pub fn exec_projected(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let docs = self.run(art, params)?;
+        match art.projected {
+            Some(width) => docs
+                .iter()
+                .map(|doc| {
+                    (0..width)
+                        .map(|i| decode(art.outputs[i], doc.get(format!("c{i}"))))
+                        .collect()
+                })
+                .collect(),
+            None => docs.iter().map(document_values::<T>).collect(),
+        }
+    }
+
+    pub fn exec_aggregate(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+        let docs = self.run(art, params)?;
+        match docs.first() {
+            Some(doc) => (0..art.outputs.len())
+                .map(|i| decode(art.outputs[i], doc.get(format!("c{i}"))))
+                .collect(),
+            None => art
+                .empty_defaults
+                .clone()
+                .ok_or_else(|| engine("expected an aggregate artifact")),
+        }
     }
 
     fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>, demand: TerminalDemand) -> Result<Vec<Out>, StorageError> {
@@ -951,34 +1035,19 @@ macro_rules! mongo_source {
                 SyncFetchFuture::new(self, plan, fetch)
             }
         }
-        impl<T: MongoEntity> SumSource for &$handle<T> {
-            type SumResult<V: SumTotal> = Result<V, StorageError>;
-            fn run_sum<V: SumTotal>(self, plan: LogicalPlan<T>, expr: ExprId) -> Result<V, StorageError> {
-                let $this = self;
-                let total = sum_output_kind::<V>()?;
-                let (tpl, params) = lower_to_physical($scope, &plan, TerminalDemand::Sum { expr, total });
-                let (artifact, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
-                let total = $coll.exec_sum(&artifact, &params)?;
-                if total.kind() != V::ZERO.to_scalar().kind() {
-                    return Err(StorageError::unsupported("sum output type"));
-                }
-                V::try_from_scalar(total).map_err(StorageError::engine)
-            }
-        }
-        impl<T: MongoEntity> SummarySource for &$handle<T> {
-            type SummaryResult<V: SumTotal> = Result<(u64, V), StorageError>;
+        impl<T: MongoEntity> AggregateSource for &$handle<T> {
+            type AggregateResult<Out: FromRow> = Result<Out, StorageError>;
 
-            fn run_summary<V: SumTotal>(self, plan: LogicalPlan<T>, expr: ExprId) -> Result<(u64, V), StorageError> {
+            fn run_aggregate<Out: FromRow>(
+                self,
+                plan: LogicalPlan<T>,
+                ops: Vec<AggregateOp>,
+            ) -> Result<Out, StorageError> {
                 let $this = self;
-                let total = sum_output_kind::<V>()?;
-                let (tpl, params) = lower_to_physical($scope, &plan, TerminalDemand::Summary { expr, total });
+                let (tpl, params) = lower_to_physical($scope, &plan, TerminalDemand::Aggregate(ops));
                 let (artifact, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
-                let (count, total) = $coll.exec_summary(&artifact, &params)?;
-                if total.kind() != V::ZERO.to_scalar().kind() {
-                    return Err(StorageError::unsupported("sum output type"));
-                }
-                let val = V::try_from_scalar(total).map_err(StorageError::engine)?;
-                Ok((count, val))
+                let scalars = $coll.exec_aggregate(&artifact, &params)?;
+                Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
             }
         }
         impl<T: MongoEntity> linqr::cardinality::CardinalitySource for &$handle<T> {
@@ -1007,15 +1076,6 @@ macro_rules! mongo_source {
 }
 mongo_source!(MongoCollection, |c| c, None);
 mongo_source!(ScopedMongoCollection, |c| c.inner, Some(&c.mandatory_scope));
-
-fn sum_output_kind<V: SumTotal>() -> Result<ValueKind, StorageError> {
-    match V::COL {
-        ColType::I64 => Ok(ValueKind::I64),
-        ColType::U64 => Ok(ValueKind::U64),
-        ColType::F64 => Ok(ValueKind::F64),
-        _ => Err(StorageError::unsupported("sum output type")),
-    }
-}
 
 // ============================================================================
 // Locating a server for the live test suites

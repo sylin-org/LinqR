@@ -14,7 +14,6 @@ use linqr::{LinqSource, Plan, Queryable};
 /// inside a `StorageError` as its source: `error.reason::<JsonDocRefusal>()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsonDocRefusal {
-    CheckedSum,
     /// JSON has no NaN and no infinity.
     NonFiniteFloat,
 }
@@ -22,7 +21,6 @@ pub enum JsonDocRefusal {
 impl std::fmt::Display for JsonDocRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::CheckedSum => f.write_str("checked sum is not supported by this adapter"),
             JsonDocRefusal::NonFiniteFloat => f.write_str("JSON has no NaN and no infinity"),
         }
     }
@@ -46,7 +44,7 @@ pub enum DocExpr {
     Or(Vec<DocExpr>),
     /// Two-valued: a null operand makes any comparison false.
     Cmp(CmpOp, Box<DocExpr>, Box<DocExpr>),
-    Arith(ArithOp, Box<DocExpr>, Box<DocExpr>),
+    Arith(ValueKind, ArithOp, Box<DocExpr>, Box<DocExpr>),
     IsNull(Box<DocExpr>),
     /// Null-safe equality: `null == null` is true.
     NullSafeEq(Box<DocExpr>, Box<DocExpr>),
@@ -62,13 +60,34 @@ pub enum DocExpr {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum DocAggOp {
+    Count,
+    Sum { expr: DocExpr, total: ValueKind },
+    Min { ord_expr: DocExpr, raw_expr: DocExpr },
+    Max { ord_expr: DocExpr, raw_expr: DocExpr },
+    Avg { expr: DocExpr },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DocGroupSlot {
+    Key(usize),
+    Agg(DocAggOp),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum DocStage {
     Match(DocExpr),
     /// Stable, multi-key, nulls first ascending.
     Sort(Vec<(DocExpr, SortDir)>),
     Skip(usize),
     Limit(usize),
+    Group {
+        generation: u16,
+        keys: Vec<DocExpr>,
+        slots: Vec<DocGroupSlot>,
+    },
     Project(Vec<DocExpr>),
+    Aggregate(Vec<DocAggOp>),
     Count,
     Exists,
 }
@@ -100,7 +119,7 @@ impl JsonDocCompiler {
                     DocExpr::Cmp(*op, Box::new(Self::ranked(tpl, *l)), Box::new(Self::ranked(tpl, *r)))
                 }
             }
-            ExprNode::Arith(op, l, r) => DocExpr::Arith(*op, e(l), e(r)),
+            ExprNode::Arith(op, l, r) => DocExpr::Arith(tpl.ty(id).kind, *op, e(l), e(r)),
             ExprNode::IsNull(x) => DocExpr::IsNull(e(x)),
             ExprNode::IsNotNull(x) => DocExpr::Not(Box::new(DocExpr::IsNull(e(x)))),
             ExprNode::EqNullable(l, r) => DocExpr::NullSafeEq(e(l), e(r)),
@@ -115,6 +134,9 @@ impl JsonDocCompiler {
                 branches: arms.iter().map(|(c, v)| (Self::expr(tpl, *c), Self::expr(tpl, *v))).collect(),
                 default: e(else_expr),
             },
+            ExprNode::GroupSlot { generation, slot, .. } => {
+                DocExpr::Path(format!("__g{generation}_{slot}"))
+            }
         }
     }
 
@@ -126,21 +148,37 @@ impl JsonDocCompiler {
             None => inner,
         }
     }
-}
 
-impl PlanCompiler for JsonDocCompiler {
-    type Artifact = JsonDocArtifact;
-    type Refusal = JsonDocRefusal;
+    fn agg_op(tpl: &PhysicalTemplate, op: AggregateOp) -> DocAggOp {
+        match op {
+            AggregateOp::Count => DocAggOp::Count,
+            AggregateOp::Sum { expr, total } => DocAggOp::Sum {
+                expr: Self::expr(tpl, expr),
+                total,
+            },
+            AggregateOp::Min { expr } => DocAggOp::Min {
+                ord_expr: Self::ranked(tpl, expr),
+                raw_expr: Self::expr(tpl, expr),
+            },
+            AggregateOp::Max { expr } => DocAggOp::Max {
+                ord_expr: Self::ranked(tpl, expr),
+                raw_expr: Self::expr(tpl, expr),
+            },
+            AggregateOp::Avg { expr } => DocAggOp::Avg {
+                expr: Self::expr(tpl, expr),
+            },
+        }
+    }
 
-    fn compile(tpl: &PhysicalTemplate) -> Result<JsonDocArtifact, JsonDocRefusal> {
-        let mut stages = Vec::new();
-        // The template's blocks are already a linear pipeline: each becomes match, sort, window.
-        for b in &tpl.blocks {
+    fn push_blocks(tpl: &PhysicalTemplate, blocks: &[QueryBlock], stages: &mut Vec<DocStage>) {
+        for b in blocks {
             if let Some(f) = b.filter {
                 stages.push(DocStage::Match(Self::expr(tpl, f)));
             }
             if let PhysicalOrdering::By(keys) = &b.ordering {
-                stages.push(DocStage::Sort(keys.iter().map(|k| (Self::ranked(tpl, k.expr), k.dir)).collect()));
+                stages.push(DocStage::Sort(
+                    keys.iter().map(|k| (Self::ranked(tpl, k.expr), k.dir)).collect(),
+                ));
             }
             match b.window {
                 PhysicalWindow::Unbounded => {}
@@ -154,16 +192,62 @@ impl PlanCompiler for JsonDocCompiler {
                 }
             }
         }
+    }
+}
+
+impl PlanCompiler for JsonDocCompiler {
+    type Artifact = JsonDocArtifact;
+    type Refusal = JsonDocRefusal;
+
+    fn compile(tpl: &PhysicalTemplate) -> Result<JsonDocArtifact, JsonDocRefusal> {
+        let mut stages = Vec::new();
+        for seg in &tpl.groups {
+            Self::push_blocks(tpl, &seg.blocks, &mut stages);
+            stages.push(DocStage::Group {
+                generation: seg.group.generation,
+                keys: seg.group.keys.iter().map(|&k| Self::expr(tpl, k)).collect(),
+                slots: seg
+                    .group
+                    .slots
+                    .iter()
+                    .map(|&s| match s {
+                        GroupSlot::Key(i) => DocGroupSlot::Key(i),
+                        GroupSlot::Aggregate(op) => DocGroupSlot::Agg(Self::agg_op(tpl, op)),
+                    })
+                    .collect(),
+            });
+        }
+        Self::push_blocks(tpl, &tpl.blocks, &mut stages);
         match &tpl.demand {
-            TerminalDemand::Rows(ProjectionShape::Exprs(es)) | TerminalDemand::First(ProjectionShape::Exprs(es)) => {
-                stages.push(DocStage::Project(es.iter().map(|x| Self::expr(tpl, *x)).collect()));
+            TerminalDemand::Rows(ProjectionShape::Exprs(es))
+            | TerminalDemand::First(ProjectionShape::Exprs(es)) => {
+                stages.push(DocStage::Project(
+                    es.iter().map(|x| Self::expr(tpl, *x)).collect(),
+                ));
             }
-            TerminalDemand::Rows(_) | TerminalDemand::First(_) => {} // the whole document
-            TerminalDemand::Sum { .. } | TerminalDemand::Summary { .. } => return Err(JsonDocRefusal::CheckedSum),
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns)
+            | TerminalDemand::First(ProjectionShape::AllEntityColumns) => {
+                if let Some(last_seg) = tpl.groups.last() {
+                    let g = last_seg.group.generation;
+                    stages.push(DocStage::Project(
+                        (0..last_seg.group.slots.len())
+                            .map(|i| DocExpr::Path(format!("__g{g}_{i}")))
+                            .collect(),
+                    ));
+                }
+            }
+            TerminalDemand::Aggregate(ops) => {
+                stages.push(DocStage::Aggregate(
+                    ops.iter().copied().map(|op| Self::agg_op(tpl, op)).collect(),
+                ));
+            }
             TerminalDemand::Count => stages.push(DocStage::Count),
             TerminalDemand::Exists => stages.push(DocStage::Exists),
         }
-        Ok(JsonDocArtifact { stages, outputs: tpl.output_types() })
+        Ok(JsonDocArtifact {
+            stages,
+            outputs: tpl.output_types(),
+        })
     }
 }
 
@@ -190,7 +274,7 @@ impl DocExpr {
                 l,
                 r,
             ),
-            DocExpr::Arith(op, l, r) => two(
+            DocExpr::Arith(_, op, l, r) => two(
                 match op {
                     ArithOp::Add => "$add",
                     ArithOp::Sub => "$subtract",
@@ -229,7 +313,15 @@ impl JsonDocArtifact {
                     })).collect::<Vec<_>>() }),
                     DocStage::Skip(n) => json!({ "$skip": n }),
                     DocStage::Limit(n) => json!({ "$limit": n }),
+                    DocStage::Group { generation, keys, slots } => json!({
+                        "$group": {
+                            "generation": generation,
+                            "keys": keys.iter().map(DocExpr::to_json).collect::<Vec<_>>(),
+                            "slots": slots.len(),
+                        }
+                    }),
                     DocStage::Project(es) => json!({ "$project": es.iter().map(DocExpr::to_json).collect::<Vec<_>>() }),
+                    DocStage::Aggregate(ops) => json!({ "$aggregate": ops.len() }),
                     DocStage::Count => json!({ "$count": "n" }),
                     DocStage::Exists => json!({ "$exists": true }),
                 })
@@ -349,17 +441,57 @@ fn eval(e: &DocExpr, doc: &Value, params: &[Value]) -> Result<Value, EvalError> 
                 CmpOp::Ge => matches!(ord, Some(Ordering::Greater | Ordering::Equal)),
             })
         }
-        DocExpr::Arith(op, l, r) => {
+        DocExpr::Arith(kind, op, l, r) => {
             let (l, r) = (eval(l, doc, params)?, eval(r, doc, params)?);
-            let (Some(a), Some(b)) = (l.as_i64(), r.as_i64()) else { return Ok(Value::Null) };
-            let v = match op {
-                ArithOp::Add => a.checked_add(b),
-                ArithOp::Sub => a.checked_sub(b),
-                ArithOp::Mul => a.checked_mul(b),
-                ArithOp::Div if b == 0 => return Err(EvalError::DivisionByZero),
-                ArithOp::Div => a.checked_div(b),
-            };
-            json!(v.ok_or(EvalError::ArithmeticOverflow)?)
+            if l.is_null() || r.is_null() {
+                return Ok(Value::Null);
+            }
+            match kind {
+                ValueKind::U64 => {
+                    let (Some(a), Some(b)) = (l.as_u64(), r.as_u64()) else {
+                        return Ok(Value::Null);
+                    };
+                    let v = match op {
+                        ArithOp::Add => a.checked_add(b),
+                        ArithOp::Sub => a.checked_sub(b),
+                        ArithOp::Mul => a.checked_mul(b),
+                        ArithOp::Div if b == 0 => return Err(EvalError::DivisionByZero),
+                        ArithOp::Div => a.checked_div(b),
+                    };
+                    json!(v.ok_or(EvalError::ArithmeticOverflow)?)
+                }
+                ValueKind::F64 => {
+                    let (Some(a), Some(b)) = (l.as_f64(), r.as_f64()) else {
+                        return Ok(Value::Null);
+                    };
+                    if !a.is_finite() || !b.is_finite() {
+                        return Err(EvalError::NonFiniteFloat);
+                    }
+                    let v = match op {
+                        ArithOp::Add => a + b,
+                        ArithOp::Sub => a - b,
+                        ArithOp::Mul => a * b,
+                        ArithOp::Div => a / b,
+                    };
+                    if !v.is_finite() {
+                        return Err(EvalError::ArithmeticOverflow);
+                    }
+                    json!(v)
+                }
+                _ => {
+                    let (Some(a), Some(b)) = (l.as_i64(), r.as_i64()) else {
+                        return Ok(Value::Null);
+                    };
+                    let v = match op {
+                        ArithOp::Add => a.checked_add(b),
+                        ArithOp::Sub => a.checked_sub(b),
+                        ArithOp::Mul => a.checked_mul(b),
+                        ArithOp::Div if b == 0 => return Err(EvalError::DivisionByZero),
+                        ArithOp::Div => a.checked_div(b),
+                    };
+                    json!(v.ok_or(EvalError::ArithmeticOverflow)?)
+                }
+            }
         }
         DocExpr::IsNull(x) => Value::Bool(eval(x, doc, params)?.is_null()),
         DocExpr::NullSafeEq(l, r) => Value::Bool(value_eq(&eval(l, doc, params)?, &eval(r, doc, params)?)),
@@ -480,8 +612,139 @@ pub enum DocOutput {
     Docs(Vec<Value>),
     /// One list of projected values per document.
     Rows(Vec<Vec<Value>>),
+    /// One list of aggregate values across the whole pipeline.
+    Aggregate(Vec<Value>),
     Count(usize),
     Exists(bool),
+}
+
+enum DocAcc {
+    Count(u64),
+    SumI64(i64),
+    SumU64(u64),
+    SumF64(f64),
+    Extreme { largest: bool, best: Option<(Value, Value)> },
+    Avg { count: u64, sum: f64, running_mean: Option<f64> },
+}
+
+impl DocAcc {
+    fn new(op: &DocAggOp) -> Self {
+        match op {
+            DocAggOp::Count => Self::Count(0),
+            DocAggOp::Sum { total: ValueKind::I64, .. } => Self::SumI64(0),
+            DocAggOp::Sum { total: ValueKind::U64, .. } => Self::SumU64(0),
+            DocAggOp::Sum { total: ValueKind::F64, .. } => Self::SumF64(0.0),
+            DocAggOp::Sum { total, .. } => panic!("unsupported sum total kind: {total:?}"),
+            DocAggOp::Min { .. } => Self::Extreme { largest: false, best: None },
+            DocAggOp::Max { .. } => Self::Extreme { largest: true, best: None },
+            DocAggOp::Avg { .. } => Self::Avg { count: 0, sum: 0.0, running_mean: None },
+        }
+    }
+
+    fn step(&mut self, op: &DocAggOp, doc: &Value, params: &[Value]) -> Result<(), EvalError> {
+        match (self, op) {
+            (Self::Count(n), DocAggOp::Count) => *n += 1,
+            (Self::SumI64(acc), DocAggOp::Sum { expr, .. }) => {
+                let v = eval(expr, doc, params)?;
+                if !v.is_null() {
+                    let n = v.as_i64().ok_or(EvalError::ArithmeticOverflow)?;
+                    *acc = acc.checked_add(n).ok_or(EvalError::ArithmeticOverflow)?;
+                }
+            }
+            (Self::SumU64(acc), DocAggOp::Sum { expr, .. }) => {
+                let v = eval(expr, doc, params)?;
+                if !v.is_null() {
+                    let n = v
+                        .as_u64()
+                        .or_else(|| v.as_i64().and_then(|x| u64::try_from(x).ok()))
+                        .ok_or(EvalError::ArithmeticOverflow)?;
+                    *acc = acc.checked_add(n).ok_or(EvalError::ArithmeticOverflow)?;
+                }
+            }
+            (Self::SumF64(acc), DocAggOp::Sum { expr, .. }) => {
+                let v = eval(expr, doc, params)?;
+                if !v.is_null() {
+                    let x = v.as_f64().ok_or(EvalError::NonFiniteFloat)?;
+                    if !x.is_finite() {
+                        return Err(EvalError::NonFiniteFloat);
+                    }
+                    let next = *acc + x;
+                    if !next.is_finite() {
+                        return Err(EvalError::ArithmeticOverflow);
+                    }
+                    *acc = next;
+                }
+            }
+            (
+                Self::Extreme { largest, best },
+                DocAggOp::Min { ord_expr, raw_expr } | DocAggOp::Max { ord_expr, raw_expr },
+            ) => {
+                let raw = eval(raw_expr, doc, params)?;
+                if !raw.is_null() {
+                    let ord_val = eval(ord_expr, doc, params)?;
+                    let replace = match best {
+                        None => true,
+                        Some((best_ord, _)) => match value_cmp(&ord_val, best_ord) {
+                            Some(Ordering::Greater) => *largest,
+                            Some(Ordering::Less) => !*largest,
+                            _ => false,
+                        },
+                    };
+                    if replace {
+                        *best = Some((ord_val, raw));
+                    }
+                }
+            }
+            (Self::Avg { count, sum, running_mean }, DocAggOp::Avg { expr }) => {
+                let v = eval(expr, doc, params)?;
+                if !v.is_null() {
+                    let x = v.as_f64().ok_or(EvalError::NonFiniteFloat)?;
+                    if !x.is_finite() {
+                        return Err(EvalError::NonFiniteFloat);
+                    }
+                    *count += 1;
+                    let n = *count as f64;
+                    if let Some(mean) = running_mean {
+                        *mean += (x - *mean) / n;
+                    } else {
+                        let next = *sum + x;
+                        if next.is_finite() {
+                            *sum = next;
+                        } else {
+                            let prev_mean = if *count > 1 {
+                                *sum / ((*count - 1) as f64)
+                            } else {
+                                0.0
+                            };
+                            *running_mean = Some(prev_mean + (x - prev_mean) / n);
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("mismatched DocAcc and DocAggOp"),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Value {
+        match self {
+            Self::Count(n) => json!(n),
+            Self::SumI64(n) => json!(n),
+            Self::SumU64(n) => json!(n),
+            Self::SumF64(x) => json!(x),
+            Self::Extreme { best, .. } => best.map_or(Value::Null, |(_, raw)| raw),
+            Self::Avg { count: 0, .. } => Value::Null,
+            Self::Avg { count, sum, running_mean: Some(mean) } => {
+                let _ = (count, sum);
+                json!(mean)
+            }
+            Self::Avg { count, sum, running_mean: None } => json!(sum / (count as f64)),
+        }
+    }
+}
+
+fn key_tuple_eq(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| value_eq(x, y))
 }
 
 pub fn run_pipeline(art: &JsonDocArtifact, docs: &[Value], params: &[Scalar]) -> Result<DocOutput, StorageError> {
@@ -493,13 +756,13 @@ pub fn run_pipeline(art: &JsonDocArtifact, docs: &[Value], params: &[Scalar]) ->
         return Err(StorageError::value(JsonDocRefusal::NonFiniteFloat));
     }
     let params: Vec<Value> = params.iter().map(bind).collect();
-    let mut cur: Vec<&Value> = docs.iter().collect();
+    let mut cur: Vec<Value> = docs.to_vec();
     for stage in &art.stages {
         match stage {
             DocStage::Match(e) => {
                 let mut next = Vec::with_capacity(cur.len());
                 for d in cur {
-                    if eval(e, d, &params)? == Value::Bool(true) {
+                    if eval(e, &d, &params)? == Value::Bool(true) {
                         next.push(d);
                     }
                 }
@@ -510,7 +773,7 @@ pub fn run_pipeline(art: &JsonDocArtifact, docs: &[Value], params: &[Scalar]) ->
                 for d in cur {
                     let mut ks = Vec::with_capacity(keys.len());
                     for (e, _) in keys {
-                        ks.push(eval(e, d, &params)?);
+                        ks.push(eval(e, &d, &params)?);
                     }
                     keyed.push((ks, d));
                 }
@@ -527,9 +790,52 @@ pub fn run_pipeline(art: &JsonDocArtifact, docs: &[Value], params: &[Scalar]) ->
             }
             DocStage::Skip(n) => cur = cur.into_iter().skip(*n).collect(),
             DocStage::Limit(n) => cur.truncate(*n),
+            DocStage::Group { generation, keys, slots } => {
+                let agg_ops: Vec<&DocAggOp> = slots
+                    .iter()
+                    .filter_map(|s| match s {
+                        DocGroupSlot::Key(_) => None,
+                        DocGroupSlot::Agg(op) => Some(op),
+                    })
+                    .collect();
+                let mut groups: Vec<(Vec<Value>, Vec<DocAcc>)> = Vec::new();
+                for d in &cur {
+                    let k: Vec<Value> = keys
+                        .iter()
+                        .map(|ke| eval(ke, d, &params))
+                        .collect::<Result<_, _>>()?;
+                    let pos = match groups.iter().position(|(gk, _)| key_tuple_eq(gk, &k)) {
+                        Some(p) => p,
+                        None => {
+                            let accs = agg_ops.iter().map(|op| DocAcc::new(op)).collect();
+                            groups.push((k, accs));
+                            groups.len() - 1
+                        }
+                    };
+                    for (acc, op) in groups[pos].1.iter_mut().zip(&agg_ops) {
+                        acc.step(op, d, &params)?;
+                    }
+                }
+                let mut next_docs = Vec::with_capacity(groups.len());
+                for (gk, accs) in groups {
+                    let mut acc_iter = accs.into_iter();
+                    let mut obj = serde_json::Map::with_capacity(slots.len());
+                    for (idx, slot) in slots.iter().enumerate() {
+                        let val = match slot {
+                            DocGroupSlot::Key(ki) => gk[*ki].clone(),
+                            DocGroupSlot::Agg(_) => {
+                                acc_iter.next().expect("matching DocAcc").finish()
+                            }
+                        };
+                        obj.insert(format!("__g{generation}_{idx}"), val);
+                    }
+                    next_docs.push(Value::Object(obj));
+                }
+                cur = next_docs;
+            }
             DocStage::Project(es) => {
                 let mut rows = Vec::with_capacity(cur.len());
-                for d in cur {
+                for d in &cur {
                     let mut row = Vec::with_capacity(es.len());
                     for e in es {
                         row.push(eval(e, d, &params)?);
@@ -538,11 +844,22 @@ pub fn run_pipeline(art: &JsonDocArtifact, docs: &[Value], params: &[Scalar]) ->
                 }
                 return Ok(DocOutput::Rows(rows));
             }
+            DocStage::Aggregate(ops) => {
+                let mut accs: Vec<DocAcc> = ops.iter().map(DocAcc::new).collect();
+                for d in &cur {
+                    for (acc, op) in accs.iter_mut().zip(ops) {
+                        acc.step(op, d, &params)?;
+                    }
+                }
+                return Ok(DocOutput::Aggregate(
+                    accs.into_iter().map(DocAcc::finish).collect(),
+                ));
+            }
             DocStage::Count => return Ok(DocOutput::Count(cur.len())),
             DocStage::Exists => return Ok(DocOutput::Exists(!cur.is_empty())),
         }
     }
-    Ok(DocOutput::Docs(cur.into_iter().cloned().collect()))
+    Ok(DocOutput::Docs(cur))
 }
 
 // ============================================================================
@@ -637,6 +954,34 @@ impl<T: DocEntity> JsonDocStore<T> {
             _ => Err(StorageError::engine("expected an exists pipeline")),
         }
     }
+    pub fn exec_projected(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        match run_pipeline(art, &self.docs, params)? {
+            DocOutput::Rows(rows) => rows
+                .into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .zip(&art.outputs)
+                        .map(|(v, ty)| decode(*ty, v))
+                        .collect()
+                })
+                .collect(),
+            DocOutput::Docs(docs) => docs
+                .iter()
+                .map(|d| Ok(from_document::<T>(d)?.leaf_scalars()))
+                .collect(),
+            _ => Err(StorageError::engine("expected a row-returning pipeline")),
+        }
+    }
+    pub fn exec_aggregate(&self, art: &JsonDocArtifact, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+        match run_pipeline(art, &self.docs, params)? {
+            DocOutput::Aggregate(vals) => vals
+                .into_iter()
+                .zip(&art.outputs)
+                .map(|(v, ty)| decode(*ty, v))
+                .collect(),
+            _ => Err(StorageError::engine("expected an aggregate pipeline")),
+        }
+    }
 
     fn rows<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>, demand: TerminalDemand) -> Result<Vec<Out>, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, demand);
@@ -649,6 +994,11 @@ impl<T: DocEntity> JsonDocStore<T> {
     fn any(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
         let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists);
         self.exec_exists(&compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?.0, &params)
+    }
+    fn aggregated<Out: FromRow>(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>, ops: Vec<AggregateOp>) -> Result<Out, StorageError> {
+        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Aggregate(ops));
+        let scalars = self.exec_aggregate(&compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?.0, &params)?;
+        Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
     }
 }
 
@@ -743,8 +1093,19 @@ impl<T: DocEntity> Terminals for &JsonDocStore<T> {
     }
 }
 
+impl<T: DocEntity> AggregateSource for &JsonDocStore<T> {
+    type AggregateResult<Out: FromRow> = Result<Out, StorageError>;
+    fn run_aggregate<Out: FromRow>(
+        self,
+        plan: LogicalPlan<T>,
+        ops: Vec<AggregateOp>,
+    ) -> Self::AggregateResult<Out> {
+        self.aggregated(None, &plan, ops)
+    }
+}
+
 macro_rules! async_terminals {
-    ($($handle:ident),+) => {$(
+    ($($handle:ident => |$this:ident| $scope:expr),+) => {$(
         impl<T: DocEntity> Terminals for &$handle<T> {
             type Count = Ready<Result<usize, StorageError>>;
             type Exists = Ready<Result<bool, StorageError>>;
@@ -755,6 +1116,20 @@ macro_rules! async_terminals {
                 ready(Executor::exists(&self, &plan))
             }
         }
+        impl<T: DocEntity> AggregateSource for &$handle<T> {
+            type AggregateResult<Out: FromRow> = Ready<Result<Out, StorageError>>;
+            fn run_aggregate<Out: FromRow>(
+                self,
+                plan: LogicalPlan<T>,
+                ops: Vec<AggregateOp>,
+            ) -> Self::AggregateResult<Out> {
+                let $this = self;
+                ready($this.store.aggregated($scope, &plan, ops))
+            }
+        }
     )+};
 }
-async_terminals!(AsyncJsonDocDb, ScopedJsonDocDb);
+async_terminals!(
+    AsyncJsonDocDb => |_db| None,
+    ScopedJsonDocDb => |db| Some(&db.mandatory_scope)
+);

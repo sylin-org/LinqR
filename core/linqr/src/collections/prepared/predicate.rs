@@ -21,11 +21,19 @@ impl<T> Clone for Field<T> {
 /// This also serves scalar and tuple rows, including aliases of the built-in integer types.
 #[doc(hidden)]
 pub fn scalar_field<T: Queryable, C: ColumnType, const ID: u16>() -> Option<Field<T>> {
+    scalar_field_by_col::<T, ID>(C::COL, C::NULLABLE)
+}
+
+#[doc(hidden)]
+pub fn scalar_field_by_col<T: Queryable, const ID: u16>(
+    col: crate::entity::ColType,
+    nullable: bool,
+) -> Option<Field<T>> {
     use crate::entity::ColType;
-    if C::NULLABLE {
+    if nullable {
         return None;
     }
-    match C::COL {
+    match col {
         ColType::Bool => Some(Field::Flag(|rows| {
             field_mask::<T, ID>(rows, Comparison::Flag)
         })),

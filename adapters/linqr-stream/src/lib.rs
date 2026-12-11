@@ -26,11 +26,13 @@
 use futures_core::Stream;
 use linqr::cardinality::{Cardinality, CardinalitySource};
 use linqr::collections::MemItem;
-use linqr::group::{SumSource, SumTotal, SummarySource};
-use linqr::ir::{eval_expr, ExprId, Filter, LogicalPlan, Scalar};
+use linqr::group::AggregateSource;
+use linqr::ir::{
+    eval_expr, AggregateAcc, AggregateOp, Filter, LogicalPlan, LogicalStage, Scalar,
+};
 use linqr::paging::{AsyncPager, AsyncRows, OpenRows, PagingSource};
 use linqr::query::{AsyncExecutor, Fetch, IntoFilter, Terminals, TryMapFuture};
-use linqr::scoped::{prepend_scope_logical, prepend_scope_logical_expr, prepend_scope_plan};
+use linqr::scoped::{prepend_scope_logical, prepend_scope_logical_ops, prepend_scope_plan};
 use linqr::streaming::{eval_projected_scalars, StreamingSelection, StreamingStages};
 use linqr::watch::{Progress, RunFacts, RunObserver, WatchSource, Watcher};
 use linqr::{EvalError, FromRow, LinqSource, Plan, Queryable};
@@ -128,10 +130,22 @@ where
 }
 
 /// A feed could not execute its plan.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedError {
     UnsupportedSort,
+    UnsupportedGroup,
     Evaluation(EvalError),
+}
+
+fn unsupported_barrier<T: Queryable>(plan: &LogicalPlan<T>) -> FeedError {
+    for stage in plan.stages() {
+        match stage {
+            LogicalStage::Group(_) => return FeedError::UnsupportedGroup,
+            LogicalStage::Sort(_) => return FeedError::UnsupportedSort,
+            _ => {}
+        }
+    }
+    FeedError::UnsupportedSort
 }
 
 impl From<EvalError> for FeedError {
@@ -144,6 +158,7 @@ impl fmt::Display for FeedError {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedSort => fmt.write_str("live feeds do not support sorting"),
+            Self::UnsupportedGroup => fmt.write_str("live feeds do not support unbounded group_by"),
             Self::Evaluation(error) => error.fmt(fmt),
         }
     }
@@ -152,7 +167,7 @@ impl fmt::Display for FeedError {
 impl std::error::Error for FeedError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::UnsupportedSort => None,
+            Self::UnsupportedSort | Self::UnsupportedGroup => None,
             Self::Evaluation(error) => Some(error),
         }
     }
@@ -164,7 +179,7 @@ where
     S::Item: Queryable,
 {
     stream: Option<Pin<Box<S>>>,
-    selection: Option<StreamingSelection<S::Item, Out, M>>,
+    selection: Result<StreamingSelection<S::Item, Out, M>, FeedError>,
     watcher: Option<Watcher<'a, Out>>,
     observer: Option<RunObserver<'a, Out>>,
 }
@@ -174,9 +189,10 @@ where
     S::Item: Queryable,
 {
     fn start<'a>(stream: S, plan: Plan<S::Item, Out, M>, watcher: Watcher<'a, Out>) -> FeedRun<'a, S, Out, M> {
+        let barrier = unsupported_barrier(&plan);
         FeedRun {
             stream: Some(Box::pin(stream)),
-            selection: StreamingSelection::new(plan),
+            selection: StreamingSelection::new(plan).ok_or(barrier),
             watcher: Some(watcher),
             observer: None,
         }
@@ -204,9 +220,13 @@ where
             .stream
             .as_mut()
             .expect("feed was polled after completion");
-        let Some(selection) = &mut this.selection else {
-            this.watcher = None;
-            return this.resolve(Some(FeedError::UnsupportedSort));
+        let selection = match &mut this.selection {
+            Ok(selection) => selection,
+            Err(err) => {
+                let err = err.clone();
+                this.watcher = None;
+                return this.resolve(Some(err));
+            }
         };
         let observer = this.observer.get_or_insert_with(|| {
             this.watcher
@@ -246,7 +266,7 @@ where
     S::Item: Queryable,
 {
     stream: Option<Pin<Box<S>>>,
-    stages: Option<StreamingStages<S::Item>>,
+    stages: Result<StreamingStages<S::Item>, FeedError>,
     question: Cardinality,
     selected: usize,
 }
@@ -256,11 +276,15 @@ where
     S::Item: Queryable,
 {
     fn start(stream: S, plan: LogicalPlan<S::Item>, question: Cardinality) -> Self {
+        let barrier = unsupported_barrier(&plan);
+        let stages = if question.bound() == 0 {
+            Err(barrier)
+        } else {
+            StreamingStages::new(plan).ok_or(barrier)
+        };
         Self {
             stream: Some(Box::pin(stream)),
-            stages: (question.bound() != 0)
-                .then(|| StreamingStages::new(plan))
-                .flatten(),
+            stages,
             question,
             selected: 0,
         }
@@ -274,8 +298,9 @@ where
         if let Some(answer) = self.question.decisive(self.selected) {
             return Poll::Ready(Ok(answer));
         }
-        let Some(stages) = self.stages.as_mut() else {
-            return Poll::Ready(Err(FeedError::UnsupportedSort));
+        let stages = match self.stages.as_mut() {
+            Ok(stages) => stages,
+            Err(err) => return Poll::Ready(Err(err.clone())),
         };
         for _ in 0..ROWS_PER_POLL {
             if stages.is_done() {
@@ -327,7 +352,7 @@ where
     S::Item: Queryable,
 {
     stream: Option<Pin<Box<S>>>,
-    stages: Option<StreamingStages<S::Item>>,
+    stages: Result<StreamingStages<S::Item>, FeedError>,
     count: usize,
 }
 
@@ -336,9 +361,10 @@ where
     S::Item: Queryable,
 {
     fn start(stream: S, plan: LogicalPlan<S::Item>) -> Self {
+        let barrier = unsupported_barrier(&plan);
         Self {
             stream: Some(Box::pin(stream)),
-            stages: StreamingStages::new(plan),
+            stages: StreamingStages::new(plan).ok_or(barrier),
             count: 0,
         }
     }
@@ -356,9 +382,13 @@ where
             .stream
             .as_mut()
             .expect("feed was polled after completion");
-        let Some(stages) = this.stages.as_mut() else {
-            this.stream = None;
-            return Poll::Ready(Err(FeedError::UnsupportedSort));
+        let stages = match this.stages.as_mut() {
+            Ok(stages) => stages,
+            Err(err) => {
+                let err = err.clone();
+                this.stream = None;
+                return Poll::Ready(Err(err));
+            }
         };
         for _ in 0..ROWS_PER_POLL {
             if stages.is_done() {
@@ -403,7 +433,7 @@ where
 {
     stream: Option<Pin<Box<S>>>,
     plan: LogicalPlan<S::Item>,
-    stages: Option<StreamingStages<S::Item>>,
+    stages: Result<StreamingStages<S::Item>, FeedError>,
     rows: Option<CollectedRows<S::Item>>,
 }
 
@@ -417,7 +447,8 @@ where
         } else {
             CollectedRows::Projected(Vec::new())
         };
-        let stages = StreamingStages::new(plan.clone());
+        let barrier = unsupported_barrier(&plan);
+        let stages = StreamingStages::new(plan.clone()).ok_or(barrier);
         Self {
             stream: Some(Box::pin(stream)),
             plan,
@@ -449,9 +480,13 @@ where
             .stream
             .as_mut()
             .expect("feed was polled after completion");
-        let Some(stages) = this.inner.stages.as_mut() else {
-            this.inner.stream = None;
-            return Poll::Ready(Err(FeedError::UnsupportedSort));
+        let stages = match this.inner.stages.as_mut() {
+            Ok(stages) => stages,
+            Err(err) => {
+                let err = err.clone();
+                this.inner.stream = None;
+                return Poll::Ready(Err(err));
+            }
         };
         for _ in 0..ROWS_PER_POLL {
             if stages.is_done() {
@@ -512,23 +547,24 @@ fn decode_collected_feed<T: Queryable, Out: FromRow>(
     }
 }
 
-struct FeedFoldSum<S: Stream, V: SumTotal>
+/// Single-pass $O(1)$-memory aggregate fold future over a live [`Feed`] or [`ScopedFeed`].
+pub struct FeedAggregate<S: Stream, Out>
 where
     S::Item: Queryable,
 {
     stream: Option<Pin<Box<S>>>,
     plan: LogicalPlan<S::Item>,
-    stages: Option<StreamingStages<S::Item>>,
-    expr: ExprId,
-    count: u64,
-    sum: V,
+    stages: Result<StreamingStages<S::Item>, FeedError>,
+    ops: Vec<AggregateOp>,
+    accs: Vec<AggregateAcc>,
+    _out: std::marker::PhantomData<fn() -> Out>,
 }
 
-impl<S: Stream, V: SumTotal> Future for FeedFoldSum<S, V>
+impl<S: Stream, Out: FromRow> Future for FeedAggregate<S, Out>
 where
     S::Item: Queryable,
 {
-    type Output = Result<(u64, V), FeedError>;
+    type Output = Result<Out, FeedError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = unsafe { self.get_unchecked_mut() };
@@ -536,32 +572,49 @@ where
             .stream
             .as_mut()
             .expect("feed was polled after completion");
-        let Some(stages) = this.stages.as_mut() else {
-            this.stream = None;
-            return Poll::Ready(Err(FeedError::UnsupportedSort));
+        let stages = match this.stages.as_mut() {
+            Ok(stages) => stages,
+            Err(err) => {
+                let err = err.clone();
+                this.stream = None;
+                return Poll::Ready(Err(err));
+            }
+        };
+        let finish = |accs: &mut Vec<AggregateAcc>| -> Result<Out, FeedError> {
+            let scalars: Vec<Scalar> = std::mem::take(accs)
+                .into_iter()
+                .map(AggregateAcc::finish)
+                .collect();
+            Out::try_from_row(&mut scalars.into_iter())
+                .map_err(|_| FeedError::Evaluation(EvalError::NonFiniteFloat))
         };
         let arena = this.plan.arena();
         for _ in 0..ROWS_PER_POLL {
             if stages.is_done() {
                 this.stream = None;
-                return Poll::Ready(Ok((this.count, this.sum)));
+                return Poll::Ready(finish(&mut this.accs));
             }
             let row = match stream.as_mut().poll_next(cx) {
                 Poll::Ready(Some(row)) => row,
                 Poll::Ready(None) => {
                     this.stream = None;
-                    return Poll::Ready(Ok((this.count, this.sum)));
+                    return Poll::Ready(finish(&mut this.accs));
                 }
                 Poll::Pending => return Poll::Pending,
             };
             match stages.accept(&row) {
                 Ok(true) => {
-                    this.count += 1;
-                    let value = eval_expr(&arena.nodes, &arena.params, this.expr, &row)?;
-                    this.sum = this
-                        .sum
-                        .add(&value)
-                        .ok_or(FeedError::Evaluation(EvalError::ArithmeticOverflow))?;
+                    for (acc, &op) in this.accs.iter_mut().zip(&this.ops) {
+                        let res = match op.expr() {
+                            None => acc.step_scalar(Scalar::Null),
+                            Some(expr) => eval_expr(&arena.nodes, &arena.params, expr, &row)
+                                .and_then(|val| acc.step_scalar(val)),
+                        };
+                        if let Err(err) = res {
+                            this.stream = None;
+                            return Poll::Ready(Err(FeedError::Evaluation(err)));
+                        }
+                    }
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -572,7 +625,7 @@ where
         }
         if stages.is_done() {
             this.stream = None;
-            return Poll::Ready(Ok((this.count, this.sum)));
+            return Poll::Ready(finish(&mut this.accs));
         }
         cx.waker().wake_by_ref();
         Poll::Pending
@@ -648,7 +701,8 @@ where
     M: Send + 'a,
 {
     AsyncPager::new(Box::pin(async move {
-        let selection = StreamingSelection::new(plan).ok_or(FeedError::UnsupportedSort)?;
+        let barrier = unsupported_barrier(&plan);
+        let selection = StreamingSelection::new(plan).ok_or(barrier)?;
         Ok((
             RunFacts::stream(),
             FeedRows {
@@ -660,7 +714,7 @@ where
 }
 
 macro_rules! impl_feed_sources {
-    ($ty:ident, |$this:ident, $plan:ident| $logical:expr, $typed_plan:expr, |$sthis:ident, $splan:ident, $sexpr:ident| $sum_logical:expr) => {
+    ($ty:ident, |$this:ident, $plan:ident| $logical:expr, $typed_plan:expr, |$sthis:ident, $splan:ident, $sops:ident| $agg_logical:expr) => {
         impl<S: Stream, Out: FromRow, M> WatchSource<Out, M> for $ty<S>
         where
             S::Item: Queryable,
@@ -775,96 +829,39 @@ macro_rules! impl_feed_sources {
             }
         }
 
-        impl<S: Stream> SumSource for $ty<S>
+        impl<S: Stream> AggregateSource for $ty<S>
         where
             S::Item: Queryable,
         {
-            type SumResult<V: SumTotal> = FeedSum<S, V>;
+            type AggregateResult<Out: FromRow> = FeedAggregate<S, Out>;
 
-            fn run_sum<V: SumTotal>(
+            fn run_aggregate<Out: FromRow>(
                 self,
                 $splan: LogicalPlan<S::Item>,
-                $sexpr: ExprId,
-            ) -> Self::SumResult<V> {
+                $sops: Vec<AggregateOp>,
+            ) -> Self::AggregateResult<Out> {
                 let $sthis = self;
-                let (effective, expr) = $sum_logical;
-                let stages = StreamingStages::new(effective.clone());
-                FeedSum(FeedFoldSum {
+                let (effective, ops) = $agg_logical;
+                let barrier = unsupported_barrier(&effective);
+                let stages = StreamingStages::new(effective.clone()).ok_or(barrier);
+                let accs = ops.iter().copied().map(AggregateAcc::from_op).collect();
+                FeedAggregate {
                     stream: Some(Box::pin($sthis.stream)),
                     plan: effective,
                     stages,
-                    expr,
-                    count: 0,
-                    sum: V::ZERO,
-                })
-            }
-        }
-
-        impl<S: Stream> SummarySource for $ty<S>
-        where
-            S::Item: Queryable,
-        {
-            type SummaryResult<V: SumTotal> = FeedSummary<S, V>;
-
-            fn run_summary<V: SumTotal>(
-                self,
-                $splan: LogicalPlan<S::Item>,
-                $sexpr: ExprId,
-            ) -> Self::SummaryResult<V> {
-                let $sthis = self;
-                let (effective, expr) = $sum_logical;
-                let stages = StreamingStages::new(effective.clone());
-                FeedSummary(FeedFoldSum {
-                    stream: Some(Box::pin($sthis.stream)),
-                    plan: effective,
-                    stages,
-                    expr,
-                    count: 0,
-                    sum: V::ZERO,
-                })
+                    ops,
+                    accs,
+                    _out: std::marker::PhantomData,
+                }
             }
         }
     };
 }
 
-/// Future resolving to the checked sum over a live [`Feed`].
-pub struct FeedSum<S: Stream, V: SumTotal>(FeedFoldSum<S, V>)
-where
-    S::Item: Queryable;
-
-impl<S: Stream, V: SumTotal> Future for FeedSum<S, V>
-where
-    S::Item: Queryable,
-{
-    type Output = Result<V, FeedError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
-        inner.poll(cx).map(|res| res.map(|(_, sum)| sum))
-    }
-}
-
-/// Future resolving to `(count, checked_sum)` over a live [`Feed`].
-pub struct FeedSummary<S: Stream, V: SumTotal>(FeedFoldSum<S, V>)
-where
-    S::Item: Queryable;
-
-impl<S: Stream, V: SumTotal> Future for FeedSummary<S, V>
-where
-    S::Item: Queryable,
-{
-    type Output = Result<(u64, V), FeedError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
-        inner.poll(cx)
-    }
-}
-
-impl_feed_sources!(Feed, |this, plan| plan, plan, |this, plan, expr| (plan, expr));
+impl_feed_sources!(Feed, |this, plan| plan, plan, |this, plan, ops| (plan, ops));
 impl_feed_sources!(
     ScopedFeed,
     |this, plan| prepend_scope_logical(&this.mandatory_scope, &plan),
     prepend_scope_plan(&this.mandatory_scope, &plan),
-    |this, plan, expr| prepend_scope_logical_expr(&this.mandatory_scope, &plan, expr)
+    |this, plan, ops| prepend_scope_logical_ops(&this.mandatory_scope, &plan, &ops)
 );

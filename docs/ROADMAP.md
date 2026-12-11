@@ -434,6 +434,26 @@ Medians of seven timed release batches on Windows (standalone `mongod` 9.0.2 for
 | `epic_02 -- --portable-summary` | 10,000 nullable tickets (`Vec` / `AsyncSqliteDb` / `AsyncMongoCollection`) | `8.36 µs` / `802.11 µs` / `15.12 ms` (handwritten: `2.61 µs` / `783.53 µs` / `14.85 ms`) |
 | `open_tickets -- --mongo` | 100,000 tickets on live `mongod` 9.0.2 (checked LinqR sum / same pipeline via driver / native `$sum`) | `143.87 ms` / `131.59 ms` / `31.12 ms` |
 
+## Epic 06 — Unified Aggregates and Server-Side Group Pushdown (Completed)
+
+**Design decision:** [ADR 0026](adr/0026-unified-aggregates-and-group-pushdown.md).
+
+Ablated the split `SumSource` / `SummarySource` traits into a single `AggregateSource` contract and
+promoted `group_by(..).select(..)` into `LogicalPlan` (`LogicalStage::Group(GroupSpec)`,
+`ExprNode::GroupSlot`) and `PhysicalTemplate` (`GroupSegment`) so whole-query
+aggregates (`sum`, `min`, `max`, `avg`, multi-measure `summarize`) and grouped pipelines push down
+server-side across `Vec`, slices, `Feed`, SQLite (`linqr-sqlite` and `linqr-sqlx` SQLite/Postgres),
+`linqr-jsondoc`, and MongoDB.
+
+| ID | Area | Deliverable | Acceptance evidence |
+| --- | --- | --- | --- |
+| A1 (Done) | Core IR & `AggregateSource` (`core/`, `guard/`) | Added `AggregateOp`, `GroupSlot`, `GroupSpec`, `ExprNode::GroupSlot`, `LogicalStage::Group`, recursive tuple `FlatProxy`/`FlatRow`, `#[derive(Projection)]` group/summary shapes, unified `AggregateSource`, and `PortableKind` / `RowsKind` `group_by` dispatch on `LinqSource` and `Plan<T>`. | Detached grouped `Plan<T, Out, Projected>` supports post-group `.query`, `.order_by`, `.skip`, `.take`, `.select`, `.then` (shifted generations), `describe`, and `linqr-guard`; `g.rows()` remains compile-time restricted to `MemSource`; `Vec` single-field `sum` retains its `SumRead` register fast path. |
+| A2 (Done) | Storage lowering & conformance (`storage/`) | Replaced `TerminalDemand::Sum` / `Summary` with `TerminalDemand::Aggregate(Vec<AggregateOp>)`, lowered `GroupSegment` + post-group `QueryBlock`s (`UniqueDomain::Group`), added `eval_fused_projected` / `eval_fused_aggregate`, and expanded `linqr-conformance` to 29 capabilities (`WholeQueryExtremesAndAvg`, `GroupByAggregate`) + 7 sabotage mutants (`HavingDroppingDriver`). | `eval_unfused_*` and `eval_fused_*` agree across grouped multi-block pipelines; all 7 sabotage mutants fail certification when capabilities are claimed. |
+| A3 (Done) | Streaming & document adapters (`linqr-stream`, `linqr-jsondoc`) | Implemented single-pass $O(1)$-memory `AggregateSource` on `Feed` / `ScopedFeed` and zero-poll `FeedError::UnsupportedGroup` refusal on `group_by`; implemented `DocStage::Group` and `DocStage::Aggregate` in `linqr-jsondoc`. | `Feed` streams multi-measure summaries and rejects `group_by` with 0 upstream polls; `linqr-jsondoc` certifies all 29/29 capabilities + 7 mutants. |
+| A4 (Done) | Relational, SQLite & SQLx (`linqr-relational`, `linqr-sqlite`, `linqr-sqlx`) | Compiled `TerminalDemand::Aggregate` and `GroupSegment`s (including `NULL` keys, computed `__gk*` pre-projection, declaration-order `CASE` enum `MIN`/`MAX`, `_linqr_sum_u64`, `_linqr_avg`, and post-group `WHERE`/`ORDER BY`/`LIMIT`) across `SqliteChecked`, `SqliteHeadless`, and `Postgres`. | `AsyncSqliteDb`, `ScopedSqliteDb`, and `linqr-sqlx` execute server-side `GROUP BY` and aggregates; `linqr-sqlite` certifies all 29/29 conformance capabilities + 7 mutants. |
+| A5 (Done) | MongoDB server pushdown (`linqr-mongodb`) | Compiled `TerminalDemand::Aggregate` and `GroupSegment`s (`$setWindowFields` with `partitionBy: "$__gk"` checked integer prefix sums, ordered `$push` + `$reduce` for float/fallible sums and overflow-safe `Avg`, declaration-order enum `Min`/`Max`, `Bytes` refusal, and post-group pipeline stages) on sync and async MongoDB handles. | Single server `aggregate` command executes grouped and whole-query aggregates on live `mongod` 9.0.2; 27/29 capabilities (all except `BytesOrder` and `SubMillisecondTimestamps`) + 7 mutants pass. |
+| A6 (Done) | Cross-surface verification (`integration/`, `docs/`) | Exercised `Vec`, `&[T]` slices, `Feed`, `AsyncSqliteDb`, and live `MongoCollection` / `AsyncMongoCollection` in `integration/tests/epic06_surfaces.rs` and `integration/tests/algebra.rs`; synchronized workspace documentation. | All five surfaces agree on empty, nullable, enum-ordered, overflow, Welford `avg`, and post-group watched/paged cases; 20,000-case property suite and zero-warning workspace build pass. |
+
 ## Adapters
 
 - ** PostgreSQL** (`tokio-postgres` / live `sqlx::Postgres` execution), including `pgvector`
@@ -468,7 +488,7 @@ Adapters:
   stored under two names needs a mapping given when a store is opened.
 - **Headless SQLite arithmetic.** Managed `SqliteStore` / `AsyncSqliteDb` / `ScopedSqliteDb`
   connections register deterministic checked `i64` arithmetic (`+`, `-`, `*`, `/`) and checked
-  `sum` functions, certified across all 27 conformance capabilities. Headless `compile_sqlite`
+  aggregate functions, certified across all 29 conformance capabilities. Headless `compile_sqlite`
   and `linqr-sqlx` target caller-owned connections without custom functions and emit native SQL
   operators (`compile_sqlite_where` and `compile_postgres_where` refuse fallible `WHERE`
   predicates).

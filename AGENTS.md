@@ -17,7 +17,7 @@ source can use core directly. The core is what the project is measured by.
   column name, no engine term. Its tests depend on nothing outside `core/`.
   Guards: `cargo tree -p linqr`, `core/linqr/tests/ui/storage_name_on_entity.rs`.
 - **Execution contracts carry logical intent.** `Executor` handles single-source rows,
-  count and existence. `SumSource` handles single-source sums. `JoinSource` and
+  count and existence. `AggregateSource` handles single-source aggregates and summaries. `JoinSource` and
   `JoinBackend` carry deferred inputs and joined sums. `WatchSource` opens a run with the facts
   the source can observe and dispatches its rows. Sources choose their error types.
   Engine names, binding rules and translation belong to adapters.

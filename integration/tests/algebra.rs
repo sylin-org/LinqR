@@ -238,12 +238,18 @@ proptest! {
         prop_assert_eq!(dataset.query(q!(|p| p.available && p.price < threshold)).skip(1).take(5)
             .summarize(|g| (g.count(), g.sum(q!(|p| p.discount)))), Ok(expected_summary));
         let selection = bound.clone().select(|p| p.discount);
-        let demand = TerminalDemand::Summary { expr: selection.projections()[0], total: ValueKind::I64 };
+        let demand = TerminalDemand::Aggregate(vec![
+            AggregateOp::Count,
+            AggregateOp::Sum { expr: selection.projections()[0], total: ValueKind::I64 },
+        ]);
         let (template, params) = lower_to_physical(None, &selection, demand);
-        prop_assert_eq!(eval_fused_summary(&template, &params, &dataset).unwrap(), (expected_summary.0, Scalar::I64(expected_summary.1)));
+        let expected_agg = vec![Scalar::U64(expected_summary.0), Scalar::I64(expected_summary.1)];
+        prop_assert_eq!(eval_fused_aggregate(&template, &params, &dataset).unwrap(), expected_agg.clone());
         let sqlite = SqliteStore::open_in_memory(&dataset).unwrap();
         let artifact = linqr_sqlite::SqliteCompiler::compile(&template).unwrap();
-        prop_assert_eq!(sqlite.exec_artifact_summary(&artifact, &params).unwrap(), expected_summary);
+        prop_assert_eq!(sqlite.exec_artifact_aggregate(&artifact, &params).unwrap(), expected_agg.clone());
+        let doc_agg = JsonDocStore::new(&dataset).unwrap();
+        prop_assert_eq!(doc_agg.exec_aggregate(&JsonDocCompiler::compile(&template).unwrap(), &params).unwrap(), expected_agg);
         // One detached projection, two independently opened executions and their own startup facts.
         let projected = bound.select(|p| p.id);
         let expected_ids: Vec<_> = dataset.iter().filter(|p| p.available && p.price < threshold)
@@ -627,20 +633,35 @@ proptest! {
         let (tpl_sum, p_sum) = lower_to_physical(
             None,
             &points_sel,
-            TerminalDemand::Sum { expr: points_sel.projections()[0], total: ValueKind::I64 },
+            TerminalDemand::Aggregate(vec![AggregateOp::Sum {
+                expr: points_sel.projections()[0],
+                total: ValueKind::I64,
+            }]),
         );
         let (tpl_sum_q, p_sum_q) = lower_to_physical(
             None,
             &points_sel_q,
-            TerminalDemand::Sum { expr: points_sel_q.projections()[0], total: ValueKind::I64 },
+            TerminalDemand::Aggregate(vec![AggregateOp::Sum {
+                expr: points_sel_q.projections()[0],
+                total: ValueKind::I64,
+            }]),
+        );
+        let expected_sum_row = vec![Scalar::I64(expected_sum)];
+        prop_assert_eq!(
+            store.exec_artifact_aggregate(&SqliteCompiler::compile(&tpl_sum).unwrap(), &p_sum).unwrap(),
+            expected_sum_row.clone(),
         );
         prop_assert_eq!(
-            store.exec_artifact_sum(&SqliteCompiler::compile(&tpl_sum).unwrap(), &p_sum).unwrap(),
-            Scalar::I64(expected_sum),
+            store.exec_artifact_aggregate(&SqliteCompiler::compile(&tpl_sum_q).unwrap(), &p_sum_q).unwrap(),
+            expected_sum_row.clone(),
         );
         prop_assert_eq!(
-            store.exec_artifact_sum(&SqliteCompiler::compile(&tpl_sum_q).unwrap(), &p_sum_q).unwrap(),
-            Scalar::I64(expected_sum),
+            docs.exec_aggregate(&JsonDocCompiler::compile(&tpl_sum).unwrap(), &p_sum).unwrap(),
+            expected_sum_row.clone(),
+        );
+        prop_assert_eq!(
+            docs.exec_aggregate(&JsonDocCompiler::compile(&tpl_sum_q).unwrap(), &p_sum_q).unwrap(),
+            expected_sum_row,
         );
 
         // 5. a live MongoDB server, when one is reachable: closure plan and q! plan
@@ -725,5 +746,222 @@ proptest! {
         expected_ids.sort();
         expected_ids.truncate(right_limit);
         prop_assert_eq!(paged, expected_ids);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(150))]
+
+    #[test]
+    fn proptest_grouped_and_aggregate_oracle_equivalence(
+        dataset in prop::collection::vec(0u8..1, 0..=14).prop_flat_map(|slots| {
+            (0..slots.len()).map(|i| arb_work_item((i + 1) as u64)).collect::<Vec<_>>()
+        }),
+        min_points in -25i64..=35,
+        min_group_count in 0u64..=3,
+        window_skip in 0usize..=2,
+        window_take in 0usize..=4,
+    ) {
+        let slice: &[WorkItem] = &dataset;
+        let filtered: Vec<&WorkItem> = dataset.iter().filter(|w| w.points >= min_points).collect();
+        let expected_cnt = filtered.len() as u64;
+        let expected_sum: i64 = filtered.iter().map(|w| w.points).sum();
+        let expected_min_pts: Option<i64> = filtered.iter().map(|w| w.points).min();
+        let expected_max_pts: Option<i64> = filtered.iter().map(|w| w.points).max();
+        let expected_min_pri: Option<Priority> = filtered.iter().map(|w| w.meta.priority).min();
+        let expected_max_pri: Option<Priority> = filtered.iter().map(|w| w.meta.priority).max();
+        let expected_avg: Option<f64> = if filtered.is_empty() {
+            None
+        } else {
+            Some(expected_sum as f64 / filtered.len() as f64)
+        };
+        let expected_summary = (
+            expected_cnt,
+            expected_sum,
+            expected_min_pts,
+            expected_max_pts,
+            expected_min_pri,
+            expected_max_pri,
+        );
+
+        let base = WorkItem::plan().query(move |w| w.points >= min_points);
+        let base_q = WorkItem::plan().query(q!(|w| w.points >= min_points));
+
+        // Whole-query `min`, `max`, `avg`, and 6-measure `summarize` across Vec, slice, Feed, SQLite, and JsonDoc.
+        prop_assert_eq!(dataset.apply(&base).min(|w| w.meta.priority).unwrap(), expected_min_pri);
+        prop_assert_eq!(slice.apply(&base_q).max(q!(|w| w.meta.priority)).unwrap(), expected_max_pri);
+        prop_assert_eq!(
+            dataset.apply(&base).summarize(|g| (
+                g.count(),
+                g.sum(|w| w.points),
+                g.min(|w| w.points),
+                g.max(|w| w.points),
+                g.min(|w| w.meta.priority),
+                g.max(|w| w.meta.priority),
+            )).unwrap(),
+            expected_summary,
+        );
+        prop_assert_eq!(
+            slice.apply(&base_q).summarize(|g| (
+                g.count(),
+                g.sum(q!(|w| w.points)),
+                g.min(q!(|w| w.points)),
+                g.max(q!(|w| w.points)),
+                g.min(q!(|w| w.meta.priority)),
+                g.max(q!(|w| w.meta.priority)),
+            )).unwrap(),
+            expected_summary,
+        );
+
+        static AGG_RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        let rt = AGG_RT.get_or_init(|| tokio::runtime::Builder::new_current_thread().build().unwrap());
+
+        let feed_summary = rt.block_on(
+            linqr_stream::Feed::new(futures_util::stream::iter(dataset.clone()))
+                .apply(&base)
+                .summarize(|g| (
+                    g.count(),
+                    g.sum(|w| w.points),
+                    g.min(|w| w.points),
+                    g.max(|w| w.points),
+                    g.min(|w| w.meta.priority),
+                    g.max(|w| w.meta.priority),
+                ))
+        ).unwrap();
+        prop_assert_eq!(feed_summary, expected_summary);
+
+        let store = Arc::new(SqliteStore::open_in_memory(&dataset).unwrap());
+        let sqlite_db = AsyncSqliteDb::new(Arc::clone(&store));
+        let docs = JsonDocStore::new(&dataset).unwrap();
+
+        prop_assert_eq!(
+            rt.block_on(sqlite_db.apply(&base).summarize(|g| (
+                g.count(),
+                g.sum(|w| w.points),
+                g.min(|w| w.points),
+                g.max(|w| w.points),
+                g.min(|w| w.meta.priority),
+                g.max(|w| w.meta.priority),
+            ))).unwrap(),
+            expected_summary,
+        );
+        prop_assert_eq!(
+            docs.apply(&base_q).summarize(|g| (
+                g.count(),
+                g.sum(q!(|w| w.points)),
+                g.min(q!(|w| w.points)),
+                g.max(q!(|w| w.points)),
+                g.min(q!(|w| w.meta.priority)),
+                g.max(q!(|w| w.meta.priority)),
+            )).unwrap(),
+            expected_summary,
+        );
+
+        let sql_avg = rt.block_on(sqlite_db.apply(&base).avg(|w| w.points)).unwrap();
+        let doc_avg = docs.apply(&base).avg(|w| w.points).unwrap();
+        match (expected_avg, sql_avg, doc_avg) {
+            (None, None, None) => {}
+            (Some(e), Some(s), Some(d)) => {
+                prop_assert!((e - s).abs() <= 1e-11, "sqlite avg {s} != {e}");
+                prop_assert!((e - d).abs() <= 1e-11, "jsondoc avg {d} != {e}");
+            }
+            other => prop_assert!(false, "avg mismatch: {other:?}"),
+        }
+
+        // Grouped pipeline 1: composite `(done, priority)` key + HAVING + declaration-order sort + window.
+        let grouped = base
+            .clone()
+            .group_by(|w| (w.done, w.meta.priority))
+            .select(|g| (
+                g.key,
+                g.count(),
+                g.sum(|w| w.points),
+                g.min(|w| w.points),
+                g.max(|w| w.points),
+                g.max(|w| w.meta.updated_at),
+            ))
+            .query(move |r| r.1 >= min_group_count)
+            .order_by(|r| (r.0.0, r.0.1.desc()))
+            .skip(window_skip)
+            .take(window_take);
+
+        let grouped_q = base_q
+            .clone()
+            .group_by(q!(|w| (w.done, w.meta.priority)))
+            .select(|g| (
+                g.key,
+                g.count(),
+                g.sum(q!(|w| w.points)),
+                g.min(q!(|w| w.points)),
+                g.max(q!(|w| w.points)),
+                g.max(q!(|w| w.meta.updated_at)),
+            ))
+            .query(q!(|r| r.1 >= min_group_count))
+            .order_by(q!(|r| (r.0.0, r.0.1.desc())))
+            .skip(window_skip)
+            .take(window_take);
+
+        let expected_groups = dataset.apply(&grouped).to_vec();
+        prop_assert_eq!(slice.apply(&grouped_q).to_vec(), expected_groups.clone());
+        prop_assert_eq!(sqlite_db.apply(&grouped).to_vec().unwrap(), expected_groups.clone());
+        prop_assert_eq!(rt.block_on(async { sqlite_db.apply::<Vec<_>, _, _>(&grouped_q).await }).unwrap(), expected_groups.clone());
+        prop_assert_eq!(docs.apply(&grouped).to_vec().unwrap(), expected_groups.clone());
+        prop_assert_eq!(docs.apply(&grouped_q).to_vec().unwrap(), expected_groups.clone());
+
+        let (tpl_g, params_g) = lower_to_physical(
+            None,
+            &grouped,
+            TerminalDemand::Rows(ProjectionShape::Exprs(grouped.projections().to_vec())),
+        );
+        let fused_scalars = eval_fused_projected(&tpl_g, &params_g, &dataset).unwrap();
+        let sql_scalars = store.exec_artifact_projected(&SqliteCompiler::compile(&tpl_g).unwrap(), &params_g).unwrap();
+        let doc_scalars = docs.exec_projected(&JsonDocCompiler::compile(&tpl_g).unwrap(), &params_g).unwrap();
+        prop_assert_eq!(&fused_scalars, &sql_scalars);
+        prop_assert_eq!(&fused_scalars, &doc_scalars);
+
+        // Grouped pipeline 2: nullable `Option<String>` key (`meta.reviewer`) with null bucket ordered first.
+        let by_reviewer = base
+            .clone()
+            .group_by(|w| w.meta.reviewer)
+            .select(|g| (g.key, g.count(), g.sum(|w| w.points), g.min(|w| w.meta.priority), g.max(|w| w.meta.priority)))
+            .order_by(|r| r.0);
+        let by_reviewer_q = base_q
+            .clone()
+            .group_by(q!(|w| w.meta.reviewer))
+            .select(|g| (
+                g.key,
+                g.count(),
+                g.sum(q!(|w| w.points)),
+                g.min(q!(|w| w.meta.priority)),
+                g.max(q!(|w| w.meta.priority)),
+            ))
+            .order_by(q!(|r| r.0));
+        let expected_reviewers = dataset.apply(&by_reviewer).to_vec();
+        prop_assert_eq!(slice.apply(&by_reviewer_q).to_vec(), expected_reviewers.clone());
+        prop_assert_eq!(rt.block_on(async { sqlite_db.apply::<Vec<_>, _, _>(&by_reviewer).await }).unwrap(), expected_reviewers.clone());
+        prop_assert_eq!(docs.apply(&by_reviewer_q).to_vec().unwrap(), expected_reviewers.clone());
+
+        if let Some(db) = live::database() {
+            let mongo = live::Scratch::seeded(db, &dataset).unwrap();
+            prop_assert_eq!(
+                mongo.0.apply(&base).summarize(|g| (
+                    g.count(),
+                    g.sum(|w| w.points),
+                    g.min(|w| w.points),
+                    g.max(|w| w.points),
+                    g.min(|w| w.meta.priority),
+                    g.max(|w| w.meta.priority),
+                )).unwrap(),
+                expected_summary,
+            );
+            let mongo_avg = mongo.0.apply(&base).avg(|w| w.points).unwrap();
+            match (expected_avg, mongo_avg) {
+                (None, None) => {}
+                (Some(e), Some(m)) => prop_assert!((e - m).abs() <= 1e-11, "mongo avg {m} != {e}"),
+                other => prop_assert!(false, "mongo avg mismatch: {other:?}"),
+            }
+            prop_assert_eq!(mongo.0.apply(&grouped).to_vec().unwrap(), expected_groups);
+            prop_assert_eq!(mongo.0.apply(&by_reviewer_q).to_vec().unwrap(), expected_reviewers);
+        }
     }
 }
