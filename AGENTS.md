@@ -23,7 +23,10 @@ source can use core directly. The core is what the project is measured by.
   Engine names, binding rules and translation belong to adapters.
 - **The storage tier names no engine.** It holds what every adapter needs (lowering, the
   compile contract, the artifact cache, `StorageError` and its four kinds, the kit). What only
-  engines of one kind share goes in a crate for that kind (`linqr-relational`).
+  engines of one paradigm share goes in a topology ring crate for that paradigm (`linqr-relational`,
+  and sibling topology shapers such as `linqr-document` or `linqr-vector`), which collaborates with
+  `ArtifactCache`; database adapters consume `linqr-storage` and their topology ring crate rather
+  than lowering `core` plans or join trees directly.
 - **An adapter owns its engine.** Its stored forms, its decoding, its names, and its reasons for
   refusing are defined in the adapter, and reach the caller inside a `StorageError` as its source. Do not add an engine's limit to a shared enum, and do
   not teach `ColumnType::from_scalar` a stored form.
