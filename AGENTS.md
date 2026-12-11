@@ -72,9 +72,9 @@ source can use core directly. The core is what the project is measured by.
 - Stages apply in the order written. A filter after `take` or `skip` is not moved before it.
 - Enums order by declaration position, never by stored name.
 - `len()` is UTF-8 bytes; `chars().count()` is Unicode scalar values.
-- Integer arithmetic is checked in the reference evaluators, the document adapter and MongoDB
-  sum pipelines. SQLite arithmetic limits and ordinary MongoDB filter and projection arithmetic
-  have separate verification boundaries in the roadmap.
+- Integer arithmetic is checked in the reference evaluators, the document adapter, managed SQLite
+  stores, and MongoDB sum pipelines. Headless SQL emission and ordinary MongoDB filter and
+  projection arithmetic have separate verification boundaries in the roadmap.
 - A value an engine cannot represent is refused (`StorageError::Value`, with the adapter's own
   reason), never truncated or coerced.
 - Floats order by numeric value and `-0.0` equals `0.0`. NaN and the infinities are not column
@@ -87,6 +87,11 @@ source can use core directly. The core is what the project is measured by.
 
 ## Working rules
 
+- **Ablate technical debt aggressively while pre-1.0.** Do not preserve misaligned internal
+  traits, duplicate representations, stringified boundaries, or backwards-compatibility shims
+  across workspace crates. When a change exposes friction in an existing seam, break and rebuild
+  the seam cleanly across all tiers rather than layering wrappers or workarounds on top of it
+  ([VISION.md](VISION.md#principles)).
 - Apply the [mechanism reuse principle](VISION.md#principles) when designing a feature.
   In the [paging design](docs/ROADMAP.md#pulling-pages-from-one-execution), the source supplies
   the exact selected total when known, the run observer counts delivered rows, and the pager

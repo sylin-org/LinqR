@@ -73,6 +73,10 @@ that composes plans cannot inject SQL, and cannot widen a row scope it was hande
    each responsibility one owner. When two features need the same behavior, both use that
    owner's mechanism. Add a mechanism only for a distinct responsibility, in the layer that
    has the knowledge to fulfill it.
+7. **Break and rebuild while pre-1.0.** While the crates are pre-1.0, internal compatibility
+   shims, parallel traits, and wrapper layers around misaligned boundaries are debt, not
+   stability. When new work exposes friction or duplication in an existing seam, replace the seam
+   across the workspace so the engine converges on fewer, sharper moving parts.
 
 ## Non-goals
 
