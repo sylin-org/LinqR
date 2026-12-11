@@ -69,7 +69,7 @@ impl<S: JoinSource> JoinInput for S {
         (self, S::Entity::plan().logical)
     }
 }
-impl<S: JoinSource> JoinInput for Query<S, S::Entity> {
+impl<S: JoinSource, M: crate::ir::WholeRowMode> JoinInput for Query<S, S::Entity, (), M> {
     type Row = S::Entity;
     type Backend = S::Backend;
     type Source = S;
@@ -83,7 +83,7 @@ impl<S: JoinSource> JoinInput for Query<S, S::Entity> {
 /// so the prelude preserves the standard library's string and slice join methods.
 #[doc(hidden)]
 pub trait JoinStart: JoinInput {}
-impl<S: JoinSource> JoinStart for Query<S, S::Entity> {}
+impl<S: JoinSource, M: crate::ir::WholeRowMode> JoinStart for Query<S, S::Entity, (), M> {}
 impl<'a, E: crate::collections::VecElement + 'a> JoinStart for &'a Vec<E> where
     E::Row: Field<Leaf = NotAColumn>
 {
@@ -142,8 +142,11 @@ pub struct Joined<B, T, const N: usize> {
 pub struct Pair<L, R>(L, R);
 impl<L: Queryable, R: Queryable> FromRow for Pair<L, R> {
     const WIDTH: usize = L::LEAVES + R::LEAVES;
+    fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
+        Ok(Self(L::try_from_row(it)?, R::try_from_row(it)?))
+    }
     fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self {
-        Self(L::from_row(it), R::from_row(it))
+        Self::try_from_row(it).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 #[doc(hidden)]
@@ -376,10 +379,10 @@ where
     T: Queryable,
     V: ColumnType,
 {
-    use crate::query::IntoSelect;
+    use crate::capture::{capture_values, Leaf};
     let schema = T::schema();
     let mut arena = PlanArena::for_schema(schema);
-    let ids = <Val<V> as IntoSelect<T>>::lower(&mut arena, f);
+    let ids = capture_values::<T, Val<V>, _, _>(&mut arena, 1, f, |v, sink| sink(v.term()));
     JoinExpression {
         schema,
         arena,

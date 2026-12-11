@@ -1,0 +1,323 @@
+use linqr::prelude::*;
+use linqr_mongodb::{live, to_document, AsyncMongoCollection, MongoArtifact};
+use linqr_rules::{rules, Policy, PolicyAuditExt, PolicyExt, Validate};
+use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
+use linqr_storage::StorageError;
+use linqr_stream::Feed;
+use mongodb::bson::Document;
+use mongodb::error::{ErrorKind, WriteFailure};
+use std::sync::Arc;
+
+#[rules]
+#[derive(Clone, Debug, Queryable)]
+struct Invoice {
+    id: i64,
+    tenant_id: i64,
+    paid: bool,
+    receipt_sent: bool,
+    #[rule(label = "Amount charged")]
+    amount_cents: i64,
+}
+
+#[rules]
+impl Invoice {
+    fn charge(&self) -> i64 {
+        self.amount_cents
+    }
+
+    fn is_billable(&self, minimum: i64) -> bool {
+        self.paid && self.charge() >= minimum
+    }
+}
+
+const MINIMUM_CHARGE: i64 = 100;
+
+fn invoices() -> Vec<Invoice> {
+    [
+        (1, 9, true, true, 150),
+        (2, 7, false, true, 250),
+        (3, 7, true, false, 200),
+        (4, 7, true, false, 50),
+    ]
+    .into_iter()
+    .map(
+        |(id, tenant_id, paid, receipt_sent, amount_cents)| Invoice {
+            id,
+            tenant_id,
+            paid,
+            receipt_sent,
+            amount_cents,
+        },
+    )
+    .collect()
+}
+
+fn billing_policy() -> anyhow::Result<Policy<Invoice>> {
+    Ok(Invoice::policy()
+        .must(
+            "billable",
+            "Invoice has been paid and meets the minimum charge",
+            |invoice| invoice.is_billable(MINIMUM_CHARGE),
+        )?
+        .warn(
+            "receipt",
+            "Send the customer a receipt",
+            |invoice| invoice.receipt_sent,
+        )?)
+}
+
+fn visible_to(tenant: i64) -> Plan<Invoice> {
+    Invoice::plan().query(|invoice| invoice.tenant_id == tenant)
+}
+
+fn visibility_policy(plan: &Plan<Invoice>) -> anyhow::Result<Policy<Invoice>> {
+    Ok(Invoice::policy().must_plan(
+        "tenant",
+        "Invoice belongs to the active tenant",
+        plan.clone(),
+    )?)
+}
+
+#[tokio::test]
+async fn rules_partition_vec_feed_and_sqlite_and_seal_the_write_scope() -> anyhow::Result<()> {
+    let invoices = invoices();
+    let policy = billing_policy()?;
+    let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&invoices)?));
+
+    let native = invoices
+        .iter()
+        .filter(|invoice| invoice.is_billable(MINIMUM_CHARGE));
+    assert_eq!(native.map(Invoice::charge).sum::<i64>(), 350);
+    let plain = Invoice::plan().query(|invoice| invoice.is_billable(MINIMUM_CHARGE));
+    let explicit = Invoice::plan().query(q!(|invoice| invoice.is_billable(MINIMUM_CHARGE)));
+    for filter in [&plain, &explicit] {
+        assert_eq!(
+            invoices
+                .apply(filter)
+                .summarize(|group| (group.count(), group.sum(|invoice| invoice.charge())))?,
+            (2, 350)
+        );
+        assert_eq!(
+            sqlite
+                .apply(filter)
+                .summarize(|group| (group.count(), group.sum(q!(|invoice| invoice.charge()))))
+                .await?,
+            (2, 350)
+        );
+    }
+
+    assert_eq!(policy.explain(&invoices[2])[0].code, "receipt");
+    assert!((&invoices[2]).validate(&policy).is_ok());
+    let explanation = policy.explain(&invoices[3]);
+    assert_eq!(
+        explanation
+            .iter()
+            .map(|violation| violation.code.as_str())
+            .collect::<Vec<_>>(),
+        ["billable", "receipt"]
+    );
+    assert!(explanation[0]
+        .clauses
+        .iter()
+        .any(|clause| clause.expression.contains("Amount charged")));
+
+    let triage = policy.triage(&invoices);
+    let compliant = triage
+        .accepted
+        .iter()
+        .map(|invoice| invoice.id)
+        .collect::<Vec<_>>();
+    let violating = triage
+        .rejected
+        .iter()
+        .map(|(_, invoice)| invoice.id)
+        .collect::<Vec<_>>();
+    assert_eq!(compliant, [1, 3]);
+    assert_eq!(violating, [2, 4]);
+    for (plan, expected) in [
+        (policy.compliant_plan(), compliant),
+        (policy.violating_plan(), violating),
+    ] {
+        let local: Vec<i64> = invoices.apply(&plan).select(|invoice| invoice.id).into();
+        let database: Vec<i64> = sqlite
+            .apply(&plan)
+            .order_by(|invoice| invoice.id)
+            .select(|invoice| invoice.id)
+            .await?;
+        let mut streamed = Vec::new();
+        let projection = plan.select(|invoice| invoice.id);
+        Feed::new(futures_util::stream::iter(invoices.clone()))
+            .apply(&projection)
+            .on_each(|id| streamed.push(id))
+            .run()
+            .await?;
+        assert_eq!(local, expected);
+        assert_eq!(database, expected);
+        assert_eq!(streamed, expected);
+    }
+
+    let visibility = visible_to(7);
+    let authorization = visibility_policy(&visibility)?;
+    let scoped = sqlite.scoped_plan(&visibility)?;
+    let expected = invoices
+        .iter()
+        .filter(|invoice| invoice.validate(&authorization).is_ok())
+        .map(|invoice| invoice.id)
+        .collect::<Vec<_>>();
+    let selected: Vec<i64> = scoped
+        .order_by(|invoice| invoice.id)
+        .take(3)
+        .select(|invoice| invoice.id)
+        .await?;
+    assert_eq!(selected, expected);
+    let allowed = Invoice {
+        id: 5,
+        ..invoices[2].clone()
+    };
+    let denied = Invoice {
+        id: 6,
+        ..invoices[0].clone()
+    };
+    scoped.insert_checked(
+        (&allowed)
+            .validate(&authorization)
+            .expect("allowed invoice"),
+    )?;
+    assert!((&denied).validate(&authorization).is_err());
+    assert!(matches!(
+        scoped.insert_checked(&denied),
+        Err(StorageError::Value(_))
+    ));
+    let selected: Vec<i64> = scoped
+        .order_by(|invoice| invoice.id)
+        .select(|invoice| invoice.id)
+        .await?;
+    assert_eq!(selected, [2, 3, 4, 5]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> anyhow::Result<()> {
+    let (Some(db), Some(uri)) = (live::database(), live::discover_uri()) else {
+        return Ok(());
+    };
+    let invoices = invoices();
+    let policy = billing_policy()?;
+    let scratch = live::Scratch::seeded(db, &invoices)?;
+    let mongo =
+        AsyncMongoCollection::<Invoice>::connect(&uri, db.name(), scratch.0.collection().name())
+            .await?;
+    let plain = Invoice::plan().query(|invoice| invoice.is_billable(MINIMUM_CHARGE));
+    let explicit = Invoice::plan().query(q!(|invoice| invoice.is_billable(MINIMUM_CHARGE)));
+    for filter in [&plain, &explicit] {
+        assert_eq!(
+            mongo
+                .apply(filter)
+                .summarize(|group| (group.count(), group.sum(q!(|invoice| invoice.charge()))))
+                .await?,
+            (2, 350)
+        );
+    }
+
+    let triage = policy.triage(&invoices);
+    let expected_compliant = triage
+        .accepted
+        .iter()
+        .map(|invoice| invoice.id)
+        .collect::<Vec<_>>();
+    let expected_violating = triage
+        .rejected
+        .iter()
+        .map(|(_, invoice)| invoice.id)
+        .collect::<Vec<_>>();
+    for (plan, expected) in [
+        (policy.compliant_plan(), &expected_compliant),
+        (policy.violating_plan(), &expected_violating),
+    ] {
+        let mut selected = Vec::new();
+        mongo
+            .apply(&plan)
+            .order_by(|invoice| invoice.id)
+            .select(|invoice| invoice.id)
+            .on_each(|id| selected.push(id))
+            .run()
+            .await?;
+        assert_eq!(&selected, expected);
+    }
+
+    // Push-down `audit_async` returns only violating rows alongside structured explanations:
+    let mongo_audited = (&mongo).audit_async(&policy).await?;
+    let mut audited_ids: Vec<i64> = mongo_audited.iter().map(|(inv, _)| inv.id).collect();
+    audited_ids.sort_unstable();
+    assert_eq!(audited_ids, expected_violating);
+    assert!(mongo_audited.iter().all(|(_, v)| !v.is_empty()));
+
+    let visibility = visible_to(7);
+    let authorization = visibility_policy(&visibility)?;
+    let scope = mongo.scoped_plan(&visibility)?;
+    let expected = invoices
+        .iter()
+        .filter(|invoice| invoice.validate(&authorization).is_ok())
+        .map(|invoice| invoice.id)
+        .collect::<Vec<_>>();
+    let mut selected = Vec::new();
+    scope
+        .order_by(|invoice| invoice.id)
+        .take(3)
+        .select(|invoice| invoice.id)
+        .on_each(|id| selected.push(id))
+        .run()
+        .await?;
+    assert_eq!(selected, expected);
+    let allowed = Invoice {
+        id: 5,
+        ..invoices[2].clone()
+    };
+    let denied = Invoice {
+        id: 6,
+        ..invoices[0].clone()
+    };
+    scope
+        .insert_checked(
+            (&allowed)
+                .validate(&authorization)
+                .expect("allowed invoice"),
+        )
+        .await?;
+    assert!((&denied).validate(&authorization).is_err());
+    assert!(matches!(
+        scope.insert_checked(&denied).await,
+        Err(StorageError::Value(_))
+    ));
+    selected.clear();
+    scope
+        .order_by(|invoice| invoice.id)
+        .select(|invoice| invoice.id)
+        .on_each(|id| selected.push(id))
+        .run()
+        .await?;
+    assert_eq!(selected, [2, 3, 4, 5]);
+
+    let validator = MongoArtifact::validator(&policy.compliant_plan())?;
+    let raw_db = mongo.collection().client().database(db.name());
+    let name = format!("{}_policy_validator", mongo.collection().name());
+    let collection = raw_db.collection::<Document>(&name);
+    raw_db.create_collection(&name).validator(validator).await?;
+    let checked = async {
+        for invoice in &invoices {
+            let insertion = collection.insert_one(to_document(invoice)?).await;
+            match (insertion, expected_violating.contains(&invoice.id)) {
+                (Ok(_), false) => {}
+                (Err(error), true) if matches!(error.kind.as_ref(), ErrorKind::Write(WriteFailure::WriteError(failure)) if failure.code == 121) => {}
+                (result, rejected) => anyhow::bail!("validator result for {} was {result:?}, expected rejection {rejected}", invoice.id),
+            }
+        }
+        let count = collection.count_documents(Document::new()).await?;
+        anyhow::ensure!(count == expected_compliant.len() as u64, "validator accepted {count} invoices");
+        anyhow::Ok(())
+    }.await;
+    let dropped = collection.drop().await;
+    checked?;
+    dropped?;
+    Ok(())
+}

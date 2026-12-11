@@ -24,16 +24,21 @@ depends directly on core for plan evaluation and watcher dispatch.
 
 | Path | Tier | Contents |
 | --- | --- | --- |
-| `core/linqr-macros` | core | `#[derive(Queryable)]` (structs and unit enums), `#[derive(Projection)]`, `q!` |
-| `core/linqr` | core | entity contract, capture, logical plans, query and join execution contracts, in-memory execution, grouping |
+| `core/linqr-macros` | core | `#[derive(Queryable)]` (structs and unit enums), `#[derive(Projection)]`, `q!`, `#[linqr::queries]` |
+| `core/linqr` | core | entity contract, capture, logical plans, query and join execution contracts, in-memory execution, grouping, plan descriptions |
 | `core/linqr-fixture` | core | sample entities for the workspace's tests |
-| `storage/linqr-storage` | storage | `lower_to_physical`, `PhysicalTemplate`, `QueryBlock`, `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` |
-| `storage/linqr-conformance` | storage | capability cases, comparison by order state, mutant adapters, `certify` |
-| `storage/linqr-relational` | storage | `table_name`, `column_name`, `#[relational(..)]` (in `linqr-relational-macros`) |
-| `adapters/linqr-sqlite` | adapter | `SqliteCompiler`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
-| `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact`, `MongoDatabase`, collection handles, checked sum and join pipelines, live server discovery |
-| `adapters/linqr-stream` | stream source | `Feed<S>` drives a caller-supplied asynchronous stream in arrival order, with one set of filter and window state per execution |
+| `rules/linqr-rules` | rules | single-pass `#[rules]` (in `linqr-rules-macros`), shared-arena `Policy<T>` (`merge`), `PolicyExt`, `Validate<T>`, `triage`, `audit_slice` / `audit_async`, `explain` / `explain_with`, `compliant_filter` / `violating_filter` |
+| `guard/linqr-guard` | guard | `#[guard(..)]` (in `linqr-guard-macros`), `Guard<Ctx>`, `GuardDemand`, `Guarded<S, Ctx>`, `GuardContributor<Ctx>`, plan access checks, value veiling `ScalarPresenter` |
+| `storage/linqr-storage` | storage | `lower_to_physical` (with demand-driven dead-sort and projection pruning), `PhysicalTemplate`, `QueryBlock`, `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` |
+| `storage/linqr-conformance` | storage | capability cases, comparison by order state, mutant adapters, `certify`, schema-driven row generation |
+| `storage/linqr-relational` | storage | `table_name`, `column_name`, `#[relational(..)]` (in `linqr-relational-macros`), dialect-aware `SqlChunk` compilation (`SqliteHeadless`, `SqliteChecked`, `Postgres`), `BindRecipe` parameter binding |
+| `adapters/linqr-sqlite` | adapter | `SqliteCompiler` (checked `i64` arithmetic and `SumSource`), headless SQL / `WHERE` compilation, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
+| `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact` (pipelines and `$expr` validators), `MongoDatabase`, sync and native async collection handles, checked sum and join pipelines |
+| `adapters/linqr-stream` | stream source | `Feed<S>` drives a caller-supplied asynchronous stream in arrival order across container, count/exists/cardinality, checked `sum`/`summarize`, watched, and micro-batch `paging` terminals |
 | `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler`, pipeline interpreter, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb`; a reference engine for tests |
+| `adapters/linqr-sqlx` | bridge | compiles and pushes typed SQLite and PostgreSQL statements and `WHERE` predicates directly from `linqr-relational` chunks into `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` |
+| `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` adapter mapping structural `&ColumnDef` clause metadata onto `garde` field paths (Rust 1.87+) |
+| `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and inbound `Filter<T>` lifting from Cedar partial-evaluation residuals across booleans, signed/unsigned ints, strings, unit enums, `InSet`, and `has`-guarded `Option<T>` (Rust 1.89+) |
 | `integration` | all | cross-adapter tests, property tests, benchmarks, the README doctest |
 
 `linqr` depends on `linqr-macros` and nothing else, and its tests depend on nothing outside
@@ -50,7 +55,7 @@ Modules of `linqr`:
 
 | Module | Contents |
 | --- | --- |
-| `entity` | `Queryable`, `QueryableEnum`, `Field`, `ColumnType`, `FromRow`, `Schema`, `ColumnDef`, `ProxyOf` |
+| `entity` | `Queryable`, `ConcolicEntity`, `QueryableEnum`, `Field`, `ColumnType`, `FromRow`, `DecodeError`, `Schema`, `ColumnDef`, `ProxyOf` |
 | `capture` | the unadorned-closure frontend: `Val<T>`, the probe driver, the decision diagram and its reducer |
 | `explicit` | runtime support for `q!`: `Ex<T>`, `Q<_>`, `Pred`, operator functions |
 | `ir` | `Scalar`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, the reference evaluator, `EvalError` |
@@ -83,14 +88,17 @@ into `#[linqr(note("relational", "table", "people"))]`, which the derive copies 
 `linqr_relational::table_name` and `column_name` read those notes and otherwise apply the
 default rule; `linqr-sqlite` names everything through them.
 
-A `FieldId` is a leaf index. The derive classifies a field by its type name when that is a
-built-in column type (`bool`, `u64`, `i64`, `String`, `Option<_>`). Any other type must derive
-`Queryable` itself, which also implements `Field` for it; the containing struct's generated code
-goes through `Field`, so the trait system, not an attribute, decides whether the field is an
-enum (one column, one native proxy value) or a nested struct (its leaves inlined, its proxy
-nested). A `ColumnDef` carries a path such as `["meta", "priority"]`. A relational adapter can
-flatten it to `meta_priority`, and a document adapter can address the nested field. Expressions
-refer to the column by `FieldId` and use the same tree on both executors.
+A `FieldId` is a leaf index. `#[derive(Queryable)]` emits uniform `<FieldType as Field>::...`
+projections for every struct field rather than matching Rust type names as strings in the macro
+([ADR 0023](adr/0023-unified-column-protocol-and-single-pass-rule-lowering.md)). The trait system
+decides whether a field is a primitive column, an `Option<T>`, a unit enum (one column, one native
+proxy value), a nested `#[derive(Queryable)]` struct (its leaves inlined, its proxy nested), a
+type alias, a user-defined `ColumnType`, or an optional feature-gated ecosystem type (`uuid`,
+`chrono`, `time`). `ConcolicBudgetCheck` computes the static branch product as an associated `const`
+so `ConcolicEntity` is a single blanket impl checked only at concolic probe entry. A `ColumnDef`
+carries a path such as `["meta", "priority"]`. A relational adapter flattens it to `meta_priority`,
+and a document adapter addresses the nested field. Expressions refer to the column by `FieldId`
+and use the same tree on every executor.
 
 On a unit enum, `#[derive(Queryable)]` implements `QueryableEnum`: a variant table in
 declaration order, with conversion to and from a variant index. A value is a
@@ -123,9 +131,9 @@ orders floats by value with `-0.0` equal to `0.0`. NaN and the infinities are no
 `eval_expr` returns `EvalError::NonFiniteFloat` when it reads one from a row or a parameter, and
 adapters refuse with a reason of their own.
 
-The derive recognizes the built-in scalar types by name. `Timestamp`, `Date` and `Uuid` are not
-on that list: they implement `Field`, as enums do, so any type that implements `Field` and
-`ColumnType` is a column without a change to the derive (`core/linqr/src/value.rs`).
+Every column type implements `Field` and `ColumnType` (including `try_to_scalar`, which captures
+out-of-domain runtime values such as sub-microsecond instants as `Scalar::Invalid(EncodeError)` so
+evaluation and parameter binding report a deterministic error instead of panicking or truncating).
 
 An adapter that reads values back without their column type relies on `from_scalar` accepting
 the stored form: an integer for a timestamp, 16 bytes or canonical text for a UUID, a midnight
@@ -191,9 +199,15 @@ ordinary closure syntax when it can establish the receiver, row and operation. A
 receiver keeps its original method and closure. Field implementations with custom proxy
 semantics control whether they support direct access.
 
-## 3. `Plan<T>`
+## 3. `Plan<T>` and `Filter<T>`
 
-`Plan<T, Out, Mode>` records the source entity and output type. An identity plan defaults to
+`Plan<T, Out, Mode>` records the source entity, output type, and compile-time plan mode
+(`Predicate`, `WholeRow`, or `Projected`). `Filter<T>` is the type alias `Plan<T, T, Predicate>`:
+a statically guaranteed filter-only predicate whose `.not()` and `.or_plan(&other)` operations are
+infallible and which widens automatically to `WholeRow` on `.order_by`, `.skip`, or `.take`
+(`StagedMode`) and to `Projected` on `.select` ([ADR 0024](adr/0024-typed-predicates-demand-pruning-and-flow-execution.md)).
+`Scoped<S>` in `core` wraps any `LinqSource` behind a private `Filter<S::Entity>` prepended ahead
+of stage 0 across every terminal. An identity plan defaults to
 `Plan<T>`. Executors receive the read-only `LogicalPlan<T>` containing the expression arena,
 ordered stages and final projection. After a projection, capture uses the output schema and
 substitutes the projected field expressions back into the source arena. Detached plan composition
@@ -222,6 +236,27 @@ the same source location can bind different values or produce different expressi
 two-valued nullable equality, `Coalesce`, `Trim`, `ByteLen`, `CharCount`, `StartsWith`, `InSet`
 and `CaseWhen`.
 
+### Plan algebra and inspection
+
+Use `try_not()` and `try_or_plan()` when a composed plan may contain sorting,
+windows or a projection. Filter complements keep rows with absent values when the
+original ordered comparison was false. `mentions()` indexes field references in
+64-bit words and checks filter, sort and projection expressions. The common case uses
+the first word without allocating storage for additional words.
+
+`Display` names stages, fields and parameter slots. The default display redacts bound
+values. `ScalarPresenter` provides a shared presentation contract for tools that display
+the typed plan or evaluate similar diagnostics.
+
+### Rules and guards
+
+`linqr-rules` keeps named rule plans separate until a caller requests a combined plan.
+Validation and triage reuse collection selection masks, then inspect evaluated clauses
+for failing rows. The `#[rules]` macro supplies domain and proxy methods from the same
+method body. `linqr-guard` reads classification notes through the public schema,
+visits plan expressions by usage, and delegates permissions, presentation, and audit
+events to caller-owned contributors. Both crates depend on the core independently.
+
 ## 4. Lowering: stage fusion
 
 `lower_to_physical(mandatory_scope, plan, demand)` returns `(PhysicalTemplate, Vec<Scalar>)`.
@@ -235,9 +270,12 @@ and `CaseWhen`.
      existing keys, which is what makes the latest `order_by` primary;
    - `Skip` and `Take` compose arithmetically inside one block; `skip(0)` is dropped.
 4. Sort keys are normalized: a repeated key and anything after the unique key are dropped.
-5. Each windowed block, and the last block, receives its full effective ordering: its own keys
-   followed by the keys inherited from inner blocks. An engine therefore needs neither a stable
-   sort nor an order-preserving subquery to produce the defined result.
+5. Demand-driven pruning strips work the terminal cannot observe ([ADR 0024](adr/0024-typed-predicates-demand-pruning-and-flow-execution.md)):
+   `Count`, `Exists`, and `BoundedCount` drop non-fallible projections and prune any unwindowed
+   infallible `Sort` stage (`!arena.can_error(key)`). Any windowed block, fallible sort block, or
+   order-sensitive row demand receives its full effective ordering: its own keys followed by the
+   keys inherited from inner blocks. An engine therefore needs neither a stable sort nor an
+   order-preserving subquery to produce the defined result.
 
 `PhysicalTemplate` holds the schema, the nodes, the parameter kinds, the blocks and the demand
 (`Rows`, `First`, `Count`, `Exists`, `Sum`). It is `Eq + Hash` and contains no parameter value.
@@ -395,6 +433,19 @@ polling upstream. The core evaluates expressions and owns the observer. The Mong
 owns count acquisition, and the stream adapter owns polling and releases the stream on drop.
 [Watcher semantics](adr/0017-observing-query-execution.md)
 
+### Summary execution
+
+The summary terminal captures a count and checked sum over one population. The source supplies
+the result type. Collections return a result directly and use the same typed scan as a standalone
+sum. Async database handles return a future. The storage template carries the summary demand and
+the selector, and each adapter compiles a single engine-side aggregate.
+
+SQLite evaluates signed integer summaries on a Tokio blocking worker. Each window preserves
+the selected order with rowid as the final tie breaker. The aggregate consumes rows in the
+effective order and converts SQLite's integer overflow to an evaluation error. MongoDB's native
+async handle uses the same checked aggregation compiler and result decoder as its synchronous
+handle.
+
 ### Storage translation
 
 For implementation steps, required capabilities, and certification, see the [database adapter manual](ADAPTERS.md).
@@ -430,14 +481,25 @@ the caller.
 date for a calendar day) is turned back into that scalar by the adapter's own `decode`, against
 `output_types()`. A stored value that does not fit is an `Engine` error.
 
-### `linqr-sqlite`
+### `linqr-relational`, `linqr-sqlite`, and `linqr-sqlx`
 
-`SqliteCompiler` renders one `SELECT` per block, nested as derived tables, with `?N`
-placeholders and a list of bind recipes (direct, escaped `LIKE` prefix, JSON array for `IN`).
-Nullable equality uses `IS` / `IS NOT`. Enum-typed expressions in sort keys and ordered
-comparisons are wrapped in a `CASE .. WHEN 'Low' THEN 0 ..` rank. Values outside SQLite's
-domain (`u64` above `i64::MAX`, strings with an embedded NUL) are refused with a
-`SqliteRefusal` before execution.
+`linqr-relational` compiles a `PhysicalTemplate` or filter-only `WHERE` predicate into structured
+`ChunkList` tokens (`SqlChunk::Raw` and `SqlChunk::Param`) plus `BindRecipe` slots across three
+dialects ([ADR 0025](adr/0025-structured-relational-chunks-and-checked-sql-execution.md)):
+
+- `SqliteChecked` emits `_linqr_add`, `_linqr_sub`, `_linqr_mul`, `_linqr_div`, `_linqr_sum_i64`,
+  and `_linqr_sum_f64` calls registered on managed `SqliteStore` connections, preserving checked
+  `i64` arithmetic and standalone `SumSource` execution across all 27 conformance capabilities.
+- `SqliteHeadless` emits standard SQLite syntax (`json_each` membership, `INSTR` prefix matching,
+  `IS` / `IS NOT` nullable equality) for caller-owned connections without custom functions, and
+  refuses fallible predicates in `WHERE`-fragment compilation.
+- `Postgres` emits `$1`..`$N` placeholders, `IS NOT DISTINCT FROM`, `= ANY($N)` typed array binds,
+  explicit `NULLS FIRST` / `NULLS LAST`, `OCTET_LENGTH`, and `starts_with`.
+
+`linqr-sqlx` walks `ChunkList` directly to push SQL fragments and typed parameter binds into
+`sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without re-lexing SQL text or
+depending on `rusqlite`. `AsyncSqliteDb` and `ScopedSqliteDb` execute queries on
+`tokio::task::spawn_blocking` when a Tokio runtime is active.
 
 ### `linqr-jsondoc`
 
@@ -489,12 +551,40 @@ Decimal128 running totals to detect signed prefix overflow, even if later rows c
 sums use a grouped total. For floating-point sums and fallible selectors, an ordered `$reduce`
 evaluates successive additions on the server. Only its final scalar crosses the driver boundary.
 
-`MongoCollection<T>` wraps the driver's synchronous collection and runs each command on a scoped
-helper thread, so a query can be awaited inside an async runtime; the calling thread blocks until
-the server answers. `scoped` returns a `ScopedMongoCollection<T>` whose private scope is the
-pipeline's first `$match`. Documents are written and read through the schema, as in
-`linqr-jsondoc`; projected rows are
-decoded value by value.
+`MongoCollection<T>` wraps the driver's synchronous collection, while `AsyncMongoCollection<T>`
+and `ScopedAsyncMongoCollection<T>` execute every container (`.all()`, `.one()`, `.await`),
+scalar (`.count()`, `.exists()`), cardinality (`.at_least()`, `.is_unique()`), checked `.sum(..)` /
+`.summarize(..)`, `.watch()`, and `.paging()` terminal natively on the driver's asynchronous
+collection without blocking Tokio worker threads. Documents are written and read through the
+schema, as in `linqr-jsondoc`; projected rows are decoded value by value.
+
+### Rules and restricted-data governance
+
+`linqr-rules` ([ADR 0019](adr/0019-composable-business-rules-and-domain-vocabulary.md),
+[ADR 0023](adr/0023-unified-column-protocol-and-single-pass-rule-lowering.md)) and `linqr-guard`
+([ADR 0022](adr/0022-contributor-driven-data-guard.md)) depend on `linqr` alone and have no
+dependency on `linqr-storage` or on each other:
+
+- `#[rules]` on an inherent `impl Entity` lowers the method body in a single AST pass over the
+  `q!` expression model (`RuleOutput` + `eval_explicit_rule`), supporting multi-branch `if` /
+  `match` literals across `&T`, unadorned closures, and `q!` without exponential concolic replay.
+  `#[rule(label = "..")]` attaches `Note { owner: "rules", .. }` metadata.
+- `Policy<T>` interns all rules into one shared `PlanArena`, supports `Policy::merge`, rejects
+  canonically duplicate predicates, evaluates all non-fallible `And` conjuncts when explaining a
+  failed rule, attaches structural `&'static ColumnDef` references to each `Clause`, formats
+  values with `Scalar::display_human()`, and provides `audit_slice` and push-down `audit_async`.
+- `Guard<Ctx>` checks column usages against `GuardDemand` (`Rows` vs `ScalarAggregate` so scalar
+  counts over whole-row plans do not trip projection restrictions), wraps any source in a
+  flow-integrated `Guarded<S, Ctx>`, and supplies a `ScalarPresenter` for veiled diagnostics.
+
+### Interop with caller-owned execution
+
+`linqr-sqlx` pushes structured `linqr-relational` chunks and typed binds into
+`sqlx::QueryBuilder<Sqlite>` and `sqlx::QueryBuilder<Postgres>` ([ADR 0025](adr/0025-structured-relational-chunks-and-checked-sql-execution.md)).
+MongoDB exposes bound BSON pipelines and `$expr` collection validators. `linqr-garde` maps
+`Clause::columns` onto `garde::Report` field paths. `linqr-cedar` emits Cedar `when` clauses and
+lifts partial-evaluation residuals into typed `Filter<T>` across booleans, signed and unsigned
+integers, strings, unit enums, `InSet`, and `has`-guarded `Option<T>` attributes.
 
 ### What the template carries for drivers
 

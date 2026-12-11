@@ -315,6 +315,19 @@ impl<T: MongoEntity> Executor for MongoRelated<T> {
     }
 }
 
+impl<T: MongoEntity> linqr_storage::AsyncExecutor for MongoRelated<T> {
+    type Error = StorageError;
+    type FetchFuture<Out: FromRow> = linqr_storage::SyncFetchFuture<Self, Out>;
+
+    fn fetch_async<Out: FromRow>(
+        self,
+        plan: LogicalPlan<T>,
+        fetch: Fetch,
+    ) -> Self::FetchFuture<Out> {
+        linqr_storage::SyncFetchFuture::new(self, plan, fetch)
+    }
+}
+
 impl<T: MongoEntity> Terminals for MongoRelated<T> {
     type Count = Ready<Result<usize, StorageError>>;
     type Exists = Ready<Result<bool, StorageError>>;
@@ -350,6 +363,7 @@ impl JoinBackend for MongoJoin {
         input
             .stages
             .extend(bind_stages(stages, &measure.arena.params)?);
-        sum::read_sum(&input.collection, input.stages, total, true).map(V::from_scalar)
+        let val = sum::read_sum(&input.collection, input.stages, total, true)?;
+        V::try_from_scalar(val).map_err(StorageError::engine)
     }
 }

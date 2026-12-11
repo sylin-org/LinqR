@@ -2,6 +2,7 @@
 //! operators and methods, the path tracer that replays a closure over every decision, and the
 //! multi-valued decision diagram (MDD) that reduces the recorded outcomes to one expression.
 
+use crate::entity::ColumnType;
 use crate::ir::*;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -26,6 +27,10 @@ impl LinqField for u64 {
     type Proxy = Val<u64>;
     const BRANCH_STATES: usize = 1;
 }
+impl LinqField for usize {
+    type Proxy = Val<usize>;
+    const BRANCH_STATES: usize = 1;
+}
 impl LinqField for String {
     type Proxy = Val<String>;
     const BRANCH_STATES: usize = 1;
@@ -48,6 +53,34 @@ impl<T> Val<T> {
     pub fn new(id: ExprId) -> Self {
         Self { id, _ty: PhantomData }
     }
+
+    /// Tests an inclusive range using the column's ordering.
+    pub fn between(self, lo: T, hi: T) -> bool
+    where
+        Self: PartialOrd<T>,
+    {
+        self >= lo && self <= hi
+    }
+}
+
+impl<T: ColumnType> Val<T> {
+    /// Tests whether this column equals any of the supplied values.
+    ///
+    /// An empty list matches no rows. For optional columns, a null matches when the list contains
+    /// `None`. The receiver must be a column.
+    pub fn is_in(self, values: impl AsRef<[T]>) -> bool {
+        let values = values.as_ref().iter().map(T::to_scalar).collect();
+        let atom = DRIVER.with_borrow_mut(|ctx| in_set(&mut ctx.arena, self.id, values));
+        driver_decide(atom)
+    }
+}
+
+pub(crate) fn in_set(arena: &mut PlanArena, id: ExprId, values: Vec<Scalar>) -> ExprId {
+    let &ExprNode::Field(field) = arena.node(id) else {
+        panic!("is_in requires a column receiver");
+    };
+    let param = arena.alloc_param_id(Scalar::List(values));
+    arena.intern(ExprNode::InSet(field, param))
 }
 
 /// Mirror for `p.name.chars().count()`, distinct from `p.name.len()` (UTF-8 octets).
@@ -71,6 +104,33 @@ struct DriverCtx {
     /// The next fork to explore. Later decisions in this probe take their default false path.
     next_atom: Option<ExprId>,
     total_decisions: usize,
+}
+
+/// Installs a fresh `DriverCtx` for one capture call and restores any enclosing capture on exit,
+/// including during unwinds.
+struct DriverScope<'a> {
+    arena: &'a mut PlanArena,
+    saved: DriverCtx,
+}
+
+impl<'a> DriverScope<'a> {
+    fn enter(arena: &'a mut PlanArena) -> Self {
+        let fresh = DriverCtx {
+            arena: std::mem::take(arena),
+            ..DriverCtx::default()
+        };
+        let saved = DRIVER.with_borrow_mut(|ctx| std::mem::replace(ctx, fresh));
+        Self { arena, saved }
+    }
+}
+
+impl Drop for DriverScope<'_> {
+    fn drop(&mut self) {
+        let finished = DRIVER.with_borrow_mut(|ctx| {
+            std::mem::replace(ctx, std::mem::take(&mut self.saved))
+        });
+        *self.arena = finished.arena;
+    }
 }
 
 thread_local! {
@@ -122,6 +182,12 @@ impl Val<bool> {
     }
     pub fn is_false(self) -> bool {
         !self.is_true()
+    }
+}
+impl std::ops::Not for Val<bool> {
+    type Output = bool;
+    fn not(self) -> bool {
+        self.is_false()
     }
 }
 
@@ -526,9 +592,31 @@ impl Val<String> {
     pub fn chars(self) -> CharsVal {
         CharsVal { str_id: self.id }
     }
+    pub fn as_str(self) -> Val<String> {
+        self
+    }
+    pub fn to_string(self) -> Val<String> {
+        self
+    }
+    pub fn to_owned(self) -> Val<String> {
+        self
+    }
 }
 
 // Null-safe `Val<Option<T>>`
+impl<E: QueryableEnum> PartialEq<Option<E>> for Val<Option<E>> {
+    fn eq(&self, other: &Option<E>) -> bool {
+        match other {
+            None => self.is_none(),
+            Some(v) => {
+                let rhs = driver_bind_param(Scalar::Sym(v.to_sym()));
+                driver_decide(driver_intern(ExprNode::EqNullable(self.id, rhs)))
+            }
+        }
+    }
+    fn ne(&self, other: &Option<E>) -> bool { !self.eq(other) }
+}
+
 impl<T> Val<Option<T>> {
     pub fn is_none(self) -> bool {
         driver_decide(driver_intern(ExprNode::IsNull(self.id)))
@@ -1032,11 +1120,7 @@ where
     MapOut: Fn(&Out, &mut MddTable) -> Roots,
     Roots: AsRef<[MddId]> + AsMut<[MddId]>,
 {
-    DRIVER.with_borrow_mut(|ctx| {
-        ctx.arena = std::mem::take(arena);
-        ctx.prefix.clear();
-        ctx.total_decisions = 0;
-    });
+    let _scope = DriverScope::enter(arena);
 
     let dim_exprs = T::static_dims()
         .iter()
@@ -1046,9 +1130,7 @@ where
         .collect();
     let trace = Trace::<T, F, MapOut> { f, map_out, dim_exprs, _entity: PhantomData };
     let mut picks = vec![0usize; T::static_dims().len()];
-    let roots = trace.step_static(0, &mut picks, mdd);
-    *arena = DRIVER.with(|d| std::mem::take(&mut d.borrow_mut().arena));
-    roots
+    trace.step_static(0, &mut picks, mdd)
 }
 
 pub fn capture_predicate<T: Queryable, F: Fn(&T::Proxy) -> bool>(arena: &mut PlanArena, f: F) -> ExprId {
@@ -1102,12 +1184,7 @@ where
     Extract: Fn(&Out, &mut dyn FnMut(LeafTerm)),
 {
     let dims = T::static_dims();
-    DRIVER.with(|d| {
-        let mut ctx = d.borrow_mut();
-        ctx.arena = std::mem::take(arena);
-        ctx.prefix.clear();
-        ctx.total_decisions = 0;
-    });
+    let _scope = DriverScope::enter(arena);
     let mut picks = vec![0usize; dims.len()];
     let mut first: Vec<ExprId> = Vec::with_capacity(arity);
     let mut seeded = false;
@@ -1150,7 +1227,6 @@ where
             picks[i] = 0;
         }
     };
-    *arena = DRIVER.with(|d| std::mem::take(&mut d.borrow_mut().arena));
     if uniform { Some(first) } else { None }
 }
 
@@ -1192,4 +1268,105 @@ impl<T: IntoScalar> Val<T> {
 pub trait IntoScalar { fn into_scalar(self) -> Scalar; }
 impl IntoScalar for i64 { fn into_scalar(self) -> Scalar { Scalar::I64(self) } }
 impl IntoScalar for u64 { fn into_scalar(self) -> Scalar { Scalar::U64(self) } }
+impl IntoScalar for usize { fn into_scalar(self) -> Scalar { Scalar::U64(self as u64) } }
 impl IntoScalar for String { fn into_scalar(self) -> Scalar { Scalar::Str(self) } }
+impl<T: IntoScalar> IntoScalar for Option<T> {
+    fn into_scalar(self) -> Scalar { self.map_or(Scalar::Null, T::into_scalar) }
+}
+
+impl<E: crate::entity::QueryableEnum> PartialEq<E> for Val<E> {
+    fn eq(&self, other: &E) -> bool {
+        let rhs = driver_bind_param(Scalar::Sym(other.to_sym()));
+        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Eq, self.id, rhs)))
+    }
+}
+
+impl<E: crate::entity::QueryableEnum> PartialOrd<E> for Val<E> {
+    fn partial_cmp(&self, other: &E) -> Option<Ordering> {
+        if self.lt(other) {
+            Some(Ordering::Less)
+        } else if self.eq(other) {
+            Some(Ordering::Equal)
+        } else {
+            Some(Ordering::Greater)
+        }
+    }
+    fn ge(&self, other: &E) -> bool {
+        let rhs = driver_bind_param(Scalar::Sym(other.to_sym()));
+        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Ge, self.id, rhs)))
+    }
+    fn lt(&self, other: &E) -> bool {
+        !self.ge(other)
+    }
+    fn gt(&self, other: &E) -> bool {
+        let rhs = driver_bind_param(Scalar::Sym(other.to_sym()));
+        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Gt, self.id, rhs)))
+    }
+    fn le(&self, other: &E) -> bool {
+        !self.gt(other)
+    }
+}
+
+/// Return conversion for single-pass `#[rules]` proxy methods lowered via `q!`.
+#[doc(hidden)]
+pub trait RuleOutput: Sized {
+    type Proxy;
+    fn from_expr(id: ExprId) -> Self::Proxy;
+}
+
+impl RuleOutput for bool {
+    type Proxy = bool;
+    fn from_expr(id: ExprId) -> bool {
+        driver_decide(id)
+    }
+}
+
+macro_rules! val_rule_output {
+    ($($t:ty),+) => {$(
+        impl RuleOutput for $t {
+            type Proxy = Val<$t>;
+            fn from_expr(id: ExprId) -> Val<$t> {
+                Val::new(id)
+            }
+        }
+    )+};
+}
+
+val_rule_output!(
+    u64, u32, u16, u8, usize,
+    i64, i32, i16, i8, isize,
+    f64, f32, char, String, Vec<u8>
+);
+
+impl<T> RuleOutput for Option<T> {
+    type Proxy = Val<Option<T>>;
+    fn from_expr(id: ExprId) -> Val<Option<T>> {
+        Val::new(id)
+    }
+}
+
+/// Evaluates an explicit `q!`-lowered domain rule method once and imports its expression node
+/// directly into the active concolic capture arena.
+#[doc(hidden)]
+pub fn eval_explicit_rule<T, Col, F>(caller_proxy: &T::Proxy, f: F) -> Col::Proxy
+where
+    T: crate::entity::Queryable,
+    Col: RuleOutput,
+    F: FnOnce(&T::Proxy) -> crate::explicit::Q<crate::explicit::Ex<Col>>,
+{
+    use crate::entity::QProxy;
+    let base = caller_proxy.with_ctx(|ctx| ctx.field_base());
+    let mut tmp = PlanArena::for_schema(T::schema());
+    let ex = crate::explicit::run_explicit::<T, _>(&mut tmp, f);
+    let id = DRIVER.with_borrow_mut(|ctx| {
+        if base == 0 {
+            ctx.arena.import_expr(&tmp, ex.id)
+        } else {
+            let fields: Vec<ExprId> = (0..T::LEAVES)
+                .map(|i| ctx.arena.intern(ExprNode::Field(FieldId(base + i as u16))))
+                .collect();
+            ctx.arena.import_mapped(&tmp, ex.id, &fields)
+        }
+    });
+    Col::from_expr(id)
+}

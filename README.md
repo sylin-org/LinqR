@@ -26,7 +26,7 @@ nothing about storage. A crate that never touches a database uses all of it.
 
 | Crate | Use it in | Depends on |
 | --- | --- | --- |
-| `linqr` | every crate that declares or queries entities | `linqr-macros` only |
+| `linqr` | every crate that declares or queries entities (optional `uuid`, `chrono`, `time` features) | `linqr-macros` only (default) |
 | `linqr-macros` | nowhere directly; `linqr` re-exports it | `syn`, `quote`, `proc-macro2` |
 | `linqr-fixture` | the workspace's own tests | `linqr` |
 
@@ -37,17 +37,30 @@ to be run somewhere else is here, and nothing here names a particular engine.
 | --- | --- | --- |
 | `linqr-storage` | lowering a plan to a physical template, the adapter contract, the one error type | `linqr` |
 | `linqr-conformance` | the kit that decides whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
-| `linqr-relational` | what relational adapters share: table and column naming, `#[relational(..)]` | `linqr` |
+| `linqr-relational` | what relational adapters share: table and column naming, `#[relational(..)]`, dialect-aware `SqlChunk` compilation, and `BindRecipe` parameter encoding | `linqr`, `linqr-storage` |
 
-**Adapters** (`adapters/`) connect LinqR to a database or a live source. Each database adapter
-owns its storage mapping and command execution. The stream adapter polls a caller-supplied feed.
+**Rules and governance** (`rules/`, `guard/`) sit beside storage as peer crates over `linqr` alone:
+domain vocabulary, row and batch validation with structured explanations, and contributor-driven
+checks and value veiling for restricted columns.
 
-| Crate | Engine | Depends on | Standing |
+| Crate | What it is | Depends on |
+| --- | --- | --- |
+| `linqr-rules` | `#[rules]` domain methods, shared-arena `Policy<T>` (`merge`), `Validate<T>`, `triage`, `audit_slice` / `audit_async`, `explain`, `compliant_filter` / `violating_filter` | `linqr`, `linqr-rules-macros` |
+| `linqr-guard` | `#[guard(..)]` column classifications, `Guard<Ctx>`, `GuardDemand`, `Guarded<S, Ctx>`, `GuardContributor<Ctx>`, value veiling presenter | `linqr`, `linqr-guard-macros` |
+
+**Adapters** (`adapters/`) connect LinqR to a database, a live source, or an external validation or
+authorization stack. Each database adapter owns its storage mapping and command execution. The
+stream adapter polls a caller-supplied feed.
+
+| Crate | Engine / Target | Depends on | Standing |
 | --- | --- | --- | --- |
-| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified; in-memory databases in the tests |
-| `linqr-mongodb` | MongoDB | `linqr-storage`, `mongodb` (BSON through `mongodb::bson`) | certified against one standalone `mongod` 9.0.2 |
+| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (all 27 capabilities, including checked `i64` arithmetic and `CheckedSum`); full statements, watched cursors, summaries, headless SQL and `WHERE` fragments |
+| `linqr-mongodb` | MongoDB | `linqr-storage`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2; sync and native async handles, pipelines, `$jsonSchema` / `$expr` validators |
 | `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `serde_json` | certified; a second reference engine for tests, not a store to deploy |
-| `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core` | watched filters, windows and projections in arrival order |
+| `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core` | container, count, existence, cardinality, checked `sum` / `summarize`, watched, and micro-batch `paging` execution in arrival order |
+| `linqr-sqlx` | `sqlx::QueryBuilder<Sqlite>` and `sqlx::QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | compiles and binds SQLite and PostgreSQL statements and `WHERE` fragments directly from structured relational chunks (no `rusqlite`) |
+| `linqr-garde` | `garde` struct validation (Rust 1.87+) | `linqr`, `linqr-rules`, `garde` | maps `Policy<T>` structural `&ColumnDef` clause metadata onto `garde::Report` field paths |
+| `linqr-cedar` | `cedar-policy` (Rust 1.89+) | `linqr`, `cedar-policy` | emits Cedar `when` clauses and lifts partial-evaluation residuals into `Filter<T>` (booleans, signed/unsigned ints, strings, unit enums, `is_in`, and `has`-guarded `Option<T>`) |
 
 ```toml
 # A domain crate: entities, query specifications, in-memory execution. Core only.
@@ -146,8 +159,13 @@ puts `Clone, Copy` on its enum because its closures use a priority by value
 
 Every type sorts, groups and projects, and each is a column on its own or inside `Option`.
 `Timestamp`, `Date` and `Uuid` are small value types defined by `linqr`, because the standard
-library has no portable form for them; `linqr` still depends on no date or UUID crate. `usize`,
-`isize`, `i128` and `u128` are not column types.
+library has no portable form for them; by default `linqr` depends on no date or UUID crate.
+Enabling the optional `uuid`, `chrono`, or `time` Cargo features on `linqr` implements the
+column protocol directly for `uuid::Uuid`, `chrono::DateTime<Utc>`, `chrono::NaiveDate`,
+`time::OffsetDateTime`, and `time::Date` (refusing sub-microsecond instants through fallible
+encoding rather than truncating). User-defined newtypes that implement `ColumnType` and `Field`
+work in `#[derive(Queryable)]` without macro changes. `usize`, `isize`, `i128` and `u128` are
+not column types.
 
 ## Starting with a vector
 
@@ -188,7 +206,10 @@ terminal at the point of use.
 
 `.on_each()` receives each result in query order, after filtering, windows and projection.
 `.on_start()` receives the facts for this execution. `.on_percent()` receives integer
-percentages only when the source has an exact total for the quantity being measured.
+percentages only when the source has an exact total for the quantity being measured. Multiple
+tap callbacks compose in registration order, and a tapped query can either finish for its
+progress report (`.run()` / `.await`) or materialize directly into containers via `.all()`,
+`.one()`, `.to_vec()`, or `.try_to_vec()` (pre-allocating when `RunFacts::output_total` is known).
 
 ```rust
 use linqr::prelude::*;
@@ -591,8 +612,11 @@ enum states. Use `#[linqr(val)]` to keep unused fields out of that count.
   Asking for owned rows copies each surviving row once, column by column (no `Clone` impl is
   used); an owned source moves them. Direct iteration and `.first()` return the same element
   type as `.to_vec()`. A `Vec<&T>` remains a query source over `T`.
-- **Plans are values.** `Entity::plan()` builds a detached `Plan<T>`. Use `.apply(&plan)` to bind it
-  to a collection or provider handle, or to append its stages to an existing query.
+- **Plans and typed filters are values.** `Entity::plan()` builds a detached `Plan<T>`;
+  `Entity::filter(|p| ..)` builds a compile-time filter-only `Filter<T>` (`Plan<T, T, Predicate>`)
+  whose `.not()` and `.or_plan(&other)` operations are infallible and which widens seamlessly into
+  `WholeRow` or `Projected` when `.order_by`, `.skip`, `.take`, or `.select` is appended. Use
+  `.apply(&plan)` to bind either to a collection, stream feed, or provider handle.
 - **In-place filtering.** `retain_query` on `Vec`, `VecDeque` and `HashSet` keeps the rows a
   predicate accepts and returns the number removed.
 - **Projections.** A scalar, a tuple of up to six columns, or a `#[derive(Projection)]` struct
@@ -600,7 +624,9 @@ enum states. Use `#[linqr(val)]` to keep unused fields out of that count.
   on pairs and `|r| r.points` on named rows. Write `q!(|t| Summary { .. })` for a named literal,
   or use `SummaryProj { .. }` in an unadorned closure. Named projection fields are column
   handles. Up to six directly declared boolean fields can also use native conditionals, as on entities.
-- **Scoping.** `db.scoped(|p| ..)` returns a handle whose filter runs ahead of stage 0.
+- **Scoping.** `.scoped(|p| ..)` and `.scoped_filter(&filter)` seal a mandatory filter ahead of
+  stage 0 on any source — standard collections (`Scoped<S>`), `Feed`, `AsyncSqliteDb`,
+  `AsyncJsonDocDb`, `MongoCollection`, and `AsyncMongoCollection`.
 
 ### Differences between the frontends
 
@@ -609,11 +635,13 @@ enum states. Use `#[linqr(val)]` to keep unused fields out of that count.
 | How it is captured | run once per branch combination of the entity's `bool`/enum fields, plus replays for data-dependent branches; sort keys and projections that turn out not to branch skip the decision diagram | rewritten at compile time, run once |
 | Control flow | any pure Rust | `&&` `||` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals, `let`, calls to helper functions |
 | Multiplying two `i64` columns | `\|r\| r.unit_price * r.quantity` | `q!(\|r\| r.unit_price * r.quantity)` |
-| Literal in one branch of a computed value | needs `.into()` (both branches must have one Rust type) | as written |
+| Literal in one branch of a computed value | needs `.into()` in direct closures (both branches must have one Rust type); works as written inside `#[rules]` methods | as written |
 | Closure body side effects | observed many times; a value that changes between runs panics | observed once; captured expressions are evaluated eagerly |
 | Enum values | `match` and `matches!` as written; `==` needs `PartialEq` on the enum; `.asc()` and `.desc()` borrow the enum, using it by value needs `Copy` | as written, no trait needed |
 | Joined bindings | Flat closures for `.join`, `.query` and `.sum` | Single-source closures, including filters on either input |
-| Entity size limit | at most 64 combinations of native `bool`/enum fields; mark cold flags `#[linqr(val)]` | none |
+| Entity size limit | plain capture supports at most 64 combinations of native `bool` and enum fields. `#[linqr::queries]` lowers supported predicates in one pass | no concolic state budget |
+| Membership | `p.price.is_in(&values)` on a symbolic column | same, including native Boolean and enum columns |
+| String lengths | `p.name.len()` in UTF-8 bytes, `p.name.chars().count()` in Unicode scalar values | same |
 
 Inside a `#[linqr::queries]` function, a source with an explicit type such as
 `tickets: &Vec<Ticket>` can use a direct field reader for `tickets.query(|t| t.open)`,
@@ -626,6 +654,29 @@ A predicate can compare fields on the same row. For example, two `i64` fields su
 `.sum(|l| l.unit_price * l.quantity)` checks both the integer product and the
 running total. A joined selector can also combine fields from separate bindings.
 [Joined sums](#joined-sums-on-vec-and-mongodb)
+
+## Domain rules and guarded plans
+
+Domain code can put plain Rust methods on an entity in a `#[linqr_rules::rules]` impl.
+Single-pass AST lowering lets the same body (including multi-branch `if` / `match` literals)
+run on real `&T` rows, in an unadorned query closure, and in `q!`. A `Policy<T>` interns
+named required and advisory rules into one shared expression arena, supports `Policy::merge`,
+validates owned batches, explains all failed clauses with human-formatted values and
+structural `&ColumnDef` paths, and audits in-memory or async database/stream sources via
+`audit_slice` / `audit_async` or `policy.violating_filter()`.
+
+`linqr-guard` is a separate dependency. `Guard<Ctx>` checks a plan's filter, sort, and
+projection column usages against the terminal's `GuardDemand` (`Rows` vs `ScalarAggregate`),
+wraps any source in a flow-enforced `Guarded<S, Ctx>` (`source.guarded(&guard, &ctx)`), and
+supplies a contributor-driven `ScalarPresenter` for logs and rule explanations.
+
+For caller-owned connections, `linqr-relational` compiles plans into dialect-aware SQL chunks,
+`linqr-sqlx` binds them directly into `sqlx::QueryBuilder<Sqlite>` or
+`sqlx::QueryBuilder<Postgres>` without `rusqlite`, and `MongoArtifact` binds a BSON pipeline
+or emits a filter-only collection validator. The Garde bridge maps `Policy<T>` structural
+clause columns onto `garde::Report` field paths. The Cedar bridge emits a `when` clause or
+lifts a partial authorization response for an unknown resource into a typed `Filter<T>`.
+[Worked examples](docs/SCENARIOS.md)
 
 ## Verification
 
@@ -657,7 +708,7 @@ native Rust nested loop with the same filtering, windows, multiplicity and check
 
 ### Conformance matrix
 
-`certify` runs the suite against an adapter, then wraps it in four deliberately broken drivers
+`certify` runs the suite against an adapter, then wraps it in deliberately broken drivers
 and checks that the suite catches their changes to verified capabilities. A refusal is an honest outcome whatever its reason;
 the kit looks only at whether an adapter refused, failed or answered, never at why.
 
@@ -665,13 +716,14 @@ the kit looks only at whether an adapter refused, failed or answered, never at w
 | --- | --- | --- | --- | --- |
 | `BasicFilter` | yes | verified | verified | verified |
 | `NullableTwoValuedEq` | yes | verified | verified | verified |
+| `InSet` |  | verified | verified | verified |
 | `TotalOrderSort` | yes | verified | verified | verified |
 | `WindowTakeOffset` | yes | verified | verified | verified |
 | `WindowedCount` | yes | verified | verified | verified |
 | `WindowedExists` | yes | verified | verified | verified |
 | `BoundedCount` |  | verified | verified | verified |
-| `CheckedSum` |  | unsupported | unsupported | verified |
-| `CountAndCheckedSum` |  | unsupported | unsupported | verified |
+| `CheckedSum` |  | verified | unsupported | verified |
+| `CountAndCheckedSum` |  | verified (signed integers) | unsupported | verified |
 | `MultiBlockStageBarrier` |  | verified | verified | verified |
 | `Utf8ByteLen` |  | verified | verified | verified |
 | `UnicodeCharCount` |  | verified | verified | verified |
@@ -737,11 +789,11 @@ argument is `tickets: &Vec<Ticket>`.
 
 | Query path | First ticket matches (ns) | No match (µs) | Checked open-ticket sum (µs) |
 | --- | ---: | ---: | ---: |
-| LinqR ordinary closure | 886.4 | 18.67 | 117.87 |
-| LinqR `q!` | 61.5 | 17.96 | 116.50 |
-| LinqR `#[queries]` | 58.1 | 17.78 | 117.01 |
-| LinqR saved filter | 35.7 | 17.55 | 118.00 |
-| Native Rust iterator | 0.6 | 29.54 | 40.25 |
+| LinqR ordinary closure | 938.2 | 18.70 | 80.30 |
+| LinqR `q!` | 76.7 | 18.41 | 86.26 |
+| LinqR `#[queries]` | 83.1 | 16.78 | 79.17 |
+| LinqR saved filter | 33.3 | 16.11 | 79.48 |
+| Native Rust iterator | 0.8 | 26.13 | 37.84 |
 | .NET `Where().Any()` / `Where().Sum()` | 60.5 | 37.25 | 427.85 |
 | .NET direct `Any(predicate)` | 29.8 | 38.21 | — |
 | .NET saved `Where` | 41.8 | 38.15 | 626.96 |
@@ -781,7 +833,8 @@ does:
 - `Unsupported(reason)`: the adapter cannot express this query, and says so.
 - `Value(reason)`: it cannot hold, bind or return this value exactly.
 - `Eval(..)`: the query itself fails, as it would in memory.
-- `Engine(reason)`: the engine reported a failure.
+- `Engine(reason)`: the engine reported a failure, or returned a stored value outside the target
+  Rust column's domain (carrying `linqr::DecodeError`).
 
 ```rust,ignore
 match db.query(|p| p.name.starts_with(prefix)).await {
@@ -800,20 +853,24 @@ chain.
 
 ## Limits
 
-- Unsupported column types include `std::time::Duration`, decimals, list fields (`Vec<T>` other
-  than `Vec<u8>`), and the types of the `chrono`, `time` and `uuid` crates. A value read from an
-  engine that is out of range for its Rust type (300 in an `i8` column) is a panic, not an error.
+- Unsupported column types include `std::time::Duration`, decimals, and list fields (`Vec<T>`
+  other than `Vec<u8>`). External `uuid`, `chrono`, and `time` types are available behind
+  off-by-default Cargo features on `linqr`.
 - The conformance kit and `core/linqr/tests/types.rs` cover floats, instants, dates and UUIDs.
 - No arithmetic on floats or on integers other than `i64`; no `<` on `String`, `char` or bytes.
 - Grouping, `avg`, `min` and `max` run in memory. A group projection with a queryable output
-  supports further stages. MongoDB also executes whole-query `sum` on the server.
-- Providers: standard collections, SQLite (in-memory databases in the tests), an in-process JSON
-  document engine, and MongoDB (one standalone `mongod` 9.0.2 in the tests).
-- MongoDB handles block the calling thread for each round trip. MongoDB checks integer
-  overflow in sum pipelines. Ordinary MongoDB filter and projection pipelines use the
-  engine's arithmetic behavior.
-- Each provider supports single-source count and existence. MongoDB also supports checked
-  sums over one source or a chain of inner joins.
+  supports further stages. SQLite, MongoDB, and `linqr-stream` also execute checked whole-query
+  `sum` and `summarize`.
+- Providers: standard collections, live `Stream` feeds, SQLite (in-memory databases in the tests),
+  an in-process JSON document engine, and MongoDB (one standalone `mongod` 9.0.2 in the tests).
+- `AsyncMongoCollection` executes async commands natively on Tokio, and `AsyncSqliteDb` offloads
+  blocking SQLite work onto `spawn_blocking` when a Tokio runtime is active; synchronous
+  `MongoCollection` blocks the calling thread per round trip. Managed SQLite stores check `i64`
+  arithmetic across filters, sorts, projections, and sums; MongoDB checks integer overflow in
+  sum pipelines while ordinary MongoDB filter and projection pipelines use server arithmetic.
+- Each provider supports single-source rows, count, existence, bounded cardinality, watching, and
+  paging. SQLite, MongoDB, and `linqr-stream` support single-source checked sums; MongoDB also
+  supports checked sums and presence/absence filters over inner joins.
 - One level of nested value struct; no `Option<Nested>`, nested collections or nested keys.
 - Enums are stored as their variant name; ordering them in SQL uses a `CASE` rank expression.
 - Document field names are the Rust field names; there is no rename option. The document and

@@ -31,6 +31,25 @@ impl<T> Ex<T> {
     pub fn desc(self, _: &mut PlanArena) -> (Self, SortDir) { (self, SortDir::Desc) }
     pub fn asc(self, _: &mut PlanArena) -> (Self, SortDir) { (self, SortDir::Asc) }
 }
+impl<T: ColumnType> Ex<T> {
+    /// Tests whether this column equals any supplied value, including `None` for null columns.
+    /// An empty list matches no rows. The receiver must be a column.
+    pub fn is_in(self, a: &mut PlanArena, values: impl AsRef<[T]>) -> Ex<bool> {
+        let values = values.as_ref().iter().map(T::to_scalar).collect();
+        Ex::new(crate::capture::in_set(a, self.id, values))
+    }
+}
+impl<T: OrdSem> Ex<T> {
+    /// Tests an inclusive range using the column's ordering.
+    pub fn between(self, a: &mut PlanArena, lo: T, hi: T) -> Ex<bool>
+    where
+        for<'v> Cap<'v, T>: Operand<T>,
+    {
+        let lower = ops::ge(a, self, Cap(&lo));
+        let upper = ops::le(a, self, Cap(&hi));
+        ops::and(a, lower, upper)
+    }
+}
 
 /// A captured Rust value (anything in the predicate that does not mention the row).
 /// The macro wraps each such sub-expression as `Cap(&(expr))`; it is bound as a parameter.
@@ -60,6 +79,11 @@ impl Operand<u64> for Cap<'_, u64> {
         Some(KnownFilter::Unsigned(field, op, *self.0))
     }
     fn into_ex(self, a: &mut PlanArena) -> Ex<u64> { Ex::new(a.bind_param(Scalar::U64(*self.0))) }
+}
+impl Operand<usize> for Cap<'_, usize> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<usize> {
+        Ex::new(a.bind_param(self.0.to_scalar()))
+    }
 }
 impl Operand<String> for Cap<'_, &str> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<String> {
@@ -138,6 +162,31 @@ impl Operand<Option<String>> for Cap<'_, Option<&str>> {
         Ex::new(a.bind_param(self.0.map_or(Scalar::Null, |s| Scalar::Str(s.to_owned()))))
     }
 }
+impl Operand<Option<String>> for Cap<'_, Option<String>> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Option<String>> {
+        Ex::new(a.bind_param(self.0.as_ref().map_or(Scalar::Null, |s| Scalar::Str(s.clone()))))
+    }
+}
+impl Operand<Option<Vec<u8>>> for Cap<'_, Option<Vec<u8>>> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Option<Vec<u8>>> {
+        Ex::new(a.bind_param(self.0.as_ref().map_or(Scalar::Null, |b| Scalar::Bytes(b.clone()))))
+    }
+}
+impl Operand<Option<bool>> for Cap<'_, Option<bool>> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Option<bool>> {
+        Ex::new(a.bind_param(self.0.map_or(Scalar::Null, Scalar::Bool)))
+    }
+}
+impl Operand<Option<usize>> for Cap<'_, Option<usize>> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Option<usize>> {
+        Ex::new(a.bind_param(self.0.map_or(Scalar::Null, |v| Scalar::U64(v as u64))))
+    }
+}
+impl<E: crate::entity::QueryableEnum> Operand<Option<E>> for Cap<'_, Option<E>> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Option<E>> {
+        Ex::new(a.bind_param(self.0.as_ref().map_or(Scalar::Null, |v| Scalar::Sym(v.to_sym()))))
+    }
+}
 
 /// Equality semantics per type. Plain types compare directly; `Option<T>` uses the
 /// two-valued null-safe nodes, exactly as the concolic `Val<Option<T>>` impls do.
@@ -153,7 +202,7 @@ macro_rules! plain_eq {
         }
     )*};
 }
-plain_eq!(i64, u64, String, i8, i16, i32, u8, u16, u32, char, Vec<u8>, f64, f32);
+plain_eq!(i64, u64, usize, String, i8, i16, i32, u8, u16, u32, char, Vec<u8>, f64, f32);
 // Unit enums get `Operand` and `EqSem` from `#[derive(Queryable)]`.
 impl EqSem for bool {
     fn eq(a: &mut PlanArena, l: Ex<bool>, r: Ex<bool>) -> ExprId {
@@ -184,6 +233,7 @@ impl<T> EqSem for Option<T> {
 pub trait OrdSem {}
 impl OrdSem for i64 {}
 impl OrdSem for u64 {}
+impl OrdSem for usize {}
 
 /// Types supporting checked arithmetic in the IR.
 pub trait NumSem {}
@@ -208,10 +258,21 @@ impl<T> QRoot for Ex<T> {
     type Out = Ex<T>;
     fn root(self, _: &mut PlanArena) -> Ex<T> { self }
 }
-/// `q!(|_p| flag)`: a predicate that is only a captured `bool`.
-impl QRoot for Cap<'_, bool> {
-    type Out = Ex<bool>;
-    fn root(self, a: &mut PlanArena) -> Ex<bool> { self.into_ex(a) }
+/// `q!(|_p| val)`: a body that is only a captured constant value.
+impl<T: ColumnType> QRoot for Cap<'_, T>
+where
+    for<'a> Cap<'a, T>: Operand<T>,
+{
+    type Out = Ex<T>;
+    fn root(self, a: &mut PlanArena) -> Ex<T> { self.into_ex(a) }
+}
+impl QRoot for Cap<'_, &str> {
+    type Out = Ex<String>;
+    fn root(self, a: &mut PlanArena) -> Ex<String> { self.into_ex(a) }
+}
+impl QRoot for Cap<'_, &[u8]> {
+    type Out = Ex<Vec<u8>>;
+    fn root(self, a: &mut PlanArena) -> Ex<Vec<u8>> { self.into_ex(a) }
 }
 /// The direction in a `(p.price, SortDir::Desc)` sort key.
 impl QRoot for SortDir {
@@ -470,6 +531,36 @@ impl Ex<String> {
     }
     pub fn trim(self, a: &mut PlanArena) -> Ex<String> {
         Ex::new(a.intern(ExprNode::Trim(self.id)))
+    }
+    /// Returns the UTF-8 byte length.
+    pub fn len(self, a: &mut PlanArena) -> Ex<usize> {
+        Ex::new(a.intern(ExprNode::ByteLen(self.id)))
+    }
+    pub fn is_empty(self, a: &mut PlanArena) -> Ex<bool> {
+        let len = self.len(a);
+        ops::eq(a, len, Cap(&0usize))
+    }
+    /// Exposes `chars().count()` as a count of Unicode scalar values.
+    pub fn chars(self, _: &mut PlanArena) -> ExChars {
+        ExChars(self.id)
+    }
+    pub fn as_str(self, _: &mut PlanArena) -> Ex<String> {
+        self
+    }
+    pub fn to_string(self, _: &mut PlanArena) -> Ex<String> {
+        self
+    }
+    pub fn to_owned(self, _: &mut PlanArena) -> Ex<String> {
+        self
+    }
+}
+
+#[doc(hidden)]
+pub struct ExChars(ExprId);
+
+impl ExChars {
+    pub fn count(self, a: &mut PlanArena) -> Ex<usize> {
+        Ex::new(a.intern(ExprNode::CharCount(self.0)))
     }
 }
 impl<T> Ex<Option<T>> {

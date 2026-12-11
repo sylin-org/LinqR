@@ -69,7 +69,7 @@ impl Statement {
             compile_cached_sqlite(&template)
         }
         .map_err(StorageError::unsupported)?;
-        let values = validate_and_bind_params(&artifact, &params)?;
+        let values = validate_and_bind_params(&artifact.binds, &params)?;
         Ok(Self {
             artifact,
             values,
@@ -201,7 +201,9 @@ impl<Out: FromRow> AsyncRows for SqliteRows<Out> {
     async fn next(&mut self) -> Result<Option<Out>, StorageError> {
         if let Some(row) = self.rows.recv().await {
             let decoded = decode_row(row, &self.outputs.outputs)?;
-            return Ok(Some(Out::from_row(&mut decoded.into_iter())));
+            return Out::try_from_row(&mut decoded.into_iter())
+                .map(Some)
+                .map_err(StorageError::engine);
         }
         if let Some(worker) = self.worker.take() {
             worker

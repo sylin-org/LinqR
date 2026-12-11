@@ -77,9 +77,9 @@ async fn ordinary_watch_yields_across_the_buffer_with_no_total() -> anyhow::Resu
                 // worker is paused on the bounded queue.
                 assert!(db
                     .query(|t| t.id == ticket.id)
-                    .exists()
-                    .into_inner()
-                    .unwrap());
+                    .first()
+                    .unwrap()
+                    .is_some());
             }
             ids.push(ticket.id);
         })
@@ -128,5 +128,33 @@ async fn scoped_pager_opens_one_selected_result_and_releases_it_on_drop() -> any
 
     let mut another = source.apply(&plan).paging();
     assert_eq!(another.pull(2).await?, Some(vec![4, 6]));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn async_sqlite_tapped_materialization_collects_rows_and_percents() -> anyhow::Result<()> {
+    let db = tickets(8)?.with_exact_output_total();
+    let mut percents = Vec::new();
+    let mut tapped = Vec::new();
+    let rows: Vec<i64> = db
+        .query(|t| t.open)
+        .order_by(|t| t.id)
+        .select(|t| t.id)
+        .on_percent(|p| percents.push(p))
+        .on_tap(|id| tapped.push(*id))
+        .all()
+        .await?;
+    assert_eq!(rows, vec![2, 4, 6, 8]);
+    assert_eq!(tapped, vec![2, 4, 6, 8]);
+    assert_eq!(percents, vec![0, 25, 50, 75, 100]);
+
+    let first: Option<i64> = db
+        .query(|t| t.open)
+        .order_by(|t| t.id)
+        .select(|t| t.id)
+        .on_tap(|_| {})
+        .one()
+        .await?;
+    assert_eq!(first, Some(2));
     Ok(())
 }

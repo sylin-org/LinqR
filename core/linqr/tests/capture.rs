@@ -124,3 +124,99 @@ fn bounds_exponential_pure_dynamic_cnf_amplification() {
             && (p.price == 21 || p.price == 22)
     });
 }
+
+#[test]
+fn nested_unadorned_capture_preserves_outer_driver_state() {
+    let rows = sample_rows();
+    let matched: Vec<u64> = rows
+        .query(|p| {
+            let min_vip_count = rows
+                .query(|inner| inner.available && inner.tier == Tier::Vip && inner.price >= 300)
+                .count() as i64;
+            let _caught = std::panic::catch_unwind(|| {
+                let _ = Product::plan().query(|bad| {
+                    if bad.price >= 100 {
+                        panic!("inner unwind does not clobber outer capture");
+                    }
+                    false
+                });
+            });
+            p.available && p.price >= min_vip_count * 200 && p.discount.is_some()
+        })
+        .order_by(|p| {
+            let _inner_sort = Product::plan().order_by(|x| (x.tier, x.id));
+            p.id
+        })
+        .select(|p| p.id)
+        .into();
+
+    // `min_vip_count` is 2 (ids 1 and 2), so `price >= 400 && available && discount.is_some()` yields [1, 2].
+    assert_eq!(matched, vec![1, 2]);
+}
+
+#[derive(Queryable, Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Draft,
+    Review,
+    Approved,
+    Archived,
+}
+
+#[derive(Queryable)]
+struct WideEntity {
+    id: u64,
+    b0: bool,
+    b1: bool,
+    b2: bool,
+    b3: bool,
+    b4: bool,
+    b5: bool,
+    b6: bool,
+    b7: bool,
+    b8: bool,
+    b9: bool,
+    s0: Stage,
+    s1: Stage,
+    s2: Stage,
+    amount: i64,
+    note: Option<String>,
+}
+
+#[linqr::queries]
+fn filter_wide_entities<'a>(rows: &'a [WideEntity], min_amount: i64) -> Vec<&'a WideEntity> {
+    let out: Vec<_> = rows
+        .query(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || matches!(r.s1, Stage::Review | Stage::Approved)))
+        .and(|r| r.amount >= min_amount && r.note.is_none());
+    out
+}
+
+#[test]
+fn wide_entity_exceeding_64_states_executes_via_q_and_queries_attribute() {
+    assert_eq!(WideEntity::STATIC_STATES, (1 << 10) * 4 * 4 * 4);
+    let make = |id, b0, b9, s0, s1, amount, note: Option<&str>| WideEntity {
+        id,
+        b0, b1: false, b2: true, b3: false, b4: false,
+        b5: false, b6: false, b7: false, b8: false, b9,
+        s0, s1, s2: Stage::Draft,
+        amount,
+        note: note.map(str::to_owned),
+    };
+    let rows = vec![
+        make(1, true, false, Stage::Approved, Stage::Draft, 500, None),
+        make(2, true, true, Stage::Approved, Stage::Approved, 900, None),
+        make(3, true, false, Stage::Draft, Stage::Review, 450, None),
+        make(4, true, false, Stage::Approved, Stage::Draft, 600, Some("hold")),
+        make(5, true, false, Stage::Draft, Stage::Review, 200, None),
+    ];
+
+    let via_attr = filter_wide_entities(&rows, 400);
+    let via_q: Vec<&WideEntity> = rows
+        .query(q!(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || matches!(r.s1, Stage::Review | Stage::Approved))))
+        .and(q!(|r| r.amount >= 400 && r.note.is_none()))
+        .into();
+
+    let attr_ids: Vec<u64> = via_attr.iter().map(|r| r.id).collect();
+    let q_ids: Vec<u64> = via_q.iter().map(|r| r.id).collect();
+    assert_eq!(attr_ids, vec![1, 3]);
+    assert_eq!(q_ids, vec![1, 3]);
+}

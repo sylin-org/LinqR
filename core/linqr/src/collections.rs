@@ -273,13 +273,13 @@ impl<S: MemSource> Terminals for S {
     type Count = usize;
     type Exists = bool;
     fn run_count(self, plan: LogicalPlan<S::Entity>) -> usize {
-        let (input, mut scan) = prepared::prepare(self, &plan).expect("in-memory query succeeded");
+        let (input, mut scan) = prepared::prepare_unordered(self, &plan).expect("in-memory query succeeded");
         let mut n = 0;
         scan.blocks(input, |_, mask| { n += mask.count_ones() as usize; Ok(true) }).expect("in-memory query succeeded");
         n
     }
     fn run_exists(self, plan: LogicalPlan<S::Entity>) -> bool {
-        let (input, mut scan) = prepared::prepare(self, &plan).expect("in-memory query succeeded");
+        let (input, mut scan) = prepared::prepare_unordered(self, &plan).expect("in-memory query succeeded");
         scan.has_match(input).expect("in-memory query succeeded")
     }
 }
@@ -292,7 +292,7 @@ impl<S: MemSource> CardinalitySource for S {
         if cap == 0 {
             return true;
         }
-        let (input, mut scan) = prepared::prepare(self, &plan).expect("in-memory query succeeded");
+        let (input, mut scan) = prepared::prepare_unordered(self, &plan).expect("in-memory query succeeded");
         let mut selected = 0usize;
         scan.blocks(input, |_, mask| {
             selected = selected.saturating_add(mask.count_ones() as usize).min(cap);
@@ -352,7 +352,7 @@ impl<S: MemSource, Out: FromRow> IntoIterator for Query<S, Out, (), Projected> {
     }
 }
 
-impl<S: MemSource> IntoIterator for Query<S, S::Entity, ()> {
+impl<S: MemSource, M: crate::ir::WholeRowMode> IntoIterator for Query<S, S::Entity, (), M> {
     type Item = S::Item;
     type IntoIter = std::vec::IntoIter<S::Item>;
     fn into_iter(self) -> Self::IntoIter {
@@ -385,7 +385,10 @@ pub trait CollectionResults: IntoIterator + Sized {
 }
 impl<S: MemSource, O, M> CollectionResults for Query<S, O, (), M>
 where Self: IntoIterator {
-    fn first(self) -> Option<Self::Item> { self.take(1).into_iter().next() }
+    fn first(mut self) -> Option<Self::Item> {
+        self.plan.logical.data_mut().stages.push(crate::ir::LogicalStage::Take(1));
+        self.into_iter().next()
+    }
 }
 
 /// Default vector materialization used by the destination-directed query context.
@@ -438,8 +441,8 @@ impl<S: MemSource, Out: FromRow, M> From<Query<S, Out, Option<Out>, M>> for Opti
 // Borrowed destinations: references into the source, for a query without a projection.
 macro_rules! borrowed_dest {
     ($(impl[$($b:tt)*] $dest:ty;)+) => {$(
-        impl<'a, T: Queryable + $($b)*, S: MemSource<Entity = T, Item = &'a T>> From<Query<S, T, $dest>> for $dest {
-            fn from(q: Query<S, T, $dest>) -> Self {
+        impl<'a, T: Queryable + $($b)*, M: crate::ir::WholeRowMode, S: MemSource<Entity = T, Item = &'a T>> From<Query<S, T, $dest, M>> for $dest {
+            fn from(q: Query<S, T, $dest, M>) -> Self {
                 let (source, plan) = q.into_parts();
                 run(source, &plan).into_iter().collect()
             }
@@ -452,8 +455,8 @@ borrowed_dest! {
     impl[Eq + Hash] HashSet<&'a T>;
     impl[Ord] BTreeSet<&'a T>;
 }
-impl<'a, T: Queryable, S: MemSource<Entity = T, Item = &'a T>> From<Query<S, T, Option<&'a T>>> for Option<&'a T> {
-    fn from(q: Query<S, T, Option<&'a T>>) -> Self {
+impl<'a, T: Queryable, M: crate::ir::WholeRowMode, S: MemSource<Entity = T, Item = &'a T>> From<Query<S, T, Option<&'a T>, M>> for Option<&'a T> {
+    fn from(q: Query<S, T, Option<&'a T>, M>) -> Self {
         let (source, plan) = q.into_parts();
         run(source, &plan).into_iter().next()
     }

@@ -23,6 +23,12 @@
 
 use linqr::entity::{ColumnDef, Schema};
 
+pub mod chunks;
+pub use chunks::{
+    bind_relational_params, check_relational_scalar, compile_relational, compile_relational_where,
+     scalar_to_relational, BindRecipe, ChunkList, CompiledRelational, PlaceholderStyle,
+    RelationalDialect, RelationalShapeRefusal, RelationalValue, RelationalValueIssue, SqlChunk,
+};
 pub use linqr_relational_macros::relational;
 
 /// The owner of the notes this crate reads from a schema.

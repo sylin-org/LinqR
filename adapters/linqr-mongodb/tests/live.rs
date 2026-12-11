@@ -23,6 +23,8 @@ mod watch;
 mod summary;
 #[path = "live/relationships.rs"]
 mod relationships;
+#[path = "live/interop.rs"]
+mod interop;
 
 /// The adapter the conformance kit drives: a fresh collection per case.
 #[derive(Clone)]
@@ -506,5 +508,45 @@ fn paid_order_sum_and_chaining_execute_on_mongodb() -> Result<(), StorageError> 
     assert!(matches!(sum_order(overflow.0.collection().name()),
         Err(StorageError::Eval(EvalError::ArithmeticOverflow))));
     assert_eq!(sum_order(fits.0.collection().name())?, i64::MAX);
+    Ok(())
+}
+
+#[test]
+fn out_of_range_bson_values_return_engine_error_instead_of_panicking() -> Result<(), StorageError> {
+    #[derive(Queryable, Debug)]
+    struct NarrowSensor {
+        id: i64,
+        tiny: i8,
+        grade: char,
+    }
+
+    let Some(db) = database() else { return Ok(()) };
+    let scratch = Scratch::seeded(
+        db,
+        &[NarrowSensor {
+            id: 1,
+            tiny: 7,
+            grade: 'A',
+        }],
+    )?;
+    scratch
+        .0
+        .collection()
+        .insert_one(doc! {
+            "_id": 99_i64,
+            "id": 2_i64,
+            "tiny": 300_i64,
+            "grade": "A",
+        })
+        .run()
+        .map_err(|e| StorageError::engine(e.to_string()))?;
+
+    let err = block_on(scratch.0.query(|s| s.id == 2).all()).unwrap_err();
+    assert!(matches!(err, StorageError::Engine(_)), "{err:?}");
+    assert!(err.reason::<linqr::DecodeError>().is_some(), "{err:?}");
+
+    let proj_err = block_on(scratch.0.query(|s| s.id == 2).select(|s| s.tiny).all()).unwrap_err();
+    assert!(matches!(proj_err, StorageError::Engine(_)), "{proj_err:?}");
+    assert!(proj_err.reason::<linqr::DecodeError>().is_some(), "{proj_err:?}");
     Ok(())
 }

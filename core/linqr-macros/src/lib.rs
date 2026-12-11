@@ -425,6 +425,36 @@ impl Cx {
             }
 
             Expr::MethodCall(m) => {
+                let is_row_recv = {
+                    let mut r: &Expr = &m.receiver;
+                    loop {
+                        match r {
+                            Expr::Paren(p) => r = &p.expr,
+                            Expr::Group(g) => r = &g.expr,
+                            _ => break,
+                        }
+                    }
+                    matches!(r, Expr::Path(p) if p.path.is_ident(&self.row))
+                };
+                if is_row_recv {
+                    if let Some(bad) = m.args.iter().find(|a| self.mentions_row(a.to_token_stream())) {
+                        return self.unsupported(bad, "a column inside a rule method argument");
+                    }
+                    if let Some(bad) = m.args.iter().find(|a| {
+                        let bound = self.bound.borrow();
+                        Self::mentions_any(a.to_token_stream(), &bound)
+                    }) {
+                        return self.unsupported(bad, "a binding made inside q! as a rule method argument");
+                    }
+                    let px = id("__px");
+                    let q_method = format_ident!("__linqr_q_{}", m.method, span = m.method.span());
+                    let args = m.args.iter();
+                    let name = format_ident!("__h{}", self.helpers.borrow().len());
+                    self.helpers.borrow_mut().push(quote_spanned! { m.method.span()=>
+                        let #name = #px.#q_method(#(#args),*);
+                    });
+                    return Ok(Tr::Row(quote! { #name.0 }));
+                }
                 if !self.mentions_row(m.receiver.to_token_stream()) {
                     return self.unsupported(
                         &m.method,
@@ -747,22 +777,256 @@ impl ScopedCalls {
             }
             Expr::Paren(p) => self.source(&p.expr),
             Expr::MethodCall(c) if matches!(c.method.to_string().as_str(),
-                "query" | "and" | "or" | "skip" | "take" | "order_by") => self.source(&c.receiver),
+                "query" | "and" | "or" | "unless" | "when" | "when_some" | "apply" |
+                "skip" | "take" | "skip_opt" | "take_opt" | "order_by") => self.source(&c.receiver),
             _ => None,
         }
     }
+}
+
+fn scoped_predicate(row: &Ident, body: &Expr, mode: &Ts, f: &ExprClosure) -> Option<Ts> {
+    fn ungroup(mut e: &Expr) -> &Expr {
+        loop {
+            e = match e {
+                Expr::Paren(p) => &p.expr,
+                Expr::Group(g) => &g.expr,
+                _ => return e,
+            };
+        }
+    }
+    fn mentions(row: &Ident, ts: Ts) -> bool {
+        ts.into_iter().any(|tt| match tt {
+            TokenTree::Ident(i) => i == *row,
+            TokenTree::Group(g) => mentions(row, g.stream()),
+            _ => false,
+        })
+    }
+    fn extract_path(row: &Ident, expr: &Expr) -> Option<Ts> {
+        let mut members = Vec::new();
+        let mut e = ungroup(expr);
+        while let Expr::Field(f) = e {
+            members.push(&f.member);
+            e = ungroup(&f.base);
+        }
+        if matches!(e, Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) && matches!(&*u.expr, Expr::Path(p) if p.path.is_ident(row))) && members.is_empty() {
+            return Some(quote! { &[] });
+        }
+        if !matches!(e, Expr::Path(p) if p.path.is_ident(row)) || members.is_empty() {
+            return None;
+        }
+        members.reverse();
+        Some(quote! { &[#(stringify!(#members)),*] })
+    }
+    fn build(row: &Ident, expr: &Expr, bindings: &mut Vec<Ts>) -> Option<(Ts, Ts)> {
+        let e = ungroup(expr);
+        if let Some(path) = extract_path(row, e) {
+            return Some((
+                quote! { ::linqr::explicit::scoped::ScopedNode::Field(#path) },
+                e.to_token_stream(),
+            ));
+        }
+        match e {
+            Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(b), .. }) => {
+                let v = b.value;
+                Some((
+                    quote! { ::linqr::explicit::scoped::ScopedNode::ConstBool(#v) },
+                    e.to_token_stream(),
+                ))
+            }
+            Expr::Unary(u) if matches!(u.op, UnOp::Not(_)) => {
+                let (inner, orig) = build(row, &u.expr, bindings)?;
+                Some((
+                    quote! { ::linqr::explicit::scoped::ScopedNode::Not(::std::boxed::Box::new(#inner)) },
+                    quote! { !(#orig) },
+                ))
+            }
+            Expr::Binary(b) if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) => {
+                let (ln, lo) = build(row, &b.left, bindings)?;
+                let (rn, ro) = build(row, &b.right, bindings)?;
+                let raw_op = &b.op;
+                let variant = if matches!(b.op, BinOp::And(_)) {
+                    Ident::new("And", Span::call_site())
+                } else {
+                    Ident::new("Or", Span::call_site())
+                };
+                Some((
+                    quote! { ::linqr::explicit::scoped::ScopedNode::#variant(::std::boxed::Box::new(#ln), ::std::boxed::Box::new(#rn)) },
+                    quote! { (#lo) #raw_op (#ro) },
+                ))
+            }
+            Expr::Binary(b) => {
+                let cmp_name = |op: &BinOp, rev: bool| match (op, rev) {
+                    (BinOp::Eq(_), _) => Some("Eq"),
+                    (BinOp::Ne(_), _) => Some("Ne"),
+                    (BinOp::Lt(_), false) | (BinOp::Gt(_), true) => Some("Lt"),
+                    (BinOp::Le(_), false) | (BinOp::Ge(_), true) => Some("Le"),
+                    (BinOp::Gt(_), false) | (BinOp::Lt(_), true) => Some("Gt"),
+                    (BinOp::Ge(_), false) | (BinOp::Le(_), true) => Some("Ge"),
+                    _ => None,
+                };
+                let raw_op = &b.op;
+                if let (Some(lp), Some(rp)) = (extract_path(row, &b.left), extract_path(row, &b.right)) {
+                    let op = Ident::new(cmp_name(&b.op, false)?, b.op.span());
+                    let (lt, rt) = (&b.left, &b.right);
+                    return Some((
+                        quote! { ::linqr::explicit::scoped::ScopedNode::CmpFields(#lp, ::linqr::ir::CmpOp::#op, #rp) },
+                        quote! { #lt #raw_op #rt },
+                    ));
+                }
+                let (path, field_ts, rhs, reverse) = if let Some(p) = extract_path(row, &b.left) {
+                    (p, &*b.left, ungroup(&b.right), false)
+                } else if let Some(p) = extract_path(row, &b.right) {
+                    (p, &*b.right, ungroup(&b.left), true)
+                } else {
+                    return None;
+                };
+                if mentions(row, rhs.to_token_stream()) {
+                    return None;
+                }
+                let op_str = cmp_name(&b.op, reverse)?;
+                if matches!(rhs, Expr::Path(p) if p.path.is_ident("None")) && matches!(op_str, "Eq" | "Ne") {
+                    let node = if op_str == "Eq" {
+                        quote! { ::linqr::explicit::scoped::ScopedNode::IsNull(#path) }
+                    } else {
+                        quote! { ::linqr::explicit::scoped::ScopedNode::IsNotNull(#path) }
+                    };
+                    let orig = if reverse {
+                        quote! { #rhs #raw_op #field_ts }
+                    } else {
+                        quote! { #field_ts #raw_op #rhs }
+                    };
+                    return Some((node, orig));
+                }
+                let idx = bindings.len();
+                let slot = Ident::new(&format!("__linqr_op_{idx}"), Span::mixed_site());
+                bindings.push(quote! { let #slot = &(#rhs); });
+                let op = Ident::new(op_str, b.op.span());
+                let orig = if reverse {
+                    quote! { (*#slot) #raw_op #field_ts }
+                } else {
+                    quote! { #field_ts #raw_op (*#slot) }
+                };
+                Some((
+                    quote! {
+                        ::linqr::explicit::scoped::ScopedNode::CmpScalar {
+                            path: #path,
+                            op: ::linqr::ir::CmpOp::#op,
+                            int_rhs: ::linqr::explicit::scoped::Operand(#slot).integer(),
+                            rhs: ::linqr::explicit::scoped::Operand(#slot).scalar(),
+                        }
+                    },
+                    orig,
+                ))
+            }
+            Expr::MethodCall(m) => {
+                let path = extract_path(row, &m.receiver)?;
+                let recv = &m.receiver;
+                match (m.method.to_string().as_str(), m.args.len()) {
+                    ("is_none", 0) => Some((
+                        quote! { ::linqr::explicit::scoped::ScopedNode::IsNull(#path) },
+                        e.to_token_stream(),
+                    )),
+                    ("is_some", 0) => Some((
+                        quote! { ::linqr::explicit::scoped::ScopedNode::IsNotNull(#path) },
+                        e.to_token_stream(),
+                    )),
+                    ("starts_with", 1) => {
+                        let arg = m.args.first()?;
+                        if mentions(row, arg.to_token_stream()) {
+                            return None;
+                        }
+                        let idx = bindings.len();
+                        let slot = Ident::new(&format!("__linqr_op_{idx}"), Span::mixed_site());
+                        bindings.push(quote! { let #slot = &(#arg); });
+                        Some((
+                            quote! { ::linqr::explicit::scoped::ScopedNode::StartsWith(#path, ::linqr::explicit::scoped::Operand(#slot).scalar()) },
+                            quote! { #recv.starts_with(*#slot) },
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Macro(m) if m.mac.path.is_ident("matches") => {
+                let (scrutinee, pat) = m.mac.parse_body_with(|input: syn::parse::ParseStream| {
+                    let ex: Expr = input.parse()?;
+                    input.parse::<Token![,]>()?;
+                    let p = Pat::parse_multi_with_leading_vert(input)?;
+                    Ok((ex, p))
+                }).ok()?;
+                let path = extract_path(row, &scrutinee)?;
+                let cases: Vec<&Pat> = match &pat {
+                    Pat::Or(o) => o.cases.iter().collect(),
+                    other => vec![other],
+                };
+                if cases.is_empty() || cases.iter().any(|c| !matches!(c, Pat::Path(_) | Pat::Lit(_))) {
+                    return None;
+                }
+                let mut acc: Option<Ts> = None;
+                for c in cases {
+                    if mentions(row, c.to_token_stream()) {
+                        return None;
+                    }
+                    let idx = bindings.len();
+                    let slot = Ident::new(&format!("__linqr_op_{idx}"), Span::mixed_site());
+                    bindings.push(quote! { let #slot = &(#c); });
+                    let eq = quote! {
+                        ::linqr::explicit::scoped::ScopedNode::CmpScalar {
+                            path: #path,
+                            op: ::linqr::ir::CmpOp::Eq,
+                            int_rhs: ::linqr::explicit::scoped::Operand(#slot).integer(),
+                            rhs: ::linqr::explicit::scoped::Operand(#slot).scalar(),
+                        }
+                    };
+                    acc = Some(match acc {
+                        None => eq,
+                        Some(prev) => quote! {
+                            ::linqr::explicit::scoped::ScopedNode::Or(
+                                ::std::boxed::Box::new(#prev),
+                                ::std::boxed::Box::new(#eq),
+                            )
+                        },
+                    });
+                }
+                Some((acc?, e.to_token_stream()))
+            }
+            _ => None,
+        }
+    }
+
+    let mut bindings = Vec::new();
+    let (node, orig) = build(row, body, &mut bindings)?;
+    let (input, capture) = (&f.inputs, &f.capture);
+    let fallback = Ident::new("__linqr_fallback", Span::mixed_site());
+    let built_node = Ident::new("__linqr_node", Span::mixed_site());
+    Some(quote! {
+        #capture |#input| {
+            #[allow(unused_imports)]
+            use ::linqr::explicit::scoped::{OtherSource as _, OtherRow as _, OtherOperand as _};
+            #(#bindings)*
+            let #fallback = || { #orig };
+            let #built_node = #node;
+            (#mode).expression_mode().row(&#row).predicate(#built_node).value(#fallback)
+        }
+    })
 }
 
 impl syn::visit_mut::VisitMut for ScopedCalls {
     fn visit_item_mut(&mut self, _: &mut syn::Item) {}
     fn visit_expr_method_call_mut(&mut self, call: &mut syn::ExprMethodCall) {
         let make = || {
-            if !matches!(call.method.to_string().as_str(), "query" | "and" | "or" | "sum") || call.args.len() != 1 { return None; }
+            let method = call.method.to_string();
+            if !matches!(method.as_str(), "query" | "and" | "or" | "unless" | "sum") || call.args.len() != 1 { return None; }
             let Expr::Closure(f) = call.args.first()? else { return None };
             let Pat::Ident(p) = f.inputs.first()? else { return None };
             if f.inputs.len() != 1 || f.asyncness.is_some() || !matches!(f.output, syn::ReturnType::Default) { return None; }
             let mode = self.source(&call.receiver)?;
-            direct_body(&p.ident, &f.body, &p.ident, Some((&mode, f)))
+            if let Some(direct) = direct_body(&p.ident, &f.body, &p.ident, Some((&mode, f))) {
+                return Some(direct);
+            }
+            if method != "sum" {
+                return scoped_predicate(&p.ident, &f.body, &mode, f);
+            }
+            None
         };
         let transform = make();
         syn::visit_mut::visit_expr_method_call_mut(self, call);

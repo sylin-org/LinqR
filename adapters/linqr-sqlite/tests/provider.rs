@@ -1,5 +1,5 @@
 //! SQLite provider: live execution, the sealed row scope, cached artifacts that hold no
-//! parameter values, `LIKE` escaping and NUL guards, and certification by the conformance kit.
+//! parameter values, literal prefix matching and NUL guards, and certification by the conformance kit.
 
 use linqr_storage::*;
 use linqr::prelude::*;
@@ -93,11 +93,11 @@ async fn call_site_cached_artifact_never_retains_stale_parameter_values() -> any
 }
 
 #[tokio::test]
-async fn like_metacharacter_escaping_and_embedded_nul_domain_guard() -> anyhow::Result<()> {
+async fn prefix_metacharacters_and_embedded_nul_domain_guard() -> anyhow::Result<()> {
     let seed = multi_tenant_seed();
     let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&seed)?));
 
-    // 1. `"100%_"` contains both SQLite `LIKE` wildcards (`%` and `_`) and must match only `"100%_Literal_GPU"`.
+    // `%` and `_` are literal characters in the prefix.
     let hits: Vec<Product> = db.query(|p| p.name.starts_with("100%_")).await?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, 3);
@@ -133,13 +133,61 @@ impl ConformanceTarget for SqliteTarget {
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
         Ok(SqliteStore::open_in_memory(seed)?.exec_artifact_scalar_u64(&SqliteCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)? != 0)
     }
+    fn execute_sum<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Scalar, StorageError> {
+        let artifact = SqliteCompiler::compile(tpl).map_err(StorageError::unsupported)?;
+        SqliteStore::open_in_memory(seed)?.exec_artifact_sum(&artifact, params)
+    }
+    fn execute_summary<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<(u64, Scalar), StorageError> {
+        let artifact = SqliteCompiler::compile(tpl).map_err(StorageError::unsupported)?;
+        let (count, sum) = SqliteStore::open_in_memory(seed)?.exec_artifact_summary(&artifact, params)?;
+        Ok((count, Scalar::I64(sum)))
+    }
 }
 
 #[test]
 fn sqlite_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let report = certify(&SqliteTarget).unwrap_or_else(|why| panic!("{why}"));
-    let expected: Vec<_> = CapabilityTag::ALL.iter().copied().filter(|tag| !matches!(tag, CapabilityTag::CheckedSum | CapabilityTag::CountAndCheckedSum)).collect();
+    let expected: Vec<_> = CapabilityTag::ALL.to_vec();
     assert_eq!(report.verified_capabilities.into_iter().collect::<Vec<_>>(), expected, "{:#?}", report.outcomes);
+}
+
+#[tokio::test]
+async fn sqlite_checked_arithmetic_detects_overflow_and_division_by_zero_across_stages() -> anyhow::Result<()> {
+    let mut seed = multi_tenant_seed();
+    seed[0].price = 0;
+    seed[1].price = i64::MAX;
+    let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&seed)?));
+
+    // Division by zero in filter and projection returns `StorageError::Eval(EvalError::DivisionByZero)`:
+    let div_filter: Result<Vec<Product>, StorageError> =
+        db.query(q!(|p| 100 / p.price > 1)).all().await;
+    assert!(matches!(
+        div_filter,
+        Err(StorageError::Eval(linqr::EvalError::DivisionByZero))
+    ));
+    let div_proj: Result<Vec<i64>, StorageError> = db.select(q!(|p| 100 / p.price)).all().await;
+    assert!(matches!(
+        div_proj,
+        Err(StorageError::Eval(linqr::EvalError::DivisionByZero))
+    ));
+
+    // Signed 64-bit integer overflow in filter, projection, and `.sum(..)` returns `ArithmeticOverflow`:
+    let ovf_proj: Result<Vec<i64>, StorageError> =
+        db.query(|p| p.id == 2).select(q!(|p| p.price + 1)).all().await;
+    assert!(matches!(
+        ovf_proj,
+        Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
+    ));
+    let ovf_sum = db.sum(|p| p.price).await;
+    assert!(matches!(
+        ovf_sum,
+        Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
+    ));
+
+    // In-range standalone checked `.sum(..)` succeeds:
+    let tenant_42_sum = db.scoped(|p| p.tenant_id == 42).sum(|p| p.price).await?;
+    assert_eq!(tenant_42_sum, 1100);
+    Ok(())
 }
 
 #[test]

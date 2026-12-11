@@ -265,6 +265,36 @@ async fn watched_queries_dispatch_real_cursor_batches() -> Result<(), Box<dyn st
         (None, 0, None)
     );
 
+    // Native async terminals (`.all()`, `.one()`, `.count()`, `.exists()`, `.at_least()`, `.is_unique()`, `.sum()`)
+    // and tapped `.on_percent(..).all().await?` on `ScopedAsyncMongoCollection`:
+    let planned_rows: Vec<(i64, i64)> = scope.apply(&plan).all().await?;
+    assert_eq!(planned_rows, vec![(6, 30), (4, 26), (7, 52)]);
+    let first_pair: Option<(i64, i64)> = scope.apply(&plan).one().await?;
+    assert_eq!(first_pair, Some((6, 30)));
+    assert_eq!(scope.apply(&plan).count().await?, 3);
+    assert!(scope.query(|p| p.id == 6).exists().await?);
+    assert!(scope.apply(&plan).at_least(3).await?);
+    assert!(!scope.apply(&plan).at_least(4).await?);
+    assert!(scope.query(|p| p.id == 6).is_unique().await?);
+    assert_eq!(
+        scope.query(|p| p.score >= 13).sum(|p| p.score).await?,
+        21 + 13 + 15 + 26 + 17
+    );
+
+    let mut tapped_percents = Vec::new();
+    let mut tapped_ids = Vec::new();
+    let materialized: Vec<(i64, i64)> = scope
+        .clone()
+        .with_exact_output_total()
+        .apply(&plan)
+        .on_percent(|pct| tapped_percents.push(pct))
+        .on_tap(|pair| tapped_ids.push(pair.0))
+        .all()
+        .await?;
+    assert_eq!(materialized, vec![(6, 30), (4, 26), (7, 52)]);
+    assert_eq!(tapped_ids, vec![6, 4, 7]);
+    assert_eq!(tapped_percents, vec![0, 33, 66, 100]);
+
     raw.drop().await.unwrap();
     Ok(())
 }

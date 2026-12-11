@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dependencies]
 linqr.workspace = true
+linqr-storage.workspace = true
 linqr-relational-macros.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 trybuild.workspace = true

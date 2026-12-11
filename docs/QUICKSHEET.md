@@ -10,7 +10,7 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | --- | --- | --- |
 | `query` | Keep rows that satisfy an inline or named predicate. | `tickets.query(\|t\| t.open)` or `tickets.query(&urgent)` |
 | `and` | Add another required condition. | `open.and(\|t\| t.points >= 5)` |
-| `or` | Add an alternative to the trailing filter. Use it directly after that filter. | `open.or(\|t\| t.points >= 8)` |
+| `or` / `try_or` | Add an alternative to the trailing filter. The checked form returns an error at a sort or window boundary. | `open.or(\|t\| t.points >= 8)` |
 | `unless` | Exclude rows that satisfy a predicate. | `open.unless(\|t\| t.points == 0)` |
 | `when` | Add a filter when the caller’s flag is true. | `open.when(large_only, \|t\| t.points >= 8)` |
 | `when_some` | Add a filter when the caller supplies a value. | `tickets.when_some(min_points, \|t, min\| t.points >= min)` |
@@ -18,8 +18,10 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | `asc` / `desc` | Choose direction per key. Ascending is the default. | `open.order_by(\|t\| (t.points.desc(), t.id.asc()))` |
 | `skip` | Discard the first *n* rows. | `open.skip(10)` |
 | `take` | Keep at most *n* rows. | `open.take(5)` |
+| `take_opt` / `skip_opt` | Apply the window when the caller supplies a count. | `open.take_opt(limit).skip_opt(offset)` |
+| `apply_if` / `apply_when_some` | Append a saved plan when a condition or argument is present. | `open.apply_if(flag, &urgent).apply_when_some(minimum, by_points)` |
 | `select` | Return a field, tuple, computed value, or named projection. | `open.select(\|t\| (t.id, t.points))` |
-| `scoped` | On a provider handle, seal a mandatory filter ahead of caller stages. | `db.scoped(\|t\| t.tenant_id == tenant)` |
+| `scoped` / `scoped_filter` | Seal a mandatory filter ahead of caller stages on any collection, stream feed, or provider handle. | `source.scoped(\|t\| t.tenant_id == tenant)` or `source.scoped_filter(&filter)` |
 
 ## Get a result
 
@@ -33,8 +35,8 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | `to_vec` | Collect results. A borrowed Vec yields row references by default. | `open.to_vec()` |
 | `into` | Collect into the requested destination type. | `let rows: Vec<&Ticket> = open.into();` |
 | `for … in` | Visit each in-memory result in query order. | `for ticket in open { visit(ticket); }` |
-| `sum` | Checked total on collections and MongoDB. Skips nulls and totals zero on empty input. | `open.sum(\|t\| t.points)?` |
-| `summarize` | Return the count and checked sum of one population on collections and MongoDB. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` |
+| `sum` | Checked total on collections (`?`), `MongoCollection` (`?`), and async `AsyncSqliteDb`, `AsyncMongoCollection` and `Feed` (`.await?`). Skips nulls and totals zero on empty input. | `open.sum(\|t\| t.points)?` or `db.query(\|t\| t.open).sum(\|t\| t.points).await?` |
+| `summarize` | Return the count and checked sum of one population. Use the async spelling below for SQLite and native async MongoDB. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` |
 | `min` | Smallest present value in memory, or `None`. | `open.min(\|t\| t.points)?` |
 | `max` | Largest present value in memory, or `None`. | `open.max(\|t\| t.points)?` |
 | `avg` | Mean of present values in memory as `Option<f64>`. | `open.avg(\|t\| t.points)?` |
@@ -45,12 +47,33 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | `into_source` | Consume an owned Vec or VecDeque and move whole rows into the result. | `tickets.into_source().query(\|t\| t.open).to_vec()` |
 | `retain_query` | Keep matches in place and return the number removed. Supports Vec, VecDeque and HashSet. | `tickets.retain_query(\|t\| t.open)` |
 
+## Move a summary to a database
+
+Keep the row type and saved plan in code that depends on `linqr`. The example uses
+`#[derive(Queryable)] struct Ticket { open: bool, points: Option<i64> }`.
+
+| Source | Setup and execution |
+| --- | --- |
+| Vec | `let totals = tickets.apply(&backlog).summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?;` |
+| SQLite | `let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&tickets)?));` Import both types from `linqr_sqlite` and `Arc` from `std::sync`. |
+| MongoDB | `let db = AsyncMongoCollection::<Ticket>::connect(uri, database, collection).await?;` Import the type from `linqr_mongodb`. Use the same `Queryable` derive and point it at a populated collection with fields matching `Ticket`. |
+| Either database | `let totals = db.apply(&backlog).summarize(\|g\| (g.count(), g.sum(\|t\| t.points))).await?;` Run inside a Tokio runtime. |
+
+Define `let backlog = Ticket::plan().query(|t| t.open);` once. Totals are `(u64, i64)`.
+Null points contribute to the count. Empty input returns `(0, 0)`. SQLite supports signed
+integer summaries with infallible query expressions. If accumulation order affects overflow,
+specify a total order in the plan. For a named handler, take `&Plan<Ticket>` and
+`&AsyncSqliteDb<Ticket>` or `&AsyncMongoCollection<Ticket>`, and return
+`Result<(u64, i64), linqr_storage::StorageError>`. Use the adapter and `linqr-storage` crates
+as dependencies when naming those types. For a standalone `#[tokio::main]` example, enable
+Tokio's `macros` and `rt-multi-thread` features.
+
 ## Watch a run
 
 | Operator | What it does | Example |
 | --- | --- | --- |
 | `on_start` | Read the source's startup facts once for this execution. | `open.on_start(\|f\| println!("{:?}", f.input_total)).run()?` |
-| `on_each` | Receive each materialized result. A projection gives the callback its projected type. | `open.select(\|t\| t.id).on_each(\|id\| ids.push(id)).run()?` |
+| `on_each` | Receive each materialized result. Multiple taps compose, and `.all()` / `.one()` / `.to_vec()` can materialize directly through the taps. | `open.select(\|t\| t.id).on_each(\|id\| ids.push(id)).run()?` |
 | `on_percent` | Report changes against an exact input or output total. Unknown totals produce no events. | `open.on_percent(\|p\| println!("{p}%")).run()?` |
 | `watch` | Run for its counters alone. Vec uses `.run()?`. SQLite, MongoDB and live feeds use `.await?`. | `let progress = feed.query(\|t\| t.open).watch().await?;` |
 | `with_batch_size` | Request a MongoDB cursor batch size and expose it in the startup facts. | `let source = db.with_batch_size(NonZeroU32::new(100).unwrap());` |
@@ -60,7 +83,7 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `paging` | Keep one traversal open over a Vec, SQLite, or MongoDB query. | `let mut pages = open.order_by(\|t\| t.id).paging();` |
+| `paging` | Keep one traversal open over a Vec, live `Feed`, SQLite, or MongoDB query. | `let mut pages = open.order_by(\|t\| t.id).paging();` |
 | `pull` | Deliver up to the requested number of rows, or `None` at exhaustion. | `pages.pull(20)?` on Vec, `pages.pull(20).await?` on SQLite and MongoDB |
 | `position` / `total` / `percent` | Read delivered rows, exact selected count when available, and percent of that count delivered. | `(pages.position(), pages.total(), pages.percent())` |
 
@@ -72,10 +95,12 @@ or when its input closes.
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `Entity::plan()` | Start a reusable query independent of a source. | `let backlog = Ticket::plan().query(\|t\| t.open);` |
+| `Entity::plan()` / `Entity::filter(..)` | Start a reusable `Plan<Entity>` or a compile-time filter-only `Filter<Entity>` (infallible `.not()` / `.or_plan()`). | `let urgent = Ticket::filter(\|t\| t.points >= 8);` |
 | `apply` | Bind a saved plan to a source, or append it to a query. A terminal requests the result. | `tickets.apply(&backlog).exists()` |
 | `then` | Append a saved plan written for the first plan’s output. | `backlog.then(&highest_points)` |
-| `or_plan` | Combine two filter-only plans by logical OR. | `backlog.or_plan(&urgent)` |
+| `try_or_plan` / `try_not` | Combine filter-only plans or complement one. Return an error for a plan containing sort, window or projection stages. | `backlog.try_or_plan(&urgent)?` or `backlog.try_not()?` |
+| `describe` | Display plan stages and fields with parameter values redacted. | `backlog.describe()` |
+| `or_plan` / `not` | Combine two filter-only plans by logical OR, or take a filter-only plan's complement. | `backlog.or_plan(&urgent)` or `backlog.not()` |
 | `plan()` | Inspect the plan attached to a query. | `open.plan().stages()` |
 | `q!` | Write an explicit single-source expression, or name a reusable predicate. | `let urgent = q!(Ticket => \|t\| t.points >= 8);` |
 | Named scalar | Reuse a function or closure over the entity proxy in a projection or aggregate. | `let points = \|t: &ProxyOf<Ticket>\| t.points * rate; tickets.sum(&points)?` |
@@ -108,12 +133,31 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `&&` / `\|\|` / `!` | Combine or negate predicates. | `t.open && (t.points >= 5 \|\| !t.flagged)` |
 | `is_true` / `is_false` | Read a symbolic Boolean field marked `#[linqr(val)]` in an ordinary closure. | `t.reviewed.is_true()` |
 | `+` / `-` / `*` / `/` | Compute an `i64` expression. Use `q!` for a field divisor. | `q!(\|t\| (t.points + t.budget) * 2 / t.budget - 1)` |
+| `is_in` | Match any member of a supplied slice or array on a direct column. An empty list matches nothing. | `tickets.query(\|t\| t.id.is_in(&ids))` |
+| `between` | Test an inclusive range. | `tickets.query(\|t\| t.points.between(2, 8))` |
 | `starts_with` | Test a text prefix. | `t.title.starts_with("fix")` |
 | `trim` / `is_empty` | Trim whitespace or test for an empty string. | `t.title.trim().is_empty()` |
-| `len` / `chars().count()` | Measure UTF-8 bytes or Unicode scalar values in an ordinary closure. | `t.title.len() > 8 && t.title.chars().count() <= 8` |
+| `len` / `chars().count()` | Measure UTF-8 bytes or Unicode scalar values in either frontend. | `t.title.len() > 8 && t.title.chars().count() <= 8` |
 | `is_none` / `is_some` | Test an optional field for absence or presence. | `t.estimate.is_some()` |
 | `is_some_and` | Test a present value in an ordinary closure. | `t.estimate.is_some_and(\|n\| n > 0)` |
 | `unwrap_or` | Substitute a value for an absent field. | `t.estimate.unwrap_or(0)` |
 | `if` / `match` / `matches!` | Branch on the row or match a unit enum. | `q!(\|t\| if t.open { t.points } else { 0 })` |
 
 [Column types](../README.md#column-types) · [Frontend differences](../README.md#differences-between-the-frontends) · [Adapter capabilities](../README.md#conformance-matrix)
+
+
+## Use a policy
+
+| Operator | What it does | Example |
+| --- | --- | --- |
+| `#[rules]` | Share `&self` domain methods across plain Rust, unadorned closures and `q!`, and attach `#[rule(label = "..")]` notes. | `#[rules] impl Ticket { fn billable(&self) -> bool { self.open && self.points > 0 } }` |
+| `Entity::policy()` | Start a `Policy<Entity>` (`use linqr_rules::PolicyExt;`). | `let policy = Ticket::policy();` |
+| `must` / `warn` | Add a required or advisory rule directly from a predicate closure. | `Ticket::policy().must("open", "Ticket must be open", \|t\| t.open)?` |
+| `must_plan` / `warn_plan` / `with_rule` | Add a rule from a saved filter-only `Plan<T>`. | `policy.must_plan("open", "Ticket must be open", backlog)?` |
+| `validate` | Return the original value on success or retain it inside `Rejected<Self>` with violations on failure. | `tickets.validate(&policy)?` |
+| `triage` | Borrow accepted and rejected rows and report rejection indices. | `policy.triage(&tickets)` |
+| `explain` / `explain_with` | Describe failed rules and evaluated clauses, optionally veiling values through a `ScalarPresenter`. | `policy.explain_with(&ticket, &guard.presenter(&context))` |
+| `merge` | Combine rules from another `Policy<T>` into one shared arena, rejecting duplicates. | `policy.merge(&compliance)?` |
+| `audit_slice` / `audit_async` | Audit in-memory slices or push `violating_filter()` down to an async source and explain only returned rows. | `db.audit_async(&policy).await?` |
+| `compliant_filter` / `violating_filter` | Reuse the required rules or their complement as a typed `Filter<T>` (or `Plan<T>` via `*_plan()`). | `tickets.apply(&policy.violating_filter()).count()` |
+| `Guard::check` / `source.guarded(..)` | Enforce filter, sort and projection rules (or demand-aware `check_demand`) directly in the query flow. | `db.guarded(&guard, &context).query(\|t\| t.open).count().await?` |

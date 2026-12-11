@@ -9,15 +9,19 @@ publish.workspace = true
 
 [dev-dependencies]
 linqr.workspace = true
+linqr-rules.workspace = true
+linqr-guard.workspace = true
+linqr-cedar.workspace = true
 linqr-storage.workspace = true
 linqr-sqlite.workspace = true
 linqr-relational.workspace = true
 linqr-jsondoc.workspace = true
 linqr-mongodb.workspace = true
+rusqlite.workspace = true
 linqr-stream.workspace = true
 futures-util = "0.3"
 mongodb.workspace = true
-linqr-conformance.workspace = true
+linqr-conformance = { workspace = true, features = ["proptest"] }
 serde.workspace = true
 serde_json.workspace = true
 proptest.workspace = true

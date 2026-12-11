@@ -1,0 +1,305 @@
+//! Compile LinqR plans and predicates into structured SQL chunks and bind them directly into
+//! caller-owned SQLx [`QueryBuilder`]s for SQLite and PostgreSQL — without SQL text re-lexing
+//! or `rusqlite` dependencies.
+
+use linqr::ir::expression_is_fallible;
+use linqr::{Plan, Queryable};
+use linqr_relational::{
+    bind_relational_params, compile_relational, compile_relational_where, BindRecipe, ChunkList,
+    CompiledRelational, PlaceholderStyle, RelationalDialect, RelationalShapeRefusal,
+    RelationalValue, RelationalValueIssue, SqlChunk,
+};
+use linqr_storage::{
+    lower_to_physical, ArtifactCache, PhysicalTemplate, PlanCompiler, ProjectionShape,
+    StorageError, TerminalDemand, ValueType,
+};
+use sqlx::{Postgres, QueryBuilder, Sqlite};
+
+/// Why the SQLx adapter declines a plan shape or bound parameter value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SqlxRefusal {
+    /// Headless SQLite cannot guarantee checked 64-bit integer overflow/division-by-zero semantics in a policy predicate.
+    CheckedSqlitePredicate,
+    WherePlanShape,
+    UnsupportedAggregateShape,
+    EmbeddedNul { param_index: usize },
+    NonFiniteFloat,
+    UnsignedOverflow { value: u64 },
+}
+
+impl std::fmt::Display for SqlxRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CheckedSqlitePredicate => {
+                f.write_str("headless SQLite cannot preserve checked arithmetic in a WHERE predicate")
+            }
+            Self::WherePlanShape => f.write_str("a SQL WHERE predicate requires a filter-only plan"),
+            Self::UnsupportedAggregateShape => {
+                f.write_str("standalone sum or unsupported summary shape in headless SQL compilation")
+            }
+            Self::EmbeddedNul { param_index } => {
+                write!(f, "parameter {param_index} contains an embedded NUL byte")
+            }
+            Self::NonFiniteFloat => f.write_str("NaN and infinite floats are not valid SQL column values"),
+            Self::UnsignedOverflow { value } => {
+                write!(f, "{value} exceeds signed 64-bit SQL integer capacity")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SqlxRefusal {}
+
+fn map_shape_refusal(_: RelationalShapeRefusal) -> SqlxRefusal {
+    SqlxRefusal::UnsupportedAggregateShape
+}
+
+fn map_value_issue(issue: RelationalValueIssue) -> StorageError {
+    match issue {
+        RelationalValueIssue::InvalidScalar(err) => StorageError::value(err),
+        RelationalValueIssue::EmbeddedNul { param_index } => {
+            StorageError::value(SqlxRefusal::EmbeddedNul { param_index })
+        }
+        RelationalValueIssue::NonFiniteFloat => StorageError::value(SqlxRefusal::NonFiniteFloat),
+        RelationalValueIssue::UnsignedOverflow { value } => {
+            StorageError::value(SqlxRefusal::UnsignedOverflow { value })
+        }
+    }
+}
+
+struct SqliteChunkCompiler;
+impl PlanCompiler for SqliteChunkCompiler {
+    type Artifact = CompiledRelational;
+    type Refusal = SqlxRefusal;
+
+    fn compile(template: &PhysicalTemplate) -> Result<Self::Artifact, Self::Refusal> {
+        compile_relational(template, RelationalDialect::SqliteHeadless, false)
+            .map_err(map_shape_refusal)
+    }
+}
+
+struct PostgresChunkCompiler;
+impl PlanCompiler for PostgresChunkCompiler {
+    type Artifact = CompiledRelational;
+    type Refusal = SqlxRefusal;
+
+    fn compile(template: &PhysicalTemplate) -> Result<Self::Artifact, Self::Refusal> {
+        compile_relational(template, RelationalDialect::Postgres, false).map_err(map_shape_refusal)
+    }
+}
+
+static SQLITE_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
+static POSTGRES_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
+
+macro_rules! define_statement {
+    ($name:ident, $style:expr) => {
+        /// Compiled SQL statement or `WHERE` predicate carrying structured [`SqlChunk`]s and bound values.
+        pub struct $name {
+            sql: String,
+            chunks: ChunkList,
+            binds: Vec<BindRecipe>,
+            values: Vec<RelationalValue>,
+            outputs: Vec<ValueType>,
+        }
+
+        impl $name {
+            fn from_parts(
+                chunks: ChunkList,
+                binds: Vec<BindRecipe>,
+                values: Vec<RelationalValue>,
+                outputs: Vec<ValueType>,
+            ) -> Self {
+                let sql = chunks.render($style);
+                Self {
+                    sql,
+                    chunks,
+                    binds,
+                    values,
+                    outputs,
+                }
+            }
+
+            /// Rendered SQL text (`?1, ?2` for SQLite; `$1, $2` for PostgreSQL).
+            pub fn sql(&self) -> &str {
+                &self.sql
+            }
+
+            /// Structured chunks of raw SQL syntax and 0-based bind indices.
+            pub fn chunks(&self) -> &[SqlChunk] {
+                self.chunks.as_slice()
+            }
+
+            /// Value-free recipe for each bind slot in parameter index order.
+            pub fn binds(&self) -> &[BindRecipe] {
+                &self.binds
+            }
+
+            /// Validated driver-neutral parameter values in parameter index order.
+            pub fn values(&self) -> &[RelationalValue] {
+                &self.values
+            }
+
+            /// Types of the selected output columns (empty for a `WHERE` predicate fragment).
+            pub fn outputs(&self) -> &[ValueType] {
+                &self.outputs
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name))
+                    .field("sql", &self.sql)
+                    .field("binds", &self.binds)
+                    .field("outputs", &self.outputs)
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+
+define_statement!(SqliteStatement, PlaceholderStyle::QuestionNumbered);
+define_statement!(PostgresStatement, PlaceholderStyle::DollarNumbered);
+
+/// Compiles a `SELECT` statement for SQLite using cached relational chunks.
+pub fn compile_sqlite<T: Queryable, Out, Mode>(
+    plan: &Plan<T, Out, Mode>,
+) -> Result<SqliteStatement, StorageError> {
+    let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+    let (template, params) = lower_to_physical(None, plan, demand);
+    let (artifact, _) = SQLITE_CACHE
+        .get_or_compile::<SqliteChunkCompiler>(&template)
+        .map_err(StorageError::unsupported)?;
+    let values = bind_relational_params(&artifact.binds, &params, RelationalDialect::SqliteHeadless)
+        .map_err(map_value_issue)?;
+    Ok(SqliteStatement::from_parts(
+        artifact.chunks.clone(),
+        artifact.binds.clone(),
+        values,
+        artifact.outputs.clone(),
+    ))
+}
+
+/// Compiles a filter-only plan into an unqualified SQLite `WHERE` predicate fragment.
+pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
+    plan: &Plan<T, Out, Mode>,
+) -> Result<SqliteStatement, StorageError> {
+    if !plan.is_filter_only() {
+        return Err(StorageError::unsupported(SqlxRefusal::WherePlanShape));
+    }
+    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count);
+    if let Some(expr) = template.blocks[0].filter {
+        if expression_is_fallible(&template.nodes, expr) {
+            return Err(StorageError::unsupported(SqlxRefusal::CheckedSqlitePredicate));
+        }
+    }
+    let (chunks, binds) = compile_relational_where(&template, RelationalDialect::SqliteHeadless)
+        .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
+    let values = bind_relational_params(&binds, &params, RelationalDialect::SqliteHeadless)
+        .map_err(map_value_issue)?;
+    Ok(SqliteStatement::from_parts(chunks, binds, values, Vec::new()))
+}
+
+/// Compiles a `SELECT` statement for PostgreSQL using cached relational chunks.
+pub fn compile_postgres<T: Queryable, Out, Mode>(
+    plan: &Plan<T, Out, Mode>,
+) -> Result<PostgresStatement, StorageError> {
+    let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+    let (template, params) = lower_to_physical(None, plan, demand);
+    let (artifact, _) = POSTGRES_CACHE
+        .get_or_compile::<PostgresChunkCompiler>(&template)
+        .map_err(StorageError::unsupported)?;
+    let values = bind_relational_params(&artifact.binds, &params, RelationalDialect::Postgres)
+        .map_err(map_value_issue)?;
+    Ok(PostgresStatement::from_parts(
+        artifact.chunks.clone(),
+        artifact.binds.clone(),
+        values,
+        artifact.outputs.clone(),
+    ))
+}
+
+/// Compiles a filter-only plan into an unqualified PostgreSQL `WHERE` predicate fragment.
+/// PostgreSQL natively checks 64-bit integer (`BIGINT`) overflow and division by zero on the server.
+pub fn compile_postgres_where<T: Queryable, Out, Mode>(
+    plan: &Plan<T, Out, Mode>,
+) -> Result<PostgresStatement, StorageError> {
+    if !plan.is_filter_only() {
+        return Err(StorageError::unsupported(SqlxRefusal::WherePlanShape));
+    }
+    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count);
+    let (chunks, binds) = compile_relational_where(&template, RelationalDialect::Postgres)
+        .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
+    let values = bind_relational_params(&binds, &params, RelationalDialect::Postgres)
+        .map_err(map_value_issue)?;
+    Ok(PostgresStatement::from_parts(chunks, binds, values, Vec::new()))
+}
+
+/// Appends a compiled SQLite statement or `WHERE` fragment directly to a caller's [`QueryBuilder<Sqlite>`]
+/// by walking its structured [`SqlChunk`]s — with zero SQL text re-lexing.
+pub fn push_sqlite<'args>(
+    builder: &mut QueryBuilder<'args, Sqlite>,
+    statement: &'args SqliteStatement,
+) {
+    for chunk in statement.chunks() {
+        match chunk {
+            SqlChunk::Raw(raw) => {
+                builder.push(raw);
+            }
+            SqlChunk::Bind(slot) => match &statement.values()[*slot] {
+                RelationalValue::Null => {
+                    builder.push_bind(Option::<i64>::None);
+                }
+                RelationalValue::Bool(value) => {
+                    builder.push_bind(i64::from(*value));
+                }
+                RelationalValue::I64(value) => {
+                    builder.push_bind(*value);
+                }
+                RelationalValue::F64(value) => {
+                    builder.push_bind(*value);
+                }
+                RelationalValue::Text(value) => {
+                    builder.push_bind(value.as_str());
+                }
+                RelationalValue::Bytes(value) => {
+                    builder.push_bind(value.as_slice());
+                }
+            },
+        }
+    }
+}
+
+/// Appends a compiled PostgreSQL statement or `WHERE` fragment directly to a caller's [`QueryBuilder<Postgres>`]
+/// by walking its structured [`SqlChunk`]s — renumbering `$n` slots automatically in text order.
+pub fn push_postgres<'args>(
+    builder: &mut QueryBuilder<'args, Postgres>,
+    statement: &'args PostgresStatement,
+) {
+    for chunk in statement.chunks() {
+        match chunk {
+            SqlChunk::Raw(raw) => {
+                builder.push(raw);
+            }
+            SqlChunk::Bind(slot) => match &statement.values()[*slot] {
+                RelationalValue::Null => {
+                    builder.push_bind(Option::<String>::None);
+                }
+                RelationalValue::Bool(value) => {
+                    builder.push_bind(*value);
+                }
+                RelationalValue::I64(value) => {
+                    builder.push_bind(*value);
+                }
+                RelationalValue::F64(value) => {
+                    builder.push_bind(*value);
+                }
+                RelationalValue::Text(value) => {
+                    builder.push_bind(value.as_str());
+                }
+                RelationalValue::Bytes(value) => {
+                    builder.push_bind(value.as_slice());
+                }
+            },
+        }
+    }
+}

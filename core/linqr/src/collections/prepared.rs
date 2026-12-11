@@ -111,6 +111,26 @@ impl<T: Queryable> Recipe<T> {
     }
 }
 
+impl<T: Queryable> LogicalPlan<T> {
+    /// Evaluates a filter-only plan in source-order blocks of at most 64 rows.
+    /// Each item contains the starting row index and a mask with one bit per selected row.
+    pub fn selection_masks<'a>(
+        &'a self,
+        rows: &'a [T],
+    ) -> Result<impl Iterator<Item = (usize, Result<u64, EvalError>)> + 'a, crate::PlanAlgebraError> {
+        if !self.is_filter_only() {
+            return Err(crate::PlanAlgebraError::ExpectedFilterOnly);
+        }
+        let segment = &self.recipe().last;
+        let arena = self.arena();
+        Ok(rows.chunks(WIDTH).enumerate().map(move |(block, rows)| {
+            let mut selection = Selection::start(arena, segment);
+            let mask = selection.mask(Rows::Values(rows));
+            (block * WIDTH, selection.finish().map(|()| mask))
+        }))
+    }
+}
+
 fn single_filter<T: Queryable>(plan: &LogicalPlan<T>) -> Option<Selection<'_, T>> {
     if let Some(p) = plan.known_filter().and_then(Predicate::from_known) {
         return Some(Selection::single(Stage::Filter(p), None));
@@ -128,13 +148,23 @@ pub(crate) fn prepare<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
 ) -> Result<(Input<S>, Selection<'_, S::Entity>), EvalError> {
-    prepare_with(source, plan, true, |scan, input| scan.collect(input))
+    prepare_with(source, plan, true, true, |scan, input| scan.collect(input))
+}
+
+/// Demand-pruned preparation for cardinality terminals (`count`, `exists`, `at_least`, `is_unique`)
+/// where output order is unobserved. Trailing unwindowed sorts whose keys cannot fail are skipped.
+pub(crate) fn prepare_unordered<S: MemSource>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+) -> Result<(Input<S>, Selection<'_, S::Entity>), EvalError> {
+    prepare_with(source, plan, true, false, |scan, input| scan.collect(input))
 }
 
 fn prepare_with<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
     allow_inline: bool,
+    order_sensitive: bool,
     mut collect: impl FnMut(&mut Selection<'_, S::Entity>, Input<S>) -> Result<Vec<S::Item>, EvalError>,
 ) -> Result<(Input<S>, Selection<'_, S::Entity>), EvalError> {
     let mut input = Input::Source(source);
@@ -145,10 +175,27 @@ fn prepare_with<S: MemSource>(
     }
     let recipe = plan.recipe();
     let arena = plan.arena();
-    for (segment, sort_at) in &recipe.sorted {
+    if !order_sensitive
+        && recipe.sorted.len() == 1
+        && recipe.last.stages.is_empty()
+    {
+        let (segment, sort_at) = &recipe.sorted[0];
         let LogicalStage::Sort(keys) = &plan.stages()[*sort_at] else { unreachable!() };
+        if !keys.iter().any(|k| arena.can_error(k.expr)) {
+            return Ok((input, Selection::start(arena, segment)));
+        }
+    }
+    for (idx, (segment, sort_at)) in recipe.sorted.iter().enumerate() {
+        let LogicalStage::Sort(keys) = &plan.stages()[*sort_at] else { unreachable!() };
+        let later_windowed = recipe.sorted[idx + 1..]
+            .iter()
+            .any(|(seg, _)| !seg.windows.is_empty())
+            || !recipe.last.windows.is_empty();
+        let keys_can_error = keys.iter().any(|k| arena.can_error(k.expr));
         let mut buffer = collect(&mut Selection::start(arena, segment), input)?;
-        crate::ir::sort_rows_by_keys(&mut buffer, &arena.nodes, &arena.params, keys)?;
+        if order_sensitive || later_windowed || keys_can_error {
+            crate::ir::sort_rows_by_keys(&mut buffer, &arena.nodes, &arena.params, keys)?;
+        }
         input = Input::Buffered(buffer);
     }
     Ok((input, Selection::start(arena, &recipe.last)))
@@ -166,7 +213,7 @@ pub(super) fn observe<S: MemSource>(
     plan: &LogicalPlan<S::Entity>,
     mut event: impl FnMut(ScanEvent<S::Item>) -> Result<(), EvalError>,
 ) -> Result<(), EvalError> {
-    let (input, mut scan) = prepare_with(source, plan, true, |scan, input| match input {
+    let (input, mut scan) = prepare_with(source, plan, true, true, |scan, input| match input {
         Input::Source(source) => {
             let mut buffer = Vec::new();
             scan.visit_items::<true, S>(source, |step| match step {
@@ -236,7 +283,8 @@ pub(super) fn prepare_paging<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
 ) -> Result<(Input<S>, ScanPosition), EvalError> {
-    let (input, scan) = prepare_with(source, plan, false, |scan, input| scan.collect(input))?;
+    let (input, scan) =
+        prepare_with(source, plan, false, true, |scan, input| scan.collect(input))?;
     Ok((input, ScanPosition::from_scan(scan)))
 }
 

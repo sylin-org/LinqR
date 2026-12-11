@@ -25,6 +25,37 @@ fn pipeline<T: Queryable>(plan: &Plan<T>) -> Vec<Document> {
 }
 
 #[test]
+fn validator_binds_the_filter_and_refuses_other_plan_shapes() {
+    let plan = Product::plan().query(|p| p.name.trim() == "$literal-looking");
+    let validator = MongoArtifact::validator(&plan).unwrap();
+    assert_eq!(&validator, pipeline(&plan)[0].get_document("$match").unwrap());
+    assert_eq!(MongoArtifact::validator(&Product::plan()).unwrap(), doc! {});
+    let projected = Product::plan().select(|p| p.name);
+    let invalid = [
+        MongoArtifact::validator(&plan.clone().skip(0)),
+        MongoArtifact::validator(&plan.clone().take(1)),
+        MongoArtifact::validator(&plan.order_by(|p| p.id)),
+        MongoArtifact::validator(&projected),
+    ];
+    for error in invalid.map(Result::unwrap_err) {
+        assert!(matches!(error, StorageError::Unsupported(_)));
+        assert_eq!(error.reason::<MongoRefusal>(), Some(&MongoRefusal::FilterPlanRequired));
+    }
+
+    let checked = Product::plan().query(|p| p.price + 1 > p.discount.unwrap_or(0));
+    assert!(matches!(MongoArtifact::validator(&checked), Err(StorageError::Unsupported(_))));
+}
+
+#[test]
+fn binding_a_missing_parameter_returns_a_value_error() {
+    let (artifact, _) = lower(&Product::plan().query(|p| p.name.starts_with("A")), ROWS);
+    assert_eq!(
+        refused(&artifact.bind(&[]).unwrap_err()),
+        Some(&MongoRefusal::MissingParameter { param_index: 0 }),
+    );
+}
+
+#[test]
 fn plain_column_keys_sort_directly() {
     let got = pipeline(&Product::plan().order_by(|p| ((p.price, SortDir::Desc), p.discount, p.id)));
     assert_eq!(got, [

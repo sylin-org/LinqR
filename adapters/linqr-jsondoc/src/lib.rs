@@ -286,8 +286,16 @@ fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn from_hex(hex: &str) -> Vec<u8> {
-    (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex digits")).collect()
+fn from_hex(hex: &str) -> Result<Vec<u8>, StorageError> {
+    if hex.len() % 2 != 0 {
+        return Err(StorageError::engine("odd-length hex byte string"));
+    }
+    (0..hex.len() / 2)
+        .map(|i| {
+            u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+                .map_err(|_| StorageError::engine("invalid hex byte string"))
+        })
+        .collect()
 }
 
 fn sort_cmp(a: &Value, b: &Value) -> Ordering {
@@ -411,11 +419,12 @@ fn bind(p: &Scalar) -> Value {
         Scalar::Date(days) => json!(days),
         Scalar::Uuid(v) => json!(linqr::Uuid::from_u128(*v).to_string()),
         Scalar::List(items) => Value::Array(items.iter().map(bind).collect()),
+        Scalar::Invalid(_) => unreachable!("invalid scalars are refused before JSON conversion"),
     }
 }
 
-fn unbind(v: Value) -> Scalar {
-    match v {
+fn unbind(v: Value) -> Result<Scalar, StorageError> {
+    Ok(match v {
         Value::Null => Scalar::Null,
         Value::Bool(b) => Scalar::Bool(b),
         Value::String(s) => Scalar::Str(s),
@@ -424,17 +433,23 @@ fn unbind(v: Value) -> Scalar {
             .map(Scalar::I64)
             .or(n.as_u64().map(Scalar::U64))
             .or(n.as_f64().map(|v| Scalar::F64(Real(v))))
-            .expect("a number"),
-        ref bytes if bytes_hex(bytes).is_some() => Scalar::Bytes(from_hex(bytes_hex(bytes).expect("checked"))),
-        other => panic!("a projected value is never {other}"),
-    }
+            .ok_or_else(|| StorageError::engine("unrepresentable JSON number"))?,
+        ref bytes if bytes_hex(bytes).is_some() => {
+            Scalar::Bytes(from_hex(bytes_hex(bytes).expect("checked"))?)
+        }
+        other => {
+            return Err(StorageError::engine(format!(
+                "a projected value is never {other}"
+            )))
+        }
+    })
 }
 
 /// A JSON value as the value the query asked for. JSON has one number type and no dates, enums
 /// or UUIDs, so this is where a number becomes a timestamp or a date again, and a string an
 /// enum variant or a UUID. The stored forms are the ones `bind` writes.
 fn decode(ty: ValueType, raw: Value) -> Result<Scalar, StorageError> {
-    Ok(match (ty.kind, unbind(raw)) {
+    Ok(match (ty.kind, unbind(raw)?) {
         (_, Scalar::Null) => Scalar::Null,
         (ValueKind::Bool, Scalar::Bool(v)) => Scalar::Bool(v),
         (ValueKind::I64, Scalar::I64(v)) => Scalar::I64(v),
@@ -470,6 +485,9 @@ pub enum DocOutput {
 }
 
 pub fn run_pipeline(art: &JsonDocArtifact, docs: &[Value], params: &[Scalar]) -> Result<DocOutput, StorageError> {
+    if let Some(err) = params.iter().find_map(Scalar::invalid_reason) {
+        return Err(StorageError::value(err.clone()));
+    }
     // JSON has no NaN and no infinity.
     if params.iter().any(Scalar::non_finite) {
         return Err(StorageError::value(JsonDocRefusal::NonFiniteFloat));
@@ -557,7 +575,7 @@ pub fn from_document<T: Queryable>(doc: &Value) -> Result<T, StorageError> {
         let v = col.path.iter().try_fold(doc, |cur, seg| cur.get(seg)).unwrap_or(&Value::Null);
         values.push(decode(col.value_type(), v.clone())?);
     }
-    Ok(T::from_row(&mut values.into_iter()))
+    T::try_from_row(&mut values.into_iter()).map_err(StorageError::engine)
 }
 
 /// A collection of documents for one entity type.
@@ -569,8 +587,11 @@ pub struct JsonDocStore<T> {
 impl<T: DocEntity> JsonDocStore<T> {
     /// One document per row, shaped by the entity's schema.
     pub fn new(seed: &[T]) -> Result<Self, StorageError> {
-        if seed.iter().any(|row| row.leaf_scalars().iter().any(Scalar::non_finite)) {
-            return Err(StorageError::value(JsonDocRefusal::NonFiniteFloat));
+        for row in seed {
+            let leaves = row.try_leaf_scalars().map_err(StorageError::value)?;
+            if leaves.iter().any(Scalar::non_finite) {
+                return Err(StorageError::value(JsonDocRefusal::NonFiniteFloat));
+            }
         }
         Ok(Self { docs: seed.iter().map(to_document).collect(), _entity: PhantomData })
     }
@@ -591,7 +612,7 @@ impl<T: DocEntity> JsonDocStore<T> {
                 .into_iter()
                 .map(|r| {
                     let row: Vec<Scalar> = r.into_iter().zip(&art.outputs).map(|(v, ty)| decode(*ty, v)).collect::<Result<_, _>>()?;
-                    Ok(Out::from_row(&mut row.into_iter()))
+                    Out::try_from_row(&mut row.into_iter()).map_err(StorageError::engine)
                 })
                 .collect(),
             DocOutput::Docs(docs) => docs
@@ -651,6 +672,14 @@ impl<T: DocEntity> AsyncJsonDocDb<T> {
     pub fn scoped<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(&self, f: F) -> ScopedJsonDocDb<T> {
         ScopedJsonDocDb { store: self.store.clone(), mandatory_scope: Plan::new().query(f) }
     }
+
+    /// Seals a typed [`linqr::Filter`] ahead of all caller-supplied query stages.
+    pub fn scoped_filter(&self, filter: &linqr::Filter<T>) -> ScopedJsonDocDb<T> {
+        ScopedJsonDocDb {
+            store: self.store.clone(),
+            mandatory_scope: filter.clone().into_plan(),
+        }
+    }
 }
 
 /// Document-scoped capability handle. `mandatory_scope` is private: a query built on this handle
@@ -683,6 +712,17 @@ macro_rules! doc_source {
             fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
                 let $this = *self;
                 $store.any($scope, plan)
+            }
+        }
+        impl<T: DocEntity> AsyncExecutor for &$handle<T> {
+            type Error = StorageError;
+            type FetchFuture<Out: FromRow> = SyncFetchFuture<Self, Out>;
+            fn fetch_async<Out: FromRow>(
+                self,
+                plan: LogicalPlan<T>,
+                fetch: Fetch,
+            ) -> Self::FetchFuture<Out> {
+                SyncFetchFuture::new(self, plan, fetch)
             }
         }
     };

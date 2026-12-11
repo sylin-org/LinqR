@@ -28,7 +28,7 @@ use crate::cardinality::{Cardinality, CardinalitySource};
 use crate::explicit::{run_explicit, Ex, ExShape, ExSortKeys, Q};
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::future::{ready, IntoFuture, Ready};
+use std::future::{Future, IntoFuture};
 use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
 
@@ -169,13 +169,22 @@ pub enum InitialFilter<F> {
     Original(F),
     Built(PlanArena, ExprId),
 }
-impl<T: Queryable> IntoFilter<T> for bool {
+struct ConcolicBudget<T: Queryable>(PhantomData<T>);
+impl<T: Queryable> ConcolicBudget<T> {
+    const CHECK: () = assert!(
+        T::STATIC_STATES <= MAX_STATIC_BRANCH_STATES,
+        "entity has too many native bool/enum combinations for unadorned closure capture (capped at 64); use `q!(|p| ..)`, `#[linqr::queries]`, or mark cold fields `#[linqr(val)]`"
+    );
+}
+
+impl<T: ConcolicEntity> IntoFilter<T> for bool {
     const DIRECT_FLAG: bool = true;
     fn lower<F: Fn(&T::Proxy) -> bool>(arena: &mut PlanArena, f: F) -> ExprId {
+        let () = ConcolicBudget::<T>::CHECK;
         capture_predicate::<T, F>(arena, f)
     }
 }
-impl<T: Queryable> IntoFilter<T> for Val<bool> {
+impl<T: ConcolicEntity> IntoFilter<T> for Val<bool> {
     const DIRECT_FLAG: bool = true;
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> ExprId {
         <Self as IntoSelect<T>>::lower(arena, f)[0]
@@ -209,8 +218,9 @@ impl<T: Queryable> IntoFilter<T> for Q<Ex<bool>> {
 pub trait IntoOrder<T: Queryable>: Sized {
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<SortSpec>;
 }
-impl<T: Queryable, K: IntoSortKeys> IntoOrder<T> for K {
+impl<T: ConcolicEntity, K: IntoSortKeys> IntoOrder<T> for K {
     fn lower<F: Fn(&T::Proxy) -> K>(arena: &mut PlanArena, f: F) -> Vec<SortSpec> {
+        let () = ConcolicBudget::<T>::CHECK;
         // Directions are plain Rust values in the key; they must be the same on every path.
         let dirs = std::cell::RefCell::new(Vec::<SortDir>::with_capacity(K::ARITY));
         let seeded = std::cell::Cell::new(false);
@@ -262,9 +272,10 @@ pub(crate) enum MeasureExpr {
     SourceField(FieldId),
     Expression(ExprId),
 }
-impl<T: Queryable, P: SelectShape> IntoSelect<T> for P {
+impl<T: ConcolicEntity, P: SelectShape> IntoSelect<T> for P {
     type Out = P::Out;
     fn lower<F: Fn(&T::Proxy) -> P>(arena: &mut PlanArena, f: F) -> Vec<ExprId> {
+        let () = ConcolicBudget::<T>::CHECK;
         capture_values::<T, P, F, _>(arena, P::ARITY, f, |p, sink| p.visit(sink))
     }
 }
@@ -288,14 +299,44 @@ impl<T: Queryable, V: ExShape> IntoSelect<T> for Q<V> {
 // Detached plan builder
 // ============================================================================
 
-impl<T: Queryable, Out, M> Plan<T, Out, M> {
-    pub fn skip(mut self, n: usize) -> Self {
+/// Adding a sort or window transitions a pure `Predicate` into a `WholeRow` pipeline while
+/// preserving `WholeRow` and `Projected` as themselves.
+#[doc(hidden)]
+pub trait StagedMode {
+    type Staged;
+}
+impl StagedMode for Predicate {
+    type Staged = WholeRow;
+}
+impl StagedMode for WholeRow {
+    type Staged = WholeRow;
+}
+impl StagedMode for Projected {
+    type Staged = Projected;
+}
+
+impl<T: Queryable, Out, M: StagedMode> Plan<T, Out, M> {
+    pub fn skip(mut self, n: usize) -> Plan<T, Out, M::Staged> {
         self.logical.data_mut().stages.push(LogicalStage::Skip(n));
-        self
+        Plan::from_logical(self.logical)
     }
-    pub fn take(mut self, n: usize) -> Self {
+    pub fn take(mut self, n: usize) -> Plan<T, Out, M::Staged> {
         self.logical.data_mut().stages.push(LogicalStage::Take(n));
-        self
+        Plan::from_logical(self.logical)
+    }
+
+    pub fn take_opt(self, count: Option<usize>) -> Plan<T, Out, M::Staged> {
+        match count {
+            Some(count) => self.take(count),
+            None => Plan::from_logical(self.logical),
+        }
+    }
+
+    pub fn skip_opt(self, count: Option<usize>) -> Plan<T, Out, M::Staged> {
+        match count {
+            Some(count) => self.skip(count),
+            None => Plan::from_logical(self.logical),
+        }
     }
 }
 
@@ -368,7 +409,10 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         plan.refresh_mask();
         self
     }
-    pub fn order_by<K: IntoOrder<Out>, F: Fn(&Out::Proxy) -> K>(mut self, f: F) -> Self {
+    pub fn order_by<K: IntoOrder<Out>, F: Fn(&Out::Proxy) -> K>(mut self, f: F) -> Plan<T, Out, M::Staged>
+    where
+        M: StagedMode,
+    {
         let keys = self.capture(|a| K::lower(a, f), |mut keys, map| {
             for key in &mut keys { key.expr = map(key.expr); }
             keys
@@ -376,13 +420,16 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         let plan = self.logical.data_mut();
         plan.stages.push(LogicalStage::Sort(keys));
         plan.refresh_mask();
-        self
+        Plan::from_logical(self.logical)
     }
 }
 /// A filter-only suffix keeps the incoming row ownership. A new projection yields values.
 #[doc(hidden)]
 pub trait ComposeMode<Previous> { type Output; }
-impl<M> ComposeMode<M> for WholeRow { type Output = M; }
+impl<M> ComposeMode<M> for Predicate { type Output = M; }
+impl ComposeMode<Predicate> for WholeRow { type Output = WholeRow; }
+impl ComposeMode<WholeRow> for WholeRow { type Output = WholeRow; }
+impl ComposeMode<Projected> for WholeRow { type Output = Projected; }
 impl<M> ComposeMode<M> for Projected { type Output = Projected; }
 
 impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
@@ -408,45 +455,163 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         plan.refresh_mask();
         Plan::from_logical(self.logical)
     }
+
+    pub fn apply_if<Next: ComposeMode<M, Output = M>>(
+        self,
+        condition: bool,
+        spec: &Plan<O, O, Next>,
+    ) -> Self {
+        if condition { self.then(spec) } else { self }
+    }
+
+    pub fn apply_when_some<V, Next: ComposeMode<M, Output = M>>(
+        self,
+        value: Option<V>,
+        spec: impl FnOnce(V) -> Plan<O, O, Next>,
+    ) -> Self {
+        match value { Some(value) => self.then(&spec(value)), None => self }
+    }
+
 }
 
+/// The requested logical composition would cross an ordered stage boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanAlgebraError {
+    ExpectedFilterOnly,
+    TrailingStageBarrier,
+    ExpectedBooleanExpression,
+}
+
+impl std::fmt::Display for PlanAlgebraError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExpectedFilterOnly => f.write_str("set composition requires a filter-only plan"),
+            Self::TrailingStageBarrier => f.write_str("disjunction cannot cross a sort or window"),
+            Self::ExpectedBooleanExpression => f.write_str("a filter requires a Boolean expression in its own arena"),
+        }
+    }
+}
+impl std::error::Error for PlanAlgebraError {}
+
 impl<T: Queryable> Plan<T> {
-    /// Predicate-level disjunction between two detached filter specifications (valid only when both are pure filters).
-    pub fn or_plan(mut self, other: &Plan<T>) -> Self {
-        let plan = self.logical.data_mut();
-        assert!(
-            plan.stages.iter().all(|s| matches!(s, LogicalStage::Filter(_)))
-                && other.stages().iter().all(|s| matches!(s, LogicalStage::Filter(_))),
-            "or_plan requires pure filter plans without window/sort stages"
-        );
-        let lhs = plan
-            .stages
-            .drain(..)
-            .filter_map(|s| match s {
-                LogicalStage::Filter(e) => Some(e),
-                _ => None,
-            })
-            .reduce(|a, b| plan.arena.mk_and(a, b))
-            .unwrap_or_else(|| plan.arena.intern(ExprNode::ConstBool(true)));
+    /// Builds a filter-only plan from the public typed expression arena.
+    pub fn try_filter_expr(build: impl FnOnce(&mut PlanArena) -> ExprId) -> Result<Self, PlanAlgebraError> {
+        let mut result = Self::new();
+        let data = result.logical.data_mut();
+        let expr = build(&mut data.arena);
+        if !data.arena.nodes.get(expr.0 as usize).is_some_and(|node| node.ty.kind == ValueKind::Bool && !node.ty.nullable) {
+            return Err(PlanAlgebraError::ExpectedBooleanExpression);
+        }
+        data.stages.push(LogicalStage::Filter(expr));
+        data.refresh_mask();
+        Ok(result)
+    }
 
-        // Collected first, so `plan.arena` is borrowed mutably by one closure at a time.
-        let rhs_parts: Vec<_> = other
-            .stages()
-            .iter()
-            .filter_map(|s| match s {
-                LogicalStage::Filter(e) => Some(plan.arena.import_expr(other.arena(), *e)),
-                _ => None,
-            })
-            .collect();
-        let rhs = rhs_parts
-            .into_iter()
-            .reduce(|a, b| plan.arena.mk_and(a, b))
-            .unwrap_or_else(|| plan.arena.intern(ExprNode::ConstBool(true)));
+    fn import_predicate(&self, arena: &mut PlanArena) -> ExprId {
+        let mut result = None;
+        for stage in self.stages() {
+            if let LogicalStage::Filter(expr) = stage {
+                let expr = arena.import_expr(self.arena(), *expr);
+                result = Some(match result {
+                    Some(before) => arena.mk_and(before, expr),
+                    None => expr,
+                });
+            }
+        }
+        result.unwrap_or_else(|| arena.intern(ExprNode::ConstBool(true)))
+    }
 
-        let disj = plan.arena.intern(ExprNode::Or(vec![lhs, rhs]));
-        plan.stages.push(LogicalStage::Filter(disj));
+    /// Complements the selected population of a filter-only plan.
+    pub fn try_not(&self) -> Result<Self, PlanAlgebraError> {
+        if !self.is_filter_only() { return Err(PlanAlgebraError::ExpectedFilterOnly); }
+        let mut result = Self::new();
+        let plan = result.logical.data_mut();
+        let predicate = self.import_predicate(&mut plan.arena);
+        let negated = plan.arena.mk_negated(predicate);
+        plan.stages.push(LogicalStage::Filter(negated));
         plan.refresh_mask();
-        self
+        Ok(result)
+    }
+
+    /// Complements a known filter-only plan. Use `try_not` for composed input.
+    pub fn not(self) -> Self {
+        self.try_not().expect("not requires a filter-only plan")
+    }
+
+    /// Disjoins two filter-only populations.
+    pub fn try_or_plan(&self, other: &Self) -> Result<Self, PlanAlgebraError> {
+        if !self.is_filter_only() || !other.is_filter_only() {
+            return Err(PlanAlgebraError::ExpectedFilterOnly);
+        }
+        let mut result = Self::new();
+        let plan = result.logical.data_mut();
+        let lhs = self.import_predicate(&mut plan.arena);
+        let rhs = other.import_predicate(&mut plan.arena);
+        let disjunction = plan.arena.mk_or(lhs, rhs);
+        plan.stages.push(LogicalStage::Filter(disjunction));
+        plan.refresh_mask();
+        Ok(result)
+    }
+
+    /// Disjoins two known filter-only populations.
+    pub fn or_plan(self, other: &Self) -> Self {
+        self.try_or_plan(other).expect("or_plan requires filter-only plans")
+    }
+}
+
+impl<T: Queryable> TryFrom<Plan<T>> for Filter<T> {
+    type Error = PlanAlgebraError;
+    fn try_from(plan: Plan<T>) -> Result<Self, Self::Error> {
+        if !plan.is_filter_only() {
+            return Err(PlanAlgebraError::ExpectedFilterOnly);
+        }
+        Ok(Plan::from_logical(plan.logical))
+    }
+}
+
+impl<T: Queryable> Filter<T> {
+    /// Builds a statically typed `Filter<T>` from the public expression arena.
+    pub fn try_from_expr(
+        build: impl FnOnce(&mut PlanArena) -> ExprId,
+    ) -> Result<Self, PlanAlgebraError> {
+        Plan::<T>::try_filter_expr(build).map(|p| Plan::from_logical(p.logical))
+    }
+
+    fn import_filter_expr(&self, arena: &mut PlanArena) -> ExprId {
+        let mut result = None;
+        for stage in self.stages() {
+            if let LogicalStage::Filter(expr) = stage {
+                let expr = arena.import_expr(self.arena(), *expr);
+                result = Some(match result {
+                    Some(before) => arena.mk_and(before, expr),
+                    None => expr,
+                });
+            }
+        }
+        result.unwrap_or_else(|| arena.intern(ExprNode::ConstBool(true)))
+    }
+
+    /// Infallibly complements a typed `Filter<T>` (no sort, window, or projection can exist).
+    pub fn not(self) -> Self {
+        let mut result = Self::empty();
+        let plan = result.logical.data_mut();
+        let predicate = self.import_filter_expr(&mut plan.arena);
+        let negated = plan.arena.mk_negated(predicate);
+        plan.stages.push(LogicalStage::Filter(negated));
+        plan.refresh_mask();
+        result
+    }
+
+    /// Infallibly disjoins two typed `Filter<T>` predicates.
+    pub fn or_plan(self, other: &Self) -> Self {
+        let mut result = Self::empty();
+        let plan = result.logical.data_mut();
+        let lhs = self.import_filter_expr(&mut plan.arena);
+        let rhs = other.import_filter_expr(&mut plan.arena);
+        let disjunction = plan.arena.mk_or(lhs, rhs);
+        plan.stages.push(LogicalStage::Filter(disjunction));
+        plan.refresh_mask();
+        result
     }
 }
 
@@ -468,7 +633,9 @@ impl<S: LinqSource, Out, Dest, M> Query<S, Out, Dest, M> {
         Query { source, plan, _marker: PhantomData }
     }
 
-    pub(crate) fn into_parts(self) -> (S, Plan<S::Entity, Out, M>) {
+    /// Decomposes a query into its source handle and the user's logical plan.
+    /// Any sealed mandatory scope remains encapsulated inside `S`.
+    pub fn into_parts(self) -> (S, Plan<S::Entity, Out, M>) {
         (self.source, self.plan)
     }
 
@@ -477,15 +644,34 @@ impl<S: LinqSource, Out, Dest, M> Query<S, Out, Dest, M> {
         &self.plan
     }
 
-    pub fn skip(mut self, n: usize) -> Self {
-        self.plan = self.plan.skip(n);
-        self
+    pub fn skip(self, n: usize) -> Query<S, Out, Dest, M::Staged>
+    where
+        M: StagedMode,
+    {
+        Query::start(self.source, self.plan.skip(n))
     }
 
-    pub fn take(mut self, n: usize) -> Self {
-        self.plan = self.plan.take(n);
-        self
+    pub fn take(self, n: usize) -> Query<S, Out, Dest, M::Staged>
+    where
+        M: StagedMode,
+    {
+        Query::start(self.source, self.plan.take(n))
     }
+
+    pub fn take_opt(self, count: Option<usize>) -> Query<S, Out, Dest, M::Staged>
+    where
+        M: StagedMode,
+    {
+        Query::start(self.source, self.plan.take_opt(count))
+    }
+
+    pub fn skip_opt(self, count: Option<usize>) -> Query<S, Out, Dest, M::Staged>
+    where
+        M: StagedMode,
+    {
+        Query::start(self.source, self.plan.skip_opt(count))
+    }
+
 }
 
 pub trait LinqSource: Sized {
@@ -532,6 +718,14 @@ pub trait LinqSource: Sized {
     fn skip<Dest>(self, n: usize) -> Query<Self, Self::Entity, Dest> {
         Query::start(self, Plan::new().skip(n))
     }
+
+    fn all(self) -> Query<Self, Self::Entity, Vec<Self::Entity>> {
+        Query::start(self, Plan::new())
+    }
+
+    fn one(self) -> Query<Self, Self::Entity, Option<Self::Entity>> {
+        Query::start(self, Plan::new())
+    }
 }
 
 
@@ -556,28 +750,36 @@ impl<S: LinqSource, O: Queryable, Dest, M> Query<S, O, Dest, M> {
 
     /// Disjoins `f` only with the user's own trailing `Filter` stage (panics if called after `Take`/`Skip`,
     /// and never touches a scoped handle's sealed `mandatory_scope`).
-    pub fn or<R, F>(mut self, f: F) -> Self
+    pub fn or<R, F>(self, f: F) -> Self
+    where R: IntoFilter<O>, F: Fn(&O::Proxy) -> R,
+    {
+        self.try_or(f).expect("or cannot cross a stage barrier")
+    }
+
+    pub fn try_or<R, F>(mut self, f: F) -> Result<Self, PlanAlgebraError>
     where
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
+        let start = self.plan.projection_start();
+        if self.plan.stages()[start..].last().is_some_and(|stage| !matches!(stage, LogicalStage::Filter(_))) {
+            return Err(PlanAlgebraError::TrailingStageBarrier);
+        }
         let rhs = self.plan.predicate(f);
         let plan = self.plan.logical.data_mut();
         let start = plan.projection_start;
         match plan.stages[start..].last_mut() {
             Some(LogicalStage::Filter(prev)) => {
-                let disj = plan.arena.intern(ExprNode::Or(vec![*prev, rhs]));
+                let disj = plan.arena.mk_or(*prev, rhs);
                 *prev = disj;
             }
             None => {
                 plan.stages.push(LogicalStage::Filter(rhs));
             }
-            Some(_) => panic!(
-                "Query::or() cannot follow a Sort/Skip/Take stage barrier; compose disjunctions inside .query(|p| a || b)"
-            ),
+            Some(_) => unreachable!("stage checked before capture"),
         }
         plan.refresh_mask();
-        self
+        Ok(self)
     }
 
     pub fn unless<R, F>(mut self, f: F) -> Self
@@ -614,13 +816,13 @@ impl<S: LinqSource, O: Queryable, Dest, M> Query<S, O, Dest, M> {
     }
 
     /// See `Plan::order_by` for the ordering law.
-    pub fn order_by<K, F>(mut self, f: F) -> Self
+    pub fn order_by<K, F>(self, f: F) -> Query<S, O, Dest, M::Staged>
     where
+        M: StagedMode,
         K: IntoOrder<O>,
         F: Fn(&O::Proxy) -> K,
     {
-        self.plan = self.plan.order_by(f);
-        self
+        Query::start(self.source, self.plan.order_by(f))
     }
 }
 
@@ -634,6 +836,25 @@ impl<S: LinqSource, O: Queryable, Dest, M> Query<S, O, Dest, M> {
     pub fn apply<N, Next: ComposeMode<M>>(self, spec: &Plan<O, N, Next>) -> Query<S, N, Dest, Next::Output> {
         Query::start(self.source, self.plan.then(spec))
     }
+
+    pub fn apply_if<Next: ComposeMode<M, Output = M>>(
+        mut self,
+        condition: bool,
+        spec: &Plan<O, O, Next>,
+    ) -> Self {
+        self.plan = self.plan.apply_if(condition, spec);
+        self
+    }
+
+    pub fn apply_when_some<V, Next: ComposeMode<M, Output = M>>(
+        mut self,
+        value: Option<V>,
+        spec: impl FnOnce(V) -> Plan<O, O, Next>,
+    ) -> Self {
+        self.plan = self.plan.apply_when_some(value, spec);
+        self
+    }
+
 }
 
 // --- Generic pins on `Dest = ()` ---
@@ -706,15 +927,128 @@ pub enum Fetch {
     First,
 }
 
+/// A boxed `'a` future that is `Send` across threads.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Concrete destination-preserving future returned by [`Query::into_future`].
+/// Keeping `Dest` as a direct type parameter (rather than behind an associated type on `Dest`)
+/// allows `let rows: Vec<_> = db.query(..).await?` to back-propagate `Dest` across `.await`.
+pub struct CollectFuture<F, Out, Dest> {
+    fut: F,
+    map: fn(Vec<Out>) -> Dest,
+}
+
+impl<F, Out, E, Dest> Future for CollectFuture<F, Out, Dest>
+where
+    F: Future<Output = Result<Vec<Out>, E>>,
+{
+    type Output = Result<Dest, E>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let map = self.map;
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
+        inner.poll(cx).map(|res| res.map(map))
+    }
+}
+
+/// Fallibly maps the `Ok` value of a `Result`-producing [`Future`] without an extra heap box.
+pub struct TryMapFuture<F, Map> {
+    fut: F,
+    map: Option<Map>,
+}
+
+impl<F, Map> TryMapFuture<F, Map> {
+    pub fn new(fut: F, map: Map) -> Self {
+        Self {
+            fut,
+            map: Some(map),
+        }
+    }
+}
+
+impl<F, T, E, Dest, Map> Future for TryMapFuture<F, Map>
+where
+    F: Future<Output = Result<T, E>>,
+    Map: FnOnce(T) -> Result<Dest, E>,
+{
+    type Output = Result<Dest, E>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = unsafe { self.get_unchecked_mut() };
+        match unsafe { std::pin::Pin::new_unchecked(&mut this.fut) }.poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(err)) => {
+                this.map = None;
+                std::task::Poll::Ready(Err(err))
+            }
+            std::task::Poll::Ready(Ok(val)) => {
+                let map = this
+                    .map
+                    .take()
+                    .expect("TryMapFuture polled after completion");
+                std::task::Poll::Ready(map(val))
+            }
+        }
+    }
+}
+
+/// Zero-allocation immediate future wrapping a synchronous [`Executor`] fetch.
+pub struct SyncFetchFuture<S: LinqSource, Out> {
+    state: Option<(S, LogicalPlan<S::Entity>, Fetch)>,
+    _out: PhantomData<fn() -> Out>,
+}
+
+impl<S: LinqSource, Out> SyncFetchFuture<S, Out> {
+    pub fn new(source: S, plan: LogicalPlan<S::Entity>, fetch: Fetch) -> Self {
+        Self {
+            state: Some((source, plan, fetch)),
+            _out: PhantomData,
+        }
+    }
+}
+
+impl<S: Executor, Out: FromRow> Future for SyncFetchFuture<S, Out> {
+    type Output = Result<Vec<Out>, S::Error>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = unsafe { self.get_unchecked_mut() };
+        let (source, plan, fetch) = this
+            .state
+            .take()
+            .expect("SyncFetchFuture polled after completion");
+        std::task::Poll::Ready(source.fetch(&plan, fetch))
+    }
+}
+
 /// A source that is handed a finished plan and runs it itself, somewhere this crate knows
-/// nothing about, and may fail. This is the whole of what `linqr` asks of such a source: how the
-/// plan is carried out, and what its errors mean, are the source's own business.
+/// nothing about, and may fail. This is the whole of what `linqr` asks of a synchronous source:
+/// how the plan is carried out, and what its errors mean, are the source's own business.
 pub trait Executor: LinqSource {
     type Error;
     /// The rows of `plan`, or its projection if it has one, decoded as `Out`.
     fn fetch<Out: FromRow>(&self, plan: &LogicalPlan<Self::Entity>, fetch: Fetch) -> Result<Vec<Out>, Self::Error>;
     fn count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error>;
     fn exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool, Self::Error>;
+}
+
+/// An asynchronous source that executes a finished plan and resolves without blocking the caller's executor.
+pub trait AsyncExecutor: LinqSource {
+    type Error;
+    type FetchFuture<Out: FromRow>: Future<Output = Result<Vec<Out>, Self::Error>> + Send;
+    fn fetch_async<Out: FromRow>(
+        self,
+        plan: LogicalPlan<Self::Entity>,
+        fetch: Fetch,
+    ) -> Self::FetchFuture<Out>;
 }
 
 /// A container such a query can be awaited into. Implemented for `Vec`, `Option`, sets and maps
@@ -724,25 +1058,33 @@ pub trait Executor: LinqSource {
     note = "await into `Vec<_>`, `Option<_>` or `HashMap<_, _>`; for a row count or an existence check call `.count()` or `.exists()`"
 )]
 pub trait Collect<Out>: Sized {
-    fn collect<S: Executor>(source: &S, plan: &LogicalPlan<S::Entity>) -> Result<Self, S::Error>;
+    const FETCH: Fetch = Fetch::All;
+    fn from_vec(rows: Vec<Out>) -> Self;
+    fn collect<S: Executor>(source: &S, plan: &LogicalPlan<S::Entity>) -> Result<Self, S::Error>
+    where
+        Out: FromRow,
+    {
+        source.fetch(plan, Self::FETCH).map(Self::from_vec)
+    }
 }
 
 impl<Out: FromRow> Collect<Out> for Vec<Out> {
-    fn collect<S: Executor>(source: &S, plan: &LogicalPlan<S::Entity>) -> Result<Self, S::Error> {
-        source.fetch(plan, Fetch::All)
+    fn from_vec(rows: Vec<Out>) -> Self {
+        rows
     }
 }
 impl<Out: FromRow> Collect<Out> for Option<Out> {
-    fn collect<S: Executor>(source: &S, plan: &LogicalPlan<S::Entity>) -> Result<Self, S::Error> {
-        Ok(source.fetch(plan, Fetch::First)?.into_iter().next())
+    const FETCH: Fetch = Fetch::First;
+    fn from_vec(rows: Vec<Out>) -> Self {
+        rows.into_iter().next()
     }
 }
 /// Every other container is "all rows, collected".
 macro_rules! collect_all {
     ($(impl[$($g:tt)*] $out:ty => $dest:ty;)+) => {$(
         impl<$($g)*> Collect<$out> for $dest {
-            fn collect<S: Executor>(source: &S, plan: &LogicalPlan<S::Entity>) -> Result<Self, S::Error> {
-                Ok(source.fetch::<$out>(plan, Fetch::All)?.into_iter().collect())
+            fn from_vec(rows: Vec<$out>) -> Self {
+                rows.into_iter().collect()
             }
         }
     )+};
@@ -755,17 +1097,22 @@ collect_all! {
     impl[K: ColumnType + Ord, V: ColumnType] (K, V) => BTreeMap<K, V>;
 }
 
-/// `let rows: Vec<_> = db.query(..).await?`. The future is ready on first poll.
+/// `let rows: Vec<_> = db.query(..).await?`.
 impl<S, Out, Dest, M> IntoFuture for Query<S, Out, Dest, M>
 where
-    S: Executor,
+    S: AsyncExecutor,
+    Out: FromRow,
     Dest: Collect<Out> + Send,
 {
     type Output = Result<Dest, S::Error>;
-    type IntoFuture = Ready<Result<Dest, S::Error>>;
+    type IntoFuture = CollectFuture<S::FetchFuture<Out>, Out, Dest>;
 
     fn into_future(self) -> Self::IntoFuture {
-        ready(Dest::collect(&self.source, &self.plan))
+        let (source, plan) = self.into_parts();
+        CollectFuture {
+            fut: source.fetch_async::<Out>(plan.logical, Dest::FETCH),
+            map: Dest::from_vec,
+        }
     }
 }
 

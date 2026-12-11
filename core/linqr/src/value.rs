@@ -8,8 +8,11 @@
 //!
 //! All three have equality, `<` and a sort order in both frontends.
 
-use crate::capture::{driver_bind_param, driver_decide, driver_intern, IntoScalar, Val};
-use crate::entity::{leaf_column, ColType, ColumnDef, ColumnType, Field, NotNested, StaticDim, INERT_EXPR};
+use crate::capture::{driver_bind_param, driver_decide, driver_intern, IntoScalar, LinqField, Val};
+use crate::entity::{
+    leaf_column, ColType, ColumnDef, ColumnType, DecodeError, Field, NotNested, StaticDim,
+    INERT_EXPR,
+};
 use crate::explicit::{Cap, EqSem, Ex, Operand, OrdSem};
 use crate::group::Measure;
 use crate::ir::{CmpOp, ExprId, ExprNode, FieldId, PlanArena, Scalar};
@@ -189,33 +192,42 @@ impl ColumnType for Timestamp {
     const COL: ColType = ColType::Timestamp;
     fn to_scalar(&self) -> Scalar { Scalar::Timestamp(self.0) }
     fn dup(&self) -> Self { *self }
-    fn from_scalar(s: Scalar) -> Self {
+    fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
-            Scalar::Timestamp(v) => Timestamp(v),
-            other => panic!("expected a timestamp scalar, got {:?}", other.kind()),
+            Scalar::Timestamp(v) => Ok(Timestamp(v)),
+            other => Err(DecodeError(format!("expected a timestamp scalar, got {:?}", other.kind()))),
         }
+    }
+    fn from_scalar(s: Scalar) -> Self {
+        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 impl ColumnType for Date {
     const COL: ColType = ColType::Date;
     fn to_scalar(&self) -> Scalar { Scalar::Date(self.0) }
     fn dup(&self) -> Self { *self }
-    fn from_scalar(s: Scalar) -> Self {
+    fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
-            Scalar::Date(v) => Date(v),
-            other => panic!("expected a date scalar, got {:?}", other.kind()),
+            Scalar::Date(v) => Ok(Date(v)),
+            other => Err(DecodeError(format!("expected a date scalar, got {:?}", other.kind()))),
         }
+    }
+    fn from_scalar(s: Scalar) -> Self {
+        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 impl ColumnType for Uuid {
     const COL: ColType = ColType::Uuid;
     fn to_scalar(&self) -> Scalar { Scalar::Uuid(self.0) }
     fn dup(&self) -> Self { *self }
-    fn from_scalar(s: Scalar) -> Self {
+    fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
         match s {
-            Scalar::Uuid(v) => Uuid(v),
-            other => panic!("expected a UUID scalar, got {:?}", other.kind()),
+            Scalar::Uuid(v) => Ok(Uuid(v)),
+            other => Err(DecodeError(format!("expected a UUID scalar, got {:?}", other.kind()))),
         }
+    }
+    fn from_scalar(s: Scalar) -> Self {
+        Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
@@ -243,8 +255,38 @@ macro_rules! value_type {
             fn leaf_at(a: &mut PlanArena, base: u16) -> Ex<$t> {
                 Ex::new(a.intern(ExprNode::Field(FieldId(base))))
             }
+            #[inline]
             fn scalar_at(&self, _: usize) -> Scalar { self.to_scalar() }
             fn duplicate(&self) -> Self { *self }
+            #[inline]
+            fn scan_leaf<Root: crate::entity::Queryable, const BASE: u16>(
+                offset: usize,
+            ) -> Option<crate::collections::prepared::Field<Root>> {
+                (offset == 0)
+                    .then(|| crate::collections::prepared::scalar_field::<Root, Self, BASE>())
+                    .flatten()
+            }
+            #[inline]
+            fn visit_leaf<Root: crate::entity::Queryable, V: crate::collections::prepared::ColumnVisitor<Root>>(
+                offset: usize,
+                base: u16,
+                visitor: V,
+                read: impl Fn(&Root) -> &Self,
+            ) -> V::Out {
+                if offset == 0 {
+                    visitor.column(read)
+                } else {
+                    visitor.indirect(FieldId(base + offset as u16))
+                }
+            }
+        }
+        impl LinqField for $t {
+            type Proxy = Val<$t>;
+            const BRANCH_STATES: usize = 1;
+        }
+        impl crate::capture::RuleOutput for $t {
+            type Proxy = Val<$t>;
+            fn from_expr(id: ExprId) -> Val<$t> { Val::new(id) }
         }
         impl Measure for $t {
             type Base = $t;

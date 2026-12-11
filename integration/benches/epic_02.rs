@@ -368,8 +368,94 @@ fn databases() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn portable_summary() -> anyhow::Result<()> {
+    use mongodb::bson::{doc, Bson};
+    use std::sync::Mutex;
+
+    let rows = tickets(10_000);
+    let backlog = Ticket::plan().query(|t| t.open);
+    let native = || {
+        black_box(&rows).iter().filter(|t| t.open)
+            .fold((0, 0i64), |(n, sum), t| (n + 1, sum.checked_add(t.points).unwrap()))
+    };
+    let expected = native();
+    println!("Portable summary: 10,000 tickets, 5,000 open, median microseconds per call");
+    measure("Vec handwritten checked fold", expected, native);
+    measure("Vec LinqR", expected, || {
+        black_box(&rows).apply(&backlog).summarize(|g| (g.count(), g.sum(|t| t.points))).unwrap()
+    });
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&rows)?));
+    let mut conn = rusqlite::Connection::open_in_memory()?;
+    conn.execute_batch("CREATE TABLE tickets(id INTEGER, open INTEGER, points INTEGER)")?;
+    let tx = conn.transaction()?;
+    {
+        let mut insert = tx.prepare("INSERT INTO tickets VALUES (?, ?, ?)")?;
+        for t in &rows {
+            insert.execute((t.id, t.open, t.points))?;
+        }
+    }
+    tx.commit()?;
+    let direct = Arc::new(Mutex::new(conn));
+    measure("SQLite handwritten SQL", expected, || {
+        let direct = Arc::clone(&direct);
+        runtime.block_on(async {
+            tokio::task::spawn_blocking(move || {
+                direct.lock().unwrap().query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(points ORDER BY rowid), 0) FROM tickets WHERE open",
+                    [],
+                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)?)),
+                ).unwrap()
+            }).await.unwrap()
+        })
+    });
+    measure("SQLite LinqR async", expected, || {
+        runtime.block_on(sqlite.apply(&backlog).summarize(|g| (g.count(), g.sum(|t| t.points)))).unwrap()
+    });
+
+    let (Some(db), Some(uri)) = (live::database(), live::discover_uri()) else {
+        anyhow::bail!("a live MongoDB server is required for the database benchmark");
+    };
+    let scratch = live::Scratch::seeded(db, &rows)?;
+    let mongo = runtime.block_on(AsyncMongoCollection::<Ticket>::connect(
+        &uri, db.name(), scratch.0.collection().name(),
+    ))?;
+    // A checked aggregation over the seeded integral input. Keep the same prefix check as
+    // LinqR so this measures query overhead as well as the cost of the same server work.
+    let manual_pipeline = || vec![
+        doc! { "$match": { "open": true } },
+        doc! { "$project": { "v": { "$toDecimal": "$points" } } },
+        doc! { "$setWindowFields": { "sortBy": { "_id": 1 },
+            "output": { "prefix": { "$sum": "$v",
+                "window": { "documents": [Bson::from("unbounded"), Bson::from("current")] } } } } },
+        doc! { "$group": { "_id": Bson::Null, "count": { "$sum": 1i64 },
+            "n": { "$sum": "$v" }, "lo": { "$min": "$prefix" }, "hi": { "$max": "$prefix" } } },
+        doc! { "$project": { "_id": 0, "count": 1, "n": { "$cond": [
+            doc! { "$and": [doc! { "$gte": ["$lo", i64::MIN] }, doc! { "$lte": ["$hi", i64::MAX] }] },
+            doc! { "$toLong": "$n" },
+            doc! { "$toLong": { "$concat": ["sum overflow: ", { "$type": "$_id" }] } },
+        ] } } },
+    ];
+    measure("MongoDB handwritten aggregation", expected, || {
+        runtime.block_on(async {
+            let mut cursor = mongo.collection().aggregate(manual_pipeline()).await.unwrap();
+            assert!(cursor.advance().await.unwrap());
+            let row = cursor.deserialize_current().unwrap();
+            (row.get_i64("count").unwrap() as u64, row.get_i64("n").unwrap())
+        })
+    });
+    measure("MongoDB LinqR async", expected, || {
+        runtime.block_on(mongo.apply(&backlog).summarize(|g| (g.count(), g.sum(|t| t.points)))).unwrap()
+    });
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     println!("Median and second/second-last batch means (7 samples)");
+    if std::env::args().any(|arg| arg == "--portable-summary") {
+        return portable_summary();
+    }
     if std::env::args().any(|arg| arg == "--relationships-only") {
         println!("Relationships: 100,000 tickets, 50,000 open, 50,000 invoices");
         relationships(&tickets(100_000));

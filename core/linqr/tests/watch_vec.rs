@@ -238,3 +238,67 @@ fn watching_an_unknown_length_source_uses_one_scan_and_take_zero_leaves_it_unrea
     assert_eq!(progress.seen, Some(4));
     assert_eq!(progress.yielded, 2);
 }
+
+#[test]
+fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
+    #[derive(Queryable, Debug, PartialEq, Eq)]
+    struct Item {
+        id: u64,
+        tenant: u64,
+        open: bool,
+        price: i64,
+    }
+
+    let rows = vec![
+        Item { id: 1, tenant: 99, open: true, price: 10 },
+        Item { id: 2, tenant: 99, open: true, price: 20 },
+        Item { id: 3, tenant: 42, open: false, price: 30 },
+        Item { id: 4, tenant: 42, open: true, price: 40 },
+        Item { id: 5, tenant: 42, open: true, price: 50 },
+    ];
+
+    let tenant_42 = rows.scoped(|i| i.tenant == 42);
+    // `.or(|_| true)` and leading `.take(2)` operate strictly within tenant 42:
+    let widener: Vec<u64> = (&tenant_42)
+        .query(|i| i.open)
+        .or(|_| true)
+        .take(2)
+        .select(|i| i.id)
+        .to_vec();
+    assert_eq!(widener, vec![3, 4]);
+    assert_eq!((&tenant_42).apply(&Filter::empty()).count(), 3);
+    assert_eq!((&tenant_42).sum(|i| i.price).unwrap(), 120);
+
+    // Chained `.scoped(..)` narrows monotonically and never exposes unscoped input total:
+    let open_42 = tenant_42.scoped(|i| i.open);
+    let mut start_facts = None;
+    let mut tapped = Vec::new();
+    let collected: Vec<&Item> = open_42
+        .on_start(|facts| start_facts = Some(facts))
+        .on_tap(|row| tapped.push(row.id))
+        .to_vec();
+    assert_eq!(start_facts.unwrap().input_total, None);
+    assert_eq!(tapped, vec![4, 5]);
+    assert_eq!(collected.len(), 2);
+}
+
+#[test]
+fn composable_tap_observers_chain_and_materialize_to_vec() {
+    let rows = vec![10i64, 20, 30, 40];
+    let mut percents_a = Vec::new();
+    let mut percents_b = Vec::new();
+    let mut tapped = Vec::new();
+
+    let out: Vec<i64> = rows
+        .take(2)
+        .select(q!(|x| *x * 2))
+        .on_percent(|p| percents_a.push(p))
+        .on_percent(|p| percents_b.push(p))
+        .on_tap(|v| tapped.push(*v))
+        .to_vec();
+
+    assert_eq!(out, vec![20, 40]);
+    assert_eq!(tapped, vec![20, 40]);
+    assert_eq!(percents_a, vec![0, 50, 100]);
+    assert_eq!(percents_b, vec![0, 50, 100]);
+}

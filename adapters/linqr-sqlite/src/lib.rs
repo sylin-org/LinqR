@@ -9,13 +9,22 @@
 use linqr_storage::*;
 use linqr::query::IntoFilter;
 use linqr::{LinqSource, Plan, Queryable};
+mod emission;
+mod summary;
 mod watch;
+
+pub use emission::{compile_sqlite, compile_sqlite_where, SqliteStatement};
 
 /// Why this adapter declines a query or a value. These are facts about this engine. One travels
 /// inside a `StorageError` as its source: `error.reason::<SqliteRefusal>()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SqliteRefusal {
     CheckedSum,
+    SummaryShape,
+    WherePlanShape,
+    ScopePlanShape,
+    CheckedPredicate,
+    ScopeViolation,
     /// SQLite's text functions stop at a NUL character.
     EmbeddedNul { param_index: usize },
     /// SQLite stores NaN as NULL.
@@ -27,7 +36,12 @@ pub enum SqliteRefusal {
 impl std::fmt::Display for SqliteRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::CheckedSum => f.write_str("checked sum is not supported by this adapter"),
+            Self::CheckedSum => f.write_str("standalone checked sum is not supported by SQLite"),
+            Self::SummaryShape => f.write_str("SQLite summaries require a signed integer total, an accessible rowid, and infallible expressions"),
+            Self::WherePlanShape => f.write_str("a SQLite WHERE predicate requires a filter-only plan"),
+            Self::ScopePlanShape => f.write_str("a SQLite row scope requires a filter-only plan"),
+            Self::CheckedPredicate => f.write_str("SQLite cannot preserve checked arithmetic in a policy predicate"),
+            Self::ScopeViolation => f.write_str("the row does not satisfy the SQLite write scope"),
             SqliteRefusal::EmbeddedNul { param_index } => write!(f, "value {param_index} is text with a NUL character, which SQLite's text functions stop at"),
             SqliteRefusal::NonFiniteFloat => f.write_str("SQLite stores NaN as NULL, and LinqR has no infinite floats"),
             SqliteRefusal::UnsignedOverflow { value } => write!(f, "{value} does not fit SQLite's signed 64-bit integer"),
@@ -38,206 +52,25 @@ impl std::error::Error for SqliteRefusal {}
 
 // Table and column names, and the attribute that overrides them, are relational concerns shared
 // by every relational adapter.
-pub use linqr_relational::{column_name, relational, table_name};
-use std::future::{ready, Ready};
+pub use linqr_relational::{
+    bind_relational_params, column_name, compile_relational, compile_relational_where, relational,
+    table_name, BindRecipe, ChunkList, PlaceholderStyle, RelationalDialect, RelationalShapeRefusal,
+    RelationalValue, RelationalValueIssue,
+};
 use rusqlite::{types::Value as SqlValue, Connection};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
-/// Declarative parameter binding recipe. It stores no runtime `Scalar` values.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BindRecipe {
-    Direct(ParamId),
-    LikePrefixEscaped(ParamId),
-    JsonArray(ParamId), // one JSON string parameter, unpacked via `json_each(?N)`
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SqliteArtifact {
     pub sql: String,
+    pub chunks: ChunkList,
     pub binds: Vec<BindRecipe>,
     /// The type of each selected value, to decode what SQLite returns.
     pub outputs: Vec<ValueType>,
 }
 
 pub struct SqliteCompiler;
-
-impl SqliteCompiler {
-    fn render_expr(
-        tpl: &PhysicalTemplate,
-        id: ExprId,
-        col_prefix: &str,
-        binds: &mut Vec<BindRecipe>,
-    ) -> Result<String, SqliteRefusal> {
-
-        Ok(match tpl.node(id) {
-            ExprNode::ConstBool(true) => "1 = 1".into(),
-            ExprNode::ConstBool(false) => "1 = 0".into(),
-            ExprNode::Field(fid) => {
-                let col = column_name(tpl.schema.col(*fid));
-                if col_prefix.is_empty() { col.to_string() } else { format!("{col_prefix}.{col}") }
-            }
-            ExprNode::Param(pid) => { binds.push(BindRecipe::Direct(*pid)); format!("?{}", binds.len()) },
-            ExprNode::Not(x) => format!("NOT ({})", Self::render_expr(tpl, *x, col_prefix, binds)?),
-            ExprNode::And(items) => {
-                let mut parts = Vec::with_capacity(items.len());
-                for &c in items {
-                    parts.push(format!("({})", Self::render_expr(tpl, c, col_prefix, binds)?));
-                }
-                parts.join(" AND ")
-            }
-            ExprNode::Or(items) => {
-                let mut parts = Vec::with_capacity(items.len());
-                for &c in items {
-                    parts.push(format!("({})", Self::render_expr(tpl, c, col_prefix, binds)?));
-                }
-                parts.join(" OR ")
-            }
-            ExprNode::Cmp(op, l, r) => {
-                let sym = match op {
-                    CmpOp::Eq => "=", CmpOp::Ne => "!=",
-                    CmpOp::Lt => "<", CmpOp::Le => "<=",
-                    CmpOp::Gt => ">", CmpOp::Ge => ">=",
-                };
-                // Enum columns are TEXT; `<` on them must follow declaration order, not the text.
-                let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
-                let (ls, rs) = if ordered {
-                    (Self::render_ranked(tpl, *l, col_prefix, binds)?, Self::render_ranked(tpl, *r, col_prefix, binds)?)
-                } else {
-                    (Self::render_expr(tpl, *l, col_prefix, binds)?, Self::render_expr(tpl, *r, col_prefix, binds)?)
-                };
-                format!("({ls} {sym} {rs})")
-            }
-            ExprNode::Arith(op, l, r) => {
-                let sym = match op {
-                    ArithOp::Add => "+", ArithOp::Sub => "-",
-                    ArithOp::Mul => "*", ArithOp::Div => "/",
-                };
-                format!(
-                    "({} {sym} {})",
-                    Self::render_expr(tpl, *l, col_prefix, binds)?,
-                    Self::render_expr(tpl, *r, col_prefix, binds)?
-                )
-            }
-            ExprNode::IsNull(x) => format!("({} IS NULL)", Self::render_expr(tpl, *x, col_prefix, binds)?),
-            ExprNode::IsNotNull(x) => format!("({} IS NOT NULL)", Self::render_expr(tpl, *x, col_prefix, binds)?),
-            // SQLite `IS` and `IS NOT` implement standard SQL `IS NOT DISTINCT FROM` / `IS DISTINCT FROM` (two-valued nulls).
-            ExprNode::EqNullable(l, r) => format!(
-                "({} IS {})",
-                Self::render_expr(tpl, *l, col_prefix, binds)?,
-                Self::render_expr(tpl, *r, col_prefix, binds)?
-            ),
-            ExprNode::NeNullable(l, r) => format!(
-                "({} IS NOT {})",
-                Self::render_expr(tpl, *l, col_prefix, binds)?,
-                Self::render_expr(tpl, *r, col_prefix, binds)?
-            ),
-            ExprNode::Coalesce(l, r) => format!(
-                "COALESCE({}, {})",
-                Self::render_expr(tpl, *l, col_prefix, binds)?,
-                Self::render_expr(tpl, *r, col_prefix, binds)?
-            ),
-            ExprNode::Trim(x) => format!("TRIM({}, ' ')", Self::render_expr(tpl, *x, col_prefix, binds)?),
-            // Rust `str::len()` UTF-8 octet count in SQLite: `LENGTH(CAST(x AS BLOB))`.
-            ExprNode::ByteLen(x) => {
-                format!("LENGTH(CAST({} AS BLOB))", Self::render_expr(tpl, *x, col_prefix, binds)?)
-            }
-            // Unicode code-point count in SQLite: `LENGTH(x)`, guarded by the NUL domain check.
-            ExprNode::CharCount(x) => format!("LENGTH({})", Self::render_expr(tpl, *x, col_prefix, binds)?),
-            // Case-sensitive UTF-8 prefix match: SQLite `LIKE` is ASCII case-insensitive by default unless
-            // PRAGMA case_sensitive_like=ON or `GLOB` / `SUBSTR` is used; `LIKE ? ESCAPE '\'` with
-            // `PRAGMA case_sensitive_like = ON` gives exact case-sensitive UTF-8 prefix matching.
-            ExprNode::StartsWith(t, pid) => {
-                let lhs = Self::render_expr(tpl, *t, col_prefix, binds)?;
-                let ph = { binds.push(BindRecipe::LikePrefixEscaped(*pid)); format!("?{}", binds.len()) };
-                format!(r"({lhs} LIKE {ph} ESCAPE '\')")
-            }
-            ExprNode::InSet(fid, pid) => {
-                let col = column_name(tpl.schema.col(*fid));
-                let qualified = if col_prefix.is_empty() { col.to_string() } else { format!("{col_prefix}.{col}") };
-                let ph = { binds.push(BindRecipe::JsonArray(*pid)); format!("?{}", binds.len()) };
-                format!("({qualified} IN (SELECT value FROM json_each({ph})))")
-            }
-            ExprNode::CaseWhen { arms, else_expr } => {
-                let mut out = String::from("CASE");
-                for &(c, v) in arms {
-                    out.push_str(&format!(
-                        " WHEN {} THEN {}",
-                        Self::render_expr(tpl, c, col_prefix, binds)?,
-                        Self::render_expr(tpl, v, col_prefix, binds)?
-                    ));
-                }
-                out.push_str(&format!(" ELSE {} END", Self::render_expr(tpl, *else_expr, col_prefix, binds)?));
-                out
-            }
-        })
-    }
-
-    /// An enum-typed expression as its declaration-order rank, for positions where
-    /// order matters. The column holds the variant name, whose text order is unrelated to the Rust
-    /// enum's `Ord` (`Low < Medium < High < Critical`, but 'Critical' < 'High' < 'Low' < 'Medium').
-    /// The variant table is type information from the template, never a bound value.
-    fn render_ranked(
-        tpl: &PhysicalTemplate,
-        id: ExprId,
-        col_prefix: &str,
-        binds: &mut Vec<BindRecipe>,
-    ) -> Result<String, SqliteRefusal> {
-        let sql = Self::render_expr(tpl, id, col_prefix, binds)?;
-        Ok(match tpl.ty(id).enum_meta().map(|m| m.variants) {
-            None => sql,
-            Some(variants) => {
-                let mut out = format!("CASE {sql}");
-                for (i, v) in variants.iter().enumerate() {
-                    out.push_str(&format!(" WHEN '{v}' THEN {i}"));
-                }
-                out.push_str(" END");
-                out
-            }
-        })
-    }
-
-    fn render_block_subquery(
-        tpl: &PhysicalTemplate,
-        block: &QueryBlock,
-        from_source: &str,
-        alias: &str,
-        select_cols: &str,
-        binds: &mut Vec<BindRecipe>,
-    ) -> Result<String, SqliteRefusal> {
-        let mut sql = format!("SELECT {select_cols} FROM {from_source}");
-        if let Some(fid) = block.filter {
-            sql.push_str(&format!(" WHERE {}", Self::render_expr(tpl, fid, alias, binds)?));
-        }
-        match &block.ordering {
-            PhysicalOrdering::Unordered => {}
-            PhysicalOrdering::By(keys) => {
-                let mut ord_parts = Vec::with_capacity(keys.len());
-                for k in keys {
-                    let expr_sql = Self::render_ranked(tpl, k.expr, alias, binds)?;
-                    let dir_sql = match k.dir {
-                        SortDir::Asc => "ASC NULLS FIRST",
-                        SortDir::Desc => "DESC NULLS LAST",
-                    };
-                    ord_parts.push(format!("{expr_sql} {dir_sql}"));
-                }
-                sql.push_str(&format!(" ORDER BY {}", ord_parts.join(", ")));
-            }
-        }
-        match block.window {
-            PhysicalWindow::Unbounded => {}
-            PhysicalWindow::Empty => sql.push_str(" LIMIT 0"),
-            PhysicalWindow::Take(n) => sql.push_str(&format!(" LIMIT {}", n.get())),
-            PhysicalWindow::Offset { skip, take: None } => {
-                sql.push_str(&format!(" LIMIT -1 OFFSET {}", skip.get()));
-            }
-            PhysicalWindow::Offset { skip, take: Some(t) } => {
-                sql.push_str(&format!(" LIMIT {} OFFSET {}", t.get(), skip.get()));
-            }
-        }
-        Ok(sql)
-    }
-}
 
 impl PlanCompiler for SqliteCompiler {
     type Artifact = SqliteArtifact;
@@ -249,63 +82,28 @@ impl PlanCompiler for SqliteCompiler {
 }
 
 impl SqliteCompiler {
-    fn compile_with_output_total(tpl: &PhysicalTemplate, count_output: bool) -> Result<SqliteArtifact, SqliteRefusal> {
-        let mut binds = Vec::new();
-        let all_cols = tpl.schema.columns.iter().map(column_name).collect::<Vec<_>>().join(", ");
+    pub(crate) fn compile_for_dialect(
+        tpl: &PhysicalTemplate,
+        dialect: RelationalDialect,
+        count_output: bool,
+    ) -> Result<SqliteArtifact, SqliteRefusal> {
+        let compiled = compile_relational(tpl, dialect, count_output).map_err(|err| match err {
+            RelationalShapeRefusal::UncheckedStandaloneSum => SqliteRefusal::CheckedSum,
+            RelationalShapeRefusal::SummaryShape => SqliteRefusal::SummaryShape,
+        })?;
+        Ok(SqliteArtifact {
+            sql: compiled.render_sql(PlaceholderStyle::QuestionNumbered),
+            chunks: compiled.chunks,
+            binds: compiled.binds,
+            outputs: compiled.outputs,
+        })
+    }
 
-        // Multi-block pipelines become a nested derived-table chain `_q0`, `_q1`, ...
-        let mut current_from = format!("{} AS _q0", table_name(tpl.schema));
-        let mut current_alias = String::from("_q0");
-
-        let total_blocks = tpl.blocks.len();
-        for (i, block) in tpl.blocks[..total_blocks - 1].iter().enumerate() {
-            let sub = Self::render_block_subquery(tpl, block, &current_from, &current_alias, &all_cols, &mut binds)?;
-            let next_alias = format!("_q{}", i + 1);
-            current_from = format!("({sub}) AS {next_alias}");
-            current_alias = next_alias;
-        }
-
-        let last_block = &tpl.blocks[total_blocks - 1];
-
-        let sql = match &tpl.demand {
-            TerminalDemand::Rows(proj) | TerminalDemand::First(proj) => {
-                let mut select_cols = match proj {
-                    ProjectionShape::AllEntityColumns => all_cols,
-                    ProjectionShape::Exprs(exprs) => {
-                        let mut cols = Vec::with_capacity(exprs.len());
-                        for &e in exprs {
-                            cols.push(Self::render_expr(tpl, e, &current_alias, &mut binds)?);
-                        }
-                        cols.join(", ")
-                    }
-                };
-                if count_output {
-                    select_cols.push_str(", COUNT(*) OVER ()");
-                }
-                Self::render_block_subquery(tpl, last_block, &current_from, &current_alias, &select_cols, &mut binds)?
-            }
-            TerminalDemand::Sum { .. } | TerminalDemand::Summary { .. } => return Err(SqliteRefusal::CheckedSum),
-            TerminalDemand::Count => {
-                // `Count` respects `Skip` / `Take` windows by counting the windowed subquery.
-                if last_block.window == PhysicalWindow::Unbounded && total_blocks == 1 {
-                    let mut s = format!("SELECT COUNT(*) FROM {current_from}");
-                    if let Some(fid) = last_block.filter {
-                        s.push_str(&format!(" WHERE {}", Self::render_expr(tpl, fid, &current_alias, &mut binds)?));
-                    }
-                    s
-                } else {
-                    let sub = Self::render_block_subquery(tpl, last_block, &current_from, &current_alias, "1", &mut binds)?;
-                    format!("SELECT COUNT(*) FROM ({sub}) AS _cnt")
-                }
-            }
-            TerminalDemand::Exists => {
-                // `Exists` respects `Skip` / `Take(0)` windows.
-                let sub = Self::render_block_subquery(tpl, last_block, &current_from, &current_alias, "1", &mut binds)?;
-                format!("SELECT EXISTS({sub})")
-            }
-        };
-
-        Ok(SqliteArtifact { sql, binds, outputs: tpl.output_types() })
+    fn compile_with_output_total(
+        tpl: &PhysicalTemplate,
+        count_output: bool,
+    ) -> Result<SqliteArtifact, SqliteRefusal> {
+        Self::compile_for_dialect(tpl, RelationalDialect::SqliteChecked, count_output)
     }
 }
 
@@ -324,78 +122,35 @@ pub fn compile_cached_sqlite(tpl: &PhysicalTemplate) -> Result<(Arc<SqliteArtifa
 // SQLite database engine (`rusqlite::Connection`)
 // ============================================================================
 
-fn escape_like_prefix(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 4);
-    for ch in raw.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
+fn relational_to_sql(val: RelationalValue) -> SqlValue {
+    match val {
+        RelationalValue::Null => SqlValue::Null,
+        RelationalValue::Bool(b) => SqlValue::Integer(i64::from(b)),
+        RelationalValue::I64(n) => SqlValue::Integer(n),
+        RelationalValue::F64(v) => SqlValue::Real(v),
+        RelationalValue::Text(s) => SqlValue::Text(s),
+        RelationalValue::Bytes(b) => SqlValue::Blob(b),
     }
-    out.push('%');
-    out
 }
 
 fn validate_and_bind_params(
-    artifact: &SqliteArtifact,
+    binds: &[BindRecipe],
     params: &[Scalar],
 ) -> Result<Vec<SqlValue>, StorageError> {
-    // Domain validation: SQLite C-string functions (`LENGTH`, `LIKE`) truncate at an embedded `\0`,
-    // and SQLite `INTEGER` is signed 64-bit (`u64 > i64::MAX` overflows).
-    for (idx, p) in params.iter().enumerate() {
-        if contains_nul(&p) {
-            return Err(StorageError::value(SqliteRefusal::EmbeddedNul { param_index: idx }));
-        }
-        if p.non_finite() {
-            return Err(StorageError::value(SqliteRefusal::NonFiniteFloat));
-        }
-        if let Scalar::U64(u) = p {
-            if *u > i64::MAX as u64 {
-                return Err(StorageError::value(SqliteRefusal::UnsignedOverflow { value: *u }));
+    let rel_vals = bind_relational_params(binds, params, RelationalDialect::SqliteHeadless)
+        .map_err(|issue| match issue {
+            RelationalValueIssue::InvalidScalar(err) => StorageError::value(err),
+            RelationalValueIssue::EmbeddedNul { param_index } => {
+                StorageError::value(SqliteRefusal::EmbeddedNul { param_index })
             }
-        }
-    }
-
-    let mut out = Vec::with_capacity(artifact.binds.len());
-    for recipe in &artifact.binds {
-        let val = match recipe {
-            BindRecipe::Direct(pid) => match &params[pid.0 as usize] {
-                Scalar::Null => SqlValue::Null,
-                Scalar::Bool(b) => SqlValue::Integer(if *b { 1 } else { 0 }),
-                Scalar::I64(n) => SqlValue::Integer(*n),
-                Scalar::U64(u) => SqlValue::Integer(*u as i64),
-                Scalar::Str(s) => SqlValue::Text(s.clone()),
-                Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
-                Scalar::Bytes(b) => SqlValue::Blob(b.clone()),
-                Scalar::F64(v) => SqlValue::Real(v.0),
-                Scalar::Timestamp(_) | Scalar::Date(_) | Scalar::Uuid(_) => scalar_to_sql(params[pid.0 as usize].clone()),
-                Scalar::List(_) => unreachable!("List must bind via JsonArray"),
-            },
-            BindRecipe::LikePrefixEscaped(pid) => {
-                let Scalar::Str(raw) = &params[pid.0 as usize] else { unreachable!() };
-                SqlValue::Text(escape_like_prefix(raw))
+            RelationalValueIssue::NonFiniteFloat => {
+                StorageError::value(SqliteRefusal::NonFiniteFloat)
             }
-            BindRecipe::JsonArray(pid) => {
-                let Scalar::List(items) = &params[pid.0 as usize] else { unreachable!() };
-                let mut json_elems = Vec::with_capacity(items.len());
-                for item in items {
-                    match item {
-                        Scalar::I64(n) => json_elems.push(n.to_string()),
-                        Scalar::U64(u) => json_elems.push(u.to_string()),
-                        Scalar::Sym(t) => json_elems.push(format!("\"{}\"", t.name())),
-                        Scalar::Str(s) => {
-                            let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
-                            json_elems.push(format!("\"{esc}\""));
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-                SqlValue::Text(format!("[{}]", json_elems.join(",")))
+            RelationalValueIssue::UnsignedOverflow { value } => {
+                StorageError::value(SqliteRefusal::UnsignedOverflow { value })
             }
-        };
-        out.push(val);
-    }
-    Ok(out)
+        })?;
+    Ok(rel_vals.into_iter().map(relational_to_sql).collect())
 }
 
 /// One in-memory table for any `Queryable` entity. `CREATE TABLE`,
@@ -408,14 +163,187 @@ pub struct SqliteStore<T: Queryable> {
     _entity: PhantomData<fn() -> T>,
 }
 
+const SQLITE_DIV_ZERO_MARKER: &str = "linqr.eval.div_zero";
+const SQLITE_OVERFLOW_MARKER: &str = "linqr.eval.overflow";
+const SQLITE_NON_FINITE_MARKER: &str = "linqr.eval.non_finite";
+
+struct CheckedSumI64;
+impl rusqlite::functions::Aggregate<i64, i64> for CheckedSumI64 {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<i64> {
+        Ok(0)
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut i64,
+    ) -> rusqlite::Result<()> {
+        use rusqlite::types::ValueRef;
+        match ctx.get_raw(0) {
+            ValueRef::Null => Ok(()),
+            ValueRef::Integer(n) => {
+                *acc = acc.checked_add(n).ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+                })?;
+                Ok(())
+            }
+            other => Err(rusqlite::Error::UserFunctionError(
+                format!("expected integer in _linqr_sum_i64, got {other:?}").into(),
+            )),
+        }
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<i64>,
+    ) -> rusqlite::Result<i64> {
+        Ok(acc.unwrap_or(0))
+    }
+}
+
+struct CheckedSumF64;
+impl rusqlite::functions::Aggregate<f64, f64> for CheckedSumF64 {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<f64> {
+        Ok(0.0)
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut f64,
+    ) -> rusqlite::Result<()> {
+        use rusqlite::types::ValueRef;
+        let x = match ctx.get_raw(0) {
+            ValueRef::Null => return Ok(()),
+            ValueRef::Real(v) => v,
+            ValueRef::Integer(n) => n as f64,
+            other => {
+                return Err(rusqlite::Error::UserFunctionError(
+                    format!("expected float in _linqr_sum_f64, got {other:?}").into(),
+                ))
+            }
+        };
+        if !x.is_finite() {
+            return Err(rusqlite::Error::UserFunctionError(
+                SQLITE_NON_FINITE_MARKER.into(),
+            ));
+        }
+        let next = *acc + x;
+        if !next.is_finite() {
+            return Err(rusqlite::Error::UserFunctionError(
+                SQLITE_OVERFLOW_MARKER.into(),
+            ));
+        }
+        *acc = next;
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<f64>,
+    ) -> rusqlite::Result<f64> {
+        Ok(acc.unwrap_or(0.0))
+    }
+}
+
+fn register_checked_functions(conn: &Connection) -> Result<(), StorageError> {
+    use rusqlite::functions::FunctionFlags;
+    use rusqlite::types::ValueRef;
+
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    let binop = |conn: &Connection,
+                 name: &str,
+                 op: fn(i64, i64) -> Result<i64, &'static str>|
+     -> Result<(), StorageError> {
+        conn.create_scalar_function(name, 2, flags, move |ctx| match (ctx.get_raw(0), ctx.get_raw(1)) {
+            (ValueRef::Null, _) | (_, ValueRef::Null) => Ok(SqlValue::Null),
+            (ValueRef::Integer(a), ValueRef::Integer(b)) => op(a, b)
+                .map(SqlValue::Integer)
+                .map_err(|marker| rusqlite::Error::UserFunctionError(marker.into())),
+            (a, b) => Err(rusqlite::Error::UserFunctionError(
+                format!("unexpected operands in {a:?}, {b:?}").into(),
+            )),
+        })
+        .map_err(engine)
+    };
+
+    binop(conn, "_linqr_add", |a, b| {
+        a.checked_add(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+    binop(conn, "_linqr_sub", |a, b| {
+        a.checked_sub(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+    binop(conn, "_linqr_mul", |a, b| {
+        a.checked_mul(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+    binop(conn, "_linqr_div", |a, b| {
+        if b == 0 {
+            return Err(SQLITE_DIV_ZERO_MARKER);
+        }
+        a.checked_div(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+
+    conn.create_aggregate_function("_linqr_sum_i64", 1, flags, CheckedSumI64)
+        .map_err(engine)?;
+    conn.create_aggregate_function("_linqr_sum_f64", 1, flags, CheckedSumF64)
+        .map_err(engine)?;
+    Ok(())
+}
+
 fn open_connection(uri: &str) -> Result<Connection, StorageError> {
     let conn = Connection::open(uri).map_err(engine)?;
-    conn.execute_batch("PRAGMA case_sensitive_like = ON;").map_err(engine)?;
+    register_checked_functions(&conn)?;
     Ok(conn)
 }
 
 fn engine(e: rusqlite::Error) -> StorageError {
-    StorageError::engine(e.to_string())
+    let msg = e.to_string();
+    if msg.contains(SQLITE_DIV_ZERO_MARKER) {
+        return EvalError::DivisionByZero.into();
+    }
+    if msg.contains(SQLITE_OVERFLOW_MARKER) || msg.contains("integer overflow") {
+        return EvalError::ArithmeticOverflow.into();
+    }
+    if msg.contains(SQLITE_NON_FINITE_MARKER) {
+        return EvalError::NonFiniteFloat.into();
+    }
+    StorageError::engine(msg)
+}
+
+fn validate_value(value: &Scalar, index: usize) -> Result<(), StorageError> {
+    if let Some(err) = value.invalid_reason() {
+        return Err(StorageError::value(err.clone()));
+    }
+    if contains_nul(value) {
+        return Err(StorageError::value(SqliteRefusal::EmbeddedNul { param_index: index }));
+    }
+    if value.non_finite() {
+        return Err(StorageError::value(SqliteRefusal::NonFiniteFloat));
+    }
+    let unsigned_overflow = |value: &Scalar| match value {
+        Scalar::U64(value) if *value > i64::MAX as u64 => Some(*value),
+        _ => None,
+    };
+    let overflow = match value {
+        Scalar::List(items) => items.iter().find_map(unsigned_overflow),
+        value => unsigned_overflow(value),
+    };
+    if let Some(value) = overflow {
+        return Err(StorageError::value(SqliteRefusal::UnsignedOverflow { value }));
+    }
+    Ok(())
+}
+
+fn encode_row<T: Queryable>(row: &T, index: usize) -> Result<Vec<SqlValue>, StorageError> {
+    (0..T::schema().columns.len())
+        .map(|field| {
+            let value = row.field_scalar(FieldId(field as u16));
+            validate_value(&value, index)?;
+            Ok(scalar_to_sql(value))
+        })
+        .collect()
 }
 
 fn scalar_to_sql(s: Scalar) -> SqlValue {
@@ -434,6 +362,7 @@ fn scalar_to_sql(s: Scalar) -> SqlValue {
         Scalar::Date(days) => SqlValue::Integer(i64::from(days)),
         Scalar::Uuid(v) => SqlValue::Blob(v.to_be_bytes().to_vec()),
         Scalar::List(_) => unreachable!("a column value is never a list"),
+        Scalar::Invalid(_) => unreachable!("invalid scalars are refused before SQL conversion"),
     }
 }
 
@@ -483,27 +412,7 @@ impl<T: Queryable> SqliteStore<T> {
         let schema = T::schema();
         let n = schema.columns.len();
         // Embedded NULs and u64 > i64::MAX are rejected at the ingest boundary, so SQLite never silently truncates a C-string.
-        let mut rows: Vec<Vec<SqlValue>> = Vec::with_capacity(seed.len());
-        for (idx, r) in seed.iter().enumerate() {
-            let mut vals = Vec::with_capacity(n);
-            for f in 0..n {
-                let v = r.field_scalar(FieldId(f as u16));
-                if contains_nul(&v) {
-                    return Err(StorageError::value(SqliteRefusal::EmbeddedNul { param_index: idx }));
-                }
-                // SQLite stores NaN as NULL.
-                if v.non_finite() {
-                    return Err(StorageError::value(SqliteRefusal::NonFiniteFloat));
-                }
-                if let Scalar::U64(u) = v {
-                    if u > i64::MAX as u64 {
-                        return Err(StorageError::value(SqliteRefusal::UnsignedOverflow { value: u }));
-                    }
-                }
-                vals.push(scalar_to_sql(v));
-            }
-            rows.push(vals);
-        }
+        let rows = seed.iter().enumerate().map(|(idx, row)| encode_row(row, idx)).collect::<Result<Vec<_>, _>>()?;
 
         let cols: Vec<String> = schema
             .columns
@@ -568,7 +477,7 @@ impl<T: Queryable> SqliteStore<T> {
         params: &[Scalar],
         width: usize,
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let sql_params = validate_and_bind_params(artifact, params)?;
+        let sql_params = validate_and_bind_params(&artifact.binds, params)?;
         let guard = self.conn.lock().unwrap();
         let mut stmt = guard.prepare(&artifact.sql).map_err(engine)?;
         let rows = stmt
@@ -590,17 +499,51 @@ impl<T: Queryable> SqliteStore<T> {
         params: &[Scalar],
     ) -> Result<Vec<Out>, StorageError> {
         let rows = self.exec_scalar_rows(artifact, params, Out::WIDTH)?;
-        Ok(rows.into_iter().map(|r| Out::from_row(&mut r.into_iter())).collect())
+        rows.into_iter()
+            .map(|r| Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
+            .collect()
     }
 
     pub fn exec_artifact_scalar_u64(&self, artifact: &SqliteArtifact, params: &[Scalar]) -> Result<u64, StorageError> {
-        let sql_params = validate_and_bind_params(artifact, params)?;
+        let sql_params = validate_and_bind_params(&artifact.binds, params)?;
         let guard = self.conn.lock().unwrap();
         let mut stmt = guard.prepare(&artifact.sql).map_err(engine)?;
         let count: i64 = stmt
             .query_row(rusqlite::params_from_iter(sql_params), |row| row.get(0))
             .map_err(engine)?;
         Ok(count as u64)
+    }
+
+    /// Executes a checked sum artifact (`_linqr_sum_i64` or `_linqr_sum_f64`) and decodes its scalar total.
+    pub fn exec_artifact_sum(
+        &self,
+        artifact: &SqliteArtifact,
+        params: &[Scalar],
+    ) -> Result<Scalar, StorageError> {
+        let [ty] = artifact.outputs.as_slice() else {
+            return Err(StorageError::engine("expected one sum output"));
+        };
+        let sql_params = validate_and_bind_params(&artifact.binds, params)?;
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard.prepare(&artifact.sql).map_err(engine)?;
+        match ty.kind {
+            ValueKind::I64 => {
+                let sum: i64 = stmt
+                    .query_row(rusqlite::params_from_iter(sql_params), |row| row.get(0))
+                    .map_err(engine)?;
+                Ok(Scalar::I64(sum))
+            }
+            ValueKind::F64 => {
+                let sum: f64 = stmt
+                    .query_row(rusqlite::params_from_iter(sql_params), |row| row.get(0))
+                    .map_err(engine)?;
+                if !sum.is_finite() {
+                    return Err(EvalError::NonFiniteFloat.into());
+                }
+                Ok(Scalar::F64(Real(sum)))
+            }
+            _ => Err(StorageError::unsupported(SqliteRefusal::CheckedSum)),
+        }
     }
 }
 
@@ -633,6 +576,30 @@ impl<T: Queryable> AsyncSqliteDb<T> {
             exact_output_total: self.exact_output_total,
         }
     }
+
+    /// Seal a reusable filter plan ahead of all caller-supplied query stages.
+    pub fn scoped_plan(&self, plan: &Plan<T>) -> Result<ScopedSqliteDb<T>, StorageError> {
+        if !plan.is_filter_only() {
+            return Err(StorageError::unsupported(SqliteRefusal::ScopePlanShape));
+        }
+        compile_sqlite_where(plan)?;
+        Ok(ScopedSqliteDb {
+            store: self.store.clone(),
+            mandatory_scope: plan.clone(),
+            exact_output_total: self.exact_output_total,
+        })
+    }
+
+    /// Seal a typed [`linqr::Filter`] ahead of all caller-supplied query stages.
+    pub fn scoped_filter(&self, filter: &linqr::Filter<T>) -> Result<ScopedSqliteDb<T>, StorageError> {
+        let plan = filter.clone().into_plan();
+        compile_sqlite_where(&plan)?;
+        Ok(ScopedSqliteDb {
+            store: self.store.clone(),
+            mandatory_scope: plan,
+            exact_output_total: self.exact_output_total,
+        })
+    }
 }
 
 /// Row-scoped capability handle. `mandatory_scope` is private: a query built on this handle
@@ -649,6 +616,38 @@ impl<T: Queryable> Clone for ScopedSqliteDb<T> {
             mandatory_scope: self.mandatory_scope.clone(),
             exact_output_total: self.exact_output_total,
         }
+    }
+}
+
+impl<T: Queryable> ScopedSqliteDb<T> {
+    /// Insert a row only if it satisfies this handle's mandatory scope.
+    pub fn insert_checked(&self, row: &T) -> Result<(), StorageError> {
+        let fields = encode_row(row, 0)?;
+        let predicate = compile_sqlite_where(&self.mandatory_scope)?;
+        // Use the reference evaluator's checked arithmetic before SQLite applies its read predicate.
+        if eval_unfused_items(None, &self.mandatory_scope, vec![row])?.is_empty() {
+            return Err(StorageError::value(SqliteRefusal::ScopeViolation));
+        }
+
+        let schema = T::schema();
+        let columns = schema.columns.iter().map(column_name).collect::<Vec<_>>().join(", ");
+        let (condition, mut bindings) = predicate.into_sql_and_values();
+        let slots = (1..=fields.len())
+            .map(|index| format!("?{}", bindings.len() + index))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bindings.extend(fields);
+        let table = table_name(schema);
+        let sql = format!(
+            "WITH _candidate ({columns}) AS (VALUES ({slots})) \
+             INSERT INTO {table} ({columns}) SELECT {columns} FROM _candidate WHERE {condition}"
+        );
+        let conn = self.store.conn.lock().unwrap();
+        let inserted = conn.execute(&sql, rusqlite::params_from_iter(bindings)).map_err(engine)?;
+        if inserted == 0 {
+            return Err(StorageError::value(SqliteRefusal::ScopeViolation));
+        }
+        Ok(())
     }
 }
 
@@ -695,6 +694,18 @@ fn run_cardinality<T: Queryable>(
     Ok(question.finish(usize::try_from(selected).unwrap_or(usize::MAX)))
 }
 
+async fn run_sqlite_async<R: Send + 'static>(
+    f: impl FnOnce() -> Result<R, StorageError> + Send + 'static,
+) -> Result<R, StorageError> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => runtime
+            .spawn_blocking(f)
+            .await
+            .map_err(|err| StorageError::engine(err.to_string()))?,
+        Err(_) => f(),
+    }
+}
+
 macro_rules! sqlite_source {
     ($handle:ident, |$this:ident| $scope:expr) => {
         // Implemented for `&handle`, so `db.query(..)` borrows the handle instead of consuming it.
@@ -716,8 +727,38 @@ macro_rules! sqlite_source {
                 run_scalar(&$this.store, $scope, plan, TerminalDemand::Exists).map(|n| n != 0)
             }
         }
-        impl<T: Queryable> linqr::cardinality::CardinalitySource for &$handle<T> {
-            type Decision = Ready<Result<bool, StorageError>>;
+        impl<'a, T: Queryable> AsyncExecutor for &'a $handle<T> {
+            type Error = StorageError;
+            type FetchFuture<Out: FromRow> = TryMapFuture<
+                BoxFuture<'a, Result<Vec<Vec<Scalar>>, StorageError>>,
+                fn(Vec<Vec<Scalar>>) -> Result<Vec<Out>, StorageError>,
+            >;
+            fn fetch_async<Out: FromRow>(
+                self,
+                plan: LogicalPlan<T>,
+                fetch: Fetch,
+            ) -> Self::FetchFuture<Out> {
+                let $this = self;
+                let store = Arc::clone(&$this.store);
+                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
+                let width = Out::WIDTH;
+                let fut: BoxFuture<'a, Result<Vec<Vec<Scalar>>, StorageError>> = Box::pin(async move {
+                    run_sqlite_async(move || {
+                        let (tpl, params) = lower_to_physical(scope.as_ref(), &plan, fetch.into());
+                        let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
+                        store.exec_scalar_rows(&art, &params, width)
+                    })
+                    .await
+                });
+                TryMapFuture::new(fut, |rows| {
+                    rows.into_iter()
+                        .map(|r| Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
+                        .collect()
+                })
+            }
+        }
+        impl<'a, T: Queryable> linqr::cardinality::CardinalitySource for &'a $handle<T> {
+            type Decision = BoxFuture<'a, Result<bool, StorageError>>;
 
             fn run_cardinality(
                 self,
@@ -725,20 +766,87 @@ macro_rules! sqlite_source {
                 question: linqr::cardinality::Cardinality,
             ) -> Self::Decision {
                 let $this = self;
-                ready(run_cardinality(&$this.store, $scope, &plan, question))
+                let store = Arc::clone(&$this.store);
+                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
+                Box::pin(async move {
+                    run_sqlite_async(move || run_cardinality(&store, scope.as_ref(), &plan, question)).await
+                })
             }
         }
-        impl<T: Queryable> Terminals for &$handle<T> {
-            type Count = Ready<Result<usize, StorageError>>;
-            type Exists = Ready<Result<bool, StorageError>>;
+        impl<'a, T: Queryable> Terminals for &'a $handle<T> {
+            type Count = BoxFuture<'a, Result<usize, StorageError>>;
+            type Exists = BoxFuture<'a, Result<bool, StorageError>>;
             fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
-                ready(Executor::count(&self, &plan))
+                let $this = self;
+                let store = Arc::clone(&$this.store);
+                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
+                Box::pin(async move {
+                    run_sqlite_async(move || {
+                        run_scalar(&store, scope.as_ref(), &plan, TerminalDemand::Count).map(|n| n as usize)
+                    })
+                    .await
+                })
             }
             fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
-                ready(Executor::exists(&self, &plan))
+                let $this = self;
+                let store = Arc::clone(&$this.store);
+                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
+                Box::pin(async move {
+                    run_sqlite_async(move || {
+                        run_scalar(&store, scope.as_ref(), &plan, TerminalDemand::Exists).map(|n| n != 0)
+                    })
+                    .await
+                })
             }
         }
     };
 }
 sqlite_source!(AsyncSqliteDb, |db| None);
 sqlite_source!(ScopedSqliteDb, |db| Some(&db.mandatory_scope));
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[derive(Queryable, Debug)]
+    struct Sensor {
+        id: i64,
+        tiny: i8,
+        grade: char,
+    }
+
+    #[tokio::test]
+    async fn out_of_range_stored_values_return_engine_error_instead_of_panicking() -> anyhow::Result<()> {
+        let store = Arc::new(SqliteStore::open_in_memory(&[Sensor {
+            id: 1,
+            tiny: 10,
+            grade: 'A',
+        }])?);
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE sensors SET tiny = 300 WHERE id = 1", [])?;
+        }
+        let db = AsyncSqliteDb::new(Arc::clone(&store));
+        let err = db.query(|s| s.id == 1).all().await.unwrap_err();
+        assert!(matches!(err, StorageError::Engine(_)), "{err:?}");
+        assert!(err.reason::<linqr::DecodeError>().is_some(), "{err:?}");
+
+        let watch_err = db
+            .query(|s| s.id == 1)
+            .on_each(|_: Sensor| {})
+            .run()
+            .await
+            .unwrap_err();
+        assert!(matches!(watch_err, StorageError::Engine(_)), "{watch_err:?}");
+        assert!(watch_err.reason::<linqr::DecodeError>().is_some(), "{watch_err:?}");
+
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE sensors SET tiny = 10, grade = 'AB' WHERE id = 1", [])?;
+        }
+        let char_err = db.select(|s| s.grade).all().await.unwrap_err();
+        assert!(matches!(char_err, StorageError::Engine(_)), "{char_err:?}");
+        assert!(char_err.reason::<linqr::DecodeError>().is_some(), "{char_err:?}");
+        Ok(())
+    }
+}

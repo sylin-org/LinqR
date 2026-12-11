@@ -7,7 +7,8 @@
 //!   3. `OrderState`-aware comparison: exact sequence equality for `TotalOrder`,
 //!      bag/multiset equality for `UnorderedBag` / `PartialOrder`.
 //!   4. Deliberately broken mutant drivers (`RejectAllDriver`, `FilterDroppingDriver`,
-//!      `SortReversingDriver`, `OffsetIgnoringDriver`, `LexicalEnumSortDriver`) that must fail the suite.
+//!      `SortReversingDriver`, `OffsetIgnoringDriver`, `LexicalEnumSortDriver`, and others)
+//!      that must fail the suite.
 //!
 //! The kit is generic over the entity and over the driver a mutant wraps, so the
 //! same cases and the same sabotage run against the relational and the document provider.
@@ -20,9 +21,16 @@ use linqr::q;
 use linqr::{Date, Timestamp, Uuid};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "proptest")]
+mod arbitrary;
+#[cfg(feature = "proptest")]
+pub use arbitrary::{GeneratedRow, arbitrary_row};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CapabilityTag {
     BasicFilter,
+    /// Membership consumes one bound list, including empty lists and nullable values.
+    InSet,
     NullableTwoValuedEq,
     TotalOrderSort,
     WindowTakeOffset,
@@ -67,6 +75,7 @@ pub enum CapabilityTag {
 impl CapabilityTag {
     pub const ALL: &'static [CapabilityTag] = &[
         CapabilityTag::BasicFilter,
+        CapabilityTag::InSet,
         CapabilityTag::NullableTwoValuedEq,
         CapabilityTag::TotalOrderSort,
         CapabilityTag::WindowTakeOffset,
@@ -215,6 +224,22 @@ mutant!(
         let mut t = tpl.clone();
         for b in &mut t.blocks {
             b.filter = None;
+        }
+        t
+    }
+);
+
+mutant!(
+    /// Ignores membership predicates over ordinary columns.
+    MembershipIgnoringDriver, "Mutant::MembershipIgnoringDriver", |tpl| {
+        let mut t = tpl.clone();
+        for node in &mut t.nodes {
+            if let ExprNode::InSet(field, _) = node.op {
+                // Keep the concolic enum subset tests used by other capabilities intact.
+                if t.schema.col(field).variants.is_none() {
+                    node.op = ExprNode::ConstBool(true);
+                }
+            }
         }
         t
     }
@@ -522,6 +547,29 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         "basic_filter_available_price",
         CapabilityTag::BasicFilter,
         Product::plan().query(|p| p.available && p.price >= 400),
+    );
+
+    for (case, ids) in [
+        ("membership_empty", vec![]),
+        ("membership_three_values", vec![1, 3, 3]),
+        ("membership_two_hundred_values", (100..299).chain([2]).collect()),
+    ] {
+        check_rows(driver, &mut outcomes, &seed, case, CapabilityTag::InSet,
+            Product::plan().query(q!(|p| p.id.is_in(&ids))),
+        );
+    }
+    check_rows(driver, &mut outcomes, &seed, "membership_matches_null", CapabilityTag::InSet,
+        Product::plan().query(|p| p.discount.is_in([None, Some(10)])),
+    );
+    // The seed includes null discounts. Negation with no null list element must include them.
+    check_rows(driver, &mut outcomes, &seed, "membership_negation_matches_null", CapabilityTag::InSet,
+        Product::plan().query(q!(|p| !p.discount.is_in([Some(100)]))),
+    );
+    let mut escaped_seed = seed.clone();
+    let escaped = "line\n\t\"\\é".to_owned();
+    escaped_seed[0].name = escaped.clone();
+    check_rows(driver, &mut outcomes, &escaped_seed, "membership_escaped_text", CapabilityTag::InSet,
+        Product::plan().query(q!(|p| p.name.is_in(std::slice::from_ref(&escaped)))),
     );
 
     // 2. NullableTwoValuedEq (`None != Some("INTERNAL")` -> `true`)
@@ -922,6 +970,7 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         Ok(())
     };
     caught(run_conformance_suite(&FilterDroppingDriver(driver.clone())), &[BasicFilter, NullableTwoValuedEq, NestedValuePath, IntegerWidths, CharColumn, BytesEquality, FloatOrder, TimestampOrder, DateOrder, UuidColumn, CheckedSum], false)?;
+    caught(run_conformance_suite(&MembershipIgnoringDriver(driver.clone())), &[InSet], true)?;
     caught(run_conformance_suite(&SortReversingDriver(driver.clone())), &[TotalOrderSort, EnumDeclarationOrderSort, IntegerWidths, CharColumn, BytesOrder, FloatOrder, TimestampOrder, SubMillisecondTimestamps, DateOrder, UuidColumn, CheckedSum], false)?;
     caught(run_conformance_suite(&OffsetIgnoringDriver(driver.clone())), &[WindowTakeOffset, WindowedCount, WindowedExists, CheckedSum, CountAndCheckedSum], false)?;
     caught(run_conformance_suite(&EarlierCountWindowDroppingDriver(driver.clone())), &[BoundedCount], false)?;

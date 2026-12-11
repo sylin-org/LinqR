@@ -34,6 +34,27 @@ fn summaries_execute_one_aggregate_and_match_vec() -> Result<(), StorageError> {
     assert_eq!(actual, expected);
     assert_eq!(std::mem::take(&mut *trace.lock().unwrap()), ["aggregate"]);
 
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let async_summary = runtime.block_on(async {
+        let mut options = ClientOptions::parse(&uri).await.map_err(StorageError::engine)?;
+        let commands = trace.clone();
+        options.command_event_handler = Some(EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event {
+                if matches!(event.command_name.as_str(), "aggregate" | "getMore" | "find" | "count") {
+                    commands.lock().unwrap().push(event.command_name);
+                }
+            }
+        }));
+        let client = mongodb::Client::with_options(options).map_err(StorageError::engine)?;
+        let source = linqr_mongodb::AsyncMongoCollection::<Product>::new(
+            client.database(db.name()).collection(collection.collection().name()),
+        );
+        source.scoped(|p| p.tenant_id == 1).apply(&plan)
+            .summarize(|g| (g.count(), g.sum(|p| p.discount))).await
+    })?;
+    assert_eq!(async_summary, expected);
+    assert_eq!(std::mem::take(&mut *trace.lock().unwrap()), ["aggregate"]);
+
     let empty = tenant.query(|p| p.price < 0).summarize(|g| (g.count(), g.sum(|p| p.discount)))?;
     assert_eq!(empty, (0, 0));
     assert_eq!(std::mem::take(&mut *trace.lock().unwrap()), ["aggregate"]);

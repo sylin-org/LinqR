@@ -28,3 +28,22 @@ fn jsondoc_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let expected: Vec<_> = CapabilityTag::ALL.iter().copied().filter(|tag| !matches!(tag, CapabilityTag::CheckedSum | CapabilityTag::CountAndCheckedSum)).collect();
     assert_eq!(report.verified_capabilities.into_iter().collect::<Vec<_>>(), expected, "{:#?}", report.outcomes);
 }
+
+#[test]
+fn out_of_domain_documents_return_engine_error_instead_of_panicking() {
+    #[derive(linqr::Queryable, Debug)]
+    struct NarrowDoc {
+        tiny: i8,
+        grade: char,
+    }
+
+    for bad in [
+        serde_json::json!({ "tiny": 300, "grade": "A" }),
+        serde_json::json!({ "tiny": 12, "grade": "AB" }),
+        serde_json::json!({ "grade": "A" }),
+    ] {
+        let err = from_document::<NarrowDoc>(&bad).unwrap_err();
+        assert!(matches!(err, StorageError::Engine(_)), "{err:?}");
+        assert!(err.reason::<linqr::DecodeError>().is_some(), "{err:?}");
+    }
+}

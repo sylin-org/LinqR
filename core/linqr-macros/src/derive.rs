@@ -3,66 +3,13 @@
 use proc_macro2::{Span, TokenStream as Ts};
 use quote::{format_ident, quote};
 use syn::spanned::Spanned;
-use syn::{Data, DeriveInput, Error, Fields, GenericArgument, PathArguments, Result, Type};
-
-/// How a field appears in the concolic proxy.
-enum Kind {
-    /// `Val<T>`: comparisons on it are recorded decisions.
-    Val,
-    /// A real `bool`, enumerated false/true by the tracer.
-    NativeBool,
-    /// Any other type: a unit enum or a nested `1:1` value struct. Which one is decided by the
-    /// type's own `Field` implementation, so the field needs no attribute.
-    Other,
-}
+use syn::{Data, DeriveInput, Error, Fields, Result, Type};
 
 fn last_ident(ty: &Type) -> Option<String> {
     match ty {
         Type::Path(p) if p.qself.is_none() => p.path.segments.last().map(|s| s.ident.to_string()),
         _ => None,
     }
-}
-
-fn is_supported_scalar(name: &str) -> bool {
-    matches!(name, "u64" | "i64" | "String" | "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "char" | "f64" | "f32")
-}
-
-fn classify(ty: &Type, force_val: bool) -> Result<Kind> {
-    let name = last_ident(ty).ok_or_else(|| Error::new(ty.span(), "Queryable: unsupported field type"))?;
-    Ok(match name.as_str() {
-        "bool" if force_val => Kind::Val,
-        "bool" => Kind::NativeBool,
-        n if is_supported_scalar(n) => Kind::Val,
-        "Vec" => {
-            // A byte string. Lists of other element types are not columns.
-            let bytes = matches!(ty, Type::Path(p) if matches!(
-                &p.path.segments.last().unwrap().arguments,
-                PathArguments::AngleBracketed(a) if a.args.len() == 1 && matches!(
-                    &a.args[0],
-                    GenericArgument::Type(inner) if last_ident(inner).as_deref() == Some("u8")
-                )
-            ));
-            if !bytes {
-                return Err(Error::new(ty.span(), "Queryable: the only `Vec` column is `Vec<u8>`"));
-            }
-            Kind::Val
-        }
-        "Option" => {
-            // Only `Option<scalar-or-enum>`; the inner type is checked by the `ColumnType` bound.
-            let ok = matches!(ty, Type::Path(p) if matches!(
-                &p.path.segments.last().unwrap().arguments,
-                PathArguments::AngleBracketed(a) if a.args.len() == 1 && matches!(a.args[0], GenericArgument::Type(_))
-            ));
-            if !ok {
-                return Err(Error::new(ty.span(), "Queryable: expected `Option<T>`"));
-            }
-            Kind::Val
-        }
-        _ if force_val => Kind::Val,
-        // Anything else must derive `Queryable` itself; the generated code says so through a
-        // `Field` bound, so a wrong type is an ordinary trait error at the field.
-        _ => Kind::Other,
-    })
 }
 
 struct FieldAttrs {
@@ -166,8 +113,9 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     // a nested struct contributes `<Nested as Queryable>::LEAVES` / `::DIMS`, known only to rustc.
     let mut leaf_off = quote! { 0usize };
     let mut dim_off = quote! { 0usize };
+    let mut nested_visit_leaves = Vec::new();
 
-    // Projection fields are columns by contract, including type aliases and custom columns.
+    // Projection fields are columns by contract, including custom `ColumnType`-only types.
     // A wide boolean DTO can always use explicit expressions without a combinatorial probe.
     let wide_bool_projection = projection && named.iter()
         .filter(|f| last_ident(&f.ty).as_deref() == Some("bool")).count() > 6;
@@ -178,36 +126,9 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         let attrs = field_attrs(&f.attrs)?;
         let col = fname.to_string();
         let (lo, d) = (leaf_off.clone(), dim_off.clone());
-        let kind = if projection {
-            if !attrs.val && !wide_bool_projection && last_ident(fty).as_deref() == Some("bool") {
-                Kind::NativeBool
-            } else {
-                Kind::Val
-            }
-        } else {
-            classify(fty, attrs.val)?
-        };
+        let force_val = attrs.val
+            || (projection && (wide_bool_projection || last_ident(fty).as_deref() != Some("bool")));
         let fld = quote! { <#fty as #root::entity::Field> };
-        direct_fields.push(if matches!(&kind, Kind::Other) {
-            quote! {
-                [stringify!(#fname), rest @ ..] => #fld::direct_field(rest)
-                    .map(|id| #root::ir::FieldId((#lo) as u16 + id.0)),
-            }
-        } else {
-            quote! { [stringify!(#fname)] => Some(#root::ir::FieldId((#lo) as u16)), }
-        });
-
-        integer_fields.push(if matches!(&kind, Kind::Other) {
-            quote! {
-                [stringify!(#fname), rest @ ..] => #fld::direct_integer_field(rest)
-                    .map(|id| #root::ir::FieldId((#lo) as u16 + id.0)),
-            }
-        } else {
-            quote! {
-                [stringify!(#fname)] if #root::entity::is_primitive_integer::<#fty>() =>
-                    Some(#root::ir::FieldId((#lo) as u16)),
-            }
-        });
 
         if attrs.key {
             if key.is_some() {
@@ -218,13 +139,22 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         if fname == "id" {
             id_field = Some(lo.clone());
         }
-        from_row.push(quote! { #fname: <#fty as #root::entity::FromRow>::from_row(__it), });
+        from_row.push(quote! { #fname: <#fty as #root::entity::FromRow>::try_from_row(__it)?, });
 
-        if let Kind::Other = kind {
+        let konst = format_ident!("F_{}", col.to_uppercase());
+        field_consts.push(quote! { pub const #konst: #root::ir::FieldId = #root::ir::FieldId((#lo) as u16); });
+
+        if !force_val {
             let n = quote! { #fld::LEAVES };
             let nav = format_ident!("__{}", fname);
-            let konst = format_ident!("F_{}", col.to_uppercase());
-            field_consts.push(quote! { pub const #konst: #root::ir::FieldId = #root::ir::FieldId((#lo) as u16); });
+            direct_fields.push(quote! {
+                [stringify!(#fname), rest @ ..] => #fld::direct_field(rest)
+                    .map(|id| #root::ir::FieldId((#lo) as u16 + id.0)),
+            });
+            integer_fields.push(quote! {
+                [stringify!(#fname), rest @ ..] => #fld::direct_integer_field(rest)
+                    .map(|id| #root::ir::FieldId((#lo) as u16 + id.0)),
+            });
             proxy_fields.push(quote! { #fvis #fname: #fld::Proxy, });
             accessors.push(quote! {
                 pub fn #fname(self, a: &mut #root::ir::PlanArena) -> #fld::Leaf {
@@ -254,16 +184,45 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                     return #root::entity::Field::scalar_at(&self.#fname, __i - (#lo));
                 }
             });
+            scan_fields.push(quote! {
+                if (field.0 as usize) >= (#lo) && (field.0 as usize) < (#lo) + #n {
+                    return #fld::scan_leaf::<Self, { (#lo) as u16 }>((field.0 as usize) - (#lo));
+                }
+            });
+            visit_columns.push(quote! {
+                if (field.0 as usize) >= (#lo) && (field.0 as usize) < (#lo) + #n {
+                    return #fld::visit_leaf::<Self, V>(
+                        (field.0 as usize) - (#lo),
+                        (#lo) as u16,
+                        visitor,
+                        |row: &Self| &row.#fname,
+                    );
+                }
+            });
+            nested_visit_leaves.push(quote! {
+                if offset >= (#lo) && offset < (#lo) + #n {
+                    return #fld::visit_leaf::<Root, V>(
+                        offset - (#lo),
+                        base + (#lo) as u16,
+                        visitor,
+                        |root: &Root| &read(root).#fname,
+                    );
+                }
+            });
             duplicate.push(quote! { #fname: #root::entity::Field::duplicate(&self.#fname), });
             leaf_off = quote! { #lo + #n };
             dim_off = quote! { #d + #fld::DIMS };
             continue;
         }
-        duplicate.push(quote! { #fname: #root::entity::ColumnType::dup(&self.#fname), });
 
+        // Forced `Val<T>` column (`#[linqr(val)]` or non-bool projection field).
+        direct_fields.push(quote! { [stringify!(#fname)] => Some(#root::ir::FieldId((#lo) as u16)), });
+        integer_fields.push(quote! {
+            [stringify!(#fname)] if #root::entity::is_primitive_integer::<#fty>() =>
+                Some(#root::ir::FieldId((#lo) as u16)),
+        });
+        duplicate.push(quote! { #fname: #root::entity::ColumnType::dup(&self.#fname), });
         let fid = quote! { #root::ir::FieldId(field_base + (#lo) as u16) };
-        let konst = format_ident!("F_{}", col.to_uppercase());
-        field_consts.push(quote! { pub const #konst: #root::ir::FieldId = #root::ir::FieldId((#lo) as u16); });
         columns.push(quote! { out.push(#root::entity::leaf_column::<#fty>(prefix, #col)); });
         if !attrs.notes.is_empty() {
             let field_notes = &attrs.notes;
@@ -279,8 +238,6 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         to_scalar.push(quote! {
             if __i == (#lo) { return #root::entity::ColumnType::to_scalar(&self.#fname); }
         });
-        leaf_off = quote! { #lo + 1usize };
-
         scan_fields.push(quote! {
             if field.0 as usize == (#lo) {
                 return #root::collections::prepared::scalar_field::<Self, #fty, { (#lo) as u16 }>();
@@ -289,25 +246,15 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         visit_columns.push(quote! {
             if field.0 as usize == (#lo) { return visitor.column(|row: &Self| &row.#fname); }
         });
-
-        match kind {
-            Kind::Val => {
-                proxy_fields.push(quote! { #fvis #fname: #root::capture::Val<#fty>, });
-                make_proxy.push(quote! {
-                    #fname: #root::capture::Val::new(arena.intern(#root::ir::ExprNode::Field(#fid))),
-                });
-                inert_proxy.push(quote! { #fname: #root::capture::Val::new(#root::entity::INERT_EXPR), });
-            }
-            Kind::NativeBool => {
-                proxy_fields.push(quote! { #fvis #fname: bool, });
-                make_proxy.push(quote! { #fname: picks[dim_base + (#d)] != 0, });
-                inert_proxy.push(quote! { #fname: false, });
-                dims.push(quote! { out.push(#root::entity::StaticDim::Bool(#fid)); });
-                dim_states.push(quote! { 2usize });
-                dim_off = quote! { #d + 1usize };
-            }
-            Kind::Other => unreachable!(),
-        }
+        nested_visit_leaves.push(quote! {
+            if offset == (#lo) { return visitor.column(|root: &Root| &read(root).#fname); }
+        });
+        proxy_fields.push(quote! { #fvis #fname: #root::capture::Val<#fty>, });
+        make_proxy.push(quote! {
+            #fname: #root::capture::Val::new(arena.intern(#root::ir::ExprNode::Field(#fid))),
+        });
+        inert_proxy.push(quote! { #fname: #root::capture::Val::new(#root::entity::INERT_EXPR), });
+        leaf_off = quote! { #lo + 1usize };
     }
 
     // A struct without a key is a value struct (usable nested, or as a keyless root).
@@ -315,10 +262,13 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         Some(off) => quote! { ::core::option::Option::Some(#root::ir::FieldId((#off) as u16)) },
         None => quote! { ::core::option::Option::None },
     };
-    let too_many = format!(
-        "`{name}` has too many native bool/enum fields: the concolic tracer enumerates every combination \
-         and is capped at 64. Mark cold ones #[linqr(val)]."
-    );
+    let concolic_impl = quote! {
+        impl #root::entity::ConcolicBudgetCheck for #name {
+            type Tag = #root::entity::WithinBudget<
+                { <#name as #q>::STATIC_STATES <= #root::ir::MAX_STATIC_BRANCH_STATES },
+            >;
+        }
+    };
 
     let prepare_fields = (!scan_fields.is_empty()).then(|| quote! {
         fn scan_field(field: #root::ir::FieldId) -> ::core::option::Option<#root::collections::prepared::Field<Self>> {
@@ -371,8 +321,14 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
 
         impl #root::entity::FromRow for #name {
             const WIDTH: usize = <#name as #q>::LEAVES;
+            fn try_from_row(
+                __it: &mut dyn ::core::iter::Iterator<Item = #root::ir::Scalar>,
+            ) -> ::core::result::Result<Self, #root::entity::DecodeError> {
+                ::core::result::Result::Ok(Self { #(#from_row)* })
+            }
             fn from_row(__it: &mut dyn ::core::iter::Iterator<Item = #root::ir::Scalar>) -> Self {
-                Self { #(#from_row)* }
+                <Self as #root::entity::FromRow>::try_from_row(__it)
+                    .unwrap_or_else(|e| panic!("{e}"))
             }
             fn from_entity(row: &dyn ::core::any::Any) -> ::core::option::Option<Self> {
                 row.downcast_ref::<Self>().map(#q::duplicate)
@@ -393,7 +349,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             const NAME: &'static str = #entity;
             const LEAVES: usize = #leaf_off;
             const DIMS: usize = #dim_off;
-            const STATIC_STATES: usize = 1usize #(* #dim_states)*;
+            const STATIC_STATES: usize = 1usize #(.saturating_mul(#dim_states))*;
             const KEY: ::core::option::Option<#root::ir::FieldId> = #key;
 
             fn push_columns(prefix: &[&'static str], out: &mut ::std::vec::Vec<#root::entity::ColumnDef>) {
@@ -427,7 +383,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 field_base: u16,
                 dim_base: usize,
             ) -> #proxy {
-                #proxy { #(#make_proxy)* __linqr: #root::entity::ProxyCtx::default() }
+                #proxy { #(#make_proxy)* __linqr: #root::entity::ProxyCtx::with_field_base(field_base) }
             }
             fn inert_proxy(arena: #root::ir::PlanArena) -> #proxy {
                 #proxy { #(#inert_proxy)* __linqr: #root::entity::ProxyCtx::new(arena) }
@@ -439,6 +395,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 unreachable!("invalid FieldId({})", __i)
             }
             #prepare_fields
+            #[inline]
             fn visit_column<V: #root::collections::prepared::ColumnVisitor<Self>>(field: #root::ir::FieldId, visitor: V) -> V::Out {
                 #(#visit_columns)*
                 visitor.indirect(field)
@@ -482,12 +439,21 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 #q::field_scalar(self, #root::ir::FieldId(i as u16))
             }
             fn duplicate(&self) -> Self { #q::duplicate(self) }
+            #[inline]
+            fn visit_leaf<
+                Root: #q,
+                V: #root::collections::prepared::ColumnVisitor<Root>,
+            >(
+                offset: usize,
+                base: u16,
+                visitor: V,
+                read: impl ::core::ops::Fn(&Root) -> &Self,
+            ) -> V::Out {
+                #(#nested_visit_leaves)*
+                visitor.indirect(#root::ir::FieldId(base + offset as u16))
+            }
         }
-
-        const _: () = ::core::assert!(
-            <#name as #q>::STATIC_STATES <= #root::ir::MAX_STATIC_BRANCH_STATES,
-            #too_many
-        );
+        #concolic_impl
     })
 }
 
@@ -616,6 +582,58 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
             }
             fn scalar_at(&self, _: usize) -> #root::ir::Scalar { #root::entity::ColumnType::to_scalar(self) }
             fn duplicate(&self) -> Self { #root::entity::ColumnType::dup(self) }
+            fn scan_leaf<Root: #root::entity::Queryable, const BASE: u16>(
+                offset: usize,
+            ) -> ::core::option::Option<#root::collections::prepared::Field<Root>> {
+                (offset == 0)
+                    .then(|| #root::collections::prepared::scalar_field::<Root, Self, BASE>())
+                    .flatten()
+            }
+            fn visit_leaf<
+                Root: #root::entity::Queryable,
+                V: #root::collections::prepared::ColumnVisitor<Root>,
+            >(
+                offset: usize,
+                base: u16,
+                visitor: V,
+                read: impl ::core::ops::Fn(&Root) -> &Self,
+            ) -> V::Out {
+                if offset == 0 {
+                    visitor.column(read)
+                } else {
+                    visitor.indirect(#root::ir::FieldId(base + offset as u16))
+                }
+            }
+        }
+
+        impl #root::capture::LinqField for #name {
+            type Proxy = Self;
+            const BRANCH_STATES: usize = #count;
+        }
+
+        impl #root::capture::RuleOutput for #name {
+            type Proxy = #root::capture::Val<#name>;
+            fn from_expr(id: #root::ir::ExprId) -> Self::Proxy {
+                #root::capture::Val::new(id)
+            }
+        }
+
+        impl ::core::cmp::PartialEq<#root::capture::Val<#name>> for #name {
+            fn eq(&self, other: &#root::capture::Val<#name>) -> bool {
+                other == self
+            }
+        }
+
+        impl ::core::cmp::PartialOrd<#root::capture::Val<#name>> for #name {
+            fn partial_cmp(&self, other: &#root::capture::Val<#name>) -> ::core::option::Option<::core::cmp::Ordering> {
+                other.partial_cmp(self).map(::core::cmp::Ordering::reverse)
+            }
+        }
+
+        impl #root::capture::IntoScalar for #name {
+            fn into_scalar(self) -> #root::ir::Scalar {
+                #root::entity::ColumnType::to_scalar(&self)
+            }
         }
 
         impl #root::group::Measure for #name {
@@ -629,11 +647,29 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
             fn to_scalar(&self) -> #root::ir::Scalar {
                 #root::ir::Scalar::Sym(#root::entity::QueryableEnum::to_sym(self))
             }
-            fn from_scalar(s: #root::ir::Scalar) -> Self {
+            fn try_from_scalar(
+                s: #root::ir::Scalar,
+            ) -> ::core::result::Result<Self, #root::entity::DecodeError> {
                 match s {
-                    #root::ir::Scalar::Sym(v) => <Self as #root::entity::QueryableEnum>::from_index(v.ord as usize),
-                    other => panic!("expected an enum value, got {:?}", other.kind()),
+                    #root::ir::Scalar::Sym(v)
+                        if ::core::ptr::eq(
+                            v.variants,
+                            <Self as #root::entity::QueryableEnum>::VARIANTS,
+                        ) || v.variants == <Self as #root::entity::QueryableEnum>::VARIANTS =>
+                    {
+                        <Self as #root::entity::QueryableEnum>::try_from_index(v.ord as usize)
+                    }
+                    #root::ir::Scalar::Sym(_) => ::core::result::Result::Err(
+                        #root::entity::DecodeError::new("enum scalar belongs to a different enum"),
+                    ),
+                    other => ::core::result::Result::Err(#root::entity::DecodeError::new(
+                        ::std::format!("expected an enum value, got {:?}", other.kind()),
+                    )),
                 }
+            }
+            fn from_scalar(s: #root::ir::Scalar) -> Self {
+                <Self as #root::entity::ColumnType>::try_from_scalar(s)
+                    .unwrap_or_else(|e| panic!("{e}"))
             }
             fn dup(&self) -> Self {
                 <Self as #root::entity::QueryableEnum>::from_index(#root::entity::QueryableEnum::index(self))

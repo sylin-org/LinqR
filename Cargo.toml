@@ -9,9 +9,16 @@ members = [
     "storage/linqr-relational",
     "storage/linqr-relational-macros",
     "adapters/linqr-sqlite",
+    "adapters/linqr-sqlx",
     "adapters/linqr-jsondoc",
     "adapters/linqr-mongodb",
     "adapters/linqr-stream",
+    "rules/linqr-rules",
+    "rules/linqr-rules-macros",
+    "guard/linqr-guard",
+    "guard/linqr-guard-macros",
+    "adapters/linqr-cedar",
+    "adapters/linqr-garde",
     "integration",
 ]
 
@@ -31,9 +38,16 @@ linqr-conformance = { path = "storage/linqr-conformance", version = "0.1.0" }
 linqr-relational = { path = "storage/linqr-relational", version = "0.1.0" }
 linqr-relational-macros = { path = "storage/linqr-relational-macros", version = "0.1.0" }
 linqr-sqlite = { path = "adapters/linqr-sqlite", version = "0.1.0" }
+linqr-sqlx = { path = "adapters/linqr-sqlx", version = "0.1.0" }
 linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "0.1.0" }
 linqr-mongodb = { path = "adapters/linqr-mongodb", version = "0.1.0" }
 linqr-stream = { path = "adapters/linqr-stream", version = "0.1.0" }
+linqr-rules = { path = "rules/linqr-rules", version = "0.1.0" }
+linqr-rules-macros = { path = "rules/linqr-rules-macros", version = "0.1.0" }
+linqr-guard = { path = "guard/linqr-guard", version = "0.1.0" }
+linqr-guard-macros = { path = "guard/linqr-guard-macros", version = "0.1.0" }
+linqr-cedar = { path = "adapters/linqr-cedar", version = "0.1.0" }
+linqr-garde = { path = "adapters/linqr-garde", version = "0.1.0" }
 mongodb = { version = "3.10.2", features = ["sync"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

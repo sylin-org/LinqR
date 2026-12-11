@@ -38,7 +38,7 @@ struct OrderPair {
 }
 
 trait PairWith<R: Queryable>: Queryable {
-    type Pair: Queryable;
+    type Pair: linqr::entity::ConcolicEntity;
     fn pair(&self, right: &R) -> Self::Pair;
     fn bindings(p: &<Self::Pair as Queryable>::Proxy) -> (&Self::Proxy, &R::Proxy);
 }

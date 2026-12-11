@@ -129,6 +129,26 @@ fn checked_arithmetic_does_not_reorder_fallible_expression_ahead_of_guard() {
     );
     let fused = eval_fused_rows(&tpl, &params, &data).unwrap();
     assert_eq!(unfused, fused);
+
+    let store = SqliteStore::open_in_memory(&data).unwrap();
+    let sql_art = SqliteCompiler::compile(&tpl).unwrap();
+    let sql_rows = store.exec_artifact_rows(&sql_art, &params).unwrap();
+    assert_eq!(unfused, sql_rows);
+
+    // Without the guard, SQLite's checked arithmetic reports the same EvalError::ArithmeticOverflow.
+    let unguarded = Product::plan().query(|p| (p.price + 100) >= 300);
+    assert_eq!(
+        eval_unfused_rows(None, &unguarded, &data),
+        Err(EvalError::ArithmeticOverflow)
+    );
+    let (bad_tpl, bad_params) = lower_to_physical(
+        None,
+        &unguarded,
+        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+    );
+    let bad_art = SqliteCompiler::compile(&bad_tpl).unwrap();
+    let bad_err = store.exec_artifact_rows(&bad_art, &bad_params).unwrap_err();
+    assert!(matches!(bad_err, StorageError::Eval(EvalError::ArithmeticOverflow)));
 }
 
 // --- Property-based equivalence of the execution paths (`proptest`) ---
@@ -221,6 +241,9 @@ proptest! {
         let demand = TerminalDemand::Summary { expr: selection.projections()[0], total: ValueKind::I64 };
         let (template, params) = lower_to_physical(None, &selection, demand);
         prop_assert_eq!(eval_fused_summary(&template, &params, &dataset).unwrap(), (expected_summary.0, Scalar::I64(expected_summary.1)));
+        let sqlite = SqliteStore::open_in_memory(&dataset).unwrap();
+        let artifact = linqr_sqlite::SqliteCompiler::compile(&template).unwrap();
+        prop_assert_eq!(sqlite.exec_artifact_summary(&artifact, &params).unwrap(), expected_summary);
         // One detached projection, two independently opened executions and their own startup facts.
         let projected = bound.select(|p| p.id);
         let expected_ids: Vec<_> = dataset.iter().filter(|p| p.available && p.price < threshold)
@@ -591,13 +614,34 @@ proptest! {
         prop_assert!(same(&reference, &doc), "reference != documents for {steps:?}, pipeline={}", pipeline.to_json());
         prop_assert!(same(&reference, &doc_q), "reference != documents (q!) for {steps:?}");
 
-        // Count and Exists on both providers.
+        // Count, Exists, and checked Sum on both providers.
         let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count);
         let (tpl_ex, p_ex) = lower_to_physical(None, &plan_q, TerminalDemand::Exists);
         prop_assert_eq!(store.exec_artifact_scalar_u64(&SqliteCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap() as usize, reference.len());
         prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), reference.len());
         prop_assert_eq!(store.exec_artifact_scalar_u64(&SqliteCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap() != 0, !reference.is_empty());
         prop_assert_eq!(docs.exec_exists(&JsonDocCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !reference.is_empty());
+        let expected_sum = reference.iter().map(|row| row.points).sum::<i64>();
+        let points_sel = plan.clone().select(|w| w.points);
+        let points_sel_q = plan_q.clone().select(q!(|w| w.points));
+        let (tpl_sum, p_sum) = lower_to_physical(
+            None,
+            &points_sel,
+            TerminalDemand::Sum { expr: points_sel.projections()[0], total: ValueKind::I64 },
+        );
+        let (tpl_sum_q, p_sum_q) = lower_to_physical(
+            None,
+            &points_sel_q,
+            TerminalDemand::Sum { expr: points_sel_q.projections()[0], total: ValueKind::I64 },
+        );
+        prop_assert_eq!(
+            store.exec_artifact_sum(&SqliteCompiler::compile(&tpl_sum).unwrap(), &p_sum).unwrap(),
+            Scalar::I64(expected_sum),
+        );
+        prop_assert_eq!(
+            store.exec_artifact_sum(&SqliteCompiler::compile(&tpl_sum_q).unwrap(), &p_sum_q).unwrap(),
+            Scalar::I64(expected_sum),
+        );
 
         // 5. a live MongoDB server, when one is reachable: closure plan and q! plan
         if let Some(db) = live::database() {

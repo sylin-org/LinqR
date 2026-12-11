@@ -1,0 +1,19 @@
+[package]
+name = "linqr-sqlx"
+description = "Compile and bind LinqR SQLite and PostgreSQL statements into caller-owned SQLx query builders."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+linqr.workspace = true
+linqr-storage.workspace = true
+linqr-relational.workspace = true
+sqlx = { version = "=0.8.3", default-features = false, features = ["sqlite", "postgres"] }
+
+[dev-dependencies]
+linqr-rules.workspace = true
+tokio.workspace = true
+anyhow.workspace = true

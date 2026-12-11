@@ -238,3 +238,113 @@ fn continuously_ready_local_stream_yields_and_wakes_the_runner() {
     assert!(seen.get() > 0);
     assert_eq!(wake.0.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
+    #[derive(Queryable, Debug, PartialEq, Eq)]
+    struct OrderEvent {
+        id: u64,
+        tenant: u64,
+        amount: i64,
+    }
+
+    let events = vec![
+        OrderEvent { id: 1, tenant: 99, amount: 500 },
+        OrderEvent { id: 2, tenant: 42, amount: 10 },
+        OrderEvent { id: 3, tenant: 42, amount: 25 },
+        OrderEvent { id: 4, tenant: 99, amount: 900 },
+        OrderEvent { id: 5, tenant: 42, amount: 40 },
+    ];
+    let make_stream = || {
+        stream::iter(events.iter().map(|e| OrderEvent {
+            id: e.id,
+            tenant: e.tenant,
+            amount: e.amount,
+        }))
+    };
+
+    // 1. Scoped `.all()`, `.or(|_| true)` isolation, `.count()`, `.sum()`, `.summarize()`:
+    let scoped_ids: Vec<u64> = Feed::new(make_stream())
+        .scoped(|e| e.tenant == 42)
+        .query(|e| e.amount > 100)
+        .or(|_| true)
+        .take(2)
+        .select(|e| e.id)
+        .all()
+        .into_future()
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(scoped_ids, vec![2, 3]);
+
+    let count = Feed::new(make_stream())
+        .scoped(|e| e.tenant == 42)
+        .query(|e| e.amount >= 25)
+        .count()
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 2);
+
+    let sum = Feed::new(make_stream())
+        .scoped(|e| e.tenant == 42)
+        .sum(|e| e.amount)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(sum, 75);
+
+    let summary = Feed::new(make_stream())
+        .scoped(|e| e.tenant == 42)
+        .summarize(|g| (g.count(), g.sum(|e| e.amount)))
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary, (3, 75));
+
+    // 2. `.one()` and `.exists()` short-circuit on an unbounded stream after 1 match:
+    let infinite = stream::iter((1u64..).map(|id| OrderEvent {
+        id,
+        tenant: if id % 3 == 0 { 42 } else { 99 },
+        amount: id as i64 * 10,
+    }));
+    let first: Option<OrderEvent> = Feed::new(infinite)
+        .scoped(|e| e.tenant == 42)
+        .one()
+        .into_future()
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.unwrap().id, 3);
+
+    let infinite_exists = stream::iter((1u64..).map(|id| OrderEvent {
+        id,
+        tenant: 42,
+        amount: id as i64,
+    }));
+    assert!(
+        Feed::new(infinite_exists)
+            .query(|e| e.id == 5)
+            .exists()
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+    );
+
+    // 3. Live stream micro-batch `.paging()`:
+    let mut pager = Feed::new(make_stream())
+        .scoped(|e| e.tenant == 42)
+        .select(|e| (e.id, e.amount))
+        .paging();
+    assert_eq!(
+        pager.pull(2).now_or_never().unwrap().unwrap(),
+        Some(vec![(2, 10), (3, 25)])
+    );
+    assert_eq!(pager.position(), 2);
+    assert_eq!(
+        pager.pull(2).now_or_never().unwrap().unwrap(),
+        Some(vec![(5, 40)])
+    );
+    assert_eq!(pager.position(), 3);
+    assert_eq!(pager.pull(2).now_or_never().unwrap().unwrap(), None);
+}

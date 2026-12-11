@@ -145,14 +145,27 @@ the total unknown even when the input length is known.
 ## 9. Count the backlog and its points in one result
 
 ```rust
-let (count, points) = tickets.query(|t| t.open)
+let backlog = Ticket::plan().query(|t| t.open);
+let (count, points) = tickets.apply(&backlog)
     .summarize(|g| (g.count(), g.sum(|t| t.points)))?;
 assert_eq!((count, points), (3, 21));
 ```
 
+An async SQLite or MongoDB handle uses the same saved plan and measure builder. Await the
+terminal to receive the tuple computed by the database.
+
+```rust
+let totals = db.apply(&backlog)
+    .summarize(|g| (g.count(), g.sum(|t| t.points))).await?;
+```
+
+SQLite supports signed integer summaries over infallible expressions. Specify a total order
+when intermediate overflow can depend on the order of addition. See the
+[quicksheet](QUICKSHEET.md#move-a-summary-to-a-database) for handle setup.
+
 Both values describe the same selected rows. An empty result yields `(0, 0)`.
-A checked overflow fails the summary. Vec uses one scan and MongoDB can answer with
-one ordered aggregation.
+A checked overflow fails the summary. Vec uses one scan, SQLite uses one SQL statement,
+and MongoDB uses one ordered aggregation.
 
 ## 10. Find paid orders waiting for their first item
 
@@ -192,3 +205,69 @@ let total = items.sum(&line_value)?;
 
 The same closure selects each line value or feeds the checked sum. A named `q!` closure
 works in both positions as well. [Capture and rebinding tests](../integration/tests/named_scalar.rs)
+
+
+## 12. Validate a batch and audit stored rows
+
+```rust
+use linqr_rules::{PolicyExt, Validate};
+
+let rules = Ticket::policy()
+    .must("active", "Ticket must be open", |t| t.open)?
+    .warn("sized", "Estimate points before dispatch", |t| t.points > 0)?;
+
+let triage = rules.triage(&tickets);
+let archived = db.apply(&rules.violating_plan()).all().await?;
+```
+
+The policy keeps its code and description for each failed row. Required rules control
+acceptance. Advisory rules appear in explanations. Use `tickets.validate(&rules)?` when
+the next step needs ownership of the whole batch. A rejection retains the batch and
+the indexed violations.
+
+## 13. Check a plan before sending it to a provider
+
+```rust
+let visible_ids = Ticket::plan().query(|t| t.open).select(|t| t.id);
+guard.check(&visible_ids, &context)?;
+let summary = visible_ids.describe_presented(&guard.presenter(&context));
+let ids = db.apply(&visible_ids).all().await?;
+```
+
+Build the plan first and check it explicitly, or wrap the source with `db.guarded(&guard, &context)`
+so every terminal checks column usage against its demand automatically (`ScalarAggregate` terminals
+like `.count()` and `.exists()` do not project restricted columns, whereas whole-row fetches check
+every leaf).
+
+## 14. Add a rule audit to a caller-owned SQLx transaction
+
+```rust
+use linqr_sqlx::{compile_sqlite_where, push_sqlite};
+use sqlx::{QueryBuilder, Sqlite};
+
+let predicate = compile_sqlite_where(&rules.violating_filter())?;
+let mut query = QueryBuilder::<Sqlite>::new("SELECT id FROM tickets WHERE ");
+push_sqlite(&mut query, &predicate)?;
+let violations: Vec<i64> = query.build_query_scalar().fetch_all(&mut *transaction).await?;
+```
+
+`linqr-sqlx` walks structured chunks from `linqr-relational` and binds typed parameters directly
+into the caller's transaction (`compile_postgres` / `compile_postgres_where` and `push_postgres`
+target `QueryBuilder<Postgres>` with the same call pattern). Use `compile_sqlite(&plan)` when
+LinqR should also produce the `SELECT`, ordering, and windows.
+
+
+## 15. Reuse a filter at a policy boundary
+
+```rust
+let condition = linqr_cedar::emit_when(&rules.compliant_filter())?;
+let authorized: Filter<Ticket> = linqr_cedar::lift_authorization(&partial_response)?;
+let ids = db.scoped_filter(&authorized)?.select(|t| t.id).all().await?;
+```
+
+The outbound value is a structured Cedar `when` clause. For inbound lifting, partially
+evaluate with the principal, action, and context supplied and the resource unknown.
+Both directions support Boolean, signed and unsigned integer, string, and unit-enum fields,
+`.is_in(..)` set membership, and `Option<T>` attributes guarded by Cedar `has` checks. Lifting
+combines the permit and forbid residuals with Cedar's forbid precedence. Unsupported
+residuals return a typed refusal.

@@ -1,6 +1,6 @@
 use super::{prepared, project_item, MemSource};
 use crate::entity::FromRow;
-use crate::ir::{EvalError, LogicalPlan, LogicalStage, Plan, Projected, WholeRow};
+use crate::ir::{EvalError, LogicalPlan, LogicalStage, Plan, Projected, WholeRowMode};
 use crate::watch::{Progress, RunFacts, WatchSource, Watcher};
 
 pub(super) fn facts<S: MemSource>(source: &S, plan: &LogicalPlan<S::Entity>) -> RunFacts {
@@ -48,23 +48,25 @@ fn run<S: MemSource, T>(
     Ok(observer.finish())
 }
 
-impl<S: MemSource> WatchSource<S::Entity, WholeRow> for S {
+impl<S: MemSource, M: WholeRowMode> WatchSource<S::Entity, M> for S {
     type Item = <S as MemSource>::Item;
     type Error = EvalError;
     type Run<'a>
         = Result<Progress, EvalError>
     where
         Self: 'a,
-        <Self as WatchSource<S::Entity, WholeRow>>::Item: 'a;
+        M: 'a,
+        <Self as WatchSource<S::Entity, M>>::Item: 'a;
 
     fn run_watch<'a>(
         self,
-        plan: Plan<S::Entity>,
-        watcher: Watcher<'a, <Self as WatchSource<S::Entity, WholeRow>>::Item>,
+        plan: Plan<S::Entity, S::Entity, M>,
+        watcher: Watcher<'a, <Self as WatchSource<S::Entity, M>>::Item>,
     ) -> Self::Run<'a>
     where
         Self: 'a,
-        <Self as WatchSource<S::Entity, WholeRow>>::Item: 'a,
+        M: 'a,
+        <Self as WatchSource<S::Entity, M>>::Item: 'a,
         S::Entity: 'a,
     {
         run(self, &plan, watcher, Ok)

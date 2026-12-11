@@ -89,7 +89,7 @@ pub trait GroupBy: MemSource {
 }
 impl<S: MemSource> GroupBy for S {}
 
-impl<S: MemSource> Query<S, S::Entity, ()> {
+impl<S: MemSource, M: crate::ir::WholeRowMode> Query<S, S::Entity, (), M> {
     /// Groups the rows this query yields. Stages written before it run before the grouping.
     pub fn group_by<P, F>(self, f: F) -> Grouped<S, P::Out>
     where
@@ -97,7 +97,7 @@ impl<S: MemSource> Query<S, S::Entity, ()> {
         F: Fn(&<S::Entity as Queryable>::Proxy) -> P,
     {
         let (source, plan) = self.into_parts();
-        start(source, plan, f)
+        start(source, Plan::from_logical(plan.logical), f)
     }
 }
 
@@ -288,6 +288,25 @@ pub trait SumTotal: ColumnType + Copy {
     const ZERO: Self;
     /// `None` on overflow.
     fn add(self, value: &Scalar) -> Option<Self>;
+    #[doc(hidden)]
+    #[inline]
+    fn add_i64(self, value: i64) -> Option<Self> {
+        self.add(&Scalar::I64(value))
+    }
+    #[doc(hidden)]
+    #[inline]
+    fn add_u64(self, value: u64) -> Option<Self> {
+        self.add(&Scalar::U64(value))
+    }
+    #[doc(hidden)]
+    #[inline]
+    fn add_f64(self, value: f64) -> Result<Self, EvalError> {
+        if !value.is_finite() {
+            return Err(EvalError::NonFiniteFloat);
+        }
+        self.add(&Scalar::F64(crate::ir::Real(value)))
+            .ok_or(EvalError::ArithmeticOverflow)
+    }
 }
 impl SumTotal for i64 {
     const ZERO: Self = 0;
@@ -299,6 +318,10 @@ impl SumTotal for i64 {
             Scalar::U64(v) => i64::try_from(*v).ok().and_then(|v| self.checked_add(v)),
             other => panic!("expected an integer, got {:?}", other.kind()),
         }
+    }
+    #[inline(always)]
+    fn add_i64(self, value: i64) -> Option<Self> {
+        self.checked_add(value)
     }
 }
 impl SumTotal for f64 {
@@ -312,6 +335,17 @@ impl SumTotal for f64 {
         };
         next.is_finite().then_some(next)
     }
+    #[inline(always)]
+    fn add_f64(self, value: f64) -> Result<Self, EvalError> {
+        if !value.is_finite() {
+            return Err(EvalError::NonFiniteFloat);
+        }
+        let next = self + value;
+        if !next.is_finite() {
+            return Err(EvalError::ArithmeticOverflow);
+        }
+        Ok(next)
+    }
 }
 impl SumTotal for u64 {
     const ZERO: Self = 0;
@@ -323,6 +357,10 @@ impl SumTotal for u64 {
             Scalar::I64(v) => u64::try_from(*v).ok().and_then(|v| self.checked_add(v)),
             other => panic!("expected an integer, got {:?}", other.kind()),
         }
+    }
+    #[inline(always)]
+    fn add_u64(self, value: u64) -> Option<Self> {
+        self.checked_add(value)
     }
 }
 
@@ -564,14 +602,14 @@ where S: MemSource, Sh: GroupShape<S::Entity, S::Item>, Sh::Out: Queryable {
 
 /// A source capable of producing a checked total for a captured numeric expression.
 pub trait SumSource: LinqSource {
-    type Error;
+    type SumResult<V: SumTotal>;
     /// Fold the numeric expression over the ordered rows of this plan. Nulls contribute
     /// nothing, empty input yields zero and an overflowing addition fails immediately.
-    fn run_sum<V: SumTotal>(self, plan: LogicalPlan<Self::Entity>, expr: ExprId) -> Result<V, Self::Error>;
+    fn run_sum<V: SumTotal>(self, plan: LogicalPlan<Self::Entity>, expr: ExprId) -> Self::SumResult<V>;
 
     /// A direct source field can be read without constructing a selector expression.
     #[doc(hidden)]
-    fn run_field_sum<V: SumTotal>(self, mut plan: LogicalPlan<Self::Entity>, field: FieldId) -> Result<V, Self::Error> {
+    fn run_field_sum<V: SumTotal>(self, mut plan: LogicalPlan<Self::Entity>, field: FieldId) -> Self::SumResult<V> {
         let expr = plan.field_expr(field);
         self.run_sum(plan, expr)
     }
@@ -581,19 +619,20 @@ pub trait SumSource: LinqSource {
 pub type TotalOf<C> = <<C as Measure>::Base as Summable>::Total;
 
 /// A source capable of returning a count and checked sum over the same selected rows.
-pub trait SummarySource: SumSource {
+pub trait SummarySource: LinqSource {
+    type SummaryResult<V: SumTotal>;
     fn run_summary<V: SumTotal>(
         self,
         plan: LogicalPlan<Self::Entity>,
         expr: ExprId,
-    ) -> Result<(u64, V), Self::Error>;
+    ) -> Self::SummaryResult<V>;
 
     #[doc(hidden)]
     fn run_field_summary<V: SumTotal>(
         self,
         mut plan: LogicalPlan<Self::Entity>,
         field: FieldId,
-    ) -> Result<(u64, V), Self::Error> {
+    ) -> Self::SummaryResult<V> {
         let expr = plan.field_expr(field);
         self.run_summary(plan, expr)
     }
@@ -622,20 +661,21 @@ impl<T: Queryable, O: Queryable, M> Summary<'_, T, O, M> {
     }
 }
 
-/// Whole-query aggregate requests.
-pub trait Aggregates: SumSource {
+/// Whole-query summary requests.
+pub trait Summarize: SummarySource {
     /// Returns a count and checked sum over the same rows. An empty input yields two zeros.
     fn summarize<V: SumTotal>(
         self,
         build: impl FnOnce(&Summary<'_, Self::Entity>) -> (Count, Sum<V>),
-    ) -> Result<(u64, V), Self::Error>
-    where
-        Self: SummarySource,
-    {
+    ) -> Self::SummaryResult<V> {
         Query::<Self, Self::Entity>::start(self, Plan::new()).summarize(build)
     }
+}
+impl<S: SummarySource> Summarize for S {}
 
-    fn sum<P, F>(self, f: F) -> Result<TotalOf<P::Out>, Self::Error>
+/// Whole-query aggregate requests.
+pub trait Aggregates: SumSource {
+    fn sum<P, F>(self, f: F) -> Self::SumResult<TotalOf<P::Out>>
     where
         P: IntoSelect<Self::Entity>, P::Out: Measure,
         <P::Out as Measure>::Base: Summable,
@@ -672,7 +712,7 @@ pub trait Aggregates: SumSource {
 impl<S: SumSource> Aggregates for S {}
 
 impl<S: SumSource, O: Queryable, M> Query<S, O, (), M> {
-    pub fn sum<P, F>(self, f: F) -> Result<TotalOf<P::Out>, S::Error>
+    pub fn sum<P, F>(self, f: F) -> S::SumResult<TotalOf<P::Out>>
     where P: IntoSelect<O>, P::Out: Measure, <P::Out as Measure>::Base: Summable, F: Fn(&O::Proxy) -> P {
         let (source, mut plan) = self.into_parts();
         match plan.measure(f) {
@@ -688,7 +728,7 @@ impl<S: SummarySource, O: Queryable, M> Query<S, O, (), M> {
     pub fn summarize<V: SumTotal>(
         self,
         build: impl FnOnce(&Summary<'_, S::Entity, O, M>) -> (Count, Sum<V>),
-    ) -> Result<(u64, V), S::Error> {
+    ) -> S::SummaryResult<V> {
         let (source, mut plan) = self.into_parts();
         let (_, sum) = build(&Summary { plan: RefCell::new(&mut plan) });
         match sum.measure {
@@ -699,6 +739,8 @@ impl<S: SummarySource, O: Queryable, M> Query<S, O, (), M> {
 }
 
 impl<S: MemSource> SummarySource for S {
+    type SummaryResult<V: SumTotal> = Result<(u64, V), EvalError>;
+
     fn run_summary<V: SumTotal>(self, plan: LogicalPlan<S::Entity>, expr: ExprId) -> Result<(u64, V), EvalError> {
         fold_sum::<_, V, true>(self, &plan, MeasureExpr::Expression(expr))
     }
@@ -709,7 +751,7 @@ impl<S: MemSource> SummarySource for S {
 }
 
 impl<S: MemSource> SumSource for S {
-    type Error = EvalError;
+    type SumResult<V: SumTotal> = Result<V, EvalError>;
     fn run_sum<V: SumTotal>(self, plan: LogicalPlan<S::Entity>, expr: ExprId) -> Result<V, EvalError> {
         fold_sum::<_, V, false>(self, &plan, MeasureExpr::Expression(expr)).map(|(_, sum)| sum)
     }
@@ -788,19 +830,159 @@ impl<S: MemSource, F: FnMut(Scalar) -> Result<(), EvalError>, const COUNT: bool>
     }
 }
 
+struct FoldSum<'a, S: MemSource, V: SumTotal, const COUNT: bool> {
+    source: S,
+    selection: Selection<'a, S::Entity>,
+    _total: PhantomData<fn() -> V>,
+}
+
+impl<S: MemSource, V: SumTotal, const COUNT: bool> FoldSum<'_, S, V, COUNT> {
+    #[inline]
+    fn measure(self, plan: &LogicalPlan<S::Entity>, measure: MeasureExpr) -> Result<(u64, V), EvalError> {
+        match measure {
+            MeasureExpr::SourceField(field) => S::Entity::visit_column(field, self),
+            MeasureExpr::Expression(expr) => {
+                let arena = plan.arena();
+                match arena.node(expr) {
+                    ExprNode::Field(field) => S::Entity::visit_column(*field, self),
+                    ExprNode::Arith(op, left, right) => {
+                        let binding = match (arena.node(*left), arena.node(*right)) {
+                            (ExprNode::Field(field), ExprNode::Param(param)) => Some((*field, *param, true)),
+                            (ExprNode::Param(param), ExprNode::Field(field)) => Some((*field, *param, false)),
+                            _ => None,
+                        };
+                        if let Some((field, parameter, field_on_left)) = binding {
+                            if let Scalar::I64(argument) = arena.params[parameter.0 as usize] {
+                                let FoldSum { source, selection, .. } = self;
+                                let mut total = V::ZERO;
+                                let count = S::Entity::visit_column(
+                                    field,
+                                    FoldColumn::<_, _, COUNT> {
+                                        source,
+                                        selection,
+                                        observe: |value| {
+                                            match value {
+                                                Scalar::I64(n) => {
+                                                    let computed = if field_on_left {
+                                                        op.checked(n, argument)?
+                                                    } else {
+                                                        op.checked(argument, n)?
+                                                    };
+                                                    total = total
+                                                        .add_i64(computed)
+                                                        .ok_or(EvalError::ArithmeticOverflow)?;
+                                                }
+                                                Scalar::Null => {}
+                                                _ => unreachable!("checked arithmetic has an integer operand"),
+                                            }
+                                            Ok(())
+                                        },
+                                    },
+                                )?;
+                                return Ok((count, total));
+                            }
+                        }
+                        self.run_scalar(|row| value(arena, expr, row))
+                    }
+                    _ => self.run_scalar(|row| value(arena, expr, row)),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn run_scalar(mut self, read: impl Fn(&S::Entity) -> Result<Scalar, EvalError>) -> Result<(u64, V), EvalError> {
+        let mut count = 0;
+        let mut total = V::ZERO;
+        self.selection.blocks(self.source, |rows, mask| {
+            if COUNT {
+                count += u64::from(mask.count_ones());
+            }
+            rows.visit(mask, |row| {
+                let val = read(row)?;
+                total = total.add(&val).ok_or(EvalError::ArithmeticOverflow)?;
+                Ok(())
+            })?;
+            Ok(true)
+        })?;
+        Ok((count, total))
+    }
+}
+
+impl<S: MemSource, V: SumTotal, const COUNT: bool> ColumnVisitor<S::Entity> for FoldSum<'_, S, V, COUNT> {
+    type Out = Result<(u64, V), EvalError>;
+    #[inline]
+    fn column<C: ColumnType>(mut self, read: impl Fn(&S::Entity) -> &C) -> Self::Out {
+        use crate::entity::SumRead;
+        match C::SUM_READ {
+            Some(SumRead::Signed(get)) => {
+                let mut count = 0;
+                let mut total = V::ZERO;
+                self.selection.blocks(self.source, |rows, mask| {
+                    if COUNT {
+                        count += u64::from(mask.count_ones());
+                    }
+                    rows.visit(mask, |row| {
+                        if let Some(n) = get(read(row)) {
+                            total = total.add_i64(n).ok_or(EvalError::ArithmeticOverflow)?;
+                        }
+                        Ok(())
+                    })?;
+                    Ok(true)
+                })?;
+                Ok((count, total))
+            }
+            Some(SumRead::Unsigned(get)) => {
+                let mut count = 0;
+                let mut total = V::ZERO;
+                self.selection.blocks(self.source, |rows, mask| {
+                    if COUNT {
+                        count += u64::from(mask.count_ones());
+                    }
+                    rows.visit(mask, |row| {
+                        if let Some(n) = get(read(row)) {
+                            total = total.add_u64(n).ok_or(EvalError::ArithmeticOverflow)?;
+                        }
+                        Ok(())
+                    })?;
+                    Ok(true)
+                })?;
+                Ok((count, total))
+            }
+            Some(SumRead::Float(get)) => {
+                let mut count = 0;
+                let mut total = V::ZERO;
+                self.selection.blocks(self.source, |rows, mask| {
+                    if COUNT {
+                        count += u64::from(mask.count_ones());
+                    }
+                    rows.visit(mask, |row| {
+                        if let Some(n) = get(read(row)) {
+                            total = total.add_f64(n)?;
+                        }
+                        Ok(())
+                    })?;
+                    Ok(true)
+                })?;
+                Ok((count, total))
+            }
+            None => self.run_scalar(|row| read(row).to_scalar().finite()),
+        }
+    }
+    #[inline]
+    fn indirect(self, field: crate::ir::FieldId) -> Self::Out {
+        self.run_scalar(|row| row.field_scalar(field).finite())
+    }
+}
+
 fn fold_sum<S: MemSource, V: SumTotal, const COUNT: bool>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
     measure: MeasureExpr,
 ) -> Result<(u64, V), EvalError> {
     let (source, selection) = prepare(source, plan)?;
-    let mut total = V::ZERO;
-    let consumer = FoldColumn::<_, _, COUNT> { source, selection, observe: |value: Scalar| {
-        total = total.add(&value).ok_or(EvalError::ArithmeticOverflow)?;
-        Ok(())
-    } };
-    let count = consumer.measure(plan, measure)?;
-    Ok((count, total))
+    let consumer = FoldSum::<_, V, COUNT> { source, selection, _total: PhantomData };
+    consumer.measure(plan, measure)
 }
 
 fn fold_rows<S, Sh>(source: S, plan: &LogicalPlan<S::Entity>, expr: ExprId, shape: Sh) -> Result<Sh::Out, EvalError>

@@ -13,7 +13,10 @@
 //! The intermediate representation is re-exported, so an adapter needs this crate and `linqr`.
 
 pub use linqr::ir::*;
-pub use linqr::query::{Collect, Executor, Fetch, Terminals};
+pub use linqr::query::{
+    AsyncExecutor, BoxFuture, Collect, CollectFuture, Executor, Fetch, SyncFetchFuture, Terminals,
+    TryMapFuture,
+};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -411,17 +414,27 @@ pub fn lower_to_physical<T: Queryable>(
     // last) carries its full effective ordering: own keys first, then the keys inherited from the
     // inner blocks. `Sort(A) -> Take(k) -> Sort(B)` becomes inner `ORDER BY A LIMIT k`, outer
     // `ORDER BY B, A`.
+    let order_sensitive = !matches!(mapped_demand, TerminalDemand::Count | TerminalDemand::Exists);
     let mut inherited: Vec<SortSpec> = Vec::new();
     let last = blocks.len() - 1;
     for (i, b) in blocks.iter_mut().enumerate() {
+        let own_can_error = match &b.ordering {
+            PhysicalOrdering::By(keys) => keys.iter().any(|k| arena.can_error(k.expr)),
+            PhysicalOrdering::Unordered => false,
+        };
         let mut effective: Vec<SortSpec> = match &b.ordering {
             PhysicalOrdering::By(keys) => keys.clone(),
             PhysicalOrdering::Unordered => Vec::new(),
         };
         effective.extend(inherited.iter().copied());
         let effective = normalize_sort_keys(&arena, effective, unique_key);
-        if !effective.is_empty() && (b.window != PhysicalWindow::Unbounded || i == last) {
+        let needs_order = b.window != PhysicalWindow::Unbounded
+            || own_can_error
+            || (i == last && order_sensitive);
+        if !effective.is_empty() && needs_order {
             b.ordering = PhysicalOrdering::By(effective.clone());
+        } else {
+            b.ordering = PhysicalOrdering::Unordered;
         }
         inherited = effective;
     }
@@ -569,5 +582,58 @@ impl<A> ArtifactCache<A> {
 impl<A> Default for ArtifactCache<A> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linqr::prelude::*;
+    use linqr_fixture::Product;
+
+    #[test]
+    fn lower_to_physical_prunes_dead_unwindowed_sort_for_count_and_exists() {
+        let sorted = Product::plan()
+            .query(|p| p.available)
+            .order_by(|p| (p.price, p.name));
+
+        for demand in [TerminalDemand::Count, TerminalDemand::Exists] {
+            let (tpl, _) = lower_to_physical::<Product>(None, &sorted, demand);
+            assert_eq!(tpl.blocks.len(), 1);
+            assert_eq!(tpl.blocks[0].ordering, PhysicalOrdering::Unordered);
+        }
+
+        // Rows demand preserves the sort:
+        let (rows_tpl, _) = lower_to_physical::<Product>(
+            None,
+            &sorted,
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        );
+        assert!(matches!(rows_tpl.blocks[0].ordering, PhysicalOrdering::By(_)));
+
+        // Windowed sort before count is preserved because `Take(2)` depends on the sort order
+        // when followed by another filter:
+        let windowed = Product::plan()
+            .order_by(|p| p.price)
+            .take(2)
+            .query(|p| p.available);
+        let (win_tpl, _) =
+            lower_to_physical::<Product>(None, &windowed, TerminalDemand::Count);
+        assert_eq!(win_tpl.blocks.len(), 2);
+        assert!(matches!(win_tpl.blocks[0].ordering, PhysicalOrdering::By(_)));
+        assert_eq!(win_tpl.blocks[1].ordering, PhysicalOrdering::Unordered);
+
+        // Potentially erroring sort (`10 / price`) is never optimized away:
+        let fallible_sort = Product::plan()
+            .order_by(q!(|p| 10 / p.price))
+            .query(q!(|p| p.price != 0));
+        let (err_tpl, _) =
+            lower_to_physical::<Product>(None, &fallible_sort, TerminalDemand::Count);
+        assert!(
+            err_tpl
+                .blocks
+                .iter()
+                .any(|b| matches!(b.ordering, PhysicalOrdering::By(_)))
+        );
     }
 }

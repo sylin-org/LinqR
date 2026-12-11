@@ -46,6 +46,12 @@ pub enum MongoRefusal {
     TimestampPrecision { micros: i64 },
     /// BSON integers are signed 64-bit.
     UnsignedOverflow { value: u64 },
+    /// Collection validators and mandatory scopes accept only row filters.
+    FilterPlanRequired,
+    /// An incoming row failed its handle's mandatory filter.
+    ScopeViolation { row_index: usize },
+    /// A caller omitted a parameter required by a pipeline.
+    MissingParameter { param_index: usize },
 }
 
 impl std::fmt::Display for MongoRefusal {
@@ -56,6 +62,9 @@ impl std::fmt::Display for MongoRefusal {
             MongoRefusal::NonFiniteFloat => f.write_str("NaN and the infinities are not column values"),
             MongoRefusal::TimestampPrecision { micros } => write!(f, "{micros} microseconds is finer than a BSON date, which holds milliseconds"),
             MongoRefusal::UnsignedOverflow { value } => write!(f, "{value} does not fit BSON's signed 64-bit integer"),
+            MongoRefusal::FilterPlanRequired => f.write_str("a collection validator or scope requires a filter-only plan"),
+            MongoRefusal::ScopeViolation { row_index } => write!(f, "row {row_index} is outside the mandatory scope"),
+            MongoRefusal::MissingParameter { param_index } => write!(f, "missing pipeline parameter {param_index}"),
         }
     }
 }
@@ -148,10 +157,17 @@ fn bind_scalar(s: &Scalar) -> Result<Bson, StorageError> {
         // Same length and subtype for every value, so the server's binary order is byte order.
         Scalar::Uuid(v) => Bson::Binary(bson::Binary { subtype: bson::spec::BinarySubtype::Uuid, bytes: v.to_be_bytes().to_vec() }),
         Scalar::List(items) => Bson::Array(items.iter().map(bind_scalar).collect::<Result<_, _>>()?),
+        Scalar::Invalid(err) => return Err(StorageError::value(err.clone())),
     })
 }
 
 impl Tpl {
+    fn parameter(params: &[Scalar], id: ParamId) -> Result<&Scalar, StorageError> {
+        let param_index = id.0 as usize;
+        params.get(param_index)
+            .ok_or_else(|| StorageError::value(MongoRefusal::MissingParameter { param_index }))
+    }
+
     fn bind(&self, params: &[Scalar]) -> Result<Bson, StorageError> {
         Ok(match self {
             Tpl::Lit(b) => b.clone(),
@@ -163,10 +179,10 @@ impl Tpl {
                 Bson::Document(doc)
             }
             Tpl::Arr(items) => Bson::Array(items.iter().map(|i| i.bind(params)).collect::<Result<_, _>>()?),
-            Tpl::Param(p) => bind_scalar(&params[p.0 as usize])?,
+            Tpl::Param(p) => bind_scalar(Self::parameter(params, *p)?)?,
             Tpl::PrefixRegex(p) => {
-                let Scalar::Str(raw) = &params[p.0 as usize] else {
-                    return Err(StorageError::engine("a prefix parameter is a string"));
+                let Scalar::Str(raw) = Self::parameter(params, *p)? else {
+                    return Err(StorageError::value("a prefix parameter must be a string"));
                 };
                 // A BSON regular expression is a C string: it cannot carry a NUL.
                 if raw.contains('\0') {
@@ -176,18 +192,54 @@ impl Tpl {
             }
         })
     }
+
+    fn bind_document(&self, params: &[Scalar]) -> Result<Document, StorageError> {
+        match self.bind(params)? {
+            Bson::Document(doc) => Ok(doc),
+            other => Err(StorageError::engine(format!("expected a BSON document, got {other}"))),
+        }
+    }
 }
 
 impl MongoArtifact {
-    /// The pipeline with every parameter slot filled.
+    /// Binds the aggregation pipeline for execution on a caller-owned MongoDB collection.
+    ///
+    /// Pass the result to the driver's `aggregate`, optionally attaching a caller-owned
+    /// session or transaction. Use simple collation for LinqR's byte-wise string comparisons.
     pub fn bind(&self, params: &[Scalar]) -> Result<Vec<Document>, StorageError> {
-        self.pipeline
-            .iter()
-            .map(|stage| match stage.bind(params)? {
-                Bson::Document(doc) => Ok(doc),
-                other => Err(StorageError::engine(format!("a pipeline stage is a document, not {other}"))),
-            })
-            .collect()
+        self.pipeline.iter().map(|stage| stage.bind_document(params)).collect()
+    }
+
+    /// Binds a filter-only plan as the `validator` document in MongoDB collection options.
+    ///
+    /// The predicate is for documents in the entity's BSON representation. Use simple
+    /// collection collation for byte-wise string comparisons. An empty plan accepts all
+    /// documents. Sorts, windows, projections, and filters whose semantics MongoDB cannot
+    /// preserve as a validator return an explicit refusal.
+    pub fn validator<T: MongoEntity>(plan: &LogicalPlan<T>) -> Result<Document, StorageError> {
+        if !plan.is_filter_only() {
+            return Err(StorageError::unsupported(MongoRefusal::FilterPlanRequired));
+        }
+        let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+        let (template, params) = lower_to_physical(None, plan, demand);
+        let Some(filter) = template.blocks[0].filter else {
+            return Ok(Document::new());
+        };
+        if expression_is_fallible(&template.nodes, filter) {
+            return Err(StorageError::unsupported(MongoRefusal::Operator(
+                "checked arithmetic in a row validator or scope",
+            )));
+        }
+        for node in &template.nodes {
+            if let ExprNode::Cmp(CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge, lhs, rhs) = node.op {
+                if [lhs, rhs].into_iter().any(|operand| template.ty(operand).kind == ValueKind::Bytes) {
+                    return Err(StorageError::unsupported(MongoRefusal::Operator(
+                        "byte-string ordering in a row validator or scope",
+                    )));
+                }
+            }
+        }
+        Cx { tpl: &template, fold_fields: None }.matcher(filter).bind_document(&params)
     }
 }
 
@@ -279,10 +331,22 @@ impl Cx<'_> {
             ExprNode::ByteLen(x) => self.unless_null(*x, "$strLenBytes"),
             ExprNode::CharCount(x) => self.unless_null(*x, "$strLenCP"),
             ExprNode::StartsWith(x, p) => {
-                d([("$regexMatch", d([("input", self.agg(*x)), ("regex", Tpl::PrefixRegex(*p))]))])
+                let input = self.agg(*x);
+                let test = d([("$regexMatch", d([("input", input.clone()), ("regex", Tpl::PrefixRegex(*p))]))]);
+                if self.nullable(*x) {
+                    d([("$cond", arr([present(input), test, lit(false)]))])
+                } else {
+                    test
+                }
             }
             ExprNode::InSet(f, p) => {
-                d([("$in", arr([self.field(*f), d([("$literal", Tpl::Param(*p))])]))])
+                let field = self.field(*f);
+                let field = if self.tpl.schema.col(*f).value_type().nullable {
+                    d([("$ifNull", arr([field, null()]))])
+                } else {
+                    field
+                };
+                d([("$in", arr([field, d([("$literal", Tpl::Param(*p))])]))])
             }
             ExprNode::CaseWhen { arms, else_expr } => {
                 let branches =
@@ -628,7 +692,7 @@ pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, StorageError> {
 
 /// The entity read back from a document, column by column. A missing field reads as null.
 pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, StorageError> {
-    Ok(T::from_row(&mut document_values::<T>(doc)?.into_iter()))
+    T::try_from_row(&mut document_values::<T>(doc)?.into_iter()).map_err(StorageError::engine)
 }
 
 fn document_values<T: MongoEntity>(doc: &Document) -> Result<Vec<Scalar>, StorageError> {
@@ -651,10 +715,11 @@ fn decode_out<T: MongoEntity, Out: FromRow>(art: &MongoArtifact, doc: &Document)
             for i in 0..width {
                 row.push(decode(art.outputs[i], doc.get(format!("c{i}")))?);
             }
-            Ok(Out::from_row(&mut row.into_iter()))
+            Out::try_from_row(&mut row.into_iter()).map_err(StorageError::engine)
         }
         None if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Out>() => {
-            Ok(Out::from_row(&mut document_values::<T>(doc)?.into_iter()))
+            Out::try_from_row(&mut document_values::<T>(doc)?.into_iter())
+                .map_err(StorageError::engine)
         }
         None => Out::from_entity(&from_document::<T>(doc)?)
             .ok_or_else(|| engine("the requested type cannot read this entity")),
@@ -714,7 +779,26 @@ impl<T: MongoEntity> MongoCollection<T> {
     /// A handle that can only see the documents matching `f`. The scope is held privately, kept
     /// apart from the caller's stages, and becomes the pipeline's first `$match`.
     pub fn scoped<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(&self, f: F) -> ScopedMongoCollection<T> {
-        ScopedMongoCollection { inner: self.clone(), mandatory_scope: Plan::new().query(f) }
+        self.seal_scope(Plan::new().query(f))
+    }
+
+    /// Seals a saved filter ahead of all caller-supplied query stages.
+    pub fn scoped_plan(&self, scope: &Plan<T>) -> Result<ScopedMongoCollection<T>, StorageError> {
+        MongoArtifact::validator(scope)?;
+        Ok(self.seal_scope(scope.clone()))
+    }
+
+    /// Seals a typed [`linqr::Filter`] ahead of all caller-supplied query stages.
+    pub fn scoped_filter(&self, filter: &linqr::Filter<T>) -> Result<ScopedMongoCollection<T>, StorageError> {
+        let scope = filter.clone().into_plan();
+        MongoArtifact::validator(&scope)?;
+        Ok(self.seal_scope(scope))
+    }
+
+    fn seal_scope(&self, mandatory_scope: Plan<T>) -> ScopedMongoCollection<T> {
+        let mut inner = self.clone();
+        inner.simple_collation = true;
+        ScopedMongoCollection { inner, mandatory_scope }
     }
 
     fn run(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Document>, StorageError> {
@@ -802,6 +886,39 @@ impl<T: Queryable> Clone for ScopedMongoCollection<T> {
     }
 }
 
+impl<T: MongoEntity> ScopedMongoCollection<T> {
+    /// Checks the row against the sealed filter before inserting it.
+    pub fn insert_checked(&self, row: &T) -> Result<(), StorageError> {
+        self.insert_ordered_checked(std::slice::from_ref(row))
+    }
+
+    /// Checks every row against the sealed filter before starting an ordered batch insert.
+    pub fn insert_ordered_checked(&self, rows: &[T]) -> Result<(), StorageError> {
+        MongoArtifact::validator(&self.mandatory_scope)?;
+        for (index, row) in rows.iter().enumerate() {
+            check_row_scope(&self.mandatory_scope, row, index)?;
+        }
+        self.inner.insert_ordered(rows)
+    }
+}
+
+fn check_row_scope<T: MongoEntity>(
+    scope: &Plan<T>,
+    row: &T,
+    row_index: usize,
+) -> Result<(), StorageError> {
+    let arena = scope.arena();
+    for stage in scope.stages() {
+        let LogicalStage::Filter(expr) = stage else {
+            return Err(StorageError::unsupported(MongoRefusal::FilterPlanRequired));
+        };
+        if eval_expr(&arena.nodes, &arena.params, *expr, row)? != Scalar::Bool(true) {
+            return Err(StorageError::value(MongoRefusal::ScopeViolation { row_index }));
+        }
+    }
+    Ok(())
+}
+
 macro_rules! mongo_source {
     ($handle:ident, |$this:ident| $coll:expr, $scope:expr) => {
         // Implemented for `&handle`, so `db.query(..)` borrows the handle instead of consuming it.
@@ -823,8 +940,19 @@ macro_rules! mongo_source {
                 $coll.any($scope, plan)
             }
         }
-        impl<T: MongoEntity> SumSource for &$handle<T> {
+        impl<T: MongoEntity> AsyncExecutor for &$handle<T> {
             type Error = StorageError;
+            type FetchFuture<Out: FromRow> = SyncFetchFuture<Self, Out>;
+            fn fetch_async<Out: FromRow>(
+                self,
+                plan: LogicalPlan<T>,
+                fetch: Fetch,
+            ) -> Self::FetchFuture<Out> {
+                SyncFetchFuture::new(self, plan, fetch)
+            }
+        }
+        impl<T: MongoEntity> SumSource for &$handle<T> {
+            type SumResult<V: SumTotal> = Result<V, StorageError>;
             fn run_sum<V: SumTotal>(self, plan: LogicalPlan<T>, expr: ExprId) -> Result<V, StorageError> {
                 let $this = self;
                 let total = sum_output_kind::<V>()?;
@@ -834,10 +962,12 @@ macro_rules! mongo_source {
                 if total.kind() != V::ZERO.to_scalar().kind() {
                     return Err(StorageError::unsupported("sum output type"));
                 }
-                Ok(V::from_scalar(total))
+                V::try_from_scalar(total).map_err(StorageError::engine)
             }
         }
         impl<T: MongoEntity> SummarySource for &$handle<T> {
+            type SummaryResult<V: SumTotal> = Result<(u64, V), StorageError>;
+
             fn run_summary<V: SumTotal>(self, plan: LogicalPlan<T>, expr: ExprId) -> Result<(u64, V), StorageError> {
                 let $this = self;
                 let total = sum_output_kind::<V>()?;
@@ -847,7 +977,8 @@ macro_rules! mongo_source {
                 if total.kind() != V::ZERO.to_scalar().kind() {
                     return Err(StorageError::unsupported("sum output type"));
                 }
-                Ok((count, V::from_scalar(total)))
+                let val = V::try_from_scalar(total).map_err(StorageError::engine)?;
+                Ok((count, val))
             }
         }
         impl<T: MongoEntity> linqr::cardinality::CardinalitySource for &$handle<T> {

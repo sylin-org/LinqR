@@ -111,19 +111,22 @@ impl Progress {
     }
 }
 
-/// Callbacks registered for one run. Each slot holds its most recent registration.
+/// Callbacks registered for one run. `start`, `tap`, and `percent` hooks compose in
+/// registration order; `each` consumes the row value when set.
 pub struct Watcher<'a, Item> {
-    start: Option<Box<dyn FnOnce(RunFacts) + Send + 'a>>,
+    starts: Vec<Box<dyn FnOnce(RunFacts) + Send + 'a>>,
+    taps: Vec<Box<dyn FnMut(&Item) + Send + 'a>>,
     each: Option<Box<dyn FnMut(Item) + Send + 'a>>,
-    percent: Option<Box<dyn FnMut(u8) + Send + 'a>>,
+    percents: Vec<Box<dyn FnMut(u8) + Send + 'a>>,
 }
 
 impl<Item> Default for Watcher<'_, Item> {
     fn default() -> Self {
         Self {
-            start: None,
+            starts: Vec::new(),
+            taps: Vec::new(),
             each: None,
-            percent: None,
+            percents: Vec::new(),
         }
     }
 }
@@ -131,7 +134,7 @@ impl<Item> Default for Watcher<'_, Item> {
 impl<'a, Item> Watcher<'a, Item> {
     /// Called by a source once its execution-specific metadata is available.
     pub fn begin(mut self, facts: RunFacts) -> RunObserver<'a, Item> {
-        if let Some(start) = self.start.take() {
+        for start in self.starts.drain(..) {
             start(facts);
         }
         let mut observer = RunObserver {
@@ -173,6 +176,9 @@ impl<Item> RunObserver<'_, Item> {
     }
 
     pub fn emit(&mut self, item: Item) {
+        for tap in &mut self.callbacks.taps {
+            tap(&item);
+        }
         if let Some(each) = &mut self.callbacks.each {
             each(item);
         }
@@ -187,11 +193,13 @@ impl<Item> RunObserver<'_, Item> {
     }
 
     fn notify_percent(&mut self) {
-        if let Some(callback) = &mut self.callbacks.percent {
+        if !self.callbacks.percents.is_empty() {
             if let Some(value) = self.progress.percent() {
                 if self.last_percent != Some(value) {
                     self.last_percent = Some(value);
-                    callback(value);
+                    for callback in &mut self.callbacks.percents {
+                        callback(value);
+                    }
                 }
             }
         }
@@ -249,6 +257,12 @@ impl<S: WatchSource<O, M>, O, M> Query<S, O, (), M> {
         self.watch().on_start(f)
     }
 
+    /// Borrows each selected row without consuming it, so downstream materializers (`.all()`,
+    /// `.one()`, `.to_vec()`) can still collect the output rows.
+    pub fn on_tap<'a>(self, f: impl FnMut(&S::Item) + Send + 'a) -> Watched<'a, S, O, M> {
+        self.watch().on_tap(f)
+    }
+
     pub fn on_each<'a>(self, f: impl FnMut(S::Item) + Send + 'a) -> Watched<'a, S, O, M> {
         self.watch().on_each(f)
     }
@@ -258,9 +272,59 @@ impl<S: WatchSource<O, M>, O, M> Query<S, O, (), M> {
     }
 }
 
+/// Starts a watched execution directly on any [`WatchSource`] without an intermediate stage.
+pub trait WatchExt<E: crate::entity::Queryable>:
+    WatchSource<E, crate::ir::WholeRow, Entity = E>
+{
+    fn watch<'a>(self) -> Watched<'a, Self, E, crate::ir::WholeRow> {
+        Query::start(self, Plan::new()).watch()
+    }
+
+    fn on_start<'a>(
+        self,
+        f: impl FnOnce(RunFacts) + Send + 'a,
+    ) -> Watched<'a, Self, E, crate::ir::WholeRow> {
+        Query::start(self, Plan::new()).on_start(f)
+    }
+
+    fn on_tap<'a>(
+        self,
+        f: impl FnMut(&Self::Item) + Send + 'a,
+    ) -> Watched<'a, Self, E, crate::ir::WholeRow> {
+        Query::start(self, Plan::new()).on_tap(f)
+    }
+
+    fn on_each<'a>(
+        self,
+        f: impl FnMut(Self::Item) + Send + 'a,
+    ) -> Watched<'a, Self, E, crate::ir::WholeRow> {
+        Query::start(self, Plan::new()).on_each(f)
+    }
+
+    fn on_percent<'a>(
+        self,
+        f: impl FnMut(u8) + Send + 'a,
+    ) -> Watched<'a, Self, E, crate::ir::WholeRow> {
+        Query::start(self, Plan::new()).on_percent(f)
+    }
+}
+
+impl<E: crate::entity::Queryable, S: WatchSource<E, crate::ir::WholeRow, Entity = E>> WatchExt<E>
+    for S
+{
+}
+
+const MAX_PREALLOC_CAPACITY: u64 = 65_536;
+
 impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
     pub fn on_start(mut self, f: impl FnOnce(RunFacts) + Send + 'a) -> Self {
-        self.callbacks.start = Some(Box::new(f));
+        self.callbacks.starts.push(Box::new(f));
+        self
+    }
+
+    /// Borrows each selected row without consuming it. Multiple `on_tap` observers run in order.
+    pub fn on_tap(mut self, f: impl FnMut(&S::Item) + Send + 'a) -> Self {
+        self.callbacks.taps.push(Box::new(f));
         self
     }
 
@@ -270,7 +334,7 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
     }
 
     pub fn on_percent(mut self, f: impl FnMut(u8) + Send + 'a) -> Self {
-        self.callbacks.percent = Some(Box::new(f));
+        self.callbacks.percents.push(Box::new(f));
         self
     }
 
@@ -283,6 +347,183 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
     {
         let (source, plan) = self.query.into_parts();
         source.run_watch(plan, self.callbacks)
+    }
+
+    /// Materializes all selected rows into a `Vec` while firing any attached `on_start`,
+    /// `on_tap`, and `on_percent` observers, pre-allocating capacity when `output_total` is known.
+    pub fn all(self) -> WatchedAll<'a, S, O, M> {
+        WatchedAll { watched: self }
+    }
+
+    /// Materializes at most one selected row (`Option<S::Item>`) while firing attached observers.
+    pub fn one(mut self) -> WatchedOne<'a, S, O, M> {
+        self.query
+            .plan
+            .logical
+            .data_mut()
+            .stages
+            .push(crate::ir::LogicalStage::Take(1));
+        WatchedOne { watched: self }
+    }
+
+    /// Synchronous vector materialization for in-memory watched queries.
+    pub fn try_to_vec(mut self) -> Result<Vec<S::Item>, S::Error>
+    where
+        S: 'a,
+        S::Item: Send + 'a,
+        O: 'a,
+        M: 'a,
+        S::Run<'a>: Into<Result<Progress, S::Error>>,
+    {
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::<S::Item>::new()));
+        let out_start = std::sync::Arc::clone(&out);
+        let out_each = std::sync::Arc::clone(&out);
+        self.callbacks.starts.insert(
+            0,
+            Box::new(move |facts| {
+                if let Some(total) = facts.output_total {
+                    out_start
+                        .lock()
+                        .unwrap()
+                        .reserve(total.min(MAX_PREALLOC_CAPACITY) as usize);
+                }
+            }),
+        );
+        self.callbacks.each = Some(Box::new(move |item| {
+            out_each.lock().unwrap().push(item);
+        }));
+        let _: Progress = self.run().into()?;
+        let mutex = std::sync::Arc::try_unwrap(out)
+            .ok()
+            .expect("watch run released its callbacks");
+        Ok(mutex.into_inner().unwrap())
+    }
+
+    /// Synchronous vector materialization for in-memory watched queries, panicking on evaluation error.
+    pub fn to_vec(self) -> Vec<S::Item>
+    where
+        S: 'a,
+        S::Item: Send + 'a,
+        S::Error: std::fmt::Debug,
+        O: 'a,
+        M: 'a,
+        S::Run<'a>: Into<Result<Progress, S::Error>>,
+    {
+        self.try_to_vec().expect("in-memory watched query succeeded")
+    }
+}
+
+/// Materializes a [`Watched`] query into `Vec<S::Item>` on `.await`.
+pub struct WatchedAll<'a, S: WatchSource<O, M>, O, M> {
+    watched: Watched<'a, S, O, M>,
+}
+
+/// Materializes a [`Watched`] query into `Option<S::Item>` on `.await`.
+pub struct WatchedOne<'a, S: WatchSource<O, M>, O, M> {
+    watched: Watched<'a, S, O, M>,
+}
+
+/// Future returned when awaiting [`WatchedAll`].
+pub struct WatchedAllFuture<R, Item> {
+    run: R,
+    out: Option<std::sync::Arc<std::sync::Mutex<Vec<Item>>>>,
+}
+
+impl<R, Item, E> Future for WatchedAllFuture<R, Item>
+where
+    R: Future<Output = Result<Progress, E>>,
+{
+    type Output = Result<Vec<Item>, E>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = unsafe { self.get_unchecked_mut() };
+        match unsafe { std::pin::Pin::new_unchecked(&mut this.run) }.poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(err)) => {
+                this.out = None;
+                std::task::Poll::Ready(Err(err))
+            }
+            std::task::Poll::Ready(Ok(_)) => {
+                let out = this
+                    .out
+                    .take()
+                    .expect("WatchedAllFuture polled after completion");
+                let mutex = std::sync::Arc::try_unwrap(out)
+                    .ok()
+                    .expect("watch run released its callbacks");
+                std::task::Poll::Ready(Ok(mutex.into_inner().unwrap()))
+            }
+        }
+    }
+}
+
+/// Future returned when awaiting [`WatchedOne`].
+pub struct WatchedOneFuture<R, Item>(WatchedAllFuture<R, Item>);
+
+impl<R, Item, E> Future for WatchedOneFuture<R, Item>
+where
+    R: Future<Output = Result<Progress, E>>,
+{
+    type Output = Result<Option<Item>, E>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
+        inner.poll(cx).map(|res| res.map(|v| v.into_iter().next()))
+    }
+}
+
+impl<'a, S, O: 'a, M: 'a> IntoFuture for WatchedAll<'a, S, O, M>
+where
+    S: WatchSource<O, M> + 'a,
+    S::Item: Send + 'a,
+    S::Run<'a>: Future<Output = Result<Progress, S::Error>>,
+{
+    type Output = Result<Vec<S::Item>, S::Error>;
+    type IntoFuture = WatchedAllFuture<S::Run<'a>, S::Item>;
+
+    fn into_future(mut self) -> Self::IntoFuture {
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::<S::Item>::new()));
+        let out_start = std::sync::Arc::clone(&out);
+        let out_each = std::sync::Arc::clone(&out);
+        self.watched.callbacks.starts.insert(
+            0,
+            Box::new(move |facts| {
+                if let Some(total) = facts.output_total {
+                    out_start
+                        .lock()
+                        .unwrap()
+                        .reserve(total.min(MAX_PREALLOC_CAPACITY) as usize);
+                }
+            }),
+        );
+        self.watched.callbacks.each = Some(Box::new(move |item| {
+            out_each.lock().unwrap().push(item);
+        }));
+        let run = self.watched.run();
+        WatchedAllFuture {
+            run,
+            out: Some(out),
+        }
+    }
+}
+
+impl<'a, S, O: 'a, M: 'a> IntoFuture for WatchedOne<'a, S, O, M>
+where
+    S: WatchSource<O, M> + 'a,
+    S::Item: Send + 'a,
+    S::Run<'a>: Future<Output = Result<Progress, S::Error>>,
+{
+    type Output = Result<Option<S::Item>, S::Error>;
+    type IntoFuture = WatchedOneFuture<S::Run<'a>, S::Item>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        WatchedOneFuture(self.watched.all().into_future())
     }
 }
 

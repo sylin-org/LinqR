@@ -283,44 +283,89 @@ impl<T: MongoEntity> MongoCollection<T> {
         let [ty] = art.outputs.as_slice() else {
             return Err(engine("expected one sum output"));
         };
-        read_sum(&self.coll, art.bind(params)?, ty.kind, false)
+        read_sum(&self.coll, art.bind(params)?, ty.kind, self.simple_collation)
     }
 
     /// Executes one aggregation producing a count and checked sum.
     pub fn exec_summary(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<(u64, Scalar), StorageError> {
-        let [count_ty, sum_ty] = art.outputs.as_slice() else {
-            return Err(engine("expected two summary outputs"));
-        };
-        if *count_ty != ValueType::of(ValueKind::U64, false) {
-            return Err(engine("expected an unsigned summary count"));
-        }
-        let result = read_measure(&self.coll, art.bind(params)?, false)?;
-        let count = match result.as_ref().map(|row| row.get("count")) {
-            None => 0,
-            Some(Some(Bson::Int64(n))) => u64::try_from(*n).map_err(engine)?,
-            _ => return Err(engine("unexpected summary count")),
-        };
-        Ok((count, decode_sum(result.as_ref(), sum_ty.kind)?))
+        decode_summary(art, read_measure(&self.coll, art.bind(params)?, self.simple_collation)?.as_ref())
     }
+}
+
+pub(super) async fn async_sum(
+    coll: &mongodb::Collection<Document>,
+    art: &MongoArtifact,
+    params: &[Scalar],
+    use_simple_collation: bool,
+) -> Result<Scalar, StorageError> {
+    let [ty] = art.outputs.as_slice() else {
+        return Err(engine("expected one sum output"));
+    };
+    let mut aggregate = coll.aggregate(art.bind(params)?);
+    if use_simple_collation {
+        aggregate = aggregate.collation(simple_collation());
+    }
+    let mut cursor = aggregate.await.map_err(sum_error)?;
+    if cursor.advance().await.map_err(sum_error)? {
+        let result = cursor.deserialize_current().map_err(sum_error)?;
+        decode_sum(Some(&result), ty.kind)
+    } else {
+        decode_sum(None, ty.kind)
+    }
+}
+
+pub(super) async fn async_summary(
+    coll: &mongodb::Collection<Document>,
+    art: &MongoArtifact,
+    params: &[Scalar],
+    use_simple_collation: bool,
+) -> Result<(u64, Scalar), StorageError> {
+    let mut aggregate = coll.aggregate(art.bind(params)?);
+    if use_simple_collation {
+        aggregate = aggregate.collation(simple_collation());
+    }
+    let mut cursor = aggregate.await.map_err(sum_error)?;
+    if cursor.advance().await.map_err(sum_error)? {
+        let result = cursor.deserialize_current().map_err(sum_error)?;
+        decode_summary(art, Some(&result))
+    } else {
+        decode_summary(art, None)
+    }
+}
+
+fn decode_summary(art: &MongoArtifact, result: Option<&Document>) -> Result<(u64, Scalar), StorageError> {
+    let [count_ty, sum_ty] = art.outputs.as_slice() else {
+        return Err(engine("expected two summary outputs"));
+    };
+    if *count_ty != ValueType::of(ValueKind::U64, false) {
+        return Err(engine("expected an unsigned summary count"));
+    }
+    let count = match result.map(|row| row.get("count")) {
+        None => 0,
+        Some(Some(Bson::Int64(n))) => u64::try_from(*n).map_err(engine)?,
+        _ => return Err(engine("unexpected summary count")),
+    };
+    Ok((count, decode_sum(result, sum_ty.kind)?))
+
 }
 
 pub(super) fn read_sum(
     coll: &mongodb::sync::Collection<Document>,
     pipeline: Vec<Document>,
     kind: ValueKind,
-    joined: bool,
+    use_simple_collation: bool,
 ) -> Result<Scalar, StorageError> {
-    decode_sum(read_measure(coll, pipeline, joined)?.as_ref(), kind)
+    decode_sum(read_measure(coll, pipeline, use_simple_collation)?.as_ref(), kind)
 }
 
 fn read_measure(
     coll: &mongodb::sync::Collection<Document>,
     pipeline: Vec<Document>,
-    joined: bool,
+    use_simple_collation: bool,
 ) -> Result<Option<Document>, StorageError> {
     off_runtime(|| {
         let mut aggregate = coll.aggregate(pipeline);
-        if joined {
+        if use_simple_collation {
             aggregate = aggregate.collation(simple_collation());
         }
         aggregate

@@ -139,7 +139,7 @@ fn enum_order_is_rust_declaration_order_on_every_engine() {
     assert_eq!(sql_of(&by_closure), sql_of(&by_q));
     assert!(
         sql_of(&by_closure).contains(
-            "CASE _q0.meta_severity WHEN 'Low' THEN 0 WHEN 'Medium' THEN 1 WHEN 'High' THEN 2 WHEN 'Critical' THEN 3 END ASC"
+            "CASE _q0.meta_severity COLLATE BINARY WHEN 'Low' THEN 0 WHEN 'Medium' THEN 1 WHEN 'High' THEN 2 WHEN 'Critical' THEN 3 END ASC"
         ),
         "{}",
         sql_of(&by_closure)
@@ -489,7 +489,7 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
     assert_eq!(
         s1.sql,
         "SELECT id, title, open, score, meta_updated_at, meta_severity, meta_owner FROM incidents AS _q0 \
-         WHERE ((_q0.score >= ?1)) AND ((_q0.meta_severity = ?2)) ORDER BY _q0.id ASC NULLS FIRST LIMIT -1 OFFSET 1"
+         WHERE ((_q0.score >= ?1)) AND ((_q0.meta_severity COLLATE BINARY = ?2)) ORDER BY _q0.id ASC NULLS FIRST LIMIT -1 OFFSET 1"
     );
 
     // Different bound values through the one cached artifact give different rows.

@@ -44,7 +44,7 @@ error[E0277]: the trait bound `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixtur
    |
    = help: the trait `From<Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>>` is not implemented for `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>`
    = help: the following other types implement trait `From<T>`:
-             `Vec<&T>` implements `From<Query<S, T, Vec<&T>>>`
+             `Vec<&T>` implements `From<Query<S, T, Vec<&T>, M>>`
              `Vec<(K, Vec<I>)>` implements `From<Grouped<S, K>>`
              `Vec<O>` implements `From<Aggregated<S, Sh>>`
              `Vec<Out>` implements `From<Query<S, Out, Vec<Out>, M>>`

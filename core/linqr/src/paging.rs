@@ -212,3 +212,21 @@ impl<S: PagingSource<O, M>, O, M> Query<S, O, (), M> {
         source.open_pager(plan)
     }
 }
+
+/// Opens a pager directly on any [`PagingSource`] without an intermediate stage.
+pub trait PagingExt<E: crate::entity::Queryable>:
+    PagingSource<E, crate::ir::WholeRow, Entity = E>
+{
+    fn paging<'a>(self) -> Self::Pager<'a>
+    where
+        Self: 'a,
+        E: 'a,
+    {
+        self.open_pager(Plan::new())
+    }
+}
+
+impl<E: crate::entity::Queryable, S: PagingSource<E, crate::ir::WholeRow, Entity = E>> PagingExt<E>
+    for S
+{
+}

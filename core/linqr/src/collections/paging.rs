@@ -1,6 +1,6 @@
 use super::{prepared, project_item, watch, MemSource};
 use crate::entity::FromRow;
-use crate::ir::{EvalError, LogicalPlan, Plan, Projected, WholeRow};
+use crate::ir::{EvalError, LogicalPlan, Plan, Projected, WholeRowMode};
 use crate::paging::{Pager, PagingSource};
 use std::collections::VecDeque;
 
@@ -54,16 +54,18 @@ where
     Pager::new(facts, Box::new(reader))
 }
 
-impl<S: MemSource> PagingSource<S::Entity, WholeRow> for S {
+impl<S: MemSource, M: WholeRowMode> PagingSource<S::Entity, M> for S {
     type Pager<'a>
         = Pager<Rows<'a, S::Item>>
     where
-        Self: 'a;
+        Self: 'a,
+        M: 'a;
 
-    fn open_pager<'a>(self, plan: Plan<S::Entity>) -> Self::Pager<'a>
+    fn open_pager<'a>(self, plan: Plan<S::Entity, S::Entity, M>) -> Self::Pager<'a>
     where
         Self: 'a,
         S::Entity: 'a,
+        M: 'a,
     {
         pager(self, plan.logical, |item, _| Ok(item))
     }

@@ -8,8 +8,8 @@ help: the trait `IntoFilter<linqr_fixture::Product>` is not implemented for `Val
       but it is implemented for `Val<bool>`
  --> src/query.rs
   |
-  | impl<T: Queryable> IntoFilter<T> for Val<bool> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  | impl<T: ConcolicEntity> IntoFilter<T> for Val<bool> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   = help: for that trait implementation, expected `bool`, found `i64`
 note: required by a bound in `query::<impl Plan<T, Out, M>>::query`
  --> src/query.rs

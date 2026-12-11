@@ -21,19 +21,27 @@ pub enum EvalError {
     UnsupportedJoin(&'static str),
     /// A float that is NaN or infinite was read. Neither is a value of a float column.
     NonFiniteFloat,
+    /// A value could not be represented in its scalar domain (such as a sub-microsecond instant).
+    InvalidValue(EncodeError),
 }
 
 impl fmt::Display for EvalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            EvalError::DivisionByZero => "division by zero",
-            EvalError::ArithmeticOverflow => "integer arithmetic overflowed",
-            EvalError::UnsupportedJoin(reason) => reason,
-            EvalError::NonFiniteFloat => "a float that is NaN or infinite is not a value",
-        })
+        match self {
+            EvalError::DivisionByZero => f.write_str("division by zero"),
+            EvalError::ArithmeticOverflow => f.write_str("integer arithmetic overflowed"),
+            EvalError::UnsupportedJoin(reason) => f.write_str(reason),
+            EvalError::NonFiniteFloat => f.write_str("a float that is NaN or infinite is not a value"),
+            EvalError::InvalidValue(err) => fmt::Display::fmt(err, f),
+        }
     }
 }
 impl std::error::Error for EvalError {}
+impl From<EncodeError> for EvalError {
+    fn from(e: EncodeError) -> Self {
+        Self::InvalidValue(e)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExprId(pub u16);
@@ -65,6 +73,7 @@ pub enum ScalarKind {
     Timestamp,
     Date,
     Uuid,
+    Invalid,
 }
 
 /// A float as the engine compares it: by numeric value, with `-0.0` equal to `0.0`. NaN and the
@@ -121,6 +130,8 @@ pub enum Scalar {
     Date(i32),
     /// A UUID, as the big-endian value of its 16 bytes.
     Uuid(u128),
+    /// Deferred encoding refusal captured from a value outside the column's domain.
+    Invalid(EncodeError),
 }
 
 impl Scalar {
@@ -138,6 +149,7 @@ impl Scalar {
             Scalar::Timestamp(_) => ScalarKind::Timestamp,
             Scalar::Date(_) => ScalarKind::Date,
             Scalar::Uuid(_) => ScalarKind::Uuid,
+            Scalar::Invalid(_) => ScalarKind::Invalid,
         }
     }
 
@@ -151,12 +163,69 @@ impl Scalar {
         }
     }
 
+    /// Returns the encoding error if this scalar (or any member of a list) failed domain encoding.
+    #[inline]
+    pub fn invalid_reason(&self) -> Option<&EncodeError> {
+        match self {
+            Scalar::Invalid(e) => Some(e),
+            Scalar::List(items) => items.iter().find_map(Scalar::invalid_reason),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn validate(&self) -> Result<(), EvalError> {
+        if let Some(err) = self.invalid_reason() {
+            return Err(EvalError::InvalidValue(err.clone()));
+        }
+        if self.non_finite() {
+            return Err(EvalError::NonFiniteFloat);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn checked(self) -> Result<Scalar, EvalError> {
+        self.validate()?;
+        Ok(self)
+    }
+
     #[inline]
     pub(crate) fn finite(self) -> Result<Scalar, EvalError> {
-        if self.non_finite() {
-            Err(EvalError::NonFiniteFloat)
-        } else {
-            Ok(self)
+        self.checked()
+    }
+
+    /// Human-readable representation of a scalar value (for policy clause diagnostics).
+    pub fn display_human(&self) -> String {
+        match self {
+            Scalar::Null => "null".into(),
+            Scalar::Bool(b) => b.to_string(),
+            Scalar::I64(n) => n.to_string(),
+            Scalar::U64(n) => n.to_string(),
+            Scalar::F64(r) => r.0.to_string(),
+            Scalar::Str(s) => format!("{s:?}"),
+            Scalar::Sym(v) => v.name().to_owned(),
+            Scalar::Bytes(b) => {
+                let mut hex = String::with_capacity(2 + b.len() * 2);
+                hex.push_str("0x");
+                for byte in b {
+                    use std::fmt::Write;
+                    let _ = write!(hex, "{byte:02x}");
+                }
+                hex
+            }
+            Scalar::Timestamp(us) => crate::value::Timestamp::from_micros(*us).to_string(),
+            Scalar::Date(days) => crate::value::Date::from_days(*days).to_string(),
+            Scalar::Uuid(u) => crate::value::Uuid::from_u128(*u).to_string(),
+            Scalar::List(items) => format!(
+                "[{}]",
+                items
+                    .iter()
+                    .map(Scalar::display_human)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Scalar::Invalid(err) => format!("<invalid: {err}>"),
         }
     }
 }
@@ -359,6 +428,7 @@ impl PlanArena {
                 ScalarKind::Uuid => ValueType::of(ValueKind::Uuid, false),
                 ScalarKind::Sym(variants) => ValueType::of(ValueKind::Enum(EnumMeta { variants }), false),
                 ScalarKind::List => ValueType::of(ValueKind::List, false),
+                ScalarKind::Invalid => ValueType::of(ValueKind::Null, false),
             },
             ExprNode::Arith(_, l, r) => merge(self.ty(*l), self.ty(*r)),
             ExprNode::Coalesce(l, r) => {
@@ -434,37 +504,40 @@ impl PlanArena {
 
     pub fn field_mask(&self, root: ExprId) -> u64 {
         let mut m = 0u64;
-        self.collect_mask(root, &mut m);
+        self.visit_fields(root, &mut |fid| {
+            if fid.0 < 64 { m |= 1u64 << fid.0; }
+        });
         m
     }
 
-    fn collect_mask(&self, id: ExprId, mask: &mut u64) {
+    /// Visits the field references in an expression, including membership keys.
+    pub fn visit_fields(&self, id: ExprId, visit: &mut impl FnMut(FieldId)) {
         match self.node(id) {
-            ExprNode::Field(fid) | ExprNode::InSet(fid, _) => *mask |= 1u64 << fid.0,
+            ExprNode::Field(fid) | ExprNode::InSet(fid, _) => visit(*fid),
             ExprNode::Not(x)
             | ExprNode::IsNull(x)
             | ExprNode::IsNotNull(x)
             | ExprNode::Trim(x)
             | ExprNode::ByteLen(x)
             | ExprNode::CharCount(x)
-            | ExprNode::StartsWith(x, _) => self.collect_mask(*x, mask),
+            | ExprNode::StartsWith(x, _) => self.visit_fields(*x, visit),
             ExprNode::And(v) | ExprNode::Or(v) => {
-                for &c in v { self.collect_mask(c, mask); }
+                for &c in v { self.visit_fields(c, visit); }
             }
             ExprNode::Cmp(_, l, r)
             | ExprNode::Arith(_, l, r)
             | ExprNode::EqNullable(l, r)
             | ExprNode::NeNullable(l, r)
             | ExprNode::Coalesce(l, r) => {
-                self.collect_mask(*l, mask);
-                self.collect_mask(*r, mask);
+                self.visit_fields(*l, visit);
+                self.visit_fields(*r, visit);
             }
             ExprNode::CaseWhen { arms, else_expr } => {
                 for &(c, v) in arms {
-                    self.collect_mask(c, mask);
-                    self.collect_mask(v, mask);
+                    self.visit_fields(c, visit);
+                    self.visit_fields(v, visit);
                 }
-                self.collect_mask(*else_expr, mask);
+                self.visit_fields(*else_expr, visit);
             }
             ExprNode::ConstBool(_) | ExprNode::Param(_) => {}
         }
@@ -472,6 +545,41 @@ impl PlanArena {
 
     pub fn is_fallible(&self, id: ExprId) -> bool {
         expression_is_fallible(&self.nodes, id)
+    }
+
+    /// True if evaluating `id` could ever return `Err(EvalError)` (checked arithmetic, a
+    /// potentially non-finite float column/parameter, or an invalid domain parameter).
+    pub fn can_error(&self, id: ExprId) -> bool {
+        if self.params.iter().any(|p| p.validate().is_err()) {
+            return true;
+        }
+        fn walk(nodes: &[TypedNode], id: ExprId) -> bool {
+            let n = &nodes[id.0 as usize];
+            if n.ty.kind == ValueKind::F64 {
+                return true;
+            }
+            match &n.op {
+                ExprNode::Arith(..) => true,
+                ExprNode::Not(x)
+                | ExprNode::IsNull(x)
+                | ExprNode::IsNotNull(x)
+                | ExprNode::Trim(x)
+                | ExprNode::ByteLen(x)
+                | ExprNode::CharCount(x)
+                | ExprNode::StartsWith(x, _) => walk(nodes, *x),
+                ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| walk(nodes, c)),
+                ExprNode::Cmp(_, l, r)
+                | ExprNode::EqNullable(l, r)
+                | ExprNode::NeNullable(l, r)
+                | ExprNode::Coalesce(l, r) => walk(nodes, *l) || walk(nodes, *r),
+                ExprNode::CaseWhen { arms, else_expr } => {
+                    arms.iter().any(|&(c, v)| walk(nodes, c) || walk(nodes, v))
+                        || walk(nodes, *else_expr)
+                }
+                ExprNode::ConstBool(_) | ExprNode::Field(_) | ExprNode::Param(_) | ExprNode::InSet(..) => false,
+            }
+        }
+        walk(&self.nodes, id)
     }
 
     pub fn primary_field(&self, id: ExprId) -> u16 {
@@ -625,7 +733,20 @@ impl PlanArena {
             ExprNode::IsNotNull(x) => self.intern(ExprNode::IsNull(x)),
             ExprNode::EqNullable(l, r) => self.intern(ExprNode::NeNullable(l, r)),
             ExprNode::NeNullable(l, r) => self.intern(ExprNode::EqNullable(l, r)),
+            ExprNode::And(items) | ExprNode::Or(items) => {
+                let was_and = matches!(self.node(id), ExprNode::And(_));
+                let negated: Vec<_> = items.into_iter().map(|item| self.mk_negated(item)).collect();
+                negated
+                    .into_iter()
+                    .reduce(|a, b| if was_and { self.mk_or(a, b) } else { self.mk_and(a, b) })
+                    .unwrap_or_else(|| self.intern(ExprNode::ConstBool(!was_and)))
+            }
             ExprNode::Cmp(op, l, r) => {
+                // Infallible null tests may run before the complementary comparison.
+                // For checked operands, preserve one evaluation in the original order.
+                if self.is_fallible(id) {
+                    return self.intern(ExprNode::Not(id));
+                }
                 let comp = match op {
                     CmpOp::Eq => CmpOp::Ne,
                     CmpOp::Ne => CmpOp::Eq,
@@ -634,7 +755,19 @@ impl PlanArena {
                     CmpOp::Gt => CmpOp::Le,
                     CmpOp::Le => CmpOp::Gt,
                 };
-                self.intern(ExprNode::Cmp(comp, l, r))
+                let mut result = self.intern(ExprNode::Cmp(comp, l, r));
+                for operand in [r, l] {
+                    if self.ty(operand).nullable {
+                        let missing = self.intern(ExprNode::IsNull(operand));
+                        result = self.mk_or(missing, result);
+                    }
+                }
+                result
+            }
+            ExprNode::StartsWith(value, _) if self.ty(value).nullable && !self.is_fallible(id) => {
+                let absent = self.intern(ExprNode::IsNull(value));
+                let negated = self.intern(ExprNode::Not(id));
+                self.mk_or(absent, negated)
             }
             _ => self.intern(ExprNode::Not(id)),
         }
@@ -793,12 +926,23 @@ pub enum OrderState {
     TotalOrder,
 }
 
+/// Statically guaranteed filter-only mode: no sort, window, or projection stages exist.
+#[derive(Clone, Copy, Debug)]
+pub struct Predicate;
 /// Identity queries can yield references into their source.
 #[derive(Clone, Copy, Debug)]
 pub struct WholeRow;
 /// A projection computes its own result values.
 #[derive(Clone, Copy, Debug)]
 pub struct Projected;
+
+/// Modes whose output is the un-projected entity `T` (borrowing `&'a T` from slice sources).
+pub trait WholeRowMode {}
+impl WholeRowMode for Predicate {}
+impl WholeRowMode for WholeRow {}
+
+/// A statically guaranteed filter-only plan over `T`.
+pub type Filter<T> = Plan<T, T, Predicate>;
 
 /// A reusable specification, including the type and ownership of its output.
 pub struct Plan<T: Queryable, Out = T, Mode = WholeRow> {
@@ -829,6 +973,23 @@ impl<T: Queryable> Plan<T> {
         Self::from_logical(LogicalPlan { snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
     }
 }
+impl<T: Queryable> Default for Filter<T> {
+    fn default() -> Self { Self::empty() }
+}
+impl<T: Queryable> Filter<T> {
+    pub fn empty() -> Self {
+        Self::from_logical(LogicalPlan { snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
+    }
+    /// Widens this pure predicate into a general stage-capable `Plan<T>`.
+    pub fn into_plan(self) -> Plan<T> {
+        Plan::from_logical(self.logical)
+    }
+}
+impl<T: Queryable> From<Filter<T>> for Plan<T> {
+    fn from(filter: Filter<T>) -> Self {
+        filter.into_plan()
+    }
+}
 /// Read-only query instructions passed to evaluators and compilers.
 /// Clones share an immutable snapshot. Extending a shared query creates a new snapshot.
 pub struct LogicalPlan<T: Queryable> {
@@ -851,6 +1012,7 @@ pub(crate) struct PlanData<T: Queryable> {
     // A trailing disjunction may only extend a filter written since the last select.
     pub(crate) projection_start: usize,
     mask: u64,
+    mask_hi: Vec<u64>,
     // Provider-only plans and one-shot predicates never allocate collection execution state.
     local: OnceLock<Box<crate::collections::prepared::Recipe<T>>>,
 }
@@ -878,6 +1040,7 @@ impl<T: Queryable> Clone for PlanData<T> {
             projections: self.projections.clone(),
             projection_start: self.projection_start,
             mask: self.mask,
+            mask_hi: self.mask_hi.clone(),
             local: OnceLock::new(),
         }
     }
@@ -918,7 +1081,19 @@ impl<T: Queryable> LogicalPlan<T> {
     }
 
     pub fn mentions(&self, fid: FieldId) -> bool {
-        (self.data().mask & (1u64 << fid.0)) != 0
+        let index = usize::from(fid.0);
+        let data = self.data();
+        let word = match index / 64 {
+            0 => data.mask,
+            n => data.mask_hi.get(n - 1).copied().unwrap_or_default(),
+        };
+        word & (1u64 << (index % 64)) != 0
+    }
+
+    /// Whether this plan can be composed as a single whole-row predicate.
+    pub fn is_filter_only(&self) -> bool {
+        self.projections().is_empty()
+            && self.stages().iter().all(|stage| matches!(stage, LogicalStage::Filter(_)))
     }
 
     pub(crate) fn from_known_filter(filter: KnownFilter) -> Self {
@@ -1019,7 +1194,7 @@ impl<T: Queryable> LogicalPlan<T> {
 impl<T: Queryable> PlanData<T> {
     fn new() -> Self {
         Self { arena: PlanArena::for_schema(T::schema()), stages: Vec::new(), projections: Vec::new(),
-            projection_start: 0, mask: 0, local: OnceLock::new() }
+            projection_start: 0, mask: 0, mask_hi: Vec::new(), local: OnceLock::new() }
     }
 
     fn from_filter(filter: Option<KnownFilter>) -> Self {
@@ -1027,26 +1202,39 @@ impl<T: Queryable> PlanData<T> {
         if let Some(filter) = filter {
             let id = filter.lower(&mut data.arena);
             data.stages.push(LogicalStage::Filter(id));
-            data.mask = data.arena.field_mask(id);
+            data.refresh_mask();
         }
         data
     }
 
     pub(crate) fn refresh_mask(&mut self) {
-        let mut m = 0u64;
-        for st in &self.stages {
-            match st {
-                LogicalStage::Filter(e) => m |= self.arena.field_mask(*e),
+        self.mask = 0;
+        self.mask_hi.clear();
+        let mut visit = |fid: FieldId| {
+            let index = usize::from(fid.0);
+            let bit = 1u64 << (index % 64);
+            if index < 64 {
+                self.mask |= bit;
+            } else {
+                let word = index / 64;
+                if self.mask_hi.len() < word {
+                    self.mask_hi.resize(word, 0);
+                }
+                self.mask_hi[word - 1] |= bit;
+            }
+        };
+        for stage in &self.stages {
+            match stage {
+                LogicalStage::Filter(expr) => self.arena.visit_fields(*expr, &mut visit),
                 LogicalStage::Sort(keys) => {
-                    for k in keys { m |= self.arena.field_mask(k.expr); }
+                    for key in keys { self.arena.visit_fields(key.expr, &mut visit); }
                 }
                 LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
             }
         }
-        for &p in &self.projections {
-            m |= self.arena.field_mask(p);
+        for &expr in &self.projections {
+            self.arena.visit_fields(expr, &mut visit);
         }
-        self.mask = m;
     }
 
 }
@@ -1062,8 +1250,8 @@ pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprI
 pub(crate) fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &(impl Fn(FieldId) -> Scalar + ?Sized)) -> Result<Scalar, EvalError> {
     Ok(match &nodes[id.0 as usize].op {
         ExprNode::ConstBool(b) => Scalar::Bool(*b),
-        ExprNode::Field(fid) => row(*fid).finite()?,
-        ExprNode::Param(pid) => params[pid.0 as usize].clone().finite()?,
+        ExprNode::Field(fid) => row(*fid).checked()?,
+        ExprNode::Param(pid) => params[pid.0 as usize].clone().checked()?,
         ExprNode::Not(x) => match eval_fields(nodes, params, *x, row)? {
             Scalar::Bool(b) => Scalar::Bool(!b),
             _ => unreachable!(),
@@ -1137,13 +1325,18 @@ pub(crate) fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, ro
             Scalar::Null => Scalar::Null,
             _ => unreachable!(),
         },
-        ExprNode::StartsWith(t, pid) => match (eval_fields(nodes, params, *t, row)?, &params[pid.0 as usize]) {
-            (Scalar::Str(s), Scalar::Str(prefix)) => Scalar::Bool(s.starts_with(prefix)),
-            _ => Scalar::Bool(false),
-        },
+        ExprNode::StartsWith(t, pid) => {
+            params[pid.0 as usize].validate()?;
+            match (eval_fields(nodes, params, *t, row)?, &params[pid.0 as usize]) {
+                (Scalar::Str(s), Scalar::Str(prefix)) => Scalar::Bool(s.starts_with(prefix)),
+                _ => Scalar::Bool(false),
+            }
+        }
         ExprNode::InSet(fid, pid) => {
-            let actual = row(*fid);
-            let Scalar::List(items) = &params[pid.0 as usize] else { unreachable!() };
+            let actual = row(*fid).checked()?;
+            let list = &params[pid.0 as usize];
+            list.validate()?;
+            let Scalar::List(items) = list else { unreachable!() };
             Scalar::Bool(items.contains(&actual))
         }
         ExprNode::CaseWhen { arms, else_expr } => {

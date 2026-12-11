@@ -71,6 +71,9 @@ impl<C: ColumnType> QProxy for Val<C> {
     }
     flat_context!();
 }
+impl<C: ColumnType> ConcolicBudgetCheck for C {
+    type Tag = WithinBudget<true>;
+}
 impl<C: ColumnType> Queryable for C {
     type Proxy = Val<C>;
     flat_metadata!("Value", 1);
@@ -117,6 +120,9 @@ macro_rules! tuple_row {
             fn as_rows(items: &[Self]) -> Option<crate::collections::prepared::Rows<'_, Self>> {
                 Some(crate::collections::prepared::Rows::Values(items))
             }
+        }
+        impl<$($t: ColumnType),+> ConcolicBudgetCheck for ($($t,)+) {
+            type Tag = WithinBudget<true>;
         }
         impl<$($t: ColumnType),+> Queryable for ($($t,)+) {
             type Proxy = ($(Val<$t>,)+);

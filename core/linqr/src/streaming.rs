@@ -77,8 +77,12 @@ pub struct StreamingSelection<T: Queryable, Out, M> {
 
 impl<T: Queryable, Out: FromRow, M> StreamingSelection<T, Out, M> {
     pub fn new(plan: Plan<T, Out, M>) -> Option<Self> {
+        Self::from_logical(plan.logical)
+    }
+
+    pub fn from_logical(plan: LogicalPlan<T>) -> Option<Self> {
         Some(Self {
-            stages: StreamingStages::new(plan.logical)?,
+            stages: StreamingStages::new(plan)?,
             values: Vec::new(),
             output: std::marker::PhantomData,
         })
@@ -96,4 +100,21 @@ impl<T: Queryable, Out: FromRow, M> StreamingSelection<T, Out, M> {
             Ok(None)
         }
     }
+}
+
+/// Evaluates `plan`'s projection list (or returns `None` when unprojected) for an accepted row.
+#[doc(hidden)]
+pub fn eval_projected_scalars<T: Queryable>(
+    row: &T,
+    plan: &LogicalPlan<T>,
+) -> Result<Option<Vec<Scalar>>, EvalError> {
+    if plan.projections().is_empty() {
+        return Ok(None);
+    }
+    let arena = plan.arena();
+    let mut values = Vec::with_capacity(plan.projections().len());
+    for &id in plan.projections() {
+        values.push(eval_expr(&arena.nodes, &arena.params, id, row)?);
+    }
+    Ok(Some(values))
 }

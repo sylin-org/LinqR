@@ -1,13 +1,25 @@
-warning: unused import: `linqr_fixture::*`
- --> tests/ui/too_many_native_fields.rs:2:5
-  |
-2 | use linqr_fixture::*;
-  |     ^^^^^^^^^^^^^^^^
-  |
-  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
-
-error[E0080]: evaluation panicked: `Flags` has too many native bool/enum fields: the concolic tracer enumerates every combination and is capped at 64. Mark cold ones #[linqr(val)].
- --> tests/ui/too_many_native_fields.rs:3:10
-  |
-3 | #[derive(Queryable, Clone)]
-  |          ^^^^^^^^^ evaluation of `_` failed here
+error[E0277]: `Flags` has too many native boolean fields for unadorned closure capture (capped at 64 states)
+  --> tests/ui/too_many_native_fields.rs:19:21
+   |
+19 |     let _too_wide = Flags::plan().query(|f| f.a);
+   |                     ^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `ConcolicEntity` is not implemented for `Flags`
+  --> tests/ui/too_many_native_fields.rs:4:1
+   |
+ 4 | struct Flags {
+   | ^^^^^^^^^^^^
+   = note: wrap the closure in `q!(|p| ..)`, annotate the enclosing function with `#[linqr::queries]`, or mark cold flags `#[linqr(val)]`
+help: the trait `IntoFilter<T>` is conditionally implemented for `bool`
+  --> src/query.rs
+   |
+   | impl<T: ConcolicEntity> IntoFilter<T> for bool {
+   | ^^^^^^^^--------------^^^^^^^^^^^^^^^^^^^^^^^^
+   |         |
+   |         unsatisfied requirement introduced here: `Flags: ConcolicEntity`
+   = note: required for `bool` to implement `IntoFilter<Flags>`
+note: required by a bound in `query::<impl Plan<T, Out, M>>::query`
+  --> src/query.rs
+   |
+   |     pub fn query<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(mut self, f: F) -> Self {
+   |                     ^^^^^^^^^^^^^^^ required by this bound in `query::<impl Plan<T, Out, M>>::query`

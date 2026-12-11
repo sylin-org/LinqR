@@ -1,0 +1,224 @@
+use crate::entity::{ColumnDef, Queryable};
+use crate::ir::{ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, ParamId, Plan, Scalar};
+use std::fmt::{self, Write};
+
+/// Controls how plan and expression diagnostics display fields and scalar values.
+pub trait ScalarPresenter {
+    fn field(&self, column: &ColumnDef) -> String {
+        column.path.join(".")
+    }
+    fn scalar(&self, _column: Option<&ColumnDef>, _value: &Scalar) -> String {
+        "[REDACTED]".into()
+    }
+}
+
+fn format_arena_expr(
+    arena: &crate::ir::PlanArena,
+    schema: &crate::entity::Schema,
+    root: ExprId,
+    field: &impl Fn(&ColumnDef) -> String,
+    parameter: &impl Fn(ParamId, Option<&ColumnDef>, &Scalar) -> String,
+) -> String {
+    let column = |id: FieldId| schema.col(id);
+    let mut first = None;
+    let mut multiple = false;
+    arena.visit_fields(root, &mut |id| {
+        multiple |= first.is_some_and(|prior| prior != id);
+        first = first.or(Some(id));
+    });
+    let related = if multiple { None } else { first.map(column) };
+    let mut text = String::new();
+    format_expression(&mut text, arena, root, &|id| field(column(id)), &|id| {
+        parameter(id, related, arena.param(id))
+    });
+    text
+}
+
+impl crate::ir::PlanArena {
+    /// Formats one expression node from this arena against `schema` using `presenter`.
+    pub fn describe_expression(
+        &self,
+        schema: &crate::entity::Schema,
+        id: ExprId,
+        presenter: &impl ScalarPresenter,
+    ) -> String {
+        format_arena_expr(
+            self,
+            schema,
+            id,
+            &|column| presenter.field(column),
+            &|_, column, value| presenter.scalar(column, value),
+        )
+    }
+}
+
+impl<T: Queryable> LogicalPlan<T> {
+    /// Describes the stages in execution order with captured values redacted.
+    pub fn describe(&self) -> String {
+        self.describe_with(
+            |column| column.path.join("."),
+            |id, _, _| format!("p{} [REDACTED]", id.0),
+        )
+    }
+
+    /// Formats the plan using a caller-owned presentation policy.
+    pub fn describe_presented(&self, presenter: &impl ScalarPresenter) -> String {
+        self.describe_with(
+            |column| presenter.field(column),
+            |_, column, value| presenter.scalar(column, value),
+        )
+    }
+
+    /// Describes one expression from this plan using the supplied presenter.
+    pub fn describe_expression(&self, id: ExprId, presenter: &impl ScalarPresenter) -> String {
+        self.arena().describe_expression(self.schema(), id, presenter)
+    }
+
+    fn format_expr(
+        &self,
+        root: ExprId,
+        field: &impl Fn(&ColumnDef) -> String,
+        parameter: &impl Fn(ParamId, Option<&ColumnDef>, &Scalar) -> String,
+    ) -> String {
+        format_arena_expr(self.arena(), self.schema(), root, field, parameter)
+    }
+
+    pub fn describe_with(
+        &self,
+        field: impl Fn(&ColumnDef) -> String,
+        parameter: impl Fn(ParamId, Option<&ColumnDef>, &Scalar) -> String,
+    ) -> String {
+        let mut result = self.schema().entity.to_owned();
+        let expr = |root| self.format_expr(root, &field, &parameter);
+        for stage in self.stages() {
+            match stage {
+                LogicalStage::Filter(id) => {
+                    write!(result, " | filter {}", expr(*id)).unwrap();
+                }
+                LogicalStage::Sort(keys) => {
+                    result.push_str(" | sort ");
+                    for (index, key) in keys.iter().enumerate() {
+                        if index > 0 {
+                            result.push_str(", ");
+                        }
+                        write!(result, "{} {:?}", expr(key.expr), key.dir).unwrap();
+                    }
+                }
+                LogicalStage::Skip(count) => {
+                    write!(result, " | skip {count}").unwrap();
+                }
+                LogicalStage::Take(count) => {
+                    write!(result, " | take {count}").unwrap();
+                }
+            }
+        }
+        if !self.projections().is_empty() {
+            result.push_str(" | select ");
+            for (index, id) in self.projections().iter().enumerate() {
+                if index > 0 {
+                    result.push_str(", ");
+                }
+                result.push_str(&expr(*id));
+            }
+        }
+        result
+    }
+}
+
+fn format_expression(
+    out: &mut String,
+    arena: &crate::ir::PlanArena,
+    id: ExprId,
+    field: &impl Fn(FieldId) -> String,
+    parameter: &impl Fn(ParamId) -> String,
+) {
+    let write_expr = |out: &mut String, id| format_expression(out, arena, id, field, parameter);
+    match arena.node(id) {
+        ExprNode::Field(id) => out.push_str(&field(*id)),
+        ExprNode::Param(id) => out.push_str(&parameter(*id)),
+        ExprNode::ConstBool(value) => write!(out, "{value}").unwrap(),
+        ExprNode::InSet(id, param) => {
+            write!(out, "{} in {}", field(*id), parameter(*param)).unwrap()
+        }
+        ExprNode::StartsWith(id, param) => {
+            out.push_str("starts_with(");
+            write_expr(out, *id);
+            write!(out, ", {})", parameter(*param)).unwrap();
+        }
+        ExprNode::Not(operand)
+        | ExprNode::IsNull(operand)
+        | ExprNode::IsNotNull(operand)
+        | ExprNode::Trim(operand)
+        | ExprNode::ByteLen(operand)
+        | ExprNode::CharCount(operand) => {
+            let name = match arena.node(id) {
+                ExprNode::Not(_) => "not",
+                ExprNode::IsNull(_) => "is_null",
+                ExprNode::IsNotNull(_) => "is_not_null",
+                ExprNode::Trim(_) => "trim",
+                ExprNode::ByteLen(_) => "byte_len",
+                _ => "char_count",
+            };
+            write!(out, "{name}(").unwrap();
+            write_expr(out, *operand);
+            out.push(')');
+        }
+        ExprNode::And(items) | ExprNode::Or(items) => {
+            let separator = if matches!(arena.node(id), ExprNode::And(_)) {
+                " && "
+            } else {
+                " || "
+            };
+            out.push('(');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(separator);
+                }
+                write_expr(out, *item);
+            }
+            out.push(')');
+        }
+        ExprNode::Cmp(_, left, right)
+        | ExprNode::Arith(_, left, right)
+        | ExprNode::EqNullable(left, right)
+        | ExprNode::NeNullable(left, right)
+        | ExprNode::Coalesce(left, right) => {
+            let op = match arena.node(id) {
+                ExprNode::Cmp(op, _, _) => format!("{op:?}"),
+                ExprNode::Arith(op, _, _) => format!("{op:?}"),
+                ExprNode::EqNullable(..) => "=".into(),
+                ExprNode::NeNullable(..) => "!=".into(),
+                _ => "coalesce".into(),
+            };
+            out.push('(');
+            write_expr(out, *left);
+            write!(out, " {op} ").unwrap();
+            write_expr(out, *right);
+            out.push(')');
+        }
+        ExprNode::CaseWhen { arms, else_expr } => {
+            out.push_str("case");
+            for (condition, value) in arms {
+                out.push_str(" when ");
+                write_expr(out, *condition);
+                out.push_str(" then ");
+                write_expr(out, *value);
+            }
+            out.push_str(" else ");
+            write_expr(out, *else_expr);
+            out.push_str(" end");
+        }
+    }
+}
+
+impl<T: Queryable> fmt::Display for LogicalPlan<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
+impl<T: Queryable, O, M> fmt::Display for Plan<T, O, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.logical, f)
+    }
+}

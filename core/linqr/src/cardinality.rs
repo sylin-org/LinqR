@@ -42,4 +42,12 @@ pub trait CardinalitySource: LinqSource {
         plan: LogicalPlan<Self::Entity>,
         question: Cardinality,
     ) -> Self::Decision;
+
+    fn at_least(self, n: usize) -> Self::Decision {
+        self.run_cardinality(crate::ir::Plan::new().logical, Cardinality::AtLeast(n))
+    }
+
+    fn is_unique(self) -> Self::Decision {
+        self.run_cardinality(crate::ir::Plan::new().logical, Cardinality::ExactlyOne)
+    }
 }

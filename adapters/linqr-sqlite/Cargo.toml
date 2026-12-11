@@ -11,7 +11,8 @@ publish.workspace = true
 linqr.workspace = true
 linqr-storage.workspace = true
 linqr-relational.workspace = true
-rusqlite = { workspace = true, features = ["hooks"] }
+rusqlite = { workspace = true, features = ["hooks", "functions"] }
+serde_json.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]

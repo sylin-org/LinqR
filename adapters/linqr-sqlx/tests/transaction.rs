@@ -1,0 +1,198 @@
+use linqr::prelude::*;
+use linqr_rules::{Policy, RuleSeverity};
+use linqr_sqlx::{
+    compile_postgres, compile_postgres_where, compile_sqlite, compile_sqlite_where, push_postgres,
+    push_sqlite, SqlxRefusal,
+};
+use sqlx::{Connection, Postgres, QueryBuilder, SqliteConnection};
+
+#[derive(Queryable)]
+struct Record {
+    id: i64,
+    tenant: i64,
+    name: String,
+    points: Option<i64>,
+}
+
+#[tokio::test]
+async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyhow::Result<()> {
+    let mut connection = SqliteConnection::connect("sqlite::memory:").await?;
+    sqlx::query(
+        "CREATE TABLE records (id INTEGER PRIMARY KEY, tenant INTEGER, name TEXT COLLATE NOCASE, points INTEGER)",
+    )
+    .execute(&mut connection)
+    .await?;
+    let mut transaction = connection.begin().await?;
+    let prefix = "O'Reilly%_? --";
+    for (id, tenant, name, points) in [
+        (1, 99, prefix, Some(0)),
+        (2, 42, prefix, None),
+        (3, 42, "O'REILLY%_? --", Some(20)),
+        (4, 42, "O'Reilly%_? --later", Some(3)),
+    ] {
+        sqlx::query("INSERT INTO records VALUES (?, ?, ?, ?)")
+            .bind(id)
+            .bind(tenant)
+            .bind(name)
+            .bind(points)
+            .execute(&mut *transaction)
+            .await?;
+    }
+
+    let projection_offset = 500_i64;
+    let plan = Record::plan()
+        .query(|row| row.tenant == 42)
+        .order_by(|row| row.id)
+        .take(2)
+        .query(|row| row.name.starts_with(prefix))
+        .select(q!(|row| (row.id, row.id + projection_offset)));
+    let statement = compile_sqlite(&plan)?;
+    assert_eq!(statement.binds().len(), 3);
+    assert_eq!(statement.outputs().len(), 2);
+    assert!(statement.sql().starts_with("SELECT _q1.id, (_q1.id + ?2)"));
+    let mut builder = QueryBuilder::new("");
+    push_sqlite(&mut builder, &statement);
+    assert!(!builder.sql().contains(prefix));
+    let rows = builder
+        .build_query_as::<(i64, i64)>()
+        .fetch_all(&mut *transaction)
+        .await?;
+    assert_eq!(rows, [(2, 502)]);
+
+    let exact = Record::plan()
+        .query(|row| row.name == prefix)
+        .order_by(|row| row.id)
+        .select(|row| row.id);
+    let statement = compile_sqlite(&exact)?;
+    let mut builder = QueryBuilder::new("");
+    push_sqlite(&mut builder, &statement);
+    let rows = builder
+        .build_query_scalar::<i64>()
+        .fetch_all(&mut *transaction)
+        .await?;
+    assert_eq!(rows, [1, 2]);
+
+    let policy = Policy::new().with_rule(
+        "approved-points",
+        RuleSeverity::Must,
+        "A qualifying record has twenty points",
+        Record::plan().query(|row| row.points == Some(20)),
+    )?;
+    let predicate = compile_sqlite_where(&policy.violating_plan())?;
+    assert_eq!(predicate.binds().len(), 1);
+    assert!(predicate.outputs().is_empty());
+    let mut builder = QueryBuilder::new("SELECT id FROM records WHERE tenant = ");
+    builder.push_bind(42).push(" AND (");
+    push_sqlite(&mut builder, &predicate);
+    builder.push(") ORDER BY id");
+    let ids = builder
+        .build_query_scalar::<i64>()
+        .fetch_all(&mut *transaction)
+        .await?;
+    assert_eq!(ids, [2, 4]);
+
+    let membership = Record::plan().query(|row| row.points.is_in([None, Some(20)]));
+    let predicate = compile_sqlite_where(&membership)?;
+    assert_eq!(predicate.binds().len(), 1);
+    let mut builder = QueryBuilder::new("SELECT id FROM records WHERE ");
+    push_sqlite(&mut builder, &predicate);
+    builder.push(" ORDER BY id");
+    let ids = builder
+        .build_query_scalar::<i64>()
+        .fetch_all(&mut *transaction)
+        .await?;
+    assert_eq!(ids, [2, 3]);
+
+    transaction.rollback().await?;
+    let remaining = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM records")
+        .fetch_one(&mut connection)
+        .await?;
+    assert_eq!(remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn headless_policy_predicates_refuse_unchecked_sqlite_arithmetic() {
+    let plan = Record::plan().query(q!(|row| row.id + 1 > 0));
+    assert!(matches!(
+        compile_sqlite_where(&plan)
+            .unwrap_err()
+            .reason::<SqlxRefusal>(),
+        Some(SqlxRefusal::CheckedSqlitePredicate),
+    ));
+}
+
+#[test]
+fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder() -> anyhow::Result<()> {
+    let prefix = "O'Reilly%_? $1 --";
+    let offset = 500_i64;
+    let plan = Record::plan()
+        .query(|row| row.tenant == 42)
+        .order_by(|row| row.id)
+        .take(2)
+        .query(|row| {
+            row.name.starts_with(prefix)
+                && row.name.len() >= 4
+                && row.name.chars().count() >= 4
+                && row.points == None
+        })
+        .select(q!(|row| (row.id, row.id + offset)));
+
+    let statement = compile_postgres(&plan)?;
+    assert_eq!(statement.binds().len(), 5);
+    assert_eq!(statement.outputs().len(), 2);
+    // Outer projection bind (`$2`) precedes inner subquery bind (`$1`) in SQL text:
+    assert!(
+        statement.sql().starts_with("SELECT _q1.id, (_q1.id + $2) FROM (SELECT "),
+        "sql={}",
+        statement.sql()
+    );
+    assert!(statement.sql().contains("STARTS_WITH(_q1.name, $5)"), "sql={}", statement.sql());
+    assert!(statement.sql().contains("OCTET_LENGTH(_q1.name)"), "sql={}", statement.sql());
+    assert!(statement.sql().contains("CHAR_LENGTH(_q1.name)"), "sql={}", statement.sql());
+    assert!(statement.sql().contains("(_q1.points IS NULL)"), "sql={}", statement.sql());
+
+    // Pushing into a caller-owned `QueryBuilder<Postgres>` renumbers every chunk in text order
+    // without any SQL quote/placeholder re-lexing:
+    let mut builder = QueryBuilder::<Postgres>::new("WITH filtered AS (");
+    push_postgres(&mut builder, &statement);
+    builder.push(") SELECT * FROM filtered WHERE id > ");
+    builder.push_bind(0_i64);
+    let built_sql = builder.sql();
+    assert!(!built_sql.contains(prefix));
+    assert!(
+        built_sql.starts_with("WITH filtered AS (SELECT _q1.id, (_q1.id + $1) FROM (SELECT "),
+        "built_sql={built_sql}"
+    );
+    assert!(built_sql.ends_with("WHERE id > $6"), "built_sql={built_sql}");
+
+    let opt_target: Option<i64> = Some(20);
+    let null_safe_eq = compile_postgres_where(&Record::plan().query(q!(|row| row.points == opt_target)))?;
+    assert!(null_safe_eq.sql().contains("IS NOT DISTINCT FROM $1"), "sql={}", null_safe_eq.sql());
+
+    // PostgreSQL `BIGINT` arithmetic is natively checked on the server, so `compile_postgres_where`
+    // accepts arithmetic policy predicates and membership `jsonb_array_elements`:
+    let pg_arith_where = compile_postgres_where(&Record::plan().query(q!(|row| row.id + 1 > 0)))?;
+    assert!(pg_arith_where.sql().contains("((id + $1) > $2)"), "sql={}", pg_arith_where.sql());
+
+    let pg_in_where =
+        compile_postgres_where(&Record::plan().query(|row| row.points.is_in([None, Some(20)])))?;
+    assert!(
+        pg_in_where.sql().contains("jsonb_array_elements($1::jsonb)"),
+        "sql={}",
+        pg_in_where.sql()
+    );
+    let mut where_builder =
+        QueryBuilder::<Postgres>::new("SELECT id FROM records WHERE tenant = ");
+    where_builder.push_bind(42_i64).push(" AND (");
+    push_postgres(&mut where_builder, &pg_in_where);
+    where_builder.push(")");
+    // Nullable `InSet` references slot 0 twice, so `QueryBuilder<Postgres>` assigns `$2` and `$3`:
+    assert!(
+        where_builder.sql().contains("jsonb_array_elements($2::jsonb)")
+            && where_builder.sql().contains("jsonb_array_elements($3::jsonb)"),
+        "where_sql={}",
+        where_builder.sql()
+    );
+    Ok(())
+}

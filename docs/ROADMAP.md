@@ -7,7 +7,11 @@ The core track is the project's progress. The adapter track is optional breadth,
 findings for the core.
 
 The [Epic 02 task index](#epic-02--portable-query-intent-and-pull-based-paging) tracks the
-query-intent and paging work.
+query-intent and paging work. [Epic 04](#epic-04--business-rule-substrate-and-brownfield-interop)
+tracks composable business-rule validation, domain vocabulary, and brownfield interop.
+[Epic 05](#epic-05--reductive-flow-architecture-and-production-alignment) tracks the reductive
+pipeline realignment across column protocols, typed predicates, flow execution, relational chunks,
+and adapter parity.
 
 ## Core
 
@@ -25,8 +29,6 @@ Integer widths, floats, `char`, byte strings, instants, calendar days and UUIDs 
 - **Decimals**, through a feature only: they need real arithmetic.
 - **List fields** (`Vec<T>`, sets) with `len`, `contains`, `any` and `all`.
 - **Float arithmetic**, and arithmetic on integers other than `i64`.
-- **Decoding errors.** A stored value out of range for its Rust type panics in `from_scalar`; it
-  should be an error.
 - **Property tests** over the newer types.
 
 Done when: each new type has a capability with a mutant that fails it.
@@ -38,7 +40,7 @@ on a blocking worker. Extend the async execution seam to container and scalar te
 the existing `Executor` handles.
 
 Done when: container, count, existence and checked-sum requests can await the database
-without blocking a runtime thread.
+without blocking a runtime thread. The count-and-sum summary uses async execution on SQLite and MongoDB.
 
 ### 3. Grouping, aggregates and joins
 
@@ -54,7 +56,9 @@ Remaining, in order:
   descriptors, multi-binding `q!`, captured relationship predicates, composite and residual
   conditions, and projection and whole-row materialization. Borrowed fan-out can reuse a
   reference to a left row. An owned whole-row result needs an explicit duplication policy.
-- `any` / `all` against another source, `left_join`, and a group join returning
+- `any` / `all` against another source (including universal relationship filters such as
+  `orders.where_every(shipments.on(..), |_, s| s.delivered)` alongside `.with` and `.without`,
+  across collections, SQLite, PostgreSQL, and MongoDB), `left_join`, and a group join returning
   `(A, Vec<B>)`, with a mandatory scope applied to both sides before matching.
 
 ### Query intents selected for design
@@ -117,7 +121,6 @@ snapshot traversal. A continuation token for a later request is a separate desig
 - Ordered comparison on `Option` columns in the frontends. The template already defines it (a
   null operand makes it false); only hand-built templates reach it today.
 - Quantifiers over nested collections: `.any(..)` and `.all(..)`.
-- `len()` and `chars().count()` in `q!`.
 
 ### 5. Cheaper capture for unadorned predicates
 
@@ -151,7 +154,6 @@ source version or staleness contract.
 - `const` static schema slices in place of the schema built on first use.
 - A sealed `#[diagnostic::on_unimplemented]` message for an invalid `.select()` slot in an
   unadorned closure, which is reported today against `QueryableEnum`.
-
 ### 7. Collections
 
 - **Fallible in-memory execution.** An in-memory row conversion through `.into()` can panic on a
@@ -162,10 +164,24 @@ source version or staleness contract.
 
 ### 8. Horizon
 
-- Wire codecs for plans.
-- Cryptographic query permits.
+Satellite substrates layered over the public `LogicalPlan<T>` and `Schema` contract without
+adding dependencies to `linqr` ([ADR 0021](adr/0021-satellite-substrates-over-the-public-plan-ir.md)):
 
-Both depend on a stable plan format and are not scheduled.
+- **Static policy verification (`linqr-verify`).** Decide satisfiability, rule contradiction
+  (`is_disjoint`), and policy subsumption (`is_subset_of`) over canonical arenas and value
+  intervals, synthesizing a concrete counterexample row when a refactored policy opens a
+  loophole.
+- **Inverted standing-query routing (`linqr-router`).** Index thousands of filter-only `Plan<T>`
+  subscriptions by `LogicalPlan::mentions` bitmasks and value intervals to match single incoming
+  events in sub-linear time ($M$ rules $\times$ 1 event) while keeping every rule executable on
+  historical stores.
+- **Columnar and analytical parity (`linqr-arrow`, `linqr-duckdb`).** Certify adapters over
+  Apache Arrow `RecordBatch` / Parquet and DuckDB with `linqr-conformance` so business policies
+  backtested over analytical datasets run unchanged in online services.
+- **Wire codecs and cryptographic query permits (`linqr-wire`).** Ship versioned, value-separated
+  plans from `wasm32-unknown-unknown` clients, CLIs, or agent tools to a server that enforces
+  column access (`LogicalPlan::mentions`), bounded `Take` windows, deterministic ordering, and
+  sealed `Scoped*` tenant isolation. Gated on freezing the wire plan schema.
 
 ## Epic 02 — Portable query intent and pull-based paging
 
@@ -270,13 +286,166 @@ adapter package for provider work, and `cargo test --locked -p linqr-integration
 for shared examples. The MongoDB worker also runs
 `cargo test --locked -p linqr-mongodb --test live -- --include-ignored` against a reachable server.
 
+## Epic 03 — One summary across Vec, SQLite and MongoDB
+
+**Status:** implemented.
+
+**Goal.** Use one saved open-ticket query as a count and checked sum. The Vec call ends in
+`?` and the async SQLite and MongoDB calls end in `.await?`. The same plan and summary closure
+work on all three sources.
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| E03-1 | Core | The existing summary capture selects the source's result type. The collection uses its typed scan and returns a synchronous result. |
+| E03-2 | SQLite | A blocking worker sends one signed-integer aggregate statement to SQLite. The aggregate receives rows in query order and returns a single count-and-sum row. Refuse expression shapes whose checked behavior the adapter cannot preserve. |
+| E03-3 | MongoDB | An async collection sends one checked aggregation using the existing compiler and decoder. The scoped handle uses the same execution path. |
+| E03-4 | Integration | A common fixture checks nulls, empty selections, windows, scopes and intermediate overflow. A current-thread runtime can make progress while each adapter waits. Verify MongoDB command count live and exercise the SQLite artifact in conformance and property tests. |
+| E03-5 | Developer experience | A fresh agent writes the report and an async handler from the quicksheet alone. Compile the draft and address setup assumptions exposed by the trial. |
+| E03-6 | Performance | Compare the same population and measures against a native checked fold, handwritten SQLite SQL and a handwritten MongoDB aggregation. Validate the results before timing. |
+
+The existing [asynchronous execution item](#2-an-asynchronous-execution-seam) covers other
+terminals. Portable grouping remains in the [grouping track](#3-grouping-aggregates-and-joins).
+See the [summary scenario](SCENARIOS.md) for the public spelling.
+
+### Benchmark and quicksheet trial
+
+Run `cargo bench --locked -p linqr-integration --bench epic_02 -- --portable-summary`.
+The release benchmark uses 10,000 tickets with 5,000 open, a saved plan, a warm artifact cache
+and seven timed batches. Database timings include the same async boundary on both sides and
+exclude seeding and connection setup. The handwritten MongoDB pipeline checks ordered prefixes
+on the seeded integer data. LinqR additionally validates the input type.
+
+| Source | Handwritten median | LinqR median |
+| --- | ---: | ---: |
+| Vec | 2.83 us | 11.85 us |
+| SQLite | 847.48 us | 841.60 us |
+| MongoDB | 15.50 ms | 14.98 ms |
+
+The database sample ranges overlap. The fresh quicksheet reader reproduced the same summary
+expression for all three sources and used inferred async closures as handlers. The draft
+compiled as written and returned the expected result on Vec, SQLite and live MongoDB. They guessed
+that MongoDB required Clone and Serde and looked for concrete types for named handlers.
+The quicksheet gives the Tokio features, the bare derive and the named handler types.
+
+## Epic 04 — Business-rule substrate and brownfield interop
+
+**Status:** implemented. **Design decisions:** [ADR 0019](adr/0019-composable-business-rules-and-domain-vocabulary.md) (`linqr-rules`), [ADR 0020](adr/0020-headless-artifact-emission-and-selective-inbound-lifting.md) (headless emission and selective inbound lifting), [ADR 0022](adr/0022-contributor-driven-data-guard.md) (`linqr-guard`).
+
+**Goal.** Let a domain crate express business rules once in plain Rust, without storage types,
+proxy plumbing, or `#[linqr(val)]` scaffolding. Use the same definition to validate and
+explain single records or batches in memory (`orders.validate(&policy)?.save()`), govern
+classified columns and veil values through pluggable contributors (`linqr-guard`), enforce
+drift-free single-item and list authorization, audit databases or live streams for violations,
+and plug incrementally into existing `sqlx`, `mongodb`, `garde`, and `cedar-policy` stacks.
+
+### Delivery scope
+
+| Deliverable | First proof | Cross-source / ecosystem proof |
+| --- | --- | --- |
+| Core rule seams & DX quick wins (re-entrant `DRIVER`, deferred 64-state cap, `#[queries]` lowering, `Plan::not`, `.is_in`, `.between`, `q!` parity, optional stages, `describe`, >64-leaf `mentions`, schema `proptest` generator) | Wide entity (>64 native bool/enum states and >64 columns) derives `Queryable` cleanly; `.is_in(&ids)` caches one template across slice lengths; `describe()` renders redacted stages | `Plan::not`, `.is_in`, and `.between` agree across Vec, SQLite, JSON documents, and MongoDB in property tests using schema-generated rows |
+| Shared domain vocabulary (`#[linqr_rules::rules]`) | `impl Product` methods callable on `&Product`, in unadorned closures (`\|p\| p.purchasable()`), and in `q!` | Same domain method filters and sums identically across Vec, SQLite, and live MongoDB |
+| `Policy<T>`, `Validate<T>`, `triage`, and `explain` (`linqr-rules`) | Pass-through `orders.validate(&billing)?.validate(&compliance)?` preserves caller type and returns `Rejected<Self>` on failure; `triage` uses 64-row masks and explains failing rows | `policy.compliant_plan()` and `policy.violating_plan()` execute unchanged on SQLite, MongoDB, and `linqr-stream`; DB anomaly audit matches local `triage` |
+| Contributor-driven restricted-data governance (`linqr-guard`) | `#[guard("pii.phone")]` + `GuardContributor<Ctx>` blocks unauthorized filter/sort side-channel probes, veils values in `explain` and `describe`, and emits access audit events | Swapping contributors switches between API redaction, support-desk partial masking (`***-6789`), and auditor cleartext + telemetry with zero changes to entities or policies |
+| Symmetric authorization & scoped write checks | One `visible_to(actor) -> Plan<T>` gates single-item `validate` and `Scoped*` list queries | `Scoped*` write helper rejects out-of-scope inserts (`WITH CHECK OPTION`) on SQLite and MongoDB |
+| Headless outbound emission (`sqlx`, `mongodb`, `garde`, `Cedar`) | Bound `WHERE` / query fragments pushed to `sqlx::QueryBuilder` inside a caller-owned transaction with zero text interpolation | Public `MongoArtifact` bound `Vec<Document>` runs inside a caller session and exports a collection `validator` `$expr`; `Policy<T>` plugs into `#[garde(custom(..))]` and emits Cedar `when` |
+| Selective inbound lifting (`linqr-cedar`) | Lift `cedar-policy` Partial Evaluation residuals over unknown `resource` into `Plan<T>`, refusing unsupported operators | Lifted residual plan returns identical authorized rows across Vec, SQLite, and MongoDB |
+
+Parsing arbitrary SQL, `diesel` expressions, recursive `Rego`, or opaque validation closures
+into `Plan<T>` is explicitly out of scope ([ADR 0020](adr/0020-headless-artifact-emission-and-selective-inbound-lifting.md)).
+Cross-record uniqueness and foreign-key presence under concurrent writes stay on database
+execution paths rather than pre-write memory gates ([ADR 0019](adr/0019-composable-business-rules-and-domain-vocabulary.md)).
+
+### Foundation and core seams
+
+| ID | Depends on | Owner and deliverable | Acceptance evidence |
+| --- | --- | --- | --- |
+| C1 | Ready | Core worker, [`capture.rs`](../core/linqr/src/capture.rs). Guard thread-local `DriverCtx` with save-and-restore on scope exit across `trace_mdds` and `capture_uniform`, including panic unwinding. | An unadorned filter closure whose body computes a bound parameter via an inner unadorned `.query(..).count()` produces the expected outer and inner plans without clobbering `arena`, `prefix`, or decision counts. |
+| C2 | Ready | Macros & core worker, [`derive.rs`](../core/linqr-macros/src/derive.rs) and [`lib.rs`](../core/linqr-macros/src/lib.rs). Move the 64-state check from derive compile time to concolic probe entry; teach `#[linqr::queries]` to rewrite compatible unadorned closures onto the single-run `q!` path; route `p.method(args)` on the row binding in `q!`. | A struct with 10 booleans and 3 four-variant enums derives `Queryable` without `#[linqr(val)]` and executes through `q!` and `#[linqr::queries]`. Calling unadorned concolic capture directly on that struct fails cleanly at the budget check. UI stderr diffs reviewed. |
+| C3 | Ready | Core worker, [`ir.rs`](../core/linqr/src/ir.rs) and [`query.rs`](../core/linqr/src/query.rs). Expose `Plan::not(self)` over filter-only plans using `PlanArena::mk_negated`, replace runtime stage-barrier panics on `.or` / `.or_plan` / `.not` with a typestate bound or typed error, widen `LogicalPlan::mentions` past 64 leaves, and add value-redacted `Display` / `describe` plus `.take_opt` / `.skip_opt`. | `plan.not()` satisfies De Morgan laws across all six algebra oracles. `mentions(FieldId(70))` succeeds without shift overflow. `plan.to_string()` prints schema paths and redacted parameter slots. |
+| C4 | Ready | Expressions & conformance worker, [`capture.rs`](../core/linqr/src/capture.rs), [`explicit.rs`](../core/linqr/src/explicit.rs), and [`linqr-conformance`](../storage/linqr-conformance/src/lib.rs). Expose `.is_in(values)` over `ExprNode::InSet`, `.between(lo, hi)`, `q!` string `len()` / `chars().count()` / `is_empty()`, and a schema-driven `proptest` row generator for any `T: Queryable`. | `.is_in` produces one cached `PhysicalTemplate` for 0, 3, and 200 items and passes mutant-backed conformance on SQLite, JSON documents, and MongoDB. Bare `#[derive(Queryable)]` structs generate arbitrary rows in property tests. |
+
+### `linqr-rules`, `linqr-guard`, and domain vocabulary
+
+| ID | Depends on | Owner and deliverable | Acceptance evidence |
+| --- | --- | --- | --- |
+| R0 | C2, C3 | Coordinator. Scaffold `rules/linqr-rules`, `rules/linqr-rules-macros`, `guard/linqr-guard`, and `guard/linqr-guard-macros`, each depending only on `linqr`. Freeze public signatures for `Policy<T>`, `Violation`, `Rejected<S>`, `Validate<T>`, the shared value-presenter trait, `Guard<Ctx>`, `GuardContributor<Ctx>`, `#[rules]`, `#[rule(label)]`, and `#[guard(..)]`. | `cargo tree -p linqr-rules` and `cargo tree -p linqr-guard` depend on `linqr` (and their own macro crate) only, with no dependency between `linqr-rules` and `linqr-guard`. |
+| R1 | R0 | Macros worker, `linqr-rules-macros`. Implement `#[rules]` on `impl Entity` (emitting native `&self`, proxy, and `q!` helper methods) and `#[rule(label = "..")]` rewriting to `Note { owner: "rules", .. }`. | One `#[rules] impl Order` block supports `order.net_total()` in Rust, `orders.query(\|o\| o.is_eligible() && o.net_total() >= min)` in both frontends, and pushes down to SQLite and MongoDB with no `ProxyOf` or `Val` in user code. |
+| R2 | R0 | Rules worker, `linqr-rules`. Implement unfused rule storage in `Policy<T>`, duplicate detection via `cmp_canonical`, AST `explain` / `explain_with` using `Note` labels and the value-presenter hook, `compliant_plan()`, and `violating_plan()`. | `explain` reports exact rule codes, severities, and leaf expectations. `compliant_plan()` and `violating_plan()` partition every dataset in `linqr-fixture` into exact complements across Vec, SQLite, and MongoDB. |
+| R3 | R2 | Rules worker, `linqr-rules`. Implement `Validate<T>` (`Self -> Result<Self, Rejected<Self>>` over `&T`, `T`, `&[T]`, `Vec<T>`, and custom `AsRef<[T]>` wrappers) and bitmask-accelerated `triage(&policy)`. | Caller-defined `OrderBatch::save(self)` chains directly after `batch.validate(&p1)?.validate(&p2)?`. On failure, `Rejected<OrderBatch>::into_parts()` returns the uncloned batch and violations. Benchmark confirms 100k-row happy-path validation runs at bitmask scan speed. |
+| G1 | R0, R2 | Guard worker, `linqr-guard` and `linqr-guard-macros`. Implement `#[guard(..)]` notes, `Guard<Ctx>` contributor pipeline (`check_column` per `Filter`/`Sort`/`Project` usage, `veil_scalar`, `on_access`), and the value-presenter integration for `explain_with` and `describe_with`. | Filter or sort probing on a restricted column without clearance is refused before adapter execution. Composing contributors switches between full redaction, last-4 partial veiling, and cleartext + audit callbacks across `explain_with` and `describe_with`. |
+| R4 | R2 | Adapter worker, `linqr-sqlite` and `linqr-mongodb`. Add `scoped_plan(&Plan<T>)` for single-source authorization parity and optional scoped write validation (`WITH CHECK OPTION`). | One `visible_to(actor)` plan enforces identical access on single-item `validate` and `Scoped*` database reads, and blocks out-of-scope row inserts on scoped handles. |
+
+### Brownfield emission and ecosystem bridges
+
+| ID | Depends on | Owner and deliverable | Acceptance evidence |
+| --- | --- | --- | --- |
+| B1 | C3 | Relational worker, `linqr-relational`, `linqr-sqlite`, and `adapters/linqr-sqlx` (or feature-gated bridge). Expose headless SQL / `WHERE`-fragment compilation with ordered `BindRecipe` slots and a `sqlx::QueryBuilder` binder. | Execute a multi-stage `Plan<T>` and a `Policy<T>::violating_plan()` fragment inside a caller-owned `sqlx` transaction with bound parameters (`push_bind`) and zero interpolated parameter literals. |
+| B2 | C3 | MongoDB worker, [`adapters/linqr-mongodb`](../adapters/linqr-mongodb/src/lib.rs). Expose public bound `Vec<bson::Document>` pipeline emission and pure-filter `$expr` validator document emission. | Caller executes emitted pipeline on a raw `mongodb::Collection` session; server collection configured with the emitted `validator` document rejects invalid BSON inserts matching `Policy<T>::violating_plan()` and accepts compliant ones. |
+| B3 | R3 | Bridges worker, `adapters/linqr-garde` (or `linqr-rules` optional feature) and Cedar emitter. Bridge `Policy<T>` into `garde` custom validation and render supported predicates as Cedar `when` clauses. | Struct annotated with `#[garde(custom(policy.as_garde()))]` reports field-mapped errors; emitted Cedar condition agrees with `Policy<T>` on generated test entities. |
+| B4 | R2 | Cedar worker, `adapters/linqr-cedar`. Lift `cedar-policy` Partial Evaluation residuals over unknown `resource` into `Result<Plan<T>, CedarLiftRefusal>`. | Partially evaluating a Cedar RBAC + attribute policy for `(principal, action, resource = unknown)` lifts into `Plan<T>` and returns identical authorized rows on Vec, SQLite, and live MongoDB; unsupported Cedar operators return `CedarLiftRefusal`. |
+
+### Dispatch order and definition of done
+
+1. Dispatch **C1, C2, C3, and C4** in parallel across isolated files.
+2. Land **R0** once C2 and C3 merge, then dispatch **R1, R2, B1, and B2** in parallel.
+3. After R2 lands, dispatch **R3, G1, R4, and B4** in parallel; dispatch **B3** after R3.
+4. **Verification gate:** Run the four workspace verification commands in [`AGENTS.md`](../AGENTS.md#before-you-finish) (including 20,000 property cases, zero compiler warnings, and live MongoDB tests), verify `cargo tree -p linqr` remains dependency-free, and confirm `wasm32-unknown-unknown` check builds pass for `linqr`, `linqr-rules`, and `linqr-guard`. Update `README.md`, `ARCHITECTURE.md`, `QUICKSHEET.md`, and `SCENARIOS.md` only as each deliverable lands in code.
+
+### Policy validation benchmark
+
+Run `cargo bench -p linqr-rules --bench policy`. One release run on 100,000 rows
+that satisfy both required rules measured 47.7 us for a native Rust check, 89.5 us for
+a LinqR count over the saved compliant plan, and 92.9 us for policy validation. Times
+are medians across seven repeated samples. The validation path returns the input
+unchanged on success and evaluates explanations only for rejected rows.
+
+
+Verification passed for the workspace tests, all targets without compiler warnings, 18
+live MongoDB tests, and the three existing 20,000-case algebra properties. The Epic 04
+nullable-complement property passed 20,000 local cases and 24 live MongoDB cases.
+Core, rules, and guard build for `wasm32-unknown-unknown`. MongoDB caller-owned sessions
+were verified on a standalone server. Replica-set transactions still need a replica-set test.
+
+## Epic 05 — Reductive Flow Architecture and Production Alignment
+
+**Status:** implemented. **Design decisions:** [ADR 0023](adr/0023-unified-column-protocol-and-single-pass-rule-lowering.md) (unified column protocol and single-pass rule lowering), [ADR 0024](adr/0024-typed-predicates-demand-pruning-and-flow-execution.md) (typed predicates, demand pruning, and flow execution), [ADR 0025](adr/0025-structured-relational-chunks-and-checked-sql-execution.md) (structured relational chunks and checked SQL execution).
+
+Consolidate parallel traits, runtime shape checks, and stringified interop boundaries into one
+two-pass item-flow pipeline.
+
+| ID | Area | Deliverable | Acceptance evidence |
+| --- | --- | --- | --- |
+| F1 | Column protocol (`core/`) | Trait-driven `Field` dispatch for all column types (deleting string classification in `#[derive(Queryable)]`), const-gated `ConcolicEntity`, fallible `try_to_scalar`, `Not` on `Val<bool>`, and optional `uuid` / `chrono` / `time` features. | Type aliases, custom `ColumnType`s, and feature-gated `uuid` / `chrono` / `time` fields derive `Queryable` directly; sub-microsecond timestamps fail cleanly via `try_to_scalar`; `cargo tree -p linqr` stays `linqr-macros` only. |
+| F2 | Typed predicates & pruning (`core/`, `storage/`) | First-class `Filter<T> = Plan<T, T, Predicate>` mode widening to `WholeRow` / `Projected`, and demand-driven pruning of dead projections and trailing unwindowed infallible `Sort` stages on `Count` / `Exists` / `Cardinality`. | `Filter<T>::not` and `or_plan` are infallible at compile time; `lower_to_physical` strips dead projections and trailing unwindowed infallible sorts while passing 20,000 six-oracle property cases. |
+| F3 | Flow contributors & async execution (`core/`, `linqr-stream`, `linqr-sqlite`, `linqr-mongodb`) | Universal `Scoped<S>` in `core`, composable `on_start` / `on_each` / `on_percent` tap contributors on container/paged/discard materializers, `RunFacts`-driven capacity pre-allocation, and real `core::future::Future` terminal parity on `AsyncMongoCollection`, `AsyncSqliteDb`, and `Feed`. | `AsyncMongoCollection`, `AsyncSqliteDb`, and `Feed` execute `.all().await`, `.one().await`, `.count().await`, `.exists().await`, `.sum(..).await`, `.paging()`, and tapped collection flows without blocking runtime worker threads. |
+| F4 | Shared-arena rules & flow guard (`rules/`, `guard/`, `linqr-garde`) | Single-pass AST lowering in `#[rules]` (deleting `IntoRuleProxy`), shared-arena `Policy<T>` with `Policy::merge`, full-conjunct structured `&ColumnDef` clause tracing, human scalar formatting, streaming `audit(&policy)`, demand-aware `Guard::check_for`, and `Guarded<S, Ctx>`. | Multi-branch `if`/`match` value rules compile across `&T`, unadorned closures, and `q!`; `validate_garde` reports all broken fields in one pass; `Guarded` permits `.count()` over entities with restricted columns while enforcing `Filter`/`Sort`/`Project` policies; benchmarks record shared-arena throughput. |
+| F5 | Structured relational chunks & dual-dialect SQLx (`linqr-relational`, `linqr-sqlx`) | Dialect-aware `SqlTemplate` chunks (`Dialect::Sqlite` and `Dialect::Postgres`, including `NULLS FIRST`/`LAST`, `OCTET_LENGTH`, and `starts_with`) in `linqr-relational`; pure-Rust `linqr-sqlx` supporting `QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` without `rusqlite` or SQL re-lexing. | `cargo tree -p linqr-sqlx` contains no `rusqlite`; compiled statements and `WHERE` predicates bind and execute cleanly on `sqlx::Sqlite` and emit verified PostgreSQL SQL and parameter binds. |
+| F6 | Checked SQLite arithmetic & Cedar expansion (`linqr-sqlite`, `linqr-cedar`) | Deterministic checked `i64` arithmetic (`+`, `-`, `*`, `/`) and single-measure `SumSource` in `linqr-sqlite`; `linqr-cedar` emission and partial-evaluation lifting for unit enums, narrow/`u64` integers, `InSet`, and optional (`has`) attributes. | SQLite returns `StorageError::Eval(DivisionByZero \| ArithmeticOverflow)` on `1 / 0` and overflow across filters, projections, and `.sum(..)`; Cedar round-trips enum, `u64`, `InSet`, and optional policies across Vec, SQLite, and live MongoDB. |
+
+### Epic 05 release benchmarks
+
+Medians of seven timed release batches on Windows (standalone `mongod` 9.0.2 for live MongoDB):
+
+| Benchmark | Workload | Measured median |
+| --- | --- | ---: |
+| `linqr-rules --bench policy` | 100,000 accepted rows (`native all` / `LinqR count` / `policy validate`) | `31.88 µs` / `62.59 µs` / `63.54 µs` |
+| `open_tickets -- --plan-reuse` | 100,000 tickets, saved filter `exists` (first match / full miss) | `33.3 ns` / `16.11 µs` (`Rust any`: `0.8 ns` / `26.13 µs`) |
+| `open_tickets -- --plan-reuse` | 100,000 tickets, checked open-ticket `sum` (saved / `#[queries]` / plain / `q!`) | `79.48 µs` / `79.17 µs` / `80.30 µs` / `86.26 µs` (`Rust checked`: `37.84 µs`) |
+| `epic_02 -- --portable-summary` | 10,000 nullable tickets (`Vec` / `AsyncSqliteDb` / `AsyncMongoCollection`) | `8.36 µs` / `802.11 µs` / `15.12 ms` (handwritten: `2.61 µs` / `783.53 µs` / `14.85 ms`) |
+| `open_tickets -- --mongo` | 100,000 tickets on live `mongod` 9.0.2 (checked LinqR sum / same pipeline via driver / native `$sum`) | `143.87 ms` / `131.59 ms` / `31.12 ms` |
+
 ## Adapters
 
-- **PostgreSQL** (`tokio-postgres`), including `pgvector` operators. The first adapter that
-  needs the asynchronous contract (core item 2).
-- **MongoDB**: replica sets and sharded clusters, native async execution for container and scalar
-  terminals, and overflow detection inside predicates.
-- **SQLite**: on-disk databases, and arithmetic verified at the integer limits.
+- ** PostgreSQL** (`tokio-postgres` / live `sqlx::Postgres` execution), including `pgvector`
+  operators and exact `NUMERIC` / `Decimal` mapping (`linqr-relational` and `linqr-sqlx` already
+  compile and bind PostgreSQL statements and `WHERE` predicates).
+- **MongoDB**: replica sets and sharded clusters, and overflow detection inside ordinary filter and
+  projection predicates.
+- **SQLite**: on-disk databases and relationship filters (`.with`, `.without`).
+- **Additional validator bridges** for the Rust `validator` crate.
+- **Analytical engines** ([ADR 0021](adr/0021-satellite-substrates-over-the-public-plan-ir.md)):
+  Apache Arrow / Parquet (`linqr-arrow`) and DuckDB (`linqr-duckdb`) for backtesting business
+  policies over historical datasets with certified semantic parity.
 
 An adapter is certified with `linqr-conformance` and added to the property tests before it is
 listed in the README.
@@ -291,14 +460,18 @@ Core:
 
 Adapters:
 
-- **`linqr-relational` holds naming only.** SQL rendering is still inside `linqr-sqlite`; it
-  moves when a second relational adapter shows which parts are dialect. The document adapters
-  share path handling in the same way and have no common crate yet.
+- **Document path sharing.** Relational SQL chunk rendering and parameter binding live in
+  `linqr-relational` across SQLite and PostgreSQL. The document adapters (`linqr-jsondoc` and
+  `linqr-mongodb`) still lower path expressions separately and have no shared `linqr-document`
+  crate yet.
 - **Names per store.** A relational name is fixed on the type by `#[relational(..)]`. One type
   stored under two names needs a mapping given when a store is opened.
-- **Arithmetic limits in SQLite.** The reference evaluators and the document interpreter use
-  checked `i64` arithmetic. `linqr-sqlite` emits plain SQL operators; overflow and division by
-  zero have not been compared with the reference. Generated test values stay far from the limits.
+- **Headless SQLite arithmetic.** Managed `SqliteStore` / `AsyncSqliteDb` / `ScopedSqliteDb`
+  connections register deterministic checked `i64` arithmetic (`+`, `-`, `*`, `/`) and checked
+  `sum` functions, certified across all 27 conformance capabilities. Headless `compile_sqlite`
+  and `linqr-sqlx` target caller-owned connections without custom functions and emit native SQL
+  operators (`compile_sqlite_where` and `compile_postgres_where` refuse fallible `WHERE`
+  predicates).
 - **Arithmetic outside checked MongoDB sums.** Ordinary filter and projection pipelines rely on
   MongoDB arithmetic. The server promotes overflowing 64-bit integers, and `$divide` yields
   a double. Align these pipelines with the core's checked arithmetic. Joined sum pipelines
