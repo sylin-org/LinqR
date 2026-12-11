@@ -19,7 +19,8 @@ everything about its own engine ([ADR 0013](adr/0013-an-agnostic-core.md)).
 
 ## Workspace
 
-Dependencies point from `adapters/` to `storage/` to `core/`, never the other way.
+Database adapters depend on the storage layer, which depends on core. The stream adapter
+depends directly on core for plan evaluation and watcher dispatch.
 
 | Path | Tier | Contents |
 | --- | --- | --- |
@@ -31,6 +32,7 @@ Dependencies point from `adapters/` to `storage/` to `core/`, never the other wa
 | `storage/linqr-relational` | storage | `table_name`, `column_name`, `#[relational(..)]` (in `linqr-relational-macros`) |
 | `adapters/linqr-sqlite` | adapter | `SqliteCompiler`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
 | `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact`, `MongoDatabase`, collection handles, checked sum and join pipelines, live server discovery |
+| `adapters/linqr-stream` | stream source | `Feed<S>` drives a caller-supplied asynchronous stream in arrival order, with one set of filter and window state per execution |
 | `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler`, pipeline interpreter, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb`; a reference engine for tests |
 | `integration` | all | cross-adapter tests, property tests, benchmarks, the README doctest |
 
@@ -378,6 +380,22 @@ references.
 A grouped query is not a `Plan` stage and has no physical template; adapters cannot run one.
 
 ## 6. Storage and adapters
+
+### Watched execution
+
+`WatchSource` supplies output items and startup metadata to a common `RunObserver`. The
+observer belongs to one execution and invokes the registered callbacks inline. Logical plans
+retain their existing value semantics. Both the callbacks and the counters live outside them.
+
+Vec reads its length before the prepared scan and counts original input rows once across sort
+barriers. A native MongoDB watch consumes the pushed-down cursor asynchronously. SQLite steps
+through a dedicated reader on a blocking worker and forwards rows over a bounded channel. A feed
+applies filters, windows and projections as each input arrives and rejects a sort before
+polling upstream. The core evaluates expressions and owns the observer. The MongoDB adapter
+owns count acquisition, and the stream adapter owns polling and releases the stream on drop.
+[Watcher semantics](adr/0017-observing-query-execution.md)
+
+### Storage translation
 
 For implementation steps, required capabilities, and certification, see the [database adapter manual](ADAPTERS.md).
 

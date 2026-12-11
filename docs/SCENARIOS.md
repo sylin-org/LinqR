@@ -93,3 +93,31 @@ let items = db.collection::<OrderItem>("items");
 ```
 
 Both handles come from one `linqr_mongodb::MongoDatabase`. MongoDB performs the join and checked sum in one aggregation and sends back the scalar. [Supported join shapes](../README.md#joined-sums-on-vec-and-mongodb)
+
+## 7. How do I watch open tickets as they arrive?
+
+Save the projection once. Each execution supplies its own facts and delivers each matching ID to the callback.
+
+```rust
+let open_ids = Ticket::plan().query(|t| t.open).select(|t| t.id);
+let show_id = |id| println!("open ticket {id}");
+let show_percent = |p| println!("{p}%");
+
+let local = tickets.apply(&open_ids).on_each(show_id).on_percent(show_percent).run()?;
+
+let sqlite = sqlite.with_exact_output_total();
+let from_sqlite = sqlite.apply(&open_ids).on_each(show_id).on_percent(show_percent).await?;
+
+let collection = linqr_mongodb::AsyncMongoCollection::<Ticket>::new(collection)
+    .with_exact_output_total();
+let remote = collection.apply(&open_ids).on_each(show_id).on_percent(show_percent).await?;
+
+let live = linqr_stream::Feed::new(incoming);
+let streamed = live.apply(&open_ids).on_each(show_id).on_percent(show_percent).await?;
+```
+
+With the four tickets above, Vec examines four rows and delivers three IDs. SQLite and MongoDB
+count three results, so each delivered ID advances their percentage. An open feed delivers IDs
+as tickets arrive. Its percentage callback stays silent. Closing the feed completes the watch
+and returns the arrival and result counts. Use `take(n)` to finish after `n` matches while the
+sender is still open.

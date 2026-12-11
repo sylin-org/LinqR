@@ -17,6 +17,9 @@ use std::future::Future;
 
 use live::{database, Scratch};
 
+#[path = "live/watch.rs"]
+mod watch;
+
 /// The adapter the conformance kit drives: a fresh collection per case.
 #[derive(Clone)]
 struct MongoTarget(&'static mongodb::sync::Database);

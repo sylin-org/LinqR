@@ -11,6 +11,7 @@ members = [
     "adapters/linqr-sqlite",
     "adapters/linqr-jsondoc",
     "adapters/linqr-mongodb",
+    "adapters/linqr-stream",
     "integration",
 ]
 
@@ -32,6 +33,7 @@ linqr-relational-macros = { path = "storage/linqr-relational-macros", version = 
 linqr-sqlite = { path = "adapters/linqr-sqlite", version = "0.1.0" }
 linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "0.1.0" }
 linqr-mongodb = { path = "adapters/linqr-mongodb", version = "0.1.0" }
+linqr-stream = { path = "adapters/linqr-stream", version = "0.1.0" }
 mongodb = { version = "3.10.2", features = ["sync"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -52,6 +52,59 @@ fn ids(rows: &[NewsArticle]) -> Vec<u64> {
 }
 
 #[tokio::test]
+async fn one_watched_plan_runs_on_vec_live_channel_and_databases() -> anyhow::Result<()> {
+    let plan = NewsArticle::plan().query(|a| a.pinned).select(|a| a.id);
+    let data = articles();
+    let mut local_ids = Vec::new();
+    let local = data.apply(&plan).on_each(|id| local_ids.push(id)).run()?;
+    assert_eq!(local_ids, [2, 4]);
+    assert_eq!(local.facts, RunFacts::input(4));
+
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let feed = linqr_stream::Feed::new(futures_util::stream::unfold(receiver, |mut rx| async {
+        rx.recv().await.map(|row| (row, rx))
+    }));
+    let mut live_ids = Vec::new();
+    let watch = feed.apply(&plan).on_each(|id| live_ids.push(id))
+        .on_percent(|_| panic!("an open channel has no total"));
+    let publish = async move {
+        for row in articles() {
+            sender.send(row).await.unwrap();
+        }
+    };
+    let (streamed, ()) = tokio::join!(watch.run(), publish);
+    let streamed = streamed?;
+    assert_eq!(live_ids, local_ids);
+    assert_eq!((streamed.seen, streamed.yielded, streamed.percent()), (Some(4), 2, None));
+
+    let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&data)?))
+        .with_exact_output_total();
+    let mut cursor_ids = Vec::new();
+    let mut percent = Vec::new();
+    let remote = sqlite.apply(&plan).on_each(|id| cursor_ids.push(id))
+        .on_percent(|p| percent.push(p)).await?;
+    assert_eq!(cursor_ids, local_ids);
+    assert_eq!(remote.facts, RunFacts::output(2));
+    assert_eq!(percent, [0, 50, 100]);
+
+    if let Some(db) = live::database() {
+        let scratch = live::Scratch::seeded(db, &data)?;
+        let uri = live::discover_uri().expect("scratch database is available");
+        let source = linqr_mongodb::AsyncMongoCollection::<NewsArticle>::connect(
+            &uri, db.name(), scratch.0.collection().name(),
+        ).await?.with_exact_output_total();
+        let mut cursor_ids = Vec::new();
+        let mut percent = Vec::new();
+        let remote = source.apply(&plan).on_each(|id| cursor_ids.push(id))
+            .on_percent(|p| percent.push(p)).await?;
+        assert_eq!(cursor_ids, local_ids);
+        assert_eq!(remote.facts, RunFacts::output(2));
+        assert_eq!(percent, [0, 50, 100]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn bare_entities_run_on_every_provider() -> Result<(), Box<dyn std::error::Error>> {
     let data = articles();
     // The entity says what it is; the SQLite adapter decides what it is called in storage.

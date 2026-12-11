@@ -13,6 +13,7 @@
 
 #[doc(hidden)]
 pub mod prepared;
+mod watch;
 
 use crate::entity::{ColumnType, FromRow, Queryable};
 use crate::ir::{EvalError, eval_expr, LogicalPlan, OrderState, Projected, Scalar};
@@ -65,6 +66,10 @@ pub trait MemSource: LinqSource {
     #[doc(hidden)]
     fn as_rows(&self) -> Option<prepared::Rows<'_, Self::Entity>> { None }
 
+    /// Exact source length when it is already available without visiting any rows.
+    #[doc(hidden)]
+    fn exact_len(&self) -> Option<usize> { None }
+
     /// Visit source items until the consumer returns false, preserving source errors.
     fn try_visit_until(self, mut visit: impl FnMut(Self::Item) -> Result<bool, EvalError>) -> Result<(), EvalError> {
         let mut more = true;
@@ -98,6 +103,7 @@ macro_rules! borrowed_source {
         impl<'a, T: Queryable, $($g)*> MemSource for &'a $src {
             type Item = &'a T;
             const ORDER: OrderState = OrderState::$order;
+            fn exact_len(&self) -> Option<usize> { Some(self.len()) }
             $(fn as_rows(&self) -> Option<prepared::Rows<'_, T>> {
                 let $s = *self;
                 Some(prepared::Rows::Values($slice))
@@ -169,6 +175,7 @@ impl<E: VecElement> LinqSource for &Vec<E> { type Entity = E::Row; }
 impl<'a, E: VecElement> MemSource for &'a Vec<E> {
     type Item = E::Borrowed<'a>;
     const ORDER: OrderState = OrderState::TotalOrder;
+    fn exact_len(&self) -> Option<usize> { Some(self.len()) }
     fn into_items(self) -> Vec<Self::Item> { self.iter().map(E::row).collect() }
     fn as_rows(&self) -> Option<prepared::Rows<'_, Self::Entity>> { E::as_rows(self) }
     fn any_item(self, test: impl FnMut(Self::Item) -> bool) -> bool {
@@ -204,6 +211,7 @@ macro_rules! owned_source {
         impl<T: Queryable> MemSource for Owned<$src<T>> {
             type Item = T;
             const ORDER: OrderState = OrderState::TotalOrder;
+            fn exact_len(&self) -> Option<usize> { Some(self.0.len()) }
             $(fn as_rows(&self) -> Option<prepared::Rows<'_, T>> {
                 Some(prepared::Rows::Values($slice(&self.0)))
             })?
@@ -264,7 +272,7 @@ pub struct MemIter<S: MemSource, Out> {
     _out: PhantomData<fn() -> Out>,
 }
 
-fn project_item<T: Queryable, I: MemItem<T>, O: FromRow>(
+pub(crate) fn project_item<T: Queryable, I: MemItem<T>, O: FromRow>(
     item: I, plan: &LogicalPlan<T>, values: &mut Vec<Scalar>,
 ) -> Result<O, EvalError> {
     if plan.projections().is_empty() {

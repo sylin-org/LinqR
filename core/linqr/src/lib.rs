@@ -24,7 +24,9 @@ pub mod group;
 pub mod ir;
 pub mod join;
 pub mod query;
+pub mod streaming;
 pub mod value;
+pub mod watch;
 
 pub mod prelude {
     pub use crate::capture::{CharsVal, Leaf, LinqField, Val};
@@ -36,6 +38,7 @@ pub mod prelude {
     pub use crate::join::{Join, On};
     pub use crate::query::{LinqSource, Query, SortDirection};
     pub use crate::value::{Date, Timestamp, Uuid};
+    pub use crate::watch::{Progress, RunFacts};
     pub use linqr_macros::{q, queries, Projection, Queryable};
 }
 

@@ -8,8 +8,8 @@ Rules for contributors and coding agents. Read [README.md](README.md) and
 
 `core/` is LinqR: `linqr`, `linqr-macros`, and `linqr-fixture` for tests. `storage/` translates
 intent for engines: `linqr-storage`, `linqr-conformance`, `linqr-relational`. `adapters/` holds
-one crate per engine. Dependencies point from adapters to storage to core, never back. The core
-is what the project is measured by.
+one crate per database or live source. Database adapters depend on storage and core. A stream
+source can use core directly. The core is what the project is measured by.
 
 - **The core speaks only LinqR.** It describes what is asked for and what that means, and runs
   it over Rust collections. Nothing in `core/` exists for the sake of an engine: no physical
@@ -18,7 +18,8 @@ is what the project is measured by.
   Guards: `cargo tree -p linqr`, `core/linqr/tests/ui/storage_name_on_entity.rs`.
 - **Execution contracts carry logical intent.** `Executor` handles single-source rows,
   count and existence. `SumSource` handles single-source sums. `JoinSource` and
-  `JoinBackend` carry deferred inputs and joined sums. Sources choose their error types.
+  `JoinBackend` carry deferred inputs and joined sums. `WatchSource` opens a run with the facts
+  the source can observe and dispatches its rows. Sources choose their error types.
   Engine names, binding rules and translation belong to adapters.
 - **The storage tier names no engine.** It holds what every adapter needs (lowering, the
   compile contract, the artifact cache, `StorageError` and its four kinds, the kit). What only

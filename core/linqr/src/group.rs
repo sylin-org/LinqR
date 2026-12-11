@@ -891,6 +891,13 @@ impl<'a, T: Queryable> LinqSource for Members<'_, &'a T> {
 impl<'a, T: Queryable> MemSource for Members<'_, &'a T> {
     type Item = &'a T;
     const ORDER: OrderState = OrderState::TotalOrder;
+    fn exact_len(&self) -> Option<usize> { Some(self.0.len()) }
+    fn try_visit_until(self, mut visit: impl FnMut(&'a T) -> Result<bool, EvalError>) -> Result<(), EvalError> {
+        for &row in self.0 {
+            if !visit(row)? { break; }
+        }
+        Ok(())
+    }
     fn as_rows(&self) -> Option<crate::collections::prepared::Rows<'_, T>> {
         Some(crate::collections::prepared::Rows::Refs(self.0))
     }

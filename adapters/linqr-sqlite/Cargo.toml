@@ -11,10 +11,10 @@ publish.workspace = true
 linqr.workspace = true
 linqr-storage.workspace = true
 linqr-relational.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["hooks"] }
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 linqr-conformance.workspace = true
-tokio.workspace = true
 anyhow.workspace = true
 trybuild.workspace = true

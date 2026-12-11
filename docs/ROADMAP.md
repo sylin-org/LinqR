@@ -30,12 +30,12 @@ Done when: each new type has a capability with a mutant that fails it.
 
 ### 2. An asynchronous execution seam
 
-`Executor` is synchronous and the futures a handle returns are already complete. A networked
-adapter therefore blocks the calling thread for the round trip. Give the contract an
-asynchronous `fetch`.
+MongoDB uses native asynchronous I/O for watched rows. SQLite watches step through a cursor
+on a blocking worker. Extend the async execution seam to container and scalar terminals on
+the existing `Executor` handles.
 
-Done when: an adapter can await its engine without blocking a runtime thread, and existing
-handles are unchanged for callers.
+Done when: container, count, existence and checked-sum requests can await the database
+without blocking a runtime thread.
 
 ### 3. Grouping, aggregates and joins
 
@@ -119,8 +119,8 @@ Both depend on a stable plan format and are not scheduled.
 
 - **PostgreSQL** (`tokio-postgres`), including `pgvector` operators. The first adapter that
   needs the asynchronous contract (core item 2).
-- **MongoDB**: replica sets and sharded clusters, a native async client once the contract allows
-  it, and overflow detection inside predicates.
+- **MongoDB**: replica sets and sharded clusters, native async execution for container and scalar
+  terminals, and overflow detection inside predicates.
 - **SQLite**: on-disk databases, and arithmetic verified at the integer limits.
 
 An adapter is certified with `linqr-conformance` and added to the property tests before it is

@@ -18,13 +18,15 @@
 //! * Inside `$expr`, a string starting with `$` is a field path and a bare `true` in `$project`
 //!   means "include". Parameters and constants are wrapped in `$literal`.
 //!
-//! The handles block the calling thread: the driver's synchronous API runs each command on a
-//! scoped helper thread, so a query can also be awaited from inside an async runtime.
+//! [`MongoCollection`] uses the synchronous driver on a scoped helper thread. Watched queries on
+//! [`AsyncMongoCollection`] use the driver's native asynchronous cursor.
 
 use linqr_storage::*;
 mod sum;
 mod join;
+mod watch;
 pub use join::MongoDatabase;
+pub use watch::{AsyncMongoCollection, ScopedAsyncMongoCollection};
 
 use linqr::group::{SumSource, SumTotal};
 use linqr::query::IntoFilter;
@@ -380,25 +382,35 @@ impl Cx<'_> {
         }
     }
 
-    /// `$sort` on `keys`, then `_id`. Enum and computed keys go through temporary fields.
-    fn sort(&self, keys: &[SortSpec], out: &mut Vec<Tpl>) {
+    /// Direct field paths can be sorted in place or copied into a new document with the computed keys.
+    fn sort_fields(&self, keys: &[SortSpec], materialize: bool) -> (Vec<(String, Tpl)>, Vec<(String, Tpl)>) {
         let (mut computed, mut spec, mut seen) = (Vec::new(), Vec::new(), Vec::<String>::new());
         for (i, k) in keys.iter().enumerate() {
-            let name = match self.tpl.node(k.expr) {
-                ExprNode::Field(f) if !self.tpl.ty(k.expr).is_enum() => self.path(*f),
-                _ => {
-                    let name = format!("{SORT_FIELD_PREFIX}{i}");
-                    computed.push((name.clone(), self.ranked(k.expr)));
-                    name
-                }
+            let direct = match self.tpl.node(k.expr) {
+                ExprNode::Field(f) if !self.tpl.ty(k.expr).is_enum() => Some(self.path(*f)),
+                _ => None,
+            };
+            let temporary = format!("{SORT_FIELD_PREFIX}{i}");
+            let source_name = direct.as_ref().unwrap_or(&temporary);
+            let name = if direct.is_none() || materialize {
+                computed.push((temporary.clone(), self.ranked(k.expr)));
+                &temporary
+            } else {
+                source_name
             };
             // A path may appear once in a sort specification; the first occurrence decides.
-            if !seen.contains(&name) {
-                seen.push(name.clone());
-                spec.push((name, lit(if k.dir == SortDir::Asc { 1 } else { -1 })));
+            if !seen.contains(source_name) {
+                seen.push(source_name.clone());
+                spec.push((name.clone(), lit(if k.dir == SortDir::Asc { 1 } else { -1 })));
             }
         }
         spec.push(("_id".to_owned(), lit(1)));
+        (computed, spec)
+    }
+
+    /// `$sort` on `keys`, then `_id`. Enum and computed keys go through temporary fields.
+    fn sort(&self, keys: &[SortSpec], out: &mut Vec<Tpl>) {
+        let (computed, spec) = self.sort_fields(keys, false);
         let temporaries: Vec<Tpl> = computed.iter().map(|(name, _)| lit(name.clone())).collect();
         if !computed.is_empty() {
             out.push(d([("$addFields", Tpl::Doc(computed))]));
@@ -407,6 +419,10 @@ impl Cx<'_> {
         if !temporaries.is_empty() {
             out.push(d([("$unset", Tpl::Arr(temporaries))]));
         }
+    }
+
+    fn projected_fields<'a>(&'a self, exprs: &'a [ExprId]) -> impl Iterator<Item = (String, Tpl)> + 'a {
+        exprs.iter().enumerate().map(|(i, e)| (format!("c{i}"), self.agg(*e)))
     }
 }
 
@@ -471,6 +487,12 @@ impl PlanCompiler for MongoCompiler {
     type Refusal = MongoRefusal;
 
     fn compile(tpl: &PhysicalTemplate) -> Result<MongoArtifact, MongoRefusal> {
+        Self::compile_with_output_total(tpl, false)
+    }
+}
+
+impl MongoCompiler {
+    fn compile_with_output_total(tpl: &PhysicalTemplate, exact_output_total: bool) -> Result<MongoArtifact, MongoRefusal> {
         let cx = Cx { tpl, fold_fields: None };
         let mut out = Vec::new();
         let established = cx.compile_blocks(&mut out)?;
@@ -481,13 +503,17 @@ impl PlanCompiler for MongoCompiler {
                 if matches!(tpl.demand, TerminalDemand::First(_)) {
                     out.push(d([("$limit", lit(1i64))]));
                 }
-                match shape {
-                    ProjectionShape::AllEntityColumns => out.push(d([("$project", d([("_id", lit(0))]))])),
-                    ProjectionShape::Exprs(es) => {
-                        let mut fields = vec![("_id".to_owned(), lit(0))];
-                        fields.extend(es.iter().enumerate().map(|(i, e)| (format!("c{i}"), cx.agg(*e))));
-                        out.push(d([("$project", Tpl::Doc(fields))]));
-                        projected = Some(es.len());
+                if exact_output_total {
+                    projected = watch::counted_projection(&cx, shape, &established, &mut out);
+                } else {
+                    match shape {
+                        ProjectionShape::AllEntityColumns => out.push(d([("$project", d([("_id", lit(0))]))])),
+                        ProjectionShape::Exprs(es) => {
+                            let mut fields = vec![("_id".to_owned(), lit(0))];
+                            fields.extend(cx.projected_fields(es));
+                            out.push(d([("$project", Tpl::Doc(fields))]));
+                            projected = Some(es.len());
+                        }
                     }
                 }
             }
@@ -600,6 +626,10 @@ pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, StorageError> {
 
 /// The entity read back from a document, column by column. A missing field reads as null.
 pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, StorageError> {
+    Ok(T::from_row(&mut document_values::<T>(doc)?.into_iter()))
+}
+
+fn document_values<T: MongoEntity>(doc: &Document) -> Result<Vec<Scalar>, StorageError> {
     let mut values = Vec::with_capacity(T::LEAVES);
     for col in &T::schema().columns {
         let (last, parents) = col.path.split_last().expect("a column has a path");
@@ -609,7 +639,24 @@ pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, StorageError> 
         }
         values.push(decode(col.value_type(), cur.and_then(|d| d.get(last)))?);
     }
-    Ok(T::from_row(&mut values.into_iter()))
+    Ok(values)
+}
+
+fn decode_out<T: MongoEntity, Out: FromRow>(art: &MongoArtifact, doc: &Document) -> Result<Out, StorageError> {
+    match art.projected {
+        Some(width) => {
+            let mut row = Vec::with_capacity(width);
+            for i in 0..width {
+                row.push(decode(art.outputs[i], doc.get(format!("c{i}")))?);
+            }
+            Ok(Out::from_row(&mut row.into_iter()))
+        }
+        None if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Out>() => {
+            Ok(Out::from_row(&mut document_values::<T>(doc)?.into_iter()))
+        }
+        None => Out::from_entity(&from_document::<T>(doc)?)
+            .ok_or_else(|| engine("the requested type cannot read this entity")),
+    }
 }
 
 /// A queryable handle to one entity's collection: `tickets.query(|t| ..).await?`.
@@ -682,24 +729,7 @@ impl<T: MongoEntity> MongoCollection<T> {
 
     /// Entity rows (read through the schema) or projected rows (decoded value by value).
     pub fn exec_out<Out: FromRow>(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Out>, StorageError> {
-        let docs = self.run(art, params)?;
-        let mut out = Vec::with_capacity(docs.len());
-        for doc in docs {
-            out.push(match art.projected {
-                Some(width) => {
-                    let mut row = Vec::with_capacity(width);
-                    for i in 0..width {
-                        row.push(decode(art.outputs[i], doc.get(format!("c{i}")))?);
-                    }
-                    Out::from_row(&mut row.into_iter())
-                }
-                None => {
-                    let row: T = from_document(&doc)?;
-                    Out::from_entity(&row).expect("an un-projected query yields its entity")
-                }
-            });
-        }
-        Ok(out)
+        self.run(art, params)?.iter().map(|doc| decode_out::<T, Out>(art, doc)).collect()
     }
 
     pub fn exec_count(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<usize, StorageError> {

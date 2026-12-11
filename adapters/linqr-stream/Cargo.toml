@@ -1,0 +1,16 @@
+[package]
+name = "linqr-stream"
+description = "Watch LinqR queries over asynchronous streams of Rust rows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures-core = "0.3"
+linqr.workspace = true
+
+[dev-dependencies]
+futures-channel = "0.3"
+futures-util = "0.3"

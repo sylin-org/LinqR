@@ -212,6 +212,26 @@ proptest! {
         let bound = Product::plan().query(|p| p.available && p.price < threshold).skip(1).take(5);
         prop_assert_eq!(dataset.apply(&bound).count(), kept.count());
         prop_assert_eq!(dataset.apply(&bound).sum(|p| p.price), Ok(total));
+        // One detached projection, two independently opened executions and their own startup facts.
+        let projected = bound.select(|p| p.id);
+        let expected_ids: Vec<_> = dataset.iter().filter(|p| p.available && p.price < threshold)
+            .skip(1).take(5).map(|p| p.id).collect();
+        let mut from_vec = Vec::new();
+        let vector = dataset.apply(&projected).on_each(|id| from_vec.push(id)).run().unwrap();
+        let mut from_feed = Vec::new();
+        let mut feed_percent = Vec::new();
+        let feed = linqr_stream::Feed::new(futures_util::stream::iter(dataset.clone()));
+        let watch = feed.apply(&projected)
+            .on_each(|id| from_feed.push(id)).on_percent(|p| feed_percent.push(p));
+        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        let streamed = RUNTIME.get_or_init(|| tokio::runtime::Builder::new_current_thread().build().unwrap())
+            .block_on(watch.run()).unwrap();
+        prop_assert_eq!(from_vec, &expected_ids[..]);
+        prop_assert_eq!(from_feed, &expected_ids[..]);
+        prop_assert_eq!(vector.facts.input_total, Some(dataset.len() as u64));
+        prop_assert_eq!(streamed.facts, RunFacts::stream());
+        prop_assert_eq!(streamed.yielded, vector.yielded);
+        prop_assert!(feed_percent.is_empty());
         prop_assert_eq!(dataset.query(q!(|p| p.available && p.price < threshold)).skip(1).take(5)
             .sum(q!(|p| p.price)), Ok(total));
 

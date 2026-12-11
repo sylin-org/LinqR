@@ -1,0 +1,240 @@
+use linqr::collections::MemSource;
+use linqr::ir::{EvalError, OrderState};
+use linqr::prelude::*;
+use linqr::query::LinqSource;
+use linqr::watch::RunFacts;
+use std::cell::Cell;
+
+#[derive(Queryable)]
+struct Ticket {
+    id: i64,
+    lane: i64,
+    open: bool,
+    title: String,
+}
+
+fn tickets(len: i64) -> Vec<Ticket> {
+    (0..len)
+        .map(|id| Ticket {
+            id,
+            lane: id % 3,
+            open: id % 2 == 0,
+            title: id.to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
+    let rows = tickets(5);
+    let mut borrowed = Vec::new();
+    rows.query(|r| r.open)
+        .on_each(|r| borrowed.push(r))
+        .run()
+        .unwrap();
+    assert_eq!(borrowed.len(), 3);
+    assert!(std::ptr::eq(borrowed[1], &rows[2]));
+
+    let mut from_refs = Vec::new();
+    borrowed
+        .skip(1)
+        .on_each(|r| from_refs.push(r))
+        .run()
+        .unwrap();
+    assert!(std::ptr::eq(from_refs[0], &rows[2]));
+
+    let title = rows[2].title.as_ptr();
+    let mut owned = Vec::new();
+    rows.into_source()
+        .skip(2)
+        .take(1)
+        .on_each(|r| owned.push(r))
+        .run()
+        .unwrap();
+    assert_eq!(owned.len(), 1);
+    assert_eq!(owned[0].title.as_ptr(), title);
+}
+
+#[test]
+fn filtered_runs_measure_input_even_when_every_row_is_rejected() {
+    let rows = tickets(200);
+    let mut facts = None;
+    let mut percents = Vec::new();
+    let progress = rows
+        .query(|r| r.id < 0)
+        .on_start(|start| facts = Some(start))
+        .on_each(|_| panic!("the predicate rejects every row"))
+        .on_percent(|percent| percents.push(percent))
+        .run()
+        .unwrap();
+
+    assert_eq!(facts, Some(RunFacts::collection(200, None)));
+    assert_eq!(progress.seen, Some(200));
+    assert_eq!(progress.yielded, 0);
+    assert_eq!(percents.first(), Some(&0));
+    assert_eq!(percents.last(), Some(&100));
+    assert!(percents.iter().any(|p| (1..100).contains(p)));
+    assert!(percents.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn a_small_filtered_batch_reports_each_input_row() {
+    let rows = tickets(4);
+    let mut percents = Vec::new();
+    let progress = rows
+        .query(|r| r.open)
+        .on_percent(|p| percents.push(p))
+        .run()
+        .unwrap();
+    assert_eq!(progress.seen, Some(4));
+    assert_eq!(progress.yielded, 2);
+    assert_eq!(percents, [0, 25, 50, 75, 100]);
+}
+
+#[test]
+fn take_after_filter_can_complete_with_input_left_unscanned() {
+    let rows = tickets(256);
+    let mut ids = Vec::new();
+    let mut percents = Vec::new();
+    let progress = rows
+        .query(q!(|r| r.id >= 4))
+        .take(2)
+        .select(|r| r.id)
+        .on_each(|id| ids.push(id))
+        .on_percent(|percent| percents.push(percent))
+        .run()
+        .unwrap();
+
+    assert_eq!(ids, [4, 5]);
+    assert_eq!(progress.facts, RunFacts::collection(256, None));
+    assert!((6..256).contains(&progress.seen.unwrap()));
+    assert!((1..100).contains(&progress.percent().unwrap()));
+    assert_eq!(percents.last().copied(), progress.percent());
+}
+
+#[test]
+fn sorting_and_windowing_keep_stage_order_and_count_the_source_once() {
+    let rows = tickets(192);
+    let mut ids = Vec::new();
+    let progress = rows
+        .order_by(|r| (r.id, SortDir::Desc))
+        .query(|r| r.open)
+        .take(8)
+        .order_by(|r| r.lane)
+        .skip(1)
+        .take(3)
+        .select(q!(|r| r.id))
+        .on_each(|id| ids.push(id))
+        .run()
+        .unwrap();
+
+    assert_eq!(ids, [180, 190, 184]);
+    assert_eq!(progress.facts, RunFacts::collection(192, None));
+    assert_eq!(progress.seen, Some(192));
+    assert_eq!(progress.yielded, 3);
+}
+
+#[test]
+fn a_window_without_filters_has_an_exact_output_total() {
+    let rows = tickets(20);
+    let mut ids = Vec::new();
+    let mut percents = Vec::new();
+    let progress = rows
+        .order_by(|r| (r.id, SortDir::Desc))
+        .skip(2)
+        .take(4)
+        .select(|r| r.id)
+        .on_each(|id| ids.push(id))
+        .on_percent(|p| percents.push(p))
+        .run()
+        .unwrap();
+
+    assert_eq!(progress.facts, RunFacts::collection(20, Some(4)));
+    assert_eq!(progress.seen, Some(20));
+    assert_eq!(ids, [17, 16, 15, 14]);
+    assert_eq!(percents, [0, 25, 50, 75, 100]);
+}
+
+#[test]
+fn an_earlier_filter_error_takes_precedence_over_a_projection_error() {
+    #[derive(Queryable)]
+    struct Row {
+        divisor: i64,
+        increment: i64,
+    }
+
+    let mut rows: Vec<_> = (0..131)
+        .map(|_| Row {
+            divisor: 1,
+            increment: 0,
+        })
+        .collect();
+    rows[0].increment = i64::MAX;
+    rows[130].divisor = 0;
+    let plan = Row::plan().query(q!(|r| 1 / r.divisor > 0));
+    let mut yielded = Vec::new();
+    let result = rows
+        .apply(&plan)
+        .take(1)
+        .select(q!(|r| r.increment + 1))
+        .on_each(|n| yielded.push(n))
+        .run();
+    assert!(matches!(result, Err(EvalError::DivisionByZero)));
+    assert!(yielded.is_empty());
+    assert!(matches!(
+        rows.apply(&plan).take(0).watch().run(),
+        Err(EvalError::DivisionByZero)
+    ));
+}
+
+#[test]
+fn watching_an_unknown_length_source_uses_one_scan_and_take_zero_leaves_it_unread() {
+    struct Counted<'a>(&'a Cell<usize>);
+
+    impl LinqSource for Counted<'_> {
+        type Entity = i64;
+    }
+
+    impl MemSource for Counted<'_> {
+        type Item = i64;
+        const ORDER: OrderState = OrderState::TotalOrder;
+
+        fn into_items(self) -> Vec<i64> {
+            panic!("the source supports a scan")
+        }
+
+        fn try_visit_until(
+            self,
+            mut visit: impl FnMut(i64) -> Result<bool, EvalError>,
+        ) -> Result<(), EvalError> {
+            for row in 0..4 {
+                self.0.set(self.0.get() + 1);
+                if !visit(row)? {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let reads = Cell::new(0);
+    let mut percents = Vec::new();
+    let empty = Counted(&reads)
+        .take(0)
+        .on_percent(|p| percents.push(p))
+        .run()
+        .unwrap();
+    assert_eq!(reads.get(), 0);
+    assert_eq!(empty.seen, Some(0));
+    assert_eq!(empty.yielded, 0);
+    assert_eq!(percents, [0, 100]);
+
+    let progress = Counted(&reads)
+        .query(|n| *n > 1)
+        .on_percent(|_| panic!("this source exposes no denominator"))
+        .run()
+        .unwrap();
+    assert_eq!(reads.get(), 4);
+    assert_eq!(progress.seen, Some(4));
+    assert_eq!(progress.yielded, 2);
+}

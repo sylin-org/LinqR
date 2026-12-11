@@ -958,6 +958,7 @@ name = "linqr-integration"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "linqr",
  "linqr-conformance",
  "linqr-jsondoc",
@@ -965,6 +966,7 @@ dependencies = [
  "linqr-relational",
  "linqr-sqlite",
  "linqr-storage",
+ "linqr-stream",
  "mongodb",
  "proptest",
  "serde",
@@ -999,6 +1001,7 @@ dependencies = [
  "linqr-conformance",
  "linqr-storage",
  "mongodb",
+ "tokio",
 ]
 
 [[package]]
@@ -1039,6 +1042,16 @@ version = "0.1.0"
 dependencies = [
  "linqr",
  "linqr-fixture",
+]
+
+[[package]]
+name = "linqr-stream"
+version = "0.1.0"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "futures-util",
+ "linqr",
 ]
 
 [[package]]

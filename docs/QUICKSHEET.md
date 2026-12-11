@@ -42,6 +42,17 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | `into_source` | Consume an owned Vec or VecDeque and move whole rows into the result. | `tickets.into_source().query(\|t\| t.open).to_vec()` |
 | `retain_query` | Keep matches in place and return the number removed. Supports Vec, VecDeque and HashSet. | `tickets.retain_query(\|t\| t.open)` |
 
+## Watch a run
+
+| Operator | What it does | Example |
+| --- | --- | --- |
+| `on_start` | Read the source's startup facts once for this execution. | `open.on_start(\|f\| println!("{:?}", f.input_total)).run()?` |
+| `on_each` | Receive each materialized result. A projection gives the callback its projected type. | `open.select(\|t\| t.id).on_each(\|id\| ids.push(id)).run()?` |
+| `on_percent` | Report changes against an exact input or output total. Unknown totals produce no events. | `open.on_percent(\|p\| println!("{p}%")).run()?` |
+| `watch` | Run for its counters alone. Vec uses `.run()?`. SQLite, MongoDB and live feeds use `.await?`. | `let progress = feed.query(\|t\| t.open).watch().await?;` |
+| `with_batch_size` | Request a MongoDB cursor batch size and expose it in the startup facts. | `let source = db.with_batch_size(NonZeroU32::new(100).unwrap());` |
+| `with_exact_output_total` | Ask a SQLite or MongoDB async handle to count this watch's result before delivering rows. | `let counted = db.with_exact_output_total();` |
+
 ## Name and combine queries
 
 | Operator | What it does | Example |

@@ -14,12 +14,14 @@ linqr-sqlite.workspace = true
 linqr-relational.workspace = true
 linqr-jsondoc.workspace = true
 linqr-mongodb.workspace = true
+linqr-stream.workspace = true
+futures-util = "0.3"
 mongodb.workspace = true
 linqr-conformance.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 proptest.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 anyhow.workspace = true
 
 [[bench]]

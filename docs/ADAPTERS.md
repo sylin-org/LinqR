@@ -56,6 +56,34 @@ let visible = db.scoped(|t| t.tenant_id == 7)
 
 The answer is **1**. Inspect the first block for the tenant filter, sort and two-row window. The second filters by open status. Count its output. An answer of **2** can expose a moved filter or a lost window. An answer of **0** can expose a tenant scope applied too late.
 
+## Watching rows from a cursor
+
+Implement `linqr::watch::WatchSource<Out, Mode>` on the query source, alongside the execution
+contracts it supports. `run_watch` receives a typed plan and the callbacks for one execution.
+Its associated run type can be a synchronous result or a future. The source owns I/O, buffering,
+and cursor lifetime. The core owns callback dispatch and the arithmetic for percentages.
+
+1. Open the cursor for the pushed-down plan. Call `watcher.begin(facts)` once its startup
+   metadata is available, before delivering the first item. Use `RunFacts::unknown()` when the
+   cursor exposes no cardinality. Supply `RunFacts::output(n)` only for an exact result total
+   valid for this execution. A configured fetch size goes in `.with_batch_size(n)`.
+2. Decode the requested row shape and call `observer.emit(item)` once per delivered row in
+   result order. A source that actually observes its input can use `advance_input(n)` with the
+   **increment** in rows examined. Cursor deliveries alone reveal only the output count.
+3. On success return `observer.finish()`. Propagate a read or evaluation error directly.
+   Items dispatched before an error remain observable. Release the cursor on cancellation.
+
+The MongoDB handle opens a native async cursor. Its optional exact-count aggregation returns
+the result count alongside the rows and restores the query order. Test a filtered, projected
+query over several batches with both count modes, including an empty result and a fresh run
+after the data changes. [MongoDB watch implementation](../adapters/linqr-mongodb/src/watch.rs)
+
+SQLite opens a dedicated reader on a Tokio blocking worker and sends rows through a bounded
+channel. The watcher invokes callbacks on the awaiting task. In exact-total mode, a SQL window
+count on the same cursor supplies the run total after adjusting for its final limit and offset.
+Closing the receiver stops delivery and signals SQLite to
+interrupt any statement still running. [SQLite watch implementation](../adapters/linqr-sqlite/src/watch.rs)
+
 ## Mandatory certification baseline
 
 | Capability | A test that distinguishes the right result |

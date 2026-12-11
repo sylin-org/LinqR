@@ -39,14 +39,15 @@ to be run somewhere else is here, and nothing here names a particular engine.
 | `linqr-conformance` | the kit that decides whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
 | `linqr-relational` | what relational adapters share: table and column naming, `#[relational(..)]` | `linqr` |
 
-**Adapters** (`adapters/`) connect one engine each. An adapter decides everything about its
-engine: how values are stored and read back, what it refuses, and why.
+**Adapters** (`adapters/`) connect LinqR to a database or a live source. Each database adapter
+owns its storage mapping and command execution. The stream adapter polls a caller-supplied feed.
 
 | Crate | Engine | Depends on | Standing |
 | --- | --- | --- | --- |
 | `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified; in-memory databases in the tests |
 | `linqr-mongodb` | MongoDB | `linqr-storage`, `mongodb` (BSON through `mongodb::bson`) | certified against one standalone `mongod` 9.0.2 |
 | `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `serde_json` | certified; a second reference engine for tests, not a store to deploy |
+| `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core` | watched filters, windows and projections in arrival order |
 
 ```toml
 # A domain crate: entities, query specifications, in-memory execution. Core only.
@@ -182,6 +183,56 @@ for the default vector. Plain Rust expresses the same request with
 When the only result you need is the total, `tickets.query(|t| t.open).sum(|t| t.points)?`
 filters and sums the vector in one pass. For a query you intend to refine later, bind the query and call its
 terminal at the point of use.
+
+## Watching results
+
+`.on_each()` receives each result in query order, after filtering, windows and projection.
+`.on_start()` receives the facts for this execution. `.on_percent()` receives integer
+percentages only when the source has an exact total for the quantity being measured.
+
+```rust
+use linqr::prelude::*;
+
+#[derive(Queryable)]
+struct Sample { active: bool, score: i64 }
+
+let samples = vec![
+    Sample { active: false, score: 10 },
+    Sample { active: true, score: 80 },
+    Sample { active: true, score: 95 },
+];
+let mut scores = Vec::new();
+let progress = samples.query(|s| s.active)
+    .select(|s| s.score)
+    .on_start(|facts| assert_eq!(facts.input_total, Some(3)))
+    .on_each(|score| scores.push(score))
+    .on_percent(|p| println!("{p}%"))
+    .run()?;
+assert_eq!(scores, [80, 95]);
+assert_eq!((progress.seen, progress.yielded), (Some(3), 2));
+# Ok::<(), EvalError>(())
+```
+
+| Source | Start the watch | Facts at startup |
+| --- | --- | --- |
+| Vec | `.run()?` | Exact input length. A projection, sort or window can also preserve a known output count. |
+| `linqr_mongodb::AsyncMongoCollection<T>` | `.await?` | An ordinary cursor exposes results with an unknown total. `.with_exact_output_total()` requests the exact post-query count in the same aggregation. `.with_batch_size(size)` records the requested fetch size. |
+| `linqr_sqlite::AsyncSqliteDb<T>` | `.await?` | An ordinary watch reports an unknown total. `.with_exact_output_total()` obtains the total from the same SQL statement. SQLite steps through the cursor on a Tokio blocking worker. |
+| `linqr_stream::Feed::new(stream)` | `.await?` | An open stream counts arrivals and yielded rows. Its total stays unknown, including after a `take`. |
+
+An exact **output** total measures rows delivered. Otherwise an exact **input** total measures
+rows examined. Known runs announce 0 at startup, then each new observed integer percentage.
+A successful empty run with a known zero total announces 100 at completion. A short-circuiting
+query can finish having examined only part of its input. Completion and percentage are separate.
+
+Callbacks run inline and can borrow local state for the duration of the watch. MongoDB's
+exact-total option requires MongoDB 5.0 or later and makes the server finish counting before
+the first result reaches the caller. [Examples with a shared plan](docs/SCENARIOS.md#7-how-do-i-watch-open-tickets-as-they-arrive)
+
+The MongoDB exact-count option processes the result set on the server before delivering its
+first row. The default watch requests no count. A feed releases its upstream stream when the
+window closes or the future is dropped. Callbacks execute inline and can borrow local state.
+[Adapter contract](docs/ADAPTERS.md#watching-rows-from-a-cursor) · [Watcher semantics](docs/adr/0017-observing-query-execution.md)
 
 ## Tour
 

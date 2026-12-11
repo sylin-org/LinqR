@@ -9,6 +9,7 @@
 use linqr_storage::*;
 use linqr::query::IntoFilter;
 use linqr::{LinqSource, Plan, Queryable};
+mod watch;
 
 /// Why this adapter declines a query or a value. These are facts about this engine. One travels
 /// inside a `StorageError` as its source: `error.reason::<SqliteRefusal>()`.
@@ -243,6 +244,12 @@ impl PlanCompiler for SqliteCompiler {
     type Refusal = SqliteRefusal;
 
     fn compile(tpl: &PhysicalTemplate) -> Result<Self::Artifact, SqliteRefusal> {
+        Self::compile_with_output_total(tpl, false)
+    }
+}
+
+impl SqliteCompiler {
+    fn compile_with_output_total(tpl: &PhysicalTemplate, count_output: bool) -> Result<SqliteArtifact, SqliteRefusal> {
         let mut binds = Vec::new();
         let all_cols = tpl.schema.columns.iter().map(column_name).collect::<Vec<_>>().join(", ");
 
@@ -262,7 +269,7 @@ impl PlanCompiler for SqliteCompiler {
 
         let sql = match &tpl.demand {
             TerminalDemand::Rows(proj) | TerminalDemand::First(proj) => {
-                let select_cols = match proj {
+                let mut select_cols = match proj {
                     ProjectionShape::AllEntityColumns => all_cols,
                     ProjectionShape::Exprs(exprs) => {
                         let mut cols = Vec::with_capacity(exprs.len());
@@ -272,6 +279,9 @@ impl PlanCompiler for SqliteCompiler {
                         cols.join(", ")
                     }
                 };
+                if count_output {
+                    select_cols.push_str(", COUNT(*) OVER ()");
+                }
                 Self::render_block_subquery(tpl, last_block, &current_from, &current_alias, &select_cols, &mut binds)?
             }
             TerminalDemand::Sum { .. } => return Err(SqliteRefusal::CheckedSum),
@@ -394,7 +404,14 @@ fn validate_and_bind_params(
 /// (`meta_priority`), named by [`column_name`].
 pub struct SqliteStore<T: Queryable> {
     conn: Mutex<Connection>,
+    uri: String,
     _entity: PhantomData<fn() -> T>,
+}
+
+fn open_connection(uri: &str) -> Result<Connection, StorageError> {
+    let conn = Connection::open(uri).map_err(engine)?;
+    conn.execute_batch("PRAGMA case_sensitive_like = ON;").map_err(engine)?;
+    Ok(conn)
 }
 
 fn engine(e: rusqlite::Error) -> StorageError {
@@ -457,6 +474,10 @@ fn read_scalars(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Vec<Scala
         .collect()
 }
 
+fn decode_row(raw: Vec<Scalar>, outputs: &[ValueType]) -> Result<Vec<Scalar>, StorageError> {
+    raw.into_iter().zip(outputs).map(|(raw, ty)| decode(*ty, raw)).collect()
+}
+
 impl<T: Queryable> SqliteStore<T> {
     pub fn open_in_memory(seed: &[T]) -> Result<Self, StorageError> {
         let schema = T::schema();
@@ -508,9 +529,15 @@ impl<T: Queryable> SqliteStore<T> {
             })
             .collect();
 
-        let conn = Connection::open_in_memory().map_err(engine)?;
+        // The anchor keeps this database alive. A watch opens its own reader, so delivering a
+        // row under backpressure never holds the ordinary query connection.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_STORE.fetch_add(1, Ordering::Relaxed);
+        let uri = format!("file:linqr_sqlite_{id}?mode=memory&cache=shared");
+        let conn = open_connection(&uri)?;
         conn.execute_batch(&format!(
-            "PRAGMA case_sensitive_like = ON; CREATE TABLE {} ({});",
+            "CREATE TABLE {} ({});",
             table_name(schema),
             cols.join(", ")
         ))
@@ -532,7 +559,7 @@ impl<T: Queryable> SqliteStore<T> {
             }
         }
 
-        Ok(Self { conn: Mutex::new(conn), _entity: PhantomData })
+        Ok(Self { conn: Mutex::new(conn), uri, _entity: PhantomData })
     }
 
     fn exec_scalar_rows(
@@ -547,8 +574,7 @@ impl<T: Queryable> SqliteStore<T> {
         let rows = stmt
             .query_map(rusqlite::params_from_iter(sql_params), |row| read_scalars(row, width))
             .map_err(engine)?;
-        rows.map(|r| r.map_err(engine)?.into_iter().zip(&artifact.outputs).map(|(raw, ty)| decode(*ty, raw)).collect())
-            .collect()
+        rows.map(|r| decode_row(r.map_err(engine)?, &artifact.outputs)).collect()
     }
 
     /// Runs an all-columns artifact and decodes entity rows.
@@ -585,22 +611,27 @@ impl<T: Queryable> SqliteStore<T> {
 /// A queryable handle to one entity's table: `db.query(|p| ..).await?`.
 pub struct AsyncSqliteDb<T: Queryable> {
     store: Arc<SqliteStore<T>>,
+    exact_output_total: bool,
 }
 impl<T: Queryable> Clone for AsyncSqliteDb<T> {
     fn clone(&self) -> Self {
-        Self { store: self.store.clone() }
+        Self { store: self.store.clone(), exact_output_total: self.exact_output_total }
     }
 }
 
 impl<T: Queryable> AsyncSqliteDb<T> {
     pub fn new(store: Arc<SqliteStore<T>>) -> Self {
-        Self { store }
+        Self { store, exact_output_total: false }
     }
 
     /// A handle that can only see the rows matching `f`. The scope is held privately, kept apart
     /// from the caller's stages, and applied ahead of stage 0 when the plan is lowered.
     pub fn scoped<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(&self, f: F) -> ScopedSqliteDb<T> {
-        ScopedSqliteDb { store: self.store.clone(), mandatory_scope: Plan::new().query(f) }
+        ScopedSqliteDb {
+            store: self.store.clone(),
+            mandatory_scope: Plan::new().query(f),
+            exact_output_total: self.exact_output_total,
+        }
     }
 }
 
@@ -609,10 +640,15 @@ impl<T: Queryable> AsyncSqliteDb<T> {
 pub struct ScopedSqliteDb<T: Queryable> {
     store: Arc<SqliteStore<T>>,
     mandatory_scope: Plan<T>,
+    exact_output_total: bool,
 }
 impl<T: Queryable> Clone for ScopedSqliteDb<T> {
     fn clone(&self) -> Self {
-        Self { store: self.store.clone(), mandatory_scope: self.mandatory_scope.clone() }
+        Self {
+            store: self.store.clone(),
+            mandatory_scope: self.mandatory_scope.clone(),
+            exact_output_total: self.exact_output_total,
+        }
     }
 }
 
