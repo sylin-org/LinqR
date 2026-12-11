@@ -819,6 +819,9 @@ chain.
 
 ## Documentation
 
+- [LINQ and LinqR capability matrix](docs/LINQ-COMPARISON.md)
+- [Epic 02 implementation backlog](docs/ROADMAP.md#epic-02--portable-query-intent-and-pull-based-paging)
+
 - [VISION.md](VISION.md): why this exists and what it will not become.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the crates and the pipeline from closure to artifact.
 - [docs/ROADMAP.md](docs/ROADMAP.md): the next engineering items, core and adapters separately.

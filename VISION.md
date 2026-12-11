@@ -69,6 +69,10 @@ that composes plans cannot inject SQL, and cannot widen a row scope it was hande
    Nothing is silently fetched and filtered on the client.
 5. **Evidence over assertion.** A capability exists when the conformance kit verifies it and a
    sabotaged driver fails it.
+6. **Reuse mechanisms.** Aim for the fewest moving parts that fully express the intent. Give
+   each responsibility one owner. When two features need the same behavior, both use that
+   owner's mechanism. Add a mechanism only for a distinct responsibility, in the layer that
+   has the knowledge to fulfill it.
 
 ## Non-goals
 

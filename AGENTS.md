@@ -87,6 +87,10 @@ source can use core directly. The core is what the project is measured by.
 
 ## Working rules
 
+- Apply the [mechanism reuse principle](VISION.md#principles) when designing a feature.
+  In the [paging design](docs/ROADMAP.md#pulling-pages-from-one-execution), the source supplies
+  the exact selected total when known, the run observer counts delivered rows, and the pager
+  controls how many rows the caller receives per pull. Its position reads the observer's count.
 - `linqr-conformance` uses only the public API of `linqr` and `linqr-storage`, and judges an
   adapter's error by its kind, never by its reason.
 - Claims match evidence. A compile pass is not runtime evidence; an in-process engine is not a
