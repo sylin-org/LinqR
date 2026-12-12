@@ -766,6 +766,7 @@ struct MddTable {
     nodes: Vec<MddNode>,
     dedup: HashMap<MddNode, MddId>,
     work_left: Cell<usize>,
+    has_fallible_conditions: bool,
 }
 
 impl MddTable {
@@ -774,6 +775,7 @@ impl MddTable {
             nodes: vec![MddNode::BoolTerm(false), MddNode::BoolTerm(true)],
             dedup: HashMap::new(),
             work_left: Cell::new(MAX_TOTAL_DECISIONS * MAX_DECISIONS_PER_PROBE),
+            has_fallible_conditions: false,
         }
     }
     fn exhausted(&self) -> bool { self.work_left.get() == 0 }
@@ -808,6 +810,25 @@ impl MddTable {
     fn mk_binary(&mut self, cond: ExprId, low: MddId, high: MddId) -> MddId {
         if low == high { return low; }
         self.intern(MddNode::Binary { cond, low, high })
+    }
+
+    // Native flags are probed outside symbolic decisions. If both traces start with
+    // the same decision, that test is unconditional. Emit it once before the flag.
+    fn join_traces(&mut self, flag: ExprId, low: MddId, high: MddId) -> MddId {
+        if self.has_fallible_conditions && low != high {
+            if let (
+                MddNode::Binary { cond, low: ll, high: lh },
+                MddNode::Binary { cond: other, low: hl, high: hh },
+            ) = (&self.nodes[low.0 as usize], &self.nodes[high.0 as usize]) {
+                if cond == other {
+                    let (cond, ll, lh, hl, hh) = (*cond, *ll, *lh, *hl, *hh);
+                    let low = self.mk_binary(flag, ll, hl);
+                    let high = self.mk_binary(flag, lh, hh);
+                    return self.intern(MddNode::Binary { cond, low, high });
+                }
+            }
+        }
+        self.mk_binary(flag, low, high)
     }
 
     fn mk_multi(&mut self, field: FieldId, variants: &'static [&'static str], branches: Vec<MddId>) -> MddId {
@@ -874,6 +895,9 @@ impl MddTable {
     }
 
     fn canonicalize_order(&mut self, root: MddId, arena: &PlanArena) -> MddId {
+        // Rebuilding by cofactors can move a guard or a checked condition ahead of the
+        // branch that originally reached it, even when variables are in discovery order.
+        if self.has_fallible_conditions { return root; }
         let terminal = |id: MddId| matches!(self.nodes[id.0 as usize], MddNode::BoolTerm(_) | MddNode::ExprTerm(_));
         let already_ordered = match &self.nodes[root.0 as usize] {
             MddNode::Binary { low, high, .. } => terminal(*low) && terminal(*high),
@@ -883,23 +907,19 @@ impl MddTable {
         if already_ordered { return root; }
         let mut vars = Vec::new();
         self.collect_vars(root, &mut vars);
-        // Fallible arithmetic predicates keep their order, so a guard still short-circuits a division.
-        let has_fallible = vars.iter().any(|v| matches!(v, CanonicalVar::Binary(e) if arena.is_fallible(*e)));
-        if !has_fallible {
-            // Allocation-free canonical variable order.
-            let prefix = |v: &CanonicalVar| match *v {
-                CanonicalVar::Binary(eid) => arena.canonical_prefix(eid),
-                CanonicalVar::Multi(fid, _) => (fid.0, 2u8, 1u64.checked_shl(u32::from(fid.0)).unwrap_or(0)),
-            };
-            vars.sort_by(|x, y| {
-                prefix(x).cmp(&prefix(y)).then_with(|| match (x, y) {
-                    (CanonicalVar::Binary(a), CanonicalVar::Binary(b)) => arena.cmp_structural(*a, *b),
-                    (CanonicalVar::Multi(..), CanonicalVar::Binary(_)) => Ordering::Less,
-                    (CanonicalVar::Binary(_), CanonicalVar::Multi(..)) => Ordering::Greater,
-                    (CanonicalVar::Multi(a, _), CanonicalVar::Multi(b, _)) => a.cmp(b),
-                })
-            });
-        }
+        // Allocation-free canonical variable order.
+        let prefix = |v: &CanonicalVar| match *v {
+            CanonicalVar::Binary(eid) => arena.canonical_prefix(eid),
+            CanonicalVar::Multi(fid, _) => (fid.0, 2u8, 1u64.checked_shl(u32::from(fid.0)).unwrap_or(0)),
+        };
+        vars.sort_by(|x, y| {
+            prefix(x).cmp(&prefix(y)).then_with(|| match (x, y) {
+                (CanonicalVar::Binary(a), CanonicalVar::Binary(b)) => arena.cmp_structural(*a, *b),
+                (CanonicalVar::Multi(..), CanonicalVar::Binary(_)) => Ordering::Less,
+                (CanonicalVar::Binary(_), CanonicalVar::Multi(..)) => Ordering::Greater,
+                (CanonicalVar::Multi(a, _), CanonicalVar::Multi(b, _)) => a.cmp(b),
+            })
+        });
 
         fn rebuild(
             idx: usize,
@@ -955,6 +975,9 @@ impl MddTable {
                     *cond
                 } else if *low == t && *high == f {
                     arena.mk_negated(*cond)
+                } else if low == high {
+                    let value = self.to_bool_expr(*low, arena);
+                    arena.intern(ExprNode::CaseWhen { arms: vec![(*cond, value)], else_expr: value })
                 } else if *low == f {
                     let h = self.to_bool_expr(*high, arena);
                     arena.mk_and(*cond, h)
@@ -969,6 +992,10 @@ impl MddTable {
                 } else if *high == t {
                     let l = self.to_bool_expr(*low, arena);
                     arena.mk_or(*cond, l)
+                } else if self.has_fallible_conditions {
+                    let h = self.to_bool_expr(*high, arena);
+                    let l = self.to_bool_expr(*low, arena);
+                    arena.intern(ExprNode::CaseWhen { arms: vec![(*cond, h)], else_expr: l })
                 } else {
                     let h = self.to_bool_expr(*high, arena);
                     let pos = arena.mk_and(*cond, h);
@@ -1027,6 +1054,9 @@ impl MddTable {
         if !self.has_expr_term(canon) {
             return self.to_bool_expr(canon, arena);
         }
+        if self.has_fallible_conditions {
+            return self.to_ordered_value_expr(canon, arena);
+        }
         // A native enum field returned as is: every branch of its node yields that branch's own
         // variant, which is the column itself.
         if let MddNode::Multi { field, variants, branches } = &self.nodes[canon.0 as usize] {
@@ -1058,6 +1088,31 @@ impl MddTable {
         }
         arms.reverse();
         arena.intern(ExprNode::CaseWhen { arms, else_expr })
+    }
+
+    fn to_ordered_value_expr(&self, id: MddId, arena: &mut PlanArena) -> ExprId {
+        if let Some(error) = arena.capture_error() { return arena.refuse(error); }
+        if !self.step() { return arena.refuse(CaptureError::DecisionDiagram); }
+        match &self.nodes[id.0 as usize] {
+            MddNode::ExprTerm(e) => *e,
+            MddNode::BoolTerm(b) => arena.intern(ExprNode::ConstBool(*b)),
+            MddNode::Binary { cond, low, high } => {
+                let value = self.to_ordered_value_expr(*high, arena);
+                let else_expr = if low == high { value } else { self.to_ordered_value_expr(*low, arena) };
+                arena.intern(ExprNode::CaseWhen { arms: vec![(*cond, value)], else_expr })
+            }
+            MddNode::Multi { field, variants, branches } => {
+                let lhs = arena.intern(ExprNode::Field(*field));
+                let (last, others) = branches.split_last().expect("a queryable enum has at least one variant");
+                let arms = others.iter().enumerate().map(|(i, &child)| {
+                    let rhs = arena.bind_param(Scalar::Sym(SymVal { ord: i as u16, variants }));
+                    let cond = arena.intern(ExprNode::Cmp(CmpOp::Eq, lhs, rhs));
+                    (cond, self.to_ordered_value_expr(child, arena))
+                }).collect();
+                let else_expr = self.to_ordered_value_expr(*last, arena);
+                arena.intern(ExprNode::CaseWhen { arms, else_expr })
+            }
+        }
     }
 
     fn has_expr_term(&self, id: MddId) -> bool {
@@ -1144,9 +1199,15 @@ where
     Roots: AsRef<[MddId]> + AsMut<[MddId]>,
 {
     // A predicate has one root on the stack. A projection carries one per output slot.
-    fn join_binary(mdd: &mut MddTable, cond: ExprId, mut low: Roots, high: Roots) -> Roots {
-        for (l, &h) in low.as_mut().iter_mut().zip(high.as_ref()) {
-            *l = mdd.mk_binary(cond, *l, h);
+    fn join_binary(mdd: &mut MddTable, cond: ExprId, mut low: Roots, high: Roots, fallible: bool) -> Roots {
+        mdd.has_fallible_conditions |= fallible;
+        for (low, &high) in low.as_mut().iter_mut().zip(high.as_ref()) {
+            *low = if fallible {
+                // Equal outcomes still depend on this decision completing successfully.
+                mdd.intern(MddNode::Binary { cond, low: *low, high })
+            } else {
+                mdd.join_traces(cond, *low, high)
+            };
         }
         low
     }
@@ -1165,7 +1226,7 @@ where
                 picks[idx] = 1;
                 let high = self.step_static(idx + 1, picks, mdd)?;
                 picks[idx] = 0;
-                Ok(Self::join_binary(mdd, self.dim_exprs[idx], low, high))
+                Ok(Self::join_binary(mdd, self.dim_exprs[idx], low, high, false))
             }
             StaticDim::Enum(field, variants) => {
                 let mut per_state = (0..variants.len()).map(|state| {
@@ -1194,9 +1255,10 @@ where
         let (next, longer_path) = DRIVER.with_borrow(|ctx| {
             if let Some(error) = ctx.arena.capture_error() { return Err(error); }
             if ctx.cursor < ctx.prefix.len() { return Err(CaptureError::ReplayDrift); }
-            Ok((ctx.next_atom, ctx.cursor > ctx.prefix.len() + 1))
+            let next = ctx.next_atom.map(|atom| (atom, ctx.arena.is_fallible(atom)));
+            Ok((next, ctx.cursor > ctx.prefix.len() + 1))
         })?;
-        let Some(atom) = next else { return Ok((self.map_out)(&out, mdd)); };
+        let Some((atom, fallible)) = next else { return Ok((self.map_out)(&out, mdd)); };
 
         let low = if longer_path {
             DRIVER.with_borrow_mut(|ctx| ctx.prefix.push((atom, false)));
@@ -1209,7 +1271,7 @@ where
         DRIVER.with_borrow_mut(|ctx| ctx.prefix.push((atom, true)));
         let high = self.step_dynamic(proxy, mdd)?;
         DRIVER.with_borrow_mut(|ctx| ctx.prefix.pop());
-        Ok(Self::join_binary(mdd, atom, low, high))
+        Ok(Self::join_binary(mdd, atom, low, high, fallible))
     }
 }
 

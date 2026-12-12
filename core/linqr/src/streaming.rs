@@ -67,6 +67,18 @@ impl<T: Queryable> StreamingStages<T> {
         }
         Ok(true)
     }
+
+    /// Accept one arrival for a cardinality decision without decoding its output.
+    pub fn accept_for_count(&mut self, row: &T) -> Result<bool, EvalError> {
+        if !self.accept(row)? {
+            return Ok(false);
+        }
+        let arena = self.plan.arena();
+        for id in self.plan.projection_checks() {
+            eval_expr(&arena.nodes, &arena.params, id, row)?;
+        }
+        Ok(true)
+    }
 }
 
 /// Runs the ordered single-row stages and projects each selected arrival.

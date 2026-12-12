@@ -177,6 +177,12 @@ handle that records operations into the plan arena.
    decision diagram is built. A run costs a proxy build and a call: column handles come from a
    per-arena table indexed by field, and each run's result is compared in place.
 
+A checked comparison remains observable even when both paths return the same value.
+Capture preserves the order of reachable checked decisions and uses `CaseWhen` for
+branch-dependent results. A native flag can guard division in `exempt || price / units > 0`.
+With the operands reversed, zero units still cause `DivisionByZero`. Rebinding set membership
+to a computed value or group key translates the null member into an explicit null test.
+
 During replay, the driver keeps the forced decisions in one thread-local stack and checks
 each decision against the current closure. A probe remembers the first decision past that
 stack so the next replay can explore its other outcome. A predicate returns one diagram
@@ -294,7 +300,9 @@ events to caller-owned contributors. Both crates depend on the core independentl
 (`blocks` before each `GroupSpec` barrier), the trailing `blocks`, and the demand
 (`Rows`, `First`, `Count`, `Exists`, `Aggregate(Vec<AggregateOp>)`). Post-group sort normalization
 recognizes when all projected group keys of the active `GroupSpec` are covered (`UniqueDomain::Group`).
-The template is `Eq + Hash` and contains no parameter value.
+For a cardinality request, `projection_checks` lists only the final outputs whose evaluation
+can fail. An empty list keeps the count or existence fast path. Otherwise the terminal also
+observes row order. The template is `Eq + Hash` and contains no parameter value.
 
 `Plan::order_state` classifies a result as `UnorderedBag`, `PartialOrder` or `TotalOrder` (a sort
 that includes the unique key). The classification decides how results are compared in tests.
@@ -345,9 +353,12 @@ collections, `UnorderedBag` for hash-based ones. `to_vec()?` yields the source's
 `Vec<&T>` can be queried while preserving the underlying lifetimes. In a `#[linqr::queries]`
 function, a `Result<Vec<_>, _>` binding requests execution at that statement.
 
-Every data-dependent failure reaches the terminal through `Result`. Evaluation can stop at
-a decisive row for `exists`, `first` or bounded cardinality. An effectful sort key or projection
-cannot be discarded merely because the requested result is a count. `retain_query` computes
+Every data-dependent failure reaches the terminal through `Result`. A checked filter or
+sort runs over its stage input. A final projection runs on the rows the terminal consumes
+after the windows. `count` consumes all selected rows, `exists` at most one and `is_unique`
+at most two. An overflow on the second projected row fails the count and uniqueness checks
+while existence succeeds after the first valid row. `at_least(0)` needs no rows.
+`retain_query` computes
 the selection before changing the collection. A group can hand out its owned member rows once,
 enforced by the projection type.
 
@@ -530,6 +541,12 @@ chunks. SQLite and PostgreSQL own their connections, native values, execution an
 `DocumentResult` identifies whole documents, projected rows, aggregates with empty defaults,
 counts or existence. JSON and BSON use the same ordered column names. JsonDoc interprets
 the stages locally. MongoDB binds the pipeline to BSON and manages its cursor.
+
+Checked Boolean operands compile to ordered conditional expressions. Where an optimizer
+could move a filter or stop before a checked stage finishes, the relational compiler uses
+a full-frame window and the document compiler reuses the exact-total window. Scalar
+terminals consume checked projections on the server. No row fetch is required to verify
+a count. See [ADR 0031](adr/0031-observable-query-semantics.md).
 
 Fixed-point division requires a quotient representable by LinqR Decimal. Core, managed
 SQLite and JsonDoc report zero divisors, inexact division and overflow separately.

@@ -27,6 +27,8 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 ## Get a result
 
 Collection terminals return `Result<_, EvalError>`. Use `?` to propagate evaluation errors.
+Guard arithmetic in the order you mean, as in `lines.query(|l| l.units > 0 && l.cents / l.units >= 100)`.
+Checked projections run for each consumed row, up to one for `exists` and all selected rows for `count`.
 
 | Operator | What it does | Example |
 | --- | --- | --- |

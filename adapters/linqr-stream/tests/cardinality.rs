@@ -26,7 +26,7 @@ fn an_open_feed_resolves_at_the_second_match_and_disconnects() {
         let (mut tx, rx) = mpsc::channel::<Event>(1);
         let query = Feed::new(rx)
             .query(q!(|event| event.visible))
-            .select(q!(|event| event.value));
+            .select(q!(|event| event.visible));
         let mut run = Box::pin(if threshold {
             query.at_least(2)
         } else {
@@ -51,6 +51,27 @@ fn an_open_feed_resolves_at_the_second_match_and_disconnects() {
         assert_eq!(answer, expected);
         assert!(tx.is_closed());
     }
+}
+
+#[test]
+fn cardinality_checks_only_the_projected_arrivals_it_consumes() {
+    let open = || Feed::new(stream::iter([0_i64, i64::MAX])).select(|n| *n + 1);
+    let overflow = FeedError::Evaluation(EvalError::ArithmeticOverflow);
+
+    assert_eq!(open().count().now_or_never(), Some(Err(overflow.clone())));
+    assert_eq!(open().exists().now_or_never(), Some(Ok(true)));
+    assert_eq!(open().is_unique().now_or_never(), Some(Err(overflow.clone())));
+    assert_eq!(open().at_least(1).now_or_never(), Some(Ok(true)));
+    assert_eq!(open().at_least(0).now_or_never(), Some(Ok(true)));
+
+    let invalid = Feed::new(stream::iter([matching_event(1)])).select(q!(|event| event.value));
+    assert_eq!(
+        invalid.exists().now_or_never(),
+        Some(Err(FeedError::Evaluation(EvalError::NonFiniteFloat)))
+    );
+
+    let feed = Feed::new(stream::iter([i64::MAX]));
+    assert_eq!(feed.select(|n| *n + 1).exists().now_or_never(), Some(Err(overflow)));
 }
 
 #[test]

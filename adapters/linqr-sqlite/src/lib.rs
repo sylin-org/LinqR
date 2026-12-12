@@ -159,6 +159,8 @@ fn relational_to_sql(val: RelationalValue) -> SqlValue {
         RelationalValue::F64(v) => SqlValue::Real(v),
         RelationalValue::Text(s) => SqlValue::Text(s),
         RelationalValue::Bytes(b) => SqlValue::Blob(b),
+        RelationalValue::Date(_) | RelationalValue::Timestamp(_) | RelationalValue::Uuid(_)
+        | RelationalValue::Array(..) => unreachable!("SQLite uses integer, blob, and JSON bindings"),
     }
 }
 

@@ -18,6 +18,7 @@ source-owned execution and exact arithmetic.
 [Epic 09](#epic-09--filesystem-queries-and-live-changes) applies the one intent, one plan
 principle to file selection and live changes.
 [Epic 10](#epic-10--execution-confidence) covers execution confidence and adoption.
+[Epic 11](#epic-11--observable-query-semantics) covers expression fidelity and adoption on an existing database.
 
 ## Core
 
@@ -614,6 +615,42 @@ reused one compiled artifact for 999 of the 1,000 lookups.
   generated cases each with `PROPTEST_RNG_SEED=1010` and
   `LINQR_REQUIRE_LIVE_DATABASES=1`. The release run took 570.50 seconds excluding
   compilation. The cross-topology property required PostgreSQL 17.12 and MongoDB 9.0.2.
+
+## Epic 11 — Observable query semantics
+
+A saved expression has the same observable result as its Rust specification, including
+which arithmetic is reached. A provider may remove work only when the caller cannot
+observe the difference. The public query vocabulary stays unchanged.
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| 11.1 P0 | Core expression import | Membership containing `None` survives projection, distinct and grouping, including mixed sets. |
+| 11.2 P0 | Capture | Inline and `q!` agree with Rust on guard-first and division-first predicates, including an otherwise decisive Boolean. |
+| 11.3 P0 | Execution and topology rings | Checked keys, projections and staged predicates preserve errors through count and existence. Unreachable work stays unevaluated. |
+| 11.4 P0 | Integration | Generated compositions have expectations calculated in ordinary Rust independently of either frontend, lowering and all five providers. |
+| 11.5 P1 | PostgreSQL adapter | Read and bind native UUID, DATE and TIMESTAMPTZ values on a caller-created table. Reject unrepresentable values. |
+| 11.6 P1 | SQLx bridge | Bind a plan in a caller-owned PostgreSQL transaction and prove visibility and rollback. |
+| 11.7 P1 | Independent consumer | Exercise one eligibility policy from intake through streaming and a transactional audit. Compare results and execution against hand-written SQL. |
+
+### Verification
+
+- The fixed consumer checks 18 outcomes each on Vec, JsonDoc, SQLite, PostgreSQL 17.12
+  and MongoDB 9.0.2. All 90 outcomes and all three native PostgreSQL reads match.
+- The [independent Rust property](../integration/tests/algebra/observable.rs) and seven
+  other algebra properties pass 20,000 cases each with seeds `1111` and `1112` and
+  `LINQR_REQUIRE_LIVE_DATABASES=1`. The [storage tests](../storage/linqr-storage/tests/projection_checks.rs)
+  also check parameter rebinding and the prefix consumed by each terminal.
+- Rust 1.98.1 on Windows passes 352 workspace tests with four ignored. The explicit
+  live run passes 20 MongoDB and five PostgreSQL tests including both reachability
+  checks. The locked all-target build emits no warnings.
+- The [rebate consumer](../examples/eligibility/) compares two minimums on a batch of
+  250 invoices in a 50,000-row temporary table. At 100 and 150 cents the expected
+  ordered sets contain 100 and 62 IDs respectively. Both paths use one statement
+  and the same PostgreSQL batch index. Transaction rollback is verified.
+- Across three local release runs of 100 warm samples per path, the median p95 for
+  LinqR and hand-written SQL is 760 and 721 µs at 100 cents, then 833 and 752 µs at
+  150 cents. The ranges overlap. These timings include binding and row decoding
+  on one connection and exclude rule compilation and fixture setup.
 
 ## Adapters
 

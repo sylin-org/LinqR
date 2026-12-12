@@ -73,10 +73,10 @@ that composes plans cannot inject SQL, and cannot widen a row scope it was hande
    each responsibility one owner. When two features need the same behavior, both use that
    owner's mechanism. Add a mechanism only for a distinct responsibility, in the layer that
    has the knowledge to fulfill it.
-7. **Break and rebuild while pre-1.0.** While the crates are pre-1.0, internal compatibility
-   shims, parallel traits, and wrapper layers around misaligned boundaries are debt, not
-   stability. When new work exposes friction or duplication in an existing seam, replace the seam
-   across the workspace so the engine converges on fewer, sharper moving parts.
+7. **Break and rebuild during pre-release.** Backward compatibility carries no weight in
+   design decisions. This applies to public APIs, internal interfaces, adapter contracts
+   and storage mappings. Replace a misaligned design across the workspace in one change.
+   Update its callers, tests and documentation together. Remove obsolete paths and shims.
 8. **One intent, one plan.** A shorthand earns its place when it names a common intent
    and expands to an ordinary query. The field predicate defines the meaning. A row predicate
    may name a natural field, and a source or query may offer the same predicate as a method.

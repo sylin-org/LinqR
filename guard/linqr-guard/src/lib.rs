@@ -35,8 +35,15 @@ pub enum GuardDemand {
     /// Output rows or projected column values leave the query (`all`, `one`, `to_vec`, `paging`, `watch`).
     Rows,
     /// Only row cardinality or existence leaves the query (`count`, `exists`, `at_least`, `is_unique`).
-    /// Unreferenced classified columns are not treated as projected.
+    /// Only output expressions that can fail are treated as projected.
     ScalarAggregate,
+}
+
+enum ProjectionAccess<'a> {
+    Rows,
+    Cardinality,
+    Measures(&'a [AggregateOp]),
+    StagesOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -511,8 +518,7 @@ impl<Ctx, T> Guard<Ctx, T> {
     }
 
     /// Demand-aware column access check. Under [`GuardDemand::ScalarAggregate`] (`count`, `exists`,
-    /// `at_least`, `is_unique`), no column values leave the query, so unreferenced classified
-    /// columns are not charged [`ColumnUsage::Project`].
+    /// `at_least`, `is_unique`), fallible output expressions still require [`ColumnUsage::Project`].
     pub fn check_demand<E: Queryable>(
         &self,
         plan: &LogicalPlan<E>,
@@ -522,7 +528,11 @@ impl<Ctx, T> Guard<Ctx, T> {
     where
         T: GuardScope<E>,
     {
-        self.check_demand_with_ops_and_extra(plan, demand, &[], &[], context)
+        let projection = match demand {
+            GuardDemand::Rows => ProjectionAccess::Rows,
+            GuardDemand::ScalarAggregate => ProjectionAccess::Cardinality,
+        };
+        self.check_access(plan, projection, &[], context)
     }
 
     /// Checks a whole-query aggregate request (`sum`, `min`, `max`, `avg`, `summarize`), charging
@@ -537,20 +547,13 @@ impl<Ctx, T> Guard<Ctx, T> {
     where
         T: GuardScope<E>,
     {
-        self.check_demand_with_ops_and_extra(
-            plan,
-            GuardDemand::ScalarAggregate,
-            ops,
-            &[],
-            context,
-        )
+        self.check_access(plan, ProjectionAccess::Measures(ops), &[], context)
     }
 
-    fn check_demand_with_ops_and_extra<E: Queryable>(
+    fn check_access<E: Queryable>(
         &self,
         plan: &LogicalPlan<E>,
-        demand: GuardDemand,
-        ops: &[AggregateOp],
+        projection: ProjectionAccess<'_>,
         extra_touches: &[(u16, ColumnUsage)],
         context: &Ctx,
     ) -> Result<(), Denied>
@@ -597,33 +600,19 @@ impl<Ctx, T> Guard<Ctx, T> {
                 LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
             }
         }
-        if demand == GuardDemand::Rows {
-            if plan.projections().is_empty() {
+        let project = |expr| {
+            visit_resolved(arena, &group_specs, expr, ColumnUsage::Project, &mut touches);
+        };
+        match projection {
+            ProjectionAccess::Rows if plan.projections().is_empty() => {
                 for id in 0..E::LEAVES {
                     touches.insert((id as u16, ColumnUsage::Project));
                 }
-            } else {
-                for &expr in plan.projections() {
-                    visit_resolved(
-                        arena,
-                        &group_specs,
-                        expr,
-                        ColumnUsage::Project,
-                        &mut touches,
-                    );
-                }
             }
-        }
-        for op in ops {
-            if let Some(expr) = op.expr() {
-                visit_resolved(
-                    arena,
-                    &group_specs,
-                    expr,
-                    ColumnUsage::Project,
-                    &mut touches,
-                );
-            }
+            ProjectionAccess::Rows => plan.projections().iter().copied().for_each(project),
+            ProjectionAccess::Cardinality => plan.projection_checks().for_each(project),
+            ProjectionAccess::Measures(ops) => ops.iter().filter_map(|op| op.expr()).for_each(project),
+            ProjectionAccess::StagesOnly => {}
         }
         let schema = plan.schema();
         for &(id, usage) in &touches {
@@ -734,19 +723,12 @@ impl<'g, S: LinqSource, Ctx, T> Guarded<'g, S, Ctx, T> {
     fn authorize(
         &self,
         plan: &LogicalPlan<S::Entity>,
-        demand: GuardDemand,
-        ops: &[AggregateOp],
+        projection: ProjectionAccess<'_>,
     ) -> Result<(), Denied>
     where
         T: GuardScope<S::Entity>,
     {
-        self.guard.check_demand_with_ops_and_extra(
-            plan,
-            demand,
-            ops,
-            &self.extra_touches,
-            self.context,
-        )
+        self.guard.check_access(plan, projection, &self.extra_touches, self.context)
     }
 
     /// Attaches a sealed mandatory row scope ahead of stage 0 without charging caller column checks
@@ -938,7 +920,7 @@ impl<S: Executor, Ctx, T: GuardScope<S::Entity>> Executor for Guarded<'_, S, Ctx
         plan: &LogicalPlan<S::Entity>,
         fetch: Fetch,
     ) -> Result<Vec<Out>, Self::Error> {
-        self.authorize(plan, GuardDemand::Rows, &[])?;
+        self.authorize(plan, ProjectionAccess::Rows)?;
         let effective = self.effective_plan(plan);
         self.source
             .fetch(&effective, fetch)
@@ -946,13 +928,13 @@ impl<S: Executor, Ctx, T: GuardScope<S::Entity>> Executor for Guarded<'_, S, Ctx
     }
 
     fn count(&self, plan: &LogicalPlan<S::Entity>) -> Result<usize, Self::Error> {
-        self.authorize(plan, GuardDemand::ScalarAggregate, &[])?;
+        self.authorize(plan, ProjectionAccess::Cardinality)?;
         let effective = self.effective_plan(plan);
         self.source.count(&effective).map_err(GuardedError::Source)
     }
 
     fn exists(&self, plan: &LogicalPlan<S::Entity>) -> Result<bool, Self::Error> {
-        self.authorize(plan, GuardDemand::ScalarAggregate, &[])?;
+        self.authorize(plan, ProjectionAccess::Cardinality)?;
         let effective = self.effective_plan(plan);
         self.source.exists(&effective).map_err(GuardedError::Source)
     }
@@ -1039,7 +1021,7 @@ impl<'g, S: AggregateSource, Ctx, T: GuardScope<S::Entity>> AggregateSource
         plan: LogicalPlan<S::Entity>,
         ops: Vec<AggregateOp>,
     ) -> Self::AggregateResult<Out> {
-        if let Err(denied) = self.authorize(&plan, GuardDemand::ScalarAggregate, &ops) {
+        if let Err(denied) = self.authorize(&plan, ProjectionAccess::Measures(&ops)) {
             return GuardedFuture::Denied(Some(denied));
         }
         let (effective, effective_ops) = match &self.mandatory_scope {
@@ -1064,7 +1046,7 @@ impl<'g, S: AsyncExecutor, Ctx: Sync, T: GuardScope<S::Entity>> AsyncExecutor
         plan: LogicalPlan<S::Entity>,
         fetch: Fetch,
     ) -> Self::FetchFuture<Out> {
-        if let Err(denied) = self.authorize(&plan, GuardDemand::Rows, &[]) {
+        if let Err(denied) = self.authorize(&plan, ProjectionAccess::Rows) {
             return GuardedFuture::Denied(Some(denied));
         }
         let effective = self.effective_plan(&plan);
@@ -1085,7 +1067,7 @@ where
     type Exists = GuardedFuture<S::Exists, bool>;
 
     fn run_count(self, plan: LogicalPlan<S::Entity>) -> Self::Count {
-        if let Err(denied) = self.authorize(&plan, GuardDemand::ScalarAggregate, &[]) {
+        if let Err(denied) = self.authorize(&plan, ProjectionAccess::Cardinality) {
             return GuardedFuture::Denied(Some(denied));
         }
         let effective = self.effective_plan(&plan);
@@ -1093,7 +1075,7 @@ where
     }
 
     fn run_exists(self, plan: LogicalPlan<S::Entity>) -> Self::Exists {
-        if let Err(denied) = self.authorize(&plan, GuardDemand::ScalarAggregate, &[]) {
+        if let Err(denied) = self.authorize(&plan, ProjectionAccess::Cardinality) {
             return GuardedFuture::Denied(Some(denied));
         }
         let effective = self.effective_plan(&plan);
@@ -1113,7 +1095,12 @@ where
         plan: LogicalPlan<S::Entity>,
         question: Cardinality,
     ) -> Self::Decision {
-        if let Err(denied) = self.authorize(&plan, GuardDemand::ScalarAggregate, &[]) {
+        let projection = if question.bound() == 0 {
+            ProjectionAccess::StagesOnly
+        } else {
+            ProjectionAccess::Cardinality
+        };
+        if let Err(denied) = self.authorize(&plan, projection) {
             return GuardedFuture::Denied(Some(denied));
         }
         let effective = self.effective_plan(&plan);
@@ -1145,7 +1132,7 @@ where
 
     fn to_vec(self) -> Result<Vec<Self::Item>, GuardedError<EvalError>> {
         let (guarded, plan) = self.into_parts();
-        guarded.authorize(&plan, GuardDemand::Rows, &[])?;
+        guarded.authorize(&plan, ProjectionAccess::Rows)?;
         let effective = guarded.effective_typed_plan(&plan);
         guarded
             .source
@@ -1156,7 +1143,7 @@ where
 
     fn count(self) -> Result<usize, GuardedError<EvalError>> {
         let (guarded, plan) = self.into_parts();
-        guarded.authorize(&plan, GuardDemand::ScalarAggregate, &[])?;
+        guarded.authorize(&plan, ProjectionAccess::Cardinality)?;
         let effective = guarded.effective_plan(&plan);
         guarded
             .source
@@ -1166,7 +1153,7 @@ where
 
     fn exists(self) -> Result<bool, GuardedError<EvalError>> {
         let (guarded, plan) = self.into_parts();
-        guarded.authorize(&plan, GuardDemand::ScalarAggregate, &[])?;
+        guarded.authorize(&plan, ProjectionAccess::Cardinality)?;
         let effective = guarded.effective_plan(&plan);
         guarded
             .source
@@ -1325,6 +1312,19 @@ mod tests {
         ) -> Self::AggregateResult<Out> {
             self.invocations.fetch_add(1, Ordering::SeqCst);
             ReadyAggregate(Some(self.rows.run_aggregate(plan, ops)))
+        }
+    }
+
+    impl<T: Queryable> CardinalitySource for AsyncMockSource<T> {
+        type Decision = ReadyAggregate<bool>;
+
+        fn run_cardinality(
+            self,
+            plan: LogicalPlan<Self::Entity>,
+            question: Cardinality,
+        ) -> Self::Decision {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            ReadyAggregate(Some(self.rows.run_cardinality(plan, question)))
         }
     }
 
@@ -1519,6 +1519,37 @@ mod tests {
                 .to_vec(),
             Err(GuardedError::Source(EvalError::DivisionByZero))
         ));
+    }
+
+    #[test]
+    fn scalar_cardinality_authorizes_checked_projections() {
+        let orders = sample_orders();
+        let guard = Guard::new().with(OrderPolicy);
+        let low = Ctx::default();
+        let finance = Ctx { allow_budget: true, ..Ctx::default() };
+        let checked = Order::plan().select(|o| (o.budget / Decimal::new(0, 0), o.customer_note));
+        let guarded = || (&orders).guarded(&guard, &low).apply(&checked);
+        let projected_budget = |denial: Denied| {
+            assert_eq!((denial.field.as_str(), denial.usage), ("budget", ColumnUsage::Project));
+        };
+        projected_budget(guard.check_demand(&checked, GuardDemand::ScalarAggregate, &low).unwrap_err());
+        assert!(matches!(guarded().count(), Err(GuardedError::Denied(d)) if d.field == "budget"));
+        assert!(matches!(guarded().exists(), Err(GuardedError::Denied(d)) if d.field == "budget"));
+        assert!(matches!(
+            (&orders).guarded(&guard, &finance).apply(&checked).count(),
+            Err(GuardedError::Source(EvalError::DivisionByZero))
+        ));
+        assert_eq!(finance.order_audits.load(Ordering::SeqCst), 1);
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let bounded = || AsyncMockSource { rows: orders.clone(), invocations: Arc::clone(&invocations) }
+            .guarded(&guard, &low)
+            .apply(&checked);
+        assert!(matches!(block_on_ready(bounded().is_unique()), Err(GuardedError::Denied(d)) if d.field == "budget"));
+        assert!(matches!(block_on_ready(bounded().at_least(1)), Err(GuardedError::Denied(d)) if d.field == "budget"));
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+        assert!(block_on_ready(bounded().at_least(0)).unwrap());
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -968,20 +968,7 @@ impl PlanArena {
     }
 
     pub fn mk_or(&mut self, a: ExprId, b: ExprId) -> ExprId {
-        let mut flat = Vec::new();
-        for x in [a, b] {
-            match self.node(x) {
-                ExprNode::ConstBool(true) => return self.intern(ExprNode::ConstBool(true)),
-                ExprNode::ConstBool(false) => {}
-                ExprNode::Or(existing) => flat.extend_from_slice(existing),
-                _ => flat.push(x),
-            }
-        }
-        if flat.is_empty() {
-            return self.intern(ExprNode::ConstBool(false));
-        }
-        self.canonicalize_operands(&mut flat);
-        if flat.len() == 1 { flat[0] } else { self.intern(ExprNode::Or(flat)) }
+        self.mk_connective(a, b, false)
     }
 
     pub fn mk_negated(&mut self, id: ExprId) -> ExprId {
@@ -1036,21 +1023,40 @@ impl PlanArena {
     }
 
     pub fn mk_and(&mut self, a: ExprId, b: ExprId) -> ExprId {
+        self.mk_connective(a, b, true)
+    }
+
+    fn mk_connective(&mut self, a: ExprId, b: ExprId, and: bool) -> ExprId {
         let mut flat = Vec::new();
         for x in [a, b] {
             match self.node(x) {
-                ExprNode::ConstBool(false) => return self.intern(ExprNode::ConstBool(false)),
-                ExprNode::ConstBool(true) => {}
-                ExprNode::And(existing) => flat.extend_from_slice(existing),
+                ExprNode::ConstBool(value) if *value == and => {}
+                ExprNode::And(existing) if and => flat.extend_from_slice(existing),
+                ExprNode::Or(existing) if !and => flat.extend_from_slice(existing),
                 _ => flat.push(x),
             }
         }
-        if flat.is_empty() {
-            return self.intern(ExprNode::ConstBool(true));
+        if let Some(index) = flat.iter().position(|&x| {
+            matches!(self.node(x), ExprNode::ConstBool(value) if *value != and)
+        }) {
+            // A constant can short-circuit what follows it, but checked expressions before it
+            // still run even when their result cannot affect the final Boolean value.
+            if !flat[..index].iter().any(|&x| self.is_fallible(x)) {
+                return flat[index];
+            }
+            flat.truncate(index + 1);
         }
-        // Conjuncts are reordered only if none is fallible, so a division or overflow stays behind its guard.
+        if flat.is_empty() {
+            return self.intern(ExprNode::ConstBool(and));
+        }
         self.canonicalize_operands(&mut flat);
-        if flat.len() == 1 { flat[0] } else { self.intern(ExprNode::And(flat)) }
+        if flat.len() == 1 {
+            flat[0]
+        } else if and {
+            self.intern(ExprNode::And(flat))
+        } else {
+            self.intern(ExprNode::Or(flat))
+        }
     }
 
     pub fn import_expr(&mut self, other: &PlanArena, id: ExprId) -> ExprId {
@@ -1165,8 +1171,12 @@ impl PlanArena {
                             let Scalar::List(values) = other.param(pid) else { unreachable!() };
                             let mut any = self.intern(ExprNode::ConstBool(false));
                             for value in values {
-                                let rhs = self.bind_param(value.clone());
-                                let equal = self.intern(ExprNode::Cmp(CmpOp::Eq, expr, rhs));
+                                let equal = if *value == Scalar::Null {
+                                    self.intern(ExprNode::IsNull(expr))
+                                } else {
+                                    let rhs = self.bind_param(value.clone());
+                                    self.intern(ExprNode::Cmp(CmpOp::Eq, expr, rhs))
+                                };
                                 any = self.mk_or(any, equal);
                             }
                             return any;
@@ -1387,6 +1397,12 @@ impl<T: Queryable> LogicalPlan<T> {
     /// Projected expressions; empty for a query that yields its entity.
     pub fn projections(&self) -> &[ExprId] {
         match &self.snapshot { Snapshot::Inline { .. } => &[], Snapshot::Built(data) => &data.projections }
+    }
+
+    /// Output expressions a cardinality decision must still evaluate, in output order.
+    /// The projection of an unconsumed row is never required.
+    pub fn projection_checks(&self) -> impl Iterator<Item = ExprId> + '_ {
+        self.projections().iter().copied().filter(|&id| self.arena().can_error(id))
     }
 
     pub fn stages(&self) -> &[LogicalStage] {

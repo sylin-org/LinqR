@@ -596,12 +596,13 @@ impl Cx<'_> {
     fn compile_block_slice(
         &self,
         blocks: &[QueryBlock],
+        early_terminal: bool,
         out: &mut Vec<DocVal>,
     ) -> Result<Vec<SortSpec>, DocShapeRefusal> {
         let mut established: Vec<SortSpec> = Vec::new();
         let mut in_id_order = false;
 
-        for block in blocks {
+        for (index, block) in blocks.iter().enumerate() {
             if let Some(f) = block.filter {
                 out.push(d([("$match", self.matcher(f))]));
             }
@@ -619,8 +620,29 @@ impl Cx<'_> {
                         .filter(|e| !keys.iter().any(|k| k.expr == e.expr))
                         .cloned(),
                 );
-                self.sort(&all, out);
                 established = all;
+            }
+            // A limit can stop a checked filter before it consumes its input.
+            // A computed sort already reads every key, even for a top-k window.
+            // Protect it only where a later match can move ahead of that sort.
+            let later_stage = index + 1 < blocks.len();
+            let windowed = block.window != PhysicalWindow::Unbounded;
+            let drain_filter = (early_terminal || later_stage || windowed)
+                && block.filter.is_some_and(|id| expression_is_fallible(self.nodes, id));
+            let protect_sort = (block.window == PhysicalWindow::Empty || (later_stage && !windowed))
+                && established.iter().any(|key| expression_is_fallible(self.nodes, key.expr));
+            if drain_filter || protect_sort {
+                self.counted_rows(lit_str("$$ROOT"), &established, out);
+                let empty = block.window == PhysicalWindow::Empty;
+                let comparison = if empty { "$eq" } else { "$gt" };
+                out.push(d([("$match", d([(COUNTED_TOTAL_FIELD, d([(comparison, lit_i64(0))]))]))]));
+                out.push(d([("$replaceWith", lit_str(format!("${COUNTED_ROW_FIELD}")))]));
+                if empty {
+                    continue;
+                }
+                in_id_order = established.is_empty();
+            } else if matches!(block.ordering, PhysicalOrdering::By(_)) {
+                self.sort(&established, out);
             }
             if block.window != PhysicalWindow::Unbounded && established.is_empty() && !in_id_order {
                 out.push(d([("$sort", d([("_id", lit_i32(1))]))]));
@@ -682,10 +704,10 @@ fn compile_subquery(
         bytes_order_op,
     };
     for seg in &sub.groups {
-        let seg_order = cx.compile_block_slice(&seg.blocks, out)?;
+        let seg_order = cx.compile_block_slice(&seg.blocks, false, out)?;
         cx.compile_group_stage(&seg.group, &seg_order, out)?;
     }
-    let _ = cx.compile_block_slice(&sub.blocks, out)?;
+    let _ = cx.compile_block_slice(&sub.blocks, true, out)?;
     Ok(())
 }
 
@@ -851,10 +873,12 @@ impl DocumentCompiler {
             bytes_order_op: &bytes_order_op,
         };
         for seg in &tpl.groups {
-            let seg_order = cx.compile_block_slice(&seg.blocks, &mut out)?;
+            let seg_order = cx.compile_block_slice(&seg.blocks, false, &mut out)?;
             cx.compile_group_stage(&seg.group, &seg_order, &mut out)?;
         }
-        let established = cx.compile_block_slice(&tpl.blocks, &mut out)?;
+        let established = cx.compile_block_slice(
+            &tpl.blocks, matches!(tpl.demand, TerminalDemand::Exists), &mut out,
+        )?;
 
         // 3. Terminal demand stage.
         let last_group: Option<&GroupSegment> = tpl.groups.last();
@@ -906,12 +930,27 @@ impl DocumentCompiler {
                 DocumentResult::Aggregate(ops.iter().map(|op| op.empty_scalar()).collect())
             }
             TerminalDemand::Count => {
-                out.push(d([("$count", lit_str("n"))]));
+                if tpl.projection_checks.is_empty() {
+                    out.push(d([("$count", lit_str("n"))]));
+                } else {
+                    // A bare count lets the engine discard a preceding projection.
+                    // Consume every checked expression in the same constant-space fold.
+                    let mut fields = vec![
+                        ("_id".to_owned(), null()),
+                        ("n".to_owned(), d([("$sum", lit_i32(1))])),
+                    ];
+                    fields.extend(cx.projected_fields(&tpl.projection_checks)
+                        .map(|(name, value)| (name, d([("$min", present(value))]))));
+                    out.push(d([("$group", DocVal::Doc(fields))]));
+                }
                 DocumentResult::Count
             }
             TerminalDemand::Exists => {
                 out.push(d([("$limit", lit_i64(1))]));
-                out.push(d([("$project", d([("_id", lit_i32(1))]))]));
+                let mut fields = vec![("_id".to_owned(), lit_i32(1))];
+                fields.extend(cx.projected_fields(&tpl.projection_checks)
+                    .map(|(name, value)| (name, present(value))));
+                out.push(d([("$project", DocVal::Doc(fields))]));
                 DocumentResult::Exists
             }
         };

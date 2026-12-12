@@ -838,6 +838,25 @@ impl Cx<'_> {
         }
     }
 
+    /// The full frame consumes every input before emitting a row. Evaluate sort keys
+    /// inside the envelope, then restore order explicitly after the window.
+    pub(super) fn counted_rows(&self, row: DocVal, order: &[SortSpec], out: &mut Vec<DocVal>) {
+        let (keys, ordering) = self.sort_fields(order, true);
+        let mut envelope = vec![
+            (COUNTED_ROW_FIELD.to_owned(), row),
+            ("_id".to_owned(), lit_str("$_id")),
+        ];
+        envelope.extend(keys);
+        out.push(d([("$replaceWith", DocVal::Doc(envelope))]));
+        let window = d([("documents", arr([lit_str("unbounded"), lit_str("unbounded")]))]);
+        let total = d([("$count", d([])), ("window", window)]);
+        out.push(d([(
+            "$setWindowFields",
+            d([("output", d([(COUNTED_TOTAL_FIELD, total)]))]),
+        )]));
+        out.push(d([("$sort", DocVal::Doc(ordering))]));
+    }
+
     pub(crate) fn counted_projection(
         &self,
         last_group: Option<&GroupSpec>,
@@ -866,20 +885,7 @@ impl Cx<'_> {
             }
             ProjectionShape::Exprs(es) => (DocVal::Doc(self.projected_fields(es).collect()), Some(es.len())),
         };
-        let (keys, ordering) = self.sort_fields(order, true);
-        let mut envelope = vec![
-            (COUNTED_ROW_FIELD.to_owned(), row),
-            ("_id".to_owned(), lit_str("$_id")),
-        ];
-        envelope.extend(keys);
-        out.push(d([("$replaceWith", DocVal::Doc(envelope))]));
-        let window = d([("documents", arr([lit_str("unbounded"), lit_str("unbounded")]))]);
-        let total = d([("$count", d([])), ("window", window)]);
-        out.push(d([(
-            "$setWindowFields",
-            d([("output", d([(COUNTED_TOTAL_FIELD, total)]))]),
-        )]));
-        out.push(d([("$sort", DocVal::Doc(ordering))]));
+        self.counted_rows(row, order, out);
         out.push(d([(
             "$project",
             d([

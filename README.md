@@ -7,11 +7,15 @@ ordering, a window, a join, a grouping, and a projection over plain Rust structs
 into a typed, inspectable plan and runs it over standard Rust collections. Topology-ring storage
 crates and adapters run the same intent, with the same meaning, on SQLite, PostgreSQL, and MongoDB.
 
-It is not an ORM. LinqR owns no entity lifecycle, tracks no changes, loads nothing lazily and
-issues no DDL. It reads sets and returns values.
+LinqR reads sets and returns values. Your application owns the schema, transactions and
+entity lifecycle. Use `table_named` for an existing SQL table. Reserve `create_table` and
+`create_table_named` for disposable fixtures. The PostgreSQL helpers **drop and recreate**
+the named table.
 
 LinqR is pre-1.0. Use a local path or pin a Git revision. See the
 [compatibility policy](docs/COMPATIBILITY.md) and the [standalone example](examples/tickets/src/main.rs).
+The [rebate example](examples/eligibility/) runs one policy at intake, on a live feed and
+inside a caller-owned SQLx transaction.
 Choose either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).
 
 ```sh
@@ -785,6 +789,10 @@ The algebra tests compare the stage-by-stage evaluator, fused template evaluator
 and the document provider over generated single-source queries. A reachable MongoDB
 server provides an additional oracle. A separate property compares Vec joins to a
 native Rust nested loop with the same filtering, windows, multiplicity and checked arithmetic.
+The [observable semantics property](integration/tests/algebra/observable.rs) also computes
+expected values and errors directly with Rust sets, short-circuiting and checked operations.
+It checks both frontends on Vec, JsonDoc, SQLite and the two live servers. Set
+`LINQR_REQUIRE_LIVE_DATABASES=1` to require both databases.
 
 ### Conformance matrix
 
@@ -834,7 +842,12 @@ the kit looks only at whether an adapter refused, failed or answered, never at w
 How each adapter stores them: SQLite uses `INTEGER`, `REAL`, `TEXT` (including canonical normalized
 text for `Decimal` paired with checked decimal UDFs), and `BLOB` (a timestamp is microseconds, a
 date is days, a UUID is 16 bytes). PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT`,
-`DOUBLE PRECISION`, `NUMERIC` (for `Decimal`), `TEXT COLLATE "C"`, and `BYTEA`. The JSON document
+`DOUBLE PRECISION`, `NUMERIC` (for `Decimal`), `TEXT COLLATE "C"` and `BYTEA` (for byte strings).
+Map `Uuid` to `UUID`, `Date` to `DATE` and `Timestamp` to `TIMESTAMPTZ`. These types apply to
+existing PostgreSQL tables, fixture tables and SQLx binds. Timestamps represent UTC instants
+at microsecond precision. Infinite dates and times and values outside the shared finite range
+return `StorageError::Value`. For other physical types, expose a view with these native types.
+The JSON document
 engine uses numbers and strings, with a byte string as `{"$bytes": "<hex>"}`, a decimal as
 `{"$decimal": "<normalized>"}`, and a UUID as its canonical text. MongoDB uses its native double,
 `Decimal128`, date and binary types; a `Date` is stored as that day's midnight, and `min`/`max` on

@@ -56,8 +56,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
-      - run: cargo +stable test --locked --release -p linqr-sqlx --test live_pg -- --include-ignored
+      - run: cargo +stable test --locked --release -p linqr-sqlx --test live_pg --test transaction -- --include-ignored
       - run: cargo +stable test --locked --release -p linqr-mongodb --test live -- --include-ignored
+      - run: cargo +stable run --locked --release --manifest-path examples/eligibility/Cargo.toml --target-dir target
       - run: cargo +stable test --locked --release -p linqr-integration --test algebra proptest
         env:
           PROPTEST_CASES: "20000"

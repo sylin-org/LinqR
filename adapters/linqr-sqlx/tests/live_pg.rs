@@ -130,7 +130,7 @@ fn a_postgresql_server_is_reachable() {
         .build()
         .unwrap();
     rt.block_on(PgDatabase::connect(&uri))
-        .unwrap_or_else(|why| panic!("PostgreSQL at {uri} is unusable: {why}"));
+        .unwrap_or_else(|why| panic!("PostgreSQL is unusable: {why}"));
 }
 
 #[test]
@@ -368,4 +368,151 @@ fn fixtures_keep_table_identity_and_reset_each_input_independently() {
     assert_eq!(oid(), first);
     assert_eq!(rt.block_on(left.query(|i| i.id == 3).count()).unwrap(), 1);
     assert_eq!(rt.block_on(right.query(|i| i.id == 2).count()).unwrap(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn existing_postgres_types_support_native_rows_and_predicates() -> anyhow::Result<()> {
+    let Some(uri) = discover_uri() else {
+        eprintln!("SKIPPED: no PostgreSQL at {LOCAL_URI} and {URI_ENV} is not set");
+        return Ok(());
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&uri)
+        .await?;
+    let db = PgDatabase::new(pool);
+    sqlx::query("SET TIME ZONE 'America/New_York'")
+        .execute(db.pool())
+        .await?;
+    sqlx::query(
+        "CREATE TEMP TABLE native_events (
+            id UUID PRIMARY KEY, due DATE NOT NULL, created TIMESTAMPTZ NOT NULL,
+            forwarded_to UUID, rescheduled DATE, finished TIMESTAMPTZ
+        )",
+    )
+    .execute(db.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO native_events VALUES
+        ('80000000-0000-0000-0000-000000000001', DATE '5000000-01-01',
+         TIMESTAMPTZ '2000-01-01 05:30:00.000123+05:30', NULL, NULL, NULL),
+        ('00000000-0000-0000-0000-000000000009', DATE '0001-01-01 BC',
+         TIMESTAMPTZ '1969-12-31 23:59:59.999999+00', '80000000-0000-0000-0000-000000000001',
+         DATE '2000-01-01', TIMESTAMPTZ '1970-01-01 00:00:00.000001+00')",
+    )
+    .execute(db.pool())
+    .await?;
+
+    #[derive(Debug, PartialEq, Queryable)]
+    struct NativeEvent {
+        id: Uuid,
+        due: Date,
+        created: Timestamp,
+        forwarded_to: Option<Uuid>,
+        rescheduled: Option<Date>,
+        finished: Option<Timestamp>,
+    }
+
+    let events = db.table_named::<NativeEvent>("native_events");
+    let low = Uuid::from_u128(9);
+    let high = Uuid::from_u128((1 << 127) | 1);
+    let ancient = Date::from_ymd(0, 1, 1).unwrap();
+    let distant = Date::from_ymd(5_000_000, 1, 1).unwrap();
+    let pg_epoch = Date::from_ymd(2000, 1, 1).unwrap();
+    let before_epoch = Timestamp::from_micros(-1);
+    let pg_epoch_plus = Timestamp::from_micros(pg_epoch.start().micros() + 123);
+    let after_epoch = Timestamp::from_micros(1);
+    let seed = [
+        NativeEvent {
+            id: low,
+            due: ancient,
+            created: before_epoch,
+            forwarded_to: Some(high),
+            rescheduled: Some(pg_epoch),
+            finished: Some(after_epoch),
+        },
+        NativeEvent {
+            id: high,
+            due: distant,
+            created: pg_epoch_plus,
+            forwarded_to: None,
+            rescheduled: None,
+            finished: None,
+        },
+    ];
+    assert_eq!(events.order_by(|row| row.id).all().await?, seed);
+
+    let selected = events
+        .query(|row| row.id == high && row.due >= distant && row.created <= pg_epoch_plus)
+        .select(|row| (row.id, row.due, row.created))
+        .all()
+        .await?;
+    assert_eq!(selected, [(high, distant, pg_epoch_plus)]);
+
+    let bound = events.query(|row| row.id == low).select(q!(|row| (
+        if row.id == low { high } else { row.id },
+        distant,
+        pg_epoch_plus,
+    )));
+    assert_eq!(bound.all().await?, [(high, distant, pg_epoch_plus)]);
+
+    let included = events.query(q!(|row| {
+        row.forwarded_to.is_in([None, Some(high)])
+            && row.rescheduled.is_in([None, Some(pg_epoch)])
+            && row.finished.is_in([None, Some(after_epoch)])
+    }));
+    assert_eq!(included.count().await?, 2);
+    assert_eq!(
+        events
+            .query(|row| row.finished.is_in([None]))
+            .count()
+            .await?,
+        1
+    );
+
+    let name = next_table_name("generated_native_types");
+    let generated = db.create_table_named(&name, &seed).await?;
+    assert_eq!(generated.order_by(|row| row.id).all().await?, seed);
+    let sql = format!("SELECT pg_typeof(id)::text, pg_typeof(due)::text, pg_typeof(created)::text FROM {name} LIMIT 1");
+    let types: (String, String, String) = sqlx::query_as(&sql).fetch_one(db.pool()).await?;
+    assert_eq!(
+        types,
+        (
+            "uuid".into(),
+            "date".into(),
+            "timestamp with time zone".into()
+        )
+    );
+    let invalid = NativeEvent {
+        due: Date::from_days(i32::MAX),
+        ..seed[0]
+    };
+    assert!(matches!(
+        db.create_table_named(&name, &[invalid]).await,
+        Err(StorageError::Value(_))
+    ));
+    assert_eq!(generated.order_by(|row| row.id).all().await?, seed);
+    db.drop_table(&name).await?;
+
+    sqlx::query(
+        "UPDATE native_events SET due = DATE 'infinity', created = TIMESTAMPTZ '-infinity'",
+    )
+    .execute(db.pool())
+    .await?;
+    assert!(matches!(
+        events.select(|row| row.due).all().await,
+        Err(StorageError::Value(_))
+    ));
+    assert!(matches!(
+        events.select(|row| row.created).all().await,
+        Err(StorageError::Value(_))
+    ));
+    sqlx::query("UPDATE native_events SET created = TIMESTAMPTZ '294276-12-31 23:59:59.999999+00'")
+        .execute(db.pool())
+        .await?;
+    assert!(matches!(
+        events.select(|row| row.created).all().await,
+        Err(StorageError::Value(_))
+    ));
+    Ok(())
 }

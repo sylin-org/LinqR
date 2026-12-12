@@ -56,6 +56,121 @@ fn captures_compound_rust_predicates_and_std_mirrors() {
     assert!(!dbg_str.contains("INTERNAL"));
 }
 
+#[derive(Queryable)]
+struct Line {
+    exempt: bool,
+    price: i64,
+    units: i64,
+    owner: Option<i64>,
+}
+
+#[test]
+fn checked_predicates_preserve_short_circuit_order() {
+    let rows = [Line { exempt: true, price: 120, units: 0, owner: None }];
+
+    let guard_first = Line::plan().query(|l| l.exempt || l.price / l.units > 0);
+    let explicit_guard_first = Line::plan().query(q!(|l| l.exempt || l.price / l.units > 0));
+    for plan in [guard_first, explicit_guard_first] {
+        assert_eq!(rows.apply(&plan).count(), Ok(1));
+        assert_eq!(eval_unfused_rows(None, &plan, &rows).unwrap().len(), 1);
+    }
+
+    let division_first = Line::plan().query(|l| l.price / l.units > 0 || l.exempt);
+    let explicit_division_first = Line::plan().query(q!(|l| l.price / l.units > 0 || l.exempt));
+    for plan in [&division_first, &explicit_division_first] {
+        let description = plan.describe();
+        assert_eq!(description.matches(" Div ").count(), 1);
+        assert!(description.find(" Div ").unwrap() < description.find("exempt").unwrap());
+    }
+    let inline_true = Line::plan().query(|l| l.price / l.units > 0 || true);
+    let explicit_true = Line::plan().query(q!(|l| l.price / l.units > 0 || true));
+    let inline_false = Line::plan().query(|l| l.price / l.units > 0 && false);
+    let explicit_false = Line::plan().query(q!(|l| l.price / l.units > 0 && false));
+    for plan in [
+        division_first, explicit_division_first, inline_true, explicit_true,
+        inline_false, explicit_false,
+    ] {
+        assert_eq!(rows.apply(&plan).count(), Err(EvalError::DivisionByZero));
+        assert_eq!(eval_unfused_rows(None, &plan, &rows).err(), Some(EvalError::DivisionByZero));
+    }
+
+    assert_eq!(rows.query(q!(|l| true || l.price / l.units > 0)).count(), Ok(1));
+    assert_eq!(rows.query(q!(|l| false && l.price / l.units > 0)).count(), Ok(0));
+}
+
+#[test]
+fn branch_selects_order_of_checked_conditions() {
+    let inline = Line::plan().query(|l| {
+        if l.exempt {
+            l.price / l.units > 0 || l.price + 1 > 0
+        } else {
+            l.price + 1 > 0 || l.price / l.units > 0
+        }
+    });
+    let explicit = Line::plan().query(q!(|l| {
+        if l.exempt {
+            l.price / l.units > 0 || l.price + 1 > 0
+        } else {
+            l.price + 1 > 0 || l.price / l.units > 0
+        }
+    }));
+    for plan in [inline, explicit] {
+        for (exempt, error) in [
+            (true, EvalError::DivisionByZero),
+            (false, EvalError::ArithmeticOverflow),
+        ] {
+            let rows = [Line { exempt, price: i64::MAX, units: 0, owner: None }];
+            assert_eq!(rows.apply(&plan).count(), Err(error));
+        }
+    }
+}
+
+#[test]
+fn checked_projection_condition_runs_even_when_both_branches_return_the_same_value() {
+    let rows = [Line { exempt: false, price: 120, units: 0, owner: None }];
+    let safe_rows = [Line { exempt: false, price: 120, units: 2, owner: None }];
+    let inline = Line::plan().select(|l| {
+        let _ = l.price / l.units > 0;
+        l.price
+    });
+    let explicit = Line::plan().select(q!(|l| if l.price / l.units > 0 { l.price } else { l.price }));
+    for plan in [inline, explicit] {
+        assert_eq!(rows.apply(&plan).to_vec(), Err(EvalError::DivisionByZero));
+        assert_eq!(safe_rows.apply(&plan).to_vec().unwrap(), [120]);
+    }
+}
+
+#[test]
+fn rebound_membership_matches_null_after_projection_distinct_and_grouping() {
+    let rows = [None, Some(7), None, Some(7), Some(9)].map(|owner| Line {
+        exempt: false, price: 0, units: 1, owner,
+    });
+    let owners = Line::plan().select(|l| l.owner).distinct();
+    let nulls = owners.clone().query(|o| o.is_in([None]));
+    let explicit_nulls = owners.clone().query(q!(|o| (*o).is_in([None])));
+    for plan in [nulls, explicit_nulls] {
+        assert_eq!(rows.apply(&plan).to_vec().unwrap(), [None]);
+    }
+    let mixed = owners.clone().query(|o| o.is_in([None, Some(7)])).order_by(|o| *o);
+    assert_eq!(rows.apply(&mixed).to_vec().unwrap(), [None, Some(7)]);
+    let negated = owners.query(q!(|o| !(*o).is_in([None, Some(7)])));
+    assert_eq!(rows.apply(&negated).to_vec().unwrap(), [Some(9)]);
+
+    let projected = Line::plan().select(|l| if l.owner == Some(9) { None.into() } else { l.owner });
+    let inline = projected.clone().query(|o| o.is_in([None, Some(7)]));
+    let explicit = projected.query(q!(|o| (*o).is_in([None, Some(7)])));
+    for plan in [inline, explicit] {
+        assert_eq!(rows.apply(&plan).to_vec().unwrap(), [None, Some(7), None, Some(7), None]);
+    }
+
+    let grouped = Line::plan().group_by(|l| l.owner).select(|g| (g.key, g.count()));
+    let nulls = grouped.clone().query(|g| g.0.is_in([None]));
+    let explicit_nulls = grouped.query(q!(|g| g.0.is_in([None])));
+    for plan in [nulls, explicit_nulls] {
+        assert_eq!(rows.apply(&plan).to_vec().unwrap(), [(None, 2)]);
+    }
+}
+
 #[test]
 fn traps_inline_nondeterministic_value_drift_across_replay() {
     // Simulates calling `Utc::now()` or `Uuid::new_v4()` inline inside a multi-decision closure:

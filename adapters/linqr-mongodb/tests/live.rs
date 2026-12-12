@@ -187,6 +187,7 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
             param_kinds: params.iter().map(Scalar::kind).collect(),
             join: None,
             groups: Vec::new(),
+            projection_checks: Vec::new(),
             blocks: vec![QueryBlock { filter: Some(ExprId(2)), semi_joins: Vec::new(), ordering: PhysicalOrdering::Unordered, window: PhysicalWindow::Unbounded }],
             demand: TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
         };

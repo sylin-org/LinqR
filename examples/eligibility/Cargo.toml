@@ -1,0 +1,18 @@
+[package]
+name = "eligibility"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+linqr = { path = "../../core/linqr" }
+linqr-rules = { path = "../../rules/linqr-rules" }
+linqr-stream = { path = "../../adapters/linqr-stream" }
+linqr-sqlx = { path = "../../adapters/linqr-sqlx" }
+futures-util = "0.3"
+sqlx = { version = "=0.8.3", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+anyhow = "1"

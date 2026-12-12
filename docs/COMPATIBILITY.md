@@ -26,8 +26,11 @@ Its `sqlite` feature adds the managed driver and a runtime.
 
 ## Upgrading
 
-Before 1.0, query signatures, adapter contracts and capabilities can change between
-revisions. Rebuild the standalone example and your application's queries, then compare
+During pre-release, LinqR provides no backward compatibility guarantees. Public query
+signatures, adapter contracts and storage mappings can change between revisions without
+a deprecation period. See the [design principles](../VISION.md#principles).
+
+Rebuild the standalone example and your application's queries, then compare
 selected rows, ordering, empty inputs and errors against your fixtures. Exercise
 scoped handles and pushdown against the actual engines. Unsupported shapes return
 a typed error. Index selection, cache residency and timing are observations and

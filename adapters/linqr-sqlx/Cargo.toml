@@ -13,7 +13,7 @@ futures-core = "0.3"
 linqr.workspace = true
 linqr-storage.workspace = true
 linqr-relational.workspace = true
-sqlx = { version = "=0.8.3", default-features = false, features = ["sqlite", "postgres", "json", "runtime-tokio"] }
+sqlx = { version = "=0.8.3", default-features = false, features = ["sqlite", "postgres", "json", "runtime-tokio", "uuid"] }
 tokio.workspace = true
 
 [dev-dependencies]

@@ -311,12 +311,12 @@ pub(crate) fn try_eval_grouped_observed<S: MemSource>(
     project_group_rows(&arena.nodes, &arena.params, gen, grouped, plan.projections())
 }
 
-pub(crate) fn try_eval_grouped_scalars<S: MemSource>(
+fn grouped_population<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
-) -> Result<Vec<Vec<Scalar>>, EvalError> {
+) -> Result<(u16, Vec<Vec<Scalar>>), EvalError> {
     plan.validate()?;
-    use crate::ir::{eval_post_group_stages, project_group_rows, GroupFold, LogicalStage};
+    use crate::ir::{eval_post_group_stages, GroupFold, LogicalStage};
     let group_pos = plan
         .stages()
         .iter()
@@ -333,37 +333,81 @@ pub(crate) fn try_eval_grouped_scalars<S: MemSource>(
         let prefix = prefix_before_group(plan, group_pos);
         visit_selected(source, &prefix, |item| fold.observe_entity(item.borrow()))?;
     }
-    let (gen, grouped) = eval_post_group_stages(
+    eval_post_group_stages(
         &arena.nodes,
         &arena.params,
         &plan.stages()[group_pos + 1..],
         spec.generation,
         fold.finish(),
-    )?;
-    project_group_rows(&arena.nodes, &arena.params, gen, grouped, plan.projections())
+    )
+}
+
+pub(crate) fn try_eval_grouped_scalars<S: MemSource>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+) -> Result<Vec<Vec<Scalar>>, EvalError> {
+    let (generation, rows) = grouped_population(source, plan)?;
+    let arena = plan.arena();
+    crate::ir::project_group_rows(&arena.nodes, &arena.params, generation, rows, plan.projections())
+}
+
+/// A checked projection observes both order and the terminal's stopping point.
+/// Reuse the selected masks so no projected rows need to be materialized.
+fn selected_count<S: MemSource>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+    limit: usize,
+) -> Result<usize, EvalError> {
+    let checks: Vec<_> = plan.projection_checks().collect();
+    if plan.has_group() {
+        let (generation, rows) = grouped_population(source, plan)?;
+        let arena = plan.arena();
+        if !checks.is_empty() {
+            for row in rows.iter().take(limit) {
+                for &id in &checks {
+                    crate::ir::eval_group_row(&arena.nodes, &arena.params, id, generation, row)?;
+                }
+            }
+        }
+        return Ok(rows.len().min(limit));
+    }
+    let mut selected = 0;
+    if checks.is_empty() {
+        let (input, mut scan) = prepared::prepare_unordered(source, plan)?;
+        if limit == 1 {
+            return scan.has_match(input).map(usize::from);
+        }
+        scan.blocks(input, |_, mask| {
+            selected += mask.count_ones() as usize;
+            Ok(selected < limit)
+        })?;
+    } else {
+        let (input, mut scan) = prepared::prepare(source, plan)?;
+        let arena = plan.arena();
+        scan.blocks(input, |rows, mask| {
+            rows.visit(mask, |row| {
+                if selected < limit {
+                    for &id in &checks {
+                        eval_expr(&arena.nodes, &arena.params, id, row)?;
+                    }
+                    selected += 1;
+                }
+                Ok(())
+            })?;
+            Ok(selected < limit)
+        })?;
+    }
+    Ok(selected.min(limit))
 }
 
 impl<S: MemSource> Terminals for S {
     type Count = Result<usize, EvalError>;
     type Exists = Result<bool, EvalError>;
     fn run_count(self, plan: LogicalPlan<S::Entity>) -> Self::Count {
-        if plan.has_group() {
-            return Ok(try_eval_grouped_scalars(self, &plan)?.len());
-        }
-        let (input, mut scan) = prepared::prepare_unordered(self, &plan)?;
-        let mut n = 0;
-        scan.blocks(input, |_, mask| {
-            n += mask.count_ones() as usize;
-            Ok(true)
-        })?;
-        Ok(n)
+        selected_count(self, &plan, usize::MAX)
     }
     fn run_exists(self, plan: LogicalPlan<S::Entity>) -> Self::Exists {
-        if plan.has_group() {
-            return Ok(!try_eval_grouped_scalars(self, &plan)?.is_empty());
-        }
-        let (input, mut scan) = prepared::prepare_unordered(self, &plan)?;
-        scan.has_match(input)
+        selected_count(self, &plan, 1).map(|count| count != 0)
     }
 }
 
@@ -380,17 +424,7 @@ impl<S: MemSource> CardinalitySource for S {
             plan.validate()?;
             return Ok(true);
         }
-        if plan.has_group() {
-            let selected = try_eval_grouped_scalars(self, &plan)?.len();
-            return Ok(question.finish(selected));
-        }
-        let (input, mut scan) = prepared::prepare_unordered(self, &plan)?;
-        let mut selected = 0usize;
-        scan.blocks(input, |_, mask| {
-            selected = selected.saturating_add(mask.count_ones() as usize).min(cap);
-            Ok(selected < cap)
-        })?;
-        Ok(question.finish(selected))
+        selected_count(self, &plan, cap).map(|n| question.finish(n))
     }
 }
 

@@ -5,6 +5,9 @@
 //!   - `SqliteCompiler` and `JsonDocCompiler` artifacts run on SQLite and on the document provider,
 //!     for plans captured by both frontends
 
+#[path = "algebra/observable.rs"]
+mod observable;
+
 use linqr_storage::*;
 use linqr::prelude::*;
 use linqr_conformance::fixture::*;

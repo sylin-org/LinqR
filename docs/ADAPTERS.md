@@ -60,6 +60,20 @@ reader for a cursor. Keep live connections, sessions and cursors out of saved pl
 4. **Bind and execute.** An artifact contains parameter slots. Bind the returned `Vec<Scalar>` through the driver on each execution. A cached artifact may be reused across different thresholds or tenants. Keep any connection-specific prepared statements or name mappings within their valid binding. Execute the filter, window and terminal on the database.
 5. **Decode the requested output.** For rows and first, use `template.output_types()` in projection order. Validate each stored value and convert it to the canonical `Scalar` before calling `Out::from_row`. Scalar terminals return the requested scalar. An empty result gives zero for count, false for existence, and no row for first.
 
+### Preserve effects when only a scalar leaves the engine
+
+A terminal can skip an unused output only if evaluating it cannot fail. Lowering identifies
+these obligations in `PhysicalTemplate::projection_checks`. Evaluate them after the final
+window on all rows counted, the first selected row for existence, or the bounded prefix for
+a threshold decision. Use the same expressions, bindings and error mapping as a row query.
+An earlier checked sort or filter still consumes its stage input. An index, a pushed filter
+or an early limit must preserve that behavior. Guard checked Boolean operands in source
+order if the engine can reorder native connectives.
+
+Run [the Rust comparison cases](../integration/tests/algebra/observable.rs) against the real
+engine. Include a later failing row, a decisive first row, an empty window on each side of a
+checked stage, and a null key after grouping. Verify exact errors as well as returned rows.
+
 The following helper is usable with any adapter compiler. The returned parameters belong to this invocation.
 
 ```rust

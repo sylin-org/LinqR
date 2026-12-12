@@ -4,9 +4,10 @@
 //! `.summarize(..)`, watched runs, and asynchronous pagers.
 
 use crate::{
-    map_shape_refusal, map_value_issue, push_postgres_chunks, PostgresChunkCompiler, SqlxRefusal,
+    bind_postgres_params, map_shape_refusal, map_value_issue, push_postgres_chunks, PostgresChunkCompiler, SqlxRefusal,
     POSTGRES_CACHE,
 };
+use crate::pg_types::{check_temporal_scalar, PgDate, PgTimestamp};
 use linqr::cardinality::{Cardinality, CardinalitySource};
 use linqr::group::{AggregateSource, SumTotal};
 use linqr::join::JoinedTreeSource;
@@ -15,7 +16,7 @@ use linqr::query::IntoFilter;
 use linqr::watch::{Progress, RunFacts, WatchSource, Watcher};
 use linqr::{Decimal, Filter, LinqSource, Plan, Queryable};
 use linqr_relational::{
-    bind_relational_params, check_relational_scalar, column_name, compile_relational, quote_ident,
+    check_relational_scalar, column_name, compile_relational, quote_ident,
     table_name, CompiledRelational, RelationalDatabase, RelationalDialect, RelationalQuery,
 };
 use linqr_storage::*;
@@ -44,9 +45,7 @@ struct PgBindings(Vec<linqr_relational::RelationalValue>);
 
 impl PgBindings {
     fn new(art: &CompiledRelational, params: &[Scalar]) -> Result<Self, StorageError> {
-        bind_relational_params(&art.binds, params, RelationalDialect::Postgres)
-            .map(Self)
-            .map_err(map_value_issue)
+        bind_postgres_params(&art.binds, params).map(Self)
     }
 
     fn query(&self, prefix: &'static str, art: &CompiledRelational, tables: &[String]) -> QueryBuilder<'_, Postgres> {
@@ -135,31 +134,22 @@ fn decode_pg_cell(row: &PgRow, idx: usize, ty: ValueType) -> Result<Scalar, Stor
             Ok(v.map_or(Scalar::Null, Scalar::Bytes))
         }
         ValueKind::Timestamp => {
-            let v: Option<i64> = row.try_get(idx).map_err(map_sqlx_error)?;
-            Ok(v.map_or(Scalar::Null, Scalar::Timestamp))
-        }
-        ValueKind::Date => {
-            let v: Option<i64> = row.try_get(idx).map_err(map_sqlx_error)?;
+            let v: Option<PgTimestamp> = row.try_get(idx).map_err(map_sqlx_error)?;
             match v {
                 None => Ok(Scalar::Null),
-                Some(n) => i32::try_from(n)
-                    .map(Scalar::Date)
-                    .map_err(|_| StorageError::engine(format!("PostgreSQL date {n} out of i32 range"))),
+                Some(v) => v.to_unix().map(Scalar::Timestamp).map_err(StorageError::value),
+            }
+        }
+        ValueKind::Date => {
+            let v: Option<PgDate> = row.try_get(idx).map_err(map_sqlx_error)?;
+            match v {
+                None => Ok(Scalar::Null),
+                Some(v) => v.to_unix().map(Scalar::Date).map_err(StorageError::value),
             }
         }
         ValueKind::Uuid => {
-            let v: Option<Vec<u8>> = row.try_get(idx).map_err(map_sqlx_error)?;
-            match v {
-                None => Ok(Scalar::Null),
-                Some(b) if b.len() == 16 => {
-                    let arr: [u8; 16] = b.try_into().expect("16 bytes");
-                    Ok(Scalar::Uuid(u128::from_be_bytes(arr)))
-                }
-                Some(b) => Err(StorageError::engine(format!(
-                    "expected 16-byte UUID BYTEA, got {} bytes",
-                    b.len()
-                ))),
-            }
+            let v: Option<sqlx::types::Uuid> = row.try_get(idx).map_err(map_sqlx_error)?;
+            Ok(v.map_or(Scalar::Null, |v| Scalar::Uuid(v.as_u128())))
         }
         ValueKind::Decimal => {
             let v: Option<String> = row.try_get(idx).map_err(map_sqlx_error)?;
@@ -266,10 +256,10 @@ impl PgDatabase {
 
     /// Creates (replacing if present) and seeds an explicitly named table for entity `T`.
     ///
-    /// Text and enum columns use `TEXT COLLATE "C"`, decimals use `NUMERIC`, byte strings and
-    /// UUIDs use `BYTEA`, integers/timestamps/dates use `BIGINT`, and floats use
-    /// `DOUBLE PRECISION`. Values outside PostgreSQL's domain (`NaN`, `+-Inf`, embedded NULs, or
-    /// `u64 > i64::MAX`) are refused upfront with `StorageError::Value`.
+    /// Text and enum columns use `TEXT COLLATE "C"`, decimals use `NUMERIC`, byte strings use
+    /// `BYTEA`, integers use `BIGINT`, and floats use `DOUBLE PRECISION`. UUIDs, dates and
+    /// timestamps use `UUID`, `DATE` and `TIMESTAMPTZ`. Values outside the adapter's domain are
+    /// refused upfront with `StorageError::Value`.
     pub async fn create_table_named<T: Queryable>(
         &self,
         name: impl Into<String>,
@@ -294,6 +284,7 @@ impl PgDatabase {
             for col_idx in 0..n_cols {
                 let s = row.field_scalar(FieldId(col_idx as u16));
                 check_relational_scalar(&s, row_idx).map_err(map_value_issue)?;
+                check_temporal_scalar(&s)?;
                 vals.push(s);
             }
             encoded_rows.push(vals);
@@ -315,11 +306,14 @@ impl PgDatabase {
             .map(|(i, c)| {
                 let ty = match c.ty {
                     ColType::Bool => "BOOLEAN",
-                    ColType::U64 | ColType::I64 | ColType::Timestamp | ColType::Date => "BIGINT",
+                    ColType::U64 | ColType::I64 => "BIGINT",
                     ColType::Text | ColType::Sym => "TEXT COLLATE \"C\"",
-                    ColType::Bytes | ColType::Uuid => "BYTEA",
+                    ColType::Bytes => "BYTEA",
                     ColType::F64 => "DOUBLE PRECISION",
                     ColType::Decimal => "NUMERIC",
+                    ColType::Uuid => "UUID",
+                    ColType::Date => "DATE",
+                    ColType::Timestamp => "TIMESTAMPTZ",
                 };
                 let constraint = if Some(FieldId(i as u16)) == schema.key {
                     "PRIMARY KEY"
@@ -375,14 +369,17 @@ impl PgDatabase {
                             Scalar::Bool(b) => {
                                 builder.push_bind(*b);
                             }
-                            Scalar::I64(n) | Scalar::Timestamp(n) => {
+                            Scalar::I64(n) => {
                                 builder.push_bind(*n);
                             }
                             Scalar::U64(u) => {
                                 builder.push_bind(*u as i64);
                             }
                             Scalar::Date(d) => {
-                                builder.push_bind(i64::from(*d));
+                                builder.push_bind(PgDate::from_unix(*d).expect("validated date"));
+                            }
+                            Scalar::Timestamp(t) => {
+                                builder.push_bind(PgTimestamp::from_unix(*t).expect("validated timestamp"));
                             }
                             Scalar::F64(v) => {
                                 builder.push_bind(if v.0 == 0.0 { 0.0 } else { v.0 });
@@ -397,7 +394,7 @@ impl PgDatabase {
                                 builder.push_bind(b.clone());
                             }
                             Scalar::Uuid(u) => {
-                                builder.push_bind(u.to_be_bytes().to_vec());
+                                builder.push_bind(sqlx::types::Uuid::from_u128(*u));
                             }
                             Scalar::Decimal(d) => {
                                 builder.push("(");

@@ -340,6 +340,8 @@ pub struct PhysicalTemplate {
     pub groups: Vec<GroupSegment>,
     /// Post-group (or ungrouped) pipeline blocks (len >= 1).
     pub blocks: Vec<QueryBlock>,
+    /// Fallible outputs consumed by count or existence after all windows.
+    pub projection_checks: Vec<ExprId>,
     pub demand: TerminalDemand,
 }
 
@@ -704,8 +706,13 @@ fn map_demand<T: Queryable>(
     arena: &mut PlanArena,
     user_plan: &LogicalPlan<T>,
     demand: TerminalDemand,
-) -> TerminalDemand {
-    match demand {
+) -> (TerminalDemand, Vec<ExprId>) {
+    let checks = if matches!(demand, TerminalDemand::Count | TerminalDemand::Exists) {
+        user_plan.projection_checks().map(|id| arena.import_expr(user_plan.arena(), id)).collect()
+    } else {
+        Vec::new()
+    };
+    let mapped = match demand {
         TerminalDemand::Aggregate(ops) => TerminalDemand::Aggregate(
             ops.into_iter()
                 .map(|op| op.import_into(arena, user_plan.arena()))
@@ -751,7 +758,8 @@ fn map_demand<T: Queryable>(
         }
         TerminalDemand::Count => TerminalDemand::Count,
         TerminalDemand::Exists => TerminalDemand::Exists,
-    }
+    };
+    (mapped, checks)
 }
 
 fn partition_and_fuse_stages(
@@ -842,7 +850,7 @@ pub fn lower_to_physical<T: Queryable>(
         )));
     }
 
-    let mapped_demand = map_demand(&mut arena, user_plan, demand);
+    let (mapped_demand, projection_checks) = map_demand(&mut arena, user_plan, demand);
 
     // If `First`, append a monotonic `Take(1)` stage at the very end of the pipeline.
     if matches!(mapped_demand, TerminalDemand::First(_)) {
@@ -850,7 +858,7 @@ pub fn lower_to_physical<T: Queryable>(
     }
 
     // 3. Partition at `Group` barriers and fuse each segment into `Vec<QueryBlock>`.
-    let final_order_sens = demand_is_order_sensitive(&arena, &mapped_demand);
+    let final_order_sens = !projection_checks.is_empty() || demand_is_order_sensitive(&arena, &mapped_demand);
     let (groups, blocks) =
         partition_and_fuse_stages(&mut arena, ordered_stages, unique_key, final_order_sens)?;
     let param_kinds = arena.params.iter().map(|s| s.kind()).collect();
@@ -862,6 +870,7 @@ pub fn lower_to_physical<T: Queryable>(
         join: None,
         groups,
         blocks,
+        projection_checks,
         demand: mapped_demand,
     };
     Ok((template, params))
@@ -1164,12 +1173,12 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
         )));
     }
 
-    let mapped_demand = map_demand(&mut arena, trailing_plan, demand);
+    let (mapped_demand, projection_checks) = map_demand(&mut arena, trailing_plan, demand);
     if matches!(mapped_demand, TerminalDemand::First(_)) {
         ordered_stages.push(LoweredStage::Logical(LogicalStage::Take(1)));
     }
 
-    let final_order_sens = demand_is_order_sensitive(&arena, &mapped_demand);
+    let final_order_sens = !projection_checks.is_empty() || demand_is_order_sensitive(&arena, &mapped_demand);
     let (mut groups, mut blocks) =
         partition_and_fuse_stages(&mut arena, ordered_stages, T::KEY, final_order_sens)?;
     let offset = next_slot(shared_params.len(), arena.params.len())?.0;
@@ -1185,6 +1194,7 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
             join: None,
             groups,
             blocks,
+            projection_checks,
             demand: mapped_demand,
         },
         shared_params,
@@ -1330,12 +1340,12 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
         )));
     }
 
-    let mapped_demand = map_demand(&mut root_arena, post_plan, demand);
+    let (mapped_demand, projection_checks) = map_demand(&mut root_arena, post_plan, demand);
     if matches!(mapped_demand, TerminalDemand::First(_)) {
         ordered_stages.push(LoweredStage::Logical(LogicalStage::Take(1)));
     }
 
-    let final_order_sens = demand_is_order_sensitive(&root_arena, &mapped_demand);
+    let final_order_sens = !projection_checks.is_empty() || demand_is_order_sensitive(&root_arena, &mapped_demand);
     let (mut groups, mut blocks) =
         partition_and_fuse_stages(&mut root_arena, ordered_stages, Shape::KEY, final_order_sens)?;
     let offset = next_slot(shared_params.len(), root_arena.params.len())?.0;
@@ -1352,6 +1362,7 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
             join: Some(PhysicalJoinSpec { base, steps }),
             groups,
             blocks,
+            projection_checks,
             demand: mapped_demand,
         },
         shared_params,
@@ -1633,15 +1644,25 @@ pub fn eval_fused_multi_count(
     params: &[Scalar],
     relations: &[Vec<Vec<Scalar>>],
 ) -> Result<usize, EvalError> {
-    if template.groups.is_empty() {
+    let (generation, rows) = if template.groups.is_empty() {
         let base_rows = eval_base_population_multi(template, params, relations)?;
-        Ok(
-            eval_field_blocks_multi(&template.nodes, params, &template.blocks, relations, base_rows)?
-                .len(),
-        )
+        (None, eval_field_blocks_multi(&template.nodes, params, &template.blocks, relations, base_rows)?)
     } else {
-        Ok(eval_grouped_population_multi(template, params, relations)?.1.len())
+        let (generation, rows) = eval_grouped_population_multi(template, params, relations)?;
+        (Some(generation), rows)
+    };
+    if !template.projection_checks.is_empty() {
+        let limit = if matches!(template.demand, TerminalDemand::Exists) { 1 } else { rows.len() };
+        for row in rows.iter().take(limit) {
+            for &id in &template.projection_checks {
+                match generation {
+                    Some(g) => eval_group_row(&template.nodes, params, id, g, row)?,
+                    None => eval_fields(&template.nodes, params, id, &|f| row[f.0 as usize].clone())?,
+                };
+            }
+        }
     }
+    Ok(rows.len())
 }
 
 /// Multi-relation Oracle B (exists).

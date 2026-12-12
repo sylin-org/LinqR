@@ -386,7 +386,7 @@ where
                 Poll::Ready(None) => return Poll::Ready(Ok(self.question.finish(self.selected))),
                 Poll::Pending => return Poll::Pending,
             };
-            match stages.accept(&row) {
+            match stages.accept_for_count(&row) {
                 Ok(true) => {
                     self.selected += 1;
                     if let Some(answer) = self.question.decisive(self.selected) {
@@ -477,7 +477,7 @@ where
                 }
                 Poll::Pending => return Poll::Pending,
             };
-            match stages.accept(&row) {
+            match stages.accept_for_count(&row) {
                 Ok(true) => this.count += 1,
                 Ok(false) => {}
                 Err(error) => {

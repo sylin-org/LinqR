@@ -16,6 +16,8 @@ use linqr_storage::{
 use sqlx::{Postgres, QueryBuilder, Sqlite};
 
 mod pg;
+mod pg_types;
+use pg_types::{bind_postgres_params, push_postgres_array, PgDate, PgTimestamp};
 pub use pg::{
     live, AsyncPgTable, PgDatabase, PgJoin, PgJoined, PgPager, PgRelated, PgRows, PgWatch,
     ScopedPgTable,
@@ -34,6 +36,8 @@ pub enum SqlxRefusal {
     EmbeddedNul { param_index: usize },
     NonFiniteFloat,
     UnsignedOverflow { value: u64 },
+    PostgresDateRange,
+    PostgresTimestampRange,
     /// Tables participating in one PostgreSQL join or semi-join must belong to the same [`PgDatabase`].
     CrossDatabaseJoin,
     /// A mandatory scope on a table handle requires a filter-only plan.
@@ -60,6 +64,8 @@ impl std::fmt::Display for SqlxRefusal {
             Self::UnsignedOverflow { value } => {
                 write!(f, "{value} exceeds signed 64-bit SQL integer capacity")
             }
+            Self::PostgresDateRange => f.write_str("date is outside the shared finite PostgreSQL DATE range"),
+            Self::PostgresTimestampRange => f.write_str("timestamp is outside the shared finite PostgreSQL TIMESTAMPTZ range"),
             Self::CrossDatabaseJoin => {
                 f.write_str("all tables in a PostgreSQL join or semi-join must belong to the same PgDatabase")
             }
@@ -253,8 +259,7 @@ pub fn compile_postgres<T: Queryable, Out, Mode>(
     let (artifact, _) = POSTGRES_CACHE
         .get_or_compile::<PostgresChunkCompiler>(&template)
         .map_err(StorageError::unsupported)?;
-    let values = bind_relational_params(&artifact.binds, &params, RelationalDialect::Postgres)
-        .map_err(map_value_issue)?;
+    let values = bind_postgres_params(&artifact.binds, &params)?;
     Ok(PostgresStatement::from_parts(
         artifact.chunks.clone(),
         artifact.binds.clone(),
@@ -275,8 +280,7 @@ pub fn compile_postgres_where<T: Queryable, Out, Mode>(
     let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count)?;
     let (chunks, binds) = compile_relational_where(&template, RelationalDialect::Postgres)
         .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
-    let values = bind_relational_params(&binds, &params, RelationalDialect::Postgres)
-        .map_err(map_value_issue)?;
+    let values = bind_postgres_params(&binds, &params)?;
     Ok(PostgresStatement::from_parts(chunks, binds, values, Vec::new()))
 }
 
@@ -310,6 +314,8 @@ pub fn push_sqlite<'args>(
                 RelationalValue::Bytes(value) => {
                     builder.push_bind(value.as_slice());
                 }
+                RelationalValue::Date(_) | RelationalValue::Timestamp(_) | RelationalValue::Uuid(_)
+                | RelationalValue::Array(..) => unreachable!("SQLite uses integer, blob, and JSON bindings"),
             },
             SqlChunk::Table { default_name, .. } => {
                 builder.push(default_name);
@@ -366,6 +372,18 @@ pub(crate) fn push_postgres_chunks<'args>(
                 }
                 RelationalValue::Bytes(value) => {
                     builder.push_bind(value.as_slice());
+                }
+                RelationalValue::Date(days) => {
+                    builder.push_bind(PgDate::from_unix(*days).expect("validated date"));
+                }
+                RelationalValue::Timestamp(micros) => {
+                    builder.push_bind(PgTimestamp::from_unix(*micros).expect("validated timestamp"));
+                }
+                RelationalValue::Uuid(value) => {
+                    builder.push_bind(sqlx::types::Uuid::from_u128(*value));
+                }
+                RelationalValue::Array(element, values) => {
+                    push_postgres_array(builder, *element, values);
                 }
             },
             SqlChunk::Table { slot, default_name } => {

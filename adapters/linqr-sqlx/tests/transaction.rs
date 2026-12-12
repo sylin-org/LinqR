@@ -2,9 +2,9 @@ use linqr::prelude::*;
 use linqr_rules::{Policy, RuleSeverity};
 use linqr_sqlx::{
     compile_postgres, compile_postgres_where, compile_sqlite, compile_sqlite_where, push_postgres,
-    push_sqlite, SqlxRefusal,
+    push_postgres_with_tables, push_sqlite, SqlxRefusal,
 };
-use sqlx::{Connection, Postgres, QueryBuilder, SqliteConnection};
+use sqlx::{Connection, PgConnection, Postgres, QueryBuilder, SqliteConnection};
 
 #[derive(Queryable)]
 struct Record {
@@ -110,6 +110,94 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
         .await?;
     assert_eq!(remaining, 0);
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_native_values_bind_inside_a_caller_transaction() -> anyhow::Result<()> {
+    let Some(uri) = linqr_sqlx::live::discover_uri() else {
+        eprintln!("SKIPPED: no PostgreSQL server available for caller transaction");
+        return Ok(());
+    };
+    #[derive(Queryable)]
+    struct Delivery {
+        id: Uuid,
+        due: Date,
+        delivered: Timestamp,
+    }
+
+    let mut connection = PgConnection::connect(&uri).await?;
+    sqlx::query("CREATE TEMP TABLE caller_deliveries (id UUID, due DATE, delivered TIMESTAMPTZ)")
+        .execute(&mut connection)
+        .await?;
+    let mut transaction = connection.begin().await?;
+    sqlx::query(
+        "INSERT INTO caller_deliveries VALUES ('80000000-0000-0000-0000-000000000001',
+         DATE '2000-01-01', TIMESTAMPTZ '2000-01-01 00:00:00.123456+00')",
+    )
+    .execute(&mut *transaction)
+    .await?;
+
+    let id = Uuid::from_u128((1 << 127) | 1);
+    let due = Date::from_ymd(2000, 1, 1).unwrap();
+    let delivered = Timestamp::from_micros(due.start().micros() + 123_456);
+    let filter =
+        Delivery::plan().query(|row| row.id == id && row.due == due && row.delivered == delivered);
+    let statement = compile_postgres(&filter.clone().select(|row| row.id))?;
+    let mut builder = QueryBuilder::<Postgres>::new("SELECT id FROM (");
+    push_postgres_with_tables(&mut builder, &statement, &["caller_deliveries".to_owned()]);
+    builder.push(") AS selected WHERE id = ");
+    builder.push_bind(sqlx::types::Uuid::from_u128(id.as_u128()));
+    let selected = builder
+        .build_query_scalar::<sqlx::types::Uuid>()
+        .fetch_all(&mut *transaction)
+        .await?;
+    assert_eq!(selected, [sqlx::types::Uuid::from_u128(id.as_u128())]);
+
+    let fragment = compile_postgres_where(&filter)?;
+    let mut builder =
+        QueryBuilder::<Postgres>::new("SELECT pg_typeof(id)::text FROM caller_deliveries WHERE ");
+    push_postgres(&mut builder, &fragment);
+    assert_eq!(
+        builder
+            .build_query_scalar::<String>()
+            .fetch_one(&mut *transaction)
+            .await?,
+        "uuid"
+    );
+
+    transaction.rollback().await?;
+    let remaining = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM caller_deliveries")
+        .fetch_one(&mut connection)
+        .await?;
+    assert_eq!(remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn postgres_refuses_out_of_range_temporal_binds_before_execution() {
+    #[derive(Queryable)]
+    struct Event {
+        due: Date,
+        created: Timestamp,
+    }
+
+    let invalid_day = Date::from_days(i32::MAX);
+    let invalid_instant = Timestamp::from_micros(i64::MIN);
+    let date = Event::plan().query(|event| event.due == invalid_day);
+    let timestamp = Event::plan().query(|event| event.created.is_in([invalid_instant]));
+    for (error, reason) in [
+        (
+            compile_postgres(&date).unwrap_err(),
+            SqlxRefusal::PostgresDateRange,
+        ),
+        (
+            compile_postgres_where(&timestamp).unwrap_err(),
+            SqlxRefusal::PostgresTimestampRange,
+        ),
+    ] {
+        assert!(matches!(error, linqr_storage::StorageError::Value(_)));
+        assert_eq!(error.reason::<SqlxRefusal>(), Some(&reason));
+    }
 }
 
 #[test]

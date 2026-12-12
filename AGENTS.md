@@ -90,11 +90,10 @@ source can use core directly. The core is what the project is measured by.
 
 ## Working rules
 
-- **Ablate technical debt aggressively while pre-1.0.** Do not preserve misaligned internal
-  traits, duplicate representations, stringified boundaries, or backwards-compatibility shims
-  across workspace crates. When a change exposes friction in an existing seam, break and rebuild
-  the seam cleanly across all tiers rather than layering wrappers or workarounds on top of it
-  ([VISION.md](VISION.md#principles)).
+- **Break and rebuild during pre-release.** Apply the [design principle](VISION.md#principles)
+  to public and internal changes alike. Give backward compatibility no weight. Remove obsolete
+  APIs, duplicate representations and compatibility shims. Update all affected tiers, examples,
+  tests and documentation in the same change.
 - Apply the [mechanism reuse principle](VISION.md#principles) when designing a feature.
   In the [paging design](docs/ROADMAP.md#pulling-pages-from-one-execution), the source supplies
   the exact selected total when known, the run observer counts delivered rows, and the pager

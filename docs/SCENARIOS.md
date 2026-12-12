@@ -256,8 +256,8 @@ let ids = db.apply(&visible_ids).all().await?;
 
 Build the plan first and check it explicitly, or wrap the source with `db.guarded(&guard, &context)`
 so every terminal checks column usage against its demand automatically (`ScalarAggregate` terminals
-like `.count()` and `.exists()` do not project restricted columns, whereas whole-row fetches check
-every leaf).
+like `.count()` and `.exists()` authorize only projections they must evaluate, while whole-row
+fetches check every leaf).
 
 ## 14. Add a rule audit to a caller-owned SQLx transaction
 
@@ -267,7 +267,7 @@ use sqlx::{QueryBuilder, Sqlite};
 
 let predicate = compile_sqlite_where(&rules.violating_filter())?;
 let mut query = QueryBuilder::<Sqlite>::new("SELECT id FROM tickets WHERE ");
-push_sqlite(&mut query, &predicate)?;
+push_sqlite(&mut query, &predicate);
 let violations: Vec<i64> = query.build_query_scalar().fetch_all(&mut *transaction).await?;
 ```
 
@@ -275,6 +275,10 @@ let violations: Vec<i64> = query.build_query_scalar().fetch_all(&mut *transactio
 into the caller's transaction (`compile_postgres` / `compile_postgres_where` and `push_postgres`
 target `QueryBuilder<Postgres>` with the same call pattern). Use `compile_sqlite(&plan)` when
 LinqR should also produce the `SELECT`, ordering, and windows.
+
+The [PostgreSQL example](../examples/eligibility/) uses `push_postgres` after a caller-bound
+batch ID. It checks the same eligibility rule at intake and on a stream, compares ordered IDs
+with hand-written SQL and verifies rollback.
 
 
 ## 15. Reuse a filter at a policy boundary

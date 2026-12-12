@@ -33,11 +33,31 @@ fn decisions_apply_to_final_rows_even_when_projected_values_are_equal() {
     assert!(!rows.take(1).query(|r| r.visible).is_unique().unwrap());
     assert!(rows.take(2).query(|r| r.visible).is_unique().unwrap());
     assert!(!rows.query(|r| r.visible).select(|r| r.visible).is_unique().unwrap());
-    assert!(rows
+    assert_eq!(rows
         .query(|r| r.visible)
         .select(q!(|r| r.value))
-        .at_least(2).unwrap());
+        .at_least(2), Err(EvalError::NonFiniteFloat));
     assert!(!rows.query(|r| r.visible).at_least(usize::MAX).unwrap());
+}
+
+#[test]
+fn cardinality_checks_only_the_projected_rows_it_consumes() {
+    let rows = vec![0_i64, i64::MAX];
+    let direct = i64::plan().select(|n| *n + 1);
+    let grouped = i64::plan()
+        .group_by(|n| *n)
+        .select(|g| g.key)
+        .order_by(|n| *n)
+        .select(q!(|n| *n + 1));
+
+    for plan in [direct, grouped] {
+        assert_eq!(rows.apply(&plan).count(), Err(EvalError::ArithmeticOverflow));
+        assert_eq!(rows.apply(&plan).exists(), Ok(true));
+        assert_eq!(rows.apply(&plan).is_unique(), Err(EvalError::ArithmeticOverflow));
+        assert_eq!(rows.apply(&plan).at_least(1), Ok(true));
+        assert_eq!(rows.apply(&plan).at_least(0), Ok(true));
+    }
+    assert_eq!(vec![i64::MAX].select(|n| *n + 1).exists(), Err(EvalError::ArithmeticOverflow));
 }
 
 #[test]
