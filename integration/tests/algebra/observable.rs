@@ -252,10 +252,11 @@ fn proptest_observable_compositions_match_rust() {
     check!(by_id.clone().order_by(|g| g.0.desc()).take(1), exists, Err(EvalError::DivisionByZero));
     check!(by_id.select(|g| g.0).distinct().take(0), count, Err(EvalError::DivisionByZero));
 
+    let range = q!(Line => |l, lo: i64, hi: i64| l.id >= lo && l.id <= hi);
     proptest!(algebra_config(), |(
         lo in 0i64..=7, hi in 1i64..=8, delta in -2i64..=4,
         owner in prop_oneof![Just(None), Just(Some(7_i64)), (-2_i64..=10).prop_map(Some)],
-        shape in 0_u8..12,
+        shape in 0_u8..16,
         steps in prop::collection::vec((0_u8..4, 0_usize..8), 0..5),
         offset in 0_usize..4, take in 0_usize..5, shift in 0_i64..3,
         terminal in 0_u8..4,
@@ -264,6 +265,35 @@ fn proptest_observable_compositions_match_rust() {
         let plain = Line::plan().query(|l| l.id >= lo && l.id <= hi);
         let explicit = Line::plan().query(q!(|l| l.id >= lo && l.id <= hi));
         match shape {
+            12 => {
+                let q = range(lo, hi).sum(|l| l.units);
+                let expected = population.map(|l| l.units).sum::<i64>();
+                assert_eq!(lines.run(&q).unwrap(), expected);
+                assert_eq!(js.run(&q).unwrap(), expected);
+                assert_eq!(rt.block_on(sq.run(&q)).unwrap(), expected);
+                if let Some(pg) = &table { assert_eq!(rt.block_on(pg.run(&q)).unwrap(), expected); }
+                if let Some(coll) = &coll { assert_eq!(coll.run(&q).unwrap(), expected); }
+            }
+            13..=15 => {
+                let expected = lines.iter().filter(|left| {
+                    let mut peers = population.clone().filter(|right| right.units == left.units).peekable();
+                    peers.peek().is_some() && if shape == 13 {
+                        peers.count() >= take
+                    } else if shape == 14 { peers.map(|r| r.id).sum::<i64>() > delta }
+                    else { peers.all(|r| !r.exempt) }
+                }).map(|l| l.id).collect::<Vec<_>>();
+                let peers = lines.apply(&range(lo, hi)).having(|g| if shape == 13 {
+                    g.at_least(take)
+                } else if shape == 14 { g.sum(|r| r.id).above(delta) }
+                else { g.every(q!(|r| !r.exempt)) });
+                let query = lines.with(peers.on(|l, r| l.units == r.units)).order_by(|l| l.id).select(|l| l.id);
+                let plan = query.plan();
+                assert_eq!(query.to_vec().unwrap(), expected);
+                assert_eq!(plan.bind((&js, &js)).to_vec().unwrap(), expected);
+                assert_eq!(rt.block_on(async { plan.bind((&sq, &sq)).all().await }).unwrap(), expected);
+                if let Some(pg) = &table { assert_eq!(rt.block_on(async { plan.bind((pg, pg)).all().await }).unwrap(), expected); }
+                if let Some(coll) = &coll { assert_eq!(plan.bind((coll, coll)).to_vec().unwrap(), expected); }
+            }
             0 => {
                 let distinct = population.map(|l| l.owner).collect::<BTreeSet<_>>();
                 let n = distinct.iter().filter(|v| [None, owner].contains(v)).count();

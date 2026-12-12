@@ -9,7 +9,7 @@ use crate::ir::{EvalError, ExprId, LogicalPlan, LogicalStage, PlanArena, Scalar}
 pub use block::Rows;
 use block::{borrowed, drop_first, low_bits, WIDTH};
 use predicate::Predicate;
-pub use predicate::{scalar_field, scalar_field_by_col, ColumnVisitor, Field, NativeRead};
+pub use predicate::{scalar_field, scalar_field_by_col, ColumnVisitor, Field, NativeRead, Key};
 
 enum Stage<T> {
     Filter(Predicate<T>),

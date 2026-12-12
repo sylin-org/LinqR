@@ -14,7 +14,6 @@
 //!     fs.files("src").apply(&rust)
 //!         .query(|f| f.size > 0)
 //!         .changes()
-//!         .including_current()
 //!         .take(10)
 //!         .on_each(|c| println!("{:?} {}", c.kind, c.file.path))
 //!         .await?;
@@ -35,7 +34,7 @@ pub use scan::Input;
 pub mod prelude {
     pub use crate::{
         fs, Change, ChangeKind, Changes, EntryKind, ExplicitPathMatches, FileEntry, FileSystem,
-        IncludeCurrent, Matching, PathMatches,
+        Matching, PathMatches,
     };
     pub use linqr::prelude::*;
 }
@@ -70,12 +69,7 @@ pub struct FileEntry {
     pub readonly: bool,
 }
 
-#[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChangeKind {
-    Added,
-    Updated,
-    Removed,
-}
+pub use linqr_stream::ChangeKind;
 
 /// Added and updated rows carry the current entry. A removal carries the last match.
 #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
@@ -178,7 +172,7 @@ impl<Dest, M: linqr::ir::WholeRowMode> Matching<Dest> for Query<Entries, FileEnt
 
 pub type ChangeFeed = Feed<Input<Change>>;
 
-/// The stages before changes describe set membership. Stages after changes
+/// Existing matches arrive as additions. The stages before changes describe set membership. Stages after changes
 /// operate on the stream of transitions in arrival order.
 pub trait Changes {
     fn changes(self) -> ChangeFeed;
@@ -192,17 +186,5 @@ impl<M: linqr::ir::WholeRowMode> Changes for Query<Entries, FileEntry, (), M> {
     fn changes(self) -> ChangeFeed {
         let (entries, plan) = self.into_parts();
         Feed::new(Input::changes(entries, LogicalPlan::clone(&plan)))
-    }
-}
-
-/// Emit existing matches as `Added` before delivering new changes.
-pub trait IncludeCurrent {
-    fn including_current(self) -> Self;
-}
-impl IncludeCurrent for ChangeFeed {
-    fn including_current(self) -> Self {
-        let mut input = self.into_inner();
-        input.include_current = true;
-        Feed::new(input)
     }
 }

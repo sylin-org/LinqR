@@ -13,18 +13,27 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod plan;
+mod qualify;
+pub use qualify::{Qualified, RelatedSum};
 pub use plan::*;
 
 /// Right input with a predicate whose signature is supplied by the consuming join.
-pub struct Relationship<I, P, F> {
+pub struct Relationship<I, P, F, C = ()> {
+    criterion: C,
     input: I,
     predicate: F,
     proxy: PhantomData<fn(&P)>,
 }
 
 pub trait On: JoinInput + Sized {
+    /// Qualify each nonempty group before testing membership in the left input.
+    fn having(self, f: impl FnOnce(qualify::Matches<Self::Row>) -> Qualified<Self::Row>) -> qualify::Having<Self> {
+        qualify::Having(self, f(qualify::Matches(PhantomData)))
+    }
+
     fn on<F>(self, predicate: F) -> Relationship<Self, <Self::Row as Queryable>::Proxy, F> {
         Relationship {
+            criterion: (),
             input: self,
             predicate,
             proxy: PhantomData,
@@ -412,7 +421,7 @@ type RelatedQuery<I, J> = Query<
     >,
 >;
 
-impl<I, J, L, R, P> With<Relationship<J, P, fn(&L::Proxy, &P) -> bool>> for I
+impl<I, J, L, R, P, C: Into<Qualified<R>>> With<Relationship<J, P, fn(&L::Proxy, &P) -> bool, C>> for I
 where
     I: JoinInput<Row = L>,
     I::Backend: RelationshipBackend<I::Source>,
@@ -422,18 +431,18 @@ where
 {
     type Output = RelatedQuery<I, J>;
 
-    fn with(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool>) -> Self::Output {
+    fn with(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool, C>) -> Self::Output {
         related(self, relationship, true)
     }
 
-    fn without(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool>) -> Self::Output {
+    fn without(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool, C>) -> Self::Output {
         related(self, relationship, false)
     }
 }
 
-fn related<I, J, L, R, P>(
+fn related<I, J, L, R, P, C: Into<Qualified<R>>>(
     left: I,
-    right: Relationship<J, P, fn(&L::Proxy, &P) -> bool>,
+    right: Relationship<J, P, fn(&L::Proxy, &P) -> bool, C>,
     presence: bool,
 ) -> RelatedQuery<I, J>
 where
@@ -443,9 +452,17 @@ where
     L: Queryable,
     R: Queryable<Proxy = P>,
 {
+    let qualifier = right.criterion.into().0;
     let on = predicate::<Pair<L, R>>(|p| (right.predicate)(&p.0, &p.1));
     let (left, lh) = left.into_branch();
-    let (right, rh) = right.input.into_branch();
+    let (mut right, rh) = right.input.into_branch();
+    let on = on.and_then(|on| {
+        if let Some(test) = qualifier {
+            let (_, key) = on.equality_keys(L::LEAVES)?;
+            test.apply(&mut right.plan, key)?;
+        }
+        Ok(on)
+    });
     Query::from_input(
         Bound {
             spec: RelatedPlan {
@@ -765,6 +782,15 @@ where
 {
     use crate::collections::MemItem;
     let read = Box::new(move || {
+        if plan.has_group() {
+            // A qualified right branch projects just the matching group key.
+            let keys = crate::collections::try_eval_grouped_scalars(source, &plan)?;
+            return Ok(Rows {
+                len: keys.len(),
+                read: Box::new(move |i, _| keys[i][0].clone()),
+                refs: Vec::new(),
+            });
+        }
         let items = try_run(source, &plan)?;
         let refs: Vec<&'a dyn Any> = items.iter().filter_map(|it| it.borrowed_any()).collect();
         Ok(Rows {

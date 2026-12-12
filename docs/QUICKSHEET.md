@@ -95,8 +95,7 @@ Import `linqr_fs::prelude::*`. Each root is a literal directory. Paths are relat
 | `path.matches` | Match the whole relative path. `*.rs` selects direct children. `**/*.rs` includes every depth. | `fs.files("src").query(\|f\| f.path.matches("**/*.rs"))` |
 | `matches` / `matching` | Use the entry's path inside a composed predicate. | `fs.files("src").query(\|f\| f.matches("**/*.rs") && f.size > 0)` |
 | `matching` | Apply that same predicate at this point in a chain. | `fs.files("src").matching("**/*.rs").sum(\|f\| f.size).await?` |
-| `changes` | Follow entries entering, changing within or leaving the filtered set. Put event limits after `changes`. | `let mut events = fs.files("src").matching("**/*.rs").changes().paging();` |
-| `including_current` | Emit existing matches as `Added` first. | `fs.files("src").changes().including_current().take(5).all().await?` |
+| `changes` | Existing matches enter as `Added`. Follow additions, updates and removals. Put event limits after `changes`. | `let mut events = fs.files("src").matching("**/*.rs").changes().paging();` |
 
 For the whole source, `fs.files("src").count().await?` and `fs.files("src").exists().await?`
 use an empty plan. The same terminals work on Vec with `tickets.count()?` and `tickets.exists()?`.
@@ -137,6 +136,34 @@ Use `query(&is_urgent)` for a callable created by `q!`. Use `apply(&urgent)` for
 | `q!` | Write an explicit single-source expression, or name a reusable predicate. | `let is_urgent = q!(Ticket => \|t\| t.points >= 8);` |
 | Named scalar | Reuse a function or closure over the entity proxy in a projection or aggregate. | `let points = \|t: &ProxyOf<Ticket>\| t.points * rate; tickets.sum(&points)?` |
 
+## Save and observe an answer
+
+`let points = Ticket::plan().query(|t| t.open).sum(|t| t.points);`
+
+| Operator | What it does | Example |
+| --- | --- | --- |
+| `q!(Type => ...)` | Capture a filter once. Each call binds independent values. | `let over = q!(Ticket => \|t, n: i64\| t.points > n);` |
+| `run` | Ask for a saved count, existence, cardinality, measure or summary. | `tickets.run(&over(8).count())?` or `table.run(&points).await?` |
+| `describe` / `explain` | Inspect intent or the provider plan for a count, cardinality check, existence check or aggregate. | `points.describe()` or `table.explain(&points).await?` |
+| `observe` | Deliver one successful terminal answer through the watcher. | `tickets.observe(&points).on_each(show).run()?` |
+| `changes` | Follow a feed's running answer. Bound the number of delivered changes. | `feed.changes(&points).take(3).on_each(show).await?` |
+| `changes_on` | Run once and refresh on signals. Import `linqr_stream::Observe`. | `table.changes_on(&points, signals)` |
+| `changes` with `polling` | Sample an async source every second on Tokio. Sync sources answer once. | `table.changes(&points)` |
+
+## Verify a filter
+
+Import `linqr_verify::Verify`. Use `Ticket::filter(...)` or a bound `q!` template.
+
+| Operator | What it does | Example |
+| --- | --- | --- |
+| `is_satisfiable` | Look for a concrete match. | `open.is_satisfiable()` |
+| `is_subset_of` / `is_disjoint` | Prove containment or separation, or return a counterexample. | `critical.is_subset_of(&urgent)` |
+| `compare` | Show a witness for rows gained and lost, where possible. | `previous.compare(&next)` |
+
+Boolean combinations of boolean and integer columns, null tests and direct literal
+comparisons are supported. Other expressions or more than 65,536 combinations
+return `Unknown`. Witnesses contain values from the referenced fields.
+
 ## Groups and joins
 
 For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticket> = by_owner.collect_into()?;`.
@@ -152,6 +179,7 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `keys` / `iter` | Visit the keys or the key/member pairs in encounter order. | `groups.keys()` or `groups.iter()` |
 | `len` / `is_empty` | Count groups or check whether there are any. | `groups.len()` or `groups.is_empty()` |
 | `join` / `on` | Inner equijoin across two non-null keys. Supports `.select(\|a, b\| ..)` into a query stream (`group_by`, `summarize`, `order_by`, `watch`, `paging`), `.sum(..)`, and in-memory zero-copy `.pairs()?`. Available on collections, `SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`, and `MongoDatabase` / `AsyncMongoDatabase`. | `orders.join(items.on(\|o, i\| o.id == i.order_id)).select(\|o, i\| (o.region, i.qty * i.unit_price))` |
+| `having` | Qualify nonempty matching groups by count, universal predicate or checked sum. | `orders.with(items.having(\|g\| g.at_least(2)).on(\|o, i\| o.id == i.order_id))` |
 | `with` / `without` | Keep each left row that has a match or has no match across collections, `SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`, and `MongoDatabase` / `AsyncMongoDatabase`. | `orders.without(items.on(\|o, i\| o.id == i.order_id))` |
 | `indexed` | Borrow a fixed in-memory right input and reuse its relationship key index across calls. | `let keys = items.indexed(); orders.with(keys.on(\|o, i\| o.id == i.order_id))` |
 | `query` / `sum` | Filter joined bindings or compute a checked total across matches. Await the sum on SQLite, PostgreSQL, and async MongoDB. | `joined.query(\|_, i\| i.item_count > 0).sum(\|_, i\| i.item_value * i.item_count)?` |

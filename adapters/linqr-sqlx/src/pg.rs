@@ -1006,9 +1006,11 @@ macro_rules! pg_execution {
         impl<$($source_lt,)? $row: Queryable> linqr::inspect::ExplainSource for $source {
             type Explanation = ExplainFuture<$future_lt>;
 
-            fn explain_plan(self, plan: LogicalPlan<$row>, logical: String) -> Self::Explanation {
+            type Demand = linqr_storage::Inspection;
+            fn explain_plan(self, plan: LogicalPlan<$row>, demand: Self::Demand, logical: String) -> Self::Explanation {
                 Box::pin(async move {
-                    let prepared = self.prepare(&plan, Fetch::All.into())?;
+                    let mut prepared = self.prepare(&plan, demand.demand)?;
+                    if let Some(n) = demand.bound { prepared.bound_count(n)?; }
                     let (art, cache_hit) = compile_cached_pg(&prepared.template).map_err(StorageError::unsupported)?;
                     let bound = PgBindings::new(&art, &prepared.params)?;
                     let mut builder = bound.query("EXPLAIN (FORMAT JSON, COSTS OFF) ", &art, prepared.tables.as_ref());
@@ -1151,12 +1153,8 @@ macro_rules! pg_execution {
                 M: 'a,
             {
                 Box::pin(async move {
-                    let (facts, mut rows) = self.open_rows(&plan).await?;
-                    let mut observer = watcher.begin(facts);
-                    while let Some(row) = rows.next().await? {
-                        observer.emit(row);
-                    }
-                    Ok(observer.finish())
+                    let (facts, rows) = self.open_rows(&plan).await?;
+                    watcher.deliver_async(facts, rows).await
                 })
             }
         }

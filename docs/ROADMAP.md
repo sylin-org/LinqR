@@ -777,6 +777,61 @@ measures 25.08 µs in the baseline binary, so the scan difference cannot be attr
 to a change in LinqR alone. The `q!` and `#[queries]` first-hit increases of 14 and
 19 ns respectively repeat across all six pairs.
 
+## Epic 14 — Complete questions and live answers
+
+**Scope** [Execution-relative observation](adr/0034-execution-relative-observation.md)
+and [reusable predicates](adr/0035-reusable-predicates.md).
+
+| Capability | Acceptance evidence |
+| --- | --- |
+| Detached questions | Vec, SQLite, PostgreSQL, JsonDoc, MongoDB and feeds use existing terminal contracts. Inspection plans the requested terminal and its bound. |
+| Observation | One callback builder covers synchronous, asynchronous and streaming deliveries. Every subscription owns its baseline. A failed or cancelled run skips successful completion. |
+| Initial state | Files enter as additions. A scalar emits its first successful answer, including zero or absence. Repeated answers stay silent. |
+| Live execution | A feed folds arrivals once. A snapshot handle accepts explicit invalidations or optional timed refresh. The SQLite example renders once and forwards updates. |
+| Templates and relationships | Bound arguments remain independent. Qualified memberships lower to a grouped right branch. Count, every and sum have independent Rust oracles across all five providers. |
+| Verification | `linqr-verify` returns witnesses or an explicit unknown. Exhaustive `i8` thresholds check narrow-column bounds. |
+| Local scans | Direct integer pairs, nullable equality and borrowed text searches share the prepared scan. Direct attributed measures work above the 64-state exploration budget. |
+
+### Verification
+
+- `integration/tests/questions.rs` covers saved answers, cancellation, repeated signals,
+  checked errors, binding and signed and unsigned pairs across block boundaries.
+- `integration/tests/algebra/observable.rs` compares providers against Rust. Run the
+  release algebra properties with `PROPTEST_CASES=20000`, `PROPTEST_RNG_SEED=1213`
+  and `LINQR_REQUIRE_LIVE_DATABASES=1`. Each live fixture reuses its input.
+- `cargo run -p linqr-integration --example live_total` exercises an initial read,
+  a relevant write, a filtered write and an unchanged refresh.
+- The adapter certification fixture checks a qualified membership against a plain
+  Rust count. Live engine tests inspect saved sums and bounded decisions.
+
+### Local measurements
+
+`open_tickets` measures 100,000 rows on Windows. Each reported value is the median
+of three alternating build pairs, each using seven timed batches after warmup.
+The `--plan-reuse` control uses the executable from `4a5e9ab`. These measurements
+precede the separate pair-reader experiment.
+
+| Saved plan | Control | Question implementation |
+| --- | ---: | ---: |
+| First hit | 33.1 ns | 33.2 ns |
+| Miss | 15.74 µs | 16.14 µs |
+| Open-ticket sum | 78.21 µs | 80.57 µs |
+
+`--questions` measures complete terminal requests and column readers. The numeric
+comparison passes an integer directly through the reader. The experimental control
+passes a nullable tagged value. The database property suite was active during this
+experiment, so these numbers describe this host under load.
+
+| Query | Tagged reader | Native integer reader | Rust loop in the latter build |
+| --- | ---: | ---: | ---: |
+| Field comparison | 697.87 µs | 191.45 µs | 68.38 µs |
+| Text prefix | 354.25 µs | 346.08 µs | 96.87 µs |
+| Checked saved sum | 88.15 µs | 85.48 µs | 41.55 µs |
+
+Binding a threshold and asking for a first hit took 402 ns in the latter build.
+The native checked-sum control in `--plan-reuse` varied from 37.72 to 67.27 µs
+between builds. Small differences in full scans provide weak evidence of a regression.
+
 ## Adapters
 
 - **Vector databases**. Explore `linqr-vector` with a Weaviate adapter and a PostgreSQL

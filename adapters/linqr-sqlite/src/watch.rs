@@ -271,12 +271,8 @@ pub(crate) async fn run_statement<Out: FromRow>(
     selection: Statement,
     watcher: Watcher<'_, Out>,
 ) -> Result<Progress, StorageError> {
-    let (facts, mut rows) = open_statement(uri, keepalive, selection).await?;
-    let mut observer = watcher.begin(facts);
-    while let Some(row) = rows.next().await? {
-        observer.emit(row);
-    }
-    Ok(observer.finish())
+    let (facts, rows) = open_statement(uri, keepalive, selection).await?;
+    watcher.deliver_async(facts, rows).await
 }
 
 async fn run<T: Queryable, Out: FromRow>(
@@ -304,12 +300,14 @@ macro_rules! sqlite_watch_source {
         impl<T: Queryable> linqr::inspect::ExplainSource for &$handle<T> {
             type Explanation = linqr_storage::ExplainFuture<'static>;
 
-            fn explain_plan(self, plan: LogicalPlan<T>, logical: String) -> Self::Explanation {
+            type Demand = linqr_storage::Inspection;
+            fn explain_plan(self, plan: LogicalPlan<T>, demand: Self::Demand, logical: String) -> Self::Explanation {
                 let $db = self;
                 let store = Arc::clone(&$db.store);
                 let scope = Option::<&Plan<T>>::cloned($scope);
                 Box::pin(super::run_sqlite_async(move || {
-                    Statement::compile(scope.as_ref(), &plan, false)?.explain(&store.conn, logical)
+                    let (template, params) = demand.lower(scope.as_ref(), &plan)?;
+                    Statement::from_template(&template, &params, None, false)?.explain(&store.conn, logical)
                 }))
             }
         }

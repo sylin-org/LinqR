@@ -17,6 +17,7 @@ use crate::collections::{
 };
 use crate::entity::{ColumnType, FromRow, Queryable};
 use crate::join::QueryInput;
+use crate::question::{Question, Measures};
 use crate::ir::{
     eval_expr, eval_group_row, eval_post_group_stages, AggregateAcc, AggregateOp, EvalError,
     ExprId, ExprNode, FieldId, GroupFold, GroupSlot, GroupSpec, LogicalPlan, LogicalStage,
@@ -149,11 +150,6 @@ fn append_group_stage<T: Queryable, Out: FromRow>(
     shape: &impl PortableGroupShape,
 ) -> Plan<T, Out, Projected> {
     let data = plan.logical.data_mut();
-    let generation = data
-        .stages
-        .iter()
-        .filter(|s| matches!(s, LogicalStage::Group(_)))
-        .count() as u16;
     let mut slots = Vec::new();
     shape.push_slots(
         &mut |fid| data.arena.intern(ExprNode::Field(fid)),
@@ -161,6 +157,19 @@ fn append_group_stage<T: Queryable, Out: FromRow>(
         &mut slots,
     );
     debug_assert_eq!(slots.len(), Out::WIDTH);
+    append_slots(&mut plan.logical, keys, slots);
+    Plan::from_logical(plan.logical)
+}
+
+pub(crate) fn append_slots<T: Queryable>(
+    plan: &mut LogicalPlan<T>, keys: Vec<ExprId>, slots: Vec<GroupSlot>,
+) {
+    let data = plan.data_mut();
+    let generation = data
+        .stages
+        .iter()
+        .filter(|s| matches!(s, LogicalStage::Group(_)))
+        .count() as u16;
     let projections: Vec<ExprId> = slots
         .iter()
         .enumerate()
@@ -182,7 +191,6 @@ fn append_group_stage<T: Queryable, Out: FromRow>(
     data.projections = projections;
     data.projection_start = data.stages.len();
     data.refresh_mask();
-    Plan::from_logical(plan.logical)
 }
 
 /// A query whose rows are partitioned by a key. Built by `group_by`; consumed by `.select(..)`
@@ -1393,13 +1401,6 @@ pub trait Aggregates: AggregateSource {
 impl<S: AggregateSource> Aggregates for S {}
 
 impl<S: AggregateSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S, O, (), M, I> {
-    fn single_expr<P: IntoSelect<O>, F: Fn(&O::Proxy) -> P>(&mut self, f: F) -> ExprId {
-        match self.plan.measure(f) {
-            MeasureExpr::SourceField(field) => self.plan.logical.field_expr(field),
-            MeasureExpr::Expression(expr) => expr,
-        }
-    }
-
     pub fn sum<P, F>(self, f: F) -> S::AggregateResult<TotalOf<P::Out>>
     where
         P: IntoSelect<O>,
@@ -1414,54 +1415,98 @@ impl<S: AggregateSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S
         }
     }
 
-    pub fn avg<P, F>(mut self, f: F) -> S::AggregateResult<Option<f64>>
+    pub fn avg<P, F>(self, f: F) -> S::AggregateResult<Option<f64>>
     where
         P: IntoSelect<O>,
         P::Out: Measure,
         <P::Out as Measure>::Base: Summable,
         F: Fn(&O::Proxy) -> P,
     {
-        let expr = self.single_expr(f);
         let (source, plan) = self.into_parts();
-        source.run_aggregate(plan.logical, vec![AggregateOp::Avg { expr }])
+        plan.avg(f).execute(source)
     }
 
-    pub fn min<P, F>(mut self, f: F) -> S::AggregateResult<Option<<P::Out as Measure>::Base>>
+    pub fn min<P, F>(self, f: F) -> S::AggregateResult<Option<<P::Out as Measure>::Base>>
     where
         P: IntoSelect<O>,
         P::Out: Measure,
         F: Fn(&O::Proxy) -> P,
     {
-        let expr = self.single_expr(f);
         let (source, plan) = self.into_parts();
-        source.run_aggregate(plan.logical, vec![AggregateOp::Min { expr }])
+        plan.min(f).execute(source)
     }
 
-    pub fn max<P, F>(mut self, f: F) -> S::AggregateResult<Option<<P::Out as Measure>::Base>>
+    pub fn max<P, F>(self, f: F) -> S::AggregateResult<Option<<P::Out as Measure>::Base>>
     where
         P: IntoSelect<O>,
         P::Out: Measure,
         F: Fn(&O::Proxy) -> P,
     {
-        let expr = self.single_expr(f);
         let (source, plan) = self.into_parts();
-        source.run_aggregate(plan.logical, vec![AggregateOp::Max { expr }])
+        plan.max(f).execute(source)
     }
 
     pub fn summarize<Sh: SummaryShape>(
         self,
         build: impl FnOnce(&Summary<'_, S::Entity, O, M>) -> Sh,
     ) -> S::AggregateResult<Sh::Out> {
-        let (source, mut plan) = self.into_parts();
+        let (source, plan) = self.into_parts();
+        plan.summarize(build).execute(source)
+    }
+}
+
+impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
+    pub fn sum<P, F>(self, f: F) -> Question<T, Measures<TotalOf<P::Out>>>
+    where
+        P: IntoSelect<O>,
+        P::Out: Measure,
+        <P::Out as Measure>::Base: Summable,
+        F: Fn(&O::Proxy) -> P,
+    {
+        self.summarize(|g| g.sum(f))
+    }
+
+    pub fn avg<P, F>(self, f: F) -> Question<T, Measures<Option<f64>>>
+    where
+        P: IntoSelect<O>,
+        P::Out: Measure,
+        <P::Out as Measure>::Base: Summable,
+        F: Fn(&O::Proxy) -> P,
+    {
+        self.summarize(|g| g.avg(f))
+    }
+
+    pub fn min<P, F>(self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
+    where
+        P: IntoSelect<O>,
+        P::Out: Measure,
+        F: Fn(&O::Proxy) -> P,
+    {
+        self.summarize(|g| g.min(f))
+    }
+
+    pub fn max<P, F>(self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
+    where
+        P: IntoSelect<O>,
+        P::Out: Measure,
+        F: Fn(&O::Proxy) -> P,
+    {
+        self.summarize(|g| g.max(f))
+    }
+
+    pub fn summarize<Sh: SummaryShape>(
+        mut self,
+        build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh,
+    ) -> Question<T, Measures<Sh::Out>> {
         let shape = {
             let summary = Summary {
-                plan: RefCell::new(&mut plan),
+                plan: RefCell::new(&mut self),
             };
             build(&summary)
         };
         let mut ops = Vec::new();
-        shape.push_ops(&mut |fid| plan.logical.field_expr(fid), &mut ops);
-        source.run_aggregate(plan.logical, ops)
+        shape.push_ops(&mut |fid| self.logical.field_expr(fid), &mut ops);
+        Question::new(self.logical, Measures::new(ops))
     }
 }
 
@@ -1501,32 +1546,28 @@ impl<S: MemSource> AggregateSource for S {
         if plan.has_group() {
             return eval_mem_grouped_aggregate(self, &plan, &ops);
         }
-        // Fast path for the canonical `(count, checked_sum)` summary pair.
-        if let [AggregateOp::Count, AggregateOp::Sum { expr, total }] = ops.as_slice() {
-            let scalars = match total {
-                ValueKind::I64 => {
-                    let (c, s) = fold_sum::<_, i64, true>(self, &plan, MeasureExpr::Expression(*expr))?;
-                    vec![Scalar::U64(c), Scalar::I64(s)]
-                }
-                ValueKind::U64 => {
-                    let (c, s) = fold_sum::<_, u64, true>(self, &plan, MeasureExpr::Expression(*expr))?;
-                    vec![Scalar::U64(c), Scalar::U64(s)]
-                }
-                ValueKind::F64 => {
-                    let (c, s) = fold_sum::<_, f64, true>(self, &plan, MeasureExpr::Expression(*expr))?;
-                    vec![Scalar::U64(c), Scalar::F64(Real(s))]
-                }
-                ValueKind::Decimal => {
-                    let (c, s) = fold_sum::<_, crate::value::Decimal, true>(
-                        self,
-                        &plan,
-                        MeasureExpr::Expression(*expr),
-                    )?;
-                    vec![Scalar::U64(c), Scalar::Decimal(s)]
-                }
+        // A saved sum and a count/sum pair share the immediate checked fold.
+        let single = match ops.as_slice() {
+            [AggregateOp::Sum { expr, total }] => Some((*expr, *total, false)),
+            [AggregateOp::Count, AggregateOp::Sum { expr, total }] => Some((*expr, *total, true)),
+            _ => None,
+        };
+        if let Some((expr, total, count)) = single {
+            fn reduce<S: MemSource, V: SumTotal>(
+                source: S, plan: &LogicalPlan<S::Entity>, expr: ExprId, count: bool
+            ) -> Result<impl Iterator<Item=Scalar>, EvalError> {
+                let expr = MeasureExpr::Expression(expr);
+                let (n, sum) = if count { fold_sum::<_, V, true>(source, plan, expr)? }
+                               else { fold_sum::<_, V, false>(source, plan, expr)? };
+                Ok(count.then_some(Scalar::U64(n)).into_iter().chain(std::iter::once(sum.to_scalar())))
+            }
+            return Ok(match total {
+                ValueKind::I64 => Out::try_from_row(&mut reduce::<_, i64>(self, &plan, expr, count)?)?,
+                ValueKind::U64 => Out::try_from_row(&mut reduce::<_, u64>(self, &plan, expr, count)?)?,
+                ValueKind::F64 => Out::try_from_row(&mut reduce::<_, f64>(self, &plan, expr, count)?)?,
+                ValueKind::Decimal => Out::try_from_row(&mut reduce::<_, crate::value::Decimal>(self, &plan, expr, count)?)?,
                 other => unreachable!("unexpected sum total kind: {other:?}"),
-            };
-            return Ok(Out::try_from_row(&mut scalars.into_iter())?);
+            });
         }
         // Fast path for single-measure `min` / `max` / `avg` via `FoldColumn` direct field visitor.
         if let [op] = ops.as_slice() {

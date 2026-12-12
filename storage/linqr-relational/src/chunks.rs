@@ -1605,7 +1605,7 @@ fn render_semi_join(
     let left_kind = ctx.schema.col(sj.left_key).value_type().kind;
     let outer_expr = collate_if_text(dialect, left_kind, ChunkList::from_raw(outer_raw));
 
-    let right_idx = usize::from(sj.right_key.0);
+    let right_idx = sj.key_slot();
     let right_raw = format!("{}.{}", right_rel.alias, right_rel.cols[right_idx]);
     let right_kind = sj.right.schema.col(sj.right_key).value_type().kind;
     let right_expr = collate_if_text(dialect, right_kind, ChunkList::from_raw(right_raw));

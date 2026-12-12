@@ -136,7 +136,9 @@ See the [cache implementation](../storage/linqr-storage/src/cache.rs).
 native planning facility. Reuse the row terminal's scope, joins, compiler and bindings.
 Return a redacted `ExecutionPlan` with only chosen operations. Never include echoed
 commands or conditions. Test a sensitive bound value, a scoped query, a join and a
-second execution of the same query. For execution timing use the shared watcher and
+second execution of the same query. Set `ExplainSource::Demand` to `linqr_storage::Inspection`
+and pass the requested terminal and optional final count bound through the same preparation as execution. Verify
+that `source.explain(&question)` plans a saved sum as an aggregate. For execution timing use the shared watcher and
 its `finish()` on success. Avoid timing each row or issuing a second count.
 
 For SQL, resolve table and column identifiers from the adapter’s mapping and quote them for its dialect. Bind captured values as parameters. For a document engine, map field paths from the schema and encode captured values as literals. Test a string beginning with `$` if the engine gives that prefix special meaning.
@@ -180,6 +182,22 @@ channel. The watcher invokes callbacks on the awaiting task. In exact-total mode
 count on the same cursor supplies the run total after adjusting for its final limit and offset.
 Closing the receiver stops delivery and signals SQLite to
 interrupt any statement still running. [SQLite watch implementation](../adapters/linqr-sqlite/src/watch.rs)
+
+### Delivering changes
+
+Use `Watcher::deliver_async` for an asynchronous row cursor. Feed custom streams
+through `linqr_stream::RowStream`. A scalar answer uses `source.observe(&question)`
+through the terminal already implemented by the adapter. Implement each terminal
+once. Keep callbacks, previous values and timers out of cached templates.
+
+For invalidation-driven reads, expose a cloneable source handle and an ordered
+signal stream. `Observe::changes_on` runs the same question, scope and parameter
+bindings on every read. For a source carrying complete answers, use `Changes::new`
+on a stream of results. A keyed inventory uses `linqr_stream::transition` per key.
+Register first, reconcile from an empty inventory, then process invalidations.
+Document any coalescing or missed updates. Leave rendering, retry and resumption to
+the application. Test empty input, a zero answer, repeated answers, failure,
+cancellation, resubscription and a change during startup.
 
 ### Pulling from one execution
 

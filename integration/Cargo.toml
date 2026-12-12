@@ -11,6 +11,7 @@ license.workspace = true
 [dev-dependencies]
 linqr.workspace = true
 linqr-rules.workspace = true
+linqr-verify.workspace = true
 linqr-guard.workspace = true
 linqr-cedar.workspace = true
 linqr-garde.workspace = true
@@ -22,7 +23,7 @@ linqr-relational.workspace = true
 linqr-jsondoc.workspace = true
 linqr-mongodb.workspace = true
 rusqlite.workspace = true
-linqr-stream.workspace = true
+linqr-stream = { workspace = true, features = ["polling"] }
 linqr-fs.workspace = true
 futures-util = "0.3"
 mongodb.workspace = true

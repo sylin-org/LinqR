@@ -136,11 +136,7 @@ impl<Out: FromRow + Send, M: Send> WatchSource<Out, M> for Entries {
             let rows = self
                 .fetch_async::<Out>(LogicalPlan::clone(&plan), Fetch::All)
                 .await?;
-            let mut observer = watcher.begin(RunFacts::output(rows.len() as u64));
-            for row in rows {
-                observer.emit(row);
-            }
-            Ok(observer.finish())
+            Ok(watcher.deliver(RunFacts::output(rows.len() as u64), rows))
         })
     }
 }

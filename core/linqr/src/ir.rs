@@ -19,6 +19,7 @@ pub const MAX_TOTAL_DECISIONS: usize = 2_048;
 pub enum CaptureError {
     ArenaNodes,
     ArenaParameters,
+    StaticStates,
     DecisionsPerProbe,
     TotalDecisions,
     ReplayDrift,
@@ -31,6 +32,7 @@ impl fmt::Display for CaptureError {
         match self {
             Self::ArenaNodes => write!(f, "expression capture exceeded {MAX_ARENA_NODES} nodes"),
             Self::ArenaParameters => write!(f, "expression capture exceeded {MAX_ARENA_NODES} parameters"),
+            Self::StaticStates => write!(f, "closure capture exceeded {MAX_STATIC_BRANCH_STATES} native states, use q!"),
             Self::DecisionsPerProbe => write!(f, "closure capture exceeded {MAX_DECISIONS_PER_PROBE} decisions in one probe"),
             Self::TotalDecisions => write!(f, "closure capture exceeded {MAX_TOTAL_DECISIONS} decisions in total"),
             Self::ReplayDrift => f.write_str("the closure's decisions changed during capture replay"),
@@ -597,6 +599,9 @@ pub struct TypedNode {
 
 #[derive(Clone, Default)]
 pub struct PlanArena {
+    // Dynamic arguments form a prefix. Equal initial values must never intern
+    // two independent variables together or alias a captured constant.
+    arguments: usize,
     pub nodes: Vec<TypedNode>,
     pub params: Vec<Scalar>,
     capture_error: Option<CaptureError>,
@@ -744,8 +749,8 @@ impl PlanArena {
     }
 
     pub fn alloc_param_id(&mut self, val: Scalar) -> ParamId {
-        if let Some(pos) = self.params.iter().position(|p| *p == val) {
-            ParamId(pos as u16)
+        if let Some(pos) = self.params[self.arguments..].iter().position(|p| *p == val) {
+            ParamId((self.arguments + pos) as u16)
         } else {
             if self.params.len() >= MAX_ARENA_NODES {
                 self.refuse(CaptureError::ArenaParameters);
@@ -755,6 +760,17 @@ impl PlanArena {
             self.params.push(val);
             pid
         }
+    }
+
+    #[doc(hidden)]
+    pub fn argument<C: crate::expression::Argument>(&mut self) -> crate::expression::Ex<C> {
+        if self.arguments >= MAX_ARENA_NODES {
+            return crate::expression::Ex::new(self.refuse(CaptureError::ArenaParameters));
+        }
+        let slot = ParamId(self.arguments as u16);
+        self.params.push(C::default().to_scalar());
+        self.arguments += 1;
+        crate::expression::Ex::new(self.intern(ExprNode::Param(slot)))
     }
 
     pub fn bind_param(&mut self, val: Scalar) -> ExprId {
@@ -908,6 +924,7 @@ impl PlanArena {
         match (na, nb) {
             (N::ConstBool(x), N::ConstBool(y)) => x.cmp(y),
             (N::Field(x), N::Field(y)) => x.cmp(y),
+            (N::Param(x), N::Param(y)) if usize::from(x.0.min(y.0)) < self.arguments => x.cmp(y),
             (N::Param(x), N::Param(y)) => self.param(*x).cmp(self.param(*y)),
             (N::Not(x), N::Not(y))
             | (N::IsNull(x), N::IsNull(y))

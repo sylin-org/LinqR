@@ -253,13 +253,9 @@ impl<T: Queryable> IntoFilter<T> for Value<bool> {
             Some(ScopedShape::Known(expr)) => expr.lower(arena),
             Some(ScopedShape::Built(built, root)) => arena.import_expr(&built, root),
             None => {
-                assert!(
-                    T::STATIC_STATES <= crate::ir::MAX_STATIC_BRANCH_STATES,
-                    "`{}` has too many native bool/enum combinations ({} > {}) for fallback concolic capture",
-                    T::NAME,
-                    T::STATIC_STATES,
-                    crate::ir::MAX_STATIC_BRANCH_STATES,
-                );
+                if T::STATIC_STATES > crate::ir::MAX_STATIC_BRANCH_STATES {
+                    return arena.refuse(crate::CaptureError::StaticStates);
+                }
                 crate::capture::capture_predicate::<T, _>(arena, |p| f(p).original())
             }
         }
@@ -300,10 +296,19 @@ where
     }
 }
 
-impl<T: Queryable, V: IntoSelect<T>> IntoSelect<T> for Value<V> {
+impl<T: Queryable, V: crate::query::SelectShape> IntoSelect<T> for Value<V> {
     type Out = V::Out;
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<ExprId> {
-        V::lower(arena, |p| f(p).original())
+        match <Self as IntoSelect<T>>::capture_selector(f) {
+            SelectorCapture::Field(id) => vec![arena.intern(ExprNode::Field(id))],
+            SelectorCapture::Original(f) => {
+                if T::STATIC_STATES > crate::ir::MAX_STATIC_BRANCH_STATES {
+                    return vec![arena.refuse(crate::CaptureError::StaticStates)];
+                }
+                crate::query::lower_selector::<T,V>(arena, |p| f(p).original())
+            }
+            SelectorCapture::Built(..) => unreachable!("scoped selector is a direct field"),
+        }
     }
     fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> SelectorCapture<F> {
         match initial::<T, _, _>(|p| Q(f(p).shape), |s, _| s) {

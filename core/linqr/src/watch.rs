@@ -153,6 +153,22 @@ impl<Item> Default for Watcher<'_, Item> {
 }
 
 impl<'a, Item> Watcher<'a, Item> {
+    /// Deliver an already computed batch through the ordinary observation path.
+    pub fn deliver(self, facts: RunFacts, rows: impl IntoIterator<Item = Item>) -> Progress {
+        let mut observer = self.begin(facts);
+        for row in rows { observer.emit(row); }
+        observer.finish()
+    }
+
+    /// Drain the very same fallible cursor used by paging. Dropping the future
+    /// drops its reader. Only clean exhaustion completes the observer.
+    pub async fn deliver_async<C>(self, facts: RunFacts, mut rows: C) -> Result<Progress, C::Error>
+    where C: crate::paging::AsyncRows<Row = Item> {
+        let mut observer = self.begin(facts);
+        while let Some(row) = rows.next().await? { observer.emit(row); }
+        Ok(observer.finish())
+    }
+
     /// Called by a source once its execution-specific metadata is available.
     pub fn begin(mut self, facts: RunFacts) -> RunObserver<'a, Item> {
         if let Some(timing) = &mut self.timing {
@@ -280,17 +296,36 @@ pub trait WatchSource<Out, M>: LinqSource {
         M: 'a;
 }
 
-pub struct Watched<'a, S: WatchSource<O, M>, O, M> {
-    query: Query<S, O, (), M>,
-    callbacks: Watcher<'a, S::Item>,
+/// A delivery owns its source until exhaustion or cancellation. One callback
+/// builder works with synchronous scans, asynchronous readers and live streams.
+pub trait Delivery<'a, Item> {
+    type Run;
+    fn deliver(self, callbacks: Watcher<'a, Item>) -> Self::Run;
+}
+
+pub struct Observation<'a, D, Item> {
+    query: D,
+    callbacks: Watcher<'a, Item>,
+}
+
+pub type Watched<'a, S, O, M> =
+    Observation<'a, Query<S, O, (), M>, <S as WatchSource<O, M>>::Item>;
+
+impl<'a, S, O: 'a, M: 'a> Delivery<'a, S::Item> for Query<S, O, (), M>
+where
+    S: WatchSource<O, M> + 'a,
+    S::Item: 'a,
+{
+    type Run = S::Run<'a>;
+    fn deliver(self, callbacks: Watcher<'a, S::Item>) -> Self::Run {
+        let (source, plan) = self.into_parts();
+        source.run_watch(plan, callbacks)
+    }
 }
 
 impl<S: WatchSource<O, M>, O, M, I: crate::join::QueryInput<S>> Query<S, O, (), M, I> {
     pub fn watch<'a>(self) -> Watched<'a, S, O, M> {
-        Watched {
-            query: Query::start(self.source.resolve(), self.plan),
-            callbacks: Watcher::default(),
-        }
+        Observation::new(Query::start(self.source.resolve(), self.plan))
     }
 
     /// Receive timing and counters once after successful delivery of all selected rows.
@@ -368,7 +403,11 @@ impl<E: crate::entity::Queryable, S: WatchSource<E, crate::ir::WholeRow, Entity 
 
 const MAX_PREALLOC_CAPACITY: u64 = 65_536;
 
-impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
+impl<'a, D, Item> Observation<'a, D, Item> {
+    pub fn new(query: D) -> Self {
+        Self { query, callbacks: Watcher::default() }
+    }
+
     pub fn on_finish(mut self, f: impl FnOnce(RunReport) + Send + 'a) -> Self {
         self.callbacks.finishes.push(Box::new(f));
         self
@@ -380,12 +419,12 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
     }
 
     /// Borrows each selected row without consuming it. Multiple `on_tap` observers run in order.
-    pub fn on_tap(mut self, f: impl FnMut(&S::Item) + Send + 'a) -> Self {
+    pub fn on_tap(mut self, f: impl FnMut(&Item) + Send + 'a) -> Self {
         self.callbacks.taps.push(Box::new(f));
         self
     }
 
-    pub fn on_each(mut self, f: impl FnMut(S::Item) + Send + 'a) -> Self {
+    pub fn on_each(mut self, f: impl FnMut(Item) + Send + 'a) -> Self {
         self.callbacks.each = Some(Box::new(f));
         self
     }
@@ -395,14 +434,8 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
         self
     }
 
-    pub fn run(self) -> S::Run<'a>
-    where
-        S: 'a,
-        S::Item: 'a,
-        O: 'a,
-        M: 'a,
-    {
-        let (source, plan) = self.query.into_parts();
+    pub fn run(self) -> D::Run
+    where D: Delivery<'a, Item> {
         let mut callbacks = self.callbacks;
         if !callbacks.finishes.is_empty() {
             callbacks.timing = Some(Timing {
@@ -411,9 +444,11 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
                 first: None,
             });
         }
-        source.run_watch(plan, callbacks)
+        self.query.deliver(callbacks)
     }
+}
 
+impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
     /// Materializes all selected rows into a `Vec` while firing any attached `on_start`,
     /// `on_tap`, and `on_percent` observers, pre-allocating capacity when `output_total` is known.
     pub fn all(self) -> WatchedAll<'a, S, O, M> {
@@ -579,17 +614,11 @@ where
     }
 }
 
-impl<'a, S, O: 'a, M: 'a> IntoFuture for Watched<'a, S, O, M>
-where
-    S: WatchSource<O, M> + 'a,
-    S::Item: 'a,
-    S::Run<'a>: Future<Output = Result<Progress, S::Error>>,
-{
-    type Output = Result<Progress, S::Error>;
-    type IntoFuture = S::Run<'a>;
-    fn into_future(self) -> Self::IntoFuture {
-        self.run()
-    }
+impl<'a, D: Delivery<'a, Item>, Item> IntoFuture for Observation<'a, D, Item>
+where D::Run: Future {
+    type Output = <D::Run as Future>::Output;
+    type IntoFuture = D::Run;
+    fn into_future(self) -> Self::IntoFuture { self.run() }
 }
 
 #[cfg(test)]

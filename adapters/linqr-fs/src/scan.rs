@@ -141,7 +141,7 @@ enum Message<T> {
     End,
 }
 type Start<T> = Box<
-    dyn FnOnce(Sender<Message<T>>, bool, SyncSender<()>, Receiver<()>) -> Result<(), FeedError>
+    dyn FnOnce(Sender<Message<T>>, SyncSender<()>, Receiver<()>) -> Result<(), FeedError>
         + Send,
 >;
 
@@ -152,7 +152,6 @@ pub struct Input<T> {
     rows: Option<Rows<Message<T>>>,
     wake: Option<SyncSender<()>>,
     opened: bool,
-    pub(super) include_current: bool,
 }
 
 impl<T> Drop for Input<T> {
@@ -173,7 +172,6 @@ impl<T: Send + 'static> Input<T> {
             rows: None,
             wake: None,
             opened: false,
-            include_current: false,
         }
     }
     fn receive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Message<T>, FeedError>> {
@@ -182,11 +180,10 @@ impl<T: Send + 'static> Input<T> {
             let (wake, signals) = sync_channel(1);
             self.wake = Some(wake.clone());
             self.rows = Some(rx);
-            let include = self.include_current;
             std::thread::Builder::new()
                 .name("linqr-fs".into())
                 .spawn(move || {
-                    let end = match start(tx.clone(), include, wake, signals) {
+                    let end = match start(tx.clone(), wake, signals) {
                         Ok(()) => Message::End,
                         Err(e) => Message::Error(e),
                     };
@@ -236,7 +233,7 @@ impl<T: Send + 'static> RowStream for Input<T> {
 
 impl Input<FileEntry> {
     pub(super) fn scan(entries: Entries) -> Self {
-        Self::new(Box::new(move |tx, _, _, _| {
+        Self::new(Box::new(move |tx, _, _| {
             entries.validate_root()?;
             if tx.blocking_send(Message::Ready).is_err() {
                 return Ok(());
@@ -330,19 +327,10 @@ fn merge_delta(
     let mut removed = Inventory::new();
     let mut upserts = BTreeMap::new();
     for (key, file) in current {
-        match old.remove(&key) {
-            Some(previous) if previous == file => {
-                remaining.insert(key, file);
-            }
-            Some(_) => {
-                upserts.insert(key.clone(), (ChangeKind::Updated, file.clone()));
-                remaining.insert(key, file);
-            }
-            None => {
-                upserts.insert(key.clone(), (ChangeKind::Added, file.clone()));
-                remaining.insert(key, file);
-            }
+        if let Some(kind) = linqr_stream::transition(old.remove(&key).as_ref(), Some(&file)) {
+            upserts.insert(key.clone(), (kind, file.clone()));
         }
+        remaining.insert(key, file);
     }
     removed.extend(old);
     (removed, upserts)
@@ -556,7 +544,7 @@ fn root_hub(
 
 impl Input<Change> {
     pub(super) fn changes(entries: Entries, plan: LogicalPlan<FileEntry>) -> Self {
-        Self::new(Box::new(move |tx, include, wake, signals| {
+        Self::new(Box::new(move |tx, wake, signals| {
             plan.validate()
                 .map_err(|error| FeedError::Evaluation(error))?;
             if !plan.is_filter_only() {
@@ -575,7 +563,7 @@ impl Input<Change> {
                 root: canonical,
                 kind: entries.kind,
             };
-            let mut previous =
+            let initial =
                 selected_inventory(&entries, &entries.root, false, &tx, &mut selection)?;
             if tx.blocking_send(Message::Ready).is_err() {
                 return Ok(());
@@ -587,18 +575,15 @@ impl Input<Change> {
                 }))
                 .is_ok()
             };
-            if include {
-                for f in previous.values() {
-                    if !send(ChangeKind::Added, f) {
-                        return Ok(());
-                    }
+            let mut previous = Inventory::new();
+            let (_, added) = merge_delta(&mut previous, Inventory::new(), initial);
+            for (kind, file) in added.into_values() {
+                if !send(kind, &file) {
+                    return Ok(());
                 }
             }
             let mut last_recovery = std::time::Instant::now();
             while !tx.is_closed() {
-                if tx.is_closed() {
-                    break;
-                }
                 let signaled = signals.recv_timeout(RECOVERY_INTERVAL).is_ok();
                 if tx.is_closed() {
                     break;

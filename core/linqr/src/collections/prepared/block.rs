@@ -17,13 +17,23 @@ pub(super) trait MatchRows<T>: Sized {
 
     #[inline]
     fn compare<N: Copy + Ord>(self, op: CmpOp, rhs: N, read: impl Fn(&T) -> N) -> Self::Output {
+        self.compare_by(op, read, |_| rhs)
+    }
+
+    #[inline]
+    fn compare_by<N: Ord>(
+        self,
+        op: CmpOp,
+        left: impl Fn(&T) -> N,
+        right: impl Fn(&T) -> N,
+    ) -> Self::Output {
         match op {
-            CmpOp::Eq => self.matching(|r| read(r) == rhs),
-            CmpOp::Ne => self.matching(|r| read(r) != rhs),
-            CmpOp::Lt => self.matching(|r| read(r) < rhs),
-            CmpOp::Le => self.matching(|r| read(r) <= rhs),
-            CmpOp::Gt => self.matching(|r| read(r) > rhs),
-            CmpOp::Ge => self.matching(|r| read(r) >= rhs),
+            CmpOp::Eq => self.matching(|r| left(r) == right(r)),
+            CmpOp::Ne => self.matching(|r| left(r) != right(r)),
+            CmpOp::Lt => self.matching(|r| left(r) < right(r)),
+            CmpOp::Le => self.matching(|r| left(r) <= right(r)),
+            CmpOp::Gt => self.matching(|r| left(r) > right(r)),
+            CmpOp::Ge => self.matching(|r| left(r) >= right(r)),
         }
     }
 }

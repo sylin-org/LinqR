@@ -290,12 +290,8 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
         plan: &LogicalPlan<T>,
         watcher: Watcher<'_, Out>,
     ) -> Result<Progress, StorageError> {
-        let (facts, mut rows) = self.open(scope, plan).await?;
-        let mut observer = watcher.begin(facts);
-        while let Some(row) = rows.next().await? {
-            observer.emit(row);
-        }
-        Ok(observer.finish())
+        let (facts, rows) = self.open(scope, plan).await?;
+        watcher.deliver_async(facts, rows).await
     }
 }
 
@@ -394,11 +390,12 @@ macro_rules! mongo_watch_source {
         impl<'a, T: MongoEntity> linqr::inspect::ExplainSource for &'a $handle<T> {
             type Explanation = linqr_storage::ExplainFuture<'a>;
 
-            fn explain_plan(self, plan: LogicalPlan<T>, logical: String) -> Self::Explanation {
+            type Demand = linqr_storage::Inspection;
+            fn explain_plan(self, plan: LogicalPlan<T>, demand: Self::Demand, logical: String) -> Self::Explanation {
                 Box::pin(async move {
                     let $this = self;
                     let scope: Option<&Plan<T>> = $scope;
-                    let (tpl, params) = lower_to_physical(scope, &plan, Fetch::All.into())?;
+                    let (tpl, params) = demand.lower(scope, &plan)?;
                     let prepared = prepare_pipeline(&tpl, &params, &[])?;
                     super::inspect::explain(&$collection.coll, prepared, scope.is_some(), logical).await
                 })

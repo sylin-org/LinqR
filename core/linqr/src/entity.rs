@@ -418,6 +418,7 @@ impl ColumnType for bool {
     }
 }
 impl ColumnType for String {
+    const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Text(String::as_str));
     const COL: ColType = ColType::Text;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Str(self.clone()) }
@@ -452,6 +453,10 @@ fn opt_sum_float<T: ColumnType>(v: &Option<T>) -> Option<f64> {
 }
 
 impl<T: ColumnType> ColumnType for Option<T> {
+    const SCAN_READ: Option<NativeRead<Self>> = match T::SCAN_READ {
+        Some(_) => Some(NativeRead::Nullable(|v| v.as_ref().and_then(|v| T::SCAN_READ?.key(v)))),
+        None => None,
+    };
     const SUM_READ: Option<SumRead<Self>> = match T::SUM_READ {
         Some(SumRead::Signed(_)) => Some(SumRead::Signed(opt_sum_signed::<T>)),
         Some(SumRead::Unsigned(_)) => Some(SumRead::Unsigned(opt_sum_unsigned::<T>)),

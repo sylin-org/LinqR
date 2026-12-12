@@ -2,10 +2,30 @@
 
 Language-integrated set queries for Rust.
 
-LinqR is a stateless, provider-neutral semantic layer for set queries. You describe a filter, an
-ordering, a window, a join, a grouping, and a projection over plain Rust structs; LinqR turns that
-into a typed, inspectable plan and runs it over standard Rust collections. Topology-ring storage
-crates and adapters run the same intent, with the same meaning, on SQLite, PostgreSQL, and MongoDB.
+Write a query over plain Rust structs. Run it on a collection, send it to SQLite,
+PostgreSQL or MongoDB, or [follow its answer as rows arrive](#follow-a-changing-answer).
+The same typed plan describes the work. Each source chooses how to execute it.
+
+```rust
+# use linqr::prelude::*;
+# #[derive(Queryable)] struct Ticket { id: i64, open: bool, points: i64 }
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> anyhow::Result<()> {
+# let tickets = vec![Ticket { id: 1, open: true, points: 8 }, Ticket { id: 2, open: false, points: 5 }];
+# let db = linqr_sqlite::SqliteDatabase::open_in_memory()?;
+# let table = db.create_table(&tickets)?;
+let points = Ticket::plan().query(|t| t.open).sum(|t| t.points);
+
+let local = tickets.run(&points)?;
+let stored = table.run(&points).await?;
+# assert_eq!((local, stored), (8, 8));
+# Ok(())
+# }
+```
+
+For a one-off total, write `tickets.query(|t| t.open).sum(|t| t.points)?`.
+[Save a question](#ask-the-same-question-anywhere) when several sources or
+subscribers need the same answer.
 
 LinqR reads sets and returns values. Your application owns the schema, transactions and
 entity lifecycle. Use `table_named` for an existing SQL table. Reserve `create_table` and
@@ -90,7 +110,8 @@ stream adapter polls a caller-supplied feed.
 | `linqr-sqlx` | live PostgreSQL (`PgDatabase`) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | certified against live PostgreSQL 17 (34/36 capabilities + 14 mutants); native `NUMERIC` `Decimal`, multi-table joins, semi-joins, watched streams, pagers, and zero-`rusqlite` `QueryBuilder` chunk binding |
 | `linqr-mongodb` | MongoDB | `linqr-storage`, `linqr-document`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2 (32/36 capabilities + 14 mutants); native BSON `Decimal128`, 100% sync `MongoCollection`/`MongoDatabase` and native async `AsyncMongoCollection`/`AsyncMongoDatabase`, `$lookup` joins, `$expr` validators |
 | `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `linqr-document`, `serde_json` | certified (35/36 capabilities + 14 mutants); `JsonDocDatabase` multi-collection reference engine sharing `linqr-document`'s `ArtifactCache<DocPipeline>`, not a store to deploy |
-| `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core` | container, count, existence, cardinality, single-pass $O(1)$ checked `i64`/`u64`/`f64`/`Decimal` `sum` and `summarize`, watched, and micro-batch `paging` execution in arrival order (zero-poll refusal of sorts, `group_by`, `distinct`, and joins) |
+| `linqr-verify` | proofs and counterexamples for filters | `linqr` | [satisfiability, containment and changes](docs/QUICKSHEET.md#verify-a-filter) |
+| `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core`, `futures-util`, optional `tokio` | container, count, existence, cardinality, single-pass $O(1)$ checked `i64`/`u64`/`f64`/`Decimal` `sum` and `summarize`, watched, and micro-batch `paging` execution in arrival order (zero-poll refusal of sorts, `group_by`, `distinct`, and joins) |
 | `linqr-fs` | filesystem metadata and live changes | `linqr`, `linqr-stream`, `linqr-storage`, `notify`, `tokio` | [query descendants and follow changes](docs/SCENARIOS.md#16-which-rust-files-change) through the same predicate, watchers and pagers |
 | `linqr-garde` | `garde` struct validation (Rust 1.87+) | `linqr`, `linqr-rules`, `garde` | maps `Policy<T>` structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde::Report` field paths |
 | `linqr-cedar` | `cedar-policy` (Rust 1.89+) | `linqr`, `cedar-policy` | emits Cedar `when` clauses and lifts partial-evaluation residuals into `Filter<T>` (booleans, signed/unsigned ints, strings including `.contains(..)`, unit enums, `is_in`, and `has`-guarded `Option<T>`) |
@@ -231,12 +252,78 @@ Collection terminals return `Result`, including `.count()`, `.exists()` and `.fi
 only result you need is the total, `tickets.query(|t| t.open).sum(|t| t.points)?` filters and
 sums in one pass.
 
+## Ask the same question anywhere
+
+A **plan** describes which rows to use. A **question** adds the answer you want.
+Save a count, existence check, cardinality test, measure or summary without
+retaining the source. Each execution supplies its own scope and callbacks.
+
+```rust
+use linqr::prelude::*;
+
+#[derive(Queryable)]
+struct Ticket { open: bool, points: i64 }
+
+let tickets = vec![Ticket { open: true, points: 8 }];
+let open = Ticket::plan().query(|t| t.open);
+let summary = open.summarize(|g| (g.count(), g.sum(|t| t.points)));
+
+assert_eq!(tickets.run(&summary)?, (1, 8));
+tickets.observe(&summary).on_each(|(n, total)| println!("{n} open, {total} points")).run()?;
+# Ok::<_, linqr::EvalError>(())
+```
+
+`table.observe(&summary).on_each(show).await?` delivers the same single answer
+on an async table. On a source with inspection, `table.explain(&summary).await?`
+asks the engine how it would compute the summary. A bounded question such as
+`is_unique()` carries its final count limit into inspection.
+
+### Follow a changing answer
+
+A subscription remembers its own last answer. The first successful answer
+counts, even when it is `0`, `false` or `None`. Equal consecutive answers are
+silent. An error ends the subscription. Dropping it releases the reader.
+
+```rust
+# use linqr::prelude::*;
+use futures_util::{stream, TryStreamExt};
+use linqr_stream::Feed;
+# #[derive(Queryable)] struct Ticket { open: bool, points: i64 }
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> anyhow::Result<()> {
+let points = Ticket::plan().query(|t| t.open).sum(|t| t.points);
+let rows = stream::iter([0, 8, 0, 3].map(|points| Ticket { open: true, points }));
+let mut answers = Feed::new(rows).changes(&points);
+
+assert_eq!(answers.try_next().await?, Some(0));
+assert_eq!(answers.try_collect::<Vec<_>>().await?, [8, 11]);
+# Ok(())
+# }
+```
+
+| Source | How it delivers changes |
+| --- | --- |
+| `Feed::new(rows).changes(&points)` | Fold each selected arrival once. An idle feed waits. An empty finite feed supplies the aggregate on exhaustion. |
+| `table.changes_on(&points, signals)` | Read once and refresh after each signal. Register the signal source before the initial read. |
+| `table.changes(&points)` | With the `linqr-stream` feature `polling`, an async handle refreshes on a one-second Tokio timer. A synchronous handle answers once. |
+
+Import `linqr_stream::Observe` for the two table methods. Snapshot reads can
+miss changes between reads. The application owns rendering, transport and
+reconnection. The [SQLite example](integration/examples/live_total.rs) renders
+the first answer as HTML and formats later answers as server-sent events from
+[the same subscription](docs/SCENARIOS.md#19-render-a-total-and-follow-updates).
+
+```sh
+cargo run --locked -p linqr-integration --example live_total
+```
+
 ## Files and live changes
 
 Use `linqr_fs::prelude::*`. The query `fs.files("src").matching("**/*.rs")` selects Rust
 files anywhere under `src`. Call `.sum(|f| f.size).await?` for their total bytes or
-`.changes().take(10).all().await?` for the next ten changes to that selection.
-`.changes().including_current()` also emits the initial matches. An ordinary `.watch()`
+`.changes().take(10).all().await?` for ten changes to that selection.
+Existing matches enter this subscription as `Added` and count toward the limit.
+An ordinary `.watch()`
 observes a run and completes when its input does. See the [filesystem quicksheet](docs/QUICKSHEET.md#query-files-and-follow-changes).
 
 ## Inspecting a run
@@ -627,6 +714,12 @@ zero-copy `Vec<(&A, &B)>` references.
 #     OrderItem { order_id: 1, qty: dec("3"), unit_price: dec("5.00") },
 #     OrderItem { order_id: 2, qty: dec("1"), unit_price: dec("100.00") },
 # ];
+let large = orders
+    .with(items.having(|g| g.at_least(2)).on(|o, i| o.id == i.order_id))
+    .select(|o| o.id)
+    .to_vec()?;
+assert_eq!(large, [1]);
+
 let regions: Vec<String> = orders
     .with((&items).on(|o, i| o.id == i.order_id))
     .select(|o| o.region)
@@ -646,6 +739,12 @@ let by_region: Vec<(String, u64, Decimal)> = orders
 assert_eq!(by_region, [("NA".into(), 2, dec("36.00"))]);
 # Ok::<(), linqr::EvalError>(())
 ```
+
+`having` tests each nonempty group of related rows. A qualifying order appears
+once per original occurrence, even if several items match. Use `g.every(|i| ...)`
+to require all matching items to pass, or `g.sum(|i| i.qty).above(limit)` for
+a checked threshold. An order with no items has no group and passes `without`.
+[More relationship examples](docs/SCENARIOS.md#20-which-orders-have-enough-qualifying-items)
 
 To run the same multi-relation query on SQLite, PostgreSQL, or MongoDB, obtain the input handles
 from one database binding (`SqliteDatabase`, `PgDatabase`, `MongoDatabase`, or
@@ -710,7 +809,8 @@ joined `.sum(..)` uses `.await?` on SQLite, PostgreSQL, and async MongoDB. Colle
 | Closure body side effects | may run repeatedly. Detected drift returns `CaptureError::ReplayDrift` | observed once; captured expressions are evaluated eagerly |
 | Enum values | `match` and `matches!` as written; `==` needs `PartialEq` on the enum; `.asc()` and `.desc()` borrow the enum, using it by value needs `Copy` | as written, no trait needed |
 | Joined bindings | Flat closures for `.join`, `.query`, `.select`, and `.sum` | Single-source closures, including pre-join input stages and post-join stages after `.select(\|a, b\| ..)` |
-| Entity size limit | plain capture supports at most 64 combinations of native `bool` and enum fields. `#[linqr::queries]` lowers supported predicates in one pass | no concolic state budget |
+| Entity size limit | plain capture supports at most 64 combinations of native `bool` and enum fields. `#[linqr::queries]` lowers supported predicates and direct measure selectors in one pass | no concolic state budget |
+| Rebinding values | capture a closure with the current values | `q!(Ticket => \|t, min: i64\| t.points >= min)` captures once and returns a callable filter factory |
 | Membership | `p.price.is_in(&values)` on a symbolic column | same, including native Boolean and enum columns |
 | String lengths | `p.name.len()` in UTF-8 bytes, `p.name.chars().count()` in Unicode scalar values | same |
 
@@ -737,6 +837,34 @@ A predicate can compare fields on the same row. For example, two `i64` or `Decim
 `.sum(|l| l.unit_price * l.quantity)` checks both the product and the
 running total. A joined selector can also combine fields from separate bindings.
 [Projected joins](#projected-joins-relationship-filters-and-distinct-across-topologies)
+
+## Bind and compare filters
+
+Use typed arguments when the values vary and the expression stays the same.
+Each call returns an independent filter. With `linqr_verify::Verify` you can
+also ask how the accepted rows differ without opening a source.
+
+```rust
+use linqr::prelude::*;
+use linqr_verify::{Proof, Verify};
+
+#[derive(Queryable)]
+struct Ticket { open: bool, points: i64 }
+
+let backlog = q!(Ticket => |t, min: i64| t.open && t.points >= min);
+let urgent = backlog(8);
+let critical = backlog(13);
+
+assert_eq!(critical.is_subset_of(&urgent), Proof::Proven);
+assert!(matches!(urgent.is_subset_of(&critical), Proof::Counterexample(_)));
+```
+
+`urgent.compare(&critical)` reports a witness for each nonempty difference.
+An open ticket worth eight points, for example, leaves the selection.
+The verifier handles boolean combinations, null tests and direct comparisons
+of boolean or integer columns with constants. Unsupported expressions and
+searches above 65,536 combinations yield `Unknown`. Witnesses contain actual
+field values, so treat them as potentially sensitive.
 
 ## Domain rules and guarded plans
 
@@ -1016,11 +1144,12 @@ chain.
 
 ## Documentation
 
+- [Operator quicksheet](docs/QUICKSHEET.md) and [worked queries](docs/SCENARIOS.md)
 - [Pulling pages and summarizing a query](docs/SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks)
-
+- [Execution and observation](docs/adr/0034-execution-relative-observation.md)
+- [Reusable predicates, qualified relationships and proofs](docs/adr/0035-reusable-predicates.md)
 - [LINQ and LinqR capability matrix](docs/LINQ-COMPARISON.md)
-- [Epic 02 implementation backlog](docs/ROADMAP.md#epic-02--portable-query-intent-and-pull-based-paging)
-
+- [Saved questions and field comparison measurements](docs/ROADMAP.md#epic-14--complete-questions-and-live-answers)
 - [VISION.md](VISION.md): why this exists and what it will not become.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the crates and the pipeline from closure to artifact.
 - [docs/ROADMAP.md](docs/ROADMAP.md): the next engineering items, core and adapters separately.

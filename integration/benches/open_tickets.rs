@@ -107,6 +107,10 @@ fn hit_positions() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().any(|arg| arg == "--questions") {
+        questions();
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--plan-reuse") {
         plan_reuse();
         return Ok(());
@@ -256,4 +260,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn questions() {
+    let rows = tickets(100_000);
+    let lower = q!(Ticket => |t, min: i64| t.points >= min);
+    let q = Ticket::plan().query(|t| t.open).sum(|t| t.points);
+    println!("Bound question");
+    measure("Rust checked", 50, 412899, || black_box(&rows).iter()
+        .filter(|t| t.open).try_fold(0i64, |a,t| a.checked_add(t.points)).unwrap());
+    measure("Saved sum", 50, 412899, || black_box(&rows).run(&q).unwrap());
+    measure("Bind and first", 100_000, 1, || i64::from(black_box(&rows)
+        .run(&lower(black_box(0)).exists()).unwrap()));
+
+    #[derive(Queryable)]
+    struct Work { points: i64, limit: i64, text: String }
+    let data: Vec<_> = rows.iter().map(|t| Work {
+        points: t.points, limit: if t.open { 4 } else { 10 },
+        text: if t.open { "open".into() } else { "closed".into() }
+    }).collect();
+    let pair = Work::filter(q!(|t| t.points >= t.limit));
+    let text = Work::filter(q!(|t| t.text.starts_with("op")));
+    let expected = data.iter().filter(|t| t.points >= t.limit).count() as i64;
+    measure("Rust field pair", 50, expected, || black_box(&data).iter().filter(|t| t.points >= t.limit).count() as i64);
+    measure("Saved field pair", 20, expected, || black_box(&data).apply(&pair).count().unwrap() as i64);
+    let expected = data.iter().filter(|t| t.text.starts_with("op")).count() as i64;
+    measure("Rust prefix", 50, expected, || black_box(&data).iter().filter(|t| t.text.starts_with("op")).count() as i64);
+    measure("Saved prefix", 20, expected, || black_box(&data).apply(&text).count().unwrap() as i64);
 }

@@ -552,7 +552,10 @@ impl Cx<'_> {
         validate_join_key(right_col.ty)?;
 
         let left_path = self.path(sj.left_key);
-        let right_path = right_col.path.join(".");
+        let right_path = match sj.right.groups.last() {
+            Some(segment) => format!("__g{}_{}", segment.group.generation, sj.key_slot()),
+            None => right_col.path.join("."),
+        };
 
         let mut foreign = Vec::new();
         compile_subquery(&sj.right, self.bytes_order_op, &mut foreign)?;

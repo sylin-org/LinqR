@@ -15,6 +15,7 @@ members = [
     "adapters/linqr-mongodb",
     "adapters/linqr-stream",
     "adapters/linqr-fs",
+    "rules/linqr-verify",
     "rules/linqr-rules",
     "rules/linqr-rules-macros",
     "guard/linqr-guard",
@@ -47,6 +48,7 @@ linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "0.1.0" }
 linqr-mongodb = { path = "adapters/linqr-mongodb", version = "0.1.0" }
 linqr-fs = { path = "adapters/linqr-fs", version = "0.1.0" }
 linqr-stream = { path = "adapters/linqr-stream", version = "0.1.0" }
+linqr-verify = { path = "rules/linqr-verify", version = "0.1.0" }
 linqr-rules = { path = "rules/linqr-rules", version = "0.1.0" }
 linqr-rules-macros = { path = "rules/linqr-rules-macros", version = "0.1.0" }
 linqr-guard = { path = "guard/linqr-guard", version = "0.1.0" }

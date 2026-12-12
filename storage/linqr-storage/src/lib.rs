@@ -272,6 +272,13 @@ pub struct PhysicalSemiJoin {
     pub right: PhysicalSubquery,
 }
 
+impl PhysicalSemiJoin {
+    /// A qualified branch projects the original key in its first group slot.
+    pub fn key_slot(&self) -> usize {
+        if self.right.groups.is_empty() { usize::from(self.right_key.0) } else { 0 }
+    }
+}
+
 /// One `INNER JOIN` step appending `right` onto the accumulated left relation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PhysicalJoinStep {
@@ -319,6 +326,44 @@ pub enum TerminalDemand {
     Aggregate(Vec<AggregateOp>),
     Count,
     Exists,
+}
+
+/// Inspection uses the same terminal and final physical window as execution.
+/// A bounded decision is a count whose limit is applied after all user stages.
+pub struct Inspection {
+    pub demand: TerminalDemand,
+    pub bound: Option<usize>,
+}
+
+impl<K: Into<TerminalDemand>> From<K> for Inspection {
+    fn from(k: K) -> Self { Self { demand: k.into(), bound: None } }
+}
+
+impl From<linqr::cardinality::Cardinality> for Inspection {
+    fn from(question: linqr::cardinality::Cardinality) -> Self {
+        let bound = question.bound();
+        Self { demand: TerminalDemand::Count, bound: i64::try_from(bound).is_ok().then_some(bound) }
+    }
+}
+
+impl Inspection {
+    pub fn lower<T: Queryable>(self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>)
+        -> Result<(PhysicalTemplate, Vec<Scalar>), EvalError> {
+        match self.bound {
+            Some(bound) => lower_bounded_count(scope, plan, bound),
+            None => lower_to_physical(scope, plan, self.demand),
+        }
+    }
+}
+
+impl From<linqr::question::RowCount> for TerminalDemand {
+    fn from(_: linqr::question::RowCount) -> Self { Self::Count }
+}
+impl From<linqr::question::Exists> for TerminalDemand {
+    fn from(_: linqr::question::Exists) -> Self { Self::Exists }
+}
+impl<O> From<linqr::question::Measures<O>> for TerminalDemand {
+    fn from(measures: linqr::question::Measures<O>) -> Self { Self::Aggregate(measures.into_ops()) }
 }
 
 impl QueryBlock {
@@ -1399,7 +1444,7 @@ fn eval_field_blocks_multi(
             let right_rows = eval_subquery_rows(&sj.right, sj.relation_slot, params, relations)?;
             let mut right_keys: HashSet<Scalar> = HashSet::with_capacity(right_rows.len());
             for rr in &right_rows {
-                let k = rr[sj.right_key.0 as usize].clone().checked()?;
+                let k = rr[sj.key_slot()].clone().checked()?;
                 if k != Scalar::Null {
                     right_keys.insert(k);
                 }

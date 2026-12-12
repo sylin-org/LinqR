@@ -24,7 +24,7 @@
 //! type keeps the `Fn` bound, so `|p| p.available && p.price >= min` needs no annotation.
 
 use crate::capture::*;
-use crate::cardinality::{Cardinality, CardinalitySource};
+use crate::cardinality::CardinalitySource;
 use crate::explicit::{run_explicit, Ex, ExShape, ExSortKeys, Q};
 use crate::join::QueryInput;
 use crate::ir::*;
@@ -277,8 +277,13 @@ impl<T: ConcolicEntity, P: SelectShape> IntoSelect<T> for P {
     type Out = P::Out;
     fn lower<F: Fn(&T::Proxy) -> P>(arena: &mut PlanArena, f: F) -> Vec<ExprId> {
         let () = ConcolicBudget::<T>::CHECK;
-        capture_values::<T, P, F, _>(arena, P::ARITY, f, |p, sink| p.visit(sink))
+        lower_selector::<T,P>(arena, f)
     }
+}
+pub(crate) fn lower_selector<T: Queryable, P: SelectShape>(
+    arena: &mut PlanArena, f: impl Fn(&T::Proxy) -> P,
+) -> Vec<ExprId> {
+    capture_values::<T, P, _, _>(arena, P::ARITY, f, |p, sink| p.visit(sink))
 }
 impl<T: Queryable, V: ExShape> IntoSelect<T> for Q<V> {
     fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> SelectorCapture<F> {
@@ -787,6 +792,19 @@ impl<S: LinqSource, Out, Dest, M, I: QueryInput<S>> Query<S, Out, Dest, M, I> {
 pub trait LinqSource: Sized {
     type Entity: Queryable;
 
+    /// Execute a complete question using this source's native terminal.
+    fn run<K: crate::question::Answer<Self>>(self, question: &crate::Question<Self::Entity, K>) -> K::Output {
+        question.clone().execute(self)
+    }
+
+    /// Deliver a terminal answer through the ordinary watcher. No work until run.
+    fn observe<'a, K, M>(self, question: &crate::Question<Self::Entity, K>)
+        -> crate::watch::Observation<'a, crate::question::Single<Self, K, M>,
+            <K::Output as crate::question::Response<M>>::Value>
+    where K: crate::question::Answer<Self>, K::Output: crate::question::Response<M> {
+        crate::watch::Observation::new(crate::question::Single::new(self, question.clone()))
+    }
+
     fn query<Dest, R, F>(self, f: F) -> Query<Self, Self::Entity, Dest>
     where
         R: IntoFilter<Self::Entity>,
@@ -1040,11 +1058,11 @@ pub trait Terminals: LinqSource {
 impl<S: Terminals, Out, M, I: QueryInput<S>> Query<S, Out, (), M, I> {
     /// Number of rows the pipeline yields (after its `skip`/`take` windows).
     pub fn count(self) -> S::Count {
-        self.source.resolve().run_count(self.plan.logical)
+        self.plan.count().execute(self.source.resolve())
     }
     /// Whether the pipeline yields at least one row.
     pub fn exists(self) -> S::Exists {
-        self.source.resolve().run_exists(self.plan.logical)
+        self.plan.exists().execute(self.source.resolve())
     }
 }
 
@@ -1056,17 +1074,13 @@ impl<S: CardinalitySource, Out, M, I: QueryInput<S>> Query<S, Out, (), M, I> {
     /// Whether at least `n` rows qualify after the query's stages.
     /// A zero threshold succeeds without reading the source.
     pub fn at_least(self, n: usize) -> S::Decision {
-        self.source
-            .resolve()
-            .run_cardinality(self.plan.logical, Cardinality::AtLeast(n))
+        self.plan.at_least(n).execute(self.source.resolve())
     }
 
     /// Whether exactly one row qualifies after the query's stages.
     /// Equal projected values still count as separate rows.
     pub fn is_unique(self) -> S::Decision {
-        self.source
-            .resolve()
-            .run_cardinality(self.plan.logical, Cardinality::ExactlyOne)
+        self.plan.is_unique().execute(self.source.resolve())
     }
 }
 

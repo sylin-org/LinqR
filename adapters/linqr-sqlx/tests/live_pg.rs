@@ -245,6 +245,16 @@ async fn live_pg_database_supports_scoped_joins_semi_joins_decimal_grouping_watc
     assert!(evidence.scans_table() || evidence.uses_index(), "{evidence:?}");
     assert!(!format!("{evidence:?}").contains("APPROVED"));
     assert!(ranked.explain().await?.cache_hit);
+    let saved = LedgerOrder::plan().query(|o| o.customer.starts_with("APPROVED")).sum(|o| o.id);
+    let bounded = LedgerOrder::plan().query(|o| o.id > 0).is_unique();
+    assert_eq!((&tenant_orders).explain(&bounded).await?.logical, bounded.describe());
+    let evidence = (&tenant_orders).explain(&saved).await?;
+    assert!(evidence.logical.contains("sum(id)"));
+    assert!(!format!("{evidence:?}").contains("APPROVED"));
+    let expected = (&tenant_orders).run(&saved).await?;
+    let mut observed = None;
+    let delivery = (&tenant_orders).observe(&saved).on_each(|v| observed = Some(v)).await?;
+    assert_eq!((observed, delivery.yielded), (Some(expected), 1));
     let mut report = None;
     let ids = ranked.on_finish(|r| report = Some(r)).all().await?;
     assert_eq!(ids, [1]);

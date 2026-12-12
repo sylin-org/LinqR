@@ -2467,6 +2467,22 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             );
         }
 
+        // A qualified membership test returns a left row once per qualifying key.
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .with(TckTable::<LedgerLine>::new().having(|g| g.at_least(2))
+                    .on(|o, l| o.id == l.order_id))
+                .order_by(|o| o.id)
+                .all();
+            let (src, plan) = q.into_parts();
+            let mut expected: Vec<_> = orders_seed.iter().filter(|o|
+                lines_seed.iter().filter(|l| l.order_id == o.id).count() >= 2
+            ).collect();
+            expected.sort_by_key(|o| o.id);
+            run_semi(&mut outcomes, "semi_join_qualified_by_count", src, plan,
+                     OrderState::TotalOrder, expected);
+        }
+
         // 2. Basic `.without(..)`.
         {
             let q = TckTable::<LedgerOrder>::new()

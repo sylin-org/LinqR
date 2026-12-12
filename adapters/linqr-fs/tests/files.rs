@@ -260,13 +260,12 @@ async fn live_changes_reconcile_membership_on_every_spelling() {
 }
 
 #[tokio::test]
-async fn initial_rows_are_optional_and_event_streams_are_queryable() {
+async fn initial_rows_are_additions_and_event_streams_are_queryable() {
     let dir = tree();
     let feed = || {
         fs.files(dir.path())
             .matching("**/*.rs")
             .changes()
-            .including_current()
     };
     let events = timeout(
         Duration::from_secs(5),
@@ -294,6 +293,7 @@ async fn initial_rows_are_optional_and_event_streams_are_queryable() {
         .files(dir.path())
         .matching("**/*.rs")
         .changes()
+        .query(|c| c.kind == ChangeKind::Removed)
         .take(1)
         .on_start(|_| {
             disk::rename(dir.path().join("main.rs"), dir.path().join("main.txt")).unwrap()
@@ -314,7 +314,6 @@ async fn initial_snapshot_and_live_updates_share_one_subscription() {
         .files(root)
         .matching("**/*.rs")
         .changes()
-        .including_current()
         .take(4)
         .on_start(|_| disk::write(root.join("during.rs"), "new").unwrap())
         .on_each(|c| {

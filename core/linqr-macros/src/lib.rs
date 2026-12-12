@@ -123,8 +123,18 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
             "q! expects a closure with exactly one parameter, e.g. q!(|p| p.available) or q!(|p: &ProductProxy| ..)",
         )
     };
-    if closure.inputs.len() != 1 {
+    if closure.inputs.is_empty() || (closure.inputs.len() > 1 && entity.is_none()) {
         return Err(bad());
+    }
+    let mut names = Vec::new();
+    let mut types = Vec::new();
+    for argument in closure.inputs.iter().skip(1) {
+        let Pat::Type(ty) = argument else {
+            return Err(Error::new(argument.span(), "name and type each argument, e.g. min: i64"));
+        };
+        let Pat::Ident(name) = &*ty.pat else { return Err(bad()) };
+        names.push(name.ident.clone());
+        types.push(&ty.ty);
     }
     let px = id("__px");
     let (row, param) = match closure.inputs.first() {
@@ -146,7 +156,9 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
         _ => return Err(bad()),
     };
     let cx = Cx { row, locals: RefCell::default(), bound: RefCell::default(), helpers: RefCell::default() };
-    if let Some(body) = direct_body(&cx.row, &closure.body, &px, None) {
+    cx.locals.borrow_mut().extend(names.iter().cloned());
+    cx.bound.borrow_mut().extend(names.iter().cloned());
+    if let Some(body) = names.is_empty().then(|| direct_body(&cx.row, &closure.body, &px, None)).flatten() {
         let capture = &closure.capture;
         return Ok(quote! { #capture |#param| { #body } });
     }
@@ -156,19 +168,31 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
     let helpers = cx.helpers.take();
     let capture = &closure.capture;
     let (arena, fields, ops, cap) = (id("__a"), id("__p"), id("__ops"), id("__Cap"));
-    Ok(quote! {
+    let arguments = (!names.is_empty()).then(|| quote! {
+        let (#(#names,)*) = ::linqr::explicit::with_arena(#px, |#arena|
+            (#(#arena.argument::<#types>(),)*));
+    });
+    let predicate = quote! {
         #capture |#param| {
             #[allow(unused_imports)]
             use ::linqr::expression::{ops as #ops, Cap as #cap};
             #[allow(unused_variables)]
             let #fields = ::linqr::explicit::fields_of(#px);
+            #arguments
             #(#helpers)*
             ::linqr::explicit::with_arena(#px, |#arena| {
                 #hoist
                 ::linqr::explicit::Q(::linqr::explicit::QRoot::root(#root, #arena))
             })
         }
-    })
+    };
+    if names.is_empty() { return Ok(predicate); }
+    let template = Ident::new("__linqr_template", Span::mixed_site());
+    Ok(quote! {{
+        let #template = <#entity as ::linqr::Queryable>::filter(#predicate);
+        move |#(#names: #types),*| ::linqr::expression::bind_arguments(
+            &#template, [#(::linqr::ColumnType::to_scalar(&#names)),*])
+    }})
 }
 
 // One spelling table for direct, compound and attributed expressions.
@@ -1027,7 +1051,7 @@ impl syn::visit_mut::VisitMut for ScopedCalls {
     fn visit_expr_method_call_mut(&mut self, call: &mut syn::ExprMethodCall) {
         let make = || {
             let method = call.method.to_string();
-            if !matches!(method.as_str(), "query" | "and" | "or" | "unless" | "sum") || call.args.len() != 1 { return None; }
+            if !matches!(method.as_str(), "query" | "and" | "or" | "unless" | "sum" | "avg" | "min" | "max") || call.args.len() != 1 { return None; }
             let Expr::Closure(f) = call.args.first()? else { return None };
             let Pat::Ident(p) = f.inputs.first()? else { return None };
             if f.inputs.len() != 1 || f.asyncness.is_some() || !matches!(f.output, syn::ReturnType::Default) { return None; }
@@ -1035,7 +1059,7 @@ impl syn::visit_mut::VisitMut for ScopedCalls {
             if let Some(direct) = direct_body(&p.ident, &f.body, &p.ident, Some((&mode, f))) {
                 return Some(direct);
             }
-            if method != "sum" {
+            if matches!(method.as_str(), "query" | "and" | "or" | "unless") {
                 return scoped_predicate(&p.ident, &f.body, &mode, f);
             }
             None

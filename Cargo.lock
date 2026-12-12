@@ -1836,6 +1836,7 @@ dependencies = [
  "linqr-sqlx",
  "linqr-storage",
  "linqr-stream",
+ "linqr-verify",
  "mongodb",
  "proptest",
  "rusqlite",
@@ -1961,6 +1962,14 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "linqr",
+ "tokio",
+]
+
+[[package]]
+name = "linqr-verify"
+version = "0.1.0"
+dependencies = [
  "linqr",
 ]
 

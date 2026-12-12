@@ -9,7 +9,7 @@ use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
     RelationshipBackend,
 };
-use linqr::paging::{AsyncPager, AsyncRows, PagingSource};
+use linqr::paging::{AsyncPager, PagingSource};
 use linqr::watch::{RunFacts, WatchSource, Watcher};
 use std::num::NonZeroU32;
 
@@ -595,13 +595,14 @@ impl<T: MongoEntity> AsyncMongoRelated<T> {
         .await
     }
 
-    fn prepare(&self, plan: &LogicalPlan<T>, demand: TerminalDemand)
+    fn prepare(&self, plan: &LogicalPlan<T>, demand: linqr_storage::Inspection)
         -> Result<(&AsyncMongoRelated<T>, PreparedPipeline), StorageError>
     {
         if self.cross_db {
             return Err(cross_db_refusal());
         }
-        let (tpl, params, rels) = lower_relation_to_physical(&self.relation, plan, demand)?;
+        let (mut tpl, mut params, rels) = lower_relation_to_physical(&self.relation, plan, demand.demand)?;
+        if let Some(n) = demand.bound { bound_template_window(&mut tpl, &mut params, n)?; }
         Ok((self, prepare_pipeline(&tpl, &params, &rels)?))
     }
 
@@ -610,7 +611,7 @@ impl<T: MongoEntity> AsyncMongoRelated<T> {
         plan: &LogicalPlan<T>,
         demand: TerminalDemand,
     ) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
-        let (source, prepared) = self.prepare(plan, demand)?;
+        let (source, prepared) = self.prepare(plan, demand.into())?;
         let docs = run_async_coll(&source.base_coll, prepared.pipeline, source.batch_size).await?;
         Ok((prepared.artifact, docs))
     }
@@ -645,9 +646,10 @@ impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for AsyncMongoJoin {
 impl<T: MongoEntity> linqr::inspect::ExplainSource for AsyncMongoRelated<T> {
     type Explanation = ExplainFuture<'static>;
 
-    fn explain_plan(self, plan: LogicalPlan<T>, logical: String) -> Self::Explanation {
+    type Demand = linqr_storage::Inspection;
+    fn explain_plan(self, plan: LogicalPlan<T>, demand: Self::Demand, logical: String) -> Self::Explanation {
         Box::pin(async move {
-            let (source, prepared) = self.prepare(&plan, Fetch::All.into())?;
+            let (source, prepared) = self.prepare(&plan, demand)?;
             super::inspect::explain(&source.base_coll, prepared, true, logical).await
         })
     }
@@ -796,12 +798,8 @@ impl<T: MongoEntity, Out: FromRow, M> WatchSource<Out, M> for AsyncMongoRelated<
         M: 'a,
     {
         Box::pin(async move {
-            let (facts, mut rows) = self.open_rows(&plan).await?;
-            let mut observer = watcher.begin(facts);
-            while let Some(row) = rows.next().await? {
-                observer.emit(row);
-            }
-            Ok(observer.finish())
+            let (facts, rows) = self.open_rows(&plan).await?;
+            watcher.deliver_async(facts, rows).await
         })
     }
 }
@@ -851,12 +849,13 @@ impl<Shape: Queryable> AsyncMongoJoined<Shape> {
         .await
     }
 
-    fn prepare(&self, plan: &LogicalPlan<Shape>, demand: TerminalDemand)
+    fn prepare(&self, plan: &LogicalPlan<Shape>, demand: linqr_storage::Inspection)
         -> Result<(&AsyncMongoJoin, PreparedPipeline), StorageError>
     {
-        let (first, tpl, params, rels) = lower_mongo_join(&self.tree, plan, demand, |leaf| {
+        let (first, mut tpl, mut params, rels) = lower_mongo_join(&self.tree, plan, demand.demand, |leaf| {
             (&leaf.group, &leaf.relation)
         })?;
+        if let Some(n) = demand.bound { bound_template_window(&mut tpl, &mut params, n)?; }
         Ok((first, prepare_pipeline(&tpl, &params, &rels)?))
     }
 
@@ -865,7 +864,7 @@ impl<Shape: Queryable> AsyncMongoJoined<Shape> {
         plan: &LogicalPlan<Shape>,
         demand: TerminalDemand,
     ) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
-        let (source, prepared) = self.prepare(plan, demand)?;
+        let (source, prepared) = self.prepare(plan, demand.into())?;
         let docs = run_async_coll(&source.base_coll, prepared.pipeline, source.batch_size).await?;
         Ok((prepared.artifact, docs))
     }
@@ -874,9 +873,10 @@ impl<Shape: Queryable> AsyncMongoJoined<Shape> {
 impl<Shape: Queryable> linqr::inspect::ExplainSource for AsyncMongoJoined<Shape> {
     type Explanation = ExplainFuture<'static>;
 
-    fn explain_plan(self, plan: LogicalPlan<Shape>, logical: String) -> Self::Explanation {
+    type Demand = linqr_storage::Inspection;
+    fn explain_plan(self, plan: LogicalPlan<Shape>, demand: Self::Demand, logical: String) -> Self::Explanation {
         Box::pin(async move {
-            let (source, prepared) = self.prepare(&plan, Fetch::All.into())?;
+            let (source, prepared) = self.prepare(&plan, demand)?;
             super::inspect::explain(&source.base_coll, prepared, true, logical).await
         })
     }
@@ -1031,12 +1031,8 @@ impl<Shape: Queryable, Out: FromRow, M> WatchSource<Out, M> for AsyncMongoJoined
         M: 'a,
     {
         Box::pin(async move {
-            let (facts, mut rows) = self.open_rows(&plan).await?;
-            let mut observer = watcher.begin(facts);
-            while let Some(row) = rows.next().await? {
-                observer.emit(row);
-            }
-            Ok(observer.finish())
+            let (facts, rows) = self.open_rows(&plan).await?;
+            watcher.deliver_async(facts, rows).await
         })
     }
 }

@@ -7,10 +7,21 @@ use crate::{LinqSource, Query, Queryable};
 /// A source chooses its own evidence, error type and sync or async delivery.
 pub trait ExplainSource: LinqSource {
     type Explanation;
+    type Demand: From<crate::query::Fetch>;
+
+    /// Explain the actual terminal, using the same scope, bindings and compiler as execution.
+    fn explain<K>(self, question: &crate::Question<Self::Entity, K>) -> Self::Explanation
+    where
+        K: crate::question::Answer<Self>,
+        Self::Demand: From<K>,
+    {
+        self.explain_plan(question.plan().clone(), question.terminal().clone().into(), question.describe())
+    }
 
     fn explain_plan(
         self,
         plan: LogicalPlan<Self::Entity>,
+        demand: Self::Demand,
         description: String,
     ) -> Self::Explanation;
 }
@@ -28,6 +39,6 @@ where
             .describe_from(inputs.describe_input(S::Entity::schema().entity));
         inputs
             .attach(handles)
-            .explain_plan(self.plan.logical.clone(), description)
+            .explain_plan(self.plan.logical.clone(), crate::query::Fetch::All.into(), description)
     }
 }

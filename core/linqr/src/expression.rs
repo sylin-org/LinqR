@@ -342,3 +342,40 @@ impl<T> Ex<Option<T>> {
         Ex::new(a.intern(ExprNode::Coalesce(self.id, fb.id)))
     }
 }
+
+/// Non-null arguments whose scalar kind is stable for all bindings.
+#[doc(hidden)]
+pub trait Argument: ColumnType + Default {}
+macro_rules! argument {
+    ($($t:ty),+) => { $(impl Argument for $t {})+ };
+}
+argument!(i64, u64, i8, i16, i32, u8, u16, u32, String, bool, char, Vec<u8>, f32, f64);
+
+/// Called only by the typed q! factory. Never mutate a previously issued plan.
+#[doc(hidden)]
+pub fn bind_arguments<T: Queryable, const N: usize>(template: &Filter<T>, args: [Scalar; N]) -> Filter<T> {
+    if template.capture_error().is_some() { return template.clone(); }
+    if let [LogicalStage::Filter(id)] = template.stages() {
+        let a = template.arena();
+        if let ExprNode::Cmp(op, l, r) = a.node(*id) {
+            if let (ExprNode::Field(field), ExprNode::Param(slot)) = (a.node(*l), a.node(*r)) {
+                if let Some(value) = args.get(usize::from(slot.0)) {
+                    let known = match value {
+                        Scalar::I64(v) => Some(KnownFilter::Signed(*field, *op, *v)),
+                        Scalar::U64(v) => Some(KnownFilter::Unsigned(*field, *op, *v)),
+                        _ => None,
+                    };
+                    if let Some(known) = known {
+                        return Plan::from_logical(LogicalPlan::from_known_filter(known));
+                    }
+                }
+            }
+        }
+    }
+    let mut plan = template.clone();
+    let arena = &mut plan.logical.data_mut().arena;
+    for (slot, value) in arena.params.iter_mut().zip(args) {
+        *slot = value;
+    }
+    plan
+}

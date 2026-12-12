@@ -369,14 +369,16 @@ macro_rules! sqlite_table_source {
         impl<T: Queryable> linqr::inspect::ExplainSource for &$handle<T> {
             type Explanation = linqr_storage::ExplainFuture<'static>;
 
-            fn explain_plan(self, plan: LogicalPlan<T>, logical: String) -> Self::Explanation {
+            type Demand = linqr_storage::Inspection;
+            fn explain_plan(self, plan: LogicalPlan<T>, demand: Self::Demand, logical: String) -> Self::Explanation {
                 let $this = self;
                 let db = $this.db.clone();
                 let name = $this.name.clone();
                 let scope = Option::<&Plan<T>>::cloned($scope);
                 Box::pin(run_sqlite_async(move || {
-                    RelationalQuery::table(&db, &name, scope.as_ref(), &plan, Fetch::All.into(), false)?
-                        .statement()?.explain(&db.inner.conn, logical)
+                    let mut prepared = RelationalQuery::table(&db, &name, scope.as_ref(), &plan, demand.demand, false)?;
+                    if let Some(n) = demand.bound { prepared.bound_count(n)?; }
+                    prepared.statement()?.explain(&db.inner.conn, logical)
                 }))
             }
         }
@@ -774,9 +776,11 @@ macro_rules! sqlite_relation_source {
         impl<T: Queryable> linqr::inspect::ExplainSource for $source<T> {
             type Explanation = linqr_storage::ExplainFuture<'static>;
 
-            fn explain_plan(self, plan: LogicalPlan<T>, logical: String) -> Self::Explanation {
+            type Demand = linqr_storage::Inspection;
+            fn explain_plan(self, plan: LogicalPlan<T>, demand: Self::Demand, logical: String) -> Self::Explanation {
                 Box::pin(run_sqlite_async(move || {
-                    let mut prepared = self.prepare(&plan, Fetch::All.into())?;
+                    let mut prepared = self.prepare(&plan, demand.demand)?;
+                    if let Some(n) = demand.bound { prepared.bound_count(n)?; }
                     prepared.exact_output_total = false;
                     prepared.statement()?.explain(&prepared.db.inner.conn, logical)
                 }))

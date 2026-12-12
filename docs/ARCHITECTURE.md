@@ -178,8 +178,9 @@ In the proxy, `bool` and enum fields are native Rust values; every other field i
 handle that records operations into the plan arena.
 
 1. The closure is run once for every combination of the entity's native fields (the static
-   states). The derive rejects an entity with more than 64 such combinations at compile time;
-   `#[linqr(val)]` turns a cold flag into a `Val<bool>` to keep it out of the product.
+   states). Plain capture requires at most 64 combinations. Larger entities still derive
+   `Queryable`. Use `q!` or a supported `#[queries]` predicate or direct measure. The
+   `#[linqr(val)]` attribute keeps a cold flag out of the product.
 2. A comparison on `Val`s yields a real `bool`. Each such result is a dynamic decision: the driver
    records it and re-runs the closure with the other outcome until every reachable path is seen.
 3. The outcomes form a multi-valued decision diagram: `Binary` nodes for comparisons, `Multi`
@@ -384,7 +385,9 @@ enforced by the projection type.
 The collection executor scans blocks of up to 64 rows. A bit in a 64-bit mask identifies a
 selected row in the current block. Boolean fields and integer comparisons have native mask
 functions. The derive memoizes the function per entity field. Scalar and tuple rows use the
-same primitives. Query preparation binds current parameters and composes masks for conjunction,
+same primitives. Direct integer comparisons bind the operator outside the row loop,
+including comparisons between two fields. Null tests, nullable equality, prefixes and
+substrings use typed readers. Text remains borrowed. Query preparation binds current parameters and composes masks for conjunction,
 disjunction and negation. Filters and windows consume masks in declaration order. A stable
 sort buffers its input, then scanning resumes over the ordered rows.
 
@@ -478,6 +481,27 @@ SQLite. Integers accumulate in a checked `i128` before converting the total and 
 so an overflowing sum can still yield a finite mean. Enum extremes use declaration order.
 
 ## 6. Storage and adapters
+
+### Questions and delivery
+
+A `Question<T, K>` pairs the logical population with a typed terminal. `Answer<S>`
+routes it through the same source contract as an immediate terminal. The return
+type remains a native result or future. Inspection consumes the terminal demand
+without executing it. A `q!` argument list reserves independent parameter slots
+before capturing helpers and literals. Rebinding never mutates an issued filter.
+
+`Observation` holds a delivery and its callbacks. A single answer announces one
+output. A row cursor supplies the facts it knows. A stream of successive answers
+announces no total. `FeedFold` drives counts, bounded decisions and measures with
+one stream poll loop. `Changes` compares successive answers per subscription.
+An invalidation stream can request fresh snapshots with the same question.
+[Execution-relative observation](adr/0034-execution-relative-observation.md)
+
+`having` compiles a grouped right branch with a key and one measure. Membership
+uses the resulting key. The relation retains its original key metadata for type
+checks. A qualified group exposes its key in slot zero. `linqr-verify` reads the
+filter IR and asks the core evaluator for truth at representative values.
+[Reusable predicates](adr/0035-reusable-predicates.md)
 
 ### Watched execution
 
@@ -638,7 +662,8 @@ enables output percentages. Dropping the receiver unblocks a producer and wakes 
 
 Subscriptions share a `notify` watcher by canonical root. Each subscriber registers
 before the baseline walk and owns a bounded invalidation queue, selection and retained
-matches. `StreamingStages` evaluates each candidate. A change refreshes the affected
+matches. Each matching entry starts as an addition. Initial and subsequent comparisons
+use the shared transition function. `StreamingStages` evaluates each candidate. A change refreshes the affected
 path or subtree. Deletions use the retained metadata. Overflow and a 30-second
 recovery interval trigger a full reconciliation. The adapter coalesces notifications
 in short bursts and sends `Change` rows through `Feed`. Dropping the last subscriber

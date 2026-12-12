@@ -307,7 +307,6 @@ let bytes = fs.files("src").apply(&rust).sum(|f| f.size).await?;
 fs.files("src").apply(&rust)
     .query(|f| f.size > 0)
     .changes()
-    .including_current()
     .take(10)
     .on_each(|c| println!("{:?} {}", c.kind, c.file.path))
     .await?;
@@ -317,7 +316,7 @@ The first run sums sizes in bytes. The second run observes nonempty Rust files. 
 contains the predicate, so `fs.files("tests").apply(&rust)` can use it unchanged. For a
 single run, `fs.files("src").matching("**/*.rs").changes()` needs no saved plan.
 
-`.including_current()` emits existing matches as `Added`. Omit it to start silently.
+Each subscription starts with an empty inventory. Existing matches arrive as `Added`.
 Writing to an empty `lib.rs` makes it enter the selection. A later size change emits
 `Updated`. Truncation, deletion or renaming it to `lib.txt` emits `Removed` carrying the
 last matching row. A rename between matching paths produces a removal and an addition.
@@ -389,3 +388,50 @@ by zero is an evaluation error. In-memory `triage` can attach the error to an
 individual rejection. Executing a query or a pushed-down audit returns the
 evaluation error for the run. The application chooses which conditions make
 an invoice invalid.
+
+## 19. Render a total and follow updates
+
+```rust
+use futures_util::TryStreamExt;
+use linqr_stream::Observe;
+
+let points = Ticket::plan().query(|t| t.open).sum(|t| t.points);
+let mut answers = db.changes_on(&points, signals);
+if let Some(first) = answers.try_next().await? {
+    println!("<output>{first}</output>");
+}
+while let Some(n) = answers.try_next().await? {
+    println!("event: points\ndata: {n}\n");
+}
+```
+
+Register a notification source before the first read. The first result can render
+the page. Pass the remaining stream to the application that owns the SSE connection.
+A zero total is a result. An unchanged total produces no event. An error ends the
+stream and dropping it cancels further reads. Repeated snapshots can skip intermediate
+states. The application decides whether to retry, replay or resume.
+
+With the `linqr-stream` feature `polling`, `db.changes(&points)` refreshes an async
+source one second after each read. A synchronous source answers once. Use
+`changes_on` for explicit invalidations. An append-only inlet instead uses
+`Feed::new(rows).changes(&points)` and folds each selected arrival once. An idle
+inlet waits for data. Finite exhaustion supplies an answer even when no row qualified.
+
+Run [the SQLite example](../integration/examples/live_total.rs) with
+`cargo run -p linqr-integration --example live_total`.
+
+## 20. Which orders have enough qualifying items?
+
+```rust
+let shipped = items.query(|i| i.shipped);
+let large = orders.with(shipped.having(|g| g.sum(|i| i.price * i.qty).above(500))
+    .on(|o, i| o.id == i.order_id));
+let ready = orders.with(items.having(|g| g.every(|i| i.ready))
+    .on(|o, i| o.id == i.order_id));
+```
+
+Filter the right input first. Group by the equality key and keep qualifying keys.
+Each matching order appears once per original left row. `every` requires at least
+one item. `at_least(0)` still requires a group. `without` includes orders with no
+qualifying group, including orders with no items. An error while computing a
+right-side group can fail the whole query, even for a key absent on the left.

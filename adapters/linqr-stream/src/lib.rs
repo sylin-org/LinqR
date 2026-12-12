@@ -23,6 +23,8 @@
 //! }
 //! ```
 
+mod changes;
+pub use changes::{Changes, Observe, ChangeKind, transition};
 use futures_core::Stream;
 use linqr::cardinality::{Cardinality, CardinalitySource};
 use linqr::collections::MemItem;
@@ -338,162 +340,9 @@ where
     }
 }
 
-/// Future that polls a feed until the cardinality question has an answer.
-pub struct FeedDecision<S: RowStream>
-where
-    S::Item: Queryable,
-{
-    stream: Option<Pin<Box<S>>>,
-    stages: Result<Option<StreamingStages<S::Item>>, FeedError>,
-    question: Cardinality,
-    selected: usize,
-}
-
-impl<S: RowStream> FeedDecision<S>
-where
-    S::Item: Queryable,
-{
-    fn start(stream: S, plan: LogicalPlan<S::Item>, question: Cardinality) -> Self {
-        let stages = if question.bound() == 0 {
-            plan.validate().map(|()| None).map_err(FeedError::from)
-        } else {
-            prepare_stages(plan).map(Some)
-        };
-        Self {
-            stream: Some(Box::pin(stream)),
-            stages,
-            question,
-            selected: 0,
-        }
-    }
-
-    fn poll_decision(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, FeedError>> {
-        let stream = self
-            .stream
-            .as_mut()
-            .expect("feed was polled after completion");
-        let stages = match self.stages.as_mut() {
-            Ok(Some(stages)) => stages,
-            Ok(None) => return Poll::Ready(Ok(self.question.finish(0))),
-            Err(err) => return Poll::Ready(Err(err.clone())),
-        };
-        for _ in 0..ROWS_PER_POLL {
-            if stages.is_done() {
-                break;
-            }
-            let row = match stream.as_mut().poll_row(cx)? {
-                Poll::Ready(Some(row)) => row,
-                Poll::Ready(None) => return Poll::Ready(Ok(self.question.finish(self.selected))),
-                Poll::Pending => return Poll::Pending,
-            };
-            match stages.accept_for_count(&row) {
-                Ok(true) => {
-                    self.selected += 1;
-                    if let Some(answer) = self.question.decisive(self.selected) {
-                        return Poll::Ready(Ok(answer));
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => return Poll::Ready(Err(FeedError::Evaluation(error))),
-            }
-        }
-        if stages.is_done() {
-            return Poll::Ready(Ok(self.question.finish(self.selected)));
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-}
-
-impl<S: RowStream> Future for FeedDecision<S>
-where
-    S::Item: Queryable,
-{
-    type Output = Result<bool, FeedError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let result = this.poll_decision(cx);
-        if result.is_ready() {
-            this.stream = None;
-        }
-        result
-    }
-}
-
-/// Future counting every selected arrival on a [`Feed`].
-pub struct FeedCount<S: RowStream>
-where
-    S::Item: Queryable,
-{
-    stream: Option<Pin<Box<S>>>,
-    stages: Result<StreamingStages<S::Item>, FeedError>,
-    count: usize,
-}
-
-impl<S: RowStream> FeedCount<S>
-where
-    S::Item: Queryable,
-{
-    fn start(stream: S, plan: LogicalPlan<S::Item>) -> Self {
-        Self {
-            stream: Some(Box::pin(stream)),
-            stages: prepare_stages(plan),
-            count: 0,
-        }
-    }
-}
-
-impl<S: RowStream> Future for FeedCount<S>
-where
-    S::Item: Queryable,
-{
-    type Output = Result<usize, FeedError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let stream = this
-            .stream
-            .as_mut()
-            .expect("feed was polled after completion");
-        let stages = match this.stages.as_mut() {
-            Ok(stages) => stages,
-            Err(err) => {
-                let err = err.clone();
-                this.stream = None;
-                return Poll::Ready(Err(err));
-            }
-        };
-        for _ in 0..ROWS_PER_POLL {
-            if stages.is_done() {
-                this.stream = None;
-                return Poll::Ready(Ok(this.count));
-            }
-            let row = match stream.as_mut().poll_row(cx)? {
-                Poll::Ready(Some(row)) => row,
-                Poll::Ready(None) => {
-                    this.stream = None;
-                    return Poll::Ready(Ok(this.count));
-                }
-                Poll::Pending => return Poll::Pending,
-            };
-            match stages.accept_for_count(&row) {
-                Ok(true) => this.count += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    this.stream = None;
-                    return Poll::Ready(Err(FeedError::Evaluation(error)));
-                }
-            }
-        }
-        if stages.is_done() {
-            this.stream = None;
-            return Poll::Ready(Ok(this.count));
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-}
+mod fold;
+pub use fold::{FeedAggregate, FeedCount, FeedDecision};
+use fold::{FeedFold, Tally, Measures};
 
 #[doc(hidden)]
 pub enum CollectedRows<T> {
@@ -620,90 +469,6 @@ fn decode_collected_feed<T: Queryable, Out: FromRow>(
                     .map_err(|error| EvalError::from(error).into())
             })
             .collect(),
-    }
-}
-
-/// Single-pass $O(1)$-memory aggregate fold future over a live [`Feed`] or [`ScopedFeed`].
-pub struct FeedAggregate<S: RowStream, Out>
-where
-    S::Item: Queryable,
-{
-    stream: Option<Pin<Box<S>>>,
-    plan: LogicalPlan<S::Item>,
-    stages: Result<StreamingStages<S::Item>, FeedError>,
-    ops: Vec<AggregateOp>,
-    accs: Vec<AggregateAcc>,
-    _out: std::marker::PhantomData<fn() -> Out>,
-}
-
-impl<S: RowStream, Out: FromRow> Future for FeedAggregate<S, Out>
-where
-    S::Item: Queryable,
-{
-    type Output = Result<Out, FeedError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        let stream = this
-            .stream
-            .as_mut()
-            .expect("feed was polled after completion");
-        let stages = match this.stages.as_mut() {
-            Ok(stages) => stages,
-            Err(err) => {
-                let err = err.clone();
-                this.stream = None;
-                return Poll::Ready(Err(err));
-            }
-        };
-        let finish = |accs: &mut Vec<AggregateAcc>| -> Result<Out, FeedError> {
-            let scalars: Vec<Scalar> = std::mem::take(accs)
-                .into_iter()
-                .map(AggregateAcc::finish)
-                .collect();
-            Ok(Out::try_from_row(&mut scalars.into_iter()).map_err(EvalError::from)?)
-        };
-        let arena = this.plan.arena();
-        for _ in 0..ROWS_PER_POLL {
-            if stages.is_done() {
-                this.stream = None;
-                return Poll::Ready(finish(&mut this.accs));
-            }
-            let row = match stream.as_mut().poll_row(cx)? {
-                Poll::Ready(Some(row)) => row,
-                Poll::Ready(None) => {
-                    this.stream = None;
-                    return Poll::Ready(finish(&mut this.accs));
-                }
-                Poll::Pending => return Poll::Pending,
-            };
-            match stages.accept(&row) {
-                Ok(true) => {
-                    for (acc, &op) in this.accs.iter_mut().zip(&this.ops) {
-                        let res = match op.expr() {
-                            None => acc.step_scalar(Scalar::Null),
-                            Some(expr) => eval_expr(&arena.nodes, &arena.params, expr, &row)
-                                .and_then(|val| acc.step_scalar(val)),
-                        };
-                        if let Err(err) = res {
-                            this.stream = None;
-                            return Poll::Ready(Err(FeedError::Evaluation(err)));
-                        }
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    this.stream = None;
-                    return Poll::Ready(Err(FeedError::Evaluation(error)));
-                }
-            }
-        }
-        if stages.is_done() {
-            this.stream = None;
-            return Poll::Ready(finish(&mut this.accs));
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 }
 
@@ -841,7 +606,7 @@ macro_rules! impl_feed_sources {
             ) -> Self::Decision {
                 let $this = self;
                 let effective = $logical;
-                FeedDecision::start($this.stream, effective, question)
+                FeedFold::start($this.stream, effective, Tally::new(question))
             }
         }
 
@@ -855,13 +620,13 @@ macro_rules! impl_feed_sources {
             fn run_count(self, $plan: LogicalPlan<S::Item>) -> Self::Count {
                 let $this = self;
                 let effective = $logical;
-                FeedCount::start($this.stream, effective)
+                FeedFold::start($this.stream, effective, Tally::new(()))
             }
 
             fn run_exists(self, $plan: LogicalPlan<S::Item>) -> Self::Exists {
                 let $this = self;
                 let effective = $logical;
-                FeedDecision::start($this.stream, effective, Cardinality::AtLeast(1))
+                FeedFold::start($this.stream, effective, Tally::new(Cardinality::AtLeast(1)))
             }
         }
 
@@ -913,6 +678,17 @@ macro_rules! impl_feed_sources {
             }
         }
 
+        impl<S: RowStream> $ty<S> where S::Item: Queryable {
+            /// Observe successive answers from a single pass through the input.
+            pub fn changes<K,V>(self, question: &linqr::Question<S::Item,K>)
+                -> Changes<K::Output,V>
+            where K: linqr::question::Answer<Self>,
+                  K::Output: Stream<Item=Result<V,FeedError>>,
+                  V: PartialEq + Clone {
+                Changes::new(self.run(question))
+            }
+        }
+
         impl<S: RowStream> AggregateSource for $ty<S>
         where
             S::Item: Queryable,
@@ -926,16 +702,8 @@ macro_rules! impl_feed_sources {
             ) -> Self::AggregateResult<Out> {
                 let $sthis = self;
                 let (effective, ops) = $agg_logical;
-                let stages = prepare_stages(effective.clone());
-                let accs = ops.iter().copied().map(AggregateAcc::from_op).collect();
-                FeedAggregate {
-                    stream: Some(Box::pin($sthis.stream)),
-                    plan: effective,
-                    stages,
-                    ops,
-                    accs,
-                    _out: std::marker::PhantomData,
-                }
+                let measures = Measures::new(effective.clone(), ops);
+                FeedFold::start($sthis.stream, effective, measures)
             }
         }
     };
