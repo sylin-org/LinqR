@@ -1,5 +1,5 @@
 use crate::{supports_kind, supports_kind_cmp};
-use cedar_policy::pst::{BinaryOp, Expr, Literal, NonEmpty, SmolStr, UnaryOp};
+use cedar_policy::pst::{BinaryOp, Expr, Literal, NonEmpty, PatternElem, SmolStr, UnaryOp};
 use cedar_policy::{
     ActionConstraint, Effect, PartialResponse, PrincipalConstraint, ResourceConstraint,
 };
@@ -290,6 +290,7 @@ impl Lift<'_> {
                 left,
                 right,
             } => self.lift_contains(left, right),
+            Expr::Like { expr, pattern } => self.lift_like(expr, pattern),
             Expr::BinaryOp { op, left, right } => {
                 let op = match op {
                     BinaryOp::Eq => CmpOp::Eq,
@@ -357,6 +358,46 @@ impl Lift<'_> {
         self.allocate(|arena| {
             let pid = arena.alloc_param_id(Scalar::List(scalars));
             arena.intern(ExprNode::InSet(fid, pid))
+        })
+    }
+
+    fn lift_like(
+        &mut self,
+        expr: &Expr,
+        pattern: &[PatternElem],
+    ) -> Result<ExprId, CedarLiftRefusal> {
+        let target = self.expr(expr)?;
+        if self.arena.ty(target).kind != ValueKind::Str {
+            return Err(CedarLiftRefusal::IncompatibleComparison);
+        }
+        // Collapse consecutive wildcards; only `*` (empty substring) and `*<chars>*`
+        // (literal substring containment) have an exact `ExprNode::Contains` equivalent.
+        let mut normalized: Vec<PatternElem> = Vec::with_capacity(pattern.len());
+        for elem in pattern {
+            if *elem == PatternElem::Wildcard && normalized.last() == Some(&PatternElem::Wildcard) {
+                continue;
+            }
+            normalized.push(elem.clone());
+        }
+        let needle = match normalized.as_slice() {
+            [PatternElem::Wildcard] => String::new(),
+            [PatternElem::Wildcard, middle @ .., PatternElem::Wildcard] => {
+                let mut text = String::with_capacity(middle.len());
+                for elem in middle {
+                    match elem {
+                        PatternElem::Char(ch) => text.push(*ch),
+                        PatternElem::Wildcard => {
+                            return Err(CedarLiftRefusal::UnsupportedExpression);
+                        }
+                    }
+                }
+                text
+            }
+            _ => return Err(CedarLiftRefusal::UnsupportedExpression),
+        };
+        self.allocate(|arena| {
+            let pid = arena.alloc_param_id(Scalar::Str(needle));
+            arena.intern(ExprNode::Contains(target, pid))
         })
     }
 

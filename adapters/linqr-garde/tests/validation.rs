@@ -125,3 +125,114 @@ fn multi_clause_conjunction_flags_all_broken_structural_paths_even_with_rule_lab
     // Structural Rust column paths are used (not human `#[rule(label)]` strings), and all 3 fail in one pass:
     assert_eq!(paths, vec!["qty", "sku", "unit_cents"]);
 }
+
+#[test]
+fn garde_attributes_contains_and_decimal_predicates_across_nested_paths_and_custom_derive() {
+    #[linqr_rules::rules]
+    #[derive(Queryable)]
+    struct Pricing {
+        #[rule(label = "Unit price")]
+        unit_price: Decimal,
+        #[rule(label = "Discount")]
+        discount: Decimal,
+    }
+
+    #[linqr_rules::rules]
+    #[derive(Queryable)]
+    struct Quote {
+        #[rule(label = "Notes")]
+        notes: String,
+        pricing: Pricing,
+    }
+
+    type QuotePolicy = Policy<Quote>;
+
+    #[derive(garde::Validate)]
+    #[garde(context(QuotePolicy as policy))]
+    struct QuoteRequest {
+        #[garde(length(min = 1))]
+        caller: String,
+        #[garde(custom(policy.as_garde()))]
+        quote: Quote,
+    }
+
+    let policy = Policy::<Quote>::new()
+        .must("QUOTE-PRICE", "Net unit price must be at least 10.00", |row| {
+            row.pricing.unit_price - row.pricing.discount >= Decimal::new(10, 0)
+        })
+        .unwrap()
+        .must(
+            "QUOTE-TAG",
+            "Notes must include approval reference",
+            q!(|row| row.notes.contains("APPROVED")),
+        )
+        .unwrap();
+
+    // Passing quote succeeds in both `validate_garde` and `#[garde(custom(policy.as_garde()))]`:
+    let valid = QuoteRequest {
+        caller: "ops".into(),
+        quote: Quote {
+            notes: "APPROVED-2026".into(),
+            pricing: Pricing {
+                unit_price: Decimal::new(1550, 2),
+                discount: Decimal::new(250, 2),
+            },
+        },
+    };
+    assert!(policy.validate_garde(&valid.quote).is_ok());
+    assert!(valid.validate_with(&policy).is_ok());
+
+    // Failing both `Decimal` arithmetic predicate and `.contains(..)` predicate attributes every
+    // participating structural path (`notes`, `pricing.discount`, `pricing.unit_price`):
+    let failing = QuoteRequest {
+        caller: "ops".into(),
+        quote: Quote {
+            notes: "draft only".into(),
+            pricing: Pricing {
+                unit_price: Decimal::new(1100, 2),
+                discount: Decimal::new(250, 2),
+            },
+        },
+    };
+    let report = policy.validate_garde(&failing.quote).unwrap_err();
+    let entries: Vec<(String, String)> = report
+        .iter()
+        .map(|(path, err)| (path.to_string(), err.to_string()))
+        .collect();
+    let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["pricing.discount", "pricing.unit_price", "notes"]
+    );
+    assert!(entries[0].1.contains("QUOTE-PRICE"));
+    assert!(entries[1].1.contains("QUOTE-PRICE"));
+    assert!(entries[2].1.contains("QUOTE-TAG"));
+
+    let derive_err = failing.validate_with(&policy).unwrap_err();
+    let derive_entries: Vec<(String, String)> = derive_err
+        .iter()
+        .map(|(path, err)| (path.to_string(), err.to_string()))
+        .collect();
+    assert_eq!(derive_entries.len(), 1);
+    assert_eq!(derive_entries[0].0, "quote");
+    assert!(derive_entries[0].1.contains("QUOTE-PRICE"));
+    assert!(derive_entries[0].1.contains("QUOTE-TAG"));
+
+    // Checked `Decimal` overflow inside a rule still attributes the failing fields cleanly:
+    let overflow_quote = Quote {
+        notes: "APPROVED".into(),
+        pricing: Pricing {
+            unit_price: Decimal::try_new(-Decimal::MAX_MANTISSA, 0).unwrap(),
+            discount: Decimal::ONE,
+        },
+    };
+    let overflow_report = policy.validate_garde(&overflow_quote).unwrap_err();
+    let overflow_paths: Vec<String> = overflow_report
+        .iter()
+        .map(|(path, _)| path.to_string())
+        .collect();
+    assert_eq!(
+        overflow_paths,
+        vec!["pricing.discount", "pricing.unit_price"]
+    );
+}

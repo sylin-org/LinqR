@@ -92,7 +92,10 @@ let orders = db.collection::<Order>("orders");
 let items = db.collection::<OrderItem>("items");
 ```
 
-Both handles come from one `linqr_mongodb::MongoDatabase`. MongoDB performs the join and checked sum in one aggregation and sends back the scalar. [Supported join shapes](../README.md#joined-sums-on-vec-and-mongodb)
+Both handles come from one database binding (`SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`,
+`MongoDatabase`, or `AsyncMongoDatabase`). Adding `.select(|o, i| (o.region, i.item_value * i.item_count))`
+turns the join into a projected stream that composes directly into `.group_by(..)`, `.order_by(..)`,
+`.watch()`, or `.paging()`. [Supported join shapes](../README.md#projected-joins-relationship-filters-and-distinct-across-topologies)
 
 ## 7. How do I watch open tickets as they arrive?
 
@@ -178,9 +181,9 @@ let waiting = orders.query(|o| o.status == Status::Paid)
 
 `without` keeps each paid order that has no matching item. `with` keeps each paid order
 that has a match, including an order with several matching items exactly once per left
-occurrence. Vec and MongoDB both support this relationship filter. The MongoDB inputs
-share a database binding and accept the same key and input-stage restrictions as joined
-sums. [Joined-sum restrictions](../README.md#joined-sums-on-vec-and-mongodb)
+occurrence. Collections, `SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`, and
+`MongoDatabase` / `AsyncMongoDatabase` all support this relationship filter within one
+database binding. [Supported join shapes](../README.md#projected-joins-relationship-filters-and-distinct-across-topologies)
 
 For repeated in-memory checks over the same right rows, keep a shared indexed view:
 

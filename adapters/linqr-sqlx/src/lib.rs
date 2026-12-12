@@ -5,8 +5,8 @@
 use linqr::ir::expression_is_fallible;
 use linqr::{Plan, Queryable};
 use linqr_relational::{
-    bind_relational_params, compile_relational, compile_relational_where, BindRecipe, ChunkList,
-    CompiledRelational, PlaceholderStyle, RelationalDialect, RelationalShapeRefusal,
+    bind_relational_params, compile_relational, compile_relational_where, quote_ident, BindRecipe,
+    ChunkList, CompiledRelational, PlaceholderStyle, RelationalDialect, RelationalShapeRefusal,
     RelationalValue, RelationalValueIssue, SqlChunk,
 };
 use linqr_storage::{
@@ -14,6 +14,12 @@ use linqr_storage::{
     StorageError, TerminalDemand, ValueType,
 };
 use sqlx::{Postgres, QueryBuilder, Sqlite};
+
+mod pg;
+pub use pg::{
+    live, AsyncPgTable, PgDatabase, PgJoin, PgJoined, PgPager, PgRelated, PgRows, PgWatch,
+    ScopedPgTable,
+};
 
 /// Why the SQLx adapter declines a plan shape or bound parameter value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +31,12 @@ pub enum SqlxRefusal {
     EmbeddedNul { param_index: usize },
     NonFiniteFloat,
     UnsignedOverflow { value: u64 },
+    /// Tables participating in one PostgreSQL join or semi-join must belong to the same [`PgDatabase`].
+    CrossDatabaseJoin,
+    /// A mandatory scope on a table handle requires a filter-only plan.
+    FilterPlanRequired,
+    /// Synchronous `Joined::sum` cannot block on a current-thread Tokio runtime.
+    SyncSumOnCurrentThreadRuntime,
 }
 
 impl std::fmt::Display for SqlxRefusal {
@@ -44,17 +56,26 @@ impl std::fmt::Display for SqlxRefusal {
             Self::UnsignedOverflow { value } => {
                 write!(f, "{value} exceeds signed 64-bit SQL integer capacity")
             }
+            Self::CrossDatabaseJoin => {
+                f.write_str("all tables in a PostgreSQL join or semi-join must belong to the same PgDatabase")
+            }
+            Self::FilterPlanRequired => {
+                f.write_str("a mandatory table scope requires a filter-only plan")
+            }
+            Self::SyncSumOnCurrentThreadRuntime => {
+                f.write_str("synchronous Joined::sum cannot block inside a single-threaded Tokio runtime; use `.select(..).sum(..).await` or a multi-thread runtime")
+            }
         }
     }
 }
 
 impl std::error::Error for SqlxRefusal {}
 
-fn map_shape_refusal(_: RelationalShapeRefusal) -> SqlxRefusal {
+pub(crate) fn map_shape_refusal(_: RelationalShapeRefusal) -> SqlxRefusal {
     SqlxRefusal::UnsupportedAggregateShape
 }
 
-fn map_value_issue(issue: RelationalValueIssue) -> StorageError {
+pub(crate) fn map_value_issue(issue: RelationalValueIssue) -> StorageError {
     match issue {
         RelationalValueIssue::InvalidScalar(err) => StorageError::value(err),
         RelationalValueIssue::EmbeddedNul { param_index } => {
@@ -78,7 +99,7 @@ impl PlanCompiler for SqliteChunkCompiler {
     }
 }
 
-struct PostgresChunkCompiler;
+pub(crate) struct PostgresChunkCompiler;
 impl PlanCompiler for PostgresChunkCompiler {
     type Artifact = CompiledRelational;
     type Refusal = SqlxRefusal;
@@ -89,7 +110,7 @@ impl PlanCompiler for PostgresChunkCompiler {
 }
 
 static SQLITE_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
-static POSTGRES_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
+pub(crate) static POSTGRES_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
 
 macro_rules! define_statement {
     ($name:ident, $style:expr) => {
@@ -265,6 +286,9 @@ pub fn push_sqlite<'args>(
                     builder.push_bind(value.as_slice());
                 }
             },
+            SqlChunk::Table { default_name, .. } => {
+                builder.push(default_name);
+            }
         }
     }
 }
@@ -275,12 +299,31 @@ pub fn push_postgres<'args>(
     builder: &mut QueryBuilder<'args, Postgres>,
     statement: &'args PostgresStatement,
 ) {
-    for chunk in statement.chunks() {
+    push_postgres_chunks(builder, &statement.chunks, &statement.values, None);
+}
+
+/// Appends a compiled PostgreSQL statement to a caller's [`QueryBuilder<Postgres>`], substituting
+/// quoted runtime table names for each [`linqr_storage::RelationSlot`] in `tables`.
+pub fn push_postgres_with_tables<'args>(
+    builder: &mut QueryBuilder<'args, Postgres>,
+    statement: &'args PostgresStatement,
+    tables: &[String],
+) {
+    push_postgres_chunks(builder, &statement.chunks, &statement.values, Some(tables));
+}
+
+pub(crate) fn push_postgres_chunks<'args>(
+    builder: &mut QueryBuilder<'args, Postgres>,
+    chunks: &ChunkList,
+    values: &'args [RelationalValue],
+    tables: Option<&[String]>,
+) {
+    for chunk in chunks.as_slice() {
         match chunk {
             SqlChunk::Raw(raw) => {
                 builder.push(raw);
             }
-            SqlChunk::Bind(slot) => match &statement.values()[*slot] {
+            SqlChunk::Bind(slot) => match &values[*slot] {
                 RelationalValue::Null => {
                     builder.push_bind(Option::<String>::None);
                 }
@@ -300,6 +343,13 @@ pub fn push_postgres<'args>(
                     builder.push_bind(value.as_slice());
                 }
             },
+            SqlChunk::Table { slot, default_name } => {
+                if let Some(name) = tables.and_then(|t| t.get(usize::from(slot.0))) {
+                    builder.push(quote_ident(name));
+                } else {
+                    builder.push(default_name);
+                }
+            }
         }
     }
 }

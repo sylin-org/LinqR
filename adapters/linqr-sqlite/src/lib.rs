@@ -9,10 +9,14 @@
 use linqr_storage::*;
 use linqr::query::IntoFilter;
 use linqr::{LinqSource, Plan, Queryable};
+mod database;
 mod emission;
 mod summary;
 mod watch;
 
+pub use database::{
+    ScopedSqliteTable, SqliteDatabase, SqliteJoin, SqliteJoined, SqliteRelated, SqliteTable,
+};
 pub use emission::{compile_sqlite, compile_sqlite_where, SqliteStatement};
 
 /// Why this adapter declines a query or a value. These are facts about this engine. One travels
@@ -31,6 +35,10 @@ pub enum SqliteRefusal {
     NonFiniteFloat,
     /// SQLite integers are signed 64-bit.
     UnsignedOverflow { value: u64 },
+    /// Headless SQLite cannot evaluate checked decimal arithmetic or averages without UDFs.
+    DecimalArithmetic,
+    /// Multi-table joins and semi-joins require all input tables to belong to the same database.
+    CrossDatabaseJoin,
 }
 
 impl std::fmt::Display for SqliteRefusal {
@@ -45,6 +53,8 @@ impl std::fmt::Display for SqliteRefusal {
             SqliteRefusal::EmbeddedNul { param_index } => write!(f, "value {param_index} is text with a NUL character, which SQLite's text functions stop at"),
             SqliteRefusal::NonFiniteFloat => f.write_str("SQLite stores NaN as NULL, and LinqR has no infinite floats"),
             SqliteRefusal::UnsignedOverflow { value } => write!(f, "{value} does not fit SQLite's signed 64-bit integer"),
+            SqliteRefusal::DecimalArithmetic => f.write_str("headless SQLite cannot evaluate decimal arithmetic or averages"),
+            SqliteRefusal::CrossDatabaseJoin => f.write_str("all tables in a SQLite join must belong to the same SqliteDatabase"),
         }
     }
 }
@@ -53,9 +63,9 @@ impl std::error::Error for SqliteRefusal {}
 // Table and column names, and the attribute that overrides them, are relational concerns shared
 // by every relational adapter.
 pub use linqr_relational::{
-    bind_relational_params, column_name, compile_relational, compile_relational_where, relational,
-    table_name, BindRecipe, ChunkList, PlaceholderStyle, RelationalDialect, RelationalShapeRefusal,
-    RelationalValue, RelationalValueIssue,
+    bind_relational_params, column_name, compile_relational, compile_relational_where, quote_ident,
+    relational, table_name, BindRecipe, ChunkList, PlaceholderStyle, RelationalDialect,
+    RelationalShapeRefusal, RelationalValue, RelationalValueIssue,
 };
 use rusqlite::{types::Value as SqlValue, Connection};
 use std::marker::PhantomData;
@@ -90,6 +100,7 @@ impl SqliteCompiler {
         let compiled = compile_relational(tpl, dialect, count_output).map_err(|err| match err {
             RelationalShapeRefusal::UncheckedStandaloneSum => SqliteRefusal::CheckedSum,
             RelationalShapeRefusal::SummaryShape => SqliteRefusal::SummaryShape,
+            RelationalShapeRefusal::UncheckedDecimalArithmetic => SqliteRefusal::DecimalArithmetic,
         })?;
         Ok(SqliteArtifact {
             sql: compiled.render_sql(PlaceholderStyle::QuestionNumbered),
@@ -344,6 +355,97 @@ impl rusqlite::functions::Aggregate<f64, f64> for CheckedSumF64 {
     }
 }
 
+fn decode_decimal_arg(v: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<Option<linqr::Decimal>> {
+    use rusqlite::types::ValueRef;
+    match v {
+        ValueRef::Null => Ok(None),
+        ValueRef::Blob(bytes) => {
+            let arr: [u8; 24] = bytes.try_into().map_err(|_| {
+                rusqlite::Error::UserFunctionError(
+                    format!("expected 24-byte decimal blob, got {} bytes", bytes.len()).into(),
+                )
+            })?;
+            let dec = linqr::Decimal::from_ordered_bytes(arr).ok_or_else(|| {
+                rusqlite::Error::UserFunctionError("invalid 24-byte decimal blob".into())
+            })?;
+            Ok(Some(dec))
+        }
+        other => Err(rusqlite::Error::UserFunctionError(
+            format!("expected decimal blob, got {other:?}").into(),
+        )),
+    }
+}
+
+struct CheckedSumDecimal;
+impl rusqlite::functions::Aggregate<linqr::Decimal, SqlValue> for CheckedSumDecimal {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<linqr::Decimal> {
+        Ok(linqr::Decimal::ZERO)
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut linqr::Decimal,
+    ) -> rusqlite::Result<()> {
+        if let Some(d) = decode_decimal_arg(ctx.get_raw(0))? {
+            *acc = acc.checked_add(d).ok_or_else(|| {
+                rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<linqr::Decimal>,
+    ) -> rusqlite::Result<SqlValue> {
+        Ok(SqlValue::Blob(
+            acc.unwrap_or(linqr::Decimal::ZERO)
+                .to_ordered_bytes()
+                .to_vec(),
+        ))
+    }
+}
+
+struct CheckedAvgDecimal;
+impl rusqlite::functions::Aggregate<AggregateAcc, SqlValue> for CheckedAvgDecimal {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<AggregateAcc> {
+        Ok(AggregateAcc::from_op(AggregateOp::Avg { expr: ExprId(0) }))
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut AggregateAcc,
+    ) -> rusqlite::Result<()> {
+        if let Some(d) = decode_decimal_arg(ctx.get_raw(0))? {
+            acc.step_scalar(Scalar::Decimal(d)).map_err(|err| match err {
+                EvalError::NonFiniteFloat => {
+                    rusqlite::Error::UserFunctionError(SQLITE_NON_FINITE_MARKER.into())
+                }
+                EvalError::ArithmeticOverflow => {
+                    rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+                }
+                other => rusqlite::Error::UserFunctionError(other.to_string().into()),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<AggregateAcc>,
+    ) -> rusqlite::Result<SqlValue> {
+        match acc.map(AggregateAcc::finish) {
+            None | Some(Scalar::Null) => Ok(SqlValue::Null),
+            Some(Scalar::F64(v)) => Ok(SqlValue::Real(v.0)),
+            other => unreachable!("unexpected avg output: {other:?}"),
+        }
+    }
+}
+
 fn register_checked_functions(conn: &Connection) -> Result<(), StorageError> {
     use rusqlite::functions::FunctionFlags;
     use rusqlite::types::ValueRef;
@@ -381,13 +483,38 @@ fn register_checked_functions(conn: &Connection) -> Result<(), StorageError> {
         a.checked_div(b).ok_or(SQLITE_OVERFLOW_MARKER)
     })?;
 
+    let dec_binop = |conn: &Connection,
+                     name: &str,
+                     op: fn(linqr::Decimal, linqr::Decimal) -> Option<linqr::Decimal>|
+     -> Result<(), StorageError> {
+        conn.create_scalar_function(name, 2, flags, move |ctx| {
+            let (Some(a), Some(b)) = (
+                decode_decimal_arg(ctx.get_raw(0))?,
+                decode_decimal_arg(ctx.get_raw(1))?,
+            ) else {
+                return Ok(SqlValue::Null);
+            };
+            op(a, b)
+                .map(|d| SqlValue::Blob(d.to_ordered_bytes().to_vec()))
+                .ok_or_else(|| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))
+        })
+        .map_err(engine)
+    };
+    dec_binop(conn, "_linqr_dec_add", linqr::Decimal::checked_add)?;
+    dec_binop(conn, "_linqr_dec_sub", linqr::Decimal::checked_sub)?;
+    dec_binop(conn, "_linqr_dec_mul", linqr::Decimal::checked_mul)?;
+
     conn.create_aggregate_function("_linqr_sum_i64", 1, flags, CheckedSumI64)
         .map_err(engine)?;
     conn.create_aggregate_function("_linqr_sum_u64", 1, flags, CheckedSumU64)
         .map_err(engine)?;
     conn.create_aggregate_function("_linqr_sum_f64", 1, flags, CheckedSumF64)
         .map_err(engine)?;
+    conn.create_aggregate_function("_linqr_sum_dec", 1, flags, CheckedSumDecimal)
+        .map_err(engine)?;
     conn.create_aggregate_function("_linqr_avg", 1, flags, CheckedAvg)
+        .map_err(engine)?;
+    conn.create_aggregate_function("_linqr_avg_dec", 1, flags, CheckedAvgDecimal)
         .map_err(engine)?;
     Ok(())
 }
@@ -461,6 +588,7 @@ fn scalar_to_sql(s: Scalar) -> SqlValue {
         Scalar::Timestamp(micros) => SqlValue::Integer(micros),
         Scalar::Date(days) => SqlValue::Integer(i64::from(days)),
         Scalar::Uuid(v) => SqlValue::Blob(v.to_be_bytes().to_vec()),
+        Scalar::Decimal(d) => SqlValue::Blob(d.to_ordered_bytes().to_vec()),
         Scalar::List(_) => unreachable!("a column value is never a list"),
         Scalar::Invalid(_) => unreachable!("invalid scalars are refused before SQL conversion"),
     }
@@ -485,6 +613,12 @@ fn decode(ty: ValueType, raw: Scalar) -> Result<Scalar, StorageError> {
         (ValueKind::Timestamp, Scalar::I64(v)) => Scalar::Timestamp(v),
         (ValueKind::Date, Scalar::I64(v)) if i32::try_from(v).is_ok() => Scalar::Date(v as i32),
         (ValueKind::Uuid, Scalar::Bytes(v)) if v.len() == 16 => Scalar::Uuid(u128::from_be_bytes(v.try_into().expect("16 bytes"))),
+        (ValueKind::Decimal, Scalar::Bytes(v)) if v.len() == 24 => {
+            let arr: [u8; 24] = v.try_into().expect("24 bytes");
+            linqr::Decimal::from_ordered_bytes(arr)
+                .map(Scalar::Decimal)
+                .ok_or_else(|| StorageError::engine("invalid 24-byte decimal blob"))?
+        }
         (ValueKind::Enum(meta), Scalar::Str(name)) => match enum_value(meta, &name) {
             Some(value) => value,
             None => return Err(StorageError::engine(format!("`{name}` is not a variant of the stored enum"))),
@@ -511,37 +645,66 @@ fn decode_row(raw: Vec<Scalar>, outputs: &[ValueType]) -> Result<Vec<Scalar>, St
     raw.into_iter().zip(outputs).map(|(raw, ty)| decode(*ty, raw)).collect()
 }
 
+pub(crate) fn create_and_seed_table<T: Queryable>(
+    conn: &Connection,
+    table: &str,
+    seed: &[T],
+) -> Result<(), StorageError> {
+    let schema = T::schema();
+    let n = schema.columns.len();
+    // Embedded NULs and u64 > i64::MAX are rejected at the ingest boundary, so SQLite never silently truncates a C-string.
+    let rows = seed
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| encode_row(row, idx))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let cols: Vec<String> = schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let ty = match c.ty {
+                ColType::U64 | ColType::I64 | ColType::Bool => "INTEGER",
+                ColType::Text | ColType::Sym => "TEXT",
+                ColType::Bytes | ColType::Uuid | ColType::Decimal => "BLOB",
+                ColType::F64 => "REAL",
+                ColType::Timestamp | ColType::Date => "INTEGER",
+            };
+            let constraint = if Some(FieldId(i as u16)) == schema.key {
+                "PRIMARY KEY"
+            } else if c.nullable {
+                "NULL"
+            } else {
+                "NOT NULL"
+            };
+            format!("{} {ty} {constraint}", column_name(c))
+        })
+        .collect();
+
+    let quoted = quote_ident(table);
+    conn.execute_batch(&format!("CREATE TABLE {quoted} ({});", cols.join(", ")))
+        .map_err(engine)?;
+
+    let names: Vec<String> = schema.columns.iter().map(column_name).collect();
+    let holes: Vec<String> = (1..=n).map(|i| format!("?{i}")).collect();
+    let mut stmt = conn
+        .prepare(&format!(
+            "INSERT INTO {quoted} ({}) VALUES ({})",
+            names.join(", "),
+            holes.join(", ")
+        ))
+        .map_err(engine)?;
+    for vals in rows {
+        stmt.execute(rusqlite::params_from_iter(vals))
+            .map_err(engine)?;
+    }
+    Ok(())
+}
+
 impl<T: Queryable> SqliteStore<T> {
     pub fn open_in_memory(seed: &[T]) -> Result<Self, StorageError> {
         let schema = T::schema();
-        let n = schema.columns.len();
-        // Embedded NULs and u64 > i64::MAX are rejected at the ingest boundary, so SQLite never silently truncates a C-string.
-        let rows = seed.iter().enumerate().map(|(idx, row)| encode_row(row, idx)).collect::<Result<Vec<_>, _>>()?;
-
-        let cols: Vec<String> = schema
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let ty = match c.ty {
-                    ColType::U64 | ColType::I64 | ColType::Bool => "INTEGER",
-                    ColType::Text | ColType::Sym => "TEXT",
-                    ColType::Bytes => "BLOB",
-                    ColType::F64 => "REAL",
-                    ColType::Timestamp | ColType::Date => "INTEGER",
-                    ColType::Uuid => "BLOB",
-                };
-                let constraint = if Some(FieldId(i as u16)) == schema.key {
-                    "PRIMARY KEY"
-                } else if c.nullable {
-                    "NULL"
-                } else {
-                    "NOT NULL"
-                };
-                format!("{} {ty} {constraint}", column_name(c))
-            })
-            .collect();
-
         // The anchor keeps this database alive. A watch opens its own reader, so delivering a
         // row under backpressure never holds the ordinary query connection.
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -549,28 +712,7 @@ impl<T: Queryable> SqliteStore<T> {
         let id = NEXT_STORE.fetch_add(1, Ordering::Relaxed);
         let uri = format!("file:linqr_sqlite_{id}?mode=memory&cache=shared");
         let conn = open_connection(&uri)?;
-        conn.execute_batch(&format!(
-            "CREATE TABLE {} ({});",
-            table_name(schema),
-            cols.join(", ")
-        ))
-        .map_err(engine)?;
-
-        {
-            let names: Vec<String> = schema.columns.iter().map(column_name).collect();
-            let holes: Vec<String> = (1..=n).map(|i| format!("?{i}")).collect();
-            let mut stmt = conn
-                .prepare(&format!(
-                    "INSERT INTO {} ({}) VALUES ({})",
-                    table_name(schema),
-                    names.join(", "),
-                    holes.join(", ")
-                ))
-                .map_err(engine)?;
-            for vals in rows {
-                stmt.execute(rusqlite::params_from_iter(vals)).map_err(engine)?;
-            }
-        }
+        create_and_seed_table(&conn, &table_name(schema), seed)?;
 
         Ok(Self { conn: Mutex::new(conn), uri, _entity: PhantomData })
     }

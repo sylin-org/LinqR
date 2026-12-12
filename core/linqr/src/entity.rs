@@ -35,6 +35,8 @@ pub enum ColType {
     Date,
     /// A UUID: 16 bytes.
     Uuid,
+    /// Exact base-10 fixed-point decimal (96-bit signed mantissa, scale 0..=28).
+    Decimal,
 }
 
 /// A note attached to an entity or to one of its fields, for the adapter named in `owner`. The
@@ -81,6 +83,7 @@ impl ColumnDef {
             ColType::Timestamp => ValueKind::Timestamp,
             ColType::Date => ValueKind::Date,
             ColType::Uuid => ValueKind::Uuid,
+            ColType::Decimal => ValueKind::Decimal,
         };
         ValueType::of(kind, self.nullable)
     }

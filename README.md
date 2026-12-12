@@ -3,9 +3,9 @@
 Language-integrated set queries for Rust.
 
 LinqR is a stateless, provider-neutral semantic layer for set queries. You describe a filter, an
-ordering, a window and a projection over a plain Rust struct; LinqR turns that into a typed,
-inspectable plan and runs it over standard Rust collections. Adapters run the same plan, with
-the same meaning, on SQLite and MongoDB.
+ordering, a window, a join, a grouping, and a projection over plain Rust structs; LinqR turns that
+into a typed, inspectable plan and runs it over standard Rust collections. Topology-ring storage
+crates and adapters run the same intent, with the same meaning, on SQLite, PostgreSQL, and MongoDB.
 
 It is not an ORM. LinqR owns no entity lifecycle, tracks no changes, loads nothing lazily and
 issues no DDL. It reads sets and returns values.
@@ -26,7 +26,7 @@ nothing about storage. A crate that never touches a database uses all of it.
 
 | Crate | Use it in | Depends on |
 | --- | --- | --- |
-| `linqr` | every crate that declares or queries entities (optional `uuid`, `chrono`, `time` features) | `linqr-macros` only (default) |
+| `linqr` | every crate that declares or queries entities (optional `uuid`, `chrono`, `time`, `rust_decimal` features) | `linqr-macros` only (default) |
 | `linqr-macros` | nowhere directly; `linqr` re-exports it | `syn`, `quote`, `proc-macro2` |
 | `linqr-fixture` | the workspace's own tests | `linqr` |
 
@@ -35,9 +35,10 @@ to be run somewhere else is here, and nothing here names a particular engine.
 
 | Crate | What it is | Depends on |
 | --- | --- | --- |
-| `linqr-storage` | lowering a plan to a physical template, the adapter contract, the one error type | `linqr` |
-| `linqr-conformance` | the kit that decides whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
-| `linqr-relational` | what relational adapters share: table and column naming, `#[relational(..)]`, dialect-aware `SqlChunk` compilation, and `BindRecipe` parameter encoding | `linqr`, `linqr-storage` |
+| `linqr-storage` | lowering single- and multi-relation plans to a value-free physical template, the adapter contract, `ArtifactCache`, and `StorageError` | `linqr` |
+| `linqr-conformance` | the 34-capability + 11-mutant kit that certifies whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
+| `linqr-relational` | relational topology ring: table and column naming, `#[relational(..)]`, dialect-aware `SqlChunk` compilation (including `INNER JOIN`, `EXISTS`, `DISTINCT`, `GROUP BY`, `Decimal`), and `BindRecipe` parameter encoding | `linqr`, `linqr-storage` |
+| `linqr-document` | document topology ring: dotted paths, two-valued null guards, enum ranking, `$lookup` joins and semi-joins, `$group`, distinct `$group`, checked `Decimal` / integer folds, and shared `ArtifactCache<DocPipeline>` | `linqr`, `linqr-storage` |
 
 **Rules and governance** (`rules/`, `guard/`) sit beside storage as peer crates over `linqr` alone:
 domain vocabulary, row and batch validation with structured explanations, and contributor-driven
@@ -46,7 +47,7 @@ checks and value veiling for restricted columns.
 | Crate | What it is | Depends on |
 | --- | --- | --- |
 | `linqr-rules` | `#[rules]` domain methods, shared-arena `Policy<T>` (`merge`), `Validate<T>`, `triage`, `audit_slice` / `audit_async`, `explain`, `compliant_filter` / `violating_filter` | `linqr`, `linqr-rules-macros` |
-| `linqr-guard` | `#[guard(..)]` column classifications, `Guard<Ctx>`, `GuardDemand`, `Guarded<S, Ctx>`, `GuardContributor<Ctx>`, value veiling presenter | `linqr`, `linqr-guard-macros` |
+| `linqr-guard` | `#[guard(..)]` column classifications, `Guard<Ctx, T>` (including multi-relation `Guard::join`), `GuardDemand`, `Guarded<S, Ctx, T>` (including in-flow `AggregateSource`), `GuardContributor<Ctx>`, value veiling presenter | `linqr`, `linqr-guard-macros` |
 
 **Adapters** (`adapters/`) connect LinqR to a database, a live source, or an external validation or
 authorization stack. Each database adapter owns its storage mapping and command execution. The
@@ -54,13 +55,13 @@ stream adapter polls a caller-supplied feed.
 
 | Crate | Engine / Target | Depends on | Standing |
 | --- | --- | --- | --- |
-| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (all 27 capabilities, including checked `i64` arithmetic and `CheckedSum`); full statements, watched cursors, summaries, headless SQL and `WHERE` fragments |
-| `linqr-mongodb` | MongoDB | `linqr-storage`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2; sync and native async handles, pipelines, `$jsonSchema` / `$expr` validators |
-| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `serde_json` | certified; a second reference engine for tests, not a store to deploy |
-| `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core` | container, count, existence, cardinality, checked `sum` / `summarize`, watched, and micro-batch `paging` execution in arrival order |
-| `linqr-sqlx` | `sqlx::QueryBuilder<Sqlite>` and `sqlx::QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | compiles and binds SQLite and PostgreSQL statements and `WHERE` fragments directly from structured relational chunks (no `rusqlite`) |
-| `linqr-garde` | `garde` struct validation (Rust 1.87+) | `linqr`, `linqr-rules`, `garde` | maps `Policy<T>` structural `&ColumnDef` clause metadata onto `garde::Report` field paths |
-| `linqr-cedar` | `cedar-policy` (Rust 1.89+) | `linqr`, `cedar-policy` | emits Cedar `when` clauses and lifts partial-evaluation residuals into `Filter<T>` (booleans, signed/unsigned ints, strings, unit enums, `is_in`, and `has`-guarded `Option<T>`) |
+| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (all 34/34 capabilities + 11 mutants); `SqliteDatabase` multi-table joins and semi-joins, checked `i64` and `Decimal` UDFs, watched cursors, summaries, headless SQL and `WHERE` fragments |
+| `linqr-sqlx` | live PostgreSQL (`PgDatabase`) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | certified against live PostgreSQL 17 (all 34/34 capabilities + 11 mutants); native `NUMERIC` `Decimal`, multi-table joins, semi-joins, watched streams, pagers, and zero-`rusqlite` `QueryBuilder` chunk binding |
+| `linqr-mongodb` | MongoDB | `linqr-storage`, `linqr-document`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2 (32/34 capabilities + 11 mutants); native BSON `Decimal128`, 100% sync `MongoCollection`/`MongoDatabase` and native async `AsyncMongoCollection`/`AsyncMongoDatabase`, `$lookup` joins, `$expr` validators |
+| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `linqr-document`, `serde_json` | certified (all 34/34 capabilities + 11 mutants); `JsonDocDatabase` multi-collection reference engine sharing `linqr-document`'s `ArtifactCache<DocPipeline>`, not a store to deploy |
+| `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core` | container, count, existence, cardinality, single-pass $O(1)$ checked `i64`/`u64`/`f64`/`Decimal` `sum` and `summarize`, watched, and micro-batch `paging` execution in arrival order (zero-poll refusal of sorts, `group_by`, `distinct`, and joins) |
+| `linqr-garde` | `garde` struct validation (Rust 1.87+) | `linqr`, `linqr-rules`, `garde` | maps `Policy<T>` structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde::Report` field paths |
+| `linqr-cedar` | `cedar-policy` (Rust 1.89+) | `linqr`, `cedar-policy` | emits Cedar `when` clauses and lifts partial-evaluation residuals into `Filter<T>` (booleans, signed/unsigned ints, strings including `.contains(..)`, unit enums, `is_in`, and `has`-guarded `Option<T>`) |
 
 ```toml
 # A domain crate: entities, query specifications, in-memory execution. Core only.
@@ -150,22 +151,23 @@ puts `Clone, Copy` on its enum because its closures use a priority by value
 | `bool` | | `==` | |
 | `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64` | integer | `==` `<` | `i64` also has `+ - * /`; a `u64` above `i64::MAX` is refused by SQLite and MongoDB |
 | `f64`, `f32` | float | `==` `<` | NaN and the infinities are refused; `-0.0` equals `0.0`; no arithmetic yet |
-| `String`, `char` | text | `==` | sorts in code point order; `String` has `starts_with`, `len`, `chars().count()`, `trim` |
+| `Decimal` | exact base-10 fixed-point (96-bit, scale 0..=28) | `==` `<` | `linqr::Decimal`; checked `+ - * /`, `sum`, `min`, `max`, `avg`, and `group_by` keys |
+| `String`, `char` | text | `==` | sorts in code point order; `String` has `starts_with`, `contains`, `len`, `chars().count()`, `trim` |
 | `Vec<u8>` | byte string | `==` | sorts byte-wise, a prefix first |
 | `Timestamp` | an instant, to the microsecond, UTC | `==` `<` | `linqr::Timestamp` |
 | `Date` | a calendar day | `==` `<` | `linqr::Date` |
 | `Uuid` | 16 bytes | `==` `<` | `linqr::Uuid`; sorts as its bytes |
 | a `#[derive(Queryable)]` enum | one of its variants | `==` `<` | declaration order |
 
-Every type sorts, groups and projects, and each is a column on its own or inside `Option`.
-`Timestamp`, `Date` and `Uuid` are small value types defined by `linqr`, because the standard
-library has no portable form for them; by default `linqr` depends on no date or UUID crate.
-Enabling the optional `uuid`, `chrono`, or `time` Cargo features on `linqr` implements the
-column protocol directly for `uuid::Uuid`, `chrono::DateTime<Utc>`, `chrono::NaiveDate`,
-`time::OffsetDateTime`, and `time::Date` (refusing sub-microsecond instants through fallible
-encoding rather than truncating). User-defined newtypes that implement `ColumnType` and `Field`
-work in `#[derive(Queryable)]` without macro changes. `usize`, `isize`, `i128` and `u128` are
-not column types.
+Every type sorts, groups, deduplicates via `.distinct()`, and projects, and each is a column on its
+own or inside `Option`. `Decimal`, `Timestamp`, `Date` and `Uuid` are small value types defined by
+`linqr`, because the standard library has no portable form for them; by default `linqr` depends on
+no decimal, date or UUID crate. Enabling the optional `rust_decimal`, `uuid`, `chrono`, or `time`
+Cargo features on `linqr` implements the column protocol directly for `rust_decimal::Decimal`,
+`uuid::Uuid`, `chrono::DateTime<Utc>`, `chrono::NaiveDate`, `time::OffsetDateTime`, and `time::Date`
+(refusing sub-microsecond instants through fallible encoding rather than truncating). User-defined
+newtypes that implement `ColumnType` and `Field` work in `#[derive(Queryable)]` without macro
+changes. `usize`, `isize`, `i128` and `u128` are not column types.
 
 ## Starting with a vector
 
@@ -238,7 +240,8 @@ assert_eq!((progress.seen, progress.yielded), (Some(3), 2));
 | --- | --- | --- |
 | Vec | `.run()?` | Exact input length. A projection, sort or window can also preserve a known output count. |
 | `linqr_mongodb::AsyncMongoCollection<T>` | `.await?` | An ordinary cursor exposes results with an unknown total. `.with_exact_output_total()` requests the exact post-query count in the same aggregation. `.with_batch_size(size)` records the requested fetch size. |
-| `linqr_sqlite::AsyncSqliteDb<T>` | `.await?` | An ordinary watch reports an unknown total. `.with_exact_output_total()` obtains the total from the same SQL statement. SQLite steps through the cursor on a Tokio blocking worker. |
+| `linqr_sqlite::AsyncSqliteDb<T>` / `SqliteTable<T>` | `.await?` | An ordinary watch reports an unknown total. `.with_exact_output_total()` obtains the total from the same SQL statement. SQLite steps through the cursor on a Tokio blocking worker. |
+| `linqr_sqlx::AsyncPgTable<T>` | `.await?` | Streams rows from a live `sqlx::PgPool` cursor. `.with_exact_output_total()` attaches `COUNT(*) OVER ()` in the same SQL statement. |
 | `linqr_stream::Feed::new(stream)` | `.await?` | An open stream counts arrivals and yielded rows. Its total stays unknown, including after a `take`. |
 
 An exact **output** total measures rows delivered. Otherwise an exact **input** total measures
@@ -503,8 +506,10 @@ containers work as destinations too: `HashMap<K, Vec<&T>>`, `BTreeMap<K, Vec<&T>
 
 ### MongoDB
 
-The same calls on a MongoDB collection. This block is compiled by the test run but not executed;
-`adapters/linqr-mongodb/tests/live.rs` runs the provider against a server.
+The same calls on a MongoDB collection. `MongoCollection` and `MongoDatabase` execute 100%
+synchronously (`?`), while `AsyncMongoCollection` and `AsyncMongoDatabase` execute every terminal
+asynchronously (`.await?`). This block is compiled by the test run; `adapters/linqr-mongodb/tests/live.rs`
+runs the provider against a server.
 
 ```rust,no_run
 use linqr::prelude::*;
@@ -513,82 +518,85 @@ use linqr_mongodb::MongoCollection;
 #[derive(Queryable)]
 struct Ticket { id: u64, tenant_id: u64, title: String, open: bool, points: i64, assignee: Option<String> }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = MongoCollection::<Ticket>::connect("mongodb://127.0.0.1:27017", "app", "tickets")?;
 
     // The scope becomes the pipeline's first `$match`; the caller's stages follow in order.
     let tenant = tickets.scoped(|t| t.tenant_id == 42);
     let urgent: Vec<Ticket> = tenant
-        .query(|t| t.open && t.assignee != Some("bot") && t.title.starts_with("fix"))
+        .query(|t| t.open && t.assignee != Some("bot") && t.title.contains("fix"))
         .order_by(|t| ((t.points, SortDir::Desc), t.id))
         .take(10)
-        .await?;
+        .to_vec()?;
     let points = tenant.query(|t| t.open).sum(|t| t.points)?;
-    let open = tenant.query(|t| t.open).count().await?;
+    let open = tenant.query(|t| t.open).count()?;
     println!("{} of {open} open tickets are urgent, with {points} points across all open tickets", urgent.len());
     Ok(())
 }
 ```
 
-The synchronous `.sum(..)?` sends one aggregation command. The server applies the tenant scope,
-filters and windows and returns a scalar. Empty input and all-null inputs total zero. Signed
-integer sums check each running total in query order. Unsigned inputs can only increase the
-total, so one decimal accumulator and a final range check suffice. Floating-point sums and
-selectors with checked arithmetic use an ordered server-side fold to preserve rounding and
-the first arithmetic error. That fold buffers its input columns and is subject to MongoDB's
-aggregation memory limits.
+Each terminal sends one aggregation command compiled through `linqr-document`. The server applies
+the tenant scope, filters and windows and returns the rows or scalar. Empty input and all-null
+inputs total zero. Signed integer sums check each running total in query order. Unsigned inputs can
+only increase the total, so one decimal accumulator and a final range check suffice. `Decimal`
+values bind as native BSON `Decimal128` with 96-bit scale-28 range checks. Floating-point sums and
+selectors with checked arithmetic use an ordered server-side fold to preserve rounding and the first
+arithmetic error.
 
-### Joined sums on Vec and MongoDB
+### Projected joins, relationship filters, and `distinct` across topologies
 
-The same query works on a pair of vectors or MongoDB collections. Each relationship
-compares one non-null field on each input. Chaining adds a binding to the end of the
-closure's parameter list, up to four visible rows.
+Inner equijoins (`.join(rhs.on(..))`), semi-joins (`.with(..)` / `.without(..)`), and `.distinct()`
+share one query language across Rust collections, `SqliteDatabase`, `PgDatabase` (PostgreSQL),
+`JsonDocDatabase`, and `MongoDatabase` / `AsyncMongoDatabase`. After `.join(..)`, calling
+`.select(|a, b| ..)` projects a stream of rows that composes directly into `.query`, `.order_by`,
+`.distinct`, `.group_by`, `.summarize`, `.watch`, and `.paging`; on borrowed slices, `.pairs()` also
+yields zero-copy `Vec<(&A, &B)>` references.
 
 ```rust
 # use linqr::prelude::*;
-# #[derive(Queryable, PartialEq)]
+# use linqr::Decimal;
+# use std::str::FromStr;
+# #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
 # enum Status { Paid, Pending }
 # #[derive(Queryable)]
-# struct Order { id: i64, status: Status }
+# struct Order { id: i64, region: String, status: Status }
 # #[derive(Queryable)]
-# struct OrderItem { order_id: i64, item_value: i64, item_count: i64 }
-# let orders = vec![Order { id: 1, status: Status::Paid }, Order { id: 2, status: Status::Pending }];
-# let items = vec![
-#     OrderItem { order_id: 1, item_value: 10, item_count: 2 },
-#     OrderItem { order_id: 1, item_value: 5, item_count: 3 },
-#     OrderItem { order_id: 2, item_value: 100, item_count: 1 },
+# struct OrderItem { order_id: i64, qty: Decimal, unit_price: Decimal }
+# let dec = |s: &str| Decimal::from_str(s).unwrap();
+# let orders = vec![
+#     Order { id: 1, region: "NA".into(), status: Status::Paid },
+#     Order { id: 2, region: "NA".into(), status: Status::Pending },
+#     Order { id: 3, region: "EU".into(), status: Status::Paid },
 # ];
-let paid_total = orders
+# let items = vec![
+#     OrderItem { order_id: 1, qty: dec("2"), unit_price: dec("10.50") },
+#     OrderItem { order_id: 1, qty: dec("3"), unit_price: dec("5.00") },
+#     OrderItem { order_id: 2, qty: dec("1"), unit_price: dec("100.00") },
+# ];
+let regions: Vec<String> = orders
+    .with((&items).on(|o, i| o.id == i.order_id))
+    .select(|o| o.region)
+    .distinct()
+    .order_by(|r| *r)
+    .to_vec();
+assert_eq!(regions, ["NA"]);
+
+let by_region: Vec<(String, u64, Decimal)> = orders
     .query(|o| o.status == Status::Paid)
-    .join(items.on(|o, i| o.id == i.order_id))
-    .sum(|_, i| i.item_value * i.item_count)?;
-assert_eq!(paid_total, 35);
+    .join((&items).on(|o, i| o.id == i.order_id))
+    .select(|o, i| (o.region, i.qty * i.unit_price))
+    .group_by(|r| r.0)
+    .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+    .order_by(|r| r.0)
+    .try_to_vec()?;
+assert_eq!(by_region, [("NA".into(), 2, dec("36.00"))]);
 # Ok::<(), linqr::EvalError>(())
 ```
 
-For MongoDB, obtain both input handles from one database binding.
-
-```rust,ignore
-use linqr_mongodb::MongoDatabase;
-
-let db = MongoDatabase::connect(uri, "shop")?;
-let orders = db.collection::<Order>("orders");
-let items = db.collection::<OrderItem>("items");
-```
-
-Each match contributes to the sum, including duplicate items. A filtered or windowed
-right-hand query can be used through `.on`. On MongoDB, each collection's sealed scope
-applies before its user stages and before matching. The adapter sends one aggregation
-with `$lookup` and the checked sum. It accepts integer, text and symbolic Boolean
-equality keys, with source order defined by ascending `_id`. Vec joins preserve left
-encounter order, then right encounter order. MongoDB reports an unsupported operation
-for explicit sorts or arithmetic in filters within a joined pipeline.
-
-Join predicates use captureless ordinary closures. A joined query supports further joins,
-`.query`, and a checked `.sum` over a numeric expression. Its filter and sum closures can
-capture values. Ordinary closure capture allows up to 256 combined native Boolean and
-enum states. Use `#[linqr(val)]` to keep unused fields out of that count.
+To run the same multi-relation query on SQLite, PostgreSQL, or MongoDB, obtain the input handles
+from one database binding (`SqliteDatabase`, `PgDatabase`, `MongoDatabase`, or
+`AsyncMongoDatabase`). Each side's mandatory `.scoped(..)` filter and pre-join stages apply before
+matching, and cross-database handle combinations are refused before touching the engine.
 
 ### What the tour shows
 
@@ -642,11 +650,11 @@ enum states. Use `#[linqr(val)]` to keep unused fields out of that count.
 | --- | --- | --- |
 | How it is captured | run once per branch combination of the entity's `bool`/enum fields, plus replays for data-dependent branches; sort keys and projections that turn out not to branch skip the decision diagram | rewritten at compile time, run once |
 | Control flow | any pure Rust | `&&` `||` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals, `let`, calls to helper functions |
-| Multiplying two `i64` columns | `\|r\| r.unit_price * r.quantity` | `q!(\|r\| r.unit_price * r.quantity)` |
+| Multiplying two `i64` or `Decimal` columns | `\|r\| r.unit_price * r.quantity` | `q!(\|r\| r.unit_price * r.quantity)` |
 | Literal in one branch of a computed value | needs `.into()` in direct closures (both branches must have one Rust type); works as written inside `#[rules]` methods | as written |
 | Closure body side effects | observed many times; a value that changes between runs panics | observed once; captured expressions are evaluated eagerly |
 | Enum values | `match` and `matches!` as written; `==` needs `PartialEq` on the enum; `.asc()` and `.desc()` borrow the enum, using it by value needs `Copy` | as written, no trait needed |
-| Joined bindings | Flat closures for `.join`, `.query` and `.sum` | Single-source closures, including filters on either input |
+| Joined bindings | Flat closures for `.join`, `.query`, `.select`, and `.sum` | Single-source closures, including pre-join input stages and post-join stages after `.select(\|a, b\| ..)` |
 | Entity size limit | plain capture supports at most 64 combinations of native `bool` and enum fields. `#[linqr::queries]` lowers supported predicates in one pass | no concolic state budget |
 | Membership | `p.price.is_in(&values)` on a symbolic column | same, including native Boolean and enum columns |
 | String lengths | `p.name.len()` in UTF-8 bytes, `p.name.chars().count()` in Unicode scalar values | same |
@@ -657,11 +665,11 @@ Inside a `#[linqr::queries]` function, a source with an explicit type such as
 the current `limit`. An opaque source or expression keeps the ordinary closure behavior.
 `q!` also recognizes these shapes when the source type is inferred.
 
-A predicate can compare fields on the same row. For example, two `i64` fields support
+A predicate can compare fields on the same row. For example, two `i64` or `Decimal` fields support
 `lines.query(|l| l.shipped >= l.ordered)`. A selector such as
-`.sum(|l| l.unit_price * l.quantity)` checks both the integer product and the
+`.sum(|l| l.unit_price * l.quantity)` checks both the product and the
 running total. A joined selector can also combine fields from separate bindings.
-[Joined sums](#joined-sums-on-vec-and-mongodb)
+[Projected joins](#projected-joins-relationship-filters-and-distinct-across-topologies)
 
 ## Domain rules and guarded plans
 
@@ -693,11 +701,13 @@ cargo test --workspace                                            # everything, 
 PROPTEST_CASES=20000 cargo test -p linqr-integration --test algebra proptest
 cargo bench -p linqr-integration                                  # capture and end-to-end timings
 cargo test -p linqr-mongodb --test live -- --include-ignored      # fails without a MongoDB server
+cargo test -p linqr-sqlx --test live_pg -- --include-ignored      # fails without a PostgreSQL server
 ```
 
-The MongoDB tests that need a server look for one at `LINQR_TEST_MONGODB_URI`, then at
-`127.0.0.1:27017`. Without one they print `SKIPPED` and pass; the last command above fails
-instead. The live conformance matrix uses a standalone `mongod` 9.0.2.
+The live MongoDB tests look for a server at `LINQR_TEST_MONGODB_URI`, then at `127.0.0.1:27017`
+(certified against standalone `mongod` 9.0.2). The live PostgreSQL tests look for a server at
+`LINQR_TEST_POSTGRES_URI`, then at `127.0.0.1:5432` (certified against `postgres:17-alpine`).
+Without a server they print `SKIPPED` and pass; the last two commands above fail instead.
 
 | Coverage | Tests |
 | --- | --- |
@@ -720,43 +730,51 @@ native Rust nested loop with the same filtering, windows, multiplicity and check
 and checks that the suite catches their changes to verified capabilities. A refusal is an honest outcome whatever its reason;
 the kit looks only at whether an adapter refused, failed or answered, never at why.
 
-| Capability | Mandatory | `linqr-sqlite` | `linqr-jsondoc` | `linqr-mongodb` (live) |
-| --- | --- | --- | --- | --- |
-| `BasicFilter` | yes | verified | verified | verified |
-| `NullableTwoValuedEq` | yes | verified | verified | verified |
-| `InSet` |  | verified | verified | verified |
-| `TotalOrderSort` | yes | verified | verified | verified |
-| `WindowTakeOffset` | yes | verified | verified | verified |
-| `WindowedCount` | yes | verified | verified | verified |
-| `WindowedExists` | yes | verified | verified | verified |
-| `BoundedCount` |  | verified | verified | verified |
-| `CheckedSum` |  | verified | verified | verified |
-| `CountAndCheckedSum` |  | verified | verified | verified |
-| `WholeQueryExtremesAndAvg` |  | verified | verified | verified |
-| `GroupByAggregate` |  | verified | verified | verified |
-| `MultiBlockStageBarrier` |  | verified | verified | verified |
-| `Utf8ByteLen` |  | verified | verified | verified |
-| `UnicodeCharCount` |  | verified | verified | verified |
-| `NulInText` |  | verified by rejecting the value | verified by executing it | verified by executing it |
-| `EnumDeclarationOrderSort` |  | verified | verified | verified |
-| `EnumOrderedComparison` |  | verified | verified | verified |
-| `NestedValuePath` |  | verified | verified | verified |
-| `IntegerWidths` |  | verified | verified | verified |
-| `CharColumn` |  | verified | verified | verified |
-| `BytesEquality` |  | verified | verified | verified |
-| `BytesOrder` |  | verified | verified | refused: the server orders binary data by length first |
-| `FloatOrder` |  | verified | verified | verified |
-| `NonFiniteFloatGuard` |  | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value |
-| `TimestampOrder` |  | verified | verified | verified |
-| `SubMillisecondTimestamps` |  | verified | verified | refused: a BSON date holds milliseconds |
-| `DateOrder` |  | verified | verified | verified |
-| `UuidColumn` |  | verified | verified | verified |
+| Capability | Mandatory | `linqr-sqlite` | `linqr-sqlx` (live PostgreSQL) | `linqr-jsondoc` | `linqr-mongodb` (live) |
+| --- | --- | --- | --- | --- | --- |
+| `BasicFilter` | yes | verified | verified | verified | verified |
+| `NullableTwoValuedEq` | yes | verified | verified | verified | verified |
+| `InSet` |  | verified | verified | verified | verified |
+| `TotalOrderSort` | yes | verified | verified | verified | verified |
+| `WindowTakeOffset` | yes | verified | verified | verified | verified |
+| `WindowedCount` | yes | verified | verified | verified | verified |
+| `WindowedExists` | yes | verified | verified | verified | verified |
+| `BoundedCount` |  | verified | verified | verified | verified |
+| `CheckedSum` |  | verified | verified | verified | verified |
+| `CountAndCheckedSum` |  | verified | verified | verified | verified |
+| `WholeQueryExtremesAndAvg` |  | verified | verified | verified | verified |
+| `GroupByAggregate` |  | verified | verified | verified | verified |
+| `MultiBlockStageBarrier` |  | verified | verified | verified | verified |
+| `StringContains` |  | verified | verified | verified | verified |
+| `DistinctStage` |  | verified | verified | verified | verified |
+| `DecimalColumnAndArith` |  | verified | verified | verified | verified |
+| `SemiJoinWithWithout` |  | verified | verified | verified | verified |
+| `InnerJoinProjectAndGroup` |  | verified | verified | verified | verified |
+| `Utf8ByteLen` |  | verified | verified | verified | verified |
+| `UnicodeCharCount` |  | verified | verified | verified | verified |
+| `NulInText` |  | verified by rejecting the value | verified by rejecting the value | verified by executing it | verified by executing it |
+| `EnumDeclarationOrderSort` |  | verified | verified | verified | verified |
+| `EnumOrderedComparison` |  | verified | verified | verified | verified |
+| `NestedValuePath` |  | verified | verified | verified | verified |
+| `IntegerWidths` |  | verified | verified | verified | verified |
+| `CharColumn` |  | verified | verified | verified | verified |
+| `BytesEquality` |  | verified | verified | verified | verified |
+| `BytesOrder` |  | verified | verified | verified | refused: the server orders binary data by length first |
+| `FloatOrder` |  | verified | verified | verified | verified |
+| `NonFiniteFloatGuard` |  | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value |
+| `TimestampOrder` |  | verified | verified | verified | verified |
+| `SubMillisecondTimestamps` |  | verified | verified | verified | refused: a BSON date holds milliseconds |
+| `DateOrder` |  | verified | verified | verified | verified |
+| `UuidColumn` |  | verified | verified | verified | verified |
 
-How each adapter stores them: SQLite uses `INTEGER`, `REAL`, `TEXT` and `BLOB` (a timestamp is
-microseconds, a date is days, a UUID is 16 bytes). The document engine uses numbers and strings,
-with a byte string as `{"$bytes": "<hex>"}` and a UUID as its canonical text. MongoDB uses its
-native double, date and binary types; a `Date` is stored as that day's midnight, and `min`/`max`
-on `Vec<u8>` byte strings is refused for the same length-first binary ordering reason as `BytesOrder`.
+How each adapter stores them: SQLite uses `INTEGER`, `REAL`, `TEXT` (including canonical normalized
+text for `Decimal` paired with checked decimal UDFs), and `BLOB` (a timestamp is microseconds, a
+date is days, a UUID is 16 bytes). PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT`,
+`DOUBLE PRECISION`, `NUMERIC` (for `Decimal`), `TEXT COLLATE "C"`, and `BYTEA`. The JSON document
+engine uses numbers and strings, with a byte string as `{"$bytes": "<hex>"}`, a decimal as
+`{"$decimal": "<normalized>"}`, and a UUID as its canonical text. MongoDB uses its native double,
+`Decimal128`, date and binary types; a `Date` is stored as that day's midnight, and `min`/`max` on
+`Vec<u8>` byte strings is refused for the same length-first binary ordering reason as `BytesOrder`.
 
 ### Measured cost of capture
 
@@ -864,30 +882,37 @@ chain.
 
 ## Limits
 
-- Unsupported column types include `std::time::Duration`, decimals, and list fields (`Vec<T>`
-  other than `Vec<u8>`). External `uuid`, `chrono`, and `time` types are available behind
+- Unsupported column types include `std::time::Duration` and list fields (`Vec<T>` other than
+  `Vec<u8>`). External `rust_decimal`, `uuid`, `chrono`, and `time` types are available behind
   off-by-default Cargo features on `linqr`.
-- The conformance kit and `core/linqr/tests/types.rs` cover floats, instants, dates and UUIDs.
-- No arithmetic on floats or on integers other than `i64`; no `<` on `String`, `char` or bytes.
+- The conformance kit and `core/linqr/tests/types.rs` cover decimals, floats, instants, dates and UUIDs.
+- No arithmetic on floats or on integers other than `i64` (`i64` and `Decimal` both have checked
+  `+`, `-`, `*`, `/`); no `<` on `String`, `char` or bytes.
 - Whole-query `sum`, `min`, `max`, `avg`, and multi-measure `summarize` execute across collections,
-  `linqr-stream` feeds, SQLite, the JSON document engine, and MongoDB through `AggregateSource`.
-  Portable `group_by(..).select(..)` shapes (`g.key`, `g.count()`, `g.sum`, `g.min`, `g.max`,
-  `g.avg` into tuples or `#[derive(Projection)]` structs) lower into the plan and push down
-  server-side on SQLite, `linqr-sqlx` (SQLite and PostgreSQL), the JSON document engine, and
-  MongoDB, supporting post-group filters, sorts, windows, watching, and paging. Member-retaining
-  shapes (`g.rows()`, `Groups<K, _>`) remain compile-time restricted to in-memory collections, and
-  `Feed` refuses `group_by` upfront with `FeedError::UnsupportedGroup` without polling upstream.
-- Providers: standard collections, live `Stream` feeds, SQLite (in-memory databases in the tests),
-  an in-process JSON document engine, and MongoDB (one standalone `mongod` 9.0.2 in the tests).
-- `AsyncMongoCollection` executes async commands natively on Tokio, and `AsyncSqliteDb` offloads
-  blocking SQLite work onto `spawn_blocking` when a Tokio runtime is active; synchronous
-  `MongoCollection` blocks the calling thread per round trip. Managed SQLite stores check `i64`
-  arithmetic across filters, sorts, projections, and aggregates; MongoDB checks integer overflow in
-  sum and group-sum pipelines while ordinary MongoDB filter and projection pipelines use server arithmetic.
-- Each provider supports single-source rows, count, existence, bounded cardinality, unified
-  aggregates (`sum`, `min`, `max`, `avg`, `summarize`), watching, and paging, and database/document
-  providers execute portable `group_by` pipelines server-side. MongoDB also supports checked sums
-  and presence/absence filters over inner joins.
+  `linqr-stream` feeds, SQLite, PostgreSQL (`linqr-sqlx`), the JSON document engine, and MongoDB
+  through `AggregateSource`. Portable `group_by(..).select(..)` shapes, `.distinct()`,
+  `.with(..)` / `.without(..)` semi-joins, and projected `.join(..).select(..)` pipelines push down
+  server-side across SQLite (`SqliteDatabase`), PostgreSQL (`PgDatabase`), the JSON document engine
+  (`JsonDocDatabase`), and MongoDB (`MongoDatabase` / `AsyncMongoDatabase`), supporting post-join
+  and post-group filters, sorts, windows, watching, and paging. Member-retaining shapes (`g.rows()`,
+  `Groups<K, _>`) and borrowed `.pairs()` remain compile-time restricted to in-memory collections,
+  and `Feed` refuses `group_by`, `distinct`, and joins upfront (`FeedError::UnsupportedGroup`,
+  `UnsupportedDistinct`, `UnsupportedJoin`) without polling upstream.
+- Providers: standard collections, live `Stream` feeds, SQLite (`linqr-sqlite`), PostgreSQL
+  (`linqr-sqlx`, certified against `postgres:17-alpine`), an in-process JSON document engine
+  (`linqr-jsondoc`), and MongoDB (`linqr-mongodb`, certified against standalone `mongod` 9.0.2).
+- `AsyncMongoCollection` / `AsyncMongoDatabase` and `PgDatabase` execute async commands natively on
+  Tokio, and `AsyncSqliteDb` / `SqliteDatabase` offload blocking SQLite work onto `spawn_blocking`
+  when a Tokio runtime is active; synchronous `MongoCollection` / `MongoDatabase` execute 100%
+  synchronously (`?`) and block the calling thread per round trip. Managed SQLite stores check
+  `i64` and `Decimal` arithmetic across filters, sorts, projections, and aggregates; PostgreSQL
+  checks `Decimal` (`NUMERIC`) and sum accumulators; MongoDB checks `Decimal128` arithmetic and
+  integer/decimal sum pipelines while ordinary MongoDB integer filter and projection pipelines use
+  server arithmetic.
+- Each database and document provider supports single-source and multi-relation rows, count,
+  existence, bounded cardinality, `.distinct()`, `.with` / `.without` semi-joins, projected
+  `.join(..).select(..)`, unified aggregates (`sum`, `min`, `max`, `avg`, `summarize`), portable
+  `group_by`, watching, and paging.
 - One level of nested value struct; no `Option<Nested>`, nested collections or nested keys.
 - Enums are stored as their variant name; ordering them in SQL uses a `CASE` rank expression.
 - Document field names are the Rust field names; there is no rename option. The document and

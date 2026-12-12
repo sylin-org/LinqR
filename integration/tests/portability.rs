@@ -445,9 +445,14 @@ fn nested_struct_is_flat_in_sqlite_and_nested_in_documents() {
 
     // The document artifact addresses the same fields by dotted path and holds no value.
     let pipeline = JsonDocCompiler::compile(&tpl).unwrap().to_json();
-    let text = pipeline.to_string();
-    assert!(text.contains("\"$meta.updated_at\"") && text.contains("\"$meta.owner\""), "{text}");
-    assert!(text.contains("{\"$param\":0}") && !text.contains("150"), "{text}");
+    assert_eq!(
+        pipeline[0],
+        serde_json::json!({ "$match": { "$and": [
+            { "meta.updated_at": { "$gte": { "$param": 0 } } },
+            { "meta.owner": null },
+        ] } }),
+    );
+    assert!(!pipeline.to_string().contains("150"), "{pipeline}");
     assert_eq!(params, vec![Scalar::I64(150)]);
 
     // Nullable nested field, null-safe on both sides; a missing field reads as null.
@@ -478,12 +483,13 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
     assert_eq!(
         a1.to_json(),
         serde_json::json!([
-            { "$match": { "$expr": { "$and": [
-                { "$gte": ["$score", { "$param": 0 }] },
-                { "$eq": ["$meta.severity", { "$param": 1 }] },
-            ] } } },
-            { "$sort": [{ "by": "$id", "dir": 1 }] },
+            { "$match": { "$and": [
+                { "score": { "$gte": { "$param": 0 } } },
+                { "meta.severity": { "$eq": { "$param": 1 } } },
+            ] } },
+            { "$sort": { "id": 1, "_id": 1 } },
             { "$skip": 1 },
+            { "$project": { "_id": 0 } },
         ])
     );
     assert_eq!(

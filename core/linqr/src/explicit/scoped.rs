@@ -109,6 +109,7 @@ pub enum ScopedNode<'a> {
     IsNull(&'a [&'a str]),
     IsNotNull(&'a [&'a str]),
     StartsWith(&'a [&'a str], Option<Scalar>),
+    Contains(&'a [&'a str], Option<Scalar>),
     Not(Box<Self>),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -228,6 +229,14 @@ impl ScopedNode<'_> {
                 let f = arena.intern(ExprNode::Field(id));
                 let pid = arena.alloc_param_id(Scalar::Str(prefix.clone()));
                 Some(arena.intern(ExprNode::StartsWith(f, pid)))
+            }
+            Self::Contains(path, rhs) => {
+                let id = P::direct_field(path)?;
+                if schema.col(id).ty != ColType::Text { return None; }
+                let Some(Scalar::Str(needle)) = rhs else { return None };
+                let f = arena.intern(ExprNode::Field(id));
+                let pid = arena.alloc_param_id(Scalar::Str(needle.clone()));
+                Some(arena.intern(ExprNode::Contains(f, pid)))
             }
             Self::Not(inner) => {
                 let x = inner.lower_node::<P>(schema, arena)?;

@@ -1,7 +1,7 @@
 use linqr::prelude::*;
 use linqr_mongodb::{
-    live::{database, Scratch},
-    MongoCompiler,
+    live::{database, discover_uri, Scratch},
+    AsyncMongoCollection, MongoCompiler,
 };
 use linqr_storage::{lower_bounded_count, PlanCompiler, StorageError};
 
@@ -82,26 +82,38 @@ async fn live_bounded_count_applies_to_the_final_scoped_selection() -> Result<()
     let tenant = scratch.0.scoped(|r| r.tenant == 1u64);
     let plan = selected();
 
-    assert!(tenant.query(|r| r.active).take(1).is_unique().await?);
+    assert!(tenant.query(|r| r.active).take(1).is_unique()?);
     assert!(
         !tenant
             .order_by(|r| r.id)
             .take(1)
             .query(|r| r.active)
-            .is_unique()
-            .await?
+            .is_unique()?
     );
     assert!(
         tenant
             .order_by(|r| r.id)
             .take(2)
             .query(|r| r.active)
-            .is_unique()
-            .await?
+            .is_unique()?
     );
-    assert!(tenant.apply(&plan).at_least(2).await?);
-    assert!(!tenant.apply(&plan).select(|r| r.active).is_unique().await?);
-    assert!(tenant.apply(&plan).at_least(0).await?);
-    assert!(!tenant.apply(&plan).at_least(usize::MAX).await?);
+    assert!(tenant.apply(&plan).at_least(2)?);
+    assert!(!tenant.apply(&plan).select(|r| r.active).is_unique()?);
+    assert!(tenant.apply(&plan).at_least(0)?);
+    assert!(!tenant.apply(&plan).at_least(usize::MAX)?);
+
+    let uri = discover_uri().unwrap();
+    let client = mongodb::Client::with_uri_str(&uri)
+        .await
+        .map_err(StorageError::engine)?;
+    let async_coll = AsyncMongoCollection::<Reading>::new(
+        client
+            .database(db.name())
+            .collection(scratch.0.collection().name()),
+    );
+    let async_tenant = async_coll.scoped(|r| r.tenant == 1u64);
+    assert!(async_tenant.query(|r| r.active).take(1).is_unique().await?);
+    assert!(async_tenant.apply(&plan).at_least(2).await?);
+    assert!(!async_tenant.apply(&plan).select(|r| r.active).is_unique().await?);
     Ok(())
 }

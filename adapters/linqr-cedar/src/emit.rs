@@ -1,5 +1,5 @@
 use crate::{supports_kind, supports_kind_cmp};
-use cedar_policy::pst::{BinaryOp, Clause, Expr, Literal, NonEmpty, UnaryOp, Var};
+use cedar_policy::pst::{BinaryOp, Clause, Expr, Literal, NonEmpty, PatternElem, UnaryOp, Var};
 use linqr::entity::Schema;
 use linqr::ir::{
     CmpOp, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, PlanArena, Scalar, ValueKind,
@@ -47,8 +47,9 @@ impl std::error::Error for CedarEmitRefusal {}
 ///
 /// The resource must provide attributes matching the entity schema's field paths (omitting
 /// `Option<T>` attributes when `None`). Boolean logic, same-type equality (including unit enums
-/// and `Option<T>`), signed and in-range unsigned integer comparisons, and `.is_in(..)` set
-/// membership are translated.
+/// and `Option<T>`), signed and in-range unsigned integer comparisons, string `.contains(..)`
+/// (`like "*...*"`), and `.is_in(..)` set membership are translated. Types Cedar cannot represent
+/// losslessly (such as `Decimal`, `f64`, `Bytes`, `Timestamp`, `Date`, `Uuid`) are refused.
 pub fn emit_when<T: Queryable>(plan: &LogicalPlan<T>) -> Result<Clause, CedarEmitRefusal> {
     if !plan.is_filter_only() {
         return Err(CedarEmitRefusal::FilterPlanRequired);
@@ -280,6 +281,34 @@ impl Emit<'_> {
                     out = binary(BinaryOp::And, g, out);
                 }
                 out
+            }
+            ExprNode::Contains(target, pid) => {
+                self.check_endpoint_attr(*target)?;
+                let target_ty = self.arena.ty(*target);
+                if target_ty.kind != ValueKind::Str {
+                    return Err(CedarEmitRefusal::UnsupportedExpression);
+                }
+                let Scalar::Str(needle) = &self.arena.params[pid.0 as usize] else {
+                    return Err(CedarEmitRefusal::UnsupportedExpression);
+                };
+                let g_target = self.nullable_guard(*target)?;
+                let pattern = if needle.is_empty() {
+                    vec![PatternElem::Wildcard]
+                } else {
+                    let mut elems = Vec::with_capacity(needle.chars().count() + 2);
+                    elems.push(PatternElem::Wildcard);
+                    elems.extend(needle.chars().map(PatternElem::Char));
+                    elems.push(PatternElem::Wildcard);
+                    elems
+                };
+                let like = Expr::Like {
+                    expr: Arc::new(self.expr(*target)?),
+                    pattern,
+                };
+                match g_target {
+                    Some(has) => binary(BinaryOp::And, has, like),
+                    None => like,
+                }
             }
             ExprNode::InSet(fid, pid) => {
                 let col = self.schema.col(*fid);

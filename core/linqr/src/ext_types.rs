@@ -2,7 +2,12 @@
 //!
 //! All features are off by default so `linqr` carries no external dependencies unless opted in.
 
-#[cfg(any(feature = "uuid", feature = "chrono", feature = "time"))]
+#[cfg(any(
+    feature = "uuid",
+    feature = "chrono",
+    feature = "time",
+    feature = "rust_decimal"
+))]
 macro_rules! external_value_type {
     ($($t:ty),+ $(,)?) => {$(
         impl crate::entity::Field for $t {
@@ -215,10 +220,25 @@ macro_rules! external_value_type {
         }
         #[diagnostic::do_not_recommend]
         impl crate::explicit::OrdSem for $t {}
+        impl crate::collections::VecElement for $t {
+            type Row = Self;
+            type Borrowed<'a> = &'a Self;
+            fn row(&self) -> &Self {
+                self
+            }
+            fn as_rows(items: &[Self]) -> Option<crate::collections::prepared::Rows<'_, Self>> {
+                Some(crate::collections::prepared::Rows::Values(items))
+            }
+        }
     )+};
 }
 
-#[cfg(any(feature = "uuid", feature = "chrono", feature = "time"))]
+#[cfg(any(
+    feature = "uuid",
+    feature = "chrono",
+    feature = "time",
+    feature = "rust_decimal"
+))]
 fn ext_decide(column: crate::ir::ExprId, op: crate::ir::CmpOp, value: crate::ir::Scalar) -> bool {
     let rhs = crate::capture::driver_bind_param(value);
     crate::capture::driver_decide(crate::capture::driver_intern(crate::ir::ExprNode::Cmp(
@@ -445,4 +465,138 @@ mod time_support {
     }
 
     external_value_type!(Date, OffsetDateTime);
+}
+
+#[cfg(feature = "rust_decimal")]
+mod rust_decimal_support {
+    use crate::capture::{driver_bind_param, driver_intern, Val};
+    use crate::entity::{ColType, ColumnType, DecodeError};
+    use crate::explicit::NumSem;
+    use crate::group::{SumTotal, Summable};
+    use crate::ir::{ArithOp, ExprNode, Scalar, ValueKind};
+    use crate::value::Decimal as LinqrDecimal;
+    use rust_decimal::Decimal as ExtDecimal;
+    use std::ops::{Add, Mul, Sub};
+
+    impl From<ExtDecimal> for LinqrDecimal {
+        fn from(d: ExtDecimal) -> Self {
+            LinqrDecimal::try_new(d.mantissa(), d.scale() as u8)
+                .expect("rust_decimal::Decimal fits in linqr::Decimal")
+        }
+    }
+
+    impl From<LinqrDecimal> for ExtDecimal {
+        fn from(d: LinqrDecimal) -> Self {
+            ExtDecimal::from_i128_with_scale(d.mantissa(), u32::from(d.scale()))
+        }
+    }
+
+    #[diagnostic::do_not_recommend]
+    impl ColumnType for ExtDecimal {
+        const COL: ColType = ColType::Decimal;
+        fn to_scalar(&self) -> Scalar {
+            Scalar::Decimal(LinqrDecimal::from(*self))
+        }
+        fn dup(&self) -> Self {
+            *self
+        }
+        fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
+            LinqrDecimal::try_from_scalar(s).map(ExtDecimal::from)
+        }
+        fn from_scalar(s: Scalar) -> Self {
+            Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
+        }
+    }
+
+    external_value_type!(ExtDecimal);
+
+    impl NumSem for ExtDecimal {}
+
+    impl Summable for ExtDecimal {
+        type Total = ExtDecimal;
+    }
+
+    impl SumTotal for ExtDecimal {
+        const ZERO: Self = ExtDecimal::ZERO;
+        const KIND: ValueKind = ValueKind::Decimal;
+        #[inline]
+        fn add(self, value: &Scalar) -> Option<Self> {
+            match value {
+                Scalar::Null => Some(self),
+                Scalar::Decimal(v) => LinqrDecimal::from(self)
+                    .checked_add(*v)
+                    .map(ExtDecimal::from),
+                other => panic!("expected a decimal, got {:?}", other.kind()),
+            }
+        }
+    }
+
+    impl Add<Val<ExtDecimal>> for Val<ExtDecimal> {
+        type Output = Val<ExtDecimal>;
+        fn add(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
+            let (a, b) = if self.id <= rhs.id {
+                (self.id, rhs.id)
+            } else {
+                (rhs.id, self.id)
+            };
+            Val::new(driver_intern(ExprNode::Arith(ArithOp::Add, a, b)))
+        }
+    }
+    impl Add<ExtDecimal> for Val<ExtDecimal> {
+        type Output = Val<ExtDecimal>;
+        fn add(self, rhs: ExtDecimal) -> Val<ExtDecimal> {
+            let r = driver_bind_param(rhs.to_scalar());
+            Val::new(driver_intern(ExprNode::Arith(ArithOp::Add, self.id, r)))
+        }
+    }
+    impl Add<Val<ExtDecimal>> for ExtDecimal {
+        type Output = Val<ExtDecimal>;
+        fn add(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
+            rhs + self
+        }
+    }
+    impl Sub<Val<ExtDecimal>> for Val<ExtDecimal> {
+        type Output = Val<ExtDecimal>;
+        fn sub(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
+            Val::new(driver_intern(ExprNode::Arith(ArithOp::Sub, self.id, rhs.id)))
+        }
+    }
+    impl Sub<ExtDecimal> for Val<ExtDecimal> {
+        type Output = Val<ExtDecimal>;
+        fn sub(self, rhs: ExtDecimal) -> Val<ExtDecimal> {
+            let r = driver_bind_param(rhs.to_scalar());
+            Val::new(driver_intern(ExprNode::Arith(ArithOp::Sub, self.id, r)))
+        }
+    }
+    impl Sub<Val<ExtDecimal>> for ExtDecimal {
+        type Output = Val<ExtDecimal>;
+        fn sub(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
+            let l = driver_bind_param(self.to_scalar());
+            Val::new(driver_intern(ExprNode::Arith(ArithOp::Sub, l, rhs.id)))
+        }
+    }
+    impl Mul<Val<ExtDecimal>> for Val<ExtDecimal> {
+        type Output = Val<ExtDecimal>;
+        fn mul(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
+            let (a, b) = if self.id <= rhs.id {
+                (self.id, rhs.id)
+            } else {
+                (rhs.id, self.id)
+            };
+            Val::new(driver_intern(ExprNode::Arith(ArithOp::Mul, a, b)))
+        }
+    }
+    impl Mul<ExtDecimal> for Val<ExtDecimal> {
+        type Output = Val<ExtDecimal>;
+        fn mul(self, rhs: ExtDecimal) -> Val<ExtDecimal> {
+            let r = driver_bind_param(rhs.to_scalar());
+            Val::new(driver_intern(ExprNode::Arith(ArithOp::Mul, self.id, r)))
+        }
+    }
+    impl Mul<Val<ExtDecimal>> for ExtDecimal {
+        type Output = Val<ExtDecimal>;
+        fn mul(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
+            rhs * self
+        }
+    }
 }

@@ -1,4 +1,4 @@
-use super::{block_on, database, Scratch};
+use super::{database, Scratch};
 use linqr::prelude::*;
 use linqr_mongodb::{
     live, to_document, AsyncMongoCollection, MongoArtifact, MongoCollection, MongoCompiler,
@@ -168,10 +168,14 @@ fn a_saved_scope_is_sealed_and_checked_batches_reject_before_writing() {
         .take(2)
         .select(|p| p.id)
         .into();
-    let selected: Vec<i64> =
-        block_on(scope.order_by(|p| p.quantity).take(2).select(|p| p.id)).unwrap();
+    let selected: Vec<i64> = scope
+        .order_by(|p| p.quantity)
+        .take(2)
+        .select(|p| p.id)
+        .to_vec()
+        .unwrap();
     assert_eq!(selected, expected);
-    assert!(!block_on(scope.query(|p| p.tenant == "a").exists()).unwrap());
+    assert!(!scope.query(|p| p.tenant == "a").exists().unwrap());
     assert_eq!(
         scope
             .summarize(|g| (g.count(), g.sum(|p| p.quantity)))
@@ -226,4 +230,48 @@ async fn native_async_scopes_check_writes_and_use_the_same_filter() {
             .unwrap(),
         (2, 9)
     );
+}
+
+#[test]
+fn projected_joins_reject_a_third_collection_from_another_binding() {
+    let Some(db) = database() else { return };
+    let left_db = linqr_mongodb::MongoDatabase::new(db.clone());
+    let other_db = linqr_mongodb::MongoDatabase::new(db.clone());
+    let left = left_db.collection::<Record>("binding_left");
+    let right = left_db.collection::<Record>("binding_right");
+    let other = other_db.collection::<Record>("binding_other");
+
+    let error = (&left)
+        .join((&right).on(|a, b| a.id == b.id))
+        .join((&other).on(|_, b, c| b.id == c.id))
+        .select(|a, _, _| a.id)
+        .count()
+        .unwrap_err();
+    assert!(matches!(error.reason::<MongoRefusal>(),
+        Some(MongoRefusal::Operator(message)) if message.contains("different database bindings")));
+
+    let uri = live::discover_uri().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let client = mongodb::Client::with_uri_str(uri).await.unwrap();
+        let raw = client.database(db.name());
+        let left_db = linqr_mongodb::AsyncMongoDatabase::new(raw.clone());
+        let other_db = linqr_mongodb::AsyncMongoDatabase::new(raw);
+        let left = left_db.collection::<Record>("binding_left");
+        let right = left_db.collection::<Record>("binding_right");
+        let other = other_db.collection::<Record>("binding_other");
+
+        let error = (&left)
+            .join((&right).on(|a, b| a.id == b.id))
+            .join((&other).on(|_, b, c| b.id == c.id))
+            .select(|a, _, _| a.id)
+            .count()
+            .await
+            .unwrap_err();
+        assert!(matches!(error.reason::<MongoRefusal>(),
+            Some(MongoRefusal::Operator(message)) if message.contains("different database bindings")));
+    });
 }

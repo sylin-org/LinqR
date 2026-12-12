@@ -349,7 +349,7 @@ fn databases() -> anyhow::Result<()> {
     let open = Ticket::plan().query(|t| t.open);
     let points: i64 = rows.iter().filter(|t| t.open).map(|t| t.points).sum();
     measure("MongoDB separate count and sum", (5_000, points), || {
-        let count = collection.apply(&open).count().into_inner().unwrap() as u64;
+        let count = collection.apply(&open).count().unwrap() as u64;
         let sum = collection.apply(&open).sum(|t| t.points).unwrap();
         (count, sum)
     });
@@ -360,10 +360,10 @@ fn databases() -> anyhow::Result<()> {
             .unwrap()
     });
     measure("MongoDB bounded at_least(2)", true, || {
-        collection.apply(&open).at_least(2).into_inner().unwrap()
+        collection.apply(&open).at_least(2).unwrap()
     });
     measure("MongoDB exact count >= 2", true, || {
-        collection.apply(&open).count().into_inner().unwrap() >= 2
+        collection.apply(&open).count().unwrap() >= 2
     });
     Ok(())
 }

@@ -315,3 +315,154 @@ fn single_pass_rules_support_branching_literals_policy_merge_and_full_clause_tra
     assert_eq!(audited, vec![3]);
     Ok(())
 }
+
+#[rules]
+#[derive(Queryable, Debug, Clone)]
+struct Invoice {
+    #[rule(label = "Unit price")]
+    unit_price: Decimal,
+    quantity: Decimal,
+    #[rule(label = "Vendor note")]
+    vendor_note: String,
+    discount: Option<Decimal>,
+}
+
+#[rules]
+impl Invoice {
+    fn gross_amount(&self) -> Decimal {
+        self.unit_price * self.quantity
+    }
+
+    fn within_budget(&self, limit: Decimal) -> bool {
+        self.gross_amount() <= limit
+    }
+
+    fn approved_vendor(&self) -> bool {
+        self.vendor_note.contains("APPROVED")
+    }
+}
+
+#[test]
+fn rules_and_policy_support_decimal_and_contains_across_frontends_explain_and_introspection(
+) -> Result<(), RuleError> {
+    let cap = Decimal::new(50000, 2); // 500
+    let rows = vec![
+        Invoice {
+            unit_price: Decimal::new(1250, 2), // 12.5
+            quantity: Decimal::new(10, 0),
+            vendor_note: "APPROVED: tier-1".into(),
+            discount: Some(Decimal::new(50, 2)), // 0.5
+        },
+        Invoice {
+            unit_price: Decimal::new(30000, 2), // 300
+            quantity: Decimal::new(2, 0),
+            vendor_note: "pending review".into(),
+            discount: None,
+        },
+        Invoice {
+            unit_price: Decimal::try_new(Decimal::MAX_MANTISSA, 0).unwrap(),
+            quantity: Decimal::new(2, 0),
+            vendor_note: "APPROVED: overflow".into(),
+            discount: None,
+        },
+    ];
+
+    // Native Rust, unadorned closure, and `q!` agree on `#[rules]` Decimal + `.contains(..)` methods:
+    assert_eq!(rows[0].gross_amount(), Decimal::new(125, 0));
+    assert!(rows[0].within_budget(cap));
+    assert!(rows[0].approved_vendor());
+    assert!(!rows[1].within_budget(cap));
+    assert!(!rows[1].approved_vendor());
+
+    let inline_gross: Vec<Decimal> = rows[..2].select(|inv| inv.gross_amount()).to_vec();
+    let explicit_gross: Vec<Decimal> = rows[..2].select(q!(|inv| inv.gross_amount())).to_vec();
+    assert_eq!(
+        inline_gross,
+        vec![Decimal::new(125, 0), Decimal::new(600, 0)]
+    );
+    assert_eq!(explicit_gross, inline_gross);
+
+    let inline_ok = rows[..2]
+        .query(|inv| inv.within_budget(cap) && inv.approved_vendor())
+        .count();
+    let explicit_ok = rows[..2]
+        .query(q!(|inv| inv.within_budget(cap) && inv.approved_vendor()))
+        .count();
+    assert_eq!(inline_ok, 1);
+    assert_eq!(explicit_ok, 1);
+
+    // Policy with Decimal threshold + `.contains(..)` and canonical duplicate detection
+    // (10.50 normalizes to 10.5 so duplicate predicates are caught across frontends):
+    let mut policy = Invoice::policy()
+        .must("CAP-01", "Gross amount stays within budget", |inv| {
+            inv.within_budget(cap)
+        })?
+        .must("VEND-01", "Vendor note must carry approval tag", q!(|inv| {
+            inv.approved_vendor()
+        }))?
+        .warn("MIN-01", "Unit price at least 10.5", |inv| {
+            inv.unit_price >= Decimal::new(1050, 2)
+        })?;
+
+    assert_eq!(
+        policy.add_rule(
+            "MIN-DUP",
+            RuleSeverity::Warn,
+            "Normalized duplicate",
+            Invoice::plan().query(q!(|inv| inv.unit_price >= Decimal::new(105, 1))),
+        ),
+        Err(RuleError::DuplicatePredicate)
+    );
+    assert_eq!(
+        policy.add_rule(
+            "VEND-DUP",
+            RuleSeverity::Must,
+            "Duplicate contains",
+            Invoice::plan().query(|inv| inv.vendor_note.contains("APPROVED")),
+        ),
+        Err(RuleError::DuplicatePredicate)
+    );
+
+    // Compliant / violating introspection and description:
+    assert!(policy.compliant_plan().describe().contains("contains"));
+    assert_eq!(rows[..2].apply(&policy.compliant_filter()).count(), 1);
+    assert_eq!(rows[..2].apply(&policy.violating_filter()).count(), 1);
+
+    // Violation reporting & `explain` inspect labels, normalized Decimal formatting, and columns:
+    assert!((&rows[0]).validate(&policy).is_ok());
+    let rejected = (&rows[1]).validate(&policy).unwrap_err();
+    let codes: Vec<&str> = rejected.violations.iter().map(|v| v.code.as_str()).collect();
+    assert_eq!(codes, vec!["CAP-01", "VEND-01"]);
+
+    let cap_clause = &rejected.violations[0].clauses[0];
+    assert!(!cap_clause.passed);
+    assert!(cap_clause.expression.contains("Unit price"));
+    assert!(cap_clause.expression.contains("500"));
+    assert_eq!(cap_clause.actual[0], ("Unit price".into(), "300".into()));
+    assert_eq!(cap_clause.columns[0].path, &["unit_price"]);
+
+    let vend_clause = &rejected.violations[1].clauses[0];
+    assert!(!vend_clause.passed);
+    assert!(vend_clause.expression.contains("contains(Vendor note, \"APPROVED\")"));
+    assert_eq!(vend_clause.columns[0].path, &["vendor_note"]);
+    assert_eq!(
+        vend_clause.actual[0],
+        ("Vendor note".into(), "\"pending review\"".into())
+    );
+
+    // Triage & audit_slice work over Decimal + contains policies:
+    let triage = policy.triage(&rows[..2]);
+    assert_eq!(triage.accepted.len(), 1);
+    assert_eq!(triage.rejected.len(), 1);
+    assert_eq!(triage.rejected[0].0, 1);
+
+    // Checked Decimal overflow inside a rule surfaces `EvalError::ArithmeticOverflow` in `explain`:
+    let overflow_violations = policy.explain(&rows[2]);
+    assert_eq!(overflow_violations.len(), 1);
+    assert_eq!(overflow_violations[0].code, "CAP-01");
+    assert_eq!(
+        overflow_violations[0].error,
+        Some(EvalError::ArithmeticOverflow)
+    );
+    Ok(())
+}

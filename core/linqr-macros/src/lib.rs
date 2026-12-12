@@ -948,6 +948,19 @@ fn scoped_predicate(row: &Ident, body: &Expr, mode: &Ts, f: &ExprClosure) -> Opt
                             quote! { #recv.starts_with(*#slot) },
                         ))
                     }
+                    ("contains", 1) => {
+                        let arg = m.args.first()?;
+                        if mentions(row, arg.to_token_stream()) {
+                            return None;
+                        }
+                        let idx = bindings.len();
+                        let slot = Ident::new(&format!("__linqr_op_{idx}"), Span::mixed_site());
+                        bindings.push(quote! { let #slot = &(#arg); });
+                        Some((
+                            quote! { ::linqr::explicit::scoped::ScopedNode::Contains(#path, ::linqr::explicit::scoped::Operand(#slot).scalar()) },
+                            quote! { #recv.contains(*#slot) },
+                        ))
+                    }
                     _ => None,
                 }
             }

@@ -341,6 +341,48 @@ impl<T: Queryable, Out, M: StagedMode> Plan<T, Out, M> {
 }
 
 impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
+    /// Deduplicates surviving rows across all current output columns using two-valued `Scalar`
+    /// equality (`None == None`, `-0.0 == 0.0`, normalized `Decimal`).
+    pub fn distinct(mut self) -> Plan<T, Out, Projected> {
+        let data = self.logical.data_mut();
+        let generation = data
+            .stages
+            .iter()
+            .filter(|s| matches!(s, LogicalStage::Group(_)))
+            .count() as u16;
+        let keys: Vec<ExprId> = if data.projections.is_empty() {
+            (0..T::LEAVES)
+                .map(|i| data.arena.intern(ExprNode::Field(FieldId(i as u16))))
+                .collect()
+        } else {
+            data.projections.clone()
+        };
+        let slots: Vec<crate::ir::GroupSlot> =
+            (0..keys.len()).map(crate::ir::GroupSlot::Key).collect();
+        let projections: Vec<ExprId> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let ty = slot.output_type(&data.arena, &keys);
+                data.arena.intern(ExprNode::GroupSlot {
+                    generation,
+                    slot: i as u16,
+                    ty,
+                })
+            })
+            .collect();
+        data.stages.push(LogicalStage::Group(crate::ir::GroupSpec {
+            generation,
+            keys,
+            slots,
+            distinct: true,
+        }));
+        data.projections = projections;
+        data.projection_start = data.stages.len();
+        data.refresh_mask();
+        Plan::from_logical(self.logical)
+    }
+
     fn capture<V>(&mut self, build: impl FnOnce(&mut PlanArena) -> V, map: impl FnOnce(V, &mut dyn FnMut(ExprId) -> ExprId) -> V) -> V {
         let plan = self.logical.data_mut();
         if plan.projections.is_empty() { return build(&mut plan.arena); }
@@ -486,6 +528,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
                         generation: spec.generation + gen_offset,
                         keys,
                         slots,
+                        distinct: spec.distinct,
                     })
                 }
             });
@@ -748,6 +791,10 @@ pub trait LinqSource: Sized {
         Query::<Self, Self::Entity, ()>::start(self, Plan::new()).select(f)
     }
 
+    fn distinct<NextDest>(self) -> Query<Self, Self::Entity, NextDest, Projected> {
+        Query::start(self, Plan::new().distinct())
+    }
+
     fn take<Dest>(self, n: usize) -> Query<Self, Self::Entity, Dest> {
         Query::start(self, Plan::new().take(n))
     }
@@ -872,6 +919,10 @@ impl<S: LinqSource, O: Queryable, M> Query<S, O, (), M> {
     pub fn select<P, NextDest, F>(self, f: F) -> Query<S, P::Out, NextDest, Projected>
     where P: IntoSelect<O>, F: Fn(&O::Proxy) -> P {
         Query::start(self.source, self.plan.select(f))
+    }
+
+    pub fn distinct<NextDest>(self) -> Query<S, O, NextDest, Projected> {
+        Query::start(self.source, self.plan.distinct())
     }
 }
 impl<S: LinqSource, O: Queryable, Dest, M> Query<S, O, Dest, M> {
@@ -1165,5 +1216,8 @@ impl<S: Executor, Out: FromRow, M> Query<S, Out, (), M> {
     }
     pub fn first(self) -> Result<Option<Out>, S::Error> {
         Option::collect(&self.source, &self.plan)
+    }
+    pub fn collect_into<Dest: Collect<Out>>(self) -> Result<Dest, S::Error> {
+        Dest::collect(&self.source, &self.plan)
     }
 }

@@ -8,6 +8,7 @@ members = [
     "storage/linqr-conformance",
     "storage/linqr-relational",
     "storage/linqr-relational-macros",
+    "storage/linqr-document",
     "adapters/linqr-sqlite",
     "adapters/linqr-sqlx",
     "adapters/linqr-jsondoc",
@@ -37,6 +38,7 @@ linqr-storage = { path = "storage/linqr-storage", version = "0.1.0" }
 linqr-conformance = { path = "storage/linqr-conformance", version = "0.1.0" }
 linqr-relational = { path = "storage/linqr-relational", version = "0.1.0" }
 linqr-relational-macros = { path = "storage/linqr-relational-macros", version = "0.1.0" }
+linqr-document = { path = "storage/linqr-document", version = "0.1.0" }
 linqr-sqlite = { path = "adapters/linqr-sqlite", version = "0.1.0" }
 linqr-sqlx = { path = "adapters/linqr-sqlx", version = "0.1.0" }
 linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "0.1.0" }

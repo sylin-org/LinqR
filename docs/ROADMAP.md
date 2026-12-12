@@ -17,19 +17,13 @@ and adapter parity.
 
 ### 1. Column types
 
-Integer widths, floats, `char`, byte strings, instants, calendar days and UUIDs exist
-([ADR 0011](adr/0011-column-types.md)). Remaining:
+Integer widths, floats, `Decimal` (plus optional `rust_decimal`), `char`, byte strings, instants,
+calendar days, UUIDs, and optional `uuid` / `chrono` / `time` integrations exist
+([ADR 0011](adr/0011-column-types.md), [ADR 0023](adr/0023-unified-column-protocol-and-single-pass-rule-lowering.md), [ADR 0027](adr/0027-ring-topology-joins-and-domain-primitives.md)). Remaining:
 
-- **A way for a conversion to fail.** `ColumnType::to_scalar` cannot refuse a value. A type whose
-  values do not all have an exact stored form needs that first: `std::time::Duration` and
-  `SystemTime` (nanoseconds, a wider range), and the date-time types of `chrono` and `time`.
-- **Crate features.** Optional, off by default: `uuid`, `chrono`, `time`, mapping those crates'
-  types onto the kinds the core already defines. A separate crate cannot do this, because of
-  the orphan rule.
-- **Decimals**, through a feature only: they need real arithmetic.
+- **`std::time::Duration` and `SystemTime`** mappings through fallible `try_to_scalar`.
 - **List fields** (`Vec<T>`, sets) with `len`, `contains`, `any` and `all`.
 - **Float arithmetic**, and arithmetic on integers other than `i64`.
-- **Property tests** over the newer types.
 
 Done when: each new type has a capability with a mutant that fails it.
 
@@ -44,18 +38,10 @@ without blocking a runtime thread. The count-and-sum summary uses async executio
 
 ### 3. Grouping, aggregates and joins
 
-In scope ([ADR 0010](adr/0010-groups-as-values.md)). Grouping exists for in-memory sources.
-Remaining, in order:
+In scope ([ADR 0010](adr/0010-groups-as-values.md), [ADR 0026](adr/0026-unified-aggregates-and-group-pushdown.md), [ADR 0027](adr/0027-ring-topology-joins-and-domain-primitives.md)). Portable `group_by`, unified aggregates, `.distinct()`, `.with` / `.without` semi-joins, and projected `.join(..).select(..)` exist across collections, SQLite, PostgreSQL, JsonDoc, and MongoDB. Remaining, in order:
 
-- Grouping as a `Plan` stage with a physical template, so a grouped plan is a detached value and
-  adapters can translate or refuse it through conformance capabilities.
 - Queries over a group's members inside a projection (`g.rows().order_by(..).take(3)`).
-- Checked `sum` for SQLite and JSON documents, and provider execution of `min`, `max` and `avg`. MongoDB executes checked `sum`.
-- `distinct`.
-- Broaden inner joins beyond the existing Vec and MongoDB checked-sum path. Add tuple
-  descriptors, multi-binding `q!`, captured relationship predicates, composite and residual
-  conditions, and projection and whole-row materialization. Borrowed fan-out can reuse a
-  reference to a left row. An owned whole-row result needs an explicit duplication policy.
+- Composite and residual join conditions, multi-binding `q!` inside join closures, and owned whole-row multi-entity materialization policies.
 - `any` / `all` against another source (including universal relationship filters such as
   `orders.where_every(shipments.on(..), |_, s| s.delivered)` alongside `.with` and `.without`,
   across collections, SQLite, PostgreSQL, and MongoDB), `left_join`, and a group join returning
@@ -117,7 +103,7 @@ snapshot traversal. A continuation token for a later request is a separate desig
 
 ### 4. Expressions
 
-- Text: `contains`, `ends_with`, case-insensitive comparison.
+- Text: `ends_with`, case-insensitive comparison (`starts_with` and `contains` exist).
 - Ordered comparison on `Option` columns in the frontends. The template already defines it (a
   null operand makes it false); only hand-built templates reach it today.
 - Quantifiers over nested collections: `.any(..)` and `.all(..)`.
@@ -454,9 +440,9 @@ server-side across `Vec`, slices, `Feed`, SQLite (`linqr-sqlite` and `linqr-sqlx
 | A5 (Done) | MongoDB server pushdown (`linqr-mongodb`) | Compiled `TerminalDemand::Aggregate` and `GroupSegment`s (`$setWindowFields` with `partitionBy: "$__gk"` checked integer prefix sums, ordered `$push` + `$reduce` for float/fallible sums and overflow-safe `Avg`, declaration-order enum `Min`/`Max`, `Bytes` refusal, and post-group pipeline stages) on sync and async MongoDB handles. | Single server `aggregate` command executes grouped and whole-query aggregates on live `mongod` 9.0.2; 27/29 capabilities (all except `BytesOrder` and `SubMillisecondTimestamps`) + 7 mutants pass. |
 | A6 (Done) | Cross-surface verification (`integration/`, `docs/`) | Exercised `Vec`, `&[T]` slices, `Feed`, `AsyncSqliteDb`, and live `MongoCollection` / `AsyncMongoCollection` in `integration/tests/epic06_surfaces.rs` and `integration/tests/algebra.rs`; synchronized workspace documentation. | All five surfaces agree on empty, nullable, enum-ordered, overflow, Welford `avg`, and post-group watched/paged cases; 20,000-case property suite and zero-warning workspace build pass. |
 
-## Epic 07 — Ring-Shaped Topologies, Core Stream Joins, and Domain Primitives
+## Epic 07 — Ring-Shaped Topologies, Core Stream Joins, and Domain Primitives (Completed)
 
-**Design decision:** [ADR 0027](adr/0027-ring-topology-joins-and-domain-primitives.md).
+**Status:** implemented. **Design decision:** [ADR 0027](adr/0027-ring-topology-joins-and-domain-primitives.md).
 
 Establish the four-ring topology architecture (`core` → `linqr-storage` → `linqr-{topology}` →
 `linqr-{engine}`), promote projected equijoins and `.with` / `.without` relationship filters into
@@ -464,25 +450,26 @@ stream-producing query stages across collections, relational engines, and docume
 `storage/linqr-document` to ablate duplicated document lowering in `linqr-mongodb` and
 `linqr-jsondoc`, add native zero-dependency `linqr::Decimal`, `.contains(..)`, and `.distinct()`,
 unify sync/async terminal symmetry and in-flow `Guarded` aggregates, and certify live PostgreSQL
-(via Docker) alongside SQLite, JsonDoc, and live MongoDB.
+alongside SQLite, JsonDoc, and live MongoDB.
 
 | ID | Ring / Area | Deliverable | Acceptance evidence |
 | --- | --- | --- | --- |
 | R1 | Ring 0 — Core Primitives & Stream Joins (`core/linqr*`) | Native normalized `linqr::Decimal` (`(i128, u8)`, checked `+`/`-`/`*`/`/`, optional `rust_decimal` feature), string `.contains(..)`, `LogicalStage::Distinct`, projected `.join(rhs.on(..)).select(\|a, b\| ..)` producing a stream composable into `group_by` / `summarize` / `order_by` / `watch` / `paging` (plus zero-copy `(&A, &B)` on `MemSource`), `.with` / `.without` semi-join stages, and pure sync vs. pure async scalar terminal traits. | `cargo tree -p linqr -e normal` stays `linqr-macros` only; joining two `Vec`s or slices and chaining `.group_by(..).select(..).order_by(..)` or `.summarize(..)` passes across both frontends and `#[rules]`; zero-copy `(&A, &B)` pairs remain `MemSource`-only at compile time. |
 | R2 | Ring 1 — Storage Multi-Relation Lowering & TCK (`storage/linqr-storage`, `storage/linqr-conformance`) | Extend `PhysicalTemplate` and `lower_to_physical` with value-free multi-relation join inputs, `PhysicalSemiJoin`, and `Distinct` barriers cached through `ArtifactCache`; expand `linqr-conformance` with `InnerJoinProjectAndGroup`, `SemiJoinWithWithout`, `DecimalColumnAndCheckedArith`, `StringContains`, and `DistinctStage` capabilities plus sabotage mutants. | `eval_unfused_*` and `eval_fused_*` agree on joined + grouped + distinct pipelines; every new capability has a sabotage mutant that fails `certify` when claimed. |
-| R3 | Ring 2 & 3 — Relational Topology & Live PostgreSQL (`linqr-relational`, `linqr-sqlite`, `linqr-sqlx`) | Compile relational `INNER JOIN`, `EXISTS` / `NOT EXISTS`, `SELECT DISTINCT`, `INSTR` / `STRPOS` `.contains(..)`, `Decimal` (`NUMERIC` in Postgres; canonical encoding + checked decimal UDFs in `SqliteStore`), and pure-SQL checked `NUMERIC` window sums in Postgres; add executable `SqlxPostgresDb` certified against live Docker `postgres:17-alpine` (`LINQR_TEST_POSTGRES_URI` / `127.0.0.1:5432`). | Both `linqr-sqlite` and live `linqr-sqlx` PostgreSQL pass `linqr_conformance::certify` across all capabilities and sabotage mutants, including multi-table joined `group_by` and `with`/`without`. |
-| R4 | Ring 2 & 3 — Document Topology Extraction & MongoDB Ablation (`storage/linqr-document`, `linqr-jsondoc`, `linqr-mongodb`) | Create engine-agnostic `storage/linqr-document` owning dotted paths, two-valued null guards, enum ranking, `$lookup` joins & semi-joins, `$group`, distinct `$group`, `$indexOfBytes` `.contains(..)`, `Decimal`, and cached document templates; refactor `linqr-jsondoc` and `linqr-mongodb` onto `linqr-document`, ablate `adapters/linqr-mongodb/src/join.rs` direct `core` lowering, and make `MongoCollection` terminals 100% synchronous. | `linqr-mongodb` LOC drops significantly with zero duplicated path/null/group/join lowering; `linqr-jsondoc` certifies 100% of TCK capabilities; live `mongod` 9.0.2 certifies all supported capabilities (including BSON `Decimal128`, `$lookup` join → `$group`, `contains`, and `distinct`) in single `aggregate` commands. |
+| R3 | Ring 2 & 3 — Relational Topology & Live PostgreSQL (`linqr-relational`, `linqr-sqlite`, `linqr-sqlx`) | Compile relational `INNER JOIN`, `EXISTS` / `NOT EXISTS`, `SELECT DISTINCT`, `INSTR` / `STRPOS` `.contains(..)`, `Decimal` (`NUMERIC` in PostgreSQL and checked decimal UDFs with canonical encoding in `SqliteStore`), and checked `NUMERIC` window sums in PostgreSQL. `PgDatabase` runs against live PostgreSQL 17 (`LINQR_TEST_POSTGRES_URI` / `127.0.0.1:5432`). | SQLite and live PostgreSQL pass `linqr_conformance::certify` across all capabilities and sabotage mutants, including multi-table joined `group_by` and `with`/`without`. |
+| R4 | Ring 2 & 3 — Document Topology Extraction & MongoDB Ablation (`storage/linqr-document`, `linqr-jsondoc`, `linqr-mongodb`) | Create engine-agnostic `storage/linqr-document` owning dotted paths, two-valued null guards, enum ranking, `$lookup` joins and semi-joins, `$group`, distinct `$group`, `$indexOfBytes` `.contains(..)`, `Decimal`, and cached document templates. JsonDoc and MongoDB use this shared lowering. `MongoCollection` terminals are synchronous, and `AsyncMongoCollection` terminals use the native async driver. | MongoDB shares join traversal and pipeline preparation across sync and async terminal paths. JsonDoc certifies all TCK capabilities. Live `mongod` 9.0.2 certifies all supported capabilities, including BSON `Decimal128`, `$lookup` join → `$group`, `contains`, and `distinct`. |
 | R5 | Streaming, Rules, Guard & Bridges (`linqr-stream`, `linqr-rules`, `linqr-guard`, `linqr-cedar`, `linqr-garde`) | Zero-poll upfront `FeedError::UnsupportedJoin` / `UnsupportedDistinct` on `Feed`, `Decimal` streaming `AggregateSource` on `Feed`, `Decimal` & `.contains(..)` in `#[rules]` / `Policy<T>` / `linqr-cedar` / `linqr-garde`, and in-flow `AggregateSource` + multi-relation join column checks on `Guarded<S, Ctx>`. | `source.guarded(&guard, &ctx).summarize(..)` works directly on sync and async sources; `Guard` blocks unauthorized columns on joined right-hand tables and semi-joins; `Feed` refuses joins/distinct with 0 upstream polls. |
-| R6 | Cross-Topology Property Suite & Golden Docs (`integration/`, `README.md`, `docs/`) | Extend `integration/tests/algebra.rs` (20,000-case multi-oracle proptests across `Vec`, slices, `Feed`, SQLite, live Postgres, JsonDoc, and live MongoDB) and add `integration/tests/epic07_rings.rs`; refresh all examples in `README.md` and `docs/` as golden symmetric representations. | Zero compiler warnings (`--all-targets`), 20,000-case multi-oracle property suite passing against live Docker Postgres + live MongoDB, and `open_tickets` hot-path benchmarks unregressed. |
+| R6 | Cross-Topology Property Suite & Golden Docs (`integration/`, `README.md`, `docs/`) | Cover `Vec`, slices, `Feed`, SQLite, PostgreSQL, JsonDoc, and MongoDB in `integration/tests/algebra.rs` and verify topology boundaries in `integration/tests/epic07_rings.rs`. Examples in `README.md` and `docs/` show the shared query syntax. | The all-target build has zero compiler warnings. All six properties pass with 20,000 cases each, with PostgreSQL 17.12 and MongoDB 9.0.2 required for the cross-topology property. The `open_tickets` benchmark measures Vec and live MongoDB execution. |
 
 ## Adapters
 
-- ** PostgreSQL** (`tokio-postgres` / live `sqlx::Postgres` execution), including `pgvector`
-  operators and exact `NUMERIC` / `Decimal` mapping (`linqr-relational` and `linqr-sqlx` already
-  compile and bind PostgreSQL statements and `WHERE` predicates).
-- **MongoDB**: replica sets and sharded clusters, and overflow detection inside ordinary filter and
-  projection predicates.
-- **SQLite**: on-disk databases and relationship filters (`.with`, `.without`).
+- **PostgreSQL extensions**: `pgvector` similarity operators over `linqr-vector` (`PgDatabase` in
+  `linqr-sqlx` already certifies 34/34 capabilities against live PostgreSQL 17, including `NUMERIC`
+  `Decimal`, multi-table joins, semi-joins, `distinct`, `group_by`, watching, and paging).
+- **MongoDB**: replica sets and sharded clusters, and overflow detection inside ordinary integer
+  filter and projection predicates (`Decimal128` arithmetic and sum pipelines are checked).
+- **SQLite**: on-disk databases (`SqliteDatabase` already certifies 34/34 capabilities in memory,
+  including multi-table joins and `.with`/`.without`).
 - **Additional validator bridges** for the Rust `validator` crate.
 - **Analytical engines** ([ADR 0021](adr/0021-satellite-substrates-over-the-public-plan-ir.md)):
   Apache Arrow / Parquet (`linqr-arrow`) and DuckDB (`linqr-duckdb`) for backtesting business
@@ -497,16 +484,14 @@ Recorded so they are not mistaken for verified behavior.
 
 Core:
 
-- **Unique combinations.** Sort normalization knows the single-column key only.
+- **Unique combinations.** Sort normalization knows the single-column key (and projected `GroupSpec`
+  key sets) only.
 
 Adapters:
 
-- **Document path sharing.** Relational SQL chunk rendering and parameter binding live in
-  `linqr-relational` across SQLite and PostgreSQL. The document adapters (`linqr-jsondoc` and
-  `linqr-mongodb`) still lower path expressions separately and have no shared `linqr-document`
-  crate yet.
-- **Names per store.** A relational name is fixed on the type by `#[relational(..)]`. One type
-  stored under two names needs a mapping given when a store is opened.
+- **Names per store.** A relational default table name is fixed on the type by `#[relational(..)]`;
+  `SqliteDatabase::create_table_named` / `table_named` and `PgDatabase::create_table_named` /
+  `table_named` support per-handle table overrides, while column names remain schema-level.
 - **Headless SQLite arithmetic.** Managed `SqliteStore` / `AsyncSqliteDb` / `ScopedSqliteDb`
   connections register deterministic checked `i64` arithmetic (`+`, `-`, `*`, `/`) and checked
   aggregate functions, certified across all 29 conformance capabilities. Headless `compile_sqlite`

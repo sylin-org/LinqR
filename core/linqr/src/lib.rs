@@ -45,7 +45,7 @@ pub mod prelude {
     pub use crate::paging::PagingExt;
     pub use crate::query::{LinqSource, Query, SortDirection};
     pub use crate::scoped::{ScopeExt, Scoped};
-    pub use crate::value::{Date, Timestamp, Uuid};
+    pub use crate::value::{Date, Decimal, Timestamp, Uuid};
     pub use crate::watch::{Progress, RunFacts, WatchExt};
     pub use linqr_macros::{q, queries, Projection, Queryable};
 }
@@ -57,4 +57,4 @@ pub use ir::{AggregateOp, EvalError, Filter, GroupSlot, GroupSpec, Plan, Predica
 pub use linqr_macros::{q, queries, Projection, Queryable};
 pub use query::{AsyncExecutor, BoxFuture, LinqSource, PlanAlgebraError, Query};
 pub use scoped::{ScopeExt, Scoped};
-pub use value::{Date, Timestamp, Uuid};
+pub use value::{Date, Decimal, Timestamp, Uuid};

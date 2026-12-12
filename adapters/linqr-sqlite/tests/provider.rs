@@ -141,6 +141,24 @@ impl ConformanceTarget for SqliteTarget {
         let artifact = SqliteCompiler::compile(tpl).map_err(StorageError::unsupported)?;
         SqliteStore::open_in_memory(seed)?.exec_artifact_projected(&artifact, params)
     }
+    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
+        &self,
+        left_seed: &[L],
+        right_seed: &[R],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let db = SqliteDatabase::open_in_memory()?;
+        db.create_table_named("_tck_left", left_seed)?;
+        db.create_table_named("_tck_right", right_seed)?;
+        let slots = relation_slot_count(tpl);
+        let mut tables = Vec::with_capacity(slots);
+        tables.push("_tck_left".to_owned());
+        for _ in 1..slots {
+            tables.push("_tck_right".to_owned());
+        }
+        db.exec_template_projected(tpl, params, &tables)
+    }
 }
 
 #[test]
@@ -225,5 +243,135 @@ async fn a_relational_attribute_names_the_table_and_columns() -> Result<(), Stor
     let sql = SqliteCompiler::compile(&tpl).expect("supported").sql;
     assert!(sql.contains("FROM people AS") && sql.contains("full_name") && sql.contains("home_city"), "{sql}");
     assert!(!sql.contains("persons") && !sql.contains(" name"), "{sql}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_database_multi_table_joins_semi_joins_and_self_joins() -> Result<(), StorageError> {
+    let dec = |s: &str| s.parse::<linqr::Decimal>().unwrap();
+    let db = SqliteDatabase::open_in_memory()?;
+    let orders = db.create_table(&[
+        LedgerOrder {
+            id: 1,
+            tenant_id: 7,
+            region: "NA".into(),
+            customer: "Acme".into(),
+            tier: Tier::Vip,
+            tax_rate: dec("0.08"),
+            credit: Some(dec("5.00")),
+        },
+        LedgerOrder {
+            id: 2,
+            tenant_id: 7,
+            region: "NA".into(),
+            customer: "Beta".into(),
+            tier: Tier::Standard,
+            tax_rate: dec("0.080"),
+            credit: None,
+        },
+        LedgerOrder {
+            id: 3,
+            tenant_id: 9,
+            region: "EU".into(),
+            customer: "OtherTenant".into(),
+            tier: Tier::Vip,
+            tax_rate: dec("0.20"),
+            credit: None,
+        },
+    ])?;
+    let lines = db.create_table(&[
+        LedgerLine {
+            id: 10,
+            order_id: 1,
+            line_no: 1,
+            sku: "GPU".into(),
+            qty: dec("2"),
+            unit_price: dec("100.50"),
+            rebate: None,
+        },
+        LedgerLine {
+            id: 11,
+            order_id: 1,
+            line_no: 2,
+            sku: "NIC".into(),
+            qty: dec("1"),
+            unit_price: dec("50.25"),
+            rebate: Some(dec("1.25")),
+        },
+        LedgerLine {
+            id: 12,
+            order_id: 3,
+            line_no: 1,
+            sku: "GPU".into(),
+            qty: dec("5"),
+            unit_price: dec("100.00"),
+            rebate: None,
+        },
+    ])?;
+
+    let scoped_orders = orders.scoped(|o| o.tenant_id == 7);
+
+    // Semi-joins `.with` / `.without`
+    let with_lines: Vec<u64> = scoped_orders
+        .with(lines.on(|o, l| o.id == l.order_id))
+        .order_by(|o| o.id)
+        .select(|o| o.id)
+        .all()
+        .await?;
+    assert_eq!(with_lines, vec![1]);
+
+    let without_lines: Vec<u64> = scoped_orders
+        .without(lines.on(|o, l| o.id == l.order_id))
+        .order_by(|o| o.id)
+        .select(|o| o.id)
+        .all()
+        .await?;
+    assert_eq!(without_lines, vec![2]);
+
+    // Joined `.select(..).group_by(..)` + `.sum(..)` + `.count()` + `.exists()`
+    let rollup: Vec<(String, u64, linqr::Decimal)> = scoped_orders
+        .join(lines.on(|o, l| o.id == l.order_id))
+        .select(|o, l| (o.region.clone(), l.qty * l.unit_price))
+        .group_by(|r| r.0.clone())
+        .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+        .order_by(|r| r.0.clone())
+        .all()
+        .await?;
+    assert_eq!(rollup, vec![("NA".to_owned(), 2, dec("251.25"))]);
+
+    let total: linqr::Decimal = scoped_orders
+        .join(lines.on(|o, l| o.id == l.order_id))
+        .sum(|_, l| l.qty * l.unit_price)?;
+    assert_eq!(total, dec("251.25"));
+
+    assert_eq!(
+        scoped_orders
+            .join(lines.on(|o, l| o.id == l.order_id))
+            .count()
+            .await?,
+        2
+    );
+    assert!(
+        scoped_orders
+            .join(lines.on(|o, l| o.id == l.order_id))
+            .exists()
+            .await?
+    );
+
+    // Self-join on entity with `#[relational(column = "...")]` must not collide column aliases.
+    let people = db.create_table(&[
+        Person { id: 1, name: "Ada".into(), home: Address { city: "Paris".into() } },
+        Person { id: 2, name: "Bo".into(), home: Address { city: "Paris".into() } },
+        Person { id: 3, name: "Cy".into(), home: Address { city: "Oslo".into() } },
+    ])?;
+    let pairs: Vec<(String, String)> = people
+        .join(people.on(|a, b| a.home.city == b.home.city))
+        .query(|a, b| a.id < b.id)
+        .select(|a, b| (a.name.clone(), b.name.clone()))
+        .order_by(|p| (p.0.clone(), p.1.clone()))
+        .all()
+        .await?;
+    assert_eq!(pairs, vec![("Ada".to_owned(), "Bo".to_owned())]);
+
     Ok(())
 }

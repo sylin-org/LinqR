@@ -13,7 +13,6 @@ fn refused(error: &StorageError) -> Option<&MongoRefusal> {
     matches!(error, StorageError::Value(_)).then(|| error.reason::<MongoRefusal>()).flatten()
 }
 use mongodb::bson::{doc, Document};
-use std::future::Future;
 
 use live::{database, Scratch};
 
@@ -47,6 +46,24 @@ impl ConformanceTarget for MongoTarget {
     }
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
         Scratch::seeded(self.0, seed)?.0.exec_exists(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+    }
+    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
+        &self,
+        left_seed: &[L],
+        right_seed: &[R],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let art = MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?;
+        let left = Scratch::seeded(self.0, left_seed)?;
+        let right = Scratch::seeded(self.0, right_seed)?;
+        let slots = relation_slot_count(tpl);
+        let mut relations = Vec::with_capacity(slots);
+        relations.push(left.0.collection().name().to_owned());
+        for _ in 1..slots {
+            relations.push(right.0.collection().name().to_owned());
+        }
+        left.0.exec_multi_projected(&art, params, &relations)
     }
 }
 
@@ -96,20 +113,6 @@ fn catalog() -> Vec<Product> {
     ]
 }
 
-fn block_on<F: std::future::IntoFuture>(f: F) -> F::Output {
-    struct Noop;
-    impl std::task::Wake for Noop {
-        fn wake(self: std::sync::Arc<Self>) {}
-    }
-    // The handles' futures are ready on first poll.
-    let mut f = std::pin::pin!(f.into_future());
-    let waker = std::task::Waker::from(std::sync::Arc::new(Noop));
-    match f.as_mut().poll(&mut std::task::Context::from_waker(&waker)) {
-        std::task::Poll::Ready(v) => v,
-        std::task::Poll::Pending => panic!("a provider future is ready immediately"),
-    }
-}
-
 #[test]
 fn a_scoped_collection_cannot_see_or_reach_another_tenant() {
     let Some(db) = database() else { return };
@@ -117,22 +120,22 @@ fn a_scoped_collection_cannot_see_or_reach_another_tenant() {
     let tenant = all.0.scoped(|p| p.tenant_id == 1u64);
     let ids = |rows: Vec<Product>| rows.into_iter().map(|p| p.id).collect::<Vec<_>>();
 
-    let everything: Vec<Product> = block_on(tenant.order_by(|p| p.id)).unwrap();
+    let everything: Vec<Product> = tenant.order_by(|p| p.id).to_vec().unwrap();
     assert_eq!(ids(everything), [1, 3, 5]);
 
     // A caller's own predicate cannot widen the scope, whatever it says about the tenant.
-    let widened: Vec<Product> = block_on(tenant.query(|p| p.tenant_id == 2u64 || p.price > 0).order_by(|p| p.id)).unwrap();
+    let widened: Vec<Product> = tenant.query(|p| p.tenant_id == 2u64 || p.price > 0).order_by(|p| p.id).to_vec().unwrap();
     assert_eq!(ids(widened), [1, 3, 5]);
 
     // The scope is applied before the window: the cheapest two of tenant 1, not of the collection.
-    let cheapest: Vec<Product> = block_on(tenant.order_by(|p| p.price).take(2)).unwrap();
+    let cheapest: Vec<Product> = tenant.order_by(|p| p.price).take(2).to_vec().unwrap();
     assert_eq!(ids(cheapest), [1, 3]);
-    let after_window: Vec<Product> = block_on(tenant.order_by(|p| p.price).take(2).query(q!(|p| p.price > 100))).unwrap();
+    let after_window: Vec<Product> = tenant.order_by(|p| p.price).take(2).query(q!(|p| p.price > 100)).to_vec().unwrap();
     assert_eq!(ids(after_window), [3]);
 
-    assert_eq!(block_on(tenant.query(|p| p.price > 0).count()).unwrap(), 3);
-    assert!(!block_on(tenant.query(|p| p.id == 2u64).exists()).unwrap());
-    assert_eq!(block_on(all.0.query(|p| p.price > 0).count()).unwrap(), 6);
+    assert_eq!(tenant.query(|p| p.price > 0).count().unwrap(), 3);
+    assert!(!tenant.query(|p| p.id == 2u64).exists().unwrap());
+    assert_eq!(all.0.query(|p| p.price > 0).count().unwrap(), 6);
 
     // The pipeline starts with the scope, ahead of everything the caller wrote.
     let scope = Product::plan().query(|p| p.tenant_id == 1u64);
@@ -150,7 +153,7 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
     let ids = |q: Result<Vec<Product>, StorageError>| q.unwrap().into_iter().map(|p| p.id).collect::<Vec<_>>();
     macro_rules! run {
         ($q:expr) => {
-            ids(block_on($q.order_by(|p| p.id)))
+            ids($q.order_by(|p| p.id).to_vec())
         };
     }
 
@@ -172,8 +175,9 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
                 typed(ExprNode::Cmp(CmpOp::Lt, ExprId(0), ExprId(1)), ValueType::BOOL),
             ],
             param_kinds: params.iter().map(Scalar::kind).collect(),
+            join: None,
             groups: Vec::new(),
-            blocks: vec![QueryBlock { filter: Some(ExprId(2)), ordering: PhysicalOrdering::Unordered, window: PhysicalWindow::Unbounded }],
+            blocks: vec![QueryBlock { filter: Some(ExprId(2)), semi_joins: Vec::new(), ordering: PhysicalOrdering::Unordered, window: PhysicalWindow::Unbounded }],
             demand: TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
         };
         let mut got = ids(c.exec_rows(&MongoCompiler::compile(&tpl).unwrap(), params));
@@ -192,9 +196,9 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
     assert_eq!(run!(c.query(|p| p.price / 7 == 14)), [1], "integer division truncates");
 
     // Null ordering: first ascending, last descending.
-    let by_discount: Vec<Product> = block_on(c.order_by(|p| (p.discount, p.id))).unwrap();
+    let by_discount: Vec<Product> = c.order_by(|p| (p.discount, p.id)).to_vec().unwrap();
     assert_eq!(ids(Ok(by_discount)), [2, 5, 4, 1, 6, 3]);
-    let by_discount_desc: Vec<Product> = block_on(c.order_by(|p| ((p.discount, SortDir::Desc), p.id))).unwrap();
+    let by_discount_desc: Vec<Product> = c.order_by(|p| ((p.discount, SortDir::Desc), p.id)).to_vec().unwrap();
     assert_eq!(ids(Ok(by_discount_desc)), [3, 6, 1, 4, 2, 5]);
 
     // A string parameter that looks like a field path or a pattern is still a string.
@@ -209,15 +213,15 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
     assert_eq!(run!(c.query(|p| p.name.len() == 3usize)), [6], "\"a\\0b\" is three bytes on the server");
     assert_eq!(run!(c.query(|p| p.name.chars().count() == 3usize)), [6]);
     assert_eq!(run!(c.query(|p| p.name == "a\0b")), [6], "a NUL inside a string parameter is compared exactly");
-    let stored: Vec<String> = block_on(c.query(|p| p.id == 6u64).select(|p| p.name)).unwrap();
+    let stored: Vec<String> = c.query(|p| p.id == 6u64).select(|p| p.name).to_vec().unwrap();
     assert_eq!(stored, ["a\0b"], "and round-trips");
 
     // A regular expression cannot carry a NUL, so the prefix is refused before it is sent.
-    let refused: Result<Vec<Product>, StorageError> = block_on(c.query(|p| p.name.starts_with("a\0")));
+    let refused: Result<Vec<Product>, StorageError> = c.query(|p| p.name.starts_with("a\0")).to_vec();
     assert!(matches!(refused.as_ref().err().and_then(self::refused), Some(MongoRefusal::EmbeddedNul { .. })), "{refused:?}");
 
     // BSON integers are signed 64-bit.
-    let too_big: Result<Vec<Product>, StorageError> = block_on(c.query(|p| p.id == u64::MAX));
+    let too_big: Result<Vec<Product>, StorageError> = c.query(|p| p.id == u64::MAX).to_vec();
     assert!(matches!(too_big.as_ref().err().and_then(self::refused), Some(MongoRefusal::UnsignedOverflow { .. })), "{too_big:?}");
     let mut unstorable = catalog();
     unstorable[0].id = u64::MAX;
@@ -228,16 +232,16 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
 
     // Projections, containers and scalar terminals.
     let cheap: std::collections::BTreeMap<u64, i64> =
-        block_on(c.query(|p| p.price < 200).select(|p| (p.id, p.price))).unwrap();
+        c.query(|p| p.price < 200).select(|p| (p.id, p.price)).collect_into().unwrap();
     assert_eq!(cheap.into_iter().collect::<Vec<_>>(), [(1, 100), (4, 50), (6, 20)]);
-    let first: Option<Product> = block_on(c.order_by(|p| (p.tier, SortDir::Desc))).unwrap();
+    let first: Option<Product> = c.order_by(|p| (p.tier, SortDir::Desc)).first().unwrap();
     assert_eq!(first.map(|p| p.id), Some(2), "Vip is the highest tier; id breaks the tie");
-    assert_eq!(block_on(c.take(0).count()).unwrap(), 0);
-    assert_eq!(block_on(c.skip(4).count()).unwrap(), 2);
+    assert_eq!(c.take(0).count().unwrap(), 0);
+    assert_eq!(c.skip(4).count().unwrap(), 2);
 
     // A detached plan runs here as it does on a slice.
     let spec = Product::plan().query(|p| p.discount.is_some()).order_by(|p| (p.price, SortDir::Desc)).take(2);
-    let from_server: Vec<Product> = block_on(c.apply(&spec)).unwrap();
+    let from_server: Vec<Product> = c.apply(&spec).to_vec().unwrap();
     let local = catalog();
     let from_slice: Vec<&Product> = local.apply(&spec).into();
     assert_eq!(ids(Ok(from_server)), from_slice.iter().map(|p| p.id).collect::<Vec<_>>());
@@ -315,15 +319,15 @@ fn arithmetic_at_the_limits_is_an_error_or_a_recorded_gap() {
     let c = &c.0;
 
     // Division by zero is an error here as in the reference evaluator (the server raises it).
-    let by_zero: Result<Vec<Product>, StorageError> = block_on(c.query(|p| p.price / 0 > 0));
+    let by_zero: Result<Vec<Product>, StorageError> = c.query(|p| p.price / 0 > 0).to_vec();
     assert!(matches!(by_zero, Err(StorageError::Engine(_))), "{by_zero:?}");
 
     // Overflow is not: the server continues in floating point. A projected overflow is refused
     // when the row is decoded, because a double is not an integer column value.
-    let overflow: Result<Vec<i64>, StorageError> = block_on(c.select(|p| p.price + i64::MAX));
+    let overflow: Result<Vec<i64>, StorageError> = c.select(|p| p.price + i64::MAX).to_vec();
     assert!(matches!(overflow, Err(StorageError::Engine(_))), "{overflow:?}");
     // Inside a predicate it is not detected. The reference evaluator reports an error here.
-    let undetected: Result<Vec<Product>, StorageError> = block_on(c.query(|p| p.price + i64::MAX > 0));
+    let undetected: Result<Vec<Product>, StorageError> = c.query(|p| p.price + i64::MAX > 0).to_vec();
     assert_eq!(undetected.map(|rows| rows.len()).ok(), Some(6), "known gap: see docs/ROADMAP.md");
 }
 
@@ -356,7 +360,7 @@ fn compact_filters_bind_current_values_and_preserve_scope_on_saved_sums() -> Res
         assert_eq!(checked(floor)?, scoped_total);
         assert_eq!(tenant.apply(&filter).sum(q!(|t| t.points))?, scoped_total);
         assert_eq!(all.apply(&filter).sum(q!(|t| t.points))?, all_total);
-        assert_eq!(block_on(tenant.apply(&filter).exists())?, floor < 10);
+        assert_eq!(tenant.apply(&filter).exists()?, floor < 10);
     }
     assert_eq!(tenant.apply(&saved).sum(q!(|t| t.points))?, -2);
     all.insert_ordered(&[Ticket { tenant: 1, score: 7, points: 12 }])?;
@@ -542,12 +546,161 @@ fn out_of_range_bson_values_return_engine_error_instead_of_panicking() -> Result
         .run()
         .map_err(|e| StorageError::engine(e.to_string()))?;
 
-    let err = block_on(scratch.0.query(|s| s.id == 2).all()).unwrap_err();
+    let err = scratch.0.query(|s| s.id == 2).to_vec().unwrap_err();
     assert!(matches!(err, StorageError::Engine(_)), "{err:?}");
     assert!(err.reason::<linqr::DecodeError>().is_some(), "{err:?}");
 
-    let proj_err = block_on(scratch.0.query(|s| s.id == 2).select(|s| s.tiny).all()).unwrap_err();
+    let proj_err = scratch.0.query(|s| s.id == 2).select(|s| s.tiny).to_vec().unwrap_err();
     assert!(matches!(proj_err, StorageError::Engine(_)), "{proj_err:?}");
     assert!(proj_err.reason::<linqr::DecodeError>().is_some(), "{proj_err:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_mongo_database_supports_decimal128_joins_semi_joins_grouping_watch_and_paging(
+) -> anyhow::Result<()> {
+    let Some(uri) = live::discover_uri() else {
+        return Ok(());
+    };
+    let db_name = format!("linqr_test_async_join_{}", std::process::id());
+    let async_db = AsyncMongoDatabase::connect(&uri, &db_name).await?;
+
+    let orders_seed = vec![
+        LedgerOrder {
+            id: 1,
+            tenant_id: 7,
+            region: "NA".into(),
+            customer: "APPROVED: Alpha".into(),
+            tier: Tier::Vip,
+            tax_rate: linqr::Decimal::new(8, 2),
+            credit: Some(linqr::Decimal::new(500, 2)),
+        },
+        LedgerOrder {
+            id: 2,
+            tenant_id: 7,
+            region: "EU".into(),
+            customer: "Beta".into(),
+            tier: Tier::Standard,
+            tax_rate: linqr::Decimal::new(20, 2),
+            credit: None,
+        },
+        LedgerOrder {
+            id: 3,
+            tenant_id: 99,
+            region: "NA".into(),
+            customer: "APPROVED: Other".into(),
+            tier: Tier::Vip,
+            tax_rate: linqr::Decimal::new(8, 2),
+            credit: None,
+        },
+    ];
+    let lines_seed = vec![
+        LedgerLine {
+            id: 10,
+            order_id: 1,
+            line_no: 1,
+            sku: "PRO-A".into(),
+            qty: linqr::Decimal::new(2, 0),
+            unit_price: linqr::Decimal::new(12550, 2),
+            rebate: None,
+        },
+        LedgerLine {
+            id: 11,
+            order_id: 1,
+            line_no: 2,
+            sku: "PRO-B".into(),
+            qty: linqr::Decimal::new(1, 0),
+            unit_price: linqr::Decimal::new(4900, 2),
+            rebate: None,
+        },
+        LedgerLine {
+            id: 12,
+            order_id: 3,
+            line_no: 1,
+            sku: "PRO-A".into(),
+            qty: linqr::Decimal::new(5, 0),
+            unit_price: linqr::Decimal::new(10000, 2),
+            rebate: None,
+        },
+    ];
+
+    let orders = async_db.collection::<LedgerOrder>("orders");
+    let lines = async_db.collection::<LedgerLine>("lines");
+    let _ = orders.collection().drop().await;
+    let _ = lines.collection().drop().await;
+    orders.insert_ordered(&orders_seed).await?;
+    lines.insert_ordered(&lines_seed).await?;
+
+    let t7_orders = orders.scoped(|o| o.tenant_id == 7);
+
+    // Async semi-joins `.with` / `.without`:
+    let with_ids: Vec<u64> = (&t7_orders)
+        .with((&lines).on(|o, l| o.id == l.order_id))
+        .select(|o| o.id)
+        .await?;
+    assert_eq!(with_ids, vec![1]);
+    let without_ids: Vec<u64> = (&t7_orders)
+        .without((&lines).on(|o, l| o.id == l.order_id))
+        .select(|o| o.id)
+        .await?;
+    assert_eq!(without_ids, vec![2]);
+
+    for (order_id, expected) in [(1u64, 1), (2, 0)] {
+        let related = || {
+            (&t7_orders)
+                .with((&lines).on(|o, l| o.id == l.order_id))
+                .query(|o| o.id == order_id)
+        };
+        assert_eq!(related().count().await?, expected);
+        assert_eq!(related().exists().await?, expected > 0);
+    }
+
+    for (order_id, expected) in [(1u64, vec![10u64, 11]), (2, vec![])] {
+        let joined = || {
+            (&t7_orders)
+                .join((&lines).on(|o, l| o.id == l.order_id))
+                .query(|o, _| o.id == order_id)
+        };
+        let rows: Vec<u64> = joined().select(|_, l| l.id).order_by(|id| *id).await?;
+        assert_eq!(rows, expected);
+        assert_eq!(joined().select(|_, l| l.id).count().await?, expected.len());
+        assert_eq!(joined().select(|_, l| l.id).exists().await?, !expected.is_empty());
+    }
+
+    // Async projected `.join` -> `.group_by` -> `.select` with `Bson::Decimal128` product sum:
+    let rollup: Vec<(String, u64, linqr::Decimal)> = (&t7_orders)
+        .join((&lines).query(|l| l.sku.contains("PRO")).on(|o, l| o.id == l.order_id))
+        .select(|o, l| (o.region, l.qty * l.unit_price))
+        .group_by(|r| r.0)
+        .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+        .order_by(|r| r.0)
+        .await?;
+    assert_eq!(
+        rollup,
+        vec![("NA".to_owned(), 2, linqr::Decimal::new(300, 0))]
+    );
+
+    // Watched & paged async joined stream:
+    let mut watched_skus = Vec::new();
+    let progress = (&t7_orders)
+        .join((&lines).on(|o, l| o.id == l.order_id))
+        .select(|_, l| l.sku)
+        .order_by(|s| *s)
+        .watch()
+        .on_each(|s| watched_skus.push(s))
+        .await?;
+    assert_eq!(progress.yielded, 2);
+    assert_eq!(watched_skus, vec!["PRO-A".to_owned(), "PRO-B".to_owned()]);
+
+    let mut pager = (&t7_orders)
+        .join((&lines).on(|o, l| o.id == l.order_id))
+        .select(|_, l| l.sku)
+        .order_by(|s| *s)
+        .paging();
+    assert_eq!(pager.pull(1).await?, Some(vec!["PRO-A".to_owned()]));
+    assert_eq!(pager.pull(2).await?, Some(vec!["PRO-B".to_owned()]));
+    assert_eq!(pager.pull(1).await?, None);
+
+    let _ = async_db.database().drop().await;
     Ok(())
 }

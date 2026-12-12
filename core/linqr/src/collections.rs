@@ -30,6 +30,13 @@ use std::marker::PhantomData;
 pub trait MemItem<T: Queryable>: Borrow<T> {
     /// The row as the destination's element type, for a query without a projection.
     fn into_out<Out: FromRow>(self) -> Out;
+    #[doc(hidden)]
+    fn borrowed_any<'a>(&self) -> Option<&'a dyn Any>
+    where
+        Self: 'a,
+    {
+        None
+    }
 }
 
 fn decode<T: Queryable, Out: FromRow>(row: &T) -> Out {
@@ -39,6 +46,12 @@ fn decode<T: Queryable, Out: FromRow>(row: &T) -> Out {
 impl<T: Queryable> MemItem<T> for &T {
     fn into_out<Out: FromRow>(self) -> Out {
         decode(self)
+    }
+    fn borrowed_any<'a>(&self) -> Option<&'a dyn Any>
+    where
+        Self: 'a,
+    {
+        Some(*self as &'a dyn Any)
     }
 }
 
@@ -177,7 +190,7 @@ macro_rules! scalar_vec_elements {
     )+};
 }
 scalar_vec_elements!(bool, char, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, String, Vec<u8>,
-    crate::Date, crate::Timestamp, crate::Uuid);
+    crate::Date, crate::Timestamp, crate::Uuid, crate::Decimal);
 impl<C: ColumnType> VecElement for Option<C> {
     type Row = Self;
     fn as_rows(items: &[Self]) -> Option<prepared::Rows<'_, Self>> { Some(prepared::Rows::Values(items)) }

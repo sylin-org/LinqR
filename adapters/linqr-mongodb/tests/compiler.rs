@@ -159,7 +159,7 @@ fn scalar_terminals_and_projections_have_their_own_tails() {
     let projected: Query<_, _, (), _> = nothing.select(|p| (p.id, p.price * 2, p.tag));
     let (tpl, params) = lower_to_physical(None, projected.plan(), ROWS);
     let art = MongoCompiler::compile(&tpl).unwrap();
-    assert_eq!(art.projected, Some(3));
+    assert_eq!(art.projected(), Some(3));
     assert_eq!(art.bind(&params).unwrap(), [doc! { "$project": {
         "_id": 0,
         "c0": "$id",

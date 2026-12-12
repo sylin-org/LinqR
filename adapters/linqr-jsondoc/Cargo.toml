@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 linqr.workspace = true
 linqr-storage.workspace = true
+linqr-document.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

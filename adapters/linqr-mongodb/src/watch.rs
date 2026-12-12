@@ -1,98 +1,45 @@
+//! Native asynchronous MongoDB collection handles, watched cursor streams, and pagers.
+
 use super::{
-    arr, compile_cached_mongo, d, decode_out, engine, lit, sum::mongo_error, Cx, MongoArtifact,
-    MongoCompiler, MongoEntity, MongoRefusal, Tpl,
+    check_row_scope, compile_cached_counted_mongo, decode_aggregate_docs, decode_count_docs,
+    decode_out, engine, mongo_error, prepare_pipeline, simple_collation, to_document, MongoArtifact,
+    MongoEntity,
 };
+use linqr::cardinality::{Cardinality, CardinalitySource};
 use linqr::group::AggregateSource;
 use linqr::paging::{AsyncPager, AsyncRows, OpenRows, PagingSource};
 use linqr::query::IntoFilter;
 use linqr::watch::{Progress, RunFacts, WatchSource, Watcher};
 use linqr::{LinqSource, Plan};
+use linqr_document::{COUNTED_ROW_FIELD, COUNTED_TOTAL_FIELD};
 use linqr_storage::{
-    lower_bounded_count, lower_to_physical, AggregateOp, ArtifactCache, AsyncExecutor, BoxFuture,
-    Fetch, FromRow, LogicalPlan, PhysicalTemplate, PlanCompiler, ProjectionShape, Scalar, SortSpec,
-    StorageError, TerminalDemand, Terminals, TryMapFuture,
+    lower_bounded_count, lower_to_physical, AggregateOp, AsyncExecutor, BoxFuture, Fetch, FromRow,
+    LogicalPlan, PhysicalTemplate, ProjectionShape, Scalar, StorageError, TerminalDemand, Terminals,
+    TryMapFuture,
 };
 use mongodb::bson::{Bson, Document};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::pin::Pin;
+use std::sync::Arc;
 
-const ROW: &str = "row";
-const TOTAL: &str = "total";
-
-struct CountedMongoCompiler;
-
-impl PlanCompiler for CountedMongoCompiler {
-    type Artifact = MongoArtifact;
-    type Refusal = MongoRefusal;
-
-    fn compile(tpl: &PhysicalTemplate) -> Result<Self::Artifact, Self::Refusal> {
-        MongoCompiler::compile_with_output_total(tpl, true)
-    }
-}
-
-static COUNTED_CACHE: ArtifactCache<MongoArtifact> = ArtifactCache::new();
-
-pub(super) fn counted_projection(
-    cx: &Cx<'_>,
-    shape: &ProjectionShape,
-    order: &[SortSpec],
-    out: &mut Vec<Tpl>,
-) -> Option<usize> {
-    let (row, projected) = match shape {
-        ProjectionShape::AllEntityColumns => {
-            if let Some(last_seg) = cx.tpl.groups.last() {
-                let g = last_seg.group.generation;
-                let width = last_seg.group.slots.len();
-                let doc_fields: Vec<(String, Tpl)> = (0..width)
-                    .map(|i| (format!("c{i}"), lit(format!("$__g{g}_{i}"))))
-                    .collect();
-                (Tpl::Doc(doc_fields), Some(width))
-            } else {
-                (
-                    d([(
-                        "$unsetField",
-                        d([("field", lit("_id")), ("input", lit("$$ROOT"))]),
-                    )]),
-                    None,
-                )
-            }
-        }
-        ProjectionShape::Exprs(es) => (Tpl::Doc(cx.projected_fields(es).collect()), Some(es.len())),
-    };
-    // Retain the established sort keys beside the payload. The window stage does not promise to
-    // preserve order, so explicitly restore it, including the usual `_id` tie breaker.
-    let (keys, ordering) = cx.sort_fields(order, true);
-    let mut envelope = vec![(ROW.to_owned(), row), ("_id".to_owned(), lit("$_id"))];
-    envelope.extend(keys);
-    out.push(d([("$replaceWith", Tpl::Doc(envelope))]));
-    let window = d([("documents", arr([lit("unbounded"), lit("unbounded")]))]);
-    let total = d([("$count", d([])), ("window", window)]);
-    out.push(d([(
-        "$setWindowFields",
-        d([("output", d([(TOTAL, total)]))]),
-    )]));
-    out.push(d([("$sort", Tpl::Doc(ordering))]));
-    out.push(d([(
-        "$project",
-        d([("_id", lit(0)), (ROW, lit(1)), (TOTAL, lit(1))]),
-    )]));
-    projected
-}
-
-/// A reusable watched-query source over a native asynchronous MongoDB collection.
+/// A reusable watched-query and async-execution source over a native asynchronous MongoDB collection.
 pub struct AsyncMongoCollection<T> {
-    coll: mongodb::Collection<Document>,
-    entity: PhantomData<fn() -> T>,
-    exact_output_total: bool,
-    batch_size: Option<NonZeroU32>,
+    pub(crate) coll: mongodb::Collection<Document>,
+    pub(crate) db: Option<mongodb::Database>,
+    pub(crate) join_group: Arc<()>,
+    pub(crate) entity: PhantomData<fn() -> T>,
+    pub(crate) exact_output_total: bool,
+    pub(crate) batch_size: Option<NonZeroU32>,
 }
 
 impl<T> Clone for AsyncMongoCollection<T> {
     fn clone(&self) -> Self {
         Self {
             coll: self.coll.clone(),
+            db: self.db.clone(),
+            join_group: self.join_group.clone(),
             entity: PhantomData,
             exact_output_total: self.exact_output_total,
             batch_size: self.batch_size,
@@ -104,6 +51,8 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
     pub fn new(coll: mongodb::Collection<Document>) -> Self {
         Self {
             coll,
+            db: None,
+            join_group: Arc::new(()),
             entity: PhantomData,
             exact_output_total: false,
             batch_size: None,
@@ -116,11 +65,45 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
         collection: &str,
     ) -> Result<Self, StorageError> {
         let client = mongodb::Client::with_uri_str(uri).await.map_err(engine)?;
-        Ok(Self::new(client.database(database).collection(collection)))
+        let db = client.database(database);
+        let coll = db.collection(collection);
+        Ok(Self {
+            coll,
+            db: Some(db),
+            join_group: Arc::new(()),
+            entity: PhantomData,
+            exact_output_total: false,
+            batch_size: None,
+        })
     }
 
     pub fn collection(&self) -> &mongodb::Collection<Document> {
         &self.coll
+    }
+
+    /// Appends `rows`, numbering `_id` from the collection's current size so source order
+    /// (ascending `_id`) matches insertion order.
+    pub async fn insert_ordered(&self, rows: &[T]) -> Result<(), StorageError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut docs = Vec::with_capacity(rows.len());
+        for row in rows {
+            docs.push(to_document(row)?);
+        }
+        let base = self
+            .coll
+            .count_documents(Document::new())
+            .await
+            .map_err(engine)? as i64;
+        for (i, doc) in docs.iter_mut().enumerate() {
+            doc.insert("_id", base + i as i64);
+        }
+        self.coll
+            .insert_many(docs)
+            .await
+            .map(|_| ())
+            .map_err(engine)
     }
 
     /// Requests a cursor batch size. It controls fetching and is reported separately from totals.
@@ -129,8 +112,7 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
         self
     }
 
-    /// Asks MongoDB 5.0 or later to count the result inside the aggregation. MongoDB must process
-    /// the entire result before it can return the first row. By default startup reports no total.
+    /// Asks MongoDB 5.0 or later to count the result inside the aggregation via `$setWindowFields`.
     pub fn with_exact_output_total(mut self) -> Self {
         self.exact_output_total = true;
         self
@@ -148,7 +130,10 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
     }
 
     /// Seals a saved filter ahead of all caller-supplied query stages.
-    pub fn scoped_plan(&self, scope: &Plan<T>) -> Result<ScopedAsyncMongoCollection<T>, StorageError> {
+    pub fn scoped_plan(
+        &self,
+        scope: &Plan<T>,
+    ) -> Result<ScopedAsyncMongoCollection<T>, StorageError> {
         MongoArtifact::validator(scope)?;
         Ok(ScopedAsyncMongoCollection {
             inner: self.clone(),
@@ -169,16 +154,14 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
         })
     }
 
-    async fn run_docs(
+    pub(crate) async fn run_pipeline_docs(
         &self,
-        art: &MongoArtifact,
-        params: &[Scalar],
-        scoped: bool,
+        pipeline: Vec<Document>,
+        use_simple_collation: bool,
     ) -> Result<Vec<Document>, StorageError> {
-        let pipeline = art.bind(params)?;
         let mut aggregate = self.coll.aggregate(pipeline);
-        if scoped {
-            aggregate = aggregate.collation(super::simple_collation());
+        if use_simple_collation {
+            aggregate = aggregate.collation(simple_collation());
         }
         if let Some(size) = self.batch_size {
             aggregate = aggregate.batch_size(size.get());
@@ -191,92 +174,71 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
         Ok(docs)
     }
 
-    async fn exec_count_async(
-        &self,
-        art: &MongoArtifact,
-        params: &[Scalar],
-        scoped: bool,
-    ) -> Result<usize, StorageError> {
-        match self.run_docs(art, params, scoped).await?.first().map(|doc| doc.get("n")) {
-            None => Ok(0),
-            Some(Some(Bson::Int32(n))) => Ok(*n as usize),
-            Some(Some(Bson::Int64(n))) => Ok(*n as usize),
-            Some(other) => Err(engine(format!("unexpected count result {other:?}"))),
-        }
-    }
-
-    async fn counted_async(
+    async fn run_query(
         &self,
         scope: Option<&Plan<T>>,
         plan: &LogicalPlan<T>,
-    ) -> Result<usize, StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Count);
-        let (art, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
-        self.exec_count_async(&art, &params, scope.is_some()).await
-    }
-
-    async fn exists_async(
-        &self,
-        scope: Option<&Plan<T>>,
-        plan: &LogicalPlan<T>,
-    ) -> Result<bool, StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists);
-        let (art, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
-        Ok(!self.run_docs(&art, &params, scope.is_some()).await?.is_empty())
+        demand: TerminalDemand,
+    ) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
+        let (tpl, params) = lower_to_physical(scope, plan, demand);
+        let (art, pipeline) = prepare_pipeline(&tpl, &params, &[])?;
+        let docs = self.run_pipeline_docs(pipeline, scope.is_some()).await?;
+        Ok((art, docs))
     }
 
     async fn cardinality_async(
         &self,
         scope: Option<&Plan<T>>,
         plan: &LogicalPlan<T>,
-        question: linqr::cardinality::Cardinality,
+        question: Cardinality,
     ) -> Result<bool, StorageError> {
         if let Some(answer) = question.decisive(0) {
             return Ok(answer);
         }
         let bound = question.bound();
-        let selected = if i64::try_from(bound).is_ok() {
-            let (template, params) = lower_bounded_count(scope, plan, bound);
-            let (artifact, _) = compile_cached_mongo(&template).map_err(StorageError::unsupported)?;
-            self.exec_count_async(&artifact, &params, scope.is_some()).await?
+        let (tpl, params) = if i64::try_from(bound).is_ok() {
+            lower_bounded_count(scope, plan, bound)
         } else {
-            self.counted_async(scope, plan).await?
+            lower_to_physical(scope, plan, TerminalDemand::Count)
         };
-        Ok(question.finish(selected))
+        let (_, pipeline) = prepare_pipeline(&tpl, &params, &[])?;
+        let docs = self.run_pipeline_docs(pipeline, scope.is_some()).await?;
+        Ok(question.finish(decode_count_docs(&docs)?))
     }
 
-    async fn open<Out>(
-        &self,
-        scope: Option<&Plan<T>>,
-        plan: &LogicalPlan<T>,
-    ) -> Result<(RunFacts, MongoRows<T, Out>), StorageError> {
-        let (tpl, params) = lower_to_physical(
-            scope,
-            plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
-        let (artifact, _) = if self.exact_output_total {
-            COUNTED_CACHE.get_or_compile::<CountedMongoCompiler>(&tpl)
+    pub(crate) async fn open_template<Entity: MongoEntity, Out>(
+        coll: &mongodb::Collection<Document>,
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+        relations: &[String],
+        use_simple_collation: bool,
+        exact_output_total: bool,
+        batch_size: Option<NonZeroU32>,
+    ) -> Result<(RunFacts, MongoRows<Entity, Out>), StorageError> {
+        let (artifact, pipeline) = if exact_output_total {
+            let (artifact, _) =
+                compile_cached_counted_mongo(tpl).map_err(StorageError::unsupported)?;
+            let pipeline = artifact.bind_with_relations(params, relations)?;
+            (artifact, pipeline)
         } else {
-            compile_cached_mongo(&tpl)
+            prepare_pipeline(tpl, params, relations)?
+        };
+        let mut aggregate = coll.aggregate(pipeline);
+        if use_simple_collation {
+            aggregate = aggregate.collation(simple_collation());
         }
-        .map_err(StorageError::unsupported)?;
-        let mut aggregate = self.coll.aggregate(artifact.bind(&params)?);
-        if scope.is_some() {
-            aggregate = aggregate.collation(super::simple_collation());
-        }
-        let mut cursor = match self.batch_size {
+        let mut cursor = match batch_size {
             Some(size) => aggregate.batch_size(size.get()),
             None => aggregate,
         }
         .await
         .map_err(mongo_error)?;
 
-        let with_batch = |facts: RunFacts| match self.batch_size {
+        let with_batch = |facts: RunFacts| match batch_size {
             Some(size) => facts.with_batch_size(size.get()),
             None => facts,
         };
-        let (facts, first, exhausted) = if self.exact_output_total {
+        let (facts, first, exhausted) = if exact_output_total {
             if cursor.advance().await.map_err(mongo_error)? {
                 let doc = cursor.deserialize_current().map_err(mongo_error)?;
                 (RunFacts::output(output_total(&doc)?), Some(doc), false)
@@ -293,10 +255,32 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
                 artifact,
                 first,
                 exhausted,
-                counted: self.exact_output_total,
+                counted: exact_output_total,
                 row: PhantomData,
             },
         ))
+    }
+
+    async fn open<Out>(
+        &self,
+        scope: Option<&Plan<T>>,
+        plan: &LogicalPlan<T>,
+    ) -> Result<(RunFacts, MongoRows<T, Out>), StorageError> {
+        let (tpl, params) = lower_to_physical(
+            scope,
+            plan,
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        );
+        Self::open_template::<T, Out>(
+            &self.coll,
+            &tpl,
+            &params,
+            &[],
+            scope.is_some(),
+            self.exact_output_total,
+            self.batch_size,
+        )
+        .await
     }
 
     async fn run<Out: FromRow>(
@@ -317,7 +301,7 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
 #[doc(hidden)]
 pub struct MongoRows<T, Out> {
     cursor: mongodb::Cursor<Document>,
-    artifact: std::sync::Arc<MongoArtifact>,
+    artifact: Arc<MongoArtifact>,
     first: Option<Document>,
     exhausted: bool,
     counted: bool,
@@ -342,7 +326,7 @@ impl<T: MongoEntity, Out: FromRow> AsyncRows for MongoRows<T, Out> {
 }
 
 fn output_total(doc: &Document) -> Result<u64, StorageError> {
-    let count = match doc.get(TOTAL) {
+    let count = match doc.get(COUNTED_TOTAL_FIELD) {
         Some(Bson::Int32(n)) => i64::from(*n),
         Some(Bson::Int64(n)) => *n,
         value => return Err(engine(format!("unexpected MongoDB cursor total {value:?}"))),
@@ -351,13 +335,13 @@ fn output_total(doc: &Document) -> Result<u64, StorageError> {
 }
 
 fn payload(doc: &Document) -> Result<&Document, StorageError> {
-    doc.get_document(ROW).map_err(engine)
+    doc.get_document(COUNTED_ROW_FIELD).map_err(engine)
 }
 
 /// A native asynchronous MongoDB source with a mandatory filter.
 pub struct ScopedAsyncMongoCollection<T: MongoEntity> {
-    inner: AsyncMongoCollection<T>,
-    mandatory_scope: Plan<T>,
+    pub(crate) inner: AsyncMongoCollection<T>,
+    pub(crate) mandatory_scope: Plan<T>,
 }
 
 impl<T: MongoEntity> Clone for ScopedAsyncMongoCollection<T> {
@@ -373,9 +357,14 @@ impl<T: MongoEntity> ScopedAsyncMongoCollection<T> {
     /// Checks the row against the sealed filter before inserting it.
     pub async fn insert_checked(&self, row: &T) -> Result<(), StorageError> {
         MongoArtifact::validator(&self.mandatory_scope)?;
-        super::check_row_scope(&self.mandatory_scope, row, 0)?;
-        let doc = super::to_document(row)?;
-        self.inner.coll.insert_one(doc).await.map(|_| ()).map_err(engine)
+        check_row_scope(&self.mandatory_scope, row, 0)?;
+        let doc = to_document(row)?;
+        self.inner
+            .coll
+            .insert_one(doc)
+            .await
+            .map(|_| ())
+            .map_err(engine)
     }
 
     /// Requests a cursor batch size while retaining the scope.
@@ -391,8 +380,8 @@ impl<T: MongoEntity> ScopedAsyncMongoCollection<T> {
     }
 }
 
-type MongoWatch<'a> = Pin<Box<dyn Future<Output = Result<Progress, StorageError>> + Send + 'a>>;
-type MongoPager<'a, T, O> =
+pub type MongoWatch<'a> = Pin<Box<dyn Future<Output = Result<Progress, StorageError>> + Send + 'a>>;
+pub type MongoPager<'a, T, O> =
     AsyncPager<OpenRows<'a, MongoRows<T, O>, StorageError>, MongoRows<T, O>>;
 
 macro_rules! mongo_watch_source {
@@ -404,8 +393,8 @@ macro_rules! mongo_watch_source {
         impl<'a, T: MongoEntity> AsyncExecutor for &'a $handle<T> {
             type Error = StorageError;
             type FetchFuture<Out: FromRow> = TryMapFuture<
-                BoxFuture<'a, Result<(std::sync::Arc<MongoArtifact>, Vec<Document>), StorageError>>,
-                fn((std::sync::Arc<MongoArtifact>, Vec<Document>)) -> Result<Vec<Out>, StorageError>,
+                BoxFuture<'a, Result<(Arc<MongoArtifact>, Vec<Document>), StorageError>>,
+                fn((Arc<MongoArtifact>, Vec<Document>)) -> Result<Vec<Out>, StorageError>,
             >;
 
             fn fetch_async<Out: FromRow>(
@@ -413,14 +402,10 @@ macro_rules! mongo_watch_source {
                 plan: LogicalPlan<T>,
                 fetch: Fetch,
             ) -> Self::FetchFuture<Out> {
-                let fut: BoxFuture<'a, Result<(std::sync::Arc<MongoArtifact>, Vec<Document>), StorageError>> =
+                let fut: BoxFuture<'a, Result<(Arc<MongoArtifact>, Vec<Document>), StorageError>> =
                     Box::pin(async move {
                         let $this = self;
-                        let scope = $scope;
-                        let (tpl, params) = lower_to_physical(scope, &plan, fetch.into());
-                        let (art, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
-                        let docs = $collection.run_docs(&art, &params, scope.is_some()).await?;
-                        Ok((art, docs))
+                        $collection.run_query($scope, &plan, fetch.into()).await
                     });
                 TryMapFuture::new(fut, |(art, docs)| {
                     docs.iter().map(|doc| decode_out::<T, Out>(&art, doc)).collect()
@@ -435,25 +420,31 @@ macro_rules! mongo_watch_source {
             fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
                 Box::pin(async move {
                     let $this = self;
-                    $collection.counted_async($scope, &plan).await
+                    let (_, docs) = $collection
+                        .run_query($scope, &plan, TerminalDemand::Count)
+                        .await?;
+                    decode_count_docs(&docs)
                 })
             }
 
             fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
                 Box::pin(async move {
                     let $this = self;
-                    $collection.exists_async($scope, &plan).await
+                    let (_, docs) = $collection
+                        .run_query($scope, &plan, TerminalDemand::Exists)
+                        .await?;
+                    Ok(!docs.is_empty())
                 })
             }
         }
 
-        impl<'a, T: MongoEntity> linqr::cardinality::CardinalitySource for &'a $handle<T> {
+        impl<'a, T: MongoEntity> CardinalitySource for &'a $handle<T> {
             type Decision = BoxFuture<'a, Result<bool, StorageError>>;
 
             fn run_cardinality(
                 self,
                 plan: LogicalPlan<T>,
-                question: linqr::cardinality::Cardinality,
+                question: Cardinality,
             ) -> Self::Decision {
                 Box::pin(async move {
                     let $this = self;
@@ -475,16 +466,10 @@ macro_rules! mongo_watch_source {
             ) -> Self::AggregateResult<Out> {
                 let fut: BoxFuture<'a, Result<Vec<Scalar>, StorageError>> = Box::pin(async move {
                     let $this = self;
-                    let scope = $scope;
-                    let (tpl, params) = lower_to_physical(scope, &plan, TerminalDemand::Aggregate(ops));
-                    let (artifact, _) = compile_cached_mongo(&tpl).map_err(StorageError::unsupported)?;
-                    super::sum::async_aggregate(
-                        &$collection.coll,
-                        &artifact,
-                        &params,
-                        scope.is_some(),
-                    )
-                    .await
+                    let (art, docs) = $collection
+                        .run_query($scope, &plan, TerminalDemand::Aggregate(ops))
+                        .await?;
+                    decode_aggregate_docs(&art, &docs)
                 });
                 TryMapFuture::new(fut, |scalars| {
                     Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
@@ -506,9 +491,9 @@ macro_rules! mongo_watch_source {
                 M: 'a,
             {
                 let $this = self;
-                AsyncPager::new(Box::pin(
-                    async move { $collection.open($scope, &plan).await },
-                ))
+                AsyncPager::new(Box::pin(async move {
+                    $collection.open($scope, &plan).await
+                }))
             }
         }
 

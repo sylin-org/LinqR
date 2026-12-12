@@ -965,3 +965,449 @@ proptest! {
         }
     }
 }
+
+// ============================================================================
+// Epic 07: `Decimal`, `.contains(..)`, `.distinct()`, semi-joins, and projected
+// `join -> select -> group_by` across both frontends and every topology ring
+// ============================================================================
+
+fn arb_ledger_order(id: u64) -> impl Strategy<Value = LedgerOrder> {
+    (
+        1u64..=2,
+        prop_oneof![Just("NA".to_string()), Just("EU".to_string()), Just("APAC".to_string())],
+        prop_oneof![
+            Just("Acme.Corp".to_string()),
+            Just("Globex*EU".to_string()),
+            Just("Initech+Co".to_string()),
+            Just("Umbrella[Lab]".to_string()),
+        ],
+        0usize..3,
+        0i64..=2500,
+        prop::option::of(-500i64..=2500),
+    )
+        .prop_map(
+            move |(tenant_id, region, customer, tier_i, tax_bps, credit_cents)| LedgerOrder {
+                id,
+                tenant_id,
+                region,
+                customer,
+                tier: Tier::ALL[tier_i],
+                tax_rate: linqr::Decimal::new(tax_bps, 4),
+                credit: credit_cents.map(|c| linqr::Decimal::new(c, 2)),
+            },
+        )
+}
+
+fn arb_ledger_line(id: u64) -> impl Strategy<Value = LedgerLine> {
+    (
+        1u64..=8,
+        1i64..=4,
+        prop_oneof![
+            Just("SKU.GPU".to_string()),
+            Just("SKU*RAM".to_string()),
+            Just("SKU+SSD".to_string()),
+        ],
+        1i64..=8,
+        50i64..=5000,
+        prop::option::of(0i64..=250),
+    )
+        .prop_map(
+            move |(order_id, line_no, sku, qty, unit_cents, rebate_cents)| LedgerLine {
+                id,
+                order_id,
+                line_no,
+                sku,
+                qty: linqr::Decimal::new(qty, 0),
+                unit_price: linqr::Decimal::new(unit_cents, 2),
+                rebate: rebate_cents.map(|c| linqr::Decimal::new(c, 2)),
+            },
+        )
+}
+
+#[derive(Clone)]
+struct SlotTable<T>(usize, std::marker::PhantomData<fn() -> T>);
+
+#[derive(Clone)]
+struct SlotJoin(StorageRelation<usize>);
+
+impl<T: Queryable> linqr::LinqSource for SlotTable<T> {
+    type Entity = T;
+}
+
+impl<T: Queryable> JoinSource for SlotTable<T> {
+    type Backend = SlotJoin;
+    fn join_leaf(self, plan: LogicalPlan<T>) -> SlotJoin {
+        SlotJoin(StorageRelation::from_table::<T>(self.0, None).with_plan(&plan))
+    }
+}
+
+impl<T: Queryable> JoinStart for SlotTable<T> {}
+
+impl JoinBackend for SlotJoin {
+    type Error = StorageError;
+    type Source<Shape: Queryable> = JoinedSource<Self, Shape>;
+    fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
+        JoinedSource::new(tree)
+    }
+    fn sum<V: linqr::group::SumTotal>(_: JoinTree<Self>, _: JoinExpression) -> Result<V, StorageError> {
+        unreachable!()
+    }
+}
+
+fn map_slot_tree(tree: &JoinTree<SlotJoin>) -> JoinTree<StorageRelation<usize>> {
+    match tree {
+        JoinTree::Source(s) => JoinTree::Source(s.0.clone()),
+        JoinTree::Invalid(e) => JoinTree::Invalid(e.clone()),
+        JoinTree::Filter(inner, expr) => JoinTree::Filter(Box::new(map_slot_tree(inner)), expr.clone()),
+        JoinTree::Inner { left, right, on, left_width } => JoinTree::Inner {
+            left: Box::new(map_slot_tree(left)),
+            right: right.0.clone(),
+            on: on.clone(),
+            left_width: *left_width,
+        },
+    }
+}
+
+fn arb_needle() -> impl Strategy<Value = &'static str> {
+    prop_oneof![
+        Just("."),
+        Just("*"),
+        Just("+"),
+        Just("["),
+        Just("Acme"),
+        Just(""),
+    ]
+}
+
+// Uncapped property suite so `PROPTEST_CASES=20000` exercises 20,000 randomized
+// `Decimal` + `contains` + `distinct` + semi-join + `join -> select -> group_by`
+// pipelines across `Vec`, slices, `.pairs()`, both frontends, and `eval_fused_multi_projected`.
+proptest! {
+    #[test]
+    fn proptest_decimal_contains_distinct_and_join_group_in_memory(
+        orders in prop::collection::vec(0u8..1, 0..=8).prop_flat_map(|slots| {
+            (0..slots.len()).map(|i| arb_ledger_order((i + 1) as u64)).collect::<Vec<_>>()
+        }),
+        lines in prop::collection::vec(0u8..1, 0..=12).prop_flat_map(|slots| {
+            (0..slots.len()).map(|i| arb_ledger_line((i + 1) as u64)).collect::<Vec<_>>()
+        }),
+        needle in arb_needle(),
+    ) {
+        let zero = linqr::Decimal::ZERO;
+        let order_slice: &[LedgerOrder] = &orders;
+        let line_slice: &[LedgerLine] = &lines;
+
+        // 1. `.contains(needle)` + `.distinct()` across unadorned closures and `q!`
+        let distinct_plan = LedgerOrder::plan()
+            .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
+            .select(|o| o.region)
+            .distinct()
+            .order_by(|r| *r);
+        let distinct_plan_q = LedgerOrder::plan()
+            .query(q!(|o| o.tenant_id == 1 && o.customer.contains(needle)))
+            .select(q!(|o| o.region))
+            .distinct()
+            .order_by(q!(|r| *r));
+        let mut expected_regions: Vec<String> = orders
+            .iter()
+            .filter(|o| o.tenant_id == 1 && o.customer.contains(needle))
+            .map(|o| o.region.clone())
+            .collect();
+        expected_regions.sort();
+        expected_regions.dedup();
+        prop_assert_eq!(orders.apply(&distinct_plan).to_vec(), expected_regions.clone());
+        prop_assert_eq!(order_slice.apply(&distinct_plan_q).to_vec(), expected_regions);
+
+        // 2. `.with(..)` and `.without(..)` semi-joins vs ground-truth iterator partition
+        let (expected_with, expected_without): (Vec<u64>, Vec<u64>) = {
+            let (w, wo): (Vec<&LedgerOrder>, Vec<&LedgerOrder>) = orders
+                .iter()
+                .filter(|o| o.tenant_id == 1)
+                .partition(|o| lines.iter().any(|l| l.order_id == o.id));
+            (w.into_iter().map(|o| o.id).collect(), wo.into_iter().map(|o| o.id).collect())
+        };
+        prop_assert_eq!(
+            orders
+                .query(|o| o.tenant_id == 1)
+                .with((&lines).on(|o, l| o.id == l.order_id))
+                .select(|o| o.id)
+                .to_vec(),
+            expected_with
+        );
+        prop_assert_eq!(
+            order_slice
+                .query(q!(|o| o.tenant_id == 1))
+                .without(line_slice.on(|o, l| o.id == l.order_id))
+                .select(q!(|o| o.id))
+                .to_vec(),
+            expected_without
+        );
+
+        // 3. Projected `join -> select -> group_by -> select` + `eval_fused_multi_projected`
+        let pairs = order_slice
+            .query(|o| o.tenant_id == 1 && o.customer.contains(needle))
+            .join(line_slice.on(|o, l| o.id == l.order_id))
+            .pairs();
+        let expected_net: linqr::Decimal = pairs
+            .iter()
+            .fold(zero, |acc, (_, l)| {
+                acc + (l.qty * l.unit_price - l.rebate.unwrap_or(zero))
+            });
+        let actual_net = orders
+            .query(|o| o.tenant_id == 1 && o.customer.contains(needle))
+            .join((&lines).on(|o, l| o.id == l.order_id))
+            .sum(move |_, l| l.qty * l.unit_price - l.rebate.unwrap_or(zero))
+            .unwrap();
+        prop_assert_eq!(actual_net, expected_net);
+
+        let grouped_vec = orders
+            .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
+            .join((&lines).on(|o, l| o.id == l.order_id))
+            .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
+            .group_by(|row| row.0)
+            .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+            .order_by(|r| r.0)
+            .to_vec();
+        let grouped_q = order_slice
+            .query(q!(|o| o.tenant_id == 1 && o.customer.contains(needle)))
+            .join(line_slice.on(|o, l| o.id == l.order_id))
+            .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
+            .group_by(q!(|row| row.0))
+            .select(|g| (g.key, g.count(), g.sum(q!(|row| row.1))))
+            .order_by(q!(|r| r.0))
+            .to_vec();
+        prop_assert_eq!(&grouped_vec, &grouped_q);
+
+        // Multi-relation physical lowering + `eval_fused_multi_projected` oracle check:
+        let slot_q: Query<_, _, (), Projected> = SlotTable::<LedgerOrder>(0, std::marker::PhantomData)
+            .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
+            .join(SlotTable::<LedgerLine>(1, std::marker::PhantomData).on(|o, l| o.id == l.order_id))
+            .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
+            .group_by(|row| row.0)
+            .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+            .order_by(|r| r.0);
+        let (slot_src, post_plan) = slot_q.into_parts();
+        let (tpl, params, slots) = lower_join_to_physical(
+            &map_slot_tree(slot_src.tree()),
+            &post_plan,
+            TerminalDemand::Rows(ProjectionShape::Exprs(post_plan.projections().to_vec())),
+        )
+        .unwrap();
+        prop_assert_eq!(slots, vec![0usize, 1usize]);
+        let fused_rows = eval_fused_multi_projected(
+            &tpl,
+            &params,
+            &[relation_rows(&orders), relation_rows(&lines)],
+        )
+        .unwrap();
+        let decoded_fused: Vec<(Tier, u64, linqr::Decimal)> = fused_rows
+            .into_iter()
+            .map(|r| <(Tier, u64, linqr::Decimal) as linqr::entity::FromRow>::try_from_row(&mut r.into_iter()).unwrap())
+            .collect();
+        prop_assert_eq!(decoded_fused, grouped_vec);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(150))]
+
+    #[test]
+    fn proptest_epic07_cross_topology_oracles(
+        orders in prop::collection::vec(0u8..1, 0..=7).prop_flat_map(|slots| {
+            (0..slots.len()).map(|i| arb_ledger_order((i + 1) as u64)).collect::<Vec<_>>()
+        }),
+        lines in prop::collection::vec(0u8..1, 0..=10).prop_flat_map(|slots| {
+            (0..slots.len()).map(|i| arb_ledger_line((i + 1) as u64)).collect::<Vec<_>>()
+        }),
+        needle in arb_needle(),
+    ) {
+        let zero = linqr::Decimal::ZERO;
+        static EPIC07_RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        let rt = EPIC07_RT.get_or_init(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+
+        let distinct_plan = LedgerOrder::plan()
+            .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
+            .select(|o| o.region)
+            .distinct()
+            .order_by(|r| *r);
+        let distinct_plan_q = LedgerOrder::plan()
+            .query(q!(|o| o.tenant_id == 1 && o.customer.contains(needle)))
+            .select(q!(|o| o.region))
+            .distinct()
+            .order_by(q!(|r| *r));
+
+        let expected_regions = orders.apply(&distinct_plan).to_vec();
+        let expected_without: Vec<u64> = orders
+            .query(|o| o.tenant_id == 1)
+            .without((&lines).on(|o, l| o.id == l.order_id))
+            .order_by(|o| o.id)
+            .select(|o| o.id)
+            .to_vec();
+        let expected_rollup: Vec<(Tier, u64, linqr::Decimal)> = orders
+            .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
+            .join((&lines).on(|o, l| o.id == l.order_id))
+            .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
+            .group_by(|row| row.0)
+            .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+            .order_by(|r| r.0)
+            .to_vec();
+        let expected_line_sum: linqr::Decimal = lines
+            .query(move |l| l.sku.contains(needle))
+            .sum(move |l| l.qty * l.unit_price - l.rebate.unwrap_or(zero))
+            .unwrap();
+
+        // 1. `Feed` streaming Decimal sum + `.contains(..)`
+        let feed_sum = rt.block_on(
+            linqr_stream::Feed::new(futures_util::stream::iter(lines.clone()))
+                .query(move |l| l.sku.contains(needle))
+                .sum(move |l| l.qty * l.unit_price - l.rebate.unwrap_or(zero))
+        ).unwrap();
+        prop_assert_eq!(feed_sum, expected_line_sum);
+
+        // 2. `SqliteDatabase` (Relational Ring)
+        let sqlite_db = SqliteDatabase::open_in_memory().unwrap();
+        let sq_orders = sqlite_db.create_table_named("orders", &orders).unwrap();
+        let sq_lines = sqlite_db.create_table_named("lines", &lines).unwrap();
+        prop_assert_eq!(
+            rt.block_on(async { sq_orders.apply(&distinct_plan_q).all().await }).unwrap(),
+            expected_regions.clone()
+        );
+        prop_assert_eq!(
+            rt.block_on(async {
+                sq_orders
+                    .query(|o| o.tenant_id == 1)
+                    .without(sq_lines.on(|o, l| o.id == l.order_id))
+                    .order_by(|o| o.id)
+                    .select(|o| o.id)
+                    .all()
+                    .await
+            }).unwrap(),
+            expected_without.clone()
+        );
+        prop_assert_eq!(
+            rt.block_on(async {
+                sq_orders
+                    .query(q!(|o| o.tenant_id == 1 && o.customer.contains(needle)))
+                    .join(sq_lines.on(|o, l| o.id == l.order_id))
+                    .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
+                    .group_by(q!(|row| row.0))
+                    .select(|g| (g.key, g.count(), g.sum(q!(|row| row.1))))
+                    .order_by(q!(|r| r.0))
+                    .all()
+                    .await
+            }).unwrap(),
+            expected_rollup.clone()
+        );
+
+        // 3. `JsonDocDatabase` (Document Ring)
+        let json_db = JsonDocDatabase::new();
+        let jd_orders = json_db.insert("orders", &orders).unwrap();
+        let jd_lines = json_db.insert("lines", &lines).unwrap();
+        prop_assert_eq!(jd_orders.apply(&distinct_plan).to_vec().unwrap(), expected_regions.clone());
+        prop_assert_eq!(
+            jd_orders
+                .query(q!(|o| o.tenant_id == 1))
+                .without((&jd_lines).on(|o, l| o.id == l.order_id))
+                .order_by(q!(|o| o.id))
+                .select(q!(|o| o.id))
+                .to_vec()
+                .unwrap(),
+            expected_without.clone()
+        );
+        prop_assert_eq!(
+            jd_orders
+                .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
+                .join((&jd_lines).on(|o, l| o.id == l.order_id))
+                .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
+                .group_by(|row| row.0)
+                .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+                .order_by(|r| r.0)
+                .to_vec()
+                .unwrap(),
+            expected_rollup.clone()
+        );
+
+        // Keep ordinary local tests usable without databases. In the live gate both
+        // integrations must execute for every generated case.
+        static REQUIRE_LIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let require_live = *REQUIRE_LIVE.get_or_init(|| std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_some());
+        static PG_DB: std::sync::OnceLock<Option<linqr_sqlx::PgDatabase>> = std::sync::OnceLock::new();
+        let pg_opt = PG_DB.get_or_init(|| {
+            let uri = linqr_sqlx::live::discover_uri()?;
+            Some(rt.block_on(linqr_sqlx::PgDatabase::connect(&uri)).expect("reachable PostgreSQL must open a test pool"))
+        });
+        let mongo_opt = live::database();
+        prop_assert!(!require_live || pg_opt.is_some(), "the live property gate requires PostgreSQL");
+        prop_assert!(!require_live || mongo_opt.is_some(), "the live property gate requires MongoDB");
+        if let Some(pg_db) = pg_opt {
+            let ord_name = format!("prop_pg_ord_{}", std::process::id());
+            let lin_name = format!("prop_pg_lin_{}", std::process::id());
+            let (pg_regions, pg_without, pg_rollup) = rt.block_on(async {
+                let pg_orders = pg_db.create_table_named(&ord_name, &orders).await.unwrap();
+                let pg_lines = pg_db.create_table_named(&lin_name, &lines).await.unwrap();
+                let r1 = pg_orders.apply(&distinct_plan_q).all().await.unwrap();
+                let r2 = pg_orders
+                    .query(|o| o.tenant_id == 1)
+                    .without(pg_lines.on(|o, l| o.id == l.order_id))
+                    .order_by(|o| o.id)
+                    .select(|o| o.id)
+                    .all()
+                    .await
+                    .unwrap();
+                let r3 = pg_orders
+                    .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
+                    .join(pg_lines.on(|o, l| o.id == l.order_id))
+                    .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
+                    .group_by(|row| row.0)
+                    .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
+                    .order_by(|r| r.0)
+                    .all()
+                    .await
+                    .unwrap();
+                pg_db.drop_table(&ord_name).await.unwrap();
+                pg_db.drop_table(&lin_name).await.unwrap();
+                (r1, r2, r3)
+            });
+            prop_assert_eq!(pg_regions, expected_regions.clone());
+            prop_assert_eq!(pg_without, expected_without.clone());
+            prop_assert_eq!(pg_rollup, expected_rollup.clone());
+        }
+
+        // 5. Live MongoDB (`MongoDatabase`) when reachable
+        if let Some(raw_db) = mongo_opt {
+            let mongo_db = linqr_mongodb::MongoDatabase::new(raw_db.clone());
+            let ord_coll = mongo_db.collection::<LedgerOrder>("prop_epic07_orders");
+            let lin_coll = mongo_db.collection::<LedgerLine>("prop_epic07_lines");
+            ord_coll.collection().drop().run().unwrap();
+            lin_coll.collection().drop().run().unwrap();
+            if !orders.is_empty() {
+                ord_coll.insert_ordered(&orders).unwrap();
+            }
+            if !lines.is_empty() {
+                lin_coll.insert_ordered(&lines).unwrap();
+            }
+            let m_regions = ord_coll.apply(&distinct_plan).to_vec().unwrap();
+            let m_without = ord_coll
+                .query(q!(|o| o.tenant_id == 1))
+                .without((&lin_coll).on(|o, l| o.id == l.order_id))
+                .order_by(q!(|o| o.id))
+                .select(q!(|o| o.id))
+                .to_vec()
+                .unwrap();
+            let m_rollup = ord_coll
+                .query(q!(|o| o.tenant_id == 1 && o.customer.contains(needle)))
+                .join((&lin_coll).on(|o, l| o.id == l.order_id))
+                .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
+                .group_by(q!(|row| row.0))
+                .select(|g| (g.key, g.count(), g.sum(q!(|row| row.1))))
+                .order_by(q!(|r| r.0))
+                .to_vec()
+                .unwrap();
+            ord_coll.collection().drop().run().unwrap();
+            lin_coll.collection().drop().run().unwrap();
+            prop_assert_eq!(m_regions, expected_regions);
+            prop_assert_eq!(m_without, expected_without);
+            prop_assert_eq!(m_rollup, expected_rollup);
+        }
+    }
+}

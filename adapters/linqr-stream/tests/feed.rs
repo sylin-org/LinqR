@@ -405,3 +405,352 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
     assert_eq!(grouped_err, Err(FeedError::UnsupportedGroup));
     assert_eq!(polls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn distinct_and_joins_refuse_upfront_with_zero_upstream_polls_and_immediate_drop() {
+    use linqr::paging::PageError;
+
+    #[derive(Queryable, Debug, PartialEq)]
+    struct LeftRow {
+        id: u64,
+        amount: i64,
+    }
+
+    #[derive(Queryable, Debug)]
+    struct RightRow {
+        left_id: u64,
+        qty: i64,
+    }
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counted_left = || {
+        let p = polls.clone();
+        stream::poll_fn(move |_| {
+            p.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(Some(LeftRow { id: 1, amount: 10 }))
+        })
+    };
+    let counted_right = || {
+        let p = polls.clone();
+        stream::poll_fn(move |_| {
+            p.fetch_add(1, Ordering::SeqCst);
+            Poll::Ready(Some(RightRow { left_id: 1, qty: 2 }))
+        })
+    };
+
+    // 1. `.distinct()` returns `UnsupportedDistinct` (distinct from `UnsupportedGroup`) on 0 polls:
+    assert_eq!(
+        Feed::new(counted_left())
+            .select(|r| r.id)
+            .distinct()
+            .all()
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedDistinct)
+    );
+    assert_eq!(
+        Feed::new(counted_left())
+            .scoped(|r| r.amount > 0)
+            .distinct()
+            .count()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedDistinct)
+    );
+    assert_eq!(
+        Feed::new(counted_left())
+            .select(|r| r.id)
+            .distinct()
+            .on_each(|_| panic!("distinct must refuse before polling"))
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedDistinct)
+    );
+    let mut distinct_pager = Feed::new(counted_left())
+        .select(|r| r.id)
+        .distinct()
+        .paging();
+    assert_eq!(
+        distinct_pager.pull(4).now_or_never().unwrap(),
+        Err(PageError::Source(FeedError::UnsupportedDistinct))
+    );
+    assert!(FeedError::UnsupportedDistinct
+        .to_string()
+        .contains("distinct"));
+
+    // 2. Joins drop live channel streams immediately and refuse every terminal with `UnsupportedJoin`:
+    let (tx_l, rx_l) = mpsc::channel::<LeftRow>(1);
+    let (tx_r, rx_r) = mpsc::channel::<RightRow>(1);
+    let joined = Feed::new(rx_l).join(Feed::new(rx_r).on(|l, r| l.id == r.left_id));
+    assert!(tx_l.is_closed(), "left stream must drop immediately on join");
+    assert!(tx_r.is_closed(), "right stream must drop immediately on join");
+    assert_eq!(joined.sum(|l, _| l.amount), Err(FeedError::UnsupportedJoin));
+
+    assert_eq!(
+        Feed::new(counted_left())
+            .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
+            .count()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        Feed::new(counted_left())
+            .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
+            .exists()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+
+    // Projected `JoinedSource<FeedJoin, Pair<..>>` across all 6 terminal families:
+    let make_joined = || {
+        Feed::new(counted_left())
+            .scoped(|l| l.amount > 0)
+            .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
+            .select(|l, r| (l.id, l.amount, r.qty))
+    };
+    assert_eq!(
+        make_joined().all().into_future().now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined().one().into_future().now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined().count().now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined().exists().now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined().at_least(1).now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined().is_unique().now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined().sum(|row| row.1).now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined()
+            .summarize(|g| (g.count(), g.sum(|row| row.1)))
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined()
+            .on_each(|_| panic!("join must refuse before polling"))
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    let mut joined_pager = make_joined().paging();
+    assert_eq!(
+        joined_pager.pull(4).now_or_never().unwrap(),
+        Err(PageError::Source(FeedError::UnsupportedJoin))
+    );
+
+    // 3. `.with(..)` / `.without(..)` (`FeedRelated<T>`) drop immediately and refuse all terminals:
+    let (tx_wl, rx_wl) = mpsc::channel::<LeftRow>(1);
+    let (tx_wr, rx_wr) = mpsc::channel::<RightRow>(1);
+    let rel = Feed::new(rx_wl).with(Feed::new(rx_wr).on(|l, r| l.id == r.left_id));
+    assert!(tx_wl.is_closed(), "left stream must drop immediately on with");
+    assert!(tx_wr.is_closed(), "right stream must drop immediately on with");
+    assert_eq!(
+        rel.all().into_future().now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+
+    let make_without = || {
+        Feed::new(counted_left())
+            .scoped(|l| l.id > 0)
+            .without(
+                Feed::new(counted_right())
+                    .scoped(|r| r.qty > 0)
+                    .on(|l, r| l.id == r.left_id),
+            )
+    };
+    assert_eq!(
+        make_without().count().now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_without().exists().now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_without().at_least(1).now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_without().sum(|l| l.amount).now_or_never().unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_without()
+            .on_each(|_| panic!("without must refuse before polling"))
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    let mut rel_pager = make_without().paging();
+    assert_eq!(
+        rel_pager.pull(4).now_or_never().unwrap(),
+        Err(PageError::Source(FeedError::UnsupportedJoin))
+    );
+
+    assert!(FeedError::UnsupportedJoin.to_string().contains("join"));
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn feed_supports_decimal_aggregates_overflow_and_string_contains() {
+    #[derive(Queryable, Clone, Debug, PartialEq)]
+    struct InvoiceEvent {
+        id: u64,
+        memo: String,
+        tag: Option<String>,
+        amount: Decimal,
+    }
+
+    let events = vec![
+        InvoiceEvent {
+            id: 1,
+            memo: "RUSH: café order".into(),
+            tag: Some("vip-west".into()),
+            amount: Decimal::new(1250, 2), // 12.5
+        },
+        InvoiceEvent {
+            id: 2,
+            memo: "standard shipment".into(),
+            tag: None,
+            amount: Decimal::new(750, 2), // 7.5
+        },
+        InvoiceEvent {
+            id: 3,
+            memo: "RUSH: priority".into(),
+            tag: Some("vip-east".into()),
+            amount: Decimal::new(2000, 2), // 20
+        },
+    ];
+    let make_stream = || stream::iter(events.clone());
+
+    // `.contains(..)` in streaming filters & projections (both unadorned and `q!`):
+    let rush_ids_inline: Vec<u64> = Feed::new(make_stream())
+        .query(|e| e.memo.contains("RUSH"))
+        .select(|e| e.id)
+        .all()
+        .into_future()
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    let rush_ids_q: Vec<u64> = Feed::new(make_stream())
+        .query(q!(|e| e.memo.contains("RUSH")))
+        .select(q!(|e| e.id))
+        .all()
+        .into_future()
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rush_ids_inline, vec![1, 3]);
+    assert_eq!(rush_ids_q, vec![1, 3]);
+
+    let contains_proj: Vec<(u64, bool)> = Feed::new(make_stream())
+        .select(q!(|e| (e.id, e.memo.contains("café"))))
+        .all()
+        .into_future()
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(contains_proj, vec![(1, true), (2, false), (3, false)]);
+
+    // Single-pass O(1)-memory Decimal aggregates: sum, min, max, avg, summarize
+    let total = Feed::new(make_stream())
+        .sum(|e| e.amount)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(total, Decimal::new(40, 0));
+
+    let min_val = Feed::new(make_stream())
+        .min(q!(|e| e.amount))
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    let max_val = Feed::new(make_stream())
+        .max(|e| e.amount)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    let avg_val = Feed::new(make_stream())
+        .query(|e| e.memo.contains("RUSH"))
+        .avg(|e| e.amount)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(min_val, Some(Decimal::new(75, 1)));
+    assert_eq!(max_val, Some(Decimal::new(20, 0)));
+    assert_eq!(avg_val, Some(16.25));
+
+    let summary = Feed::new(make_stream())
+        .scoped(|e| e.memo.contains("RUSH"))
+        .summarize(|g| (
+            g.count(),
+            g.sum(|e| e.amount),
+            g.min(|e| e.amount),
+            g.max(|e| e.amount),
+            g.avg(|e| e.amount),
+        ))
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        summary,
+        (
+            2,
+            Decimal::new(325, 1),
+            Some(Decimal::new(125, 1)),
+            Some(Decimal::new(20, 0)),
+            Some(16.25),
+        )
+    );
+
+    // Decimal sum overflow returns `FeedError::Evaluation(EvalError::ArithmeticOverflow)` and drops sender:
+    let max_dec = Decimal::try_new(Decimal::MAX_MANTISSA, 0).unwrap();
+    let (mut tx, rx) = mpsc::channel::<InvoiceEvent>(2);
+    tx.try_send(InvoiceEvent {
+        id: 1,
+        memo: "a".into(),
+        tag: None,
+        amount: max_dec,
+    })
+    .unwrap();
+    tx.try_send(InvoiceEvent {
+        id: 2,
+        memo: "b".into(),
+        tag: None,
+        amount: Decimal::ONE,
+    })
+    .unwrap();
+    let overflow = Feed::new(rx)
+        .sum(|e| e.amount)
+        .now_or_never()
+        .unwrap();
+    assert_eq!(
+        overflow,
+        Err(FeedError::Evaluation(EvalError::ArithmeticOverflow))
+    );
+    assert!(tx.is_closed());
+}

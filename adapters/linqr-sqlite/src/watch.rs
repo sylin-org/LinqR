@@ -32,13 +32,14 @@ impl<T: Queryable> ScopedSqliteDb<T> {
     }
 }
 
-struct Statement {
-    artifact: Arc<SqliteArtifact>,
-    values: Vec<SqlValue>,
-    counted_window: Option<PhysicalWindow>,
+pub(crate) struct Statement {
+    pub(crate) sql: String,
+    pub(crate) artifact: Arc<SqliteArtifact>,
+    pub(crate) values: Vec<SqlValue>,
+    pub(crate) counted_window: Option<PhysicalWindow>,
 }
 
-struct CountedCompiler;
+pub(crate) struct CountedCompiler;
 
 impl PlanCompiler for CountedCompiler {
     type Artifact = SqliteArtifact;
@@ -49,9 +50,37 @@ impl PlanCompiler for CountedCompiler {
     }
 }
 
-static COUNTED_CACHE: ArtifactCache<SqliteArtifact> = ArtifactCache::new();
+pub(crate) static COUNTED_CACHE: ArtifactCache<SqliteArtifact> = ArtifactCache::new();
 
 impl Statement {
+    pub(crate) fn from_template(
+        template: &PhysicalTemplate,
+        params: &[Scalar],
+        tables: Option<&[String]>,
+        exact_output_total: bool,
+    ) -> Result<Self, StorageError> {
+        let counted_window = exact_output_total.then(|| template.blocks.last().unwrap().window);
+        let (artifact, _) = if exact_output_total {
+            COUNTED_CACHE.get_or_compile::<CountedCompiler>(template)
+        } else {
+            compile_cached_sqlite(template)
+        }
+        .map_err(StorageError::unsupported)?;
+        let sql = match tables {
+            Some(t) => artifact
+                .chunks
+                .render_with_tables(crate::PlaceholderStyle::QuestionNumbered, t),
+            None => artifact.sql.clone(),
+        };
+        let values = validate_and_bind_params(&artifact.binds, params)?;
+        Ok(Self {
+            sql,
+            artifact,
+            values,
+            counted_window,
+        })
+    }
+
     fn compile<T: Queryable>(
         scope: Option<&Plan<T>>,
         plan: &LogicalPlan<T>,
@@ -62,19 +91,7 @@ impl Statement {
             plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
         );
-        let counted_window = exact_output_total.then(|| template.blocks.last().unwrap().window);
-        let (artifact, _) = if exact_output_total {
-            COUNTED_CACHE.get_or_compile::<CountedCompiler>(&template)
-        } else {
-            compile_cached_sqlite(&template)
-        }
-        .map_err(StorageError::unsupported)?;
-        let values = validate_and_bind_params(&artifact.binds, &params)?;
-        Ok(Self {
-            artifact,
-            values,
-            counted_window,
-        })
+        Self::from_template(&template, &params, None, exact_output_total)
     }
 
     fn bind(&self) -> impl rusqlite::Params + '_ {
@@ -105,8 +122,9 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn read<T: Queryable>(
-    store: Arc<SqliteStore<T>>,
+fn read_uri(
+    uri: String,
+    _keepalive: Arc<dyn std::any::Any + Send + Sync>,
     selection: Statement,
     cancelled: Arc<AtomicBool>,
     started: oneshot::Sender<RunFacts>,
@@ -115,9 +133,9 @@ fn read<T: Queryable>(
     if cancelled.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let conn = open_connection(&store.uri)?;
+    let conn = open_connection(&uri)?;
     conn.progress_handler(1_000, Some(move || cancelled.load(Ordering::Relaxed)));
-    let mut statement = conn.prepare(&selection.artifact.sql).map_err(engine)?;
+    let mut statement = conn.prepare(&selection.sql).map_err(engine)?;
     let mut cursor = statement.query(selection.bind()).map_err(engine)?;
     let width = selection.artifact.outputs.len();
     if let Some(window) = selection.counted_window {
@@ -150,23 +168,20 @@ fn read<T: Queryable>(
     Ok(())
 }
 
-async fn open<T: Queryable, Out>(
-    store: &Arc<SqliteStore<T>>,
-    scope: Option<&Plan<T>>,
-    plan: &LogicalPlan<T>,
-    exact_output_total: bool,
+pub(crate) async fn open_statement<Out>(
+    uri: String,
+    keepalive: Arc<dyn std::any::Any + Send + Sync>,
+    selection: Statement,
 ) -> Result<(RunFacts, SqliteRows<Out>), StorageError> {
     let runtime = Handle::try_current()
         .map_err(|_| StorageError::engine("SQLite watches require a Tokio runtime"))?;
-    let selection = Statement::compile(scope, plan, exact_output_total)?;
     let outputs = Arc::clone(&selection.artifact);
     let cancel = CancelOnDrop::default();
     let cancelled = Arc::clone(&cancel.0);
     let (start_tx, start_rx) = oneshot::channel();
     let (row_tx, rows) = mpsc::channel(32);
-    let store = Arc::clone(store);
     let worker =
-        runtime.spawn_blocking(move || read(store, selection, cancelled, start_tx, row_tx));
+        runtime.spawn_blocking(move || read_uri(uri, keepalive, selection, cancelled, start_tx, row_tx));
     let Ok(facts) = start_rx.await else {
         worker
             .await
@@ -183,6 +198,21 @@ async fn open<T: Queryable, Out>(
             row: std::marker::PhantomData,
         },
     ))
+}
+
+async fn open<T: Queryable, Out>(
+    store: &Arc<SqliteStore<T>>,
+    scope: Option<&Plan<T>>,
+    plan: &LogicalPlan<T>,
+    exact_output_total: bool,
+) -> Result<(RunFacts, SqliteRows<Out>), StorageError> {
+    let selection = Statement::compile(scope, plan, exact_output_total)?;
+    open_statement(
+        store.uri.clone(),
+        Arc::clone(store) as Arc<dyn std::any::Any + Send + Sync>,
+        selection,
+    )
+    .await
 }
 
 #[doc(hidden)]
@@ -214,14 +244,13 @@ impl<Out: FromRow> AsyncRows for SqliteRows<Out> {
     }
 }
 
-async fn run<T: Queryable, Out: FromRow>(
-    store: &Arc<SqliteStore<T>>,
-    scope: Option<&Plan<T>>,
-    plan: &LogicalPlan<T>,
-    exact_output_total: bool,
+pub(crate) async fn run_statement<Out: FromRow>(
+    uri: String,
+    keepalive: Arc<dyn std::any::Any + Send + Sync>,
+    selection: Statement,
     watcher: Watcher<'_, Out>,
 ) -> Result<Progress, StorageError> {
-    let (facts, mut rows) = open(store, scope, plan, exact_output_total).await?;
+    let (facts, mut rows) = open_statement(uri, keepalive, selection).await?;
     let mut observer = watcher.begin(facts);
     while let Some(row) = rows.next().await? {
         observer.emit(row);
@@ -229,8 +258,25 @@ async fn run<T: Queryable, Out: FromRow>(
     Ok(observer.finish())
 }
 
-type SqliteWatch<'a> = Pin<Box<dyn Future<Output = Result<Progress, StorageError>> + Send + 'a>>;
-type SqlitePager<'a, O> = AsyncPager<OpenRows<'a, SqliteRows<O>, StorageError>, SqliteRows<O>>;
+async fn run<T: Queryable, Out: FromRow>(
+    store: &Arc<SqliteStore<T>>,
+    scope: Option<&Plan<T>>,
+    plan: &LogicalPlan<T>,
+    exact_output_total: bool,
+    watcher: Watcher<'_, Out>,
+) -> Result<Progress, StorageError> {
+    let selection = Statement::compile(scope, plan, exact_output_total)?;
+    run_statement(
+        store.uri.clone(),
+        Arc::clone(store) as Arc<dyn std::any::Any + Send + Sync>,
+        selection,
+        watcher,
+    )
+    .await
+}
+
+pub(crate) type SqliteWatch<'a> = Pin<Box<dyn Future<Output = Result<Progress, StorageError>> + Send + 'a>>;
+pub(crate) type SqlitePager<'a, O> = AsyncPager<OpenRows<'a, SqliteRows<O>, StorageError>, SqliteRows<O>>;
 
 macro_rules! sqlite_watch_source {
     ($handle:ident, |$db:ident| $scope:expr) => {

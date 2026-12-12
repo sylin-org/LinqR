@@ -68,6 +68,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b62fc65de8e4e7f52534fb52b0f3ed04746ae267519eef2a83941e8085068b"
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "ascii-canvas"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1638,6 +1644,7 @@ dependencies = [
  "chrono",
  "linqr-fixture",
  "linqr-macros",
+ "rust_decimal",
  "time",
  "trybuild",
  "uuid",
@@ -1661,6 +1668,14 @@ dependencies = [
  "linqr-fixture",
  "linqr-storage",
  "proptest",
+]
+
+[[package]]
+name = "linqr-document"
+version = "0.1.0"
+dependencies = [
+ "linqr",
+ "linqr-storage",
 ]
 
 [[package]]
@@ -1705,12 +1720,15 @@ dependencies = [
  "linqr",
  "linqr-cedar",
  "linqr-conformance",
+ "linqr-document",
+ "linqr-garde",
  "linqr-guard",
  "linqr-jsondoc",
  "linqr-mongodb",
  "linqr-relational",
  "linqr-rules",
  "linqr-sqlite",
+ "linqr-sqlx",
  "linqr-storage",
  "linqr-stream",
  "mongodb",
@@ -1727,6 +1745,7 @@ version = "0.1.0"
 dependencies = [
  "linqr",
  "linqr-conformance",
+ "linqr-document",
  "linqr-storage",
  "serde_json",
 ]
@@ -1744,8 +1763,11 @@ dependencies = [
 name = "linqr-mongodb"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "linqr",
  "linqr-conformance",
+ "linqr-document",
+ "linqr-fixture",
  "linqr-storage",
  "mongodb",
  "tokio",
@@ -1808,7 +1830,10 @@ name = "linqr-sqlx"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-core",
  "linqr",
+ "linqr-conformance",
+ "linqr-fixture",
  "linqr-relational",
  "linqr-rules",
  "linqr-storage",
@@ -2299,7 +2324,7 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d22152487193190344590e4f30e219cf3fe140d9e7a3fdb683d82aa2c5f4156"
 dependencies = [
- "arrayvec",
+ "arrayvec 0.5.2",
  "typed-arena",
  "unicode-width 0.2.3",
 ]
@@ -2569,6 +2594,16 @@ dependencies = [
  "hashlink 0.9.1",
  "libsqlite3-sys",
  "smallvec",
+]
+
+[[package]]
+name = "rust_decimal"
+version = "1.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7653272e75dcac41dc199fbea6f5797633994fafd339943c06c9af16bf29cd3a"
+dependencies = [
+ "arrayvec 0.7.9",
+ "num-traits",
 ]
 
 [[package]]
@@ -2986,6 +3021,8 @@ dependencies = [
  "sha2 0.10.9",
  "smallvec",
  "thiserror",
+ "tokio",
+ "tokio-stream",
  "tracing",
  "url",
 ]
@@ -3024,6 +3061,7 @@ dependencies = [
  "sqlx-sqlite",
  "syn 2.0.119",
  "tempfile",
+ "tokio",
  "url",
 ]
 
@@ -3365,6 +3403,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
  "tokio",
 ]
 

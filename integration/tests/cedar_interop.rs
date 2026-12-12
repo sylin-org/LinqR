@@ -139,7 +139,7 @@ async fn cedar_partial_authorization_matches_vec_sqlite_and_live_mongodb() -> an
             .apply(&plan)
             .order_by(|p| p.id)
             .select(|p| p.id)
-            .await?;
+            .to_vec()?;
         assert_eq!(docs, expected);
     }
     Ok(())
@@ -419,7 +419,7 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
             .scoped_filter(&lifted)?
             .order_by(|p| p.id)
             .select(|p| p.id)
-            .await?;
+            .to_vec()?;
         assert_eq!(mongo_ids, expected);
     }
 

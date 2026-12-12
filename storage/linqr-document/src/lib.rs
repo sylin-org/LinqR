@@ -1,0 +1,1095 @@
+//! Engine-agnostic document pipeline topology shaper for `linqr` document adapters.
+//!
+//! `DocumentCompiler` lowers a value-free [`PhysicalTemplate`] (including single-relation plans,
+//! `.with`/`.without` semi-joins, multi-relation `.join` trees, `$group`, `.distinct()`,
+//! `Decimal` checked arithmetic, `.contains(..)`, and whole-query `Aggregate`) into a value-free,
+//! collection-name-free [`DocPipeline`] cached in [`ArtifactCache`].
+//!
+//! Concrete adapters (`linqr-jsondoc`, `linqr-mongodb`) bind [`DocVal::Param`],
+//! [`DocVal::PrefixRegex`], and [`DocVal::Relation`] holes to their own wire or JSON values at
+//! execution time without duplicating any IR lowering.
+
+mod fold;
+
+pub use fold::{
+    COUNTED_ROW_FIELD, COUNTED_TOTAL_FIELD, INVALID_COLUMN_TAG, NON_FINITE_TAG, OVERFLOW_TAG,
+    ZERO_DIVISOR_TAG,
+};
+pub use linqr_storage::{ArtifactCache, PhysicalTemplate, PlanCompiler, RelationSlot};
+
+use linqr_storage::{
+    expression_is_fallible, ArithOp, CmpOp, ColType, ExprId, ExprNode, FieldId, GroupSegment,
+    ParamId, PhysicalOrdering, PhysicalSemiJoin, PhysicalSubquery, PhysicalWindow, ProjectionShape,
+    QueryBlock, Scalar, Schema, SortDir, SortSpec, TerminalDemand, TypedNode, ValueKind, ValueType,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+/// Name prefix of temporary sort-key fields added before `$sort` and removed with `$unset`.
+pub const SORT_FIELD_PREFIX: &str = "__linqr_s";
+
+/// Engine-agnostic document value AST holding operators, dotted paths, and structural constants,
+/// with holes for runtime query parameters ([`DocVal::Param`], [`DocVal::PrefixRegex`]) and
+/// foreign collection names ([`DocVal::Relation`]). Never holds a runtime [`Scalar`] value or
+/// collection name string.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DocVal {
+    Null,
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    F64(f64),
+    Str(String),
+    Doc(Vec<(String, DocVal)>),
+    Arr(Vec<DocVal>),
+    /// Runtime query parameter hole (bound from `&[Scalar]` at execution time).
+    Param(ParamId),
+    /// String parameter bound as an anchored, PCRE-escaped prefix regex (`^prefix`).
+    PrefixRegex(ParamId),
+    /// Foreign relation name hole for `$lookup.from` (bound from `&[&str]` / relation slice).
+    Relation(RelationSlot),
+}
+
+pub(crate) fn d<const N: usize>(pairs: [(&str, DocVal); N]) -> DocVal {
+    DocVal::Doc(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+}
+pub(crate) fn arr<const N: usize>(items: [DocVal; N]) -> DocVal {
+    DocVal::Arr(items.into())
+}
+pub(crate) fn lit_bool(b: bool) -> DocVal {
+    DocVal::Bool(b)
+}
+pub(crate) fn lit_i32(n: i32) -> DocVal {
+    DocVal::I32(n)
+}
+pub(crate) fn lit_i64(n: i64) -> DocVal {
+    DocVal::I64(n)
+}
+pub(crate) fn lit_f64(x: f64) -> DocVal {
+    DocVal::F64(x)
+}
+pub(crate) fn lit_str(s: impl Into<String>) -> DocVal {
+    DocVal::Str(s.into())
+}
+pub(crate) fn null() -> DocVal {
+    DocVal::Null
+}
+/// `x` is neither null nor missing.
+pub(crate) fn present(x: DocVal) -> DocVal {
+    d([("$gt", arr([x, null()]))])
+}
+
+/// Why `DocumentCompiler` declined a template shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocShapeRefusal {
+    Operator(&'static str),
+    UnsupportedJoinKey(ColType),
+}
+
+impl fmt::Display for DocShapeRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DocShapeRefusal::Operator(what) => {
+                write!(f, "document pipeline does not translate `{what}`")
+            }
+            DocShapeRefusal::UnsupportedJoinKey(ty) => {
+                write!(f, "document equijoin does not support key type `{ty:?}`")
+            }
+        }
+    }
+}
+impl std::error::Error for DocShapeRefusal {}
+
+/// Value-free, collection-name-free compiled document aggregation pipeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocPipeline {
+    pub stages: Vec<DocVal>,
+    /// Number of projected values per row (`c0..cN`); `None` when the pipeline yields whole documents.
+    pub projected: Option<usize>,
+    /// Output [`ValueType`] of each projected or aggregate slot.
+    pub outputs: Vec<ValueType>,
+    /// Default scalar tuple synthesized when an ungrouped `TerminalDemand::Aggregate` pipeline matches zero documents.
+    pub empty_defaults: Option<Vec<Scalar>>,
+    /// Non-`None` when the pipeline relies on byte-wise ordering of `ValueKind::Bytes` (supported
+    /// by `linqr-jsondoc`, refused by engines such as MongoDB that order binary by length first).
+    pub bytes_order_op: Option<&'static str>,
+    /// Number of `RelationSlot`s referenced (`>= 1`).
+    pub relation_slots: usize,
+}
+
+/// Escapes every character that is special in a PCRE pattern and anchors with `^`.
+pub fn escape_regex_prefix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    out.push('^');
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\\' | '^' | '$' | '.' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '#' | '/'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[derive(Default)]
+pub(crate) struct FoldCaptures {
+    pub(crate) fields: BTreeSet<FieldId>,
+    pub(crate) group_slots: BTreeSet<(u16, u16)>,
+}
+
+pub(crate) struct Cx<'a> {
+    pub(crate) schema: &'static Schema,
+    pub(crate) nodes: &'a [TypedNode],
+    pub(crate) checked_eval: bool,
+    pub(crate) strip_left_prefix: usize,
+    pub(crate) fold: Option<&'a RefCell<FoldCaptures>>,
+    pub(crate) bytes_order_op: &'a Cell<Option<&'static str>>,
+}
+
+impl Cx<'_> {
+    pub(crate) fn node(&self, id: ExprId) -> &ExprNode {
+        &self.nodes[id.0 as usize].op
+    }
+
+    pub(crate) fn ty(&self, id: ExprId) -> ValueType {
+        self.nodes[id.0 as usize].ty
+    }
+
+    pub(crate) fn record_bytes_order(&self, op: &'static str) {
+        if self.bytes_order_op.get().is_none() {
+            self.bytes_order_op.set(Some(op));
+        }
+    }
+
+    pub(crate) fn path(&self, f: FieldId) -> String {
+        let full = &self.schema.col(f).path;
+        let slice = if self.strip_left_prefix > 0 {
+            debug_assert!(full.len() > self.strip_left_prefix);
+            debug_assert!(full[..self.strip_left_prefix].iter().all(|&seg| seg == "left"));
+            &full[self.strip_left_prefix..]
+        } else {
+            full.as_slice()
+        };
+        slice.join(".")
+    }
+
+    pub(crate) fn field(&self, f: FieldId) -> DocVal {
+        if let Some(cap) = self.fold {
+            cap.borrow_mut().fields.insert(f);
+            lit_str(format!("$$this.f{}", f.0))
+        } else {
+            lit_str(format!("${}", self.path(f)))
+        }
+    }
+
+    pub(crate) fn group_slot(&self, generation: u16, slot: u16) -> DocVal {
+        if let Some(cap) = self.fold {
+            cap.borrow_mut().group_slots.insert((generation, slot));
+            lit_str(format!("$$this.g{generation}_{slot}"))
+        } else {
+            lit_str(format!("$__g{generation}_{slot}"))
+        }
+    }
+
+    fn nullable(&self, id: ExprId) -> bool {
+        self.ty(id).nullable
+    }
+
+    fn has_decimal_arith(&self, id: ExprId) -> bool {
+        match self.node(id) {
+            ExprNode::Arith(_, l, r) => {
+                self.ty(id).kind == ValueKind::Decimal
+                    || self.has_decimal_arith(*l)
+                    || self.has_decimal_arith(*r)
+            }
+            ExprNode::Not(x)
+            | ExprNode::IsNull(x)
+            | ExprNode::IsNotNull(x)
+            | ExprNode::Trim(x)
+            | ExprNode::ByteLen(x)
+            | ExprNode::CharCount(x)
+            | ExprNode::StartsWith(x, _)
+            | ExprNode::Contains(x, _) => self.has_decimal_arith(*x),
+            ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| self.has_decimal_arith(c)),
+            ExprNode::Cmp(_, l, r)
+            | ExprNode::EqNullable(l, r)
+            | ExprNode::NeNullable(l, r)
+            | ExprNode::Coalesce(l, r) => self.has_decimal_arith(*l) || self.has_decimal_arith(*r),
+            ExprNode::CaseWhen { arms, else_expr } => {
+                arms.iter()
+                    .any(|&(c, v)| self.has_decimal_arith(c) || self.has_decimal_arith(v))
+                    || self.has_decimal_arith(*else_expr)
+            }
+            _ => false,
+        }
+    }
+
+    /// Aggregation expression with LinqR's two-valued, null-as-absent semantics.
+    pub(crate) fn agg(&self, id: ExprId) -> DocVal {
+        let many = |op: &str, v: &[ExprId]| {
+            d([(op, DocVal::Arr(v.iter().map(|x| self.agg(*x)).collect()))])
+        };
+        match self.node(id) {
+            ExprNode::ConstBool(b) => d([("$literal", lit_bool(*b))]),
+            ExprNode::Field(f) => self.field(*f),
+            ExprNode::GroupSlot { generation, slot, .. } => self.group_slot(*generation, *slot),
+            ExprNode::Param(p) => d([("$literal", DocVal::Param(*p))]),
+            ExprNode::Not(x) => d([("$not", arr([self.agg(*x)]))]),
+            ExprNode::And(v) | ExprNode::Or(v) if self.checked_eval || self.has_decimal_arith(id) => {
+                let and = matches!(self.node(id), ExprNode::And(_));
+                v.iter().rev().fold(lit_bool(and), |rest, &child| {
+                    let test = self.agg(child);
+                    let arms = if and {
+                        [test, rest, lit_bool(false)]
+                    } else {
+                        [test, lit_bool(true), rest]
+                    };
+                    d([("$cond", arr(arms))])
+                })
+            }
+            ExprNode::And(v) => many("$and", v),
+            ExprNode::Or(v) => many("$or", v),
+            ExprNode::Cmp(op, l, r) => {
+                let (name, ordered) = match op {
+                    CmpOp::Eq => ("$eq", false),
+                    CmpOp::Ne => ("$ne", false),
+                    CmpOp::Lt => ("$lt", true),
+                    CmpOp::Le => ("$lte", true),
+                    CmpOp::Gt => ("$gt", true),
+                    CmpOp::Ge => ("$gte", true),
+                };
+                if ordered
+                    && (self.ty(*l).kind == ValueKind::Bytes || self.ty(*r).kind == ValueKind::Bytes)
+                {
+                    self.record_bytes_order("byte-string ordering");
+                }
+                let side = |x: ExprId| if ordered { self.ranked(x) } else { self.agg(x) };
+                let mut parts: Vec<DocVal> = [*l, *r]
+                    .into_iter()
+                    .filter(|x| self.nullable(*x))
+                    .map(|x| present(self.agg(x)))
+                    .collect();
+                parts.push(d([(name, arr([side(*l), side(*r)]))]));
+                if parts.len() == 1 {
+                    parts.pop().expect("one part")
+                } else {
+                    d([("$and", DocVal::Arr(parts))])
+                }
+            }
+            ExprNode::Arith(op, l, r) => {
+                let (a, b) = (self.agg(*l), self.agg(*r));
+                let kind = self.ty(id).kind;
+                if kind == ValueKind::Decimal {
+                    return fold::checked_decimal_arith(*op, a, b);
+                }
+                if self.checked_eval && kind == ValueKind::I64 {
+                    return fold::checked_i64_arith(*op, a, b);
+                }
+                match op {
+                    ArithOp::Add => d([("$add", arr([a, b]))]),
+                    ArithOp::Sub => d([("$subtract", arr([a, b]))]),
+                    ArithOp::Mul => d([("$multiply", arr([a, b]))]),
+                    ArithOp::Div if kind == ValueKind::F64 => d([("$divide", arr([a, b]))]),
+                    ArithOp::Div => {
+                        let rem = d([("$mod", arr([a.clone(), b.clone()]))]);
+                        d([(
+                            "$toLong",
+                            d([("$divide", arr([d([("$subtract", arr([a, rem]))]), b]))]),
+                        )])
+                    }
+                }
+            }
+            ExprNode::IsNull(x) => d([("$lte", arr([self.agg(*x), null()]))]),
+            ExprNode::IsNotNull(x) => present(self.agg(*x)),
+            ExprNode::EqNullable(l, r) => d([("$eq", arr([self.null_or(*l), self.null_or(*r)]))]),
+            ExprNode::NeNullable(l, r) => d([("$ne", arr([self.null_or(*l), self.null_or(*r)]))]),
+            ExprNode::Coalesce(l, r) => d([("$ifNull", arr([self.agg(*l), self.agg(*r)]))]),
+            ExprNode::Trim(x) => d([("$trim", d([("input", self.agg(*x)), ("chars", lit_str(" "))]))]),
+            ExprNode::ByteLen(x) => self.unless_null(*x, "$strLenBytes"),
+            ExprNode::CharCount(x) => self.unless_null(*x, "$strLenCP"),
+            ExprNode::StartsWith(x, p) => {
+                let input = self.agg(*x);
+                let test = d([(
+                    "$regexMatch",
+                    d([("input", input.clone()), ("regex", DocVal::PrefixRegex(*p))]),
+                )]);
+                if self.nullable(*x) {
+                    fold::cond(present(input), test, lit_bool(false))
+                } else {
+                    test
+                }
+            }
+            ExprNode::Contains(x, p) => {
+                let input = self.agg(*x);
+                let found = d([(
+                    "$gte",
+                    arr([
+                        d([("$indexOfBytes", arr([input.clone(), d([("$literal", DocVal::Param(*p))])]))]),
+                        lit_i32(0),
+                    ]),
+                )]);
+                if self.nullable(*x) {
+                    fold::cond(present(input), found, lit_bool(false))
+                } else {
+                    found
+                }
+            }
+            ExprNode::InSet(f, p) => {
+                let field = self.field(*f);
+                let field = if self.schema.col(*f).value_type().nullable {
+                    d([("$ifNull", arr([field, null()]))])
+                } else {
+                    field
+                };
+                d([("$in", arr([field, d([("$literal", DocVal::Param(*p))])]))])
+            }
+            ExprNode::CaseWhen { arms, else_expr } => {
+                let branches = arms
+                    .iter()
+                    .map(|(c, v)| d([("case", self.agg(*c)), ("then", self.agg(*v))]))
+                    .collect();
+                d([(
+                    "$switch",
+                    d([("branches", DocVal::Arr(branches)), ("default", self.agg(*else_expr))]),
+                )])
+            }
+        }
+    }
+
+    pub(crate) fn null_or(&self, id: ExprId) -> DocVal {
+        if self.nullable(id) {
+            d([("$ifNull", arr([self.agg(id), null()]))])
+        } else {
+            self.agg(id)
+        }
+    }
+
+    fn unless_null(&self, x: ExprId, op: &str) -> DocVal {
+        let value = d([(op, self.agg(x))]);
+        if self.nullable(x) {
+            fold::cond(present(self.agg(x)), value, null())
+        } else {
+            value
+        }
+    }
+
+    /// Declaration-order rank for an enum-typed expression, wherever order matters.
+    pub(crate) fn ranked(&self, id: ExprId) -> DocVal {
+        let ty = self.ty(id);
+        let Some(meta) = ty.enum_meta() else {
+            return self.agg(id);
+        };
+        let names = DocVal::Arr(meta.variants.iter().map(|v| lit_str(*v)).collect());
+        let rank = d([("$indexOfArray", arr([names, self.agg(id)]))]);
+        if ty.nullable {
+            fold::cond(present(self.agg(id)), rank, null())
+        } else {
+            rank
+        }
+    }
+
+    /// Compiles a predicate into a `$match` document, preferring two-valued query operators when
+    /// equivalent and falling back to `$expr` otherwise.
+    pub(crate) fn matcher(&self, id: ExprId) -> DocVal {
+        let field = |x: ExprId| match self.node(x) {
+            ExprNode::Field(f) => Some(self.path(*f)),
+            ExprNode::GroupSlot { generation, slot, .. } => Some(format!("__g{generation}_{slot}")),
+            _ => None,
+        };
+        let param = |x: ExprId| match self.node(x) {
+            ExprNode::Param(p) => Some(*p),
+            _ => None,
+        };
+        let on = |path: String, op: &str, value: DocVal| DocVal::Doc(vec![(path, d([(op, value)]))]);
+        let many = |op: &str, v: &[ExprId]| {
+            d([(op, DocVal::Arr(v.iter().map(|x| self.matcher(*x)).collect()))])
+        };
+
+        match self.node(id) {
+            ExprNode::ConstBool(true) => DocVal::Doc(Vec::new()),
+            ExprNode::And(_) | ExprNode::Or(_)
+                if (self.checked_eval || self.has_decimal_arith(id))
+                    && expression_is_fallible(self.nodes, id) =>
+            {
+                d([("$expr", self.agg(id))])
+            }
+            ExprNode::And(v) => many("$and", v),
+            ExprNode::Or(v) => many("$or", v),
+            ExprNode::Not(x) => d([("$nor", arr([self.matcher(*x)]))]),
+            ExprNode::Field(f) => DocVal::Doc(vec![(self.path(*f), lit_bool(true))]),
+            ExprNode::GroupSlot { generation, slot, .. } => {
+                DocVal::Doc(vec![(format!("__g{generation}_{slot}"), lit_bool(true))])
+            }
+            ExprNode::Cmp(op, l, r) => {
+                let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
+                if ordered
+                    && (self.ty(*l).kind == ValueKind::Bytes || self.ty(*r).kind == ValueKind::Bytes)
+                {
+                    self.record_bytes_order("byte-string ordering");
+                }
+                let sides = match (field(*l), param(*r), param(*l), field(*r)) {
+                    (Some(path), Some(p), ..) => Some((path, *op, p, *l, *r)),
+                    (_, _, Some(p), Some(path)) => Some((path, flip(*op), p, *r, *l)),
+                    _ => None,
+                };
+                if let Some((path, op, p, field_id, param_id)) = sides {
+                    let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
+                    let null_param = self.ty(param_id).kind == ValueKind::Null;
+                    if !(ordered && self.ty(field_id).is_enum()) && !null_param {
+                        return match op {
+                            CmpOp::Eq => on(path, "$eq", DocVal::Param(p)),
+                            CmpOp::Ne => on(path, "$nin", arr([DocVal::Param(p), null()])),
+                            CmpOp::Lt => on(path, "$lt", DocVal::Param(p)),
+                            CmpOp::Le => on(path, "$lte", DocVal::Param(p)),
+                            CmpOp::Gt => on(path, "$gt", DocVal::Param(p)),
+                            CmpOp::Ge => on(path, "$gte", DocVal::Param(p)),
+                        };
+                    }
+                }
+                d([("$expr", self.agg(id))])
+            }
+            ExprNode::IsNull(x) => match field(*x) {
+                Some(path) => DocVal::Doc(vec![(path, null())]),
+                None => d([("$expr", self.agg(id))]),
+            },
+            ExprNode::IsNotNull(x) => match field(*x) {
+                Some(path) => on(path, "$ne", null()),
+                None => d([("$expr", self.agg(id))]),
+            },
+            ExprNode::EqNullable(l, r) | ExprNode::NeNullable(l, r) => {
+                let op = if matches!(self.node(id), ExprNode::EqNullable(..)) {
+                    "$eq"
+                } else {
+                    "$ne"
+                };
+                match (field(*l), param(*r), param(*l), field(*r)) {
+                    (Some(path), Some(p), ..) | (_, _, Some(p), Some(path)) => {
+                        on(path, op, DocVal::Param(p))
+                    }
+                    _ => d([("$expr", self.agg(id))]),
+                }
+            }
+            ExprNode::InSet(f, p) => on(self.path(*f), "$in", DocVal::Param(*p)),
+            ExprNode::StartsWith(x, p) => match field(*x) {
+                Some(path) => on(path, "$regex", DocVal::PrefixRegex(*p)),
+                None => d([("$expr", self.agg(id))]),
+            },
+            _ => d([("$expr", self.agg(id))]),
+        }
+    }
+
+    pub(crate) fn sort_fields(
+        &self,
+        keys: &[SortSpec],
+        materialize: bool,
+    ) -> (Vec<(String, DocVal)>, Vec<(String, DocVal)>) {
+        let (mut computed, mut spec, mut seen) = (Vec::new(), Vec::new(), Vec::<String>::new());
+        for (i, k) in keys.iter().enumerate() {
+            let direct = match self.node(k.expr) {
+                ExprNode::Field(f) if !self.ty(k.expr).is_enum() => Some(self.path(*f)),
+                ExprNode::GroupSlot { generation, slot, .. } if !self.ty(k.expr).is_enum() => {
+                    Some(format!("__g{generation}_{slot}"))
+                }
+                _ => None,
+            };
+            let temporary = format!("{SORT_FIELD_PREFIX}{i}");
+            let source_name = direct.as_ref().unwrap_or(&temporary);
+            let name = if direct.is_none() || materialize {
+                computed.push((temporary.clone(), self.ranked(k.expr)));
+                &temporary
+            } else {
+                source_name
+            };
+            if !seen.contains(source_name) {
+                seen.push(source_name.clone());
+                spec.push((
+                    name.clone(),
+                    lit_i32(if k.dir == SortDir::Asc { 1 } else { -1 }),
+                ));
+            }
+        }
+        spec.push(("_id".to_owned(), lit_i32(1)));
+        (computed, spec)
+    }
+
+    fn sort(&self, keys: &[SortSpec], out: &mut Vec<DocVal>) {
+        let (computed, spec) = self.sort_fields(keys, false);
+        let temporaries: Vec<DocVal> = computed.iter().map(|(name, _)| lit_str(name.clone())).collect();
+        if !computed.is_empty() {
+            out.push(d([("$addFields", DocVal::Doc(computed))]));
+        }
+        out.push(d([("$sort", DocVal::Doc(spec))]));
+        if !temporaries.is_empty() {
+            out.push(d([("$unset", DocVal::Arr(temporaries))]));
+        }
+    }
+
+    pub(crate) fn projected_fields<'a>(
+        &'a self,
+        exprs: &'a [ExprId],
+    ) -> impl Iterator<Item = (String, DocVal)> + 'a {
+        exprs.iter().enumerate().map(|(i, e)| (format!("c{i}"), self.agg(*e)))
+    }
+
+    fn compile_semi_join(
+        &self,
+        sj: &PhysicalSemiJoin,
+        out: &mut Vec<DocVal>,
+    ) -> Result<(), DocShapeRefusal> {
+        let left_col = self.schema.col(sj.left_key);
+        validate_join_key(left_col.ty)?;
+        let right_col = sj.right.schema.col(sj.right_key);
+        validate_join_key(right_col.ty)?;
+
+        let left_path = self.path(sj.left_key);
+        let right_path = right_col.path.join(".");
+
+        let mut foreign = Vec::new();
+        compile_subquery(&sj.right, self.bytes_order_op, &mut foreign)?;
+        foreign.push(d([(
+            "$match",
+            d([(
+                "$expr",
+                d([(
+                    "$and",
+                    arr([
+                        d([("$ne", arr([d([("$ifNull", arr([lit_str("$$key"), null()]))]), null()]))]),
+                        d([("$eq", arr([lit_str(format!("${right_path}")), lit_str("$$key")]))]),
+                    ]),
+                )]),
+            )]),
+        )]));
+        foreign.push(d([("$limit", lit_i64(1))]));
+        foreign.push(d([(
+            "$project",
+            d([("_id", lit_i32(0)), ("matched", d([("$literal", lit_bool(true))]))]),
+        )]));
+
+        out.push(d([("$replaceWith", d([("left", lit_str("$$ROOT"))]))]));
+        out.push(d([(
+            "$lookup",
+            d([
+                ("from", DocVal::Relation(sj.relation_slot)),
+                ("let", d([("key", lit_str(format!("$left.{left_path}")))])),
+                ("pipeline", DocVal::Arr(foreign)),
+                ("as", lit_str("right")),
+            ]),
+        )]));
+        out.push(d([(
+            "$match",
+            d([("right.0", d([("$exists", lit_bool(sj.presence))]))]),
+        )]));
+        out.push(d([("$replaceWith", lit_str("$left"))]));
+        Ok(())
+    }
+
+    fn compile_block_slice(
+        &self,
+        blocks: &[QueryBlock],
+        out: &mut Vec<DocVal>,
+    ) -> Result<Vec<SortSpec>, DocShapeRefusal> {
+        let mut established: Vec<SortSpec> = Vec::new();
+        let mut in_id_order = false;
+
+        for block in blocks {
+            if let Some(f) = block.filter {
+                out.push(d([("$match", self.matcher(f))]));
+            }
+            for sj in &block.semi_joins {
+                self.compile_semi_join(sj, out)?;
+            }
+            if let PhysicalOrdering::By(keys) = &block.ordering {
+                if keys.iter().any(|k| self.ty(k.expr).kind == ValueKind::Bytes) {
+                    self.record_bytes_order("order by a byte string");
+                }
+                let mut all = keys.clone();
+                all.extend(
+                    established
+                        .iter()
+                        .filter(|e| !keys.iter().any(|k| k.expr == e.expr))
+                        .cloned(),
+                );
+                self.sort(&all, out);
+                established = all;
+            }
+            if block.window != PhysicalWindow::Unbounded && established.is_empty() && !in_id_order {
+                out.push(d([("$sort", d([("_id", lit_i32(1))]))]));
+                in_id_order = true;
+            }
+            match block.window {
+                PhysicalWindow::Unbounded => {}
+                PhysicalWindow::Empty => {
+                    out.push(d([("$match", d([("_id", d([("$exists", lit_bool(false))]))]))]));
+                }
+                PhysicalWindow::Take(n) => out.push(d([("$limit", lit_i64(n.get() as i64))])),
+                PhysicalWindow::Offset { skip, take } => {
+                    out.push(d([("$skip", lit_i64(skip.get() as i64))]));
+                    if let Some(t) = take {
+                        out.push(d([("$limit", lit_i64(t.get() as i64))]));
+                    }
+                }
+            }
+        }
+
+        Ok(established)
+    }
+}
+
+fn validate_join_key(ty: ColType) -> Result<(), DocShapeRefusal> {
+    match ty {
+        ColType::I64
+        | ColType::U64
+        | ColType::Text
+        | ColType::Bool
+        | ColType::Sym
+        | ColType::Decimal
+        | ColType::Uuid
+        | ColType::Date
+        | ColType::Timestamp
+        | ColType::Bytes
+        | ColType::F64 => Ok(()),
+    }
+}
+
+fn compile_subquery(
+    sub: &PhysicalSubquery,
+    bytes_order_op: &Cell<Option<&'static str>>,
+    out: &mut Vec<DocVal>,
+) -> Result<(), DocShapeRefusal> {
+    let cx = Cx {
+        schema: sub.schema,
+        nodes: &sub.nodes,
+        checked_eval: !sub.groups.is_empty(),
+        strip_left_prefix: 0,
+        fold: None,
+        bytes_order_op,
+    };
+    for seg in &sub.groups {
+        let seg_order = cx.compile_block_slice(&seg.blocks, out)?;
+        cx.compile_group_stage(&seg.group, &seg_order, out)?;
+    }
+    let _ = cx.compile_block_slice(&sub.blocks, out)?;
+    Ok(())
+}
+
+fn flip(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        same => same,
+    }
+}
+
+fn max_subquery_slot(sub: &PhysicalSubquery) -> u16 {
+    sub.groups
+        .iter()
+        .flat_map(|g| &g.blocks)
+        .chain(&sub.blocks)
+        .flat_map(|b| &b.semi_joins)
+        .map(|sj| sj.relation_slot.0.max(max_subquery_slot(&sj.right)))
+        .max()
+        .unwrap_or(0)
+}
+
+fn count_relation_slots(tpl: &PhysicalTemplate) -> usize {
+    let join_max = tpl.join.as_ref().map_or(0, |j| {
+        let base_max = max_subquery_slot(&j.base);
+        let steps_max = j
+            .steps
+            .iter()
+            .map(|s| s.relation_slot.0.max(max_subquery_slot(&s.right)))
+            .max()
+            .unwrap_or(0);
+        base_max.max(steps_max)
+    });
+    let blocks_max = tpl
+        .groups
+        .iter()
+        .flat_map(|g| &g.blocks)
+        .chain(&tpl.blocks)
+        .flat_map(|b| &b.semi_joins)
+        .map(|sj| sj.relation_slot.0.max(max_subquery_slot(&sj.right)))
+        .max()
+        .unwrap_or(0);
+    usize::from(join_max.max(blocks_max)) + 1
+}
+
+/// Engine-agnostic compiler lowering [`PhysicalTemplate`] to [`DocPipeline`].
+pub struct DocumentCompiler;
+
+impl PlanCompiler for DocumentCompiler {
+    type Artifact = DocPipeline;
+    type Refusal = DocShapeRefusal;
+
+    fn compile(tpl: &PhysicalTemplate) -> Result<DocPipeline, DocShapeRefusal> {
+        Self::compile_with_output_total(tpl, false)
+    }
+}
+
+/// Variant of [`DocumentCompiler`] that attaches an exact output total via `$setWindowFields`
+/// for watched and paged cursor executions.
+pub struct CountedDocumentCompiler;
+
+impl PlanCompiler for CountedDocumentCompiler {
+    type Artifact = DocPipeline;
+    type Refusal = DocShapeRefusal;
+
+    fn compile(tpl: &PhysicalTemplate) -> Result<DocPipeline, DocShapeRefusal> {
+        DocumentCompiler::compile_with_output_total(tpl, true)
+    }
+}
+
+impl DocumentCompiler {
+    pub fn compile_with_output_total(
+        tpl: &PhysicalTemplate,
+        exact_output_total: bool,
+    ) -> Result<DocPipeline, DocShapeRefusal> {
+        let bytes_order_op = Cell::new(None);
+        let root_checked =
+            !tpl.groups.is_empty() || matches!(tpl.demand, TerminalDemand::Aggregate(_));
+        let mut out = Vec::new();
+
+        // 1. Multi-relation `INNER JOIN` tree (if any).
+        if let Some(join) = &tpl.join {
+            compile_subquery(&join.base, &bytes_order_op, &mut out)?;
+            let total_steps = join.steps.len();
+            for (step_idx, step) in join.steps.iter().enumerate() {
+                let strip_left = (total_steps - 1) - step_idx;
+                let left_col = tpl.schema.col(step.left_key);
+                validate_join_key(left_col.ty)?;
+                let right_col = step.right.schema.col(step.right_key);
+                validate_join_key(right_col.ty)?;
+
+                // After `$replaceWith: { left: "$$ROOT" }`, the left document has the
+                // `"left"` wrapper for this step, so stripping `strip_left` leading `"left"`
+                // segments from `tpl.schema` yields the exact path at this step.
+                debug_assert!(left_col.path.len() > strip_left);
+                debug_assert!(left_col.path[..strip_left].iter().all(|&s| s == "left"));
+                let left_path = left_col.path[strip_left..].join(".");
+                let right_path = right_col.path.join(".");
+
+                let mut foreign = Vec::new();
+                compile_subquery(&step.right, &bytes_order_op, &mut foreign)?;
+                foreign.push(d([(
+                    "$match",
+                    d([(
+                        "$expr",
+                        d([(
+                            "$and",
+                            arr([
+                                d([(
+                                    "$ne",
+                                    arr([d([("$ifNull", arr([lit_str("$$key"), null()]))]), null()]),
+                                )]),
+                                d([(
+                                    "$eq",
+                                    arr([lit_str(format!("${right_path}")), lit_str("$$key")]),
+                                )]),
+                            ]),
+                        )]),
+                    )]),
+                )]));
+
+                out.push(d([("$replaceWith", d([("left", lit_str("$$ROOT"))]))]));
+                out.push(d([(
+                    "$lookup",
+                    d([
+                        ("from", DocVal::Relation(step.relation_slot)),
+                        ("let", d([("key", lit_str(format!("${left_path}")))])),
+                        ("pipeline", DocVal::Arr(foreign)),
+                        ("as", lit_str("right")),
+                    ]),
+                )]));
+                out.push(d([("$unwind", lit_str("$right"))]));
+                out.push(d([(
+                    "$set",
+                    d([(
+                        "_id",
+                        d([("left", lit_str("$left._id")), ("right", lit_str("$right._id"))]),
+                    )]),
+                )]));
+
+                if !step.filters.is_empty() {
+                    let step_cx = Cx {
+                        schema: tpl.schema,
+                        nodes: &tpl.nodes,
+                        checked_eval: root_checked,
+                        strip_left_prefix: strip_left,
+                        fold: None,
+                        bytes_order_op: &bytes_order_op,
+                    };
+                    for &fid in &step.filters {
+                        out.push(d([("$match", step_cx.matcher(fid))]));
+                    }
+                }
+            }
+        }
+
+        // 2. Root groups (`$group` / `.distinct()`) and post-group / ungrouped blocks.
+        let cx = Cx {
+            schema: tpl.schema,
+            nodes: &tpl.nodes,
+            checked_eval: root_checked,
+            strip_left_prefix: 0,
+            fold: None,
+            bytes_order_op: &bytes_order_op,
+        };
+        for seg in &tpl.groups {
+            let seg_order = cx.compile_block_slice(&seg.blocks, &mut out)?;
+            cx.compile_group_stage(&seg.group, &seg_order, &mut out)?;
+        }
+        let established = cx.compile_block_slice(&tpl.blocks, &mut out)?;
+
+        // 3. Terminal demand stage.
+        let mut projected = None;
+        let mut empty_defaults = None;
+        let last_group: Option<&GroupSegment> = tpl.groups.last();
+        match &tpl.demand {
+            TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => {
+                if matches!(tpl.demand, TerminalDemand::First(_)) {
+                    out.push(d([("$limit", lit_i64(1))]));
+                }
+                if exact_output_total {
+                    projected = cx.counted_projection(
+                        last_group.map(|g| &g.group),
+                        shape,
+                        &established,
+                        &mut out,
+                    );
+                } else {
+                    match shape {
+                        ProjectionShape::AllEntityColumns => {
+                            if let Some(last_seg) = last_group {
+                                let g = last_seg.group.generation;
+                                let width = last_seg.group.slots.len();
+                                let mut fields = vec![("_id".to_owned(), lit_i32(0))];
+                                for i in 0..width {
+                                    fields.push((format!("c{i}"), lit_str(format!("$__g{g}_{i}"))));
+                                }
+                                out.push(d([("$project", DocVal::Doc(fields))]));
+                                projected = Some(width);
+                            } else {
+                                out.push(d([("$project", d([("_id", lit_i32(0))]))]));
+                            }
+                        }
+                        ProjectionShape::Exprs(es) => {
+                            let mut fields = vec![("_id".to_owned(), lit_i32(0))];
+                            fields.extend(cx.projected_fields(es));
+                            out.push(d([("$project", DocVal::Doc(fields))]));
+                            projected = Some(es.len());
+                        }
+                    }
+                }
+            }
+            TerminalDemand::Aggregate(ops) => {
+                cx.compile_aggregate_demand(ops, &established, &mut out)?;
+                projected = Some(ops.len());
+                empty_defaults = Some(ops.iter().map(|op| op.empty_scalar()).collect());
+            }
+            TerminalDemand::Count => out.push(d([("$count", lit_str("n"))])),
+            TerminalDemand::Exists => {
+                out.push(d([("$limit", lit_i64(1))]));
+                out.push(d([("$project", d([("_id", lit_i32(1))]))]));
+            }
+        }
+
+        Ok(DocPipeline {
+            stages: out,
+            projected,
+            outputs: tpl.output_types(),
+            empty_defaults,
+            bytes_order_op: bytes_order_op.get(),
+            relation_slots: count_relation_slots(tpl),
+        })
+    }
+}
+
+/// Compiles a filter expression from `tpl` into a `$match` [`DocVal`] (for collection validators).
+/// Also returns whether byte-string ordering was encountered.
+pub fn compile_filter_matcher(
+    tpl: &PhysicalTemplate,
+    filter: ExprId,
+) -> (DocVal, Option<&'static str>) {
+    let bytes_order_op = Cell::new(None);
+    let cx = Cx {
+        schema: tpl.schema,
+        nodes: &tpl.nodes,
+        checked_eval: false,
+        strip_left_prefix: 0,
+        fold: None,
+        bytes_order_op: &bytes_order_op,
+    };
+    let doc = cx.matcher(filter);
+    (doc, bytes_order_op.get())
+}
+
+static DOC_CACHE: ArtifactCache<DocPipeline> = ArtifactCache::new();
+static COUNTED_DOC_CACHE: ArtifactCache<DocPipeline> = ArtifactCache::new();
+
+/// Compiles or retrieves a cached value-free [`DocPipeline`] for `tpl`.
+pub fn compile_cached_document(
+    tpl: &PhysicalTemplate,
+) -> Result<(Arc<DocPipeline>, bool), DocShapeRefusal> {
+    DOC_CACHE.get_or_compile::<DocumentCompiler>(tpl)
+}
+
+/// Compiles or retrieves a cached value-free [`DocPipeline`] with `$setWindowFields` exact output totals.
+pub fn compile_cached_counted_document(
+    tpl: &PhysicalTemplate,
+) -> Result<(Arc<DocPipeline>, bool), DocShapeRefusal> {
+    COUNTED_DOC_CACHE.get_or_compile::<CountedDocumentCompiler>(tpl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linqr::prelude::*;
+    use linqr::Decimal;
+    use linqr_storage::{
+        lower_join_to_physical, lower_relation_to_physical, lower_to_physical, PlanArena,
+        StorageRelation,
+    };
+
+    #[derive(Queryable)]
+    struct Order {
+        id: u64,
+        tenant: u64,
+        region: String,
+        amount: Decimal,
+    }
+
+    #[derive(Queryable)]
+    struct Line {
+        order_id: u64,
+        sku: String,
+        qty: Decimal,
+        price: Decimal,
+    }
+
+    #[derive(Queryable)]
+    struct SkuInfo {
+        sku: String,
+        label: String,
+    }
+
+    #[test]
+    fn document_pipeline_holds_no_values_or_collection_names_and_is_cached() {
+        let build = |tenant: u64, needle: &str| {
+            let plan = Order::plan()
+                .query(move |o| o.tenant == tenant && o.region.contains(needle))
+                .order_by(|o| (o.amount, o.id));
+            lower_to_physical(
+                None,
+                &plan,
+                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            )
+        };
+        let (tpl_a, params_a) = build(111_111, "secret-needle");
+        let (tpl_b, params_b) = build(222_222, "other-needle");
+        assert_eq!(tpl_a, tpl_b);
+        assert_ne!(params_a, params_b);
+
+        let (p1, _) = compile_cached_document(&tpl_a).unwrap();
+        let (p2, hit) = compile_cached_document(&tpl_b).unwrap();
+        assert!(hit && Arc::ptr_eq(&p1, &p2));
+
+        let dbg = format!("{p1:?}");
+        assert!(!dbg.contains("111111") && !dbg.contains("secret-needle"), "{dbg}");
+        assert!(dbg.contains("$indexOfBytes"), "{dbg}");
+        assert!(dbg.contains("Param(ParamId(0))"), "{dbg}");
+    }
+
+    #[test]
+    fn join_and_semi_join_pipelines_use_relation_slot_holes() {
+        let orders = StorageRelation::from_table::<Order>("orders_a", None);
+        let lines = StorageRelation::from_table::<Line>("lines_a", None);
+        let skus = StorageRelation::from_table::<SkuInfo>("skus_a", None);
+
+        // Build a 3-way join tree directly via JoinTree::Inner
+        let mut on1_arena = PlanArena::for_schema(linqr::join::Pair::<Order, Line>::schema());
+        let l1 = on1_arena.intern(ExprNode::Field(FieldId(0)));
+        let r1 = on1_arena.intern(ExprNode::Field(FieldId(Order::LEAVES as u16)));
+        let root1 = on1_arena.intern(ExprNode::Cmp(CmpOp::Eq, l1, r1));
+        let on1 = linqr_storage::JoinExpression {
+            schema: linqr::join::Pair::<Order, Line>::schema(),
+            arena: on1_arena,
+            root: root1,
+        };
+
+        type Three = linqr::join::Pair<linqr::join::Pair<Order, Line>, SkuInfo>;
+        let mut on2_arena = PlanArena::for_schema(Three::schema());
+        let l2 = on2_arena.intern(ExprNode::Field(FieldId((Order::LEAVES + 1) as u16)));
+        let r2 = on2_arena.intern(ExprNode::Field(FieldId((Order::LEAVES + Line::LEAVES) as u16)));
+        let root2 = on2_arena.intern(ExprNode::Cmp(CmpOp::Eq, l2, r2));
+        let on2 = linqr_storage::JoinExpression {
+            schema: Three::schema(),
+            arena: on2_arena,
+            root: root2,
+        };
+
+        // Add a step-0 filter on Order.tenant == 7 before the 3rd relation is joined!
+        let mut f0_arena = PlanArena::for_schema(linqr::join::Pair::<Order, Line>::schema());
+        let f_tenant = f0_arena.intern(ExprNode::Field(FieldId(1)));
+        let p_seven = f0_arena.bind_param(Scalar::U64(7));
+        let f0_root = f0_arena.intern(ExprNode::Cmp(CmpOp::Eq, f_tenant, p_seven));
+        let f0 = linqr_storage::JoinExpression {
+            schema: linqr::join::Pair::<Order, Line>::schema(),
+            arena: f0_arena,
+            root: f0_root,
+        };
+
+        let tree = linqr_storage::JoinTree::Inner {
+            left: Box::new(linqr_storage::JoinTree::Filter(
+                Box::new(linqr_storage::JoinTree::Inner {
+                    left: Box::new(linqr_storage::JoinTree::Source(orders.clone())),
+                    right: lines.clone(),
+                    on: on1.clone(),
+                    left_width: Order::LEAVES,
+                }),
+                f0,
+            )),
+            right: skus,
+            on: on2,
+            left_width: Order::LEAVES + Line::LEAVES,
+        };
+
+        let (tpl, _params, rels) = lower_join_to_physical::<Three, _>(
+            &tree,
+            &Three::plan(),
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        )
+        .unwrap();
+        assert_eq!(rels, vec!["orders_a", "lines_a", "skus_a"]);
+
+        let pipe = DocumentCompiler::compile(&tpl).unwrap();
+        assert_eq!(pipe.relation_slots, 3);
+        let dbg = format!("{pipe:?}");
+        assert!(!dbg.contains("orders_a") && !dbg.contains("lines_a") && !dbg.contains("skus_a"), "{dbg}");
+        assert!(dbg.contains("Relation(RelationSlot(1))"), "{dbg}");
+        assert!(dbg.contains("Relation(RelationSlot(2))"), "{dbg}");
+        // Step 0 filter must address `left.tenant` (NOT `left.left.tenant` before the 2nd wrap)!
+        assert!(dbg.contains("\"left.tenant\""), "{dbg}");
+        // Step 1 lookup must address `$left.right.sku`!
+        assert!(dbg.contains("\"$left.right.sku\""), "{dbg}");
+
+        // Also test semi-join
+        let with_rel = orders.with_semi_join(lines, Ok(on1), true);
+        let (stpl, _, srels) = lower_relation_to_physical::<Order, _>(
+            &with_rel,
+            &Order::plan(),
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        )
+        .unwrap();
+        assert_eq!(srels, vec!["orders_a", "lines_a"]);
+        let spipe = DocumentCompiler::compile(&stpl).unwrap();
+        assert_eq!(spipe.relation_slots, 2);
+        let sdbg = format!("{spipe:?}");
+        assert!(sdbg.contains("Relation(RelationSlot(1))"), "{sdbg}");
+    }
+}

@@ -46,12 +46,12 @@ error[E0277]: the trait bound `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixtur
    = help: the following other types implement trait `From<T>`:
              `Vec<&T>` implements `From<Query<S, T, Vec<&T>, M>>`
              `Vec<(K, Vec<I>)>` implements `From<Grouped<S, K>>`
+             `Vec<(K, Vec<I>)>` implements `From<ProjectedGrouped<S, O, K>>`
              `Vec<O>` implements `From<Aggregated<S, Sh, Vec<O>>>`
              `Vec<Out>` implements `From<Query<S, Out, Vec<Out>, M>>`
              `Vec<T, A>` implements `From<BinaryHeap<T, A>>`
              `Vec<T, A>` implements `From<Box<[T], A>>`
              `Vec<T, A>` implements `From<VecDeque<T, A>>`
-             `Vec<T>` implements `From<&[T; N]>`
            and $N others
    = note: required for `Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>` to implement `Into<Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>>`
 

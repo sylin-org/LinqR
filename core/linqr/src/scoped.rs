@@ -56,6 +56,10 @@ impl<S: LinqSource> Scoped<S> {
             mandatory_scope,
         }
     }
+
+    pub(crate) fn into_scoped_parts(self) -> (S, Filter<S::Entity>) {
+        (self.source, self.mandatory_scope)
+    }
 }
 
 /// Extension methods attaching a sealed mandatory row scope to any in-memory collection source.

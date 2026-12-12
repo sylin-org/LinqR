@@ -28,17 +28,18 @@ depends directly on core for plan evaluation and watcher dispatch.
 | `core/linqr` | core | entity contract, capture, logical plans, query and join execution contracts, in-memory execution, grouping, plan descriptions |
 | `core/linqr-fixture` | core | sample entities for the workspace's tests |
 | `rules/linqr-rules` | rules | single-pass `#[rules]` (in `linqr-rules-macros`), shared-arena `Policy<T>` (`merge`), `PolicyExt`, `Validate<T>`, `triage`, `audit_slice` / `audit_async`, `explain` / `explain_with`, `compliant_filter` / `violating_filter` |
-| `guard/linqr-guard` | guard | `#[guard(..)]` (in `linqr-guard-macros`), `Guard<Ctx>`, `GuardDemand`, `Guarded<S, Ctx>`, `GuardContributor<Ctx>`, plan access checks, value veiling `ScalarPresenter` |
-| `storage/linqr-storage` | storage | `lower_to_physical` (with `GroupSegment` lowering and demand-driven dead-sort and projection pruning), `PhysicalTemplate`, `QueryBlock`, `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` / `eval_fused_projected` / `eval_fused_aggregate` |
-| `storage/linqr-conformance` | storage | 29 capability cases, comparison by order state, 7 mutant adapters, `certify`, schema-driven row generation |
-| `storage/linqr-relational` | storage | `table_name`, `column_name`, `#[relational(..)]` (in `linqr-relational-macros`), dialect-aware `SqlChunk` compilation (`SqliteHeadless`, `SqliteChecked`, `Postgres`) including `GROUP BY` and aggregate demands, `BindRecipe` parameter binding |
-| `adapters/linqr-sqlite` | adapter | `SqliteCompiler` (checked `i64` arithmetic, `GROUP BY`, and `AggregateSource`), headless SQL / `WHERE` compilation, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
-| `adapters/linqr-mongodb` | adapter | `MongoCompiler`, `MongoArtifact` (pipelines, `$group`, and `$expr` validators), `MongoDatabase`, sync and native async collection handles, `AggregateSource` and join pipelines |
-| `adapters/linqr-stream` | stream source | `Feed<S>` drives a caller-supplied asynchronous stream in arrival order across container, count/exists/cardinality, single-pass `AggregateSource` (`sum`, `min`, `max`, `avg`, `summarize`), watched, and micro-batch `paging` terminals |
-| `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler`, pipeline interpreter, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb`; a reference engine for tests |
-| `adapters/linqr-sqlx` | bridge | compiles and pushes typed SQLite and PostgreSQL statements and `WHERE` predicates directly from `linqr-relational` chunks into `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` |
-| `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` adapter mapping structural `&ColumnDef` clause metadata onto `garde` field paths (Rust 1.87+) |
-| `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and inbound `Filter<T>` lifting from Cedar partial-evaluation residuals across booleans, signed/unsigned ints, strings, unit enums, `InSet`, and `has`-guarded `Option<T>` (Rust 1.89+) |
+| `guard/linqr-guard` | guard | `#[guard(..)]` (in `linqr-guard-macros`), `Guard<Ctx, T>` (including `Guard::for_entity` and multi-relation `Guard::join`), `GuardDemand`, `Guarded<S, Ctx, T>` (including in-flow `AggregateSource`), `GuardContributor<Ctx>`, plan access checks, value veiling `ScalarPresenter` |
+| `storage/linqr-storage` | storage | `lower_to_physical`, `lower_relation_to_physical`, `lower_join_to_physical`, `StorageRelation<Meta>`, `PhysicalTemplate` (`GroupSegment`, `PhysicalSemiJoin`, `PhysicalJoinSpec`), `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` / `eval_fused_multi_projected` / `eval_fused_multi_aggregate` |
+| `storage/linqr-conformance` | storage | 34 capability cases, comparison by order state, 11 mutant adapters, `certify`, schema-driven row generation |
+| `storage/linqr-relational` | storage (relational ring) | `table_name`, `column_name`, `#[relational(..)]`, dialect-aware `SqlChunk` compilation (`SqliteHeadless`, `SqliteChecked`, `Postgres`) including `INNER JOIN`, `EXISTS` / `NOT EXISTS`, `SELECT DISTINCT`, `GROUP BY`, `Decimal`, and `BindRecipe` parameter binding |
+| `storage/linqr-document` | storage (document ring) | engine-agnostic `DocumentCompiler`, `CountedDocumentCompiler`, value-free `DocPipeline` / `DocVal` with parameter and relation slots, `$lookup` joins & semi-joins, `$group`, distinct `$group`, checked `Decimal` / `i64` / `u64` / `f64` folds, and shared `ArtifactCache<DocPipeline>` |
+| `adapters/linqr-sqlite` | adapter | `SqliteCompiler` (checked `i64` and `Decimal` UDFs, `GROUP BY`, joins, semi-joins, `distinct`), headless SQL / `WHERE` compilation, `SqliteDatabase`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
+| `adapters/linqr-sqlx` | adapter & bridge | live `PgDatabase` / `AsyncPgTable` / `ScopedPgTable` over `sqlx::PgPool` (34/34 TCK certified) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
+| `adapters/linqr-mongodb` | adapter | `MongoCompiler` and `MongoArtifact` (built on `linqr-document`, binding BSON including `Decimal128`), 100% sync `MongoDatabase` / `MongoCollection` and native async `AsyncMongoDatabase` / `AsyncMongoCollection`, `$expr` validators (32/34 TCK certified) |
+| `adapters/linqr-stream` | stream source | `Feed<S>` drives a caller-supplied asynchronous stream in arrival order across container, count/exists/cardinality, single-pass $O(1)$ `AggregateSource` (including `Decimal`), watched, and micro-batch `paging` terminals |
+| `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler` (built on `linqr-document`), independent JSON pipeline interpreter, `JsonDocDatabase`, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb` (34/34 TCK certified) |
+| `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` adapter mapping structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde` field paths (Rust 1.87+) |
+| `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and inbound `Filter<T>` lifting across booleans, signed/unsigned ints, strings (including `.contains(..)`), unit enums, `InSet`, and `has`-guarded `Option<T>` (Rust 1.89+) |
 | `integration` | all | cross-adapter tests, property tests, benchmarks, the README doctest |
 
 `linqr` depends on `linqr-macros` and nothing else, and its tests depend on nothing outside
@@ -122,6 +123,7 @@ type differs:
 | `I64` | `I64` | `i64`, and `i8` `i16` `i32` `u8` `u16` `u32` (range-checked when decoded) |
 | `U64` | `U64` | `u64` |
 | `F64` | `F64(Real)` | `f64`, `f32` (widened exactly) |
+| `Decimal` | `Decimal` | `linqr::Decimal` (normalized 96-bit, scale `0..=28`; optional `rust_decimal::Decimal` feature) |
 | `Text` | `Str` | `String`, `char` |
 | `Bytes` | `Bytes` | `Vec<u8>` |
 | `Timestamp` | `Timestamp(i64)` | `linqr::Timestamp`, microseconds since the Unix epoch |
@@ -232,12 +234,13 @@ the same source location can bind different values or produce different expressi
   Commuted conjunctions, De Morgan forms and mirrored comparisons intern to the same node.
 - Values never appear in nodes. A captured value becomes `ExprNode::Param(ParamId)`; equal values
   share one parameter.
-- `LogicalStage` is `Filter`, `Sort`, `Skip`, `Take` or `Group(GroupSpec)`, kept in call order.
+- `LogicalStage` is `Filter`, `Sort`, `Skip`, `Take`, `Distinct` or `Group(GroupSpec)`, kept in call order.
 - `Debug` for a plan redacts parameter values.
 
 `ExprNode` covers column `Field`s, post-group `GroupSlot { generation, slot, ty }` references,
-boolean connectives, comparisons, checked integer arithmetic, null tests, two-valued nullable
-equality, `Coalesce`, `Trim`, `ByteLen`, `CharCount`, `StartsWith`, `InSet` and `CaseWhen`.
+boolean connectives, comparisons, checked `i64` and `Decimal` arithmetic, null tests, two-valued
+nullable equality, `Coalesce`, `Trim`, `ByteLen`, `CharCount`, `StartsWith`, `Contains`, `InSet`
+and `CaseWhen`.
 
 ### Plan algebra and inspection
 
@@ -289,20 +292,22 @@ The template is `Eq + Hash` and contains no parameter value.
 `Plan::order_state` classifies a result as `UnorderedBag`, `PartialOrder` or `TotalOrder` (a sort
 that includes the unique key). The classification decides how results are compared in tests.
 
-### Inner joins
+### Inner joins and semi-joins
 
-`JoinTree` carries a left input, a deferred right input and a captured relationship.
-Both input plans apply their filters and windows before matching. Each side has a
-separate range of field IDs, including in a self-join. Successive joins extend the range
-and public closures receive row bindings in introduction order. The expected descriptor
-type supplies the relationship closure's signature. [ADR 0015](adr/0015-deferred-inner-joins.md)
+`JoinTree` carries a left input, a deferred right input and a captured relationship, and
+`JoinBackend::Source<Shape>` projects joined rows into a first-class `Query` stream (`Joined::select`)
+that composes directly into `.query`, `.order_by`, `.distinct`, `.group_by`, `.summarize`, `.watch`,
+and `.paging` ([ADR 0027](adr/0027-ring-topology-joins-and-domain-primitives.md)). Both input plans
+apply their sealed mandatory scopes, filters, and windows before matching. Each side has a separate
+range of field IDs, including in a self-join.
 
-The Vec executor indexes non-fallible equality keys on the right and visits each matching
-bucket in source order. It reads fields from the original items and sends each match directly
-to the checked sum. The MongoDB adapter lowers each input using its own sealed scope,
-then emits a correlated lookup. The checked fold uses the left and right document identities
-as its ordering key so that multiple items for the same order retain their order.
-[ADR 0016](adr/0016-checked-sum-execution.md)
+On in-memory collections, the executor indexes non-fallible equality keys on the right and visits
+each matching bucket in source order (exposing zero-copy borrowed `.pairs()` / `.tuples()` on
+`MemSource` as well as projected streams and `ProjectedGrouped`). For storage engines,
+`StorageRelation<Meta>`, `lower_relation_to_physical`, and `lower_join_to_physical` in
+`linqr-storage` lower multi-relation semi-joins (`PhysicalSemiJoin`) and inner joins
+(`PhysicalJoinSpec`) into value-free `PhysicalTemplate`s with numbered `RelationSlot`s so compiled
+SQL and document pipelines cache in `ArtifactCache` without retaining table or collection names.
 
 ## 5. Reference evaluators
 
@@ -484,91 +489,29 @@ the caller.
 date for a calendar day) is turned back into that scalar by the adapter's own `decode`, against
 `output_types()`. A stored value that does not fit is an `Engine` error.
 
-### `linqr-relational`, `linqr-sqlite`, and `linqr-sqlx`
+### Ring-shaped topology crates: `linqr-relational` and `linqr-document`
 
-`linqr-relational` compiles a `PhysicalTemplate` or filter-only `WHERE` predicate into structured
-`ChunkList` tokens (`SqlChunk::Raw` and `SqlChunk::Param`) plus `BindRecipe` slots across three
-dialects ([ADR 0025](adr/0025-structured-relational-chunks-and-checked-sql-execution.md)):
+Database adapters do not lower `core` logical plans or join trees directly ([ADR 0027](adr/0027-ring-topology-joins-and-domain-primitives.md)):
 
-- `SqliteChecked` emits `_linqr_add`, `_linqr_sub`, `_linqr_mul`, `_linqr_div`, `_linqr_sum_i64`,
-  `_linqr_sum_u64`, `_linqr_sum_f64`, and `_linqr_avg` calls registered on managed `SqliteStore`
-  connections, together with derived `GROUP BY` subqueries and declaration-order enum extremes,
-  certified across all 29 conformance capabilities.
-- `SqliteHeadless` emits standard SQLite syntax (`json_each` membership, `INSTR` prefix matching,
-  `IS` / `IS NOT` nullable equality, `GROUP BY`, `AVG(CAST(.. AS REAL))`) for caller-owned
-  connections without custom functions, and refuses fallible predicates in `WHERE`-fragment
-  compilation.
-- `Postgres` emits `$1`..`$N` placeholders, `IS NOT DISTINCT FROM`, `= ANY($N)` typed array binds,
-  explicit `NULLS FIRST` / `NULLS LAST`, `OCTET_LENGTH`, `starts_with`, single-evaluation `__gk*`
-  pre-projections for computed `GROUP BY` keys, `BOOL_AND` / `BOOL_OR` boolean extremes, and
-  `AVG(CAST(.. AS DOUBLE PRECISION))`.
-
-`linqr-sqlx` walks `ChunkList` directly to push SQL fragments and typed parameter binds into
-`sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without re-lexing SQL text or
-depending on `rusqlite`. `AsyncSqliteDb` and `ScopedSqliteDb` execute queries on
-`tokio::task::spawn_blocking` when a Tokio runtime is active.
-
-### `linqr-jsondoc`
-
-`JsonDocCompiler` renders a list of `Match`, `Sort`, `Skip`, `Limit`, `Group`, `Project`,
-`Aggregate`, `Count` and `Exists` stages over a `DocExpr` tree with dotted paths;
-`JsonDocArtifact::to_json` prints it in MongoDB style. A separate interpreter runs the pipeline over
-`serde_json::Value` documents; it shares no evaluation code with `linqr`. Documents are built
-from the schema (`to_document`: one value per column at its path) and entity rows are read back
-the same way (`from_document`); projected and aggregate rows are decoded value by value.
-
-### `linqr-mongodb`
-
-`MongoCompiler` renders an aggregation pipeline as a tree of BSON values with parameter slots
-(`Tpl`); `MongoArtifact::bind` fills the slots. The rules, each pinned against a real server by
-`the_server_behaviours_the_lowering_is_built_around` in `adapters/linqr-mongodb/tests/live.rs`:
-
-- **Predicates.** A comparison of a column with a parameter becomes a query operator
-  (`{price: {$gte: p}}`), which compares within one BSON type and so is already two-valued.
-  `!=` is `$nin: [p, null]`, because `$ne` alone matches null. Nullable equality is `$eq` / `$ne`,
-  which treat null and a missing field as the same "no value". Everything else (arithmetic,
-  `trim`, lengths, column-to-column comparison, `CaseWhen`, ordered enum comparison) goes through
-  `$expr`, where null sorts below every number: there each nullable operand is first guarded with
-  `{$gt: [x, null]}`, using the operand's node type.
-- **Literals.** Inside `$expr` a string that starts with `$` is a field path, and in `$project` a
-  bare `true` means "include". Parameters and constants are wrapped in `$literal`.
-- **Sorting.** `$sort` accepts field paths only. A plain non-enum column is sorted directly. An
-  enum key (ranked with `$indexOfArray` over the variant table from the node type) or a computed
-  key is written to `__linqr_s<n>` with `$addFields`, sorted, and removed with `$unset`.
-- **Order.** `$sort` is not stable. Every sort ends with the keys of the order already
-  established and then `_id`; a window over a stream nothing has sorted sorts by `_id` first.
-  Source order is therefore ascending `_id`. `MongoCollection::insert_ordered` numbers `_id` in
-  insertion order.
-- **Stages.** Blocks become `$match`, `$sort`, `$skip`, `$limit` in sequence, with no
-  sub-pipelines. `$limit` rejects zero, so an empty window is a `$match` nothing passes. `Count`
-  appends `$count` (no output document means zero); `Exists` appends `$limit: 1` and a projection
-  of `_id`.
-- **Text.** `starts_with` binds its parameter as an anchored, escaped regular expression. A BSON
-  regular expression is a C string, so a prefix with an embedded NUL is refused with
-  `MongoRefusal::EmbeddedNul`; an ordinary string value with a NUL is sent and compared
-  exactly. `$strLenBytes` and `$strLenCP` raise an error on null and are wrapped in `$cond`.
-- **Integers.** BSON has no unsigned 64-bit integer: a `u64` above `i64::MAX` is refused at bind
-  and at `to_document`. Division is `(a - a mod b) / b` converted with `$toLong`, because
-  `$divide` yields a double.
-
-Whole-query aggregates (`TerminalDemand::Aggregate`) and `GroupSegment`s share one server-side
-accumulator compiler across `MongoCollection<T>` and `AsyncMongoCollection<T>` (`AggregateSource`).
-Signed integer sums use `$setWindowFields` (with `partitionBy: "$__gk"` on grouped pipelines) and
-Decimal128 running prefix totals to detect intermediate `i64` overflow without buffering documents
-into arrays, even if later rows cancel it. Unsigned sums and integer `Avg` use Decimal128 grouped
-totals. Floating-point sums, fallible selectors, and overflow-safe `F64` Welford `Avg` use an
-ordered `$push` + `$reduce` fold on the server. Enum `Min`/`Max` rank variants with `$indexOfArray`
-and reconstruct variant names via `$arrayElemAt`, while `Min`/`Max` on `Vec<u8>` is refused with
-`MongoRefusal::Operator`. Ungrouped `TerminalDemand::Aggregate` pipelines synthesize default empty
-scalars (`0` for `Count`/`Sum`, `Null` for `Min`/`Max`/`Avg`) when zero documents match.
-
-`MongoCollection<T>` wraps the driver's synchronous collection, while `AsyncMongoCollection<T>`
-and `ScopedAsyncMongoCollection<T>` execute every container (`.all()`, `.one()`, `.await`),
-scalar (`.count()`, `.exists()`), cardinality (`.at_least()`, `.is_unique()`), `AggregateSource`
-(`.sum(..)`, `.min(..)`, `.max(..)`, `.avg(..)`, `.summarize(..)`), grouped `.group_by(..)`,
-`.watch()`, and `.paging()` terminal natively on the driver's asynchronous
-collection without blocking Tokio worker threads. Documents are written and read through the
-schema, as in `linqr-jsondoc`; projected rows are decoded value by value.
+- **Relational ring (`linqr-relational`, `linqr-sqlite`, `linqr-sqlx`):** `linqr-relational` compiles
+  single- and multi-relation `PhysicalTemplate`s into `ChunkList` tokens (`SqlChunk::Raw`,
+  `SqlChunk::Param`, `SqlChunk::Table(RelationSlot)`) across `SqliteChecked`, `SqliteHeadless`, and
+  `Postgres`, covering `INNER JOIN`, correlated `EXISTS` / `NOT EXISTS`, `SELECT DISTINCT`,
+  `INSTR` / `STRPOS` `.contains(..)`, `GROUP BY`, and checked `Decimal` (`_linqr_dec_*` /
+  `_linqr_sum_dec` UDFs on managed SQLite; native `NUMERIC` and runtime-gated window overflow checks
+  on PostgreSQL). `linqr-sqlite` (`SqliteDatabase`) and `linqr-sqlx` (`PgDatabase`, live PostgreSQL
+  17) both certify **34/34** capabilities and **11/11** sabotage mutants.
+- **Document ring (`linqr-document`, `linqr-jsondoc`, `linqr-mongodb`):** `linqr-document` depends
+  only on `linqr` and `linqr-storage` and compiles `PhysicalTemplate`s into value-free
+  `DocPipeline` stages (`DocVal::Param(ParamId)`, `DocVal::Relation(RelationSlot)`,
+  `DocVal::PrefixRegex(ParamId)`) cached in a shared `ArtifactCache<DocPipeline>`. It owns dotted
+  field paths, two-valued null guards, `$indexOfArray` enum ranking, `$indexOfBytes` `.contains(..)`,
+  correlated `$lookup` joins and semi-joins, `$group`, distinct `$group`, and checked `Decimal` /
+  integer / float folds. `linqr-jsondoc` runs an independent JSON pipeline interpreter over
+  `serde_json::Value` (**34/34** capabilities certified), while `linqr-mongodb` binds `DocPipeline`
+  to BSON (including native `Bson::Decimal128`, **32/34** capabilities certified on live `mongod`
+  9.0.2, with 100% sync `MongoCollection`/`MongoDatabase` and native async
+  `AsyncMongoCollection`/`AsyncMongoDatabase`).
 
 ### Rules and restricted-data governance
 
@@ -608,10 +551,11 @@ compilers rank enum sort keys and ordered enum comparisons from it; none inspect
 ## 7. Conformance
 
 `linqr-conformance` gives a `ConformanceTarget` seed rows, a template and bound parameters.
-The target implements rows, count and existence, and overrides `execute_aggregate` and
-`execute_projected` to certify `CheckedSum`, `CountAndCheckedSum`, `WholeQueryExtremesAndAvg`, and
-`GroupByAggregate`. The kit checks results, expected errors, and 7 sabotage mutants across all 29
-capabilities.
+The target implements rows, count and existence, and overrides `execute_aggregate`,
+`execute_projected`, and `execute_multi_projected` to certify `CheckedSum`, `CountAndCheckedSum`,
+`WholeQueryExtremesAndAvg`, `GroupByAggregate`, `DistinctStage`, `DecimalColumnAndArith`,
+`SemiJoinWithWithout`, and `InnerJoinProjectAndGroup`. The kit checks results, expected errors, and
+11 sabotage mutants across all 34 capabilities.
 
 - Outcomes are `Verified`, `Unsupported` or `Failed`. A driver may refuse an optional capability;
   it may not refuse a mandatory one.

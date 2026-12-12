@@ -6,7 +6,7 @@ An adapter lets a caller write `db.query(|t| t.open).count().await?` and get the
 
 | Piece | First implementation | Reference |
 | --- | --- | --- |
-| Adapter crate | Add `adapters/linqr-<engine>` to the workspace. Depend on `linqr`, `linqr-storage`, and the driver. Use `linqr-relational` for relational naming if applicable. Add `linqr-conformance` as a dev dependency. | [SQLite manifest](../adapters/linqr-sqlite/Cargo.toml) |
+| Adapter crate | Add `adapters/linqr-<engine>` to the workspace. Depend on `linqr`, `linqr-storage`, your topology ring crate (`linqr-relational` for SQL engines, `linqr-document` for document engines), and the driver. Add `linqr-conformance` as a dev dependency. | [SQLite manifest](../adapters/linqr-sqlite/Cargo.toml) · [MongoDB manifest](../adapters/linqr-mongodb/Cargo.toml) |
 | Read handle | Implement `LinqSource<Entity = T>`, `Executor<Error = StorageError>`, and `Terminals` for a borrowed typed handle. A caller can reuse the handle after a query. | [SQLite handle and terminals](../adapters/linqr-sqlite/src/lib.rs) |
 | Compiler | Implement `PlanCompiler`. Its input is a `&PhysicalTemplate`. Its output is a native artifact or an adapter-defined refusal. | [Storage contract](../storage/linqr-storage/src/lib.rs) |
 | Database boundary | Bind this invocation’s values, execute the native command, and decode its result. Keep the names, driver types and stored representations in the adapter. | [MongoDB compiler and codec](../adapters/linqr-mongodb/src/lib.rs) |
@@ -110,11 +110,11 @@ Certification requires every baseline tag to verify and every executed case to a
 
 | Area | What to implement or refuse |
 | --- | --- |
-| Stages | `MultiBlockStageBarrier` covers a filter or sort on the far side of a window. For example, `take(2).query(p)` tests only the first two rows. |
-| Text and enums | `Utf8ByteLen`, `UnicodeCharCount`, `NulInText`, `EnumDeclarationOrderSort`, `EnumOrderedComparison`, `CharColumn`. Specify collation. Use the variant table for enum rank. |
-| Stored values | `NestedValuePath`, `IntegerWidths`, `BytesEquality`, `BytesOrder`, `FloatOrder`, `NonFiniteFloatGuard`, `TimestampOrder`, `SubMillisecondTimestamps`, `DateOrder`, `UuidColumn`. Test writes, bound values and reads at representation boundaries. |
+| Stages | `MultiBlockStageBarrier` covers a filter or sort on the far side of a window. `DistinctStage` covers `.distinct()` over single, nullable, enum, and projected composite rows followed by sorts and windows. |
+| Text and enums | `Utf8ByteLen`, `UnicodeCharCount`, `StringContains`, `NulInText`, `EnumDeclarationOrderSort`, `EnumOrderedComparison`, `CharColumn`. Specify collation. Use the variant table for enum rank. |
+| Stored values | `NestedValuePath`, `IntegerWidths`, `DecimalColumnAndArith`, `BytesEquality`, `BytesOrder`, `FloatOrder`, `NonFiniteFloatGuard`, `TimestampOrder`, `SubMillisecondTimestamps`, `DateOrder`, `UuidColumn`. Test writes, bound values and reads at representation boundaries. |
 | Whole-query aggregates | Implement `AggregateSource`, translate `TerminalDemand::Aggregate(Vec<AggregateOp>)`, and override the kit’s `execute_aggregate` to claim `CheckedSum`, `CountAndCheckedSum`, and `WholeQueryExtremesAndAvg`. Check `Sum` selectors and running totals in query order (`[i64::MAX, 1, -1]` must fail on the second addition). Empty and all-null inputs yield `0` for `Sum` and `Null` (`None`) for `Min`, `Max`, and `Avg`. Order enum extremes by declaration rank. |
-| Joins | Implement `JoinSource` and `JoinBackend` for the supported joined sum. Verify both inputs share a compatible binding, lower each scope and input window independently before matching, preserve multiplicity and ordered arithmetic errors. Add real-engine tests. The kit has no join tag. [MongoDB join](../adapters/linqr-mongodb/src/join.rs) |
+| Joins and semi-joins | Implement `JoinSource`, `RelationshipBackend`, and `JoinBackend` (`type Source<Shape: Queryable>`) over `StorageRelation<Meta>`, `lower_relation_to_physical`, and `lower_join_to_physical`, and override `execute_multi_projected` on `ConformanceTarget` to claim `SemiJoinWithWithout` and `InnerJoinProjectAndGroup`. Lower each input's sealed scope and windows before matching, preserve multiplicity, and refuse cross-database handle combinations. |
 | Server-side `group_by` | Translate `PhysicalTemplate::groups` (`GroupSegment { blocks, group: GroupSpec }`) and `ExprNode::GroupSlot { generation, slot, ty }`, then override `execute_projected` on `ConformanceTarget` to claim `GroupByAggregate`. Preserve null group buckets, composite keys, declaration-order enum extremes, and post-group `HAVING` filters, sorts, and windows. [Public execution contracts](ARCHITECTURE.md) |
 
 ## Choose the error at the boundary
@@ -139,9 +139,10 @@ Run these adapter suites from the repository root.
 
 ```sh
 cargo test --locked -p linqr-sqlite --test provider
+cargo test --locked -p linqr-sqlx --test live_pg -- --include-ignored
 cargo test --locked -p linqr-mongodb --test live -- --include-ignored
 ```
 
-The second command includes a reachability test. Start a test MongoDB server locally or set `LINQR_TEST_MONGODB_URI` to its URI.
+The second and third commands include reachability checks (`LINQR_TEST_POSTGRES_URI` / `127.0.0.1:5432` for PostgreSQL, `LINQR_TEST_MONGODB_URI` / `127.0.0.1:27017` for MongoDB).
 
 [Generated comparisons](../integration/tests/algebra.rs) · [Capability matrix](../README.md#conformance-matrix) · [Verification gaps](ROADMAP.md#known-verification-gaps) · [Workspace verification commands](../AGENTS.md#before-you-finish)

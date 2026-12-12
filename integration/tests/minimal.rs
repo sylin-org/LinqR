@@ -221,11 +221,11 @@ async fn bare_entities_run_on_every_provider() -> Result<(), Box<dyn std::error:
 
     if let Some(db) = live::database() {
         let mongo = live::Scratch::seeded(db, &data)?;
-        let from_mongo: Vec<NewsArticle> = mongo.0.apply(&plan).await?;
+        let from_mongo: Vec<NewsArticle> = mongo.0.apply(&plan).to_vec()?;
         assert_eq!(ids(&from_mongo), [1, 4, 2]);
         assert_eq!(from_mongo[2].byline.editor, None);
         assert!(matches!(from_mongo[0].stage, Stage::Published));
-        assert_eq!(mongo.0.scoped(|a| a.byline.author == "ana").query(|_| true).count().await?, 2);
+        assert_eq!(mongo.0.scoped(|a| a.byline.author == "ana").query(|_| true).count()?, 2);
     }
     Ok(())
 }

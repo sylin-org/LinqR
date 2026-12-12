@@ -6,7 +6,7 @@
 //! `Queryable` is the only derive the engine needs. The others are here because the kit and the
 //! tests clone, compare, sort and print these rows.
 
-use linqr::{Date, Queryable, Timestamp, Uuid};
+use linqr::{Date, Decimal, Queryable, Timestamp, Uuid};
 
 #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
@@ -97,4 +97,28 @@ pub struct Event {
     pub token: Uuid,
     pub ended: Option<Timestamp>,
     pub parent: Option<Uuid>,
+}
+
+/// Sixth fixture entity: financial ledger orders with exact `Decimal` columns and foreign-key joins.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LedgerOrder {
+    pub id: u64,
+    pub tenant_id: u64,
+    pub region: String,
+    pub customer: String,
+    pub tier: Tier,
+    pub tax_rate: Decimal,
+    pub credit: Option<Decimal>,
+}
+
+/// Seventh fixture entity: child line items joined to [`LedgerOrder`] on `order_id == id`.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LedgerLine {
+    pub id: u64,
+    pub order_id: u64,
+    pub line_no: i64,
+    pub sku: String,
+    pub qty: Decimal,
+    pub unit_price: Decimal,
+    pub rebate: Option<Decimal>,
 }

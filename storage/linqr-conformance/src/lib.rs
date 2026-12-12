@@ -15,10 +15,13 @@
 
 pub use linqr_fixture as fixture;
 
-use fixture::{Event, Measurement, Priority, Product, Reading, Tier, WorkItem, WorkMeta};
+use fixture::{
+    Event, LedgerLine, LedgerOrder, Measurement, Priority, Product, Reading, Tier, WorkItem,
+    WorkMeta,
+};
 use linqr_storage::*;
 use linqr::q;
-use linqr::{Date, Timestamp, Uuid};
+use linqr::{Date, Decimal, LinqSource, Timestamp, Uuid};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(feature = "proptest")]
@@ -74,6 +77,16 @@ pub enum CapabilityTag {
     WholeQueryExtremesAndAvg,
     /// Server-side `group_by` with single, nullable, enum, and composite keys, measures, and post-group `HAVING` / `ORDER BY` / windows.
     GroupByAggregate,
+    /// Substring `.contains(..)` over empty, ASCII, multi-byte UTF-8, and nullable text columns.
+    StringContains,
+    /// Server-side `.distinct()` over single, nullable, enum, and projected composite rows, followed by sort and window stages.
+    DistinctStage,
+    /// Exact `Decimal` storage, comparison, ordering, checked `+`/`-`/`*` arithmetic, `sum`, `min`, `max`, `avg`, and `group_by` keys.
+    DecimalColumnAndArith,
+    /// Server-side `.with(..)` and `.without(..)` semi-join relationship filters (including scoped and windowed inputs).
+    SemiJoinWithWithout,
+    /// Server-side multi-relation equijoin `.join(..).select(..)` composed into `group_by`, `HAVING`, `ORDER BY`, and checked `Decimal`/`i64` sums.
+    InnerJoinProjectAndGroup,
 }
 
 impl CapabilityTag {
@@ -107,6 +120,11 @@ impl CapabilityTag {
         CapabilityTag::CountAndCheckedSum,
         CapabilityTag::WholeQueryExtremesAndAvg,
         CapabilityTag::GroupByAggregate,
+        CapabilityTag::StringContains,
+        CapabilityTag::DistinctStage,
+        CapabilityTag::DecimalColumnAndArith,
+        CapabilityTag::SemiJoinWithWithout,
+        CapabilityTag::InnerJoinProjectAndGroup,
     ];
 }
 
@@ -169,6 +187,54 @@ pub trait ConformanceTarget {
     fn execute_projected<T: TckEntity>(&self, _: &[T], _: &PhysicalTemplate, _: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
         Err(StorageError::unsupported("projected or grouped rows"))
     }
+    /// Executes a multi-relation template (`.with(..)`, `.without(..)`, or `.join(..)`) over two
+    /// seeded relations. `RelationSlot(0)` resolves to `left_seed` (`L`), and any
+    /// `RelationSlot(slot)` with `slot >= 1` resolves to `right_seed` (`R`).
+    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
+        &self,
+        _left_seed: &[L],
+        _right_seed: &[R],
+        _tpl: &PhysicalTemplate,
+        _params: &[Scalar],
+    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        Err(StorageError::unsupported("multi-relation query"))
+    }
+}
+
+fn max_subquery_slot(sub: &PhysicalSubquery) -> u16 {
+    sub.groups
+        .iter()
+        .flat_map(|g| &g.blocks)
+        .chain(&sub.blocks)
+        .flat_map(|b| &b.semi_joins)
+        .map(|sj| sj.relation_slot.0.max(max_subquery_slot(&sj.right)))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Number of `RelationSlot` entries referenced by `tpl` (`>= 1`; `RelationSlot(0)` is the base
+/// relation and `RelationSlot(1..count)` are foreign semi-joined or inner-joined relations).
+pub fn relation_slot_count(tpl: &PhysicalTemplate) -> usize {
+    let join_max = tpl.join.as_ref().map_or(0, |j| {
+        let base_max = max_subquery_slot(&j.base);
+        let steps_max = j
+            .steps
+            .iter()
+            .map(|s| s.relation_slot.0.max(max_subquery_slot(&s.right)))
+            .max()
+            .unwrap_or(0);
+        base_max.max(steps_max)
+    });
+    let blocks_max = tpl
+        .groups
+        .iter()
+        .flat_map(|g| &g.blocks)
+        .chain(&tpl.blocks)
+        .flat_map(|b| &b.semi_joins)
+        .map(|sj| sj.relation_slot.0.max(max_subquery_slot(&sj.right)))
+        .max()
+        .unwrap_or(0);
+    usize::from(join_max.max(blocks_max)) + 1
 }
 
 // --- Mutant 1: `RejectAllDriver` rejects everything (exercises the mandatory baseline) ---
@@ -210,6 +276,16 @@ macro_rules! mutant {
             fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
                 self.0.execute_projected(seed, &sabotage(tpl), params)
+            }
+            fn execute_multi_projected<L: TckEntity, R: TckEntity>(
+                &self,
+                left_seed: &[L],
+                right_seed: &[R],
+                tpl: &PhysicalTemplate,
+                params: &[Scalar],
+            ) -> Result<Vec<Vec<Scalar>>, StorageError> {
+                let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
+                self.0.execute_multi_projected(left_seed, right_seed, &sabotage(tpl), params)
             }
             fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
                 let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
@@ -346,6 +422,206 @@ mutant!(
     }
 );
 
+mutant!(
+    /// Replaces substring `.contains(..)` predicates with `true`.
+    ContainsIgnoringDriver, "Mutant::ContainsIgnoringDriver", |tpl| {
+        let mut t = tpl.clone();
+        for node in &mut t.nodes {
+            if matches!(node.op, ExprNode::Contains(_, _)) {
+                node.op = ExprNode::ConstBool(true);
+            }
+        }
+        t
+    }
+);
+
+mutant!(
+    /// Drops unwindowed, unsorted `.distinct()` stages into duplicate-preserving projections or counts.
+    DistinctDroppingDriver, "Mutant::DistinctDroppingDriver", |tpl| {
+        let mut t = tpl.clone();
+        if t.groups.len() == 1
+            && t.groups[0].group.distinct
+            && t.blocks.iter().all(|b| {
+                b.filter.is_none()
+                    && matches!(b.ordering, PhysicalOrdering::Unordered)
+                    && b.window == PhysicalWindow::Unbounded
+            })
+        {
+            match t.demand {
+                TerminalDemand::Rows(_) => {
+                    t.demand = TerminalDemand::Rows(ProjectionShape::Exprs(
+                        t.groups[0].group.keys.clone(),
+                    ));
+                    t.blocks = std::mem::take(&mut t.groups[0].blocks);
+                    t.groups.clear();
+                }
+                TerminalDemand::Count | TerminalDemand::Exists => {
+                    t.blocks = std::mem::take(&mut t.groups[0].blocks);
+                    t.groups.clear();
+                }
+                _ => {}
+            }
+        }
+        t
+    }
+);
+
+mutant!(
+    /// Inverts `.with(..)` (`EXISTS`) <-> `.without(..)` (`NOT EXISTS`) semi-join predicates.
+    SemiJoinInvertingDriver, "Mutant::SemiJoinInvertingDriver", |tpl| {
+        fn flip_blocks(blocks: &mut [QueryBlock]) {
+            for b in blocks {
+                for sj in &mut b.semi_joins {
+                    sj.presence = !sj.presence;
+                    for seg in &mut sj.right.groups {
+                        flip_blocks(&mut seg.blocks);
+                    }
+                    flip_blocks(&mut sj.right.blocks);
+                }
+            }
+        }
+        let mut t = tpl.clone();
+        for seg in &mut t.groups {
+            flip_blocks(&mut seg.blocks);
+        }
+        flip_blocks(&mut t.blocks);
+        t
+    }
+);
+
+mutant!(
+    /// Silently drops post-step join predicates and right-input filters on inner joins.
+    JoinFilterDroppingDriver, "Mutant::JoinFilterDroppingDriver", |tpl| {
+        let mut t = tpl.clone();
+        if let Some(join) = &mut t.join {
+            for step in &mut join.steps {
+                step.filters.clear();
+                for seg in &mut step.right.groups {
+                    for b in &mut seg.blocks {
+                        b.filter = None;
+                    }
+                }
+                for b in &mut step.right.blocks {
+                    b.filter = None;
+                }
+            }
+        }
+        t
+    }
+);
+
+// ============================================================================
+// Internal multi-relation source wrapper over `StorageRelation<()>`
+// ============================================================================
+
+struct TckTable<T: Queryable> {
+    scope: Option<Plan<T>>,
+}
+
+impl<T: Queryable> TckTable<T> {
+    fn new() -> Self {
+        Self { scope: None }
+    }
+
+    fn scoped(scope: Plan<T>) -> Self {
+        Self { scope: Some(scope) }
+    }
+}
+
+impl<T: Queryable> Clone for TckTable<T> {
+    fn clone(&self) -> Self {
+        Self {
+            scope: self.scope.clone(),
+        }
+    }
+}
+
+impl<T: Queryable> LinqSource for TckTable<T> {
+    type Entity = T;
+}
+
+#[derive(Clone)]
+struct TckJoinBackend(StorageRelation<()>);
+
+impl JoinBackend for TckJoinBackend {
+    type Error = StorageError;
+    type Source<Shape: Queryable> = JoinedSource<Self, Shape>;
+
+    fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
+        JoinedSource::new(tree)
+    }
+
+    fn sum<V: linqr::group::SumTotal>(
+        _tree: JoinTree<Self>,
+        _measure: JoinExpression,
+    ) -> Result<V, Self::Error> {
+        Err(StorageError::unsupported("tck relation builder"))
+    }
+}
+
+impl<T: Queryable> JoinSource for TckTable<T> {
+    type Backend = TckJoinBackend;
+    fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
+        TckJoinBackend(StorageRelation::from_table::<T>((), self.scope.as_ref()).with_plan(&plan))
+    }
+}
+
+impl<T: Queryable> JoinStart for TckTable<T> {}
+
+#[derive(Clone)]
+struct TckRelated<T>(StorageRelation<()>, std::marker::PhantomData<fn() -> T>);
+
+impl<T: Queryable> LinqSource for TckRelated<T> {
+    type Entity = T;
+}
+
+impl<T: Queryable> JoinSource for TckRelated<T> {
+    type Backend = TckJoinBackend;
+    fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
+        TckJoinBackend(self.0.with_plan(&plan))
+    }
+}
+
+impl<T: Queryable> JoinStart for TckRelated<T> {}
+
+impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for TckJoinBackend {
+    type Filtered = TckRelated<S::Entity>;
+    fn related(
+        left: S,
+        plan: LogicalPlan<S::Entity>,
+        right: Self,
+        on: Result<JoinExpression, EvalError>,
+        presence: bool,
+    ) -> Self::Filtered {
+        let left_rel = left.join_leaf(plan).0;
+        TckRelated(
+            left_rel.with_semi_join(right.0, on, presence),
+            std::marker::PhantomData,
+        )
+    }
+}
+
+fn map_tck_join_tree(tree: &JoinTree<TckJoinBackend>) -> JoinTree<StorageRelation<()>> {
+    match tree {
+        JoinTree::Source(b) => JoinTree::Source(b.0.clone()),
+        JoinTree::Invalid(e) => JoinTree::Invalid(e.clone()),
+        JoinTree::Filter(inner, expr) => {
+            JoinTree::Filter(Box::new(map_tck_join_tree(inner)), expr.clone())
+        }
+        JoinTree::Inner {
+            left,
+            right,
+            on,
+            left_width,
+        } => JoinTree::Inner {
+            left: Box::new(map_tck_join_tree(left)),
+            right: right.0.clone(),
+            on: on.clone(),
+            left_width: *left_width,
+        },
+    }
+}
+
 // ============================================================================
 // Bag vs. sequence comparison and the suite runner
 // ============================================================================
@@ -444,6 +720,191 @@ fn tck_events() -> Vec<Event> {
         event(5, ms(253_402_300_799_999), day(9999, 12, 31), 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef, Some(ms(0)), Some(1)),
         event(6, ms(-62_135_596_800_000), day(1, 1, 1), 1, Some(ms(-62_135_596_800_000)), None),
     ]
+}
+
+fn dec(s: &str) -> Decimal {
+    s.parse().expect("valid TCK Decimal literal")
+}
+
+/// Orders covering negative/zero/positive decimals, trailing-zero equivalence (`"0.080"` == `"0.08"`),
+/// high scales up to 18, and nullable `Option<Decimal>` credits.
+fn tck_decimal_orders() -> Vec<LedgerOrder> {
+    let order = |id, tenant_id, region: &str, customer: &str, tier, tax_rate: &str, credit: Option<&str>| {
+        LedgerOrder {
+            id,
+            tenant_id,
+            region: region.into(),
+            customer: customer.into(),
+            tier,
+            tax_rate: dec(tax_rate),
+            credit: credit.map(dec),
+        }
+    };
+    vec![
+        order(1, 7, "NA", "Acme", Tier::Vip, "0.08", None),
+        order(2, 7, "NA", "Beta", Tier::Standard, "0.080", Some("5.00")),
+        order(3, 7, "EU", "Cara", Tier::Vip, "0.123456789012345678", Some("-2.25")),
+        order(4, 7, "APAC", "Delta", Tier::Clearance, "0", Some("0.00")),
+        order(5, 7, "EU", "Echo", Tier::Standard, "-0.05", Some("12.50")),
+        order(6, 7, "NA", "Foxtrot", Tier::Clearance, "0.000125", None),
+    ]
+}
+
+/// Lines covering lexical-vs-numeric order (`"-10.5"`, `"-2.25"`, `"-1.5"`, `"0"`, `"1.05"`, `"2.0"`, `"10.0"`),
+/// trailing-zero normalization (`"12.50"` == `"12.5"`), exact base-10 addition (`0.1 + 0.2 == 0.3`),
+/// and scales `0..=18`.
+fn tck_decimal_lines() -> Vec<LedgerLine> {
+    let line = |id, order_id, line_no, sku: &str, qty: &str, unit_price: &str, rebate: Option<&str>| {
+        LedgerLine {
+            id,
+            order_id,
+            line_no,
+            sku: sku.into(),
+            qty: dec(qty),
+            unit_price: dec(unit_price),
+            rebate: rebate.map(dec),
+        }
+    };
+    vec![
+        line(1, 1, 1, "ADJ-NEG10", "1", "-10.5", None),
+        line(2, 1, 2, "ADJ-NEG2", "2", "-2.25", Some("0.50")),
+        line(3, 1, 3, "ADJ-NEG1", "1", "-1.5", None),
+        line(4, 2, 1, "FREE-0", "3", "0.00", Some("0")),
+        line(5, 2, 2, "EXACT-01", "10", "0.1", Some("0.2")),
+        line(6, 3, 1, "ITEM-105", "3", "1.05", Some("0.15")),
+        line(7, 3, 2, "ITEM-2", "4", "2.0", None),
+        line(8, 4, 1, "ITEM-10", "2.00", "10.0", Some("2.5")),
+        line(9, 5, 1, "ITEM-125", "1.00", "12.50", Some("0.25")),
+        line(10, 6, 1, "PREC-18", "2", "0.123456789012345678", Some("0.000000005")),
+    ]
+}
+
+fn tck_join_orders() -> Vec<LedgerOrder> {
+    let order = |id, tenant_id, region: &str, customer: &str, tier, tax_rate: &str, credit: Option<&str>| {
+        LedgerOrder {
+            id,
+            tenant_id,
+            region: region.into(),
+            customer: customer.into(),
+            tier,
+            tax_rate: dec(tax_rate),
+            credit: credit.map(dec),
+        }
+    };
+    vec![
+        order(1, 7, "NA", "Acme", Tier::Vip, "0.08", None),
+        order(2, 7, "NA", "Beta", Tier::Standard, "0.08", Some("5.00")),
+        order(3, 7, "EU", "Cara", Tier::Vip, "0.20", None),
+        order(4, 7, "NA", "Delta", Tier::Clearance, "0.05", Some("10.00")),
+        order(5, 9, "EU", "OtherTenant", Tier::Vip, "0.20", None),
+        order(6, 7, "APAC", "Echo", Tier::Standard, "0.10", None),
+    ]
+}
+
+fn tck_join_lines() -> Vec<LedgerLine> {
+    let line = |id, order_id, line_no, sku: &str, qty: &str, unit_price: &str, rebate: Option<&str>| {
+        LedgerLine {
+            id,
+            order_id,
+            line_no,
+            sku: sku.into(),
+            qty: dec(qty),
+            unit_price: dec(unit_price),
+            rebate: rebate.map(dec),
+        }
+    };
+    vec![
+        line(10, 1, 1, "GPU-1", "2", "199.95", None),
+        line(11, 1, 2, "NIC-1", "1", "50.10", Some("5.00")),
+        line(12, 3, 1, "GPU-1", "3", "100.00", None),
+        line(13, 4, 1, "SSD-1", "4", "25.00", None),
+        line(14, 4, 3, "RAM-1", "2", "75.50", Some("10.00")),
+        line(15, 5, 1, "GPU-1", "10", "199.95", None),
+        line(16, 5, 2, "NIC-1", "5", "50.10", None),
+        line(17, 999, 1, "ORPHAN", "1", "999.00", None),
+        line(18, 6, 1, "CPU-1", "1", "300.00", None),
+        line(19, 6, 2, "CPU-2", "2", "150.00", Some("1.00")),
+        line(20, 3, 0, "PRE-0", "1", "50.00", None),
+    ]
+}
+
+fn check_projected<D: ConformanceTarget, T: TckEntity>(
+    driver: &D,
+    outcomes: &mut Vec<TckOutcome>,
+    seed: &[T],
+    case_name: &'static str,
+    cap: CapabilityTag,
+    plan: &LogicalPlan<T>,
+    order_state: OrderState,
+) {
+    let expected = eval_unfused_projected(None, plan, seed).expect("reference projected query succeeded");
+    let (tpl, params) = lower_to_physical(
+        None,
+        plan,
+        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+    );
+    assert_eq!(
+        eval_fused_projected(&tpl, &params, seed).expect("fused projected query succeeded"),
+        expected,
+    );
+    outcomes.push(match driver.execute_projected(seed, &tpl, &params) {
+        Ok(actual) if rows_match_by_order_state(&expected, &actual, order_state) => {
+            TckOutcome::Verified(cap)
+        }
+        Err(e) if e.is_refusal() => TckOutcome::Unsupported(cap),
+        other => TckOutcome::Failed {
+            case_name,
+            capability: cap,
+            reason: format!(
+                "order_state={order_state:?}, expected {expected:?}, got {other:?}"
+            ),
+        },
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_multi_projected<D: ConformanceTarget, L: TckEntity, R: TckEntity>(
+    driver: &D,
+    outcomes: &mut Vec<TckOutcome>,
+    left_seed: &[L],
+    right_seed: &[R],
+    case_name: &'static str,
+    cap: CapabilityTag,
+    tpl: &PhysicalTemplate,
+    params: &[Scalar],
+    slot_count: usize,
+    order_state: OrderState,
+    mem_expected: Option<&[Vec<Scalar>]>,
+) {
+    assert_eq!(slot_count, relation_slot_count(tpl));
+    let mut relations_vec = Vec::with_capacity(slot_count);
+    relations_vec.push(relation_rows(left_seed));
+    for _ in 1..slot_count {
+        relations_vec.push(relation_rows(right_seed));
+    }
+    let expected = eval_fused_multi_projected(tpl, params, &relations_vec)
+        .expect("fused multi-relation reference oracle succeeded");
+    if let Some(mem) = mem_expected {
+        assert!(
+            rows_match_by_order_state(mem, &expected, order_state),
+            "case {case_name}: fused multi-relation oracle {expected:?} disagreed with in-memory oracle {mem:?}"
+        );
+    }
+    outcomes.push(
+        match driver.execute_multi_projected(left_seed, right_seed, tpl, params) {
+            Ok(actual) if rows_match_by_order_state(&expected, &actual, order_state) => {
+                TckOutcome::Verified(cap)
+            }
+            Err(e) if e.is_refusal() => TckOutcome::Unsupported(cap),
+            other => TckOutcome::Failed {
+                case_name,
+                capability: cap,
+                reason: format!(
+                    "order_state={order_state:?}, expected {expected:?}, got {other:?}"
+                ),
+            },
+        },
+    );
 }
 
 fn key_ids<T: TckEntity>(rows: &[T]) -> Vec<Scalar> {
@@ -1195,6 +1656,981 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         Event::plan().query(q!(|e| e.token >= nil)).order_by(|e| ((e.token, SortDir::Desc), e.id)),
     );
 
+    // 24. StringContains: `.contains(..)` in unadorned closures and `q!` over empty, ASCII,
+    //     multi-byte UTF-8, non-matching, and nullable `Option<String>` columns.
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_empty_unadorned",
+        CapabilityTag::StringContains,
+        Product::plan().query(|p| p.name.contains("")).order_by(|p| p.id),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_empty_explicit",
+        CapabilityTag::StringContains,
+        Product::plan().query(q!(|p| p.name.contains(""))).order_by(|p| p.id),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_ascii_unadorned",
+        CapabilityTag::StringContains,
+        Product::plan().query(|p| p.name.contains("30")).order_by(|p| p.id),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_ascii_explicit",
+        CapabilityTag::StringContains,
+        Product::plan().query(q!(|p| p.name.contains("Board"))).order_by(|p| p.id),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_utf8_multibyte_unadorned",
+        CapabilityTag::StringContains,
+        Product::plan().query(|p| p.name.contains("é")),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_utf8_emoji_explicit",
+        CapabilityTag::StringContains,
+        Product::plan().query(q!(|p| p.name.contains("🦀"))),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_no_match_unadorned",
+        CapabilityTag::StringContains,
+        Product::plan().query(|p| p.name.contains("ZZZ_NO_MATCH")),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_no_match_explicit",
+        CapabilityTag::StringContains,
+        Product::plan().query(q!(|p| p.name.contains("ZZZ_NO_MATCH"))),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_nullable_is_some_and",
+        CapabilityTag::StringContains,
+        Product::plan().query(|p| p.tag.is_some_and(|t| t.contains("SHIP"))),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_nullable_is_some_and_empty",
+        CapabilityTag::StringContains,
+        Product::plan().query(|p| p.tag.is_some_and(|t| t.contains(""))).order_by(|p| p.id),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_nullable_unwrap_or_explicit",
+        CapabilityTag::StringContains,
+        Product::plan().query(q!(|p| p.tag.unwrap_or("").contains("TERN"))),
+    );
+    check_rows(driver, &mut outcomes, &seed,
+        "string_contains_nullable_unwrap_or_empty_explicit",
+        CapabilityTag::StringContains,
+        Product::plan().query(q!(|p| p.tag.unwrap_or("").contains(""))).order_by(|p| p.id),
+    );
+
+    // 25. DistinctStage: whole entity rows, single projected column, nullable column (collapsing
+    //     multiple `None`s into ONE `None`), enum column, composite tuple projection + sort +
+    //     skip/take window, and `.distinct().count()`.
+    {
+        // Whole-entity `.distinct()` over duplicate keyless `WorkMeta` rows (`5 -> 3` rows) and keyed `Product` rows.
+        let meta_dups = vec![
+            WorkMeta { updated_at: 100, priority: Priority::Low, reviewer: None },
+            WorkMeta { updated_at: 100, priority: Priority::Low, reviewer: None },
+            WorkMeta { updated_at: 200, priority: Priority::High, reviewer: Some("ana".into()) },
+            WorkMeta { updated_at: 200, priority: Priority::High, reviewer: Some("ana".into()) },
+            WorkMeta { updated_at: 300, priority: Priority::Medium, reviewer: Some("bo".into()) },
+        ];
+        let whole_meta_distinct = WorkMeta::plan().distinct();
+        check_projected(
+            driver,
+            &mut outcomes,
+            &meta_dups,
+            "distinct_whole_entity_rows_collapse_duplicates",
+            CapabilityTag::DistinctStage,
+            &whole_meta_distinct,
+            whole_meta_distinct.order_state(OrderState::UnorderedBag),
+        );
+        let whole_product_distinct = Product::plan()
+            .query(|p| p.available)
+            .distinct()
+            .order_by(|p| p.id);
+        check_projected(
+            driver,
+            &mut outcomes,
+            &seed,
+            "distinct_whole_keyed_entity_ordered",
+            CapabilityTag::DistinctStage,
+            &whole_product_distinct,
+            whole_product_distinct.order_state(OrderState::UnorderedBag),
+        );
+
+        // Unwindowed single projected column with duplicates (`5 -> 2` rows) in both frontends.
+        let cat_distinct = Product::plan().select(|p| p.category.clone()).distinct();
+        check_projected(
+            driver,
+            &mut outcomes,
+            &seed,
+            "distinct_single_column_unwindowed",
+            CapabilityTag::DistinctStage,
+            &cat_distinct,
+            cat_distinct.order_state(OrderState::UnorderedBag),
+        );
+        let cat_distinct_q = Product::plan().select(q!(|p| p.category)).distinct();
+        check_projected(
+            driver,
+            &mut outcomes,
+            &seed,
+            "distinct_single_column_explicit",
+            CapabilityTag::DistinctStage,
+            &cat_distinct_q,
+            cat_distinct_q.order_state(OrderState::UnorderedBag),
+        );
+
+        // Nullable column: multiple `None`s (rows 1, 4, 5) MUST collapse into ONE `None`.
+        let tag_distinct = Product::plan().select(|p| p.tag.clone()).distinct();
+        let tag_expected = eval_unfused_projected(None, &tag_distinct, &seed).unwrap();
+        assert_eq!(
+            tag_expected.iter().filter(|r| r.as_slice() == [Scalar::Null]).count(),
+            1,
+            "reference oracle collapses multiple None tags into one None"
+        );
+        check_projected(
+            driver,
+            &mut outcomes,
+            &seed,
+            "distinct_nullable_collapses_nones",
+            CapabilityTag::DistinctStage,
+            &tag_distinct,
+            tag_distinct.order_state(OrderState::UnorderedBag),
+        );
+        let tag_distinct_sorted = Product::plan()
+            .select(|p| p.tag.clone())
+            .distinct()
+            .order_by(|t| *t);
+        check_projected(
+            driver,
+            &mut outcomes,
+            &seed,
+            "distinct_nullable_sorted",
+            CapabilityTag::DistinctStage,
+            &tag_distinct_sorted,
+            tag_distinct_sorted.order_state(OrderState::UnorderedBag),
+        );
+
+        // Enum column: `.select(|p| p.tier).distinct().order_by(|t| *t)`.
+        let tier_distinct = Product::plan()
+            .select(|p| p.tier)
+            .distinct()
+            .order_by(|t| *t);
+        check_projected(
+            driver,
+            &mut outcomes,
+            &seed,
+            "distinct_enum_ordered",
+            CapabilityTag::DistinctStage,
+            &tier_distinct,
+            tier_distinct.order_state(OrderState::UnorderedBag),
+        );
+        let tier_distinct_q = Product::plan()
+            .select(q!(|p| p.tier))
+            .distinct()
+            .order_by(|t| (*t, SortDir::Desc));
+        check_projected(
+            driver,
+            &mut outcomes,
+            &seed,
+            "distinct_enum_ordered_explicit",
+            CapabilityTag::DistinctStage,
+            &tier_distinct_q,
+            tier_distinct_q.order_state(OrderState::UnorderedBag),
+        );
+
+        // Composite tuple projection followed by `.order_by(..)` and `.skip(..).take(..)`.
+        let tuple_distinct = Product::plan()
+            .select(|p| (p.category.clone(), p.tier))
+            .distinct()
+            .order_by(q!(|r| (r.0, r.1)))
+            .skip(1)
+            .take(2);
+        check_projected(
+            driver,
+            &mut outcomes,
+            &seed,
+            "distinct_composite_tuple_sorted_windowed",
+            CapabilityTag::DistinctStage,
+            &tuple_distinct,
+            tuple_distinct.order_state(OrderState::UnorderedBag),
+        );
+
+        // `.distinct().count()` on non-null and nullable projections (`None` counts as one distinct row).
+        for (case_name, dist_plan) in [
+            ("distinct_count_single_column", &*cat_distinct),
+            ("distinct_count_nullable_column", &*tag_distinct),
+        ] {
+            let expected_cnt = eval_unfused_projected(None, dist_plan, &seed).unwrap().len();
+            let (cnt_tpl, cnt_params) = lower_to_physical(None, dist_plan, TerminalDemand::Count);
+            assert_eq!(eval_fused_count(&cnt_tpl, &cnt_params, &seed).unwrap(), expected_cnt);
+            outcomes.push(match driver.execute_count(&seed, &cnt_tpl, &cnt_params) {
+                Ok(c) if c == expected_cnt => TckOutcome::Verified(CapabilityTag::DistinctStage),
+                Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::DistinctStage),
+                other => TckOutcome::Failed {
+                    case_name,
+                    capability: CapabilityTag::DistinctStage,
+                    reason: format!("expected distinct count {expected_cnt}, got {other:?}"),
+                },
+            });
+        }
+    }
+
+    // 26. DecimalColumnAndArith: exact `Decimal` storage, round-trip, trailing-zero equivalence,
+    //     numeric-vs-lexical ordering, nullable 2VL equality, checked `+`/`-`/`*` arithmetic &
+    //     overflow, whole-query `sum`/`min`/`max`/`avg`, and `group_by` on a `Decimal` key.
+    {
+        let dec_orders = tck_decimal_orders();
+        let dec_lines = tck_decimal_lines();
+        assert_eq!(dec("12.50"), dec("12.5"));
+
+        // Round-trip `execute_rows` & `ORDER BY` asc/desc across negative, zero, scale 0..=18,
+        // and values where lexical string order disagrees with numeric order.
+        check_rows(
+            driver,
+            &mut outcomes,
+            &dec_orders,
+            "decimal_orders_round_trip_and_sort_asc",
+            CapabilityTag::DecimalColumnAndArith,
+            LedgerOrder::plan().order_by(|o| (o.tax_rate, o.id)),
+        );
+        check_rows(
+            driver,
+            &mut outcomes,
+            &dec_lines,
+            "decimal_lines_round_trip_and_sort_asc",
+            CapabilityTag::DecimalColumnAndArith,
+            LedgerLine::plan().order_by(|l| (l.unit_price, l.id)),
+        );
+        check_rows(
+            driver,
+            &mut outcomes,
+            &dec_lines,
+            "decimal_lines_sort_desc_explicit",
+            CapabilityTag::DecimalColumnAndArith,
+            LedgerLine::plan().order_by(q!(|l| ((l.unit_price, SortDir::Desc), l.id))),
+        );
+
+        // Equality (including trailing-zero equivalence `"12.5"` == `"12.50"`) & ordered comparisons (`<`, `>=`).
+        let d_12_5 = dec("12.5");
+        let d_2 = dec("2.0");
+        let d_neg2 = dec("-2.0");
+        check_rows(
+            driver,
+            &mut outcomes,
+            &dec_lines,
+            "decimal_trailing_zero_equality",
+            CapabilityTag::DecimalColumnAndArith,
+            LedgerLine::plan().query(move |l| l.unit_price == d_12_5),
+        );
+        check_rows(
+            driver,
+            &mut outcomes,
+            &dec_lines,
+            "decimal_ordered_ge_numeric_vs_lexical",
+            CapabilityTag::DecimalColumnAndArith,
+            LedgerLine::plan()
+                .query(move |l| l.unit_price >= d_2)
+                .order_by(|l| (l.unit_price, l.id)),
+        );
+        check_rows(
+            driver,
+            &mut outcomes,
+            &dec_lines,
+            "decimal_ordered_lt_negative_explicit",
+            CapabilityTag::DecimalColumnAndArith,
+            LedgerLine::plan()
+                .query(q!(|l| l.unit_price < d_neg2))
+                .order_by(|l| (l.unit_price, l.id)),
+        );
+
+        // Nullable `Option<Decimal>` two-valued equality (`None != Some(5.0)` is `true`).
+        let c5 = Some(dec("5.0"));
+        check_rows(
+            driver,
+            &mut outcomes,
+            &dec_orders,
+            "decimal_nullable_2vl_ne_some",
+            CapabilityTag::DecimalColumnAndArith,
+            LedgerOrder::plan()
+                .query(move |o| o.credit != c5)
+                .order_by(|o| o.id),
+        );
+        check_rows(
+            driver,
+            &mut outcomes,
+            &dec_orders,
+            "decimal_nullable_eq_none_and_some_explicit",
+            CapabilityTag::DecimalColumnAndArith,
+            LedgerOrder::plan()
+                .query(q!(|o| o.credit.is_none() || o.credit == Some(d_12_5)))
+                .order_by(|o| o.id),
+        );
+
+        // Checked `+`, `-`, `*` arithmetic in filters (`0.1 + 0.2 == 0.3`, `12.50 - 0.25 == 12.25`) and projections.
+        let d_03 = dec("0.3");
+        let d_12_25 = dec("12.25");
+        let d_10 = dec("10.0");
+        check_rows(
+            driver,
+            &mut outcomes,
+            &dec_lines,
+            "decimal_exact_base10_add_sub_filter",
+            CapabilityTag::DecimalColumnAndArith,
+            LedgerLine::plan()
+                .query(move |l| {
+                    l.unit_price + l.rebate.unwrap_or(Decimal::ZERO) == d_03
+                        || l.unit_price - l.rebate.unwrap_or(Decimal::ZERO) == d_12_25
+                })
+                .order_by(|l| l.id),
+        );
+        let arith_proj = LedgerLine::plan()
+            .query(q!(|l| l.qty * l.unit_price - l.rebate.unwrap_or(Decimal::ZERO) >= d_10))
+            .order_by(|l| l.id)
+            .select(|l| {
+                (
+                    l.id,
+                    l.qty * l.unit_price,
+                    l.unit_price + l.rebate.unwrap_or(Decimal::ZERO),
+                    l.qty * l.unit_price - l.rebate.unwrap_or(Decimal::ZERO),
+                )
+            });
+        check_projected(
+            driver,
+            &mut outcomes,
+            &dec_lines,
+            "decimal_checked_arith_filter_and_projection",
+            CapabilityTag::DecimalColumnAndArith,
+            &arith_proj,
+            arith_proj.order_state(OrderState::UnorderedBag),
+        );
+        let arith_proj_q = LedgerLine::plan()
+            .query(|l| l.id <= 9)
+            .order_by(|l| l.id)
+            .select(q!(|l| (l.id, l.unit_price * l.qty + l.rebate.unwrap_or(Decimal::ZERO))));
+        check_projected(
+            driver,
+            &mut outcomes,
+            &dec_lines,
+            "decimal_checked_arith_projection_explicit",
+            CapabilityTag::DecimalColumnAndArith,
+            &arith_proj_q,
+            arith_proj_q.order_state(OrderState::UnorderedBag),
+        );
+
+        // Checked arithmetic overflow: multiplying `Decimal::MAX_MANTISSA` (`2^96 - 1`) by `2`,
+        // and checked `Sum` overflow before cancellation.
+        let max_dec = Decimal::try_new(Decimal::MAX_MANTISSA, 0).expect("valid max Decimal");
+        let overflow_lines = vec![LedgerLine {
+            id: 1,
+            order_id: 1,
+            line_no: 1,
+            sku: "OVF".into(),
+            qty: Decimal::from(2),
+            unit_price: max_dec,
+            rebate: None,
+        }];
+        let mul_ovf_plan = LedgerLine::plan()
+            .order_by(|l| l.id)
+            .select(|l| l.unit_price * l.qty);
+        assert_eq!(
+            eval_unfused_projected(None, &mul_ovf_plan, &overflow_lines),
+            Err(EvalError::ArithmeticOverflow),
+        );
+        let (mul_ovf_tpl, mul_ovf_params) = lower_to_physical(
+            None,
+            &mul_ovf_plan,
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        );
+        assert_eq!(
+            eval_fused_projected(&mul_ovf_tpl, &mul_ovf_params, &overflow_lines),
+            Err(EvalError::ArithmeticOverflow),
+        );
+        outcomes.push(
+            match driver.execute_projected(&overflow_lines, &mul_ovf_tpl, &mul_ovf_params) {
+                Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
+                    TckOutcome::Verified(CapabilityTag::DecimalColumnAndArith)
+                }
+                Err(e) if e.is_refusal() => {
+                    TckOutcome::Unsupported(CapabilityTag::DecimalColumnAndArith)
+                }
+                other => TckOutcome::Failed {
+                    case_name: "decimal_mul_overflow",
+                    capability: CapabilityTag::DecimalColumnAndArith,
+                    reason: format!("expected ArithmeticOverflow multiplying max Decimal by 2, got {other:?}"),
+                },
+            },
+        );
+
+        let sum_ovf_lines = vec![
+            LedgerLine {
+                id: 1,
+                order_id: 1,
+                line_no: 1,
+                sku: "A".into(),
+                qty: Decimal::ONE,
+                unit_price: max_dec,
+                rebate: None,
+            },
+            LedgerLine {
+                id: 2,
+                order_id: 1,
+                line_no: 2,
+                sku: "B".into(),
+                qty: Decimal::ONE,
+                unit_price: Decimal::ONE,
+                rebate: None,
+            },
+            LedgerLine {
+                id: 3,
+                order_id: 1,
+                line_no: 3,
+                sku: "C".into(),
+                qty: Decimal::ONE,
+                unit_price: -Decimal::ONE,
+                rebate: None,
+            },
+        ];
+        let sum_ovf_plan = LedgerLine::plan()
+            .order_by(|l| l.id)
+            .select(|l| l.unit_price);
+        let sum_ovf_ops = vec![AggregateOp::Sum {
+            expr: sum_ovf_plan.projections()[0],
+            total: ValueKind::Decimal,
+        }];
+        assert_eq!(
+            eval_unfused_aggregate(None, &sum_ovf_plan, &sum_ovf_ops, &sum_ovf_lines),
+            Err(EvalError::ArithmeticOverflow),
+        );
+        let (sum_ovf_tpl, sum_ovf_params) =
+            lower_to_physical(None, &sum_ovf_plan, TerminalDemand::Aggregate(sum_ovf_ops));
+        outcomes.push(
+            match driver.execute_aggregate(&sum_ovf_lines, &sum_ovf_tpl, &sum_ovf_params) {
+                Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
+                    TckOutcome::Verified(CapabilityTag::DecimalColumnAndArith)
+                }
+                Err(e) if e.is_refusal() => {
+                    TckOutcome::Unsupported(CapabilityTag::DecimalColumnAndArith)
+                }
+                other => TckOutcome::Failed {
+                    case_name: "decimal_sum_overflow_before_cancellation",
+                    capability: CapabilityTag::DecimalColumnAndArith,
+                    reason: format!("expected checked Decimal sum overflow, got {other:?}"),
+                },
+            },
+        );
+
+        // Whole-query `AggregateSource` (`Count`, `Sum`, `Min`, `Max`, `Avg` via `TerminalDemand::Aggregate`).
+        // Rows `{2, 4, 7, 9}` have `unit_price` in `[-2.25, 0, 2.0, 12.5]` (sum = `12.25`, count = `4`,
+        // avg = `3.0625`, an exact binary fraction `49 / 16` with zero IEEE-754 rounding drift).
+        let dyadic_sel = LedgerLine::plan()
+            .query(|l| l.id == 2 || l.id == 4 || l.id == 7 || l.id == 9)
+            .order_by(|l| l.id)
+            .select(|l| (l.unit_price, l.rebate));
+        let p_price = dyadic_sel.projections()[0];
+        let p_rebate = dyadic_sel.projections()[1];
+        let dec_agg_ops = vec![
+            AggregateOp::Count,
+            AggregateOp::Sum {
+                expr: p_price,
+                total: ValueKind::Decimal,
+            },
+            AggregateOp::Min { expr: p_price },
+            AggregateOp::Max { expr: p_price },
+            AggregateOp::Avg { expr: p_price },
+            AggregateOp::Min { expr: p_rebate },
+            AggregateOp::Max { expr: p_rebate },
+        ];
+        let expected_dec_agg =
+            eval_unfused_aggregate(None, &dyadic_sel, &dec_agg_ops, &dec_lines)
+                .expect("reference Decimal aggregate succeeded");
+        let (dec_agg_tpl, dec_agg_params) =
+            lower_to_physical(None, &dyadic_sel, TerminalDemand::Aggregate(dec_agg_ops));
+        assert_eq!(
+            eval_fused_aggregate(&dec_agg_tpl, &dec_agg_params, &dec_lines).unwrap(),
+            expected_dec_agg,
+        );
+        outcomes.push(
+            match driver.execute_aggregate(&dec_lines, &dec_agg_tpl, &dec_agg_params) {
+                Ok(actual) if actual == expected_dec_agg => {
+                    TckOutcome::Verified(CapabilityTag::DecimalColumnAndArith)
+                }
+                Err(e) if e.is_refusal() => {
+                    TckOutcome::Unsupported(CapabilityTag::DecimalColumnAndArith)
+                }
+                other => TckOutcome::Failed {
+                    case_name: "decimal_whole_query_sum_min_max_avg",
+                    capability: CapabilityTag::DecimalColumnAndArith,
+                    reason: format!("expected {expected_dec_agg:?}, got {other:?}"),
+                },
+            },
+        );
+
+        let empty_dec_sel = LedgerLine::plan()
+            .query(|l| l.id > 9_999)
+            .select(|l| l.unit_price);
+        let empty_dec_ops = vec![
+            AggregateOp::Count,
+            AggregateOp::Sum {
+                expr: empty_dec_sel.projections()[0],
+                total: ValueKind::Decimal,
+            },
+            AggregateOp::Min {
+                expr: empty_dec_sel.projections()[0],
+            },
+            AggregateOp::Max {
+                expr: empty_dec_sel.projections()[0],
+            },
+            AggregateOp::Avg {
+                expr: empty_dec_sel.projections()[0],
+            },
+        ];
+        let expected_empty_dec =
+            eval_unfused_aggregate(None, &empty_dec_sel, &empty_dec_ops, &dec_lines).unwrap();
+        let (empty_dec_tpl, empty_dec_params) =
+            lower_to_physical(None, &empty_dec_sel, TerminalDemand::Aggregate(empty_dec_ops));
+        outcomes.push(
+            match driver.execute_aggregate(&dec_lines, &empty_dec_tpl, &empty_dec_params) {
+                Ok(actual) if actual == expected_empty_dec => {
+                    TckOutcome::Verified(CapabilityTag::DecimalColumnAndArith)
+                }
+                Err(e) if e.is_refusal() => {
+                    TckOutcome::Unsupported(CapabilityTag::DecimalColumnAndArith)
+                }
+                other => TckOutcome::Failed {
+                    case_name: "decimal_whole_query_empty_aggregates",
+                    capability: CapabilityTag::DecimalColumnAndArith,
+                    reason: format!("expected {expected_empty_dec:?}, got {other:?}"),
+                },
+            },
+        );
+
+        // `group_by` on a `Decimal` key (`0.08` and `0.080` collapse into one group) and summing a `Decimal` measure.
+        let by_tax = LedgerOrder::plan()
+            .group_by(|o| o.tax_rate)
+            .select(|g| {
+                (
+                    g.key,
+                    g.count(),
+                    g.sum(|o| o.credit.unwrap_or(Decimal::ZERO)),
+                )
+            })
+            .order_by(|r| r.0);
+        check_projected(
+            driver,
+            &mut outcomes,
+            &dec_orders,
+            "decimal_group_by_key_and_sum_measure",
+            CapabilityTag::DecimalColumnAndArith,
+            &by_tax,
+            by_tax.order_state(OrderState::UnorderedBag),
+        );
+
+        let by_line_price = LedgerLine::plan()
+            .query(|l| l.id <= 9)
+            .group_by(|l| l.qty)
+            .select(|g| (g.key, g.count(), g.sum(|l| l.qty * l.unit_price)))
+            .order_by(|r| r.0);
+        check_projected(
+            driver,
+            &mut outcomes,
+            &dec_lines,
+            "decimal_group_by_qty_and_sum_product",
+            CapabilityTag::DecimalColumnAndArith,
+            &by_line_price,
+            by_line_price.order_state(OrderState::UnorderedBag),
+        );
+    }
+
+    // 27. SemiJoinWithWithout: `.with(..)` and `.without(..)` lowered via `StorageRelation<()>` +
+    //     `lower_relation_to_physical` and compared against `eval_fused_multi_projected` and
+    //     in-memory execution.
+    {
+        use linqr::prelude::{CollectionResults, ScopeExt, With};
+
+        let orders_seed = tck_join_orders();
+        let lines_seed = tck_join_lines();
+
+        let run_semi = |outcomes: &mut Vec<TckOutcome>,
+                        case_name: &'static str,
+                        rel_src: TckRelated<LedgerOrder>,
+                        trailing_plan: Plan<LedgerOrder>,
+                        order_state: OrderState,
+                        mem_rows: Vec<&LedgerOrder>| {
+            let (tpl, params, rels) = lower_relation_to_physical(
+                &rel_src.0,
+                &trailing_plan,
+                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            )
+            .expect("valid semi-join lowering");
+            let mem_scalars: Vec<Vec<Scalar>> =
+                mem_rows.into_iter().map(Queryable::leaf_scalars).collect();
+            check_multi_projected(
+                driver,
+                outcomes,
+                &orders_seed,
+                &lines_seed,
+                case_name,
+                CapabilityTag::SemiJoinWithWithout,
+                &tpl,
+                &params,
+                rels.len(),
+                order_state,
+                Some(&mem_scalars),
+            );
+        };
+
+        // 1. Basic `.with(..)` (unordered bag and total order; verifies non-duplication on 1-to-many matches).
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .with(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
+                .all();
+            let (src, plan) = q.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .with((&lines_seed).on(|o, l| o.id == l.order_id))
+                .to_vec();
+            run_semi(
+                &mut outcomes,
+                "semi_join_basic_with_unordered",
+                src,
+                plan,
+                OrderState::UnorderedBag,
+                mem,
+            );
+        }
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .with(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
+                .order_by(|o| o.id)
+                .all();
+            let (src, plan) = q.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .with((&lines_seed).on(|o, l| o.id == l.order_id))
+                .order_by(|o| o.id)
+                .to_vec();
+            run_semi(
+                &mut outcomes,
+                "semi_join_basic_with_ordered",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+        }
+
+        // 2. Basic `.without(..)`.
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .without(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
+                .order_by(|o| o.id)
+                .all();
+            let (src, plan) = q.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .without((&lines_seed).on(|o, l| o.id == l.order_id))
+                .order_by(|o| o.id)
+                .to_vec();
+            run_semi(
+                &mut outcomes,
+                "semi_join_basic_without",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+        }
+
+        // 3. Filtered right subquery (`lines.query(|l| l.line_no >= 2)` and `q!`).
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .with(
+                    TckTable::<LedgerLine>::new()
+                        .query(|l| l.line_no >= 2)
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .order_by(|o| o.id)
+                .all();
+            let (src, plan) = q.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .with(
+                    (&lines_seed)
+                        .query(|l| l.line_no >= 2)
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .order_by(|o| o.id)
+                .to_vec();
+            run_semi(
+                &mut outcomes,
+                "semi_join_with_filtered_right",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+        }
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .without(
+                    TckTable::<LedgerLine>::new()
+                        .query(q!(|l| l.line_no >= 2))
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .order_by(|o| o.id)
+                .all();
+            let (src, plan) = q.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .without(
+                    (&lines_seed)
+                        .query(q!(|l| l.line_no >= 2))
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .order_by(|o| o.id)
+                .to_vec();
+            run_semi(
+                &mut outcomes,
+                "semi_join_without_filtered_right_explicit",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+        }
+
+        // 4. Sealed mandatory scopes on BOTH left (`tenant_id == 7`) and right (`rebate.is_none()`).
+        {
+            let left_scoped =
+                TckTable::<LedgerOrder>::scoped(LedgerOrder::plan().query(|o| o.tenant_id == 7));
+            let right_scoped =
+                TckTable::<LedgerLine>::scoped(LedgerLine::plan().query(|l| l.rebate.is_none()));
+            let q = left_scoped
+                .clone()
+                .with(
+                    right_scoped
+                        .clone()
+                        .query(|l| l.line_no >= 2)
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .order_by(|o| o.id)
+                .all();
+            let (src, plan) = q.into_parts();
+            let mem_left = (&orders_seed).scoped(|o| o.tenant_id == 7);
+            let mem_right = (&lines_seed).scoped(|l| l.rebate.is_none());
+            let mem: Vec<&LedgerOrder> = mem_left
+                .with(mem_right.query(|l| l.line_no >= 2).on(|o, l| o.id == l.order_id))
+                .order_by(|o| o.id)
+                .to_vec();
+            assert!(
+                mem.is_empty(),
+                "every tenant-7 line with line_no >= 2 has a rebate and must be sealed out by right scope"
+            );
+            run_semi(
+                &mut outcomes,
+                "semi_join_sealed_scopes_left_and_right_excludes_rebated_lines",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+
+            let q2 = left_scoped
+                .with(
+                    right_scoped
+                        .query(|l| l.line_no >= 1)
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .order_by(|o| o.id)
+                .all();
+            let (src2, plan2) = q2.into_parts();
+            let mem_left2 = (&orders_seed).scoped(|o| o.tenant_id == 7);
+            let mem_right2 = (&lines_seed).scoped(|l| l.rebate.is_none());
+            let mem2: Vec<&LedgerOrder> = mem_left2
+                .with(mem_right2.query(|l| l.line_no >= 1).on(|o, l| o.id == l.order_id))
+                .order_by(|o| o.id)
+                .to_vec();
+            run_semi(
+                &mut outcomes,
+                "semi_join_sealed_scopes_left_and_right_matches_tenant_7_only",
+                src2,
+                plan2,
+                OrderState::TotalOrder,
+                mem2,
+            );
+        }
+
+        // 5. Window barrier ahead of semi-join (`orders.order_by(|o| o.id).take(2).with(..)`).
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .order_by(|o| o.id)
+                .take(2)
+                .with(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
+                .all();
+            let (src, plan) = q.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .order_by(|o| o.id)
+                .take(2)
+                .with((&lines_seed).on(|o, l| o.id == l.order_id))
+                .to_vec();
+            assert_eq!(mem.len(), 1, "take(2) keeps [1, 2], then .with keeps [1]");
+            run_semi(
+                &mut outcomes,
+                "semi_join_after_take_window_barrier",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+        }
+
+        // 6. Chained `.with(..).without(..)` (`RelationSlot(0)` = orders, `RelationSlot(1..=2)` = lines).
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .with(
+                    TckTable::<LedgerLine>::new()
+                        .query(|l| l.line_no == 1)
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .without(
+                    TckTable::<LedgerLine>::new()
+                        .query(|l| l.line_no >= 2)
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .order_by(|o| o.id)
+                .all();
+            let (src, plan) = q.into_parts();
+            let mem: Vec<&LedgerOrder> = (&orders_seed)
+                .with(
+                    (&lines_seed)
+                        .query(|l| l.line_no == 1)
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .without(
+                    (&lines_seed)
+                        .query(|l| l.line_no >= 2)
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .order_by(|o| o.id)
+                .to_vec();
+            assert_eq!(mem.len(), 1);
+            assert_eq!(mem[0].id, 3);
+            run_semi(
+                &mut outcomes,
+                "semi_join_chained_with_then_without",
+                src,
+                plan,
+                OrderState::TotalOrder,
+                mem,
+            );
+        }
+    }
+
+    // 28. InnerJoinProjectAndGroup: multi-relation equijoin `.join(..)` + post-join `.query(..)` +
+    //     `.select(..)` + `group_by` + `HAVING` + `ORDER BY`, including sealed mandatory scope on `orders_tbl`.
+    {
+        use linqr::prelude::{CollectionResults, ScopeExt};
+
+        let orders_seed = tck_join_orders();
+        let lines_seed = tck_join_lines();
+
+        // 1. 1-to-many equijoin with post-join `.query(|o, l| ..)` and `.select(|o, l| (o.customer, l.sku, l.unit_price * l.qty))`
+        //    followed by `.order_by(..)`, verifying multiplicity and exact `Decimal` product.
+        {
+            let two = Decimal::from(2);
+            let q1 = TckTable::<LedgerOrder>::new()
+                .join(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
+                .query(move |o, l| o.tenant_id == 7 && l.qty >= two)
+                .select(|o, l| (o.customer.clone(), l.sku.clone(), l.unit_price * l.qty))
+                .order_by(|r| (r.0.clone(), r.1.clone(), r.2))
+                .all();
+            let (src1, plan1) = q1.into_parts();
+            let (tpl1, params1, rels1) = lower_join_to_physical(
+                &map_tck_join_tree(src1.tree()),
+                &plan1,
+                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            )
+            .expect("valid inner join projection lowering");
+            let mem1: Vec<(String, String, Decimal)> = (&orders_seed)
+                .join((&lines_seed).on(|o, l| o.id == l.order_id))
+                .query(move |o, l| o.tenant_id == 7 && l.qty >= two)
+                .select(|o, l| (o.customer.clone(), l.sku.clone(), l.unit_price * l.qty))
+                .order_by(|r| (r.0.clone(), r.1.clone(), r.2))
+                .to_vec();
+            let mem1_scalars: Vec<Vec<Scalar>> =
+                mem1.iter().map(Queryable::leaf_scalars).collect();
+            check_multi_projected(
+                driver,
+                &mut outcomes,
+                &orders_seed,
+                &lines_seed,
+                "inner_join_1_to_many_filter_project_and_sort",
+                CapabilityTag::InnerJoinProjectAndGroup,
+                &tpl1,
+                &params1,
+                rels1.len(),
+                OrderState::TotalOrder,
+                Some(&mem1_scalars),
+            );
+        }
+
+        // 2. Joined rollup: sealed mandatory scope on `orders_tbl` (`tenant_id == 7`) ->
+        //    `join(lines.query(line_no >= 1))` -> `select` -> `group_by` -> `HAVING (count >= 2)` -> `ORDER BY`.
+        {
+            let scoped_orders =
+                TckTable::<LedgerOrder>::scoped(LedgerOrder::plan().query(|o| o.tenant_id == 7));
+            let q2 = scoped_orders
+                .join(
+                    TckTable::<LedgerLine>::new()
+                        .query(|l| l.line_no >= 1)
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
+                .group_by(|r| r.0.clone())
+                .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+                .query(|g| g.1 >= 2)
+                .order_by(|g| g.0.clone())
+                .all();
+            let (src2, plan2) = q2.into_parts();
+            let order_state2 = plan2.order_state(OrderState::UnorderedBag);
+            assert_eq!(order_state2, OrderState::TotalOrder);
+            let (tpl2, params2, rels2) = lower_join_to_physical(
+                &map_tck_join_tree(src2.tree()),
+                &plan2,
+                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            )
+            .expect("valid joined rollup lowering");
+            let mem_orders = (&orders_seed).scoped(|o| o.tenant_id == 7);
+            let mem2: Vec<(String, u64, Decimal)> = mem_orders
+                .join(
+                    (&lines_seed)
+                        .query(|l| l.line_no >= 1)
+                        .on(|o, l| o.id == l.order_id),
+                )
+                .select(|o, l| (o.region.clone(), l.unit_price * l.qty))
+                .group_by(|r| r.0.clone())
+                .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
+                .query(|g| g.1 >= 2)
+                .order_by(|g| g.0.clone())
+                .to_vec();
+            assert_eq!(
+                mem2,
+                vec![
+                    ("APAC".to_owned(), 2, dec("600")),
+                    ("NA".to_owned(), 4, dec("701")),
+                ]
+            );
+            let mem2_scalars: Vec<Vec<Scalar>> =
+                mem2.iter().map(Queryable::leaf_scalars).collect();
+            check_multi_projected(
+                driver,
+                &mut outcomes,
+                &orders_seed,
+                &lines_seed,
+                "inner_join_scoped_rollup_group_by_having_and_order_by",
+                CapabilityTag::InnerJoinProjectAndGroup,
+                &tpl2,
+                &params2,
+                rels2.len(),
+                order_state2,
+                Some(&mem2_scalars),
+            );
+        }
+    }
+
     // Compute the verified capability matrix and check the mandatory baseline.
     let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();
     for o in outcomes.iter() {
@@ -1274,10 +2710,17 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
             CheckedSum,
             WholeQueryExtremesAndAvg,
             GroupByAggregate,
+            StringContains,
+            DecimalColumnAndArith,
+            InnerJoinProjectAndGroup,
         ],
         false,
     )?;
-    caught(run_conformance_suite(&HavingDroppingDriver(driver.clone())), &[GroupByAggregate], true)?;
+    caught(
+        run_conformance_suite(&HavingDroppingDriver(driver.clone())),
+        &[GroupByAggregate, InnerJoinProjectAndGroup],
+        true,
+    )?;
     caught(run_conformance_suite(&MembershipIgnoringDriver(driver.clone())), &[InSet], true)?;
     caught(
         run_conformance_suite(&SortReversingDriver(driver.clone())),
@@ -1294,6 +2737,10 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
             UuidColumn,
             CheckedSum,
             GroupByAggregate,
+            DistinctStage,
+            DecimalColumnAndArith,
+            SemiJoinWithWithout,
+            InnerJoinProjectAndGroup,
         ],
         false,
     )?;
@@ -1306,6 +2753,7 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
             CheckedSum,
             CountAndCheckedSum,
             GroupByAggregate,
+            DistinctStage,
         ],
         false,
     )?;
@@ -1318,7 +2766,28 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
             EnumOrderedComparison,
             WholeQueryExtremesAndAvg,
             GroupByAggregate,
+            DistinctStage,
         ],
+        true,
+    )?;
+    caught(
+        run_conformance_suite(&ContainsIgnoringDriver(driver.clone())),
+        &[StringContains],
+        true,
+    )?;
+    caught(
+        run_conformance_suite(&DistinctDroppingDriver(driver.clone())),
+        &[DistinctStage],
+        true,
+    )?;
+    caught(
+        run_conformance_suite(&SemiJoinInvertingDriver(driver.clone())),
+        &[SemiJoinWithWithout],
+        true,
+    )?;
+    caught(
+        run_conformance_suite(&JoinFilterDroppingDriver(driver.clone())),
+        &[InnerJoinProjectAndGroup],
         true,
     )?;
     Ok(report)

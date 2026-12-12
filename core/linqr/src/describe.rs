@@ -111,40 +111,51 @@ impl<T: Queryable> LogicalPlan<T> {
                     write!(result, " | take {count}").unwrap();
                 }
                 LogicalStage::Group(spec) => {
-                    result.push_str(" | group [");
-                    for (index, key) in spec.keys.iter().enumerate() {
-                        if index > 0 {
-                            result.push_str(", ");
-                        }
-                        result.push_str(&expr(*key));
-                    }
-                    result.push_str("] => (");
-                    for (index, slot) in spec.slots.iter().enumerate() {
-                        if index > 0 {
-                            result.push_str(", ");
-                        }
-                        match slot {
-                            crate::ir::GroupSlot::Key(k) => {
-                                write!(result, "key[{k}]").unwrap();
+                    if spec.distinct {
+                        result.push_str(" | distinct [");
+                        for (index, key) in spec.keys.iter().enumerate() {
+                            if index > 0 {
+                                result.push_str(", ");
                             }
-                            crate::ir::GroupSlot::Aggregate(op) => match op {
-                                crate::ir::AggregateOp::Count => result.push_str("count()"),
-                                crate::ir::AggregateOp::Sum { expr: e, .. } => {
-                                    write!(result, "sum({})", expr(*e)).unwrap();
-                                }
-                                crate::ir::AggregateOp::Min { expr: e } => {
-                                    write!(result, "min({})", expr(*e)).unwrap();
-                                }
-                                crate::ir::AggregateOp::Max { expr: e } => {
-                                    write!(result, "max({})", expr(*e)).unwrap();
-                                }
-                                crate::ir::AggregateOp::Avg { expr: e } => {
-                                    write!(result, "avg({})", expr(*e)).unwrap();
-                                }
-                            },
+                            result.push_str(&expr(*key));
                         }
+                        result.push(']');
+                    } else {
+                        result.push_str(" | group [");
+                        for (index, key) in spec.keys.iter().enumerate() {
+                            if index > 0 {
+                                result.push_str(", ");
+                            }
+                            result.push_str(&expr(*key));
+                        }
+                        result.push_str("] => (");
+                        for (index, slot) in spec.slots.iter().enumerate() {
+                            if index > 0 {
+                                result.push_str(", ");
+                            }
+                            match slot {
+                                crate::ir::GroupSlot::Key(k) => {
+                                    write!(result, "key[{k}]").unwrap();
+                                }
+                                crate::ir::GroupSlot::Aggregate(op) => match op {
+                                    crate::ir::AggregateOp::Count => result.push_str("count()"),
+                                    crate::ir::AggregateOp::Sum { expr: e, .. } => {
+                                        write!(result, "sum({})", expr(*e)).unwrap();
+                                    }
+                                    crate::ir::AggregateOp::Min { expr: e } => {
+                                        write!(result, "min({})", expr(*e)).unwrap();
+                                    }
+                                    crate::ir::AggregateOp::Max { expr: e } => {
+                                        write!(result, "max({})", expr(*e)).unwrap();
+                                    }
+                                    crate::ir::AggregateOp::Avg { expr: e } => {
+                                        write!(result, "avg({})", expr(*e)).unwrap();
+                                    }
+                                },
+                            }
+                        }
+                        result.push(')');
                     }
-                    result.push(')');
                 }
             }
         }
@@ -181,6 +192,11 @@ fn format_expression(
         }
         ExprNode::StartsWith(id, param) => {
             out.push_str("starts_with(");
+            write_expr(out, *id);
+            write!(out, ", {})", parameter(*param)).unwrap();
+        }
+        ExprNode::Contains(id, param) => {
+            out.push_str("contains(");
             write_expr(out, *id);
             write!(out, ", {})", parameter(*param)).unwrap();
         }

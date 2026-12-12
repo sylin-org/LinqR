@@ -578,6 +578,10 @@ impl Val<String> {
         let pid = driver_alloc_param_id(Scalar::Str(prefix.to_owned()));
         driver_decide(driver_intern(ExprNode::StartsWith(self.id, pid)))
     }
+    pub fn contains(self, needle: &str) -> bool {
+        let pid = driver_alloc_param_id(Scalar::Str(needle.to_owned()));
+        driver_decide(driver_intern(ExprNode::Contains(self.id, pid)))
+    }
     pub fn trim(self) -> Val<String> {
         Val::new(driver_intern(ExprNode::Trim(self.id)))
     }

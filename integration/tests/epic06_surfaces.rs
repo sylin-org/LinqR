@@ -650,8 +650,8 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
                 .await?;
 
         assert_eq!(sync_mongo.apply(&by_stage).to_vec()?, expected_stages);
-        assert_eq!(sync_mongo.apply(&by_stage).count().await?, 3);
-        assert!(sync_mongo.apply(&by_stage).exists().await?);
+        assert_eq!(sync_mongo.apply(&by_stage).count()?, 3);
+        assert!(sync_mongo.apply(&by_stage).exists()?);
         assert_eq!(sync_mongo.apply(&by_rep_exact).to_vec()?, want_reps);
         assert_eq!(sync_mongo.apply(&two_stage_rollup).to_vec()?, want_tenants);
         assert_eq!(

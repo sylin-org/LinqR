@@ -63,6 +63,9 @@ fn column(col: &ColumnDef) -> BoxedStrategy<Scalar> {
             .boxed(),
         ColType::Date => (-719_162..=2_932_896).prop_map(Scalar::Date).boxed(),
         ColType::Uuid => any::<u128>().prop_map(Scalar::Uuid).boxed(),
+        ColType::Decimal => (-1_000_000_000_000i64..=1_000_000_000_000i64, 0..=6u8)
+            .prop_map(|(m, s)| Scalar::Decimal(linqr::Decimal::new(m, s)))
+            .boxed(),
     };
     if col.nullable {
         prop::option::of(value)

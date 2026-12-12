@@ -26,9 +26,13 @@
 use futures_core::Stream;
 use linqr::cardinality::{Cardinality, CardinalitySource};
 use linqr::collections::MemItem;
-use linqr::group::AggregateSource;
+use linqr::group::{AggregateSource, SumTotal};
 use linqr::ir::{
     eval_expr, AggregateAcc, AggregateOp, Filter, LogicalPlan, LogicalStage, Scalar,
+};
+use linqr::join::{
+    JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
+    RelationshipBackend,
 };
 use linqr::paging::{AsyncPager, AsyncRows, OpenRows, PagingSource};
 use linqr::query::{AsyncExecutor, Fetch, IntoFilter, Terminals, TryMapFuture};
@@ -134,13 +138,21 @@ where
 pub enum FeedError {
     UnsupportedSort,
     UnsupportedGroup,
+    UnsupportedDistinct,
+    UnsupportedJoin,
     Evaluation(EvalError),
 }
 
 fn unsupported_barrier<T: Queryable>(plan: &LogicalPlan<T>) -> FeedError {
     for stage in plan.stages() {
         match stage {
-            LogicalStage::Group(_) => return FeedError::UnsupportedGroup,
+            LogicalStage::Group(spec) => {
+                return if spec.distinct {
+                    FeedError::UnsupportedDistinct
+                } else {
+                    FeedError::UnsupportedGroup
+                };
+            }
             LogicalStage::Sort(_) => return FeedError::UnsupportedSort,
             _ => {}
         }
@@ -159,6 +171,10 @@ impl fmt::Display for FeedError {
         match self {
             Self::UnsupportedSort => fmt.write_str("live feeds do not support sorting"),
             Self::UnsupportedGroup => fmt.write_str("live feeds do not support unbounded group_by"),
+            Self::UnsupportedDistinct => {
+                fmt.write_str("live feeds do not support unbounded distinct")
+            }
+            Self::UnsupportedJoin => fmt.write_str("live feeds do not support unbounded joins"),
             Self::Evaluation(error) => error.fmt(fmt),
         }
     }
@@ -167,7 +183,10 @@ impl fmt::Display for FeedError {
 impl std::error::Error for FeedError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::UnsupportedSort | Self::UnsupportedGroup => None,
+            Self::UnsupportedSort
+            | Self::UnsupportedGroup
+            | Self::UnsupportedDistinct
+            | Self::UnsupportedJoin => None,
             Self::Evaluation(error) => Some(error),
         }
     }
@@ -865,3 +884,258 @@ impl_feed_sources!(
     prepend_scope_plan(&this.mandatory_scope, &plan),
     |this, plan, ops| prepend_scope_logical_ops(&this.mandatory_scope, &plan, &ops)
 );
+
+// ============================================================================
+// Zero-poll upfront refusal for unbounded joins and relationship filters
+// ============================================================================
+
+/// Join backend for [`Feed`] and [`ScopedFeed`]. Live feeds drop input streams immediately and
+/// refuse unbounded joins with [`FeedError::UnsupportedJoin`] on zero upstream polls.
+#[derive(Clone, Copy, Debug)]
+pub struct FeedJoin;
+
+/// Relationship-filtered source returned by `.with(..)` / `.without(..)` on a [`Feed`] or
+/// [`ScopedFeed`]. Drops upstream streams immediately and refuses execution with
+/// [`FeedError::UnsupportedJoin`] on zero polls.
+pub struct FeedRelated<T: Queryable>(std::marker::PhantomData<fn() -> T>);
+
+impl<T: Queryable> LinqSource for FeedRelated<T> {
+    type Entity = T;
+}
+
+/// Joined source returned by `.join(..).select(..)` on a [`Feed`] or [`ScopedFeed`]. Drops
+/// upstream streams immediately and refuses execution with [`FeedError::UnsupportedJoin`] on zero
+/// polls.
+pub struct FeedJoined<Shape: Queryable>(std::marker::PhantomData<fn() -> Shape>);
+
+impl<Shape: Queryable> LinqSource for FeedJoined<Shape> {
+    type Entity = Shape;
+}
+
+impl<Shape: Queryable> JoinedTreeSource for FeedJoined<Shape> {
+    type Backend = FeedJoin;
+
+    fn join_tree(&self) -> Option<&JoinTree<Self::Backend>> {
+        None
+    }
+}
+
+impl<S: Stream> JoinSource for Feed<S>
+where
+    S::Item: Queryable,
+{
+    type Backend = FeedJoin;
+
+    fn join_leaf(self, _plan: LogicalPlan<Self::Entity>) -> Self::Backend {
+        drop(self.stream);
+        FeedJoin
+    }
+}
+
+impl<S: Stream> JoinStart for Feed<S> where S::Item: Queryable {}
+
+impl<S: Stream> JoinSource for ScopedFeed<S>
+where
+    S::Item: Queryable,
+{
+    type Backend = FeedJoin;
+
+    fn join_leaf(self, _plan: LogicalPlan<Self::Entity>) -> Self::Backend {
+        drop(self.stream);
+        FeedJoin
+    }
+}
+
+impl<S: Stream> JoinStart for ScopedFeed<S> where S::Item: Queryable {}
+
+impl<T: Queryable> JoinSource for FeedRelated<T> {
+    type Backend = FeedJoin;
+
+    fn join_leaf(self, _plan: LogicalPlan<Self::Entity>) -> Self::Backend {
+        FeedJoin
+    }
+}
+
+impl<T: Queryable> JoinStart for FeedRelated<T> {}
+
+impl JoinBackend for FeedJoin {
+    type Error = FeedError;
+    type Source<Shape: Queryable> = FeedJoined<Shape>;
+
+    fn into_source<Shape: Queryable>(_tree: JoinTree<Self>) -> Self::Source<Shape> {
+        FeedJoined(std::marker::PhantomData)
+    }
+
+    fn sum<V: SumTotal>(
+        _tree: JoinTree<Self>,
+        _measure: JoinExpression,
+    ) -> Result<V, Self::Error> {
+        Err(FeedError::UnsupportedJoin)
+    }
+}
+
+impl<S> RelationshipBackend<S> for FeedJoin
+where
+    S: JoinSource<Backend = Self>,
+{
+    type Filtered = FeedRelated<S::Entity>;
+
+    fn related(
+        left: S,
+        _plan: LogicalPlan<S::Entity>,
+        _right: Self,
+        _on: Result<JoinExpression, EvalError>,
+        _presence: bool,
+    ) -> Self::Filtered {
+        drop(left);
+        FeedRelated(std::marker::PhantomData)
+    }
+}
+
+/// Immediate error future used for zero-poll refusals on joined or relationship-filtered feeds.
+pub struct FeedErrFuture<T> {
+    error: Option<FeedError>,
+    _out: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T> FeedErrFuture<T> {
+    fn new(error: FeedError) -> Self {
+        Self {
+            error: Some(error),
+            _out: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T> Unpin for FeedErrFuture<T> {}
+
+impl<T> Future for FeedErrFuture<T> {
+    type Output = Result<T, FeedError>;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(Err(self
+            .error
+            .take()
+            .expect("feed error future was polled after completion")))
+    }
+}
+
+/// Empty refused cursor backing [`RefusedFeedPager`].
+#[doc(hidden)]
+pub struct RefusedFeedRows<Out>(std::marker::PhantomData<fn() -> Out>);
+
+impl<Out: Send> AsyncRows for RefusedFeedRows<Out> {
+    type Row = Out;
+    type Error = FeedError;
+
+    fn next(&mut self) -> impl Future<Output = Result<Option<Out>, FeedError>> + Send {
+        async { Err(FeedError::UnsupportedJoin) }
+    }
+}
+
+/// Asynchronous pager that immediately fails on `.pull(..)` with [`FeedError::UnsupportedJoin`].
+pub type RefusedFeedPager<'a, Out> =
+    AsyncPager<OpenRows<'a, RefusedFeedRows<Out>, FeedError>, RefusedFeedRows<Out>>;
+
+fn open_refused_join_pager<'a, Out: Send + 'a>() -> RefusedFeedPager<'a, Out> {
+    AsyncPager::new(Box::pin(async { Err(FeedError::UnsupportedJoin) }))
+}
+
+macro_rules! impl_refused_join_source {
+    ($ty:ty, $entity:ident) => {
+        impl<$entity: Queryable, Out: FromRow, M> WatchSource<Out, M> for $ty {
+            type Item = Out;
+            type Error = FeedError;
+            type Run<'a>
+                = FeedErrFuture<Progress>
+            where
+                Self: 'a,
+                Out: 'a,
+                M: 'a;
+
+            fn run_watch<'a>(
+                self,
+                _plan: Plan<$entity, Out, M>,
+                _watcher: Watcher<'a, Out>,
+            ) -> Self::Run<'a>
+            where
+                Self: 'a,
+                Out: 'a,
+                M: 'a,
+            {
+                FeedErrFuture::new(FeedError::UnsupportedJoin)
+            }
+        }
+
+        impl<$entity: Queryable> CardinalitySource for $ty {
+            type Decision = FeedErrFuture<bool>;
+
+            fn run_cardinality(
+                self,
+                _plan: LogicalPlan<$entity>,
+                _question: Cardinality,
+            ) -> Self::Decision {
+                FeedErrFuture::new(FeedError::UnsupportedJoin)
+            }
+        }
+
+        impl<$entity: Queryable> Terminals for $ty {
+            type Count = FeedErrFuture<usize>;
+            type Exists = FeedErrFuture<bool>;
+
+            fn run_count(self, _plan: LogicalPlan<$entity>) -> Self::Count {
+                FeedErrFuture::new(FeedError::UnsupportedJoin)
+            }
+
+            fn run_exists(self, _plan: LogicalPlan<$entity>) -> Self::Exists {
+                FeedErrFuture::new(FeedError::UnsupportedJoin)
+            }
+        }
+
+        impl<$entity: Queryable> AsyncExecutor for $ty {
+            type Error = FeedError;
+            type FetchFuture<Out: FromRow> = FeedErrFuture<Vec<Out>>;
+
+            fn fetch_async<Out: FromRow>(
+                self,
+                _plan: LogicalPlan<$entity>,
+                _fetch: Fetch,
+            ) -> Self::FetchFuture<Out> {
+                FeedErrFuture::new(FeedError::UnsupportedJoin)
+            }
+        }
+
+        impl<$entity: Queryable, Out: FromRow + Send, M: Send> PagingSource<Out, M> for $ty {
+            type Pager<'a>
+                = RefusedFeedPager<'a, Out>
+            where
+                Self: 'a,
+                Out: 'a,
+                M: 'a;
+
+            fn open_pager<'a>(self, _plan: Plan<$entity, Out, M>) -> Self::Pager<'a>
+            where
+                Self: 'a,
+                Out: 'a,
+                M: 'a,
+            {
+                open_refused_join_pager()
+            }
+        }
+
+        impl<$entity: Queryable> AggregateSource for $ty {
+            type AggregateResult<Out: FromRow> = FeedErrFuture<Out>;
+
+            fn run_aggregate<Out: FromRow>(
+                self,
+                _plan: LogicalPlan<$entity>,
+                _ops: Vec<AggregateOp>,
+            ) -> Self::AggregateResult<Out> {
+                FeedErrFuture::new(FeedError::UnsupportedJoin)
+            }
+        }
+    };
+}
+
+impl_refused_join_source!(FeedRelated<T>, T);
+impl_refused_join_source!(FeedJoined<Shape>, Shape);

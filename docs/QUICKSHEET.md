@@ -21,6 +21,7 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | `take_opt` / `skip_opt` | Apply the window when the caller supplies a count. | `open.take_opt(limit).skip_opt(offset)` |
 | `apply_if` / `apply_when_some` | Append a saved plan when a condition or argument is present. | `open.apply_if(flag, &urgent).apply_when_some(minimum, by_points)` |
 | `select` | Return a field, tuple, computed value, or named projection. | `open.select(\|t\| (t.id, t.points))` |
+| `distinct` | Deduplicate rows or projected values (preserving first-appearance order on in-memory sequences; refused before polling on `Feed`). | `open.select(\|t\| t.owner).distinct()` |
 | `scoped` / `scoped_filter` | Seal a mandatory filter ahead of caller stages on any collection, stream feed, or provider handle. | `source.scoped(\|t\| t.tenant_id == tenant)` or `source.scoped_filter(&filter)` |
 
 ## Get a result
@@ -119,8 +120,8 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `contains_key` | Test whether a group exists. | `groups.contains_key(&owner)` |
 | `keys` / `iter` | Visit the keys or the key/member pairs in encounter order. | `groups.keys()` or `groups.iter()` |
 | `len` / `is_empty` | Count groups or check whether there are any. | `groups.len()` or `groups.is_empty()` |
-| `join` / `on` | Inner join on equality across two non-null keys. Every matching pair contributes. Available on Vec and MongoDB. | `orders.join(items.on(\|o, i\| o.id == i.order_id))` |
-| `with` / `without` | Keep each left row that has a match or has no match. Available on Vec and MongoDB. | `orders.without(items.on(\|o, i\| o.id == i.order_id))` |
+| `join` / `on` | Inner equijoin across two non-null keys. Supports `.select(\|a, b\| ..)` into a query stream (`group_by`, `summarize`, `order_by`, `watch`, `paging`), `.sum(..)`, and in-memory zero-copy `.pairs()`. Available on collections, `SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`, and `MongoDatabase` / `AsyncMongoDatabase`. | `orders.join(items.on(\|o, i\| o.id == i.order_id)).select(\|o, i\| (o.region, i.qty * i.unit_price))` |
+| `with` / `without` | Keep each left row that has a match or has no match across collections, `SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`, and `MongoDatabase` / `AsyncMongoDatabase`. | `orders.without(items.on(\|o, i\| o.id == i.order_id))` |
 | `indexed` | Borrow a fixed in-memory right input and reuse its relationship key index across calls. | `let keys = items.indexed(); orders.with(keys.on(\|o, i\| o.id == i.order_id))` |
 | `query` / `sum` | Filter joined bindings or compute a checked total across matches. | `joined.query(\|_, i\| i.item_count > 0).sum(\|_, i\| i.item_value * i.item_count)?` |
 
@@ -132,10 +133,10 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `<` / `<=` / `>` / `>=` | Compare ordered values, including compatible fields on the same row. | `t.points >= t.budget` |
 | `&&` / `\|\|` / `!` | Combine or negate predicates. | `t.open && (t.points >= 5 \|\| !t.flagged)` |
 | `is_true` / `is_false` | Read a symbolic Boolean field marked `#[linqr(val)]` in an ordinary closure. | `t.reviewed.is_true()` |
-| `+` / `-` / `*` / `/` | Compute an `i64` expression. Use `q!` for a field divisor. | `q!(\|t\| (t.points + t.budget) * 2 / t.budget - 1)` |
+| `+` / `-` / `*` / `/` | Compute checked `i64` or `Decimal` expressions. Use `q!` for a field divisor. | `q!(\|t\| (t.points + t.budget) * 2 / t.budget - 1)` |
 | `is_in` | Match any member of a supplied slice or array on a direct column. An empty list matches nothing. | `tickets.query(\|t\| t.id.is_in(&ids))` |
 | `between` | Test an inclusive range. | `tickets.query(\|t\| t.points.between(2, 8))` |
-| `starts_with` | Test a text prefix. | `t.title.starts_with("fix")` |
+| `starts_with` / `contains` | Test a text prefix or exact UTF-8 substring. | `t.title.starts_with("fix") && t.title.contains("auth")` |
 | `trim` / `is_empty` | Trim whitespace or test for an empty string. | `t.title.trim().is_empty()` |
 | `len` / `chars().count()` | Measure UTF-8 bytes or Unicode scalar values in either frontend. | `t.title.len() > 8 && t.title.chars().count() <= 8` |
 | `is_none` / `is_some` | Test an optional field for absence or presence. | `t.estimate.is_some()` |
@@ -160,4 +161,4 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `merge` | Combine rules from another `Policy<T>` into one shared arena, rejecting duplicates. | `policy.merge(&compliance)?` |
 | `audit_slice` / `audit_async` | Audit in-memory slices or push `violating_filter()` down to an async source and explain only returned rows. | `db.audit_async(&policy).await?` |
 | `compliant_filter` / `violating_filter` | Reuse the required rules or their complement as a typed `Filter<T>` (or `Plan<T>` via `*_plan()`). | `tickets.apply(&policy.violating_filter()).count()` |
-| `Guard::check` / `source.guarded(..)` | Enforce filter, sort and projection rules (or demand-aware `check_demand`) directly in the query flow. | `db.guarded(&guard, &context).query(\|t\| t.open).count().await?` |
+| `Guard::check` / `source.guarded(..)` | Enforce filter, sort and projection rules (including multi-relation `guard_a.join(&guard_b)` and in-flow `sum`/`summarize`) directly in the query flow. | `db.guarded(&guard, &context).query(\|t\| t.open).count().await?` |

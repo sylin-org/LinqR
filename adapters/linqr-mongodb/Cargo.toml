@@ -9,9 +9,13 @@ publish.workspace = true
 
 [dependencies]
 linqr.workspace = true
+linqr-document.workspace = true
 linqr-storage.workspace = true
 mongodb.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
 linqr-conformance.workspace = true
+linqr-fixture.workspace = true
 tokio.workspace = true

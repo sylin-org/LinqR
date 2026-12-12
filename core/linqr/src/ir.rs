@@ -73,6 +73,7 @@ pub enum ScalarKind {
     Timestamp,
     Date,
     Uuid,
+    Decimal,
     Invalid,
 }
 
@@ -130,6 +131,8 @@ pub enum Scalar {
     Date(i32),
     /// A UUID, as the big-endian value of its 16 bytes.
     Uuid(u128),
+    /// An exact base-10 fixed-point decimal (`|mantissa| <= 2^96 - 1`, `scale <= 28`).
+    Decimal(crate::value::Decimal),
     /// Deferred encoding refusal captured from a value outside the column's domain.
     Invalid(EncodeError),
 }
@@ -149,6 +152,7 @@ impl Scalar {
             Scalar::Timestamp(_) => ScalarKind::Timestamp,
             Scalar::Date(_) => ScalarKind::Date,
             Scalar::Uuid(_) => ScalarKind::Uuid,
+            Scalar::Decimal(_) => ScalarKind::Decimal,
             Scalar::Invalid(_) => ScalarKind::Invalid,
         }
     }
@@ -217,6 +221,7 @@ impl Scalar {
             Scalar::Timestamp(us) => crate::value::Timestamp::from_micros(*us).to_string(),
             Scalar::Date(days) => crate::value::Date::from_days(*days).to_string(),
             Scalar::Uuid(u) => crate::value::Uuid::from_u128(*u).to_string(),
+            Scalar::Decimal(d) => d.to_string(),
             Scalar::List(items) => format!(
                 "[{}]",
                 items
@@ -269,6 +274,21 @@ impl ArithOp {
         }
         .ok_or(EvalError::ArithmeticOverflow)
     }
+
+    #[inline]
+    pub fn checked_decimal(
+        self,
+        left: crate::value::Decimal,
+        right: crate::value::Decimal,
+    ) -> Result<crate::value::Decimal, EvalError> {
+        match self {
+            Self::Add => left.checked_add(right),
+            Self::Sub => left.checked_sub(right),
+            Self::Mul => left.checked_mul(right),
+            Self::Div => return Err(EvalError::ArithmeticOverflow),
+        }
+        .ok_or(EvalError::ArithmeticOverflow)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -290,6 +310,7 @@ pub enum ExprNode {
     ByteLen(ExprId),   // Rust `str::len()` (UTF-8 octets: "é".len() == 2)
     CharCount(ExprId), // Rust `str::chars().count()` (Unicode scalar values: "é" == 1, "a\0b" == 3)
     StartsWith(ExprId, ParamId),
+    Contains(ExprId, ParamId),
     InSet(FieldId, ParamId), // Single `ParamId` holding `Scalar::List`
     CaseWhen {
         arms: Vec<(ExprId, ExprId)>,
@@ -346,6 +367,7 @@ impl AggregateOp {
             Self::Sum { total: ValueKind::I64, .. } => Scalar::I64(0),
             Self::Sum { total: ValueKind::U64, .. } => Scalar::U64(0),
             Self::Sum { total: ValueKind::F64, .. } => Scalar::F64(Real(0.0)),
+            Self::Sum { total: ValueKind::Decimal, .. } => Scalar::Decimal(crate::value::Decimal::ZERO),
             Self::Sum { total, .. } => panic!("unsupported sum total kind: {total:?}"),
             Self::Min { .. } | Self::Max { .. } | Self::Avg { .. } => Scalar::Null,
         }
@@ -406,6 +428,8 @@ pub struct GroupSpec {
     pub generation: u16,
     pub keys: Vec<ExprId>,
     pub slots: Vec<GroupSlot>,
+    /// True when lowered from `.distinct()` (all slots are `GroupSlot::Key(0..keys.len())`).
+    pub distinct: bool,
 }
 
 impl GroupSpec {
@@ -434,6 +458,7 @@ impl GroupSpec {
             generation: self.generation,
             keys,
             slots,
+            distinct: self.distinct,
         }
     }
 
@@ -471,6 +496,7 @@ pub enum ValueKind {
     Timestamp,
     Date,
     Uuid,
+    Decimal,
 }
 
 /// The static type of an expression: what it is, and whether it can be null.
@@ -527,7 +553,8 @@ pub fn expression_is_fallible(nodes: &[TypedNode], id: ExprId) -> bool {
         | ExprNode::Trim(x)
         | ExprNode::ByteLen(x)
         | ExprNode::CharCount(x)
-        | ExprNode::StartsWith(x, _) => expression_is_fallible(nodes, *x),
+        | ExprNode::StartsWith(x, _)
+        | ExprNode::Contains(x, _) => expression_is_fallible(nodes, *x),
         ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| expression_is_fallible(nodes, c)),
         ExprNode::Cmp(_, l, r)
         | ExprNode::EqNullable(l, r)
@@ -571,6 +598,7 @@ impl PlanArena {
                 ScalarKind::Timestamp => ValueType::of(ValueKind::Timestamp, false),
                 ScalarKind::Date => ValueType::of(ValueKind::Date, false),
                 ScalarKind::Uuid => ValueType::of(ValueKind::Uuid, false),
+                ScalarKind::Decimal => ValueType::of(ValueKind::Decimal, false),
                 ScalarKind::Sym(variants) => ValueType::of(ValueKind::Enum(EnumMeta { variants }), false),
                 ScalarKind::List => ValueType::of(ValueKind::List, false),
                 ScalarKind::Invalid => ValueType::of(ValueKind::Null, false),
@@ -596,6 +624,7 @@ impl PlanArena {
             | ExprNode::EqNullable(..)
             | ExprNode::NeNullable(..)
             | ExprNode::StartsWith(..)
+            | ExprNode::Contains(..)
             | ExprNode::InSet(..) => ValueType::BOOL,
         }
     }
@@ -666,7 +695,8 @@ impl PlanArena {
             | ExprNode::Trim(x)
             | ExprNode::ByteLen(x)
             | ExprNode::CharCount(x)
-            | ExprNode::StartsWith(x, _) => self.visit_fields(*x, visit),
+            | ExprNode::StartsWith(x, _)
+            | ExprNode::Contains(x, _) => self.visit_fields(*x, visit),
             ExprNode::And(v) | ExprNode::Or(v) => {
                 for &c in v { self.visit_fields(c, visit); }
             }
@@ -712,7 +742,8 @@ impl PlanArena {
                 | ExprNode::Trim(x)
                 | ExprNode::ByteLen(x)
                 | ExprNode::CharCount(x)
-                | ExprNode::StartsWith(x, _) => walk(nodes, *x),
+                | ExprNode::StartsWith(x, _)
+                | ExprNode::Contains(x, _) => walk(nodes, *x),
                 ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| walk(nodes, c)),
                 ExprNode::Cmp(_, l, r)
                 | ExprNode::EqNullable(l, r)
@@ -787,6 +818,7 @@ impl PlanArena {
             ExprNode::InSet(..) => 17,
             ExprNode::CaseWhen { .. } => 18,
             ExprNode::GroupSlot { .. } => 19,
+            ExprNode::Contains(..) => 20,
         }
     }
 
@@ -834,7 +866,8 @@ impl PlanArena {
             | (N::Coalesce(l1, r1), N::Coalesce(l2, r2)) => {
                 self.cmp_structural(*l1, *l2).then_with(|| self.cmp_structural(*r1, *r2))
             }
-            (N::StartsWith(x, p), N::StartsWith(y, q)) => {
+            (N::StartsWith(x, p), N::StartsWith(y, q))
+            | (N::Contains(x, p), N::Contains(y, q)) => {
                 self.cmp_structural(*x, *y).then_with(|| self.param(*p).cmp(self.param(*q)))
             }
             (N::InSet(f, p), N::InSet(g, q)) => f.cmp(g).then_with(|| self.param(*p).cmp(self.param(*q))),
@@ -919,7 +952,9 @@ impl PlanArena {
                 }
                 result
             }
-            ExprNode::StartsWith(value, _) if self.ty(value).nullable && !self.is_fallible(id) => {
+            ExprNode::StartsWith(value, _) | ExprNode::Contains(value, _)
+                if self.ty(value).nullable && !self.is_fallible(id) =>
+            {
                 let absent = self.intern(ExprNode::IsNull(value));
                 let negated = self.intern(ExprNode::Not(id));
                 self.mk_or(absent, negated)
@@ -1033,6 +1068,11 @@ impl PlanArena {
                 let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
                 let npid = self.alloc_param_id(other.param(pid).clone());
                 self.intern(ExprNode::StartsWith(nt, npid))
+            }
+            ExprNode::Contains(t, pid) => {
+                let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
+                let npid = self.alloc_param_id(other.param(pid).clone());
+                self.intern(ExprNode::Contains(nt, npid))
             }
             ExprNode::InSet(fid, pid) => {
                 let field = if fields.is_empty() {
@@ -1508,7 +1548,7 @@ pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprI
     eval_fields(nodes, params, id, &|field| row.field_scalar(field))
 }
 
-pub(crate) fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &(impl Fn(FieldId) -> Scalar + ?Sized)) -> Result<Scalar, EvalError> {
+pub fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &(impl Fn(FieldId) -> Scalar + ?Sized)) -> Result<Scalar, EvalError> {
     eval_row(nodes, params, id, row, &|_, _| unreachable!("group slot evaluated against base entity row"))
 }
 
@@ -1587,6 +1627,9 @@ pub(crate) fn eval_row(
             match (lv, rv) {
                 (Scalar::Null, _) | (_, Scalar::Null) => Scalar::Null,
                 (Scalar::I64(a), Scalar::I64(b)) => Scalar::I64(op.checked(a, b)?),
+                (Scalar::Decimal(a), Scalar::Decimal(b)) => {
+                    Scalar::Decimal(op.checked_decimal(a, b)?)
+                }
                 _ => unreachable!(),
             }
         }
@@ -1620,6 +1663,13 @@ pub(crate) fn eval_row(
                 _ => Scalar::Bool(false),
             }
         }
+        ExprNode::Contains(t, pid) => {
+            params[pid.0 as usize].validate()?;
+            match (rec(*t)?, &params[pid.0 as usize]) {
+                (Scalar::Str(s), Scalar::Str(needle)) => Scalar::Bool(s.contains(needle.as_str())),
+                _ => Scalar::Bool(false),
+            }
+        }
         ExprNode::InSet(fid, pid) => {
             let actual = row(*fid).checked()?;
             let list = &params[pid.0 as usize];
@@ -1645,6 +1695,7 @@ pub enum AggregateAcc {
     SumI64(i64),
     SumU64(u64),
     SumF64(f64),
+    SumDecimal(crate::value::Decimal),
     Min(Option<Scalar>),
     Max(Option<Scalar>),
     Avg { sum: f64, running: f64, count: u64 },
@@ -1657,6 +1708,9 @@ impl AggregateAcc {
             AggregateOp::Sum { total: ValueKind::I64, .. } => Self::SumI64(0),
             AggregateOp::Sum { total: ValueKind::U64, .. } => Self::SumU64(0),
             AggregateOp::Sum { total: ValueKind::F64, .. } => Self::SumF64(0.0),
+            AggregateOp::Sum { total: ValueKind::Decimal, .. } => {
+                Self::SumDecimal(crate::value::Decimal::ZERO)
+            }
             AggregateOp::Sum { total, .. } => panic!("unsupported sum total kind: {total:?}"),
             AggregateOp::Min { .. } => Self::Min(None),
             AggregateOp::Max { .. } => Self::Max(None),
@@ -1704,6 +1758,12 @@ impl AggregateAcc {
                 }
                 *acc = next;
             }
+            Self::SumDecimal(acc) => {
+                let Scalar::Decimal(v) = value else {
+                    panic!("expected decimal scalar, got {:?}", value.kind());
+                };
+                *acc = acc.checked_add(v).ok_or(EvalError::ArithmeticOverflow)?;
+            }
             Self::Min(best) => {
                 if best.as_ref().is_none_or(|b| value < *b) {
                     *best = Some(value);
@@ -1719,6 +1779,7 @@ impl AggregateAcc {
                     Scalar::I64(n) => n as f64,
                     Scalar::U64(n) => n as f64,
                     Scalar::F64(r) => r.0,
+                    Scalar::Decimal(d) => d.to_f64_lossy(),
                     other => panic!("expected numeric scalar, got {:?}", other.kind()),
                 };
                 *count += 1;
@@ -1736,6 +1797,7 @@ impl AggregateAcc {
             Self::SumI64(n) => Scalar::I64(n),
             Self::SumU64(n) => Scalar::U64(n),
             Self::SumF64(v) => Scalar::F64(Real(v)),
+            Self::SumDecimal(d) => Scalar::Decimal(d),
             Self::Min(best) | Self::Max(best) => best.unwrap_or(Scalar::Null),
             Self::Avg { sum, running, count } => {
                 if count == 0 {
@@ -1783,6 +1845,13 @@ impl<'a> GroupFold<'a> {
         self.observe_with(
             &|fid| row.field_scalar(fid),
             &|_, _| unreachable!("group slot evaluated against base entity"),
+        )
+    }
+
+    pub fn observe_field_row(&mut self, row: &[Scalar]) -> Result<(), EvalError> {
+        self.observe_with(
+            &|fid| row[fid.0 as usize].clone(),
+            &|_, _| unreachable!("group slot evaluated against base field row"),
         )
     }
 
@@ -1847,6 +1916,39 @@ impl<'a> GroupFold<'a> {
             })
             .collect()
     }
+}
+
+pub fn sort_field_rows_by_keys(
+    rows: &mut Vec<Vec<Scalar>>,
+    nodes: &[TypedNode],
+    params: &[Scalar],
+    keys: &[SortSpec],
+) -> Result<(), EvalError> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut keyed: Vec<(Vec<Scalar>, Vec<Scalar>)> = Vec::with_capacity(rows.len());
+    for r in rows.drain(..) {
+        let mut vals = Vec::with_capacity(keys.len());
+        for k in keys {
+            vals.push(eval_fields(nodes, params, k.expr, &|fid| r[fid.0 as usize].clone())?);
+        }
+        keyed.push((vals, r));
+    }
+    keyed.sort_by(|(va, _), (vb, _)| {
+        for (i, k) in keys.iter().enumerate() {
+            let ord = cmp_for_sort(&va[i], &vb[i]);
+            if ord != Ordering::Equal {
+                return match k.dir {
+                    SortDir::Asc => ord,
+                    SortDir::Desc => ord.reverse(),
+                };
+            }
+        }
+        Ordering::Equal
+    });
+    *rows = keyed.into_iter().map(|(_, r)| r).collect();
+    Ok(())
 }
 
 pub fn sort_scalar_rows_by_keys(
@@ -1968,6 +2070,7 @@ fn cmp_non_null(a: &Scalar, b: &Scalar) -> Option<Ordering> {
         (Scalar::Timestamp(x), Scalar::Timestamp(y)) => x.partial_cmp(y),
         (Scalar::Date(x), Scalar::Date(y)) => x.partial_cmp(y),
         (Scalar::Uuid(x), Scalar::Uuid(y)) => x.partial_cmp(y),
+        (Scalar::Decimal(x), Scalar::Decimal(y)) => x.partial_cmp(y),
         _ => None,
     }
 }

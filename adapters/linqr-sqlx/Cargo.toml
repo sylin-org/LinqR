@@ -1,6 +1,6 @@
 [package]
 name = "linqr-sqlx"
-description = "Compile and bind LinqR SQLite and PostgreSQL statements into caller-owned SQLx query builders."
+description = "Compile, bind, and execute LinqR SQLite and live PostgreSQL queries over SQLx."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,12 +8,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+futures-core = "0.3"
 linqr.workspace = true
 linqr-storage.workspace = true
 linqr-relational.workspace = true
-sqlx = { version = "=0.8.3", default-features = false, features = ["sqlite", "postgres"] }
+sqlx = { version = "=0.8.3", default-features = false, features = ["sqlite", "postgres", "runtime-tokio"] }
+tokio.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
+linqr-conformance.workspace = true
+linqr-fixture.workspace = true
 linqr-rules.workspace = true
 tokio.workspace = true
-anyhow.workspace = true
