@@ -49,3 +49,17 @@ fn the_fused_evaluator_checks_the_consumed_prefix_in_order() {
         assert_eq!(eval_fused_count(&prefix, &p, &rows), Ok(1));
     }
 }
+
+#[test]
+fn checked_work_belongs_to_its_producing_stage() {
+    let fold = i64::plan().group_by(|n| *n).select(|g| g.sum(|n| *n)).take(0);
+    let key = i64::plan().select(|n| *n + 1).distinct().take(0);
+    let plain = i64::plan().distinct().take(0);
+    for demand in [TerminalDemand::Count, TerminalDemand::Exists] {
+        for (plan, checked) in [(&*fold, true), (&*key, true), (&*plain, false)] {
+            let (tpl, _) = lower_to_physical(None, plan, demand.clone()).unwrap();
+            assert_eq!(tpl.groups[0].must_evaluate, checked);
+            assert!(tpl.projection_checks.is_empty());
+        }
+    }
+}

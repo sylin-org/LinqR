@@ -424,3 +424,22 @@ fn detached_grouped_plan_supports_post_group_having_window_watch_paging_and_comp
     assert_eq!(per_author, vec![(3, 760), (7, 1110)]);
     assert!(!rolled_up.describe().is_empty());
 }
+
+#[test]
+fn means_preserve_integer_cancellation_and_finite_real_results() {
+    let rows = vec![1_i64 << 54, 1, -(1_i64 << 54)];
+    let third = Some(1.0 / 3.0);
+    assert_eq!(rows.avg(|v| *v), Ok(third));
+    assert_eq!(rows.avg(q!(|v| *v + 0)), Ok(third));
+    assert_eq!(rows.summarize(|g| (g.avg(|v| *v), g.avg(|v| *v + 0))), Ok((third, third)));
+    assert_eq!(rows.group_by(|v| *v > i64::MIN).select(|g| g.avg(|v| *v)).to_vec(), Ok(vec![third]));
+    let extremes = vec![f64::MAX, f64::MAX, -f64::MAX];
+    let result = extremes.avg(|v| *v).unwrap().unwrap();
+    assert!((result / (f64::MAX / 3.0) - 1.0).abs() < 2.0 * f64::EPSILON);
+}
+
+#[test]
+fn portable_trim_alphabet_matches_rust() {
+    let whitespace: String = (char::MIN..=char::MAX).filter(|c| c.is_whitespace()).collect();
+    assert_eq!(linqr::ir::TRIM_WHITESPACE, whitespace);
+}

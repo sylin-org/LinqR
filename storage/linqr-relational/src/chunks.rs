@@ -720,7 +720,7 @@ pub fn compile_relational(
         TerminalDemand::Aggregate(ops) => {
             let (mut agg_from, mut agg_alias, mut inline_where) =
                 if last_block.window != PhysicalWindow::Unbounded
-                    || has_checked_order(&ctx, last_block)
+                    || last_block.checked_order(ctx.nodes)
                 {
                     let sub = render_block_subquery(
                         &ctx,
@@ -768,29 +768,10 @@ pub fn compile_relational(
 
             let mut select_parts = Vec::with_capacity(ops.len());
             for (op_idx, &op) in ops.iter().enumerate() {
-                let rendered = if let Some(ref pg_sums) = pg_sum_info {
-                    if let AggregateOp::Sum { total, .. } = op {
-                        pg_sums.render_final(op_idx, &agg_alias, total)
-                    } else {
-                        render_aggregate_op(
-                            &ctx,
-                            dialect,
-                            op,
-                            &agg_alias,
-                            &last_block.ordering,
-                            &mut binds,
-                        )?
-                    }
-                } else {
-                    render_aggregate_op(
-                        &ctx,
-                        dialect,
-                        op,
-                        &agg_alias,
-                        &last_block.ordering,
-                        &mut binds,
-                    )?
-                };
+                let rendered = render_aggregate_op(
+                    &ctx, dialect, op, &agg_alias, &last_block.ordering,
+                    pg_sum_info.as_ref().map(|sums| (sums, op_idx)), &mut binds,
+                )?;
                 if dialect == RelationalDialect::Postgres
                     && op.output_type_nodes(&tpl.nodes).kind == ValueKind::Decimal
                 {
@@ -812,7 +793,7 @@ pub fn compile_relational(
         TerminalDemand::Count | TerminalDemand::Exists => {
             let exists = matches!(tpl.demand, TerminalDemand::Exists);
             let has_projection_checks = !tpl.projection_checks.is_empty();
-            let checked_order = has_checked_order(&ctx, last_block);
+            let checked_order = last_block.checked_order(ctx.nodes);
             if !exists
                 && !has_projection_checks
                 && !checked_order
@@ -836,7 +817,7 @@ pub fn compile_relational(
                 s
             } else {
                 let checked_input =
-                    checked_order || last_block.filter.is_some_and(|f| ctx.is_fallible(f));
+                    checked_order || last_block.checked_filter(ctx.nodes);
                 let sub = render_block_subquery(
                     &ctx,
                     dialect,
@@ -1239,7 +1220,7 @@ fn compile_group_segment(
 
     let last_block = &seg.blocks[seg_len - 1];
     let mut inline_where = if last_block.window != PhysicalWindow::Unbounded
-        || has_checked_order(ctx, last_block)
+        || last_block.checked_order(ctx.nodes)
     {
         let sub = render_block_subquery(
             ctx,
@@ -1262,11 +1243,31 @@ fn compile_group_segment(
         *current_alias = next_alias;
         None
     } else {
-        *checked_prefix |= last_block.filter.is_some_and(|expr| ctx.is_fallible(expr));
+        *checked_prefix |= last_block.checked_filter(ctx.nodes);
         render_block_where(ctx, dialect, last_block, current_alias, alias_seq, binds)?
     };
 
     let gen = seg.group.generation;
+
+    // A window over the whole result prevents a later predicate, LIMIT or scalar
+    // terminal from skipping a checked group. A non-null marker consumes each
+    // output (including nullable folds) without changing the returned columns.
+    *checked_prefix |= seg.must_evaluate;
+    let group_source = |sql: ChunkList, cols: &[String], alias: &str| {
+        let mut source = ChunkList::from_raw("(");
+        if seg.must_evaluate {
+            let columns = cols.join(", ");
+            let marker = cols.iter().map(|c| format!("CASE WHEN {c} IS NULL THEN 0 ELSE 1 END"))
+                .collect::<Vec<_>>().join(" + ");
+            source.push_raw(&format!("SELECT {columns} FROM (SELECT {columns}, COUNT({marker}) OVER () AS __checked FROM ("));
+        }
+        source.append(sql);
+        if seg.must_evaluate {
+            source.push_raw(") AS _fold) AS _groups WHERE __checked > 0");
+        }
+        source.push_raw(&format!(") AS {alias}"));
+        source
+    };
 
     // Fast path for `.distinct()`: emit `SELECT DISTINCT` across all key expressions.
     if seg.group.distinct && !seg.group.keys.is_empty() {
@@ -1293,10 +1294,7 @@ fn compile_group_segment(
         }
         let next_alias = format!("_q{}", *alias_seq);
         *alias_seq += 1;
-        let mut next_from = ChunkList::from_raw("(");
-        next_from.append(distinct_sql);
-        next_from.push_raw(&format!(") AS {next_alias}"));
-        *current_from = next_from;
+        *current_from = group_source(distinct_sql, &out_cols, &next_alias);
         *current_alias = next_alias;
         *current_cols = out_cols;
         return Ok(());
@@ -1365,31 +1363,10 @@ fn compile_group_segment(
                     render_binary(ctx, dialect, seg.group.keys[k_idx], current_alias, binds)?
                 }
             }
-            GroupSlot::Aggregate(op) => {
-                if let Some(ref pg_sums) = pg_sum_info {
-                    if let AggregateOp::Sum { total, .. } = op {
-                        pg_sums.render_final(slot_idx, current_alias, total)
-                    } else {
-                        render_aggregate_op(
-                            ctx,
-                            dialect,
-                            op,
-                            current_alias,
-                            &last_block.ordering,
-                            binds,
-                        )?
-                    }
-                } else {
-                    render_aggregate_op(
-                        ctx,
-                        dialect,
-                        op,
-                        current_alias,
-                        &last_block.ordering,
-                        binds,
-                    )?
-                }
-            }
+            GroupSlot::Aggregate(op) => render_aggregate_op(
+                ctx, dialect, op, current_alias, &last_block.ordering,
+                pg_sum_info.as_ref().map(|sums| (sums, slot_idx)), binds,
+            )?,
         };
         expr_chunks.push_raw(&format!(" AS {col_alias}"));
         select_slots.push(expr_chunks);
@@ -1422,10 +1399,7 @@ fn compile_group_segment(
 
     let next_alias = format!("_q{}", *alias_seq);
     *alias_seq += 1;
-    let mut next_from = ChunkList::from_raw("(");
-    next_from.append(group_sql);
-    next_from.push_raw(&format!(") AS {next_alias}"));
-    *current_from = next_from;
+    *current_from = group_source(group_sql, &out_cols, &next_alias);
     *current_alias = next_alias;
     *current_cols = out_cols;
     Ok(())
@@ -1455,11 +1429,15 @@ fn render_aggregate_op(
     op: AggregateOp,
     alias: &str,
     ordering: &PhysicalOrdering,
+    pg_sum: Option<(&PgSumPrepared, usize)>,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<ChunkList, RelationalShapeRefusal> {
     match op {
         AggregateOp::Count => Ok(ChunkList::from_raw("COUNT(*)")),
         AggregateOp::Sum { expr, total } => {
+            if let Some((sums, index)) = pg_sum {
+                return Ok(sums.render_final(index, alias, total));
+            }
             if dialect != RelationalDialect::SqliteChecked {
                 return Err(RelationalShapeRefusal::UncheckedStandaloneSum);
             }
@@ -1506,14 +1484,36 @@ fn render_aggregate_op(
                     Ok(c)
                 }
                 RelationalDialect::Postgres => {
+                    let ty = ctx.ty(expr);
+                    if matches!(ty.kind, ValueKind::I64 | ValueKind::U64) {
+                        // Keep cancellation exact, including on INT2/INT4 columns.
+                        let mut c = ChunkList::from_raw("(SUM(CAST(");
+                        c.append(val.clone());
+                        c.push_raw(" AS NUMERIC))::double precision / NULLIF(COUNT(");
+                        if ty.nullable {
+                            c.append(val);
+                        } else {
+                            c.push_raw("*");
+                        }
+                        c.push_raw("), 0))");
+                        return Ok(c);
+                    }
+                    // A finite mean need not have a finite double-precision sum.
                     let mut c = ChunkList::from_raw("AVG(CAST(");
                     c.append(val);
-                    c.push_raw(" AS DOUBLE PRECISION))");
+                    c.push_raw(if ty.kind == ValueKind::F64 {
+                        " AS TEXT)::numeric)::double precision"
+                    } else {
+                        " AS NUMERIC))::double precision"
+                    });
                     Ok(c)
                 }
                 RelationalDialect::SqliteHeadless => {
                     if is_dec {
                         return Err(RelationalShapeRefusal::UncheckedDecimalArithmetic);
+                    }
+                    if matches!(ctx.ty(expr).kind, ValueKind::I64 | ValueKind::U64) {
+                        return Err(RelationalShapeRefusal::UncheckedIntegerArithmetic);
                     }
                     let mut c = ChunkList::from_raw("AVG(CAST(");
                     c.append(val);
@@ -1892,7 +1892,9 @@ fn render_expr(
             let fn_name = if is_pg { "BTRIM(" } else { "TRIM(" };
             let mut c = ChunkList::from_raw(fn_name);
             c.append(render_expr(ctx, dialect, *x, col_prefix, binds)?);
-            c.push_raw(", ' ')");
+            c.push_raw(", '");
+            c.push_raw(linqr_storage::TRIM_WHITESPACE);
+            c.push_raw("')");
             c
         }
         ExprNode::ByteLen(x) => {
@@ -2177,11 +2179,6 @@ fn render_order(
     Ok(ChunkList::join(parts, ", "))
 }
 
-fn has_checked_order(ctx: &ExprCtx<'_>, block: &QueryBlock) -> bool {
-    matches!(&block.ordering, PhysicalOrdering::By(keys)
-        if keys.iter().any(|key| ctx.is_fallible(key.expr)))
-}
-
 // Each term is non-null without requiring any particular value or type from the checked
 // expression. Addition consumes all terms and COUNT can count each evaluated input row.
 fn render_evaluation_marker(
@@ -2222,8 +2219,8 @@ fn render_block_subquery(
     alias_seq: &mut usize,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<ChunkList, RelationalShapeRefusal> {
-    let checked_order = has_checked_order(ctx, block);
-    let checked_filter = block.filter.is_some_and(|expr| ctx.is_fallible(expr));
+    let checked_order = block.checked_order(ctx.nodes);
+    let checked_filter = block.checked_filter(ctx.nodes);
     let checked_block = checked_order || checked_filter;
     let empty = block.window == PhysicalWindow::Empty;
     let drain_prefix = empty && *checked_prefix;

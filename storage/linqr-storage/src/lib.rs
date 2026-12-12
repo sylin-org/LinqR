@@ -36,13 +36,15 @@ pub type Reason = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// The outcome of an adapter operation that did not succeed. It is one type for every adapter.
 ///
-/// The variants are all that the storage layer, and code written against several adapters, need
-/// to know: what *kind* of failure this is. Why it happened is the adapter's to say, and travels
-/// inside as the error's [`source`](std::error::Error::source). Code that knows its engine asks
-/// for it with [`reason`](StorageError::reason):
+/// Match the variant to handle a failure across providers. Use [`reason`](StorageError::reason)
+/// to inspect an adapter's own error when the caller knows its type.
 ///
-/// ```ignore
-/// if let Some(SqliteRefusal::EmbeddedNul { .. }) = error.reason::<SqliteRefusal>() { .. }
+/// ```
+/// use linqr_storage::StorageError;
+/// use std::io::{Error, ErrorKind};
+///
+/// let error = StorageError::engine(Error::from(ErrorKind::ConnectionReset));
+/// assert_eq!(error.reason::<Error>().unwrap().kind(), ErrorKind::ConnectionReset);
 /// ```
 ///
 /// A layer between an adapter and the caller may wrap the adapter's reason in its own error,
@@ -319,11 +321,29 @@ pub enum TerminalDemand {
     Exists,
 }
 
+impl QueryBlock {
+    pub fn checked_filter(&self, nodes: &[TypedNode]) -> bool {
+        self.filter.is_some_and(|id| expression_is_fallible(nodes, id))
+    }
+
+    pub fn checked_order(&self, nodes: &[TypedNode]) -> bool {
+        matches!(&self.ordering, PhysicalOrdering::By(keys)
+            if keys.iter().any(|k| expression_is_fallible(nodes, k.expr)))
+    }
+
+    fn can_error(&self, nodes: &[TypedNode]) -> bool {
+        self.checked_filter(nodes) || self.checked_order(nodes)
+            || self.semi_joins.iter().any(|sj| subquery_can_error(&sj.right))
+    }
+}
+
 /// A pipeline of fused [`QueryBlock`]s feeding a [`GroupSpec`] partition-and-fold barrier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GroupSegment {
     pub blocks: Vec<QueryBlock>,
     pub group: GroupSpec,
+    /// Consume the entire partition and fold before a later stage can discard results.
+    pub must_evaluate: bool,
 }
 
 /// Pure structural compilation input: AST nodes, `ParamKind`s, and `RelationSlot`s, never runtime
@@ -403,22 +423,8 @@ enum LoweredStage {
 }
 
 fn subquery_can_error(sub: &PhysicalSubquery) -> bool {
-    sub.nodes
-        .iter()
-        .any(|n| matches!(n.op, ExprNode::Arith(..)))
-        || sub.groups.iter().any(|g| {
-            g.group
-                .slots
-                .iter()
-                .any(|s| matches!(s, GroupSlot::Aggregate(AggregateOp::Sum { .. })))
-        })
-        || sub
-            .groups
-            .iter()
-            .flat_map(|g| &g.blocks)
-            .chain(&sub.blocks)
-            .flat_map(|b| &b.semi_joins)
-            .any(|sj| subquery_can_error(&sj.right))
+    sub.groups.iter().any(|g| g.must_evaluate)
+        || sub.blocks.iter().any(|block| block.can_error(&sub.nodes))
 }
 
 #[derive(Default)]
@@ -533,8 +539,10 @@ fn fuse_stage_slice(
         match stage {
             LoweredStage::Logical(LogicalStage::Filter(f)) => {
                 let sort_is_fallible = cur.sorts.iter().any(|s| arena.is_fallible(s.expr));
-                let after_semi_fallible = !cur.semi_joins.is_empty() && arena.is_fallible(f);
-                if cur.has_window() || sort_is_fallible || after_semi_fallible {
+                // Fusing two checked filters would interleave their errors row by row.
+                let checked_after_stage = arena.is_fallible(f)
+                    && (!cur.semi_joins.is_empty() || cur.filter.is_some_and(|id| arena.is_fallible(id)));
+                if cur.has_window() || sort_is_fallible || checked_after_stage {
                     blocks.push(cur.build(&mut arena.params)?);
                     cur = BlockBuilder::default();
                 }
@@ -626,26 +634,11 @@ fn fuse_stage_slice(
     Ok(blocks)
 }
 
-fn group_is_order_sensitive(arena: &PlanArena, spec: &GroupSpec) -> bool {
-    spec.keys.iter().any(|&k| arena.can_error(k))
-        || spec.slots.iter().any(|s| match s {
-            GroupSlot::Key(_) | GroupSlot::Aggregate(AggregateOp::Count) => false,
-            GroupSlot::Aggregate(AggregateOp::Sum { .. } | AggregateOp::Avg { .. }) => true,
-            GroupSlot::Aggregate(AggregateOp::Min { expr } | AggregateOp::Max { expr }) => {
-                arena.can_error(*expr)
-            }
-        })
-}
-
 fn demand_is_order_sensitive(arena: &PlanArena, demand: &TerminalDemand) -> bool {
     match demand {
         TerminalDemand::Count | TerminalDemand::Exists => false,
         TerminalDemand::Rows(_) | TerminalDemand::First(_) => true,
-        TerminalDemand::Aggregate(ops) => ops.iter().any(|op| match op {
-            AggregateOp::Count => false,
-            AggregateOp::Sum { .. } | AggregateOp::Avg { .. } => true,
-            AggregateOp::Min { expr } | AggregateOp::Max { expr } => arena.can_error(*expr),
-        }),
+        TerminalDemand::Aggregate(ops) => ops.iter().any(|op| op.can_error(arena)),
     }
 }
 
@@ -768,27 +761,20 @@ fn partition_and_fuse_stages(
     unique_key: Option<FieldId>,
     final_order_sens: bool,
 ) -> Result<(Vec<GroupSegment>, Vec<QueryBlock>), EvalError> {
-    let mut groups: Vec<GroupSegment> = Vec::new();
-    let mut pending: Vec<LoweredStage> = Vec::new();
+    let fuse = |arena: &mut PlanArena, stages, groups: &[GroupSegment], ordered| {
+        let domain = groups.last().map_or(UniqueDomain::Entity(unique_key),
+            |prev| UniqueDomain::Group(&prev.group));
+        fuse_stage_slice(arena, stages, domain, ordered)
+    };
+    let mut groups = Vec::new();
+    let mut pending = Vec::new();
     for stage in ordered_stages {
         if let LoweredStage::Logical(LogicalStage::Group(spec)) = stage {
-            let segment_stages = std::mem::take(&mut pending);
-            let order_sens = group_is_order_sensitive(arena, &spec);
-            let seg_blocks = match groups.last() {
-                None => fuse_stage_slice(
-                    arena,
-                    segment_stages,
-                    UniqueDomain::Entity(unique_key),
-                    order_sens,
-                ),
-                Some(prev) => fuse_stage_slice(
-                    arena,
-                    segment_stages,
-                    UniqueDomain::Group(&prev.group),
-                    order_sens,
-                ),
-            }?;
+            let checked = spec.can_error(arena);
+            let seg_blocks = fuse(arena, std::mem::take(&mut pending), &groups, checked)?;
+            let must_evaluate = checked || seg_blocks.iter().any(|b| b.can_error(&arena.nodes));
             groups.push(GroupSegment {
+                must_evaluate,
                 blocks: seg_blocks,
                 group: spec,
             });
@@ -797,20 +783,7 @@ fn partition_and_fuse_stages(
         }
     }
 
-    let blocks = match groups.last() {
-        None => fuse_stage_slice(
-            arena,
-            pending,
-            UniqueDomain::Entity(unique_key),
-            final_order_sens,
-        ),
-        Some(prev) => fuse_stage_slice(
-            arena,
-            pending,
-            UniqueDomain::Group(&prev.group),
-            final_order_sens,
-        ),
-    }?;
+    let blocks = fuse(arena, pending, &groups, final_order_sens)?;
     if let Some(error) = arena.capture_error() {
         return Err(EvalError::Capture(error));
     }

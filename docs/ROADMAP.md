@@ -20,6 +20,8 @@ principle to file selection and live changes.
 [Epic 10](#epic-10--execution-confidence) covers execution confidence and adoption.
 [Epic 11](#epic-11--observable-query-semantics) covers expression fidelity and adoption on an existing database.
 
+[Epic 12](#epic-12--semantic-authority-and-provider-adherence) covers composition and provider adherence.
+
 ## Core
 
 ### 1. Column types
@@ -651,6 +653,43 @@ observe the difference. The public query vocabulary stays unchanged.
   LinqR and hand-written SQL is 760 and 721 µs at 100 cents, then 833 and 752 µs at
   150 cents. The ranges overlap. These timings include binding and row decoding
   on one connection and exclude rule compilation and fixture setup.
+
+## Epic 12 — Semantic authority and provider adherence
+
+One logical rule determines which evaluations are observable. A native optimization must
+preserve the same results and reachable failures. Keep application code and the public
+query vocabulary unchanged.
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| 12.1 P0 | Core | One expression walk identifies checked work. Fold and group requirements derive from their inputs and operations. |
+| 12.2 P0 | Storage | Lowering preserves checked keys, aggregates and predicates across grouping, distinct, later filters and windows. |
+| 12.3 P0 | Core | Integer means accumulate before floating conversion. Finite means survive intermediate floating overflow. Text trimming matches Rust whitespace. |
+| 12.4 P0 | Topology compilers | SQL and document pipelines consume the same requirements. Scalar terminals preserve errors with no row download. Ordinary counts keep their fast path. |
+| 12.5 P1 | Adapter kit | Certification checks typed results, equivalent selectors and failures through composed stages. Document the provider responsibilities. |
+| 12.6 P1 | SQLx | Read native PostgreSQL integer widths and computed text lengths. Exercise a separate consumer using SQLx 0.8.6. |
+| 12.7 P0 | Integration | Check generated compositions and equivalent expressions against independent Rust across both frontends and all five providers. |
+
+### Verification
+
+- [ADR 0032](adr/0032-semantic-authority.md) defines the boundaries. The
+  [adapter guide](ADAPTERS.md#acceptance-conditions-for-a-capability) lists required
+  evidence for implementers.
+- The workspace passes 359 tests with both live servers and no ignored tests. The
+  locked all-target build emits no warnings. The conformance suite catches all 13
+  mutants, including skipped checked division in group and distinct cardinality.
+- All eight [algebra properties](../integration/tests/algebra.rs) pass 20,000 cases
+  each with seed `1213` and `LINQR_REQUIRE_LIVE_DATABASES=1`. The independent
+  Rust comparison generates sequences of filters, sorting and windows before
+  comparing direct and computed averages.
+- The [eligibility consumer](../examples/eligibility/) resolves SQLx 0.8.6,
+  matches both ordered ID sets from hand-written SQL in a caller-owned transaction,
+  uses the same batch index and verifies rollback.
+- A standalone SQLx 0.8.6 consumer exercises 38 comparisons across Vec, JsonDoc,
+  managed SQLite, PostgreSQL 17 and MongoDB 9.0.2. The providers agree exactly on
+  37 after normalizing the evaluation error wrapper. The finite floating mean
+  differs by one representable step on PostgreSQL. All 400 repeated MongoDB
+  grouped existence checks return the expected division error.
 
 ## Adapters
 

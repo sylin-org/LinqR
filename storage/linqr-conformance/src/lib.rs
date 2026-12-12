@@ -1101,6 +1101,33 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             });
         };
 
+        let mut cancellation = work[..3].to_vec();
+        for (item, points) in cancellation.iter_mut().zip([1_i64 << 54, 1, -(1_i64 << 54)]) {
+            item.points = points;
+        }
+        let pair = WorkItem::plan().order_by(|w| w.id).select(|w| (w.points, w.points + 0));
+        let means = pair.projections().iter().map(|&expr| AggregateOp::Avg { expr }).collect();
+        check_agg(&mut outcomes, "equivalent_integer_means", &cancellation, &pair, means);
+
+        // A mean is finite even when neither the naive total nor the raw
+        // difference in a running update is representable.
+        let values = [(1, f64::MAX), (2, f64::MAX), (3, -f64::MAX)]
+            .map(|(id, ratio)| Measurement { id, ratio, level: 0.0, drift: None });
+        let plan = Measurement::plan().order_by(|m| m.id).select(|m| m.ratio);
+        let op = AggregateOp::Avg { expr: plan.projections()[0] };
+        let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Aggregate(vec![op])).unwrap();
+        let target = f64::MAX / 3.0;
+        let capability = CapabilityTag::WholeQueryExtremesAndAvg;
+        outcomes.push(match driver.execute_aggregate(&values, &tpl, &params) {
+            Ok(row) if matches!(&row[..], [Scalar::F64(Real(x))]
+                if x.to_bits().abs_diff(target.to_bits()) <= 1) => TckOutcome::Verified(capability),
+            Err(e) if e.is_refusal() => TckOutcome::Unsupported(capability),
+            other => TckOutcome::Failed {
+                case_name: "finite_mean_overflowing_total",
+                capability, reason: format!("expected {target:e} within one ULP, got {other:?}"),
+            },
+        });
+
         // 1. Multi-measure filtered extremes & exact power-of-two average (`5 + 8 + 3 + 2 = 18`, count 4, avg 4.5),
         //    plus declaration-order enum `Min`/`Max` (`Low` and `Critical`; lexical order would yield `Critical` and `Medium`).
         let open_proj = WorkItem::plan()
@@ -1294,6 +1321,38 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         });
     }
 
+    // A terminal may suppress the row, never an error produced by the group or key.
+    let mut pair = work[..2].to_vec();
+    pair[0].points = 2;
+    pair[1].points = 0;
+    let grouped = WorkItem::plan().group_by(|w| w.id)
+        .select(|g| (g.key, g.sum(|w| (w.points + 10) / w.points)))
+        .order_by(|g| g.0.desc()).take(1);
+    let distinct = WorkItem::plan().order_by(|w| w.id)
+        .select(|w| (w.points + 10) / w.points).distinct().take(1);
+    for (capability, plan) in [
+        (CapabilityTag::GroupByAggregate, &*grouped),
+        (CapabilityTag::DistinctStage, &*distinct),
+    ] {
+        check_projected_error(driver, &mut outcomes, &pair, "checked_stage_rows",
+            capability, plan, EvalError::DivisionByZero);
+        for demand in [TerminalDemand::Count, TerminalDemand::Exists] {
+            let (tpl, params) = lower_to_physical(None, plan, demand).unwrap();
+            let (case_name, result) = if tpl.demand == TerminalDemand::Exists {
+                ("checked_stage_exists", driver.execute_exists(&pair, &tpl, &params).map(usize::from))
+            } else {
+                ("checked_stage_count", driver.execute_count(&pair, &tpl, &params))
+            };
+            outcomes.push(match result {
+                Err(StorageError::Eval(EvalError::DivisionByZero)) => TckOutcome::Verified(capability),
+                Err(e) if e.is_refusal() => TckOutcome::Unsupported(capability),
+                other => TckOutcome::Failed {
+                    case_name, capability, reason: format!("expected division by zero, got {other:?}"),
+                },
+            });
+        }
+    }
+
     // 1. BasicFilter (UnorderedBag multiset comparison)
     check_rows(driver, &mut outcomes, &seed,
         "basic_filter_available_price",
@@ -1430,6 +1489,14 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         CapabilityTag::UnicodeCharCount,
         Product::plan().query(|p| p.name.chars().count() == 6usize),
     );
+
+    let mut text = work[..2].to_vec();
+    text[0].title = "\t\u{00a0}é☃\u{2003}".into();
+    text[1].title = "\u{0085}\n".into();
+    let lengths = WorkItem::plan().order_by(|w| w.id)
+        .select(|w| (w.title.trim(), w.title.trim().len(), w.title.trim().chars().count()));
+    check_projected(driver, &mut outcomes, &text, "trimmed_lengths",
+        CapabilityTag::UnicodeCharCount, &lengths, lengths.order_state(OrderState::UnorderedBag));
 
     // 10. NulInText (`"a\0b"` must either match length 3 or return an honest refusal, never 1)
     {
@@ -2836,6 +2903,18 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         false,
     )?;
     caught("Mutant::EarlierCountWindowDroppingDriver", drop_earlier_count_windows, &[BoundedCount], false)?;
+    // Simulate an optimizer that prunes a checked division when no row escapes.
+    caught("Mutant::UncheckedGroupCardinality", |t| {
+        if matches!(t.demand, TerminalDemand::Count | TerminalDemand::Exists)
+            && t.groups.iter().any(|g| g.must_evaluate)
+        {
+            for i in 0..t.nodes.len() {
+                if let ExprNode::Arith(ArithOp::Div, lhs, _) = t.nodes[i].op {
+                    t.nodes[i] = t.nodes[lhs.0 as usize].clone();
+                }
+            }
+        }
+    }, &[GroupByAggregate, DistinctStage], true)?;
     // Ordering enums by stored name breaks enum-order sort/comparison/extremes and nothing else.
     caught(
         "Mutant::LexicalEnumSortDriver", sort_enums_lexically,

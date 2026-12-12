@@ -86,10 +86,10 @@ stream adapter polls a caller-supplied feed.
 
 | Crate | Engine / Target | Depends on | Standing |
 | --- | --- | --- | --- |
-| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (35/36 capabilities + 12 mutants); `SqliteDatabase` multi-table joins and semi-joins, checked `i64` and `Decimal` UDFs, watched cursors, summaries, headless SQL and `WHERE` fragments |
-| `linqr-sqlx` | live PostgreSQL (`PgDatabase`) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | certified against live PostgreSQL 17 (34/36 capabilities + 12 mutants); native `NUMERIC` `Decimal`, multi-table joins, semi-joins, watched streams, pagers, and zero-`rusqlite` `QueryBuilder` chunk binding |
-| `linqr-mongodb` | MongoDB | `linqr-storage`, `linqr-document`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2 (32/36 capabilities + 12 mutants); native BSON `Decimal128`, 100% sync `MongoCollection`/`MongoDatabase` and native async `AsyncMongoCollection`/`AsyncMongoDatabase`, `$lookup` joins, `$expr` validators |
-| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `linqr-document`, `serde_json` | certified (35/36 capabilities + 12 mutants); `JsonDocDatabase` multi-collection reference engine sharing `linqr-document`'s `ArtifactCache<DocPipeline>`, not a store to deploy |
+| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (35/36 capabilities + 13 mutants); `SqliteDatabase` multi-table joins and semi-joins, checked `i64` and `Decimal` UDFs, watched cursors, summaries, headless SQL and `WHERE` fragments |
+| `linqr-sqlx` | live PostgreSQL (`PgDatabase`) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | certified against live PostgreSQL 17 (34/36 capabilities + 13 mutants); native `NUMERIC` `Decimal`, multi-table joins, semi-joins, watched streams, pagers, and zero-`rusqlite` `QueryBuilder` chunk binding |
+| `linqr-mongodb` | MongoDB | `linqr-storage`, `linqr-document`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2 (32/36 capabilities + 13 mutants); native BSON `Decimal128`, 100% sync `MongoCollection`/`MongoDatabase` and native async `AsyncMongoCollection`/`AsyncMongoDatabase`, `$lookup` joins, `$expr` validators |
+| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `linqr-document`, `serde_json` | certified (35/36 capabilities + 13 mutants); `JsonDocDatabase` multi-collection reference engine sharing `linqr-document`'s `ArtifactCache<DocPipeline>`, not a store to deploy |
 | `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core` | container, count, existence, cardinality, single-pass $O(1)$ checked `i64`/`u64`/`f64`/`Decimal` `sum` and `summarize`, watched, and micro-batch `paging` execution in arrival order (zero-poll refusal of sorts, `group_by`, `distinct`, and joins) |
 | `linqr-fs` | filesystem metadata and live changes | `linqr`, `linqr-stream`, `linqr-storage`, `notify`, `tokio` | [query descendants and follow changes](docs/SCENARIOS.md#16-which-rust-files-change) through the same predicate, watchers and pagers |
 | `linqr-garde` | `garde` struct validation (Rust 1.87+) | `linqr`, `linqr-rules`, `garde` | maps `Policy<T>` structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde::Report` field paths |
@@ -184,7 +184,7 @@ puts `Clone, Copy` on its enum because its closures use a priority by value
 | `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64` | integer | `==` `<` | `i64` also has `+ - * /`; a `u64` above `i64::MAX` is refused by SQLite and MongoDB |
 | `f64`, `f32` | float | `==` `<` | NaN and the infinities are refused; `-0.0` equals `0.0`; no arithmetic yet |
 | `Decimal` | exact base-10 fixed-point (96-bit, scale 0..=28) | `==` `<` | `linqr::Decimal`; checked `+ - * /`, `sum`, `min`, `max`, `avg`, and `group_by` keys |
-| `String`, `char` | text | `==` | sorts in code point order; `String` has `starts_with`, `contains`, `len`, `chars().count()`, `trim` |
+| `String`, `char` | text | `==` | sorts in code point order; `String` has `starts_with`, `contains`, `len`, `chars().count()` and Unicode whitespace `trim` |
 | `Vec<u8>` | byte string | `==` | sorts byte-wise, a prefix first |
 | `Timestamp` | an instant, to the microsecond, UTC | `==` `<` | `linqr::Timestamp` |
 | `Date` | a calendar day | `==` `<` | `linqr::Date` |
@@ -548,7 +548,10 @@ Group and whole-query measures (`sum`, `min`, `max`, `avg`, and multi-measure `s
 either frontend and execute across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore` through
 `AggregateSource`. `sum` skips nulls and yields zero for empty or all-null inputs. `avg`, `min` and
 `max` yield `None` in those cases, and enum extremes follow Rust declaration order on every engine.
-Whole-query measures and grouped executions report evaluation errors, including checked sum overflow.
+Integer averages use a widened total before floating conversion. Floating and decimal averages
+return approximate `f64` values. Checked group keys and measures consume the group input even
+when a later filter, window or count discards the result. To exclude invalid input from an
+aggregate, filter **before** grouping. The same rule applies to checked `distinct` keys.
 For a source that also implements Rust's `Ord`, `Aggregates::min(&numbers, |n| *n)` and
 `Aggregates::max(&numbers, |n| *n)` disambiguate the source methods. On a query, use
 `.min(..)` or `.max(..)` directly. Standard in-memory
@@ -844,7 +847,8 @@ text for `Decimal` paired with checked decimal UDFs), and `BLOB` (a timestamp is
 date is days, a UUID is 16 bytes). PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT`,
 `DOUBLE PRECISION`, `NUMERIC` (for `Decimal`), `TEXT COLLATE "C"` and `BYTEA` (for byte strings).
 Map `Uuid` to `UUID`, `Date` to `DATE` and `Timestamp` to `TIMESTAMPTZ`. These types apply to
-existing PostgreSQL tables, fixture tables and SQLx binds. Timestamps represent UTC instants
+fixture tables and SQLx binds. PostgreSQL reads also accept `SMALLINT` and `INTEGER`
+for integer columns and computed results. The adapter widens them before decoding. Timestamps represent UTC instants
 at microsecond precision. Infinite dates and times and values outside the shared finite range
 return `StorageError::Value`. For other physical types, expose a view with these native types.
 The JSON document
@@ -942,15 +946,23 @@ does:
 - `Engine(reason)`: the engine reported a failure, or returned a stored value outside the target
   Rust column's domain (carrying `linqr::DecodeError`).
 
-```rust,ignore
-match db.query(|p| p.name.starts_with(prefix)).await {
-    Ok(rows) => use_rows(rows),
-    Err(e) if e.is_refusal() => {
-        // Any adapter: it declined. This engine in particular:
-        if let Some(SqliteRefusal::EmbeddedNul { .. }) = e.reason::<SqliteRefusal>() { .. }
-    }
-    Err(e) => return Err(e),
-}
+A standalone SQLite statement has no registered wide integer mean. The caller can
+inspect that refusal before sending a command.
+
+```rust
+use linqr::prelude::*;
+use linqr_sqlite::{compile_sqlite, SqliteRefusal};
+
+#[derive(Queryable)]
+struct Ticket { owner: i64, points: i64 }
+
+let by_owner = Ticket::plan()
+    .group_by(|t| t.owner)
+    .select(|g| (g.key, g.avg(|t| t.points)));
+
+let error = compile_sqlite(&by_owner).unwrap_err();
+assert!(error.is_refusal());
+assert_eq!(error.reason::<SqliteRefusal>(), Some(&SqliteRefusal::IntegerArithmetic));
 ```
 
 The reasons are each adapter's own type (`SqliteRefusal`, `MongoRefusal`, `JsonDocRefusal`). A

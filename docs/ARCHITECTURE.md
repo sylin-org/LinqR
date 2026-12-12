@@ -30,7 +30,7 @@ depends directly on core for plan evaluation and watcher dispatch.
 | `rules/linqr-rules` | rules | single-pass `#[rules]` (in `linqr-rules-macros`), shared-arena `Policy<T>` (`merge`), `PolicyExt`, `Validate<T>`, `triage`, `audit_slice` / `audit_async`, `explain` / `explain_with`, `compliant_filter` / `violating_filter` |
 | `guard/linqr-guard` | guard | `#[guard(..)]` (in `linqr-guard-macros`), `Guard<Ctx, T>` (including `Guard::for_entity` and multi-relation `Guard::join`), `GuardDemand`, `Guarded<S, Ctx, T>` (including in-flow `AggregateSource`), `GuardContributor<Ctx>`, plan access checks, value veiling `ScalarPresenter` |
 | `storage/linqr-storage` | storage | `lower_to_physical`, `lower_relation_to_physical`, `lower_join_to_physical`, `StorageRelation<Meta>`, `PhysicalTemplate` (`GroupSegment`, `PhysicalSemiJoin`, `PhysicalJoinSpec`), `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` / `eval_fused_multi_projected` / `eval_fused_multi_aggregate` |
-| `storage/linqr-conformance` | storage | 36 capability cases, comparison by order state, 12 mutant adapters, `certify`, schema-driven row generation |
+| `storage/linqr-conformance` | storage | 36 capability cases, comparison by order state, 13 mutant adapters, `certify`, schema-driven row generation |
 | `storage/linqr-relational` | storage (relational ring) | `table_name`, `column_name`, `#[relational(..)]`, dialect-aware `SqlChunk` compilation (`SqliteHeadless`, `SqliteChecked`, `Postgres`) including `INNER JOIN`, `EXISTS` / `NOT EXISTS`, `SELECT DISTINCT`, `GROUP BY`, `Decimal`, and `BindRecipe` parameter binding |
 | `storage/linqr-document` | storage (document ring) | engine-agnostic `DocumentCompiler`, `CountedDocumentCompiler`, value-free `DocPipeline` / `DocVal` with parameter and relation slots, `$lookup` joins & semi-joins, `$group`, distinct `$group`, checked `Decimal` / `i64` / `u64` / `f64` folds, and shared `ArtifactCache<DocPipeline>` |
 | `adapters/linqr-sqlite` | adapter | `SqliteCompiler` (checked `i64` and `Decimal` UDFs, `GROUP BY`, joins, semi-joins, `distinct`), headless SQL / `WHERE` compilation, `SqliteDatabase`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
@@ -283,8 +283,9 @@ events to caller-owned contributors. Both crates depend on the core independentl
 1. The mandatory scope's filters are placed first, ahead of every user stage.
 2. User stages follow in call order. `TerminalDemand::First` appends `Take(1)`.
 3. Stages are fused into `QueryBlock { filter, ordering, window }` values, innermost first:
-   - a `Filter` joins the current block, unless the block already has a window or a fallible
-     sort key; then it opens a new block (`take(k).query(f)` is two blocks);
+   - a `Filter` opens a new block after a window or checked sort. A checked filter also
+     opens a new block after a checked filter or semi-join. This preserves which stage
+     observes an error first.
    - a `Sort` after a window opens a new block; otherwise its keys are placed before the block's
      existing keys, which is what makes the latest `order_by` primary;
    - `Skip` and `Take` compose arithmetically inside one block; `skip(0)` is dropped.
@@ -300,9 +301,12 @@ events to caller-owned contributors. Both crates depend on the core independentl
 (`blocks` before each `GroupSpec` barrier), the trailing `blocks`, and the demand
 (`Rows`, `First`, `Count`, `Exists`, `Aggregate(Vec<AggregateOp>)`). Post-group sort normalization
 recognizes when all projected group keys of the active `GroupSpec` are covered (`UniqueDomain::Group`).
-For a cardinality request, `projection_checks` lists only the final outputs whose evaluation
-can fail. An empty list keeps the count or existence fast path. Otherwise the terminal also
-observes row order. The template is `Eq + Hash` and contains no parameter value.
+Each `GroupSegment` carries `must_evaluate` when its inputs, keys or folds can fail.
+This includes `distinct`. The compiler consumes that stage in full before a later
+filter or terminal can discard a group. A group slot reads the value produced there.
+For cardinality, `projection_checks` lists the final output expressions that can fail.
+Those checks apply only to the consumed prefix after the final window. Unchecked
+cardinality keeps its direct path. See [ADR 0032](adr/0032-semantic-authority.md). The template is `Eq + Hash` and contains no parameter value.
 
 `Plan::order_state` classifies a result as `UnorderedBag`, `PartialOrder` or `TotalOrder` (a sort
 that includes the unique key). The classification decides how results are compared in tests.
@@ -452,8 +456,11 @@ for some vectorized `Sum` overloads. This is a constraint on parallelizing LinqR
 
 Whole-query `.sum(..)`, `.min(..)`, `.max(..)`, `.avg(..)`, and multi-measure `.summarize(|g| ..)`
 route through `AggregateSource` (`Vec<AggregateOp>`). On `Vec<T>` and `&[T]`, single-field `.sum`
-retains its `SumRead` register fast path; general single-pass folds use `AggregateAcc` (with
-Welford's overflow-safe running mean for `Avg` and declaration-order comparison for enum extremes).
+retains its `SumRead` register fast path. General single-pass folds use `AggregateAcc`.
+The same `Mean` state serves grouped projections, whole-query averages, streams and managed
+SQLite. Integers accumulate in a checked `i128` before converting the total and count to
+`f64` for division. Real values also maintain a running mean with separately scaled terms
+so an overflowing sum can still yield a finite mean. Enum extremes use declaration order.
 
 ## 6. Storage and adapters
 
@@ -617,16 +624,20 @@ The target implements rows, count and existence, and overrides `execute_aggregat
 `execute_projected`, and `execute_multi_projected` to certify `CheckedSum`, `CountAndCheckedSum`,
 `WholeQueryExtremesAndAvg`, `GroupByAggregate`, `DistinctStage`, `DecimalColumnAndArith`,
 `ExactDecimalDivision`, `SemiJoinWithWithout`, and `InnerJoinProjectAndGroup`. The kit checks results, expected errors, and
-12 sabotage mutants across all 36 capabilities.
+13 sabotage mutants across all 36 capabilities.
 
 - Outcomes are `Verified`, `Unsupported` or `Failed`. A driver may refuse an optional capability;
   it may not refuse a mandatory one.
 - A `TotalOrder` result is compared as a sequence, anything else as a multiset.
-- Mutant drivers wrap a real driver and hand it a sabotaged template: filters dropped, sort
-  directions reversed, offsets ignored, enum variant tables sorted by name. `certify` requires the
-  real driver to pass and every mutant to fail on the capabilities it sabotages.
+- Each mutant changes the template passed to the real driver. Mutations include dropping
+  filters, reversing sorts, ignoring offsets, reordering enums and skipping checked division
+  under group cardinality. `certify` requires the real driver to pass and every mutant to
+  fail on the capabilities it sabotages.
 
-The property tests in `integration/tests/algebra.rs` generate random pipelines over two entities
-and require agreement of six executions per pipeline, and of a live MongoDB server as well when
-one is reachable (`LINQR_TEST_MONGODB_URI`, or a listener on `127.0.0.1:27017`). See
+The [algebra suite](../integration/tests/algebra.rs) generates pipelines and compares
+execution paths. The [independent Rust property](../integration/tests/algebra/observable.rs)
+computes expected values and errors with ordinary Rust loops, collections and checked
+operations. It exercises both capture frontends on Vec, JsonDoc, managed SQLite and the
+live PostgreSQL and MongoDB servers. Set `LINQR_REQUIRE_LIVE_DATABASES=1` to require
+both live fixtures. `PROPTEST_CASES` controls the number of cases per property. See
 [ADR 0006](adr/0006-non-vacuous-tck-and-multi-oracle-verification.md).

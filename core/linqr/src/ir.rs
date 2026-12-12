@@ -384,6 +384,12 @@ pub enum AggregateOp {
 }
 
 impl AggregateOp {
+    /// A checked total can fail even when its selector is a plain field.
+    pub fn can_error(self, arena: &PlanArena) -> bool {
+        matches!(self, Self::Sum { .. } | Self::Avg { .. })
+            || self.expr().is_some_and(|x| arena.can_error(x))
+    }
+
     #[inline]
     pub fn expr(self) -> Option<ExprId> {
         match self {
@@ -482,6 +488,13 @@ pub struct GroupSpec {
 }
 
 impl GroupSpec {
+    /// Partitioning and folding consume the entire stage, even for a single output.
+    /// This also covers distinct, which partitions by its projected keys.
+    pub fn can_error(&self, arena: &PlanArena) -> bool {
+        self.keys.iter().any(|&k| arena.can_error(k))
+            || self.slots.iter().any(|s| matches!(s, GroupSlot::Aggregate(op) if op.can_error(arena)))
+    }
+
     pub fn import_mapped(
         &self,
         dst: &mut PlanArena,
@@ -593,9 +606,20 @@ pub struct PlanArena {
     field_ids: Vec<Option<ExprId>>,
 }
 
-/// Whether evaluating this expression can fail through checked arithmetic.
+/// Checked operations must keep their evaluation order even over validated inputs.
 pub fn expression_is_fallible(nodes: &[TypedNode], id: ExprId) -> bool {
-    match &nodes[id.0 as usize].op {
+    may_fail(nodes, id, false)
+}
+
+// Input validation also matters when deciding whether an expression can be skipped.
+// Group slots read values already produced by their own stage.
+fn may_fail(nodes: &[TypedNode], id: ExprId, validate: bool) -> bool {
+    let node = &nodes[id.0 as usize];
+    if validate && node.ty.kind == ValueKind::F64 {
+        return true;
+    }
+    let child = |x| may_fail(nodes, x, validate);
+    match &node.op {
         ExprNode::Arith(_, _, _) => true,
         ExprNode::Not(x)
         | ExprNode::IsNull(x)
@@ -604,17 +628,18 @@ pub fn expression_is_fallible(nodes: &[TypedNode], id: ExprId) -> bool {
         | ExprNode::ByteLen(x)
         | ExprNode::CharCount(x)
         | ExprNode::StartsWith(x, _)
-        | ExprNode::Contains(x, _) | ExprNode::Matches(x, _, _) => expression_is_fallible(nodes, *x),
-        ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| expression_is_fallible(nodes, c)),
+        | ExprNode::Contains(x, _) | ExprNode::Matches(x, _, _) => child(*x),
+        ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| child(c)),
         ExprNode::Cmp(_, l, r)
         | ExprNode::EqNullable(l, r)
         | ExprNode::NeNullable(l, r)
-        | ExprNode::Coalesce(l, r) => expression_is_fallible(nodes, *l) || expression_is_fallible(nodes, *r),
+        | ExprNode::Coalesce(l, r) => child(*l) || child(*r),
         ExprNode::CaseWhen { arms, else_expr } => {
-            arms.iter().any(|&(c, v)| expression_is_fallible(nodes, c) || expression_is_fallible(nodes, v))
-                || expression_is_fallible(nodes, *else_expr)
+            arms.iter().any(|&(c, v)| child(c) || child(v))
+                || child(*else_expr)
         }
-        _ => false,
+        ExprNode::ConstBool(_) | ExprNode::Field(_) | ExprNode::Param(_)
+        | ExprNode::InSet(..) | ExprNode::GroupSlot { .. } => false,
     }
 }
 
@@ -796,38 +821,7 @@ impl PlanArena {
         if self.params.iter().any(|p| p.validate().is_err()) {
             return true;
         }
-        fn walk(nodes: &[TypedNode], id: ExprId) -> bool {
-            let n = &nodes[id.0 as usize];
-            if n.ty.kind == ValueKind::F64 {
-                return true;
-            }
-            match &n.op {
-                ExprNode::Arith(..) => true,
-                ExprNode::Not(x)
-                | ExprNode::IsNull(x)
-                | ExprNode::IsNotNull(x)
-                | ExprNode::Trim(x)
-                | ExprNode::ByteLen(x)
-                | ExprNode::CharCount(x)
-                | ExprNode::StartsWith(x, _)
-                | ExprNode::Contains(x, _) | ExprNode::Matches(x, _, _) => walk(nodes, *x),
-                ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| walk(nodes, c)),
-                ExprNode::Cmp(_, l, r)
-                | ExprNode::EqNullable(l, r)
-                | ExprNode::NeNullable(l, r)
-                | ExprNode::Coalesce(l, r) => walk(nodes, *l) || walk(nodes, *r),
-                ExprNode::CaseWhen { arms, else_expr } => {
-                    arms.iter().any(|&(c, v)| walk(nodes, c) || walk(nodes, v))
-                        || walk(nodes, *else_expr)
-                }
-                ExprNode::ConstBool(_)
-                | ExprNode::Field(_)
-                | ExprNode::Param(_)
-                | ExprNode::InSet(..)
-                | ExprNode::GroupSlot { .. } => false,
-            }
-        }
-        walk(&self.nodes, id)
+        may_fail(&self.nodes, id, true)
     }
 
     pub fn primary_field(&self, id: ExprId) -> u16 {
@@ -1752,7 +1746,7 @@ pub(crate) fn eval_row(
             if v == Scalar::Null { rec(*r)? } else { v }
         }
         ExprNode::Trim(x) => match rec(*x)? {
-            Scalar::Str(s) => Scalar::Str(s.trim_matches(' ').to_owned()),
+            Scalar::Str(s) => Scalar::Str(s.trim().to_owned()),
             Scalar::Null => Scalar::Null,
             _ => unreachable!(),
         },
@@ -1806,6 +1800,58 @@ pub(crate) fn eval_row(
     })
 }
 
+/// The characters accepted by Rust's Unicode whitespace predicate. Native
+/// implementations with configurable trim sets use this same alphabet.
+pub const TRIM_WHITESPACE: &str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
+/// Integer inputs are summed before any conversion to floating point. For real
+/// inputs keep a running mean in case even a finite mean has an infinite sum.
+#[derive(Clone, Debug, Default)]
+pub struct Mean {
+    count: u64,
+    // A selector has one numeric domain. Integer inputs never enter the real sum.
+    integers: i128,
+    sum: f64,
+    running: f64,
+}
+
+impl Mean {
+    pub(crate) fn push(&mut self, value: Scalar) -> Result<(), EvalError> {
+        let add = match value {
+            Scalar::Null => return Ok(()),
+            Scalar::I64(n) => i128::from(n),
+            Scalar::U64(n) => i128::from(n),
+            Scalar::F64(Real(v)) => return self.push_real(v),
+            Scalar::Decimal(d) => return self.push_real(d.to_f64_lossy()),
+            other => panic!("expected numeric scalar, got {:?}", other.kind()),
+        };
+        self.integers = self.integers.checked_add(add).ok_or(EvalError::ArithmeticOverflow)?;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn push_real(&mut self, v: f64) -> Result<(), EvalError> {
+        if !v.is_finite() {
+            return Err(EvalError::NonFiniteFloat);
+        }
+        self.count += 1;
+        let n = self.count as f64;
+        self.sum += v;
+        self.running += v / n - self.running / n;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Option<f64> {
+        (self.count != 0).then(|| {
+            if self.sum.is_finite() {
+                (self.integers as f64 + self.sum) / self.count as f64
+            } else {
+                self.running
+            }
+        })
+    }
+}
+
 /// Shared reference accumulator for [`AggregateOp`] across collections, streams, and reference evaluators.
 #[derive(Clone, Debug)]
 pub enum AggregateAcc {
@@ -1816,7 +1862,7 @@ pub enum AggregateAcc {
     SumDecimal(crate::value::Decimal),
     Min(Option<Scalar>),
     Max(Option<Scalar>),
-    Avg { sum: f64, running: f64, count: u64 },
+    Avg(Mean),
 }
 
 impl AggregateAcc {
@@ -1832,7 +1878,7 @@ impl AggregateAcc {
             AggregateOp::Sum { total, .. } => panic!("unsupported sum total kind: {total:?}"),
             AggregateOp::Min { .. } => Self::Min(None),
             AggregateOp::Max { .. } => Self::Max(None),
-            AggregateOp::Avg { .. } => Self::Avg { sum: 0.0, running: 0.0, count: 0 },
+            AggregateOp::Avg { .. } => Self::Avg(Mean::default()),
         }
     }
 
@@ -1892,19 +1938,7 @@ impl AggregateAcc {
                     *best = Some(value);
                 }
             }
-            Self::Avg { sum, running, count } => {
-                let v = match value {
-                    Scalar::I64(n) => n as f64,
-                    Scalar::U64(n) => n as f64,
-                    Scalar::F64(r) => r.0,
-                    Scalar::Decimal(d) => d.to_f64_lossy(),
-                    other => panic!("expected numeric scalar, got {:?}", other.kind()),
-                };
-                *count += 1;
-                *sum += v;
-                let n = *count as f64;
-                *running += v / n - *running / n;
-            }
+            Self::Avg(mean) => mean.push(value)?,
         }
         Ok(())
     }
@@ -1917,14 +1951,7 @@ impl AggregateAcc {
             Self::SumF64(v) => Scalar::F64(Real(v)),
             Self::SumDecimal(d) => Scalar::Decimal(d),
             Self::Min(best) | Self::Max(best) => best.unwrap_or(Scalar::Null),
-            Self::Avg { sum, running, count } => {
-                if count == 0 {
-                    Scalar::Null
-                } else {
-                    let exact = sum / count as f64;
-                    Scalar::F64(Real(if exact.is_finite() { exact } else { running }))
-                }
-            }
+            Self::Avg(mean) => mean.finish().map_or(Scalar::Null, |v| Scalar::F64(Real(v))),
         }
     }
 }

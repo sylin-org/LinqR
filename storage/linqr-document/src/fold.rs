@@ -452,89 +452,43 @@ fn build_reduce_sum(element: DocVal, total: ValueKind) -> DocVal {
     }
 }
 
+// Mirror the real-valued branch of Mean. Scale both operands before subtraction:
+// a finite result can have both an overflowing sum and an overflowing difference.
 fn build_reduce_avg(element: DocVal) -> DocVal {
-    let init = d([
-        ("c", lit_i64(0)),
-        ("s", lit_f64(0.0)),
-        ("r", lit_bool(false)),
-        ("m", lit_f64(0.0)),
-    ]);
-    let val = lit_str("$$value");
     let elem = lit_str("$$element");
-    let c_next = op("$add", lit_str("$$value.c"), lit_i64(1));
-    let n_f64 = d([("$toDouble", c_next.clone())]);
-    let s_try = op("$add", lit_str("$$value.s"), elem.clone());
-    let s_fits = between(s_try.clone(), lit_f64(-f64::MAX), lit_f64(f64::MAX));
-    let update_running = |prev_mean: DocVal| {
-        d([
-            ("c", c_next.clone()),
-            ("s", lit_str("$$value.s")),
-            ("r", lit_bool(true)),
-            (
-                "m",
-                op(
-                    "$add",
-                    prev_mean.clone(),
-                    op("$divide", op("$subtract", elem.clone(), prev_mean), n_f64.clone()),
-                ),
-            ),
-        ])
-    };
-    let fallback_prev_mean = cond(
-        op("$gt", lit_str("$$value.c"), lit_i64(0)),
-        op("$divide", lit_str("$$value.s"), d([("$toDouble", lit_str("$$value.c"))])),
-        lit_f64(0.0),
+    let mean = lit_str("$$value.m");
+    let count = op("$add", lit_str("$$value.c"), lit_i64(1));
+    let n = d([("$toDouble", count.clone())]);
+    let delta = op("$subtract",
+        op("$divide", elem.clone(), n.clone()),
+        op("$divide", mean.clone(), n),
     );
-    let step_non_null = cond(
-        lit_str("$$value.r"),
-        update_running(lit_str("$$value.m")),
-        cond(
-            s_fits,
-            d([
-                ("c", c_next.clone()),
-                ("s", s_try),
-                ("r", lit_bool(false)),
-                ("m", lit_f64(0.0)),
-            ]),
-            update_running(fallback_prev_mean),
-        ),
+    // Once the sum overflows, null propagates through subsequent additions.
+    let sum = op("$add", lit_str("$$value.s"), elem.clone());
+    let wide = lit_str("$$sum");
+    let finite_sum = with_vars(d([("sum", sum)]),
+        cond(between(wide.clone(), lit_f64(-f64::MAX), lit_f64(f64::MAX)), wide, null()));
+    let next = d([
+        ("c", count),
+        ("s", finite_sum),
+        ("m", op("$add", mean, delta)),
+    ]);
+    let step = with_vars(
+        d([("element", element)]),
+        cond(present(elem), next, lit_str("$$value")),
     );
-    let step = d([(
-        "$let",
-        d([
-            ("vars", d([("element", element)])),
-            (
-                "in",
-                cond(op("$eq", lit_str("$$element"), null()), val, step_non_null),
-            ),
-        ]),
-    )]);
-    let reduced = d([(
-        "$reduce",
-        d([
-            ("input", lit_str("$__items")),
-            ("initialValue", init),
-            ("in", step),
-        ]),
-    )]);
-    d([(
-        "$let",
-        d([
-            ("vars", d([("st", reduced)])),
-            (
-                "in",
-                cond(
-                    op("$eq", lit_str("$$st.c"), lit_i64(0)),
-                    null(),
-                    cond(
-                        lit_str("$$st.r"),
-                        lit_str("$$st.m"),
-                        op("$divide", lit_str("$$st.s"), d([("$toDouble", lit_str("$$st.c"))])),
-                    ),
-                ),
-            ),
-        ]),
-    )])
+    let initial = d([("c", lit_i64(0)), ("s", lit_f64(0.0)), ("m", lit_f64(0.0))]);
+    let reduced = d([("$reduce", d([
+        ("input", lit_str("$__items")), ("initialValue", initial), ("in", step),
+    ]))]);
+    let total = lit_str("$$st.s");
+    let count = lit_str("$$st.c");
+    let answer = cond(
+        present(total.clone()),
+        op("$divide", total, d([("$toDouble", count.clone())])),
+        lit_str("$$st.m"),
+    );
+    with_vars(d([("st", reduced)]), cond(op("$eq", count, lit_i64(0)), null(), answer))
 }
 
 impl Cx<'_> {
@@ -612,7 +566,7 @@ impl Cx<'_> {
                         ) {
                             return Err(DocShapeRefusal::Operator("avg of a non-numeric expression"));
                         }
-                        if expression_is_fallible(self.nodes, expr) || input.kind == ValueKind::F64 {
+                        if input.kind == ValueKind::F64 {
                             needs_push_reduce = true;
                         }
                     }
@@ -772,20 +726,10 @@ impl Cx<'_> {
                 }
                 GroupSlot::Aggregate(AggregateOp::Avg { expr }) => {
                     let input = self.ty(expr);
-                    if expression_is_fallible(self.nodes, expr) || input.kind == ValueKind::F64 {
-                        let element = if input.kind == ValueKind::F64 {
-                            numeric(folded.agg(expr), input)
-                        } else {
-                            let val = numeric(folded.agg(expr), input);
-                            cond(
-                                op("$eq", val.clone(), null()),
-                                null(),
-                                d([("$toDouble", val)]),
-                            )
-                        };
-                        build_reduce_avg(element)
+                    if input.kind == ValueKind::F64 {
+                        build_reduce_avg(numeric(folded.agg(expr), input))
                     } else {
-                        // Infallible integer or Decimal `Avg` via exact Decimal128 `$sum` + non-null count
+                        // Evaluate checked selectors before the same wide sum as a direct field.
                         let s_acc = format!("__as{i}");
                         let c_acc = format!("__ac{i}");
                         let validated = numeric(self.agg(expr), input);

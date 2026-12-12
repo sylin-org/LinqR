@@ -66,7 +66,10 @@ fn proptest_observable_compositions_match_rust() {
 
     // One read-only input per provider. Vary expressions and values even on a cache hit.
     macro_rules! check {
-        ($plan:expr, $terminal:ident, $expected:expr) => {{
+        ($plan:expr, $terminal:ident, $expected:expr) => {
+            check!($plan, $terminal, $terminal, $expected)
+        };
+        ($plan:expr, $terminal:ident, $remote:ident, $expected:expr) => {{
             let plan = $plan;
             let expected = $expected;
             assert_eq!(
@@ -82,14 +85,14 @@ fn proptest_observable_compositions_match_rust() {
                 plan.describe()
             );
             assert_eq!(
-                evaluated(rt.block_on(async { sq.apply(&plan).$terminal().await })),
+                evaluated(rt.block_on(async { sq.apply(&plan).$remote().await })),
                 expected,
                 "SQLite {}",
                 plan.describe()
             );
             if let Some(pg) = &table {
                 assert_eq!(
-                    evaluated(rt.block_on(async { pg.apply(&plan).$terminal().await })),
+                    evaluated(rt.block_on(async { pg.apply(&plan).$remote().await })),
                     expected,
                     "PostgreSQL {}",
                     plan.describe()
@@ -204,10 +207,30 @@ fn proptest_observable_compositions_match_rust() {
         Ok(0)
     );
 
-    proptest!(ProptestConfig { cases: 150, ..algebra_config() }, |(
+    // A stage consumes its input before the next checked filter starts.
+    check!(Line::plan().order_by(|l| l.id)
+        .query(|l| l.price + 1 > 0)
+        .query(|l| l.price / l.units > 0), count, Err(EvalError::ArithmeticOverflow));
+    let totals = Line::plan().order_by(|l| l.id).group_by(|l| l.owner)
+        .select(|g| (g.key, g.sum(|l| l.price)));
+    check!(totals.clone(), count, Err(EvalError::ArithmeticOverflow));
+    check!(totals.clone().take(0), exists, Err(EvalError::ArithmeticOverflow));
+    check!(totals.query(|g| g.0 == Some(9)), to_vec, all, Err(EvalError::ArithmeticOverflow));
+
+    let by_id = Line::plan().group_by(|l| l.id)
+        .select(|g| (g.key, g.sum(|l| l.price / l.units)));
+    check!(by_id.clone(), exists, Err(EvalError::DivisionByZero));
+    check!(by_id.clone().query(|g| g.0 == 3), to_vec, all, Err(EvalError::DivisionByZero));
+    check!(by_id.clone().order_by(|g| g.0.desc()).take(1), exists, Err(EvalError::DivisionByZero));
+    check!(by_id.select(|g| g.0).distinct().take(0), count, Err(EvalError::DivisionByZero));
+
+    proptest!(algebra_config(), |(
         lo in 0i64..=7, hi in 1i64..=8, delta in -2i64..=4,
         owner in prop_oneof![Just(None), Just(Some(7_i64)), (-2_i64..=10).prop_map(Some)],
-        shape in 0_u8..6,
+        shape in 0_u8..10,
+        steps in prop::collection::vec((0_u8..4, 0_usize..8), 0..5),
+        offset in 0_usize..4, take in 0_usize..5, shift in 0_i64..3,
+        terminal in 0_u8..4,
     )| {
         let mut population = lines.iter().filter(|l| l.id >= lo && l.id <= hi);
         let plain = Line::plan().query(|l| l.id >= lo && l.id <= hi);
@@ -232,6 +255,96 @@ fn proptest_observable_compositions_match_rust() {
                 } else {
                     both!(plain.query(|l| l.price / l.units > delta || l.exempt),
                           explicit.query(q!(|l| l.price / l.units > delta || l.exempt)), count, expected);
+                }
+            }
+            9 => {
+                // Generate a sequence, including repeated filters and windows.
+                // Keep an independent Rust population beside the two saved plans.
+                let mut rows: Vec<_> = population.collect();
+                let mut a = plain.order_by(|l| l.id);
+                let mut b = explicit.order_by(q!(|l| l.id));
+                for (op, n) in steps {
+                    match op {
+                        0 => {
+                            rows.truncate(n);
+                            a = a.take(n);
+                            b = b.take(n);
+                        }
+                        1 => {
+                            rows.drain(..n.min(rows.len()));
+                            a = a.skip(n);
+                            b = b.skip(n);
+                        }
+                        2 => {
+                            let bound = n as i64;
+                            rows.retain(|l| l.id >= bound);
+                            a = a.query(|l| l.id >= bound);
+                            b = b.query(q!(|l| l.id >= bound));
+                        }
+                        _ => {
+                            rows.sort_by_key(|l| std::cmp::Reverse(l.id));
+                            a = a.order_by(|l| l.id.desc());
+                            b = b.order_by(q!(|l| l.id.desc()));
+                        }
+                    }
+                }
+                let expected = [false, true].into_iter().filter_map(|flag| {
+                    let (sum, count) = rows.iter().filter(|l| l.exempt == flag)
+                        .fold((0_i128, 0_usize), |(s, n), l| (s + i128::from(l.price), n + 1));
+                    (count != 0).then(|| (flag, Some(sum as f64 / count as f64)))
+                }).collect::<Vec<_>>();
+                let field = a.group_by(|l| l.exempt)
+                    .select(|g| (g.key, g.avg(|l| l.price))).order_by(|g| g.0);
+                let computed = b.group_by(q!(|l| l.exempt))
+                    .select(|g| (g.key, g.avg(q!(|l| l.price + 0)))).order_by(q!(|g| g.0));
+                check!(field, to_vec, all, Ok(expected.clone()));
+                check!(computed, to_vec, all, Ok(expected));
+            }
+            6..=8 => {
+                // Derive every expected value before applying the output window. The
+                // Rust loop deliberately knows nothing about either plan representation.
+                let selected = population.map(|l| {
+                    l.price.checked_div(l.units + shift).map(|v| (l.id, v))
+                        .ok_or(EvalError::DivisionByZero)
+                }).collect::<Result<Vec<_>, _>>();
+                macro_rules! terminals {
+                    ($a:expr, $b:expr, $expected:expr) => {{
+                        let rows = $expected;
+                        match terminal {
+                            0 => {
+                                check!($a, to_vec, all, rows.clone());
+                                check!($b, to_vec, all, rows);
+                            }
+                            1 => both!($a, $b, count, rows.map(|r| r.len())),
+                            2 => both!($a, $b, exists, rows.map(|r| !r.is_empty())),
+                            _ => both!($a, $b, is_unique, rows.map(|r| r.len() == 1)),
+                        }
+                    }}
+                }
+                if shape == 6 {
+                    let expected = selected.map(|rows| rows.into_iter().map(|(_, v)| v)
+                        .collect::<BTreeSet<_>>().into_iter().filter(|v| *v >= delta)
+                        .skip(offset).take(take).collect::<Vec<_>>());
+                    let a = plain.select(|l| l.price / (l.units + shift)).distinct()
+                        .query(|v| *v >= delta).order_by(|v| *v).skip(offset).take(take);
+                    let b = explicit.select(q!(|l| l.price / (l.units + shift))).distinct()
+                        .query(q!(|v| *v >= delta)).order_by(q!(|v| *v)).skip(offset).take(take);
+                    terminals!(a, b, expected);
+                } else {
+                    let expected = selected.map(|rows| rows.into_iter().filter(|(id, _)| *id >= delta)
+                        .rev().skip(offset).take(take).collect::<Vec<_>>());
+                    let a = plain.group_by(|l| l.id)
+                        .select(|g| (g.key, g.sum(|l| l.price / (l.units + shift))))
+                        .query(|g| g.0 >= delta).order_by(|g| g.0.desc()).skip(offset).take(take);
+                    let b = explicit.group_by(q!(|l| l.id))
+                        .select(|g| (g.key, g.sum(q!(|l| l.price / (l.units + shift)))))
+                        .query(q!(|g| g.0 >= delta)).order_by(q!(|g| g.0.desc())).skip(offset).take(take);
+                    if shape == 7 {
+                        terminals!(a, b, expected);
+                    } else {
+                        let expected = expected.map(|rows| rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>());
+                        terminals!(a.select(|g| g.0), b.select(q!(|g| g.0)), expected);
+                    }
                 }
             }
             _ => {

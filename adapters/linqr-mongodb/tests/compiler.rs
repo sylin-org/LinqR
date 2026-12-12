@@ -173,7 +173,7 @@ fn expressions_wrap_parameters_in_literal_and_rank_enums() {
 
     let trimmed = pipeline(&Product::plan().query(|p| p.name.trim().len() == 3usize));
     assert_eq!(trimmed[0], doc! { "$match": { "$expr": { "$eq": [
-        { "$strLenBytes": { "$trim": { "input": "$name", "chars": " " } } },
+        { "$strLenBytes": { "$trim": { "input": "$name", "chars": linqr::ir::TRIM_WHITESPACE } } },
         { "$literal": 3i64 },
     ] } } });
 }

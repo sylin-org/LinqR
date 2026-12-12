@@ -242,7 +242,7 @@ fn proptest_three_oracle_equivalence() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let scratch = mongo_database().map(|db| live::Fixture::new(&db));
 
-    proptest!(ProptestConfig { cases: 150, ..algebra_config() }, |(
+    proptest!(algebra_config(), |(
         dataset in arb_dataset(),
         steps in prop::collection::vec(arb_step(), 1..=6),
         threshold in -500i64..=1500,
@@ -540,7 +540,7 @@ fn arb_work_step() -> impl Strategy<Value = WorkStep> {
 fn proptest_six_way_equivalence_on_nested_entity() {
     let scratch = mongo_database().map(|db| live::Fixture::new(&db));
 
-    proptest!(ProptestConfig { cases: 150, ..algebra_config() }, |(
+    proptest!(algebra_config(), |(
         dataset in prop::collection::vec(0u8..1, 0..=12).prop_flat_map(|slots| {
             (0..slots.len()).map(|i| arb_work_item((i + 1) as u64)).collect::<Vec<_>>()
         }),
@@ -777,7 +777,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let scratch = mongo_database().map(|db| live::Fixture::new(&db));
 
-    proptest!(ProptestConfig { cases: 150, ..algebra_config() }, |(
+    proptest!(algebra_config(), |(
         dataset in prop::collection::vec(0u8..1, 0..=14).prop_flat_map(|slots| {
             (0..slots.len()).map(|i| arb_work_item((i + 1) as u64)).collect::<Vec<_>>()
         }),
@@ -1248,7 +1248,7 @@ fn proptest_epic07_cross_topology_oracles() {
         "the live property gate requires PostgreSQL"
     );
 
-    proptest!(ProptestConfig { cases: 150, ..algebra_config() }, |(
+    proptest!(algebra_config(), |(
         orders in prop::collection::vec(0u8..1, 0..=7).prop_flat_map(|slots| {
             (0..slots.len()).map(|i| arb_ledger_order((i + 1) as u64)).collect::<Vec<_>>()
         }),
@@ -1444,7 +1444,7 @@ fn wildcard_oracle<T: Eq>(value: &[T], pattern: &[T], star: T, single: impl Fn(&
 fn proptest_wildcards_agree_across_paths_plans_and_streams() {
     use linqr_fs::prelude::{EntryKind, FileEntry, Matching, PathMatches, ExplicitPathMatches};
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    proptest!(ProptestConfig { cases: 150, ..algebra_config() }, |(
+    proptest!(algebra_config(), |(
         path in "[abé/]{1,12}",
         pattern in "[abé/*?]{0,12}",
     )| {

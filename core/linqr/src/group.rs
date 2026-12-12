@@ -20,7 +20,7 @@ use crate::join::QueryInput;
 use crate::ir::{
     eval_expr, eval_group_row, eval_post_group_stages, AggregateAcc, AggregateOp, EvalError,
     ExprId, ExprNode, FieldId, GroupFold, GroupSlot, GroupSpec, LogicalPlan, LogicalStage,
-    OrderState, Plan, PlanArena, Projected, Real, Scalar, ValueKind, WholeRow, WholeRowMode,
+    Mean, OrderState, Plan, PlanArena, Projected, Real, Scalar, ValueKind, WholeRow, WholeRowMode,
 };
 use crate::query::{Collect, IntoSelect, LinqSource, MeasureExpr, Query};
 use std::borrow::Borrow;
@@ -956,52 +956,23 @@ impl SummaryShape for Avg {
     }
 }
 
-/// The running state of a mean.
-pub struct Mean {
-    sum: f64,
-    running: f64,
-    count: u64,
-}
 impl ObserveValue<Mean> for Avg {
     #[inline]
     fn observe_value(&self, acc: &mut Mean, v: Scalar) -> Result<(), EvalError> {
-        let v = match v {
-            Scalar::Null => return Ok(()),
-            Scalar::I64(v) => v as f64,
-            Scalar::U64(v) => v as f64,
-            Scalar::F64(v) => v.0,
-            Scalar::Decimal(d) => d.to_f64_lossy(),
-            other => panic!("expected a number, got {:?}", other.kind()),
-        };
-        acc.count += 1;
-        acc.sum += v;
-        let n = acc.count as f64;
-        acc.running += v / n - acc.running / n;
-        Ok(())
+        acc.push(v)
     }
 }
 impl<T: Queryable, I> GroupShape<T, I> for Avg {
     type Acc = Mean;
     type Out = Option<f64>;
     fn init(&self) -> Mean {
-        Mean {
-            sum: 0.0,
-            running: 0.0,
-            count: 0,
-        }
+        Mean::default()
     }
     fn observe(&self, acc: &mut Mean, arena: &PlanArena, row: &T) -> Result<(), EvalError> {
         self.observe_value(acc, value(arena, self.expr, row)?)
     }
     fn finish(&self, acc: Mean, _key: &[Scalar]) -> Result<Option<f64>, EvalError> {
-        Ok((acc.count > 0).then(|| {
-            let exact = acc.sum / acc.count as f64;
-            if exact.is_finite() {
-                exact
-            } else {
-                acc.running
-            }
-        }))
+        Ok(acc.finish())
     }
 }
 

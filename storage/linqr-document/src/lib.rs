@@ -314,7 +314,7 @@ impl Cx<'_> {
             ExprNode::EqNullable(l, r) => d([("$eq", arr([self.null_or(*l), self.null_or(*r)]))]),
             ExprNode::NeNullable(l, r) => d([("$ne", arr([self.null_or(*l), self.null_or(*r)]))]),
             ExprNode::Coalesce(l, r) => d([("$ifNull", arr([self.agg(*l), self.agg(*r)]))]),
-            ExprNode::Trim(x) => d([("$trim", d([("input", self.agg(*x)), ("chars", lit_str(" "))]))]),
+            ExprNode::Trim(x) => d([("$trim", d([("input", self.agg(*x)), ("chars", lit_str(linqr_storage::TRIM_WHITESPACE))]))]),
             ExprNode::ByteLen(x) => self.unless_null(*x, "$strLenBytes"),
             ExprNode::CharCount(x) => self.unless_null(*x, "$strLenCP"),
             ExprNode::StartsWith(x, p) => {
@@ -593,6 +593,26 @@ impl Cx<'_> {
         Ok(())
     }
 
+    fn compile_groups(&self, groups: &[GroupSegment], out: &mut Vec<DocVal>) -> Result<(), DocShapeRefusal> {
+        for seg in groups {
+            let order = self.compile_block_slice(&seg.blocks, false, out)?;
+            self.compile_group_stage(&seg.group, &order, out)?;
+            if seg.must_evaluate {
+                self.consume_stage(&[], false, out);
+            }
+        }
+        Ok(())
+    }
+
+    // A full-frame count consumes the complete row before any later match or
+    // limit. Restore it through the envelope so a filter cannot cross the frame.
+    fn consume_stage(&self, order: &[SortSpec], empty: bool, out: &mut Vec<DocVal>) {
+        self.counted_rows(lit_str("$$ROOT"), order, out);
+        let comparison = if empty { "$eq" } else { "$gt" };
+        out.push(d([("$match", d([(COUNTED_TOTAL_FIELD, d([(comparison, lit_i64(0))]))]))]));
+        out.push(d([("$replaceWith", lit_str(format!("${COUNTED_ROW_FIELD}")))]));
+    }
+
     fn compile_block_slice(
         &self,
         blocks: &[QueryBlock],
@@ -628,15 +648,12 @@ impl Cx<'_> {
             let later_stage = index + 1 < blocks.len();
             let windowed = block.window != PhysicalWindow::Unbounded;
             let drain_filter = (early_terminal || later_stage || windowed)
-                && block.filter.is_some_and(|id| expression_is_fallible(self.nodes, id));
+                && block.checked_filter(self.nodes);
             let protect_sort = (block.window == PhysicalWindow::Empty || (later_stage && !windowed))
-                && established.iter().any(|key| expression_is_fallible(self.nodes, key.expr));
+                && block.checked_order(self.nodes);
             if drain_filter || protect_sort {
-                self.counted_rows(lit_str("$$ROOT"), &established, out);
                 let empty = block.window == PhysicalWindow::Empty;
-                let comparison = if empty { "$eq" } else { "$gt" };
-                out.push(d([("$match", d([(COUNTED_TOTAL_FIELD, d([(comparison, lit_i64(0))]))]))]));
-                out.push(d([("$replaceWith", lit_str(format!("${COUNTED_ROW_FIELD}")))]));
+                self.consume_stage(&established, empty, out);
                 if empty {
                     continue;
                 }
@@ -703,10 +720,7 @@ fn compile_subquery(
         fold: None,
         bytes_order_op,
     };
-    for seg in &sub.groups {
-        let seg_order = cx.compile_block_slice(&seg.blocks, false, out)?;
-        cx.compile_group_stage(&seg.group, &seg_order, out)?;
-    }
+    cx.compile_groups(&sub.groups, out)?;
     let _ = cx.compile_block_slice(&sub.blocks, true, out)?;
     Ok(())
 }
@@ -872,10 +886,7 @@ impl DocumentCompiler {
             fold: None,
             bytes_order_op: &bytes_order_op,
         };
-        for seg in &tpl.groups {
-            let seg_order = cx.compile_block_slice(&seg.blocks, false, &mut out)?;
-            cx.compile_group_stage(&seg.group, &seg_order, &mut out)?;
-        }
+        cx.compile_groups(&tpl.groups, &mut out)?;
         let established = cx.compile_block_slice(
             &tpl.blocks, matches!(tpl.demand, TerminalDemand::Exists), &mut out,
         )?;

@@ -21,7 +21,7 @@ use linqr_relational::{
 };
 use linqr_storage::*;
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use sqlx::{Column, PgPool, Postgres, QueryBuilder, Row, TypeInfo};
 use std::future::{poll_fn, Future};
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -96,6 +96,16 @@ fn map_sqlx_error(err: sqlx::Error) -> StorageError {
     StorageError::engine(err)
 }
 
+// Native columns and computed expressions (including lengths) can have any
+// signed PostgreSQL integer width. Widen only after decoding the wire type.
+fn pg_integer(row: &PgRow, idx: usize) -> Result<Option<i64>, StorageError> {
+    match row.column(idx).type_info().name() {
+        "INT2" => row.try_get::<Option<i16>, _>(idx).map(|v| v.map(i64::from)),
+        "INT4" => row.try_get::<Option<i32>, _>(idx).map(|v| v.map(i64::from)),
+        _ => row.try_get::<Option<i64>, _>(idx),
+    }.map_err(map_sqlx_error)
+}
+
 fn decode_pg_cell(row: &PgRow, idx: usize, ty: ValueType) -> Result<Scalar, StorageError> {
     match ty.kind {
         ValueKind::Null => Ok(Scalar::Null),
@@ -103,12 +113,9 @@ fn decode_pg_cell(row: &PgRow, idx: usize, ty: ValueType) -> Result<Scalar, Stor
             let v: Option<bool> = row.try_get(idx).map_err(map_sqlx_error)?;
             Ok(v.map_or(Scalar::Null, Scalar::Bool))
         }
-        ValueKind::I64 => {
-            let v: Option<i64> = row.try_get(idx).map_err(map_sqlx_error)?;
-            Ok(v.map_or(Scalar::Null, Scalar::I64))
-        }
+        ValueKind::I64 => Ok(pg_integer(row, idx)?.map_or(Scalar::Null, Scalar::I64)),
         ValueKind::U64 => {
-            let v: Option<i64> = row.try_get(idx).map_err(map_sqlx_error)?;
+            let v = pg_integer(row, idx)?;
             match v {
                 None => Ok(Scalar::Null),
                 Some(n) if n >= 0 => Ok(Scalar::U64(n as u64)),

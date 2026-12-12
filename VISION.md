@@ -61,8 +61,9 @@ that composes plans cannot inject SQL, and cannot widen a row scope it was hande
 ## Principles
 
 1. **Stateless.** A query reads a set and returns values. Nothing is tracked afterwards.
-2. **One meaning.** Null handling, ordering, windows, string length and enum order are defined
-   once and verified on every engine. Where an engine cannot honor the meaning, it refuses.
+2. **One meaning.** Core defines the observable values, ordering and failures of each operation.
+   Lowering preserves those requirements across stages. Each execution mechanism honors them
+   or refuses the shape. [ADR 0032](docs/adr/0032-semantic-authority.md)
 3. **Values in, never text.** Captured values are bound parameters. A compiled artifact holds no
    value, so a cached artifact cannot leak or reuse one.
 4. **Honest costs.** A filter after a window is a different query, not an optimization target.

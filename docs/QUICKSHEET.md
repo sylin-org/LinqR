@@ -44,7 +44,7 @@ Checked projections run for each consumed row, up to one for `exists` and all se
 | `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query into a tuple or `#[derive(Projection)]` struct. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points), g.avg(\|t\| t.points)))?` |
 | `min` | Smallest present value (declaration order for enums), or `None`, across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore`. | `open.min(\|t\| t.points)?` or `db.query(\|t\| t.open).min(\|t\| t.points).await?` |
 | `max` | Largest present value (declaration order for enums), or `None`, across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore`. | `open.max(\|t\| t.points)?` or `db.query(\|t\| t.open).max(\|t\| t.points).await?` |
-| `avg` | Overflow-safe mean of present values as `Option<f64>` across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore`. | `open.avg(\|t\| t.points)?` or `db.query(\|t\| t.open).avg(\|t\| t.points).await?` |
+| `avg` | Mean of present values as `Option<f64>`. Integer inputs accumulate before floating conversion. | `open.avg(\|t\| t.points)?` or `db.query(\|t\| t.open).avg(\|t\| t.points).await?` |
 | `all` | Request all provider rows as a Vec. | `db.query(\|t\| t.open).all().await?` |
 | `one` | Request the first provider row as an `Option`. | `db.query(\|t\| t.open).one().await?` |
 | `await` | Fetch from an async source. Its row, count, existence and sum terminals use `.await?`. | `let rows: Vec<Ticket> = db.query(\|t\| t.open).await?;` |
@@ -169,7 +169,7 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `between` | Test an inclusive range. | `tickets.query(\|t\| t.points.between(2, 8))` |
 | `starts_with` / `contains` | Test a text prefix or exact UTF-8 substring. | `t.title.starts_with("fix") && t.title.contains("auth")` |
 | `matches_pattern` | Match the entire text. `?` matches one Unicode scalar and `*` matches zero or more. With a separator, only a whole `**` spans components. | `t.title.matches_pattern("fix *", None)` |
-| `trim` / `is_empty` | Trim whitespace or test for an empty string. | `t.title.trim().is_empty()` |
+| `trim` / `is_empty` | Trim Rust Unicode whitespace or test for an empty string. | `t.title.trim().is_empty()` |
 | `len` / `chars().count()` | Measure UTF-8 bytes or Unicode scalar values in either frontend. | `t.title.len() > 8 && t.title.chars().count() <= 8` |
 | `is_none` / `is_some` | Test an optional field for absence or presence. | `t.estimate.is_some()` |
 | `is_some_and` | Test a present value in an ordinary closure. | `t.estimate.is_some_and(\|n\| n > 0)` |

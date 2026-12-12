@@ -381,6 +381,22 @@ async fn existing_postgres_types_support_native_rows_and_predicates() -> anyhow:
         .connect(&uri)
         .await?;
     let db = PgDatabase::new(pool);
+    #[derive(Debug, PartialEq, Queryable)]
+    struct NativeNumbers {
+        small: i16,
+        number: i32,
+        optional: Option<i32>,
+        label: String,
+    }
+    sqlx::query("CREATE TEMP TABLE native_numbers AS SELECT -3::smallint AS small, \
+        42::integer AS number, NULL::integer AS optional, 'é☃'::varchar AS label")
+        .execute(db.pool()).await?;
+    let numbers = db.table_named::<NativeNumbers>("native_numbers");
+    assert_eq!(numbers.query(|r| r.number == 42).all().await?, [NativeNumbers {
+        small: -3, number: 42, optional: None, label: "é☃".to_owned(),
+    }]);
+    assert_eq!(numbers.select(|r| (r.label.len(), r.label.chars().count())).all().await?, [(5, 2)]);
+
     sqlx::query("SET TIME ZONE 'America/New_York'")
         .execute(db.pool())
         .await?;

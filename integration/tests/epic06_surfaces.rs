@@ -376,10 +376,10 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         (&overflow_rows[..]).apply(&ordered).sum(|d| d.amount),
         Err(EvalError::ArithmeticOverflow)
     );
-    // Meanwhile `avg` uses Welford's overflow-safe running mean, succeeding on `[i64::MAX, 1, -1]`:
-    let expected_welford = (i64::MAX as f64) / 3.0;
+    // The widened integer mean can represent the intermediate total for [i64::MAX, 1, -1].
+    let expected_mean = (i64::MAX as f64) / 3.0;
     let slice_avg = (&overflow_rows[..]).apply(&ordered).avg(|d| d.amount)?.unwrap();
-    assert!((slice_avg - expected_welford).abs() <= 1e3);
+    assert!((slice_avg - expected_mean).abs() <= 1e3);
     let (ov_feed, _) = counting_feed(&overflow_rows);
     assert_eq!(
         ov_feed.sum(|d| d.amount).await,
@@ -387,14 +387,14 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     );
     let (ov_feed_avg, _) = counting_feed(&overflow_rows);
     let feed_avg = ov_feed_avg.avg(|d| d.amount).await.unwrap().unwrap();
-    assert!((feed_avg - expected_welford).abs() <= 1e3);
+    assert!((feed_avg - expected_mean).abs() <= 1e3);
     let ov_sql = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&overflow_rows)?));
     assert!(matches!(
         ov_sql.apply(&ordered).sum(|d| d.amount).await,
         Err(StorageError::Eval(EvalError::ArithmeticOverflow))
     ));
-    let sql_welford = ov_sql.apply(&ordered).avg(|d| d.amount).await?.unwrap();
-    assert!((sql_welford - expected_welford).abs() <= 1e3);
+    let sql_mean = ov_sql.apply(&ordered).avg(|d| d.amount).await?.unwrap();
+    assert!((sql_mean - expected_mean).abs() <= 1e3);
 
     // 5. Live MongoDB (sync `MongoCollection`, async `AsyncMongoCollection`, and `Scoped*`)
     if let (Some(db), Some(uri)) = (live::database(), live::discover_uri()) {

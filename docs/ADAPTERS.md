@@ -19,6 +19,20 @@ An adapter can refuse exact Decimal division if the engine cannot distinguish ov
 zero divisors and a quotient requiring rounding. Test all three cases and a negative exact
 quotient. Do not round a value to make it fit.
 
+### Acceptance conditions for a capability
+
+| Responsibility | Required evidence |
+| --- | --- |
+| Native representation | Round-trip fields, parameters, nulls and computed projections. Test the wire type returned by the expression itself. A length can be narrower than a count. Include a caller-created table. |
+| Numeric behavior | Exercise both a direct selector and an equivalent computed one. For ordered `[2^54, 1, -2^54]`, `avg(x)` and `avg(x + 0)` both give one third. Accumulate integers before converting to floating point. Test finite real means whose intermediate sum overflows. |
+| Text | Compare `trim`, byte length and scalar count with Rust on tabs, nonbreaking spaces and multibyte strings. Use `TRIM_WHITESPACE` if the native operator accepts an alphabet. |
+| Composition | Move a filter across a checked fold in separate queries. Check a failing distinct key followed by a window. Verify rows, count, existence and bounded cardinality against each query's own expected result. |
+| Native optimization | Run those queries on the deployed engine with actual binding and decoding. Confirm a scalar terminal returns a scalar and earlier failures stay observable when the optimizer can discard output columns. |
+| Integration | Resolve a separate consumer that already declares the driver. Exercise the caller's connection or transaction where supported. Keep tested versions in lockfiles and only constrain the manifest where required. |
+
+An optional capability can be refused. A successful result must satisfy the whole contract.
+Report unsupported shapes before execution when the limitation is known during compilation.
+
 ### Naming a common query
 
 Follow [one intent, one plan](adr/0029-canonical-predicates-and-filesystem-changes.md).
@@ -69,6 +83,13 @@ a threshold decision. Use the same expressions, bindings and error mapping as a 
 An earlier checked sort or filter still consumes its stage input. An index, a pushed filter
 or an early limit must preserve that behavior. Guard checked Boolean operands in source
 order if the engine can reorder native connectives.
+
+Honor `GroupSegment::must_evaluate` before applying any post-group predicate, window
+or terminal, even with an empty `projection_checks` list. A reference to a group slot
+only reads a result. The checked computation belongs to the producing stage. SQL can
+consume every computed column in a full-frame window. A document pipeline can wrap
+the computed row in the same counted envelope used by watched execution. Reuse the
+topology compiler for both regular queries and nested sources.
 
 Run [the Rust comparison cases](../integration/tests/algebra/observable.rs) against the real
 engine. Include a later failing row, a decisive first row, an empty window on each side of a
@@ -186,7 +207,7 @@ Certification requires every baseline tag to verify and every executed case to a
 | Stored values | `NestedValuePath`, `IntegerWidths`, `DecimalColumnAndArith`, `ExactDecimalDivision`, `BytesEquality`, `BytesOrder`, `FloatOrder`, `NonFiniteFloatGuard`, `TimestampOrder`, `SubMillisecondTimestamps`, `DateOrder`, `UuidColumn`. Test writes, bound values and reads at representation boundaries. |
 | Whole-query aggregates | Implement `AggregateSource`, translate `TerminalDemand::Aggregate(Vec<AggregateOp>)`, and override the kit’s `execute_aggregate` to claim `CheckedSum`, `CountAndCheckedSum`, and `WholeQueryExtremesAndAvg`. Check `Sum` selectors and running totals in query order (`[i64::MAX, 1, -1]` must fail on the second addition). Empty and all-null inputs yield `0` for `Sum` and `Null` (`None`) for `Min`, `Max`, and `Avg`. Order enum extremes by declaration rank. |
 | Joins and semi-joins | Implement `JoinSource`, `RelationshipBackend`, and `JoinBackend` (`type Source<Shape: Queryable>` and `type Sum<V: SumTotal>`) over `StorageRelation<Meta>`, `lower_relation_to_physical` and `lower_bound_join`, and override `execute_multi_projected` on `ConformanceTarget` to claim `SemiJoinWithWithout` and `InnerJoinProjectAndGroup`. Lower each input's sealed scope and windows before matching, preserve multiplicity, and refuse cross-database handle combinations. |
-| Server-side `group_by` | Translate `PhysicalTemplate::groups` (`GroupSegment { blocks, group: GroupSpec }`) and `ExprNode::GroupSlot { generation, slot, ty }`, then override `execute_projected` on `ConformanceTarget` to claim `GroupByAggregate`. Preserve null group buckets, composite keys, declaration-order enum extremes, and post-group `HAVING` filters, sorts, and windows. [Public execution contracts](ARCHITECTURE.md) |
+| Server-side `group_by` | Translate `PhysicalTemplate::groups` (`GroupSegment` with its blocks, group and evaluation requirement) and `ExprNode::GroupSlot { generation, slot, ty }`, then override `execute_projected` on `ConformanceTarget` to claim `GroupByAggregate`. Preserve null group buckets, composite keys, declaration-order enum extremes, and post-group `HAVING` filters, sorts, and windows. [Public execution contracts](ARCHITECTURE.md) |
 
 ## Choose the error at the boundary
 
