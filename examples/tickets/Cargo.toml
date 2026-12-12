@@ -1,0 +1,17 @@
+[package]
+name = "tickets"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+# Compile as an independent consumer, with no workspace dev dependencies.
+[workspace]
+
+[features]
+sqlite = ["dep:linqr-sqlite", "dep:tokio"]
+
+[dependencies]
+linqr = { path = "../../core/linqr" }
+linqr-sqlite = { path = "../../adapters/linqr-sqlite", optional = true }
+tokio = { version = "1", features = ["rt", "macros"], optional = true }

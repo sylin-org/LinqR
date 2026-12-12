@@ -97,7 +97,7 @@ fn reused_filter_snapshots_its_binding_and_observes_each_source() {
 /// unfused reference, fused template, live SQLite (flat columns), document tree (nested JSON).
 fn four_engines<T: TckEntity + PartialEq>(data: &[T], plan: &Plan<T>) -> Vec<T> {
     let unfused = eval_unfused_rows(None, plan, data).unwrap();
-    let (tpl, params) = lower_to_physical(None, plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+    let (tpl, params) = lower_to_physical(None, plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
     let fused = eval_fused_rows(&tpl, &params, data).unwrap();
     let sql = SqliteCompiler::compile(&tpl).unwrap();
     let sqlite = SqliteStore::open_in_memory(data).unwrap().exec_artifact_rows(&sql, &params).unwrap();
@@ -110,7 +110,7 @@ fn four_engines<T: TckEntity + PartialEq>(data: &[T], plan: &Plan<T>) -> Vec<T> 
 }
 
 fn sql_of<T: Queryable>(plan: &Plan<T>) -> String {
-    let (tpl, _) = lower_to_physical(None, plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+    let (tpl, _) = lower_to_physical(None, plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
     SqliteCompiler::compile(&tpl).unwrap().sql
 }
 
@@ -439,7 +439,7 @@ fn nested_struct_is_flat_in_sqlite_and_nested_in_documents() {
     assert_eq!(ids(&four_engines(&data, &plan)), vec![4]);
     assert_eq!(ids(&four_engines(&data, &plan_q)), vec![4]);
 
-    let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+    let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
     let sql = SqliteCompiler::compile(&tpl).unwrap().sql;
     assert!(sql.contains("_q0.meta_updated_at >= ?") && sql.contains("_q0.meta_owner IS NULL"), "{sql}");
 
@@ -463,12 +463,12 @@ fn nested_struct_is_flat_in_sqlite_and_nested_in_documents() {
 
 #[test]
 fn document_artifacts_are_value_free_and_cached_by_template() {
-    let template = |min: i64, sev: Severity| {
-        let plan = Incident::plan().query(q!(|i| i.score >= min && i.meta.severity == sev)).order_by(|i| i.id).skip(1);
-        lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns))
+    let template = |min: i64, sev: Severity, offset| {
+        let plan = Incident::plan().query(q!(|i| i.score >= min && i.meta.severity == sev)).order_by(|i| i.id).skip(offset);
+        lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap()
     };
-    let (t1, p1) = template(5, Severity::Low);
-    let (t2, p2) = template(77, Severity::Critical);
+    let (t1, p1) = template(5, Severity::Low, 1);
+    let (t2, p2) = template(77, Severity::Critical, 2);
     assert!(t1 == t2, "templates differ only in parameter values");
     assert_ne!(p1, p2);
 
@@ -488,19 +488,22 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
                 { "meta.severity": { "$eq": { "$param": 1 } } },
             ] } },
             { "$sort": { "id": 1, "_id": 1 } },
-            { "$skip": 1 },
+            { "$skip": { "$param": 2 } },
             { "$project": { "_id": 0 } },
         ])
     );
     assert_eq!(
         s1.sql,
         "SELECT id, title, open, score, meta_updated_at, meta_severity, meta_owner FROM incidents AS _q0 \
-         WHERE ((_q0.score >= ?1)) AND ((_q0.meta_severity COLLATE BINARY = ?2)) ORDER BY _q0.id ASC NULLS FIRST LIMIT -1 OFFSET 1"
+         WHERE ((_q0.score >= ?1)) AND ((_q0.meta_severity COLLATE BINARY = ?2)) ORDER BY _q0.id ASC NULLS FIRST LIMIT -1 OFFSET ?3"
     );
 
     // Different bound values through the one cached artifact give different rows.
     let data = incidents();
     let docs = JsonDocStore::new(&data).unwrap();
     assert_eq!(ids(&docs.exec_rows(&a1, &p1).unwrap()), vec![6]);
-    assert_eq!(ids(&docs.exec_rows(&a1, &p2).unwrap()), vec![5]);
+    assert!(docs.exec_rows(&a1, &p2).unwrap().is_empty());
+    let sql = SqliteStore::open_in_memory(&data).unwrap();
+    assert_eq!(ids(&sql.exec_artifact_rows(&s1, &p1).unwrap()), vec![6]);
+    assert!(sql.exec_artifact_rows(&s1, &p2).unwrap().is_empty());
 }

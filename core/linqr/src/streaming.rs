@@ -42,6 +42,7 @@ impl<T: Queryable> StreamingStages<T> {
     /// Whether an arrival qualifies. The final projection is evaluated only by callers
     /// that return the row's value.
     pub fn accept(&mut self, row: &T) -> Result<bool, EvalError> {
+        self.plan.validate()?;
         if self.done {
             return Ok(false);
         }

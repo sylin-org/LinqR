@@ -105,6 +105,70 @@ async fn call_site_cached_artifact_never_retains_stale_parameter_values() -> any
     Ok(())
 }
 
+#[test]
+fn page_offsets_reuse_sqlite_artifacts_and_bind_current_windows() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Ticket {
+        id: u64,
+        points: i64,
+    }
+
+    let page = |offset, size| {
+        Ticket::plan()
+            .query(|t| t.points >= 8)
+            .order_by(|t| t.id)
+            .skip(offset)
+            .take(size)
+    };
+    let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+    let (template, _) = lower_to_physical(None, &page(1, 20), demand.clone()).unwrap();
+    let (artifact, hit) = compile_cached_sqlite(&template)?;
+    assert!(!hit);
+    let hits = (2..=1_000)
+        .map(|offset| {
+            let (template, _) = lower_to_physical(None, &page(offset, 20), demand.clone()).unwrap();
+            let (cached, hit) = compile_cached_sqlite(&template).unwrap();
+            assert!(Arc::ptr_eq(&artifact, &cached));
+            usize::from(hit)
+        })
+        .sum::<usize>();
+    assert_eq!(hits, 999);
+
+    let tickets: Vec<_> = (1..=15).map(|id| Ticket { id, points: id as i64 }).collect();
+    let store = SqliteStore::open_in_memory(&tickets)?;
+    for (offset, size, expected) in [(2, 2, vec![10, 11]), (3, 1, vec![11])] {
+        let (template, params) = lower_to_physical(None, &page(offset, size), demand.clone()).unwrap();
+        assert!(template == lower_to_physical(None, &page(1, 20), demand.clone()).unwrap().0);
+        let rows = store.exec_artifact_rows(&artifact, &params)?;
+        assert_eq!(rows.into_iter().map(|row| row.id).collect::<Vec<_>>(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_captures_fail_before_sql_is_emitted_or_a_scope_executes() -> anyhow::Result<()> {
+    let tick = std::cell::Cell::new(0);
+    let unstable = |p: &<Product as Queryable>::Proxy| {
+        tick.set(tick.get() + 1);
+        p.price >= tick.get() && p.discount.is_some()
+    };
+    let plan = Product::plan().query(unstable);
+    let rejected = |error| matches!(
+        error,
+        StorageError::Eval(EvalError::Capture(CaptureError::ReplayDrift))
+    );
+    assert!(rejected(compile_sqlite(&plan).unwrap_err()));
+    assert!(rejected(compile_sqlite_where(&plan).unwrap_err()));
+
+    let seed = multi_tenant_seed();
+    let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&seed)?));
+    assert!(rejected(db.apply(&plan).take(0).count().await.unwrap_err()));
+    assert!(rejected(db.apply(&plan).at_least(0).await.unwrap_err()));
+    assert!(rejected(db.scoped(unstable).at_least(0).await.unwrap_err()));
+    assert!(rejected(db.scoped(unstable).count().await.unwrap_err()));
+    Ok(())
+}
+
 #[tokio::test]
 async fn prefix_metacharacters_and_embedded_nul_domain_guard() -> anyhow::Result<()> {
     let seed = multi_tenant_seed();
@@ -177,7 +241,7 @@ impl ConformanceTarget for SqliteTarget {
 #[test]
 fn sqlite_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let report = certify(&SqliteTarget).unwrap_or_else(|why| panic!("{why}"));
-    let expected: Vec<_> = CapabilityTag::ALL.to_vec();
+    let expected: Vec<_> = CapabilityTag::ALL.iter().copied().filter(|c| *c != CapabilityTag::TextPattern).collect();
     assert_eq!(report.verified_capabilities.into_iter().collect::<Vec<_>>(), expected, "{:#?}", report.outcomes);
 }
 
@@ -252,7 +316,7 @@ async fn a_relational_attribute_names_the_table_and_columns() -> Result<(), Stor
     assert_eq!(names, ["Cy", "Bo", "Ada"]);
 
     let plan = Person::plan().query(|p| p.name == "Bo");
-    let (tpl, _) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+    let (tpl, _) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
     let sql = SqliteCompiler::compile(&tpl).expect("supported").sql;
     assert!(sql.contains("FROM people AS") && sql.contains("full_name") && sql.contains("home_city"), "{sql}");
     assert!(!sql.contains("persons") && !sql.contains(" name"), "{sql}");

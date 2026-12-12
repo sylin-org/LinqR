@@ -95,3 +95,36 @@ fn membership_rejects_nonfinite_fields_and_values() {
         Err(EvalError::NonFiniteFloat)
     ));
 }
+
+#[test]
+fn wildcard_predicates_work_on_plain_text_and_component_names() {
+    let mut rows = entries();
+    rows.push(Entry { id: 5, label: "app.queue.read".into(), value: 0 });
+    rows.push(Entry { id: 6, label: "app.read".into(), value: 0 });
+    rows.push(Entry { id: 7, label: "app.Read".into(), value: 0 });
+
+    for (pattern, sep, expected) in [
+        ("?", None, vec![3]),
+        ("e?", None, vec![2]),
+        ("", None, vec![1]),
+        ("app*read", None, vec![5, 6]),
+        ("app*read", Some('.'), vec![]),
+        ("app.*.read", Some('.'), vec![5]),
+        ("app.**.read", Some('.'), vec![5, 6]),
+    ] {
+        let plain = Entry::plan().query(|e| e.label.matches_pattern(pattern, sep));
+        let explicit = Entry::plan().query(q!(|e| e.label.matches_pattern(pattern, sep)));
+        for plan in [&plain, &explicit] {
+            let ids: Vec<u64> = rows.apply(plan).select(|e| e.id).collect_into().unwrap();
+            assert_eq!(ids, expected, "{pattern} with {sep:?}");
+        }
+    }
+}
+
+#[test]
+fn source_terminals_use_the_empty_plan() {
+    let rows = entries();
+    assert_eq!((&rows).count(), rows.apply(&Entry::plan()).count());
+    assert_eq!((&rows).exists(), rows.apply(&Entry::plan()).exists());
+    assert_eq!(Vec::<Entry>::new().exists(), Ok(false));
+}

@@ -14,6 +14,9 @@
 //!
 //! The intermediate representation is re-exported, so an adapter needs this crate and `linqr`.
 
+mod inspect;
+pub use inspect::*;
+
 pub use linqr::group::{AggregateSource, Aggregates, Summarize};
 pub use linqr::ir::*;
 pub use linqr::join::{
@@ -25,9 +28,8 @@ pub use linqr::query::{
     TryMapFuture,
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
-use std::num::NonZeroUsize;
 
 /// An adapter's own account of what went wrong: any error type it defines.
 pub type Reason = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -172,15 +174,77 @@ pub enum PhysicalOrdering {
     By(Vec<SortSpec>), // Guaranteed non-empty when `By`
 }
 
+/// The shape of a fused window. Each parameter points to an unsigned row count in the
+/// execution bindings, including windows on joined inputs and before grouping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicalWindow {
     Unbounded,
-    Empty, // `take(0)` or `take(a).skip(b)` where `b >= a`
-    Take(NonZeroUsize),
+    Empty,
+    Take(ParamId),
     Offset {
-        skip: NonZeroUsize,
-        take: Option<NonZeroUsize>,
+        skip: ParamId,
+        take: Option<ParamId>,
     },
+}
+
+impl PhysicalWindow {
+    /// Resolve the current request's offset and limit.
+    pub fn resolve(self, params: &[Scalar]) -> WindowBounds {
+        match self {
+            Self::Unbounded => WindowBounds { skip: 0, take: None },
+            Self::Empty => WindowBounds { skip: 0, take: Some(0) },
+            Self::Take(take) => WindowBounds {
+                skip: 0,
+                take: Some(window_param(params, take)),
+            },
+            Self::Offset { skip, take } => WindowBounds {
+                skip: window_param(params, skip),
+                take: take.map(|id| window_param(params, id)),
+            },
+        }
+    }
+}
+
+/// Values of a window for one execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowBounds {
+    pub skip: u64,
+    pub take: Option<u64>,
+}
+
+impl WindowBounds {
+    /// Apply the window to a count taken before its offset and limit.
+    pub fn count(self, before_window: u64) -> u64 {
+        let after_skip = before_window.saturating_sub(self.skip);
+        self.take.map_or(after_skip, |take| after_skip.min(take))
+    }
+}
+
+fn window_param(params: &[Scalar], id: ParamId) -> u64 {
+    let Scalar::U64(n) = params[id.0 as usize] else {
+        unreachable!("a window parameter is an unsigned row count");
+    };
+    n
+}
+
+fn next_slot(existing: usize, additional: usize) -> Result<ParamId, EvalError> {
+    // Shared inputs are individually bounded, but their combined parameter indexes
+    // and independent window bindings must also fit the representation.
+    if additional == 0 {
+        return Ok(ParamId(0));
+    }
+    if existing.saturating_add(additional) > usize::from(u16::MAX) + 1 {
+        return Err(EvalError::Capture(CaptureError::ArenaParameters));
+    }
+    Ok(ParamId(existing as u16))
+}
+
+fn push_window_param(params: &mut Vec<Scalar>, n: usize) -> Result<ParamId, EvalError> {
+    // Allocate by position. Equal offsets, limits, and expression values must still
+    // have independent slots so their later values can differ without changing the shape.
+    let id = next_slot(params.len(), 1)?;
+    params.push(Scalar::U64(n as u64));
+    Ok(id)
 }
 
 /// Value-free physical lowering of an inner-join or semi-join input relation.
@@ -376,7 +440,7 @@ impl BlockBuilder {
             && !self.has_window()
     }
 
-    fn build(self) -> QueryBlock {
+    fn build(self, params: &mut Vec<Scalar>) -> Result<QueryBlock, EvalError> {
         let ordering = if self.sorts.is_empty() {
             PhysicalOrdering::Unordered
         } else {
@@ -386,23 +450,19 @@ impl BlockBuilder {
         let window = match (self.skip, self.take) {
             (_, Some(0)) => PhysicalWindow::Empty,
             (0, None) => PhysicalWindow::Unbounded,
-            (0, Some(t)) => PhysicalWindow::Take(NonZeroUsize::new(t).unwrap()),
-            (s, None) => PhysicalWindow::Offset {
-                skip: NonZeroUsize::new(s).unwrap(),
-                take: None,
-            },
-            (s, Some(t)) => PhysicalWindow::Offset {
-                skip: NonZeroUsize::new(s).unwrap(),
-                take: NonZeroUsize::new(t),
+            (0, Some(take)) => PhysicalWindow::Take(push_window_param(params, take)?),
+            (skip, take) => PhysicalWindow::Offset {
+                skip: push_window_param(params, skip)?,
+                take: take.map(|n| push_window_param(params, n)).transpose()?,
             },
         };
 
-        QueryBlock {
+        Ok(QueryBlock {
             filter: self.filter,
             semi_joins: self.semi_joins,
             ordering,
             window,
-        }
+        })
     }
 }
 
@@ -463,7 +523,7 @@ fn fuse_stage_slice(
     stages: Vec<LoweredStage>,
     domain: UniqueDomain<'_>,
     order_sensitive: bool,
-) -> Vec<QueryBlock> {
+) -> Result<Vec<QueryBlock>, EvalError> {
     let mut blocks: Vec<QueryBlock> = Vec::new();
     let mut cur = BlockBuilder::default();
 
@@ -473,7 +533,7 @@ fn fuse_stage_slice(
                 let sort_is_fallible = cur.sorts.iter().any(|s| arena.is_fallible(s.expr));
                 let after_semi_fallible = !cur.semi_joins.is_empty() && arena.is_fallible(f);
                 if cur.has_window() || sort_is_fallible || after_semi_fallible {
-                    blocks.push(cur.build());
+                    blocks.push(cur.build(&mut arena.params)?);
                     cur = BlockBuilder::default();
                 }
                 cur.filter = Some(match cur.filter {
@@ -487,7 +547,7 @@ fn fuse_stage_slice(
                 let sj_fallible =
                     subquery_can_error(&sj.right) && (cur.filter.is_some() || !cur.semi_joins.is_empty());
                 if cur.has_window() || sort_is_fallible || prev_filter_fallible || sj_fallible {
-                    blocks.push(cur.build());
+                    blocks.push(cur.build(&mut arena.params)?);
                     cur = BlockBuilder::default();
                 }
                 cur.semi_joins.push(sj);
@@ -497,7 +557,7 @@ fn fuse_stage_slice(
                     continue;
                 }
                 if cur.has_window() {
-                    blocks.push(cur.build());
+                    blocks.push(cur.build(&mut arena.params)?);
                     cur = BlockBuilder::default();
                 }
                 let mut merged = new_keys;
@@ -533,7 +593,7 @@ fn fuse_stage_slice(
     }
 
     if !cur.is_noop() || blocks.is_empty() {
-        blocks.push(cur.build());
+        blocks.push(cur.build(&mut arena.params)?);
     }
 
     // Make inherited order explicit across inner-to-outer blocks within this segment.
@@ -561,7 +621,7 @@ fn fuse_stage_slice(
         inherited = effective;
     }
 
-    blocks
+    Ok(blocks)
 }
 
 fn group_is_order_sensitive(arena: &PlanArena, spec: &GroupSpec) -> bool {
@@ -587,7 +647,12 @@ fn demand_is_order_sensitive(arena: &PlanArena, demand: &TerminalDemand) -> bool
     }
 }
 
-fn shift_node_params(nodes: &mut [TypedNode], offset: u16) {
+fn shift_local_params(
+    nodes: &mut [TypedNode],
+    groups: &mut [GroupSegment],
+    blocks: &mut [QueryBlock],
+    offset: u16,
+) {
     if offset == 0 {
         return;
     }
@@ -596,10 +661,24 @@ fn shift_node_params(nodes: &mut [TypedNode], offset: u16) {
             ExprNode::Param(p)
             | ExprNode::StartsWith(_, p)
             | ExprNode::Contains(_, p)
+            | ExprNode::Matches(_, p, _)
             | ExprNode::InSet(_, p) => {
                 p.0 += offset;
             }
             _ => {}
+        }
+    }
+    // The nested semi-join subqueries already use the shared parameter indexes.
+    for block in groups.iter_mut().flat_map(|g| &mut g.blocks).chain(blocks) {
+        match &mut block.window {
+            PhysicalWindow::Unbounded | PhysicalWindow::Empty => {}
+            PhysicalWindow::Take(take) => take.0 += offset,
+            PhysicalWindow::Offset { skip, take } => {
+                skip.0 += offset;
+                if let Some(take) = take {
+                    take.0 += offset;
+                }
+            }
         }
     }
 }
@@ -680,7 +759,7 @@ fn partition_and_fuse_stages(
     ordered_stages: Vec<LoweredStage>,
     unique_key: Option<FieldId>,
     final_order_sens: bool,
-) -> (Vec<GroupSegment>, Vec<QueryBlock>) {
+) -> Result<(Vec<GroupSegment>, Vec<QueryBlock>), EvalError> {
     let mut groups: Vec<GroupSegment> = Vec::new();
     let mut pending: Vec<LoweredStage> = Vec::new();
     for stage in ordered_stages {
@@ -700,7 +779,7 @@ fn partition_and_fuse_stages(
                     UniqueDomain::Group(&prev.group),
                     order_sens,
                 ),
-            };
+            }?;
             groups.push(GroupSegment {
                 blocks: seg_blocks,
                 group: spec,
@@ -723,8 +802,11 @@ fn partition_and_fuse_stages(
             UniqueDomain::Group(&prev.group),
             final_order_sens,
         ),
-    };
-    (groups, blocks)
+    }?;
+    if let Some(error) = arena.capture_error() {
+        return Err(EvalError::Capture(error));
+    }
+    Ok((groups, blocks))
 }
 
 /// Lowers `(optional mandatory row scope + ordered user Plan + Demand)` into `(PhysicalTemplate, Vec<Scalar>)`.
@@ -732,7 +814,11 @@ pub fn lower_to_physical<T: Queryable>(
     mandatory_scope: Option<&Plan<T>>,
     user_plan: &LogicalPlan<T>,
     demand: TerminalDemand,
-) -> (PhysicalTemplate, Vec<Scalar>) {
+) -> Result<(PhysicalTemplate, Vec<Scalar>), EvalError> {
+    if let Some(scope) = mandatory_scope {
+        scope.validate()?;
+    }
+    user_plan.validate()?;
     let mut arena = PlanArena::for_schema(T::schema());
     let mut ordered_stages: Vec<LoweredStage> = Vec::new();
     let unique_key = T::KEY;
@@ -766,8 +852,7 @@ pub fn lower_to_physical<T: Queryable>(
     // 3. Partition at `Group` barriers and fuse each segment into `Vec<QueryBlock>`.
     let final_order_sens = demand_is_order_sensitive(&arena, &mapped_demand);
     let (groups, blocks) =
-        partition_and_fuse_stages(&mut arena, ordered_stages, unique_key, final_order_sens);
-
+        partition_and_fuse_stages(&mut arena, ordered_stages, unique_key, final_order_sens)?;
     let param_kinds = arena.params.iter().map(|s| s.kind()).collect();
     let params = arena.params;
     let template = PhysicalTemplate {
@@ -779,25 +864,50 @@ pub fn lower_to_physical<T: Queryable>(
         blocks,
         demand: mapped_demand,
     };
-    (template, params)
+    Ok((template, params))
 }
 
 /// Caps the final physical window without widening an existing take or reviving an empty window.
 /// Apply to a lowered count when a bounded cardinality decision permits early termination.
-pub fn bound_template_window(template: &mut PhysicalTemplate, bound: usize) {
+pub fn bound_template_window(
+    template: &mut PhysicalTemplate,
+    params: &mut Vec<Scalar>,
+    bound: usize,
+) -> Result<(), EvalError> {
     let last = template
         .blocks
         .last_mut()
         .expect("lowering produces at least one block");
-    last.window = match (last.window, NonZeroUsize::new(bound)) {
-        (_, None) | (PhysicalWindow::Empty, _) => PhysicalWindow::Empty,
-        (PhysicalWindow::Unbounded, Some(bound)) => PhysicalWindow::Take(bound),
-        (PhysicalWindow::Take(take), Some(bound)) => PhysicalWindow::Take(take.min(bound)),
-        (PhysicalWindow::Offset { skip, take }, Some(bound)) => PhysicalWindow::Offset {
-            skip,
-            take: Some(take.map_or(bound, |take| take.min(bound))),
-        },
+    if bound == 0 {
+        // Lowering adds the final window's independent bindings last.
+        let first_window_param = match last.window {
+            PhysicalWindow::Take(take) => Some(take),
+            PhysicalWindow::Offset { skip, .. } => Some(skip),
+            PhysicalWindow::Unbounded | PhysicalWindow::Empty => None,
+        };
+        if let Some(id) = first_window_param {
+            let index = id.0 as usize;
+            params.truncate(index);
+            template.param_kinds.truncate(index);
+        }
+        last.window = PhysicalWindow::Empty;
+        return Ok(());
+    }
+    let mut bind_bound = || {
+        let slot = push_window_param(params, bound)?;
+        template.param_kinds.push(ScalarKind::U64);
+        Ok::<_, EvalError>(slot)
     };
+    match &mut last.window {
+        PhysicalWindow::Empty => {}
+        PhysicalWindow::Unbounded => last.window = PhysicalWindow::Take(bind_bound()?),
+        PhysicalWindow::Take(take) | PhysicalWindow::Offset { take: Some(take), .. } => {
+            let limited = window_param(params, *take).min(bound as u64);
+            params[take.0 as usize] = Scalar::U64(limited);
+        }
+        PhysicalWindow::Offset { take, .. } => *take = Some(bind_bound()?),
+    }
+    Ok(())
 }
 
 /// Counts up to `bound` rows after the scope and every user stage.
@@ -805,10 +915,10 @@ pub fn lower_bounded_count<T: Queryable>(
     scope: Option<&Plan<T>>,
     plan: &LogicalPlan<T>,
     bound: usize,
-) -> (PhysicalTemplate, Vec<Scalar>) {
-    let (mut template, params) = lower_to_physical(scope, plan, TerminalDemand::Count);
-    bound_template_window(&mut template, bound);
-    (template, params)
+) -> Result<(PhysicalTemplate, Vec<Scalar>), EvalError> {
+    let (mut template, mut params) = lower_to_physical(scope, plan, TerminalDemand::Count)?;
+    bound_template_window(&mut template, &mut params, bound)?;
+    Ok((template, params))
 }
 
 // ============================================================================
@@ -838,12 +948,14 @@ pub struct StorageRelation<Meta> {
     leaves: usize,
     meta: Meta,
     mandatory_scope: Vec<(PlanArena, ExprId)>,
+    capture_error: Option<CaptureError>,
     ops: Vec<RelationOp<Meta>>,
 }
 
 impl<Meta> StorageRelation<Meta> {
     /// Starts a relation over `T` with sealed mandatory security scope predicates (if any).
     pub fn from_table<T: Queryable>(meta: Meta, mandatory_scope: Option<&Plan<T>>) -> Self {
+        let capture_error = mandatory_scope.and_then(|scope| scope.capture_error());
         let mut scope_preds = Vec::new();
         if let Some(scope_plan) = mandatory_scope {
             for st in scope_plan.stages() {
@@ -858,6 +970,7 @@ impl<Meta> StorageRelation<Meta> {
             leaves: T::LEAVES,
             meta,
             mandatory_scope: scope_preds,
+            capture_error,
             ops: Vec::new(),
         }
     }
@@ -872,6 +985,10 @@ impl<Meta> StorageRelation<Meta> {
 
     pub fn push_plan<T: Queryable>(&mut self, plan: &LogicalPlan<T>) {
         debug_assert_eq!(self.schema, T::schema());
+        self.capture_error = self.capture_error.or_else(|| plan.capture_error());
+        if self.capture_error.is_some() {
+            return;
+        }
         for st in plan.stages() {
             self.ops.push(RelationOp::Logical {
                 arena: plan.arena().clone(),
@@ -911,12 +1028,22 @@ impl<Meta> StorageRelation<Meta> {
     }
 }
 
+fn checked_join_keys(on: &JoinExpression, left_width: usize) -> Result<(FieldId, FieldId), EvalError> {
+    if let Some(error) = on.arena.capture_error() {
+        return Err(EvalError::Capture(error));
+    }
+    on.equality_keys(left_width)
+}
+
 fn lower_subquery_relation<Meta: Clone>(
     rel: &StorageRelation<Meta>,
     shared_params: &mut Vec<Scalar>,
     relations: &mut Vec<Meta>,
     order_sensitive: bool,
 ) -> Result<PhysicalSubquery, EvalError> {
+    if let Some(error) = rel.capture_error {
+        return Err(EvalError::Capture(error));
+    }
     let mut arena = PlanArena::for_schema(rel.schema);
     let mut ordered_stages: Vec<LoweredStage> = Vec::new();
 
@@ -943,8 +1070,8 @@ fn lower_subquery_relation<Meta: Clone>(
                 on,
                 left_width,
             } => {
-                let on_expr = on.as_ref().map_err( Clone::clone )?;
-                let (left_key, right_key) = on_expr.equality_keys(*left_width)?;
+                let on_expr = on.as_ref().map_err(Clone::clone)?;
+                let (left_key, right_key) = checked_join_keys(on_expr, *left_width)?;
                 let slot = RelationSlot(relations.len() as u16);
                 relations.push(right.meta.clone());
                 let right_sub = lower_subquery_relation(right, shared_params, relations, false)?;
@@ -959,11 +1086,10 @@ fn lower_subquery_relation<Meta: Clone>(
         }
     }
 
-    let (groups, blocks) =
-        partition_and_fuse_stages(&mut arena, ordered_stages, rel.unique_key, order_sensitive);
-
-    let offset = shared_params.len() as u16;
-    shift_node_params(&mut arena.nodes, offset);
+    let (mut groups, mut blocks) =
+        partition_and_fuse_stages(&mut arena, ordered_stages, rel.unique_key, order_sensitive)?;
+    let offset = next_slot(shared_params.len(), arena.params.len())?.0;
+    shift_local_params(&mut arena.nodes, &mut groups, &mut blocks, offset);
     shared_params.extend(arena.params);
 
     Ok(PhysicalSubquery {
@@ -983,6 +1109,10 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
     demand: TerminalDemand,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
     debug_assert_eq!(relation.schema, T::schema());
+    if let Some(error) = relation.capture_error {
+        return Err(EvalError::Capture(error));
+    }
+    trailing_plan.validate()?;
     let mut shared_params: Vec<Scalar> = Vec::new();
     let mut relations: Vec<Meta> = vec![relation.meta.clone()];
 
@@ -1011,7 +1141,7 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
                 left_width,
             } => {
                 let on_expr = on.as_ref().map_err(Clone::clone)?;
-                let (left_key, right_key) = on_expr.equality_keys(*left_width)?;
+                let (left_key, right_key) = checked_join_keys(on_expr, *left_width)?;
                 let slot = RelationSlot(relations.len() as u16);
                 relations.push(right.meta.clone());
                 let right_sub = lower_subquery_relation(right, &mut shared_params, &mut relations, false)?;
@@ -1040,11 +1170,10 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
     }
 
     let final_order_sens = demand_is_order_sensitive(&arena, &mapped_demand);
-    let (groups, blocks) =
-        partition_and_fuse_stages(&mut arena, ordered_stages, T::KEY, final_order_sens);
-
-    let offset = shared_params.len() as u16;
-    shift_node_params(&mut arena.nodes, offset);
+    let (mut groups, mut blocks) =
+        partition_and_fuse_stages(&mut arena, ordered_stages, T::KEY, final_order_sens)?;
+    let offset = next_slot(shared_params.len(), arena.params.len())?.0;
+    shift_local_params(&mut arena.nodes, &mut groups, &mut blocks, offset);
     shared_params.extend(arena.params);
     let param_kinds = shared_params.iter().map(Scalar::kind).collect();
 
@@ -1069,9 +1198,9 @@ pub fn lower_relation_bounded_count<T: Queryable, Meta: Clone>(
     trailing_plan: &LogicalPlan<T>,
     bound: usize,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
-    let (mut tpl, params, relations) =
+    let (mut tpl, mut params, relations) =
         lower_relation_to_physical(relation, trailing_plan, TerminalDemand::Count)?;
-    bound_template_window(&mut tpl, bound);
+    bound_template_window(&mut tpl, &mut params, bound)?;
     Ok((tpl, params, relations))
 }
 
@@ -1102,7 +1231,7 @@ fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
                 lower_join_tree(left, relation, check, root_arena, shared_params, relations)?;
             check(first, right)?;
             let right = relation(right);
-            let (left_key, right_key) = on.equality_keys(*left_width)?;
+            let (left_key, right_key) = checked_join_keys(on, *left_width)?;
             let slot = RelationSlot(relations.len() as u16);
             relations.push(right.meta.clone());
             let right_sub = lower_subquery_relation(right, shared_params, relations, true)?;
@@ -1117,6 +1246,9 @@ fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
             Ok((first, base, steps))
         }
         JoinTree::Filter(inner, expr) => {
+            if let Some(error) = expr.arena.capture_error() {
+                return Err(EvalError::Capture(error).into());
+            }
             let (first, base, mut steps) =
                 lower_join_tree(inner, relation, check, root_arena, shared_params, relations)?;
             let fid = root_arena.import_expr(&expr.arena, expr.root);
@@ -1172,6 +1304,7 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
 ) -> Result<(&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<Meta>), E> {
     let mut shared_params: Vec<Scalar> = Vec::new();
     let mut relations: Vec<Meta> = Vec::new();
+    post_plan.validate()?;
     let mut root_arena = PlanArena::for_schema(Shape::schema());
 
     let (first, base, steps) = lower_join_tree(
@@ -1203,11 +1336,10 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
     }
 
     let final_order_sens = demand_is_order_sensitive(&root_arena, &mapped_demand);
-    let (groups, blocks) =
-        partition_and_fuse_stages(&mut root_arena, ordered_stages, Shape::KEY, final_order_sens);
-
-    let offset = shared_params.len() as u16;
-    shift_node_params(&mut root_arena.nodes, offset);
+    let (mut groups, mut blocks) =
+        partition_and_fuse_stages(&mut root_arena, ordered_stages, Shape::KEY, final_order_sens)?;
+    let offset = next_slot(shared_params.len(), root_arena.params.len())?.0;
+    shift_local_params(&mut root_arena.nodes, &mut groups, &mut blocks, offset);
     shared_params.extend(root_arena.params);
     let param_kinds = shared_params.iter().map(Scalar::kind).collect();
 
@@ -1233,9 +1365,9 @@ pub fn lower_join_bounded_count<Shape: Queryable, Meta: Clone>(
     post_plan: &LogicalPlan<Shape>,
     bound: usize,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
-    let (mut tpl, params, relations) =
+    let (mut tpl, mut params, relations) =
         lower_join_to_physical(tree, post_plan, TerminalDemand::Count)?;
-    bound_template_window(&mut tpl, bound);
+    bound_template_window(&mut tpl, &mut params, bound)?;
     Ok((tpl, params, relations))
 }
 
@@ -1248,16 +1380,15 @@ pub fn relation_rows<T: Queryable>(dataset: &[T]) -> Vec<Vec<Scalar>> {
     dataset.iter().map(Queryable::leaf_scalars).collect()
 }
 
-fn apply_window<R>(rows: Vec<R>, window: PhysicalWindow) -> Vec<R> {
-    match window {
-        PhysicalWindow::Unbounded => rows,
-        PhysicalWindow::Empty => Vec::new(),
-        PhysicalWindow::Take(n) => rows.into_iter().take(n.get()).collect(),
-        PhysicalWindow::Offset { skip, take: None } => rows.into_iter().skip(skip.get()).collect(),
-        PhysicalWindow::Offset {
-            skip,
-            take: Some(t),
-        } => rows.into_iter().skip(skip.get()).take(t.get()).collect(),
+fn apply_window<R>(rows: Vec<R>, window: PhysicalWindow, params: &[Scalar]) -> Vec<R> {
+    if window == PhysicalWindow::Unbounded {
+        return rows;
+    }
+    let WindowBounds { skip, take } = window.resolve(params);
+    let rows = rows.into_iter().skip(skip as usize);
+    match take {
+        Some(take) => rows.take(take as usize).collect(),
+        None => rows.collect(),
     }
 }
 
@@ -1302,7 +1433,7 @@ fn eval_field_blocks_multi(
         if let PhysicalOrdering::By(keys) = &block.ordering {
             sort_field_rows_by_keys(&mut rows, nodes, params, keys)?;
         }
-        rows = apply_window(rows, block.window);
+        rows = apply_window(rows, block.window, params);
     }
     Ok(rows)
 }
@@ -1331,7 +1462,7 @@ fn eval_group_blocks(
         if let PhysicalOrdering::By(keys) = &block.ordering {
             sort_scalar_rows_by_keys(&mut rows, nodes, params, generation, keys)?;
         }
-        rows = apply_window(rows, block.window);
+        rows = apply_window(rows, block.window, params);
     }
     Ok(rows)
 }
@@ -1589,7 +1720,7 @@ fn eval_entity_blocks<T: Queryable>(
         if let PhysicalOrdering::By(keys) = &block.ordering {
             sort_rows_by_keys(&mut rows, nodes, params, keys)?;
         }
-        rows = apply_window(rows, block.window);
+        rows = apply_window(rows, block.window, params);
     }
     Ok(rows)
 }
@@ -1649,38 +1780,8 @@ pub trait PlanCompiler {
     fn compile(template: &PhysicalTemplate) -> Result<Self::Artifact, Self::Refusal>;
 }
 
-/// Compiled artifacts keyed on the template itself. The template is `Eq + Hash` and holds the
-/// schema, expression nodes, parameter kinds, blocks and demand, and no parameter value, so a hit
-/// is correct by construction and a cached artifact cannot retain a binding.
-pub struct ArtifactCache<A>(
-    std::sync::OnceLock<std::sync::Mutex<HashMap<PhysicalTemplate, std::sync::Arc<A>>>>,
-);
-
-impl<A> ArtifactCache<A> {
-    pub const fn new() -> Self {
-        Self(std::sync::OnceLock::new())
-    }
-
-    /// Returns the artifact and whether it was a cache hit.
-    pub fn get_or_compile<C: PlanCompiler<Artifact = A>>(
-        &self,
-        tpl: &PhysicalTemplate,
-    ) -> Result<(std::sync::Arc<A>, bool), C::Refusal> {
-        let cache = self.0.get_or_init(Default::default);
-        if let Some(hit) = cache.lock().unwrap().get(tpl) {
-            return Ok((hit.clone(), true));
-        }
-        let compiled = std::sync::Arc::new(C::compile(tpl)?);
-        cache.lock().unwrap().insert(tpl.clone(), compiled.clone());
-        Ok((compiled, false))
-    }
-}
-
-impl<A> Default for ArtifactCache<A> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+mod cache;
+pub use cache::{ArtifactCache, ArtifactCacheStats};
 
 #[cfg(test)]
 mod tests {
@@ -1696,7 +1797,7 @@ mod tests {
             .order_by(|p| (p.price, p.name));
 
         for demand in [TerminalDemand::Count, TerminalDemand::Exists] {
-            let (tpl, _) = lower_to_physical::<Product>(None, &sorted, demand);
+            let (tpl, _) = lower_to_physical::<Product>(None, &sorted, demand).unwrap();
             assert_eq!(tpl.blocks.len(), 1);
             assert_eq!(tpl.blocks[0].ordering, PhysicalOrdering::Unordered);
         }
@@ -1706,7 +1807,7 @@ mod tests {
             None,
             &sorted,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
+        ).unwrap();
         assert!(matches!(rows_tpl.blocks[0].ordering, PhysicalOrdering::By(_)));
 
         // Windowed sort before count is preserved because `Take(2)` depends on the sort order
@@ -1715,7 +1816,7 @@ mod tests {
             .order_by(|p| p.price)
             .take(2)
             .query(|p| p.available);
-        let (win_tpl, _) = lower_to_physical::<Product>(None, &windowed, TerminalDemand::Count);
+        let (win_tpl, _) = lower_to_physical::<Product>(None, &windowed, TerminalDemand::Count).unwrap();
         assert_eq!(win_tpl.blocks.len(), 2);
         assert!(matches!(win_tpl.blocks[0].ordering, PhysicalOrdering::By(_)));
         assert_eq!(win_tpl.blocks[1].ordering, PhysicalOrdering::Unordered);
@@ -1725,7 +1826,7 @@ mod tests {
             .order_by(q!(|p| 10 / p.price))
             .query(q!(|p| p.price != 0));
         let (err_tpl, _) =
-            lower_to_physical::<Product>(None, &fallible_sort, TerminalDemand::Count);
+            lower_to_physical::<Product>(None, &fallible_sort, TerminalDemand::Count).unwrap();
         assert!(err_tpl
             .blocks
             .iter()
@@ -1788,7 +1889,7 @@ mod tests {
             Some(&scope),
             &grouped,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
+        ).unwrap();
         assert_eq!(tpl.groups.len(), 1);
         assert_eq!(tpl.blocks.len(), 1);
         // Post-group `r.0` covers the unique group key, so trailing tie-breaker `r.2` is normalized away!
@@ -1910,6 +2011,38 @@ mod tests {
                 left_width: *left_width,
             },
         }
+    }
+
+    #[test]
+    fn joined_input_windows_and_final_window_have_independent_bindings() {
+        let lower = |skip, right_take, final_take| {
+            let orders = TestTable::<LedgerOrder> { name: "orders", scope: None };
+            let lines = TestTable::<LedgerLine> { name: "lines", scope: None };
+            let selection = orders
+                .query(|o| o.tenant_id >= 2u64)
+                .order_by(|o| o.id)
+                .skip(skip)
+                .join(lines.order_by(|l| l.id).take(right_take).on(|o, l| o.id == l.order_id))
+                .select(|o, l| (o.id, l.id))
+                .all()
+                .take(final_take);
+            let (src, plan) = selection.into_parts();
+            lower_join_to_physical(&map_tree(src.tree()), &plan, TerminalDemand::Count).unwrap()
+        };
+        let (template, first_params, _) = lower(2, 2, 2);
+        let (rebound, second_params, _) = lower(3, 4, 5);
+        assert_eq!(template, rebound);
+
+        let join = template.join.as_ref().unwrap();
+        let base = join.base.blocks[0].window;
+        let right = join.steps[0].right.blocks[0].window;
+        let last = template.blocks[0].window;
+        assert_eq!(base.resolve(&first_params).skip, 2);
+        assert_eq!(right.resolve(&first_params).take, Some(2));
+        assert_eq!(last.resolve(&first_params).take, Some(2));
+        assert_eq!(base.resolve(&second_params).skip, 3);
+        assert_eq!(right.resolve(&second_params).take, Some(4));
+        assert_eq!(last.resolve(&second_params).take, Some(5));
     }
 
     #[test]
@@ -2063,4 +2196,15 @@ mod tests {
         assert_eq!(semi_rows.len(), 1);
         assert_eq!(semi_rows[0][0], Scalar::U64(2));
     }
+}
+
+#[test]
+fn exhausted_physical_slots_refuse_without_rebinding_an_earlier_value() {
+    let mut values = vec![Scalar::U64(17); usize::from(u16::MAX)];
+    assert_eq!(push_window_param(&mut values, 12), Ok(ParamId(u16::MAX)));
+    assert_eq!(push_window_param(&mut values, 34), Err(EvalError::Capture(CaptureError::ArenaParameters)));
+    assert_eq!(values.len(), 65536);
+    assert_eq!(values[0], Scalar::U64(17));
+    assert_eq!(values.last(), Some(&Scalar::U64(12)));
+    assert!(next_slot(65534, 3).is_err());
 }

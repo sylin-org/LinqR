@@ -30,14 +30,15 @@ depends directly on core for plan evaluation and watcher dispatch.
 | `rules/linqr-rules` | rules | single-pass `#[rules]` (in `linqr-rules-macros`), shared-arena `Policy<T>` (`merge`), `PolicyExt`, `Validate<T>`, `triage`, `audit_slice` / `audit_async`, `explain` / `explain_with`, `compliant_filter` / `violating_filter` |
 | `guard/linqr-guard` | guard | `#[guard(..)]` (in `linqr-guard-macros`), `Guard<Ctx, T>` (including `Guard::for_entity` and multi-relation `Guard::join`), `GuardDemand`, `Guarded<S, Ctx, T>` (including in-flow `AggregateSource`), `GuardContributor<Ctx>`, plan access checks, value veiling `ScalarPresenter` |
 | `storage/linqr-storage` | storage | `lower_to_physical`, `lower_relation_to_physical`, `lower_join_to_physical`, `StorageRelation<Meta>`, `PhysicalTemplate` (`GroupSegment`, `PhysicalSemiJoin`, `PhysicalJoinSpec`), `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` / `eval_fused_multi_projected` / `eval_fused_multi_aggregate` |
-| `storage/linqr-conformance` | storage | 35 capability cases, comparison by order state, 11 mutant adapters, `certify`, schema-driven row generation |
+| `storage/linqr-conformance` | storage | 36 capability cases, comparison by order state, 12 mutant adapters, `certify`, schema-driven row generation |
 | `storage/linqr-relational` | storage (relational ring) | `table_name`, `column_name`, `#[relational(..)]`, dialect-aware `SqlChunk` compilation (`SqliteHeadless`, `SqliteChecked`, `Postgres`) including `INNER JOIN`, `EXISTS` / `NOT EXISTS`, `SELECT DISTINCT`, `GROUP BY`, `Decimal`, and `BindRecipe` parameter binding |
 | `storage/linqr-document` | storage (document ring) | engine-agnostic `DocumentCompiler`, `CountedDocumentCompiler`, value-free `DocPipeline` / `DocVal` with parameter and relation slots, `$lookup` joins & semi-joins, `$group`, distinct `$group`, checked `Decimal` / `i64` / `u64` / `f64` folds, and shared `ArtifactCache<DocPipeline>` |
 | `adapters/linqr-sqlite` | adapter | `SqliteCompiler` (checked `i64` and `Decimal` UDFs, `GROUP BY`, joins, semi-joins, `distinct`), headless SQL / `WHERE` compilation, `SqliteDatabase`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
-| `adapters/linqr-sqlx` | adapter & bridge | live `PgDatabase` / `AsyncPgTable` / `ScopedPgTable` over `sqlx::PgPool` (34/35 TCK certified) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
-| `adapters/linqr-mongodb` | adapter | `MongoCompiler` and `MongoArtifact` (built on `linqr-document`, binding BSON including `Decimal128`), 100% sync `MongoDatabase` / `MongoCollection` and native async `AsyncMongoDatabase` / `AsyncMongoCollection`, `$expr` validators (32/35 TCK certified) |
+| `adapters/linqr-sqlx` | adapter & bridge | live `PgDatabase` / `AsyncPgTable` / `ScopedPgTable` over `sqlx::PgPool` (34/36 TCK certified) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
+| `adapters/linqr-mongodb` | adapter | `MongoCompiler` and `MongoArtifact` (built on `linqr-document`, binding BSON including `Decimal128`), 100% sync `MongoDatabase` / `MongoCollection` and native async `AsyncMongoDatabase` / `AsyncMongoCollection`, `$expr` validators (32/36 TCK certified) |
 | `adapters/linqr-stream` | stream source | `Feed<S>` drives a caller-supplied asynchronous stream in arrival order across container, count/exists/cardinality, single-pass $O(1)$ `AggregateSource` (including `Decimal`), watched, and micro-batch `paging` terminals |
-| `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler` (built on `linqr-document`), independent JSON pipeline interpreter, `JsonDocDatabase`, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb` (35/35 TCK certified) |
+| `adapters/linqr-fs` | filesystem source | `Entries` traverses a literal root. `.changes()` turns a filter plan into a `Feed` of typed membership changes. |
+| `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler` (built on `linqr-document`), independent JSON pipeline interpreter, `JsonDocDatabase`, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb` (35/36 TCK certified) |
 | `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` adapter mapping structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde` field paths (Rust 1.87+) |
 | `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and inbound `Filter<T>` lifting across booleans, signed/unsigned ints, strings (including `.contains(..)`), unit enums, `InSet`, and `has`-guarded `Option<T>` (Rust 1.89+) |
 | `integration` | all | cross-adapter tests, property tests, benchmarks, the README doctest |
@@ -184,10 +185,16 @@ nodes find duplicate nodes by scanning their existing vector. Larger diagrams bu
 index over the same node IDs. A diagram with at most one decision level already has a
 canonical variable order. Each new query captures its own parameter values.
 
-Safeguards: a captured value that differs between two runs of the same path panics
-(`Nondeterministic inline closure drift detected`); decisions are capped per probe (64) and in
-total (2,048); the arena is capped at 1,024 nodes. The replay check detects impurity it happens
-to observe. It is not a proof that a closure is pure.
+A probe can make 64 decisions. The total budget is 2,048 decisions, and the arena
+allows 1,024 nodes and 1,024 parameters. Replay drift and exhausted budgets become
+`CaptureError`. The arena carries the first refusal through composition. Execution
+checks the result before reading rows, including empty sources. `try_query` and
+`try_filter` let callers check at construction. User panics propagate normally.
+A closure must terminate and be pure. Replay can only detect changes it observes.
+
+A dynamic `contains_at_least` expression converts each match into a zero or a one,
+adds the terms in a balanced tree and compares once against the threshold. This
+keeps the expression size linear in the number of terms without adding an evaluator operation.
 
 ### `q!`: rewriting
 
@@ -483,8 +490,18 @@ each value in a result row.
 trait PlanCompiler { type Artifact; type Refusal; fn compile(&PhysicalTemplate) -> Result<Artifact, Refusal>; }
 ```
 
-`ArtifactCache<A>` stores artifacts keyed on the template. Because the template is value-free, a
-hit is correct for any parameter values.
+`ArtifactCache<A>` retains up to 256 shapes per cache by default. Hits update
+recency. A full cache evicts the least recently used artifact on successful insertion.
+A caller holding an `Arc` can finish using an evicted artifact. Positive limits and
+offsets use parameter slots. Empty and unbounded windows retain their own shapes.
+`stats()` reports entries, capacity, hits, misses, evictions and compilation failures.
+
+`ExplainSource` accepts the same logical inputs as a row terminal. A provider
+returns its own evidence. Database adapters lower the scoped plan and bind the
+same artifact as row execution, then ask the engine to plan the request.
+`ExecutionPlan` keeps the redacted logical description, artifact hit flag and native
+operations. Native commands, operands and rejected candidates stay in the adapter.
+`on_finish` uses the ordinary watcher. Only observers requesting timing read the clock.
 
 **`StorageError`** is the error type of every adapter: `Unsupported(Reason)`, `Value(Reason)`,
 `Eval(EvalError)`, `Engine(Reason)`, where `Reason` is a boxed `std::error::Error`. The storage
@@ -554,6 +571,28 @@ Every node is a `TypedNode { ty: ValueType, op: ExprNode }`. A driver reads
 an enum, its variant table in declaration order (`EnumMeta`, with `rank(name)`). All three
 compilers rank enum sort keys and ordered enum comparisons from it; none inspects a subtree.
 
+### Filesystem queries and live changes
+
+[One intent, one plan](adr/0029-canonical-predicates-and-filesystem-changes.md) keeps
+adapter vocabulary at capture time. `matching(p)` calls `query(|f| f.matches(p))`, which
+selects `f.path.matches(p)`. The adapter supplies the component separator. The only core
+operation involved is a parameterized text predicate, valid on any string field. The root,
+entry kind and OS resources belong to the source. The plan can run against a Vec of entries.
+
+`linqr-stream::RowStream` gives `Feed` a fallible open and row poll. Ordinary `Stream`
+inputs use a blanket implementation. A filesystem input starts a worker on demand and sends
+rows over a bounded channel. Scans use the feed terminals directly. Finite sorts and groups
+buffer the tree and use the existing reference evaluators. Only a known selected count
+enables output percentages. Dropping the receiver unblocks a producer and wakes an idle worker.
+
+Subscriptions share a `notify` watcher by canonical root. Each subscriber registers
+before the baseline walk and owns a bounded invalidation queue, selection and retained
+matches. `StreamingStages` evaluates each candidate. A change refreshes the affected
+path or subtree. Deletions use the retained metadata. Overflow and a 30-second
+recovery interval trigger a full reconciliation. The adapter coalesces notifications
+in short bursts and sends `Change` rows through `Feed`. Dropping the last subscriber
+releases the OS watcher.
+
 ## 7. Conformance
 
 `linqr-conformance` gives a `ConformanceTarget` seed rows, a template and bound parameters.
@@ -561,7 +600,7 @@ The target implements rows, count and existence, and overrides `execute_aggregat
 `execute_projected`, and `execute_multi_projected` to certify `CheckedSum`, `CountAndCheckedSum`,
 `WholeQueryExtremesAndAvg`, `GroupByAggregate`, `DistinctStage`, `DecimalColumnAndArith`,
 `ExactDecimalDivision`, `SemiJoinWithWithout`, and `InnerJoinProjectAndGroup`. The kit checks results, expected errors, and
-11 sabotage mutants across all 35 capabilities.
+12 sabotage mutants across all 36 capabilities.
 
 - Outcomes are `Verified`, `Unsupported` or `Failed`. A driver may refuse an optional capability;
   it may not refuse a mandatory one.

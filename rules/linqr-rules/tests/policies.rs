@@ -21,6 +21,25 @@ impl Order {
 struct Batch(Vec<Order>);
 
 #[test]
+fn a_refused_capture_never_becomes_a_policy_rule() -> Result<(), RuleError> {
+    let too_many = |order: &OrderProxy| {
+        (0..=linqr::ir::MAX_DECISIONS_PER_PROBE).filter(|_| order.units >= 1).count() > 2
+    };
+    let expected = RuleError::Capture(CaptureError::DecisionsPerProbe);
+    assert!(matches!(Order::policy().must("long", "", too_many), Err(error) if error == expected));
+    assert!(matches!(Order::policy().must_plan("long", "", Order::filter(too_many)), Err(error) if error == expected));
+
+    let mut policy = Order::policy().must("paid", "", |order| order.paid)?;
+    let cached = policy.compliant_filter();
+    let refused = policy.add_rule("long", RuleSeverity::Must, "", Order::plan().query(too_many));
+    assert_eq!(refused, Err(expected));
+    assert_eq!(policy.len(), 1);
+    assert_eq!(policy.compliant_filter().describe(), cached.describe());
+    assert!(policy.explain(&Order { paid: true, price: 0, units: 0 }).is_empty());
+    Ok(())
+}
+
+#[test]
 fn vocabulary_is_shared_between_ordinary_rust_and_both_frontends() {
     let orders = vec![
         Order { paid: true, price: 8, units: 2 },

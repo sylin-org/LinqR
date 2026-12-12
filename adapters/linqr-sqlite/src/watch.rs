@@ -1,9 +1,9 @@
 use super::{
     compile_cached_sqlite, decode_row, engine, lower_to_physical, open_connection, read_scalars,
     validate_and_bind_params, ArtifactCache, AsyncSqliteDb, FromRow, LogicalPlan, PhysicalTemplate,
-    PhysicalWindow, Plan, PlanCompiler, ProjectionShape, Queryable, Scalar, ScopedSqliteDb,
+    Plan, PlanCompiler, ProjectionShape, Queryable, Scalar, ScopedSqliteDb,
     SqlValue, SqliteArtifact, SqliteCompiler, SqliteRefusal, SqliteStore, StorageError,
-    TerminalDemand,
+    TerminalDemand, WindowBounds,
 };
 use linqr::paging::{AsyncPager, AsyncRows, OpenRows, PagingSource};
 use linqr::watch::{Progress, RunFacts, WatchSource, Watcher};
@@ -33,10 +33,11 @@ impl<T: Queryable> ScopedSqliteDb<T> {
 }
 
 pub(crate) struct Statement {
+    cache_hit: bool,
     pub(crate) sql: String,
     pub(crate) artifact: Arc<SqliteArtifact>,
     pub(crate) values: Vec<SqlValue>,
-    pub(crate) counted_window: Option<PhysicalWindow>,
+    pub(crate) counted_window: Option<WindowBounds>,
 }
 
 pub(crate) struct CountedCompiler;
@@ -59,8 +60,7 @@ impl Statement {
         tables: Option<&[String]>,
         exact_output_total: bool,
     ) -> Result<Self, StorageError> {
-        let counted_window = exact_output_total.then(|| template.blocks.last().unwrap().window);
-        let (artifact, _) = if exact_output_total {
+        let (artifact, cache_hit) = if exact_output_total {
             COUNTED_CACHE.get_or_compile::<CountedCompiler>(template)
         } else {
             compile_cached_sqlite(template)
@@ -73,7 +73,10 @@ impl Statement {
             None => artifact.sql.clone(),
         };
         let values = validate_and_bind_params(&artifact.binds, params)?;
+        let counted_window = exact_output_total
+            .then(|| template.blocks.last().unwrap().window.resolve(params));
         Ok(Self {
+            cache_hit,
             sql,
             artifact,
             values,
@@ -90,26 +93,44 @@ impl Statement {
             scope,
             plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
+        )?;
         Self::from_template(&template, &params, None, exact_output_total)
+    }
+
+    pub(crate) fn explain(
+        self,
+        conn: &std::sync::Mutex<rusqlite::Connection>,
+        logical: String,
+    ) -> Result<linqr_storage::ExecutionPlan, StorageError> {
+        use linqr_storage::{ExecutionPlan, PlanStep, StepKind};
+        let guard = conn.lock().map_err(|_| StorageError::engine(std::io::Error::other("connection lock poisoned")))?;
+        let mut query = guard.prepare(&format!("EXPLAIN QUERY PLAN {}", self.sql)).map_err(engine)?;
+        let rows = query.query_map(self.bind(), |row| row.get::<_, String>(3)).map_err(engine)?;
+        let mut steps = Vec::new();
+        for row in rows {
+            let detail = row.map_err(engine)?;
+            let (name, kind) = if detail.starts_with("USE TEMP B-TREE FOR ORDER BY")
+                || detail.starts_with("USE TEMP B-TREE FOR LAST ") {
+                ("USE TEMP B-TREE FOR ORDER BY", StepKind::Sort)
+            } else if detail.starts_with("SEARCH ") || detail.starts_with("SCAN ") {
+                let search = detail.starts_with("SEARCH ");
+                if detail.contains(" USING ") && (detail.contains("INDEX ") || detail.contains("PRIMARY KEY")) {
+                    (if search { "SEARCH USING INDEX" } else { "SCAN USING INDEX" }, StepKind::Index)
+                } else if search {
+                    ("SEARCH", StepKind::Other)
+                } else {
+                    ("SCAN", StepKind::Scan)
+                }
+            } else {
+                (detail.split_whitespace().next().unwrap_or("OTHER"), StepKind::Other)
+            };
+            steps.push(PlanStep::new(name, kind));
+        }
+        Ok(ExecutionPlan { engine: "SQLite", logical, cache_hit: self.cache_hit, steps })
     }
 
     fn bind(&self) -> impl rusqlite::Params + '_ {
         rusqlite::params_from_iter(&self.values)
-    }
-}
-
-// The window function counts the filtered rows before the final OFFSET and LIMIT.
-// Earlier windows already apply inside subqueries.
-fn after_window(total: u64, window: PhysicalWindow) -> u64 {
-    match window {
-        PhysicalWindow::Unbounded => total,
-        PhysicalWindow::Empty => 0,
-        PhysicalWindow::Take(take) => total.min(take.get() as u64),
-        PhysicalWindow::Offset { skip, take } => {
-            let left = total.saturating_sub(skip.get() as u64);
-            take.map_or(left, |take| left.min(take.get() as u64))
-        }
     }
 }
 
@@ -145,7 +166,7 @@ fn read_uri(
         };
         let total: i64 = first.get(width).map_err(engine)?;
         if started
-            .send(RunFacts::output(after_window(total as u64, window)))
+            .send(RunFacts::output(window.count(total as u64)))
             .is_err()
             || output
                 .blocking_send(read_scalars(first, width).map_err(engine)?)
@@ -280,6 +301,19 @@ pub(crate) type SqlitePager<'a, O> = AsyncPager<OpenRows<'a, SqliteRows<O>, Stor
 
 macro_rules! sqlite_watch_source {
     ($handle:ident, |$db:ident| $scope:expr) => {
+        impl<T: Queryable> linqr::inspect::ExplainSource for &$handle<T> {
+            type Explanation = linqr_storage::ExplainFuture<'static>;
+
+            fn explain_plan(self, plan: LogicalPlan<T>, logical: String) -> Self::Explanation {
+                let $db = self;
+                let store = Arc::clone(&$db.store);
+                let scope = Option::<&Plan<T>>::cloned($scope);
+                Box::pin(super::run_sqlite_async(move || {
+                    Statement::compile(scope.as_ref(), &plan, false)?.explain(&store.conn, logical)
+                }))
+            }
+        }
+
         impl<T: Queryable, Out: FromRow, M> PagingSource<Out, M> for &$handle<T> {
             type Pager<'a>
                 = SqlitePager<'a, Out>

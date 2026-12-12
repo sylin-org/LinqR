@@ -8,7 +8,7 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `query` | Keep rows that satisfy an inline or named predicate. | `tickets.query(\|t\| t.open)` or `tickets.query(&urgent)` |
+| `query` | Keep rows that satisfy an inline or named predicate. | `tickets.query(\|t\| t.open)` or `tickets.query(&is_urgent)` |
 | `and` | Add another required condition. | `open.and(\|t\| t.points >= 5)` |
 | `or` / `try_or` | Add an alternative to the trailing filter. The checked form returns an error at a sort or window boundary. | `open.or(\|t\| t.points >= 8)` |
 | `unless` | Exclude rows that satisfy a predicate. | `open.unless(\|t\| t.points == 0)` |
@@ -75,12 +75,32 @@ standalone `#[tokio::main]` example, enable Tokio's `macros` and `rt-multi-threa
 
 | Operator | What it does | Example |
 | --- | --- | --- |
+| `on_finish` | Receive counters and elapsed times once after success. First delivery is optional. | `open.on_finish(\|r\| println!("{:?}", r.elapsed)).run()?` |
 | `on_start` | Read the source's startup facts once for this execution. | `open.on_start(\|f\| println!("{:?}", f.input_total)).run()?` |
 | `on_each` | Receive each materialized result. Multiple taps compose, and `.all().await?`, `.one().await?` and `.to_vec()?` can materialize directly through the taps. | `open.select(\|t\| t.id).on_each(\|id\| ids.push(id)).run()?` |
 | `on_percent` | Report changes against an exact input or output total. Unknown totals produce no events. | `open.on_percent(\|p\| println!("{p}%")).run()?` |
 | `watch` | Run for its counters alone. Vec uses `.run()?`. SQLite, MongoDB and live feeds use `.await?`. | `let progress = feed.query(\|t\| t.open).watch().await?;` |
 | `with_batch_size` | Request a MongoDB cursor batch size and expose it in the startup facts. | `let source = db.with_batch_size(NonZeroU32::new(100).unwrap());` |
 | `with_exact_output_total` | Ask a SQLite or MongoDB async handle to count this watch's result before delivering rows. | `let counted = db.with_exact_output_total();` |
+
+## Query files and follow changes
+
+Import `linqr_fs::prelude::*`. Each root is a literal directory. Paths are relative, with `/` between components.
+
+| Operator | What it does | Example |
+| --- | --- | --- |
+| `entries` / `files` / `directories` | Visit all descendants, regular files, or directories. Direct children have depth 1. | `fs.entries("src").query(\|f\| f.depth == 1).all().await?` |
+| `path.matches` | Match the whole relative path. `*.rs` selects direct children. `**/*.rs` includes every depth. | `fs.files("src").query(\|f\| f.path.matches("**/*.rs"))` |
+| `matches` / `matching` | Use the entry's path inside a composed predicate. | `fs.files("src").query(\|f\| f.matches("**/*.rs") && f.size > 0)` |
+| `matching` | Apply that same predicate at this point in a chain. | `fs.files("src").matching("**/*.rs").sum(\|f\| f.size).await?` |
+| `changes` | Follow entries entering, changing within or leaving the filtered set. Put event limits after `changes`. | `let mut events = fs.files("src").matching("**/*.rs").changes().paging();` |
+| `including_current` | Emit existing matches as `Added` first. | `fs.files("src").changes().including_current().take(5).all().await?` |
+
+For the whole source, `fs.files("src").count().await?` and `fs.files("src").exists().await?`
+use an empty plan. The same terminals work on Vec with `tickets.count()?` and `tickets.exists()?`.
+
+A live `pull(1).await?` waits for one event. Larger pulls wait for the requested batch.
+[Live example and limits](SCENARIOS.md#16-which-rust-files-change)
 
 ## Pull pages
 
@@ -96,17 +116,23 @@ or when its input closes.
 
 ## Name and combine queries
 
+Use `query(&is_urgent)` for a callable created by `q!`. Use `apply(&urgent)` for a
+`Ticket::filter` or saved plan. The latter already holds its captured values.
+
 | Operator | What it does | Example |
 | --- | --- | --- |
 | `Entity::plan()` / `Entity::filter(..)` | Start a reusable `Plan<Entity>` or a compile-time filter-only `Filter<Entity>` (infallible `.not()` / `.or_plan()`). | `let urgent = Ticket::filter(\|t\| t.points >= 8);` |
-| `apply` | Bind a saved plan to a source, or append it to a query. A terminal requests the result. | `tickets.apply(&backlog).exists()?` |
+| `apply` | Bind a captured `Filter` or plan to a source, or append it to a query. | `tickets.apply(&urgent).exists()?` |
+| `try_query` / `try_filter` | Check capture immediately. Ordinary queries report capture errors at execution. | `let urgent = Ticket::try_filter(\|t\| t.points >= 8)?;` or `tickets.try_query(\|t\| t.open)?.count()?` |
+| `contains_at_least` | Match at least N case-sensitive substrings. Repeated terms count separately. | `tickets.query(\|t\| t.title.contains_at_least(["fix", "login", "bug"], 2))` |
 | `then` | Append a saved plan written for the first plan’s output. | `backlog.then(&highest_points)` |
-| `try_or_plan` / `try_not` | Combine filter-only plans or complement one. Return an error for a plan containing sort, window or projection stages. | `backlog.try_or_plan(&urgent)?` or `backlog.try_not()?` |
+| `try_or_plan` / `try_not` | Combine filter-only plans or complement one. Return an error for a plan containing sort, window or projection stages. | `backlog.try_or_plan(&expedited)?` or `backlog.try_not()?` |
+| `explain` | Ask SQLite, PostgreSQL or async MongoDB for its chosen row plan. The query stays reusable. | `let evidence = ranked.explain().await?;` |
 | `describe` | Display plan stages and fields with parameter values redacted. | `backlog.describe()` |
-| `or_plan` / `not` | Combine two filter-only plans by logical OR, or take a filter-only plan's complement. | `backlog.or_plan(&urgent)` or `backlog.not()` |
+| `or_plan` / `not` | Combine two filter-only plans by logical OR, or take a filter-only plan's complement. | `urgent.or_plan(&blocked)` or `urgent.not()` |
 | `plan()` | Inspect a single source or save every branch of a relationship or join. | `let pending = orders.without(items.on(\|o, i\| o.id == i.order_id)).plan();` |
 | `bind` | Supply the handles for a multi-input plan in occurrence order. | `pending.bind((&orders, &items)).exists()?` |
-| `q!` | Write an explicit single-source expression, or name a reusable predicate. | `let urgent = q!(Ticket => \|t\| t.points >= 8);` |
+| `q!` | Write an explicit single-source expression, or name a reusable predicate. | `let is_urgent = q!(Ticket => \|t\| t.points >= 8);` |
 | Named scalar | Reuse a function or closure over the entity proxy in a projection or aggregate. | `let points = \|t: &ProxyOf<Ticket>\| t.points * rate; tickets.sum(&points)?` |
 
 ## Groups and joins
@@ -140,6 +166,7 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `is_in` | Match any member of a supplied slice or array on a direct column. An empty list matches nothing. | `tickets.query(\|t\| t.id.is_in(&ids))` |
 | `between` | Test an inclusive range. | `tickets.query(\|t\| t.points.between(2, 8))` |
 | `starts_with` / `contains` | Test a text prefix or exact UTF-8 substring. | `t.title.starts_with("fix") && t.title.contains("auth")` |
+| `matches_pattern` | Match the entire text. `?` matches one Unicode scalar and `*` matches zero or more. With a separator, only a whole `**` spans components. | `t.title.matches_pattern("fix *", None)` |
 | `trim` / `is_empty` | Trim whitespace or test for an empty string. | `t.title.trim().is_empty()` |
 | `len` / `chars().count()` | Measure UTF-8 bytes or Unicode scalar values in either frontend. | `t.title.len() > 8 && t.title.chars().count() <= 8` |
 | `is_none` / `is_some` | Test an optional field for absence or presence. | `t.estimate.is_some()` |

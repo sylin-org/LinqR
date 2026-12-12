@@ -17,7 +17,7 @@ mod watch;
 pub use database::{
     ScopedSqliteTable, SqliteDatabase, SqliteJoin, SqliteJoined, SqliteRelated, SqliteTable,
 };
-pub use emission::{compile_sqlite, compile_sqlite_where, SqliteStatement};
+pub use emission::{compile_sqlite, compile_sqlite_where, sqlite_emission_cache_stats, SqliteStatement};
 
 /// Why this adapter declines a query or a value. These are facts about this engine. One travels
 /// inside a `StorageError` as its source: `error.reason::<SqliteRefusal>()`.
@@ -37,6 +37,8 @@ pub enum SqliteRefusal {
     UnsignedOverflow { value: u64 },
     /// Headless SQLite cannot evaluate checked decimal arithmetic or averages without UDFs.
     DecimalArithmetic,
+    /// SQLite's native pattern operators have different wildcard rules.
+    TextPattern,
     /// Headless SQLite cannot evaluate checked integer arithmetic without UDFs.
     IntegerArithmetic,
     /// Multi-table joins and semi-joins require all input tables to belong to the same database.
@@ -56,6 +58,7 @@ impl std::fmt::Display for SqliteRefusal {
             SqliteRefusal::NonFiniteFloat => f.write_str("SQLite stores NaN as NULL, and LinqR has no infinite floats"),
             SqliteRefusal::UnsignedOverflow { value } => write!(f, "{value} does not fit SQLite's signed 64-bit integer"),
             SqliteRefusal::DecimalArithmetic => f.write_str("headless SQLite cannot evaluate decimal arithmetic or averages"),
+            Self::TextPattern => f.write_str("wildcard text predicates are unsupported"),
             SqliteRefusal::IntegerArithmetic => f.write_str("headless SQLite cannot evaluate checked integer arithmetic"),
             SqliteRefusal::CrossDatabaseJoin => f.write_str("all tables in a SQLite join must belong to the same SqliteDatabase"),
         }
@@ -103,6 +106,7 @@ impl SqliteCompiler {
         let compiled = compile_relational(tpl, dialect, count_output).map_err(|err| match err {
             RelationalShapeRefusal::UncheckedStandaloneSum => SqliteRefusal::CheckedSum,
             RelationalShapeRefusal::SummaryShape => SqliteRefusal::SummaryShape,
+            RelationalShapeRefusal::TextPattern => SqliteRefusal::TextPattern,
             RelationalShapeRefusal::UncheckedIntegerArithmetic => SqliteRefusal::IntegerArithmetic,
             RelationalShapeRefusal::UncheckedDecimalArithmetic => SqliteRefusal::DecimalArithmetic,
         })?;
@@ -127,6 +131,16 @@ impl SqliteCompiler {
 // ============================================================================
 
 static ARTIFACT_CACHE: ArtifactCache<SqliteArtifact> = ArtifactCache::new();
+
+/// Cache activity for ordinary managed SQLite artifacts.
+pub fn sqlite_cache_stats() -> ArtifactCacheStats {
+    ARTIFACT_CACHE.stats()
+}
+
+/// Cache activity for managed SQLite artifacts that attach exact output totals.
+pub fn counted_sqlite_cache_stats() -> ArtifactCacheStats {
+    watch::COUNTED_CACHE.stats()
+}
 
 /// Returns the compiled artifact and whether it was a cache hit.
 pub fn compile_cached_sqlite(tpl: &PhysicalTemplate) -> Result<(Arc<SqliteArtifact>, bool), SqliteRefusal> {
@@ -828,6 +842,7 @@ impl<T: Queryable> AsyncSqliteDb<T> {
 
     /// Seal a reusable filter plan ahead of all caller-supplied query stages.
     pub fn scoped_plan(&self, plan: &Plan<T>) -> Result<ScopedSqliteDb<T>, StorageError> {
+        plan.validate()?;
         if !plan.is_filter_only() {
             return Err(StorageError::unsupported(SqliteRefusal::ScopePlanShape));
         }
@@ -906,7 +921,7 @@ fn run_rows<T: Queryable, Out: FromRow>(
     plan: &LogicalPlan<T>,
     demand: TerminalDemand,
 ) -> Result<Vec<Out>, StorageError> {
-    let (tpl, params) = lower_to_physical(scope, plan, demand);
+    let (tpl, params) = lower_to_physical(scope, plan, demand)?;
     let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
     store.exec_artifact_out(&art, &params)
 }
@@ -917,7 +932,7 @@ fn run_scalar<T: Queryable>(
     plan: &LogicalPlan<T>,
     demand: TerminalDemand,
 ) -> Result<u64, StorageError> {
-    let (tpl, params) = lower_to_physical(scope, plan, demand);
+    let (tpl, params) = lower_to_physical(scope, plan, demand)?;
     let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
     store.exec_artifact_scalar_u64(&art, &params)
 }
@@ -929,15 +944,15 @@ fn run_cardinality<T: Queryable>(
     question: linqr::cardinality::Cardinality,
 ) -> Result<bool, StorageError> {
     let bound = question.bound();
+    // SQLite's LIMIT takes a signed 64-bit integer.
+    let (template, params) = if i64::try_from(bound).is_ok() {
+        lower_bounded_count(scope, plan, bound)?
+    } else {
+        lower_to_physical(scope, plan, TerminalDemand::Count)?
+    };
     if let Some(answer) = question.decisive(0) {
         return Ok(answer);
     }
-    // SQLite's LIMIT takes a signed 64-bit integer.
-    let (template, params) = if i64::try_from(bound).is_ok() {
-        lower_bounded_count(scope, plan, bound)
-    } else {
-        lower_to_physical(scope, plan, TerminalDemand::Count)
-    };
     let (artifact, _) = compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
     let selected = store.exec_artifact_scalar_u64(&artifact, &params)?;
     Ok(question.finish(usize::try_from(selected).unwrap_or(usize::MAX)))
@@ -1001,7 +1016,7 @@ macro_rules! sqlite_source {
                 let width = Out::WIDTH;
                 let fut: BoxFuture<'a, Result<Vec<Vec<Scalar>>, StorageError>> = Box::pin(async move {
                     run_sqlite_async(move || {
-                        let (tpl, params) = lower_to_physical(scope.as_ref(), &plan, fetch.into());
+                        let (tpl, params) = lower_to_physical(scope.as_ref(), &plan, fetch.into())?;
                         let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
                         store.exec_scalar_rows(&art, &params, width)
                     })

@@ -149,7 +149,7 @@ fn postgres_is_certified_across_its_supported_capabilities_and_every_mutant_is_c
     };
     let report = certify(&target).unwrap_or_else(|why| panic!("{why}"));
     let expected: Vec<CapabilityTag> = CapabilityTag::ALL.iter().copied()
-        .filter(|capability| *capability != CapabilityTag::ExactDecimalDivision)
+        .filter(|capability| !matches!(capability, CapabilityTag::ExactDecimalDivision | CapabilityTag::TextPattern))
         .collect();
     assert_eq!(
         report
@@ -237,6 +237,28 @@ async fn live_pg_database_supports_scoped_joins_semi_joins_decimal_grouping_watc
 
     // Sealed tenant scope + semi-join `.with(..)` & `.without(..)`:
     let tenant_orders = orders.scoped(|o| o.tenant_id == 10);
+    let ranked = (&tenant_orders)
+        .query(|o| o.customer.contains_at_least(["APPROVED", ": ", "unlisted"], 2))
+        .order_by(|o| o.id).take(2).select(|o| o.id);
+    let evidence = ranked.explain().await?;
+    assert_eq!(evidence.engine, "PostgreSQL");
+    assert!(evidence.scans_table() || evidence.uses_index(), "{evidence:?}");
+    assert!(!format!("{evidence:?}").contains("APPROVED"));
+    assert!(ranked.explain().await?.cache_hit);
+    let mut report = None;
+    let ids = ranked.on_finish(|r| report = Some(r)).all().await?;
+    assert_eq!(ids, [1]);
+    let report = report.unwrap();
+    assert_eq!(report.progress.yielded, 1);
+    assert!(report.opened_after <= report.first_row_after.unwrap());
+    assert!(report.first_row_after.unwrap() <= report.elapsed);
+
+    let paired = (&tenant_orders)
+        .join((&lines).on(|o, l| o.id == l.order_id))
+        .select(|o, l| (o.id, l.id));
+    assert!(!paired.explain().await?.steps.is_empty());
+    assert_eq!(paired.count().await?, 2);
+
     let active_ids: Vec<u64> = (&tenant_orders)
         .with((&lines).on(|o, l| o.id == l.order_id))
         .select(|o| o.id)

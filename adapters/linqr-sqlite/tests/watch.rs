@@ -158,3 +158,23 @@ async fn async_sqlite_tapped_materialization_collects_rows_and_percents() -> any
     assert_eq!(first, Some(2));
     Ok(())
 }
+
+#[tokio::test]
+async fn inspect_preserves_scope_values_query_and_run_observers() -> anyhow::Result<()> {
+    let db = tickets(20)?.scoped(|t| t.id > 4);
+    let ranked = db.query(|t| t.open && t.id < 9876543)
+        .order_by(|t| t.id).take(2).select(|t| t.id);
+    let evidence = ranked.explain().await?;
+    assert_eq!(evidence.engine, "SQLite");
+    assert!(evidence.scans_table() || evidence.uses_index());
+    assert!(!format!("{evidence:?}").contains("9876543"));
+    assert!(ranked.explain().await?.cache_hit);
+    let mut report = None;
+    let ids = ranked.on_finish(|r| report = Some(r)).all().await?;
+    assert_eq!(ids, [6, 8]);
+    let report = report.unwrap();
+    assert_eq!(report.progress.yielded, 2);
+    assert_eq!(report.progress.facts.output_total, None);
+    assert!(report.first_row_after.unwrap() <= report.elapsed);
+    Ok(())
+}

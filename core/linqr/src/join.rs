@@ -336,6 +336,7 @@ fn predicate<T: Queryable>(f: impl Fn(&T::Proxy) -> bool) -> Result<JoinExpressi
     let schema = T::schema();
     let mut arena = PlanArena::for_schema(schema);
     let root = capture_predicate::<T, _>(&mut arena, f);
+    if let Some(error) = arena.capture_error() { return Err(EvalError::Capture(error)); }
     Ok(JoinExpression {
         schema,
         arena: Arc::new(arena),
@@ -518,6 +519,7 @@ where
     let ids = capture_values::<T, Val<V>, _, _>(&mut plan.data_mut().arena, 1, f, |v, sink| {
         sink(v.term())
     });
+    plan.validate()?;
     Ok((plan, ids[0]))
 }
 

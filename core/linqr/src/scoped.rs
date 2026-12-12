@@ -117,6 +117,7 @@ impl<S: MemSource> MemSource for Scoped<S> {
         mut visit: impl FnMut(Self::Item) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
         let scope = self.mandatory_scope;
+        scope.validate()?;
         self.source.try_visit_until(|item| {
             if scope_matches(&scope, item.borrow())? {
                 visit(item)
@@ -131,6 +132,7 @@ impl<S: MemSource> MemSource for Scoped<S> {
         mut visit: impl FnMut(Self::Item) -> Result<(), EvalError>,
     ) -> Result<(), EvalError> {
         let scope = self.mandatory_scope;
+        scope.validate()?;
         self.source.try_for_each_item(|item| {
             if scope_matches(&scope, item.borrow())? {
                 visit(item)
@@ -178,6 +180,7 @@ pub fn prepend_scope_logical<T: Queryable>(
     let mut out = Plan::<T>::new();
     let data = out.logical.data_mut();
     data.arena = PlanArena::for_schema(T::schema());
+    if let Some(error) = scope.capture_error().or(user_plan.capture_error()) { data.arena.refuse(error); }
     let mut prepended = 0usize;
     for stage in scope.stages() {
         if let LogicalStage::Filter(id) = stage {

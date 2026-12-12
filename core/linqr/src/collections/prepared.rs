@@ -176,6 +176,7 @@ fn prepare_with<S: MemSource>(
     order_sensitive: bool,
     mut collect: impl FnMut(&mut Selection<'_, S::Entity>, Input<S>) -> Result<Vec<S::Item>, EvalError>,
 ) -> Result<(Input<S>, Selection<'_, S::Entity>), EvalError> {
+    plan.validate()?;
     let mut input = Input::Source(source);
     if allow_inline {
         if let Some(scan) = single_filter(plan) {

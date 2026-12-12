@@ -22,7 +22,7 @@ fn selected() -> Plan<Reading> {
 #[test]
 fn pipeline_limits_final_qualified_rows_before_counting() -> Result<(), StorageError> {
     let scope = Reading::plan().query(|r| r.tenant == 1u64);
-    let (template, params) = lower_bounded_count(Some(&scope), &selected(), 2);
+    let (template, params) = lower_bounded_count(Some(&scope), &selected(), 2).unwrap();
     let pipeline = MongoCompiler::compile(&template).unwrap().bind(&params)?;
     assert_eq!(pipeline.first().unwrap().keys().next().unwrap(), "$match");
     let original_window = pipeline

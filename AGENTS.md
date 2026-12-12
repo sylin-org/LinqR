@@ -99,6 +99,9 @@ source can use core directly. The core is what the project is measured by.
   In the [paging design](docs/ROADMAP.md#pulling-pages-from-one-execution), the source supplies
   the exact selected total when known, the run observer counts delivered rows, and the pager
   controls how many rows the caller receives per pull. Its position reads the observer's count.
+- **One intent, one plan.** Express a convenience method through the canonical predicate at
+  the caller's stage. Test plan structure and bound values, then test execution. Keep shorthand
+  out of the evaluator and the provider. See [ADR 0029](docs/adr/0029-canonical-predicates-and-filesystem-changes.md).
 - `linqr-conformance` uses only the public API of `linqr` and `linqr-storage`, and judges an
   adapter's error by its kind, never by its reason.
 - **Reuse database fixtures in every adapter.** Create each table, collection or equivalent

@@ -29,15 +29,15 @@ impl<'a, Db> RelationalQuery<'a, Db, [String; 1]> {
         plan: &LogicalPlan<T>,
         demand: TerminalDemand,
         exact_output_total: bool,
-    ) -> Self {
-        let (template, params) = lower_to_physical(scope, plan, demand);
-        Self {
+    ) -> Result<Self, StorageError> {
+        let (template, params) = lower_to_physical(scope, plan, demand)?;
+        Ok(Self {
             db,
             template,
             params,
             tables: [name.to_owned()],
             exact_output_total,
-        }
+        })
     }
 }
 
@@ -86,9 +86,10 @@ impl<'a, Db: RelationalDatabase> RelationalQuery<'a, Db> {
 impl<Db, Tables> RelationalQuery<'_, Db, Tables> {
     /// Larger bounds cannot be bound as a signed SQL limit. An unrestricted count
     /// still answers the same question and preserves the query's own window.
-    pub fn bound_count(&mut self, bound: usize) {
+    pub fn bound_count(&mut self, bound: usize) -> Result<(), StorageError> {
         if i64::try_from(bound).is_ok() {
-            bound_template_window(&mut self.template, bound);
+            bound_template_window(&mut self.template, &mut self.params, bound)?;
         }
+        Ok(())
     }
 }

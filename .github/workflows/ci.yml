@@ -1,0 +1,63 @@
+name: LinqR
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  workspace:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.98.1 --profile minimal
+      - run: rustup override set 1.98.1
+      - run: cargo build --locked --workspace --all-targets
+        env:
+          RUSTFLAGS: -Dwarnings
+      - run: cargo test --locked --workspace
+      - run: cargo run --locked --manifest-path examples/tickets/Cargo.toml
+      - run: cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
+
+  databases:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: linqr_test
+          POSTGRES_DB: postgres
+          POSTGRES_PASSWORD: linqr_ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U linqr_test -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mongo:
+        image: mongo:8.0
+        ports: ["27017:27017"]
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      LINQR_REQUIRE_LIVE_DATABASES: "1"
+      LINQR_TEST_POSTGRES_URI: postgresql://linqr_test:linqr_ci@127.0.0.1:5432/postgres
+      LINQR_TEST_MONGODB_URI: mongodb://127.0.0.1:27017
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked --release -p linqr-sqlx --test live_pg -- --include-ignored
+      - run: cargo +stable test --locked --release -p linqr-mongodb --test live -- --include-ignored
+      - run: cargo +stable test --locked --release -p linqr-integration --test algebra proptest
+        env:
+          PROPTEST_CASES: "20000"

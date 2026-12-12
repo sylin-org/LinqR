@@ -14,6 +14,28 @@ struct Event {
 }
 
 #[test]
+fn capture_refusal_never_opens_or_polls_a_feed() {
+    let never_poll = || stream::poll_fn(|_| -> Poll<Option<Event>> { panic!("unexpected poll") });
+    let predicate = |event: &EventProxy| {
+        (0..=linqr::ir::MAX_DECISIONS_PER_PROBE).filter(|_| event.id >= 1).count() > 2
+    };
+    let plan = Event::filter(predicate);
+    let refused = FeedError::Evaluation(EvalError::Capture(CaptureError::DecisionsPerProbe));
+    assert_eq!(Feed::new(never_poll()).apply(&plan).take(0).count().now_or_never().unwrap(), Err(refused.clone()));
+    assert_eq!(Feed::new(never_poll()).apply(&plan).at_least(0).now_or_never().unwrap(), Err(refused.clone()));
+    assert_eq!(Feed::new(never_poll()).scoped_filter(&plan).count().now_or_never().unwrap(), Err(refused.clone()));
+    assert_eq!(Feed::new(stream::empty()).apply(&plan).exists().now_or_never().unwrap(), Err(refused.clone()));
+    assert_eq!(Feed::new(never_poll()).apply(&plan).sum(|event| event.id).now_or_never().unwrap(), Err(refused.clone()));
+
+    let watched = Feed::new(never_poll()).apply(&plan)
+        .on_start(|_| panic!("a refused query never starts"))
+        .into_future().now_or_never().unwrap();
+    assert!(matches!(watched, Err(error) if error == refused));
+    let mut pager = Feed::new(never_poll()).apply(&plan).select(|event| event.id).paging();
+    assert!(matches!(pager.pull(1).now_or_never().unwrap(), Err(linqr::paging::PageError::Source(error)) if error == refused));
+}
+
+#[test]
 fn channel_delivers_while_open_and_detaches_on_a_limit_before_a_filter() {
     fn assert_send<F: Send>(future: F) -> F {
         future

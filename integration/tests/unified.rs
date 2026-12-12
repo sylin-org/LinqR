@@ -17,7 +17,7 @@ use std::sync::Arc;
 /// Runs a plan through all three oracles, asserts they return the same sequence, returns it.
 fn three_oracles<T: Queryable + PartialEq + Debug>(data: &[T], plan: &Plan<T>) -> Vec<T> {
     let unfused = eval_unfused_rows(None, plan, data).unwrap();
-    let (tpl, params) = lower_to_physical(None, plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+    let (tpl, params) = lower_to_physical(None, plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
     let fused = eval_fused_rows(&tpl, &params, data).unwrap();
     let art = SqliteCompiler::compile(&tpl).unwrap();
     let sqlite = SqliteStore::open_in_memory(data).unwrap().exec_artifact_rows(&art, &params).unwrap();
@@ -27,7 +27,7 @@ fn three_oracles<T: Queryable + PartialEq + Debug>(data: &[T], plan: &Plan<T>) -
 }
 
 fn block_orderings<T: Queryable>(plan: &Plan<T>) -> Vec<usize> {
-    let (tpl, _) = lower_to_physical(None, plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+    let (tpl, _) = lower_to_physical(None, plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
     tpl.blocks
         .iter()
         .map(|b| match &b.ordering {

@@ -4,6 +4,23 @@
 use crate::ir::Plan;
 use crate::query::{LinqSource, Query};
 use std::future::{Future, IntoFuture};
+use std::time::{Duration, Instant};
+
+/// Wall-clock measurements for one successful watched execution. Times start at
+/// dispatch and include scheduling, backpressure and any callbacks already run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunReport {
+    pub progress: Progress,
+    pub opened_after: Duration,
+    pub first_row_after: Option<Duration>,
+    pub elapsed: Duration,
+}
+
+struct Timing {
+    start: Instant,
+    opened: Duration,
+    first: Option<Duration>,
+}
 
 /// Facts for this execution. Input and result counts refer to different sets of rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +132,8 @@ impl Progress {
 /// registration order; `each` consumes the row value when set.
 pub struct Watcher<'a, Item> {
     starts: Vec<Box<dyn FnOnce(RunFacts) + Send + 'a>>,
+    finishes: Vec<Box<dyn FnOnce(RunReport) + Send + 'a>>,
+    timing: Option<Timing>,
     taps: Vec<Box<dyn FnMut(&Item) + Send + 'a>>,
     each: Option<Box<dyn FnMut(Item) + Send + 'a>>,
     percents: Vec<Box<dyn FnMut(u8) + Send + 'a>>,
@@ -124,6 +143,8 @@ impl<Item> Default for Watcher<'_, Item> {
     fn default() -> Self {
         Self {
             starts: Vec::new(),
+            finishes: Vec::new(),
+            timing: None,
             taps: Vec::new(),
             each: None,
             percents: Vec::new(),
@@ -134,6 +155,9 @@ impl<Item> Default for Watcher<'_, Item> {
 impl<'a, Item> Watcher<'a, Item> {
     /// Called by a source once its execution-specific metadata is available.
     pub fn begin(mut self, facts: RunFacts) -> RunObserver<'a, Item> {
+        if let Some(timing) = &mut self.timing {
+            timing.opened = timing.start.elapsed();
+        }
         for start in self.starts.drain(..) {
             start(facts);
         }
@@ -176,6 +200,11 @@ impl<Item> RunObserver<'_, Item> {
     }
 
     pub fn emit(&mut self, item: Item) {
+        if self.progress.yielded == 0 {
+            if let Some(timing) = &mut self.callbacks.timing {
+                timing.first = Some(timing.start.elapsed());
+            }
+        }
         for tap in &mut self.callbacks.taps {
             tap(&item);
         }
@@ -213,6 +242,17 @@ impl<Item> RunObserver<'_, Item> {
     pub(crate) fn complete(&mut self) {
         self.progress.finished = true;
         self.notify_percent();
+        if let Some(timing) = self.callbacks.timing.take() {
+            let report = RunReport {
+                progress: self.progress,
+                opened_after: timing.opened,
+                first_row_after: timing.first,
+                elapsed: timing.start.elapsed(),
+            };
+            for finish in self.callbacks.finishes.drain(..) {
+                finish(report);
+            }
+        }
     }
 }
 
@@ -253,6 +293,11 @@ impl<S: WatchSource<O, M>, O, M, I: crate::join::QueryInput<S>> Query<S, O, (), 
         }
     }
 
+    /// Receive timing and counters once after successful delivery of all selected rows.
+    pub fn on_finish<'a>(self, f: impl FnOnce(RunReport) + Send + 'a) -> Watched<'a, S, O, M> {
+        self.watch().on_finish(f)
+    }
+
     pub fn on_start<'a>(self, f: impl FnOnce(RunFacts) + Send + 'a) -> Watched<'a, S, O, M> {
         self.watch().on_start(f)
     }
@@ -278,6 +323,13 @@ pub trait WatchExt<E: crate::entity::Queryable>:
 {
     fn watch<'a>(self) -> Watched<'a, Self, E, crate::ir::WholeRow> {
         Query::start(self, Plan::new()).watch()
+    }
+
+    fn on_finish<'a>(
+        self,
+        f: impl FnOnce(RunReport) + Send + 'a,
+    ) -> Watched<'a, Self, E, crate::ir::WholeRow> {
+        self.watch().on_finish(f)
     }
 
     fn on_start<'a>(
@@ -317,6 +369,11 @@ impl<E: crate::entity::Queryable, S: WatchSource<E, crate::ir::WholeRow, Entity 
 const MAX_PREALLOC_CAPACITY: u64 = 65_536;
 
 impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
+    pub fn on_finish(mut self, f: impl FnOnce(RunReport) + Send + 'a) -> Self {
+        self.callbacks.finishes.push(Box::new(f));
+        self
+    }
+
     pub fn on_start(mut self, f: impl FnOnce(RunFacts) + Send + 'a) -> Self {
         self.callbacks.starts.push(Box::new(f));
         self
@@ -346,7 +403,15 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
         M: 'a,
     {
         let (source, plan) = self.query.into_parts();
-        source.run_watch(plan, self.callbacks)
+        let mut callbacks = self.callbacks;
+        if !callbacks.finishes.is_empty() {
+            callbacks.timing = Some(Timing {
+                start: Instant::now(),
+                opened: Duration::ZERO,
+                first: None,
+            });
+        }
+        source.run_watch(plan, callbacks)
     }
 
     /// Materializes all selected rows into a `Vec` while firing any attached `on_start`,
@@ -398,7 +463,6 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
             .expect("watch run released its callbacks");
         Ok(mutex.into_inner().unwrap())
     }
-
 }
 
 /// Materializes a [`Watched`] query into `Vec<S::Item>` on `.await`.

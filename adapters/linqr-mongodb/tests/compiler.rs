@@ -15,7 +15,7 @@ use mongodb::bson::{doc, Bson, Document};
 const ROWS: TerminalDemand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
 
 fn lower<T: Queryable>(plan: &Plan<T>, demand: TerminalDemand) -> (MongoArtifact, Vec<Scalar>) {
-    let (tpl, params) = lower_to_physical(None, plan, demand);
+    let (tpl, params) = lower_to_physical(None, plan, demand).unwrap();
     (MongoCompiler::compile(&tpl).unwrap(), params)
 }
 
@@ -58,9 +58,22 @@ fn validator_binds_the_filter_and_refuses_other_plan_shapes() {
 }
 
 #[test]
+fn validator_does_not_emit_a_filter_from_a_refused_capture() {
+    let tick = std::cell::Cell::new(0);
+    let plan = Product::plan().query(|p| {
+        tick.set(tick.get() + 1);
+        p.price >= tick.get() && p.discount.is_some()
+    });
+    assert!(matches!(
+        MongoArtifact::validator(&plan),
+        Err(StorageError::Eval(EvalError::Capture(CaptureError::ReplayDrift)))
+    ));
+}
+
+#[test]
 fn compiler_and_validator_refuse_exact_decimal_division() {
     let plan = LedgerLine::plan().query(|l| l.unit_price / l.qty > Decimal::ZERO);
-    let (template, _) = lower_to_physical(None, &plan, ROWS);
+    let (template, _) = lower_to_physical(None, &plan, ROWS).unwrap();
     assert!(matches!(
         MongoCompiler::compile(&template),
         Err(MongoRefusal::Operator("exact Decimal division")),
@@ -184,7 +197,7 @@ fn scalar_terminals_and_projections_have_their_own_tails() {
 
     let nothing: Vec<Product> = Vec::new();
     let projected: Query<_, _, (), _> = nothing.select(|p| (p.id, p.price * 2, p.tag));
-    let (tpl, params) = lower_to_physical(None, &projected.plan(), ROWS);
+    let (tpl, params) = lower_to_physical(None, &projected.plan(), ROWS).unwrap();
     let art = MongoCompiler::compile(&tpl).unwrap();
     assert_eq!(art.projected(), Some(3));
     let multiply = checked_integer(
@@ -210,8 +223,8 @@ fn the_artifact_holds_no_value_and_is_cached_by_shape() {
     let build = |min: i64, prefix: &'static str| {
         Product::plan().query(move |p| p.price >= min && p.name.starts_with(prefix)).order_by(|p| p.tier).take(2)
     };
-    let (tpl_a, params_a) = lower_to_physical(None, &build(111_111, "secret-prefix"), ROWS);
-    let (tpl_b, params_b) = lower_to_physical(None, &build(222_222, "other"), ROWS);
+    let (tpl_a, params_a) = lower_to_physical(None, &build(111_111, "secret-prefix"), ROWS).unwrap();
+    let (tpl_b, params_b) = lower_to_physical(None, &build(222_222, "other"), ROWS).unwrap();
     let (first, _) = compile_cached_mongo(&tpl_a).unwrap();
     let (second, hit) = compile_cached_mongo(&tpl_b).unwrap();
     assert!(hit, "the second shape-equal query reuses the artifact");
@@ -279,7 +292,7 @@ fn values_the_wire_format_cannot_carry_are_refused_at_bind() {
 fn a_mandatory_scope_is_the_first_stage() {
     let scope = Product::plan().query(|p| p.tenant_id == 7u64);
     let user = Product::plan().order_by(|p| p.price).take(2).query(|p| p.tenant_id == 9u64);
-    let (tpl, params) = lower_to_physical(Some(&scope), &user, ROWS);
+    let (tpl, params) = lower_to_physical(Some(&scope), &user, ROWS).unwrap();
     let got = MongoCompiler::compile(&tpl).unwrap().bind(&params).unwrap();
     assert_eq!(got[0], doc! { "$match": { "tenant_id": { "$eq": 7i64 } } });
     let limit = got.iter().position(|s| s.contains_key("$limit")).unwrap();
@@ -300,7 +313,7 @@ fn sum_rebinds_parameters_and_returns_only_the_scalar() {
                 expr: selected.projections()[0],
                 total: ValueKind::I64,
             }]),
-        )
+        ).unwrap()
     };
     let (first, p1) = plan(100);
     let (second, p2) = plan(200);
@@ -318,12 +331,12 @@ fn sum_rebinds_parameters_and_returns_only_the_scalar() {
 
 #[test]
 fn summary_reuses_its_artifact_and_binds_current_parameters() {
-    let physical = |threshold, offset, summarize| {
+    let physical = |threshold, offset, skip, take, summarize| {
         let plan = Product::plan()
             .query(q!(|p| p.price >= threshold))
             .order_by(q!(|p| p.id))
-            .skip(1)
-            .take(2)
+            .skip(skip)
+            .take(take)
             .select(q!(|p| p.price + offset));
         let expr = plan.projections()[0];
         let total = ValueKind::I64;
@@ -335,11 +348,11 @@ fn summary_reuses_its_artifact_and_binds_current_parameters() {
         } else {
             TerminalDemand::Aggregate(vec![AggregateOp::Sum { expr, total }])
         };
-        lower_to_physical(None, &plan, demand)
+        lower_to_physical(None, &plan, demand).unwrap()
     };
-    let (first, params1) = physical(100i64, 5i64, true);
-    let (rebound, params2) = physical(200i64, 10i64, true);
-    let (sum, _) = physical(100i64, 5i64, false);
+    let (first, params1) = physical(100i64, 5i64, 2, 2, true);
+    let (rebound, params2) = physical(200i64, 10i64, 3, 1, true);
+    let (sum, _) = physical(100i64, 5i64, 2, 2, false);
     assert!(first == rebound && first != sum);
     assert_eq!(
         first.output_types(),
@@ -356,8 +369,10 @@ fn summary_reuses_its_artifact_and_binds_current_parameters() {
     assert_ne!(stages1.first(), stages2.first());
     assert_ne!(stages1.last(), stages2.last());
     let group = stages1.iter().position(|s| s.contains_key("$group")).unwrap();
-    assert!(stages1[..group].iter().any(|s| s.contains_key("$skip")));
-    assert!(stages1[..group].iter().any(|s| s.contains_key("$limit")));
+    assert!(stages1[..group].contains(&doc! { "$skip": 2i64 }));
+    assert!(stages1[..group].contains(&doc! { "$limit": 2i64 }));
+    assert!(stages2[..group].contains(&doc! { "$skip": 3i64 }));
+    assert!(stages2[..group].contains(&doc! { "$limit": 1i64 }));
     assert!(stages1[group].get_document("$group").unwrap().contains_key("__a0"));
     let output = stages1.last().unwrap().get_document("$project").unwrap();
     assert_eq!(output.keys().collect::<Vec<_>>(), ["_id", "c0", "c1"]);

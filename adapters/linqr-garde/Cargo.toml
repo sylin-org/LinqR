@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version = "1.87"
 repository.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 garde = "0.23"

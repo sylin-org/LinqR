@@ -250,11 +250,36 @@ fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
     }
 
     let rows = vec![
-        Item { id: 1, tenant: 99, open: true, price: 10 },
-        Item { id: 2, tenant: 99, open: true, price: 20 },
-        Item { id: 3, tenant: 42, open: false, price: 30 },
-        Item { id: 4, tenant: 42, open: true, price: 40 },
-        Item { id: 5, tenant: 42, open: true, price: 50 },
+        Item {
+            id: 1,
+            tenant: 99,
+            open: true,
+            price: 10,
+        },
+        Item {
+            id: 2,
+            tenant: 99,
+            open: true,
+            price: 20,
+        },
+        Item {
+            id: 3,
+            tenant: 42,
+            open: false,
+            price: 30,
+        },
+        Item {
+            id: 4,
+            tenant: 42,
+            open: true,
+            price: 40,
+        },
+        Item {
+            id: 5,
+            tenant: 42,
+            open: true,
+            price: 50,
+        },
     ];
 
     let tenant_42 = rows.scoped(|i| i.tenant == 42);
@@ -264,7 +289,8 @@ fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
         .or(|_| true)
         .take(2)
         .select(|i| i.id)
-        .to_vec().unwrap();
+        .to_vec()
+        .unwrap();
     assert_eq!(widener, vec![3, 4]);
     assert_eq!((&tenant_42).apply(&Filter::empty()).count().unwrap(), 3);
     assert_eq!((&tenant_42).sum(|i| i.price).unwrap(), 120);
@@ -276,7 +302,8 @@ fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
     let collected: Vec<&Item> = open_42
         .on_start(|facts| start_facts = Some(facts))
         .on_tap(|row| tapped.push(row.id))
-        .to_vec().unwrap();
+        .to_vec()
+        .unwrap();
     assert_eq!(start_facts.unwrap().input_total, None);
     assert_eq!(tapped, vec![4, 5]);
     assert_eq!(collected.len(), 2);
@@ -295,7 +322,8 @@ fn composable_tap_observers_chain_and_materialize_to_vec() {
         .on_percent(|p| percents_a.push(p))
         .on_percent(|p| percents_b.push(p))
         .on_tap(|v| tapped.push(*v))
-        .to_vec().unwrap();
+        .to_vec()
+        .unwrap();
 
     assert_eq!(out, vec![20, 40]);
     assert_eq!(tapped, vec![20, 40]);
@@ -313,4 +341,35 @@ fn watched_materialization_reports_projection_failure() {
         .to_vec();
     assert_eq!(result, Err(EvalError::DivisionByZero));
     assert_eq!(tapped, [10]);
+}
+
+#[test]
+fn finish_reports_one_run_including_empty_and_failed_delivery() {
+    let rows = tickets(8);
+    let mut reports = Vec::new();
+    let filtered = rows
+        .query(|r| r.open)
+        .on_finish(|r| reports.push(r))
+        .to_vec()
+        .unwrap();
+    assert_eq!(filtered.len(), 4);
+    assert_eq!(reports.len(), 1);
+    let report = reports[0];
+    assert_eq!(report.progress.yielded, 4);
+    assert!(report.opened_after <= report.first_row_after.unwrap());
+    assert!(report.first_row_after.unwrap() <= report.elapsed);
+
+    let empty = rows
+        .query(|r| r.id < 0)
+        .on_finish(|r| reports.push(r))
+        .run()
+        .unwrap();
+    assert_eq!(reports[1].progress, empty);
+    assert_eq!(reports[1].first_row_after, None);
+
+    let failed = rows
+        .query(|r| r.id / r.lane > 1)
+        .on_finish(|_| panic!("failed run"))
+        .run();
+    assert!(failed.is_err());
 }

@@ -209,7 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 expr: selected.projections()[0],
                 total: ValueKind::I64,
             }]);
-            let (template, params) = lower_to_physical(None, &selected, demand);
+            let (template, params) = lower_to_physical(None, &selected, demand).unwrap();
             let pipeline = MongoCompiler::compile(&template)?.bind(&params)?;
             measure("MongoDB same checked pipeline via driver", 3, expected, || {
                 c.collection()

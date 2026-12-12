@@ -6,13 +6,14 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 futures-core = "0.3"
 linqr.workspace = true
 linqr-storage.workspace = true
 linqr-relational.workspace = true
-sqlx = { version = "=0.8.3", default-features = false, features = ["sqlite", "postgres", "runtime-tokio"] }
+sqlx = { version = "=0.8.3", default-features = false, features = ["sqlite", "postgres", "json", "runtime-tokio"] }
 tokio.workspace = true
 
 [dev-dependencies]

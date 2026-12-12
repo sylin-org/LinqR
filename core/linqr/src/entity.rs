@@ -926,6 +926,12 @@ pub trait Queryable: FromRow + 'static {
     ) -> crate::ir::Filter<Self> {
         crate::ir::Filter::empty().query(f)
     }
+    /// Captures a reusable predicate, returning a typed refusal if capture cannot finish.
+    fn try_filter<R: crate::query::IntoFilter<Self>, F: Fn(&Self::Proxy) -> R>(
+        f: F,
+    ) -> Result<crate::ir::Filter<Self>, crate::ir::CaptureError> {
+        crate::ir::Filter::empty().try_query(f)
+    }
     fn leaf_scalars(&self) -> Vec<Scalar> {
         (0..Self::LEAVES).map(|i| self.field_scalar(FieldId(i as u16))).collect()
     }

@@ -1284,21 +1284,16 @@ fn run_stages(
                 let spec_doc = as_doc(spec)?;
                 sort_docs(&mut cur, spec_doc)?;
             }
-            "$skip" => {
-                let n = match spec {
-                    DocVal::I64(n) => *n as usize,
-                    DocVal::I32(n) => *n as usize,
-                    _ => return Err(StorageError::engine("$skip expects integer")),
-                };
-                cur = cur.into_iter().skip(n).collect();
-            }
-            "$limit" => {
-                let n = match spec {
-                    DocVal::I64(n) => *n as usize,
-                    DocVal::I32(n) => *n as usize,
-                    _ => return Err(StorageError::engine("$limit expects integer")),
-                };
-                cur.truncate(n);
+            "$skip" | "$limit" => {
+                let n = eval_literal(spec, env)?
+                    .as_i128()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| StorageError::engine(format!("{op} expects a row count")))?;
+                if op == "$skip" {
+                    cur = cur.into_iter().skip(n).collect();
+                } else {
+                    cur.truncate(n);
+                }
             }
             "$replaceWith" => {
                 let mut next = Vec::with_capacity(cur.len());

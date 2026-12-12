@@ -5,13 +5,14 @@ use linqr::ir::{
     CmpOp, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, PlanArena, Scalar, ValueKind,
     ValueType,
 };
-use linqr::Queryable;
+use linqr::{CaptureError, Queryable};
 use std::fmt;
 use std::sync::Arc;
 
 /// Why a LinqR plan cannot become an exact Cedar condition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CedarEmitRefusal {
+    Capture(CaptureError),
     FilterPlanRequired,
     UnsupportedAttribute(String),
     UnsupportedExpression,
@@ -22,6 +23,7 @@ pub enum CedarEmitRefusal {
 impl fmt::Display for CedarEmitRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Capture(error) => fmt::Display::fmt(error, f),
             Self::FilterPlanRequired => {
                 f.write_str("a Cedar condition requires a filter-only plan")
             }
@@ -40,7 +42,14 @@ impl fmt::Display for CedarEmitRefusal {
     }
 }
 
-impl std::error::Error for CedarEmitRefusal {}
+impl std::error::Error for CedarEmitRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Capture(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Emits a Cedar `when` clause for a filter-only plan, such as
 /// `emit_when(&policy.compliant_filter())` or `emit_when(&policy.compliant_plan())`.
@@ -51,6 +60,9 @@ impl std::error::Error for CedarEmitRefusal {}
 /// (`like "*...*"`), and `.is_in(..)` set membership are translated. Types Cedar cannot represent
 /// losslessly (such as `Decimal`, `f64`, `Bytes`, `Timestamp`, `Date`, `Uuid`) are refused.
 pub fn emit_when<T: Queryable>(plan: &LogicalPlan<T>) -> Result<Clause, CedarEmitRefusal> {
+    if let Some(error) = plan.capture_error() {
+        return Err(CedarEmitRefusal::Capture(error));
+    }
     if !plan.is_filter_only() {
         return Err(CedarEmitRefusal::FilterPlanRequired);
     }
@@ -282,6 +294,7 @@ impl Emit<'_> {
                 }
                 out
             }
+            ExprNode::Matches(..) => return Err(CedarEmitRefusal::UnsupportedExpression),
             ExprNode::Contains(target, pid) => {
                 self.check_endpoint_attr(*target)?;
                 let target_ty = self.arena.ty(*target);

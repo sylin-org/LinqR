@@ -1,5 +1,5 @@
 use linqr::prelude::*;
-use linqr_sqlite::{AsyncSqliteDb, SqliteCompiler, SqliteStore};
+use linqr_sqlite::{bind_relational_params, AsyncSqliteDb, RelationalDialect, RelationalValue, SqliteCompiler, SqliteStore};
 use linqr_storage::{lower_bounded_count, PlanCompiler, StorageError};
 use std::sync::Arc;
 
@@ -69,11 +69,15 @@ async fn bounded_count_applies_to_the_final_scoped_selection() -> Result<(), Sto
     assert!(!tenant.apply(&plan).at_least(usize::MAX).await?);
 
     let scope = Reading::plan().query(|r| r.tenant == 1u64);
-    let (template, _) = lower_bounded_count(Some(&scope), &plan, 2);
-    let sql = SqliteCompiler::compile(&template).unwrap().sql;
-    let original_window = sql.find("LIMIT 4").unwrap();
+    let (template, params) = lower_bounded_count(Some(&scope), &plan, 2).unwrap();
+    let artifact = SqliteCompiler::compile(&template).unwrap();
+    let values = bind_relational_params(&artifact.binds, &params, RelationalDialect::SqliteChecked)
+        .unwrap();
+    assert_eq!(values, [RelationalValue::I64(1), RelationalValue::I64(4), RelationalValue::I64(2)]);
+    let sql = artifact.sql;
+    let original_window = sql.find("LIMIT ?2").unwrap();
     let final_filter = sql.rfind("WHERE").unwrap();
-    let probe = sql.rfind("LIMIT 2").unwrap();
+    let probe = sql.rfind("LIMIT ?3").unwrap();
     assert!(
         original_window < final_filter && final_filter < probe,
         "{sql}"

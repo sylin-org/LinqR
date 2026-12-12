@@ -186,7 +186,7 @@ impl<T: MongoEntity> MongoRelated<T> {
             return Err(cross_db_refusal());
         }
         let (tpl, params, rels) = lower_relation_to_physical(&self.relation, plan, demand)?;
-        let (art, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
+        let PreparedPipeline { artifact: art, pipeline, .. } = prepare_pipeline(&tpl, &params, &rels)?;
         let docs = run_sync_coll(&self.base_coll, pipeline)?;
         Ok((art, docs))
     }
@@ -260,13 +260,13 @@ impl<T: MongoEntity> CardinalitySource for MongoRelated<T> {
         if self.cross_db {
             return Err(cross_db_refusal());
         }
-        if let Some(answer) = question.decisive(0) {
-            return Ok(answer);
-        }
         let bound = question.bound();
         let selected = if i64::try_from(bound).is_ok() {
             let (tpl, params, rels) = lower_relation_bounded_count(&self.relation, &plan, bound)?;
-            let (_, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
+            if let Some(answer) = question.decisive(0) {
+                return Ok(answer);
+            }
+            let pipeline = prepare_pipeline(&tpl, &params, &rels)?.pipeline;
             let docs = run_sync_coll(&self.base_coll, pipeline)?;
             decode_count_docs(&docs)?
         } else {
@@ -321,7 +321,7 @@ impl<Shape: Queryable> MongoJoined<Shape> {
         let (first, tpl, params, rels) = lower_mongo_join(&self.tree, plan, demand, |leaf| {
             (&leaf.group, &leaf.relation)
         })?;
-        let (art, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
+        let PreparedPipeline { artifact: art, pipeline, .. } = prepare_pipeline(&tpl, &params, &rels)?;
         let docs = run_sync_coll(&first.base_coll, pipeline)?;
         Ok((art, docs))
     }
@@ -397,17 +397,17 @@ impl<Shape: Queryable> CardinalitySource for MongoJoined<Shape> {
     type Decision = Result<bool, StorageError>;
 
     fn run_cardinality(self, plan: LogicalPlan<Shape>, question: Cardinality) -> Self::Decision {
-        if let Some(answer) = question.decisive(0) {
-            return Ok(answer);
-        }
         let bound = question.bound();
         let selected = if i64::try_from(bound).is_ok() {
-            let (first, mut tpl, params, rels) =
+            let (first, mut tpl, mut params, rels) =
                 lower_mongo_join(&self.tree, &plan, TerminalDemand::Count, |leaf| {
                     (&leaf.group, &leaf.relation)
                 })?;
-            bound_template_window(&mut tpl, bound);
-            let (_, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
+            bound_template_window(&mut tpl, &mut params, bound)?;
+            if let Some(answer) = question.decisive(0) {
+                return Ok(answer);
+            }
+            let pipeline = prepare_pipeline(&tpl, &params, &rels)?.pipeline;
             let docs = run_sync_coll(&first.base_coll, pipeline)?;
             decode_count_docs(&docs)?
         } else {
@@ -595,18 +595,24 @@ impl<T: MongoEntity> AsyncMongoRelated<T> {
         .await
     }
 
+    fn prepare(&self, plan: &LogicalPlan<T>, demand: TerminalDemand)
+        -> Result<(&AsyncMongoRelated<T>, PreparedPipeline), StorageError>
+    {
+        if self.cross_db {
+            return Err(cross_db_refusal());
+        }
+        let (tpl, params, rels) = lower_relation_to_physical(&self.relation, plan, demand)?;
+        Ok((self, prepare_pipeline(&tpl, &params, &rels)?))
+    }
+
     async fn run_docs(
         &self,
         plan: &LogicalPlan<T>,
         demand: TerminalDemand,
     ) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
-        if self.cross_db {
-            return Err(cross_db_refusal());
-        }
-        let (tpl, params, rels) = lower_relation_to_physical(&self.relation, plan, demand)?;
-        let (art, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
-        let docs = run_async_coll(&self.base_coll, pipeline, self.batch_size).await?;
-        Ok((art, docs))
+        let (source, prepared) = self.prepare(plan, demand)?;
+        let docs = run_async_coll(&source.base_coll, prepared.pipeline, source.batch_size).await?;
+        Ok((prepared.artifact, docs))
     }
 }
 
@@ -633,6 +639,17 @@ impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for AsyncMongoJoin {
             batch_size: left_leaf.batch_size,
             entity: PhantomData,
         }
+    }
+}
+
+impl<T: MongoEntity> linqr::inspect::ExplainSource for AsyncMongoRelated<T> {
+    type Explanation = ExplainFuture<'static>;
+
+    fn explain_plan(self, plan: LogicalPlan<T>, logical: String) -> Self::Explanation {
+        Box::pin(async move {
+            let (source, prepared) = self.prepare(&plan, Fetch::All.into())?;
+            super::inspect::explain(&source.base_coll, prepared, true, logical).await
+        })
     }
 }
 
@@ -709,16 +726,16 @@ impl<T: MongoEntity> CardinalitySource for AsyncMongoRelated<T> {
             if self.cross_db {
                 return Err(cross_db_refusal());
             }
-            if let Some(answer) = question.decisive(0) {
-                return Ok(answer);
-            }
             let bound = question.bound();
             let (tpl, params, rels) = if i64::try_from(bound).is_ok() {
                 lower_relation_bounded_count(&self.relation, &plan, bound)?
             } else {
                 lower_relation_to_physical(&self.relation, &plan, TerminalDemand::Count)?
             };
-            let (_, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
+            if let Some(answer) = question.decisive(0) {
+                return Ok(answer);
+            }
+            let pipeline = prepare_pipeline(&tpl, &params, &rels)?.pipeline;
             let docs = run_async_coll(&self.base_coll, pipeline, self.batch_size).await?;
             Ok(question.finish(decode_count_docs(&docs)?))
         })
@@ -834,17 +851,34 @@ impl<Shape: Queryable> AsyncMongoJoined<Shape> {
         .await
     }
 
+    fn prepare(&self, plan: &LogicalPlan<Shape>, demand: TerminalDemand)
+        -> Result<(&AsyncMongoJoin, PreparedPipeline), StorageError>
+    {
+        let (first, tpl, params, rels) = lower_mongo_join(&self.tree, plan, demand, |leaf| {
+            (&leaf.group, &leaf.relation)
+        })?;
+        Ok((first, prepare_pipeline(&tpl, &params, &rels)?))
+    }
+
     async fn run_docs(
         &self,
         plan: &LogicalPlan<Shape>,
         demand: TerminalDemand,
     ) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
-        let (first, tpl, params, rels) = lower_mongo_join(&self.tree, plan, demand, |leaf| {
-            (&leaf.group, &leaf.relation)
-        })?;
-        let (art, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
-        let docs = run_async_coll(&first.base_coll, pipeline, first.batch_size).await?;
-        Ok((art, docs))
+        let (source, prepared) = self.prepare(plan, demand)?;
+        let docs = run_async_coll(&source.base_coll, prepared.pipeline, source.batch_size).await?;
+        Ok((prepared.artifact, docs))
+    }
+}
+
+impl<Shape: Queryable> linqr::inspect::ExplainSource for AsyncMongoJoined<Shape> {
+    type Explanation = ExplainFuture<'static>;
+
+    fn explain_plan(self, plan: LogicalPlan<Shape>, logical: String) -> Self::Explanation {
+        Box::pin(async move {
+            let (source, prepared) = self.prepare(&plan, Fetch::All.into())?;
+            super::inspect::explain(&source.base_coll, prepared, true, logical).await
+        })
     }
 }
 
@@ -925,18 +959,18 @@ impl<Shape: Queryable> CardinalitySource for AsyncMongoJoined<Shape> {
     fn run_cardinality(self, plan: LogicalPlan<Shape>, question: Cardinality) -> Self::Decision {
         let tree = self.tree;
         Box::pin(async move {
-            if let Some(answer) = question.decisive(0) {
-                return Ok(answer);
-            }
             let bound = question.bound();
-            let (first, mut tpl, params, rels) =
+            let (first, mut tpl, mut params, rels) =
                 lower_mongo_join(&tree, &plan, TerminalDemand::Count, |leaf| {
                     (&leaf.group, &leaf.relation)
                 })?;
             if i64::try_from(bound).is_ok() {
-                bound_template_window(&mut tpl, bound);
+                bound_template_window(&mut tpl, &mut params, bound)?;
             }
-            let (_, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
+            if let Some(answer) = question.decisive(0) {
+                return Ok(answer);
+            }
+            let pipeline = prepare_pipeline(&tpl, &params, &rels)?.pipeline;
             let docs = run_async_coll(&first.base_coll, pipeline, first.batch_size).await?;
             Ok(question.finish(decode_count_docs(&docs)?))
         })

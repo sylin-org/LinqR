@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version = "1.89"
 repository.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 linqr.workspace = true

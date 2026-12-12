@@ -5,7 +5,7 @@ use super::{
 use linqr::ir::expression_is_fallible;
 use linqr::{Plan, Queryable};
 use linqr_storage::{
-    lower_to_physical, ArtifactCache, PhysicalTemplate, PlanCompiler, ProjectionShape,
+    lower_to_physical, ArtifactCache, ArtifactCacheStats, PhysicalTemplate, PlanCompiler, ProjectionShape,
     StorageError, TerminalDemand, ValueType,
 };
 use rusqlite::types::Value;
@@ -21,6 +21,11 @@ impl PlanCompiler for HeadlessSqliteCompiler {
 }
 
 static HEADLESS_CACHE: ArtifactCache<SqliteArtifact> = ArtifactCache::new();
+
+/// Cache activity for SQLite statements emitted for caller-owned connections.
+pub fn sqlite_emission_cache_stats() -> ArtifactCacheStats {
+    HEADLESS_CACHE.stats()
+}
 
 /// SQL compiled from a plan and its bindings for execution on an existing SQLite connection.
 pub struct SqliteStatement {
@@ -71,7 +76,7 @@ pub fn compile_sqlite<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<SqliteStatement, StorageError> {
     let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
-    let (template, params) = lower_to_physical(None, plan, demand);
+    let (template, params) = lower_to_physical(None, plan, demand)?;
     let (artifact, _) = HEADLESS_CACHE
         .get_or_compile::<HeadlessSqliteCompiler>(&template)
         .map_err(StorageError::unsupported)?;
@@ -88,10 +93,11 @@ pub fn compile_sqlite<T: Queryable, Out, Mode>(
 pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<SqliteStatement, StorageError> {
+    plan.validate()?;
     if !plan.is_filter_only() {
         return Err(StorageError::unsupported(SqliteRefusal::WherePlanShape));
     }
-    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count);
+    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count)?;
     if let Some(expr) = template.blocks[0].filter {
         if expression_is_fallible(&template.nodes, expr) {
             return Err(StorageError::unsupported(SqliteRefusal::CheckedPredicate));

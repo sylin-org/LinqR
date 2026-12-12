@@ -346,6 +346,7 @@ impl CompiledRelational {
 pub enum RelationalShapeRefusal {
     UncheckedStandaloneSum,
     SummaryShape,
+    TextPattern,
     UncheckedIntegerArithmetic,
     UncheckedDecimalArithmetic,
 }
@@ -565,7 +566,7 @@ fn compile_join_source(
         let mut preds = Vec::with_capacity(all_step_filters.len());
         for &fid in &all_step_filters {
             let mut p = ChunkList::from_raw("(");
-            p.append(render_expr(&filter_ctx, dialect, fid, "", binds)?);
+            p.append(render_predicate(&filter_ctx, dialect, fid, "", binds)?);
             p.push_raw(")");
             preds.push(p);
         }
@@ -868,7 +869,7 @@ pub fn compile_relational_where(
         base_cols: &entity_cols,
     };
     let chunks = match tpl.blocks[0].filter {
-        Some(expr) => render_expr(&ctx, dialect, expr, "", &mut binds)?,
+        Some(expr) => render_predicate(&ctx, dialect, expr, "", &mut binds)?,
         None => ChunkList::from_raw(match dialect {
             RelationalDialect::Postgres => "TRUE",
             RelationalDialect::SqliteHeadless | RelationalDialect::SqliteChecked => "1 = 1",
@@ -1549,7 +1550,7 @@ fn render_block_where(
     }
     let mut parts = Vec::with_capacity(usize::from(block.filter.is_some()) + block.semi_joins.len());
     if let Some(fid) = block.filter {
-        let mut expr = render_expr(ctx, dialect, fid, alias, binds)?;
+        let mut expr = render_predicate(ctx, dialect, fid, alias, binds)?;
         if !block.semi_joins.is_empty() {
             let mut wrapped = ChunkList::from_raw("(");
             wrapped.append(expr);
@@ -1562,6 +1563,30 @@ fn render_block_where(
         parts.push(render_semi_join(ctx, dialect, sj, alias, alias_seq, binds)?);
     }
     Ok(Some(ChunkList::join(parts, " AND ")))
+}
+
+// SQLite matches partial index predicates syntactically. The same non-null Boolean
+// can be a bare flag in a partial index or a leading equality key in a composite
+// index. Preserve both forms in predicate positions on the 0/1 storage domain.
+fn render_predicate(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    id: ExprId,
+    col_prefix: &str,
+    binds: &mut Vec<BindRecipe>,
+) -> Result<ChunkList, RelationalShapeRefusal> {
+    let expr = render_expr(ctx, dialect, id, col_prefix, binds)?;
+    if dialect.bool_as_integer() && matches!(ctx.node(id), ExprNode::Field(_))
+        && ctx.ty(id).kind == ValueKind::Bool && !ctx.ty(id).nullable
+    {
+        let mut predicate = ChunkList::from_raw("(");
+        predicate.append(expr.clone());
+        predicate.push_raw(" AND ");
+        predicate.append(expr);
+        predicate.push_raw(" = 1)");
+        return Ok(predicate);
+    }
+    Ok(expr)
 }
 
 fn render_expr(
@@ -1610,7 +1635,7 @@ fn render_expr(
             let mut parts = Vec::with_capacity(items.len());
             for &child in items {
                 let mut p = ChunkList::from_raw("(");
-                p.append(render_expr(ctx, dialect, child, col_prefix, binds)?);
+                p.append(render_predicate(ctx, dialect, child, col_prefix, binds)?);
                 p.push_raw(")");
                 parts.push(p);
             }
@@ -1620,7 +1645,7 @@ fn render_expr(
             let mut parts = Vec::with_capacity(items.len());
             for &child in items {
                 let mut p = ChunkList::from_raw("(");
-                p.append(render_expr(ctx, dialect, child, col_prefix, binds)?);
+                p.append(render_predicate(ctx, dialect, child, col_prefix, binds)?);
                 p.push_raw(")");
                 parts.push(p);
             }
@@ -1841,6 +1866,7 @@ fn render_expr(
                 core
             }
         }
+        ExprNode::Matches(..) => return Err(RelationalShapeRefusal::TextPattern),
         ExprNode::Contains(t, pid) => {
             let lhs = render_expr(ctx, dialect, *t, col_prefix, binds)?;
             let slot = binds.len();
@@ -2089,22 +2115,22 @@ fn render_block_subquery(
         sql.push_raw(" ORDER BY ");
         sql.append(order);
     }
+    let mut push_window_bind = |sql: &mut ChunkList, keyword, parameter| {
+        sql.push_raw(keyword);
+        sql.push_bind(binds.len());
+        binds.push(BindRecipe::Direct(parameter));
+    };
     match block.window {
         PhysicalWindow::Unbounded => {}
         PhysicalWindow::Empty => sql.push_raw(" LIMIT 0"),
-        PhysicalWindow::Take(n) => sql.push_raw(&format!(" LIMIT {}", n.get())),
-        PhysicalWindow::Offset { skip, take: None } => {
-            if dialect == RelationalDialect::Postgres {
-                sql.push_raw(&format!(" OFFSET {}", skip.get()));
-            } else {
-                sql.push_raw(&format!(" LIMIT -1 OFFSET {}", skip.get()));
+        PhysicalWindow::Take(take) => push_window_bind(&mut sql, " LIMIT ", take),
+        PhysicalWindow::Offset { skip, take } => {
+            if let Some(take) = take {
+                push_window_bind(&mut sql, " LIMIT ", take);
+            } else if dialect != RelationalDialect::Postgres {
+                sql.push_raw(" LIMIT -1");
             }
-        }
-        PhysicalWindow::Offset {
-            skip,
-            take: Some(t),
-        } => {
-            sql.push_raw(&format!(" LIMIT {} OFFSET {}", t.get(), skip.get()));
+            push_window_bind(&mut sql, " OFFSET ", skip);
         }
     }
     Ok(sql)

@@ -46,6 +46,7 @@ impl<S: LinqSource> QueryInput<S> for S {
 }
 
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct Bound<P, H> {
     pub(super) spec: P,
     pub(super) handles: H,

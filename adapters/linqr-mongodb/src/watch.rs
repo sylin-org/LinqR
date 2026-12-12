@@ -1,7 +1,7 @@
 //! Native asynchronous MongoDB collection handles, watched cursor streams, and pagers.
 
 use super::{
-    check_row_scope, compile_cached_counted_mongo, decode_aggregate_docs, decode_count_docs,
+    PreparedPipeline, check_row_scope, compile_cached_counted_mongo, decode_aggregate_docs, decode_count_docs,
     decode_out, engine, mongo_error, prepare_pipeline, simple_collation, to_document, MongoArtifact,
     MongoEntity,
 };
@@ -180,8 +180,8 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
         plan: &LogicalPlan<T>,
         demand: TerminalDemand,
     ) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, demand);
-        let (art, pipeline) = prepare_pipeline(&tpl, &params, &[])?;
+        let (tpl, params) = lower_to_physical(scope, plan, demand)?;
+        let PreparedPipeline { artifact: art, pipeline, .. } = prepare_pipeline(&tpl, &params, &[])?;
         let docs = self.run_pipeline_docs(pipeline, scope.is_some()).await?;
         Ok((art, docs))
     }
@@ -192,16 +192,16 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
         plan: &LogicalPlan<T>,
         question: Cardinality,
     ) -> Result<bool, StorageError> {
+        let bound = question.bound();
+        let (tpl, params) = if i64::try_from(bound).is_ok() {
+            lower_bounded_count(scope, plan, bound)?
+        } else {
+            lower_to_physical(scope, plan, TerminalDemand::Count)?
+        };
         if let Some(answer) = question.decisive(0) {
             return Ok(answer);
         }
-        let bound = question.bound();
-        let (tpl, params) = if i64::try_from(bound).is_ok() {
-            lower_bounded_count(scope, plan, bound)
-        } else {
-            lower_to_physical(scope, plan, TerminalDemand::Count)
-        };
-        let (_, pipeline) = prepare_pipeline(&tpl, &params, &[])?;
+        let pipeline = prepare_pipeline(&tpl, &params, &[])?.pipeline;
         let docs = self.run_pipeline_docs(pipeline, scope.is_some()).await?;
         Ok(question.finish(decode_count_docs(&docs)?))
     }
@@ -221,7 +221,8 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
             let pipeline = artifact.bind_with_relations(params, relations)?;
             (artifact, pipeline)
         } else {
-            prepare_pipeline(tpl, params, relations)?
+            let prepared = prepare_pipeline(tpl, params, relations)?;
+            (prepared.artifact, prepared.pipeline)
         };
         let mut aggregate = coll.aggregate(pipeline);
         if use_simple_collation {
@@ -270,7 +271,7 @@ impl<T: MongoEntity> AsyncMongoCollection<T> {
             scope,
             plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
+        )?;
         Self::open_template::<T, Out>(
             &self.coll,
             &tpl,
@@ -388,6 +389,20 @@ macro_rules! mongo_watch_source {
     ($handle:ident, |$this:ident| $collection:expr, $scope:expr) => {
         impl<T: MongoEntity> LinqSource for &$handle<T> {
             type Entity = T;
+        }
+
+        impl<'a, T: MongoEntity> linqr::inspect::ExplainSource for &'a $handle<T> {
+            type Explanation = linqr_storage::ExplainFuture<'a>;
+
+            fn explain_plan(self, plan: LogicalPlan<T>, logical: String) -> Self::Explanation {
+                Box::pin(async move {
+                    let $this = self;
+                    let scope: Option<&Plan<T>> = $scope;
+                    let (tpl, params) = lower_to_physical(scope, &plan, Fetch::All.into())?;
+                    let prepared = prepare_pipeline(&tpl, &params, &[])?;
+                    super::inspect::explain(&$collection.coll, prepared, scope.is_some(), logical).await
+                })
+            }
         }
 
         impl<'a, T: MongoEntity> AsyncExecutor for &'a $handle<T> {

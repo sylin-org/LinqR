@@ -456,6 +456,7 @@ fn visit_resolved(
         | ExprNode::ByteLen(x)
         | ExprNode::CharCount(x)
         | ExprNode::StartsWith(x, _)
+        | ExprNode::Matches(x, _, _)
         | ExprNode::Contains(x, _) => visit_resolved(arena, groups, *x, usage, touches),
         ExprNode::And(items) | ExprNode::Or(items) => {
             for &c in items {

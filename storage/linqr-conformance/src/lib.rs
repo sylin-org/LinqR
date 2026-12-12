@@ -77,6 +77,8 @@ pub enum CapabilityTag {
     GroupByAggregate,
     /// Substring `.contains(..)` over empty, ASCII, multi-byte UTF-8, and nullable text columns.
     StringContains,
+    /// Whole-text wildcard matching with optional component boundaries.
+    TextPattern,
     /// Server-side `.distinct()` over single, nullable, enum, and projected composite rows, followed by sort and window stages.
     DistinctStage,
     /// Exact `Decimal` storage, comparison, ordering, checked `+`/`-`/`*` arithmetic, `sum`, `min`, `max`, `avg`, and `group_by` keys.
@@ -121,6 +123,7 @@ impl CapabilityTag {
         CapabilityTag::WholeQueryExtremesAndAvg,
         CapabilityTag::GroupByAggregate,
         CapabilityTag::StringContains,
+        CapabilityTag::TextPattern,
         CapabilityTag::DistinctStage,
         CapabilityTag::DecimalColumnAndArith,
         CapabilityTag::ExactDecimalDivision,
@@ -814,7 +817,7 @@ fn check_projected<D: ConformanceTarget, T: TckEntity>(
         None,
         plan,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    );
+    ).unwrap();
     assert_eq!(
         eval_fused_projected(&tpl, &params, seed).expect("fused projected query succeeded"),
         expected,
@@ -847,7 +850,7 @@ fn check_projected_error<D: ConformanceTarget, T: TckEntity>(
         None,
         plan,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    );
+    ).unwrap();
     assert_eq!(eval_unfused_projected(None, plan, seed), Err(expected.clone()));
     assert_eq!(eval_fused_projected(&tpl, &params, seed), Err(expected.clone()));
     outcomes.push(match driver.execute_projected(seed, &tpl, &params) {
@@ -924,7 +927,7 @@ fn check_rows<D: ConformanceTarget, T: TckEntity>(
 ) {
     let expected = eval_unfused_rows(None, &plan, seed).expect("reference oracle succeeded");
     let order_state = plan.order_state(OrderState::UnorderedBag);
-    let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+    let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
     outcomes.push(match driver.execute_rows(seed, &tpl, &params) {
         Ok(actual) if rows_match_by_order_state(&column_values(&expected), &column_values(&actual), order_state) => TckOutcome::Verified(cap),
         Ok(actual) => TckOutcome::Failed {
@@ -954,7 +957,7 @@ fn check_bounded_count<D: ConformanceTarget>(
     bound: usize,
 ) -> TckOutcome {
     let expected = eval_unfused_rows(scope, plan, seed).unwrap().len().min(bound);
-    let (template, params) = lower_bounded_count(scope, plan, bound);
+    let (template, params) = lower_bounded_count(scope, plan, bound).unwrap();
     match driver.execute_count(seed, &template, &params) {
         Ok(actual) if actual == expected => TckOutcome::Verified(CapabilityTag::BoundedCount),
         Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::BoundedCount),
@@ -1009,7 +1012,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             expr: selection.projections()[0],
             total: ValueKind::I64,
         }]),
-    );
+    ).unwrap();
     let want: i64 = work.iter().filter(|w| !w.done).skip(1).map(|w| w.points).sum();
     outcomes.push(match driver.execute_aggregate(&work, &tpl, &params) {
         Ok(vals) if vals == [Scalar::I64(want)] => TckOutcome::Verified(CapabilityTag::CheckedSum),
@@ -1030,7 +1033,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         expr: selection.projections()[0],
         total: ValueKind::I64,
     }]);
-    let (tpl, params) = lower_to_physical(None, &selection, demand);
+    let (tpl, params) = lower_to_physical(None, &selection, demand).unwrap();
     outcomes.push(match driver.execute_aggregate(&extremes, &tpl, &params) {
         Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
             TckOutcome::Verified(CapabilityTag::CheckedSum)
@@ -1056,7 +1059,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             total: ValueKind::I64,
         },
     ]);
-    let (tpl, params) = lower_to_physical(None, &selection, demand);
+    let (tpl, params) = lower_to_physical(None, &selection, demand).unwrap();
     let want = eval_fused_aggregate(&tpl, &params, &work).expect("valid summary fixture");
     outcomes.push(match driver.execute_aggregate(&work, &tpl, &params) {
         Ok(result) if result == want => TckOutcome::Verified(CapabilityTag::CountAndCheckedSum),
@@ -1078,7 +1081,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                          ops: Vec<AggregateOp>| {
             let expected =
                 eval_unfused_aggregate(None, plan, &ops, data).expect("reference aggregate succeeded");
-            let (tpl, params) = lower_to_physical(None, plan, TerminalDemand::Aggregate(ops));
+            let (tpl, params) = lower_to_physical(None, plan, TerminalDemand::Aggregate(ops)).unwrap();
             assert_eq!(
                 eval_fused_aggregate(&tpl, &params, data).expect("fused aggregate succeeded"),
                 expected,
@@ -1171,7 +1174,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 None,
                 plan,
                 TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            );
+            ).unwrap();
             assert_eq!(
                 eval_fused_projected(&tpl, &params, data).expect("fused grouped query succeeded"),
                 expected,
@@ -1249,7 +1252,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             None,
             &overflow_group,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
+        ).unwrap();
         assert_eq!(
             eval_fused_projected(&ov_tpl, &ov_params, &group_extremes),
             Err(EvalError::ArithmeticOverflow),
@@ -1279,7 +1282,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             by_composite.order_state(OrderState::UnorderedBag),
         );
         let expected_group_cnt = eval_unfused_projected(None, &by_composite, &work).unwrap().len();
-        let (cnt_tpl, cnt_params) = lower_to_physical(None, &by_composite, TerminalDemand::Count);
+        let (cnt_tpl, cnt_params) = lower_to_physical(None, &by_composite, TerminalDemand::Count).unwrap();
         outcomes.push(match driver.execute_count(&work, &cnt_tpl, &cnt_params) {
             Ok(c) if c == expected_group_cnt => TckOutcome::Verified(CapabilityTag::GroupByAggregate),
             Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::GroupByAggregate),
@@ -1355,7 +1358,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     {
         let plan = Product::plan().query(|p| p.available).order_by(|p| p.id).skip(3).take(2);
         let expected_cnt = eval_unfused_rows(None, &plan, &seed).unwrap().len();
-        let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Count);
+        let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Count).unwrap();
         match driver.execute_count(&seed, &tpl, &params) {
             Ok(actual_cnt) if actual_cnt == expected_cnt => {
                 outcomes.push(TckOutcome::Verified(CapabilityTag::WindowedCount));
@@ -1380,7 +1383,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     {
         let plan = Product::plan().query(|p| p.available).order_by(|p| p.id).skip(10);
         let expected_exists = !eval_unfused_rows(None, &plan, &seed).unwrap().is_empty();
-        let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Exists);
+        let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Exists).unwrap();
         match driver.execute_exists(&seed, &tpl, &params) {
             Ok(actual) if actual == expected_exists => {
                 outcomes.push(TckOutcome::Verified(CapabilityTag::WindowedExists));
@@ -1438,7 +1441,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             None,
             &plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
+        ).unwrap();
         match driver.execute_rows(&nul_seed, &tpl, &params) {
             Ok(actual) => {
                 if rows_match_by_order_state(&column_values(&expected), &column_values(&actual), OrderState::UnorderedBag) {
@@ -1575,7 +1578,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     {
         let refused = |case_name: &'static str, seed: &[Measurement], plan: Plan<Measurement>| {
             assert_eq!(eval_unfused_rows(None, &plan, seed).err(), Some(EvalError::NonFiniteFloat), "the reference refuses {case_name}");
-            let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+            let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
             match driver.execute_rows(seed, &tpl, &params) {
                 Err(StorageError::Value(_)) => TckOutcome::Verified(CapabilityTag::NonFiniteFloatGuard),
                 Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::NonFiniteFloatGuard),
@@ -1654,6 +1657,16 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         CapabilityTag::UuidColumn,
         Event::plan().query(q!(|e| e.token >= nil)).order_by(|e| ((e.token, SortDir::Desc), e.id)),
     );
+
+    let mut labels = seed.clone();
+    labels[0].name = "blue/red".to_owned();
+    labels[1].name = "red".to_owned();
+    check_rows(driver, &mut outcomes, &labels, "pattern_single_component",
+        CapabilityTag::TextPattern,
+        Product::plan().query(|p| p.name.matches_pattern("*red", Some('/'))));
+    check_rows(driver, &mut outcomes, &labels, "pattern_component_sequence",
+        CapabilityTag::TextPattern,
+        Product::plan().query(q!(|p| p.name.matches_pattern("**/r?d", Some('/')))));
 
     // 24. StringContains: `.contains(..)` in unadorned closures and `q!` over empty, ASCII,
     //     multi-byte UTF-8, non-matching, and nullable `Option<String>` columns.
@@ -1858,7 +1871,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             ("distinct_count_nullable_column", &*tag_distinct),
         ] {
             let expected_cnt = eval_unfused_projected(None, dist_plan, &seed).unwrap().len();
-            let (cnt_tpl, cnt_params) = lower_to_physical(None, dist_plan, TerminalDemand::Count);
+            let (cnt_tpl, cnt_params) = lower_to_physical(None, dist_plan, TerminalDemand::Count).unwrap();
             assert_eq!(eval_fused_count(&cnt_tpl, &cnt_params, &seed).unwrap(), expected_cnt);
             outcomes.push(match driver.execute_count(&seed, &cnt_tpl, &cnt_params) {
                 Ok(c) if c == expected_cnt => TckOutcome::Verified(CapabilityTag::DistinctStage),
@@ -2119,7 +2132,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             Err(EvalError::ArithmeticOverflow),
         );
         let (sum_ovf_tpl, sum_ovf_params) =
-            lower_to_physical(None, &sum_ovf_plan, TerminalDemand::Aggregate(sum_ovf_ops));
+            lower_to_physical(None, &sum_ovf_plan, TerminalDemand::Aggregate(sum_ovf_ops)).unwrap();
         outcomes.push(
             match driver.execute_aggregate(&sum_ovf_lines, &sum_ovf_tpl, &sum_ovf_params) {
                 Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
@@ -2161,7 +2174,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             eval_unfused_aggregate(None, &dyadic_sel, &dec_agg_ops, &dec_lines)
                 .expect("reference Decimal aggregate succeeded");
         let (dec_agg_tpl, dec_agg_params) =
-            lower_to_physical(None, &dyadic_sel, TerminalDemand::Aggregate(dec_agg_ops));
+            lower_to_physical(None, &dyadic_sel, TerminalDemand::Aggregate(dec_agg_ops)).unwrap();
         assert_eq!(
             eval_fused_aggregate(&dec_agg_tpl, &dec_agg_params, &dec_lines).unwrap(),
             expected_dec_agg,
@@ -2204,7 +2217,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         let expected_empty_dec =
             eval_unfused_aggregate(None, &empty_dec_sel, &empty_dec_ops, &dec_lines).unwrap();
         let (empty_dec_tpl, empty_dec_params) =
-            lower_to_physical(None, &empty_dec_sel, TerminalDemand::Aggregate(empty_dec_ops));
+            lower_to_physical(None, &empty_dec_sel, TerminalDemand::Aggregate(empty_dec_ops)).unwrap();
         outcomes.push(
             match driver.execute_aggregate(&dec_lines, &empty_dec_tpl, &empty_dec_params) {
                 Ok(actual) if actual == expected_empty_dec => {
@@ -2774,6 +2787,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             WholeQueryExtremesAndAvg,
             GroupByAggregate,
             StringContains,
+            TextPattern,
             DecimalColumnAndArith,
             ExactDecimalDivision,
             InnerJoinProjectAndGroup,
@@ -2834,6 +2848,13 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         ],
         true,
     )?;
+    caught("Mutant::BoundaryIgnoringDriver", |template| {
+        for node in &mut template.nodes {
+            if let ExprNode::Matches(_, _, separator) = &mut node.op {
+                *separator = None;
+            }
+        }
+    }, &[TextPattern], true)?;
     caught(
         "Mutant::ContainsIgnoringDriver", ignore_contains,
         &[StringContains],

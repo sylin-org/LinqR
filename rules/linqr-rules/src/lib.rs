@@ -4,7 +4,7 @@ extern crate self as linqr_rules;
 use linqr::entity::{ColumnDef, Schema};
 use linqr::ir::{eval_expr, ExprId, ExprNode, Filter, LogicalPlan, LogicalStage, PlanArena, Scalar};
 use linqr::query::{AsyncExecutor, Fetch, IntoFilter, LinqSource};
-use linqr::{EvalError, Plan, Queryable};
+use linqr::{CaptureError, EvalError, Plan, PlanAlgebraError, Queryable};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::OnceLock;
@@ -84,6 +84,7 @@ struct RuleEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleError {
+    Capture(CaptureError),
     ExpectedFilterOnly,
     DuplicateCode,
     DuplicatePredicate,
@@ -91,13 +92,18 @@ pub enum RuleError {
 impl std::fmt::Display for RuleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Capture(error) => return std::fmt::Display::fmt(error, f),
             Self::ExpectedFilterOnly => "policy rules require filter-only plans",
             Self::DuplicateCode => "a rule with this code already exists",
             Self::DuplicatePredicate => "a rule with this predicate already exists",
         })
     }
 }
-impl std::error::Error for RuleError {}
+impl std::error::Error for RuleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self { Self::Capture(error) => Some(error), _ => None }
+    }
+}
 
 /// A composable set of domain rules over `T` interned into a single shared [`PlanArena`].
 pub struct Policy<T: Queryable> {
@@ -113,8 +119,8 @@ impl<T: Queryable> Clone for Policy<T> {
         Self {
             arena: self.arena.clone(),
             entries: self.entries.clone(),
-            compliant: OnceLock::new(),
-            violating: OnceLock::new(),
+            compliant: self.compliant.clone(),
+            violating: self.violating.clone(),
             _entity: PhantomData,
         }
     }
@@ -239,6 +245,7 @@ impl<T: Queryable> Policy<T> {
         description: impl Into<String>,
         plan: Plan<T, T, M>,
     ) -> Result<(), RuleError> {
+        if let Some(error) = plan.capture_error() { return Err(RuleError::Capture(error)); }
         if !plan.is_filter_only() {
             return Err(RuleError::ExpectedFilterOnly);
         }
@@ -249,6 +256,7 @@ impl<T: Queryable> Policy<T> {
         // Check canonical duplicate inside a scratch clone only on failure, or intern directly:
         let mut candidate_arena = self.arena.clone();
         let candidate = merge_filters(&plan, &mut candidate_arena);
+        if let Some(error) = candidate_arena.capture_error() { return Err(RuleError::Capture(error)); }
         if self
             .entries
             .iter()
@@ -256,9 +264,13 @@ impl<T: Queryable> Policy<T> {
         {
             return Err(RuleError::DuplicatePredicate);
         }
+        if severity == RuleSeverity::Must {
+            let required = self.entries.iter().filter(|rule| rule.severity == RuleSeverity::Must).map(|rule| rule.expr);
+            let (compliant, violating) = Self::policy_filters(&candidate_arena, required.chain([candidate]))?;
+            self.compliant = OnceLock::from(compliant);
+            self.violating = OnceLock::from(violating);
+        }
         self.arena = candidate_arena;
-        self.compliant.take();
-        self.violating.take();
         self.entries.push(RuleEntry {
             code,
             severity,
@@ -278,6 +290,7 @@ impl<T: Queryable> Policy<T> {
                 return Err(RuleError::DuplicateCode);
             }
             let mapped = candidate_arena.import_expr(&other.arena, incoming.expr);
+            if let Some(error) = candidate_arena.capture_error() { return Err(RuleError::Capture(error)); }
             if combined_entries
                 .iter()
                 .any(|r| candidate_arena.cmp_canonical(r.expr, mapped).is_eq())
@@ -291,10 +304,12 @@ impl<T: Queryable> Policy<T> {
                 expr: mapped,
             });
         }
+        let required = combined_entries.iter().filter(|rule| rule.severity == RuleSeverity::Must).map(|rule| rule.expr);
+        let (compliant, violating) = Self::policy_filters(&candidate_arena, required)?;
         self.arena = candidate_arena;
         self.entries = combined_entries;
-        self.compliant.take();
-        self.violating.take();
+        self.compliant = OnceLock::from(compliant);
+        self.violating = OnceLock::from(violating);
         Ok(())
     }
 
@@ -304,26 +319,31 @@ impl<T: Queryable> Policy<T> {
         Ok(self)
     }
 
+    fn policy_filters(
+        source: &PlanArena,
+        mut required: impl Iterator<Item = ExprId>,
+    ) -> Result<(Filter<T>, Filter<T>), RuleError> {
+        let Some(first) = required.next() else {
+            return Ok((Filter::empty(), Filter::empty().not()));
+        };
+        let compliant = Filter::try_from_expr(|arena| {
+            let mut acc = arena.import_expr(source, first);
+            for next in required {
+                let rhs = arena.import_expr(source, next);
+                acc = arena.mk_and(acc, rhs);
+            }
+            acc
+        }).map_err(|error| match error {
+            PlanAlgebraError::Capture(error) => RuleError::Capture(error),
+            _ => RuleError::ExpectedFilterOnly,
+        })?;
+        let violating = compliant.clone().not();
+        if let Some(error) = violating.capture_error() { return Err(RuleError::Capture(error)); }
+        Ok((compliant, violating))
+    }
+
     fn compliant(&self) -> &Filter<T> {
-        self.compliant.get_or_init(|| {
-            let mut must_exprs = self
-                .entries
-                .iter()
-                .filter(|r| r.severity == RuleSeverity::Must)
-                .map(|r| r.expr);
-            let Some(first) = must_exprs.next() else {
-                return Filter::empty();
-            };
-            Filter::try_from_expr(|arena| {
-                let mut acc = arena.import_expr(&self.arena, first);
-                for next in must_exprs {
-                    let rhs = arena.import_expr(&self.arena, next);
-                    acc = arena.mk_and(acc, rhs);
-                }
-                acc
-            })
-            .expect("rule expressions are non-null booleans")
-        })
+        self.compliant.get_or_init(Filter::empty)
     }
 
     fn violating(&self) -> &Filter<T> {

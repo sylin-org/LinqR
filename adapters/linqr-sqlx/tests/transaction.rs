@@ -47,9 +47,10 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
         .query(|row| row.name.starts_with(prefix))
         .select(q!(|row| (row.id, if row.id > projection_cutoff { row.tenant } else { row.id })));
     let statement = compile_sqlite(&plan)?;
-    assert_eq!(statement.binds().len(), 3);
+    assert_eq!(statement.binds().len(), 4);
     assert_eq!(statement.outputs().len(), 2);
-    assert!(statement.sql().starts_with("SELECT _q1.id, CASE WHEN (_q1.id > ?2)"));
+    assert!(statement.sql().starts_with("SELECT _q1.id, CASE WHEN (_q1.id > ?3)"));
+    assert!(statement.sql().contains("LIMIT ?2"));
     let mut builder = QueryBuilder::new("");
     push_sqlite(&mut builder, &statement);
     assert!(!builder.sql().contains(prefix));
@@ -157,15 +158,16 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
         .select(q!(|row| (row.id, row.id + offset)));
 
     let statement = compile_postgres(&plan)?;
-    assert_eq!(statement.binds().len(), 5);
+    assert_eq!(statement.binds().len(), 6);
     assert_eq!(statement.outputs().len(), 2);
-    // Outer projection bind (`$2`) precedes inner subquery bind (`$1`) in SQL text:
+    // Outer projection bind (`$3`) precedes inner subquery bind (`$1`) in SQL text:
     assert!(
-        statement.sql().starts_with("SELECT _q1.id, (_q1.id + $2) FROM (SELECT "),
+        statement.sql().starts_with("SELECT _q1.id, (_q1.id + $3) FROM (SELECT "),
         "sql={}",
         statement.sql()
     );
-    assert!(statement.sql().contains("STARTS_WITH(_q1.name, $5)"), "sql={}", statement.sql());
+    assert!(statement.sql().contains("STARTS_WITH(_q1.name, $6)"), "sql={}", statement.sql());
+    assert!(statement.sql().contains("LIMIT $2"));
     assert!(statement.sql().contains("OCTET_LENGTH(_q1.name)"), "sql={}", statement.sql());
     assert!(statement.sql().contains("CHAR_LENGTH(_q1.name)"), "sql={}", statement.sql());
     assert!(statement.sql().contains("(_q1.points IS NULL)"), "sql={}", statement.sql());
@@ -182,7 +184,8 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
         built_sql.starts_with("WITH filtered AS (SELECT _q1.id, (_q1.id + $1) FROM (SELECT "),
         "built_sql={built_sql}"
     );
-    assert!(built_sql.ends_with("WHERE id > $6"), "built_sql={built_sql}");
+    assert!(built_sql.contains("LIMIT $3"), "built_sql={built_sql}");
+    assert!(built_sql.ends_with("WHERE id > $7"), "built_sql={built_sql}");
 
     let opt_target: Option<i64> = Some(20);
     let null_safe_eq = compile_postgres_where(&Record::plan().query(q!(|row| row.points == opt_target)))?;

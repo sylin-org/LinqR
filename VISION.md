@@ -77,6 +77,12 @@ that composes plans cannot inject SQL, and cannot widen a row scope it was hande
    shims, parallel traits, and wrapper layers around misaligned boundaries are debt, not
    stability. When new work exposes friction or duplication in an existing seam, replace the seam
    across the workspace so the engine converges on fewer, sharper moving parts.
+8. **One intent, one plan.** A shorthand earns its place when it names a common intent
+   and expands to an ordinary query. The field predicate defines the meaning. A row predicate
+   may name a natural field, and a source or query may offer the same predicate as a method.
+   All spellings preserve the stage position, expression and bound values. A shortcut cannot
+   introduce its own evaluator, traversal, cache or subscription. Any optimization must benefit
+   the full expression too. [ADR 0029](docs/adr/0029-canonical-predicates-and-filesystem-changes.md)
 
 ## Non-goals
 

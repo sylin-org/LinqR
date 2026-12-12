@@ -51,7 +51,7 @@ async fn distinguishes_take_then_filter_from_filter_then_take_across_all_three_o
         None,
         &plan_take_first,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    );
+    ).unwrap();
     assert_eq!(tpl_a.blocks.len(), 2, "Take -> Filter must create a 2-block fusion barrier!");
     let fused_a = eval_fused_rows(&tpl_a, &params_a, &data).unwrap();
     let sql_a: Vec<Product> = db.order_by(|p| p.id).take(4).query(|p| p.available).await.unwrap();
@@ -68,7 +68,7 @@ async fn distinguishes_take_then_filter_from_filter_then_take_across_all_three_o
         None,
         &plan_filter_first,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    );
+    ).unwrap();
     assert_eq!(tpl_b.blocks.len(), 1, "Sort -> Filter -> Take must fuse into 1 QueryBlock!");
     let fused_b = eval_fused_rows(&tpl_b, &params_b, &data).unwrap();
     let sql_b: Vec<Product> = db.order_by(|p| p.id).query(|p| p.available).take(4).await.unwrap();
@@ -90,7 +90,7 @@ async fn fuses_take_then_skip_and_preserves_take_zero_cardinality() {
         None,
         &plan,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    );
+    ).unwrap();
     assert_eq!(tpl.blocks.len(), 1);
     let fused = eval_fused_rows(&tpl, &params, &data).unwrap();
     let sql_rows: Vec<Product> = db.order_by(|p| p.id).take(6).skip(2).await.unwrap();
@@ -126,7 +126,7 @@ fn checked_arithmetic_does_not_reorder_fallible_expression_ahead_of_guard() {
         None,
         &plan,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    );
+    ).unwrap();
     let fused = eval_fused_rows(&tpl, &params, &data).unwrap();
     assert_eq!(unfused, fused);
 
@@ -145,7 +145,7 @@ fn checked_arithmetic_does_not_reorder_fallible_expression_ahead_of_guard() {
         None,
         &unguarded,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    );
+    ).unwrap();
     let bad_art = SqliteCompiler::compile(&bad_tpl).unwrap();
     let bad_err = store.exec_artifact_rows(&bad_art, &bad_params).unwrap_err();
     assert!(matches!(bad_err, StorageError::Eval(EvalError::ArithmeticOverflow)));
@@ -262,7 +262,7 @@ fn proptest_three_oracle_equivalence() {
             AggregateOp::Count,
             AggregateOp::Sum { expr: selection.projections()[0], total: ValueKind::I64 },
         ]);
-        let (template, params) = lower_to_physical(None, &selection, demand);
+        let (template, params) = lower_to_physical(None, &selection, demand).unwrap();
         let expected_agg = vec![Scalar::U64(expected_summary.0), Scalar::I64(expected_summary.1)];
         prop_assert_eq!(eval_fused_aggregate(&template, &params, &dataset).unwrap(), expected_agg.clone());
         let sqlite = SqliteStore::open_in_memory(&dataset).unwrap();
@@ -369,7 +369,7 @@ fn proptest_three_oracle_equivalence() {
             None,
             &plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
+        ).unwrap();
         let oracle_b = eval_fused_rows(&tpl_rows, &params_rows, &dataset).unwrap();
 
         // Oracle C: compiled SQL executed on live SQLite (`rusqlite`)
@@ -394,7 +394,7 @@ fn proptest_three_oracle_equivalence() {
             None,
             &plan_q,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
+        ).unwrap();
         let q_sql = store.exec_artifact_rows(&SqliteCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
         prop_assert!(
             rows_match_by_order_state(&oracle_a, &q_mem, order_state),
@@ -423,12 +423,12 @@ fn proptest_three_oracle_equivalence() {
         );
 
         // `Count` and `Exists` demands are checked against oracle A as well.
-        let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count);
+        let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count).unwrap();
         let art_cnt = SqliteCompiler::compile(&tpl_cnt).unwrap();
         let sql_cnt = store.exec_artifact_scalar_u64(&art_cnt, &p_cnt).unwrap() as usize;
         prop_assert_eq!(sql_cnt, oracle_a.len());
 
-        let (tpl_ex, p_ex) = lower_to_physical(None, &plan, TerminalDemand::Exists);
+        let (tpl_ex, p_ex) = lower_to_physical(None, &plan, TerminalDemand::Exists).unwrap();
         let art_ex = SqliteCompiler::compile(&tpl_ex).unwrap();
         let sql_ex = store.exec_artifact_scalar_u64(&art_ex, &p_ex).unwrap() != 0;
         prop_assert_eq!(sql_ex, !oracle_a.is_empty());
@@ -441,7 +441,7 @@ fn proptest_three_oracle_equivalence() {
         prop_assert_eq!(dataset.apply(&plan_q).at_least(bound).unwrap(), expected >= bound);
         prop_assert_eq!(dataset.apply(&plan).is_unique().unwrap(), expected == 1);
         prop_assert_eq!(dataset.apply(&plan_q).is_unique().unwrap(), expected == 1);
-        let (bounded, args) = lower_bounded_count(None, &plan, bound);
+        let (bounded, args) = lower_bounded_count(None, &plan, bound).unwrap();
         let sql = SqliteCompiler::compile(&bounded).unwrap();
         prop_assert_eq!(eval_fused_rows(&bounded, &args, &dataset).unwrap().len(), expected.min(bound));
         prop_assert_eq!(store.exec_artifact_scalar_u64(&sql, &args).unwrap() as usize, expected.min(bound));
@@ -611,8 +611,8 @@ fn proptest_six_way_equivalence_on_nested_entity() {
         prop_assert!(same(&reference, &reference_q), "closure != q! (reference) for {steps:?}");
 
         // 2. fused template
-        let (tpl, params) = lower_to_physical(None, &plan, demand());
-        let (tpl_q, params_q) = lower_to_physical(None, &plan_q, demand());
+        let (tpl, params) = lower_to_physical(None, &plan, demand()).unwrap();
+        let (tpl_q, params_q) = lower_to_physical(None, &plan_q, demand()).unwrap();
         let fused = eval_fused_rows(&tpl, &params, &dataset).unwrap();
         prop_assert!(same(&reference, &fused), "reference != fused for {steps:?}");
 
@@ -639,8 +639,8 @@ fn proptest_six_way_equivalence_on_nested_entity() {
         prop_assert!(same(&reference, &doc_q), "reference != documents (q!) for {steps:?}");
 
         // Count, Exists, and checked Sum on both providers.
-        let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count);
-        let (tpl_ex, p_ex) = lower_to_physical(None, &plan_q, TerminalDemand::Exists);
+        let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count).unwrap();
+        let (tpl_ex, p_ex) = lower_to_physical(None, &plan_q, TerminalDemand::Exists).unwrap();
         prop_assert_eq!(store.exec_artifact_scalar_u64(&SqliteCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap() as usize, reference.len());
         prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), reference.len());
         prop_assert_eq!(store.exec_artifact_scalar_u64(&SqliteCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap() != 0, !reference.is_empty());
@@ -655,7 +655,7 @@ fn proptest_six_way_equivalence_on_nested_entity() {
                 expr: points_sel.projections()[0],
                 total: ValueKind::I64,
             }]),
-        );
+        ).unwrap();
         let (tpl_sum_q, p_sum_q) = lower_to_physical(
             None,
             &points_sel_q,
@@ -663,7 +663,7 @@ fn proptest_six_way_equivalence_on_nested_entity() {
                 expr: points_sel_q.projections()[0],
                 total: ValueKind::I64,
             }]),
-        );
+        ).unwrap();
         let expected_sum_row = vec![Scalar::I64(expected_sum)];
         prop_assert_eq!(
             store.exec_artifact_aggregate(&SqliteCompiler::compile(&tpl_sum).unwrap(), &p_sum).unwrap(),
@@ -931,7 +931,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             None,
             &grouped,
             TerminalDemand::Rows(ProjectionShape::Exprs(grouped.projections().to_vec())),
-        );
+        ).unwrap();
         let fused_scalars = eval_fused_projected(&tpl_g, &params_g, &dataset).unwrap();
         let sql_scalars = store.exec_artifact_projected(&SqliteCompiler::compile(&tpl_g).unwrap(), &params_g).unwrap();
         let doc_scalars = docs.exec_projected(&JsonDocCompiler::compile(&tpl_g).unwrap(), &params_g).unwrap();
@@ -1414,5 +1414,54 @@ fn proptest_epic07_cross_topology_oracles() {
             prop_assert_eq!(m_without, expected_without);
             prop_assert_eq!(m_rollup, expected_rollup);
         }
+    });
+}
+
+// An independent dynamic-programming oracle for whole-value wildcards. The
+// production matcher instead retries only the last wildcard without a matrix.
+fn wildcard_oracle<T: Eq>(value: &[T], pattern: &[T], star: T, single: impl Fn(&T, &T) -> bool) -> bool {
+    let mut hits = vec![false; value.len() + 1];
+    hits[0] = true;
+    for token in pattern {
+        if token == &star {
+            for i in 1..hits.len() {
+                hits[i] |= hits[i - 1];
+            }
+        } else {
+            for i in (1..hits.len()).rev() {
+                hits[i] = hits[i - 1] && single(&value[i - 1], token);
+            }
+            hits[0] = false;
+        }
+    }
+    hits[value.len()]
+}
+
+#[test]
+fn proptest_wildcards_agree_across_paths_plans_and_streams() {
+    use linqr_fs::prelude::{EntryKind, FileEntry, Matching, PathMatches, ExplicitPathMatches};
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    proptest!(ProptestConfig { cases: 150, ..algebra_config() }, |(
+        path in "[abé/]{1,12}",
+        pattern in "[abé/*?]{0,12}",
+    )| {
+        let parts = |s: &str| s.split('/').map(str::to_owned).collect::<Vec<_>>();
+        let expected = wildcard_oracle(&parts(&path), &parts(&pattern), "**".into(), |s,p| {
+            wildcard_oracle(&s.chars().collect::<Vec<_>>(), &p.chars().collect::<Vec<_>>(), '*',
+                |c,t| *t == '?' || c == t)
+        });
+        let data = vec![FileEntry {
+            path, name: String::new(), extension: None, depth: 1, kind: EntryKind::File,
+            size: 0, readonly: false, modified_ns: None,
+        }];
+        let saved = linqr_fs::fs.files(".").matching(&pattern).plan();
+        let explicit = FileEntry::plan().query(q!(|f| f.path.matches(&pattern)));
+        prop_assert_eq!(data.apply(&saved).exists().unwrap(), expected);
+        prop_assert_eq!(data.apply(&explicit).exists().unwrap(), expected);
+        prop_assert_eq!(data.query(|f| f.path.matches(&pattern)).exists().unwrap(), expected);
+        let (tpl, params) = lower_to_physical(None, &saved, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
+        prop_assert_eq!(eval_fused_rows(&tpl, &params, &data).unwrap().len(), usize::from(expected));
+        let feed = linqr_stream::Feed::new(futures_util::stream::iter(data));
+        prop_assert_eq!(rt.block_on(feed.apply(&saved).exists()).unwrap(), expected);
     });
 }

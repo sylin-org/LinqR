@@ -102,6 +102,9 @@ impl<T: Queryable> LogicalPlan<T> {
         field: impl Fn(&ColumnDef) -> String,
         parameter: impl Fn(ParamId, Option<&ColumnDef>, &Scalar) -> String,
     ) -> String {
+        if let Some(error) = self.capture_error() {
+            return format!("{result} | capture failed ({error})");
+        }
         let expr = |root| self.format_expr(root, &field, &parameter);
         for stage in self.stages() {
             match stage {
@@ -207,6 +210,13 @@ fn format_expression(
             out.push_str("starts_with(");
             write_expr(out, *id);
             write!(out, ", {})", parameter(*param)).unwrap();
+        }
+        ExprNode::Matches(id, param, separator) => {
+            out.push_str("matches(");
+            write_expr(out, *id);
+            write!(out, ", {}", parameter(*param)).unwrap();
+            if let Some(sep) = separator { write!(out, ", {sep:?}").unwrap(); }
+            out.push(')');
         }
         ExprNode::Contains(id, param) => {
             out.push_str("contains(");

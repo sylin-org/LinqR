@@ -90,6 +90,7 @@ fn mongodb_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
         CapabilityTag::BytesOrder,
         CapabilityTag::SubMillisecondTimestamps,
         CapabilityTag::ExactDecimalDivision,
+        CapabilityTag::TextPattern,
     ];
     let expected: Vec<CapabilityTag> = CapabilityTag::ALL.iter().copied().filter(|c| !refused.contains(c)).collect();
     assert_eq!(report.verified_capabilities.iter().copied().collect::<Vec<_>>(), expected, "{:#?}", report.outcomes);
@@ -149,7 +150,7 @@ fn a_scoped_collection_cannot_see_or_reach_another_tenant() {
     // The pipeline starts with the scope, ahead of everything the caller wrote.
     let scope = Product::plan().query(|p| p.tenant_id == 1u64);
     let user = Product::plan().order_by(|p| p.price).take(2);
-    let (tpl, params) = lower_to_physical(Some(&scope), &user, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+    let (tpl, params) = lower_to_physical(Some(&scope), &user, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
     let pipeline = MongoCompiler::compile(&tpl).unwrap().bind(&params).unwrap();
     assert_eq!(pipeline[0], doc! { "$match": { "tenant_id": { "$eq": 1i64 } } });
 }
@@ -643,6 +644,28 @@ async fn async_mongo_database_supports_decimal128_joins_semi_joins_grouping_watc
     lines.insert_ordered(&lines_seed).await?;
 
     let t7_orders = orders.scoped(|o| o.tenant_id == 7);
+    let ranked = (&t7_orders)
+        .query(|o| o.customer.contains_at_least(["APPROVED", ": ", "unlisted"], 2))
+        .order_by(|o| o.id).take(2).select(|o| o.id);
+    let evidence = ranked.explain().await?;
+    assert_eq!(evidence.engine, "MongoDB");
+    assert!(evidence.scans_table() || evidence.uses_index(), "{evidence:?}");
+    assert!(!format!("{evidence:?}").contains("APPROVED"));
+    assert!(ranked.explain().await?.cache_hit);
+    let mut report = None;
+    let ids = ranked.on_finish(|r| report = Some(r)).all().await?;
+    assert_eq!(ids, [1]);
+    let report = report.unwrap();
+    assert_eq!(report.progress.yielded, 1);
+    assert!(report.opened_after <= report.first_row_after.unwrap());
+    assert!(report.first_row_after.unwrap() <= report.elapsed);
+
+    let paired = (&t7_orders)
+        .join((&lines).on(|o, l| o.id == l.order_id))
+        .select(|o, l| (o.id, l.id));
+    assert!(!paired.explain().await?.steps.is_empty());
+    assert_eq!(paired.count().await?, 2);
+
 
     let joined_total = (&t7_orders)
         .join((&lines).on(|o, l| o.id == l.order_id))

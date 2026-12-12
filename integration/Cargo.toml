@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dev-dependencies]
 linqr.workspace = true
@@ -22,6 +23,7 @@ linqr-jsondoc.workspace = true
 linqr-mongodb.workspace = true
 rusqlite.workspace = true
 linqr-stream.workspace = true
+linqr-fs.workspace = true
 futures-util = "0.3"
 mongodb.workspace = true
 linqr-conformance = { workspace = true, features = ["proptest"] }

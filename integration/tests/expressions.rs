@@ -46,8 +46,8 @@ fn membership_reuses_one_template_and_rebinds_each_list() {
         let plan = Sample::plan().query(q!(|p| p.id.is_in(&values)));
         let probed = Sample::plan().query(|p| p.id.is_in(&values));
         let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
-        let (template, params) = lower_to_physical(None, &plan, demand.clone());
-        assert!(template == lower_to_physical(None, &probed, demand).0);
+        let (template, params) = lower_to_physical(None, &plan, demand.clone()).unwrap();
+        assert!(template == lower_to_physical(None, &probed, demand).unwrap().0);
         assert_eq!(
             params,
             vec![Scalar::List(values.into_iter().map(Scalar::U64).collect())]
@@ -133,7 +133,7 @@ proptest! {
         let explicit = Sample::plan().query(q!(|p| p.quantity.is_in(&values) != negate));
         for plan in [probed, explicit] {
             let plan = plan.order_by(|p| p.id);
-            let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+            let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
             prop_assert_eq!(ids(&eval_unfused_rows(None, &plan, &rows).unwrap()), &expected[..]);
             prop_assert_eq!(ids(&eval_fused_rows(&tpl, &params, &rows).unwrap()), &expected[..]);
             let (sql, _) = compile_cached_sqlite(&tpl).unwrap();

@@ -1,0 +1,70 @@
+use linqr::prelude::*;
+
+#[derive(Queryable)]
+struct Ticket {
+    id: i64,
+    title: String,
+    points: i64,
+    open: bool,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let tickets = vec![
+        Ticket {
+            id: 1,
+            title: "Fix login".into(),
+            points: 8,
+            open: true,
+        },
+        Ticket {
+            id: 2,
+            title: "Fix logout".into(),
+            points: 5,
+            open: true,
+        },
+        Ticket {
+            id: 3,
+            title: "Fix login errors".into(),
+            points: 13,
+            open: false,
+        },
+    ];
+    let urgent = Ticket::filter(|t| t.points >= 8);
+    let open = q!(Ticket => |t| t.open);
+    assert_eq!(tickets.query(&open).apply(&urgent).count()?, 1);
+
+    let search = Ticket::plan()
+        .query(|t| t.open && t.title.contains_at_least(["Fix", "login"], 2))
+        .order_by(|t| (t.points.desc(), t.id))
+        .take(20);
+    let total = tickets.apply(&search).sum(|t| t.points)?;
+    assert_eq!(total, 8);
+    println!("Open ticket points = {total}");
+
+    #[cfg(feature = "sqlite")]
+    inspect(&tickets, &search, total)?;
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::main(flavor = "current_thread")]
+async fn inspect(
+    tickets: &[Ticket],
+    search: &Plan<Ticket>,
+    expected: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
+
+    let db = AsyncSqliteDb::new(SqliteStore::open_in_memory(tickets)?.into());
+    let ranked = db.apply(search);
+    println!("{}", ranked.explain().await?);
+    assert_eq!(ranked.sum(|t| t.points).await?, expected);
+    let ids = db
+        .apply(search)
+        .select(|t| t.id)
+        .on_finish(|r| println!("Rows delivered = {} in {:?}", r.progress.yielded, r.elapsed))
+        .all()
+        .await?;
+    assert_eq!(ids, [1]);
+    Ok(())
+}

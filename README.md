@@ -10,8 +10,14 @@ crates and adapters run the same intent, with the same meaning, on SQLite, Postg
 It is not an ORM. LinqR owns no entity lifecycle, tracks no changes, loads nothing lazily and
 issues no DDL. It reads sets and returns values.
 
-Status: `0.1.0`, the executable semantic foundation. The API is unstable and the crates are not
-published; depend on them by path or git.
+LinqR is pre-1.0. Use a local path or pin a Git revision. See the
+[compatibility policy](docs/COMPATIBILITY.md) and the [standalone example](examples/tickets/src/main.rs).
+Choose either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).
+
+```sh
+cargo run --locked --manifest-path examples/tickets/Cargo.toml
+cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
+```
 
 Look up a query in the [operator cheat sheet](docs/QUICKSHEET.md), follow the
 [worked scenarios](docs/SCENARIOS.md), or use the [database adapter manual](docs/ADAPTERS.md) to integrate an engine.
@@ -57,7 +63,7 @@ to be run somewhere else is here, and nothing here names a particular engine.
 | Crate | What it is | Depends on |
 | --- | --- | --- |
 | `linqr-storage` | lowering single- and multi-relation plans to a value-free physical template, the adapter contract, `ArtifactCache`, and `StorageError` | `linqr` |
-| `linqr-conformance` | the 35-capability + 11-mutant kit that certifies whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
+| `linqr-conformance` | the 36-capability + 12-mutant kit that certifies whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
 | `linqr-relational` | relational topology ring: table and column naming, `#[relational(..)]`, dialect-aware `SqlChunk` compilation (including `INNER JOIN`, `EXISTS`, `DISTINCT`, `GROUP BY`, `Decimal`), and `BindRecipe` parameter encoding | `linqr`, `linqr-storage` |
 | `linqr-document` | document topology ring: dotted paths, two-valued null guards, enum ranking, `$lookup` joins and semi-joins, `$group`, distinct `$group`, checked `Decimal` / integer folds, and shared `ArtifactCache<DocPipeline>` | `linqr`, `linqr-storage` |
 
@@ -76,11 +82,12 @@ stream adapter polls a caller-supplied feed.
 
 | Crate | Engine / Target | Depends on | Standing |
 | --- | --- | --- | --- |
-| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (all 35/35 capabilities + 11 mutants); `SqliteDatabase` multi-table joins and semi-joins, checked `i64` and `Decimal` UDFs, watched cursors, summaries, headless SQL and `WHERE` fragments |
-| `linqr-sqlx` | live PostgreSQL (`PgDatabase`) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | certified against live PostgreSQL 17 (34/35 capabilities + 11 mutants); native `NUMERIC` `Decimal`, multi-table joins, semi-joins, watched streams, pagers, and zero-`rusqlite` `QueryBuilder` chunk binding |
-| `linqr-mongodb` | MongoDB | `linqr-storage`, `linqr-document`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2 (32/35 capabilities + 11 mutants); native BSON `Decimal128`, 100% sync `MongoCollection`/`MongoDatabase` and native async `AsyncMongoCollection`/`AsyncMongoDatabase`, `$lookup` joins, `$expr` validators |
-| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `linqr-document`, `serde_json` | certified (all 35/35 capabilities + 11 mutants); `JsonDocDatabase` multi-collection reference engine sharing `linqr-document`'s `ArtifactCache<DocPipeline>`, not a store to deploy |
+| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (35/36 capabilities + 12 mutants); `SqliteDatabase` multi-table joins and semi-joins, checked `i64` and `Decimal` UDFs, watched cursors, summaries, headless SQL and `WHERE` fragments |
+| `linqr-sqlx` | live PostgreSQL (`PgDatabase`) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | certified against live PostgreSQL 17 (34/36 capabilities + 12 mutants); native `NUMERIC` `Decimal`, multi-table joins, semi-joins, watched streams, pagers, and zero-`rusqlite` `QueryBuilder` chunk binding |
+| `linqr-mongodb` | MongoDB | `linqr-storage`, `linqr-document`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2 (32/36 capabilities + 12 mutants); native BSON `Decimal128`, 100% sync `MongoCollection`/`MongoDatabase` and native async `AsyncMongoCollection`/`AsyncMongoDatabase`, `$lookup` joins, `$expr` validators |
+| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `linqr-document`, `serde_json` | certified (35/36 capabilities + 12 mutants); `JsonDocDatabase` multi-collection reference engine sharing `linqr-document`'s `ArtifactCache<DocPipeline>`, not a store to deploy |
 | `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core` | container, count, existence, cardinality, single-pass $O(1)$ checked `i64`/`u64`/`f64`/`Decimal` `sum` and `summarize`, watched, and micro-batch `paging` execution in arrival order (zero-poll refusal of sorts, `group_by`, `distinct`, and joins) |
+| `linqr-fs` | filesystem metadata and live changes | `linqr`, `linqr-stream`, `linqr-storage`, `notify`, `tokio` | [query descendants and follow changes](docs/SCENARIOS.md#16-which-rust-files-change) through the same predicate, watchers and pagers |
 | `linqr-garde` | `garde` struct validation (Rust 1.87+) | `linqr`, `linqr-rules`, `garde` | maps `Policy<T>` structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde::Report` field paths |
 | `linqr-cedar` | `cedar-policy` (Rust 1.89+) | `linqr`, `cedar-policy` | emits Cedar `when` clauses and lifts partial-evaluation residuals into `Filter<T>` (booleans, signed/unsigned ints, strings including `.contains(..)`, unit enums, `is_in`, and `has`-guarded `Option<T>`) |
 
@@ -219,6 +226,27 @@ and returns its result.
 Collection terminals return `Result`, including `.count()`, `.exists()` and `.first()`. When the
 only result you need is the total, `tickets.query(|t| t.open).sum(|t| t.points)?` filters and
 sums in one pass.
+
+## Files and live changes
+
+Use `linqr_fs::prelude::*`. The query `fs.files("src").matching("**/*.rs")` selects Rust
+files anywhere under `src`. Call `.sum(|f| f.size).await?` for their total bytes or
+`.changes().take(10).all().await?` for the next ten changes to that selection.
+`.changes().including_current()` also emits the initial matches. An ordinary `.watch()`
+observes a run and completes when its input does. See the [filesystem quicksheet](docs/QUICKSHEET.md#query-files-and-follow-changes).
+
+## Inspecting a run
+
+`plan.describe()` explains intent locally. On SQLite, PostgreSQL and asynchronous
+MongoDB handles, `let evidence = ranked.explain().await?;` asks the engine to plan
+the row query. The same `ranked` query remains available. Look for index access,
+scans and sorts. `evidence.cache_hit` refers to the compiled LinqR artifact.
+Scopes and parameters go through the ordinary row path. The report omits predicate
+values, command text and rejected alternatives. Logical window sizes remain visible.
+
+Use `ranked.on_finish(|run| println!("{:?}", run.elapsed)).all().await?` to measure
+delivery. This optional callback receives the final progress, time to open and time
+to first row on success. It adds no query. See the [ranked search](docs/SCENARIOS.md#17-will-this-ranked-search-use-an-index).
 
 ## Watching results
 
@@ -672,12 +700,24 @@ joined `.sum(..)` uses `.await?` on SQLite, PostgreSQL, and async MongoDB. Colle
 | Control flow | any pure Rust | `&&` `||` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals, `let`, calls to helper functions |
 | Multiplying two `i64` or `Decimal` columns | `\|r\| r.unit_price * r.quantity` | `q!(\|r\| r.unit_price * r.quantity)` |
 | Literal in one branch of a computed value | needs `.into()` in direct closures (both branches must have one Rust type); works as written inside `#[rules]` methods | as written |
-| Closure body side effects | observed many times; a value that changes between runs panics | observed once; captured expressions are evaluated eagerly |
+| Closure body side effects | may run repeatedly. Detected drift returns `CaptureError::ReplayDrift` | observed once; captured expressions are evaluated eagerly |
 | Enum values | `match` and `matches!` as written; `==` needs `PartialEq` on the enum; `.asc()` and `.desc()` borrow the enum, using it by value needs `Copy` | as written, no trait needed |
 | Joined bindings | Flat closures for `.join`, `.query`, `.select`, and `.sum` | Single-source closures, including pre-join input stages and post-join stages after `.select(\|a, b\| ..)` |
 | Entity size limit | plain capture supports at most 64 combinations of native `bool` and enum fields. `#[linqr::queries]` lowers supported predicates in one pass | no concolic state budget |
 | Membership | `p.price.is_in(&values)` on a symbolic column | same, including native Boolean and enum columns |
 | String lengths | `p.name.len()` in UTF-8 bytes, `p.name.chars().count()` in Unicode scalar values | same |
+
+Use `tickets.query(&is_urgent)` for a named callable such as
+`let is_urgent = q!(Ticket => |t| t.points >= 8);`. For a saved predicate,
+`let urgent = Ticket::filter(|t| t.points >= 8);` captures the plan once and
+`tickets.apply(&urgent)` reuses it. The compiler infers `t` from the callable signature.
+
+A query whose capture exceeds its budget returns `EvalError::Capture` when executed.
+`Ticket::try_filter` and `try_query` also allow an immediate check. Keep closures pure
+and terminating. For dynamic keyword searches use
+`tickets.query(|t| t.title.contains_at_least(terms, 2))` with a borrowed list of terms.
+It counts each input substring once if present. Empty strings match, and repeated inputs
+contribute separately. The [capture budgets](docs/ARCHITECTURE.md#2-capture) still apply.
 
 Inside a `#[linqr::queries]` function, a source with an explicit type such as
 `tickets: &Vec<Ticket>` can use a direct field reader for `tickets.query(|t| t.open)`,
@@ -739,6 +779,7 @@ Without a server they print `SKIPPED` and pass; the last two commands above fail
 | Conformance and refusal behavior | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
 | MongoDB pipelines and live execution, including tenant filters and joined sums | `adapters/linqr-mongodb/tests/compiler.rs`, `adapters/linqr-mongodb/tests/live.rs` |
 | Cross-provider parity and generated query algebra | `integration/tests` |
+| File selection, live membership and startup | `adapters/linqr-fs/tests/files.rs` |
 
 The algebra tests compare the stage-by-stage evaluator, fused template evaluator, SQLite
 and the document provider over generated single-source queries. A reachable MongoDB
@@ -767,6 +808,7 @@ the kit looks only at whether an adapter refused, failed or answered, never at w
 | `GroupByAggregate` |  | verified | verified | verified | verified |
 | `MultiBlockStageBarrier` |  | verified | verified | verified | verified |
 | `StringContains` |  | verified | verified | verified | verified |
+| `TextPattern` |  | refused | refused | refused | refused |
 | `DistinctStage` |  | verified | verified | verified | verified |
 | `DecimalColumnAndArith` |  | verified | verified | verified | verified |
 | `ExactDecimalDivision` |  | verified | refused | verified | refused |

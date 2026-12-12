@@ -19,6 +19,20 @@ An adapter can refuse exact Decimal division if the engine cannot distinguish ov
 zero divisors and a quotient requiring rounding. Test all three cases and a negative exact
 quotient. Do not round a value to make it fit.
 
+### Naming a common query
+
+Follow [one intent, one plan](adr/0029-canonical-predicates-and-filesystem-changes.md).
+Implement a shorthand by calling the existing expression at its current stage. Compare
+the resulting nodes and parameters and execute both forms against the same fixture.
+`linqr-fs` supplies `/` to the ordinary `matches_pattern` text operator. A provider claiming
+`TextPattern` must preserve case, Unicode scalar matching and optional component boundaries.
+Refuse the expression if a native pattern operator changes any of those rules.
+
+A fixed-schema source with live events can supply `linqr_stream::RowStream` to `Feed`.
+Delay `poll_open` until the source is ready, propagate read errors through `poll_row`,
+and release resources on drop. An ordinary `Stream` already implements this contract.
+Test a change triggered inside `on_start` to catch a gap at subscription time.
+
 ## Reusing driver resources
 
 Open a database handle once for the lifetime of the workload. Derive typed collection or
@@ -60,13 +74,30 @@ fn prepare<T: Queryable, C: PlanCompiler>(
     plan: &LogicalPlan<T>,
     demand: TerminalDemand,
 ) -> Result<(C::Artifact, Vec<Scalar>), StorageError> {
-    let (template, params) = lower_to_physical(scope, plan, demand);
+    let (template, params) = lower_to_physical(scope, plan, demand)?;
     let artifact = C::compile(&template).map_err(StorageError::unsupported)?;
     Ok((artifact, params))
 }
 ```
 
 For shared compilation, `ArtifactCache::get_or_compile::<C>(&template)` returns an `Arc` and a cache-hit flag. The template includes schema, typed expressions, parameter kinds, blocks and demand. Parameter **values** travel beside it. [Compiler and cache signatures](../storage/linqr-storage/src/lib.rs)
+
+Propagate lowering failures with `?` before consulting the cache or opening a cursor.
+Validate scopes and the caller's plan even when `at_least(0)` can skip execution.
+Apply `bound_template_window(template, params, bound)?` to a prepared count when
+the engine can represent the bound. The limit may require a fresh parameter slot.
+Positive `Take` and `Offset` amounts are parameter IDs. Bind them from the current
+invocation. When computing a selected total, use `window.resolve(&params)`. Never bake
+a page size or offset into an artifact. `ArtifactCache::with_capacity(n)` sets a shape
+limit per cache, including zero to disable retention. `stats()` observes cache activity.
+See the [cache implementation](../storage/linqr-storage/src/cache.rs).
+
+**Optional inspection.** Implement `linqr::inspect::ExplainSource` on sources with a
+native planning facility. Reuse the row terminal's scope, joins, compiler and bindings.
+Return a redacted `ExecutionPlan` with only chosen operations. Never include echoed
+commands or conditions. Test a sensitive bound value, a scoped query, a join and a
+second execution of the same query. For execution timing use the shared watcher and
+its `finish()` on success. Avoid timing each row or issuing a second count.
 
 For SQL, resolve table and column identifiers from the adapter’s mapping and quote them for its dialect. Bind captured values as parameters. For a document engine, map field paths from the schema and encode captured values as literals. Test a string beginning with `$` if the engine gives that prefix special meaning.
 
@@ -137,7 +168,7 @@ Certification requires every baseline tag to verify and every executed case to a
 | Area | What to implement or refuse |
 | --- | --- |
 | Stages | `MultiBlockStageBarrier` covers a filter or sort on the far side of a window. `DistinctStage` covers `.distinct()` over single, nullable, enum, and projected composite rows followed by sorts and windows. |
-| Text and enums | `Utf8ByteLen`, `UnicodeCharCount`, `StringContains`, `NulInText`, `EnumDeclarationOrderSort`, `EnumOrderedComparison`, `CharColumn`. Specify collation. Use the variant table for enum rank. |
+| Text and enums | `Utf8ByteLen`, `UnicodeCharCount`, `StringContains`, `TextPattern`, `NulInText`, `EnumDeclarationOrderSort`, `EnumOrderedComparison`, `CharColumn`. Specify collation. Use the variant table for enum rank. |
 | Stored values | `NestedValuePath`, `IntegerWidths`, `DecimalColumnAndArith`, `ExactDecimalDivision`, `BytesEquality`, `BytesOrder`, `FloatOrder`, `NonFiniteFloatGuard`, `TimestampOrder`, `SubMillisecondTimestamps`, `DateOrder`, `UuidColumn`. Test writes, bound values and reads at representation boundaries. |
 | Whole-query aggregates | Implement `AggregateSource`, translate `TerminalDemand::Aggregate(Vec<AggregateOp>)`, and override the kit’s `execute_aggregate` to claim `CheckedSum`, `CountAndCheckedSum`, and `WholeQueryExtremesAndAvg`. Check `Sum` selectors and running totals in query order (`[i64::MAX, 1, -1]` must fail on the second addition). Empty and all-null inputs yield `0` for `Sum` and `Null` (`None`) for `Min`, `Max`, and `Avg`. Order enum extremes by declaration rank. |
 | Joins and semi-joins | Implement `JoinSource`, `RelationshipBackend`, and `JoinBackend` (`type Source<Shape: Queryable>` and `type Sum<V: SumTotal>`) over `StorageRelation<Meta>`, `lower_relation_to_physical` and `lower_bound_join`, and override `execute_multi_projected` on `ConformanceTarget` to claim `SemiJoinWithWithout` and `InnerJoinProjectAndGroup`. Lower each input's sealed scope and windows before matching, preserve multiplicity, and refuse cross-database handle combinations. |

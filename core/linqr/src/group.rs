@@ -1598,6 +1598,7 @@ fn eval_mem_grouped_aggregate<S: MemSource, Out: FromRow>(
     plan: &LogicalPlan<S::Entity>,
     ops: &[AggregateOp],
 ) -> Result<Out, EvalError> {
+    plan.validate()?;
     let group_pos = plan
         .stages()
         .iter()

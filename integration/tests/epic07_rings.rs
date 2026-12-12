@@ -266,12 +266,12 @@ fn document_ring_shares_cached_doc_pipeline_across_jsondoc_and_mongodb() {
         None,
         &build("Acme.", dec("0.05")),
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    );
+    ).unwrap();
     let (tpl_b, _) = lower_to_physical(
         None,
         &build("Globex*", dec("0.15")),
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    );
+    ).unwrap();
     assert_eq!(tpl_a, tpl_b);
 
     let (json_art, _) = compile_cached_jsondoc(&tpl_a).unwrap();

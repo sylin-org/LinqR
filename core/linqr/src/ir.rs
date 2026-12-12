@@ -14,8 +14,35 @@ pub const MAX_ARENA_NODES: usize = 1_024;
 pub const MAX_DECISIONS_PER_PROBE: usize = 64;
 pub const MAX_TOTAL_DECISIONS: usize = 2_048;
 
+/// Why LinqR could not safely finish capturing an expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureError {
+    ArenaNodes,
+    ArenaParameters,
+    DecisionsPerProbe,
+    TotalDecisions,
+    ReplayDrift,
+    DecisionDiagram,
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ArenaNodes => write!(f, "expression capture exceeded {MAX_ARENA_NODES} nodes"),
+            Self::ArenaParameters => write!(f, "expression capture exceeded {MAX_ARENA_NODES} parameters"),
+            Self::DecisionsPerProbe => write!(f, "closure capture exceeded {MAX_DECISIONS_PER_PROBE} decisions in one probe"),
+            Self::TotalDecisions => write!(f, "closure capture exceeded {MAX_TOTAL_DECISIONS} decisions in total"),
+            Self::ReplayDrift => f.write_str("the closure's decisions changed during capture replay"),
+            Self::DecisionDiagram => f.write_str("closure capture exceeded the decision diagram reduction budget"),
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
+    Capture(CaptureError),
     DivisionByZero,
     /// The quotient requires more fractional digits than an exact decimal can hold.
     InexactDivision,
@@ -32,6 +59,7 @@ pub enum EvalError {
 impl fmt::Display for EvalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            EvalError::Capture(err) => fmt::Display::fmt(err, f),
             EvalError::DivisionByZero => f.write_str("division by zero"),
             EvalError::InexactDivision => f.write_str("decimal division has no exact result at scale 28 or less"),
             EvalError::ArithmeticOverflow => f.write_str("arithmetic overflowed"),
@@ -45,6 +73,7 @@ impl fmt::Display for EvalError {
 impl std::error::Error for EvalError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Capture(err) => Some(err),
             Self::InvalidValue(err) => Some(err),
             Self::Decode(err) => Some(err),
             _ => None,
@@ -330,6 +359,7 @@ pub enum ExprNode {
     CharCount(ExprId), // Rust `str::chars().count()` (Unicode scalar values: "é" == 1, "a\0b" == 3)
     StartsWith(ExprId, ParamId),
     Contains(ExprId, ParamId),
+    Matches(ExprId, ParamId, Option<char>),
     InSet(FieldId, ParamId), // Single `ParamId` holding `Scalar::List`
     CaseWhen {
         arms: Vec<(ExprId, ExprId)>,
@@ -555,6 +585,7 @@ pub struct TypedNode {
 pub struct PlanArena {
     pub nodes: Vec<TypedNode>,
     pub params: Vec<Scalar>,
+    capture_error: Option<CaptureError>,
     dedup: HashMap<ExprNode, ExprId>,
     /// The entity's schema: the source of column types. `None` only for a placeholder arena.
     schema: Option<&'static Schema>,
@@ -573,7 +604,7 @@ pub fn expression_is_fallible(nodes: &[TypedNode], id: ExprId) -> bool {
         | ExprNode::ByteLen(x)
         | ExprNode::CharCount(x)
         | ExprNode::StartsWith(x, _)
-        | ExprNode::Contains(x, _) => expression_is_fallible(nodes, *x),
+        | ExprNode::Contains(x, _) | ExprNode::Matches(x, _, _) => expression_is_fallible(nodes, *x),
         ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| expression_is_fallible(nodes, c)),
         ExprNode::Cmp(_, l, r)
         | ExprNode::EqNullable(l, r)
@@ -594,6 +625,19 @@ impl PlanArena {
 
     pub fn ty(&self, id: ExprId) -> ValueType {
         self.nodes[id.0 as usize].ty
+    }
+
+    /// Returns the first capture refusal in this arena, if any.
+    pub fn capture_error(&self) -> Option<CaptureError> { self.capture_error }
+
+    /// Records a capture failure. The returned placeholder keeps typed proxy operations able to
+    /// finish the current Rust call. A refused arena is never evaluated as a plan.
+    pub(crate) fn refuse(&mut self, error: CaptureError) -> ExprId {
+        self.capture_error.get_or_insert(error);
+        if self.nodes.is_empty() {
+            self.intern(ExprNode::ConstBool(false));
+        }
+        ExprId(0)
     }
 
     fn type_of(&self, node: &ExprNode) -> ValueType {
@@ -644,6 +688,7 @@ impl PlanArena {
             | ExprNode::NeNullable(..)
             | ExprNode::StartsWith(..)
             | ExprNode::Contains(..)
+            | ExprNode::Matches(..)
             | ExprNode::InSet(..) => ValueType::BOOL,
         }
     }
@@ -656,10 +701,9 @@ impl PlanArena {
         } else if let Some(&id) = self.dedup.get(&node) {
             return id;
         }
-        assert!(
-            self.nodes.len() < MAX_ARENA_NODES,
-            "MAX_ARENA_NODES ({MAX_ARENA_NODES}) exceeded — intra-probe expression ceiling tripped"
-        );
+        if self.nodes.len() >= MAX_ARENA_NODES {
+            return self.refuse(CaptureError::ArenaNodes);
+        }
         let id = ExprId(self.nodes.len() as u16);
         let ty = self.type_of(&node);
         if let ExprNode::Field(f) = node {
@@ -677,6 +721,10 @@ impl PlanArena {
         if let Some(pos) = self.params.iter().position(|p| *p == val) {
             ParamId(pos as u16)
         } else {
+            if self.params.len() >= MAX_ARENA_NODES {
+                self.refuse(CaptureError::ArenaParameters);
+                return ParamId(0);
+            }
             let pid = ParamId(self.params.len() as u16);
             self.params.push(val);
             pid
@@ -715,7 +763,7 @@ impl PlanArena {
             | ExprNode::ByteLen(x)
             | ExprNode::CharCount(x)
             | ExprNode::StartsWith(x, _)
-            | ExprNode::Contains(x, _) => self.visit_fields(*x, visit),
+            | ExprNode::Contains(x, _) | ExprNode::Matches(x, _, _) => self.visit_fields(*x, visit),
             ExprNode::And(v) | ExprNode::Or(v) => {
                 for &c in v { self.visit_fields(c, visit); }
             }
@@ -762,7 +810,7 @@ impl PlanArena {
                 | ExprNode::ByteLen(x)
                 | ExprNode::CharCount(x)
                 | ExprNode::StartsWith(x, _)
-                | ExprNode::Contains(x, _) => walk(nodes, *x),
+                | ExprNode::Contains(x, _) | ExprNode::Matches(x, _, _) => walk(nodes, *x),
                 ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| walk(nodes, c)),
                 ExprNode::Cmp(_, l, r)
                 | ExprNode::EqNullable(l, r)
@@ -838,6 +886,7 @@ impl PlanArena {
             ExprNode::CaseWhen { .. } => 18,
             ExprNode::GroupSlot { .. } => 19,
             ExprNode::Contains(..) => 20,
+            ExprNode::Matches(..) => 21,
         }
     }
 
@@ -889,6 +938,9 @@ impl PlanArena {
             | (N::Contains(x, p), N::Contains(y, q)) => {
                 self.cmp_structural(*x, *y).then_with(|| self.param(*p).cmp(self.param(*q)))
             }
+            (N::Matches(x, p, a), N::Matches(y, q, b)) => a.cmp(b)
+                .then_with(|| self.cmp_structural(*x, *y))
+                .then_with(|| self.param(*p).cmp(self.param(*q))),
             (N::InSet(f, p), N::InSet(g, q)) => f.cmp(g).then_with(|| self.param(*p).cmp(self.param(*q))),
             (N::CaseWhen { arms: a1, else_expr: e1 }, N::CaseWhen { arms: a2, else_expr: e2 }) => {
                 for (&(c1, v1), &(c2, v2)) in a1.iter().zip(a2) {
@@ -972,6 +1024,7 @@ impl PlanArena {
                 result
             }
             ExprNode::StartsWith(value, _) | ExprNode::Contains(value, _)
+            | ExprNode::Matches(value, _, _)
                 if self.ty(value).nullable && !self.is_fallible(id) =>
             {
                 let absent = self.intern(ExprNode::IsNull(value));
@@ -1015,6 +1068,9 @@ impl PlanArena {
         fields: &[ExprId],
         gen_offset: u16,
     ) -> ExprId {
+        if let Some(error) = self.capture_error.or(other.capture_error) {
+            return self.refuse(error);
+        }
         match other.node(id).clone() {
             ExprNode::ConstBool(b) => self.intern(ExprNode::ConstBool(b)),
             ExprNode::Field(fid) if fields.is_empty() => self.intern(ExprNode::Field(fid)),
@@ -1087,6 +1143,11 @@ impl PlanArena {
                 let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
                 let npid = self.alloc_param_id(other.param(pid).clone());
                 self.intern(ExprNode::StartsWith(nt, npid))
+            }
+            ExprNode::Matches(t, pid, separator) => {
+                let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
+                let npid = self.alloc_param_id(other.param(pid).clone());
+                self.intern(ExprNode::Matches(nt, npid, separator))
             }
             ExprNode::Contains(t, pid) => {
                 let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
@@ -1305,6 +1366,19 @@ impl<T: Queryable> LogicalPlan<T> {
         T::schema()
     }
 
+    /// The first capture refusal, if this query could not build its expressions.
+    pub fn capture_error(&self) -> Option<CaptureError> {
+        match &self.snapshot {
+            Snapshot::Inline { .. } => None,
+            Snapshot::Built(data) => data.arena.capture_error(),
+        }
+    }
+
+    /// Checks that capture finished before an executor reads or opens its input.
+    pub fn validate(&self) -> Result<(), EvalError> {
+        self.capture_error().map_or(Ok(()), |error| Err(EvalError::Capture(error)))
+    }
+
     /// The expression arena the stages and projections refer to.
     pub fn arena(&self) -> &PlanArena {
         &self.data().arena
@@ -1518,6 +1592,7 @@ impl<T: Queryable> PlanData<T> {
     pub(crate) fn refresh_mask(&mut self) {
         self.mask = 0;
         self.mask_hi.clear();
+        if self.arena.capture_error().is_some() { return; }
         let mut visit = |fid: FieldId| {
             let index = usize::from(fid.0);
             let bit = 1u64 << (index % 64);
@@ -1686,6 +1761,14 @@ pub(crate) fn eval_row(
             params[pid.0 as usize].validate()?;
             match (rec(*t)?, &params[pid.0 as usize]) {
                 (Scalar::Str(s), Scalar::Str(needle)) => Scalar::Bool(s.contains(needle.as_str())),
+                _ => Scalar::Bool(false),
+            }
+        }
+        ExprNode::Matches(t, pid, separator) => {
+            params[pid.0 as usize].validate()?;
+            match (rec(*t)?, &params[pid.0 as usize]) {
+                (Scalar::Str(s), Scalar::Str(pattern)) =>
+                    Scalar::Bool(crate::pattern::matches(&s, pattern, *separator)),
                 _ => Scalar::Bool(false),
             }
         }
@@ -2272,6 +2355,7 @@ pub fn eval_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
     plan: &LogicalPlan<T>,
     items: Vec<I>,
 ) -> Result<Vec<I>, EvalError> {
+    plan.validate()?;
     let mut rows = items;
     let keep = |arena: &PlanArena, fid: ExprId, rows: Vec<I>| -> Result<Vec<I>, EvalError> {
         let mut next = Vec::with_capacity(rows.len());
@@ -2284,6 +2368,7 @@ pub fn eval_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
     };
 
     if let Some(scope) = mandatory_scope {
+        scope.validate()?;
         for st in scope.stages() {
             if let LogicalStage::Filter(fid) = st {
                 rows = keep(scope.arena(), *fid, rows)?;

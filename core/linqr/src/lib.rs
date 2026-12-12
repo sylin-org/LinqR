@@ -25,8 +25,10 @@ mod ext_types;
 mod flat;
 pub mod group;
 pub mod ir;
+pub mod inspect;
 pub mod join;
 pub mod paging;
+mod pattern;
 pub mod query;
 pub mod scoped;
 pub mod streaming;
@@ -37,23 +39,23 @@ pub mod prelude {
     pub use crate::capture::{CharsVal, Leaf, LinqField, Val};
     pub use crate::entity::{ColumnType, DecodeError, EncodeError, FromRow, ProxyOf, Queryable, QueryableEnum};
     pub use crate::explicit::{Ex, Pred, Q};
-    pub use crate::ir::{EvalError, Filter, OrderState, Plan, Predicate, Projected, Scalar, SortDir, WholeRow};
+    pub use crate::ir::{CaptureError, EvalError, Filter, OrderState, Plan, Predicate, Projected, Scalar, SortDir, WholeRow};
     pub use crate::cardinality::CardinalitySource;
     pub use crate::collections::{CollectionResults, IntoSource, RetainQuery};
     pub use crate::group::{AggregateSource, Aggregates, GroupBy, Groups, Summarize};
     pub use crate::join::{IndexRelationships, Join, On, With};
     pub use crate::paging::PagingExt;
-    pub use crate::query::{LinqSource, Query, SortDirection};
+    pub use crate::query::{LinqSource, Query, SortDirection, Terminals};
     pub use crate::scoped::{ScopeExt, Scoped};
     pub use crate::value::{Date, Decimal, Timestamp, Uuid};
-    pub use crate::watch::{Progress, RunFacts, WatchExt};
+    pub use crate::watch::{Progress, RunFacts, RunReport, WatchExt};
     pub use linqr_macros::{q, queries, Projection, Queryable};
 }
 
 pub use describe::ScalarPresenter;
 pub use entity::{ColumnType, DecodeError, EncodeError, FromRow, ProxyOf, Queryable, QueryableEnum};
 pub use group::AggregateSource;
-pub use ir::{AggregateOp, EvalError, Filter, GroupSlot, GroupSpec, Plan, Predicate, Projected, SortDir, WholeRow};
+pub use ir::{AggregateOp, CaptureError, EvalError, Filter, GroupSlot, GroupSpec, Plan, Predicate, Projected, SortDir, WholeRow};
 pub use linqr_macros::{q, queries, Projection, Queryable};
 pub use query::{AsyncExecutor, BoxFuture, LinqSource, PlanAlgebraError, Query};
 pub use scoped::{ScopeExt, Scoped};

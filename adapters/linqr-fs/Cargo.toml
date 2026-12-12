@@ -1,0 +1,20 @@
+[package]
+name = "linqr-fs"
+description = "Query filesystem entries and observe changes to matching sets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+linqr.workspace = true
+linqr-stream.workspace = true
+linqr-storage.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+notify = "8.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["time"] }

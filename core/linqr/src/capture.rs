@@ -4,7 +4,7 @@
 
 use crate::entity::ColumnType;
 use crate::ir::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -76,6 +76,7 @@ impl<T: ColumnType> Val<T> {
 }
 
 pub(crate) fn in_set(arena: &mut PlanArena, id: ExprId, values: Vec<Scalar>) -> ExprId {
+    if let Some(error) = arena.capture_error() { return arena.refuse(error); }
     let &ExprNode::Field(field) = arena.node(id) else {
         panic!("is_in requires a column receiver");
     };
@@ -150,24 +151,19 @@ pub(crate) fn driver_alloc_param_id(val: Scalar) -> ParamId {
 }
 
 pub(crate) fn driver_decide(atom: ExprId) -> bool {
-    DRIVER.with(|d| {
-        let mut ctx = d.borrow_mut();
-        ctx.total_decisions += 1;
-        assert!(
-            ctx.total_decisions <= MAX_TOTAL_DECISIONS,
-            "MAX_TOTAL_DECISIONS ({MAX_TOTAL_DECISIONS}) exceeded — concolic amplification ceiling tripped"
-        );
-        assert!(
-            ctx.cursor < MAX_DECISIONS_PER_PROBE,
-            "MAX_DECISIONS_PER_PROBE ({MAX_DECISIONS_PER_PROBE}) exceeded — intra-probe decision ceiling tripped"
-        );
+    DRIVER.with_borrow_mut(|ctx| {
         let idx = ctx.cursor;
-        ctx.cursor += 1;
+        ctx.cursor = ctx.cursor.saturating_add(1);
+        ctx.total_decisions = ctx.total_decisions.saturating_add(1);
+        // A probe must return normally in every panic profile. Even after a refusal, keep
+        // its scheduled choices and the usual false default for all unscheduled decisions.
+        if ctx.total_decisions > MAX_TOTAL_DECISIONS {
+            ctx.arena.refuse(CaptureError::TotalDecisions);
+        } else if idx >= MAX_DECISIONS_PER_PROBE {
+            ctx.arena.refuse(CaptureError::DecisionsPerProbe);
+        }
         if let Some(&(expected, choice)) = ctx.prefix.get(idx) {
-            assert_eq!(
-                expected, atom,
-                "Nondeterministic inline closure drift detected across replay probes"
-            );
+            if expected != atom { ctx.arena.refuse(CaptureError::ReplayDrift); }
             choice
         } else {
             if idx == ctx.prefix.len() { ctx.next_atom = Some(atom); }
@@ -596,6 +592,12 @@ impl PartialEq<&str> for Val<String> {
     fn ne(&self, other: &&str) -> bool { !self.eq(other) }
 }
 impl Val<String> {
+    /// Whole-text, case-sensitive wildcard match. A separator confines * and ? to
+    /// one component, and a complete ** component spans zero or more components.
+    pub fn matches_pattern(self, pattern: &str, separator: Option<char>) -> bool {
+        let pid = driver_alloc_param_id(Scalar::Str(pattern.to_owned()));
+        driver_decide(driver_intern(ExprNode::Matches(self.id, pid, separator)))
+    }
     pub fn starts_with(self, prefix: &str) -> bool {
         let pid = driver_alloc_param_id(Scalar::Str(prefix.to_owned()));
         driver_decide(driver_intern(ExprNode::StartsWith(self.id, pid)))
@@ -603,6 +605,19 @@ impl Val<String> {
     pub fn contains(self, needle: &str) -> bool {
         let pid = driver_alloc_param_id(Scalar::Str(needle.to_owned()));
         driver_decide(driver_intern(ExprNode::Contains(self.id, pid)))
+    }
+    /// Tests whether at least `minimum` entries in `needles` occur in this text.
+    /// Like `str::contains`, this is case sensitive and an empty needle always matches.
+    /// Repeated needles contribute once per occurrence in the input.
+    pub fn contains_at_least<N: AsRef<str>>(
+        self,
+        needles: impl IntoIterator<Item = N>,
+        minimum: usize,
+    ) -> bool {
+        let terms = capture_needles(needles);
+        if terms.is_empty() { return minimum == 0; }
+        let atom = DRIVER.with_borrow_mut(|ctx| contains_at_least(&mut ctx.arena, self.id, terms, minimum));
+        driver_decide(atom)
     }
     pub fn trim(self) -> Val<String> {
         Val::new(driver_intern(ExprNode::Trim(self.id)))
@@ -627,6 +642,43 @@ impl Val<String> {
     pub fn to_owned(self) -> Val<String> {
         self
     }
+}
+
+pub(crate) fn capture_needles<N: AsRef<str>>(needles: impl IntoIterator<Item = N>) -> Vec<String> {
+    needles.into_iter().take(MAX_ARENA_NODES + 1).map(|needle| needle.as_ref().to_owned()).collect()
+}
+
+pub(crate) fn contains_at_least(
+    arena: &mut PlanArena,
+    text: ExprId,
+    needles: Vec<String>,
+    minimum: usize,
+) -> ExprId {
+    if needles.is_empty() { return arena.intern(ExprNode::ConstBool(minimum == 0)); }
+    if needles.len() > MAX_ARENA_NODES { return arena.refuse(CaptureError::ArenaNodes); }
+    let zero = arena.bind_param(Scalar::I64(0));
+    let one = arena.bind_param(Scalar::I64(1));
+    let mut terms = Vec::with_capacity(needles.len());
+    for needle in needles {
+        let parameter = arena.alloc_param_id(Scalar::Str(needle));
+        let condition = arena.intern(ExprNode::Contains(text, parameter));
+        let term = arena.intern(ExprNode::CaseWhen { arms: vec![(condition, one)], else_expr: zero });
+        if let Some(error) = arena.capture_error() { return arena.refuse(error); }
+        terms.push(term);
+    }
+    // Pair adjacent terms to keep the expression tree shallow and evaluate in input order.
+    while terms.len() > 1 {
+        let mut remaining = terms.into_iter();
+        terms = std::iter::from_fn(|| {
+            let left = remaining.next()?;
+            Some(match remaining.next() {
+                Some(right) => arena.intern(ExprNode::Arith(ArithOp::Add, left, right)),
+                None => left,
+            })
+        }).collect();
+    }
+    let threshold = arena.bind_param(Scalar::I64(i64::try_from(minimum).unwrap_or(i64::MAX)));
+    arena.intern(ExprNode::Cmp(CmpOp::Ge, terms[0], threshold))
 }
 
 // Null-safe `Val<Option<T>>`
@@ -713,11 +765,22 @@ enum CanonicalVar {
 struct MddTable {
     nodes: Vec<MddNode>,
     dedup: HashMap<MddNode, MddId>,
+    work_left: Cell<usize>,
 }
 
 impl MddTable {
     fn new() -> Self {
-        Self { nodes: vec![MddNode::BoolTerm(false), MddNode::BoolTerm(true)], dedup: HashMap::new() }
+        Self {
+            nodes: vec![MddNode::BoolTerm(false), MddNode::BoolTerm(true)],
+            dedup: HashMap::new(),
+            work_left: Cell::new(MAX_TOTAL_DECISIONS * MAX_DECISIONS_PER_PROBE),
+        }
+    }
+    fn exhausted(&self) -> bool { self.work_left.get() == 0 }
+    fn step(&self) -> bool {
+        let remaining = self.work_left.get();
+        self.work_left.set(remaining.saturating_sub(1));
+        remaining != 0
     }
     fn false_id(&self) -> MddId { MddId(0) }
     fn true_id(&self) -> MddId { MddId(1) }
@@ -753,6 +816,7 @@ impl MddTable {
     }
 
     fn collect_vars(&self, id: MddId, out: &mut Vec<CanonicalVar>) {
+        if !self.step() { return; }
         match &self.nodes[id.0 as usize] {
             MddNode::BoolTerm(_) | MddNode::ExprTerm(_) => {}
             MddNode::Binary { cond, low, high } => {
@@ -770,6 +834,7 @@ impl MddTable {
     }
 
     fn cofactor_binary(&mut self, id: MddId, target: ExprId, val: bool) -> MddId {
+        if !self.step() { return self.false_id(); }
         match self.nodes[id.0 as usize].clone() {
             MddNode::BoolTerm(_) | MddNode::ExprTerm(_) => id,
             MddNode::Binary { cond, low, high } => {
@@ -789,6 +854,7 @@ impl MddTable {
     }
 
     fn cofactor_multi(&mut self, id: MddId, target: FieldId, idx: usize) -> MddId {
+        if !self.step() { return self.false_id(); }
         match self.nodes[id.0 as usize].clone() {
             MddNode::BoolTerm(_) | MddNode::ExprTerm(_) => id,
             MddNode::Binary { cond, low, high } => {
@@ -823,7 +889,7 @@ impl MddTable {
             // Allocation-free canonical variable order.
             let prefix = |v: &CanonicalVar| match *v {
                 CanonicalVar::Binary(eid) => arena.canonical_prefix(eid),
-                CanonicalVar::Multi(fid, _) => (fid.0, 2u8, 1u64 << fid.0),
+                CanonicalVar::Multi(fid, _) => (fid.0, 2u8, 1u64.checked_shl(u32::from(fid.0)).unwrap_or(0)),
             };
             vars.sort_by(|x, y| {
                 prefix(x).cmp(&prefix(y)).then_with(|| match (x, y) {
@@ -842,6 +908,7 @@ impl MddTable {
             tbl: &mut MddTable,
             memo: &mut HashMap<(usize, MddId), MddId>,
         ) -> MddId {
+            if !tbl.step() { return tbl.false_id(); }
             if idx == vars.len()
                 || matches!(tbl.nodes[cur.0 as usize], MddNode::BoolTerm(_) | MddNode::ExprTerm(_))
             {
@@ -876,6 +943,8 @@ impl MddTable {
     }
 
     fn to_bool_expr(&self, id: MddId, arena: &mut PlanArena) -> ExprId {
+        if let Some(error) = arena.capture_error() { return arena.refuse(error); }
+        if !self.step() { return arena.refuse(CaptureError::DecisionDiagram); }
         match &self.nodes[id.0 as usize] {
             MddNode::BoolTerm(b) => arena.intern(ExprNode::ConstBool(*b)),
             MddNode::ExprTerm(e) => *e,
@@ -976,6 +1045,7 @@ impl MddTable {
         let canon = self.bool_terms_to_exprs(canon, arena);
         let mut counts: Vec<(ExprId, usize)> = Vec::new();
         self.count_terminals(canon, &mut counts);
+        if self.exhausted() { return arena.refuse(CaptureError::DecisionDiagram); }
         counts.sort_by(|a, b| b.1.cmp(&a.1));
         let else_expr = counts[0].0;
 
@@ -991,6 +1061,7 @@ impl MddTable {
     }
 
     fn has_expr_term(&self, id: MddId) -> bool {
+        if !self.step() { return false; }
         match &self.nodes[id.0 as usize] {
             MddNode::ExprTerm(_) => true,
             MddNode::BoolTerm(_) => false,
@@ -1000,6 +1071,7 @@ impl MddTable {
     }
 
     fn bool_terms_to_exprs(&mut self, id: MddId, arena: &mut PlanArena) -> MddId {
+        if !self.step() { return self.false_id(); }
         match self.nodes[id.0 as usize].clone() {
             MddNode::ExprTerm(_) => id,
             MddNode::BoolTerm(b) => {
@@ -1018,6 +1090,7 @@ impl MddTable {
     }
 
     fn count_terminals(&self, id: MddId, out: &mut Vec<(ExprId, usize)>) {
+        if !self.step() { return; }
         match &self.nodes[id.0 as usize] {
             MddNode::ExprTerm(e) => {
                 if let Some(entry) = out.iter_mut().find(|(x, _)| *x == *e) {
@@ -1038,6 +1111,7 @@ impl MddTable {
     }
 
     fn project_target_to_bool(&mut self, id: MddId, target: ExprId) -> MddId {
+        if !self.step() { return self.false_id(); }
         match self.nodes[id.0 as usize].clone() {
             MddNode::ExprTerm(e) => if e == target { self.true_id() } else { self.false_id() },
             MddNode::BoolTerm(b) => if b { self.true_id() } else { self.false_id() },
@@ -1078,7 +1152,7 @@ where
     }
 
     /// Enumerates every combination of the native (`bool` / enum) fields.
-    fn step_static(&self, idx: usize, picks: &mut [usize], mdd: &mut MddTable) -> Roots {
+    fn step_static(&self, idx: usize, picks: &mut [usize], mdd: &mut MddTable) -> Result<Roots, CaptureError> {
         let dims = T::static_dims();
         let Some(&dim) = dims.get(idx) else {
             let proxy = DRIVER.with(|d| T::make_proxy(&mut d.borrow_mut().arena, picks));
@@ -1087,50 +1161,55 @@ where
         match dim {
             StaticDim::Bool(_) => {
                 picks[idx] = 0;
-                let low = self.step_static(idx + 1, picks, mdd);
+                let low = self.step_static(idx + 1, picks, mdd)?;
                 picks[idx] = 1;
-                let high = self.step_static(idx + 1, picks, mdd);
+                let high = self.step_static(idx + 1, picks, mdd)?;
                 picks[idx] = 0;
-                Self::join_binary(mdd, self.dim_exprs[idx], low, high)
+                Ok(Self::join_binary(mdd, self.dim_exprs[idx], low, high))
             }
             StaticDim::Enum(field, variants) => {
-                let mut per_state: Vec<_> = (0..variants.len()).map(|state| {
+                let mut per_state = (0..variants.len()).map(|state| {
                     picks[idx] = state;
                     self.step_static(idx + 1, picks, mdd)
-                }).collect();
+                }).collect::<Result<Vec<_>, _>>()?;
                 picks[idx] = 0;
                 let mut roots = per_state.pop().expect("a queryable enum has at least one variant");
                 for (slot, last) in roots.as_mut().iter_mut().enumerate() {
                     let branches = per_state.iter().map(|r| r.as_ref()[slot]).chain(std::iter::once(*last));
                     *last = mdd.mk_multi(field, variants, branches.collect());
                 }
-                roots
+                Ok(roots)
             }
         }
     }
 
     /// Replays the closure, forcing each prefix until every path is explored.
-    fn step_dynamic(&self, proxy: &T::Proxy, mdd: &mut MddTable) -> Roots {
+    fn step_dynamic(&self, proxy: &T::Proxy, mdd: &mut MddTable) -> Result<Roots, CaptureError> {
+        DRIVER.with_borrow_mut(|ctx| ctx.arena.capture_error().map_or(Ok(()), Err))?;
         DRIVER.with_borrow_mut(|ctx| {
             ctx.cursor = 0;
             ctx.next_atom = None;
         });
         let out = (self.f)(proxy);
-        let (next, longer_path) = DRIVER.with_borrow(|ctx| (ctx.next_atom, ctx.cursor > ctx.prefix.len() + 1));
-        let Some(atom) = next else { return (self.map_out)(&out, mdd); };
+        let (next, longer_path) = DRIVER.with_borrow(|ctx| {
+            if let Some(error) = ctx.arena.capture_error() { return Err(error); }
+            if ctx.cursor < ctx.prefix.len() { return Err(CaptureError::ReplayDrift); }
+            Ok((ctx.next_atom, ctx.cursor > ctx.prefix.len() + 1))
+        })?;
+        let Some(atom) = next else { return Ok((self.map_out)(&out, mdd)); };
 
         let low = if longer_path {
             DRIVER.with_borrow_mut(|ctx| ctx.prefix.push((atom, false)));
-            let low = self.step_dynamic(proxy, mdd);
+            let low = self.step_dynamic(proxy, mdd)?;
             DRIVER.with_borrow_mut(|ctx| ctx.prefix.pop());
             low
         } else {
             (self.map_out)(&out, mdd)
         };
         DRIVER.with_borrow_mut(|ctx| ctx.prefix.push((atom, true)));
-        let high = self.step_dynamic(proxy, mdd);
+        let high = self.step_dynamic(proxy, mdd)?;
         DRIVER.with_borrow_mut(|ctx| ctx.prefix.pop());
-        Self::join_binary(mdd, atom, low, high)
+        Ok(Self::join_binary(mdd, atom, low, high))
     }
 }
 
@@ -1139,7 +1218,7 @@ fn trace_mdds<T, Out, F, MapOut, Roots>(
     mdd: &mut MddTable,
     f: &F,
     map_out: &MapOut,
-) -> Roots
+) -> Result<Roots, CaptureError>
 where
     T: Queryable,
     F: Fn(&T::Proxy) -> Out,
@@ -1164,8 +1243,13 @@ pub fn capture_predicate<T: Queryable, F: Fn(&T::Proxy) -> bool>(arena: &mut Pla
     let roots = trace_mdds::<T, _, _, _, _>(arena, &mut mdd, &f, &|&b, tbl: &mut MddTable| {
         [if b { tbl.true_id() } else { tbl.false_id() }]
     });
+    let roots = match roots {
+        Ok(roots) => roots,
+        Err(error) => return arena.refuse(error),
+    };
     let canon = mdd.canonicalize_order(roots[0], arena);
-    mdd.to_bool_expr(canon, arena)
+    let expr = mdd.to_bool_expr(canon, arena);
+    if mdd.exhausted() { arena.refuse(CaptureError::DecisionDiagram) } else { expr }
 }
 
 /// What one output slot of an unadorned closure is on one
@@ -1221,8 +1305,9 @@ where
             ctx.next_atom = None;
             T::make_proxy(&mut ctx.arena, &picks)
         });
+        if DRIVER.with_borrow(|ctx| ctx.arena.capture_error().is_some()) { return None; }
         let out = f(&proxy);
-        if DRIVER.with_borrow(|ctx| ctx.cursor != 0) {
+        if DRIVER.with_borrow(|ctx| ctx.cursor != 0 || ctx.arena.capture_error().is_some()) {
             break false;
         }
         // The first run fills `first`; later runs are compared against it in place.
@@ -1278,7 +1363,12 @@ where
         assert_eq!(ids.len(), arity, "a captured result must supply its declared number of slots");
         ids
     });
-    roots.into_iter().map(|r| mdd.to_value_expr(r, arena)).collect()
+    let roots = match roots {
+        Ok(roots) => roots,
+        Err(error) => return vec![arena.refuse(error); arity],
+    };
+    let exprs = roots.into_iter().map(|r| mdd.to_value_expr(r, arena)).collect();
+    if mdd.exhausted() { vec![arena.refuse(CaptureError::DecisionDiagram); arity] } else { exprs }
 }
 
 /// A literal as a `Val`, for a branch that has to have the same type as a column:

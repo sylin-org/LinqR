@@ -48,18 +48,49 @@ use std::task::{Context, Poll};
 // Keep a permanently ready upstream from monopolizing the runtime.
 const ROWS_PER_POLL: usize = 64;
 
+/// A fallible sequence. Ordinary streams need no wrapper. A source with startup
+/// work can delay the observer's on_start until it is ready to deliver results.
+pub trait RowStream {
+    type Item;
+
+    fn poll_open(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), FeedError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    /// Must also start the source on first demand from a non-watched terminal.
+    fn poll_row(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Self::Item>, FeedError>>;
+}
+
+impl<S: Stream> RowStream for S {
+    type Item = S::Item;
+    fn poll_row(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Self::Item>, FeedError>> {
+        self.poll_next(cx).map(Ok)
+    }
+}
+
 /// A source that owns its stream for the lifetime of a run.
 pub struct Feed<S> {
     stream: S,
 }
 
-impl<S: Stream> Feed<S> {
+impl<S: RowStream> Feed<S> {
     pub fn new(stream: S) -> Self {
         Self { stream }
     }
+
+    /// Recover an unopened input to configure it before executing a query.
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
 }
 
-impl<S: Stream> Feed<S>
+impl<S: RowStream> Feed<S>
 where
     S::Item: Queryable,
 {
@@ -86,7 +117,7 @@ where
 }
 
 /// A live stream source with a private, mandatory filter applied ahead of stage 0.
-pub struct ScopedFeed<S: Stream>
+pub struct ScopedFeed<S: RowStream>
 where
     S::Item: Queryable,
 {
@@ -94,7 +125,7 @@ where
     mandatory_scope: Filter<S::Item>,
 }
 
-impl<S: Stream> ScopedFeed<S>
+impl<S: RowStream> ScopedFeed<S>
 where
     S::Item: Queryable,
 {
@@ -119,14 +150,14 @@ where
     }
 }
 
-impl<S: Stream> LinqSource for Feed<S>
+impl<S: RowStream> LinqSource for Feed<S>
 where
     S::Item: Queryable,
 {
     type Entity = S::Item;
 }
 
-impl<S: Stream> LinqSource for ScopedFeed<S>
+impl<S: RowStream> LinqSource for ScopedFeed<S>
 where
     S::Item: Queryable,
 {
@@ -136,6 +167,8 @@ where
 /// A feed could not execute its plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedError {
+    /// A failure opening or reading the upstream source.
+    Input(std::io::ErrorKind, String),
     UnsupportedSort,
     UnsupportedGroup,
     UnsupportedDistinct,
@@ -160,6 +193,20 @@ fn unsupported_barrier<T: Queryable>(plan: &LogicalPlan<T>) -> FeedError {
     FeedError::UnsupportedSort
 }
 
+fn prepare_stages<T: Queryable>(plan: LogicalPlan<T>) -> Result<StreamingStages<T>, FeedError> {
+    plan.validate()?;
+    let barrier = unsupported_barrier(&plan);
+    StreamingStages::new(plan).ok_or(barrier)
+}
+
+fn prepare_selection<T: Queryable, Out: FromRow, M>(
+    plan: Plan<T, Out, M>,
+) -> Result<StreamingSelection<T, Out, M>, FeedError> {
+    plan.validate()?;
+    let barrier = unsupported_barrier(&plan);
+    StreamingSelection::new(plan).ok_or(barrier)
+}
+
 impl From<EvalError> for FeedError {
     fn from(error: EvalError) -> Self {
         Self::Evaluation(error)
@@ -169,6 +216,7 @@ impl From<EvalError> for FeedError {
 impl fmt::Display for FeedError {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Input(_, message) => fmt.write_str(message),
             Self::UnsupportedSort => fmt.write_str("live feeds do not support sorting"),
             Self::UnsupportedGroup => fmt.write_str("live feeds do not support unbounded group_by"),
             Self::UnsupportedDistinct => {
@@ -183,7 +231,8 @@ impl fmt::Display for FeedError {
 impl std::error::Error for FeedError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::UnsupportedSort
+            Self::Input(..)
+            | Self::UnsupportedSort
             | Self::UnsupportedGroup
             | Self::UnsupportedDistinct
             | Self::UnsupportedJoin => None,
@@ -193,7 +242,7 @@ impl std::error::Error for FeedError {
 }
 
 /// Future returned when a watch starts consuming a [`Feed`].
-pub struct FeedRun<'a, S: Stream, Out: FromRow, M>
+pub struct FeedRun<'a, S: RowStream, Out: FromRow, M>
 where
     S::Item: Queryable,
 {
@@ -203,15 +252,18 @@ where
     observer: Option<RunObserver<'a, Out>>,
 }
 
-impl<S: Stream, Out: FromRow, M> FeedRun<'_, S, Out, M>
+impl<S: RowStream, Out: FromRow, M> FeedRun<'_, S, Out, M>
 where
     S::Item: Queryable,
 {
-    fn start<'a>(stream: S, plan: Plan<S::Item, Out, M>, watcher: Watcher<'a, Out>) -> FeedRun<'a, S, Out, M> {
-        let barrier = unsupported_barrier(&plan);
+    fn start<'a>(
+        stream: S,
+        plan: Plan<S::Item, Out, M>,
+        watcher: Watcher<'a, Out>,
+    ) -> FeedRun<'a, S, Out, M> {
         FeedRun {
             stream: Some(Box::pin(stream)),
-            selection: StreamingSelection::new(plan).ok_or(barrier),
+            selection: prepare_selection(plan),
             watcher: Some(watcher),
             observer: None,
         }
@@ -227,7 +279,7 @@ where
     }
 }
 
-impl<S: Stream, Out: FromRow, M> Future for FeedRun<'_, S, Out, M>
+impl<S: RowStream, Out: FromRow, M> Future for FeedRun<'_, S, Out, M>
 where
     S::Item: Queryable,
 {
@@ -247,6 +299,13 @@ where
                 return this.resolve(Some(err));
             }
         };
+        if this.observer.is_none() && !selection.is_done() {
+            match stream.as_mut().poll_open(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return this.resolve(Some(err)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
         let observer = this.observer.get_or_insert_with(|| {
             this.watcher
                 .take()
@@ -258,7 +317,7 @@ where
             if selection.is_done() {
                 return this.resolve(None);
             }
-            let row = match stream.as_mut().poll_next(cx) {
+            let row = match stream.as_mut().poll_row(cx)? {
                 Poll::Ready(Some(row)) => row,
                 Poll::Ready(None) => return this.resolve(None),
                 Poll::Pending => return Poll::Pending,
@@ -280,26 +339,25 @@ where
 }
 
 /// Future that polls a feed until the cardinality question has an answer.
-pub struct FeedDecision<S: Stream>
+pub struct FeedDecision<S: RowStream>
 where
     S::Item: Queryable,
 {
     stream: Option<Pin<Box<S>>>,
-    stages: Result<StreamingStages<S::Item>, FeedError>,
+    stages: Result<Option<StreamingStages<S::Item>>, FeedError>,
     question: Cardinality,
     selected: usize,
 }
 
-impl<S: Stream> FeedDecision<S>
+impl<S: RowStream> FeedDecision<S>
 where
     S::Item: Queryable,
 {
     fn start(stream: S, plan: LogicalPlan<S::Item>, question: Cardinality) -> Self {
-        let barrier = unsupported_barrier(&plan);
         let stages = if question.bound() == 0 {
-            Err(barrier)
+            plan.validate().map(|()| None).map_err(FeedError::from)
         } else {
-            StreamingStages::new(plan).ok_or(barrier)
+            prepare_stages(plan).map(Some)
         };
         Self {
             stream: Some(Box::pin(stream)),
@@ -314,18 +372,16 @@ where
             .stream
             .as_mut()
             .expect("feed was polled after completion");
-        if let Some(answer) = self.question.decisive(self.selected) {
-            return Poll::Ready(Ok(answer));
-        }
         let stages = match self.stages.as_mut() {
-            Ok(stages) => stages,
+            Ok(Some(stages)) => stages,
+            Ok(None) => return Poll::Ready(Ok(self.question.finish(0))),
             Err(err) => return Poll::Ready(Err(err.clone())),
         };
         for _ in 0..ROWS_PER_POLL {
             if stages.is_done() {
                 break;
             }
-            let row = match stream.as_mut().poll_next(cx) {
+            let row = match stream.as_mut().poll_row(cx)? {
                 Poll::Ready(Some(row)) => row,
                 Poll::Ready(None) => return Poll::Ready(Ok(self.question.finish(self.selected))),
                 Poll::Pending => return Poll::Pending,
@@ -349,7 +405,7 @@ where
     }
 }
 
-impl<S: Stream> Future for FeedDecision<S>
+impl<S: RowStream> Future for FeedDecision<S>
 where
     S::Item: Queryable,
 {
@@ -366,7 +422,7 @@ where
 }
 
 /// Future counting every selected arrival on a [`Feed`].
-pub struct FeedCount<S: Stream>
+pub struct FeedCount<S: RowStream>
 where
     S::Item: Queryable,
 {
@@ -375,21 +431,20 @@ where
     count: usize,
 }
 
-impl<S: Stream> FeedCount<S>
+impl<S: RowStream> FeedCount<S>
 where
     S::Item: Queryable,
 {
     fn start(stream: S, plan: LogicalPlan<S::Item>) -> Self {
-        let barrier = unsupported_barrier(&plan);
         Self {
             stream: Some(Box::pin(stream)),
-            stages: StreamingStages::new(plan).ok_or(barrier),
+            stages: prepare_stages(plan),
             count: 0,
         }
     }
 }
 
-impl<S: Stream> Future for FeedCount<S>
+impl<S: RowStream> Future for FeedCount<S>
 where
     S::Item: Queryable,
 {
@@ -414,7 +469,7 @@ where
                 this.stream = None;
                 return Poll::Ready(Ok(this.count));
             }
-            let row = match stream.as_mut().poll_next(cx) {
+            let row = match stream.as_mut().poll_row(cx)? {
                 Poll::Ready(Some(row)) => row,
                 Poll::Ready(None) => {
                     this.stream = None;
@@ -446,7 +501,7 @@ pub enum CollectedRows<T> {
     Projected(Vec<Vec<Scalar>>),
 }
 
-struct FeedCollect<S: Stream>
+struct FeedCollect<S: RowStream>
 where
     S::Item: Queryable,
 {
@@ -456,7 +511,7 @@ where
     rows: Option<CollectedRows<S::Item>>,
 }
 
-impl<S: Stream> FeedCollect<S>
+impl<S: RowStream> FeedCollect<S>
 where
     S::Item: Queryable,
 {
@@ -466,8 +521,7 @@ where
         } else {
             CollectedRows::Projected(Vec::new())
         };
-        let barrier = unsupported_barrier(&plan);
-        let stages = StreamingStages::new(plan.clone()).ok_or(barrier);
+        let stages = prepare_stages(plan.clone());
         Self {
             stream: Some(Box::pin(stream)),
             plan,
@@ -478,7 +532,7 @@ where
 }
 
 #[doc(hidden)]
-pub struct FeedLimitedCollect<S: Stream>
+pub struct FeedLimitedCollect<S: RowStream>
 where
     S::Item: Queryable,
 {
@@ -486,7 +540,7 @@ where
     limit_one: bool,
 }
 
-impl<S: Stream> Future for FeedLimitedCollect<S>
+impl<S: RowStream> Future for FeedLimitedCollect<S>
 where
     S::Item: Queryable,
 {
@@ -512,7 +566,7 @@ where
                 this.inner.stream = None;
                 return Poll::Ready(Ok(this.inner.rows.take().unwrap()));
             }
-            let row = match stream.as_mut().poll_next(cx) {
+            let row = match stream.as_mut().poll_row(cx)? {
                 Poll::Ready(Some(row)) => row,
                 Poll::Ready(None) => {
                     this.inner.stream = None;
@@ -562,14 +616,15 @@ fn decode_collected_feed<T: Queryable, Out: FromRow>(
         CollectedRows::Projected(rows) => rows
             .into_iter()
             .map(|row| {
-                Out::try_from_row(&mut row.into_iter()).map_err(|error| EvalError::from(error).into())
+                Out::try_from_row(&mut row.into_iter())
+                    .map_err(|error| EvalError::from(error).into())
             })
             .collect(),
     }
 }
 
 /// Single-pass $O(1)$-memory aggregate fold future over a live [`Feed`] or [`ScopedFeed`].
-pub struct FeedAggregate<S: Stream, Out>
+pub struct FeedAggregate<S: RowStream, Out>
 where
     S::Item: Queryable,
 {
@@ -581,7 +636,7 @@ where
     _out: std::marker::PhantomData<fn() -> Out>,
 }
 
-impl<S: Stream, Out: FromRow> Future for FeedAggregate<S, Out>
+impl<S: RowStream, Out: FromRow> Future for FeedAggregate<S, Out>
 where
     S::Item: Queryable,
 {
@@ -614,7 +669,7 @@ where
                 this.stream = None;
                 return Poll::Ready(finish(&mut this.accs));
             }
-            let row = match stream.as_mut().poll_next(cx) {
+            let row = match stream.as_mut().poll_row(cx)? {
                 Poll::Ready(Some(row)) => row,
                 Poll::Ready(None) => {
                     this.stream = None;
@@ -654,7 +709,7 @@ where
 
 /// Live micro-batch cursor backing [`Feed`]'s [`AsyncPager`].
 #[doc(hidden)]
-pub struct FeedRows<S: Stream, Out, M>
+pub struct FeedRows<S: RowStream, Out, M>
 where
     S::Item: Queryable,
 {
@@ -662,11 +717,25 @@ where
     selection: StreamingSelection<S::Item, Out, M>,
 }
 
-struct NextFeedItem<'a, S: Stream, Out, M>(&'a mut FeedRows<S, Out, M>)
+impl<S: RowStream, Out: FromRow, M> FeedRows<S, Out, M>
+where
+    S::Item: Queryable,
+{
+    /// Bind a fallible source to the same cursor used by feed paging.
+    pub fn new(stream: S, plan: Plan<S::Item, Out, M>) -> Result<Self, FeedError> {
+        let selection = prepare_selection(plan)?;
+        Ok(Self {
+            stream: Box::pin(stream),
+            selection,
+        })
+    }
+}
+
+struct NextFeedItem<'a, S: RowStream, Out, M>(&'a mut FeedRows<S, Out, M>)
 where
     S::Item: Queryable;
 
-impl<S: Stream, Out: FromRow, M> Future for NextFeedItem<'_, S, Out, M>
+impl<S: RowStream, Out: FromRow, M> Future for NextFeedItem<'_, S, Out, M>
 where
     S::Item: Queryable,
 {
@@ -678,7 +747,7 @@ where
             if rows.selection.is_done() {
                 return Poll::Ready(Ok(None));
             }
-            let item = match rows.stream.as_mut().poll_next(cx) {
+            let item = match rows.stream.as_mut().poll_row(cx)? {
                 Poll::Ready(Some(item)) => item,
                 Poll::Ready(None) => return Poll::Ready(Ok(None)),
                 Poll::Pending => return Poll::Pending,
@@ -697,7 +766,7 @@ where
     }
 }
 
-impl<S: Stream + Send, Out: FromRow + Send, M: Send> AsyncRows for FeedRows<S, Out, M>
+impl<S: RowStream + Send, Out: FromRow + Send, M: Send> AsyncRows for FeedRows<S, Out, M>
 where
     S::Item: Queryable + Send,
 {
@@ -713,29 +782,24 @@ where
 pub type FeedPager<'a, S, Out, M> =
     AsyncPager<OpenRows<'a, FeedRows<S, Out, M>, FeedError>, FeedRows<S, Out, M>>;
 
-fn open_feed_pager<'a, S, Out, M>(stream: S, plan: Plan<S::Item, Out, M>) -> FeedPager<'a, S, Out, M>
+fn open_feed_pager<'a, S, Out, M>(
+    stream: S,
+    plan: Plan<S::Item, Out, M>,
+) -> FeedPager<'a, S, Out, M>
 where
-    S: Stream + Send + 'a,
+    S: RowStream + Send + 'a,
     S::Item: Queryable + Send + 'a,
     Out: FromRow + Send + 'a,
     M: Send + 'a,
 {
     AsyncPager::new(Box::pin(async move {
-        let barrier = unsupported_barrier(&plan);
-        let selection = StreamingSelection::new(plan).ok_or(barrier)?;
-        Ok((
-            RunFacts::stream(),
-            FeedRows {
-                stream: Box::pin(stream),
-                selection,
-            },
-        ))
+        Ok((RunFacts::stream(), FeedRows::new(stream, plan)?))
     }))
 }
 
 macro_rules! impl_feed_sources {
     ($ty:ident, |$this:ident, $plan:ident| $logical:expr, $typed_plan:expr, |$sthis:ident, $splan:ident, $sops:ident| $agg_logical:expr) => {
-        impl<S: Stream, Out: FromRow, M> WatchSource<Out, M> for $ty<S>
+        impl<S: RowStream, Out: FromRow, M> WatchSource<Out, M> for $ty<S>
         where
             S::Item: Queryable,
         {
@@ -764,7 +828,7 @@ macro_rules! impl_feed_sources {
             }
         }
 
-        impl<S: Stream> CardinalitySource for $ty<S>
+        impl<S: RowStream> CardinalitySource for $ty<S>
         where
             S::Item: Queryable,
         {
@@ -781,7 +845,7 @@ macro_rules! impl_feed_sources {
             }
         }
 
-        impl<S: Stream> Terminals for $ty<S>
+        impl<S: RowStream> Terminals for $ty<S>
         where
             S::Item: Queryable,
         {
@@ -801,7 +865,7 @@ macro_rules! impl_feed_sources {
             }
         }
 
-        impl<S: Stream + Send> AsyncExecutor for $ty<S>
+        impl<S: RowStream + Send> AsyncExecutor for $ty<S>
         where
             S::Item: Queryable + Send,
         {
@@ -826,7 +890,7 @@ macro_rules! impl_feed_sources {
             }
         }
 
-        impl<S: Stream + Send, Out: FromRow + Send, M: Send> PagingSource<Out, M> for $ty<S>
+        impl<S: RowStream + Send, Out: FromRow + Send, M: Send> PagingSource<Out, M> for $ty<S>
         where
             S::Item: Queryable + Send,
         {
@@ -849,7 +913,7 @@ macro_rules! impl_feed_sources {
             }
         }
 
-        impl<S: Stream> AggregateSource for $ty<S>
+        impl<S: RowStream> AggregateSource for $ty<S>
         where
             S::Item: Queryable,
         {
@@ -862,8 +926,7 @@ macro_rules! impl_feed_sources {
             ) -> Self::AggregateResult<Out> {
                 let $sthis = self;
                 let (effective, ops) = $agg_logical;
-                let barrier = unsupported_barrier(&effective);
-                let stages = StreamingStages::new(effective.clone()).ok_or(barrier);
+                let stages = prepare_stages(effective.clone());
                 let accs = ops.iter().copied().map(AggregateAcc::from_op).collect();
                 FeedAggregate {
                     stream: Some(Box::pin($sthis.stream)),
@@ -921,7 +984,7 @@ impl<Shape: Queryable> JoinedTreeSource for FeedJoined<Shape> {
     }
 }
 
-impl<S: Stream> JoinSource for Feed<S>
+impl<S: RowStream> JoinSource for Feed<S>
 where
     S::Item: Queryable,
 {
@@ -933,9 +996,9 @@ where
     }
 }
 
-impl<S: Stream> JoinStart for Feed<S> where S::Item: Queryable {}
+impl<S: RowStream> JoinStart for Feed<S> where S::Item: Queryable {}
 
-impl<S: Stream> JoinSource for ScopedFeed<S>
+impl<S: RowStream> JoinSource for ScopedFeed<S>
 where
     S::Item: Queryable,
 {
@@ -947,7 +1010,7 @@ where
     }
 }
 
-impl<S: Stream> JoinStart for ScopedFeed<S> where S::Item: Queryable {}
+impl<S: RowStream> JoinStart for ScopedFeed<S> where S::Item: Queryable {}
 
 impl<T: Queryable> JoinSource for FeedRelated<T> {
     type Backend = FeedJoin;

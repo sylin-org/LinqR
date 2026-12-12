@@ -146,6 +146,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
 
         if !force_val {
             let n = quote! { #fld::LEAVES };
+            let leaves = quote! { ((#lo)..((#lo) + #n)) };
             let nav = format_ident!("__{}", fname);
             direct_fields.push(quote! {
                 [stringify!(#fname), rest @ ..] => #fld::direct_field(rest)
@@ -180,17 +181,17 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             });
             inert_proxy.push(quote! { #fname: #fld::inert_proxy(), });
             to_scalar.push(quote! {
-                if __i >= (#lo) && __i < (#lo) + #n {
+                if #leaves.contains(&__i) {
                     return #root::entity::Field::scalar_at(&self.#fname, __i - (#lo));
                 }
             });
             scan_fields.push(quote! {
-                if (field.0 as usize) >= (#lo) && (field.0 as usize) < (#lo) + #n {
+                if #leaves.contains(&(field.0 as usize)) {
                     return #fld::scan_leaf::<Self, { (#lo) as u16 }>((field.0 as usize) - (#lo));
                 }
             });
             visit_columns.push(quote! {
-                if (field.0 as usize) >= (#lo) && (field.0 as usize) < (#lo) + #n {
+                if #leaves.contains(&(field.0 as usize)) {
                     return #fld::visit_leaf::<Self, V>(
                         (field.0 as usize) - (#lo),
                         (#lo) as u16,
@@ -200,7 +201,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 }
             });
             nested_visit_leaves.push(quote! {
-                if offset >= (#lo) && offset < (#lo) + #n {
+                if #leaves.contains(&offset) {
                     return #fld::visit_leaf::<Root, V>(
                         offset - (#lo),
                         base + (#lo) as u16,

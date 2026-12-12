@@ -15,6 +15,9 @@ and adapter parity.
 
 [Epic 08](#epic-08--semantic-reliability) covers complete plans, recoverable evaluation,
 source-owned execution and exact arithmetic.
+[Epic 09](#epic-09--filesystem-queries-and-live-changes) applies the one intent, one plan
+principle to file selection and live changes.
+[Epic 10](#epic-10--execution-confidence) covers execution confidence and adoption.
 
 ## Core
 
@@ -246,7 +249,7 @@ cross-provider fixtures and updates the public support matrix after verification
 | E2 | D0, E1 | Frontend worker with coordinator review. Adopt the smallest spelling that satisfies E1, documenting an existing mechanism if it suffices. | The same definition projects line values and computes their checked sum on Vec and MongoDB. Rebinding sees current values. Existing untyped closure and projected-plan inference tests pass. |
 | S1 | D0 | Measures worker, [group measures](../core/linqr/src/group.rs). Reuse the tuple accumulators over one whole-query population, with count and checked sum as the first shape. | One instrumented Vec scan, one summary for empty input, correct nullable values, and a checked overflow error for the ordered sequence `i64::MAX, 1, -1`. Grouped results keep their semantics. |
 | S2 | S1 | Storage worker. Lower a typed summary demand, bind current parameters and distinguish the shape in the artifact cache. Extend the reference evaluator and conformance case. | The reference and Vec agree after filtering and paging windows. A mutant that sums before the window fails. Unsupported shapes have an explicit capability outcome. |
-| S3 | S2 | MongoDB worker, [checked sum](../adapters/linqr-mongodb/src/sum.rs). Return count and checked sum from one ordered aggregation. | Live command monitoring shows one aggregate. Match Vec on empty input, nullable measures, intermediate overflow and a scoped, windowed population. |
+| S3 | S2 | MongoDB worker, [aggregation execution](../adapters/linqr-mongodb/src/lib.rs). Return count and checked sum from one ordered aggregation. | Live command monitoring shows one aggregate. Match Vec on empty input, nullable measures, intermediate overflow and a scoped, windowed population. |
 | R1 | D0 | Relationship worker, [join descriptors](../core/linqr/src/join.rs). Implement both presence and absence on Vec using the existing `.on(...)` predicate and deferred input plans. The output retains the left row type. | Use the 3/1/0 invoice fixture above. Repeat a left row, apply a window to the right input, and exercise a self-relationship. Preserve left multiplicity, order and borrowed row identity. |
 | R2 | R1 | MongoDB worker, [join lowering](../adapters/linqr-mongodb/src/join.rs). Lower presence and absence on compatible handles and preserve the existing predicate and scope restrictions. | One command per query. Both scopes precede matching. Duplicate right rows preserve each qualifying left occurrence exactly once. A later left-side projection or window agrees with Vec. |
 
@@ -522,6 +525,96 @@ and has a different overflow contract. The general Vec sum in this mode measured
 The variation between harnesses makes these local diagnostics unsuitable as universal
 speed ratios.
 
+## Epic 09 — Filesystem queries and live changes
+
+**Goal.** Select files once. Use a finite result to answer a question about the tree or
+subscribe to changes in the same selection. The [one intent, one plan law](../VISION.md#principles)
+applies to every spelling. [ADR 0029](adr/0029-canonical-predicates-and-filesystem-changes.md)
+defines the boundary between plan, source and delivery.
+
+```rust
+use linqr_fs::prelude::*;
+
+let by_path = fs.files("src").query(|f| f.path.matches("**/*.rs"));
+let by_file = fs.files("src").query(|f| f.matches("**/*.rs"));
+let rust = fs.files("src").matching("**/*.rs");
+
+let bytes = by_path.sum(|f| f.size).await?;
+let count = by_file.count().await?;
+let mut changes = rust.changes().paging();
+let next = changes.pull(1).await?;
+```
+
+| Task | Owner | Acceptance evidence |
+| --- | --- | --- |
+| F1 · Canonical predicate | `linqr`, `linqr-conformance` | A bound whole-text wildcard works on ordinary strings. Both frontends agree. A mutant that discards component boundaries fails. Providers unable to preserve the meaning refuse `TextPattern`. |
+| F2 · Directory source | `linqr-fs` | Literal roots supply typed descendants. The three spellings produce identical stages, nodes and parameters. The saved plan runs on another root and on an in-memory inventory. |
+| F3 · Delivery | `linqr-stream` | A fallible producer uses `Feed`. Opening errors reach the terminal. Unsupported live operations and empty windows avoid opening the source. Progress uses only known totals. |
+| F4 · Membership | `linqr-fs` | Establish a baseline before `on_start`. Support silent and included initial rows. Exercise edits, renames, deletion and crossings of an ordinary size predicate on real files. |
+| F5 · Verification | `integration`, adapter tests | Check randomized Unicode patterns against an independent matcher, saved plans, both frontends, fused evaluation and feeds. Test finite aggregation, sorting, paging and live event queries. |
+
+**Scope.** Changes describe the selected metadata at successive observations. A full
+reconciliation costs a tree walk and space for the matching rows. Intermediate states may
+coalesce. Content indexing, a lossless operation journal and incremental maintenance of
+ranked or grouped views are outside this epic.
+
+**Verification.** [Filesystem tests](../adapters/linqr-fs/tests/files.rs) exercise the
+adapter against temporary directories. [Algebra properties](../integration/tests/algebra.rs)
+exercise plan semantics. The storage kit checks the optional expression against each
+database compiler. The filesystem exposes a fixed entry schema, so its live tests exercise
+the source contract directly.
+
+- The Windows suite passed all six filesystem tests in ten consecutive runs. Linux passed
+  all seven, including the symlink and non-UTF-8 filename case. The crate example compiles
+  on both platforms. A standalone application with only `linqr-fs` and Tokio selected files,
+  checked the byte sum against a Rust iterator, reused the plan on Vec and pulled a live page.
+- The workspace passed 314 tests with four ignored. The dedicated live suites passed
+  20 MongoDB and four PostgreSQL tests with the server checks enabled.
+- All seven algebra properties passed 20,000 generated cases each with seed `9209` and
+  `LINQR_REQUIRE_LIVE_DATABASES=1`. The cross-topology property uses both databases.
+  The wildcard property compares a dynamic programming oracle with the two frontends,
+  saved plans, fused evaluation and feed execution.
+
+## Epic 10 — Execution confidence
+
+**Goal.** Keep one short expression from capture through execution. Give developers a
+recoverable failure when it cannot be represented, evidence of how the provider plans
+to run it, and observations of what the run delivered. Keep engine details in adapters.
+
+| Priority | Owner | Task and acceptance |
+| --- | --- | --- |
+| P0 | Core capture | Bound replay, decision and arena growth. Exercise the seven-term search, failed plan reuse and empty inputs. Preserve user panics. Express a dynamic keyword threshold without enumerating all combinations. |
+| P0 | Storage and topology rings | Bound compiled artifacts, report cache activity, and bind window sizes and offsets separately from the template. Vary 1,000 page offsets without 1,000 cached statements. Test nested windows, joins and counted runs. |
+| P0 | Core frontends | Keep inline closure inference and reusable predicates consistent. Compile the quicksheet examples, including the difference between a callable and a saved plan. |
+| P0 | Execution sources | `query.explain().await?` obtains engine evidence for SQLite, PostgreSQL and MongoDB using normal lowering, scope and bindings. Preserve the query and redact parameters. |
+| P1 | Relational ring | Compare a 100,000-row ranked search against hand-written SQL. Exercise a composite Boolean key and both partial index predicates. Assert row equality and inspect scan and sort counters. |
+| P1 | Watcher | Deliver optional run diagnostics with the existing progress counters. Measure opening, first delivery and completion without issuing another query or inventing totals. |
+| P1 | Distribution | Dual MIT or Apache-2.0 terms, workspace metadata, compatibility policy, build and live CI, independent consumer examples. |
+| P2 | Filesystem | Reconcile affected paths and subtrees, share compatible observation, recover on overflow, and retain per-subscription filters, backpressure and cancellation. |
+
+**Verification.** [ADR 0030](adr/0030-execution-confidence.md) records the design and
+the [SQLite comparison](../adapters/linqr-sqlite/tests/indexed.rs). On 100,000 tickets,
+all three index layouts returned the same top 20 as SQL tailored to each index.
+Each avoided a sort and a full scan. The [offset sweep](../adapters/linqr-sqlite/tests/provider.rs)
+reused one compiled artifact for 999 of the 1,000 lookups.
+
+- The original seven-term expression returns `CaptureError::TotalDecisions`. The
+  [threshold tests](../core/linqr/tests/capture.rs) compare both frontends with Rust.
+  [Live PostgreSQL](../adapters/linqr-sqlx/tests/live_pg.rs) and
+  [live MongoDB](../adapters/linqr-mongodb/tests/live.rs) cover scoped threshold
+  search, plan inspection, join inspection and successful delivery timing.
+- The [independent consumer](../examples/tickets/src/main.rs) runs with core alone
+  or with SQLite. Both filters and the saved plan compile on Rust 1.98.1. The
+  SQLite example also passes on Rust 1.95.0.
+- The Windows workspace passed 337 tests with four ignored. Separate live runs
+  passed all 20 MongoDB and four PostgreSQL tests, including the two server checks.
+  The locked all-target build emitted no warnings. The filesystem crate passed
+  ten checks on Windows and twelve on Linux, including doctests.
+- All seven [algebra properties](../integration/tests/algebra.rs) passed 20,000
+  generated cases each with `PROPTEST_RNG_SEED=1010` and
+  `LINQR_REQUIRE_LIVE_DATABASES=1`. The release run took 570.50 seconds excluding
+  compilation. The cross-topology property required PostgreSQL 17.12 and MongoDB 9.0.2.
+
 ## Adapters
 
 - **Vector databases**. Explore `linqr-vector` with a Weaviate adapter and a PostgreSQL
@@ -529,19 +622,6 @@ speed ratios.
   between exact and approximate search. Keep index selection, wire formats, authentication and
   provider limits in the adapter. Specify whether a predicate filters candidates before or after
   ranking. A top-k result size says nothing about the size of the candidate set.
-- **Filesystem**. Explore `linqr-fs` as a source of filesystem entries and live changes.
-  `fs.entries("src")` enumerates direct children, `fs.entries("src/*.rs")` narrows them by mask,
-  and `fs.changes("src/**/*.rs")` subscribes to recursive changes. Accept literal Rust paths
-  without glob interpretation. Compare a separate optional mask for callers with a path value.
-  Reuse the existing query, stream, watcher and paging contracts. A directory walk need not know
-  its total, and a subscription has no useful percentage. A watcher observes emitted results.
-  The provider owns OS notifications, cancellation, symlink policy, permissions and recovery
-  after missed events. Distinguish event history from a maintained view. For the latter, test a
-  rename into or out of the mask, deletion, and handoff from initial enumeration to live changes.
-  A directory walker can prune subtrees and test names before reading metadata. A source of
-  parsed JSON files can reuse the document ring once the content becomes a set of documents.
-  File entries and decoded file contents have different semantics. A second filesystem provider
-  would identify which traversal behavior merits a shared layer.
 - **MongoDB**. Exercise replica sets and sharded clusters.
 - **SQLite**. Exercise file-backed databases.
 - **Additional validator bridges** for the Rust `validator` crate.

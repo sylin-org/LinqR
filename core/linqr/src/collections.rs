@@ -281,6 +281,7 @@ pub(crate) fn try_eval_grouped_observed<S: MemSource>(
     plan: &LogicalPlan<S::Entity>,
     mut on_scanned: impl FnMut(usize),
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
+    plan.validate()?;
     use crate::ir::{eval_post_group_stages, project_group_rows, GroupFold, LogicalStage};
     let group_pos = plan
         .stages()
@@ -314,6 +315,7 @@ pub(crate) fn try_eval_grouped_scalars<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
+    plan.validate()?;
     use crate::ir::{eval_post_group_stages, project_group_rows, GroupFold, LogicalStage};
     let group_pos = plan
         .stages()
@@ -375,6 +377,7 @@ impl<S: MemSource> CardinalitySource for S {
     ) -> Self::Decision {
         let cap = question.bound();
         if cap == 0 {
+            plan.validate()?;
             return Ok(true);
         }
         if plan.has_group() {
@@ -572,6 +575,7 @@ macro_rules! retain_sequence {
                 f: F,
             ) -> Result<usize, EvalError> {
                 let plan = crate::ir::Plan::<T>::new().query(f);
+                plan.validate()?;
                 let decisions: Vec<bool> = self.iter().map(keeper(&plan)).collect::<Result<_, _>>()?;
                 let before = self.len();
                 let mut decisions = decisions.into_iter();
@@ -589,6 +593,7 @@ impl<T: Queryable + Eq + Hash, H: BuildHasher> RetainQuery<T> for HashSet<T, H> 
         f: F,
     ) -> Result<usize, EvalError> {
         let plan = crate::ir::Plan::<T>::new().query(f);
+        plan.validate()?;
         let mut keep = keeper(&plan);
         let mut removed = Vec::new();
         for row in &*self {

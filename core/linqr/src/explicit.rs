@@ -525,6 +525,10 @@ pub mod ops {
 // Methods callable on row-dependent expressions inside `q!`. The macro forwards
 // `recv.method(args)` as `recv.method(arena, args)`, so this list is the extension point.
 impl Ex<String> {
+    pub fn matches_pattern(self, a: &mut PlanArena, pattern: &str, separator: Option<char>) -> Ex<bool> {
+        let pid = a.alloc_param_id(Scalar::Str(pattern.to_owned()));
+        Ex::new(a.intern(ExprNode::Matches(self.id, pid, separator)))
+    }
     pub fn starts_with(self, a: &mut PlanArena, prefix: &str) -> Ex<bool> {
         let pid = a.alloc_param_id(Scalar::Str(prefix.to_owned()));
         Ex::new(a.intern(ExprNode::StartsWith(self.id, pid)))
@@ -532,6 +536,16 @@ impl Ex<String> {
     pub fn contains(self, a: &mut PlanArena, needle: &str) -> Ex<bool> {
         let pid = a.alloc_param_id(Scalar::Str(needle.to_owned()));
         Ex::new(a.intern(ExprNode::Contains(self.id, pid)))
+    }
+    /// Tests whether at least `minimum` entries in `needles` occur in this text.
+    pub fn contains_at_least<N: AsRef<str>>(
+        self,
+        a: &mut PlanArena,
+        needles: impl IntoIterator<Item = N>,
+        minimum: usize,
+    ) -> Ex<bool> {
+        let needles = crate::capture::capture_needles(needles);
+        Ex::new(crate::capture::contains_at_least(a, self.id, needles, minimum))
     }
     pub fn trim(self, a: &mut PlanArena) -> Ex<String> {
         Ex::new(a.intern(ExprNode::Trim(self.id)))

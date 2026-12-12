@@ -15,7 +15,7 @@ pub use fold::{
     lower_decimal128_product, COUNTED_ROW_FIELD, COUNTED_TOTAL_FIELD, INVALID_COLUMN_TAG, NON_FINITE_TAG, OVERFLOW_TAG,
     ZERO_DIVISOR_TAG,
 };
-pub use linqr_storage::{ArtifactCache, PhysicalTemplate, PlanCompiler, RelationSlot};
+pub use linqr_storage::{ArtifactCache, ArtifactCacheStats, PhysicalTemplate, PlanCompiler, RelationSlot};
 
 use linqr_storage::{
     expression_is_fallible, ArithOp, CmpOp, ColType, ExprId, ExprNode, FieldId, GroupSegment,
@@ -329,6 +329,7 @@ impl Cx<'_> {
                     test
                 }
             }
+            ExprNode::Matches(..) => unreachable!("validated before document emission"),
             ExprNode::Contains(x, p) => {
                 let input = self.agg(*x);
                 let found = d([(
@@ -630,11 +631,11 @@ impl Cx<'_> {
                 PhysicalWindow::Empty => {
                     out.push(d([("$match", d([("_id", d([("$exists", lit_bool(false))]))]))]));
                 }
-                PhysicalWindow::Take(n) => out.push(d([("$limit", lit_i64(n.get() as i64))])),
+                PhysicalWindow::Take(take) => out.push(d([("$limit", DocVal::Param(take))])),
                 PhysicalWindow::Offset { skip, take } => {
-                    out.push(d([("$skip", lit_i64(skip.get() as i64))]));
-                    if let Some(t) = take {
-                        out.push(d([("$limit", lit_i64(t.get() as i64))]));
+                    out.push(d([("$skip", DocVal::Param(skip))]));
+                    if let Some(take) = take {
+                        out.push(d([("$limit", DocVal::Param(take))]));
                     }
                 }
             }
@@ -660,11 +661,19 @@ fn validate_join_key(ty: ColType) -> Result<(), DocShapeRefusal> {
     }
 }
 
+fn validate_nodes(nodes: &[TypedNode]) -> Result<(), DocShapeRefusal> {
+    if nodes.iter().any(|n| matches!(n.op, ExprNode::Matches(..))) {
+        return Err(DocShapeRefusal::Operator("wildcard text predicate"));
+    }
+    Ok(())
+}
+
 fn compile_subquery(
     sub: &PhysicalSubquery,
     bytes_order_op: &Cell<Option<&'static str>>,
     out: &mut Vec<DocVal>,
 ) -> Result<(), DocShapeRefusal> {
+    validate_nodes(&sub.nodes)?;
     let cx = Cx {
         schema: sub.schema,
         nodes: &sub.nodes,
@@ -754,6 +763,7 @@ impl DocumentCompiler {
         tpl: &PhysicalTemplate,
         exact_output_total: bool,
     ) -> Result<DocPipeline, DocShapeRefusal> {
+        validate_nodes(&tpl.nodes)?;
         let bytes_order_op = Cell::new(None);
         let mut out = Vec::new();
 
@@ -921,7 +931,8 @@ impl DocumentCompiler {
 pub fn compile_filter_matcher(
     tpl: &PhysicalTemplate,
     filter: ExprId,
-) -> (DocVal, Option<&'static str>) {
+) -> Result<(DocVal, Option<&'static str>), DocShapeRefusal> {
+    validate_nodes(&tpl.nodes)?;
     let bytes_order_op = Cell::new(None);
     let cx = Cx {
         schema: tpl.schema,
@@ -931,11 +942,21 @@ pub fn compile_filter_matcher(
         bytes_order_op: &bytes_order_op,
     };
     let doc = cx.matcher(filter);
-    (doc, bytes_order_op.get())
+    Ok((doc, bytes_order_op.get()))
 }
 
 static DOC_CACHE: ArtifactCache<DocPipeline> = ArtifactCache::new();
 static COUNTED_DOC_CACHE: ArtifactCache<DocPipeline> = ArtifactCache::new();
+
+/// Cache activity for ordinary document pipelines, shared by document adapters.
+pub fn document_cache_stats() -> ArtifactCacheStats {
+    DOC_CACHE.stats()
+}
+
+/// Cache activity for document pipelines that attach exact output totals.
+pub fn counted_document_cache_stats() -> ArtifactCacheStats {
+    COUNTED_DOC_CACHE.stats()
+}
 
 /// Compiles or retrieves a cached value-free [`DocPipeline`] for `tpl`.
 pub fn compile_cached_document(
@@ -993,7 +1014,7 @@ mod tests {
                 None,
                 &plan,
                 TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )
+            ).unwrap()
         };
         let (tpl_a, params_a) = build(111_111, "secret-needle");
         let (tpl_b, params_b) = build(222_222, "other-needle");

@@ -202,6 +202,7 @@ impl<T: Queryable> SqliteTable<T> {
     }
 
     pub fn scoped_plan(&self, plan: &Plan<T>) -> Result<ScopedSqliteTable<T>, StorageError> {
+        plan.validate()?;
         if !plan.is_filter_only() {
             return Err(StorageError::unsupported(SqliteRefusal::ScopePlanShape));
         }
@@ -349,7 +350,7 @@ fn run_table_rows<T: Queryable, Out: FromRow>(
     plan: &LogicalPlan<T>,
     demand: TerminalDemand,
 ) -> Result<Vec<Out>, StorageError> {
-    let execution = RelationalQuery::table(db, table, scope, plan, demand, false);
+    let execution = RelationalQuery::table(db, table, scope, plan, demand, false)?;
     linqr_storage::decode_rows(execution.rows(Out::WIDTH)?)
 }
 
@@ -360,7 +361,7 @@ fn run_table_scalar<T: Queryable>(
     plan: &LogicalPlan<T>,
     demand: TerminalDemand,
 ) -> Result<u64, StorageError> {
-    RelationalQuery::table(db, table, scope, plan, demand, false).scalar()
+    RelationalQuery::table(db, table, scope, plan, demand, false)?.scalar()
 }
 
 fn run_table_cardinality<T: Queryable>(
@@ -370,15 +371,27 @@ fn run_table_cardinality<T: Queryable>(
     plan: &LogicalPlan<T>,
     question: Cardinality,
 ) -> Result<bool, StorageError> {
-    if let Some(answer) = question.decisive(0) {
-        return Ok(answer);
-    }
-    RelationalQuery::table(db, table, scope, plan, TerminalDemand::Count, false)
+    RelationalQuery::table(db, table, scope, plan, TerminalDemand::Count, false)?
         .cardinality(question)
 }
 
 macro_rules! sqlite_table_source {
     ($handle:ident, |$this:ident| $scope:expr) => {
+        impl<T: Queryable> linqr::inspect::ExplainSource for &$handle<T> {
+            type Explanation = linqr_storage::ExplainFuture<'static>;
+
+            fn explain_plan(self, plan: LogicalPlan<T>, logical: String) -> Self::Explanation {
+                let $this = self;
+                let db = $this.db.clone();
+                let name = $this.name.clone();
+                let scope = Option::<&Plan<T>>::cloned($scope);
+                Box::pin(run_sqlite_async(move || {
+                    RelationalQuery::table(&db, &name, scope.as_ref(), &plan, Fetch::All.into(), false)?
+                        .statement()?.explain(&db.inner.conn, logical)
+                }))
+            }
+        }
+
         impl<T: Queryable> LinqSource for &$handle<T> {
             type Entity = T;
         }
@@ -451,7 +464,7 @@ macro_rules! sqlite_table_source {
                                 &plan,
                                 fetch.into(),
                                 false,
-                            )
+                            )?
                             .rows(width)
                         })
                         .await
@@ -538,7 +551,7 @@ macro_rules! sqlite_table_source {
                             &plan,
                             TerminalDemand::Aggregate(ops),
                             false,
-                        )
+                        )?
                         .aggregate()
                     })
                     .await
@@ -573,7 +586,7 @@ macro_rules! sqlite_table_source {
                         &plan,
                         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
                         exact,
-                    )
+                    )?
                     .statement()?;
                     open_statement(
                         db.inner.uri.clone(),
@@ -617,7 +630,7 @@ macro_rules! sqlite_table_source {
                         &plan,
                         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
                         exact,
-                    )
+                    )?
                     .statement()?;
                     run_statement(
                         db.inner.uri.clone(),
@@ -744,7 +757,10 @@ impl<Tables: AsRef<[String]>> SqliteExecution for RelationalQuery<'_, SqliteData
     }
 
     fn cardinality(mut self, question: Cardinality) -> Result<bool, StorageError> {
-        self.bound_count(question.bound());
+        if let Some(answer) = question.decisive(0) {
+            return Ok(answer);
+        }
+        self.bound_count(question.bound())?;
         let selected = self.scalar()?;
         Ok(question.finish(usize::try_from(selected).unwrap_or(usize::MAX)))
     }
@@ -766,6 +782,18 @@ impl<Tables: AsRef<[String]>> SqliteExecution for RelationalQuery<'_, SqliteData
 
 macro_rules! sqlite_relation_source {
     ($source:ident) => {
+        impl<T: Queryable> linqr::inspect::ExplainSource for $source<T> {
+            type Explanation = linqr_storage::ExplainFuture<'static>;
+
+            fn explain_plan(self, plan: LogicalPlan<T>, logical: String) -> Self::Explanation {
+                Box::pin(run_sqlite_async(move || {
+                    let mut prepared = self.prepare(&plan, Fetch::All.into())?;
+                    prepared.exact_output_total = false;
+                    prepared.statement()?.explain(&prepared.db.inner.conn, logical)
+                }))
+            }
+        }
+
         impl<T: Queryable> Executor for $source<T> {
             type Error = StorageError;
 
@@ -829,9 +857,6 @@ macro_rules! sqlite_relation_source {
                 question: Cardinality,
             ) -> Self::Decision {
                 Box::pin(run_sqlite_async(move || {
-                    if let Some(answer) = question.decisive(0) {
-                        return Ok(answer);
-                    }
                     self.prepare(&plan, TerminalDemand::Count)?
                         .cardinality(question)
                 }))

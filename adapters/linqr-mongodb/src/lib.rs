@@ -10,6 +10,7 @@
 //! a scoped helper thread; [`AsyncMongoCollection`] and [`AsyncMongoDatabase`] execute over the
 //! driver's native asynchronous client, supporting watched cursors and pagers.
 
+mod inspect;
 mod join;
 mod watch;
 
@@ -332,11 +333,12 @@ impl MongoArtifact {
 
     /// Binds a filter-only plan as the `validator` document in MongoDB collection options.
     pub fn validator<T: MongoEntity>(plan: &LogicalPlan<T>) -> Result<Document, StorageError> {
+        plan.validate()?;
         if !plan.is_filter_only() {
             return Err(StorageError::unsupported(MongoRefusal::FilterPlanRequired));
         }
         let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
-        let (template, params) = lower_to_physical(None, plan, demand);
+        let (template, params) = lower_to_physical(None, plan, demand)?;
         let Some(filter) = template.blocks[0].filter else {
             return Ok(Document::new());
         };
@@ -345,7 +347,8 @@ impl MongoArtifact {
                 "checked arithmetic in a row validator or scope",
             )));
         }
-        let (matcher, bytes_order_op) = compile_filter_matcher(&template, filter);
+        let (matcher, bytes_order_op) = compile_filter_matcher(&template, filter)
+            .map_err(|e| StorageError::unsupported(map_doc_refusal(e)))?;
         if bytes_order_op.is_some() {
             return Err(StorageError::unsupported(MongoRefusal::Operator(
                 "byte-string ordering in a row validator or scope",
@@ -362,6 +365,16 @@ impl MongoArtifact {
 
 static MONGO_CACHE: ArtifactCache<MongoArtifact> = ArtifactCache::new();
 static COUNTED_MONGO_CACHE: ArtifactCache<MongoArtifact> = ArtifactCache::new();
+
+/// Cache activity for ordinary MongoDB artifacts.
+pub fn mongo_cache_stats() -> ArtifactCacheStats {
+    MONGO_CACHE.stats()
+}
+
+/// Cache activity for MongoDB artifacts that attach exact output totals.
+pub fn counted_mongo_cache_stats() -> ArtifactCacheStats {
+    COUNTED_MONGO_CACHE.stats()
+}
 
 pub struct MongoCompiler;
 
@@ -401,14 +414,20 @@ pub(crate) fn compile_cached_counted_mongo(
     COUNTED_MONGO_CACHE.get_or_compile::<CountedMongoCompiler>(tpl)
 }
 
+pub(crate) struct PreparedPipeline {
+    artifact: Arc<MongoArtifact>,
+    pipeline: Vec<Document>,
+    cache_hit: bool,
+}
+
 fn prepare_pipeline(
     template: &PhysicalTemplate,
     params: &[Scalar],
     relations: &[String],
-) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
-    let (artifact, _) = compile_cached_mongo(template).map_err(StorageError::unsupported)?;
+) -> Result<PreparedPipeline, StorageError> {
+    let (artifact, cache_hit) = compile_cached_mongo(template).map_err(StorageError::unsupported)?;
     let pipeline = artifact.bind_with_relations(params, relations)?;
-    Ok((artifact, pipeline))
+    Ok(PreparedPipeline { artifact, pipeline, cache_hit })
 }
 
 // ============================================================================
@@ -801,8 +820,8 @@ impl<T: MongoEntity> MongoCollection<T> {
         plan: &LogicalPlan<T>,
         demand: TerminalDemand,
     ) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, demand);
-        let (art, pipeline) = prepare_pipeline(&tpl, &params, &[])?;
+        let (tpl, params) = lower_to_physical(scope, plan, demand)?;
+        let PreparedPipeline { artifact: art, pipeline, .. } = prepare_pipeline(&tpl, &params, &[])?;
         let docs = self.run_pipeline(pipeline, false)?;
         Ok((art, docs))
     }
@@ -813,16 +832,16 @@ impl<T: MongoEntity> MongoCollection<T> {
         plan: &LogicalPlan<T>,
         question: Cardinality,
     ) -> Result<bool, StorageError> {
+        let bound = question.bound();
+        let (tpl, params) = if i64::try_from(bound).is_ok() {
+            lower_bounded_count(scope, plan, bound)?
+        } else {
+            lower_to_physical(scope, plan, TerminalDemand::Count)?
+        };
         if let Some(answer) = question.decisive(0) {
             return Ok(answer);
         }
-        let bound = question.bound();
-        let (tpl, params) = if i64::try_from(bound).is_ok() {
-            lower_bounded_count(scope, plan, bound)
-        } else {
-            lower_to_physical(scope, plan, TerminalDemand::Count)
-        };
-        let (_, pipeline) = prepare_pipeline(&tpl, &params, &[])?;
+        let pipeline = prepare_pipeline(&tpl, &params, &[])?.pipeline;
         let docs = self.run_pipeline(pipeline, false)?;
         Ok(question.finish(decode_count_docs(&docs)?))
     }
@@ -875,6 +894,7 @@ pub(crate) fn check_row_scope<T: MongoEntity>(
     row: &T,
     row_index: usize,
 ) -> Result<(), StorageError> {
+    scope.validate()?;
     let arena = scope.arena();
     for stage in scope.stages() {
         let LogicalStage::Filter(expr) = stage else {

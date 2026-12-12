@@ -190,6 +190,19 @@ mod tests {
     }
 
     #[test]
+    fn emission_preserves_capture_errors() {
+        let tick = std::cell::Cell::new(0);
+        let plan = Item::plan().query(|item| {
+            tick.set(tick.get() + 1);
+            item.id >= tick.get() && item.note.is_some()
+        });
+        assert_eq!(
+            emit_when(&plan),
+            Err(CedarEmitRefusal::Capture(CaptureError::ReplayDrift))
+        );
+    }
+
+    #[test]
     fn decimal_columns_and_literals_refuse_cleanly_without_affecting_other_columns() {
         // 1. Emit refusals for Decimal fields (comparisons, nullable checks, in-set, arithmetic):
         assert_eq!(

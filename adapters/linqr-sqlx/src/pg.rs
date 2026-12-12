@@ -38,7 +38,41 @@ impl PlanCompiler for PostgresCountedCompiler {
     }
 }
 
-static POSTGRES_COUNTED_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
+pub(crate) static POSTGRES_COUNTED_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
+
+struct PgBindings(Vec<linqr_relational::RelationalValue>);
+
+impl PgBindings {
+    fn new(art: &CompiledRelational, params: &[Scalar]) -> Result<Self, StorageError> {
+        bind_relational_params(&art.binds, params, RelationalDialect::Postgres)
+            .map(Self)
+            .map_err(map_value_issue)
+    }
+
+    fn query(&self, prefix: &'static str, art: &CompiledRelational, tables: &[String]) -> QueryBuilder<'_, Postgres> {
+        let mut builder = QueryBuilder::new(prefix);
+        push_postgres_chunks(&mut builder, &art.chunks, &self.0, Some(tables));
+        builder
+    }
+}
+
+// Only traverse plan nodes. Filter, index condition and output expressions can contain values.
+fn pg_steps(node: &sqlx::types::JsonValue, steps: &mut Vec<PlanStep>) {
+    if let Some(name) = node["Node Type"].as_str() {
+        let kind = match name {
+            "Seq Scan" | "Foreign Scan" | "Sample Scan" => StepKind::Scan,
+            "Index Scan" | "Index Only Scan" | "Bitmap Index Scan" => StepKind::Index,
+            "Sort" | "Incremental Sort" => StepKind::Sort,
+            _ => StepKind::Other,
+        };
+        steps.push(PlanStep::new(name, kind));
+    }
+    if let Some(children) = node["Plans"].as_array() {
+        for child in children {
+            pg_steps(child, steps);
+        }
+    }
+}
 
 fn compile_cached_pg(
     tpl: &PhysicalTemplate,
@@ -156,18 +190,6 @@ fn decode_pg_row(row: &PgRow, outputs: &[ValueType]) -> Result<Vec<Scalar>, Stor
     (0..outputs.len())
         .map(|i| decode_pg_cell(row, i, outputs[i]))
         .collect()
-}
-
-fn after_window(total: u64, window: PhysicalWindow) -> u64 {
-    match window {
-        PhysicalWindow::Unbounded => total,
-        PhysicalWindow::Empty => 0,
-        PhysicalWindow::Take(take) => total.min(take.get() as u64),
-        PhysicalWindow::Offset { skip, take } => {
-            let left = total.saturating_sub(skip.get() as u64);
-            take.map_or(left, |take| left.min(take.get() as u64))
-        }
-    }
 }
 
 /// Multi-table live PostgreSQL database over [`PgPool`].
@@ -458,11 +480,8 @@ impl PgDatabase {
         params: &[Scalar],
         tables: &[String],
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let values =
-            bind_relational_params(&art.binds, params, RelationalDialect::Postgres)
-                .map_err(map_value_issue)?;
-        let mut builder = QueryBuilder::<Postgres>::new("");
-        push_postgres_chunks(&mut builder, &art.chunks, &values, Some(tables));
+        let bound = PgBindings::new(art, params)?;
+        let mut builder = bound.query("", art, tables);
         let pg_rows = builder
             .build()
             .fetch_all(&self.pool)
@@ -480,11 +499,8 @@ impl PgDatabase {
         params: &[Scalar],
         tables: &[String],
     ) -> Result<usize, StorageError> {
-        let values =
-            bind_relational_params(&art.binds, params, RelationalDialect::Postgres)
-                .map_err(map_value_issue)?;
-        let mut builder = QueryBuilder::<Postgres>::new("");
-        push_postgres_chunks(&mut builder, &art.chunks, &values, Some(tables));
+        let bound = PgBindings::new(art, params)?;
+        let mut builder = bound.query("", art, tables);
         let row = builder
             .build()
             .fetch_one(&self.pool)
@@ -500,11 +516,8 @@ impl PgDatabase {
         params: &[Scalar],
         tables: &[String],
     ) -> Result<bool, StorageError> {
-        let values =
-            bind_relational_params(&art.binds, params, RelationalDialect::Postgres)
-                .map_err(map_value_issue)?;
-        let mut builder = QueryBuilder::<Postgres>::new("");
-        push_postgres_chunks(&mut builder, &art.chunks, &values, Some(tables));
+        let bound = PgBindings::new(art, params)?;
+        let mut builder = bound.query("", art, tables);
         let row = builder
             .build()
             .fetch_one(&self.pool)
@@ -520,24 +533,23 @@ impl PgDatabase {
         tables: Vec<String>,
         exact_output_total: bool,
     ) -> Result<(RunFacts, PgRows<Out>), StorageError> {
-        let counted_window = exact_output_total.then(|| tpl.blocks.last().unwrap().window);
         let (art, _) = if exact_output_total {
             compile_cached_counted_pg(tpl)
         } else {
             compile_cached_pg(tpl)
         }
         .map_err(StorageError::unsupported)?;
-        let values =
-            bind_relational_params(&art.binds, params, RelationalDialect::Postgres)
-                .map_err(map_value_issue)?;
+        let bound = PgBindings::new(&art, params)?;
+
+        let counted_window = exact_output_total
+            .then(|| tpl.blocks.last().unwrap().window.resolve(params));
 
         let pool = self.pool.clone();
         let (start_tx, start_rx) = oneshot::channel::<RunFacts>();
         let (row_tx, row_rx) = mpsc::channel::<Vec<Scalar>>(32);
 
         let worker = tokio::spawn(async move {
-            let mut builder = QueryBuilder::<Postgres>::new("");
-            push_postgres_chunks(&mut builder, &art.chunks, &values, Some(&tables));
+            let mut builder = bound.query("", &art, &tables);
             let query = builder.build();
             let mut stream = query.fetch(&pool);
             let width = art.outputs.len();
@@ -553,7 +565,7 @@ impl PgDatabase {
                         let total: i64 = first.try_get(width).map_err(map_sqlx_error)?;
                         let decoded = decode_pg_row(&first, &art.outputs)?;
                         if start_tx
-                            .send(RunFacts::output(after_window(total as u64, window)))
+                            .send(RunFacts::output(window.count(total as u64)))
                             .is_err()
                             || row_tx.send(decoded).await.is_err()
                         {
@@ -685,6 +697,7 @@ impl<T: Queryable> AsyncPgTable<T> {
 
     /// Seals a detached filter-only [`Plan`] ahead of stage 0.
     pub fn scoped_plan(&self, scope: &Plan<T>) -> Result<ScopedPgTable<T>, StorageError> {
+        scope.validate()?;
         if !scope.is_filter_only() {
             return Err(StorageError::unsupported(SqlxRefusal::FilterPlanRequired));
         }
@@ -877,14 +890,14 @@ macro_rules! pg_table_source {
                 demand: TerminalDemand,
             ) -> Result<RelationalQuery<'_, PgDatabase, Self::Tables>, StorageError> {
                 let $this = *self;
-                Ok(RelationalQuery::table(
+                RelationalQuery::table(
                     &$this.db,
                     &$this.name,
                     $scope,
                     plan,
                     demand,
                     $this.exact_output_total,
-                ))
+                )
             }
         }
     };
@@ -987,6 +1000,24 @@ impl<Shape: Queryable> PgSource for PgJoined<Shape> {
 
 macro_rules! pg_execution {
     ([$($source_lt:lifetime,)?] $source:ty, $row:ident, $future_lt:lifetime) => {
+        impl<$($source_lt,)? $row: Queryable> linqr::inspect::ExplainSource for $source {
+            type Explanation = ExplainFuture<$future_lt>;
+
+            fn explain_plan(self, plan: LogicalPlan<$row>, logical: String) -> Self::Explanation {
+                Box::pin(async move {
+                    let prepared = self.prepare(&plan, Fetch::All.into())?;
+                    let (art, cache_hit) = compile_cached_pg(&prepared.template).map_err(StorageError::unsupported)?;
+                    let bound = PgBindings::new(&art, &prepared.params)?;
+                    let mut builder = bound.query("EXPLAIN (FORMAT JSON, COSTS OFF) ", &art, prepared.tables.as_ref());
+                    let row = builder.build().fetch_one(&prepared.db.pool).await.map_err(map_sqlx_error)?;
+                    let report: sqlx::types::JsonValue = row.try_get(0).map_err(map_sqlx_error)?;
+                    let mut steps = Vec::new();
+                    pg_steps(&report[0]["Plan"], &mut steps);
+                    Ok(ExecutionPlan { engine: "PostgreSQL", logical, cache_hit, steps })
+                })
+            }
+        }
+
         impl<$($source_lt,)? $row: Queryable> AsyncExecutor for $source {
             type Error = StorageError;
             type FetchFuture<Out: FromRow> = TryMapFuture<
@@ -1044,11 +1075,11 @@ macro_rules! pg_execution {
 
             fn run_cardinality(self, plan: LogicalPlan<$row>, question: Cardinality) -> Self::Decision {
                 Box::pin(async move {
+                    let mut prepared = self.prepare(&plan, TerminalDemand::Count)?;
                     if let Some(answer) = question.decisive(0) {
                         return Ok(answer);
                     }
-                    let mut prepared = self.prepare(&plan, TerminalDemand::Count)?;
-                    prepared.bound_count(question.bound());
+                    prepared.bound_count(question.bound())?;
                     let selected = prepared.db.exec_template_count(
                         &prepared.template,
                         &prepared.params,

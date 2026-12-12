@@ -63,7 +63,7 @@ async fn driver_executes_a_bound_pipeline_inside_the_callers_session() {
         None,
         &plan,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    );
+    ).unwrap();
     let pipeline = MongoCompiler::compile(&template)
         .unwrap()
         .bind(&params)

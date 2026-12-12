@@ -57,17 +57,24 @@ fn captures_compound_rust_predicates_and_std_mirrors() {
 }
 
 #[test]
-#[should_panic(expected = "Nondeterministic inline closure drift detected")]
 fn traps_inline_nondeterministic_value_drift_across_replay() {
     // Simulates calling `Utc::now()` or `Uuid::new_v4()` inline inside a multi-decision closure:
     // probe 0 binds `tick = 1` for atom 0, and when `step_dynamic` replays prefix `[true]` to
     // explore atom 1 (`p.discount.is_some()`), atom 0 produces `tick = 2` != `prefix_atoms[0]`.
     let clock = Cell::new(0i64);
-    let _ = Product::plan().query(|p| {
+    let plan = Product::plan().try_query(|p| {
         let tick = clock.get() + 1;
         clock.set(tick);
         p.price >= tick && p.discount.is_some()
     });
+    assert!(matches!(plan, Err(CaptureError::ReplayDrift)));
+
+    let probe = Cell::new(0);
+    let plan = Product::plan().try_query(|p| {
+        probe.set(probe.get() + 1);
+        probe.get() == 1 && p.price >= 50
+    });
+    assert!(matches!(plan, Err(CaptureError::ReplayDrift)));
 }
 
 #[test]
@@ -93,24 +100,23 @@ fn fresh_capture_after_interrupted_replay_uses_current_parameters() {
 }
 
 #[test]
-#[should_panic(expected = "MAX_ARENA_NODES")]
 fn bounds_intra_probe_arena_amplification() {
     // Even within a single probe (0 decisions), an arithmetic loop cannot grow `ExprId(u16)` without bound.
-    let _ = Product::plan().query(|p| {
+    let plan = Product::plan().try_query(|p| {
         let mut acc = p.price;
         for i in 1..=(MAX_ARENA_NODES as i64 + 10) {
             acc = acc + i;
         }
         acc >= 0
     });
+    assert!(matches!(plan, Err(CaptureError::ArenaNodes)));
 }
 
 #[test]
-#[should_panic(expected = "MAX_TOTAL_DECISIONS")]
 fn bounds_exponential_pure_dynamic_cnf_amplification() {
     // A pure closure with no static booleans (`STATIC_BRANCH_STATES` unaffected),
     // chaining `(p.price == 1 || p.price == 2) && ...` across 14 clauses (2^14 > 2048).
-    let _ = Product::plan().query(|p| {
+    let plan = Product::plan().try_query(|p| {
         (p.price == 1 || p.price == 2)
             && (p.price == 3 || p.price == 4)
             && (p.price == 5 || p.price == 6)
@@ -123,6 +129,92 @@ fn bounds_exponential_pure_dynamic_cnf_amplification() {
             && (p.price == 19 || p.price == 20)
             && (p.price == 21 || p.price == 22)
     });
+    assert!(matches!(plan, Err(CaptureError::TotalDecisions)));
+}
+
+#[derive(Queryable)]
+struct Ticket {
+    id: i64,
+    open: bool,
+    points: i64,
+    title: String,
+}
+
+fn tickets() -> Vec<Ticket> {
+    ["triage api", "api client", "client api", "UI", ""].into_iter().enumerate().map(|(i, title)| {
+        Ticket { id: i as i64, open: i % 2 == 0, points: (i * 4) as i64, title: title.into() }
+    }).collect()
+}
+
+#[test]
+fn dynamic_capture_refusal_survives_staging_and_an_empty_source() {
+    let keywords = ["triage", "api", "client", "UI", "data", "tests", "build"];
+    let wanted = |t: &TicketProxy| keywords.iter().filter(|kw| t.title.contains(kw)).count() >= 2;
+    let rows = tickets();
+    assert!(matches!(Ticket::try_filter(wanted), Err(CaptureError::TotalDecisions)));
+    assert_eq!(rows.query(wanted).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
+    let plan = Ticket::filter(wanted);
+    assert_eq!(rows[..0].apply(&plan).take(0).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
+    assert_eq!(rows.query(|t| t.open).apply(&plan).exists(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
+    assert_eq!(rows.query(wanted).select(|t| t.id).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
+    assert_eq!(rows.query(|t| t.open).count(), Ok(3));
+}
+
+#[test]
+fn individual_probe_and_parameter_limits_are_typed() {
+    use linqr::ir::MAX_DECISIONS_PER_PROBE;
+    let plan = Ticket::plan().try_query(|t| {
+        (0..=MAX_DECISIONS_PER_PROBE).filter(|_| t.points >= 8).count() >= 2
+    });
+    assert!(matches!(plan, Err(CaptureError::DecisionsPerProbe)));
+
+    let plan = Plan::<Ticket>::try_filter_expr(|arena| {
+        for n in 0..=MAX_ARENA_NODES {
+            arena.alloc_param_id(Scalar::U64(n as u64));
+        }
+        arena.intern(linqr::ir::ExprNode::ConstBool(true))
+    });
+    assert!(matches!(plan, Err(linqr::PlanAlgebraError::Capture(CaptureError::ArenaParameters))));
+}
+
+#[test]
+fn user_panics_are_not_replaced_by_a_capture_refusal() {
+    let panic = std::panic::catch_unwind(|| {
+        Ticket::try_filter(|t| -> bool {
+            for _ in 0..=linqr::ir::MAX_DECISIONS_PER_PROBE {
+                let _ = t.points >= 8;
+            }
+            std::panic::panic_any(41u32);
+        })
+    });
+    assert_eq!(panic.unwrap_err().downcast::<u32>().map(|n| *n).unwrap(), 41);
+}
+
+#[test]
+fn threshold_keyword_search_agrees_with_rust_for_both_frontends() {
+    let rows = tickets();
+    let mut keywords: Vec<String> = (0..70).map(|i| format!("unused{i}")).collect();
+    keywords.extend(["api".to_owned(), "client".to_owned(), "api".to_owned(), String::new()]);
+    for terms in [&keywords[..], &keywords[..0]] {
+        for minimum in [0, 1, 2, 3, 4, terms.len() + 1, usize::MAX] {
+            let expected = rows.iter().filter(|t| terms.iter().filter(|term| t.title.contains(*term)).count() >= minimum).count();
+            assert_eq!(rows.query(|t| t.title.contains_at_least(terms, minimum)).count(), Ok(expected));
+            assert_eq!(rows.query(q!(|t| t.title.contains_at_least(terms, minimum))).count(), Ok(expected));
+        }
+    }
+}
+
+#[test]
+fn named_predicate_reuses_its_plan_and_original_bound_values() {
+    let rows = tickets();
+    let mut minimum = 8;
+    let urgent = Ticket::filter(|t| t.points >= minimum);
+    minimum = 16;
+    let newer = Ticket::filter(|t| t.points >= minimum);
+    assert_eq!(rows.apply(&urgent).count(), Ok(3));
+    assert_eq!(rows.apply(&newer).count(), Ok(1));
+    assert_eq!(rows.query(|t| t.open).apply(&urgent).count(), Ok(2));
+    assert_eq!(rows.take(2).apply(&urgent).count(), Ok(0));
 }
 
 #[test]

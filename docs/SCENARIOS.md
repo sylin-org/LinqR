@@ -291,3 +291,97 @@ Both directions support Boolean, signed and unsigned integer, string, and unit-e
 `.is_in(..)` set membership, and `Option<T>` attributes guarded by Cedar `has` checks. Lifting
 combines the permit and forbid residuals with Cedar's forbid precedence. Unsupported
 residuals return a typed refusal.
+
+## 16. Which Rust files change?
+
+```rust
+use linqr_fs::prelude::*;
+
+let rust = fs.files("src").matching("**/*.rs").plan();
+let bytes = fs.files("src").apply(&rust).sum(|f| f.size).await?;
+
+fs.files("src").apply(&rust)
+    .query(|f| f.size > 0)
+    .changes()
+    .including_current()
+    .take(10)
+    .on_each(|c| println!("{:?} {}", c.kind, c.file.path))
+    .await?;
+```
+
+The first run sums sizes in bytes. The second run observes nonempty Rust files. The plan
+contains the predicate, so `fs.files("tests").apply(&rust)` can use it unchanged. For a
+single run, `fs.files("src").matching("**/*.rs").changes()` needs no saved plan.
+
+`.including_current()` emits existing matches as `Added`. Omit it to start silently.
+Writing to an empty `lib.rs` makes it enter the selection. A later size change emits
+`Updated`. Truncation, deletion or renaming it to `lib.txt` emits `Removed` carrying the
+last matching row. A rename between matching paths produces a removal and an addition.
+`.take(10)` counts delivered changes, including initial rows. The run waits if fewer arrive.
+Use `.changes().query(|c| c.kind == ChangeKind::Removed)` to filter events themselves.
+
+Files are identified by their case-sensitive relative `path`. `FileEntry` also exposes
+`name`, optional `extension`, `kind`, `depth`, `size`, optional `modified_ns` and `readonly`.
+The root is excluded. Symlink entries are visible through `entries` and are skipped by
+the directory walk. A symlink root or an unrepresentable UTF-8 entry path fails the run.
+
+Only filters can define membership before `.changes()`. Use `.order_by(...)` for a finite
+inventory and put event windows after `.changes()`. A live run has no total or percentage.
+`.on_start()` runs once the subscription and baseline are ready. Subscriptions on the same canonical root
+share an OS watcher. Notifications refresh affected paths and subtrees. Overflow or a
+30-second recovery interval triggers a full walk. Several edits can coalesce, and an
+edit that leaves all observed metadata unchanged is invisible.
+
+## 17. Will this ranked search use an index?
+
+The [standalone example](../examples/tickets/src/main.rs) adds a `title: String`
+field and binds the tickets to an async SQLite handle. Here `db` can also be a
+PostgreSQL table or async MongoDB collection.
+
+```rust
+let terms = ["fix", "login", "bug"];
+let ranked = db
+    .query(|t| t.open && t.title.contains_at_least(terms, 2))
+    .order_by(|t| (t.points.desc(), t.id))
+    .take(20);
+
+let evidence = ranked.explain().await?;
+println!("{evidence}");
+let rows = ranked
+    .on_finish(|run| println!("Tickets delivered = {} in {:?}", run.progress.yielded, run.elapsed))
+    .all().await?;
+```
+
+`contains_at_least` counts the matching terms, including repeated inputs. The threshold
+builds one expression with a balanced sum. Substring search can still be expensive on
+the server. The leading flag and rank keys can help the engine find the first 20 rows.
+
+`explain` makes a separate planning request for the selected rows with the current scope
+and bindings. Check `uses_index()`, `scans_table()` and `sorts()`. A join can use both a
+scan and an index. The operation list omits predicates and rejected alternatives.
+`cache_hit` refers to LinqR's compiled artifact. Each execution reads the source again.
+
+`on_finish` observes the actual run. `opened_after`, `first_row_after` and `elapsed`
+measure time from dispatch, including waiting on the caller. Empty runs have no first
+delivery. Errors and cancellation do not trigger a success report.
+
+For a reproducible comparison against hand-written SQL, run
+`cargo test -p linqr-sqlite --test indexed -- --nocapture`. The test compares all rows
+and checks sorting, full scan steps and virtual machine instructions on 100,000 tickets.
+
+## 18. Which rows fail a rule with division?
+
+```rust
+let valid_rate = Invoice::policy().must("rate", "Unit price must be positive", |i| {
+    i.quantity > 0 && i.total / i.quantity > 0
+})?;
+let rejected_ids = invoices.apply(&valid_rate.violating_plan()).select(|i| i.id).to_vec()?;
+let violations = db.audit_async(&valid_rate).await?;
+```
+
+This rule requires a positive quantity and evaluates the rate only when that
+precondition holds. A zero quantity fails the rule. Without the guard, division
+by zero is an evaluation error. In-memory `triage` can attach the error to an
+individual rejection. Executing a query or a pushed-down audit returns the
+evaluation error for the run. The application chooses which conditions make
+an invoice invalid.

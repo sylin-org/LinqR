@@ -418,6 +418,9 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
             }
             SelectorCapture::Built(selector, ids) => (selector, ids[0]),
         };
+        if let Some(error) = selector.capture_error() {
+            return MeasureExpr::Expression(self.logical.data_mut().arena.refuse(error));
+        }
         if let ExprNode::Field(field) = selector.node(id) {
             return map_field(self, *field);
         }
@@ -452,6 +455,11 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         plan.refresh_mask();
         self
     }
+    /// Adds a predicate, returning capture refusal before the plan can be bound.
+    pub fn try_query<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(self, f: F) -> Result<Self, CaptureError> {
+        let plan = self.query(f);
+        match plan.capture_error() { Some(error) => Err(error), None => Ok(plan) }
+    }
     pub fn order_by<K: IntoOrder<Out>, F: Fn(&Out::Proxy) -> K>(mut self, f: F) -> Plan<T, Out, M::Staged>
     where
         M: StagedMode,
@@ -479,6 +487,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     /// Appends a specification written against the current output type.
     pub fn then<N, Next: ComposeMode<M>>(mut self, other: &Plan<O, N, Next>) -> Plan<T, N, Next::Output> {
         let plan = self.logical.data_mut();
+        if let Some(error) = other.capture_error() { plan.arena.refuse(error); }
         let start = plan.stages.len();
         let gen_offset = plan
             .stages
@@ -563,6 +572,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
 /// The requested logical composition would cross an ordered stage boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanAlgebraError {
+    Capture(CaptureError),
     ExpectedFilterOnly,
     TrailingStageBarrier,
     ExpectedBooleanExpression,
@@ -571,6 +581,7 @@ pub enum PlanAlgebraError {
 impl std::fmt::Display for PlanAlgebraError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Capture(error) => std::fmt::Display::fmt(error, f),
             Self::ExpectedFilterOnly => f.write_str("set composition requires a filter-only plan"),
             Self::TrailingStageBarrier => f.write_str("disjunction cannot cross a sort or window"),
             Self::ExpectedBooleanExpression => f.write_str("a filter requires a Boolean expression in its own arena"),
@@ -585,6 +596,7 @@ impl<T: Queryable> Plan<T> {
         let mut result = Self::new();
         let data = result.logical.data_mut();
         let expr = build(&mut data.arena);
+        if let Some(error) = data.arena.capture_error() { return Err(PlanAlgebraError::Capture(error)); }
         if !data.arena.nodes.get(expr.0 as usize).is_some_and(|node| node.ty.kind == ValueKind::Bool && !node.ty.nullable) {
             return Err(PlanAlgebraError::ExpectedBooleanExpression);
         }
@@ -783,6 +795,15 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new().query(f))
     }
 
+    /// Starts a query, returning capture refusal before any terminal runs.
+    fn try_query<Dest, R, F>(self, f: F) -> Result<Query<Self, Self::Entity, Dest>, CaptureError>
+    where
+        R: IntoFilter<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
+    {
+        Ok(Query::start(self, Plan::new().try_query(f)?))
+    }
+
     fn when_some<Dest, V: Clone, R: IntoFilter<Self::Entity>, F>(self, value: Option<V>, f: F) -> Query<Self, Self::Entity, Dest>
     where F: Fn(&<Self::Entity as Queryable>::Proxy, V) -> R {
         Query::start(self, Plan::new()).when_some(value, f)
@@ -840,6 +861,16 @@ impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M
     {
         self.plan = self.plan.query(f);
         self
+    }
+
+    /// Appends a predicate, returning capture refusal before any terminal runs.
+    pub fn try_query<R, F>(mut self, f: F) -> Result<Self, CaptureError>
+    where
+        R: IntoFilter<O>,
+        F: Fn(&O::Proxy) -> R,
+    {
+        self.plan = self.plan.try_query(f)?;
+        Ok(self)
     }
 
     pub fn and<R, F>(self, f: F) -> Self
@@ -994,6 +1025,16 @@ pub trait Terminals: LinqSource {
     type Exists;
     fn run_count(self, plan: LogicalPlan<Self::Entity>) -> Self::Count;
     fn run_exists(self, plan: LogicalPlan<Self::Entity>) -> Self::Exists;
+
+    /// Count the entire source using the same terminal as a filtered query.
+    fn count(self) -> Self::Count {
+        self.run_count(Plan::new().logical)
+    }
+
+    /// Does this source have at least one row?
+    fn exists(self) -> Self::Exists {
+        self.run_exists(Plan::new().logical)
+    }
 }
 
 impl<S: Terminals, Out, M, I: QueryInput<S>> Query<S, Out, (), M, I> {

@@ -147,7 +147,11 @@ async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing(
     let t = db.create_table_named("tickets", &tickets)?;
     let w = db.create_table_named("work", &work)?;
     assert_eq!(raw.bind((&t, &w)).sum(|_, w| w.points).await?, 20);
-    let found: Vec<_> = saved.bind((&t, &w)).await?;
+    let joined = saved.bind((&t, &w));
+    let evidence = joined.explain().await?;
+    assert_eq!(evidence.logical, description);
+    assert!(!evidence.steps.is_empty());
+    let found = joined.all().await?;
     assert_eq!(found, expected);
     let docs = JsonDocDatabase::new();
     let t = docs.insert("tickets", &tickets)?;

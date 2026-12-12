@@ -15,6 +15,8 @@ use linqr::group::SumTotal;
 use linqr::query::IntoFilter;
 use linqr::{Decimal, LinqSource, Plan, Queryable};
 use linqr_storage::*;
+
+pub use linqr_document::document_cache_stats as jsondoc_cache_stats;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::{ready, Ready};
@@ -482,19 +484,19 @@ impl<T: DocEntity> JsonDocStore<T> {
         plan: &LogicalPlan<T>,
         demand: TerminalDemand,
     ) -> Result<Vec<Out>, StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, demand);
+        let (tpl, params) = lower_to_physical(scope, plan, demand)?;
         let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
         self.exec_out(&art, &params)
     }
 
     fn counted(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Count);
+        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Count)?;
         let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
         self.exec_count(&art, &params)
     }
 
     fn any(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists);
+        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists)?;
         let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
         self.exec_exists(&art, &params)
     }
@@ -505,12 +507,12 @@ impl<T: DocEntity> JsonDocStore<T> {
         plan: &LogicalPlan<T>,
         question: Cardinality,
     ) -> Result<bool, StorageError> {
-        if let Some(answer) = question.decisive(0) {
-            return Ok(answer);
-        }
         let bound = question.bound();
         let selected = if i64::try_from(bound).is_ok() {
-            let (tpl, params) = lower_bounded_count(scope, plan, bound);
+            let (tpl, params) = lower_bounded_count(scope, plan, bound)?;
+            if let Some(answer) = question.decisive(0) {
+                return Ok(answer);
+            }
             let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
             self.exec_count(&art, &params)?
         } else {
@@ -525,7 +527,7 @@ impl<T: DocEntity> JsonDocStore<T> {
         plan: &LogicalPlan<T>,
         ops: Vec<AggregateOp>,
     ) -> Result<Out, StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Aggregate(ops));
+        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Aggregate(ops))?;
         let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
         let scalars = self.exec_aggregate(&art, &params)?;
         Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
@@ -860,12 +862,12 @@ impl<T: Queryable, I: DocumentInput> Terminals for JsonDocSource<T, I> {
 impl<T: Queryable, I: DocumentInput> CardinalitySource for JsonDocSource<T, I> {
     type Decision = Result<bool, StorageError>;
     fn run_cardinality(self, plan: LogicalPlan<T>, question: Cardinality) -> Self::Decision {
+        let mut query = self.input.lower(&plan, TerminalDemand::Count)?;
         if let Some(answer) = question.decisive(0) {
             return Ok(answer);
         }
-        let mut query = self.input.lower(&plan, TerminalDemand::Count)?;
         if i64::try_from(question.bound()).is_ok() {
-            bound_template_window(&mut query.0, question.bound());
+            bound_template_window(&mut query.0, &mut query.1, question.bound())?;
         }
         Ok(question.finish(count_documents(query)?))
     }

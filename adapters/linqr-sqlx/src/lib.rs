@@ -10,7 +10,7 @@ use linqr_relational::{
     RelationalValue, RelationalValueIssue, SqlChunk,
 };
 use linqr_storage::{
-    lower_to_physical, ArtifactCache, PhysicalTemplate, PlanCompiler, ProjectionShape,
+    lower_to_physical, ArtifactCache, ArtifactCacheStats, PhysicalTemplate, PlanCompiler, ProjectionShape,
     StorageError, TerminalDemand, ValueType,
 };
 use sqlx::{Postgres, QueryBuilder, Sqlite};
@@ -26,6 +26,7 @@ pub use pg::{
 pub enum SqlxRefusal {
     /// Headless SQLite cannot guarantee checked 64-bit integer overflow/division-by-zero semantics in a policy predicate.
     CheckedSqlitePredicate,
+    TextPattern,
     UncheckedIntegerArithmetic,
     UncheckedDecimalArithmetic,
     WherePlanShape,
@@ -45,6 +46,7 @@ impl std::fmt::Display for SqlxRefusal {
             Self::CheckedSqlitePredicate => {
                 f.write_str("headless SQLite cannot preserve checked arithmetic in a WHERE predicate")
             }
+            Self::TextPattern => f.write_str("wildcard text predicates are unsupported"),
             Self::UncheckedIntegerArithmetic => f.write_str("headless SQLite cannot evaluate checked integer arithmetic"),
             Self::UncheckedDecimalArithmetic => f.write_str("the SQL dialect cannot preserve exact decimal arithmetic for this operation"),
             Self::WherePlanShape => f.write_str("a SQL WHERE predicate requires a filter-only plan"),
@@ -72,6 +74,7 @@ impl std::error::Error for SqlxRefusal {}
 
 pub(crate) fn map_shape_refusal(reason: RelationalShapeRefusal) -> SqlxRefusal {
     match reason {
+        RelationalShapeRefusal::TextPattern => SqlxRefusal::TextPattern,
         RelationalShapeRefusal::UncheckedIntegerArithmetic => SqlxRefusal::UncheckedIntegerArithmetic,
         RelationalShapeRefusal::UncheckedDecimalArithmetic => SqlxRefusal::UncheckedDecimalArithmetic,
         RelationalShapeRefusal::UncheckedStandaloneSum | RelationalShapeRefusal::SummaryShape => {
@@ -116,6 +119,21 @@ impl PlanCompiler for PostgresChunkCompiler {
 
 static SQLITE_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
 pub(crate) static POSTGRES_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
+
+/// Cache activity for SQLx statements targeting SQLite.
+pub fn sqlite_cache_stats() -> ArtifactCacheStats {
+    SQLITE_CACHE.stats()
+}
+
+/// Cache activity for ordinary PostgreSQL artifacts used in SQLx.
+pub fn postgres_cache_stats() -> ArtifactCacheStats {
+    POSTGRES_CACHE.stats()
+}
+
+/// Cache activity for PostgreSQL artifacts that attach exact output totals.
+pub fn counted_postgres_cache_stats() -> ArtifactCacheStats {
+    pg::POSTGRES_COUNTED_CACHE.stats()
+}
 
 macro_rules! define_statement {
     ($name:ident, $style:expr) => {
@@ -191,7 +209,7 @@ pub fn compile_sqlite<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<SqliteStatement, StorageError> {
     let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
-    let (template, params) = lower_to_physical(None, plan, demand);
+    let (template, params) = lower_to_physical(None, plan, demand)?;
     let (artifact, _) = SQLITE_CACHE
         .get_or_compile::<SqliteChunkCompiler>(&template)
         .map_err(StorageError::unsupported)?;
@@ -209,10 +227,11 @@ pub fn compile_sqlite<T: Queryable, Out, Mode>(
 pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<SqliteStatement, StorageError> {
+    plan.validate()?;
     if !plan.is_filter_only() {
         return Err(StorageError::unsupported(SqlxRefusal::WherePlanShape));
     }
-    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count);
+    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count)?;
     if let Some(expr) = template.blocks[0].filter {
         if expression_is_fallible(&template.nodes, expr) {
             return Err(StorageError::unsupported(SqlxRefusal::CheckedSqlitePredicate));
@@ -230,7 +249,7 @@ pub fn compile_postgres<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<PostgresStatement, StorageError> {
     let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
-    let (template, params) = lower_to_physical(None, plan, demand);
+    let (template, params) = lower_to_physical(None, plan, demand)?;
     let (artifact, _) = POSTGRES_CACHE
         .get_or_compile::<PostgresChunkCompiler>(&template)
         .map_err(StorageError::unsupported)?;
@@ -249,10 +268,11 @@ pub fn compile_postgres<T: Queryable, Out, Mode>(
 pub fn compile_postgres_where<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<PostgresStatement, StorageError> {
+    plan.validate()?;
     if !plan.is_filter_only() {
         return Err(StorageError::unsupported(SqlxRefusal::WherePlanShape));
     }
-    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count);
+    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count)?;
     let (chunks, binds) = compile_relational_where(&template, RelationalDialect::Postgres)
         .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
     let values = bind_relational_params(&binds, &params, RelationalDialect::Postgres)

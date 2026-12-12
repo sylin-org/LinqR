@@ -23,7 +23,7 @@ macro_rules! sqlite_aggregates {
                             scope.as_ref(),
                             &plan,
                             TerminalDemand::Aggregate(ops),
-                        );
+                        )?;
                         let (artifact, _) =
                             compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
                         store.exec_artifact_aggregate(&artifact, &params)
