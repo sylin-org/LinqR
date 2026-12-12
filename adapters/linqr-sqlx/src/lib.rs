@@ -31,6 +31,7 @@ pub enum SqlxRefusal {
     TextPattern,
     UncheckedIntegerArithmetic,
     UncheckedDecimalArithmetic,
+    FloatMembership,
     WherePlanShape,
     UnsupportedAggregateShape,
     EmbeddedNul { param_index: usize },
@@ -52,6 +53,7 @@ impl std::fmt::Display for SqlxRefusal {
             }
             Self::TextPattern => f.write_str("wildcard text predicates are unsupported"),
             Self::UncheckedIntegerArithmetic => f.write_str("headless SQLite cannot evaluate checked integer arithmetic"),
+            Self::FloatMembership => f.write_str("headless SQLite cannot decode exact floating-point membership sets"),
             Self::UncheckedDecimalArithmetic => f.write_str("the SQL dialect cannot preserve exact decimal arithmetic for this operation"),
             Self::WherePlanShape => f.write_str("a SQL WHERE predicate requires a filter-only plan"),
             Self::UnsupportedAggregateShape => {
@@ -82,6 +84,7 @@ pub(crate) fn map_shape_refusal(reason: RelationalShapeRefusal) -> SqlxRefusal {
     match reason {
         RelationalShapeRefusal::TextPattern => SqlxRefusal::TextPattern,
         RelationalShapeRefusal::UncheckedIntegerArithmetic => SqlxRefusal::UncheckedIntegerArithmetic,
+        RelationalShapeRefusal::FloatMembership => SqlxRefusal::FloatMembership,
         RelationalShapeRefusal::UncheckedDecimalArithmetic => SqlxRefusal::UncheckedDecimalArithmetic,
         RelationalShapeRefusal::UncheckedStandaloneSum | RelationalShapeRefusal::SummaryShape => {
             SqlxRefusal::UnsupportedAggregateShape

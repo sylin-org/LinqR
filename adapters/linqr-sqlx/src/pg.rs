@@ -596,19 +596,13 @@ impl PgDatabase {
             Ok(())
         });
 
+        // Own the task before the first suspension. Dropping a pending open must
+        // abort a worker that is still waiting for a connection or a counted row.
+        let mut rows = PgRows { rows: row_rx, worker: Some(worker), _row: PhantomData };
         match start_rx.await {
-            Ok(facts) => Ok((
-                facts,
-                PgRows {
-                    rows: row_rx,
-                    worker: Some(worker),
-                    _row: PhantomData,
-                },
-            )),
+            Ok(facts) => Ok((facts, rows)),
             Err(_) => {
-                worker
-                    .await
-                    .map_err(|e| StorageError::engine(e.to_string()))??;
+                rows.finish().await?;
                 Err(StorageError::engine("PostgreSQL stream closed before startup"))
             }
         }
@@ -632,6 +626,17 @@ impl<Out> Drop for PgRows<Out> {
     }
 }
 
+impl<Out> PgRows<Out> {
+    async fn finish(&mut self) -> Result<(), StorageError> {
+        if let Some(worker) = &mut self.worker {
+            let result = worker.await;
+            self.worker = None;
+            return result.map_err(|err| StorageError::engine(err.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
 impl<Out: FromRow> AsyncRows for PgRows<Out> {
     type Row = Out;
     type Error = StorageError;
@@ -640,13 +645,7 @@ impl<Out: FromRow> AsyncRows for PgRows<Out> {
         if let Some(scalars) = self.rows.recv().await {
             return decode_row(scalars).map(Some);
         }
-        if let Some(worker) = self.worker.take() {
-            match worker.await {
-                Ok(res) => res?,
-                Err(join_err) if join_err.is_cancelled() => {}
-                Err(join_err) => return Err(StorageError::engine(join_err.to_string())),
-            }
-        }
+        self.finish().await?;
         Ok(None)
     }
 }

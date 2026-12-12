@@ -199,3 +199,29 @@ async fn checked_work_survives_indexed_filters_windows_and_terminals() -> Result
     assert_eq!(table.take(0).select(|r| r.numerator + 1).count().await?, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn projection_only_observes_visible_rows_in_counted_and_uncounted_reads() -> anyhow::Result<()> {
+    let db = SqliteDatabase::open_in_memory()?;
+    let table = db.create_table(&[
+        Reading { id: 1, numerator: i64::MAX, denominator: 0 },
+        Reading { id: 2, numerator: -1, denominator: 1 },
+        Reading { id: 3, numerator: -2, denominator: 1 },
+    ])?;
+    let selected = Reading::plan().order_by(|r| (r.numerator, r.id))
+        .skip(1).take(1).select(|r| r.numerator + 1);
+    let counted = table.clone().with_exact_output_total();
+    for (source, total) in [(&table, None), (&counted, Some(1))] {
+        assert_eq!(source.apply(&selected).all().await?, [0]);
+        assert_eq!(source.apply(&selected).count().await?, 1);
+        assert!(source.apply(&selected).exists().await?);
+        let mut page = source.apply(&selected).paging();
+        assert_eq!(page.pull(1).await?, Some(vec![0]));
+        assert_eq!(page.total(), total);
+        drop(page);
+        let mut watched = Vec::new();
+        source.apply(&selected).on_each(|n| watched.push(n)).run().await?;
+        assert_eq!(watched, [0]);
+    }
+    Ok(())
+}

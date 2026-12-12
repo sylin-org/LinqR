@@ -159,7 +159,7 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
     Ok(quote! {
         #capture |#param| {
             #[allow(unused_imports)]
-            use ::linqr::explicit::{ops as #ops, Cap as #cap};
+            use ::linqr::expression::{ops as #ops, Cap as #cap};
             #[allow(unused_variables)]
             let #fields = ::linqr::explicit::fields_of(#px);
             #(#helpers)*
@@ -168,6 +168,19 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
                 ::linqr::explicit::Q(::linqr::explicit::QRoot::root(#root, #arena))
             })
         }
+    })
+}
+
+// One spelling table for direct, compound and attributed expressions.
+fn comparison(op: &BinOp, reverse: bool) -> Option<(&'static str, &'static str)> {
+    Some(match (op, reverse) {
+        (BinOp::Eq(_), _) => ("eq", "Eq"),
+        (BinOp::Ne(_), _) => ("ne", "Ne"),
+        (BinOp::Lt(_), false) | (BinOp::Gt(_), true) => ("lt", "Lt"),
+        (BinOp::Le(_), false) | (BinOp::Ge(_), true) => ("le", "Le"),
+        (BinOp::Gt(_), false) | (BinOp::Lt(_), true) => ("gt", "Gt"),
+        (BinOp::Ge(_), false) | (BinOp::Le(_), true) => ("ge", "Ge"),
+        _ => return None,
     })
 }
 
@@ -236,18 +249,10 @@ fn direct_body(row: &Ident, body: &Expr, px: &Ident, scoped: Option<(&Ts, &ExprC
     let value = ungroup(value);
     let integer_literal = |e: &Expr| matches!(e, Expr::Lit(l) if matches!(l.lit, syn::Lit::Int(_)));
     let eligible = integer_literal(value)
-        || matches!(value, Expr::Path(p) if !p.path.is_ident(row))
+        || matches!(value, Expr::Path(p) if !p.path.is_ident(row) && !p.path.is_ident("None"))
         || matches!(value, Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) && integer_literal(&u.expr));
     if !eligible { return None; }
-    let (method, op) = match (&b.op, reverse) {
-        (BinOp::Eq(_), _) => ("eq", "Eq"),
-        (BinOp::Ne(_), _) => ("ne", "Ne"),
-        (BinOp::Lt(_), false) | (BinOp::Gt(_), true) => ("lt", "Lt"),
-        (BinOp::Le(_), false) | (BinOp::Ge(_), true) => ("le", "Le"),
-        (BinOp::Gt(_), false) | (BinOp::Lt(_), true) => ("gt", "Gt"),
-        (BinOp::Ge(_), false) | (BinOp::Le(_), true) => ("ge", "Ge"),
-        _ => return None,
-    };
+    let (method, op) = comparison(&b.op, reverse)?;
     let method = Ident::new(method, b.op.span());
     let op = Ident::new(op, b.op.span());
     if let Some((mode, f)) = scoped {
@@ -267,8 +272,8 @@ fn direct_body(row: &Ident, body: &Expr, px: &Ident, scoped: Option<(&Ts, &ExprC
     Some(quote! {
         let __fields = ::linqr::explicit::fields_of(#px);
         ::linqr::explicit::direct_compare(#px, #path, ::linqr::ir::CmpOp::#op,
-            ::linqr::explicit::Cap(&(#value)), |__arena| #access,
-            |__arena, __field, __value| ::linqr::explicit::ops::#method(__arena, __field, __value))
+            ::linqr::expression::Cap(&(#value)), |__arena| #access,
+            |__arena, __field, __value| ::linqr::expression::ops::#method(__arena, __field, __value))
     })
 }
 
@@ -410,20 +415,24 @@ impl Cx {
                 let f = match b.op {
                     BinOp::And(_) => "and",
                     BinOp::Or(_) => "or",
-                    BinOp::Eq(_) => "eq",
-                    BinOp::Ne(_) => "ne",
-                    BinOp::Lt(_) => "lt",
-                    BinOp::Le(_) => "le",
-                    BinOp::Gt(_) => "gt",
-                    BinOp::Ge(_) => "ge",
                     BinOp::Add(_) => "add",
                     BinOp::Sub(_) => "sub",
                     BinOp::Mul(_) => "mul",
                     BinOp::Div(_) => "div",
-                    _ => return self.unsupported(&b.op, "this operator"),
+                    _ => match comparison(&b.op, false) {
+                        Some((method, _)) => method,
+                        None => return self.unsupported(&b.op, "this operator"),
+                    },
                 };
                 let f = Ident::new(f, b.op.span());
-                let (l, r) = (self.tr(&b.left)?, self.tr(&b.right)?);
+                // Let the opposite operand supply the type of a bare None. Text
+                // columns accept both borrowed and owned captured strings.
+                let operand = |expr: &Expr| match expr {
+                    Expr::Path(p) if p.path.is_ident("None") =>
+                        Ok(Tr::Row(quote! { #ops_id::none(#arena_id) })),
+                    _ => self.tr(expr),
+                };
+                let (l, r) = (operand(&b.left)?, operand(&b.right)?);
                 let (hl, hr) = (self.hoist(&l, "__l"), self.hoist(&r, "__r"));
                 let (ol, or) = (self.operand_named(&l, "__l"), self.operand_named(&r, "__r"));
                 Ok(Tr::Row(quote_spanned! { b.op.span()=> { #hl #hr #ops_id::#f(#arena_id, #ol, #or) } }))
@@ -566,11 +575,11 @@ impl Cx {
                 // variants and missing arms exactly as it would for ordinary code.
                 let check_arms = m.arms.iter().map(|arm| {
                     let pat = &arm.pat;
-                    let guard = arm.guard.as_ref().map(|_| quote! { if #ops_id::guard() });
+                    let guard = arm.guard.as_ref().map(|_| quote! { if ::linqr::explicit::guard() });
                     quote_spanned! { pat.span()=> #pat #guard => (), }
                 });
                 let check = quote_spanned! { m.match_token.span()=>
-                    #ops_id::match_check(&#os, |__v| match __v { #(#check_arms)* });
+                    ::linqr::explicit::match_check(&#os, |__v| match __v { #(#check_arms)* });
                 };
 
                 let lv = self.tr(&last.body)?;
@@ -854,18 +863,9 @@ fn scoped_predicate(row: &Ident, body: &Expr, mode: &Ts, f: &ExprClosure) -> Opt
                 ))
             }
             Expr::Binary(b) => {
-                let cmp_name = |op: &BinOp, rev: bool| match (op, rev) {
-                    (BinOp::Eq(_), _) => Some("Eq"),
-                    (BinOp::Ne(_), _) => Some("Ne"),
-                    (BinOp::Lt(_), false) | (BinOp::Gt(_), true) => Some("Lt"),
-                    (BinOp::Le(_), false) | (BinOp::Ge(_), true) => Some("Le"),
-                    (BinOp::Gt(_), false) | (BinOp::Lt(_), true) => Some("Gt"),
-                    (BinOp::Ge(_), false) | (BinOp::Le(_), true) => Some("Ge"),
-                    _ => None,
-                };
                 let raw_op = &b.op;
                 if let (Some(lp), Some(rp)) = (extract_path(row, &b.left), extract_path(row, &b.right)) {
-                    let op = Ident::new(cmp_name(&b.op, false)?, b.op.span());
+                    let op = Ident::new(comparison(&b.op, false)?.1, b.op.span());
                     let (lt, rt) = (&b.left, &b.right);
                     return Some((
                         quote! { ::linqr::explicit::scoped::ScopedNode::CmpFields(#lp, ::linqr::ir::CmpOp::#op, #rp) },
@@ -882,7 +882,7 @@ fn scoped_predicate(row: &Ident, body: &Expr, mode: &Ts, f: &ExprClosure) -> Opt
                 if mentions(row, rhs.to_token_stream()) {
                     return None;
                 }
-                let op_str = cmp_name(&b.op, reverse)?;
+                let op_str = comparison(&b.op, reverse)?.1;
                 if matches!(rhs, Expr::Path(p) if p.path.is_ident("None")) && matches!(op_str, "Eq" | "Ne") {
                     let node = if op_str == "Eq" {
                         quote! { ::linqr::explicit::scoped::ScopedNode::IsNull(#path) }

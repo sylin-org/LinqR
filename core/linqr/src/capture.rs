@@ -2,7 +2,7 @@
 //! operators and methods, the path tracer that replays a closure over every decision, and the
 //! multi-valued decision diagram (MDD) that reduces the recorded outcomes to one expression.
 
-use crate::entity::ColumnType;
+use crate::expression::{self, ops, Cap, Ex, NumSem, OrdSem};
 use crate::ir::*;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -54,34 +54,21 @@ impl<T> Val<T> {
         Self { id, _ty: PhantomData }
     }
 
-    /// Tests an inclusive range using the column's ordering.
-    pub fn between(self, lo: T, hi: T) -> bool
-    where
-        Self: PartialOrd<T>,
-    {
-        self >= lo && self <= hi
+    fn expr(self) -> Ex<T> { Ex::new(self.id) }
+}
+
+impl<T: OrdSem> Val<T> {
+    pub fn between(self, lo: T, hi: T) -> bool {
+        probe(|a| self.expr().between(a, lo, hi))
     }
 }
 
 impl<T: ColumnType> Val<T> {
-    /// Tests whether this column equals any of the supplied values.
-    ///
-    /// An empty list matches no rows. For optional columns, a null matches when the list contains
-    /// `None`. The receiver must be a column.
+    /// Match a member of a supplied list on a direct column.
     pub fn is_in(self, values: impl AsRef<[T]>) -> bool {
         let values = values.as_ref().iter().map(T::to_scalar).collect();
-        let atom = DRIVER.with_borrow_mut(|ctx| in_set(&mut ctx.arena, self.id, values));
-        driver_decide(atom)
+        probe(|a| Ex::new(expression::in_set(a, self.id, values)))
     }
-}
-
-pub(crate) fn in_set(arena: &mut PlanArena, id: ExprId, values: Vec<Scalar>) -> ExprId {
-    if let Some(error) = arena.capture_error() { return arena.refuse(error); }
-    let &ExprNode::Field(field) = arena.node(id) else {
-        panic!("is_in requires a column receiver");
-    };
-    let param = arena.alloc_param_id(Scalar::List(values));
-    arena.intern(ExprNode::InSet(field, param))
 }
 
 /// Mirror for `p.name.chars().count()`, distinct from `p.name.len()` (UTF-8 octets).
@@ -92,7 +79,7 @@ pub struct CharsVal {
 
 impl CharsVal {
     pub fn count(self) -> Val<usize> {
-        Val::new(driver_intern(ExprNode::CharCount(self.str_id)))
+        build(|a| Ex::<String>::new(self.str_id).chars(a).count(a))
     }
 }
 
@@ -146,8 +133,12 @@ pub(crate) fn driver_bind_param(val: Scalar) -> ExprId {
     DRIVER.with(|d| d.borrow_mut().arena.bind_param(val))
 }
 
-pub(crate) fn driver_alloc_param_id(val: Scalar) -> ParamId {
-    DRIVER.with(|d| d.borrow_mut().arena.alloc_param_id(val))
+fn build<T>(make: impl FnOnce(&mut PlanArena) -> Ex<T>) -> Val<T> {
+    Val::new(DRIVER.with_borrow_mut(|ctx| make(&mut ctx.arena).id))
+}
+
+fn probe(make: impl FnOnce(&mut PlanArena) -> Ex<bool>) -> bool {
+    build(make).is_true()
 }
 
 pub(crate) fn driver_decide(atom: ExprId) -> bool {
@@ -187,424 +178,134 @@ impl std::ops::Not for Val<bool> {
     }
 }
 
-// Arithmetic on `Val<i64>`
-impl Add<Val<i64>> for Val<i64> {
-    type Output = Val<i64>;
-    fn add(self, rhs: Val<i64>) -> Val<i64> {
-        let (a, b) = if self.id <= rhs.id { (self.id, rhs.id) } else { (rhs.id, self.id) };
-        Val::new(driver_intern(ExprNode::Arith(ArithOp::Add, a, b)))
-    }
-}
-impl Add<i64> for Val<i64> {
-    type Output = Val<i64>;
-    fn add(self, rhs: i64) -> Val<i64> {
-        let r = driver_bind_param(Scalar::I64(rhs));
-        Val::new(driver_intern(ExprNode::Arith(ArithOp::Add, self.id, r)))
-    }
-}
-impl Sub<Val<i64>> for Val<i64> {
-    type Output = Val<i64>;
-    fn sub(self, rhs: Val<i64>) -> Val<i64> {
-        Val::new(driver_intern(ExprNode::Arith(ArithOp::Sub, self.id, rhs.id)))
-    }
-}
-impl Sub<i64> for Val<i64> {
-    type Output = Val<i64>;
-    fn sub(self, rhs: i64) -> Val<i64> {
-        let r = driver_bind_param(Scalar::I64(rhs));
-        Val::new(driver_intern(ExprNode::Arith(ArithOp::Sub, self.id, r)))
-    }
-}
-impl Mul<Val<i64>> for Val<i64> {
-    type Output = Val<i64>;
-    fn mul(self, rhs: Val<i64>) -> Val<i64> {
-        Val::new(driver_intern(ExprNode::Arith(ArithOp::Mul, self.id, rhs.id)))
-    }
-}
-impl Mul<i64> for Val<i64> {
-    type Output = Val<i64>;
-    fn mul(self, rhs: i64) -> Val<i64> {
-        let r = driver_bind_param(Scalar::I64(rhs));
-        Val::new(driver_intern(ExprNode::Arith(ArithOp::Mul, self.id, r)))
-    }
-}
-impl Div<Val<i64>> for Val<i64> {
-    type Output = Val<i64>;
-    fn div(self, rhs: Val<i64>) -> Val<i64> {
-        Val::new(driver_intern(ExprNode::Arith(ArithOp::Div, self.id, rhs.id)))
-    }
-}
-impl Div<i64> for Val<i64> {
-    type Output = Val<i64>;
-    fn div(self, rhs: i64) -> Val<i64> {
-        let r = driver_bind_param(Scalar::I64(rhs));
-        Val::new(driver_intern(ExprNode::Arith(ArithOp::Div, self.id, r)))
-    }
-}
-impl Div<Val<i64>> for i64 {
-    type Output = Val<i64>;
-    fn div(self, rhs: Val<i64>) -> Val<i64> {
-        let l = driver_bind_param(Scalar::I64(self));
-        Val::new(driver_intern(ExprNode::Arith(ArithOp::Div, l, rhs.id)))
-    }
-}
-
-impl Val<i64> {
-    fn cmp_i64(self, op: CmpOp, k: i64) -> bool {
-        cmp_int(self.id, op, k)
-    }
-}
-
-/// A comparison of an integer column with a constant, reduced to the `Eq` / `Ge` basis so that
-/// `x > 100` and `x >= 101` record the same decision.
-fn cmp_int(id: ExprId, op: CmpOp, k: i64) -> bool {
-    if k == i64::MAX && matches!(op, CmpOp::Gt | CmpOp::Le)
-        && DRIVER.with(|driver| {
-            let context = driver.borrow();
-            (id.0 as usize) < context.arena.nodes.len() && context.arena.is_fallible(id)
-        })
-    {
-        let rhs = driver_bind_param(Scalar::I64(k));
-        return driver_decide(driver_intern(ExprNode::Cmp(op, id, rhs)));
-    }
-    {
-        let (basis_op, norm_k, invert) = match op {
-            CmpOp::Eq => (CmpOp::Eq, k, false),
-            CmpOp::Ne => (CmpOp::Eq, k, true),
-            CmpOp::Ge => (CmpOp::Ge, k, false),
-            CmpOp::Gt => {
-                if k == i64::MAX { return false; }
-                (CmpOp::Ge, k + 1, false)
+// Operator overloads recover typed operands. Both capture modes build the same operations.
+macro_rules! arithmetic {
+    ($trait:ident, $op:ident) => {
+        impl<T: NumSem> $trait for Val<T> {
+            type Output = Self;
+            fn $op(self, rhs: Self) -> Self {
+                build(|a| ops::$op(a, self.expr(), rhs.expr()))
             }
-            CmpOp::Lt => (CmpOp::Ge, k, true),
-            CmpOp::Le => {
-                if k == i64::MAX { return true; }
-                (CmpOp::Ge, k + 1, true)
+        }
+        impl<T: NumSem> $trait<T> for Val<T> {
+            type Output = Self;
+            fn $op(self, rhs: T) -> Self {
+                build(|a| ops::$op(a, self.expr(), Cap(&rhs)))
             }
-        };
-        let rhs = driver_bind_param(Scalar::I64(norm_k));
-        let atom = driver_intern(ExprNode::Cmp(basis_op, id, rhs));
-        let bit = driver_decide(atom);
-        if invert { !bit } else { bit }
-    }
+        }
+    };
 }
+arithmetic!(Add, add);
+arithmetic!(Sub, sub);
+arithmetic!(Mul, mul);
+arithmetic!(Div, div);
 
-// The narrower integers are stored and compared as `i64`; only the Rust type differs.
-macro_rules! narrow_int_val {
+// A foreign operator with the literal on the left needs a concrete Rust type.
+macro_rules! literal_arithmetic {
+    ($t:ty, $($trait:ident $op:ident),+) => {$(
+        impl $trait<Val<$t>> for $t {
+            type Output = Val<$t>;
+            fn $op(self, rhs: Val<$t>) -> Self::Output {
+                build(|a| ops::$op(a, Cap(&self), rhs.expr()))
+            }
+        }
+    )+};
+}
+literal_arithmetic!(i64, Div div);
+literal_arithmetic!(crate::value::Decimal, Add add, Sub sub, Mul mul, Div div);
+#[cfg(feature = "rust_decimal")]
+literal_arithmetic!(rust_decimal::Decimal, Add add, Sub sub, Mul mul);
+
+macro_rules! proxy_comparison {
+    ($bound:ident, $rhs:ty, $other:ident, $operand:expr) => {
+        impl<T: $bound> PartialEq<$rhs> for Val<T> {
+            fn eq(&self, $other: &$rhs) -> bool {
+                probe(|a| ops::eq(a, self.expr(), $operand))
+            }
+        }
+        impl<T: OrdSem> PartialOrd<$rhs> for Val<T> {
+            fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                if self.lt(other) { Some(Ordering::Less) }
+                else if self.eq(other) { Some(Ordering::Equal) }
+                else { Some(Ordering::Greater) }
+            }
+            fn lt(&self, $other: &$rhs) -> bool { probe(|a| ops::lt(a, self.expr(), $operand)) }
+            fn le(&self, $other: &$rhs) -> bool { probe(|a| ops::le(a, self.expr(), $operand)) }
+            fn gt(&self, $other: &$rhs) -> bool { probe(|a| ops::gt(a, self.expr(), $operand)) }
+            fn ge(&self, $other: &$rhs) -> bool { probe(|a| ops::ge(a, self.expr(), $operand)) }
+        }
+    };
+}
+proxy_comparison!(OrdSem, T, other, Cap(other));
+proxy_comparison!(ColumnType, Val<T>, other, other.expr());
+
+macro_rules! reversed_comparison {
+    ($($t:ty),+) => {$(
+        impl PartialEq<crate::capture::Val<$t>> for $t {
+            fn eq(&self, other: &crate::capture::Val<$t>) -> bool { other.eq(self) }
+        }
+        impl PartialOrd<crate::capture::Val<$t>> for $t {
+            fn partial_cmp(&self, other: &crate::capture::Val<$t>) -> Option<std::cmp::Ordering> {
+                other.partial_cmp(self).map(std::cmp::Ordering::reverse)
+            }
+            fn lt(&self, other: &crate::capture::Val<$t>) -> bool { other.gt(self) }
+            fn le(&self, other: &crate::capture::Val<$t>) -> bool { other.ge(self) }
+            fn gt(&self, other: &crate::capture::Val<$t>) -> bool { other.lt(self) }
+            fn ge(&self, other: &crate::capture::Val<$t>) -> bool { other.le(self) }
+        }
+    )+};
+}
+pub(crate) use reversed_comparison;
+reversed_comparison!(i64, i8, i16, i32, u8, u16, u32, f32, f64);
+
+macro_rules! scalar_proxy {
     ($($t:ty),+) => {$(
         impl LinqField for $t {
             type Proxy = Val<$t>;
             const BRANCH_STATES: usize = 1;
         }
         impl IntoScalar for $t {
-            fn into_scalar(self) -> Scalar { Scalar::I64(self as i64) }
-        }
-        impl PartialEq<$t> for Val<$t> {
-            fn eq(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Eq, *other as i64) }
-            fn ne(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Ne, *other as i64) }
-        }
-        impl PartialOrd<$t> for Val<$t> {
-            fn partial_cmp(&self, other: &$t) -> Option<Ordering> {
-                if self.lt(other) { Some(Ordering::Less) }
-                else if self.eq(other) { Some(Ordering::Equal) }
-                else { Some(Ordering::Greater) }
-            }
-            fn lt(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Lt, *other as i64) }
-            fn le(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Le, *other as i64) }
-            fn gt(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Gt, *other as i64) }
-            fn ge(&self, other: &$t) -> bool { cmp_int(self.id, CmpOp::Ge, *other as i64) }
-        }
-        impl PartialEq<Val<$t>> for $t {
-            fn eq(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Eq, *self as i64) }
-            fn ne(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Ne, *self as i64) }
-        }
-        impl PartialOrd<Val<$t>> for $t {
-            fn partial_cmp(&self, other: &Val<$t>) -> Option<Ordering> {
-                if self.lt(other) { Some(Ordering::Less) }
-                else if self.eq(other) { Some(Ordering::Equal) }
-                else { Some(Ordering::Greater) }
-            }
-            fn lt(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Gt, *self as i64) }
-            fn le(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Ge, *self as i64) }
-            fn gt(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Lt, *self as i64) }
-            fn ge(&self, other: &Val<$t>) -> bool { cmp_int(other.id, CmpOp::Le, *self as i64) }
-        }
-        impl PartialEq<Option<$t>> for Val<Option<$t>> {
-            fn eq(&self, other: &Option<$t>) -> bool {
-                match other {
-                    None => self.is_none(),
-                    Some(v) => {
-                        let rhs = driver_bind_param(Scalar::I64(*v as i64));
-                        driver_decide(driver_intern(ExprNode::EqNullable(self.id, rhs)))
-                    }
-                }
-            }
-            fn ne(&self, other: &Option<$t>) -> bool { !self.eq(other) }
+            fn into_scalar(self) -> Scalar { self.to_scalar() }
         }
     )+};
 }
-narrow_int_val!(i8, i16, i32, u8, u16, u32);
+scalar_proxy!(i8, i16, i32, u8, u16, u32, f32, f64, char, Vec<u8>);
 
-// Floats: equality and order by numeric value. Arithmetic on them is not defined yet.
-macro_rules! float_val {
-    ($($t:ty),+) => {$(
-        impl LinqField for $t {
-            type Proxy = Val<$t>;
-            const BRANCH_STATES: usize = 1;
-        }
-        impl IntoScalar for $t {
-            fn into_scalar(self) -> Scalar { Scalar::F64(Real(f64::from(self))) }
-        }
-        impl Val<$t> {
-            fn cmp_float(self, op: CmpOp, k: $t) -> bool {
-                let rhs = driver_bind_param(Scalar::F64(Real(f64::from(k))));
-                driver_decide(driver_intern(ExprNode::Cmp(op, self.id, rhs)))
-            }
-        }
-        impl PartialEq<$t> for Val<$t> {
-            fn eq(&self, other: &$t) -> bool { self.cmp_float(CmpOp::Eq, *other) }
-            fn ne(&self, other: &$t) -> bool { !self.eq(other) }
-        }
-        impl PartialOrd<$t> for Val<$t> {
-            fn partial_cmp(&self, other: &$t) -> Option<Ordering> {
-                if self.lt(other) { Some(Ordering::Less) }
-                else if self.eq(other) { Some(Ordering::Equal) }
-                else { Some(Ordering::Greater) }
-            }
-            fn ge(&self, other: &$t) -> bool { self.cmp_float(CmpOp::Ge, *other) }
-            fn lt(&self, other: &$t) -> bool { !self.ge(other) }
-            fn gt(&self, other: &$t) -> bool { self.cmp_float(CmpOp::Gt, *other) }
-            fn le(&self, other: &$t) -> bool { !self.gt(other) }
-        }
-        impl PartialEq<Val<$t>> for $t {
-            fn eq(&self, other: &Val<$t>) -> bool { other.eq(self) }
-            fn ne(&self, other: &Val<$t>) -> bool { other.ne(self) }
-        }
-        impl PartialOrd<Val<$t>> for $t {
-            fn partial_cmp(&self, other: &Val<$t>) -> Option<Ordering> {
-                if self.lt(other) { Some(Ordering::Less) }
-                else if self.eq(other) { Some(Ordering::Equal) }
-                else { Some(Ordering::Greater) }
-            }
-            fn lt(&self, other: &Val<$t>) -> bool { other.gt(self) }
-            fn le(&self, other: &Val<$t>) -> bool { other.ge(self) }
-            fn gt(&self, other: &Val<$t>) -> bool { other.lt(self) }
-            fn ge(&self, other: &Val<$t>) -> bool { other.le(self) }
-        }
-        impl PartialEq<Option<$t>> for Val<Option<$t>> {
-            fn eq(&self, other: &Option<$t>) -> bool {
-                match other {
-                    None => self.is_none(),
-                    Some(v) => {
-                        let rhs = driver_bind_param(Scalar::F64(Real(f64::from(*v))));
-                        driver_decide(driver_intern(ExprNode::EqNullable(self.id, rhs)))
-                    }
-                }
-            }
-            fn ne(&self, other: &Option<$t>) -> bool { !self.eq(other) }
+// Offer exactly one optional literal per column so bare None remains inferable.
+// Text literals are borrowed, including Some("text").
+impl<T: OrdSem> PartialEq<Option<T>> for Val<Option<T>> {
+    fn eq(&self, other: &Option<T>) -> bool {
+        probe(|a| ops::eq(a, self.expr(), Cap(other)))
+    }
+}
+macro_rules! literal_equality {
+    ($($col:ty => $rhs:ty),+ $(,)?) => {$(
+        impl PartialEq<$rhs> for Val<$col> {
+            fn eq(&self, other: &$rhs) -> bool { probe(|a| ops::eq(a, self.expr(), Cap(other))) }
         }
     )+};
 }
-float_val!(f64, f32);
-
-// `char` is stored and compared as a one-character string. Like `String`, it has equality and a
-// sort order (code point order) but no `<` in a predicate.
-impl LinqField for char {
-    type Proxy = Val<char>;
-    const BRANCH_STATES: usize = 1;
-}
-impl IntoScalar for char {
-    fn into_scalar(self) -> Scalar { Scalar::Str(self.to_string()) }
-}
-impl PartialEq<char> for Val<char> {
-    fn eq(&self, other: &char) -> bool {
-        let rhs = driver_bind_param(Scalar::Str(other.to_string()));
-        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Eq, self.id, rhs)))
-    }
-    fn ne(&self, other: &char) -> bool { !self.eq(other) }
-}
-impl PartialEq<Option<char>> for Val<Option<char>> {
-    fn eq(&self, other: &Option<char>) -> bool {
-        match other {
-            None => self.is_none(),
-            Some(c) => {
-                let rhs = driver_bind_param(Scalar::Str(c.to_string()));
-                driver_decide(driver_intern(ExprNode::EqNullable(self.id, rhs)))
-            }
-        }
-    }
-    fn ne(&self, other: &Option<char>) -> bool { !self.eq(other) }
-}
-
-// Bytes: equality and a sort order (byte-wise, shorter first on a common prefix).
-impl LinqField for Vec<u8> {
-    type Proxy = Val<Vec<u8>>;
-    const BRANCH_STATES: usize = 1;
-}
-impl IntoScalar for Vec<u8> {
-    fn into_scalar(self) -> Scalar { Scalar::Bytes(self) }
-}
-fn bytes_eq(id: ExprId, other: &[u8]) -> bool {
-    let rhs = driver_bind_param(Scalar::Bytes(other.to_vec()));
-    driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Eq, id, rhs)))
-}
-impl PartialEq<&[u8]> for Val<Vec<u8>> {
-    fn eq(&self, other: &&[u8]) -> bool { bytes_eq(self.id, other) }
-    fn ne(&self, other: &&[u8]) -> bool { !self.eq(other) }
-}
+literal_equality!(
+    String => &str, String => String, Option<String> => Option<&str>,
+    char => char, Option<char> => Option<char>,
+    bool => bool, Option<bool> => Option<bool>,
+    Vec<u8> => &[u8], Vec<u8> => Vec<u8>, Option<Vec<u8>> => Option<Vec<u8>>,
+);
 impl<const N: usize> PartialEq<&[u8; N]> for Val<Vec<u8>> {
-    fn eq(&self, other: &&[u8; N]) -> bool { bytes_eq(self.id, *other) }
-    fn ne(&self, other: &&[u8; N]) -> bool { !self.eq(other) }
-}
-impl PartialEq<Vec<u8>> for Val<Vec<u8>> {
-    fn eq(&self, other: &Vec<u8>) -> bool { bytes_eq(self.id, other) }
-    fn ne(&self, other: &Vec<u8>) -> bool { !self.eq(other) }
+    fn eq(&self, other: &&[u8; N]) -> bool { probe(|a| ops::eq(a, self.expr(), Cap(other))) }
 }
 
-impl PartialEq<i64> for Val<i64> {
-    fn eq(&self, other: &i64) -> bool { self.cmp_i64(CmpOp::Eq, *other) }
-    fn ne(&self, other: &i64) -> bool { self.cmp_i64(CmpOp::Ne, *other) }
-}
-impl PartialOrd<i64> for Val<i64> {
-    fn partial_cmp(&self, other: &i64) -> Option<Ordering> {
-        if self.lt(other) { Some(Ordering::Less) }
-        else if self.eq(other) { Some(Ordering::Equal) }
-        else { Some(Ordering::Greater) }
-    }
-    fn lt(&self, other: &i64) -> bool { self.cmp_i64(CmpOp::Lt, *other) }
-    fn le(&self, other: &i64) -> bool { self.cmp_i64(CmpOp::Le, *other) }
-    fn gt(&self, other: &i64) -> bool { self.cmp_i64(CmpOp::Gt, *other) }
-    fn ge(&self, other: &i64) -> bool { self.cmp_i64(CmpOp::Ge, *other) }
-}
-
-// Reversed literal comparisons (`(100..=500).contains(&p.price)`)
-impl PartialEq<Val<i64>> for i64 {
-    fn eq(&self, other: &Val<i64>) -> bool { other.cmp_i64(CmpOp::Eq, *self) }
-    fn ne(&self, other: &Val<i64>) -> bool { other.cmp_i64(CmpOp::Ne, *self) }
-}
-impl PartialOrd<Val<i64>> for i64 {
-    fn partial_cmp(&self, other: &Val<i64>) -> Option<Ordering> {
-        if self.lt(other) { Some(Ordering::Less) }
-        else if self.eq(other) { Some(Ordering::Equal) }
-        else { Some(Ordering::Greater) }
-    }
-    fn lt(&self, other: &Val<i64>) -> bool { other.cmp_i64(CmpOp::Gt, *self) }
-    fn le(&self, other: &Val<i64>) -> bool { other.cmp_i64(CmpOp::Ge, *self) }
-    fn gt(&self, other: &Val<i64>) -> bool { other.cmp_i64(CmpOp::Lt, *self) }
-    fn ge(&self, other: &Val<i64>) -> bool { other.cmp_i64(CmpOp::Le, *self) }
-}
-
-impl<T> PartialEq<Val<T>> for Val<T> {
-    fn eq(&self, other: &Val<T>) -> bool {
-        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Eq, self.id, other.id)))
-    }
-    fn ne(&self, other: &Val<T>) -> bool { !self.eq(other) }
-}
-impl<T> PartialOrd<Val<T>> for Val<T> {
-    fn partial_cmp(&self, other: &Val<T>) -> Option<Ordering> {
-        if self.lt(other) { Some(Ordering::Less) }
-        else if self.eq(other) { Some(Ordering::Equal) }
-        else { Some(Ordering::Greater) }
-    }
-    fn ge(&self, other: &Val<T>) -> bool {
-        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Ge, self.id, other.id)))
-    }
-    fn lt(&self, other: &Val<T>) -> bool { !self.ge(other) }
-    fn gt(&self, other: &Val<T>) -> bool {
-        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Gt, self.id, other.id)))
-    }
-    fn le(&self, other: &Val<T>) -> bool { !self.gt(other) }
-}
-
-impl Val<usize> {
-    fn cmp_usize(self, op: CmpOp, k: usize) -> bool {
-        let ku = k as u64;
-        let (basis_op, norm_k, invert) = match op {
-            CmpOp::Eq => (CmpOp::Eq, ku, false),
-            CmpOp::Ne => (CmpOp::Eq, ku, true),
-            CmpOp::Ge => (CmpOp::Ge, ku, false),
-            CmpOp::Gt => {
-                if ku == u64::MAX { return false; }
-                (CmpOp::Ge, ku + 1, false)
-            }
-            CmpOp::Lt => {
-                if ku == 0 { return false; }
-                (CmpOp::Ge, ku, true)
-            }
-            CmpOp::Le => {
-                if ku == u64::MAX { return true; }
-                (CmpOp::Ge, ku + 1, true)
-            }
-        };
-        let rhs = driver_bind_param(Scalar::U64(norm_k));
-        let atom = driver_intern(ExprNode::Cmp(basis_op, self.id, rhs));
-        let bit = driver_decide(atom);
-        if invert { !bit } else { bit }
-    }
-}
-impl PartialEq<usize> for Val<usize> {
-    fn eq(&self, other: &usize) -> bool { self.cmp_usize(CmpOp::Eq, *other) }
-    fn ne(&self, other: &usize) -> bool { self.cmp_usize(CmpOp::Ne, *other) }
-}
-impl PartialOrd<usize> for Val<usize> {
-    fn partial_cmp(&self, other: &usize) -> Option<Ordering> {
-        if self.lt(other) { Some(Ordering::Less) }
-        else if self.eq(other) { Some(Ordering::Equal) }
-        else { Some(Ordering::Greater) }
-    }
-    fn lt(&self, other: &usize) -> bool { self.cmp_usize(CmpOp::Lt, *other) }
-    fn le(&self, other: &usize) -> bool { self.cmp_usize(CmpOp::Le, *other) }
-    fn gt(&self, other: &usize) -> bool { self.cmp_usize(CmpOp::Gt, *other) }
-    fn ge(&self, other: &usize) -> bool { self.cmp_usize(CmpOp::Ge, *other) }
-}
-
-impl PartialEq<u64> for Val<u64> {
-    fn eq(&self, other: &u64) -> bool {
-        let rhs = driver_bind_param(Scalar::U64(*other));
-        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Eq, self.id, rhs)))
-    }
-    fn ne(&self, other: &u64) -> bool { !self.eq(other) }
-}
-impl PartialOrd<u64> for Val<u64> {
-    fn partial_cmp(&self, other: &u64) -> Option<Ordering> {
-        if self.lt(other) { Some(Ordering::Less) }
-        else if self.eq(other) { Some(Ordering::Equal) }
-        else { Some(Ordering::Greater) }
-    }
-    fn ge(&self, other: &u64) -> bool {
-        let rhs = driver_bind_param(Scalar::U64(*other));
-        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Ge, self.id, rhs)))
-    }
-    fn lt(&self, other: &u64) -> bool { !self.ge(other) }
-    fn gt(&self, other: &u64) -> bool {
-        if *other == u64::MAX { return false; }
-        self.ge(&(other + 1))
-    }
-    fn le(&self, other: &u64) -> bool { !self.gt(other) }
-}
-
-// `Val<String>`: Rust `std` semantics. `.len()` is the UTF-8 byte length; `.chars().count()` is the scalar count.
-impl PartialEq<&str> for Val<String> {
-    fn eq(&self, other: &&str) -> bool {
-        let rhs = driver_bind_param(Scalar::Str((*other).to_owned()));
-        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Eq, self.id, rhs)))
-    }
-    fn ne(&self, other: &&str) -> bool { !self.eq(other) }
-}
 impl Val<String> {
     /// Whole-text, case-sensitive wildcard match. A separator confines * and ? to
     /// one component, and a complete ** component spans zero or more components.
     pub fn matches_pattern(self, pattern: &str, separator: Option<char>) -> bool {
-        let pid = driver_alloc_param_id(Scalar::Str(pattern.to_owned()));
-        driver_decide(driver_intern(ExprNode::Matches(self.id, pid, separator)))
+        probe(|a| self.expr().matches_pattern(a, pattern, separator))
     }
     pub fn starts_with(self, prefix: &str) -> bool {
-        let pid = driver_alloc_param_id(Scalar::Str(prefix.to_owned()));
-        driver_decide(driver_intern(ExprNode::StartsWith(self.id, pid)))
+        probe(|a| self.expr().starts_with(a, prefix))
     }
     pub fn contains(self, needle: &str) -> bool {
-        let pid = driver_alloc_param_id(Scalar::Str(needle.to_owned()));
-        driver_decide(driver_intern(ExprNode::Contains(self.id, pid)))
+        probe(|a| self.expr().contains(a, needle))
     }
     /// Tests whether at least `minimum` entries in `needles` occur in this text.
     /// Like `str::contains`, this is case sensitive and an empty needle always matches.
@@ -614,20 +315,18 @@ impl Val<String> {
         needles: impl IntoIterator<Item = N>,
         minimum: usize,
     ) -> bool {
-        let terms = capture_needles(needles);
-        if terms.is_empty() { return minimum == 0; }
-        let atom = DRIVER.with_borrow_mut(|ctx| contains_at_least(&mut ctx.arena, self.id, terms, minimum));
-        driver_decide(atom)
+        let terms = expression::capture_needles(needles);
+        probe(|a| Ex::new(expression::contains_at_least(a, self.id, terms, minimum)))
     }
     pub fn trim(self) -> Val<String> {
-        Val::new(driver_intern(ExprNode::Trim(self.id)))
+        build(|a| self.expr().trim(a))
     }
     /// Rust `str::len()` semantics: UTF-8 byte length (`"é".len() == 2`).
     pub fn len(self) -> Val<usize> {
-        Val::new(driver_intern(ExprNode::ByteLen(self.id)))
+        build(|a| self.expr().len(a))
     }
     pub fn is_empty(self) -> bool {
-        self.len() == 0usize
+        probe(|a| self.expr().is_empty(a))
     }
     /// Rust `str::chars()` iterator proxy (`p.name.chars().count()`).
     pub fn chars(self) -> CharsVal {
@@ -644,60 +343,9 @@ impl Val<String> {
     }
 }
 
-pub(crate) fn capture_needles<N: AsRef<str>>(needles: impl IntoIterator<Item = N>) -> Vec<String> {
-    needles.into_iter().take(MAX_ARENA_NODES + 1).map(|needle| needle.as_ref().to_owned()).collect()
-}
-
-pub(crate) fn contains_at_least(
-    arena: &mut PlanArena,
-    text: ExprId,
-    needles: Vec<String>,
-    minimum: usize,
-) -> ExprId {
-    if needles.is_empty() { return arena.intern(ExprNode::ConstBool(minimum == 0)); }
-    if needles.len() > MAX_ARENA_NODES { return arena.refuse(CaptureError::ArenaNodes); }
-    let zero = arena.bind_param(Scalar::I64(0));
-    let one = arena.bind_param(Scalar::I64(1));
-    let mut terms = Vec::with_capacity(needles.len());
-    for needle in needles {
-        let parameter = arena.alloc_param_id(Scalar::Str(needle));
-        let condition = arena.intern(ExprNode::Contains(text, parameter));
-        let term = arena.intern(ExprNode::CaseWhen { arms: vec![(condition, one)], else_expr: zero });
-        if let Some(error) = arena.capture_error() { return arena.refuse(error); }
-        terms.push(term);
-    }
-    // Pair adjacent terms to keep the expression tree shallow and evaluate in input order.
-    while terms.len() > 1 {
-        let mut remaining = terms.into_iter();
-        terms = std::iter::from_fn(|| {
-            let left = remaining.next()?;
-            Some(match remaining.next() {
-                Some(right) => arena.intern(ExprNode::Arith(ArithOp::Add, left, right)),
-                None => left,
-            })
-        }).collect();
-    }
-    let threshold = arena.bind_param(Scalar::I64(i64::try_from(minimum).unwrap_or(i64::MAX)));
-    arena.intern(ExprNode::Cmp(CmpOp::Ge, terms[0], threshold))
-}
-
-// Null-safe `Val<Option<T>>`
-impl<E: QueryableEnum> PartialEq<Option<E>> for Val<Option<E>> {
-    fn eq(&self, other: &Option<E>) -> bool {
-        match other {
-            None => self.is_none(),
-            Some(v) => {
-                let rhs = driver_bind_param(Scalar::Sym(v.to_sym()));
-                driver_decide(driver_intern(ExprNode::EqNullable(self.id, rhs)))
-            }
-        }
-    }
-    fn ne(&self, other: &Option<E>) -> bool { !self.eq(other) }
-}
-
 impl<T> Val<Option<T>> {
     pub fn is_none(self) -> bool {
-        driver_decide(driver_intern(ExprNode::IsNull(self.id)))
+        probe(|a| self.expr().is_none(a))
     }
     pub fn is_some(self) -> bool {
         !self.is_none()
@@ -706,35 +354,10 @@ impl<T> Val<Option<T>> {
         self.is_some() && f(Val::new(self.id))
     }
 }
-impl<T: IntoScalar> Val<Option<T>> {
+impl<T: ColumnType> Val<Option<T>> {
     pub fn unwrap_or(self, fallback: T) -> Val<T> {
-        let fb = driver_bind_param(fallback.into_scalar());
-        Val::new(driver_intern(ExprNode::Coalesce(self.id, fb)))
+        build(|a| self.expr().unwrap_or(a, fallback))
     }
-}
-impl PartialEq<Option<i64>> for Val<Option<i64>> {
-    fn eq(&self, other: &Option<i64>) -> bool {
-        match other {
-            None => self.is_none(),
-            Some(v) => {
-                let rhs = driver_bind_param(Scalar::I64(*v));
-                driver_decide(driver_intern(ExprNode::EqNullable(self.id, rhs)))
-            }
-        }
-    }
-    fn ne(&self, other: &Option<i64>) -> bool { !self.eq(other) }
-}
-impl PartialEq<Option<&str>> for Val<Option<String>> {
-    fn eq(&self, other: &Option<&str>) -> bool {
-        match other {
-            None => self.is_none(),
-            Some(s) => {
-                let rhs = driver_bind_param(Scalar::Str((*s).to_owned()));
-                driver_decide(driver_intern(ExprNode::EqNullable(self.id, rhs)))
-            }
-        }
-    }
-    fn ne(&self, other: &Option<&str>) -> bool { !self.eq(other) }
 }
 
 // ============================================================================
@@ -1022,14 +645,12 @@ impl MddTable {
                 }
                 let mut disjuncts = Vec::new();
                 for (child, names) in groups {
+                    let lhs = arena.intern(ExprNode::Field(*field));
                     let enum_cond = if names.len() == 1 {
-                        let lhs = arena.intern(ExprNode::Field(*field));
                         let rhs = arena.bind_param(sym(names[0]));
-                        arena.intern(ExprNode::Cmp(CmpOp::Eq, lhs, rhs))
+                        arena.compare(CmpOp::Eq, lhs, rhs)
                     } else {
-                        let list = Scalar::List(names.into_iter().map(sym).collect());
-                        let pid = arena.alloc_param_id(list);
-                        arena.intern(ExprNode::InSet(*field, pid))
+                        expression::in_set(arena, lhs, names.into_iter().map(sym).collect())
                     };
                     if child == self.true_id() {
                         disjuncts.push(enum_cond);
@@ -1106,7 +727,7 @@ impl MddTable {
                 let (last, others) = branches.split_last().expect("a queryable enum has at least one variant");
                 let arms = others.iter().enumerate().map(|(i, &child)| {
                     let rhs = arena.bind_param(Scalar::Sym(SymVal { ord: i as u16, variants }));
-                    let cond = arena.intern(ExprNode::Cmp(CmpOp::Eq, lhs, rhs));
+                    let cond = arena.compare(CmpOp::Eq, lhs, rhs);
                     (cond, self.to_ordered_value_expr(child, arena))
                 }).collect();
                 let else_expr = self.to_ordered_value_expr(*last, arena);
@@ -1450,39 +1071,6 @@ impl IntoScalar for usize { fn into_scalar(self) -> Scalar { Scalar::U64(self as
 impl IntoScalar for String { fn into_scalar(self) -> Scalar { Scalar::Str(self) } }
 impl<T: IntoScalar> IntoScalar for Option<T> {
     fn into_scalar(self) -> Scalar { self.map_or(Scalar::Null, T::into_scalar) }
-}
-
-impl<E: crate::entity::QueryableEnum> PartialEq<E> for Val<E> {
-    fn eq(&self, other: &E) -> bool {
-        let rhs = driver_bind_param(Scalar::Sym(other.to_sym()));
-        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Eq, self.id, rhs)))
-    }
-}
-
-impl<E: crate::entity::QueryableEnum> PartialOrd<E> for Val<E> {
-    fn partial_cmp(&self, other: &E) -> Option<Ordering> {
-        if self.lt(other) {
-            Some(Ordering::Less)
-        } else if self.eq(other) {
-            Some(Ordering::Equal)
-        } else {
-            Some(Ordering::Greater)
-        }
-    }
-    fn ge(&self, other: &E) -> bool {
-        let rhs = driver_bind_param(Scalar::Sym(other.to_sym()));
-        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Ge, self.id, rhs)))
-    }
-    fn lt(&self, other: &E) -> bool {
-        !self.ge(other)
-    }
-    fn gt(&self, other: &E) -> bool {
-        let rhs = driver_bind_param(Scalar::Sym(other.to_sym()));
-        driver_decide(driver_intern(ExprNode::Cmp(CmpOp::Gt, self.id, rhs)))
-    }
-    fn le(&self, other: &E) -> bool {
-        !self.gt(other)
-    }
 }
 
 /// Return conversion for single-pass `#[rules]` proxy methods lowered via `q!`.

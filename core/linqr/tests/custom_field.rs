@@ -1,8 +1,8 @@
 //! Custom proxy comparisons accept dollars while the column stores cents.
 use linqr::capture::Val;
 use linqr::entity::{self, ColType, ColumnDef, ColumnType, Field, NotNested, StaticDim};
-use linqr::explicit::{Cap, EqSem, Ex, Operand, OrdSem};
-use linqr::ir::{CmpOp, ExprId, ExprNode, FieldId, LogicalPlan, PlanArena};
+use linqr::expression::{Cap, Ex, Operand, OrdSem};
+use linqr::ir::{ExprId, ExprNode, FieldId, LogicalPlan, PlanArena};
 use linqr::prelude::*;
 use std::rc::Rc;
 struct Money(Rc<i64>);
@@ -38,11 +38,6 @@ impl PartialEq<i64> for MoneyProxy {
 impl PartialOrd<i64> for MoneyProxy {
     fn partial_cmp(&self, k: &i64) -> Option<std::cmp::Ordering> {
         self.0.partial_cmp(&(*k * 100))
-    }
-}
-impl EqSem for Money {
-    fn eq(a: &mut PlanArena, l: Ex<Self>, r: Ex<Self>) -> ExprId {
-        a.intern(ExprNode::Cmp(CmpOp::Eq, l.id, r.id))
     }
 }
 impl OrdSem for Money {}

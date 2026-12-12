@@ -67,7 +67,7 @@ to be run somewhere else is here, and nothing here names a particular engine.
 | Crate | What it is | Depends on |
 | --- | --- | --- |
 | `linqr-storage` | lowering single- and multi-relation plans to a value-free physical template, the adapter contract, `ArtifactCache`, and `StorageError` | `linqr` |
-| `linqr-conformance` | the 36-capability + 12-mutant kit that certifies whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
+| `linqr-conformance` | the 36-capability + 14-mutant kit that certifies whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
 | `linqr-relational` | relational topology ring: table and column naming, `#[relational(..)]`, dialect-aware `SqlChunk` compilation (including `INNER JOIN`, `EXISTS`, `DISTINCT`, `GROUP BY`, `Decimal`), and `BindRecipe` parameter encoding | `linqr`, `linqr-storage` |
 | `linqr-document` | document topology ring: dotted paths, two-valued null guards, enum ranking, `$lookup` joins and semi-joins, `$group`, distinct `$group`, checked `Decimal` / integer folds, and shared `ArtifactCache<DocPipeline>` | `linqr`, `linqr-storage` |
 
@@ -86,10 +86,10 @@ stream adapter polls a caller-supplied feed.
 
 | Crate | Engine / Target | Depends on | Standing |
 | --- | --- | --- | --- |
-| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (35/36 capabilities + 13 mutants); `SqliteDatabase` multi-table joins and semi-joins, checked `i64` and `Decimal` UDFs, watched cursors, summaries, headless SQL and `WHERE` fragments |
-| `linqr-sqlx` | live PostgreSQL (`PgDatabase`) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | certified against live PostgreSQL 17 (34/36 capabilities + 13 mutants); native `NUMERIC` `Decimal`, multi-table joins, semi-joins, watched streams, pagers, and zero-`rusqlite` `QueryBuilder` chunk binding |
-| `linqr-mongodb` | MongoDB | `linqr-storage`, `linqr-document`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2 (32/36 capabilities + 13 mutants); native BSON `Decimal128`, 100% sync `MongoCollection`/`MongoDatabase` and native async `AsyncMongoCollection`/`AsyncMongoDatabase`, `$lookup` joins, `$expr` validators |
-| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `linqr-document`, `serde_json` | certified (35/36 capabilities + 13 mutants); `JsonDocDatabase` multi-collection reference engine sharing `linqr-document`'s `ArtifactCache<DocPipeline>`, not a store to deploy |
+| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (35/36 capabilities + 14 mutants); `SqliteDatabase` multi-table joins and semi-joins, checked `i64` and `Decimal` UDFs, watched cursors, summaries, headless SQL and `WHERE` fragments |
+| `linqr-sqlx` | live PostgreSQL (`PgDatabase`) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | certified against live PostgreSQL 17 (34/36 capabilities + 14 mutants); native `NUMERIC` `Decimal`, multi-table joins, semi-joins, watched streams, pagers, and zero-`rusqlite` `QueryBuilder` chunk binding |
+| `linqr-mongodb` | MongoDB | `linqr-storage`, `linqr-document`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2 (32/36 capabilities + 14 mutants); native BSON `Decimal128`, 100% sync `MongoCollection`/`MongoDatabase` and native async `AsyncMongoCollection`/`AsyncMongoDatabase`, `$lookup` joins, `$expr` validators |
+| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `linqr-document`, `serde_json` | certified (35/36 capabilities + 14 mutants); `JsonDocDatabase` multi-collection reference engine sharing `linqr-document`'s `ArtifactCache<DocPipeline>`, not a store to deploy |
 | `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core` | container, count, existence, cardinality, single-pass $O(1)$ checked `i64`/`u64`/`f64`/`Decimal` `sum` and `summarize`, watched, and micro-batch `paging` execution in arrival order (zero-poll refusal of sorts, `group_by`, `distinct`, and joins) |
 | `linqr-fs` | filesystem metadata and live changes | `linqr`, `linqr-stream`, `linqr-storage`, `notify`, `tokio` | [query descendants and follow changes](docs/SCENARIOS.md#16-which-rust-files-change) through the same predicate, watchers and pagers |
 | `linqr-garde` | `garde` struct validation (Rust 1.87+) | `linqr`, `linqr-rules`, `garde` | maps `Policy<T>` structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde::Report` field paths |
@@ -848,11 +848,18 @@ date is days, a UUID is 16 bytes). PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BI
 `DOUBLE PRECISION`, `NUMERIC` (for `Decimal`), `TEXT COLLATE "C"` and `BYTEA` (for byte strings).
 Map `Uuid` to `UUID`, `Date` to `DATE` and `Timestamp` to `TIMESTAMPTZ`. These types apply to
 fixture tables and SQLx binds. PostgreSQL reads also accept `SMALLINT` and `INTEGER`
-for integer columns and computed results. The adapter widens them before decoding. Timestamps represent UTC instants
+for integer columns and computed results. Logical `i64` arithmetic runs at `BIGINT` width,
+including multiplication of two `INTEGER` fields. Timestamps represent UTC instants
 at microsecond precision. Infinite dates and times and values outside the shared finite range
 return `StorageError::Value`. For other physical types, expose a view with these native types.
-The JSON document
-engine uses numbers and strings, with a byte string as `{"$bytes": "<hex>"}`, a decimal as
+
+Managed SQLite quotes fixture column names such as `group`. It refuses a nullable key
+when creating a fixture because SQLite can replace a null integer key with a generated ID.
+Choose a non-null key with `#[linqr(key)]`. Float membership uses the managed connection's
+exact decoder, including in saved scopes. Headless SQLite (including SQLx) refuses this
+operation. A direct float comparison still works.
+
+The JSON document engine uses numbers and strings, with a byte string as `{"$bytes": "<hex>"}`, a decimal as
 `{"$decimal": "<normalized>"}`, and a UUID as its canonical text. MongoDB uses its native double,
 `Decimal128`, date and binary types; a `Date` is stored as that day's midnight, and `min`/`max` on
 `Vec<u8>` byte strings is refused for the same length-first binary ordering reason as `BytesOrder`.

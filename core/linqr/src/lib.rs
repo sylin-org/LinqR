@@ -21,6 +21,8 @@ pub mod collections;
 mod describe;
 pub mod entity;
 pub mod explicit;
+#[doc(hidden)]
+pub mod expression;
 mod ext_types;
 mod flat;
 pub mod group;

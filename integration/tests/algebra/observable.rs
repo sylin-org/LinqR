@@ -15,6 +15,7 @@ struct Line {
     price: i64,
     units: i64,
     owner: Option<i64>,
+    reviewer: Option<i64>,
 }
 
 fn sample() -> Vec<Line> {
@@ -35,6 +36,7 @@ fn sample() -> Vec<Line> {
         price,
         units,
         owner,
+        reviewer: [None, Some(7), None, Some(7), Some(7), Some(0), None][i],
     })
     .collect()
 }
@@ -115,6 +117,32 @@ fn proptest_observable_compositions_match_rust() {
             check!($explicit, $terminal, answer);
         }};
     }
+
+    for (plain, explicit, equal) in [
+        (Line::filter(|l| l.owner == l.reviewer), Line::filter(q!(|l| l.owner == l.reviewer)), true),
+        (Line::filter(|l| l.owner != l.reviewer), Line::filter(q!(|l| l.owner != l.reviewer)), false),
+    ] {
+        let ids: Vec<_> = lines.iter().filter(|l| (l.owner == l.reviewer) == equal).map(|l| l.id).collect();
+        for p in [plain, explicit] {
+            check!(p.order_by(|l| l.id).select(|l| l.id), to_vec, all, Ok(ids.clone()));
+        }
+    }
+
+    // Checked output belongs to the selected rows. Put MAX before, after and inside the window.
+    let mut sorted: Vec<_> = lines.iter().collect();
+    sorted.sort_by_key(|l| (l.price, l.id));
+    let ordered = Line::plan().order_by(|l| (l.price, l.id));
+    for n in [0, 1, sorted.len() - 1, sorted.len()] {
+        let expected = sorted.iter().take(n).map(|l| l.price.checked_add(1)
+            .ok_or(EvalError::ArithmeticOverflow)).collect::<Result<Vec<_>, _>>();
+        let p = ordered.clone().take(n).select(|l| l.price + 1);
+        check!(p.clone(), to_vec, all, expected.clone());
+        check!(p.clone(), count, expected.map(|v| v.len()));
+        check!(p, exists, Ok(n != 0));
+    }
+    let rest: Vec<_> = sorted.iter().rev().skip(1).map(|l| l.price + 1).collect();
+    check!(Line::plan().order_by(q!(|l| (l.price.desc(), l.id.desc()))).skip(1)
+        .select(q!(|l| l.price + 1)), to_vec, all, Ok(rest));
 
     // Pin the exact regression shapes, including terminal-only changes on one saved query.
     let ranked = Line::plan().order_by(|l| l.price + 1);
@@ -227,7 +255,7 @@ fn proptest_observable_compositions_match_rust() {
     proptest!(algebra_config(), |(
         lo in 0i64..=7, hi in 1i64..=8, delta in -2i64..=4,
         owner in prop_oneof![Just(None), Just(Some(7_i64)), (-2_i64..=10).prop_map(Some)],
-        shape in 0_u8..10,
+        shape in 0_u8..12,
         steps in prop::collection::vec((0_u8..4, 0_usize..8), 0..5),
         offset in 0_usize..4, take in 0_usize..5, shift in 0_i64..3,
         terminal in 0_u8..4,
@@ -256,6 +284,24 @@ fn proptest_observable_compositions_match_rust() {
                     both!(plain.query(|l| l.price / l.units > delta || l.exempt),
                           explicit.query(q!(|l| l.price / l.units > delta || l.exempt)), count, expected);
                 }
+            }
+            10 => {
+                let expected = population.filter(|l| l.owner == l.reviewer).count();
+                both!(plain.query(|l| l.owner == l.reviewer),
+                      explicit.query(q!(|l| l.owner == l.reviewer)), count, Ok(expected));
+            }
+            11 => {
+                let mut sorted: Vec<_> = population.collect();
+                sorted.sort_by_key(|l| (l.price, l.id));
+                let expected = sorted.into_iter().skip(offset).take(take)
+                    .map(|l| l.price.checked_add(delta).ok_or(EvalError::ArithmeticOverflow))
+                    .collect::<Result<Vec<_>, _>>();
+                let a = plain.order_by(|l| (l.price, l.id)).skip(offset).take(take)
+                    .select(|l| l.price + delta);
+                let b = explicit.order_by(q!(|l| (l.price, l.id))).skip(offset).take(take)
+                    .select(q!(|l| l.price + delta));
+                check!(a, to_vec, all, expected.clone());
+                check!(b, to_vec, all, expected);
             }
             9 => {
                 // Generate a sequence, including repeated filters and windows.

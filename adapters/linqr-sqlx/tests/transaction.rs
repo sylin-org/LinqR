@@ -49,7 +49,7 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
     let statement = compile_sqlite(&plan)?;
     assert_eq!(statement.binds().len(), 4);
     assert_eq!(statement.outputs().len(), 2);
-    assert!(statement.sql().starts_with("SELECT _q1.id, CASE WHEN (_q1.id > ?3)"));
+    assert!(statement.sql().starts_with("SELECT _q1.id, CASE WHEN (_q1.id >= ?3)"));
     assert!(statement.sql().contains("LIMIT ?2"));
     let mut builder = QueryBuilder::new("");
     push_sqlite(&mut builder, &statement);
@@ -248,13 +248,13 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     let statement = compile_postgres(&plan)?;
     assert_eq!(statement.binds().len(), 6);
     assert_eq!(statement.outputs().len(), 2);
-    // Outer projection bind (`$3`) precedes inner subquery bind (`$1`) in SQL text:
+    // Outer projection bind (`$6`) precedes inner subquery bind (`$1`) in SQL text:
     assert!(
-        statement.sql().starts_with("SELECT _q1.id, (_q1.id + $3) FROM (SELECT "),
+        statement.sql().starts_with("SELECT _selected.id, (_selected.id + $6) FROM (SELECT "),
         "sql={}",
         statement.sql()
     );
-    assert!(statement.sql().contains("STARTS_WITH(_q1.name, $6)"), "sql={}", statement.sql());
+    assert!(statement.sql().contains("STARTS_WITH(_q1.name, $5)"), "sql={}", statement.sql());
     assert!(statement.sql().contains("LIMIT $2"));
     assert!(statement.sql().contains("OCTET_LENGTH(_q1.name)"), "sql={}", statement.sql());
     assert!(statement.sql().contains("CHAR_LENGTH(_q1.name)"), "sql={}", statement.sql());
@@ -269,7 +269,7 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     let built_sql = builder.sql();
     assert!(!built_sql.contains(prefix));
     assert!(
-        built_sql.starts_with("WITH filtered AS (SELECT _q1.id, (_q1.id + $1) FROM (SELECT "),
+        built_sql.starts_with("WITH filtered AS (SELECT _selected.id, (_selected.id + $1) FROM (SELECT "),
         "built_sql={built_sql}"
     );
     assert!(built_sql.contains("LIMIT $3"), "built_sql={built_sql}");
@@ -321,4 +321,15 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     assert!(pg_grouped.sql().contains("GROUP BY (_q0.name COLLATE \"C\")"), "sql={}", pg_grouped.sql());
     assert!(pg_grouped.sql().contains("SUM(CAST(_q0.points AS NUMERIC))::double precision"), "sql={}", pg_grouped.sql());
     Ok(())
+}
+
+#[test]
+fn headless_sqlite_requires_an_exact_float_set_decoder() {
+    #[derive(Queryable)]
+    struct Sample { value: f64 }
+    let plan = Sample::plan().query(|s| s.value.is_in([1e-250]));
+    for error in [compile_sqlite(&plan).unwrap_err(), compile_sqlite_where(&plan).unwrap_err()] {
+        assert_eq!(error.reason::<SqlxRefusal>(), Some(&SqlxRefusal::FloatMembership));
+    }
+    assert!(compile_postgres(&plan).is_ok());
 }

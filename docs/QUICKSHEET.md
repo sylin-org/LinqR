@@ -160,7 +160,7 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `==` / `!=` | Equality and inequality. Optional equality treats two absent values as equal. | `t.estimate != Some(5)` |
+| `==` / `!=` | Compare fields or literals. Two absent values compare equal in both plain closures and `q!`. | `r.have == r.want` or `t.estimate != Some(5)` |
 | `<` / `<=` / `>` / `>=` | Compare ordered values, including compatible fields on the same row. | `t.points >= t.budget` |
 | `&&` / `\|\|` / `!` | Combine or negate predicates. | `t.open && (t.points >= 5 \|\| !t.flagged)` |
 | `is_true` / `is_false` | Read a symbolic Boolean field marked `#[linqr(val)]` in an ordinary closure. | `t.reviewed.is_true()` |

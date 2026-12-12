@@ -22,6 +22,8 @@ principle to file selection and live changes.
 
 [Epic 12](#epic-12--semantic-authority-and-provider-adherence) covers composition and provider adherence.
 
+[Epic 13](#epic-13--thin-adapters-and-shared-semantics) gives each semantic decision one owner and verifies both frontends against Rust.
+
 ## Core
 
 ### 1. Column types
@@ -690,6 +692,90 @@ query vocabulary unchanged.
   37 after normalizing the evaluation error wrapper. The finite floating mean
   differs by one representable step on PostgreSQL. All 400 repeated MongoDB
   grouped existence checks return the expected division error.
+
+## Epic 13 — Thin adapters and shared semantics
+
+Two spellings share one definition of every scalar operation. For optional fields,
+both queries include the row where both values are absent.
+
+```rust
+let plain = rows.query(|r| r.have == r.want);
+let explicit = rows.query(q!(|r| r.have == r.want));
+```
+
+### Responsibility boundaries
+
+| Concern | Owner |
+| --- | --- |
+| Finding operands and control flow | Plain closures probe the proxy. `q!` parses syntax. `#[queries]` resolves direct fields where possible. |
+| Scalar encoding and operators | `ColumnType` supplies the encoding. [Typed operations](../core/linqr/src/expression.rs) and `PlanArena` own null handling, comparison, Boolean composition, arithmetic, text and membership. Compact integer predicates use the same constructors when expanded. |
+| Checked output | Storage preserves logical evaluation requirements. [Relational compilation](../storage/linqr-relational/src/chunks.rs) places the final projection after selection and keeps counted cursors on the same input block. |
+| Engine behavior | Adapters own driver resources and physical bindings. A managed connection can support an operation that a caller-owned connection must refuse. |
+
+### Work and acceptance
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| 13.1 P0 | Core and integration tests | Cover both absent, either absent, equal and unequal present values for `==` and `!=`, including a field compared with itself. Check fields, literals, direct queries and saved plans against Rust. |
+| 13.2 P0 | Core and macros | Route both frontends through one typed equality operation and its negation. Remove duplicate null and comparison decisions in proxy overloads, scalar extensions and derived enums. |
+| 13.3 P0 | Core and macros | Complete the same pass for ordering, arithmetic, Boolean composition, text and membership. Verify short-circuiting with a failing operand. Preserve direct-field execution and bind current values on each capture. |
+| 13.4 P0 | Storage and `linqr-relational` | Reuse the existing block renderer to select the required rows before evaluating a fallible final projection. Share placement across row and scalar terminals. Preserve earlier checked work, ordering, exact totals and the direct path for infallible projections. |
+| 13.5 P0 | Conformance and integration | Extend the [Rust reference cases](../integration/tests/algebra/observable.rs) across both frontends and all five providers. Prove the kit rejects an implementation that projects discarded rows. |
+| 13.6 P1 | SQLx | Own the PostgreSQL worker before awaiting startup facts. Reuse the reader's drop behavior for pages and watches. With the sole connection held, cancel before startup, release it and verify zero delayed executions with totals on and off. |
+| 13.7 P1 | Relational and SQLx | Preserve logical `i64` width before PostgreSQL arithmetic on narrower columns. Two `INTEGER` fields of 50,000 must yield 2,500,000,000 in projection and sum, matching a bound operand. Real `i64` overflow must still fail. |
+| 13.8 P1 | SQLite and relational binding | Preserve or explicitly refuse nullable fixture keys, reuse identifier quoting for fixture columns such as `group`, and make singleton membership agree with equality for finite floats including `1e-250`. |
+
+### Verification
+
+- [ADR 0033](adr/0033-thin-adapters.md) records the design. The
+  [capture tests](../core/linqr/tests/capture.rs) compare optional fields directly with
+  Rust. The five-provider tests exercise both spellings against independent expected
+  values and reachable errors. All 14 conformance mutants are detected.
+- The independent consumer checks `==`, `!=`, self-comparison and ordered checked
+  projection on Vec, JsonDoc, managed SQLite, PostgreSQL 17 and MongoDB 9.0.2.
+  Five bindings of the same join and grouped sum agree with Rust on every provider.
+- The PostgreSQL pool test counts zero delayed executions in 40 timed-out requests,
+  with a successful positive control. The SQLite tests cover nullable fixture keys,
+  quoted columns, subnormals, adjacent finite floats, signed zero and saved scopes.
+- The workspace passes 370 tests with PostgreSQL and MongoDB live and none ignored.
+  All 139 core tests pass with all features. The locked all-target build has zero warnings.
+  The standalone live MongoDB suite passes all 20 tests.
+- All eight [algebra properties](../integration/tests/algebra.rs) pass 20,000 cases
+  each with seed `1213` and `LINQR_REQUIRE_LIVE_DATABASES=1`. The release run takes
+  433.66 s using shared fixtures.
+
+### Local measurements
+
+[Open tickets](../integration/benches/open_tickets.rs) uses 100,000 rows. Each value is
+the median of six release runs, each reporting the median of seven timed batches after
+warmup. The two builds alternate which runs first. Capture measures constructing and
+dropping a detached plan. Search and sum include the terminal.
+
+| Operation | `18c935a` | Epic 13 | Change in time |
+| --- | ---: | ---: | ---: |
+| Capture boolean field (ns) | 457.1 | 445.3 | -2.6% |
+| Capture integer comparison (ns) | 931.4 | 807.6 | -13.3% |
+| Capture compound predicate (ns) | 1370.8 | 1213.6 | -11.5% |
+| First hit, plain (ns) | 959.3 | 862.2 | -10.1% |
+| First hit, `q!` (ns) | 354.6 | 368.9 | +4.1% |
+| First hit, `#[queries]` (ns) | 366.2 | 385.4 | +5.2% |
+| First hit, saved (ns) | 33.3 | 33.3 | +0.0% |
+| No match, plain (µs) | 17.88 | 17.62 | -1.4% |
+| No match, `q!` (µs) | 16.82 | 16.89 | +0.4% |
+| No match, `#[queries]` (µs) | 16.98 | 17.62 | +3.7% |
+| No match, saved (µs) | 16.25 | 16.09 | -1.0% |
+| Open-ticket sum, plain (µs) | 79.61 | 78.13 | -1.9% |
+| Open-ticket sum, `q!` (µs) | 79.30 | 77.27 | -2.6% |
+| Open-ticket sum, `#[queries]` (µs) | 79.03 | 77.19 | -2.3% |
+| Open-ticket sum, saved (µs) | 79.83 | 77.16 | -3.3% |
+
+The native Rust controls in the same binary measure 0.6 ns for the first hit,
+21.42 µs for a miss and 39.13 µs for the checked sum. Treat small differences
+in full scans as local variation. Fresh capture and saved execution measure different
+work. These figures exclude database execution. The unchanged native miss control
+measures 25.08 µs in the baseline binary, so the scan difference cannot be attributed
+to a change in LinqR alone. The `q!` and `#[queries]` first-hit increases of 14 and
+19 ns respectively repeat across all six pairs.
 
 ## Adapters
 

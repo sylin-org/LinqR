@@ -93,9 +93,25 @@ pub fn compile_sqlite<T: Queryable, Out, Mode>(
 pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<SqliteStatement, StorageError> {
+    compile_predicate(plan, RelationalDialect::SqliteHeadless)
+}
+
+pub(crate) fn compile_scope<T: Queryable>(plan: &Plan<T>) -> Result<SqliteStatement, StorageError> {
+    compile_predicate(plan, RelationalDialect::SqliteChecked)
+}
+
+fn compile_predicate<T: Queryable, Out, Mode>(
+    plan: &Plan<T, Out, Mode>,
+    dialect: RelationalDialect,
+) -> Result<SqliteStatement, StorageError> {
     plan.validate()?;
     if !plan.is_filter_only() {
-        return Err(StorageError::unsupported(SqliteRefusal::WherePlanShape));
+        let reason = if dialect == RelationalDialect::SqliteChecked {
+            SqliteRefusal::ScopePlanShape
+        } else {
+            SqliteRefusal::WherePlanShape
+        };
+        return Err(StorageError::unsupported(reason));
     }
     let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count)?;
     if let Some(expr) = template.blocks[0].filter {
@@ -103,8 +119,8 @@ pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
             return Err(StorageError::unsupported(SqliteRefusal::CheckedPredicate));
         }
     }
-    let (chunks, binds) = compile_relational_where(&template, RelationalDialect::SqliteHeadless)
-        .map_err(|_| StorageError::unsupported(SqliteRefusal::WherePlanShape))?;
+    let (chunks, binds) = compile_relational_where(&template, dialect)
+        .map_err(|reason| StorageError::unsupported(SqliteRefusal::from(reason)))?;
     let sql = chunks.render(PlaceholderStyle::QuestionNumbered);
     Ok(SqliteStatement {
         sql,

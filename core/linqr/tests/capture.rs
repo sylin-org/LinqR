@@ -427,3 +427,89 @@ fn wide_entity_exceeding_64_states_executes_via_q_and_queries_attribute() {
     assert_eq!(attr_ids, vec![1, 3]);
     assert_eq!(q_ids, vec![1, 3]);
 }
+
+#[derive(Queryable)]
+struct Pair {
+    have: Option<i64>,
+    want: Option<i64>,
+}
+
+#[test]
+fn optional_comparisons_have_one_meaning_in_both_frontends() {
+    let rows: Vec<_> = [None, Some(0), Some(1)].into_iter()
+        .flat_map(|have| [None, Some(0), Some(1)].map(|want| Pair { have, want }))
+        .collect();
+    macro_rules! compare {
+        ($r:ident, $expr:expr) => {{
+            let expected: Vec<_> = rows.iter().filter(|$r| $expr).map(|p| (p.have, p.want)).collect();
+            let plain = Pair::plan().query(|$r| $expr);
+            let explicit = Pair::plan().query(q!(|$r| $expr));
+            assert_eq!(plain.describe(), explicit.describe());
+            assert_eq!(plain.params_unredacted(), explicit.params_unredacted());
+            for plan in [plain, explicit] {
+                assert_eq!(rows.apply(&plan).select(|p| (p.have, p.want)).to_vec().unwrap(), expected);
+            }
+            assert_eq!(rows.query(|$r| $expr).count(), Ok(expected.len()));
+            assert_eq!(rows.query(q!(|$r| $expr)).count(), Ok(expected.len()));
+        }};
+    }
+    compare!(r, r.have == r.want);
+    compare!(r, r.have != r.want);
+    compare!(r, r.have == r.have);
+    for value in [None, Some(0), Some(1)] {
+        compare!(r, r.have == value);
+        compare!(r, r.have != value);
+    }
+}
+
+#[test]
+fn computed_membership_refuses_capture_without_panicking() {
+    for failure in [
+        Product::try_filter(|p| p.name.trim().is_in(["GPU".to_owned()])).err(),
+        Product::try_filter(q!(|p| p.name.trim().is_in(["GPU".to_owned()]))).err(),
+    ] {
+        assert_eq!(failure, Some(CaptureError::MembershipReceiver));
+    }
+}
+
+#[queries]
+fn attributed_pair_count(rows: &Vec<Pair>) -> Result<usize, EvalError> {
+    rows.query(|r| r.have == r.want).count()
+}
+
+#[test]
+fn attributed_comparisons_use_the_shared_nullable_operation() {
+    let rows = vec![Pair { have: None, want: None }, Pair { have: Some(7), want: None }];
+    assert_eq!(attributed_pair_count(&rows), Ok(1));
+}
+
+#[test]
+fn integer_normalization_and_expression_order_are_shared() {
+    let plain = Product::plan().query(|p| p.price > 399);
+    let explicit = Product::plan().query(q!(|p| p.price > 399));
+    let canonical = Product::plan().query(|p| p.price >= 400);
+    for plan in [plain, explicit] {
+        assert_eq!(plan.describe(), canonical.describe());
+        assert_eq!(plan.params_unredacted(), canonical.params_unredacted());
+    }
+    let rows = [Line { price: i64::MAX, units: 0, owner: None, exempt: false }];
+    // The earlier operand determines which error is observed. A commutative
+    // operation cannot freely swap checked operands to improve its cache key.
+    for plan in [
+        Line::plan().select(|l| (l.price / l.units) + (l.price + 1)),
+        Line::plan().select(q!(|l| (l.price / l.units) + (l.price + 1))),
+    ] {
+        assert_eq!(rows.apply(&plan).to_vec(), Err(EvalError::DivisionByZero));
+    }
+}
+
+#[test]
+fn optional_text_accepts_an_untyped_none_and_a_borrowed_literal() {
+    let rows = sample_rows();
+    assert_eq!(rows.query(|p| p.tag == None).count(), Ok(2));
+    assert_eq!(rows.query(q!(|p| p.tag == None)).count(), Ok(2));
+    assert_eq!(rows.query(|p| p.tag == Some("INTERNAL")).count(), Ok(1));
+    assert_eq!(rows.query(q!(|p| None != p.tag && p.tag == Some("INTERNAL"))).count(), Ok(1));
+    let tag = Some("INTERNAL".to_owned());
+    assert_eq!(rows.query(q!(|p| p.tag == tag)).count(), Ok(1));
+}

@@ -2,6 +2,7 @@
 //! identifies the source while leaving foreign receivers and custom fields intact.
 use super::{initial, KnownExpr, KnownFilter, Q};
 use crate::capture::Val;
+use crate::expression::Ex;
 use crate::collections::VecElement;
 use crate::entity::{ColType, ColumnType, QProxy, Queryable, Schema};
 use crate::ir::{CmpOp, ExprId, ExprNode, Plan, PlanArena, Scalar};
@@ -130,62 +131,21 @@ impl ScopedNode<'_> {
             Self::CmpScalar { path, op, int_rhs, rhs } => {
                 let id = P::direct_field(path)?;
                 let col = schema.col(id);
-                if col.nullable {
-                    if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
-                        return None;
-                    }
-                    let val = rhs.clone()?;
-                    let lhs = arena.intern(ExprNode::Field(id));
-                    return Some(match (op, val) {
-                        (CmpOp::Eq, Scalar::Null) => arena.intern(ExprNode::IsNull(lhs)),
-                        (CmpOp::Ne, Scalar::Null) => arena.intern(ExprNode::IsNotNull(lhs)),
-                        (CmpOp::Eq, v) => {
-                            let p = arena.bind_param(v);
-                            arena.intern(ExprNode::EqNullable(lhs, p))
-                        }
-                        (CmpOp::Ne, v) => {
-                            let p = arena.bind_param(v);
-                            arena.intern(ExprNode::NeNullable(lhs, p))
-                        }
-                        _ => unreachable!(),
-                    });
-                }
-                match col.ty {
-                    ColType::I64 => {
+                let value = match (col.nullable, col.ty, int_rhs) {
+                    (false, ColType::I64, Some(n)) => {
                         P::direct_integer_field(path)?;
-                        let v = match (int_rhs, rhs) {
-                            (Some(n), _) => i64::try_from(*n).ok()?,
-                            (_, Some(Scalar::I64(v))) => *v,
-                            _ => return None,
-                        };
-                        let lhs = arena.intern(ExprNode::Field(id));
-                        let p = arena.bind_param(Scalar::I64(v));
-                        Some(arena.intern(ExprNode::Cmp(*op, lhs, p)))
+                        Scalar::I64((*n).try_into().ok()?)
                     }
-                    ColType::U64 => {
+                    (false, ColType::U64, Some(n)) => {
                         P::direct_integer_field(path)?;
-                        let v = match (int_rhs, rhs) {
-                            (Some(n), _) => u64::try_from(*n).ok()?,
-                            (_, Some(Scalar::U64(v))) => *v,
-                            _ => return None,
-                        };
-                        let lhs = arena.intern(ExprNode::Field(id));
-                        let p = arena.bind_param(Scalar::U64(v));
-                        Some(arena.intern(ExprNode::Cmp(*op, lhs, p)))
+                        Scalar::U64((*n).try_into().ok()?)
                     }
-                    ColType::Bool if matches!(op, CmpOp::Eq | CmpOp::Ne) => {
-                        let Some(Scalar::Bool(b)) = rhs else { return None };
-                        let want_true = (*op == CmpOp::Eq) == *b;
-                        let f = arena.intern(ExprNode::Field(id));
-                        Some(if want_true { f } else { arena.mk_negated(f) })
-                    }
-                    _ => {
-                        let val = rhs.clone()?;
-                        let lhs = arena.intern(ExprNode::Field(id));
-                        let p = arena.bind_param(val);
-                        Some(arena.intern(ExprNode::Cmp(*op, lhs, p)))
-                    }
-                }
+                    (false, ColType::I64 | ColType::U64, _) => return None,
+                    (true, _, _) if !matches!(op, CmpOp::Eq | CmpOp::Ne) => return None,
+                    _ => rhs.clone()?,
+                };
+                let lhs = arena.intern(ExprNode::Field(id));
+                Some(arena.compare_literal(*op, lhs, value))
             }
             Self::CmpFields(lp, op, rp) => {
                 let (lid, rid) = (P::direct_field(lp)?, P::direct_field(rp)?);
@@ -200,43 +160,29 @@ impl ScopedNode<'_> {
                 }
                 let l = arena.intern(ExprNode::Field(lid));
                 let r = arena.intern(ExprNode::Field(rid));
-                if lc.nullable || rc.nullable {
-                    match op {
-                        CmpOp::Eq => Some(arena.intern(ExprNode::EqNullable(l, r))),
-                        CmpOp::Ne => Some(arena.intern(ExprNode::NeNullable(l, r))),
-                        _ => None,
-                    }
-                } else {
-                    Some(arena.intern(ExprNode::Cmp(*op, l, r)))
+                if (lc.nullable || rc.nullable) && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                    return None;
                 }
+                Some(arena.compare(*op, l, r))
             }
-            Self::IsNull(path) => {
+            Self::IsNull(path) | Self::IsNotNull(path) => {
                 let id = P::direct_field(path)?;
                 if !schema.col(id).nullable { return None; }
-                let f = arena.intern(ExprNode::Field(id));
-                Some(arena.intern(ExprNode::IsNull(f)))
+                let field = arena.intern(ExprNode::Field(id));
+                let null = arena.bind_param(Scalar::Null);
+                let op = if matches!(self, Self::IsNull(_)) { CmpOp::Eq } else { CmpOp::Ne };
+                Some(arena.compare(op, field, null))
             }
-            Self::IsNotNull(path) => {
-                let id = P::direct_field(path)?;
-                if !schema.col(id).nullable { return None; }
-                let f = arena.intern(ExprNode::Field(id));
-                Some(arena.intern(ExprNode::IsNotNull(f)))
-            }
-            Self::StartsWith(path, rhs) => {
+            Self::StartsWith(path, rhs) | Self::Contains(path, rhs) => {
                 let id = P::direct_field(path)?;
                 if schema.col(id).ty != ColType::Text { return None; }
-                let Some(Scalar::Str(prefix)) = rhs else { return None };
-                let f = arena.intern(ExprNode::Field(id));
-                let pid = arena.alloc_param_id(Scalar::Str(prefix.clone()));
-                Some(arena.intern(ExprNode::StartsWith(f, pid)))
-            }
-            Self::Contains(path, rhs) => {
-                let id = P::direct_field(path)?;
-                if schema.col(id).ty != ColType::Text { return None; }
-                let Some(Scalar::Str(needle)) = rhs else { return None };
-                let f = arena.intern(ExprNode::Field(id));
-                let pid = arena.alloc_param_id(Scalar::Str(needle.clone()));
-                Some(arena.intern(ExprNode::Contains(f, pid)))
+                let Some(Scalar::Str(term)) = rhs else { return None };
+                let text = Ex::<String>::new(arena.intern(ExprNode::Field(id)));
+                Some(if matches!(self, Self::StartsWith(..)) {
+                    text.starts_with(arena, term)
+                } else {
+                    text.contains(arena, term)
+                }.id)
             }
             Self::Not(inner) => {
                 let x = inner.lower_node::<P>(schema, arena)?;

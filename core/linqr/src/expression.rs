@@ -1,0 +1,344 @@
+//! Typed scalar operations shared by proxy capture and macro expansion.
+//! A frontend supplies operands. Only these operations choose their expression nodes.
+
+use crate::ir::*;
+use std::marker::PhantomData;
+
+/// Typed handle to an expression node. `T` is the Rust type the expression evaluates to.
+pub struct Ex<T> {
+    pub id: ExprId,
+    _m: PhantomData<fn() -> T>,
+}
+impl<T> Clone for Ex<T> {
+    fn clone(&self) -> Self { *self }
+}
+impl<T> Copy for Ex<T> {}
+impl<T> Ex<T> {
+    pub fn new(id: ExprId) -> Self { Self { id, _m: PhantomData } }
+    pub fn desc(self, _: &mut PlanArena) -> (Self, SortDir) { (self, SortDir::Desc) }
+    pub fn asc(self, _: &mut PlanArena) -> (Self, SortDir) { (self, SortDir::Asc) }
+}
+impl<T: ColumnType> Ex<T> {
+    /// Tests whether this column equals any supplied value, including `None` for null columns.
+    /// An empty list matches no rows. The receiver must be a column.
+    pub fn is_in(self, a: &mut PlanArena, values: impl AsRef<[T]>) -> Ex<bool> {
+        let values = values.as_ref().iter().map(T::to_scalar).collect();
+        Ex::new(in_set(a, self.id, values))
+    }
+}
+impl<T: OrdSem> Ex<T> {
+    /// Tests an inclusive range using the column's ordering.
+    pub fn between(self, a: &mut PlanArena, lo: T, hi: T) -> Ex<bool>
+    where
+        for<'v> Cap<'v, T>: Operand<T>,
+    {
+        let lower = ops::ge(a, self, Cap(&lo));
+        let upper = ops::le(a, self, Cap(&hi));
+        ops::and(a, lower, upper)
+    }
+}
+
+/// A captured Rust value (anything in the predicate that does not mention the row).
+/// The macro wraps each such sub-expression as `Cap(&(expr))`; it is bound as a parameter.
+pub struct Cap<'a, V: ?Sized>(pub &'a V);
+
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as a query value of type `{T}`",
+    label = "this side of the expression has the wrong type for the column it is combined with",
+    note = "inside `q!`, a captured Rust value must have the same type as the column it meets"
+)]
+pub trait Operand<T> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<T>;
+    #[doc(hidden)]
+    fn compare_to(self, a: &mut PlanArena, left: Ex<T>, op: CmpOp) -> ExprId where Self: Sized {
+        let right = self.into_ex(a);
+        a.compare(op, left.id, right.id)
+    }
+    #[doc(hidden)]
+    fn integer_filter(&self, _field: FieldId, _op: CmpOp) -> Option<KnownFilter> { None }
+}
+impl<T> Operand<T> for Ex<T> {
+    fn into_ex(self, _: &mut PlanArena) -> Ex<T> { self }
+}
+
+// A column already declares its encoding and nullability. Reuse that declaration
+// for captured literals, including optional values and derived enums.
+impl<T: ColumnType> Operand<T> for Cap<'_, T> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<T> {
+        let value = self.0.to_scalar();
+        Ex::new(match value {
+            Scalar::Bool(b) if !T::NULLABLE => a.intern(ExprNode::ConstBool(b)),
+            _ => a.bind_param(value),
+        })
+    }
+    fn compare_to(self, a: &mut PlanArena, left: Ex<T>, op: CmpOp) -> ExprId {
+        a.compare_literal(op, left.id, self.0.to_scalar())
+    }
+    fn integer_filter(&self, field: FieldId, op: CmpOp) -> Option<KnownFilter> {
+        if T::NULLABLE || !matches!(T::COL, ColType::I64 | ColType::U64) { return None; }
+        match self.0.to_scalar() {
+            Scalar::I64(n) => Some(KnownFilter::Signed(field, op, n)),
+            Scalar::U64(n) => Some(KnownFilter::Unsigned(field, op, n)),
+            _ => None,
+        }
+    }
+}
+impl Operand<String> for Cap<'_, &str> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<String> {
+        Ex::new(a.bind_param(Scalar::Str((*self.0).to_owned())))
+    }
+}
+impl Operand<Vec<u8>> for Cap<'_, &[u8]> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<u8>> { Ex::new(a.bind_param(Scalar::Bytes(self.0.to_vec()))) }
+}
+impl<const N: usize> Operand<Vec<u8>> for Cap<'_, &[u8; N]> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Vec<u8>> { Ex::new(a.bind_param(Scalar::Bytes(self.0.to_vec()))) }
+}
+impl Operand<Option<String>> for Cap<'_, Option<&str>> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<Option<String>> {
+        Ex::new(a.bind_param(self.0.map_or(Scalar::Null, |s| Scalar::Str(s.to_owned()))))
+    }
+}
+
+impl PlanArena {
+    // Normalize integer thresholds before binding. The successor may not exist,
+    // in which case the original comparison (and any checked operand) must remain.
+    pub(crate) fn compare_literal(&mut self, op: CmpOp, left: ExprId, value: Scalar) -> ExprId {
+        if let Some(error) = self.capture_error() { return self.refuse(error); }
+        let (op, value) = if matches!(op, CmpOp::Gt | CmpOp::Le)
+            && matches!(self.node(left), ExprNode::Field(_))
+        {
+            let next = match &value {
+                Scalar::I64(n) => n.checked_add(1).map(Scalar::I64),
+                Scalar::U64(n) => n.checked_add(1).map(Scalar::U64),
+                _ => None,
+            };
+            match next {
+                Some(n) => (if op == CmpOp::Gt { CmpOp::Ge } else { CmpOp::Lt }, n),
+                None => (op, value),
+            }
+        } else { (op, value) };
+        let right = match value {
+            Scalar::Bool(b) if !self.ty(left).nullable => self.intern(ExprNode::ConstBool(b)),
+            _ => self.bind_param(value),
+        };
+        self.compare(op, left, right)
+    }
+
+    // Macro expansion, probed comparisons, direct integer plans and scoped expressions
+    // all arrive here. Nullability belongs to the operands, including computed fields.
+    pub(crate) fn compare(&mut self, op: CmpOp, left: ExprId, right: ExprId) -> ExprId {
+        if let Some(error) = self.capture_error() { return self.refuse(error); }
+        if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            return self.intern(ExprNode::Cmp(op, left, right));
+        }
+        let eq = if self.ty(left).nullable || self.ty(right).nullable {
+            let null = |id| matches!(self.node(id), ExprNode::Param(p) if *self.param(*p) == Scalar::Null);
+            if null(right) {
+                self.intern(ExprNode::IsNull(left))
+            } else if null(left) {
+                self.intern(ExprNode::IsNull(right))
+            } else {
+                self.intern(ExprNode::EqNullable(left, right))
+            }
+        } else {
+            match (self.node(left), self.node(right)) {
+                (_, ExprNode::ConstBool(true)) => left,
+                (ExprNode::ConstBool(true), _) => right,
+                (_, ExprNode::ConstBool(false)) => self.mk_negated(left),
+                (ExprNode::ConstBool(false), _) => self.mk_negated(right),
+                // Direct predicates have a field, a parameter and one comparison node.
+                _ => return self.intern(ExprNode::Cmp(op, left, right)),
+            }
+        };
+        if op == CmpOp::Ne { self.mk_negated(eq) } else { eq }
+    }
+}
+
+/// Types with a defined ordering. Unit enums get it from
+/// `#[derive(Queryable)]` (declaration order).
+pub trait OrdSem: ColumnType {}
+macro_rules! ordered {
+    ($($t:ty),+) => { $(impl OrdSem for $t {})+ };
+}
+ordered!(i64, u64, usize, i8, i16, i32, u8, u16, u32, f64, f32);
+
+/// Types supporting checked addition, subtraction, multiplication, and division in the IR.
+pub trait NumSem: ColumnType {}
+impl NumSem for i64 {}
+
+pub(crate) fn in_set(arena: &mut PlanArena, id: ExprId, values: Vec<Scalar>) -> ExprId {
+    if let Some(error) = arena.capture_error() { return arena.refuse(error); }
+    let &ExprNode::Field(field) = arena.node(id) else {
+        return arena.refuse(CaptureError::MembershipReceiver);
+    };
+    let param = arena.alloc_param_id(Scalar::List(values));
+    arena.intern(ExprNode::InSet(field, param))
+}
+
+pub(crate) fn capture_needles<N: AsRef<str>>(needles: impl IntoIterator<Item = N>) -> Vec<String> {
+    needles.into_iter().take(MAX_ARENA_NODES + 1).map(|needle| needle.as_ref().to_owned()).collect()
+}
+
+pub(crate) fn contains_at_least(
+    arena: &mut PlanArena,
+    text: ExprId,
+    needles: Vec<String>,
+    minimum: usize,
+) -> ExprId {
+    if needles.is_empty() { return arena.intern(ExprNode::ConstBool(minimum == 0)); }
+    if needles.len() > MAX_ARENA_NODES { return arena.refuse(CaptureError::ArenaNodes); }
+    let zero = arena.bind_param(Scalar::I64(0));
+    let one = arena.bind_param(Scalar::I64(1));
+    let mut terms = Vec::with_capacity(needles.len());
+    for needle in needles {
+        let parameter = arena.alloc_param_id(Scalar::Str(needle));
+        let condition = arena.intern(ExprNode::Contains(text, parameter));
+        let term = arena.intern(ExprNode::CaseWhen { arms: vec![(condition, one)], else_expr: zero });
+        if let Some(error) = arena.capture_error() { return arena.refuse(error); }
+        terms.push(term);
+    }
+    // Pair adjacent terms to keep the expression tree shallow and evaluate in input order.
+    while terms.len() > 1 {
+        let mut remaining = terms.into_iter();
+        terms = std::iter::from_fn(|| {
+            let left = remaining.next()?;
+            Some(match remaining.next() {
+                Some(right) => arena.intern(ExprNode::Arith(ArithOp::Add, left, right)),
+                None => left,
+            })
+        }).collect();
+    }
+    let threshold = arena.bind_param(Scalar::I64(i64::try_from(minimum).unwrap_or(i64::MAX)));
+    arena.compare(CmpOp::Ge, terms[0], threshold)
+}
+
+pub mod ops {
+    use super::*;
+
+    pub fn none<T: ColumnType>(a: &mut PlanArena) -> Ex<Option<T>> {
+        Ex::new(a.bind_param(Scalar::Null))
+    }
+    pub fn and(a: &mut PlanArena, l: impl Operand<bool>, r: impl Operand<bool>) -> Ex<bool> {
+        let (l, r) = (l.into_ex(a), r.into_ex(a));
+        Ex::new(a.mk_and(l.id, r.id))
+    }
+    pub fn or(a: &mut PlanArena, l: impl Operand<bool>, r: impl Operand<bool>) -> Ex<bool> {
+        let (l, r) = (l.into_ex(a), r.into_ex(a));
+        Ex::new(a.mk_or(l.id, r.id))
+    }
+    pub fn not(a: &mut PlanArena, x: impl Operand<bool>) -> Ex<bool> {
+        let x = x.into_ex(a);
+        Ex::new(a.mk_negated(x.id))
+    }
+    fn compare<T: ColumnType>(a: &mut PlanArena, op: CmpOp, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> {
+        let left = l.into_ex(a);
+        Ex::new(r.compare_to(a, left, op))
+    }
+    pub fn eq<T: ColumnType>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Eq, l, r) }
+    pub fn ne<T: ColumnType>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ne, l, r) }
+    pub fn lt<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Lt, l, r) }
+    pub fn le<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Le, l, r) }
+    pub fn gt<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Gt, l, r) }
+    pub fn ge<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ge, l, r) }
+
+    fn arith<T: NumSem>(a: &mut PlanArena, op: ArithOp, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
+        let (l, r) = (l.into_ex(a), r.into_ex(a));
+        Ex::new(a.intern(ExprNode::Arith(op, l.id, r.id)))
+    }
+    pub fn add<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Add, l, r) }
+    pub fn sub<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Sub, l, r) }
+    pub fn mul<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Mul, l, r) }
+    pub fn div<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Div, l, r) }
+
+    /// Pins an operand to an `Ex<V>` (the `else` value of an `if` / `match`).
+    pub fn value<V>(a: &mut PlanArena, x: impl Operand<V>) -> Ex<V> { x.into_ex(a) }
+
+    /// `if c { t } else { e }` and one `match` arm. Lowered to `ExprNode::CaseWhen`; when `e` is
+    /// already a CASE (an `else if`, or the remaining arms of a `match`) its arms are appended, so
+    /// a chain becomes one `CASE WHEN .. WHEN .. ELSE .. END` evaluated top to bottom.
+    pub fn case<V>(a: &mut PlanArena, c: impl Operand<bool>, t: impl Operand<V>, e: impl Operand<V>) -> Ex<V> {
+        let (c, t, e) = (c.into_ex(a), t.into_ex(a), e.into_ex(a));
+        let (mut arms, else_expr) = match a.node(e.id) {
+            ExprNode::CaseWhen { arms, else_expr } => (arms.clone(), *else_expr),
+            _ => (Vec::new(), e.id),
+        };
+        arms.insert(0, (c.id, t.id));
+        Ex::new(a.intern(ExprNode::CaseWhen { arms, else_expr }))
+    }
+}
+
+// Both the macro and the proxy adapters pass text operations through these handles.
+impl Ex<String> {
+    pub fn matches_pattern(self, a: &mut PlanArena, pattern: &str, separator: Option<char>) -> Ex<bool> {
+        let pid = a.alloc_param_id(Scalar::Str(pattern.to_owned()));
+        Ex::new(a.intern(ExprNode::Matches(self.id, pid, separator)))
+    }
+    pub fn starts_with(self, a: &mut PlanArena, prefix: &str) -> Ex<bool> {
+        let pid = a.alloc_param_id(Scalar::Str(prefix.to_owned()));
+        Ex::new(a.intern(ExprNode::StartsWith(self.id, pid)))
+    }
+    pub fn contains(self, a: &mut PlanArena, needle: &str) -> Ex<bool> {
+        let pid = a.alloc_param_id(Scalar::Str(needle.to_owned()));
+        Ex::new(a.intern(ExprNode::Contains(self.id, pid)))
+    }
+    /// Tests whether at least `minimum` entries in `needles` occur in this text.
+    pub fn contains_at_least<N: AsRef<str>>(
+        self,
+        a: &mut PlanArena,
+        needles: impl IntoIterator<Item = N>,
+        minimum: usize,
+    ) -> Ex<bool> {
+        let needles = capture_needles(needles);
+        Ex::new(contains_at_least(a, self.id, needles, minimum))
+    }
+    pub fn trim(self, a: &mut PlanArena) -> Ex<String> {
+        Ex::new(a.intern(ExprNode::Trim(self.id)))
+    }
+    /// Returns the UTF-8 byte length.
+    pub fn len(self, a: &mut PlanArena) -> Ex<usize> {
+        Ex::new(a.intern(ExprNode::ByteLen(self.id)))
+    }
+    pub fn is_empty(self, a: &mut PlanArena) -> Ex<bool> {
+        let len = self.len(a);
+        ops::eq(a, len, Cap(&0usize))
+    }
+    /// Exposes `chars().count()` as a count of Unicode scalar values.
+    pub fn chars(self, _: &mut PlanArena) -> ExChars {
+        ExChars(self.id)
+    }
+    pub fn as_str(self, _: &mut PlanArena) -> Ex<String> {
+        self
+    }
+    pub fn to_string(self, _: &mut PlanArena) -> Ex<String> {
+        self
+    }
+    pub fn to_owned(self, _: &mut PlanArena) -> Ex<String> {
+        self
+    }
+}
+
+#[doc(hidden)]
+pub struct ExChars(ExprId);
+
+impl ExChars {
+    pub fn count(self, a: &mut PlanArena) -> Ex<usize> {
+        Ex::new(a.intern(ExprNode::CharCount(self.0)))
+    }
+}
+impl<T> Ex<Option<T>> {
+    pub fn is_none(self, a: &mut PlanArena) -> Ex<bool> {
+        Ex::new(a.intern(ExprNode::IsNull(self.id)))
+    }
+    pub fn is_some(self, a: &mut PlanArena) -> Ex<bool> {
+        Ex::new(a.intern(ExprNode::IsNotNull(self.id)))
+    }
+    pub fn unwrap_or<'v, V>(self, a: &mut PlanArena, fallback: V) -> Ex<T>
+    where
+        V: 'v,
+        for<'c> Cap<'c, V>: Operand<T>,
+    {
+        let fb = Cap(&fallback).into_ex(a);
+        Ex::new(a.intern(ExprNode::Coalesce(self.id, fb.id)))
+    }
+}

@@ -41,6 +41,8 @@ pub enum SqliteRefusal {
     TextPattern,
     /// Headless SQLite cannot evaluate checked integer arithmetic without UDFs.
     IntegerArithmetic,
+    FloatMembership,
+    NullableKey,
     /// Multi-table joins and semi-joins require all input tables to belong to the same database.
     CrossDatabaseJoin,
 }
@@ -59,6 +61,8 @@ impl std::fmt::Display for SqliteRefusal {
             SqliteRefusal::UnsignedOverflow { value } => write!(f, "{value} does not fit SQLite's signed 64-bit integer"),
             SqliteRefusal::DecimalArithmetic => f.write_str("headless SQLite cannot evaluate decimal arithmetic or averages"),
             Self::TextPattern => f.write_str("wildcard text predicates are unsupported"),
+            Self::FloatMembership => f.write_str("headless SQLite cannot decode exact floating-point membership sets"),
+            Self::NullableKey => f.write_str("managed SQLite tables require a non-null key"),
             SqliteRefusal::IntegerArithmetic => f.write_str("headless SQLite cannot evaluate checked integer arithmetic"),
             SqliteRefusal::CrossDatabaseJoin => f.write_str("all tables in a SQLite join must belong to the same SqliteDatabase"),
         }
@@ -97,19 +101,26 @@ impl PlanCompiler for SqliteCompiler {
     }
 }
 
+impl From<RelationalShapeRefusal> for SqliteRefusal {
+    fn from(reason: RelationalShapeRefusal) -> Self {
+        match reason {
+            RelationalShapeRefusal::UncheckedStandaloneSum => SqliteRefusal::CheckedSum,
+            RelationalShapeRefusal::SummaryShape => SqliteRefusal::SummaryShape,
+            RelationalShapeRefusal::TextPattern => SqliteRefusal::TextPattern,
+            RelationalShapeRefusal::FloatMembership => SqliteRefusal::FloatMembership,
+            RelationalShapeRefusal::UncheckedIntegerArithmetic => SqliteRefusal::IntegerArithmetic,
+            RelationalShapeRefusal::UncheckedDecimalArithmetic => SqliteRefusal::DecimalArithmetic,
+        }
+    }
+}
+
 impl SqliteCompiler {
     pub(crate) fn compile_for_dialect(
         tpl: &PhysicalTemplate,
         dialect: RelationalDialect,
         count_output: bool,
     ) -> Result<SqliteArtifact, SqliteRefusal> {
-        let compiled = compile_relational(tpl, dialect, count_output).map_err(|err| match err {
-            RelationalShapeRefusal::UncheckedStandaloneSum => SqliteRefusal::CheckedSum,
-            RelationalShapeRefusal::SummaryShape => SqliteRefusal::SummaryShape,
-            RelationalShapeRefusal::TextPattern => SqliteRefusal::TextPattern,
-            RelationalShapeRefusal::UncheckedIntegerArithmetic => SqliteRefusal::IntegerArithmetic,
-            RelationalShapeRefusal::UncheckedDecimalArithmetic => SqliteRefusal::DecimalArithmetic,
-        })?;
+        let compiled = compile_relational(tpl, dialect, count_output)?;
         Ok(SqliteArtifact {
             sql: compiled.render_sql(PlaceholderStyle::QuestionNumbered),
             chunks: compiled.chunks,
@@ -472,6 +483,9 @@ fn register_checked_functions(conn: &Connection) -> Result<(), StorageError> {
     use rusqlite::types::ValueRef;
 
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("_linqr_f64", 1, flags, |ctx| {
+        Ok(ctx.get::<Option<i64>>(0)?.map(|bits| f64::from_bits(bits as u64)))
+    }).map_err(engine)?;
     let binop = |conn: &Connection,
                  name: &str,
                  op: fn(i64, i64) -> Result<i64, &'static str>|
@@ -682,6 +696,10 @@ pub(crate) fn create_and_seed_table<T: Queryable>(
     seed: &[T],
 ) -> Result<(), StorageError> {
     let schema = T::schema();
+    // SQLite assigns a rowid to NULL in an INTEGER PRIMARY KEY, changing the input.
+    if schema.key.is_some_and(|key| schema.col(key).nullable) {
+        return Err(StorageError::unsupported(SqliteRefusal::NullableKey));
+    }
     let n = schema.columns.len();
     // Embedded NULs and u64 > i64::MAX are rejected at the ingest boundary, so SQLite never silently truncates a C-string.
     let rows = seed
@@ -690,6 +708,7 @@ pub(crate) fn create_and_seed_table<T: Queryable>(
         .map(|(idx, row)| encode_row(row, idx))
         .collect::<Result<Vec<_>, _>>()?;
 
+    let names: Vec<_> = schema.columns.iter().map(|c| quote_ident(&column_name(c))).collect();
     let cols: Vec<String> = schema
         .columns
         .iter()
@@ -709,7 +728,7 @@ pub(crate) fn create_and_seed_table<T: Queryable>(
             } else {
                 "NOT NULL"
             };
-            format!("{} {ty} {constraint}", column_name(c))
+            format!("{} {ty} {constraint}", names[i])
         })
         .collect();
 
@@ -717,7 +736,6 @@ pub(crate) fn create_and_seed_table<T: Queryable>(
     conn.execute_batch(&format!("CREATE TABLE {quoted} ({});", cols.join(", ")))
         .map_err(engine)?;
 
-    let names: Vec<String> = schema.columns.iter().map(column_name).collect();
     let holes: Vec<String> = (1..=n).map(|i| format!("?{i}")).collect();
     let mut stmt = conn
         .prepare(&format!(
@@ -844,11 +862,7 @@ impl<T: Queryable> AsyncSqliteDb<T> {
 
     /// Seal a reusable filter plan ahead of all caller-supplied query stages.
     pub fn scoped_plan(&self, plan: &Plan<T>) -> Result<ScopedSqliteDb<T>, StorageError> {
-        plan.validate()?;
-        if !plan.is_filter_only() {
-            return Err(StorageError::unsupported(SqliteRefusal::ScopePlanShape));
-        }
-        compile_sqlite_where(plan)?;
+        crate::emission::compile_scope(plan)?;
         Ok(ScopedSqliteDb {
             store: self.store.clone(),
             mandatory_scope: plan.clone(),
@@ -858,13 +872,7 @@ impl<T: Queryable> AsyncSqliteDb<T> {
 
     /// Seal a typed [`linqr::Filter`] ahead of all caller-supplied query stages.
     pub fn scoped_filter(&self, filter: &linqr::Filter<T>) -> Result<ScopedSqliteDb<T>, StorageError> {
-        let plan = filter.clone().into_plan();
-        compile_sqlite_where(&plan)?;
-        Ok(ScopedSqliteDb {
-            store: self.store.clone(),
-            mandatory_scope: plan,
-            exact_output_total: self.exact_output_total,
-        })
+        self.scoped_plan(&filter.clone().into_plan())
     }
 }
 
@@ -889,21 +897,21 @@ impl<T: Queryable> ScopedSqliteDb<T> {
     /// Insert a row only if it satisfies this handle's mandatory scope.
     pub fn insert_checked(&self, row: &T) -> Result<(), StorageError> {
         let fields = encode_row(row, 0)?;
-        let predicate = compile_sqlite_where(&self.mandatory_scope)?;
+        let predicate = crate::emission::compile_scope(&self.mandatory_scope)?;
         // Use the reference evaluator's checked arithmetic before SQLite applies its read predicate.
         if eval_unfused_items(None, &self.mandatory_scope, vec![row])?.is_empty() {
             return Err(StorageError::value(SqliteRefusal::ScopeViolation));
         }
 
         let schema = T::schema();
-        let columns = schema.columns.iter().map(column_name).collect::<Vec<_>>().join(", ");
+        let columns = schema.columns.iter().map(|c| quote_ident(&column_name(c))).collect::<Vec<_>>().join(", ");
         let (condition, mut bindings) = predicate.into_sql_and_values();
         let slots = (1..=fields.len())
             .map(|index| format!("?{}", bindings.len() + index))
             .collect::<Vec<_>>()
             .join(", ");
         bindings.extend(fields);
-        let table = table_name(schema);
+        let table = quote_ident(&table_name(schema));
         let sql = format!(
             "WITH _candidate ({columns}) AS (VALUES ({slots})) \
              INSERT INTO {table} ({columns}) SELECT {columns} FROM _candidate WHERE {condition}"

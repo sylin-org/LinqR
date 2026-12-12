@@ -30,7 +30,7 @@ depends directly on core for plan evaluation and watcher dispatch.
 | `rules/linqr-rules` | rules | single-pass `#[rules]` (in `linqr-rules-macros`), shared-arena `Policy<T>` (`merge`), `PolicyExt`, `Validate<T>`, `triage`, `audit_slice` / `audit_async`, `explain` / `explain_with`, `compliant_filter` / `violating_filter` |
 | `guard/linqr-guard` | guard | `#[guard(..)]` (in `linqr-guard-macros`), `Guard<Ctx, T>` (including `Guard::for_entity` and multi-relation `Guard::join`), `GuardDemand`, `Guarded<S, Ctx, T>` (including in-flow `AggregateSource`), `GuardContributor<Ctx>`, plan access checks, value veiling `ScalarPresenter` |
 | `storage/linqr-storage` | storage | `lower_to_physical`, `lower_relation_to_physical`, `lower_join_to_physical`, `StorageRelation<Meta>`, `PhysicalTemplate` (`GroupSegment`, `PhysicalSemiJoin`, `PhysicalJoinSpec`), `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` / `eval_fused_multi_projected` / `eval_fused_multi_aggregate` |
-| `storage/linqr-conformance` | storage | 36 capability cases, comparison by order state, 13 mutant adapters, `certify`, schema-driven row generation |
+| `storage/linqr-conformance` | storage | 36 capability cases, comparison by order state, 14 mutant adapters, `certify`, schema-driven row generation |
 | `storage/linqr-relational` | storage (relational ring) | `table_name`, `column_name`, `#[relational(..)]`, dialect-aware `SqlChunk` compilation (`SqliteHeadless`, `SqliteChecked`, `Postgres`) including `INNER JOIN`, `EXISTS` / `NOT EXISTS`, `SELECT DISTINCT`, `GROUP BY`, `Decimal`, and `BindRecipe` parameter binding |
 | `storage/linqr-document` | storage (document ring) | engine-agnostic `DocumentCompiler`, `CountedDocumentCompiler`, value-free `DocPipeline` / `DocVal` with parameter and relation slots, `$lookup` joins & semi-joins, `$group`, distinct `$group`, checked `Decimal` / `i64` / `u64` / `f64` folds, and shared `ArtifactCache<DocPipeline>` |
 | `adapters/linqr-sqlite` | adapter | `SqliteCompiler` (checked `i64` and `Decimal` UDFs, `GROUP BY`, joins, semi-joins, `distinct`), headless SQL / `WHERE` compilation, `SqliteDatabase`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
@@ -61,7 +61,8 @@ Modules of `linqr`:
 | --- | --- |
 | `entity` | `Queryable`, `ConcolicEntity`, `QueryableEnum`, `Field`, `ColumnType`, `FromRow`, `DecodeError`, `Schema`, `ColumnDef`, `ProxyOf` |
 | `capture` | the unadorned-closure frontend: `Val<T>`, the probe driver, the decision diagram and its reducer |
-| `explicit` | runtime support for `q!`: `Ex<T>`, `Q<_>`, `Pred`, operator functions |
+| `explicit` | `Q<_>`, `Pred`, typed accessors, capture for `q!` and dispatch for `#[queries]` |
+| `expression` | shared `Ex<T>` handles, typed operands, operator functions and comparison construction on `PlanArena` |
 | `ir` | `Scalar`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, the reference evaluator, `EvalError` |
 | `query` | `Query`, `LinqSource`, the `IntoFilter` / `IntoOrder` / `IntoSelect` frontend traits, slice execution, `Executor`, `Collect`, `Terminals` |
 | `group` | `AggregateSource`, `Aggregates`, `PortableGroupShape`, `SummaryShape`, `GroupShape`, `Groups`, in-memory and plan-lowered `group_by` |
@@ -156,6 +157,20 @@ fn query<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(self, f: F) -> Self
 `bool` selects the probing frontend, `Q<Ex<bool>>` selects `q!`. `IntoOrder` and `IntoSelect`
 follow the same pattern for sort keys and projections. The bound must be an `Fn` bound so that
 rustc can infer the type of an untyped `|p|`.
+
+### One definition per operation
+
+The frontends discover operands and control flow. [Typed expressions](../core/linqr/src/expression.rs)
+define how comparisons, arithmetic, text and membership enter the plan. `PlanArena` owns
+Boolean composition and negation. A captured value uses its column's `to_scalar` encoding.
+A proxy overload or a generated accessor only supplies a typed operand.
+
+For `r.have == r.want`, the arena inspects both operands. Two absent values compare equal.
+A null literal becomes an absence test. Inequality negates that same meaning. A direct
+integer comparison may stay compact through execution. If the plan needs an expression
+tree, it binds the current literal through the same threshold normalization as a closure.
+The [capture tests](../core/linqr/tests/capture.rs) compare results with Rust independently
+of plan equality. See [ADR 0033](adr/0033-thin-adapters.md).
 
 ### Unadorned closures: probing
 
@@ -555,6 +570,18 @@ a full-frame window and the document compiler reuses the exact-total window. Sca
 terminals consume checked projections on the server. No row fetch is required to verify
 a count. See [ADR 0031](adr/0031-observable-query-semantics.md).
 
+For a checked final projection over an ordered or windowed input, `linqr-relational`
+renders the input block first. The outer query evaluates the projection on the selected
+rows. A counted cursor carries the pre-window total through that boundary. Count checks
+every selected row. Existence checks the first selected row. Earlier checked stages still
+consume their own inputs. An infallible projection needs no extra boundary.
+
+PostgreSQL widens narrower operands before logical `i64` arithmetic. The SQLx reader
+owns its worker while waiting for startup facts, so dropping a pending page or watch
+cancels queued work. Managed SQLite passes finite floats through `json_each` as signed
+integer bit patterns and decodes them before membership comparison. Headless SQLite
+refuses float membership because it lacks that decoder.
+
 Fixed-point division requires a quotient representable by LinqR Decimal. Core, managed
 SQLite and JsonDoc report zero divisors, inexact division and overflow separately.
 PostgreSQL and MongoDB refuse that expression. Headless SQLite also refuses checked
@@ -624,15 +651,15 @@ The target implements rows, count and existence, and overrides `execute_aggregat
 `execute_projected`, and `execute_multi_projected` to certify `CheckedSum`, `CountAndCheckedSum`,
 `WholeQueryExtremesAndAvg`, `GroupByAggregate`, `DistinctStage`, `DecimalColumnAndArith`,
 `ExactDecimalDivision`, `SemiJoinWithWithout`, and `InnerJoinProjectAndGroup`. The kit checks results, expected errors, and
-13 sabotage mutants across all 36 capabilities.
+14 sabotage mutants across all 36 capabilities.
 
 - Outcomes are `Verified`, `Unsupported` or `Failed`. A driver may refuse an optional capability;
   it may not refuse a mandatory one.
 - A `TotalOrder` result is compared as a sequence, anything else as a multiset.
 - Each mutant changes the template passed to the real driver. Mutations include dropping
-  filters, reversing sorts, ignoring offsets, reordering enums and skipping checked division
-  under group cardinality. `certify` requires the real driver to pass and every mutant to
-  fail on the capabilities it sabotages.
+  filters, reversing sorts, ignoring offsets, evaluating projections on discarded rows,
+  reordering enums and skipping checked division under group cardinality. `certify` requires
+  the real driver to pass and every mutant to fail on the capabilities it sabotages.
 
 The [algebra suite](../integration/tests/algebra.rs) generates pipelines and compares
 execution paths. The [independent Rust property](../integration/tests/algebra/observable.rs)

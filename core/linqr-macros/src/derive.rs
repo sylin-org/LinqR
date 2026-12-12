@@ -699,22 +699,7 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
             }
         }
 
-        // Usable inside `q!`: `p.tier == Tier::Vip`, `matches!(p.tier, ..)`, `match p.tier { .. }`.
-        impl<'a> #root::explicit::Operand<#name> for #root::explicit::Cap<'a, #name> {
-            fn into_ex(self, a: &mut #root::ir::PlanArena) -> #root::explicit::Ex<#name> {
-                #root::explicit::Ex::new(a.bind_param(#root::entity::ColumnType::to_scalar(self.0)))
-            }
-        }
-        impl #root::explicit::EqSem for #name {
-            fn eq(
-                a: &mut #root::ir::PlanArena,
-                l: #root::explicit::Ex<Self>,
-                r: #root::explicit::Ex<Self>,
-            ) -> #root::ir::ExprId {
-                a.intern(#root::ir::ExprNode::Cmp(#root::ir::CmpOp::Eq, l.id, r.id))
-            }
-        }
         // `p.priority >= Priority::High` inside `q!`: declaration order, as the enum's `Ord`.
-        impl #root::explicit::OrdSem for #name {}
+        impl #root::expression::OrdSem for #name {}
     })
 }

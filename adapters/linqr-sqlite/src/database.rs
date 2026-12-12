@@ -3,7 +3,7 @@
 
 use crate::watch::{open_statement, run_statement, SqlitePager, SqliteWatch, Statement};
 use crate::{
-    compile_cached_sqlite, compile_sqlite_where, create_and_seed_table, decode_row, engine,
+    compile_cached_sqlite, create_and_seed_table, decode_row, engine,
     open_connection, read_scalars, run_sqlite_async, table_name, validate_and_bind_params,
     PlaceholderStyle, SqliteArtifact, SqliteRefusal,
 };
@@ -202,11 +202,7 @@ impl<T: Queryable> SqliteTable<T> {
     }
 
     pub fn scoped_plan(&self, plan: &Plan<T>) -> Result<ScopedSqliteTable<T>, StorageError> {
-        plan.validate()?;
-        if !plan.is_filter_only() {
-            return Err(StorageError::unsupported(SqliteRefusal::ScopePlanShape));
-        }
-        compile_sqlite_where(plan)?;
+        crate::emission::compile_scope(plan)?;
         Ok(ScopedSqliteTable {
             db: self.db.clone(),
             name: self.name.clone(),
@@ -219,14 +215,7 @@ impl<T: Queryable> SqliteTable<T> {
         &self,
         filter: &linqr::Filter<T>,
     ) -> Result<ScopedSqliteTable<T>, StorageError> {
-        let plan = filter.clone().into_plan();
-        compile_sqlite_where(&plan)?;
-        Ok(ScopedSqliteTable {
-            db: self.db.clone(),
-            name: self.name.clone(),
-            mandatory_scope: plan,
-            exact_output_total: self.exact_output_total,
-        })
+        self.scoped_plan(&filter.clone().into_plan())
     }
 }
 

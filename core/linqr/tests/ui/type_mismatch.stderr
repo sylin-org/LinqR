@@ -6,14 +6,15 @@ error[E0277]: `Cap<'_, &str>` cannot be used as a query value of type `i64`
   |
   = help: the trait `Operand<i64>` is not implemented for `Cap<'_, &str>`
   = note: inside `q!`, a captured Rust value must have the same type as the column it meets
-help: the trait `Operand<i64>` is implemented for `Cap<'_, i64>`
- --> src/explicit.rs
+  = help: the following other types implement trait `Operand<T>`:
+            `Cap<'_, &[u8; N]>` implements `Operand<Vec<u8>>`
+            `Cap<'_, &[u8]>` implements `Operand<Vec<u8>>`
+            `Cap<'_, &str>` implements `Operand<String>`
+            `Cap<'_, Option<&str>>` implements `Operand<Option<String>>`
+            `Cap<'_, T>` implements `Operand<T>`
+note: required by a bound in `linqr::expression::ops::ge`
+ --> src/expression.rs
   |
-  | impl Operand<i64> for Cap<'_, i64> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-note: required by a bound in `linqr::explicit::ops::ge`
- --> src/explicit.rs
-  |
-  |     pub fn ge<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { ord(a, CmpOp::Ge, l, r) }
+  |     pub fn ge<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ge, l, r) }
   |                                                                         ^^^^^^^^^^ required by this bound in `ge`
   = note: this error originates in the macro `q` (in Nightly builds, run with -Z macro-backtrace for more info)

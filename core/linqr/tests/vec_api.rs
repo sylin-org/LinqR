@@ -52,10 +52,13 @@ fn tickets() -> Vec<Ticket> {
 #[test]
 fn explicit_helpers_keep_their_expression_ids_when_composed() {
     fn open(p: &ProxyOf<Ticket>) -> Pred { q!(Ticket => |t| t.open)(p) }
+    fn different(p: &ProxyOf<Ticket>, limit: i64) -> Pred { q!(Ticket => |t| t.points != limit)(p) }
     fn below(p: &ProxyOf<Ticket>, limit: i64) -> Pred { q!(Ticket => |t| limit > t.points)(p) }
     let rows = tickets();
-    for limit in [0, 4, 6, 8, i64::MAX] {
+    for limit in [0, 4, 5, 6, 8, i64::MAX] {
         let expected: Vec<_> = rows.iter().filter(|t| t.open && t.points < limit).map(|t| t.id).collect();
+        let exclude = Ticket::plan().query(q!(|t| different(t, limit) && open(t)));
+        assert_eq!(rows.apply(&exclude).count().unwrap(), rows.iter().filter(|t| t.open && t.points != limit).count());
         let saved = Ticket::plan().query(q!(|t| below(t, limit) && open(t)));
         let ids: Vec<u64> = rows.apply(&saved).select(q!(|t| t.id)).collect_into().unwrap();
         assert_eq!(ids, expected);

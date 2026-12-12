@@ -1321,6 +1321,16 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         });
     }
 
+    // Final output is evaluated after ordering and limiting. An engine that projects
+    // while building its sort sees the discarded overflow on the first input row.
+    let mut candidates = work[..2].to_vec();
+    candidates[0].points = i64::MAX;
+    candidates[1].points = -1;
+    let selected = WorkItem::plan().order_by(|w| (w.points, w.id)).take(1)
+        .select(|w| w.points + 1);
+    check_projected(driver, &mut outcomes, &candidates, "checked_output_after_take",
+        CapabilityTag::WindowTakeOffset, &selected, OrderState::TotalOrder);
+
     // A terminal may suppress the row, never an error produced by the group or key.
     let mut pair = work[..2].to_vec();
     pair[0].points = 2;
@@ -2903,6 +2913,19 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         false,
     )?;
     caught("Mutant::EarlierCountWindowDroppingDriver", drop_earlier_count_windows, &[BoundedCount], false)?;
+    // Evaluate the projection as a sort key on every candidate, before the window.
+    caught("Mutant::PrematureProjection", |t| {
+        let TerminalDemand::Rows(ProjectionShape::Exprs(ids)) = &t.demand else { return; };
+        let Some(block) = t.blocks.last_mut() else { return; };
+        if block.window == PhysicalWindow::Unbounded { return; }
+        if let PhysicalOrdering::By(keys) = &mut block.ordering {
+            for &expr in ids {
+                if expression_is_fallible(&t.nodes, expr) {
+                    keys.push(SortSpec { expr, dir: SortDir::Asc });
+                }
+            }
+        }
+    }, &[WindowTakeOffset], false)?;
     // Simulate an optimizer that prunes a checked division when no row escapes.
     caught("Mutant::UncheckedGroupCardinality", |t| {
         if matches!(t.demand, TerminalDemand::Count | TerminalDemand::Exists)

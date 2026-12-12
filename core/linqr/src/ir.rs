@@ -23,6 +23,7 @@ pub enum CaptureError {
     TotalDecisions,
     ReplayDrift,
     DecisionDiagram,
+    MembershipReceiver,
 }
 
 impl fmt::Display for CaptureError {
@@ -33,6 +34,7 @@ impl fmt::Display for CaptureError {
             Self::DecisionsPerProbe => write!(f, "closure capture exceeded {MAX_DECISIONS_PER_PROBE} decisions in one probe"),
             Self::TotalDecisions => write!(f, "closure capture exceeded {MAX_TOTAL_DECISIONS} decisions in total"),
             Self::ReplayDrift => f.write_str("the closure's decisions changed during capture replay"),
+            Self::MembershipReceiver => write!(f, "is_in requires a column receiver"),
             Self::DecisionDiagram => f.write_str("closure capture exceeded the decision diagram reduction budget"),
         }
     }
@@ -302,8 +304,7 @@ impl KnownFilter {
             Self::Unsigned(field, op, n) => (field, op, Scalar::U64(n)),
         };
         let left = arena.intern(ExprNode::Field(field));
-        let right = arena.bind_param(value);
-        arena.intern(ExprNode::Cmp(op, left, right))
+        arena.compare_literal(op, left, value)
     }
 }
 
@@ -1165,12 +1166,8 @@ impl PlanArena {
                             let Scalar::List(values) = other.param(pid) else { unreachable!() };
                             let mut any = self.intern(ExprNode::ConstBool(false));
                             for value in values {
-                                let equal = if *value == Scalar::Null {
-                                    self.intern(ExprNode::IsNull(expr))
-                                } else {
-                                    let rhs = self.bind_param(value.clone());
-                                    self.intern(ExprNode::Cmp(CmpOp::Eq, expr, rhs))
-                                };
+                                let rhs = self.bind_param(value.clone());
+                                let equal = self.compare(CmpOp::Eq, expr, rhs);
                                 any = self.mk_or(any, equal);
                             }
                             return any;

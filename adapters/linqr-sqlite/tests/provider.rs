@@ -462,3 +462,39 @@ async fn sqlite_database_multi_table_joins_semi_joins_and_self_joins() -> Result
 
     Ok(())
 }
+
+#[tokio::test]
+async fn managed_fixtures_keep_reserved_names_and_exact_float_membership() -> Result<(), StorageError> {
+    #[derive(Queryable)]
+    struct Sample { id: i64, group: i64, value: Option<f64> }
+
+    let numbers = [None, Some(1e-250), Some(-1e-250), Some(f64::MAX), Some(-0.0),
+        Some(f64::from_bits(1)), Some(f64::from_bits(1e-250_f64.to_bits() + 1))];
+    let rows: Vec<_> = numbers.into_iter().enumerate()
+        .map(|(i, value)| Sample { id: i as i64, group: i as i64, value }).collect();
+    let db = SqliteDatabase::open_in_memory()?;
+    let table = db.create_table(&rows)?;
+    for x in numbers.into_iter().chain([Some(0.0)]) {
+        let expected: Vec<_> = rows.iter().filter(|s| s.value == x).map(|s| s.group).collect();
+        let filter = Sample::plan().query(|s| s.value.is_in([x]));
+        assert_eq!(table.scoped_plan(&filter)?.select(|s| s.group).all().await?, expected);
+        assert_eq!(compile_sqlite_where(&filter).unwrap_err().reason::<SqliteRefusal>(),
+                   Some(&SqliteRefusal::FloatMembership));
+        let member = filter.select(|s| s.group);
+        assert_eq!(table.apply(&member).all().await?, expected);
+        assert_eq!(table.query(|s| s.value == x).select(|s| s.group).all().await?, expected);
+        assert_eq!(compile_sqlite(&member).unwrap_err().reason::<SqliteRefusal>(),
+                   Some(&SqliteRefusal::FloatMembership));
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_fixtures_refuse_nullable_keys_before_sqlite_can_assign_a_rowid() {
+    #[derive(Queryable)]
+    struct Draft { id: Option<i64> }
+    let Err(error) = SqliteStore::open_in_memory(&[Draft { id: None }]) else {
+        panic!("accepted a nullable key");
+    };
+    assert_eq!(error.reason::<SqliteRefusal>(), Some(&SqliteRefusal::NullableKey));
+}

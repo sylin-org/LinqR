@@ -24,9 +24,14 @@ quotient. Do not round a value to make it fit.
 | Responsibility | Required evidence |
 | --- | --- |
 | Native representation | Round-trip fields, parameters, nulls and computed projections. Test the wire type returned by the expression itself. A length can be narrower than a count. Include a caller-created table. |
+| Optional equality | Compare two optional fields with `==` and `!=`. Cover both absent, one absent on each side, equal present values and unequal present values. Check plain and `q!` plans against ordinary Rust. |
+| Binding and schema | Round-trip a column named `group`. Preserve null fixture keys or refuse them. For a finite float such as `1e-250`, singleton membership and equality must select the same rows. |
+| Integer width | Where physical columns can be narrower, multiply two 32-bit fields of 50,000 in an `i64` projection and sum. Expect 2,500,000,000. Repeat with a bound operand and verify true `i64` overflow separately. |
 | Numeric behavior | Exercise both a direct selector and an equivalent computed one. For ordered `[2^54, 1, -2^54]`, `avg(x)` and `avg(x + 0)` both give one third. Accumulate integers before converting to floating point. Test finite real means whose intermediate sum overflows. |
 | Text | Compare `trim`, byte length and scalar count with Rust on tabs, nonbreaking spaces and multibyte strings. Use `TRIM_WHITESPACE` if the native operator accepts an alphabet. |
 | Composition | Move a filter across a checked fold in separate queries. Check a failing distinct key followed by a window. Verify rows, count, existence and bounded cardinality against each query's own expected result. |
+| Checked output | Order `[i64::MAX, -1]` ascending with a unique tie-breaker, take one, then project `n + 1`. Expect `[0]` from fetch, watch and paging, count one and existence true. Select both rows and require overflow on full fetch and count. Existence still succeeds. Repeat with the failing row in a skipped prefix. |
+| Cancellation | Hold the only connection, start a watch or page, then drop the pending future. Release the connection and verify zero delayed executions. Repeat with and without exact totals. Own any background worker before the first await. |
 | Native optimization | Run those queries on the deployed engine with actual binding and decoding. Confirm a scalar terminal returns a scalar and earlier failures stay observable when the optimizer can discard output columns. |
 | Integration | Resolve a separate consumer that already declares the driver. Exercise the caller's connection or transaction where supported. Keep tested versions in lockfiles and only constrain the manifest where required. |
 

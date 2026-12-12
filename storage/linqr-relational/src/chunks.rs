@@ -351,6 +351,7 @@ pub enum RelationalShapeRefusal {
     TextPattern,
     UncheckedIntegerArithmetic,
     UncheckedDecimalArithmetic,
+    FloatMembership,
 }
 
 struct ExprCtx<'a> {
@@ -659,6 +660,35 @@ pub fn compile_relational(
 
     let outputs = tpl.output_types();
     let last_block = &tpl.blocks[total_blocks - 1];
+    // Select the rows before computing fallible outputs. A sort or LIMIT can evaluate
+    // SELECT expressions on discarded candidates. Keep the exact count on the input
+    // side of the window, where the pager's window adjustment expects it.
+    let checked_output = match &tpl.demand {
+        TerminalDemand::Rows(ProjectionShape::Exprs(ids))
+        | TerminalDemand::First(ProjectionShape::Exprs(ids)) =>
+            ids.iter().any(|&id| ctx.is_fallible(id))
+                && (last_block.window != PhysicalWindow::Unbounded
+                    || matches!(last_block.ordering, PhysicalOrdering::By(_))
+                    || last_block.checked_filter(ctx.nodes)),
+        _ => !tpl.projection_checks.is_empty(),
+    };
+    let mut total_column = None;
+    if checked_output {
+        let mut input = ChunkList::from_raw(&current_cols_sql);
+        if count_output {
+            let name = window_column(&ctx, &mut alias_seq);
+            input.push_raw(&format!(", COUNT(*) OVER () AS {name}"));
+            total_column = Some(name);
+        }
+        let selected = render_block_subquery(
+            &ctx, dialect, last_block, current_from, &current_alias, input,
+            BlockPlacement::BeforeStage, &mut checked_prefix, &mut alias_seq, &mut binds,
+        )?;
+        current_alias = "_selected".to_owned();
+        current_from = ChunkList::from_raw("(");
+        current_from.append(selected);
+        current_from.push_raw(") AS _selected");
+    }
     let chunks = match &tpl.demand {
         TerminalDemand::Rows(proj) | TerminalDemand::First(proj) => {
             let mut select_cols = match proj {
@@ -697,25 +727,28 @@ pub fn compile_relational(
                     ChunkList::join(cols, ", ")
                 }
             };
-            if count_output {
+            if let Some(name) = total_column {
+                select_cols.push_raw(&format!(", {current_alias}.{name}"));
+            } else if count_output {
                 select_cols.push_raw(", COUNT(*) OVER ()");
             }
-            render_block_subquery(
-                &ctx,
-                dialect,
-                last_block,
-                current_from,
-                &current_alias,
-                select_cols,
-                if last_block.window == PhysicalWindow::Unbounded {
-                    BlockPlacement::Consumed
-                } else {
-                    BlockPlacement::MayStopEarly
-                },
-                &mut checked_prefix,
-                &mut alias_seq,
-                &mut binds,
-            )?
+            if checked_output {
+                let mut sql = ChunkList::from_raw("SELECT ");
+                sql.append(select_cols);
+                sql.push_raw(" FROM ");
+                sql.append(current_from);
+                sql
+            } else {
+                render_block_subquery(
+                    &ctx, dialect, last_block, current_from, &current_alias, select_cols,
+                    if last_block.window == PhysicalWindow::Unbounded {
+                        BlockPlacement::Consumed
+                    } else {
+                        BlockPlacement::MayStopEarly
+                    },
+                    &mut checked_prefix, &mut alias_seq, &mut binds,
+                )?
+            }
         }
         TerminalDemand::Aggregate(ops) => {
             let (mut agg_from, mut agg_alias, mut inline_where) =
@@ -792,10 +825,28 @@ pub fn compile_relational(
         }
         TerminalDemand::Count | TerminalDemand::Exists => {
             let exists = matches!(tpl.demand, TerminalDemand::Exists);
-            let has_projection_checks = !tpl.projection_checks.is_empty();
             let checked_order = last_block.checked_order(ctx.nodes);
-            if !exists
-                && !has_projection_checks
+            if checked_output {
+                let marker = render_evaluation_marker(
+                    &ctx, dialect, tpl.projection_checks.iter().copied(), &current_alias, &mut binds,
+                )?;
+                if exists {
+                    // Existence consumes only the first selected row. OFFSET prevents
+                    // SQLite from moving the output check into the limited scan.
+                    let mut s = ChunkList::from_raw("SELECT EXISTS(SELECT 1 FROM (SELECT * FROM ");
+                    s.append(current_from);
+                    s.push_raw(" LIMIT 1 OFFSET 0) AS _selected WHERE (");
+                    s.append(marker);
+                    s.push_raw(") >= 0)");
+                    s
+                } else {
+                    let mut s = ChunkList::from_raw("SELECT COUNT(");
+                    s.append(marker);
+                    s.push_raw(") FROM ");
+                    s.append(current_from);
+                    s
+                }
+            } else if !exists
                 && !checked_order
                 && last_block.window == PhysicalWindow::Unbounded
                 && total_blocks == 1
@@ -824,11 +875,7 @@ pub fn compile_relational(
                     last_block,
                     current_from,
                     &current_alias,
-                    ChunkList::from_raw(if has_projection_checks {
-                        &current_cols_sql
-                    } else {
-                        "1"
-                    }),
+                    ChunkList::from_raw("1"),
                     if exists || checked_order || last_block.window != PhysicalWindow::Unbounded {
                         BlockPlacement::MayStopEarly
                     } else {
@@ -838,33 +885,7 @@ pub fn compile_relational(
                     &mut alias_seq,
                     &mut binds,
                 )?;
-                if has_projection_checks {
-                    let marker = render_evaluation_marker(
-                        &ctx,
-                        dialect,
-                        tpl.projection_checks.iter().copied(),
-                        "_selected",
-                        &mut binds,
-                    )?;
-                    if exists {
-                        // Select one row before evaluating its projected values. The offset
-                        // also prevents SQLite from moving this check into the limited scan.
-                        let mut s =
-                            ChunkList::from_raw("SELECT EXISTS(SELECT 1 FROM (SELECT * FROM (");
-                        s.append(sub);
-                        s.push_raw(") AS _input LIMIT 1 OFFSET 0) AS _selected WHERE (");
-                        s.append(marker);
-                        s.push_raw(") >= 0)");
-                        s
-                    } else {
-                        let mut s = ChunkList::from_raw("SELECT COUNT(");
-                        s.append(marker);
-                        s.push_raw(") FROM (");
-                        s.append(sub);
-                        s.push_raw(") AS _selected");
-                        s
-                    }
-                } else if exists {
+                if exists {
                     let mut s = ChunkList::from_raw("SELECT EXISTS(");
                     if checked_input {
                         // SQLite drops ORDER BY in the direct argument of EXISTS.
@@ -1834,8 +1855,14 @@ fn render_expr(
                     ArithOp::Mul => "*",
                     ArithOp::Div => "/",
                 };
-                let mut c = ChunkList::from_raw("(");
+                // PostgreSQL chooses the operator from physical operand types. One
+                // bigint operand widens the pair before arithmetic, even for two int2s.
+                let widen = is_pg && kind == ValueKind::I64
+                    && !matches!(ctx.node(*l), ExprNode::Param(_))
+                    && !matches!(ctx.node(*r), ExprNode::Param(_));
+                let mut c = ChunkList::from_raw(if widen { "(CAST(" } else { "(" });
                 c.append(lhs);
+                if widen { c.push_raw(" AS BIGINT)"); }
                 c.push_raw(&format!(" {sym} "));
                 c.append(rhs);
                 c.push_raw(")");
@@ -1982,6 +2009,9 @@ fn render_expr(
             } else {
                 format!("{col_prefix}.{col}")
             };
+            if dialect == RelationalDialect::SqliteHeadless && column.ty == ColType::F64 {
+                return Err(RelationalShapeRefusal::FloatMembership);
+            }
             render_in_set(dialect, column.ty, column.nullable, &qualified, *pid, binds)
         }
         ExprNode::CaseWhen { arms, else_expr } => {
@@ -2078,6 +2108,7 @@ fn render_in_set(
             value_check
         }
     } else {
+        let item = if ty == ColType::F64 { "_linqr_f64(value)" } else { "value" };
         let value = match ty {
             ColType::Bytes | ColType::Uuid | ColType::Decimal => format!("HEX({qualified})"),
             ColType::Text | ColType::Sym => format!("{qualified} COLLATE BINARY"),
@@ -2089,14 +2120,14 @@ fn render_in_set(
             ));
             c.push_bind(slot);
             c.push_raw(&format!(
-                ") WHERE type = 'null') ELSE COALESCE({value} IN (SELECT value FROM json_each("
+                ") WHERE type = 'null') ELSE COALESCE({value} IN (SELECT {item} FROM json_each("
             ));
             c.push_bind(slot);
             c.push_raw(")), 0) END)");
             c
         } else {
             let mut c = ChunkList::from_raw(format!(
-                "COALESCE({value} IN (SELECT value FROM json_each("
+                "COALESCE({value} IN (SELECT {item} FROM json_each("
             ));
             c.push_bind(slot);
             c.push_raw(")), 0)");
@@ -2199,6 +2230,16 @@ fn render_evaluation_marker(
     Ok(ChunkList::join(terms, " + "))
 }
 
+fn window_column(ctx: &ExprCtx<'_>, alias_seq: &mut usize) -> String {
+    loop {
+        let name = format!("__linqr_window_count{}", *alias_seq);
+        *alias_seq += 1;
+        if !ctx.base_cols.iter().any(|c| c.trim_matches('"').eq_ignore_ascii_case(&name)) {
+            return name;
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum BlockPlacement {
     Consumed,
@@ -2270,17 +2311,7 @@ fn render_block_subquery(
     if require_input && empty {
         // LIMIT 0 can skip the input entirely. This window count first consumes it and
         // is positive on every row it emits, so comparing to zero leaves an empty window.
-        let check_col = loop {
-            let col = format!("__linqr_window_count{}", *alias_seq);
-            *alias_seq += 1;
-            if !ctx
-                .base_cols
-                .iter()
-                .any(|name| name.trim_matches('"').eq_ignore_ascii_case(&col))
-            {
-                break col;
-            }
-        };
+        let check_col = window_column(ctx, alias_seq);
         sql.push_raw(&format!(" FROM (SELECT {alias}.*, "));
         sql.append(checked_count);
         sql.push_raw(&format!(" AS {check_col}"));
@@ -2321,7 +2352,12 @@ fn render_block_subquery(
         }
         PhysicalWindow::Unbounded => {}
         PhysicalWindow::Empty => sql.push_raw(" LIMIT 0"),
-        PhysicalWindow::Take(take) => push_window_bind(&mut sql, " LIMIT ", take),
+        PhysicalWindow::Take(take) => {
+            push_window_bind(&mut sql, " LIMIT ", take);
+            if placement == BlockPlacement::BeforeStage && dialect != RelationalDialect::Postgres {
+                sql.push_raw(" OFFSET 0");
+            }
+        }
         PhysicalWindow::Offset { skip, take } => {
             if let Some(take) = take {
                 push_window_bind(&mut sql, " LIMIT ", take);
@@ -2472,7 +2508,7 @@ pub fn bind_relational_params(
     Ok(out)
 }
 
-fn json_array_item(item: &Scalar, bool_as_int: bool) -> serde_json::Value {
+fn json_array_item(item: &Scalar, sqlite: bool) -> serde_json::Value {
     match item {
         Scalar::Bytes(bytes) => {
             use std::fmt::Write;
@@ -2484,7 +2520,7 @@ fn json_array_item(item: &Scalar, bool_as_int: bool) -> serde_json::Value {
         }
         Scalar::Uuid(value) => format!("{value:032X}").into(),
         Scalar::Decimal(value) => {
-            if bool_as_int {
+            if sqlite {
                 use std::fmt::Write;
                 let bytes = value.to_ordered_bytes();
                 let mut hex = String::with_capacity(48);
@@ -2497,7 +2533,7 @@ fn json_array_item(item: &Scalar, bool_as_int: bool) -> serde_json::Value {
             }
         }
         Scalar::Bool(value) => {
-            if bool_as_int {
+            if sqlite {
                 i64::from(*value).into()
             } else {
                 (*value).into()
@@ -2507,6 +2543,9 @@ fn json_array_item(item: &Scalar, bool_as_int: bool) -> serde_json::Value {
         Scalar::I64(value) | Scalar::Timestamp(value) => (*value).into(),
         Scalar::Date(value) => (*value).into(),
         Scalar::U64(value) => (*value).into(),
+        // SQLite's JSON decimal parser can round a finite f64 to an adjacent
+        // value. An i64 JSON token transports every bit through json_each.
+        Scalar::F64(value) if sqlite => (value.0.to_bits() as i64).into(),
         Scalar::F64(value) => (if value.0 == 0.0 { 0.0 } else { value.0 }).into(),
         Scalar::Str(value) => value.as_str().into(),
         Scalar::Sym(value) => value.name().into(),

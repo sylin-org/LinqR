@@ -100,126 +100,9 @@ macro_rules! external_value_type {
             }
         }
 
-        impl PartialEq<$t> for crate::capture::Val<$t> {
-            fn eq(&self, other: &$t) -> bool {
-                super::ext_decide(
-                    self.id,
-                    crate::ir::CmpOp::Eq,
-                    crate::entity::ColumnType::to_scalar(other),
-                )
-            }
-            fn ne(&self, other: &$t) -> bool {
-                !self.eq(other)
-            }
-        }
-        impl PartialOrd<$t> for crate::capture::Val<$t> {
-            fn partial_cmp(&self, other: &$t) -> Option<std::cmp::Ordering> {
-                if self.lt(other) {
-                    Some(std::cmp::Ordering::Less)
-                } else if self.eq(other) {
-                    Some(std::cmp::Ordering::Equal)
-                } else {
-                    Some(std::cmp::Ordering::Greater)
-                }
-            }
-            fn ge(&self, other: &$t) -> bool {
-                super::ext_decide(
-                    self.id,
-                    crate::ir::CmpOp::Ge,
-                    crate::entity::ColumnType::to_scalar(other),
-                )
-            }
-            fn lt(&self, other: &$t) -> bool {
-                !self.ge(other)
-            }
-            fn gt(&self, other: &$t) -> bool {
-                super::ext_decide(
-                    self.id,
-                    crate::ir::CmpOp::Gt,
-                    crate::entity::ColumnType::to_scalar(other),
-                )
-            }
-            fn le(&self, other: &$t) -> bool {
-                !self.gt(other)
-            }
-        }
-        impl PartialEq<crate::capture::Val<$t>> for $t {
-            fn eq(&self, other: &crate::capture::Val<$t>) -> bool {
-                other.eq(self)
-            }
-            fn ne(&self, other: &crate::capture::Val<$t>) -> bool {
-                other.ne(self)
-            }
-        }
-        impl PartialOrd<crate::capture::Val<$t>> for $t {
-            fn partial_cmp(&self, other: &crate::capture::Val<$t>) -> Option<std::cmp::Ordering> {
-                if self.lt(other) {
-                    Some(std::cmp::Ordering::Less)
-                } else if self.eq(other) {
-                    Some(std::cmp::Ordering::Equal)
-                } else {
-                    Some(std::cmp::Ordering::Greater)
-                }
-            }
-            fn lt(&self, other: &crate::capture::Val<$t>) -> bool {
-                other.gt(self)
-            }
-            fn le(&self, other: &crate::capture::Val<$t>) -> bool {
-                other.ge(self)
-            }
-            fn gt(&self, other: &crate::capture::Val<$t>) -> bool {
-                other.lt(self)
-            }
-            fn ge(&self, other: &crate::capture::Val<$t>) -> bool {
-                other.le(self)
-            }
-        }
-        impl PartialEq<Option<$t>> for crate::capture::Val<Option<$t>> {
-            fn eq(&self, other: &Option<$t>) -> bool {
-                match other {
-                    None => self.is_none(),
-                    Some(v) => {
-                        let rhs = crate::capture::driver_bind_param(
-                            crate::entity::ColumnType::to_scalar(v),
-                        );
-                        crate::capture::driver_decide(crate::capture::driver_intern(
-                            crate::ir::ExprNode::EqNullable(self.id, rhs),
-                        ))
-                    }
-                }
-            }
-            fn ne(&self, other: &Option<$t>) -> bool {
-                !self.eq(other)
-            }
-        }
-
-        impl crate::explicit::Operand<$t> for crate::explicit::Cap<'_, $t> {
-            fn into_ex(self, a: &mut crate::ir::PlanArena) -> crate::explicit::Ex<$t> {
-                crate::explicit::Ex::new(
-                    a.bind_param(crate::entity::ColumnType::to_scalar(self.0)),
-                )
-            }
-        }
-        impl crate::explicit::Operand<Option<$t>> for crate::explicit::Cap<'_, Option<$t>> {
-            fn into_ex(self, a: &mut crate::ir::PlanArena) -> crate::explicit::Ex<Option<$t>> {
-                crate::explicit::Ex::new(a.bind_param(
-                    self.0
-                        .as_ref()
-                        .map_or(crate::ir::Scalar::Null, crate::entity::ColumnType::to_scalar),
-                ))
-            }
-        }
-        impl crate::explicit::EqSem for $t {
-            fn eq(
-                a: &mut crate::ir::PlanArena,
-                l: crate::explicit::Ex<Self>,
-                r: crate::explicit::Ex<Self>,
-            ) -> crate::ir::ExprId {
-                a.intern(crate::ir::ExprNode::Cmp(crate::ir::CmpOp::Eq, l.id, r.id))
-            }
-        }
         #[diagnostic::do_not_recommend]
-        impl crate::explicit::OrdSem for $t {}
+        impl crate::expression::OrdSem for $t {}
+        crate::capture::reversed_comparison!($t);
         impl crate::collections::VecElement for $t {
             type Row = Self;
             type Borrowed<'a> = &'a Self;
@@ -231,19 +114,6 @@ macro_rules! external_value_type {
             }
         }
     )+};
-}
-
-#[cfg(any(
-    feature = "uuid",
-    feature = "chrono",
-    feature = "time",
-    feature = "rust_decimal"
-))]
-fn ext_decide(column: crate::ir::ExprId, op: crate::ir::CmpOp, value: crate::ir::Scalar) -> bool {
-    let rhs = crate::capture::driver_bind_param(value);
-    crate::capture::driver_decide(crate::capture::driver_intern(crate::ir::ExprNode::Cmp(
-        op, column, rhs,
-    )))
 }
 
 #[cfg(feature = "uuid")]
@@ -469,14 +339,12 @@ mod time_support {
 
 #[cfg(feature = "rust_decimal")]
 mod rust_decimal_support {
-    use crate::capture::{driver_bind_param, driver_intern, Val};
     use crate::entity::{ColType, ColumnType, DecodeError};
-    use crate::explicit::NumSem;
+    use crate::expression::NumSem;
     use crate::group::{SumTotal, Summable};
-    use crate::ir::{ArithOp, ExprNode, Scalar, ValueKind};
+    use crate::ir::{Scalar, ValueKind};
     use crate::value::Decimal as LinqrDecimal;
     use rust_decimal::Decimal as ExtDecimal;
-    use std::ops::{Add, Mul, Sub};
 
     impl From<ExtDecimal> for LinqrDecimal {
         fn from(d: ExtDecimal) -> Self {
@@ -528,75 +396,6 @@ mod rust_decimal_support {
                     .map(ExtDecimal::from),
                 other => panic!("expected a decimal, got {:?}", other.kind()),
             }
-        }
-    }
-
-    impl Add<Val<ExtDecimal>> for Val<ExtDecimal> {
-        type Output = Val<ExtDecimal>;
-        fn add(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
-            let (a, b) = if self.id <= rhs.id {
-                (self.id, rhs.id)
-            } else {
-                (rhs.id, self.id)
-            };
-            Val::new(driver_intern(ExprNode::Arith(ArithOp::Add, a, b)))
-        }
-    }
-    impl Add<ExtDecimal> for Val<ExtDecimal> {
-        type Output = Val<ExtDecimal>;
-        fn add(self, rhs: ExtDecimal) -> Val<ExtDecimal> {
-            let r = driver_bind_param(rhs.to_scalar());
-            Val::new(driver_intern(ExprNode::Arith(ArithOp::Add, self.id, r)))
-        }
-    }
-    impl Add<Val<ExtDecimal>> for ExtDecimal {
-        type Output = Val<ExtDecimal>;
-        fn add(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
-            rhs + self
-        }
-    }
-    impl Sub<Val<ExtDecimal>> for Val<ExtDecimal> {
-        type Output = Val<ExtDecimal>;
-        fn sub(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
-            Val::new(driver_intern(ExprNode::Arith(ArithOp::Sub, self.id, rhs.id)))
-        }
-    }
-    impl Sub<ExtDecimal> for Val<ExtDecimal> {
-        type Output = Val<ExtDecimal>;
-        fn sub(self, rhs: ExtDecimal) -> Val<ExtDecimal> {
-            let r = driver_bind_param(rhs.to_scalar());
-            Val::new(driver_intern(ExprNode::Arith(ArithOp::Sub, self.id, r)))
-        }
-    }
-    impl Sub<Val<ExtDecimal>> for ExtDecimal {
-        type Output = Val<ExtDecimal>;
-        fn sub(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
-            let l = driver_bind_param(self.to_scalar());
-            Val::new(driver_intern(ExprNode::Arith(ArithOp::Sub, l, rhs.id)))
-        }
-    }
-    impl Mul<Val<ExtDecimal>> for Val<ExtDecimal> {
-        type Output = Val<ExtDecimal>;
-        fn mul(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
-            let (a, b) = if self.id <= rhs.id {
-                (self.id, rhs.id)
-            } else {
-                (rhs.id, self.id)
-            };
-            Val::new(driver_intern(ExprNode::Arith(ArithOp::Mul, a, b)))
-        }
-    }
-    impl Mul<ExtDecimal> for Val<ExtDecimal> {
-        type Output = Val<ExtDecimal>;
-        fn mul(self, rhs: ExtDecimal) -> Val<ExtDecimal> {
-            let r = driver_bind_param(rhs.to_scalar());
-            Val::new(driver_intern(ExprNode::Arith(ArithOp::Mul, self.id, r)))
-        }
-    }
-    impl Mul<Val<ExtDecimal>> for ExtDecimal {
-        type Output = Val<ExtDecimal>;
-        fn mul(self, rhs: Val<ExtDecimal>) -> Val<ExtDecimal> {
-            rhs * self
         }
     }
 }

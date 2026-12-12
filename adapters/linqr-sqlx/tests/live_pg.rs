@@ -532,3 +532,65 @@ async fn existing_postgres_types_support_native_rows_and_predicates() -> anyhow:
     ));
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_before_startup_releases_the_pool_waiter() -> anyhow::Result<()> {
+    use tokio::time::{timeout, Duration};
+
+    let Some(uri) = discover_uri() else { return Ok(()); };
+    let db = PgDatabase::new(sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1).connect(&uri).await?);
+    #[derive(Queryable)]
+    struct Job { id: i64 }
+
+    // A sequence records evaluation even when the client no longer reads rows.
+    sqlx::query("CREATE TEMP SEQUENCE started").execute(db.pool()).await?;
+    sqlx::query("CREATE TEMP VIEW jobs AS SELECT nextval('pg_temp.started') AS id")
+        .execute(db.pool()).await?;
+    let jobs = db.table_named::<Job>("jobs");
+    let counted = jobs.clone().with_exact_output_total();
+    let held = db.pool().acquire().await?;
+    for source in [&jobs, &counted] {
+        let deadline = Duration::from_millis(20);
+        assert!(timeout(deadline, source.query(|_| true).paging().pull(1)).await.is_err());
+        assert!(timeout(deadline, source.query(|_| true).on_each(|_| {}).run()).await.is_err());
+    }
+    tokio::task::yield_now().await;
+    drop(held);
+    // The pool serves existing waiters first. The first successful read must be #1.
+    let mut pager = counted.select(|j| j.id).paging();
+    assert_eq!(pager.pull(1).await?, Some(vec![1]));
+    assert_eq!(pager.total(), Some(1));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integer_arithmetic_and_checked_projection_use_the_logical_input() -> anyhow::Result<()> {
+    let Some(uri) = discover_uri() else { return Ok(()); };
+    let db = PgDatabase::new(sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1).connect(&uri).await?);
+    #[derive(Queryable)]
+    struct Line { id: i64, price: i64, qty: i64, n: i64 }
+
+    sqlx::query("CREATE TEMP TABLE narrow_lines AS SELECT 1 AS id, 50000 AS price, \
+        50000 AS qty, 9223372036854775807::bigint AS n UNION ALL SELECT 2, 0, 1, -1")
+        .execute(db.pool()).await?;
+    let lines = db.table_named::<Line>("narrow_lines");
+    assert_eq!(lines.sum(|l| l.price * l.qty).await?, 2_500_000_000);
+    assert_eq!(lines.query(|l| l.id == 1).select(|l| l.price * l.qty).all().await?, [2_500_000_000]);
+    assert_eq!(lines.sum(|l| l.price * 50_000).await?, 2_500_000_000);
+    assert!(matches!(lines.select(|l| l.n + l.qty).all().await,
+        Err(StorageError::Eval(EvalError::ArithmeticOverflow))));
+    let p = Line::plan().order_by(|l| (l.n, l.id)).take(1).select(|l| l.n + 1);
+    let counted = lines.clone().with_exact_output_total();
+    for (source, total) in [(&lines, None), (&counted, Some(1))] {
+        let mut page = source.apply(&p).paging();
+        assert_eq!(page.pull(1).await?, Some(vec![0]));
+        assert_eq!(page.total(), total);
+        drop(page);
+        let mut values = Vec::new();
+        source.apply(&p).on_each(|n| values.push(n)).run().await?;
+        assert_eq!(values, [0]);
+    }
+    Ok(())
+}
