@@ -86,7 +86,7 @@ source can use core directly. The core is what the project is measured by.
 - Byte strings and UUIDs order byte-wise. An adapter whose engine orders them otherwise refuses
   the sort.
 - A new column type gets a conformance capability, and its storage in each adapter is recorded in
-  the README's matrix.
+  the [provider matrix](docs/PROVIDERS.md#conformance-matrix).
 
 ## Working rules
 
@@ -112,7 +112,7 @@ source can use core directly. The core is what the project is measured by.
 - Claims match evidence. A compile pass is not runtime evidence; an in-process engine is not a
   database; a passing SQLite test is not support for another engine. Record unsupported cases.
 - Unadorned closures and `q!` stay interchangeable. A position one frontend gains, the other gains
-  in the same change, or the gap is documented in the README's frontend table.
+  in the same change, or the gap is documented in the [frontend table](docs/QUERY.md#differences-between-the-frontends).
 - Diagnostics are part of the API. A change to a trait bound or macro expansion that alters a
   recorded `.stderr` is reviewed like any other behavior change.
 - For the core, an entity is declared with `#[derive(Queryable)]` and nothing else. Do not add a

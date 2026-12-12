@@ -1,5 +1,8 @@
-//! Contributor-driven access checks, demand-aware column permissions, flow source guards,
-//! multi-relation guard composition, and veiled presentation for LinqR plans.
+//! Check column use in a LinqR plan before it runs.
+//!
+//! [`Guard`] combines application policies for the columns a terminal needs.
+//! [`Guarded`] applies those checks to a source. Guards can also cover joins
+//! and control which values appear in plan descriptions and rule reports.
 
 use linqr::cardinality::{Cardinality, CardinalitySource};
 use linqr::collections::{CollectionResults, MemSource};

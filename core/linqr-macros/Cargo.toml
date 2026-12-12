@@ -1,6 +1,6 @@
 [package]
 name = "linqr-macros"
-description = "Derives and the q! macro for linqr. Use them through the linqr crate."
+description = "Derives and expression capture macros for the LinqR query engine."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "linqr-conformance"
-description = "Conformance kit for linqr drivers: capability cases, reference comparison and mutant drivers."
+description = "Verify LinqR database adapters against reference results and deliberately faulty drivers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

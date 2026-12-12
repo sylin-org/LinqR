@@ -1,18 +1,19 @@
-//! The storage layer of LinqR: what turns a pure plan into something an engine can run.
+//! Shared query translation and execution contracts for LinqR database adapters.
 //!
-//! `linqr` describes intent and runs it over Rust collections. This crate holds everything that
-//! exists because a plan is to be executed somewhere else:
+//! The core engine defines what a query means. This crate prepares it for a
+//! database and provides a reference evaluator to check that translation.
 //!
-//! * [`lower_to_physical`], [`lower_relation_to_physical`], and [`lower_join_to_physical`] fuse a
-//!   plan's stages, semi-joins, and inner joins into a value-free [`PhysicalTemplate`] of blocks,
-//!   with every inherited sort order made explicit;
-//! * [`PlanCompiler`] and [`ArtifactCache`] turn a template into an adapter's own artifact;
-//! * [`StorageError`] is the one error type of every adapter. It says what *kind* of failure
-//!   happened and carries the adapter's own reason inside, as its source;
-//! * [`eval_fused_rows`] and [`eval_fused_multi_projected`] define the reference meaning of a
-//!   template, to test lowering and adapters.
+//! 1. [`lower_to_physical`], [`lower_relation_to_physical`] and
+//!    [`lower_join_to_physical`] combine compatible stages into blocks and make
+//!    inherited ordering explicit. The resulting [`PhysicalTemplate`] carries
+//!    parameter types. The values travel separately.
+//! 2. An adapter implements [`PlanCompiler`] to turn the template into a native
+//!    artifact. [`ArtifactCache`] lets executions reuse that artifact.
+//! 3. The adapter binds values, executes the request and decodes the answer.
+//!    [`StorageError`] preserves both the failure category and the underlying cause.
 //!
-//! The intermediate representation is re-exported, so an adapter needs this crate and `linqr`.
+//! [`eval_fused_rows`] and [`eval_fused_multi_projected`] interpret templates
+//! independently of a database. The logical plan types are re-exported here.
 
 mod inspect;
 pub use inspect::*;

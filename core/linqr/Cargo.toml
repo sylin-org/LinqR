@@ -1,6 +1,6 @@
 [package]
 name = "linqr"
-description = "A stateless, provider-neutral semantic layer for set queries: typed plans, two capture frontends, in-memory execution and the driver contract."
+description = "A native query engine for Rust. Write typed queries over collections and reuse them with database and stream adapters."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

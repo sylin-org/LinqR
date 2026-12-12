@@ -1,16 +1,45 @@
-//! `linqr` is Language Integrated Query for Rust: a query is a typed, inspectable value. It is
-//! not an ORM and knows nothing about storage.
+//! LinqR is a native query engine for Rust.
 //!
-//! A query is written as a closure over an entity's proxy, either unadorned or wrapped in `q!`,
-//! and captured into a [`Plan`]: an ordered pipeline of filter, sort, skip and take stages over a
-//! hash-consed expression arena with bound parameters. [`Query`] pairs a plan with a
-//! [`LinqSource`]. Rust collections are sources and execute in memory.
+//! Import the [prelude], derive `Queryable` on a row type and query a collection
+//! directly. Save a question when you need the same answer from several sources.
 //!
-//! This crate is the whole of the query language and knows nothing about storage. A source that
-//! runs a plan elsewhere implements [`query::Executor`]; how a plan is translated for an engine
-//! is the business of `linqr-storage` and the adapters built on it.
+//! ```
+//! use linqr::prelude::*;
 //!
-//! The derives and `q!` are re-exported from `linqr-macros`.
+//! #[derive(Queryable)]
+//! struct Invoice { paid: bool, days_overdue: i64 }
+//!
+//! let overdue = Invoice::plan().query(|i| !i.paid && i.days_overdue > 0).count();
+//! let invoices = vec![
+//!     Invoice { paid: false, days_overdue: 7 },
+//!     Invoice { paid: true, days_overdue: 3 },
+//! ];
+//!
+//! assert_eq!(invoices.run(&overdue)?, 1);
+//! # Ok::<(), linqr::EvalError>(())
+//! ```
+//!
+//! # From a query to an answer
+//!
+//! - A [`Plan`] describes which rows to select and how to transform them.
+//!   [`Query`] pairs a plan with a [`LinqSource`]. Use `source.apply(&plan)`
+//!   to keep composing a saved plan.
+//! - A [`Question`] pairs a plan with a terminal such as `count` or `sum`.
+//!   Use `source.run(&question)` to get the answer. An asynchronous source
+//!   returns a future.
+//! - The [collection executor](collections) evaluates the plan in memory.
+//!   Database adapters translate supported plans into native database requests.
+//!   Stream adapters evaluate incoming rows in arrival order.
+//!
+//! # Writing expressions
+//!
+//! Both plain closures and [`q!`] build typed expressions over a row proxy.
+//! Keep closures pure. Capture can call a plain closure more than once.
+//! The [prelude] includes the derives and macros from `linqr-macros`.
+//!
+//! The core defines the query language and the [execution contracts](query).
+//! `linqr-storage` and the database adapters own physical plans, storage mappings
+//! and driver calls.
 
 // Derive output names `::linqr::..`; this alias lets it compile inside this crate and its tests.
 extern crate self as linqr;
@@ -38,6 +67,7 @@ pub mod streaming;
 pub mod value;
 pub mod watch;
 
+/// Import the row derives, query operators and result types with `use linqr::prelude::*;`.
 pub mod prelude {
     pub use crate::capture::{CharsVal, Leaf, LinqField, Val};
     pub use crate::entity::{ColumnType, DecodeError, EncodeError, FromRow, ProxyOf, Queryable, QueryableEnum};

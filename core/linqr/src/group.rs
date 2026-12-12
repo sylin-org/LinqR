@@ -4,7 +4,7 @@
 //! decided by what is asked for:
 //!
 //! * a portable projection `.select(|g| (g.key, g.count(), g.sum(|t| t.points), g.min(..), g.max(..), g.avg(..)))`
-//!   lowers into [`LogicalStage::Group`](crate::ir::LogicalStage::Group) inside [`Plan`] / [`Query`],
+//!   lowers into [`LogicalStage::Group`] inside [`Plan`] / [`Query`],
 //!   so subsequent filters, sorts, windows, and terminals run in memory or push down server-side
 //!   on capable database adapters;
 //! * on in-memory [`MemSource`] collections, member-retaining destinations (`Groups<K, _>`,

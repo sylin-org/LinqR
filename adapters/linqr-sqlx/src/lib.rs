@@ -1,6 +1,12 @@
-//! Compile LinqR plans and predicates into structured SQL chunks and bind them directly into
-//! caller-owned SQLx [`QueryBuilder`]s for SQLite and PostgreSQL — without SQL text re-lexing
-//! or `rusqlite` dependencies.
+//! Run LinqR queries on PostgreSQL or embed them in an existing SQLx transaction.
+//!
+//! [`PgDatabase`] uses a SQLx connection pool. Its [`AsyncPgTable`] handles execute
+//! queries on PostgreSQL and stream results back to Rust.
+//!
+//! For a caller-owned statement, compile a full query or a filter and use
+//! [`push_postgres`] or [`push_sqlite`] to append structured SQL and typed
+//! parameters to a [`QueryBuilder`]. This path needs neither SQL text parsing
+//! nor a `rusqlite` connection.
 
 use linqr::ir::expression_is_fallible;
 use linqr::{Plan, Queryable};

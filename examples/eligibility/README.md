@@ -1,7 +1,11 @@
 # One rebate policy at three boundaries
 
-A paid invoice qualifies when its price per unit reaches a minimum. Zero units fail
-the rule before division. [The application](src/main.rs) defines eligibility once.
+Which paid invoices qualify for a rebate? An invoice qualifies when its price
+per unit reaches a minimum. Zero units fail the rule before division.
+
+[The application](src/main.rs) defines one LinqR policy. The query engine
+checks it in memory at intake, applies it to a feed and supplies the predicate
+for a PostgreSQL backfill.
 
 ```rust
 let policy = eligibility(minimum)?;
@@ -13,9 +17,8 @@ let predicate = compile_postgres_where(&eligible)?;
 
 Intake reports a reason for every rejection. A vector and a live feed reuse the ID
 projection. The SQLx caller binds its batch ID, appends the predicate with
-`push_postgres`, orders the IDs and executes on its own transaction. The database
-evaluates the rule in one statement. The application can remove its separate
-eligibility predicate from the backfill SQL.
+`push_postgres`, orders the IDs and executes on its own transaction. PostgreSQL
+evaluates the rule in one statement.
 
 ## Run from the repository root
 

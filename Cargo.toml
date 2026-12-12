@@ -23,6 +23,7 @@ members = [
     "adapters/linqr-cedar",
     "adapters/linqr-garde",
     "integration",
+    "docs/tests",
 ]
 
 [workspace.package]

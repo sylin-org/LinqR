@@ -33,4 +33,4 @@ On the 100,000-ticket benchmark, first-hit medians fell from 843 to 58 ns for
 `#[queries]`, 346 to 62 ns for `q!`, and 246 to 36 ns for a saved filter. The ordinary
 closure went from 851 to 886 ns. The open-ticket sum stayed within 1% for these paths.
 The in-memory sum remained slower than the native Rust control. The current benchmark
-commands and absolute measurements are in the [README](../../README.md#the-open-tickets-benchmark).
+commands and absolute measurements are in the [benchmark guide](../VERIFICATION.md#the-open-tickets-benchmark).

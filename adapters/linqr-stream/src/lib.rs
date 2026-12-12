@@ -1,8 +1,12 @@
-//! Consumes a caller-owned stream using LinqR's filters, projections, windows, pagers, and aggregates.
+//! Query a stream of Rust rows and follow changes to a saved answer.
 //!
-//! The feed follows arrival order and observes an unknown input total. It stops polling
-//! when the stream closes, a `take` stage is exhausted, or the consumer/pager is dropped. Sorting
-//! requires buffering and is refused before the first upstream poll.
+//! [`Feed`] evaluates filters, projections, windows and aggregates in arrival
+//! order. An open feed has no known total. It stops polling when its input
+//! closes, a `take` window fills or the consumer drops the reader. Sorting,
+//! grouping, distinct rows and joins are refused before the first poll.
+//!
+//! Use `feed.changes(&question)` to fold arrivals into a running answer.
+//! [`Observe`] lets a snapshot source refresh a question on a signal.
 //!
 //! ```
 //! use futures_core::Stream;

@@ -1,5 +1,6 @@
 [package]
 name = "linqr-guard"
+description = "Check how LinqR queries use columns and control how values appear in reports."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

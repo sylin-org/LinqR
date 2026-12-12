@@ -1,0 +1,621 @@
+// Each marker receives the exact Rust block with that name from the published guides.
+mod readme {
+    example!(ticket);
+
+    #[tokio::test]
+    async fn unassigned_work() -> anyhow::Result<()> {
+        let tickets = vec![
+            Ticket {
+                open: true,
+                assignee: None,
+                points: 8,
+            },
+            Ticket {
+                open: true,
+                assignee: Some("Sam".into()),
+                points: 13,
+            },
+            Ticket {
+                open: false,
+                assignee: None,
+                points: 5,
+            },
+        ];
+        example!(unassigned);
+        assert_eq!(count, 1);
+        example!(ticket_table);
+        example!(workload_points);
+        assert_eq!((local, stored), (8, 8));
+        example!(ticket_feed);
+        example!(follow);
+        example!(ticket_answers);
+
+        // Reuse the published question on an independent input that cannot fit in i64.
+        let overflow = [i64::MAX, 1].map(|points| Ticket {
+            open: true,
+            assignee: None,
+            points,
+        });
+        let too_large = db.create_table_named("oversized", &overflow)?;
+        assert_eq!(overflow.run(&workload), Err(EvalError::ArithmeticOverflow));
+        assert!(matches!(
+            too_large.run(&workload).await,
+            Err(linqr_storage::StorageError::Eval(
+                EvalError::ArithmeticOverflow
+            ))
+        ));
+        Ok(())
+    }
+}
+
+mod reference {
+    use linqr_jsondoc::{AsyncJsonDocDb, JsonDocStore};
+    use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
+    use std::collections::{BTreeMap, HashMap, VecDeque};
+    use std::sync::Arc;
+    example!(entity);
+    fn ticket(
+        id: u64,
+        tenant_id: u64,
+        title: &str,
+        open: bool,
+        points: i64,
+        priority: Priority,
+    ) -> Ticket {
+        let meta = Audit {
+            updated_at: 100 * id as i64,
+            priority,
+            reviewer: None,
+        };
+        Ticket {
+            id,
+            tenant_id,
+            title: title.into(),
+            open,
+            points,
+            meta,
+        }
+    }
+
+    fn seed() -> Vec<Ticket> {
+        vec![
+            ticket(1, 42, "rotate keys", true, 5, Priority::Medium),
+            ticket(2, 42, "fix login", true, 8, Priority::Critical),
+            ticket(3, 42, "update docs", false, 1, Priority::Low),
+            ticket(4, 42, "patch cache", true, 3, Priority::High),
+            ticket(5, 99, "other tenant", true, 13, Priority::Critical),
+        ]
+    }
+
+    fn ids<'a>(rows: impl IntoIterator<Item = &'a Ticket>) -> Vec<u64> {
+        rows.into_iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn expressions() -> anyhow::Result<()> {
+        let tickets = seed();
+        assert_eq!(Ticket::schema().entity, "Ticket");
+        assert_eq!(Ticket::schema().columns.len(), 8);
+        example!(predicate);
+        assert_eq!(ids(by_closure), [1, 2, 5]);
+        assert_eq!(ids(by_macro), [1, 2, 5]);
+        assert_eq!(ids(urgent_open), [2, 4, 5]);
+        example!(summary);
+        example!(verify);
+        example!(sort);
+        assert_eq!(ids(stacked), [2, 5, 4, 1, 3]);
+        assert_eq!(ids(composite), [2, 5, 4, 1, 3]);
+        assert_eq!(ids(cheap_then_open), [4]);
+        example!(collect);
+        assert_eq!(top.unwrap().id, 5);
+        assert_eq!(ids(&owned), [3]);
+        assert_eq!(titles[&3], "update docs");
+        assert_eq!(points[&3], 1);
+        example!(retain);
+        assert_eq!(ids(&large), [2, 5]);
+        example!(projection);
+        assert_eq!(weights, [10, 16, 0, 6, 26]);
+        assert_eq!(summaries.len(), 3);
+        assert_eq!((summaries[1].id, summaries[1].weight), (2, 16));
+        assert!(matches!(summaries[1].priority, Priority::Critical));
+        example!(groups);
+        example!(measures);
+        example!(watch);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reuse() -> anyhow::Result<()> {
+        let tickets = seed();
+        example!(map);
+        assert_eq!(ids(critical), [2, 5]);
+        assert_eq!(ids(from_vec), [2, 5, 4]);
+        assert_eq!(ids(from_map), [2, 5, 4]);
+        assert_eq!(queue, [2, 5, 4]);
+        let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&tickets)?));
+        let docs = AsyncJsonDocDb::new(Arc::new(JsonDocStore::new(&tickets)?));
+        example!(sources);
+        assert_eq!(ids(in_memory), [5, 4, 1]);
+        assert_eq!(ids(&from_sqlite), [5, 4, 1]);
+        assert_eq!(ids(&from_docs), [5, 4, 1]);
+        assert_eq!(sqlite.query(|t| t.open).count().await?, 4);
+        assert!(
+            docs.query(q!(|t| t.meta.priority == Priority::Low))
+                .exists()
+                .await?
+        );
+        let backlog_in_sqlite: Vec<Ticket> = sqlite.apply(&backlog).await?;
+        assert_eq!(ids(&backlog_in_sqlite), [2, 5, 4]);
+        example!(scope);
+        assert_eq!(ids(&widened), [1, 2, 3, 4]);
+        assert_eq!(ids(&first_two), [2, 1]);
+        assert_eq!(
+            docs.scoped(|t| t.tenant_id == 99)
+                .query(|_| true)
+                .count()
+                .await?,
+            1
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn decimal_join() -> anyhow::Result<()> {
+    use linqr::prelude::*;
+    use linqr::Decimal;
+    use std::str::FromStr;
+    #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
+    enum Status {
+        Paid,
+        Pending,
+    }
+    #[derive(Queryable)]
+    struct Order {
+        id: i64,
+        region: String,
+        status: Status,
+    }
+    #[derive(Queryable)]
+    struct OrderItem {
+        order_id: i64,
+        qty: Decimal,
+        unit_price: Decimal,
+    }
+    let dec = |s: &str| Decimal::from_str(s).unwrap();
+    let orders = vec![
+        Order {
+            id: 1,
+            region: "NA".into(),
+            status: Status::Paid,
+        },
+        Order {
+            id: 2,
+            region: "NA".into(),
+            status: Status::Pending,
+        },
+        Order {
+            id: 3,
+            region: "EU".into(),
+            status: Status::Paid,
+        },
+    ];
+    let items = vec![
+        OrderItem {
+            order_id: 1,
+            qty: dec("2"),
+            unit_price: dec("10.50"),
+        },
+        OrderItem {
+            order_id: 1,
+            qty: dec("3"),
+            unit_price: dec("5.00"),
+        },
+        OrderItem {
+            order_id: 2,
+            qty: dec("1"),
+            unit_price: dec("100.00"),
+        },
+    ];
+    example!(join);
+    Ok(())
+}
+
+#[test]
+fn relational_mapping() {
+    example!(naming);
+}
+
+#[test]
+fn unsupported_mean() {
+    example!(refusal);
+}
+
+mod scenarios {
+    use futures_util::stream;
+    use linqr::prelude::*;
+    use linqr_sqlite::SqliteDatabase;
+
+    #[derive(Queryable)]
+    struct Ticket {
+        id: i64,
+        owner: i64,
+        open: bool,
+        points: i64,
+        title: String,
+    }
+    fn backlog_rows() -> Vec<Ticket> {
+        [
+            (1, 7, false, 13, "closed"),
+            (2, 7, true, 5, "docs"),
+            (3, 9, true, 8, "fix login"),
+            (4, 7, true, 8, "fix bug"),
+        ]
+        .map(|(id, owner, open, points, title)| Ticket {
+            id,
+            owner,
+            open,
+            points,
+            title: title.into(),
+        })
+        .into()
+    }
+
+    #[tokio::test]
+    async fn backlog_queries() -> anyhow::Result<()> {
+        let tickets = backlog_rows();
+        let other_queue = vec![Ticket {
+            id: 5,
+            owner: 7,
+            open: false,
+            points: 8,
+            title: "closed".into(),
+        }];
+        example!(exists);
+        assert!(any_open);
+        example!(sum);
+        assert_eq!(points, 21);
+        example!(materialized);
+        assert_eq!((open.len(), points), (3, 21));
+        example!(first_page);
+        assert_eq!(first_page, [3, 4]);
+        example!(queue);
+        assert_eq!((here, elsewhere), (2, false));
+        example!(next_id);
+        assert_eq!(next_id, Some(3));
+        example!(workload);
+        assert_eq!(workload, [(7, 2, 13), (9, 1, 8)]);
+        example!(pages);
+        let store = SqliteDatabase::open_in_memory()?;
+        let db = store.create_table(&tickets)?;
+        example!(backlog);
+        example!(totals);
+        assert_eq!(totals, (3, 21));
+        example!(ranked);
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [3, 4]);
+        let signals = stream::iter([(), ()]);
+        example!(changes);
+        assert!(answers.try_next().await?.is_none());
+        let sqlite = db.clone();
+        let incoming = stream::iter(backlog_rows());
+        example!(watch_ids);
+        assert_eq!(
+            (local.yielded, from_sqlite.yielded, streamed.yielded),
+            (3, 3, 3)
+        );
+        example!(any);
+        assert!(any_open);
+        let mut observed = vec![];
+        let show_id = |id| observed.push(id);
+        example!(first_ids);
+        assert_eq!(ids, [2, 3, 4]);
+        assert_eq!(observed, ids);
+        let ranked = db.order_by(|t| t.id).select(|t| t.id);
+        let mut rendered = vec![];
+        let mut render = |page: Vec<i64>| rendered.extend(page);
+        example!(draw);
+        assert_eq!(rendered, [1, 2, 3, 4]);
+        Ok(())
+    }
+
+    #[derive(Queryable, Copy, Clone, PartialEq)]
+    enum Status {
+        Paid,
+        Pending,
+    }
+    #[derive(Queryable)]
+    struct Order {
+        id: i64,
+        status: Status,
+    }
+    #[derive(Queryable)]
+    struct OrderItem {
+        id: i64,
+        order_id: i64,
+        item_value: i64,
+        item_count: i64,
+        shipped: bool,
+        ready: bool,
+    }
+    fn order_rows() -> (Vec<Order>, Vec<OrderItem>) {
+        let orders = vec![
+            Order {
+                id: 1,
+                status: Status::Paid,
+            },
+            Order {
+                id: 2,
+                status: Status::Pending,
+            },
+            Order {
+                id: 3,
+                status: Status::Paid,
+            },
+        ];
+        let items = [
+            (1, 1, 10, 2, true, true),
+            (2, 1, 5, 3, true, true),
+            (3, 2, 100, 1, false, false),
+        ]
+        .map(
+            |(id, order_id, item_value, item_count, shipped, ready)| OrderItem {
+                id,
+                order_id,
+                item_value,
+                item_count,
+                shipped,
+                ready,
+            },
+        );
+        (orders, items.into())
+    }
+
+    #[tokio::test]
+    async fn relations() -> anyhow::Result<()> {
+        let (orders, items) = order_rows();
+        let db = SqliteDatabase::open_in_memory()?;
+        let db_orders = db.create_table(&orders)?;
+        let db_items = db.create_table(&items)?;
+        example!(paid);
+        assert_eq!(paid_total, 35);
+        example!(waiting);
+        assert_eq!(waiting, [3]);
+        example!(bind);
+        assert!(any);
+        assert_eq!(local, [3]);
+        assert_eq!(remote, local);
+        example!(index);
+        assert_eq!((supplied, waiting), (2, 1));
+        example!(values);
+        assert_eq!(values, [20, 15, 100]);
+        assert_eq!(total, 135);
+        example!(having);
+        assert_eq!(large.select(|o| o.id).to_vec()?, [1]);
+        assert_eq!(ready.select(|o| o.id).to_vec()?, [1]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policies() -> anyhow::Result<()> {
+        use linqr_cedar::cedar_policy::{Authorizer, Context, Entities, PolicySet, Request};
+        use linqr_rules::PolicyAuditExt;
+        use sqlx::Connection;
+        let tickets = backlog_rows();
+        let store = SqliteDatabase::open_in_memory()?;
+        let db = store.create_table(&tickets)?;
+        example!(rules);
+        assert_eq!(triage.accepted.len(), 3);
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, 1);
+
+        let guard = linqr_guard::Guard::for_entity::<Ticket>();
+        let context = ();
+        example!(guard);
+        assert!(!summary.to_string().is_empty());
+        assert_eq!(ids, [2, 3, 4]);
+        let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:").await?;
+        sqlx::query("CREATE TABLE tickets (id INTEGER, open INTEGER, points INTEGER)")
+            .execute(&mut conn)
+            .await?;
+        let mut transaction = conn.begin().await?;
+        for ticket in tickets {
+            sqlx::query("INSERT INTO tickets VALUES (?,?,?)")
+                .bind(ticket.id)
+                .bind(ticket.open)
+                .bind(ticket.points)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        example!(transaction);
+        assert_eq!(violations, [1]);
+        transaction.rollback().await?;
+
+        let policies: PolicySet =
+            "permit(principal, action, resource) when { resource.open };".parse()?;
+        let request = Request::builder()
+            .principal(r#"User::"alice""#.parse()?)
+            .action(r#"Action::"review""#.parse()?)
+            .context(Context::empty())
+            .build();
+        let partial_response =
+            Authorizer::new().is_authorized_partial(&request, &policies, &Entities::empty());
+        example!(cedar);
+        assert!(!condition.to_string().is_empty());
+        assert_eq!(ids, [2, 3, 4]);
+        #[derive(Queryable)]
+        struct Invoice {
+            id: i64,
+            quantity: i64,
+            total: i64,
+        }
+        let invoices = vec![
+            Invoice {
+                id: 1,
+                quantity: 0,
+                total: 9,
+            },
+            Invoice {
+                id: 2,
+                quantity: 3,
+                total: 9,
+            },
+        ];
+        let db = store.create_table(&invoices)?;
+        example!(rate);
+        assert_eq!(rejected_ids, [1]);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].0.id, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn mongodb_guides() -> anyhow::Result<()> {
+        use linqr_mongodb::{live, MongoDatabase};
+        let Some(uri) = live::discover_uri() else {
+            anyhow::ensure!(
+                std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none(),
+                "MongoDB required"
+            );
+            eprintln!("SKIPPED MongoDB guide examples");
+            return Ok(());
+        };
+        let uri = uri.as_str();
+        let name = format!(
+            "linqr_guides_{}",
+            mongodb::bson::oid::ObjectId::new().to_hex()
+        );
+        let database_name = name.as_str();
+        example!(mongo_orders);
+        struct Cleanup(mongodb::sync::Database);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.drop().run().expect("drop disposable guide database");
+            }
+        }
+        let _cleanup = Cleanup(db.database().clone());
+        let (left, right) = order_rows();
+        orders.insert_ordered(&left)?;
+        items.insert_ordered(&right)?;
+        example!(paid);
+        assert_eq!(paid_total, 35);
+        {
+            #[derive(Queryable)]
+            struct Ticket {
+                id: u64,
+                tenant_id: u64,
+                title: String,
+                open: bool,
+                points: i64,
+                assignee: Option<String>,
+            }
+            let data = [
+                (1, 42, "fix", 8, None),
+                (2, 42, "fix", 5, Some("bot")),
+                (3, 99, "fix", 30, None),
+            ]
+            .map(|(id, tenant_id, title, points, assignee)| Ticket {
+                id,
+                tenant_id,
+                title: title.into(),
+                open: true,
+                points,
+                assignee: assignee.map(String::from),
+            });
+            let handle = db.collection("scoped");
+            handle.insert_ordered(&data)?;
+            let collection = handle.collection().clone();
+            example!(mongo_scope);
+            assert_eq!((urgent.len(), urgent[0].id, points, open), (1, 1, 13, 2));
+        }
+        db.collection("tickets").insert_ordered(&backlog_rows())?;
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let client = mongodb::Client::with_uri_str(uri).await?;
+            let collection = client.database(database_name).collection("tickets");
+            let open_ids = Ticket::plan().query(|t| t.open).select(|t| t.id);
+            let mut ids = vec![];
+            let mut percentages = vec![];
+            let show_id = |id| ids.push(id);
+            let show_percent = |p| percentages.push(p);
+            example!(mongo_watch);
+            assert_eq!(remote.yielded, 3);
+            ids.sort();
+            assert_eq!(ids, [2, 3, 4]);
+            assert_eq!(percentages.last(), Some(&100));
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn compiler_and_scope() -> anyhow::Result<()> {
+    use linqr::prelude::*;
+    example!(compiler);
+    #[derive(Queryable)]
+    struct Row {
+        id: i64,
+        tenant_id: i64,
+        open: bool,
+    }
+    let rows =
+        [(0, 9, true), (1, 7, false), (2, 7, true), (3, 7, true)].map(|(id, tenant_id, open)| {
+            Row {
+                id,
+                tenant_id,
+                open,
+            }
+        });
+    let plan = Row::plan().query(|r| r.tenant_id == 7);
+    let (_, params) =
+        prepare::<Row, linqr_sqlite::SqliteCompiler>(None, &plan, TerminalDemand::Count)?;
+    assert!(!params.is_empty());
+    let db = linqr_sqlite::AsyncSqliteDb::new(std::sync::Arc::new(
+        linqr_sqlite::SqliteStore::open_in_memory(&rows)?,
+    ));
+    example!(visible);
+    assert_eq!(visible, 1);
+    Ok(())
+}
+
+#[test]
+fn nullable_equality() -> anyhow::Result<()> {
+    use linqr::prelude::*;
+    #[derive(Queryable)]
+    struct Row {
+        have: Option<i64>,
+        want: Option<i64>,
+    }
+    let rows = vec![
+        Row {
+            have: None,
+            want: None,
+        },
+        Row {
+            have: None,
+            want: Some(1),
+        },
+    ];
+    example!(nullable);
+    assert_eq!((plain.count()?, explicit.count()?), (1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rust_files() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for id in 0..10 {
+        std::fs::write(root.join(format!("{id}.rs")), "x")?;
+    }
+    std::fs::write(root.join("notes.txt"), "y")?;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        {
+            example!(files);
+            assert_eq!(bytes, 10);
+        }
+        example!(inventory);
+        assert_eq!((bytes, count), (10, 10));
+        assert_eq!(next.unwrap().len(), 1);
+        Ok(())
+    })
+    .await?
+}

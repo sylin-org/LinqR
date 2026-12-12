@@ -1,6 +1,6 @@
 [package]
 name = "linqr-jsondoc"
-description = "In-process JSON document-tree provider for linqr."
+description = "Evaluate LinqR document pipelines in memory over JSON documents."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

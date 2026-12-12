@@ -1,15 +1,15 @@
-//! The `linqr` conformance kit: a suite any provider runs to show it implements the semantic
-//! contract, plus mutant drivers that show the suite can fail.
+//! Check that a database adapter preserves LinqR query semantics.
 //!
-//! The suite enforces:
-//!   1. Three-outcome classification: `Verified`, `Unsupported`, `Failed`.
-//!   2. Mandatory baseline capabilities, so a driver that rejects everything does not pass.
-//!   3. `OrderState`-aware comparison: exact sequence equality for `TotalOrder`,
-//!      bag/multiset equality for `UnorderedBag` / `PartialOrder`.
-//!   4. Deliberately broken drivers that reject all plans or sabotage a driver under test.
+//! [`certify`] runs capability cases against a driver and checks that the suite
+//! detects deliberate faults. The same cases work across relational and document
+//! adapters.
 //!
-//! The kit is generic over the entity and over the driver a mutant wraps, so the
-//! same cases and the same sabotage run against the relational and the document provider.
+//! - Each capability yields `Verified`, `Unsupported` or `Failed`. The mandatory
+//!   baseline rules out a driver that refuses every query.
+//! - `TotalOrder` requires an exact sequence. `UnorderedBag` and `PartialOrder`
+//!   use multiset equality, including duplicate counts.
+//! - Mutant drivers refuse all requests or change a specific behavior of the
+//!   driver under test. A passing suite must detect the corresponding fault.
 
 pub use linqr_fixture as fixture;
 

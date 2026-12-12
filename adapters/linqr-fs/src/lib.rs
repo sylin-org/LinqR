@@ -1,4 +1,8 @@
-//! Lazy directory queries and changes to their matching sets.
+//! Query directory entries with LinqR and follow files entering or leaving a selection.
+//!
+//! Use the same plan for a directory scan and a live subscription. A subscription
+//! starts empty and reports existing matches as `Added`. It then observes changes
+//! through the stream adapter.
 //!
 //! File paths are UTF-8, relative to the supplied root and separated by '/'.
 //! A root is always a literal directory. Traversal includes descendants and

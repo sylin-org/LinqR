@@ -1,6 +1,6 @@
 [package]
 name = "linqr-integration"
-description = "Cross-provider tests, property tests and benchmarks for the linqr workspace."
+description = "Cross-provider tests, property tests and benchmarks for the LinqR query engine."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

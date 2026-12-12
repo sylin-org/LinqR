@@ -1,5 +1,6 @@
 [package]
 name = "linqr-guard-macros"
+description = "Generate column access checks for LinqR guards."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

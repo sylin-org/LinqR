@@ -1,14 +1,13 @@
-//! A MongoDB provider for `linqr`, built on the `linqr-document` topology ring crate.
+//! Execute LinqR queries on MongoDB.
 //!
-//! `MongoCompiler` delegates value-free `PhysicalTemplate` lowering to
-//! [`linqr_document::DocumentCompiler`] (sharing its [`ArtifactCache<DocPipeline>`]), refuses
-//! byte-string ordering that MongoDB's length-first binary comparator cannot preserve, and binds
-//! parameter and relation holes to BSON documents (`mongodb::bson`, including native
-//! `Bson::Decimal128`) at execution time.
+//! [`MongoCollection`] and [`MongoDatabase`] use the synchronous driver on a scoped
+//! helper thread. [`AsyncMongoCollection`] and [`AsyncMongoDatabase`] use the native
+//! async driver and support watched cursors and paging.
 //!
-//! [`MongoCollection`] and [`MongoDatabase`] execute synchronously via the driver's sync client on
-//! a scoped helper thread; [`AsyncMongoCollection`] and [`AsyncMongoDatabase`] execute over the
-//! driver's native asynchronous client, supporting watched cursors and pagers.
+//! `MongoCompiler` shares pipeline compilation and caching with
+//! [`linqr_document::DocumentCompiler`]. The adapter binds parameters and collection
+//! names to BSON, including native `Decimal128` values. It refuses byte-string
+//! ordering because MongoDB compares binary lengths before byte values.
 
 mod inspect;
 mod join;

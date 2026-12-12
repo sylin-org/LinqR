@@ -1,5 +1,6 @@
 [package]
 name = "linqr-rules-macros"
+description = "Generate LinqR rule expressions and validation implementations."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

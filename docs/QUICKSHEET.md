@@ -1,8 +1,10 @@
 # LinqR operator cheat sheet
 
-Import `linqr::prelude::*` and derive `Queryable` on your row type. In the tables, `tickets` is a Vec and `open` stands for `tickets.query(|t| t.open)`. Read each row independently. Stages run in the order written.
+Import `linqr::prelude::*` and derive `Queryable` on your row type.
+Here `tickets` is a `Vec<Ticket>` and `open` stands for `tickets.query(|t| t.open)`.
+Read each row independently. The engine applies stages in the order written.
 
-[Worked scenarios, from a Vec search to a MongoDB join](SCENARIOS.md)
+[Worked examples](SCENARIOS.md) · [Query semantics](QUERY.md) · [Choose a source](PROVIDERS.md)
 
 ## Build a query
 
@@ -26,6 +28,10 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 
 ## Get a result
 
+Use `?` for a collection or synchronous handle and `.await?` for an asynchronous
+handle or feed. [Supported operations](PROVIDERS.md#grouping-and-joins) depend on
+the source.
+
 Collection terminals return `Result<_, EvalError>`. Use `?` to propagate evaluation errors.
 Guard arithmetic in the order you mean, as in `lines.query(|l| l.units > 0 && l.cents / l.units >= 100)`.
 Checked projections run for each consumed row, up to one for `exists` and all selected rows for `count`.
@@ -40,10 +46,10 @@ Checked projections run for each consumed row, up to one for `exists` and all se
 | `to_vec` | Collect results. A borrowed Vec yields row references by default. | `open.to_vec()?` |
 | `collect_into` | Collect into the requested destination type. | `let rows: Vec<Ticket> = open.collect_into()?;` |
 | `for … in` | Visit each in-memory result in query order. | `for ticket in open.to_vec()? { visit(ticket); }` |
-| `sum` | Checked total on collections (`?`), `MongoCollection` (`?`), `JsonDocStore` (`?`), and async `AsyncSqliteDb`, `AsyncMongoCollection`, `AsyncJsonDocDb`, and `Feed` (`.await?`). Skips nulls and totals zero on empty input. | `open.sum(\|t\| t.points)?` or `db.query(\|t\| t.open).sum(\|t\| t.points).await?` |
+| `sum` | Checked total of present values. Empty and all-null inputs yield zero. | `open.sum(\|t\| t.points)?` or `db.query(\|t\| t.open).sum(\|t\| t.points).await?` |
 | `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query into a tuple or `#[derive(Projection)]` struct. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points), g.avg(\|t\| t.points)))?` |
-| `min` | Smallest present value (declaration order for enums), or `None`, across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore`. | `open.min(\|t\| t.points)?` or `db.query(\|t\| t.open).min(\|t\| t.points).await?` |
-| `max` | Largest present value (declaration order for enums), or `None`, across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore`. | `open.max(\|t\| t.points)?` or `db.query(\|t\| t.open).max(\|t\| t.points).await?` |
+| `min` | Smallest present value (declaration order for enums), or `None`. | `open.min(\|t\| t.points)?` or `db.query(\|t\| t.open).min(\|t\| t.points).await?` |
+| `max` | Largest present value (declaration order for enums), or `None`. | `open.max(\|t\| t.points)?` or `db.query(\|t\| t.open).max(\|t\| t.points).await?` |
 | `avg` | Mean of present values as `Option<f64>`. Integer inputs accumulate before floating conversion. | `open.avg(\|t\| t.points)?` or `db.query(\|t\| t.open).avg(\|t\| t.points).await?` |
 | `all` | Request all provider rows as a Vec. | `db.query(\|t\| t.open).all().await?` |
 | `one` | Request the first provider row as an `Option`. | `db.query(\|t\| t.open).one().await?` |
@@ -54,22 +60,28 @@ Checked projections run for each consumed row, up to one for `exists` and all se
 
 ## Move a summary to a database
 
-Keep the row type and saved plan in code that depends on `linqr`. The example uses
-`#[derive(Queryable)] struct Ticket { open: bool, points: Option<i64> }`.
+For `#[derive(Queryable)] struct Ticket { open: bool, points: Option<i64> }`,
+save the whole question in the crate that defines `Ticket`.
+
+`let summary = Ticket::plan().query(|t| t.open).summarize(|g| (g.count(), g.sum(|t| t.points)));`
 
 | Source | Setup and execution |
 | --- | --- |
-| Vec | `let totals = tickets.apply(&backlog).summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?;` |
+| Vec | `let totals = tickets.run(&summary)?;` |
 | SQLite | `let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&tickets)?));` Import both types from `linqr_sqlite` and `Arc` from `std::sync`. |
-| MongoDB | `let db = AsyncMongoCollection::<Ticket>::connect(uri, database, collection).await?;` Import the type from `linqr_mongodb`. Use the same `Queryable` derive and point it at a populated collection with fields matching `Ticket`. |
-| Either database | `let totals = db.apply(&backlog).summarize(\|g\| (g.count(), g.sum(\|t\| t.points))).await?;` Run inside a Tokio runtime. |
+| PostgreSQL | `let db = linqr_sqlx::PgDatabase::new(pool).table::<Ticket>();` Use a SQLx pool and an existing `tickets` table. |
+| MongoDB | `let db = AsyncMongoCollection::<Ticket>::connect(uri, database, collection).await?;` Import the type from `linqr_mongodb`. Use a populated collection with fields matching `Ticket`. |
+| Any of these databases | `let totals = db.run(&summary).await?;` Run inside a Tokio runtime. |
 
-Define `let backlog = Ticket::plan().query(|t| t.open);` once. Totals are `(u64, i64)`.
-Null points contribute to the count. Empty input returns `(0, 0)`. You can include `g.min(..)`,
-`g.max(..)`, and `g.avg(..)` in the same `.summarize(|g| ..)` call across collections, `Feed`,
-SQLite, and MongoDB. If accumulation order affects integer overflow, specify a total order in the
-plan. For a named handler, take `&Plan<Ticket>` and `&AsyncSqliteDb<Ticket>` or
-`&AsyncMongoCollection<Ticket>`, and return `Result<(u64, i64), linqr_storage::StorageError>`.
+The answer is `(u64, i64)`. A null estimate contributes to the count. Empty
+input returns `(0, 0)`. Add `g.min(..)`, `g.max(..)` or `g.avg(..)` to the
+same summary on [any aggregate source](QUERY.md#group-members-or-compute-measures).
+Specify a total order if the order of addition can affect integer overflow.
+
+To choose the measures later, [save just the plan](SCENARIOS.md#9-count-the-backlog-and-its-points-in-one-result).
+A handler can take `&Plan<Ticket>` and `&AsyncSqliteDb<Ticket>`,
+`&AsyncPgTable<Ticket>` or `&AsyncMongoCollection<Ticket>`, and return
+`Result<(u64, i64), linqr_storage::StorageError>`.
 Use the adapter and `linqr-storage` crates as dependencies when naming those types. For a
 standalone `#[tokio::main]` example, enable Tokio's `macros` and `rt-multi-thread` features.
 
@@ -204,7 +216,7 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `unwrap_or` | Substitute a value for an absent field. | `t.estimate.unwrap_or(0)` |
 | `if` / `match` / `matches!` | Branch on the row or match a unit enum. | `q!(\|t\| if t.open { t.points } else { 0 })` |
 
-[Column types](../README.md#column-types) · [Frontend differences](../README.md#differences-between-the-frontends) · [Adapter capabilities](../README.md#conformance-matrix)
+[Column types](QUERY.md#column-types) · [Frontend differences](QUERY.md#differences-between-the-frontends) · [Adapter capabilities](PROVIDERS.md#conformance-matrix)
 
 
 ## Use a policy

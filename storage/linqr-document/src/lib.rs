@@ -1,13 +1,13 @@
-//! Engine-agnostic document pipeline topology shaper for `linqr` document adapters.
+//! Shared pipeline compiler for LinqR document adapters.
 //!
-//! `DocumentCompiler` lowers a value-free [`PhysicalTemplate`] (including single-relation plans,
-//! `.with`/`.without` semi-joins, multi-relation `.join` trees, `$group`, `.distinct()`,
-//! `Decimal` checked arithmetic, `.contains(..)`, and whole-query `Aggregate`) into a value-free,
-//! collection-name-free [`DocPipeline`] cached in [`ArtifactCache`].
+//! `DocumentCompiler` translates a [`PhysicalTemplate`] into a [`DocPipeline`].
+//! It handles filters, joins, relationship checks, grouping, distinct rows,
+//! checked decimal arithmetic, text search and whole-query aggregates.
 //!
-//! Concrete adapters (`linqr-jsondoc`, `linqr-mongodb`) bind [`DocVal::Param`],
-//! [`DocVal::PrefixRegex`], and [`DocVal::Relation`] holes to their own wire or JSON values at
-//! execution time without duplicating any IR lowering.
+//! An [`ArtifactCache`] can reuse the pipeline across executions. The JsonDoc and
+//! MongoDB adapters supply the concrete values for [`DocVal::Param`],
+//! [`DocVal::PrefixRegex`] and [`DocVal::Relation`] when they bind parameters,
+//! patterns and collection names.
 
 mod fold;
 

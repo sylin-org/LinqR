@@ -1,6 +1,12 @@
 # LinqR by example
 
-Use `linqr::prelude::*` and derive `Queryable` on the row types. The ticket examples use this Vec in the order shown. [Operator cheat sheet](QUICKSHEET.md)
+Start with a [yes-or-no question](#1-is-any-ticket-open), [reuse a filter](#4-does-this-rule-apply-to-another-queue),
+[join orders and items](#6-what-is-the-value-of-all-paid-order-items) or
+[follow a changing total](#19-render-a-total-and-follow-updates).
+
+Import `linqr::prelude::*` and derive `Queryable` on the row types.
+The ticket examples use this `Vec` in the order shown.
+[Look up an operator](QUICKSHEET.md).
 
 | id | owner | open | points |
 | ---: | ---: | :---: | ---: |
@@ -11,21 +17,24 @@ Use `linqr::prelude::*` and derive `Queryable` on the row types. The ticket exam
 
 ## 1. Is any ticket open?
 
+<!-- example: exists -->
 ```rust
 let any_open = tickets.query(|t| t.open).exists()?;
 ```
 
-**Result** · `true`. The second ticket is the first match. Vec can answer as soon as it finds it.
+**Result** · `true`. The second ticket is the first match. The collection executor can stop there.
 
 ## 2. How many points are open?
 
+<!-- example: sum -->
 ```rust
 let open = tickets.query(|t| t.open);
 let points = open.sum(|t| t.points)?;
 ```
 
-**Result** · `21`. Binding `open` describes a query. The sum scans the Vec once and adds 5, 8 and 8. Call `.to_vec()?` when the caller also needs the rows.
+**Result** · `21`. Binding `open` describes a query. The engine scans the vector once and adds 5, 8 and 8. Call `.to_vec()?` when the caller also needs the rows.
 
+<!-- example: materialized -->
 ```rust
 let open = tickets.query(|t| t.open).to_vec()?;
 let points = open.sum(|t| t.points)?;
@@ -35,6 +44,7 @@ Here `open` holds three `&Ticket` references and the sum reads those three rows.
 
 ## 3. Which tickets go on the first page?
 
+<!-- example: first_page -->
 ```rust
 let first_page = tickets.query(|t| t.open)
     .order_by(|t| (t.points.desc(), t.id))
@@ -47,6 +57,7 @@ let first_page = tickets.query(|t| t.open)
 
 ## 4. Does this rule apply to another queue?
 
+<!-- example: queue -->
 ```rust
 let priority_backlog = q!(Ticket => |t| t.open && t.points >= 8);
 let here = tickets.query(&priority_backlog).count()?;
@@ -55,6 +66,7 @@ let elsewhere = other_queue.query(&priority_backlog).exists()?;
 
 **Result** · `here` is `2`. If the other queue contains only a closed 8-point ticket, `elsewhere` is `false`. Both sources use the same named predicate. To save the ordering and window as well, build a full plan.
 
+<!-- example: next_id -->
 ```rust
 let top_open = Ticket::plan().query(&priority_backlog)
     .order_by(|t| (t.points.desc(), t.id)).take(1);
@@ -65,6 +77,7 @@ The result is `Some(3)`. The plan selects one ticket before the caller asks for 
 
 ## 5. How is open work split between owners?
 
+<!-- example: workload -->
 ```rust
 let workload = tickets.query(|t| t.open)
     .group_by(|t| t.owner)
@@ -72,10 +85,13 @@ let workload = tickets.query(|t| t.open)
     .to_vec()?;
 ```
 
-**Result** · `[(7, 2, 13), (9, 1, 8)]`. Each output row contains an owner, a ticket count, and a point total. On in-memory collections groups appear in first-appearance order; the same detached `Ticket::plan().query(|t| t.open).group_by(|t| t.owner).select(|g| (g.key, g.count(), g.sum(|t| t.points))).order_by(|r| r.0)` runs server-side on SQLite and MongoDB.
+**Result** · `[(7, 2, 13), (9, 1, 8)]`. Each output row contains an owner, a ticket count, and a point total. On collections, groups appear in the order of their first rows. For a repeatable
+order on a database, append `.order_by(|r| r.0)` to the projection. SQLite,
+PostgreSQL and MongoDB can [group and sum at the source](PROVIDERS.md#grouping-and-joins).
 
 ## 6. What is the value of all paid order items?
 
+<!-- example: paid -->
 ```rust
 let paid_total = orders.query(|o| o.status == Status::Paid)
     .join(items.on(|o, i| o.id == i.order_id))
@@ -84,23 +100,24 @@ let paid_total = orders.query(|o| o.status == Status::Paid)
 
 A paid order has two items, two units at 10 and three at 5. A pending order has one item worth 100. **The total is 35.** The filter admits the paid order, the join emits its two matching items, and the sum checks each `i64` product and running total. A second copy of the first item raises the total to 55. With no matching items the total is zero.
 
-To run the same expression on MongoDB, bind the two collections, then use the query above unchanged.
+For MongoDB, import `linqr_mongodb::MongoDatabase` and bind the two collections. Run the query above unchanged.
 
+<!-- example: mongo_orders -->
 ```rust
-let db = MongoDatabase::connect(uri, "shop")?;
+let db = MongoDatabase::connect(uri, database_name)?;
 let orders = db.collection::<Order>("orders");
 let items = db.collection::<OrderItem>("items");
 ```
 
-Use `.sum(..).await?` on SQLite, PostgreSQL, and async MongoDB. Both handles come from one database binding (`SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`,
-`MongoDatabase`, or `AsyncMongoDatabase`). Adding `.select(|o, i| (o.region, i.item_value * i.item_count))`
+Use `.sum(..).await?` on SQLite, PostgreSQL and async MongoDB. Adding `.select(|o, i| (o.region, i.item_value * i.item_count))`
 turns the join into a projected stream that composes directly into `.group_by(..)`, `.order_by(..)`,
-`.watch()`, or `.paging()`. [Supported join shapes](../README.md#projected-joins-relationship-filters-and-distinct-across-topologies)
+`.watch()`, or `.paging()`. [Supported join shapes](PROVIDERS.md#grouping-and-joins)
 
 ## 7. How do I watch open tickets as they arrive?
 
 Save the projection once. Each execution supplies its own facts and delivers each matching ID to the callback.
 
+<!-- example: watch_ids -->
 ```rust
 let open_ids = Ticket::plan().query(|t| t.open).select(|t| t.id);
 let show_id = |id| println!("open ticket {id}");
@@ -111,12 +128,17 @@ let local = tickets.apply(&open_ids).on_each(show_id).on_percent(show_percent).r
 let sqlite = sqlite.with_exact_output_total();
 let from_sqlite = sqlite.apply(&open_ids).on_each(show_id).on_percent(show_percent).await?;
 
+let live = linqr_stream::Feed::new(incoming);
+let streamed = live.apply(&open_ids).on_each(show_id).on_percent(show_percent).await?;
+```
+
+For MongoDB, wrap the async driver collection and reuse the same plan and callbacks.
+
+<!-- example: mongo_watch -->
+```rust
 let collection = linqr_mongodb::AsyncMongoCollection::<Ticket>::new(collection)
     .with_exact_output_total();
 let remote = collection.apply(&open_ids).on_each(show_id).on_percent(show_percent).await?;
-
-let live = linqr_stream::Feed::new(incoming);
-let streamed = live.apply(&open_ids).on_each(show_id).on_percent(show_percent).await?;
 ```
 
 With the four tickets above, Vec examines four rows and delivers three IDs. SQLite and MongoDB
@@ -127,6 +149,7 @@ sender is still open.
 
 ## 8. Pull the next page when the caller asks
 
+<!-- example: pages -->
 ```rust
 let mut pages = tickets.query(|t| t.open)
     .order_by(|t| (t.points.desc(), t.id))
@@ -147,6 +170,7 @@ the total unknown even when the input length is known.
 
 ## 9. Count the backlog and its points in one result
 
+<!-- example: backlog -->
 ```rust
 let backlog = Ticket::plan().query(|t| t.open);
 let (count, points) = tickets.apply(&backlog)
@@ -157,6 +181,7 @@ assert_eq!((count, points), (3, 21));
 An async SQLite or MongoDB handle uses the same saved plan and measure builder. Await the
 terminal to receive the tuple computed by the database.
 
+<!-- example: totals -->
 ```rust
 let totals = db.apply(&backlog)
     .summarize(|g| (g.count(), g.sum(|t| t.points))).await?;
@@ -172,6 +197,7 @@ and MongoDB uses one ordered aggregation.
 
 ## 10. Find paid orders waiting for their first item
 
+<!-- example: waiting -->
 ```rust
 let waiting = orders.query(|o| o.status == Status::Paid)
     .without(items.on(|o, i| o.id == i.order_id))
@@ -181,18 +207,18 @@ let waiting = orders.query(|o| o.status == Status::Paid)
 
 `without` keeps each paid order that has no matching item. `with` keeps each paid order
 that has a match, including an order with several matching items exactly once per left
-occurrence. Collections, `SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`, and
-`MongoDatabase` / `AsyncMongoDatabase` all support this relationship filter within one
-database binding. [Supported join shapes](../README.md#projected-joins-relationship-filters-and-distinct-across-topologies)
+occurrence. Use one database binding for both sides. [Supported join shapes](PROVIDERS.md#grouping-and-joins)
 
 Save both inputs when you want to run the same question on another pair of sources.
 
+<!-- example: bind -->
 ```rust
 let waiting = orders.query(|o| o.status == Status::Paid)
     .without(items.on(|o, i| o.id == i.order_id))
     .select(|o| o.id)
     .plan();
 
+let any = waiting.bind((&orders, &items)).exists()?;
 let local = waiting.bind((&orders, &items)).to_vec()?;
 let remote: Vec<_> = waiting.bind((&db_orders, &db_items)).await?;
 ```
@@ -204,6 +230,7 @@ For a saved three-way join, pass `(&orders, &items, &prices)`. A nested relation
 
 For repeated in-memory checks over the same right rows, keep a shared indexed view:
 
+<!-- example: index -->
 ```rust
 let indexed = items.indexed();
 let supplied = orders.with(indexed.on(|o, i| o.id == i.order_id)).count()?;
@@ -217,6 +244,7 @@ and call `indexed()` on the result. Floating-point keys use the regular checked 
 
 ## 11. Give a calculation a name
 
+<!-- example: values -->
 ```rust
 let line_value = |i: &ProxyOf<OrderItem>| i.item_value * i.item_count;
 let values = items.select(&line_value).to_vec()?;
@@ -229,8 +257,9 @@ works in both positions as well. [Capture and rebinding tests](../integration/te
 
 ## 12. Validate a batch and audit stored rows
 
+<!-- example: rules -->
 ```rust
-use linqr_rules::{PolicyExt, Validate};
+use linqr_rules::PolicyExt;
 
 let rules = Ticket::policy()
     .must("active", "Ticket must be open", |t| t.open)?
@@ -241,12 +270,13 @@ let archived = db.apply(&rules.violating_plan()).all().await?;
 ```
 
 The policy keeps its code and description for each failed row. Required rules control
-acceptance. Advisory rules appear in explanations. Use `tickets.validate(&rules)?` when
+acceptance. Advisory rules appear in explanations. Import `linqr_rules::Validate` and use `tickets.validate(&rules)?` when
 the next step needs ownership of the whole batch. A rejection retains the batch and
 the indexed violations.
 
 ## 13. Check a plan before sending it to a provider
 
+<!-- example: guard -->
 ```rust
 let visible_ids = Ticket::plan().query(|t| t.open).select(|t| t.id);
 guard.check(&visible_ids, &context)?;
@@ -261,6 +291,7 @@ fetches check every leaf).
 
 ## 14. Add a rule audit to a caller-owned SQLx transaction
 
+<!-- example: transaction -->
 ```rust
 use linqr_sqlx::{compile_sqlite_where, push_sqlite};
 use sqlx::{QueryBuilder, Sqlite};
@@ -283,6 +314,7 @@ with hand-written SQL and verifies rollback.
 
 ## 15. Reuse a filter at a policy boundary
 
+<!-- example: cedar -->
 ```rust
 let condition = linqr_cedar::emit_when(&rules.compliant_filter())?;
 let authorized: Filter<Ticket> = linqr_cedar::lift_authorization(&partial_response)?;
@@ -298,13 +330,16 @@ residuals return a typed refusal.
 
 ## 16. Which Rust files change?
 
+Set `root` to a directory such as `"src"`.
+
+<!-- example: files -->
 ```rust
 use linqr_fs::prelude::*;
 
-let rust = fs.files("src").matching("**/*.rs").plan();
-let bytes = fs.files("src").apply(&rust).sum(|f| f.size).await?;
+let rust = fs.files(root).matching("**/*.rs").plan();
+let bytes = fs.files(root).apply(&rust).sum(|f| f.size).await?;
 
-fs.files("src").apply(&rust)
+fs.files(root).apply(&rust)
     .query(|f| f.size > 0)
     .changes()
     .take(10)
@@ -341,6 +376,7 @@ The [standalone example](../examples/tickets/src/main.rs) adds a `title: String`
 field and binds the tickets to an async SQLite handle. Here `db` can also be a
 PostgreSQL table or async MongoDB collection.
 
+<!-- example: ranked -->
 ```rust
 let terms = ["fix", "login", "bug"];
 let ranked = db
@@ -357,12 +393,10 @@ let rows = ranked
 
 `contains_at_least` counts the matching terms, including repeated inputs. The threshold
 builds one expression with a balanced sum. Substring search can still be expensive on
-the server. The leading flag and rank keys can help the engine find the first 20 rows.
+the server. The leading flag and rank keys can help the database find the first 20 rows.
 
-`explain` makes a separate planning request for the selected rows with the current scope
-and bindings. Check `uses_index()`, `scans_table()` and `sorts()`. A join can use both a
-scan and an index. The operation list omits predicates and rejected alternatives.
-`cache_hit` refers to LinqR's compiled artifact. Each execution reads the source again.
+Check `uses_index()`, `scans_table()` and `sorts()` in the [plan report](PROVIDERS.md#inspect-a-run).
+A join can use both a scan and an index. Each execution reads the source again.
 
 `on_finish` observes the actual run. `opened_after`, `first_row_after` and `elapsed`
 measure time from dispatch, including waiting on the caller. Empty runs have no first
@@ -374,6 +408,7 @@ and checks sorting, full scan steps and virtual machine instructions on 100,000 
 
 ## 18. Which rows fail a rule with division?
 
+<!-- example: rate -->
 ```rust
 let valid_rate = Invoice::policy().must("rate", "Unit price must be positive", |i| {
     i.quantity > 0 && i.total / i.quantity > 0
@@ -391,6 +426,7 @@ an invoice invalid.
 
 ## 19. Render a total and follow updates
 
+<!-- example: changes -->
 ```rust
 use futures_util::TryStreamExt;
 use linqr_stream::Observe;
@@ -407,7 +443,7 @@ while let Some(n) = answers.try_next().await? {
 
 Register a notification source before the first read. The first result can render
 the page. Pass the remaining stream to the application that owns the SSE connection.
-A zero total is a result. An unchanged total produces no event. An error ends the
+The first answer counts even if it is `0`, `false` or `None`. An unchanged answer produces no event. An error ends the
 stream and dropping it cancels further reads. Repeated snapshots can skip intermediate
 states. The application decides whether to retry, replay or resume.
 
@@ -418,13 +454,14 @@ source one second after each read. A synchronous source answers once. Use
 inlet waits for data. Finite exhaustion supplies an answer even when no row qualified.
 
 Run [the SQLite example](../integration/examples/live_total.rs) with
-`cargo run -p linqr-integration --example live_total`.
+`cargo run --locked -p linqr-integration --example live_total`.
 
 ## 20. Which orders have enough qualifying items?
 
+<!-- example: having -->
 ```rust
 let shipped = items.query(|i| i.shipped);
-let large = orders.with(shipped.having(|g| g.sum(|i| i.price * i.qty).above(500))
+let large = orders.with(shipped.having(|g| g.sum(|i| i.item_value * i.item_count).above(30))
     .on(|o, i| o.id == i.order_id));
 let ready = orders.with(items.having(|g| g.every(|i| i.ready))
     .on(|o, i| o.id == i.order_id));

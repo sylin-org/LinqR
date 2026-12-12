@@ -1,6 +1,6 @@
 [package]
 name = "linqr-fixture"
-description = "Sample entities for the linqr workspace's own tests."
+description = "Sample row types for LinqR tests and adapter conformance checks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "linqr-stream"
-description = "Watch LinqR queries over asynchronous streams of Rust rows."
+description = "Query asynchronous streams and follow changing answers to LinqR questions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

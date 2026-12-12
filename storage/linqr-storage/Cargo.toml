@@ -1,6 +1,6 @@
 [package]
 name = "linqr-storage"
-description = "The storage layer of linqr: lowers a plan to a physical template and defines the adapter contract."
+description = "Translate LinqR plans into reusable physical templates for database adapters."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

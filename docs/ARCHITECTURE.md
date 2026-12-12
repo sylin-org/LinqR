@@ -1,51 +1,68 @@
 # Architecture
 
-LinqR has three tiers with one-way dependencies between them:
+LinqR is a native query engine for Rust. Follow a [saved question](../README.md)
+from the caller to the result. The same `workload` asks for the sum of points
+on unassigned open tickets. The source determines how LinqR executes it.
+
+| Source | Work performed | Result delivered |
+| --- | --- | --- |
+| `Vec<Ticket>` | The collection executor filters rows and checks each addition in one pass. | A total or an evaluation error. |
+| SQLite table | The adapter compiles and binds a SQL statement. SQLite filters and aggregates inside the database. | A scalar or a storage error, which can carry the evaluation error. |
+| `Feed<Ticket>` | The stream adapter folds matching arrivals into the running total. | With `changes`, the first answer and each subsequent change. |
+
+## Execution paths
+
+`#[derive(Queryable)]` describes a row. A plain closure or `q!` supplies an
+expression. Both use the same operators to build a typed logical plan.
+A terminal such as `sum` completes the question.
 
 ```text
- core: intent                    storage: translation                 adapter: one engine
- ------------                    --------------------                 -------------------
- #[derive(Queryable)]            lower_to_physical(scope, plan, ..)   PlanCompiler::compile(&template)
- |p| ..     (probed)             PhysicalTemplate + &[Scalar]         artifact in the engine's own form
- q!(|p| ..) (one run)            PlanCompiler, ArtifactCache          bind, execute, decode
- Plan<T>, its meaning            StorageError                         its own reasons, its own names
- execution over collections      conformance kit
+                                   +-- Rust collection -> local executor
+Rust expression -> logical plan ---+-- stream -> incremental evaluation
+                                   +-- database -> physical template
+                                                   -> adapter command
+                                                   -> database execution
 ```
 
-The core speaks only LinqR: what is asked for, and what that means. It contains no physical
-plan, no driver contract, no storage error and no stored form of any value. The storage tier
-holds what every engine needs in order to run a plan and names no engine. An adapter decides
-everything about its own engine ([ADR 0013](adr/0013-an-agnostic-core.md)).
+**Core** defines the query language, its observable behavior and collection
+execution. **Storage** translates plans into value-free templates, defines the
+database adapter contract and supplies the conformance kit. **Adapters** connect
+specific sources. A database adapter binds values and decodes results. The
+database chooses its own physical access paths. [ADR 0013](adr/0013-an-agnostic-core.md)
+describes why database details stay outside core.
 
 ## Workspace
 
 Database adapters depend on the storage layer, which depends on core. The stream adapter
-depends directly on core for plan evaluation and watcher dispatch.
+depends directly on core for plan evaluation and watcher dispatch. Core depends on
+`linqr-macros` alone by default and re-exports the macros. See the
+[optional column features](QUERY.md#column-types) and [provider capabilities](PROVIDERS.md#conformance-matrix).
 
 | Path | Tier | Contents |
 | --- | --- | --- |
-| `core/linqr-macros` | core | `#[derive(Queryable)]` (structs and unit enums), `#[derive(Projection)]`, `q!`, `#[linqr::queries]` |
+| `core/linqr-macros` | core | `#[derive(Queryable)]` (structs and unit enums), `#[derive(Projection)]`, `q!`, `#[linqr::queries]` via `syn`, `quote` and `proc-macro2` |
 | `core/linqr` | core | entity contract, capture, logical plans, query and join execution contracts, in-memory execution, grouping, plan descriptions |
 | `core/linqr-fixture` | core | sample entities for the workspace's tests |
+| `rules/linqr-verify` | rules | satisfiability, containment and change witnesses for [filters](QUICKSHEET.md#verify-a-filter) |
 | `rules/linqr-rules` | rules | single-pass `#[rules]` (in `linqr-rules-macros`), shared-arena `Policy<T>` (`merge`), `PolicyExt`, `Validate<T>`, `triage`, `audit_slice` / `audit_async`, `explain` / `explain_with`, `compliant_filter` / `violating_filter` |
 | `guard/linqr-guard` | guard | `#[guard(..)]` (in `linqr-guard-macros`), `Guard<Ctx, T>` (including `Guard::for_entity` and multi-relation `Guard::join`), `GuardDemand`, `Guarded<S, Ctx, T>` (including in-flow `AggregateSource`), `GuardContributor<Ctx>`, plan access checks, value veiling `ScalarPresenter` |
 | `storage/linqr-storage` | storage | `lower_to_physical`, `lower_relation_to_physical`, `lower_join_to_physical`, `StorageRelation<Meta>`, `PhysicalTemplate` (`GroupSegment`, `PhysicalSemiJoin`, `PhysicalJoinSpec`), `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` / `eval_fused_multi_projected` / `eval_fused_multi_aggregate` |
 | `storage/linqr-conformance` | storage | 36 capability cases, comparison by order state, 14 mutant adapters, `certify`, schema-driven row generation |
 | `storage/linqr-relational` | storage (relational ring) | `table_name`, `column_name`, `#[relational(..)]`, dialect-aware `SqlChunk` compilation (`SqliteHeadless`, `SqliteChecked`, `Postgres`) including `INNER JOIN`, `EXISTS` / `NOT EXISTS`, `SELECT DISTINCT`, `GROUP BY`, `Decimal`, and `BindRecipe` parameter binding |
-| `storage/linqr-document` | storage (document ring) | engine-agnostic `DocumentCompiler`, `CountedDocumentCompiler`, value-free `DocPipeline` / `DocVal` with parameter and relation slots, `$lookup` joins & semi-joins, `$group`, distinct `$group`, checked `Decimal` / `i64` / `u64` / `f64` folds, and shared `ArtifactCache<DocPipeline>` |
+| `storage/linqr-document` | storage (document ring) | shared `DocumentCompiler`, `CountedDocumentCompiler`, value-free `DocPipeline` / `DocVal` with parameter and relation slots, `$lookup` joins & semi-joins, `$group`, distinct `$group`, checked `Decimal` / `i64` / `u64` / `f64` folds, and shared `ArtifactCache<DocPipeline>` |
 | `adapters/linqr-sqlite` | adapter | `SqliteCompiler` (checked `i64` and `Decimal` UDFs, `GROUP BY`, joins, semi-joins, `distinct`), headless SQL / `WHERE` compilation, `SqliteDatabase`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
-| `adapters/linqr-sqlx` | adapter & bridge | live `PgDatabase` / `AsyncPgTable` / `ScopedPgTable` over `sqlx::PgPool` (34/36 TCK certified) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
-| `adapters/linqr-mongodb` | adapter | `MongoCompiler` and `MongoArtifact` (built on `linqr-document`, binding BSON including `Decimal128`), 100% sync `MongoDatabase` / `MongoCollection` and native async `AsyncMongoDatabase` / `AsyncMongoCollection`, `$expr` validators (32/36 TCK certified) |
-| `adapters/linqr-stream` | stream source | `Feed<S>` drives a caller-supplied asynchronous stream in arrival order across container, count/exists/cardinality, single-pass $O(1)$ `AggregateSource` (including `Decimal`), watched, and micro-batch `paging` terminals |
-| `adapters/linqr-fs` | filesystem source | `Entries` traverses a literal root. `.changes()` turns a filter plan into a `Feed` of typed membership changes. |
-| `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler` (built on `linqr-document`), independent JSON pipeline interpreter, `JsonDocDatabase`, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb` (35/36 TCK certified) |
+| `adapters/linqr-sqlx` | adapter & bridge | live `PgDatabase` / `AsyncPgTable` / `ScopedPgTable` over `sqlx::PgPool` plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
+| `adapters/linqr-mongodb` | adapter | `MongoCompiler` and `MongoArtifact` (built on `linqr-document`, binding BSON including `Decimal128`), synchronous `MongoDatabase` / `MongoCollection` and native async `AsyncMongoDatabase` / `AsyncMongoCollection`, `$expr` validators |
+| `adapters/linqr-stream` | stream source | `Feed<S>` uses `futures-core` and `futures-util`, with optional Tokio polling. It drives a caller-supplied asynchronous stream in arrival order across container, count/exists/cardinality, single-pass $O(1)$ `AggregateSource` (including `Decimal`), watched, and micro-batch `paging` terminals |
+| `adapters/linqr-fs` | filesystem source | `Entries` traverses a literal root using Tokio and `notify`. `.changes()` turns a filter plan into a `Feed` of typed membership changes. |
+| `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler` (built on `linqr-document`), independent JSON pipeline interpreter, `JsonDocDatabase`, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb` |
 | `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` adapter mapping structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde` field paths (Rust 1.87+) |
 | `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and inbound `Filter<T>` lifting across booleans, signed/unsigned ints, strings (including `.contains(..)`), unit enums, `InSet`, and `has`-guarded `Option<T>` (Rust 1.89+) |
-| `integration` | all | cross-adapter tests, property tests, benchmarks, the README doctest |
+| `integration` | all | cross-adapter tests, property tests and benchmarks |
+| `docs/tests` | test | `linqr-doc-tests` executes the published Rust examples with [shared fixtures](VERIFICATION.md#documentation-tests) |
 
-`linqr` depends on `linqr-macros` and nothing else, and its tests depend on nothing outside
-`core/`. An adapter depends on `linqr-storage`, which re-exports the intermediate representation,
-and on its engine. `linqr-conformance` is a dev-dependency of each adapter.
+Core tests stay inside `core/`. Database adapters use the intermediate representation
+re-exported by `linqr-storage` and run `linqr-conformance` as a development dependency.
 
 `Executor` and `AsyncExecutor` run single-source plans (including grouped projections) for rows,
 count or existence. `AggregateSource` folds one or more `AggregateOp`s (`Count`, `Sum`, `Min`,
@@ -55,7 +72,7 @@ runs the joined sum. These contracts pass logical intent and let each source cho
 error type. The core supplies container conversion and exposes the same query expressions
 to collection and provider callers.
 
-Modules of `linqr`:
+### Core modules
 
 | Module | Contents |
 | --- | --- |
@@ -67,6 +84,12 @@ Modules of `linqr`:
 | `query` | `Query`, `LinqSource`, the `IntoFilter` / `IntoOrder` / `IntoSelect` frontend traits, slice execution, `Executor`, `Collect`, `Terminals` |
 | `group` | `AggregateSource`, `Aggregates`, `PortableGroupShape`, `SummaryShape`, `GroupShape`, `Groups`, in-memory and plan-lowered `group_by` |
 | `join` | relationship descriptors, flat binding scopes, the deferred join tree, and collection join execution |
+| `collections` | collection sources, destinations, local scans and in-place selection |
+| `question`, `cardinality` | typed answers, saved terminals and bounded decisions |
+| `watch`, `paging`, `streaming` | startup facts, delivery callbacks, page state and incremental execution |
+| `describe`, `inspect` | local descriptions and the contract for source planning evidence |
+| `scoped` | mandatory filters that apply before caller stages |
+| `value` | portable decimal, date, timestamp and UUID types |
 
 ## 1. Entities and schema
 
@@ -310,7 +333,7 @@ events to caller-owned contributors. Both crates depend on the core independentl
    `Count`, `Exists`, and `BoundedCount` drop non-fallible projections and prune any unwindowed
    infallible `Sort` stage (`!arena.can_error(key)`). Any windowed block, fallible sort block, or
    order-sensitive row demand receives its full effective ordering: its own keys followed by the
-   keys inherited from inner blocks. An engine therefore needs neither a stable sort nor an
+   keys inherited from inner blocks. A database therefore needs neither a stable sort nor an
    order-preserving subquery to produce the defined result.
 
 `PhysicalTemplate` holds the schema, the nodes, the parameter kinds, any `GroupSegment`s
@@ -355,13 +378,15 @@ The cached template carries neither collection names nor values.
 
 ## 5. Reference evaluators
 
-`linqr` contains two independent in-memory evaluators:
+The workspace checks execution at two levels.
 
-- `eval_unfused_rows` applies the logical stages one at a time. It defines the meaning.
-  `eval_unfused_items` is the same interpreter over items that are or borrow the entity (`&T` or
-  `T`): rows are filtered, sorted and windowed by move and none is copied. It provides an
-  independent reference for the collection executor.
-- `eval_fused_rows` interprets a `PhysicalTemplate`. Agreement between the two checks the fuser.
+- In [core](../core/linqr/src/ir.rs), `eval_unfused_rows` applies the logical
+  stages one at a time. `eval_unfused_items` interprets the same operations
+  over borrowed or owned items, moving rows through filters, sorts and windows.
+  This provides a reference for the optimized collection executor.
+- In [storage](../storage/linqr-storage/src/lib.rs), `eval_fused_rows` interprets
+  the `PhysicalTemplate`. Comparing the results of the two interpreters checks
+  that combining stages preserves the query's meaning.
 
 ### In-memory sources
 
@@ -418,7 +443,7 @@ A filter without a native mask evaluates its expression in row order on the acti
 When a terminal stops or fails, earlier potentially failing filters continue to run. An error
 in an earlier stage takes precedence even if the row occurs in a later block. A window may
 stop reading once its last row is known and its preceding filters are infallible. Database
-adapters continue to translate the same logical plan into operations on their engine.
+adapters continue to translate the same logical plan into operations on their database.
 
 #### Related execution designs
 
@@ -524,7 +549,7 @@ selected population. Collections return `Result<Out, EvalError>` directly; `Feed
 in $O(1)$ memory and returns `FeedAggregate`; `MongoCollection` and `JsonDocStore` execute
 synchronously; and `AsyncSqliteDb`, `AsyncJsonDocDb`, and `AsyncMongoCollection` return futures.
 Storage lowers the demand to `TerminalDemand::Aggregate(Vec<AggregateOp>)`, and each adapter
-compiles a single engine-side statement or pipeline.
+compiles one database statement or aggregation pipeline.
 
 SQLite evaluates checked aggregates (`_linqr_sum_i64`, `_linqr_sum_u64`, `_linqr_sum_f64`,
 `_linqr_avg`, and declaration-order `CASE` enum extremes) on a Tokio blocking worker, preserving
@@ -555,7 +580,7 @@ offsets use parameter slots. Empty and unbounded windows retain their own shapes
 
 `ExplainSource` accepts the same logical inputs as a row terminal. A provider
 returns its own evidence. Database adapters lower the scoped plan and bind the
-same artifact as row execution, then ask the engine to plan the request.
+same artifact as row execution, then ask the database to plan the request.
 `ExecutionPlan` keeps the redacted logical description, artifact hit flag and native
 operations. Native commands, operands and rejected candidates stay in the adapter.
 `on_finish` uses the ordinary watcher. Only observers requesting timing read the clock.
@@ -572,7 +597,7 @@ passes its private scope to `lower_to_physical`, and the scope is never handed t
 the caller.
 
 **Stored forms belong to the adapter.** `ColumnType::from_scalar` accepts exactly the scalar
-`to_scalar` produces. What an engine returns (an integer for a `bool`, text for an enum, a BSON
+`to_scalar` produces. What a database returns (an integer for a `bool`, text for an enum, a BSON
 date for a calendar day) is turned back into that scalar by the adapter's own `decode`, against
 `output_types()`. A stored value that does not fit is an `Engine` error.
 

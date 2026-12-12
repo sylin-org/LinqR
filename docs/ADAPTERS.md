@@ -1,6 +1,15 @@
 # Writing a LinqR database adapter
 
-An adapter lets a caller write `db.query(|t| t.open).count().await?` and get the count from the database. It owns the handle, storage names, value conversions, native command, and driver errors. The domain type needs only `#[derive(Queryable)]`. A small first implementation can certify with six capabilities.
+A database adapter connects the LinqR query engine to a database. Start with
+`db.query(|t| t.open).count().await?`. The caller derives `Queryable` on the row.
+LinqR captures the filter and the count. The adapter sends a native request
+and returns the count from the database.
+
+The core defines the meaning of each operation. Reuse the shared storage code
+to translate it. The adapter owns the connection, storage names, value
+conversions, native commands and driver errors. When the database cannot
+preserve an operation, report a [typed refusal](#choose-the-error-at-the-boundary).
+A small implementation can certify with [six capabilities](#mandatory-certification-baseline).
 
 ## Choose the owner before writing code
 
@@ -15,7 +24,7 @@ An adapter lets a caller write `db.query(|t| t.open).count().await?` and get the
 A joined sum should call `Self::into_source(tree).run_expr_sum(plan, expr)` after checking the
 captured measure. For asynchronous drivers, await that operation inside the native future.
 Test on a single-threaded runtime. A refused feed must consume zero upstream rows.
-An adapter can refuse exact Decimal division if the engine cannot distinguish overflow,
+An adapter can refuse exact Decimal division if the database cannot distinguish overflow,
 zero divisors and a quotient requiring rounding. Test all three cases and a negative exact
 quotient. Do not round a value to make it fit.
 
@@ -32,7 +41,7 @@ quotient. Do not round a value to make it fit.
 | Composition | Move a filter across a checked fold in separate queries. Check a failing distinct key followed by a window. Verify rows, count, existence and bounded cardinality against each query's own expected result. |
 | Checked output | Order `[i64::MAX, -1]` ascending with a unique tie-breaker, take one, then project `n + 1`. Expect `[0]` from fetch, watch and paging, count one and existence true. Select both rows and require overflow on full fetch and count. Existence still succeeds. Repeat with the failing row in a skipped prefix. |
 | Cancellation | Hold the only connection, start a watch or page, then drop the pending future. Release the connection and verify zero delayed executions. Repeat with and without exact totals. Own any background worker before the first await. |
-| Native optimization | Run those queries on the deployed engine with actual binding and decoding. Confirm a scalar terminal returns a scalar and earlier failures stay observable when the optimizer can discard output columns. |
+| Native optimization | Run those queries on the deployed database with actual binding and decoding. Confirm a scalar terminal returns a scalar and earlier failures stay observable when the optimizer can discard output columns. |
 | Integration | Resolve a separate consumer that already declares the driver. Exercise the caller's connection or transaction where supported. Keep tested versions in lockfiles and only constrain the manifest where required. |
 
 An optional capability can be refused. A successful result must satisfy the whole contract.
@@ -69,17 +78,17 @@ reader for a cursor. Keep live connections, sessions and cursors out of saved pl
 | Read handle | Implement `LinqSource<Entity = T>`, `Executor<Error = StorageError>`, and `Terminals` for a borrowed typed handle. A caller can reuse the handle after a query. | [SQLite handle and terminals](../adapters/linqr-sqlite/src/lib.rs) |
 | Compiler | Implement `PlanCompiler`. Its input is a `&PhysicalTemplate`. Its output is a native artifact or an adapter-defined refusal. | [Storage contract](../storage/linqr-storage/src/lib.rs) |
 | Database boundary | Bind this invocation’s values, execute the native command, and decode its result. Keep the names, driver types and stored representations in the adapter. | [MongoDB compiler and codec](../adapters/linqr-mongodb/src/lib.rs) |
-| Tests | Give the kit a `ConformanceTarget` backed by the actual engine. Exercise the public handle separately. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
+| Tests | Give the kit a `ConformanceTarget` backed by the actual database. Exercise the public handle separately. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
 
 ## Wire one query end to end
 
 1. **Handle the terminal.** `Executor::fetch<Out: FromRow>` receives `Fetch::All` or `Fetch::First`. Convert it with `fetch.into()`. Pass `TerminalDemand::Count` or `Exists` from the respective scalar methods. Asynchronous handles implement `AsyncExecutor` (`fetch_async`) alongside `Terminals` so `.await`, `.all().await`, and `.one().await` suspend cleanly without blocking runtime threads.
 2. **Lower once.** Call `lower_to_physical(scope, plan, demand)`. An unscoped handle passes `None`. A scoped handle owns a private filter plan and passes `Some(&self.mandatory_scope)` for **every** terminal. Lowering places it before the first user stage. Keep that predicate on the database.
-3. **Compile the structure.** Walk `template.blocks` from inner to outer. Within a block translate its filter, ordering and window. Honor `Unbounded`, `Empty`, `Take`, and `Offset`. A block boundary after a window may need a subquery or a new pipeline stage. Translate the terminal demand after the blocks. Reject any shape the engine cannot implement faithfully.
+3. **Compile the structure.** Walk `template.blocks` from inner to outer. Within a block translate its filter, ordering and window. Honor `Unbounded`, `Empty`, `Take`, and `Offset`. A block boundary after a window may need a subquery or a new pipeline stage. Translate the terminal demand after the blocks. Reject any shape the database cannot implement faithfully.
 4. **Bind and execute.** An artifact contains parameter slots. Bind the returned `Vec<Scalar>` through the driver on each execution. A cached artifact may be reused across different thresholds or tenants. Keep any connection-specific prepared statements or name mappings within their valid binding. Execute the filter, window and terminal on the database.
 5. **Decode the requested output.** For rows and first, use `template.output_types()` in projection order. Validate each stored value and convert it to the canonical `Scalar` before calling `Out::from_row`. Scalar terminals return the requested scalar. An empty result gives zero for count, false for existence, and no row for first.
 
-### Preserve effects when only a scalar leaves the engine
+### Preserve errors when the database returns a scalar
 
 A terminal can skip an unused output only if evaluating it cannot fail. Lowering identifies
 these obligations in `PhysicalTemplate::projection_checks`. Evaluate them after the final
@@ -87,7 +96,7 @@ window on all rows counted, the first selected row for existence, or the bounded
 a threshold decision. Use the same expressions, bindings and error mapping as a row query.
 An earlier checked sort or filter still consumes its stage input. An index, a pushed filter
 or an early limit must preserve that behavior. Guard checked Boolean operands in source
-order if the engine can reorder native connectives.
+order if the database can reorder native connectives.
 
 Honor `GroupSegment::must_evaluate` before applying any post-group predicate, window
 or terminal, even with an empty `projection_checks` list. A reference to a group slot
@@ -96,12 +105,13 @@ consume every computed column in a full-frame window. A document pipeline can wr
 the computed row in the same counted envelope used by watched execution. Reuse the
 topology compiler for both regular queries and nested sources.
 
-Run [the Rust comparison cases](../integration/tests/algebra/observable.rs) against the real
-engine. Include a later failing row, a decisive first row, an empty window on each side of a
+Run [the Rust comparison cases](../integration/tests/algebra/observable.rs) against the target
+database. Include a later failing row, a decisive first row, an empty window on each side of a
 checked stage, and a null key after grouping. Verify exact errors as well as returned rows.
 
 The following helper is usable with any adapter compiler. The returned parameters belong to this invocation.
 
+<!-- example: compiler -->
 ```rust
 use linqr::Queryable;
 use linqr_storage::{
@@ -125,7 +135,7 @@ For shared compilation, `ArtifactCache::get_or_compile::<C>(&template)` returns 
 Propagate lowering failures with `?` before consulting the cache or opening a cursor.
 Validate scopes and the caller's plan even when `at_least(0)` can skip execution.
 Apply `bound_template_window(template, params, bound)?` to a prepared count when
-the engine can represent the bound. The limit may require a fresh parameter slot.
+the database can represent the bound. The limit may require a fresh parameter slot.
 Positive `Take` and `Offset` amounts are parameter IDs. Bind them from the current
 invocation. When computing a selected total, use `window.resolve(&params)`. Never bake
 a page size or offset into an artifact. `ArtifactCache::with_capacity(n)` sets a shape
@@ -147,6 +157,7 @@ For SQL, resolve table and column identifiers from the adapter’s mapping and q
 
 Seed tenant 7 with three rows in ID order (closed, open, open). Add an open row from another tenant with a smaller ID.
 
+<!-- example: visible -->
 ```rust
 let visible = db.scoped(|t| t.tenant_id == 7)
     .order_by(|t| t.id).take(2)
@@ -236,20 +247,20 @@ Certification requires every baseline tag to verify and every executed case to a
 
 | Situation | Return | Example |
 | --- | --- | --- |
-| Engine cannot implement the requested shape | `StorageError::Unsupported` | A binary sort would use length before byte value. |
+| Database cannot implement the requested shape | `StorageError::Unsupported` | A binary sort would use length before byte value. |
 | This value cannot be represented exactly | `StorageError::Value` | A microsecond timestamp on a millisecond-only engine. |
 | Evaluating a supported expression fails | `StorageError::Eval` | A checked integer product overflows. |
 | Driver, command or database operation fails | `StorageError::Engine` | A database connection closes mid-query. |
 
-Attach the adapter’s concrete error as the reason. A caller that knows the engine can recover it with `error.reason::<YourError>()`. A database outage must remain visible as an engine failure. [Error definitions](../storage/linqr-storage/src/lib.rs)
+Attach the adapter’s concrete error as the reason. A caller that knows the adapter can recover it with `error.reason::<YourError>()`. A database outage must remain visible as an engine failure. [Error definitions](../storage/linqr-storage/src/lib.rs)
 
 ## Verify before claiming support
 
-- **Certify the actual engine.** Implement `execute_rows`, `execute_count` and `execute_exists` on the test target. Seed isolated data for each case. Use the same compiler, binder, decoder and driver as the public handle. Call `linqr_conformance::certify(&target)` and assert the advertised capability set. Certification runs deliberately broken variants against the target to check that the tests detect their faults.
+- **Certify against the database.** Implement `execute_rows`, `execute_count` and `execute_exists` on the test target. Seed isolated data for each case. Use the same compiler, binder, decoder and driver as the public handle. Call `linqr_conformance::certify(&target)` and assert the advertised capability set. Certification runs deliberately broken variants against the target to check that the tests detect their faults.
 - **Reuse fixtures in every database adapter.** Create one storage object per schema and independent input for the suite. Replace rows between sequential cases, including shrinking and conformance mutants. Give parallel writers and self-joins independent inputs. Clean up once at teardown. Verify stable object identity or count create commands on the live engine. Only tests of schema changes or lifecycle need per-case DDL. See [PostgreSQL](../adapters/linqr-sqlx/tests/live_pg.rs), [MongoDB](../adapters/linqr-mongodb/tests/live.rs) and the [generated comparisons](../integration/tests/algebra.rs).
 - **Test the handle too.** Run a whole-entity fetch, a scalar and tuple projection, first on empty input, and both closure frontends. Reuse one query shape with two bound values. For scoped handles, mix tenants and exercise `take`, `or`, count and existence. For joins, reuse the same key in both tenants and duplicate a matching row.
-- **Compare with the reference.** Add the engine to the generated query comparisons in `integration/tests/algebra.rs`. Exercise nulls, stable ties, windows, guarded arithmetic and error cases. Verify the deployed engine/version explicitly. A skipped live test supplies no evidence for that configuration.
-- **Record the result.** Add verified capabilities and refusals to the README matrix and known verification gaps to the roadmap. When a new semantic capability is introduced, give the kit a case that a deliberately broken implementation fails.
+- **Compare with the reference.** Add the database to the generated query comparisons in `integration/tests/algebra.rs`. Exercise nulls, stable ties, windows, guarded arithmetic and error cases. Verify the deployed engine/version explicitly. A skipped live test supplies no evidence for that configuration.
+- **Record the result.** Add verified capabilities and refusals to the [provider matrix](PROVIDERS.md#conformance-matrix) and known verification gaps to the roadmap. When a new semantic capability is introduced, give the kit a case that a deliberately broken implementation fails.
 
 Run these adapter suites from the repository root.
 
@@ -261,4 +272,4 @@ cargo test --locked -p linqr-mongodb --test live -- --include-ignored
 
 The second and third commands include reachability checks (`LINQR_TEST_POSTGRES_URI` / `127.0.0.1:5432` for PostgreSQL, `LINQR_TEST_MONGODB_URI` / `127.0.0.1:27017` for MongoDB).
 
-[Generated comparisons](../integration/tests/algebra.rs) · [Capability matrix](../README.md#conformance-matrix) · [Verification gaps](ROADMAP.md#known-verification-gaps) · [Workspace verification commands](../AGENTS.md#before-you-finish)
+[Generated comparisons](../integration/tests/algebra.rs) · [Capability matrix](PROVIDERS.md#conformance-matrix) · [Verification gaps](ROADMAP.md#known-verification-gaps) · [Workspace verification commands](../AGENTS.md#before-you-finish)

@@ -1,3 +1,5 @@
+//! Generate rule expressions and validation code for `linqr-rules`.
+
 use proc_macro::TokenStream;
 use proc_macro2::{Group, Ident, TokenStream as Tokens, TokenTree};
 use quote::{format_ident, quote, ToTokens};

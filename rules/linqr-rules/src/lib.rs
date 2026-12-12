@@ -1,4 +1,9 @@
-//! Row policies built from detached LinqR predicates on a shared expression arena.
+//! Define a rule once and use it for validation, selection and audits.
+//!
+//! A [`Policy`] stores named predicates in a shared expression arena. Validate
+//! incoming rows, explain a rejection or apply a filter to stored data.
+//! Application code supplies the rules and chooses how to handle violations.
+
 extern crate self as linqr_rules;
 
 use linqr::entity::{ColumnDef, Schema};

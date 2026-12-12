@@ -1,10 +1,12 @@
-//! SQLite provider for `linqr`, built on `rusqlite`.
+//! Run LinqR queries in SQLite.
 //!
-//! `SqliteCompiler` lowers a value-free `PhysicalTemplate` into a `SqliteArtifact`: SQL text plus
-//! a parameter binding recipe. Artifacts are cached keyed on the template. `SqliteStore` is an
-//! in-memory table for one `Queryable` entity, created and decoded from the entity's schema.
-//! `AsyncSqliteDb` is the queryable handle (`db.query(|p| ..).await?`) and `ScopedSqliteDb` the
-//! same handle sealed behind a mandatory row scope.
+//! Use [`SqliteDatabase`] for multiple tables and joins, or [`SqliteStore`] for a
+//! single in-memory table. [`AsyncSqliteDb`] provides asynchronous access to a store.
+//! [`ScopedSqliteDb`] applies a mandatory filter before caller stages.
+//!
+//! `SqliteCompiler` turns a physical template into SQL and a binding recipe.
+//! Managed connections register functions for checked arithmetic. Standalone
+//! SQL compilation refuses expressions that require those functions.
 
 use linqr_storage::*;
 use linqr::query::IntoFilter;

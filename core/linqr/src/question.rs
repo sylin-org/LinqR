@@ -1,5 +1,8 @@
-//! A complete, source-free request. The terminal's Rust type selects the source
-//! contract and preserves its native result or future.
+//! Save a complete question and run it on compatible sources.
+//!
+//! The terminal selects the execution contract. A collection returns its answer
+//! directly, while an asynchronous database handle returns a future.
+
 use crate::cardinality::{Cardinality, CardinalitySource};
 use crate::group::AggregateSource;
 use crate::ir::{AggregateOp, LogicalPlan, Plan};
@@ -7,6 +10,10 @@ use crate::query::{LinqSource, Terminals};
 use crate::{FromRow, Queryable, ScalarPresenter};
 use std::marker::PhantomData;
 
+/// A logical plan over `T` and a terminal `K`, independent of a particular source.
+///
+/// Call `source.run(&question)` to get the answer or `source.observe(&question)`
+/// to attach callbacks for one execution.
 pub struct Question<T: Queryable, K> {
     plan: LogicalPlan<T>,
     terminal: K,

@@ -1,6 +1,6 @@
 [package]
 name = "linqr-sqlite"
-description = "SQLite provider for linqr (bundled rusqlite)."
+description = "Run LinqR queries on managed SQLite databases with bundled rusqlite."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

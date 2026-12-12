@@ -1763,6 +1763,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "linqr-doc-tests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "linqr",
+ "linqr-cedar",
+ "linqr-fs",
+ "linqr-guard",
+ "linqr-jsondoc",
+ "linqr-mongodb",
+ "linqr-relational",
+ "linqr-rules",
+ "linqr-sqlite",
+ "linqr-sqlx",
+ "linqr-storage",
+ "linqr-stream",
+ "linqr-verify",
+ "mongodb",
+ "sqlx",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "linqr-document"
 version = "0.1.0"
 dependencies = [

@@ -1,6 +1,6 @@
 [package]
 name = "linqr-relational"
-description = "What relational adapters for linqr share: table and column naming, and the #[relational(..)] attribute."
+description = "Compile LinqR plans into SQL and share table mapping, query preparation and parameter binding across relational adapters."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

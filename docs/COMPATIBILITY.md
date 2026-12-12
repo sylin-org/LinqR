@@ -1,10 +1,35 @@
 # Compatibility and adoption
 
-LinqR 0.1 is a pre-1.0 Rust workspace. Choose either [MIT](../LICENSE-MIT) or
-[Apache-2.0](../LICENSE-APACHE). Distribution is by source. Keep all LinqR crates
-on the same checkout or Git revision and commit your application's lockfile.
-The [standalone consumer](../examples/tickets/Cargo.toml) needs only core by default.
-Its `sqlite` feature adds the managed driver and a runtime.
+Start with the `linqr` crate to run queries on Rust collections. The
+[standalone consumer](../examples/tickets/Cargo.toml) uses just that dependency
+by default. Its `sqlite` feature adds the managed driver and a runtime.
+
+LinqR 0.1 is distributed from source under your choice of [MIT](../LICENSE-MIT)
+or [Apache-2.0](../LICENSE-APACHE). Pin the engine and adapters to the same
+checkout or Git revision. Commit your application's lockfile.
+
+## Try it locally
+
+Run the [ticket search](../examples/tickets/src/main.rs) from the repository root.
+It ranks open login fixes and prints `Open ticket points = 8`. The SQLite run also
+prints the query plan and the number of rows delivered.
+
+```sh
+cargo run --locked --manifest-path examples/tickets/Cargo.toml
+cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
+```
+
+## Choose dependencies
+
+Start with the [core dependency](../README.md#quick-start). Use a local path or
+pin the same Git revision for every LinqR crate.
+
+- For collections, `linqr` supplies the derive, prelude and execution.
+- Add the [adapter for your source](PROVIDERS.md) in the crate that uses it.
+  Async SQLite examples use Tokio. Feed examples use `linqr-stream` and
+  `futures-util` for stream construction and `TryStreamExt`.
+- For a [new database adapter](ADAPTERS.md), depend on `linqr-storage` and
+  put `linqr-conformance` under `[dev-dependencies]`.
 
 ## What to pin
 
@@ -17,7 +42,7 @@ Its `sqlite` feature adds the managed driver and a runtime.
 - **Database.** The live jobs target PostgreSQL 17 and standalone MongoDB 8.0.
   SQLite uses the bundled library. Test the plans with your own indexes, engine
   version, collation and data distribution. A planner can choose a different plan
-  for the next request. The [adapter matrix](../README.md#core-storage-and-adapters)
+  for the next request. The [adapter matrix](PROVIDERS.md#conformance-matrix)
   records the tested capabilities and limitations.
 - **Application.** Use the [operator sheet](QUICKSHEET.md) for the public query
   surface. Keep expression nodes, physical templates, parameter slots and compiled
@@ -32,6 +57,6 @@ a deprecation period. See the [design principles](../VISION.md#principles).
 
 Rebuild the standalone example and your application's queries, then compare
 selected rows, ordering, empty inputs and errors against your fixtures. Exercise
-scoped handles and pushdown against the actual engines. Unsupported shapes return
+scoped handles and pushdown against the databases you deploy. Unsupported shapes return
 a typed error. Index selection, cache residency and timing are observations and
 can vary independently of results.

@@ -1,6 +1,6 @@
 [package]
 name = "linqr-document"
-description = "Engine-agnostic document pipeline topology shaper for linqr."
+description = "Compile LinqR queries into reusable pipelines for document databases."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

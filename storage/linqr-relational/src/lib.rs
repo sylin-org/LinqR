@@ -1,8 +1,11 @@
-//! Shared table mapping, query preparation, SQL compilation and parameter binding.
+//! SQL compilation, table mapping and parameter binding for LinqR database adapters.
 //!
-//! An entity says nothing about storage. A relational adapter names the table and the columns
-//! with [`table_name`] and [`column_name`], which apply a default rule unless the entity carries
-//! a `#[relational(..)]` attribute:
+//! [`RelationalQuery`] prepares tables, relationships and joins.
+//! [`compile_relational`] produces SQL chunks and a binding recipe for a dialect.
+//! Use [`compile_relational_where`] for a predicate inside a caller-owned query.
+//!
+//! [`table_name`] and [`column_name`] supply default names. Place
+//! `#[relational(..)]` above the derive to override them.
 //!
 //! ```
 //! use linqr::prelude::*;

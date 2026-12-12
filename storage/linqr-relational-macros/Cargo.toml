@@ -1,6 +1,6 @@
 [package]
 name = "linqr-relational-macros"
-description = "The #[relational(..)] attribute. Use it through the linqr-relational crate."
+description = "Table and column mapping attributes for LinqR relational adapters."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

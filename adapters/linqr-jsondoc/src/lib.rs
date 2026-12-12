@@ -1,10 +1,11 @@
-//! An in-process JSON document-tree provider for `linqr`.
+//! Evaluate LinqR queries over JSON documents in the current process.
 //!
-//! Documents are `serde_json::Value` trees (a nested `1:1` struct is a nested object, an enum is
-//! its variant name, bytes are `{"$bytes": "<hex>"}`, and decimals are `{"$decimal": "<norm>"}`).
-//! `JsonDocCompiler` delegates structural lowering to [`linqr_document::DocumentCompiler`] and
-//! shares its value-free [`ArtifactCache<DocPipeline>`]; an independent JSON pipeline interpreter
-//! in [`eval`] executes the compiled [`DocPipeline`] directly over JSON document collections.
+//! `JsonDocCompiler` shares [`linqr_document::DocumentCompiler`] and its cache
+//! with the MongoDB adapter. An independent interpreter executes the compiled
+//! [`DocPipeline`] on collections of `serde_json::Value` trees.
+//!
+//! Nested structs become nested objects. An enum uses its variant name.
+//! Bytes use `{"$bytes": "<hex>"}` and decimals use `{"$decimal": "<norm>"}`.
 
 mod eval;
 

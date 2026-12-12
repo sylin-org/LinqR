@@ -1,28 +1,29 @@
 # Roadmap
 
-Engineering work for the next phase, organized by core and adapter. Existing capabilities
-are identified where they supply the starting point for a task.
+The [design principles](../VISION.md#principles) guide work on the native Rust
+query engine. The core track covers the language, plan semantics and execution
+on collections. The adapter track extends those operations to other sources and
+tests whether each source can preserve their meaning.
 
-The core track is the project's progress. The adapter track is optional breadth, and a source of
-findings for the core.
+Start with [the core](#core), [adapter opportunities](#adapters) or
+[known verification gaps](#known-verification-gaps). For supported capabilities,
+see the [provider guide](PROVIDERS.md).
 
-The [Epic 02 task index](#epic-02--portable-query-intent-and-pull-based-paging) tracks the
-query-intent and paging work. [Epic 04](#epic-04--business-rule-substrate-and-brownfield-interop)
-tracks composable business-rule validation, domain vocabulary, and brownfield interop.
-[Epic 05](#epic-05--reductive-flow-architecture-and-production-alignment) tracks the reductive
-pipeline realignment across column protocols, typed predicates, flow execution, relational chunks,
-and adapter parity.
-
-[Epic 08](#epic-08--semantic-reliability) covers complete plans, recoverable evaluation,
-source-owned execution and exact arithmetic.
-[Epic 09](#epic-09--filesystem-queries-and-live-changes) applies the one intent, one plan
-principle to file selection and live changes.
-[Epic 10](#epic-10--execution-confidence) covers execution confidence and adoption.
-[Epic 11](#epic-11--observable-query-semantics) covers expression fidelity and adoption on an existing database.
-
-[Epic 12](#epic-12--semantic-authority-and-provider-adherence) covers composition and provider adherence.
-
-[Epic 13](#epic-13--thin-adapters-and-shared-semantics) gives each semantic decision one owner and verifies both frontends against Rust.
+| Epic | Main responsibility |
+| --- | --- |
+| [02](#epic-02--portable-query-intent-and-pull-based-paging) | Portable queries and pull-based paging |
+| [03](#epic-03--one-summary-across-vec-sqlite-and-mongodb) | A common summary across memory and databases |
+| [04](#epic-04--business-rule-substrate-and-brownfield-interop) | Domain vocabulary, validation and existing applications |
+| [05](#epic-05--reductive-flow-architecture-and-production-alignment) | Column types, predicates, execution and SQL compilation |
+| [06](#epic-06--unified-aggregates-and-server-side-group-pushdown-completed) | Aggregates and grouping in the database |
+| [07](#epic-07--ring-shaped-topologies-core-stream-joins-and-domain-primitives-completed) | Shared adapter code, joins and domain types |
+| [08](#epic-08--semantic-reliability) | Complete plans, evaluation errors and exact arithmetic |
+| [09](#epic-09--filesystem-queries-and-live-changes) | Filesystem queries and live changes |
+| [10](#epic-10--execution-confidence) | Adoption, diagnostics and execution evidence |
+| [11](#epic-11--observable-query-semantics) | Expression fidelity and existing database schemas |
+| [12](#epic-12--semantic-authority-and-provider-adherence) | Query composition and provider behavior |
+| [13](#epic-13--thin-adapters-and-shared-semantics) | Shared expression semantics across both frontends |
+| [14](#epic-14--complete-questions-and-live-answers) | Saved questions, reusable filters and live answers |
 
 ## Core
 
@@ -76,6 +77,7 @@ should mean before it becomes part of the public API.
 
 An ordered query over a finite source can be pulled in pages. [Paging decision](adr/0018-pull-pages-from-one-execution.md)
 
+<!-- example: draw -->
 ```rust
 let mut pages = ranked.paging();
 while let Some(page) = pages.pull(20).await? {
@@ -128,7 +130,7 @@ the diagram. States that record identical comparison sequences could share one s
 
 Done when: the `filter` rows of the benchmark improve and the property tests pass.
 
-The [open-tickets benchmark](../README.md#the-open-tickets-benchmark) exercises shared
+The [open-tickets benchmark](VERIFICATION.md#the-open-tickets-benchmark) exercises shared
 field preparation, filter composition and several terminal consumers. The remaining experiments
 are reducing capture cost on tiny collections and measuring additional native predicate
 operations, including nullable comparisons and text, against their expression evaluator.
@@ -202,7 +204,7 @@ The existing [intent acceptance cases](#query-intents-selected-for-design) and
 | Deliverable | First proof | Cross-source proof |
 | --- | --- | --- |
 | Pager with `pull`, `position`, `total` and `percent` | Ordered, finite Vec query with borrowed or owned rows and projections | SQLite and MongoDB over one execution per pager. The live feed remains a regression test for the shared observer. |
-| `at_least(n)` and `is_unique()` | Vec, after filters and windows | An open feed can answer as soon as its result is known. SQLite and MongoDB answer on the engine. |
+| `at_least(n)` and `is_unique()` | Vec, after filters and windows | An open feed can answer as soon as its result is known. SQLite and MongoDB compute the answer in the database. |
 | Named scalar expressions | A domain helper used by both `select` and `sum` on Vec | Reuse the same definition on MongoDB. Verify binding and projection types across both capture frontends. |
 | Whole-query `summarize` | Count and checked sum in one Vec scan | MongoDB returns both from one aggregation. SQLite's checked sum remains a separate roadmap capability. |
 | Relationship presence and absence | Vec returns original left rows in order | MongoDB applies both input scopes and returns the qualifying left rows in one command. |
@@ -537,12 +539,13 @@ subscribe to changes in the same selection. The [one intent, one plan law](../VI
 applies to every spelling. [ADR 0029](adr/0029-canonical-predicates-and-filesystem-changes.md)
 defines the boundary between plan, source and delivery.
 
+<!-- example: inventory -->
 ```rust
 use linqr_fs::prelude::*;
 
-let by_path = fs.files("src").query(|f| f.path.matches("**/*.rs"));
-let by_file = fs.files("src").query(|f| f.matches("**/*.rs"));
-let rust = fs.files("src").matching("**/*.rs");
+let by_path = fs.files(root).query(|f| f.path.matches("**/*.rs"));
+let by_file = fs.files(root).query(|f| f.matches("**/*.rs"));
+let rust = fs.files(root).matching("**/*.rs");
 
 let bytes = by_path.sum(|f| f.size).await?;
 let count = by_file.count().await?;
@@ -698,6 +701,7 @@ query vocabulary unchanged.
 Two spellings share one definition of every scalar operation. For optional fields,
 both queries include the row where both values are absent.
 
+<!-- example: nullable -->
 ```rust
 let plain = rows.query(|r| r.have == r.want);
 let explicit = rows.query(q!(|r| r.have == r.want));
@@ -847,7 +851,7 @@ between builds. Small differences in full scans provide weak evidence of a regre
   policies over historical datasets with certified semantic parity.
 
 An adapter is certified with `linqr-conformance` and added to the property tests before it is
-listed in the README.
+listed in the [provider guide](PROVIDERS.md#conformance-matrix).
 
 ## Known verification gaps
 

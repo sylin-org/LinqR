@@ -1,6 +1,7 @@
-//! Procedural macros for `linqr`: the explicit `q!` capture frontend, and the `Queryable` /
-//! `QueryableEnum` / `Projection` derives that generate what both frontends need per entity.
-//! `linqr` re-exports all of them; depend on `linqr`, not on this crate.
+//! Build typed LinqR queries from Rust structs, enums and expressions.
+//!
+//! Import the derives, `q!` and `#[linqr::queries]` through `linqr`. The generated
+//! proxies support both plain closures and explicit capture.
 //!
 //! # `q!(|p| <body>)`
 //!

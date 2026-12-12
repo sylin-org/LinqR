@@ -1,5 +1,6 @@
 [package]
 name = "linqr-verify"
+description = "Check LinqR filters for satisfiability, containment and counterexamples."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

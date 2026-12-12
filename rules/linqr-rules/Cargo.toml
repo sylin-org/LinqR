@@ -1,5 +1,6 @@
 [package]
 name = "linqr-rules"
+description = "Express row policies as LinqR predicates for validation and database audits."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

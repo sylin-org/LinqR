@@ -29,6 +29,7 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo run --locked --manifest-path examples/tickets/Cargo.toml
       - run: cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
+      - run: cargo run --locked -p linqr-integration --example live_total
 
   databases:
     runs-on: ubuntu-latest
@@ -59,6 +60,7 @@ jobs:
       - run: cargo +stable test --locked --release -p linqr-sqlx --test live_pg --test transaction -- --include-ignored
       - run: cargo +stable test --locked --release -p linqr-mongodb --test live -- --include-ignored
       - run: cargo +stable run --locked --release --manifest-path examples/eligibility/Cargo.toml --target-dir target
+      - run: cargo +stable test --locked --release -p linqr-doc-tests
       - run: cargo +stable test --locked --release -p linqr-integration --test algebra proptest
         env:
           PROPTEST_CASES: "20000"

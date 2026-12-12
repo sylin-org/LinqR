@@ -1,6 +1,6 @@
 [package]
 name = "linqr-mongodb"
-description = "MongoDB aggregation-pipeline provider for linqr."
+description = "Execute LinqR queries as MongoDB aggregation pipelines with synchronous and asynchronous drivers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,0 +1,33 @@
+[package]
+name = "linqr-doc-tests"
+description = "Executable Rust examples from the LinqR guides."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[test]]
+name = "guides"
+path = "guides.rs"
+
+[dev-dependencies]
+linqr.workspace = true
+linqr-verify.workspace = true
+linqr-rules.workspace = true
+linqr-guard.workspace = true
+linqr-cedar.workspace = true
+linqr-storage.workspace = true
+linqr-relational.workspace = true
+linqr-sqlite.workspace = true
+linqr-sqlx.workspace = true
+linqr-jsondoc.workspace = true
+linqr-mongodb.workspace = true
+linqr-stream.workspace = true
+linqr-fs.workspace = true
+futures-util = "0.3"
+mongodb.workspace = true
+sqlx = { version = "0.8.3", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["time"] }
+anyhow.workspace = true

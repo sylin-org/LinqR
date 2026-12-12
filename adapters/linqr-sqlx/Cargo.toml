@@ -1,6 +1,6 @@
 [package]
 name = "linqr-sqlx"
-description = "Compile, bind, and execute LinqR SQLite and live PostgreSQL queries over SQLx."
+description = "Run LinqR queries on PostgreSQL and bind SQL fragments in caller-owned PostgreSQL and SQLite transactions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

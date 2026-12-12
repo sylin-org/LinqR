@@ -1,6 +1,6 @@
 [package]
 name = "linqr-fs"
-description = "Query filesystem entries and observe changes to matching sets."
+description = "Query filesystem entries with LinqR and follow changes to the matching files."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,4 +1,4 @@
-//! Exact questions about the set of rows accepted by a filter.
+//! Compare LinqR filters and find rows that distinguish them without opening a source.
 //!
 //! Direct boolean and integer columns (including nullable columns), comparison with
 //! literals, null tests and boolean combinations partition each domain into a

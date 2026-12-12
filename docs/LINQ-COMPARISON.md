@@ -1,5 +1,10 @@
 # .NET LINQ and LinqR capability matrix
 
+LinqR is a native query engine for Rust. This comparison follows a query
+from the expression a developer writes to the work each source performs.
+For a port, start with [one query in both APIs](#one-query-in-both-apis)
+and check the [semantic differences](#semantic-differences-that-matter-in-a-port).
+
 **Baseline, December 10, 2026** · .NET **11.0.1**, EF Core **11.0.1**, and LinqR **0.1.0** at `25dc455`. The .NET columns distinguish local `Enumerable`, local asynchronous `AsyncEnumerable`, and provider-facing `Queryable`. Provider examples use EF Core and the MongoDB .NET driver. The matrix records API and documented behavior. It includes no fresh benchmark or provider certification for .NET. [Microsoft release policy](https://dotnet.microsoft.com/en-us/platform/support/policy) · [EF Core package](https://www.nuget.org/packages/Microsoft.EntityFrameworkCore/11.0.1) · [LinqR baseline](https://github.com/sylin-org/LinqR/commit/25dc45521526eaf0ae39657b31b95b6474dbb831)
 
 ## Query model and developer experience
@@ -34,7 +39,7 @@
 | Combine sequences by position | `Concat`, `Append`, `Prepend`, `Zip` | Async counterparts | `Concat` can translate as a set operation that keeps duplicates. Translation varies for positional operations. | No multi-source sequence combinators. A caller can compose native iterators or streams upstream. |
 | Generate and adapt sequences | `Range`, `Repeat`, `Empty`, `Cast`, `OfType`, `DefaultIfEmpty` | Async generators and adapters including `ToAsyncEnumerable` | Type filtering and default-row behavior depend on the provider. | Sources come from Rust collections, adapter handles, or caller-supplied feeds. |
 | Existence and quantifiers | `Any`, `All`, `Contains` | `AnyAsync`, `AllAsync`, `ContainsAsync` | `Any` and common quantifier or membership shapes translate subject to the provider. | `exists`, plus `at_least(n)` and `is_unique()` over selected rows. Feeds support the two bounded decisions. |
-| Count | `Count`, `LongCount`, `TryGetNonEnumeratedCount` | `CountAsync`, `LongCountAsync` | Counts commonly execute on the engine. | `count` on collections and database handles, including after a window. A watcher separately returns delivered-row counts on successful completion. |
+| Count | `Count`, `LongCount`, `TryGetNonEnumeratedCount` | `CountAsync`, `LongCountAsync` | Counts commonly execute in the database. | `count` on collections and database handles, including after a window. A watcher separately returns delivered-row counts on successful completion. |
 | First, only, last, indexed row | `First`, `Single`, `Last`, `ElementAt` and default variants | Async versions | Provider-specific. MongoDB documents `First` and `Single`. | `first` in memory and `one().await?` on database handles yield an `Option`. No dedicated last, indexed, or exactly-one terminal. |
 | Numeric and custom reduction | `Sum`, `Average`, `Min`, `Max`, `MinBy`, `MaxBy`, `Aggregate` | Async counterparts, including awaited accumulator overloads | Many fixed aggregates translate. Arbitrary accumulators remain local unless a provider implements them. | `sum`, `avg`, `min`, `max`, and multi-measure `summarize` across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore` through `AggregateSource` (with checked `i64` sum overflow and declaration-order enum extremes). No general fold or `min_by`/`max_by` terminal. |
 | Group and look up | `GroupBy`, `ToLookup`, `CountBy`, `AggregateBy` | `GroupBy`, `ToLookupAsync`, `CountBy`, `AggregateBy` | EF Core translates common grouped scalar aggregates. The MongoDB driver supports `GroupBy`. Other shapes vary. | Portable `group_by(..).select(..)` shapes (`g.key`, `g.count()`, `g.sum`, `g.min`, `g.max`, `g.avg`) lower into `Plan<T>` and push down server-side on SQLite, `linqr-sqlx` (SQLite/PostgreSQL), MongoDB, and `JsonDocStore`. Member-retaining shapes (`Groups`, `g.rows()`) run on in-memory collections; `Feed` refuses `group_by` upfront without polling. |
@@ -64,23 +69,11 @@
 
 ## LinqR support by source
 
-| Capability | Vec / Slices | SQLite (`linqr-sqlite`) | PostgreSQL (`linqr-sqlx`) | MongoDB (`linqr-mongodb`) | JSON document reference | Live feed |
-| --- | --- | --- | --- | --- | --- | --- |
-| Filter (including `.contains(..)`), projection, skip and take | Yes | Yes | Yes | Yes | Yes | Yes, in arrival order |
-| `.distinct()` | Yes (preserves first-appearance order) | Yes | Yes | Yes | Yes | Refused before polling |
-| Sort and ordered paging | Yes | Yes | Yes | Yes | Yes | Sort refused before polling |
-| Ordinary rows, first, count, exists | Yes | Yes | Yes | Yes (sync & native async) | Yes | Async terminals in arrival order |
-| Exact fixed-point division | Yes | Yes, managed | Refused | Refused | Yes | Yes, per row |
-| Checked sum, `min`, `max`, `avg`, and multi-measure `summarize` (`i64`, `u64`, `f64`, `Decimal`) | Yes | Yes | Yes | Yes (`Vec<u8>` `min`/`max` refused) | Yes | Yes, single-pass $O(1)$ fold |
-| Grouping (`group_by`) | Yes (measures and `g.rows()`/`Groups`) | Yes (portable measure projections) | Yes (portable measure projections) | Yes (portable measure projections) | Yes (portable measure projections) | Refused before polling |
-| Projected inner join (`.join(..).select(..)`) + post-join `group_by` / `sum` | Yes (plus zero-copy `.pairs()`) | Yes (`SqliteDatabase`) | Yes (`PgDatabase`) | Yes (`MongoDatabase` & `AsyncMongoDatabase`) | Yes (`JsonDocDatabase`) | Refused before polling |
-| Watched rows | Synchronous | Async API, blocking worker | Native async stream | Native async cursor | Async / sync wrapper | Async stream |
-| Watch percentage | Exact output when known, otherwise observable input length | Opt-in exact output from the same SQL statement | Opt-in exact output from the same SQL statement | Opt-in exact output from the same aggregation | Input/output where known | Silent for an unknown total |
-| Stateful page pulls | Yes | Yes | Yes | Yes on the async handles | Yes | Yes |
-| Bounded cardinality | Yes | Yes | Yes | Yes (sync & native async) | Yes | Yes |
-| Filter by related match or absence (`.with` / `.without`) | Yes | Yes (`SqliteDatabase`) | Yes (`PgDatabase`) | Yes (`MongoDatabase` & `AsyncMongoDatabase`) | Yes (`JsonDocDatabase`) | Refused before polling |
-
-SQLite is currently an in-memory store. MongoDB conformance runs against a standalone server. The exact-total modes add engine work before the first delivery. MongoDB's mode requires MongoDB 5.0 or later and can separately report a requested cursor batch size. Native engine arithmetic outside proven checked paths can diverge at numeric limits. [LinqR conformance matrix](../README.md#conformance-matrix) · [Verification gaps](ROADMAP.md#known-verification-gaps)
+When porting an expression, check the [provider matrix](PROVIDERS.md#conformance-matrix)
+for numeric precision, ordering, text operations and grouping. A [live feed](PROVIDERS.md#grouping-and-joins)
+preserves arrival order and refuses operations that require global ordering or grouping.
+[Progress reporting](PROVIDERS.md#progress-and-counts) depends on what each source
+can know at the start of a run. See also [verification gaps](ROADMAP.md#known-verification-gaps).
 
 ## Semantic differences that matter in a port
 
@@ -96,7 +89,7 @@ SQLite is currently an in-memory store. MongoDB conformance runs against a stand
 | How do numbers and errors travel? | CLR overloads define their types and checked behavior locally. Provider arithmetic, coercion and exceptions depend on translation. | In-memory evaluation and decoding return `Result`. Arithmetic includes checked `i64` and exact Decimal division. Providers preserve the requested semantics or refuse the expression. |
 | What counts as 100%? | Application-defined when progress is added around a query. | Completion of the measured quantity. An early window can finish before 100% of input has been examined. A run without a meaningful denominator emits no percentage. |
 
-[EF Core null comparisons](https://learn.microsoft.com/en-us/ef/core/querying/null-comparisons) · [LinqR column types](../README.md#column-types) · [LinqR frontend differences](../README.md#differences-between-the-frontends) · [LinqR limits](../README.md#limits)
+[EF Core null comparisons](https://learn.microsoft.com/en-us/ef/core/querying/null-comparisons) · [LinqR column types](QUERY.md#column-types) · [LinqR frontend differences](QUERY.md#differences-between-the-frontends) · [LinqR limits](QUERY.md#errors-and-limits)
 
 ## One query in both APIs
 
@@ -106,6 +99,7 @@ For a local collection, both APIs can express an open-ticket search in one line.
 bool anyOpen = tickets.Any(t => t.Open);
 ```
 
+<!-- example: any -->
 ```rust
 let any_open = tickets.query(|t| t.open).exists()?;
 ```
@@ -119,6 +113,7 @@ static IQueryable<long> FirstOpenIds(IQueryable<Ticket> source) =>
 var ids = await FirstOpenIds(db.Tickets).ToListAsync();
 ```
 
+<!-- example: first_ids -->
 ```rust
 let first_open_ids = Ticket::plan().query(|t| t.open)
     .order_by(|t| t.id).take(10).select(|t| t.id);
@@ -130,7 +125,21 @@ The SQLite watch and the Vec collection return the same ordered IDs for equivale
 
 ## What the comparison says about LinqR
 
-- **The strongest overlap is the single-source query.** Filtering, projection, ordering, and paging already carry the same plan across collections and both databases. Live streams keep the incremental subset. The watcher demonstrates that a second database can implement the execution contract entirely inside its adapter. [Cross-source integration test](../integration/tests/minimal.rs)
-- **The strongest difference is a small, inspectable plan that can be reused with another source.** .NET offers expression trees and compiled queries. LinqR makes the portable part explicit and keeps startup facts and callbacks attached to each execution. That lets the caller describe the query once while the source determines how it can execute and what progress it can report. [Architecture](ARCHITECTURE.md)
-- **The breadth gap is narrowing deliberately.** .NET has general sequence composition, outer joins, collection quantifiers, and more query providers. For LinqR's set-query use case, filtering (including `.contains(..)`), `.distinct()`, `Decimal` arithmetic, projection, ordering, unified aggregates (`sum`, `min`, `max`, `avg`, `summarize`), `.with` / `.without` semi-joins, projected `.join(..).select(..)`, and server-pushed `group_by` now run across collections, SQLite, PostgreSQL, and MongoDB; the highest-value remaining gaps are outer joins and composite join keys. [Roadmap](ROADMAP.md)
-- **Performance answers require a versioned workload.** The repo's existing Vec benchmark separates fresh capture, saved plans, first hit, no match, and checked sum. Its .NET reference is **10.0.12**, so the figures are historical measurements and do not establish .NET 11 performance. Async cursor throughput and exact-total latency are separate measurements. [Open-ticket benchmark](../README.md#the-open-tickets-benchmark)
+**What carries over?** Filtering, projection, ordering, grouping, joins and
+aggregates cover common LINQ queries. On a stream, LinqR limits execution to
+operations it can perform in arrival order. [Cross-source test](../integration/tests/minimal.rs)
+
+**What can you reuse?** .NET offers expression trees and compiled queries.
+In LinqR a typed plan can move between a collection and a compatible database
+source. Each execution supplies its own scope, callbacks and progress information.
+[How the engine executes a query](ARCHITECTURE.md#execution-paths)
+
+**Where do ports need more work?** .NET provides additional sequence operators,
+collection quantifiers, outer joins and a wider choice of providers. Check
+[provider support](PROVIDERS.md#grouping-and-joins) for projected joins and
+relationship filters. Outer joins and composite join keys are [open work](ROADMAP.md).
+
+**How do the timings compare?** The [open-ticket benchmark](VERIFICATION.md#the-open-tickets-benchmark)
+measures fresh capture, saved plans, first hit, no match and a checked sum.
+Its .NET reference is **10.0.12**. The figures apply to that workload and version.
+Measure asynchronous cursor throughput and the latency of exact counts separately.

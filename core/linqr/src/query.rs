@@ -1,6 +1,8 @@
-//! The query surface: `Query<S, Out, Dest = ()>`, the `LinqSource` entry point, the frontend
-//! traits that accept either kind of closure, the in-memory materializers for slices, and
-//! `Executor`, the one thing asked of a source that runs a plan itself.
+//! Build queries over a [`LinqSource`] and request results through [`Terminals`].
+//!
+//! A [`Query`] combines a source with the stages the caller has composed.
+//! [`Executor`] and [`AsyncExecutor`] describe how sources answer row, count and
+//! existence requests. Aggregates use [`crate::AggregateSource`].
 //!
 //! # One entry point for both frontends
 //!
