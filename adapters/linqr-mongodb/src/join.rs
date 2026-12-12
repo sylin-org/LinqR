@@ -10,7 +10,7 @@ use linqr::join::{
     RelationshipBackend,
 };
 use linqr::paging::{AsyncPager, AsyncRows, PagingSource};
-use linqr::watch::{WatchSource, Watcher};
+use linqr::watch::{RunFacts, WatchSource, Watcher};
 use std::num::NonZeroU32;
 
 const CROSS_DB_MSG: &str = "joining MongoDB handles from different database bindings";
@@ -115,68 +115,20 @@ fn run_sync_coll(
     })
 }
 
-// Select the first collection for execution and verify that every leaf shares
-// its database binding. The storage layer receives only backed relations.
-fn extract_join_tree<Leaf>(
-    tree: &JoinTree<Leaf>,
+fn lower_mongo_join<'a, T: Queryable, Leaf>(
+    tree: &'a JoinTree<Leaf>,
+    plan: &LogicalPlan<T>,
+    demand: TerminalDemand,
     binding: fn(&Leaf) -> (&Arc<()>, &StorageRelation<String>),
-) -> Result<(&Leaf, JoinTree<StorageRelation<String>>), StorageError> {
-    fn walk<'a, Leaf>(
-        tree: &'a JoinTree<Leaf>,
-        bind: &mut impl FnMut(&'a Leaf) -> Result<StorageRelation<String>, StorageError>,
-    ) -> Result<JoinTree<StorageRelation<String>>, StorageError> {
-        Ok(match tree {
-            JoinTree::Invalid(err) => JoinTree::Invalid(err.clone()),
-            JoinTree::Source(leaf) => JoinTree::Source(bind(leaf)?),
-            JoinTree::Filter(inner, expr) => {
-                JoinTree::Filter(Box::new(walk(inner, bind)?), expr.clone())
-            }
-            JoinTree::Inner {
-                left,
-                right,
-                on,
-                left_width,
-            } => JoinTree::Inner {
-                left: Box::new(walk(left, bind)?),
-                right: bind(right)?,
-                on: on.clone(),
-                left_width: *left_width,
-            },
-        })
-    }
-
-    let mut first = None;
-    let mapped = walk(tree, &mut |leaf| {
-        let (group, relation) = binding(leaf);
-        if let Some(first_leaf) = first {
-            if !Arc::ptr_eq(binding(first_leaf).0, group) {
-                return Err(cross_db_refusal());
-            }
-        } else {
-            first = Some(leaf);
-        }
-        Ok(relation.clone())
-    })?;
-    if let Some(first) = first {
-        return Ok((first, mapped));
-    }
-    match mapped {
-        JoinTree::Invalid(err) => Err(err.into()),
-        _ => Err(cross_db_refusal()),
-    }
-}
-
-fn extract_sync_join_tree(
-    tree: &JoinTree<MongoJoin>,
-) -> Result<
-    (
-        mongodb::sync::Collection<Document>,
-        JoinTree<StorageRelation<String>>,
-    ),
-    StorageError,
-> {
-    let (first, mapped) = extract_join_tree(tree, |leaf| (&leaf.group, &leaf.relation))?;
-    Ok((first.base_coll.clone(), mapped))
+) -> Result<(&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<String>), StorageError> {
+    lower_bound_join(
+        tree,
+        plan,
+        demand,
+        |leaf| binding(leaf).1,
+        |a, b| Arc::ptr_eq(binding(a).0, binding(b).0),
+        cross_db_refusal,
+    )
 }
 
 /// Semi-join filtered synchronous MongoDB collection source (`.with` / `.without`).
@@ -366,10 +318,11 @@ impl<Shape: Queryable> MongoJoined<Shape> {
         plan: &LogicalPlan<Shape>,
         demand: TerminalDemand,
     ) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
-        let (coll, mapped) = extract_sync_join_tree(&self.tree)?;
-        let (tpl, params, rels) = lower_join_to_physical(&mapped, plan, demand)?;
+        let (first, tpl, params, rels) = lower_mongo_join(&self.tree, plan, demand, |leaf| {
+            (&leaf.group, &leaf.relation)
+        })?;
         let (art, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
-        let docs = run_sync_coll(&coll, pipeline)?;
+        let docs = run_sync_coll(&first.base_coll, pipeline)?;
         Ok((art, docs))
     }
 }
@@ -386,23 +339,19 @@ impl<Shape: Queryable> JoinedTreeSource for MongoJoined<Shape> {
 }
 
 impl JoinBackend for MongoJoin {
-    type Error = StorageError;
+    type Sum<V: SumTotal> = Result<V, StorageError>;
     type Source<Shape: Queryable> = MongoJoined<Shape>;
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
         MongoJoined::new(tree)
     }
 
-    fn sum<V: SumTotal>(tree: JoinTree<Self>, measure: JoinExpression) -> Result<V, StorageError> {
-        let (coll, mapped) = extract_sync_join_tree(&tree)?;
-        let (tpl, params, rels) = lower_join_sum_to_physical(&mapped, &measure, V::KIND)?;
-        let (art, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
-        let docs = run_sync_coll(&coll, pipeline)?;
-        let mut scalars = decode_aggregate_docs(&art, &docs)?;
-        let scalar = scalars
-            .pop()
-            .ok_or_else(|| engine("MongoDB join sum returned zero columns"))?;
-        V::try_from_scalar(scalar).map_err(StorageError::engine)
+    fn sum<Shape: Queryable, V: SumTotal>(
+        tree: JoinTree<Self>,
+        measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
+    ) -> Self::Sum<V> {
+        let (plan, expr) = measure?;
+        Self::into_source(tree).run_expr_sum(plan, expr)
     }
 }
 
@@ -453,10 +402,13 @@ impl<Shape: Queryable> CardinalitySource for MongoJoined<Shape> {
         }
         let bound = question.bound();
         let selected = if i64::try_from(bound).is_ok() {
-            let (coll, mapped) = extract_sync_join_tree(&self.tree)?;
-            let (tpl, params, rels) = lower_join_bounded_count(&mapped, &plan, bound)?;
+            let (first, mut tpl, params, rels) =
+                lower_mongo_join(&self.tree, &plan, TerminalDemand::Count, |leaf| {
+                    (&leaf.group, &leaf.relation)
+                })?;
+            bound_template_window(&mut tpl, bound);
             let (_, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
-            let docs = run_sync_coll(&coll, pipeline)?;
+            let docs = run_sync_coll(&first.base_coll, pipeline)?;
             decode_count_docs(&docs)?
         } else {
             Executor::count(&self, &plan)?
@@ -583,26 +535,6 @@ async fn run_async_coll(
     Ok(docs)
 }
 
-fn extract_async_join_tree(
-    tree: &JoinTree<AsyncMongoJoin>,
-) -> Result<
-    (
-        mongodb::Collection<Document>,
-        bool,
-        Option<NonZeroU32>,
-        JoinTree<StorageRelation<String>>,
-    ),
-    StorageError,
-> {
-    let (first, mapped) = extract_join_tree(tree, |leaf| (&leaf.group, &leaf.relation))?;
-    Ok((
-        first.base_coll.clone(),
-        first.exact_output_total,
-        first.batch_size,
-        mapped,
-    ))
-}
-
 /// Semi-join filtered asynchronous MongoDB collection source (`.with` / `.without`).
 pub struct AsyncMongoRelated<T> {
     base_coll: mongodb::Collection<Document>,
@@ -637,6 +569,30 @@ impl<T: MongoEntity> AsyncMongoRelated<T> {
     pub fn with_batch_size(mut self, size: NonZeroU32) -> Self {
         self.batch_size = Some(size);
         self
+    }
+
+    async fn open_rows<Out: FromRow>(
+        self,
+        plan: &LogicalPlan<T>,
+    ) -> Result<(RunFacts, MongoRows<T, Out>), StorageError> {
+        if self.cross_db {
+            return Err(cross_db_refusal());
+        }
+        let (tpl, params, rels) = lower_relation_to_physical(
+            &self.relation,
+            plan,
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        )?;
+        AsyncMongoCollection::<T>::open_template::<T, Out>(
+            &self.base_coll,
+            &tpl,
+            &params,
+            &rels,
+            true,
+            self.exact_output_total,
+            self.batch_size,
+        )
+        .await
     }
 
     async fn run_docs(
@@ -803,26 +759,7 @@ impl<T: MongoEntity, Out: FromRow, M> PagingSource<Out, M> for AsyncMongoRelated
         Out: 'a,
         M: 'a,
     {
-        AsyncPager::new(Box::pin(async move {
-            if self.cross_db {
-                return Err(cross_db_refusal());
-            }
-            let (tpl, params, rels) = lower_relation_to_physical(
-                &self.relation,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            AsyncMongoCollection::<T>::open_template::<T, Out>(
-                &self.base_coll,
-                &tpl,
-                &params,
-                &rels,
-                true,
-                self.exact_output_total,
-                self.batch_size,
-            )
-            .await
-        }))
+        AsyncPager::new(Box::pin(async move { self.open_rows(&plan).await }))
     }
 }
 
@@ -842,24 +779,7 @@ impl<T: MongoEntity, Out: FromRow, M> WatchSource<Out, M> for AsyncMongoRelated<
         M: 'a,
     {
         Box::pin(async move {
-            if self.cross_db {
-                return Err(cross_db_refusal());
-            }
-            let (tpl, params, rels) = lower_relation_to_physical(
-                &self.relation,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            let (facts, mut rows) = AsyncMongoCollection::<T>::open_template::<T, Out>(
-                &self.base_coll,
-                &tpl,
-                &params,
-                &rels,
-                true,
-                self.exact_output_total,
-                self.batch_size,
-            )
-            .await?;
+            let (facts, mut rows) = self.open_rows(&plan).await?;
             let mut observer = watcher.begin(facts);
             while let Some(row) = rows.next().await? {
                 observer.emit(row);
@@ -892,15 +812,38 @@ impl<Shape: Queryable> AsyncMongoJoined<Shape> {
         }
     }
 
+    async fn open_rows<Out: FromRow>(
+        self,
+        plan: &LogicalPlan<Shape>,
+    ) -> Result<(RunFacts, MongoRows<Shape, Out>), StorageError> {
+        let (first, tpl, params, rels) = lower_mongo_join(
+            &self.tree,
+            plan,
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            |leaf| (&leaf.group, &leaf.relation),
+        )?;
+        AsyncMongoCollection::<Shape>::open_template::<Shape, Out>(
+            &first.base_coll,
+            &tpl,
+            &params,
+            &rels,
+            true,
+            first.exact_output_total,
+            first.batch_size,
+        )
+        .await
+    }
+
     async fn run_docs(
         &self,
         plan: &LogicalPlan<Shape>,
         demand: TerminalDemand,
     ) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
-        let (coll, _, batch_size, mapped) = extract_async_join_tree(&self.tree)?;
-        let (tpl, params, rels) = lower_join_to_physical(&mapped, plan, demand)?;
+        let (first, tpl, params, rels) = lower_mongo_join(&self.tree, plan, demand, |leaf| {
+            (&leaf.group, &leaf.relation)
+        })?;
         let (art, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
-        let docs = run_async_coll(&coll, pipeline, batch_size).await?;
+        let docs = run_async_coll(&first.base_coll, pipeline, first.batch_size).await?;
         Ok((art, docs))
     }
 }
@@ -917,42 +860,21 @@ impl<Shape: Queryable> JoinedTreeSource for AsyncMongoJoined<Shape> {
 }
 
 impl JoinBackend for AsyncMongoJoin {
-    type Error = StorageError;
+    type Sum<V: SumTotal> = BoxFuture<'static, Result<V, StorageError>>;
     type Source<Shape: Queryable> = AsyncMongoJoined<Shape>;
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
         AsyncMongoJoined::new(tree)
     }
 
-    fn sum<V: SumTotal>(tree: JoinTree<Self>, measure: JoinExpression) -> Result<V, StorageError> {
-        let (coll, _, batch_size, mapped) = extract_async_join_tree(&tree)?;
-        let (tpl, params, rels) = lower_join_sum_to_physical(&mapped, &measure, V::KIND)?;
-        let (art, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
-        let fut = async move {
-            let docs = run_async_coll(&coll, pipeline, batch_size).await?;
-            let mut scalars = decode_aggregate_docs(&art, &docs)?;
-            let scalar = scalars
-                .pop()
-                .ok_or_else(|| engine("MongoDB join sum returned zero columns"))?;
-            V::try_from_scalar(scalar).map_err(StorageError::engine)
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => match handle.runtime_flavor() {
-                tokio::runtime::RuntimeFlavor::MultiThread => {
-                    tokio::task::block_in_place(|| handle.block_on(fut))
-                }
-                _ => Err(StorageError::unsupported(
-                    MongoRefusal::SyncSumOnCurrentThreadRuntime,
-                )),
-            },
-            Err(_) => {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(engine)?;
-                rt.block_on(fut)
-            }
-        }
+    fn sum<Shape: Queryable, V: SumTotal>(
+        tree: JoinTree<Self>,
+        measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
+    ) -> Self::Sum<V> {
+        Box::pin(async move {
+            let (plan, expr) = measure?;
+            Self::into_source(tree).run_expr_sum(plan, expr).await
+        })
     }
 }
 
@@ -1007,14 +929,15 @@ impl<Shape: Queryable> CardinalitySource for AsyncMongoJoined<Shape> {
                 return Ok(answer);
             }
             let bound = question.bound();
-            let (coll, _, batch_size, mapped) = extract_async_join_tree(&tree)?;
-            let (tpl, params, rels) = if i64::try_from(bound).is_ok() {
-                lower_join_bounded_count(&mapped, &plan, bound)?
-            } else {
-                lower_join_to_physical(&mapped, &plan, TerminalDemand::Count)?
-            };
+            let (first, mut tpl, params, rels) =
+                lower_mongo_join(&tree, &plan, TerminalDemand::Count, |leaf| {
+                    (&leaf.group, &leaf.relation)
+                })?;
+            if i64::try_from(bound).is_ok() {
+                bound_template_window(&mut tpl, bound);
+            }
             let (_, pipeline) = prepare_pipeline(&tpl, &params, &rels)?;
-            let docs = run_async_coll(&coll, pipeline, batch_size).await?;
+            let docs = run_async_coll(&first.base_coll, pipeline, first.batch_size).await?;
             Ok(question.finish(decode_count_docs(&docs)?))
         })
     }
@@ -1054,25 +977,7 @@ impl<Shape: Queryable, Out: FromRow, M> PagingSource<Out, M> for AsyncMongoJoine
         Out: 'a,
         M: 'a,
     {
-        let tree = self.tree;
-        AsyncPager::new(Box::pin(async move {
-            let (coll, exact_output_total, batch_size, mapped) = extract_async_join_tree(&tree)?;
-            let (tpl, params, rels) = lower_join_to_physical(
-                &mapped,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            AsyncMongoCollection::<Shape>::open_template::<Shape, Out>(
-                &coll,
-                &tpl,
-                &params,
-                &rels,
-                true,
-                exact_output_total,
-                batch_size,
-            )
-            .await
-        }))
+        AsyncPager::new(Box::pin(async move { self.open_rows(&plan).await }))
     }
 }
 
@@ -1091,24 +996,8 @@ impl<Shape: Queryable, Out: FromRow, M> WatchSource<Out, M> for AsyncMongoJoined
         Out: 'a,
         M: 'a,
     {
-        let tree = self.tree;
         Box::pin(async move {
-            let (coll, exact_output_total, batch_size, mapped) = extract_async_join_tree(&tree)?;
-            let (tpl, params, rels) = lower_join_to_physical(
-                &mapped,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            let (facts, mut rows) = AsyncMongoCollection::<Shape>::open_template::<Shape, Out>(
-                &coll,
-                &tpl,
-                &params,
-                &rels,
-                true,
-                exact_output_total,
-                batch_size,
-            )
-            .await?;
+            let (facts, mut rows) = self.open_rows(&plan).await?;
             let mut observer = watcher.begin(facts);
             while let Some(row) = rows.next().await? {
                 observer.emit(row);

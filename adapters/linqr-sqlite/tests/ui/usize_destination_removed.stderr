@@ -8,12 +8,13 @@ error[E0277]: a query cannot be awaited into `usize`
   = help: the following other types implement trait `Collect<Out>`:
             `BTreeMap<K, V>` implements `Collect<(K, V)>`
             `BTreeSet<Out>` implements `Collect<Out>`
+            `Groups<K, I>` implements `Collect<(K, Vec<I>)>`
             `HashMap<K, V, H>` implements `Collect<(K, V)>`
             `HashSet<Out, H>` implements `Collect<Out>`
             `Option<Out>` implements `Collect<Out>`
             `Vec<Out>` implements `Collect<Out>`
             `VecDeque<Out>` implements `Collect<Out>`
-  = note: required for `Query<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>, linqr_conformance::linqr_fixture::Product, usize>` to implement `IntoFuture`
+  = note: required for `Query<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>, linqr_conformance::linqr_fixture::Product, usize, WholeRow, &linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>>` to implement `IntoFuture`
 help: remove the `.await`
   |
 5 -     let n: usize = db.query(|p| p.available).await.unwrap();

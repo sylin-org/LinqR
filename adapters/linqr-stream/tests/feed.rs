@@ -184,7 +184,7 @@ fn named_plan_matches_the_collection_oracle_through_both_frontends() {
         .skip(1)
         .take(2)
         .select(q!(|event| event.id));
-    let expected = rows.as_slice().apply(&inline).to_vec();
+    let expected = rows.as_slice().apply(&inline).to_vec().unwrap();
     assert_eq!(expected, [3, 2]);
 
     for plan in [inline, explicit] {
@@ -407,7 +407,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
 }
 
 #[test]
-fn distinct_and_joins_refuse_upfront_with_zero_upstream_polls_and_immediate_drop() {
+fn distinct_and_joins_refuse_without_polling_upstream() {
     use linqr::paging::PageError;
 
     #[derive(Queryable, Debug, PartialEq)]
@@ -480,14 +480,27 @@ fn distinct_and_joins_refuse_upfront_with_zero_upstream_polls_and_immediate_drop
         .to_string()
         .contains("distinct"));
 
-    // 2. Joins drop live channel streams immediately and refuse every terminal with `UnsupportedJoin`:
+    // Terminal dispatch drops both inputs and returns an immediate refusal.
     let (tx_l, rx_l) = mpsc::channel::<LeftRow>(1);
     let (tx_r, rx_r) = mpsc::channel::<RightRow>(1);
     let joined = Feed::new(rx_l).join(Feed::new(rx_r).on(|l, r| l.id == r.left_id));
-    assert!(tx_l.is_closed(), "left stream must drop immediately on join");
-    assert!(tx_r.is_closed(), "right stream must drop immediately on join");
-    assert_eq!(joined.sum(|l, _| l.amount), Err(FeedError::UnsupportedJoin));
+    assert!(!tx_l.is_closed());
+    assert!(!tx_r.is_closed());
+    let sum = joined.sum(|l, _| l.amount);
+    assert!(tx_l.is_closed(), "sum must release the left stream at dispatch");
+    assert!(tx_r.is_closed(), "sum must release the right stream at dispatch");
+    assert_eq!(sum.now_or_never(), Some(Err(FeedError::UnsupportedJoin)));
 
+    let refused = async {
+        Ok(Feed::new(counted_left())
+            .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
+            .sum(|l, _| l.amount)
+            .await?)
+    };
+    assert_eq!(
+        refused.now_or_never(),
+        Some(Err(FeedError::UnsupportedJoin))
+    );
     assert_eq!(
         Feed::new(counted_left())
             .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
@@ -561,14 +574,17 @@ fn distinct_and_joins_refuse_upfront_with_zero_upstream_polls_and_immediate_drop
         Err(PageError::Source(FeedError::UnsupportedJoin))
     );
 
-    // 3. `.with(..)` / `.without(..)` (`FeedRelated<T>`) drop immediately and refuse all terminals:
+    // Relationship-filtered feeds also release both inputs when the terminal is dispatched.
     let (tx_wl, rx_wl) = mpsc::channel::<LeftRow>(1);
     let (tx_wr, rx_wr) = mpsc::channel::<RightRow>(1);
     let rel = Feed::new(rx_wl).with(Feed::new(rx_wr).on(|l, r| l.id == r.left_id));
-    assert!(tx_wl.is_closed(), "left stream must drop immediately on with");
-    assert!(tx_wr.is_closed(), "right stream must drop immediately on with");
+    assert!(!tx_wl.is_closed());
+    assert!(!tx_wr.is_closed());
+    let rows = rel.all().into_future();
+    assert!(tx_wl.is_closed(), "collection must release the left stream at dispatch");
+    assert!(tx_wr.is_closed(), "collection must release the right stream at dispatch");
     assert_eq!(
-        rel.all().into_future().now_or_never().unwrap(),
+        rows.now_or_never().unwrap(),
         Err(FeedError::UnsupportedJoin)
     );
 

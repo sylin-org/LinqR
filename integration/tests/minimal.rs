@@ -199,7 +199,7 @@ async fn bare_entities_run_on_every_provider() -> Result<(), Box<dyn std::error:
         .query(q!(|a| a.stage >= Stage::Review && a.words > 500))
         .order_by(q!(|a| ((a.stage, SortDir::Desc), a.id)));
 
-    let in_memory: Vec<&NewsArticle> = data.apply(&plan).into();
+    let in_memory: Vec<&NewsArticle> = data.apply(&plan).collect_into().unwrap();
     assert_eq!(in_memory.iter().map(|a| a.id).collect::<Vec<_>>(), [1, 4, 2]);
 
     let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&data)?));

@@ -17,26 +17,45 @@ pub const MAX_TOTAL_DECISIONS: usize = 2_048;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
     DivisionByZero,
+    /// The quotient requires more fractional digits than an exact decimal can hold.
+    InexactDivision,
     ArithmeticOverflow,
     UnsupportedJoin(&'static str),
     /// A float that is NaN or infinite was read. Neither is a value of a float column.
     NonFiniteFloat,
     /// A value could not be represented in its scalar domain (such as a sub-microsecond instant).
     InvalidValue(EncodeError),
+    /// A scalar could not be decoded into the query's requested Rust output.
+    Decode(DecodeError),
 }
 
 impl fmt::Display for EvalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EvalError::DivisionByZero => f.write_str("division by zero"),
-            EvalError::ArithmeticOverflow => f.write_str("integer arithmetic overflowed"),
+            EvalError::InexactDivision => f.write_str("decimal division has no exact result at scale 28 or less"),
+            EvalError::ArithmeticOverflow => f.write_str("arithmetic overflowed"),
             EvalError::UnsupportedJoin(reason) => f.write_str(reason),
             EvalError::NonFiniteFloat => f.write_str("a float that is NaN or infinite is not a value"),
             EvalError::InvalidValue(err) => fmt::Display::fmt(err, f),
+            EvalError::Decode(err) => fmt::Display::fmt(err, f),
         }
     }
 }
-impl std::error::Error for EvalError {}
+impl std::error::Error for EvalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidValue(err) => Some(err),
+            Self::Decode(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+impl From<DecodeError> for EvalError {
+    fn from(err: DecodeError) -> Self {
+        Self::Decode(err)
+    }
+}
 impl From<EncodeError> for EvalError {
     fn from(e: EncodeError) -> Self {
         Self::InvalidValue(e)
@@ -285,7 +304,7 @@ impl ArithOp {
             Self::Add => left.checked_add(right),
             Self::Sub => left.checked_sub(right),
             Self::Mul => left.checked_mul(right),
-            Self::Div => return Err(EvalError::ArithmeticOverflow),
+            Self::Div => return left.div_exact(right),
         }
         .ok_or(EvalError::ArithmeticOverflow)
     }
@@ -543,10 +562,10 @@ pub struct PlanArena {
     field_ids: Vec<Option<ExprId>>,
 }
 
-/// Whether evaluating this expression can fail through checked integer arithmetic.
+/// Whether evaluating this expression can fail through checked arithmetic.
 pub fn expression_is_fallible(nodes: &[TypedNode], id: ExprId) -> bool {
     match &nodes[id.0 as usize].op {
-        ExprNode::Arith(_, _, _) => true, // Checked i64 add/sub/mul/div can overflow or div-by-zero
+        ExprNode::Arith(_, _, _) => true,
         ExprNode::Not(x)
         | ExprNode::IsNull(x)
         | ExprNode::IsNotNull(x)

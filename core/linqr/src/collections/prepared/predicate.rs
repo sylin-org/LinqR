@@ -30,7 +30,7 @@ pub fn scalar_field_by_col<T: Queryable, const ID: u16>(
     nullable: bool,
 ) -> Option<Field<T>> {
     use crate::entity::ColType;
-    if nullable {
+    if nullable || !T::visit_column(FieldId(ID), HasNativeRead(col)) {
         return None;
     }
     match col {
@@ -95,24 +95,30 @@ impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for TestColumn<R> {
     }
 }
 
+struct HasNativeRead(crate::entity::ColType);
+
+impl<T: Queryable> ColumnVisitor<T> for HasNativeRead {
+    type Out = bool;
+
+    fn column<C: ColumnType>(self, _read: impl Fn(&T) -> &C) -> bool {
+        use crate::entity::ColType;
+        matches!(
+            (self.0, C::SCAN_READ),
+            (ColType::Bool, Some(NativeRead::Flag(_)))
+                | (ColType::I64, Some(NativeRead::Signed(_)))
+                | (ColType::U64, Some(NativeRead::Unsigned(_)))
+        )
+    }
+
+    fn indirect(self, _: FieldId) -> bool {
+        false
+    }
+}
+
 #[inline]
 fn field_mask<T: Queryable, const ID: u16>(rows: Rows<'_, T>, comparison: Comparison) -> u64 {
-    let field = FieldId(ID);
-    if let Some(mask) = T::visit_column(field, TestColumn { rows, comparison }) {
-        return mask;
-    }
-    // A custom column or hand-written entity may only provide scalar access.
-    match comparison {
-        Comparison::Flag => rows.mask(|r| r.field_scalar(field) == Scalar::Bool(true)),
-        Comparison::Signed(op, rhs) => rows.compare(op, rhs, |r| match r.field_scalar(field) {
-            Scalar::I64(n) => n,
-            _ => unreachable!("signed column"),
-        }),
-        Comparison::Unsigned(op, rhs) => rows.compare(op, rhs, |r| match r.field_scalar(field) {
-            Scalar::U64(n) => n,
-            _ => unreachable!("unsigned column"),
-        }),
-    }
+    T::visit_column(FieldId(ID), TestColumn { rows, comparison })
+        .expect("the field was bound only after finding its matching native reader")
 }
 
 pub(super) enum Predicate<T> {
@@ -214,38 +220,5 @@ fn reverse(op: CmpOp) -> CmpOp {
         CmpOp::Le => CmpOp::Ge,
         CmpOp::Gt => CmpOp::Lt,
         CmpOp::Ge => CmpOp::Le,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Clone, Copy)]
-    struct Points(i64);
-
-    impl ColumnType for Points {
-        const COL: crate::entity::ColType = crate::entity::ColType::I64;
-        fn to_scalar(&self) -> Scalar {
-            Scalar::I64(self.0)
-        }
-        fn from_scalar(s: Scalar) -> Self {
-            Self(i64::from_scalar(s))
-        }
-        fn dup(&self) -> Self {
-            *self
-        }
-    }
-
-    #[test]
-    fn custom_integer_columns_can_supply_only_scalar_access() {
-        type Row = (Points, bool);
-        let rows = [(Points(-4), true), (Points(5), false), (Points(-1), true)];
-        let Some(Field::Signed(mask)) = Row::scan_field(FieldId(0)) else {
-            panic!("expected a signed field");
-        };
-        let predicate = Predicate::Signed(FieldId(0), mask, CmpOp::Lt, 0);
-        assert_eq!(predicate.seek(Rows::Values(&rows)), None);
-        assert_eq!(predicate.select(Rows::Values(&rows), 0b111), 0b101);
     }
 }

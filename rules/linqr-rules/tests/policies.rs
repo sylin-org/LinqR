@@ -28,8 +28,8 @@ fn vocabulary_is_shared_between_ordinary_rust_and_both_frontends() {
     ];
     assert_eq!(orders[0].total(), 16);
     assert!(orders[0].eligible(15));
-    assert_eq!(orders.query(|order| order.eligible(15)).count(), 1);
-    assert_eq!(orders.query(q!(|order| order.eligible(15))).count(), 1);
+    assert_eq!(orders.query(|order| order.eligible(15)).count().unwrap(), 1);
+    assert_eq!(orders.query(q!(|order| order.eligible(15))).count().unwrap(), 1);
     assert_eq!(orders.sum(|order| order.total()), Ok(76));
     assert_eq!(orders.sum(q!(|order| order.total())), Ok(76));
 }
@@ -53,7 +53,7 @@ fn rules_keep_codes_labels_and_ownership() -> Result<(), RuleError> {
     let triage = policy.triage(&batch.0);
     assert_eq!(triage.accepted.len(), 69);
     assert_eq!(triage.rejected[0].0, 65);
-    assert_eq!(batch.0.apply(&policy.violating_plan()).count(), 1);
+    assert_eq!(batch.0.apply(&policy.violating_plan()).count().unwrap(), 1);
     let (value, violations) = batch.validate(&policy).unwrap_err().into_parts();
     assert_eq!(value.0.as_ptr(), pointer);
     assert_eq!(violations[0].index, Some(65));
@@ -195,11 +195,11 @@ fn rules_generalize_across_column_types_and_terse_policy_builders() -> Result<()
     let unadorned: Vec<(Tier, String)> = subs
         .query(|s| s.ready_for_launch(launch_day))
         .select(|s| (s.plan_tier(), s.normalized_currency()))
-        .into();
+        .collect_into().unwrap();
     let explicit: Vec<(Tier, String)> = subs
         .query(q!(|s| s.ready_for_launch(launch_day)))
         .select(q!(|s| (s.plan_tier(), s.normalized_currency())))
-        .into();
+        .collect_into().unwrap();
     assert_eq!(unadorned, vec![(Tier::Enterprise, "USD".into())]);
     assert_eq!(explicit, vec![(Tier::Enterprise, "USD".into())]);
 
@@ -272,14 +272,14 @@ fn single_pass_rules_support_branching_literals_policy_merge_and_full_clause_tra
 
     // Native Rust, unadorned closure, and `q!` agree on `if`/`match` rules with literal branches:
     let native_fees: Vec<i64> = rows.iter().map(FeeSchedule::effective_fee).collect();
-    let unadorned_fees: Vec<i64> = rows.select(|r| r.effective_fee()).to_vec();
-    let explicit_fees: Vec<i64> = rows.select(q!(|r| r.effective_fee())).to_vec();
+    let unadorned_fees: Vec<i64> = rows.select(|r| r.effective_fee()).to_vec().unwrap();
+    let explicit_fees: Vec<i64> = rows.select(q!(|r| r.effective_fee())).to_vec().unwrap();
     assert_eq!(native_fees, vec![0, 5, 40, -10]);
     assert_eq!(unadorned_fees, native_fees);
     assert_eq!(explicit_fees, native_fees);
 
     assert_eq!(rows[0].effective_tier(), Tier::Enterprise);
-    let enterprise_count = rows.query(|r| r.effective_tier() == Tier::Enterprise).count();
+    let enterprise_count = rows.query(|r| r.effective_tier() == Tier::Enterprise).count().unwrap();
     assert_eq!(enterprise_count, 2);
 
     // Policy::merge / with_policy atomically detects duplicate codes and predicates:
@@ -374,8 +374,8 @@ fn rules_and_policy_support_decimal_and_contains_across_frontends_explain_and_in
     assert!(!rows[1].within_budget(cap));
     assert!(!rows[1].approved_vendor());
 
-    let inline_gross: Vec<Decimal> = rows[..2].select(|inv| inv.gross_amount()).to_vec();
-    let explicit_gross: Vec<Decimal> = rows[..2].select(q!(|inv| inv.gross_amount())).to_vec();
+    let inline_gross: Vec<Decimal> = rows[..2].select(|inv| inv.gross_amount()).to_vec().unwrap();
+    let explicit_gross: Vec<Decimal> = rows[..2].select(q!(|inv| inv.gross_amount())).to_vec().unwrap();
     assert_eq!(
         inline_gross,
         vec![Decimal::new(125, 0), Decimal::new(600, 0)]
@@ -384,10 +384,10 @@ fn rules_and_policy_support_decimal_and_contains_across_frontends_explain_and_in
 
     let inline_ok = rows[..2]
         .query(|inv| inv.within_budget(cap) && inv.approved_vendor())
-        .count();
+        .count().unwrap();
     let explicit_ok = rows[..2]
         .query(q!(|inv| inv.within_budget(cap) && inv.approved_vendor()))
-        .count();
+        .count().unwrap();
     assert_eq!(inline_ok, 1);
     assert_eq!(explicit_ok, 1);
 
@@ -425,8 +425,8 @@ fn rules_and_policy_support_decimal_and_contains_across_frontends_explain_and_in
 
     // Compliant / violating introspection and description:
     assert!(policy.compliant_plan().describe().contains("contains"));
-    assert_eq!(rows[..2].apply(&policy.compliant_filter()).count(), 1);
-    assert_eq!(rows[..2].apply(&policy.violating_filter()).count(), 1);
+    assert_eq!(rows[..2].apply(&policy.compliant_filter()).count().unwrap(), 1);
+    assert_eq!(rows[..2].apply(&policy.violating_filter()).count().unwrap(), 1);
 
     // Violation reporting & `explain` inspect labels, normalized Decimal formatting, and columns:
     assert!((&rows[0]).validate(&policy).is_ok());

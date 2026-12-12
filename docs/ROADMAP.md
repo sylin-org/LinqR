@@ -13,6 +13,9 @@ tracks composable business-rule validation, domain vocabulary, and brownfield in
 pipeline realignment across column protocols, typed predicates, flow execution, relational chunks,
 and adapter parity.
 
+[Epic 08](#epic-08--semantic-reliability) covers complete plans, recoverable evaluation,
+source-owned execution and exact arithmetic.
+
 ## Core
 
 ### 1. Column types
@@ -29,12 +32,13 @@ Done when: each new type has a capability with a mutant that fails it.
 
 ### 2. An asynchronous execution seam
 
-MongoDB uses native asynchronous I/O for watched rows. SQLite watches step through a cursor
-on a blocking worker. Extend the async execution seam to container and scalar terminals on
-the existing `Executor` handles.
+Sources choose the execution type for reads, watched results, paging and aggregates,
+including joined sums. MongoDB and PostgreSQL use native asynchronous I/O. SQLite
+schedules blocking work off the polling thread. Exercise cancellation while a reader
+is waiting for a worker, a connection or the next batch.
 
-Done when: container, count, existence and checked-sum requests can await the database
-without blocking a runtime thread. The count-and-sum summary uses async execution on SQLite and MongoDB.
+Done when cancelling a pending read releases its resources and a subsequent query
+on the same handle succeeds under a constrained connection budget.
 
 ### 3. Grouping, aggregates and joins
 
@@ -142,11 +146,8 @@ source version or staleness contract.
   unadorned closure, which is reported today against `QueryableEnum`.
 ### 7. Collections
 
-- **Fallible in-memory execution.** An in-memory row conversion through `.into()` can panic on a
-  fallible filter or projection. A fallible row destination could return `Result`, as
-  whole-query measures and grouped `.try_to_vec()` already do.
 - Owned sources for sets and maps, and `retain_query` for `BTreeSet` and the map types.
-- Lazy filtering for in-memory queries without a sort: stages run when the iterator is created.
+- An incremental, fallible row iterator for local pipelines that can produce rows without buffering.
 
 ### 8. Horizon
 
@@ -461,15 +462,88 @@ alongside SQLite, JsonDoc, and live MongoDB.
 | R5 | Streaming, Rules, Guard & Bridges (`linqr-stream`, `linqr-rules`, `linqr-guard`, `linqr-cedar`, `linqr-garde`) | Zero-poll upfront `FeedError::UnsupportedJoin` / `UnsupportedDistinct` on `Feed`, `Decimal` streaming `AggregateSource` on `Feed`, `Decimal` & `.contains(..)` in `#[rules]` / `Policy<T>` / `linqr-cedar` / `linqr-garde`, and in-flow `AggregateSource` + multi-relation join column checks on `Guarded<S, Ctx>`. | `source.guarded(&guard, &ctx).summarize(..)` works directly on sync and async sources; `Guard` blocks unauthorized columns on joined right-hand tables and semi-joins; `Feed` refuses joins/distinct with 0 upstream polls. |
 | R6 | Cross-Topology Property Suite & Golden Docs (`integration/`, `README.md`, `docs/`) | Cover `Vec`, slices, `Feed`, SQLite, PostgreSQL, JsonDoc, and MongoDB in `integration/tests/algebra.rs` and verify topology boundaries in `integration/tests/epic07_rings.rs`. Examples in `README.md` and `docs/` show the shared query syntax. | The all-target build has zero compiler warnings. All six properties pass with 20,000 cases each, with PostgreSQL 17.12 and MongoDB 9.0.2 required for the cross-topology property. The `open_tickets` benchmark measures Vec and live MongoDB execution. |
 
+## Epic 08 — Semantic reliability
+
+**Status** Complete. See [ADR 0028](adr/0028-semantic-reliability.md).
+
+Keep query intent complete and execution predictable across all capability rings.
+Break the pre-1.0 contracts where they obscure an input, an error, or asynchronous work.
+
+| P0 | Responsibility | Acceptance |
+| --- | --- | --- |
+| R1 · Complete plans | Core owns typed input plans, joins and relationship filters. Sources provide handles at execution. | Save, inspect and rebind a filtered `.without(..)` and a projected join, including grouping and windows. Preserve each input's stages and position. A single source cannot execute a two-input plan. Descriptions redact values and exclude sealed scopes. |
+| R2 · Recoverable evaluation | Every in-memory terminal propagates evaluation and decoding failures through `Result`. | Count, existence, bounded decisions, rows, groups, joins and in-place selection handle failing data without unwinding. Retention is atomic on error. Preserve early termination and borrowed outputs. |
+| R3 · Source-owned execution | Each backend owns the return type of its joined sum. Reuse the regular aggregate path for storage. | The same joined expression completes with `?` or `.await?` on the appropriate source, including current-thread Tokio. Unsupported feeds fail before polling. |
+| R4 · Checked arithmetic | Core defines exact fixed-point division. Compilers preserve the contract or explicitly refuse the shape. | Check exact, signed, zero, inexact and overflow cases across frontends and evaluators. Exercise adapter refusals, conformance mutants and live arithmetic. |
+
+### Verification
+
+- The all-target workspace build completed without warnings. The workspace suite passed
+  304 tests with four ignored. The separate live suites passed all 20 MongoDB and all four
+  PostgreSQL tests, including the two server checks ignored by the workspace command.
+- All six [algebra properties](../integration/tests/algebra.rs) passed 20,000 generated
+  cases each in release mode with `PROPTEST_RNG_SEED=8208` and
+  `LINQR_REQUIRE_LIVE_DATABASES=1`. Both live providers participated in the cross-topology
+  property. The two collection-only properties run without a database.
+- MongoDB uses five scratch collections for the randomized suite and a separate pair for
+  certification. [PostgreSQL fixtures](../adapters/linqr-sqlx/src/pg.rs) use one session
+  per suite and a temporary table per entity type and input position. Each case replaces
+  only the rows. PostgreSQL logged two creates across all 20,000 cross-topology cases
+  and released both tables on disconnect. The [live regression](../adapters/linqr-sqlx/tests/live_pg.rs)
+  verifies stable table identity across an empty case and a refill with an independent second input.
+- Local release timings for the six properties were 749.45 s with per-case PostgreSQL
+  DDL and 455.29 s with reused tables (39.3% less elapsed time). The reference run
+  overlapped other work. For a separate check, the live cross-topology property ran
+  alone in 500-case batches with the same seed, in original / reuse / reuse / original
+  order. The earlier release binary took 16.59 and 16.32 s, and the fixture binary took
+  10.93 and 10.28 s (35.6% lower mean). These are test harness timings. The smaller
+  comparison used existing builds with 24 and 32 codegen units respectively.
+- A standalone consumer depending only on `linqr` checked relationship filtering, saved
+  plan reuse, a sum and recoverable division by zero. [Plan tests](../integration/tests/semantic_plans.rs)
+  also bind the same saved inputs to Vec, managed SQLite and JsonDoc.
+
+### Open-ticket measurements
+
+Two local invocations of each [benchmark mode](../integration/benches/open_tickets.rs)
+on 100,000 tickets. Each range spans two medians of seven batches. Both modes assert
+the same total of 412,899. The search in `--plan-reuse` tests a negative point value.
+
+| `--plan-reuse` | Rust iterator | LinqR closure | LinqR saved plan |
+| --- | ---: | ---: | ---: |
+| First row matches | 0.6 ns | 1,000–1,141 ns | 29–30 ns |
+| No match | 24.6–44.4 µs | 19.7–19.9 µs | 17.7–19.3 µs |
+| Checked open-ticket sum | 70.1–77.1 µs | 84.8–96.9 µs | 87.6–88.3 µs |
+
+`--mongo` measured 142–172 ms for the checked LinqR sum and 167–188 ms for the
+same pipeline sent directly through the driver. The cursor examined all 100,000
+documents and zero index keys. Native `$sum` took 24–30 ms on these in-range values
+and has a different overflow contract. The general Vec sum in this mode measured
+116–126 µs for the plain closure, 85–102 µs saved and 43–44 µs for the Rust iterator.
+The variation between harnesses makes these local diagnostics unsuitable as universal
+speed ratios.
+
 ## Adapters
 
-- **PostgreSQL extensions**: `pgvector` similarity operators over `linqr-vector` (`PgDatabase` in
-  `linqr-sqlx` already certifies 34/34 capabilities against live PostgreSQL 17, including `NUMERIC`
-  `Decimal`, multi-table joins, semi-joins, `distinct`, `group_by`, watching, and paging).
-- **MongoDB**: replica sets and sharded clusters, and overflow detection inside ordinary integer
-  filter and projection predicates (`Decimal128` arithmetic and sum pipelines are checked).
-- **SQLite**: on-disk databases (`SqliteDatabase` already certifies 34/34 capabilities in memory,
-  including multi-table joins and `.with`/`.without`).
+- **Vector databases**. Explore `linqr-vector` with a Weaviate adapter and a PostgreSQL
+  `pgvector` binding. Share dimensions, distance metric, top-k selection and the distinction
+  between exact and approximate search. Keep index selection, wire formats, authentication and
+  provider limits in the adapter. Specify whether a predicate filters candidates before or after
+  ranking. A top-k result size says nothing about the size of the candidate set.
+- **Filesystem**. Explore `linqr-fs` as a source of filesystem entries and live changes.
+  `fs.entries("src")` enumerates direct children, `fs.entries("src/*.rs")` narrows them by mask,
+  and `fs.changes("src/**/*.rs")` subscribes to recursive changes. Accept literal Rust paths
+  without glob interpretation. Compare a separate optional mask for callers with a path value.
+  Reuse the existing query, stream, watcher and paging contracts. A directory walk need not know
+  its total, and a subscription has no useful percentage. A watcher observes emitted results.
+  The provider owns OS notifications, cancellation, symlink policy, permissions and recovery
+  after missed events. Distinguish event history from a maintained view. For the latter, test a
+  rename into or out of the mask, deletion, and handoff from initial enumeration to live changes.
+  A directory walker can prune subtrees and test names before reading metadata. A source of
+  parsed JSON files can reuse the document ring once the content becomes a set of documents.
+  File entries and decoded file contents have different semantics. A second filesystem provider
+  would identify which traversal behavior merits a shared layer.
+- **MongoDB**. Exercise replica sets and sharded clusters.
+- **SQLite**. Exercise file-backed databases.
 - **Additional validator bridges** for the Rust `validator` crate.
 - **Analytical engines** ([ADR 0021](adr/0021-satellite-substrates-over-the-public-plan-ir.md)):
   Apache Arrow / Parquet (`linqr-arrow`) and DuckDB (`linqr-duckdb`) for backtesting business
@@ -492,16 +566,9 @@ Adapters:
 - **Names per store.** A relational default table name is fixed on the type by `#[relational(..)]`;
   `SqliteDatabase::create_table_named` / `table_named` and `PgDatabase::create_table_named` /
   `table_named` support per-handle table overrides, while column names remain schema-level.
-- **Headless SQLite arithmetic.** Managed `SqliteStore` / `AsyncSqliteDb` / `ScopedSqliteDb`
-  connections register deterministic checked `i64` arithmetic (`+`, `-`, `*`, `/`) and checked
-  aggregate functions, certified across all 29 conformance capabilities. Headless `compile_sqlite`
-  and `linqr-sqlx` target caller-owned connections without custom functions and emit native SQL
-  operators (`compile_sqlite_where` and `compile_postgres_where` refuse fallible `WHERE`
-  predicates).
-- **Arithmetic outside checked MongoDB sums.** Ordinary filter and projection pipelines rely on
-  MongoDB arithmetic. The server promotes overflowing 64-bit integers, and `$divide` yields
-  a double. Align these pipelines with the core's checked arithmetic. Joined sum pipelines
-  refuse fallible filters.
+- **Exact arithmetic on additional targets.** PostgreSQL and MongoDB refuse exact Decimal
+  division. Headless SQLite refuses checked integer and Decimal expressions when the connection
+  cannot provide LinqR's functions. Add support only with exact values and error parity.
 - **MongoDB deployments.** The live suite has run against one standalone `mongod` 9.0.2. Replica
   sets, sharded clusters (where `$sort` and `$match` order guarantees differ), collations other
   than the default, and earlier server versions are untested.

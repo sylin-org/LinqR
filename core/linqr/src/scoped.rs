@@ -4,7 +4,7 @@
 //! leading `.take(..)` / `.skip(..)` windows — can never inspect, widen, or bypass it.
 //! Database adapters enforce their own `Scoped*` handles on the server via `lower_to_physical`.
 
-use crate::collections::{run, try_run, MemSource};
+use crate::collections::{try_run, MemSource};
 use crate::entity::Queryable;
 use crate::ir::{
     eval_expr, EvalError, Filter, LogicalPlan, LogicalStage, OrderState, Plan, PlanArena, Scalar,
@@ -108,10 +108,6 @@ impl<S: MemSource> MemSource for Scoped<S> {
     type Item = S::Item;
     const ORDER: OrderState = S::ORDER;
 
-    fn into_items(self) -> Vec<Self::Item> {
-        run(self.source, &self.mandatory_scope)
-    }
-
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
         try_run(self.source, &self.mandatory_scope)
     }
@@ -128,20 +124,6 @@ impl<S: MemSource> MemSource for Scoped<S> {
                 Ok(true)
             }
         })
-    }
-
-    fn any_item(self, mut test: impl FnMut(Self::Item) -> bool) -> bool {
-        let mut found = false;
-        self.try_visit_until(|item| {
-            if test(item) {
-                found = true;
-                Ok(false)
-            } else {
-                Ok(true)
-            }
-        })
-        .expect("in-memory query succeeded");
-        found
     }
 
     fn try_for_each_item(
@@ -167,10 +149,6 @@ impl<S: MemSource + Clone> MemSource for &Scoped<S> {
     type Item = S::Item;
     const ORDER: OrderState = S::ORDER;
 
-    fn into_items(self) -> Vec<Self::Item> {
-        Scoped::clone(self).into_items()
-    }
-
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
         Scoped::clone(self).try_into_items()
     }
@@ -180,10 +158,6 @@ impl<S: MemSource + Clone> MemSource for &Scoped<S> {
         visit: impl FnMut(Self::Item) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
         Scoped::clone(self).try_visit_until(visit)
-    }
-
-    fn any_item(self, test: impl FnMut(Self::Item) -> bool) -> bool {
-        Scoped::clone(self).any_item(test)
     }
 
     fn try_for_each_item(

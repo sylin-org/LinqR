@@ -46,13 +46,13 @@ async fn std_string_len_vs_chars_count_fidelity_across_memory_and_sqlite() -> an
     assert_eq!("🦀".chars().count(), 1);
 
     // 1. `.len()` counts UTF-8 bytes ("Café" == 5, "ASCII" == 5; "🦀" == 4):
-    let mem_5_bytes: Vec<Product> = catalog.query(|p| p.name.len() == 5usize).order_by(|p| p.id).into();
+    let mem_5_bytes: Vec<Product> = catalog.query(|p| p.name.len() == 5usize).order_by(|p| p.id).collect_into().unwrap();
     let sql_5_bytes: Vec<Product> = db.query(|p| p.name.len() == 5usize).order_by(|p| p.id).await?;
     assert_eq!(mem_5_bytes, sql_5_bytes);
     assert_eq!(sql_5_bytes.iter().map(|p| p.id).collect::<Vec<_>>(), vec![1, 3]);
 
     // 2. `.chars().count()` counts Unicode scalar values ("Café" == 4, "🦀" == 1):
-    let mem_4_chars: Vec<Product> = catalog.query(|p| p.name.chars().count() == 4usize).into();
+    let mem_4_chars: Vec<Product> = catalog.query(|p| p.name.chars().count() == 4usize).collect_into().unwrap();
     let sql_4_chars: Vec<Product> = db.query(|p| p.name.chars().count() == 4usize).await?;
     assert_eq!(mem_4_chars, sql_4_chars);
     assert_eq!(sql_4_chars.len(), 1);
@@ -72,7 +72,7 @@ async fn destination_inference_into_iterator_and_tokio_spawn_send() -> anyhow::R
 
     // 1. Direct `for` loop on an in-memory slice via `IntoIterator` (no `.into()`, no annotation):
     let mut visited_ids = Vec::new();
-    for item in catalog.query(|p| p.available).order_by(|p| (p.price, SortDir::Desc)) {
+    for item in catalog.query(|p| p.available).order_by(|p| (p.price, SortDir::Desc)).to_vec().unwrap() {
         visited_ids.push(item.id);
     }
     assert_eq!(visited_ids, vec![2, 1]);
@@ -84,8 +84,8 @@ async fn destination_inference_into_iterator_and_tokio_spawn_send() -> anyhow::R
     if db.query(|p| p.price > 10_000).exists().await? {
         panic!("no product is that expensive");
     }
-    assert_eq!(catalog.query(|p| p.available).count(), 2); // sync sources answer immediately
-    assert!(catalog.query(|p| p.tier == Tier::Vip).exists());
+    assert_eq!(catalog.query(|p| p.available).count().unwrap(), 2); // sync sources answer immediately
+    assert!(catalog.query(|p| p.tier == Tier::Vip).exists().unwrap());
     let first: Option<Product> = db.query(|p| p.available).order_by(|p| p.price).await?;
     assert_eq!(count, 2);
     assert!(exists);

@@ -515,17 +515,17 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
     ];
 
     // Vec & slice (including member-retaining `g.rows()` on in-memory sources):
-    assert_eq!(data.apply(&by_stage).to_vec(), expected_stages);
-    assert_eq!(slice.apply(&by_stage).to_vec(), expected_stages);
-    assert_eq!(slice.apply(&by_stage).count(), 3);
-    assert!(slice.apply(&by_stage).exists());
+    assert_eq!(data.apply(&by_stage).to_vec().unwrap(), expected_stages);
+    assert_eq!(slice.apply(&by_stage).to_vec().unwrap(), expected_stages);
+    assert_eq!(slice.apply(&by_stage).count().unwrap(), 3);
+    assert!(slice.apply(&by_stage).exists().unwrap());
 
     let mem_with_members: Vec<(String, u64, Vec<&Deal>)> = slice
         .query(|d| d.tenant_id == 1)
         .order_by(|d| d.region)
         .group_by(|d| d.region)
         .select(|g| (g.key, g.count(), g.rows()))
-        .try_to_vec()?;
+        .to_vec()?;
     assert_eq!(mem_with_members.len(), 2);
     assert_eq!((&mem_with_members[0].0[..], mem_with_members[0].1, mem_with_members[0].2.len()), ("EU", 3, 3));
     assert_eq!((&mem_with_members[1].0[..], mem_with_members[1].1, mem_with_members[1].2.len()), ("NA", 2, 2));
@@ -602,8 +602,8 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         (Some("bo".to_owned()), 2, 540, Some(270.0)),
         (Some("cy".to_owned()), 1, 800, Some(800.0)),
     ];
-    assert_eq!(data.apply(&by_rep_exact).to_vec(), want_reps);
-    assert_eq!(slice.apply(&by_rep_exact).to_vec(), want_reps);
+    assert_eq!(data.apply(&by_rep_exact).to_vec().unwrap(), want_reps);
+    assert_eq!(slice.apply(&by_rep_exact).to_vec().unwrap(), want_reps);
     let sql_reps: Vec<(Option<String>, u64, i64, Option<f64>)> = sqlite.apply(&by_rep_exact).await?;
     assert_eq!(sql_reps, want_reps);
 
@@ -619,8 +619,8 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
     // Tenant 1 spans 2 regions (NA, EU), total amount = 400+200+100+300+500 = 1500
     // Tenant 2 spans 2 regions (NA, APAC), total amount = 800+160+240 = 1200
     let want_tenants = vec![(1u64, 2u64, 1500i64), (2u64, 2u64, 1200i64)];
-    assert_eq!(data.apply(&two_stage_rollup).to_vec(), want_tenants);
-    assert_eq!(slice.apply(&two_stage_rollup).to_vec(), want_tenants);
+    assert_eq!(data.apply(&two_stage_rollup).to_vec().unwrap(), want_tenants);
+    assert_eq!(slice.apply(&two_stage_rollup).to_vec().unwrap(), want_tenants);
     let sql_tenants: Vec<(u64, u64, i64)> = sqlite.apply(&two_stage_rollup).await?;
     assert_eq!(sql_tenants, want_tenants);
 
@@ -635,7 +635,7 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
         highest: Some(500),
     }];
     assert_eq!(
-        slice.scoped(|d| d.tenant_id == 1).apply(&by_stage).to_vec(),
+        slice.scoped(|d| d.tenant_id == 1).apply(&by_stage).to_vec().unwrap(),
         want_t1_stages
     );
     let sql_t1_stages: Vec<StageRollup> = sqlite.scoped(|d| d.tenant_id == 1).apply(&by_stage).await?;
@@ -725,7 +725,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
     let rows_mem = data
         .guarded(&guard, &false)
         .apply(&public_rollup)
-        .try_collect_vec()
+        .to_vec()
         .unwrap();
     let rows_sql: Vec<(String, u64, i64)> = (&sqlite)
         .guarded(&guard, &false)
@@ -743,7 +743,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
     let err_proj = data
         .guarded(&guard, &false)
         .apply(&margin_in_proj)
-        .try_collect_vec()
+        .to_vec()
         .unwrap_err();
     assert!(matches!(
         err_proj,

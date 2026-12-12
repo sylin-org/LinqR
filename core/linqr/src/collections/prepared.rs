@@ -29,9 +29,6 @@ impl<S: MemSource> crate::query::LinqSource for Input<S> {
 impl<S: MemSource> MemSource for Input<S> {
     type Item = S::Item;
     const ORDER: crate::ir::OrderState = S::ORDER;
-    fn into_items(self) -> Vec<S::Item> {
-        self.try_into_items().expect("in-memory source succeeded")
-    }
     fn try_into_items(self) -> Result<Vec<S::Item>, EvalError> {
         match self {
             Self::Source(s) => s.try_into_items(),
@@ -163,6 +160,15 @@ pub(crate) fn prepare_unordered<S: MemSource>(
     prepare_with(source, plan, true, false, |scan, input| scan.collect(input))
 }
 
+fn sort_key_can_error<T: Queryable>(arena: &PlanArena, key: ExprId) -> bool {
+    if arena.can_error(key) {
+        return true;
+    }
+    let mut fallible = false;
+    arena.visit_fields(key, &mut |field| fallible |= T::scan_field(field).is_none());
+    fallible
+}
+
 fn prepare_with<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
@@ -184,7 +190,7 @@ fn prepare_with<S: MemSource>(
     {
         let (segment, sort_at) = &recipe.sorted[0];
         let LogicalStage::Sort(keys) = &plan.stages()[*sort_at] else { unreachable!() };
-        if !keys.iter().any(|k| arena.can_error(k.expr)) {
+        if !keys.iter().any(|k| sort_key_can_error::<S::Entity>(arena, k.expr)) {
             return Ok((input, Selection::start(arena, segment)));
         }
     }
@@ -194,9 +200,11 @@ fn prepare_with<S: MemSource>(
             .iter()
             .any(|(seg, _)| !seg.windows.is_empty())
             || !recipe.last.windows.is_empty();
-        let keys_can_error = keys.iter().any(|k| arena.can_error(k.expr));
         let mut buffer = collect(&mut Selection::start(arena, segment), input)?;
-        if order_sensitive || later_windowed || keys_can_error {
+        if order_sensitive
+            || later_windowed
+            || keys.iter().any(|k| sort_key_can_error::<S::Entity>(arena, k.expr))
+        {
             crate::ir::sort_rows_by_keys(&mut buffer, &arena.nodes, &arena.params, keys)?;
         }
         input = Input::Buffered(buffer);

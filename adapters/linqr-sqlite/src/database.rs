@@ -13,6 +13,7 @@ use linqr::paging::{AsyncPager, PagingSource};
 use linqr::query::IntoFilter;
 use linqr::watch::{WatchSource, Watcher};
 use linqr::{LinqSource, Plan, Queryable};
+use linqr_relational::{RelationalDatabase, RelationalQuery};
 use linqr_storage::*;
 use rusqlite::Connection;
 use std::marker::PhantomData;
@@ -30,6 +31,16 @@ struct SqliteDatabaseInner {
 #[derive(Clone)]
 pub struct SqliteDatabase {
     inner: Arc<SqliteDatabaseInner>,
+}
+
+impl RelationalDatabase for SqliteDatabase {
+    fn same_database(&self, other: &Self) -> bool {
+        self.inner.db_id == other.inner.db_id
+    }
+
+    fn cross_database_join() -> StorageError {
+        StorageError::unsupported(SqliteRefusal::CrossDatabaseJoin)
+    }
 }
 
 impl SqliteDatabase {
@@ -281,80 +292,22 @@ impl<T: Queryable> SqliteRelated<T> {
     }
 }
 
-fn extract_join_tree_db(
-    tree: &JoinTree<SqliteJoin>,
-) -> Result<(SqliteDatabase, JoinTree<StorageRelation<String>>), StorageError> {
-    fn walk(
-        tree: &JoinTree<SqliteJoin>,
-        db_slot: &mut Option<SqliteDatabase>,
-    ) -> Result<JoinTree<StorageRelation<String>>, StorageError> {
-        match tree {
-            JoinTree::Invalid(err) => Ok(JoinTree::Invalid(err.clone())),
-            JoinTree::Source(leaf) => {
-                if let Some(existing) = db_slot {
-                    if existing.inner.db_id != leaf.db.inner.db_id {
-                        return Err(StorageError::unsupported(SqliteRefusal::CrossDatabaseJoin));
-                    }
-                } else {
-                    *db_slot = Some(leaf.db.clone());
-                }
-                Ok(JoinTree::Source(leaf.relation.clone()))
-            }
-            JoinTree::Filter(inner, expr) => Ok(JoinTree::Filter(
-                Box::new(walk(inner, db_slot)?),
-                expr.clone(),
-            )),
-            JoinTree::Inner {
-                left,
-                right,
-                on,
-                left_width,
-            } => {
-                let left_mapped = walk(left, db_slot)?;
-                if let Some(existing) = db_slot {
-                    if existing.inner.db_id != right.db.inner.db_id {
-                        return Err(StorageError::unsupported(SqliteRefusal::CrossDatabaseJoin));
-                    }
-                } else {
-                    *db_slot = Some(right.db.clone());
-                }
-                Ok(JoinTree::Inner {
-                    left: Box::new(left_mapped),
-                    right: right.relation.clone(),
-                    on: on.clone(),
-                    left_width: *left_width,
-                })
-            }
-        }
-    }
-
-    let mut db = None;
-    let mapped = walk(tree, &mut db)?;
-    match db {
-        Some(db) => Ok((db, mapped)),
-        None => match mapped {
-            JoinTree::Invalid(err) => Err(err.into()),
-            _ => Err(StorageError::unsupported(SqliteRefusal::CrossDatabaseJoin)),
-        },
-    }
-}
-
 impl JoinBackend for SqliteJoin {
-    type Error = StorageError;
+    type Sum<V: SumTotal> = BoxFuture<'static, Result<V, StorageError>>;
     type Source<Shape: Queryable> = SqliteJoined<Shape>;
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
         SqliteJoined::new(tree)
     }
 
-    fn sum<V: SumTotal>(tree: JoinTree<Self>, measure: JoinExpression) -> Result<V, Self::Error> {
-        let (db, mapped) = extract_join_tree_db(&tree)?;
-        let (tpl, params, tables) = lower_join_sum_to_physical(&mapped, &measure, V::KIND)?;
-        let mut scalars = db.exec_template_aggregate(&tpl, &params, &tables)?;
-        let scalar = scalars
-            .pop()
-            .ok_or_else(|| StorageError::engine("join sum returned zero columns"))?;
-        V::try_from_scalar(scalar).map_err(StorageError::engine)
+    fn sum<Shape: Queryable, V: SumTotal>(
+        tree: JoinTree<Self>,
+        measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
+    ) -> Self::Sum<V> {
+        Box::pin(async move {
+            let (plan, expr) = measure?;
+            Self::into_source(tree).run_expr_sum(plan, expr).await
+        })
     }
 }
 
@@ -369,7 +322,7 @@ impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for SqliteJoin {
         presence: bool,
     ) -> Self::Filtered {
         let left_leaf = left.join_leaf(plan);
-        let on = if left_leaf.db.inner.db_id != right.db.inner.db_id {
+        let on = if !left_leaf.db.same_database(&right.db) {
             Err(EvalError::UnsupportedJoin(
                 "all tables in a SQLite semi-join must belong to the same SqliteDatabase",
             ))
@@ -396,13 +349,8 @@ fn run_table_rows<T: Queryable, Out: FromRow>(
     plan: &LogicalPlan<T>,
     demand: TerminalDemand,
 ) -> Result<Vec<Out>, StorageError> {
-    let (tpl, params) = lower_to_physical(scope, plan, demand);
-    let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-    let tables = [table.to_owned()];
-    let rows = db.exec_scalar_rows(&art, &tables, &params, Out::WIDTH)?;
-    rows.into_iter()
-        .map(|r| Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
-        .collect()
+    let execution = RelationalQuery::table(db, table, scope, plan, demand, false);
+    linqr_storage::decode_rows(execution.rows(Out::WIDTH)?)
 }
 
 fn run_table_scalar<T: Queryable>(
@@ -412,10 +360,7 @@ fn run_table_scalar<T: Queryable>(
     plan: &LogicalPlan<T>,
     demand: TerminalDemand,
 ) -> Result<u64, StorageError> {
-    let (tpl, params) = lower_to_physical(scope, plan, demand);
-    let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-    let tables = [table.to_owned()];
-    db.exec_scalar_u64(&art, &tables, &params)
+    RelationalQuery::table(db, table, scope, plan, demand, false).scalar()
 }
 
 fn run_table_cardinality<T: Queryable>(
@@ -425,19 +370,11 @@ fn run_table_cardinality<T: Queryable>(
     plan: &LogicalPlan<T>,
     question: Cardinality,
 ) -> Result<bool, StorageError> {
-    let bound = question.bound();
     if let Some(answer) = question.decisive(0) {
         return Ok(answer);
     }
-    let (template, params) = if i64::try_from(bound).is_ok() {
-        lower_bounded_count(scope, plan, bound)
-    } else {
-        lower_to_physical(scope, plan, TerminalDemand::Count)
-    };
-    let (artifact, _) = compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
-    let tables = [table.to_owned()];
-    let selected = db.exec_scalar_u64(&artifact, &tables, &params)?;
-    Ok(question.finish(usize::try_from(selected).unwrap_or(usize::MAX)))
+    RelationalQuery::table(db, table, scope, plan, TerminalDemand::Count, false)
+        .cardinality(question)
 }
 
 macro_rules! sqlite_table_source {
@@ -507,21 +444,19 @@ macro_rules! sqlite_table_source {
                 let fut: BoxFuture<'a, Result<Vec<Vec<Scalar>>, StorageError>> =
                     Box::pin(async move {
                         run_sqlite_async(move || {
-                            let (tpl, params) =
-                                lower_to_physical(scope.as_ref(), &plan, fetch.into());
-                            let (art, _) =
-                                compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-                            db.exec_scalar_rows(&art, &[name], &params, width)
+                            RelationalQuery::table(
+                                &db,
+                                &name,
+                                scope.as_ref(),
+                                &plan,
+                                fetch.into(),
+                                false,
+                            )
+                            .rows(width)
                         })
                         .await
                     });
-                TryMapFuture::new(fut, |rows| {
-                    rows.into_iter()
-                        .map(|r| {
-                            Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine)
-                        })
-                        .collect()
-                })
+                TryMapFuture::new(fut, linqr_storage::decode_rows::<Out>)
             }
         }
 
@@ -596,18 +531,19 @@ macro_rules! sqlite_table_source {
                 let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
                 let fut: BoxFuture<'a, Result<Vec<Scalar>, StorageError>> = Box::pin(async move {
                     run_sqlite_async(move || {
-                        let (tpl, params) = lower_to_physical(
+                        RelationalQuery::table(
+                            &db,
+                            &name,
                             scope.as_ref(),
                             &plan,
                             TerminalDemand::Aggregate(ops),
-                        );
-                        db.exec_template_aggregate(&tpl, &params, &[name])
+                            false,
+                        )
+                        .aggregate()
                     })
                     .await
                 });
-                TryMapFuture::new(fut, |scalars| {
-                    Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
-                })
+                TryMapFuture::new(fut, linqr_storage::decode_row::<Out>)
             }
         }
 
@@ -630,13 +566,15 @@ macro_rules! sqlite_table_source {
                 let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
                 let exact = $this.exact_output_total;
                 AsyncPager::new(Box::pin(async move {
-                    let (tpl, params) = lower_to_physical(
+                    let sel = RelationalQuery::table(
+                        &db,
+                        &name,
                         scope.as_ref(),
                         &plan,
                         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-                    );
-                    let tables = [name];
-                    let sel = Statement::from_template(&tpl, &params, Some(&tables), exact)?;
+                        exact,
+                    )
+                    .statement()?;
                     open_statement(
                         db.inner.uri.clone(),
                         Arc::clone(&db.inner) as Arc<dyn std::any::Any + Send + Sync>,
@@ -672,13 +610,15 @@ macro_rules! sqlite_table_source {
                 let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
                 let exact = $this.exact_output_total;
                 Box::pin(async move {
-                    let (tpl, params) = lower_to_physical(
+                    let sel = RelationalQuery::table(
+                        &db,
+                        &name,
                         scope.as_ref(),
                         &plan,
                         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-                    );
-                    let tables = [name];
-                    let sel = Statement::from_template(&tpl, &params, Some(&tables), exact)?;
+                        exact,
+                    )
+                    .statement()?;
                     run_statement(
                         db.inner.uri.clone(),
                         Arc::clone(&db.inner) as Arc<dyn std::any::Any + Send + Sync>,
@@ -716,215 +656,21 @@ impl<T: Queryable> JoinSource for SqliteRelated<T> {
 
 impl<T: Queryable> JoinStart for SqliteRelated<T> {}
 
-impl<T: Queryable> Executor for SqliteRelated<T> {
-    type Error = StorageError;
-
-    fn fetch<Out: FromRow>(
+impl<T: Queryable> SqliteRelated<T> {
+    fn prepare(
         &self,
         plan: &LogicalPlan<T>,
-        fetch: Fetch,
-    ) -> Result<Vec<Out>, StorageError> {
-        let (tpl, params, tables) = lower_relation_to_physical(&self.relation, plan, fetch.into())?;
-        let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-        let rows = self.db.exec_scalar_rows(&art, &tables, &params, Out::WIDTH)?;
-        rows.into_iter()
-            .map(|r| Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
-            .collect()
-    }
-
-    fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
-        let (tpl, params, tables) =
-            lower_relation_to_physical(&self.relation, plan, TerminalDemand::Count)?;
-        let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-        Ok(self.db.exec_scalar_u64(&art, &tables, &params)? as usize)
-    }
-
-    fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
-        let (tpl, params, tables) =
-            lower_relation_to_physical(&self.relation, plan, TerminalDemand::Exists)?;
-        let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-        Ok(self.db.exec_scalar_u64(&art, &tables, &params)? != 0)
+        demand: TerminalDemand,
+    ) -> Result<RelationExecution<'_>, StorageError> {
+        RelationalQuery::related(
+            &self.db,
+            &self.relation,
+            plan,
+            demand,
+            self.exact_output_total,
+        )
     }
 }
-
-impl<T: Queryable> AsyncExecutor for SqliteRelated<T> {
-    type Error = StorageError;
-    type FetchFuture<Out: FromRow> = TryMapFuture<
-        BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>>,
-        fn(Vec<Vec<Scalar>>) -> Result<Vec<Out>, StorageError>,
-    >;
-
-    fn fetch_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<T>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        let width = Out::WIDTH;
-        let fut: BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>> =
-            Box::pin(async move {
-                run_sqlite_async(move || {
-                    let (tpl, params, tables) =
-                        lower_relation_to_physical(&self.relation, &plan, fetch.into())?;
-                    let (art, _) =
-                        compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-                    self.db.exec_scalar_rows(&art, &tables, &params, width)
-                })
-                .await
-            });
-        TryMapFuture::new(fut, |rows| {
-            rows.into_iter()
-                .map(|r| Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
-                .collect()
-        })
-    }
-}
-
-impl<T: Queryable> Terminals for SqliteRelated<T> {
-    type Count = BoxFuture<'static, Result<usize, StorageError>>;
-    type Exists = BoxFuture<'static, Result<bool, StorageError>>;
-
-    fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
-        Box::pin(async move {
-            run_sqlite_async(move || {
-                let (tpl, params, tables) =
-                    lower_relation_to_physical(&self.relation, &plan, TerminalDemand::Count)?;
-                let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-                Ok(self.db.exec_scalar_u64(&art, &tables, &params)? as usize)
-            })
-            .await
-        })
-    }
-
-    fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
-        Box::pin(async move {
-            run_sqlite_async(move || {
-                let (tpl, params, tables) =
-                    lower_relation_to_physical(&self.relation, &plan, TerminalDemand::Exists)?;
-                let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-                Ok(self.db.exec_scalar_u64(&art, &tables, &params)? != 0)
-            })
-            .await
-        })
-    }
-}
-
-impl<T: Queryable> CardinalitySource for SqliteRelated<T> {
-    type Decision = BoxFuture<'static, Result<bool, StorageError>>;
-
-    fn run_cardinality(self, plan: LogicalPlan<T>, question: Cardinality) -> Self::Decision {
-        Box::pin(async move {
-            run_sqlite_async(move || {
-                let bound = question.bound();
-                if let Some(answer) = question.decisive(0) {
-                    return Ok(answer);
-                }
-                let (tpl, params, tables) = if i64::try_from(bound).is_ok() {
-                    lower_relation_bounded_count(&self.relation, &plan, bound)?
-                } else {
-                    lower_relation_to_physical(&self.relation, &plan, TerminalDemand::Count)?
-                };
-                let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-                let selected = self.db.exec_scalar_u64(&art, &tables, &params)?;
-                Ok(question.finish(usize::try_from(selected).unwrap_or(usize::MAX)))
-            })
-            .await
-        })
-    }
-}
-
-impl<T: Queryable> AggregateSource for SqliteRelated<T> {
-    type AggregateResult<Out: FromRow> = TryMapFuture<
-        BoxFuture<'static, Result<Vec<Scalar>, StorageError>>,
-        fn(Vec<Scalar>) -> Result<Out, StorageError>,
-    >;
-
-    fn run_aggregate<Out: FromRow>(
-        self,
-        plan: LogicalPlan<T>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateResult<Out> {
-        let fut: BoxFuture<'static, Result<Vec<Scalar>, StorageError>> = Box::pin(async move {
-            run_sqlite_async(move || {
-                let (tpl, params, tables) =
-                    lower_relation_to_physical(&self.relation, &plan, TerminalDemand::Aggregate(ops))?;
-                self.db.exec_template_aggregate(&tpl, &params, &tables)
-            })
-            .await
-        });
-        TryMapFuture::new(fut, |scalars| {
-            Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
-        })
-    }
-}
-
-impl<T: Queryable, Out: FromRow, M> PagingSource<Out, M> for SqliteRelated<T> {
-    type Pager<'a>
-        = SqlitePager<'a, Out>
-    where
-        Self: 'a,
-        M: 'a;
-
-    fn open_pager<'a>(self, plan: Plan<T, Out, M>) -> Self::Pager<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        M: 'a,
-    {
-        AsyncPager::new(Box::pin(async move {
-            let (tpl, params, tables) = lower_relation_to_physical(
-                &self.relation,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            let sel =
-                Statement::from_template(&tpl, &params, Some(&tables), self.exact_output_total)?;
-            open_statement(
-                self.db.inner.uri.clone(),
-                Arc::clone(&self.db.inner) as Arc<dyn std::any::Any + Send + Sync>,
-                sel,
-            )
-            .await
-        }))
-    }
-}
-
-impl<T: Queryable, Out: FromRow, M> WatchSource<Out, M> for SqliteRelated<T> {
-    type Item = Out;
-    type Error = StorageError;
-    type Run<'a>
-        = SqliteWatch<'a>
-    where
-        Self: 'a,
-        M: 'a;
-
-    fn run_watch<'a>(self, plan: Plan<T, Out, M>, watcher: Watcher<'a, Out>) -> Self::Run<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        M: 'a,
-    {
-        Box::pin(async move {
-            let (tpl, params, tables) = lower_relation_to_physical(
-                &self.relation,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            let sel =
-                Statement::from_template(&tpl, &params, Some(&tables), self.exact_output_total)?;
-            run_statement(
-                self.db.inner.uri.clone(),
-                Arc::clone(&self.db.inner) as Arc<dyn std::any::Any + Send + Sync>,
-                sel,
-                watcher,
-            )
-            .await
-        })
-    }
-}
-
-// ============================================================================
-// Source trait implementations for `SqliteJoined<Shape>`
-// ============================================================================
 
 /// Joined multi-relation query source over a [`SqliteDatabase`].
 pub struct SqliteJoined<Shape: Queryable> {
@@ -962,221 +708,220 @@ impl<Shape: Queryable> linqr::join::JoinedTreeSource for SqliteJoined<Shape> {
     }
 }
 
-impl<Shape: Queryable> Executor for SqliteJoined<Shape> {
-    type Error = StorageError;
-
-    fn fetch<Out: FromRow>(
+impl<Shape: Queryable> SqliteJoined<Shape> {
+    fn prepare(
         &self,
         plan: &LogicalPlan<Shape>,
-        fetch: Fetch,
-    ) -> Result<Vec<Out>, StorageError> {
-        let (db, mapped) = extract_join_tree_db(&self.tree)?;
-        let (tpl, params, tables) = lower_join_to_physical(&mapped, plan, fetch.into())?;
-        let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-        let rows = db.exec_scalar_rows(&art, &tables, &params, Out::WIDTH)?;
-        rows.into_iter()
-            .map(|r| Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
-            .collect()
-    }
-
-    fn count(&self, plan: &LogicalPlan<Shape>) -> Result<usize, StorageError> {
-        let (db, mapped) = extract_join_tree_db(&self.tree)?;
-        let (tpl, params, tables) = lower_join_to_physical(&mapped, plan, TerminalDemand::Count)?;
-        let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-        Ok(db.exec_scalar_u64(&art, &tables, &params)? as usize)
-    }
-
-    fn exists(&self, plan: &LogicalPlan<Shape>) -> Result<bool, StorageError> {
-        let (db, mapped) = extract_join_tree_db(&self.tree)?;
-        let (tpl, params, tables) = lower_join_to_physical(&mapped, plan, TerminalDemand::Exists)?;
-        let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-        Ok(db.exec_scalar_u64(&art, &tables, &params)? != 0)
+        demand: TerminalDemand,
+    ) -> Result<RelationExecution<'_>, StorageError> {
+        RelationalQuery::joined(&self.tree, plan, demand, |leaf| (&leaf.db, &leaf.relation))
     }
 }
 
-impl<Shape: Queryable> AsyncExecutor for SqliteJoined<Shape> {
-    type Error = StorageError;
-    type FetchFuture<Out: FromRow> = TryMapFuture<
-        BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>>,
-        fn(Vec<Vec<Scalar>>) -> Result<Vec<Out>, StorageError>,
-    >;
+type RelationExecution<'a> = RelationalQuery<'a, SqliteDatabase>;
 
-    fn fetch_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Shape>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        let width = Out::WIDTH;
-        let tree = self.tree;
-        let fut: BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>> =
-            Box::pin(async move {
-                run_sqlite_async(move || {
-                    let (db, mapped) = extract_join_tree_db(&tree)?;
-                    let (tpl, params, tables) =
-                        lower_join_to_physical(&mapped, &plan, fetch.into())?;
-                    let (art, _) =
-                        compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-                    db.exec_scalar_rows(&art, &tables, &params, width)
+trait SqliteExecution: Sized {
+    fn rows(&self, width: usize) -> Result<Vec<Vec<Scalar>>, StorageError>;
+    fn scalar(&self) -> Result<u64, StorageError>;
+    fn cardinality(self, question: Cardinality) -> Result<bool, StorageError>;
+    fn aggregate(&self) -> Result<Vec<Scalar>, StorageError>;
+    fn statement(&self) -> Result<Statement, StorageError>;
+}
+
+impl<Tables: AsRef<[String]>> SqliteExecution for RelationalQuery<'_, SqliteDatabase, Tables> {
+    fn rows(&self, width: usize) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let (artifact, _) =
+            compile_cached_sqlite(&self.template).map_err(StorageError::unsupported)?;
+        self.db
+            .exec_scalar_rows(&artifact, self.tables.as_ref(), &self.params, width)
+    }
+
+    fn scalar(&self) -> Result<u64, StorageError> {
+        let (artifact, _) =
+            compile_cached_sqlite(&self.template).map_err(StorageError::unsupported)?;
+        self.db
+            .exec_scalar_u64(&artifact, self.tables.as_ref(), &self.params)
+    }
+
+    fn cardinality(mut self, question: Cardinality) -> Result<bool, StorageError> {
+        self.bound_count(question.bound());
+        let selected = self.scalar()?;
+        Ok(question.finish(usize::try_from(selected).unwrap_or(usize::MAX)))
+    }
+
+    fn aggregate(&self) -> Result<Vec<Scalar>, StorageError> {
+        self.db
+            .exec_template_aggregate(&self.template, &self.params, self.tables.as_ref())
+    }
+
+    fn statement(&self) -> Result<Statement, StorageError> {
+        Statement::from_template(
+            &self.template,
+            &self.params,
+            Some(self.tables.as_ref()),
+            self.exact_output_total,
+        )
+    }
+}
+
+macro_rules! sqlite_relation_source {
+    ($source:ident) => {
+        impl<T: Queryable> Executor for $source<T> {
+            type Error = StorageError;
+
+            fn fetch<Out: FromRow>(
+                &self,
+                plan: &LogicalPlan<T>,
+                fetch: Fetch,
+            ) -> Result<Vec<Out>, StorageError> {
+                linqr_storage::decode_rows(self.prepare(plan, fetch.into())?.rows(Out::WIDTH)?)
+            }
+
+            fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
+                Ok(self.prepare(plan, TerminalDemand::Count)?.scalar()? as usize)
+            }
+
+            fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
+                Ok(self.prepare(plan, TerminalDemand::Exists)?.scalar()? != 0)
+            }
+        }
+
+        impl<T: Queryable> AsyncExecutor for $source<T> {
+            type Error = StorageError;
+            type FetchFuture<Out: FromRow> = TryMapFuture<
+                BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>>,
+                fn(Vec<Vec<Scalar>>) -> Result<Vec<Out>, StorageError>,
+            >;
+
+            fn fetch_async<Out: FromRow>(
+                self,
+                plan: LogicalPlan<T>,
+                fetch: Fetch,
+            ) -> Self::FetchFuture<Out> {
+                let width = Out::WIDTH;
+                let fut: BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>> =
+                    Box::pin(run_sqlite_async(move || {
+                        self.prepare(&plan, fetch.into())?.rows(width)
+                    }));
+                TryMapFuture::new(fut, linqr_storage::decode_rows::<Out>)
+            }
+        }
+
+        impl<T: Queryable> Terminals for $source<T> {
+            type Count = BoxFuture<'static, Result<usize, StorageError>>;
+            type Exists = BoxFuture<'static, Result<bool, StorageError>>;
+
+            fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
+                Box::pin(run_sqlite_async(move || Executor::count(&self, &plan)))
+            }
+
+            fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
+                Box::pin(run_sqlite_async(move || Executor::exists(&self, &plan)))
+            }
+        }
+
+        impl<T: Queryable> CardinalitySource for $source<T> {
+            type Decision = BoxFuture<'static, Result<bool, StorageError>>;
+
+            fn run_cardinality(
+                self,
+                plan: LogicalPlan<T>,
+                question: Cardinality,
+            ) -> Self::Decision {
+                Box::pin(run_sqlite_async(move || {
+                    if let Some(answer) = question.decisive(0) {
+                        return Ok(answer);
+                    }
+                    self.prepare(&plan, TerminalDemand::Count)?
+                        .cardinality(question)
+                }))
+            }
+        }
+
+        impl<T: Queryable> AggregateSource for $source<T> {
+            type AggregateResult<Out: FromRow> = TryMapFuture<
+                BoxFuture<'static, Result<Vec<Scalar>, StorageError>>,
+                fn(Vec<Scalar>) -> Result<Out, StorageError>,
+            >;
+
+            fn run_aggregate<Out: FromRow>(
+                self,
+                plan: LogicalPlan<T>,
+                ops: Vec<AggregateOp>,
+            ) -> Self::AggregateResult<Out> {
+                let fut: BoxFuture<'static, Result<Vec<Scalar>, StorageError>> =
+                    Box::pin(run_sqlite_async(move || {
+                        self.prepare(&plan, TerminalDemand::Aggregate(ops))?
+                            .aggregate()
+                    }));
+                TryMapFuture::new(fut, linqr_storage::decode_row::<Out>)
+            }
+        }
+
+        impl<T: Queryable, Out: FromRow, M> PagingSource<Out, M> for $source<T> {
+            type Pager<'a>
+                = SqlitePager<'a, Out>
+            where
+                Self: 'a,
+                M: 'a;
+
+            fn open_pager<'a>(self, plan: Plan<T, Out, M>) -> Self::Pager<'a>
+            where
+                Self: 'a,
+                Out: 'a,
+                M: 'a,
+            {
+                AsyncPager::new(Box::pin(async move {
+                    let execution = self.prepare(
+                        &plan,
+                        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                    )?;
+                    open_statement(
+                        execution.db.inner.uri.clone(),
+                        Arc::clone(&execution.db.inner) as Arc<dyn std::any::Any + Send + Sync>,
+                        execution.statement()?,
+                    )
+                    .await
+                }))
+            }
+        }
+
+        impl<T: Queryable, Out: FromRow, M> WatchSource<Out, M> for $source<T> {
+            type Item = Out;
+            type Error = StorageError;
+            type Run<'a>
+                = SqliteWatch<'a>
+            where
+                Self: 'a,
+                M: 'a;
+
+            fn run_watch<'a>(
+                self,
+                plan: Plan<T, Out, M>,
+                watcher: Watcher<'a, Out>,
+            ) -> Self::Run<'a>
+            where
+                Self: 'a,
+                Out: 'a,
+                M: 'a,
+            {
+                Box::pin(async move {
+                    let execution = self.prepare(
+                        &plan,
+                        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                    )?;
+                    run_statement(
+                        execution.db.inner.uri.clone(),
+                        Arc::clone(&execution.db.inner) as Arc<dyn std::any::Any + Send + Sync>,
+                        execution.statement()?,
+                        watcher,
+                    )
+                    .await
                 })
-                .await
-            });
-        TryMapFuture::new(fut, |rows| {
-            rows.into_iter()
-                .map(|r| Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
-                .collect()
-        })
-    }
+            }
+        }
+    };
 }
 
-impl<Shape: Queryable> Terminals for SqliteJoined<Shape> {
-    type Count = BoxFuture<'static, Result<usize, StorageError>>;
-    type Exists = BoxFuture<'static, Result<bool, StorageError>>;
-
-    fn run_count(self, plan: LogicalPlan<Shape>) -> Self::Count {
-        let tree = self.tree;
-        Box::pin(async move {
-            run_sqlite_async(move || {
-                let (db, mapped) = extract_join_tree_db(&tree)?;
-                let (tpl, params, tables) =
-                    lower_join_to_physical(&mapped, &plan, TerminalDemand::Count)?;
-                let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-                Ok(db.exec_scalar_u64(&art, &tables, &params)? as usize)
-            })
-            .await
-        })
-    }
-
-    fn run_exists(self, plan: LogicalPlan<Shape>) -> Self::Exists {
-        let tree = self.tree;
-        Box::pin(async move {
-            run_sqlite_async(move || {
-                let (db, mapped) = extract_join_tree_db(&tree)?;
-                let (tpl, params, tables) =
-                    lower_join_to_physical(&mapped, &plan, TerminalDemand::Exists)?;
-                let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-                Ok(db.exec_scalar_u64(&art, &tables, &params)? != 0)
-            })
-            .await
-        })
-    }
-}
-
-impl<Shape: Queryable> CardinalitySource for SqliteJoined<Shape> {
-    type Decision = BoxFuture<'static, Result<bool, StorageError>>;
-
-    fn run_cardinality(self, plan: LogicalPlan<Shape>, question: Cardinality) -> Self::Decision {
-        let tree = self.tree;
-        Box::pin(async move {
-            run_sqlite_async(move || {
-                let bound = question.bound();
-                if let Some(answer) = question.decisive(0) {
-                    return Ok(answer);
-                }
-                let (db, mapped) = extract_join_tree_db(&tree)?;
-                let (tpl, params, tables) = if i64::try_from(bound).is_ok() {
-                    lower_join_bounded_count(&mapped, &plan, bound)?
-                } else {
-                    lower_join_to_physical(&mapped, &plan, TerminalDemand::Count)?
-                };
-                let (art, _) = compile_cached_sqlite(&tpl).map_err(StorageError::unsupported)?;
-                let selected = db.exec_scalar_u64(&art, &tables, &params)?;
-                Ok(question.finish(usize::try_from(selected).unwrap_or(usize::MAX)))
-            })
-            .await
-        })
-    }
-}
-
-impl<Shape: Queryable> AggregateSource for SqliteJoined<Shape> {
-    type AggregateResult<Out: FromRow> = TryMapFuture<
-        BoxFuture<'static, Result<Vec<Scalar>, StorageError>>,
-        fn(Vec<Scalar>) -> Result<Out, StorageError>,
-    >;
-
-    fn run_aggregate<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Shape>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateResult<Out> {
-        let tree = self.tree;
-        let fut: BoxFuture<'static, Result<Vec<Scalar>, StorageError>> = Box::pin(async move {
-            run_sqlite_async(move || {
-                let (db, mapped) = extract_join_tree_db(&tree)?;
-                let (tpl, params, tables) =
-                    lower_join_to_physical(&mapped, &plan, TerminalDemand::Aggregate(ops))?;
-                db.exec_template_aggregate(&tpl, &params, &tables)
-            })
-            .await
-        });
-        TryMapFuture::new(fut, |scalars| {
-            Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
-        })
-    }
-}
-
-impl<Shape: Queryable, Out: FromRow, M> PagingSource<Out, M> for SqliteJoined<Shape> {
-    type Pager<'a>
-        = SqlitePager<'a, Out>
-    where
-        Self: 'a,
-        M: 'a;
-
-    fn open_pager<'a>(self, plan: Plan<Shape, Out, M>) -> Self::Pager<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        M: 'a,
-    {
-        let tree = self.tree;
-        AsyncPager::new(Box::pin(async move {
-            let (db, mapped) = extract_join_tree_db(&tree)?;
-            let (tpl, params, tables) = lower_join_to_physical(
-                &mapped,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            let sel = Statement::from_template(&tpl, &params, Some(&tables), false)?;
-            open_statement(
-                db.inner.uri.clone(),
-                Arc::clone(&db.inner) as Arc<dyn std::any::Any + Send + Sync>,
-                sel,
-            )
-            .await
-        }))
-    }
-}
-
-impl<Shape: Queryable, Out: FromRow, M> WatchSource<Out, M> for SqliteJoined<Shape> {
-    type Item = Out;
-    type Error = StorageError;
-    type Run<'a>
-        = SqliteWatch<'a>
-    where
-        Self: 'a,
-        M: 'a;
-
-    fn run_watch<'a>(self, plan: Plan<Shape, Out, M>, watcher: Watcher<'a, Out>) -> Self::Run<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        M: 'a,
-    {
-        let tree = self.tree;
-        Box::pin(async move {
-            let (db, mapped) = extract_join_tree_db(&tree)?;
-            let (tpl, params, tables) = lower_join_to_physical(
-                &mapped,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            let sel = Statement::from_template(&tpl, &params, Some(&tables), false)?;
-            run_statement(
-                db.inner.uri.clone(),
-                Arc::clone(&db.inner) as Arc<dyn std::any::Any + Send + Sync>,
-                sel,
-                watcher,
-            )
-            .await
-        })
-    }
-}
+sqlite_relation_source!(SqliteRelated);
+sqlite_relation_source!(SqliteJoined);

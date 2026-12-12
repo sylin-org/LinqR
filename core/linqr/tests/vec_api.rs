@@ -57,9 +57,9 @@ fn explicit_helpers_keep_their_expression_ids_when_composed() {
     for limit in [0, 4, 6, 8, i64::MAX] {
         let expected: Vec<_> = rows.iter().filter(|t| t.open && t.points < limit).map(|t| t.id).collect();
         let saved = Ticket::plan().query(q!(|t| below(t, limit) && open(t)));
-        let ids: Vec<u64> = rows.apply(&saved).select(q!(|t| t.id)).into();
+        let ids: Vec<u64> = rows.apply(&saved).select(q!(|t| t.id)).collect_into().unwrap();
         assert_eq!(ids, expected);
-        assert_eq!(rows.query(q!(|t| below(t, limit))).exists(), rows.iter().any(|t| t.points < limit));
+        assert_eq!(rows.query(q!(|t| below(t, limit))).exists().unwrap(), rows.iter().any(|t| t.points < limit));
     }
 }
 
@@ -72,9 +72,9 @@ fn explicit_nested_and_flat_fields_survive_composition() {
     let rows = vec![Job { open: true, estimate: Estimate { value: 3 } }, Job { open: false, estimate: Estimate { value: 9 } }];
     let saved = Job::plan().query(q!(|j| j.estimate.value > 5));
     assert_eq!(rows.apply(&saved).sum(q!(|j| j.estimate.value)), Ok(9));
-    let projected: Vec<i32> = rows.apply(&saved).select(q!(|j| j.estimate.value)).into();
+    let projected: Vec<i32> = rows.apply(&saved).select(q!(|j| j.estimate.value)).collect_into().unwrap();
     assert_eq!(projected, [9]);
-    assert_eq!(projected.query(q!(|v| *v == 9)).count(), 1);
+    assert_eq!(projected.query(q!(|v| *v == 9)).count().unwrap(), 1);
     let pairs = vec![(5i64, 1u64), (7, u64::MAX)];
     assert_eq!(pairs.query(q!(|p| p.1 > 1)).sum(q!(|p| p.0)), Ok(7));
 }
@@ -86,20 +86,20 @@ fn saved_plan_shares_inspection_and_isolates_edits_and_scan_state() {
     let first = tickets.apply(&points);
     let second = tickets.apply(&points);
     assert!(std::ptr::eq(first.plan().arena(), second.plan().arena()));
-    assert_eq!(first.count(), 3);
-    assert_eq!(second.count(), 3);
+    assert_eq!(first.count().unwrap(), 3);
+    assert_eq!(second.count().unwrap(), 3);
 
     let window = points.clone().order_by(|t| t.points).skip(1).take(1);
-    assert_eq!(tickets.apply(&window).select(|t| t.id).to_vec(), [2]);
+    assert_eq!(tickets.apply(&window).select(|t| t.id).to_vec().unwrap(), [2]);
     // Warm the shared recipe, then fork it and run several independent window cursors.
-    assert_eq!(tickets.apply(&window).count(), 1);
+    assert_eq!(tickets.apply(&window).count().unwrap(), 1);
     let none = window.clone().query(|t| !t.open);
-    assert!(!tickets.apply(&none).exists());
+    assert!(!tickets.apply(&none).exists().unwrap());
     std::thread::scope(|threads| {
-        let readers: Vec<_> = (0..4).map(|_| threads.spawn(|| tickets.apply(&window).count())).collect();
+        let readers: Vec<_> = (0..4).map(|_| threads.spawn(|| tickets.apply(&window).count().unwrap())).collect();
         for reader in readers { assert_eq!(reader.join().unwrap(), 1); }
     });
-    assert_eq!(tickets.apply(&points).count(), 3);
+    assert_eq!(tickets.apply(&points).count().unwrap(), 3);
 }
 
 // An attribute on a function can see method names before Rust resolves their receivers.
@@ -172,7 +172,7 @@ fn field_to_field_filter_and_product_read_the_current_row() {
         };
         assert_eq!(arena.node(*left), &ExprNode::Field(Line::F_B));
         assert_eq!(arena.node(*right), &ExprNode::Field(Line::F_A));
-        assert_eq!(lines.apply(plan).to_vec(), vec![6, 8, 9]);
+        assert_eq!(lines.apply(plan).to_vec().unwrap(), vec![6, 8, 9]);
     }
 }
 
@@ -195,11 +195,12 @@ fn field_products_and_the_running_total_are_checked() {
 #[test]
 fn destination_materializes_once_and_preserves_ownership() -> Result<(), EvalError> {
     let tickets = tickets();
-    let open_tickets: Vec<_> = tickets.query(|t| t.open);
-    let also_open = tickets.query(|t| t.open).into();
+    let open_tickets: Result<Vec<_>, _> = tickets.query(|t| t.open);
+    let open_tickets = open_tickets?;
+    let also_open = tickets.query(|t| t.open).to_vec()?;
     assert_eq!(also_open.sum(|t| t.points)?, 15);
     let saved = tickets.query(|t| t.open);
-    let from_saved: Vec<_> = saved;
+    let from_saved = saved.to_vec()?;
     assert!(std::ptr::eq(from_saved[0], open_tickets[0]));
     let points = open_tickets.sum(|t| t.points)?;
     assert_eq!(points, 15);
@@ -207,13 +208,14 @@ fn destination_materializes_once_and_preserves_ownership() -> Result<(), EvalErr
     let native = [3, 2, 1];
     let ordinary: Vec<_> = native.into();
     assert_eq!(ordinary, native);
-    let small = open_tickets.query(|t| t.points < 5).first().unwrap();
+    let small = open_tickets.query(|t| t.points < 5).first()?.unwrap();
     assert!(std::ptr::eq(small, &tickets[2]));
     let open = tickets.query(|t| t.open);
     assert_eq!(open.sum(q!(|t| t.points))?, 15);
-    let owned: Vec<Ticket> = tickets.query(|t| t.open);
+    let owned: Result<Vec<Ticket>, _> = tickets.query(|t| t.open);
+    let owned = owned?;
     assert_ne!(owned[0].title.as_ptr(), tickets[0].title.as_ptr());
-    for (index, t) in tickets.query(|t| t.open).into_iter().enumerate() {
+    for (index, t) in tickets.query(|t| t.open).to_vec()?.into_iter().enumerate() {
         assert!(std::ptr::eq(t, &tickets[index]));
     }
     let original = tickets[0].title.as_ptr();
@@ -221,7 +223,7 @@ fn destination_materializes_once_and_preserves_ownership() -> Result<(), EvalErr
         tickets
             .into_source()
             .take(1)
-            .first()
+            .first()?
             .unwrap()
             .title
             .as_ptr(),
@@ -247,9 +249,9 @@ fn a_vector_binding_requests_rows_and_a_scalar_terminal_scans_on_demand() -> Res
     impl<'a> MemSource for &Observed<'a> {
         type Item = &'a Ticket;
         const ORDER: OrderState = OrderState::TotalOrder;
-        fn into_items(self) -> Vec<Self::Item> {
+        fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
             self.buffers.set(self.buffers.get() + 1);
-            self.rows.iter().collect()
+            Ok(self.rows.iter().collect())
         }
         fn try_for_each_item(
             self,
@@ -268,7 +270,8 @@ fn a_vector_binding_requests_rows_and_a_scalar_terminal_scans_on_demand() -> Res
     };
     let deferred = source.query(|t| t.open);
     assert_eq!((source.buffers.get(), source.scans.get()), (0, 0));
-    let open: Vec<_> = source.query(|t| t.open);
+    let open: Result<Vec<_>, _> = source.query(|t| t.open);
+    let open = open?;
     assert_eq!((source.buffers.get(), source.scans.get()), (0, 1));
     assert_eq!(open.sum(|t| t.points)?, 15);
     assert_eq!((source.buffers.get(), source.scans.get()), (0, 1));
@@ -286,13 +289,13 @@ fn projections_and_group_totals_are_query_inputs() {
         .select(|g| (g.key, g.count()))
         .order_by(|r| (r.1.desc(), r.0))
         .take(3)
-        .into();
+        .collect_into().unwrap();
     assert_eq!(ranking, [(9, 2), (8, 1)]);
     let groups = tickets
         .select(|t| t.owner)
         .group_by(|owner| *owner)
         .select(|g| (g.key, g.count()))
-        .try_to_vec()
+        .to_vec()
         .unwrap();
     assert_eq!(groups, [(9, 2), (8, 2)]);
     let pair_spec = <(u64, i64)>::plan().select(q!(|p| if p.0 == 8 { p.1 * 2 } else { p.1 }));
@@ -300,20 +303,20 @@ fn projections_and_group_totals_are_query_inputs() {
         .select(|t| (t.owner, t.points))
         .apply(&pair_spec)
         .apply(&i64::plan().query(|n| *n > 4))
-        .to_vec();
+        .to_vec().unwrap();
     assert_eq!(amounts, [5, 14, 18]);
     let guarded = tickets
         .query(|t| t.open)
         .select(|t| t.points)
         .or(|points| *points > 6)
-        .to_vec();
+        .to_vec().unwrap();
     assert_eq!(guarded, [7]);
-    assert_eq!(tickets.select(|t| t.open).query(|open| *open).count(), 3);
+    assert_eq!(tickets.select(|t| t.open).query(|open| *open).count().unwrap(), 3);
     assert_eq!(
         tickets
             .select(q!(|t| t.open))
             .query(q!(|open| *open))
-            .count(),
+            .count().unwrap(),
         3
     );
     let numbers = vec![10i64, 30, 45];
@@ -322,9 +325,9 @@ fn projections_and_group_totals_are_query_inputs() {
             .unwrap()
             .unwrap()
     }
-    assert_eq!(numbers.query(q!(|n| *n > lowest(&numbers))).count(), 2);
-    assert_eq!(numbers.query(|m| *m >= 30).count(), 2);
-    assert_eq!(numbers.query(q!(|m| *m >= 30)).count(), 2);
+    assert_eq!(numbers.query(q!(|n| *n > lowest(&numbers))).count().unwrap(), 2);
+    assert_eq!(numbers.query(|m| *m >= 30).count().unwrap(), 2);
+    assert_eq!(numbers.query(q!(|m| *m >= 30)).count().unwrap(), 2);
     let plan = Ticket::plan()
         .select(q!(|t| Brief {
             points: t.points * 2,
@@ -332,16 +335,16 @@ fn projections_and_group_totals_are_query_inputs() {
         }))
         .query(|b| b.points > 7)
         .order_by(q!(|b| b.points.desc()));
-    let results: Vec<Brief> = tickets.apply(&plan).into();
+    let results: Vec<Brief> = tickets.apply(&plan).collect_into().unwrap();
     assert_eq!(results.iter().map(|b| b.id).collect::<Vec<_>>(), [4, 2, 1]);
-    let swapped = tickets.select(|t| (t.owner, t.id)).all().plan().clone();
-    let reapplied = tickets.apply(&swapped).to_vec();
+    let swapped = tickets.select(|t| (t.owner, t.id)).plan();
+    let reapplied = tickets.apply(&swapped).to_vec().unwrap();
     assert_eq!(reapplied[0], (9, 1));
     let ids = tickets
         .apply(&swapped)
         .query(q!(|pair| pair.0 == 8))
         .select(q!(|pair| pair.1))
-        .to_vec();
+        .to_vec().unwrap();
     assert_eq!(ids, [2, 4]);
     assert_eq!(
         tickets
@@ -359,39 +362,39 @@ fn optional_filters_aggregates_and_directions() {
     assert_eq!(
         tickets
             .when_some(None::<u64>, |t, owner| t.owner == owner)
-            .count(),
+            .count().unwrap(),
         4
     );
     assert_eq!(
         tickets
             .when_some(Some(9u64), |t, owner| t.owner == owner)
-            .count(),
+            .count().unwrap(),
         2
     );
     let keys = tickets
         .order_by(|t| (t.priority.desc(), t.id))
         .select(|t| t.id)
-        .to_vec();
+        .to_vec().unwrap();
     assert_eq!(keys, [3, 1, 2, 4]);
     assert_eq!(
         keys,
         tickets
             .order_by(q!(|t| (t.priority.desc(), t.id)))
             .select(|t| t.id)
-            .to_vec()
+            .to_vec().unwrap()
     );
     assert_eq!(tickets.sum(|t| t.estimate), Ok(7));
     assert_eq!(tickets.avg(|t| t.estimate), Ok(Some(7.0)));
     assert_eq!(tickets.query(|t| !t.open).min(|t| t.estimate), Ok(None));
     assert_eq!(tickets.take(0).max(|t| t.points), Ok(None));
     assert_eq!(tickets.take(0).sum(|t| t.points), Ok(0));
-    assert!(tickets.take(0).first().is_none());
-    assert!(tickets.query(|t| t.open).exists());
-    assert!(!tickets.query(|t| t.points < 0).exists());
+    assert!(tickets.take(0).first().unwrap().is_none());
+    assert!(tickets.query(|t| t.open).exists().unwrap());
+    assert!(!tickets.query(|t| t.points < 0).exists().unwrap());
     assert_eq!(vec![f64::NAN].sum(|n| *n), Err(EvalError::NonFiniteFloat));
     let divisors = vec![1i64, 0];
     // A later evaluation error is observable even when an earlier row matches.
-    assert!(std::panic::catch_unwind(|| divisors.query(q!(|n| 1 / *n >= 0)).exists()).is_err());
+    assert_eq!(divisors.query(q!(|n| 1 / *n >= 0)).exists(), Err(EvalError::DivisionByZero));
     let large = vec![i64::MAX, 1];
     assert_eq!(large.sum(|n| *n), Err(EvalError::ArithmeticOverflow));
     // The filter on the last row fails even though earlier matches would overflow the sum.
@@ -403,14 +406,14 @@ fn optional_filters_aggregates_and_directions() {
     let grouped = large
         .group_by(|_| true)
         .select(|g| g.sum(|n| *n))
-        .try_to_vec();
+        .to_vec();
     assert_eq!(grouped, Err(EvalError::ArithmeticOverflow));
 }
 
 #[test]
 fn prepared_exists_rebinds_parameters_and_reads_current_rows() {
     let mut rows = tickets();
-    let below = |rows: &Vec<Ticket>, threshold: i64| rows.query(|t| t.points < threshold).exists();
+    let below = |rows: &Vec<Ticket>, threshold: i64| rows.query(|t| t.points < threshold).exists().unwrap();
     assert!(!below(&rows, 3));
     assert!(below(&rows, 4));
     assert!(!below(&rows, 3));
@@ -419,21 +422,21 @@ fn prepared_exists_rebinds_parameters_and_reads_current_rows() {
     assert!(!below(&Vec::new(), 3));
 
     // The same closure site can capture a different operator.
-    let either = |greater: bool| rows.query(|t| if greater { t.points > 10 } else { t.points < 10 }).exists();
+    let either = |greater: bool| rows.query(|t| if greater { t.points > 10 } else { t.points < 10 }).exists().unwrap();
     assert!(!either(true));
     assert!(either(false));
-    assert!(!rows.query(q!(|t| t.points > 10)).exists());
-    assert!(rows.as_slice().query(q!(|t| t.points < 0)).exists());
-    assert!(!rows.take(0).query(|t| t.points < 0).exists());
-    assert!(rows.iter().collect::<Vec<_>>().query(|t| t.points < 0).exists());
+    assert!(!rows.query(q!(|t| t.points > 10)).exists().unwrap());
+    assert!(rows.as_slice().query(q!(|t| t.points < 0)).exists().unwrap());
+    assert!(!rows.take(0).query(|t| t.points < 0).exists().unwrap());
+    assert!(rows.iter().collect::<Vec<_>>().query(|t| t.points < 0).exists().unwrap());
 
     let threshold = 4;
     let saved = Ticket::plan().query(|t| t.points < threshold);
     rows.iter_mut().for_each(|t| t.points = threshold);
-    assert!(!rows.apply(&saved).exists());
+    assert!(!rows.apply(&saved).exists().unwrap());
     rows[0].points -= 1;
-    assert!(rows.apply(&saved).exists());
-    assert!(rows.into_source().apply(&saved).exists());
+    assert!(rows.apply(&saved).exists().unwrap());
+    assert!(rows.into_source().apply(&saved).exists().unwrap());
 }
 
 #[test]
@@ -443,18 +446,18 @@ fn prepared_comparisons_agree_with_rust_at_integer_boundaries() {
     let rows = vec![Bounds { small: i8::MIN, wide: u64::MAX, other: 0 }];
     for v in [0, 1, i64::MAX as u64, u64::MAX - 1, u64::MAX] {
         let a = rows[0].wide;
-        assert_eq!(rows.query(|r| r.wide < v).exists(), a < v);
-        assert_eq!(rows.query(|r| r.wide <= v).exists(), a <= v);
-        assert_eq!(rows.query(|r| r.wide > v).exists(), a > v);
-        assert_eq!(rows.query(|r| r.wide >= v).exists(), a >= v);
-        assert_eq!(rows.query(|r| r.wide == v).exists(), a == v);
-        assert_eq!(rows.query(|r| r.wide != v).exists(), a != v);
-        assert_eq!(rows.query(q!(|r| r.other < v)).exists(), 0 < v);
-        assert_eq!(rows.query(q!(|r| v <= r.wide)).exists(), v <= a);
-        assert_eq!(rows.query(q!(|r| v > r.wide)).exists(), v > a);
+        assert_eq!(rows.query(|r| r.wide < v).exists().unwrap(), a < v);
+        assert_eq!(rows.query(|r| r.wide <= v).exists().unwrap(), a <= v);
+        assert_eq!(rows.query(|r| r.wide > v).exists().unwrap(), a > v);
+        assert_eq!(rows.query(|r| r.wide >= v).exists().unwrap(), a >= v);
+        assert_eq!(rows.query(|r| r.wide == v).exists().unwrap(), a == v);
+        assert_eq!(rows.query(|r| r.wide != v).exists().unwrap(), a != v);
+        assert_eq!(rows.query(q!(|r| r.other < v)).exists().unwrap(), 0 < v);
+        assert_eq!(rows.query(q!(|r| v <= r.wide)).exists().unwrap(), v <= a);
+        assert_eq!(rows.query(q!(|r| v > r.wide)).exists().unwrap(), v > a);
     }
-    assert!(rows.query(q!(|r| r.small <= i8::MIN)).exists());
-    assert!(!rows.query(|r| r.small < i8::MIN).exists());
+    assert!(rows.query(q!(|r| r.small <= i8::MIN)).exists().unwrap());
+    assert!(!rows.query(|r| r.small < i8::MIN).exists().unwrap());
 }
 
 #[test]
@@ -475,15 +478,15 @@ fn fused_terminals_agree_across_sparse_and_full_blocks() {
                 let count = expected.len();
                 let total = expected.iter().map(|r| r.points).sum::<i64>();
                 let estimates = expected.iter().filter_map(|r| r.estimate).collect::<Vec<_>>();
-                assert_eq!(rows.apply(&plan).count(), count);
-                assert_eq!(rows.apply(&plan).exists(), count != 0);
+                assert_eq!(rows.apply(&plan).count().unwrap(), count);
+                assert_eq!(rows.apply(&plan).exists().unwrap(), count != 0);
                 assert_eq!(rows.apply(&plan).sum(|r| r.points), Ok(total));
                 assert_eq!(rows.apply(&plan).sum(|r| r.estimate), Ok(estimates.iter().sum()));
                 assert_eq!(rows.apply(&plan).min(|r| r.estimate), Ok(estimates.iter().min().copied()));
                 assert_eq!(rows.apply(&plan).max(|r| r.estimate), Ok(estimates.iter().max().copied()));
                 let avg = (!estimates.is_empty()).then(|| estimates.iter().sum::<i64>() as f64 / estimates.len() as f64);
                 assert_eq!(rows.apply(&plan).avg(|r| r.estimate), Ok(avg));
-                let actual: Vec<&Row> = rows.apply(&plan).into();
+                let actual: Vec<&Row> = rows.apply(&plan).collect_into().unwrap();
                 assert_eq!(actual.iter().map(|r| r.id).collect::<Vec<_>>(),
                     expected.iter().map(|r| r.id).collect::<Vec<_>>());
                 assert_eq!(actual.sum(|r| r.points), Ok(total));
@@ -522,7 +525,7 @@ fn an_earlier_filter_owns_the_first_error_even_on_a_later_block() {
     assert_eq!(rows.apply(&prior).take(0).sum(|r| r.increment), Err(EvalError::DivisionByZero));
     assert_eq!(rows.take(0).apply(&prior).sum(|r| r.increment), Ok(0));
     assert_eq!(rows.apply(&prior).take(1).sum(q!(|r| r.increment + 1)), Err(EvalError::DivisionByZero));
-    assert!(std::panic::catch_unwind(|| rows.apply(&prior).exists()).is_err());
+    assert_eq!(rows.apply(&prior).exists(), Err(EvalError::DivisionByZero));
     assert_eq!(rows.apply(&both).order_by(|r| r.divisor).sum(|r| r.increment), Err(EvalError::DivisionByZero));
     rows[130].divisor = 1;
     assert_eq!(rows.apply(&both).sum(|r| r.divisor), Err(EvalError::ArithmeticOverflow));
@@ -540,8 +543,8 @@ fn prepared_fields_are_shared_across_terminals_and_fresh_bindings() {
                 let count = expected.clone().count();
                 let total: i64 = expected.map(|r| r.points).sum();
                 let plan = Row::plan().query(|r| r.open && r.points > threshold);
-                assert_eq!(rows.apply(&plan).count(), count);
-                assert_eq!(rows.apply(&plan).exists(), count > 0);
+                assert_eq!(rows.apply(&plan).count().unwrap(), count);
+                assert_eq!(rows.apply(&plan).exists().unwrap(), count > 0);
                 assert_eq!(rows.apply(&plan).sum(|r| r.points), Ok(total));
             });
         }
@@ -559,25 +562,25 @@ fn sparse_prefixes_preserve_matches_windows_and_checked_filters() {
             Row { id: i, open: hit, points: if hit { -3 } else { 1 }, divisor: i64::from(hit) }
         }).collect();
         let hits = rows.iter().filter(|r| r.open).count();
-        assert_eq!(rows.query(|r| r.points < 0).exists(), hits != 0);
-        assert_eq!(rows.query(|r| r.open).skip(1).exists(), hits > 1);
-        assert!(!rows.query(|r| r.open).skip(hits).exists());
-        assert_eq!(rows.query(q!(|r| r.points < 0)).query(|r| r.id > 195).exists(),
+        assert_eq!(rows.query(|r| r.points < 0).exists().unwrap(), hits != 0);
+        assert_eq!(rows.query(|r| r.open).skip(1).exists().unwrap(), hits > 1);
+        assert!(!rows.query(|r| r.open).skip(hits).exists().unwrap());
+        assert_eq!(rows.query(q!(|r| r.points < 0)).query(|r| r.id > 195).exists().unwrap(),
             rows.iter().any(|r| r.open && r.id > 195));
-        assert_eq!(rows.query(|r| r.id >= 195).count(), len.saturating_sub(195) as usize);
-        assert_eq!(rows.query(q!(|r| r.open)).count(), hits);
+        assert_eq!(rows.query(|r| r.id >= 195).count().unwrap(), len.saturating_sub(195) as usize);
+        assert_eq!(rows.query(q!(|r| r.open)).count().unwrap(), hits);
         let refs: Vec<_> = rows.iter().collect();
         assert_eq!(refs.query(|r| r.points < 0).sum(|r| r.points), Ok(-3 * hits as i64));
         let plan = Row::plan().query(|r| r.open).skip(1).take(3).query(q!(|r| 1 / r.divisor > 0));
         assert_eq!(rows.apply(&plan).sum(|r| r.points), Ok(-3 * hits.saturating_sub(1).min(3) as i64));
         // The filter following a window may not seek past the window's source rows.
-        assert!(!rows.take(128).query(|r| r.points < 0).exists());
+        assert!(!rows.take(128).query(|r| r.points < 0).exists().unwrap());
     }
 
     let largest = u64::MAX;
     let mut wide = vec![largest - 1; 257];
     wide[193] = largest;
-    assert_eq!(wide.query(q!(|x| largest <= *x)).count(), 1);
+    assert_eq!(wide.query(q!(|x| largest <= *x)).count().unwrap(), 1);
     assert_eq!(wide.query(|x| *x > largest - 1).sum(|x| *x), Ok(largest));
 
     let mut rows: Vec<_> = (0..400).map(|id| Row {
@@ -585,7 +588,7 @@ fn sparse_prefixes_preserve_matches_windows_and_checked_filters() {
     }).collect();
     rows[390].divisor = 0;
     let checked = Row::plan().query(|r| r.open).query(q!(|r| 1 / r.divisor > 0));
-    assert!(std::panic::catch_unwind(|| rows.apply(&checked).exists()).is_err());
+    assert_eq!(rows.apply(&checked).exists(), Err(EvalError::DivisionByZero));
     assert_eq!(rows.apply(&checked).take(1).sum(|r| r.points), Err(EvalError::DivisionByZero));
 }
 
@@ -599,4 +602,28 @@ fn a_foreign_query_can_require_a_function_pointer() {
     }
     let items: Vec<Item> = vec![Item { size: 4 }];
     assert!(items.query(|i| i.size >= 3));
+}
+
+#[test]
+fn row_terminals_report_checked_filters() {
+    let rows = vec![1i64, 0];
+    let plan = i64::plan().query(q!(|n| 1 / *n > 0));
+    assert_eq!(rows.apply(&plan).count(), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.as_slice().apply(&plan).first(), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.apply(&plan).is_unique(), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.apply(&plan).to_vec(), Err(EvalError::DivisionByZero));
+
+}
+
+#[test]
+fn a_sealed_scope_reports_errors_to_each_in_memory_terminal() {
+    let rows = vec![1i64, 0];
+    let scoped = rows.scoped(q!(|n| 1 / *n > 0));
+    let plan = i64::plan();
+    assert_eq!((&scoped).apply(&plan).count(), Err(EvalError::DivisionByZero));
+    assert_eq!((&scoped).apply(&plan).exists(), Err(EvalError::DivisionByZero));
+    assert_eq!((&scoped).apply(&plan).first(), Err(EvalError::DivisionByZero));
+    assert_eq!((&scoped).apply(&plan).at_least(1), Err(EvalError::DivisionByZero));
+    assert_eq!((&scoped).apply(&plan).to_vec(), Err(EvalError::DivisionByZero));
+    assert_eq!((&scoped).apply(&plan).watch().to_vec(), Err(EvalError::DivisionByZero));
 }

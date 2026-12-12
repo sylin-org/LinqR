@@ -9,13 +9,19 @@ struct Money(Rc<i64>);
 impl ColumnType for Money {
     const COL: ColType = ColType::I64;
     fn to_scalar(&self) -> Scalar {
-        Scalar::I64(*self.0)
+        if *self.0 == i64::MIN {
+            Scalar::Invalid(linqr::entity::EncodeError::new("money is out of domain"))
+        } else {
+            Scalar::I64(*self.0)
+        }
     }
     fn from_scalar(s: Scalar) -> Self {
-        if let Scalar::I64(x) = s {
-            Self(Rc::new(x))
-        } else {
-            unreachable!()
+        Self::try_from_scalar(s).unwrap()
+    }
+    fn try_from_scalar(s: Scalar) -> Result<Self, entity::DecodeError> {
+        match s {
+            Scalar::I64(n) if n >= 0 => Ok(Self(Rc::new(n))),
+            _ => Err(entity::DecodeError::new("expected a nonnegative amount")),
         }
     }
     fn dup(&self) -> Self {
@@ -84,7 +90,7 @@ fn assert_send_sync<T: Send + Sync>() {}
 
 #[queries]
 fn attributed(rows: &Vec<Item>, dollars: i64) -> usize {
-    rows.query(|r| r.cents >= dollars).count()
+    rows.query(|r| r.cents >= dollars).count().unwrap()
 }
 
 // A custom filter may interpret a returned value as a predicate.
@@ -96,7 +102,7 @@ impl linqr::query::IntoFilter<Item> for Val<i64> {
 
 #[queries]
 fn custom_flag(rows: &Vec<Item>) -> usize {
-    rows.query(|r| r.code).count()
+    rows.query(|r| r.code).count().unwrap()
 }
 
 #[test]
@@ -112,8 +118,8 @@ fn attributed_comparisons_preserve_domain_units_and_custom_filters() {
         },
     ];
     let dollars = 5i64;
-    assert_eq!(rows.query(|r| r.cents >= dollars).count(), 1);
-    assert_eq!(rows.query(q!(|r| r.cents >= dollars)).count(), 1);
+    assert_eq!(rows.query(|r| r.cents >= dollars).count().unwrap(), 1);
+    assert_eq!(rows.query(q!(|r| r.cents >= dollars)).count().unwrap(), 1);
     assert_eq!(attributed(&rows, dollars), 1);
     assert_eq!(custom_flag(&rows), 1);
 
@@ -123,7 +129,7 @@ fn attributed_comparisons_preserve_domain_units_and_custom_filters() {
     assert_eq!(Pair::direct_integer_field(&["0"]), None);
     assert_eq!(Pair::direct_integer_field(&["1"]), Some(FieldId(1)));
     let pairs = vec![(Money(Rc::new(450)), 1i64), (Money(Rc::new(650)), 2)];
-    assert_eq!(pairs.query(q!(|r| r.0 >= dollars)).count(), 1);
+    assert_eq!(pairs.query(q!(|r| r.0 >= dollars)).count().unwrap(), 1);
 }
 
 #[test]
@@ -135,4 +141,43 @@ fn a_saved_plan_can_cross_threads_independently_of_its_entity() {
         .join()
         .unwrap();
     assert_eq!(from_thread, 1);
+}
+
+#[test]
+fn a_custom_scalar_column_reports_encoding_failures_in_predicates_and_sorts() {
+    let rows = vec![Item {
+        cents: Money(Rc::new(i64::MIN)),
+        code: 1,
+    }];
+    let dollars = 5i64;
+    assert!(matches!(
+        rows.query(|r| r.cents >= dollars).exists(),
+        Err(EvalError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        rows.as_slice().query(q!(|r| r.cents >= dollars)).count(),
+        Err(EvalError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        rows.order_by(q!(|r| r.cents)).count(),
+        Err(EvalError::InvalidValue(_))
+    ));
+
+    let pairs = vec![(Money(Rc::new(i64::MIN)), 1i64)];
+    assert!(matches!(
+        pairs.query(q!(|r| r.0 >= dollars)).exists(),
+        Err(EvalError::InvalidValue(_))
+    ));
+}
+
+#[test]
+fn projection_materialization_propagates_decode_errors() {
+    let rows = vec![
+        Item { cents: Money(Rc::new(25)), code: 1 },
+        Item { cents: Money(Rc::new(-1)), code: 2 },
+    ];
+    let projection = Item::plan().select(q!(|r| r.cents));
+    assert_eq!(*rows.apply(&projection).first().unwrap().unwrap().0, 25);
+    assert!(matches!(rows.apply(&projection).to_vec(), Err(EvalError::Decode(_))));
+    assert!(matches!(rows.apply(&projection).watch().run(), Err(EvalError::Decode(_))));
 }

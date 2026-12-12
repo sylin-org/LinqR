@@ -245,10 +245,10 @@ pub struct Watched<'a, S: WatchSource<O, M>, O, M> {
     callbacks: Watcher<'a, S::Item>,
 }
 
-impl<S: WatchSource<O, M>, O, M> Query<S, O, (), M> {
+impl<S: WatchSource<O, M>, O, M, I: crate::join::QueryInput<S>> Query<S, O, (), M, I> {
     pub fn watch<'a>(self) -> Watched<'a, S, O, M> {
         Watched {
-            query: self,
+            query: Query::start(self.source.resolve(), self.plan),
             callbacks: Watcher::default(),
         }
     }
@@ -367,7 +367,7 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
     }
 
     /// Synchronous vector materialization for in-memory watched queries.
-    pub fn try_to_vec(mut self) -> Result<Vec<S::Item>, S::Error>
+    pub fn to_vec(mut self) -> Result<Vec<S::Item>, S::Error>
     where
         S: 'a,
         S::Item: Send + 'a,
@@ -399,18 +399,6 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
         Ok(mutex.into_inner().unwrap())
     }
 
-    /// Synchronous vector materialization for in-memory watched queries, panicking on evaluation error.
-    pub fn to_vec(self) -> Vec<S::Item>
-    where
-        S: 'a,
-        S::Item: Send + 'a,
-        S::Error: std::fmt::Debug,
-        O: 'a,
-        M: 'a,
-        S::Run<'a>: Into<Result<Progress, S::Error>>,
-    {
-        self.try_to_vec().expect("in-memory watched query succeeded")
-    }
 }
 
 /// Materializes a [`Watched`] query into `Vec<S::Item>` on `.await`.

@@ -30,24 +30,24 @@ fn inclusive_ranges_match_in_both_frontends() {
     let captured: Vec<u64> = rows
         .query(|p| p.value.between(lo, hi))
         .select(|p| p.id)
-        .into();
+        .collect_into().unwrap();
     let explicit: Vec<u64> = rows
         .query(q!(|p| p.value.between(lo, hi)))
         .select(|p| p.id)
-        .into();
+        .collect_into().unwrap();
     assert_eq!(captured, [2, 3]);
     assert_eq!(explicit, captured);
     assert_eq!(
-        rows.query(|p| p.value.between(i64::MIN, i64::MAX)).count(),
+        rows.query(|p| p.value.between(i64::MIN, i64::MAX)).count().unwrap(),
         4
     );
     assert_eq!(
         rows.query(q!(|p| p.value.between(i64::MIN, i64::MAX)))
-            .count(),
+            .count().unwrap(),
         4
     );
-    assert_eq!(rows.query(|p| p.value.between(hi, lo)).count(), 0);
-    assert_eq!(rows.query(q!(|p| p.value.between(hi, lo))).count(), 0);
+    assert_eq!(rows.query(|p| p.value.between(hi, lo)).count().unwrap(), 0);
+    assert_eq!(rows.query(q!(|p| p.value.between(hi, lo))).count().unwrap(), 0);
 }
 
 #[test]
@@ -55,10 +55,10 @@ fn string_methods_match_in_filters_and_projections() {
     let rows = entries();
     let captured: Vec<(usize, usize)> = rows
         .select(|p| (p.label.len(), p.label.chars().count()))
-        .into();
+        .collect_into().unwrap();
     let explicit: Vec<(usize, usize)> = rows
         .select(q!(|p| (p.label.len(), p.label.chars().count())))
-        .into();
+        .collect_into().unwrap();
     assert_eq!(explicit, [(0, 0), (3, 2), (4, 1), (4, 4)]);
     assert_eq!(captured, explicit);
 
@@ -66,17 +66,17 @@ fn string_methods_match_in_filters_and_projections() {
     let captured: Vec<u64> = rows
         .query(|p| p.label.len() >= limit && p.label.chars().count() == 1)
         .select(|p| p.id)
-        .into();
+        .collect_into().unwrap();
     let explicit: Vec<u64> = rows
         .query(q!(
             |p| p.label.len() >= limit && p.label.chars().count() == 1
         ))
         .select(|p| p.id)
-        .into();
+        .collect_into().unwrap();
     assert_eq!(explicit, [3]);
     assert_eq!(captured, explicit);
-    assert_eq!(rows.query(|p| p.label.is_empty()).count(), 1);
-    assert_eq!(rows.query(q!(|p| p.label.is_empty())).count(), 1);
+    assert_eq!(rows.query(|p| p.label.is_empty()).count().unwrap(), 1);
+    assert_eq!(rows.query(q!(|p| p.label.is_empty())).count().unwrap(), 1);
 }
 
 #[test]

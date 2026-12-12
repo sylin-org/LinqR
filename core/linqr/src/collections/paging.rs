@@ -95,7 +95,7 @@ impl<S: MemSource, Out: FromRow> PagingSource<Out, Projected> for S {
                     }
                 }
                 let row = iter.as_mut()?.next()?;
-                Some(Ok(Out::from_row(&mut row.into_iter())))
+                Some(Out::try_from_row(&mut row.into_iter()).map_err(EvalError::from))
             });
             return Pager::new(facts, Box::new(reader));
         }

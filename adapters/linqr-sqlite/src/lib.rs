@@ -37,6 +37,8 @@ pub enum SqliteRefusal {
     UnsignedOverflow { value: u64 },
     /// Headless SQLite cannot evaluate checked decimal arithmetic or averages without UDFs.
     DecimalArithmetic,
+    /// Headless SQLite cannot evaluate checked integer arithmetic without UDFs.
+    IntegerArithmetic,
     /// Multi-table joins and semi-joins require all input tables to belong to the same database.
     CrossDatabaseJoin,
 }
@@ -54,6 +56,7 @@ impl std::fmt::Display for SqliteRefusal {
             SqliteRefusal::NonFiniteFloat => f.write_str("SQLite stores NaN as NULL, and LinqR has no infinite floats"),
             SqliteRefusal::UnsignedOverflow { value } => write!(f, "{value} does not fit SQLite's signed 64-bit integer"),
             SqliteRefusal::DecimalArithmetic => f.write_str("headless SQLite cannot evaluate decimal arithmetic or averages"),
+            SqliteRefusal::IntegerArithmetic => f.write_str("headless SQLite cannot evaluate checked integer arithmetic"),
             SqliteRefusal::CrossDatabaseJoin => f.write_str("all tables in a SQLite join must belong to the same SqliteDatabase"),
         }
     }
@@ -100,6 +103,7 @@ impl SqliteCompiler {
         let compiled = compile_relational(tpl, dialect, count_output).map_err(|err| match err {
             RelationalShapeRefusal::UncheckedStandaloneSum => SqliteRefusal::CheckedSum,
             RelationalShapeRefusal::SummaryShape => SqliteRefusal::SummaryShape,
+            RelationalShapeRefusal::UncheckedIntegerArithmetic => SqliteRefusal::IntegerArithmetic,
             RelationalShapeRefusal::UncheckedDecimalArithmetic => SqliteRefusal::DecimalArithmetic,
         })?;
         Ok(SqliteArtifact {
@@ -175,6 +179,7 @@ pub struct SqliteStore<T: Queryable> {
 }
 
 const SQLITE_DIV_ZERO_MARKER: &str = "linqr.eval.div_zero";
+const SQLITE_INEXACT_DIV_MARKER: &str = "linqr.eval.inexact_div";
 const SQLITE_OVERFLOW_MARKER: &str = "linqr.eval.overflow";
 const SQLITE_NON_FINITE_MARKER: &str = "linqr.eval.non_finite";
 
@@ -483,10 +488,12 @@ fn register_checked_functions(conn: &Connection) -> Result<(), StorageError> {
         a.checked_div(b).ok_or(SQLITE_OVERFLOW_MARKER)
     })?;
 
-    let dec_binop = |conn: &Connection,
-                     name: &str,
-                     op: fn(linqr::Decimal, linqr::Decimal) -> Option<linqr::Decimal>|
-     -> Result<(), StorageError> {
+    for (name, op) in [
+        ("_linqr_dec_add", ArithOp::Add),
+        ("_linqr_dec_sub", ArithOp::Sub),
+        ("_linqr_dec_mul", ArithOp::Mul),
+        ("_linqr_dec_div", ArithOp::Div),
+    ] {
         conn.create_scalar_function(name, 2, flags, move |ctx| {
             let (Some(a), Some(b)) = (
                 decode_decimal_arg(ctx.get_raw(0))?,
@@ -494,15 +501,20 @@ fn register_checked_functions(conn: &Connection) -> Result<(), StorageError> {
             ) else {
                 return Ok(SqlValue::Null);
             };
-            op(a, b)
+            op.checked_decimal(a, b)
                 .map(|d| SqlValue::Blob(d.to_ordered_bytes().to_vec()))
-                .ok_or_else(|| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))
+                .map_err(|err| {
+                    let marker = match err {
+                        EvalError::DivisionByZero => SQLITE_DIV_ZERO_MARKER,
+                        EvalError::InexactDivision => SQLITE_INEXACT_DIV_MARKER,
+                        EvalError::ArithmeticOverflow => SQLITE_OVERFLOW_MARKER,
+                        other => return rusqlite::Error::UserFunctionError(other.to_string().into()),
+                    };
+                    rusqlite::Error::UserFunctionError(marker.into())
+                })
         })
-        .map_err(engine)
-    };
-    dec_binop(conn, "_linqr_dec_add", linqr::Decimal::checked_add)?;
-    dec_binop(conn, "_linqr_dec_sub", linqr::Decimal::checked_sub)?;
-    dec_binop(conn, "_linqr_dec_mul", linqr::Decimal::checked_mul)?;
+        .map_err(engine)?;
+    }
 
     conn.create_aggregate_function("_linqr_sum_i64", 1, flags, CheckedSumI64)
         .map_err(engine)?;
@@ -529,6 +541,9 @@ fn engine(e: rusqlite::Error) -> StorageError {
     let msg = e.to_string();
     if msg.contains(SQLITE_DIV_ZERO_MARKER) {
         return EvalError::DivisionByZero.into();
+    }
+    if msg.contains(SQLITE_INEXACT_DIV_MARKER) {
+        return EvalError::InexactDivision.into();
     }
     if msg.contains(SQLITE_OVERFLOW_MARKER) || msg.contains("integer overflow") {
         return EvalError::ArithmeticOverflow.into();
@@ -935,8 +950,16 @@ async fn run_sqlite_async<R: Send + 'static>(
         Ok(runtime) => runtime
             .spawn_blocking(f)
             .await
-            .map_err(|err| StorageError::engine(err.to_string()))?,
-        Err(_) => f(),
+            .map_err(StorageError::engine)?,
+        Err(_) => {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = sender.send(f());
+                })
+                .map_err(StorageError::engine)?;
+            receiver.await.map_err(StorageError::engine)?
+        }
     }
 }
 
@@ -1083,4 +1106,40 @@ mod decode_tests {
         assert!(char_err.reason::<linqr::DecodeError>().is_some(), "{char_err:?}");
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sqlite_async_dispatch_uses_a_worker_without_tokio() -> anyhow::Result<()> {
+    use std::future::Future;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct WakeThread(thread::Thread);
+
+    impl Wake for WakeThread {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let caller = thread::current();
+    let task = run_sqlite_async(|| Ok(thread::current().id()));
+    let mut task = std::pin::pin!(task);
+    let waker = Waker::from(Arc::new(WakeThread(caller.clone())));
+    let mut context = Context::from_waker(&waker);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let worker = loop {
+        match task.as_mut().poll(&mut context) {
+            Poll::Ready(result) => break result?,
+            Poll::Pending => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "SQLite worker did not complete");
+                thread::park_timeout(remaining);
+            }
+        }
+    };
+    assert_ne!(worker, caller.id());
+    Ok(())
 }

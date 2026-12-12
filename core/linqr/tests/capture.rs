@@ -87,7 +87,7 @@ fn fresh_capture_after_interrupted_replay_uses_current_parameters() {
             .map(|p| p.id).collect();
         let actual: Vec<u64> = rows.query(|p| {
             if p.available { p.price < limit || p.price == 400 } else { p.price >= limit }
-        }).select(|p| p.id).into();
+        }).select(|p| p.id).collect_into().unwrap();
         assert_eq!(actual, expected);
     }
 }
@@ -132,7 +132,7 @@ fn nested_unadorned_capture_preserves_outer_driver_state() {
         .query(|p| {
             let min_vip_count = rows
                 .query(|inner| inner.available && inner.tier == Tier::Vip && inner.price >= 300)
-                .count() as i64;
+                .count().unwrap() as i64;
             let _caught = std::panic::catch_unwind(|| {
                 let _ = Product::plan().query(|bad| {
                     if bad.price >= 100 {
@@ -148,7 +148,7 @@ fn nested_unadorned_capture_preserves_outer_driver_state() {
             p.id
         })
         .select(|p| p.id)
-        .into();
+        .to_vec().unwrap();
 
     // `min_vip_count` is 2 (ids 1 and 2), so `price >= 400 && available && discount.is_some()` yields [1, 2].
     assert_eq!(matched, vec![1, 2]);
@@ -183,8 +183,8 @@ struct WideEntity {
 }
 
 #[linqr::queries]
-fn filter_wide_entities<'a>(rows: &'a [WideEntity], min_amount: i64) -> Vec<&'a WideEntity> {
-    let out: Vec<_> = rows
+fn filter_wide_entities(rows: &[WideEntity], min_amount: i64) -> Result<Vec<&WideEntity>, EvalError> {
+    let out: Result<Vec<_>, _> = rows
         .query(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || matches!(r.s1, Stage::Review | Stage::Approved)))
         .and(|r| r.amount >= min_amount && r.note.is_none());
     out
@@ -209,11 +209,11 @@ fn wide_entity_exceeding_64_states_executes_via_q_and_queries_attribute() {
         make(5, true, false, Stage::Draft, Stage::Review, 200, None),
     ];
 
-    let via_attr = filter_wide_entities(&rows, 400);
+    let via_attr = filter_wide_entities(&rows, 400).unwrap();
     let via_q: Vec<&WideEntity> = rows
         .query(q!(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || matches!(r.s1, Stage::Review | Stage::Approved))))
         .and(q!(|r| r.amount >= 400 && r.note.is_none()))
-        .into();
+        .collect_into().unwrap();
 
     let attr_ids: Vec<u64> = via_attr.iter().map(|r| r.id).collect();
     let q_ids: Vec<u64> = via_q.iter().map(|r| r.id).collect();

@@ -15,9 +15,9 @@ fn main() {
     // Seven values.
     let _: Vec<(u64, u64, i64, i64, bool, bool, Tier)> = rows
         .select(|p| (p.id, p.tenant_id, p.price, p.price, p.available, p.featured, p.tier))
-        .into();
+        .collect_into().unwrap();
 
     // `price` is declared `i64`; a `String` column does not fit, in either frontend.
-    let _: Vec<Brief> = rows.select(|p| BriefProj { id: p.id, price: p.name }).into();
-    let _: Vec<Brief> = rows.select(q!(|p| BriefProj { id: p.id, price: p.name })).into();
+    let _: Vec<Brief> = rows.select(|p| BriefProj { id: p.id, price: p.name }).collect_into().unwrap();
+    let _: Vec<Brief> = rows.select(q!(|p| BriefProj { id: p.id, price: p.name })).collect_into().unwrap();
 }

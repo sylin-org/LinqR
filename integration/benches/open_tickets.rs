@@ -38,7 +38,7 @@ fn tickets(n: usize) -> Vec<Ticket> {
 
 #[queries]
 fn scoped_exists(tickets: &Vec<Ticket>, threshold: i64) -> bool {
-    tickets.query(|t| t.points < threshold).exists()
+    tickets.query(|t| t.points < threshold).exists().unwrap()
 }
 
 #[queries]
@@ -57,13 +57,13 @@ fn plan_reuse() {
             i64::from(black_box(&tickets).iter().any(|t| t.points < threshold))
         });
         measure("LinqR plain", reps, expected, || {
-            i64::from(black_box(&tickets).query(|t| t.points < threshold).exists())
+            i64::from(black_box(&tickets).query(|t| t.points < threshold).exists().unwrap())
         });
         measure("LinqR q!", reps, expected, || {
-            i64::from(black_box(&tickets).query(q!(|t| t.points < threshold)).exists())
+            i64::from(black_box(&tickets).query(q!(|t| t.points < threshold)).exists().unwrap())
         });
         measure("LinqR #[queries]", reps, expected, || i64::from(scoped_exists(black_box(&tickets), threshold)));
-        measure("LinqR saved", reps, expected, || i64::from(black_box(&tickets).apply(&filter).exists()));
+        measure("LinqR saved", reps, expected, || i64::from(black_box(&tickets).apply(&filter).exists().unwrap()));
     }
 
     println!("Sum open");
@@ -97,10 +97,10 @@ fn hit_positions() {
             i64::from(black_box(&tickets).iter().any(|t| t.points < threshold))
         });
         measure("LinqR query and exists", reps, expected, || {
-            i64::from(black_box(&tickets).query(|t| t.points < threshold).exists())
+            i64::from(black_box(&tickets).query(|t| t.points < threshold).exists().unwrap())
         });
         measure("LinqR saved filter and exists", reps, expected, || {
-            i64::from(black_box(&tickets).apply(&filter).exists())
+            i64::from(black_box(&tickets).apply(&filter).exists().unwrap())
         });
         if let Some(i) = hit { tickets[i].points = 1; }
     }
@@ -162,7 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             black_box(&tickets).iter().filter(|t| t.open && t.points >= threshold).count() as i64
         });
         measure("LinqR compound filter and count", reps, expected_count, || {
-            black_box(&tickets).query(|t| t.open && t.points >= threshold).count() as i64
+            black_box(&tickets).query(|t| t.open && t.points >= threshold).count().unwrap() as i64
         });
         let open_filter = Ticket::plan().query(|t| t.open);
         measure("LinqR saved filter and sum", reps, expected, || {
@@ -172,17 +172,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             black_box(&tickets).iter().any(|t| t.open) as i64
         });
         measure("LinqR exists, first row matches", reps, 1, || {
-            black_box(&tickets).query(|t| t.open).exists() as i64
+            black_box(&tickets).query(|t| t.open).exists().unwrap() as i64
         });
         measure("Rust any, no negative points", reps, 0, || {
             black_box(&tickets).iter().any(|t| t.points < 0) as i64
         });
         measure("LinqR exists, no negative points", reps, 0, || {
-            black_box(&tickets).query(|t| t.points < 0).exists() as i64
+            black_box(&tickets).query(|t| t.points < 0).exists().unwrap() as i64
         });
         let negative = Ticket::plan().query(|t| t.points < 0);
         measure("LinqR saved filter exists, no negative points", reps, 0, || {
-            black_box(&tickets).apply(&negative).exists() as i64
+            black_box(&tickets).apply(&negative).exists().unwrap() as i64
         });
         let [linqr::ir::LogicalStage::Filter(id)] = negative.stages() else { unreachable!() };
         measure("Rust iterator with LinqR interpreter, no negative points", reps, 0, || {

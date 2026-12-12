@@ -63,11 +63,11 @@ fn type_aliases_nested_native_scanners_and_val_bool_not_work_seamlessly() {
     let unadorned: Vec<u64> = rows
         .query(|r| r.enabled && !r.cold_flag && r.meta.updated_cents >= 100 && r.amount >= 400)
         .select(|r| r.id)
-        .into();
+        .collect_into().unwrap();
     let explicit: Vec<u64> = rows
         .query(q!(|r| r.enabled && !r.cold_flag && r.meta.updated_cents >= 100 && r.amount >= 400))
         .select(q!(|r| r.id))
-        .into();
+        .collect_into().unwrap();
     assert_eq!(unadorned, vec![1]);
     assert_eq!(explicit, vec![1]);
 }
@@ -92,7 +92,7 @@ struct EnumHeavy {
 
 #[queries]
 fn count_enum_heavy(rows: &Vec<EnumHeavy>) -> usize {
-    rows.query(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D).count()
+    rows.query(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D).count().unwrap()
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn enum_heavy_entity_beyond_64_states_executes_via_q_and_queries_attr() {
         EnumHeavy { id: 1, q1: Quad::B, q2: Quad::A, q3: Quad::C, flag: true },
         EnumHeavy { id: 2, q1: Quad::B, q2: Quad::A, q3: Quad::D, flag: true },
     ];
-    assert_eq!(rows.query(q!(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D)).count(), 1);
+    assert_eq!(rows.query(q!(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D)).count().unwrap(), 1);
     assert_eq!(count_enum_heavy(&rows), 1);
 }
 
@@ -158,11 +158,11 @@ fn ecosystem_value_types_round_trip_and_refuse_unrepresentable_precision() {
     let u1: Vec<ExtUuid> = events
         .query(|e| e.chrono_day >= c_day && e.chrono_at >= c_at && e.time_at >= t_at)
         .select(|e| e.id)
-        .into();
+        .collect_into().unwrap();
     let u2: Vec<ExtUuid> = events
         .query(q!(|e| e.chrono_day >= c_day && e.chrono_at >= c_at && e.time_at >= t_at))
         .select(q!(|e| e.id))
-        .into();
+        .collect_into().unwrap();
     assert_eq!(u1, vec![id1]);
     assert_eq!(u2, vec![id1]);
 

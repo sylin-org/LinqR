@@ -85,10 +85,10 @@ fn reused_filter_snapshots_its_binding_and_observes_each_source() {
         let plan = scored_below(limit);
         let expected: Vec<_> = data.iter().filter(|i| i.score < limit).map(|i| i.id).collect();
         assert_eq!(ids(&four_engines(&data, &plan.order_by(|i| i.id))), expected);
-        assert_eq!(data.apply(&saved).count(), 2);
+        assert_eq!(data.apply(&saved).count().unwrap(), 2);
     }
     let changed = vec![Incident { score: 0, ..data[0].clone() }];
-    assert!(changed.apply(&saved).exists());
+    assert!(changed.apply(&saved).exists().unwrap());
     assert_eq!(changed.apply(&saved).sum(|i| i.score).unwrap(), 0);
     assert_eq!(data.apply(&saved).sum(|i| i.score).unwrap(), 15);
 }
@@ -212,14 +212,14 @@ async fn closures_sort_and_project_native_bool_and_enum_fields() -> anyhow::Resu
 
     // Projection slots: `(u64, bool)`, `(u64, enum)`, a bool computed from a comparison.
     let want: Vec<(u64, bool)> = data.iter().map(|i| (i.id, i.open)).collect();
-    let mem: Vec<(u64, bool)> = data.order_by(|i| i.id).select(|i| (i.id, i.open)).into();
+    let mem: Vec<(u64, bool)> = data.order_by(|i| i.id).select(|i| (i.id, i.open)).collect_into().unwrap();
     let sql: Vec<(u64, bool)> = db.order_by(|i| i.id).select(|i| (i.id, i.open)).await?;
     let doc: Vec<(u64, bool)> = docs.order_by(|i| i.id).select(|i| (i.id, i.open)).to_vec()?;
     let via_q: Vec<(u64, bool)> = db.order_by(q!(|i| i.id)).select(q!(|i| (i.id, i.open))).await?;
     assert_eq!((&mem, &sql, &doc, &via_q), (&want, &want, &want, &want));
 
     let want: HashMap<u64, Severity> = data.iter().map(|i| (i.id, i.meta.severity)).collect();
-    let mem: HashMap<u64, Severity> = data.select(|i| (i.id, i.meta.severity)).into();
+    let mem: HashMap<u64, Severity> = data.select(|i| (i.id, i.meta.severity)).collect_into().unwrap();
     let sql: HashMap<u64, Severity> = db.select(|i| (i.id, i.meta.severity)).await?;
     assert_eq!((&mem, &sql), (&want, &want));
 
@@ -254,7 +254,7 @@ fn projected_specs_use_the_same_output_fields_on_every_engine() -> anyhow::Resul
             net_score: if i.open { i.score * 2 } else { i.score }, severity: i.meta.severity, id: i.id
         })).then(&output);
     let expected = [(180, 2), (120, 4), (95, 5), (80, 1)];
-    assert_eq!(data.apply(&spec).to_vec(), expected);
+    assert_eq!(data.apply(&spec).to_vec().unwrap(), expected);
     assert_eq!(sql.apply(&spec).to_vec()?, expected);
     assert_eq!(docs.apply(&spec).to_vec()?, expected);
     if let Some(db) = linqr_mongodb::live::database() {
@@ -272,7 +272,7 @@ async fn select_one_value_tuples_and_named_projection_structs() -> anyhow::Resul
 
     // One scalar, into `Vec` and `Option`, both frontends, three engines.
     let want: Vec<i64> = data.iter().filter(|i| i.open).map(|i| i.score).collect();
-    let mem: Vec<i64> = data.query(|i| i.open).order_by(|i| i.id).select(|i| i.score).into();
+    let mem: Vec<i64> = data.query(|i| i.open).order_by(|i| i.id).select(|i| i.score).collect_into().unwrap();
     let sql: Vec<i64> = db.query(|i| i.open).order_by(|i| i.id).select(|i| i.score).await?;
     let sql_q: Vec<i64> = db.query(q!(|i| i.open)).order_by(q!(|i| i.id)).select(q!(|i| i.score)).await?;
     let doc: Vec<i64> = docs.query(|i| i.open).order_by(|i| i.id).select(q!(|i| i.score)).to_vec()?;
@@ -292,7 +292,7 @@ async fn select_one_value_tuples_and_named_projection_structs() -> anyhow::Resul
         docs.order_by(|i| i.id).take(1).select(|i| (i.id, i.open, i.meta.severity, i.meta.updated_at)).to_vec()?;
     assert_eq!(t4, vec![(1, true, Severity::Medium, 300)]);
     let t5: Vec<(u64, String, bool, i64, Option<String>)> =
-        data.order_by(|i| i.id).take(1).select(q!(|i| (i.id, i.title, i.open, i.score * 2, i.meta.owner))).into();
+        data.order_by(|i| i.id).take(1).select(q!(|i| (i.id, i.title, i.open, i.score * 2, i.meta.owner))).collect_into().unwrap();
     assert_eq!(t5, vec![(1, "disk full".to_owned(), true, 80, Some("ana".to_owned()))]);
     let want: Vec<(u64, String, bool, i64, i64, Severity)> = data
         .iter()
@@ -326,7 +326,7 @@ async fn select_one_value_tuples_and_named_projection_structs() -> anyhow::Resul
             severity: i.meta.severity,
             net_score: if i.open { i.score - 10 } else { i.score },
         })
-        .into();
+        .collect_into().unwrap();
     let sql: Vec<IncidentSummary> = db
         .query(|i| i.score >= 40)
         .order_by(|i| i.id)
@@ -386,7 +386,7 @@ async fn entity_qualified_q_hides_proxy_types() -> anyhow::Result<()> {
     let brief = q!(Incident => |i| (i.id, i.meta.severity));
 
     let want: Vec<u64> = data.iter().filter(|i| i.open && i.score >= floor).map(|i| i.id).collect();
-    let mem: Vec<Incident> = data.query(&hot).order_by(|i| i.id).into();
+    let mem: Vec<Incident> = data.query(&hot).order_by(|i| i.id).collect_into().unwrap();
     let sql: Vec<Incident> = db.query(&hot).order_by(|i| i.id).await?;
     let doc: Vec<Incident> = docs.query(&hot).order_by(|i| i.id).to_vec()?;
     assert_eq!((ids(&mem), ids(&sql), ids(&doc)), (want.clone(), want.clone(), want));

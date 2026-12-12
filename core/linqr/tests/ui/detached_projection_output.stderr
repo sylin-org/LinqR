@@ -1,8 +1,8 @@
 error[E0308]: mismatched types
  --> tests/ui/detached_projection_output.rs:9:27
   |
-9 |     let _: Vec<Reading> = data.apply(&reversed).to_vec();
-  |            ------------   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Vec<Reading>`, found `Vec<(i64, i64)>`
+9 |     let _: Vec<Reading> = data.apply(&reversed).to_vec().unwrap();
+  |            ------------   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Vec<Reading>`, found `Vec<(i64, i64)>`
   |            |
   |            expected due to this
   |

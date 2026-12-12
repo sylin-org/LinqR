@@ -768,11 +768,8 @@ impl<T: Queryable + ConcolicBudgetCheck<Tag = WithinBudget<true>>> ConcolicEntit
 /// values, or a `#[derive(Projection)]` struct. Decoded from the row's scalars, left to right.
 pub trait FromRow: Sized + 'static {
     const WIDTH: usize;
-    fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self;
     /// Fallible row decoding, returning [`DecodeError`] when a scalar is missing or out of domain.
-    fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
-        Ok(Self::from_row(it))
-    }
+    fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError>;
     /// `Some(copy)` when `row` already is a `Self` (an un-projected query over the entity), so
     /// in-memory results skip the scalar round trip. Overridden by `#[derive(Queryable)]`.
     fn from_entity(_row: &dyn std::any::Any) -> Option<Self> {
@@ -785,9 +782,6 @@ impl<C: ColumnType> FromRow for C {
         let s = it.next().ok_or_else(|| DecodeError("row is missing a value".into()))?;
         C::try_from_scalar(s)
     }
-    fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self {
-        Self::try_from_row(it).unwrap_or_else(|e| panic!("{e}"))
-    }
 }
 macro_rules! tuple_from_row {
     ($($t:ident),+) => {
@@ -795,9 +789,6 @@ macro_rules! tuple_from_row {
             const WIDTH: usize = 0 $(+ $t::WIDTH)+;
             fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
                 Ok(($($t::try_from_row(it)?,)+))
-            }
-            fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self {
-                Self::try_from_row(it).unwrap_or_else(|e| panic!("{e}"))
             }
         }
     };

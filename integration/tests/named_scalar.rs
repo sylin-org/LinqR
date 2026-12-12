@@ -59,9 +59,9 @@ fn named_scalar_projects_and_sums_on_vec_with_current_parameters() -> Result<(),
         let named = line_value(rate);
         let explicit = explicit_line_value(rate);
         let expected = [14 * rate, 33 * rate];
-        assert_eq!(lines.order_by(|l| l.id).select(&named).to_vec(), expected);
+        assert_eq!(lines.order_by(|l| l.id).select(&named).to_vec().unwrap(), expected);
         assert_eq!(
-            lines.order_by(|l| l.id).select(&explicit).to_vec(),
+            lines.order_by(|l| l.id).select(&explicit).to_vec().unwrap(),
             expected
         );
         assert_eq!(lines.sum(&named)?, 47 * rate);

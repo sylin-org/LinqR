@@ -122,10 +122,87 @@ fn pow10_decimal(idx: DocVal) -> DocVal {
     to_decimal(d([("$arrayElemAt", arr([table, idx]))]))
 }
 
+fn with_vars(vars: DocVal, body: DocVal) -> DocVal {
+    d([("$let", d([("vars", vars), ("in", body)]))])
+}
+
+/// Finds the minimum number of fractional places that retains this valid fixed-point value.
+fn decimal_scale(x: DocVal) -> DocVal {
+    let fraction = lit_str("$$fraction");
+    let previous = lit_str("$$value");
+    let next = lit_str("$$next");
+    let truncated = d([("$trunc", arr([fraction.clone(), next.clone()]))]);
+    // Starting at zero, find the last place where truncation still changes the fraction.
+    let steps = arr([lit_i32(16), lit_i32(8), lit_i32(4), lit_i32(2), lit_i32(1)]);
+    let advance = with_vars(
+        d([("next", op("$add", previous.clone(), lit_str("$$this")))]),
+        cond(op("$eq", truncated, fraction.clone()), previous, next),
+    );
+    let find = d([("$reduce", d([("input", steps), ("initialValue", lit_i32(0)), ("in", advance)]))]);
+    let integer = d([("$trunc", x.clone())]);
+    with_vars(
+        d([("fraction", op("$subtract", x, integer))]),
+        cond(
+            op("$eq", fraction, lit_i32(0)),
+            lit_i32(0),
+            op("$add", find, lit_i32(1)),
+        ),
+    )
+}
+
+/// Decimal128 can round a 58-digit coefficient by less than 10^24. At the sum of the
+/// operands' scales, equal residues modulo 10^24 therefore prove the product is exact.
+/// Two base-10^12 limbs suffice to compute the residue without any rounded intermediates.
+fn exact_decimal128_product(l: DocVal, r: DocVal, product: DocVal) -> DocVal {
+    let base = decimal_lit("1000000000000");
+    let modulus = decimal_lit("1000000000000000000000000");
+    let (l_factor, r_factor) = (lit_str("$$l_factor"), lit_str("$$r_factor"));
+    let (lm, rm) = (lit_str("$$lm"), lit_str("$$rm"));
+    let (lo_l, hi_l, lo_r, hi_r) = (
+        lit_str("$$lo_l"),
+        lit_str("$$hi_l"),
+        lit_str("$$lo_r"),
+        lit_str("$$hi_r"),
+    );
+    let abs = |value| d([("$abs", value)]);
+    let scale = |value, factor| op("$multiply", abs(value), factor);
+    let low = |m| op("$mod", m, base.clone());
+    let high = |m| low(d([("$floor", op("$divide", m, base.clone()))]));
+    let cross = op(
+        "$add",
+        op("$multiply", hi_l, lo_r.clone()),
+        op("$multiply", hi_r, lo_l.clone()),
+    );
+    let low_product = op(
+        "$add",
+        op("$multiply", lo_l, lo_r),
+        op("$multiply", low(cross), base.clone()),
+    );
+    let residue = op("$mod", low_product, modulus.clone());
+    let product_factor = op("$multiply", l_factor.clone(), r_factor.clone());
+    let actual = op("$mod", scale(product, product_factor), modulus);
+    let compare = with_vars(
+        d([
+            ("lo_l", low(lm.clone())),
+            ("hi_l", high(lm)),
+            ("lo_r", low(rm.clone())),
+            ("hi_r", high(rm)),
+        ]),
+        op("$eq", residue, actual),
+    );
+    with_vars(
+        d([
+            ("l_factor", pow10_decimal(decimal_scale(l.clone()))),
+            ("r_factor", pow10_decimal(decimal_scale(r.clone()))),
+        ]),
+        with_vars(d([("lm", scale(l, l_factor)), ("rm", scale(r, r_factor))]), compare),
+    )
+}
+
 /// Guards a Decimal128 result `$$dec_r` against `linqr::Decimal`'s exact domain:
-/// finite, `|mantissa| <= 2^96 - 1`, and normalized scale `<= 28`, plus an optional
-/// exactness guard (`exact_guard`) catching 34-digit Decimal128 rounding on extreme scale gaps.
-fn check_decimal_domain(exact_guard: Option<DocVal>) -> DocVal {
+/// finite, `|mantissa| <= 2^96 - 1`, and normalized scale `<= 28`, with an exactness
+/// guard to catch Decimal128 rounding.
+fn check_decimal_domain(exact_guard: DocVal) -> DocVal {
     let r = lit_str("$$dec_r");
     let zero = decimal_lit("0");
     let max_d = decimal_lit(DECIMAL_MAX_STR);
@@ -178,11 +255,6 @@ fn check_decimal_domain(exact_guard: Option<DocVal>) -> DocVal {
     );
 
     let trunc_matches = op("$eq", r.clone(), d([("$trunc", arr([r.clone(), p]))]));
-    let non_zero_valid = match exact_guard.clone() {
-        Some(g) => op("$and", g, trunc_matches),
-        None => trunc_matches,
-    };
-
     let check_non_zero = d([(
         "$let",
         d([
@@ -199,7 +271,7 @@ fn check_decimal_domain(exact_guard: Option<DocVal>) -> DocVal {
                                 "$let",
                                 d([
                                     ("vars", d([("dec_p", exact_p)])),
-                                    ("in", cond(non_zero_valid, r.clone(), fail(OVERFLOW_TAG))),
+                                    ("in", trunc_matches),
                                 ]),
                             )]),
                         ),
@@ -209,34 +281,56 @@ fn check_decimal_domain(exact_guard: Option<DocVal>) -> DocVal {
         ]),
     )]);
 
-    let check_zero = match exact_guard {
-        Some(g) => cond(g, zero.clone(), fail(OVERFLOW_TAG)),
-        None => zero.clone(),
-    };
-
     cond(
-        between(r.clone(), min_d, max_d),
-        cond(op("$eq", r, zero), check_zero, check_non_zero),
+        cond(
+            between(r.clone(), min_d, max_d),
+            cond(op("$eq", r.clone(), zero), lit_bool(true), check_non_zero),
+            lit_bool(false),
+        ),
+        cond(exact_guard, r, fail(OVERFLOW_TAG)),
         fail(OVERFLOW_TAG),
     )
 }
 
-/// Checked `Decimal` `+`, `-`, `*` enforcing `linqr::Decimal`'s 96-bit mantissa and scale `<= 28`.
 pub(crate) fn checked_decimal_arith(kind: ArithOp, a: DocVal, b: DocVal) -> DocVal {
+    match kind {
+        ArithOp::Add | ArithOp::Sub => checked_decimal128_arith(kind, a, b),
+        ArithOp::Mul => DocVal::ExactDecimalMul(Box::new([a, b])),
+        ArithOp::Div => DocVal::ExactDecimalDiv(Box::new([a, b])),
+    }
+}
+
+/// Lowers an exact product using Decimal128 aggregation operators and checked intermediates.
+pub fn lower_decimal128_product(a: DocVal, b: DocVal) -> DocVal {
+    checked_decimal128_arith(ArithOp::Mul, a, b)
+}
+
+fn checked_decimal128_arith(kind: ArithOp, a: DocVal, b: DocVal) -> DocVal {
     let l = lit_str("$$dec_l");
     let r = lit_str("$$dec_rv");
     let res = lit_str("$$dec_r");
     let (raw_expr, exact_guard) = match kind {
         ArithOp::Add => (
             op("$add", l.clone(), r.clone()),
-            Some(op("$eq", op("$subtract", res.clone(), l.clone()), r.clone())),
+            op(
+                "$and",
+                op("$eq", op("$subtract", res.clone(), l.clone()), r.clone()),
+                op("$eq", op("$subtract", res.clone(), r.clone()), l.clone()),
+            ),
         ),
         ArithOp::Sub => (
             op("$subtract", l.clone(), r.clone()),
-            Some(op("$eq", op("$add", res.clone(), r.clone()), l.clone())),
+            op(
+                "$and",
+                op("$eq", op("$add", res.clone(), r.clone()), l.clone()),
+                op("$eq", op("$subtract", l.clone(), res.clone()), r.clone()),
+            ),
         ),
-        ArithOp::Mul => (op("$multiply", l.clone(), r.clone()), None),
-        ArithOp::Div => return fail(OVERFLOW_TAG),
+        ArithOp::Mul => (
+            op("$multiply", l.clone(), r.clone()),
+            exact_decimal128_product(l.clone(), r.clone(), res.clone()),
+        ),
+        ArithOp::Div => unreachable!("Decimal128 has no exact division operator"),
     };
 
     let guarded = d([(
@@ -593,7 +687,6 @@ impl Cx<'_> {
         let folded = Cx {
             schema: self.schema,
             nodes: self.nodes,
-            checked_eval: self.checked_eval,
             strip_left_prefix: self.strip_left_prefix,
             fold: Some(&captures),
             bytes_order_op: self.bytes_order_op,

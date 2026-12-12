@@ -72,13 +72,13 @@ fn local() {
         black_box(&rows).iter().filter(|t| t.open).nth(1).is_some()
     });
     measure("LinqR at_least(2), early", true, || {
-        black_box(&rows).apply(&open).at_least(2)
+        black_box(&rows).apply(&open).at_least(2).unwrap()
     });
     measure("LinqR is_unique, early duplicate", false, || {
-        black_box(&rows).apply(&open).is_unique()
+        black_box(&rows).apply(&open).is_unique().unwrap()
     });
     measure("LinqR exists, early", true, || {
-        black_box(&rows).apply(&open).exists()
+        black_box(&rows).apply(&open).exists().unwrap()
     });
     measure("Rust at least two, miss", false, || {
         let limit = black_box(0);
@@ -89,10 +89,10 @@ fn local() {
             .is_some()
     });
     measure("LinqR at_least(2), miss", false, || {
-        black_box(&rows).apply(&none).at_least(2)
+        black_box(&rows).apply(&none).at_least(2).unwrap()
     });
     measure("LinqR exists, miss", false, || {
-        black_box(&rows).apply(&none).exists()
+        black_box(&rows).apply(&none).exists().unwrap()
     });
     measure("Rust fused checked summary", (count, total), || {
         black_box(&rows)
@@ -105,7 +105,7 @@ fn local() {
     measure("LinqR separate count and sum", (count, total), || {
         let rows = black_box(&rows);
         (
-            rows.apply(&open).count() as u64,
+            rows.apply(&open).count().unwrap() as u64,
             rows.apply(&open).sum(|t| t.points).unwrap(),
         )
     });
@@ -147,7 +147,7 @@ fn local() {
             .collect()
     });
     measure("LinqR first 20 via take", expected[..20].to_vec(), || {
-        black_box(&rows).apply(&ids).take(20).to_vec()
+        black_box(&rows).apply(&ids).take(20).to_vec().unwrap()
     });
     measure("LinqR first pull of 20", expected[..20].to_vec(), || {
         black_box(&rows)
@@ -207,14 +207,14 @@ fn relationships(rows: &Vec<Ticket>) {
         black_box(rows)
             .apply(&open)
             .without(black_box(&invoices).on(|t, i| t.id == i.ticket_id))
-            .count()
+            .count().unwrap()
     });
     measure("LinqR indexed without, first", 25_000usize, || {
         let right = black_box(&invoices).indexed();
         black_box(rows)
             .apply(&open)
             .without(right.on(|t, i| t.id == i.ticket_id))
-            .count()
+            .count().unwrap()
     });
     measure("Rust with via fresh HashSet", 25_000usize, || {
         let keys: HashSet<_> = black_box(&invoices).iter().map(|i| i.ticket_id).collect();
@@ -228,7 +228,7 @@ fn relationships(rows: &Vec<Ticket>) {
         black_box(rows)
             .apply(&open)
             .with(right.on(|t, i| t.id == i.ticket_id))
-            .count()
+            .count().unwrap()
     });
 
     let rust_index: HashSet<_> = invoices.iter().map(|i| i.ticket_id).collect();
@@ -236,7 +236,7 @@ fn relationships(rows: &Vec<Ticket>) {
     assert_eq!(
         rows.apply(&open)
             .with(indexed.on(|t, i| t.id == i.ticket_id))
-            .count(),
+            .count().unwrap(),
         25_000
     );
     for (name, present) in [("without", false), ("with", true)] {
@@ -250,11 +250,11 @@ fn relationships(rows: &Vec<Ticket>) {
         measure(&format!("LinqR {name}, reused index"), 25_000usize, || {
             let query = black_box(rows).apply(&open);
             if present {
-                query.with(indexed.on(|t, i| t.id == i.ticket_id)).count()
+                query.with(indexed.on(|t, i| t.id == i.ticket_id)).count().unwrap()
             } else {
                 query
                     .without(indexed.on(|t, i| t.id == i.ticket_id))
-                    .count()
+                    .count().unwrap()
             }
         });
     }
@@ -276,11 +276,11 @@ fn relationships(rows: &Vec<Ticket>) {
             .map(|repeat| {
                 let query = black_box(rows).apply(&open);
                 if repeat % 2 == 0 {
-                    query.with(indexed.on(|t, i| t.id == i.ticket_id)).count()
+                    query.with(indexed.on(|t, i| t.id == i.ticket_id)).count().unwrap()
                 } else {
                     query
                         .without(indexed.on(|t, i| t.id == i.ticket_id))
-                        .count()
+                        .count().unwrap()
                 }
             })
             .sum()

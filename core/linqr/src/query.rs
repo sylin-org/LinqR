@@ -26,6 +26,7 @@
 use crate::capture::*;
 use crate::cardinality::{Cardinality, CardinalitySource};
 use crate::explicit::{run_explicit, Ex, ExShape, ExSortKeys, Q};
+use crate::join::QueryInput;
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::{Future, IntoFuture};
@@ -707,54 +708,66 @@ impl<T: Queryable> Filter<T> {
 /// Unified pipeline struct. `plan` is private, so callers cannot mutate it or strip a handle's mandatory scope.
 /// `Out` is the element type (the entity, or a projected pair); `Dest` is the container the
 /// destination asks for (`Vec`, `Option`, `HashMap`), left as `()` until then.
-pub struct Query<S: LinqSource, Out, Dest = (), Mode = WholeRow> {
-    pub(crate) source: S,
+pub struct Query<S: LinqSource, Out, Dest = (), Mode = WholeRow, I = S> {
+    pub(crate) source: I,
     pub(crate) plan: Plan<S::Entity, Out, Mode>,
     _marker: PhantomData<fn() -> (Out, Dest)>,
 }
 
 impl<S: LinqSource, Out, Dest, M> Query<S, Out, Dest, M> {
     pub(crate) fn start(source: S, plan: Plan<S::Entity, Out, M>) -> Self {
-        Query { source, plan, _marker: PhantomData }
+        Self::from_input(source, plan)
     }
+}
 
-    /// Decomposes a query into its source handle and the user's logical plan.
-    /// Any sealed mandatory scope remains encapsulated inside `S`.
+impl<S: LinqSource, Out, M> Query<S, Out, (), M> {
+    /// Save a reusable plan. The stages are shared until an edit and scopes stay on the handle.
+    pub fn plan(&self) -> Plan<S::Entity, Out, M> {
+        self.plan.clone()
+    }
+}
+
+impl<S: LinqSource, Out, Dest, M, I: QueryInput<S>> Query<S, Out, Dest, M, I> {
+    /// Resolves the input graph for execution and returns its remaining output stages.
     pub fn into_parts(self) -> (S, Plan<S::Entity, Out, M>) {
-        (self.source, self.plan)
+        (self.source.resolve(), self.plan)
     }
 
-    /// Read-only inspection of the user's logical plan.
-    pub fn plan(&self) -> &Plan<S::Entity, Out, M> {
-        &self.plan
+    #[doc(hidden)]
+    pub fn from_input(source: I, plan: Plan<S::Entity, Out, M>) -> Self {
+        Query {
+            source,
+            plan,
+            _marker: PhantomData,
+        }
     }
 
-    pub fn skip(self, n: usize) -> Query<S, Out, Dest, M::Staged>
+    pub fn skip(self, n: usize) -> Query<S, Out, Dest, M::Staged, I>
     where
         M: StagedMode,
     {
-        Query::start(self.source, self.plan.skip(n))
+        Query::from_input(self.source, self.plan.skip(n))
     }
 
-    pub fn take(self, n: usize) -> Query<S, Out, Dest, M::Staged>
+    pub fn take(self, n: usize) -> Query<S, Out, Dest, M::Staged, I>
     where
         M: StagedMode,
     {
-        Query::start(self.source, self.plan.take(n))
+        Query::from_input(self.source, self.plan.take(n))
     }
 
-    pub fn take_opt(self, count: Option<usize>) -> Query<S, Out, Dest, M::Staged>
+    pub fn take_opt(self, count: Option<usize>) -> Query<S, Out, Dest, M::Staged, I>
     where
         M: StagedMode,
     {
-        Query::start(self.source, self.plan.take_opt(count))
+        Query::from_input(self.source, self.plan.take_opt(count))
     }
 
-    pub fn skip_opt(self, count: Option<usize>) -> Query<S, Out, Dest, M::Staged>
+    pub fn skip_opt(self, count: Option<usize>) -> Query<S, Out, Dest, M::Staged, I>
     where
         M: StagedMode,
     {
-        Query::start(self.source, self.plan.skip_opt(count))
+        Query::from_input(self.source, self.plan.skip_opt(count))
     }
 
 }
@@ -818,7 +831,7 @@ pub trait LinqSource: Sized {
 }
 
 
-impl<S: LinqSource, O: Queryable, Dest, M> Query<S, O, Dest, M> {
+impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M, I> {
     /// Appends an ordered `Filter` stage. Takes an unadorned closure or `q!(|p| ..)`.
     pub fn query<R, F>(mut self, f: F) -> Self
     where
@@ -905,29 +918,32 @@ impl<S: LinqSource, O: Queryable, Dest, M> Query<S, O, Dest, M> {
     }
 
     /// See `Plan::order_by` for the ordering law.
-    pub fn order_by<K, F>(self, f: F) -> Query<S, O, Dest, M::Staged>
+    pub fn order_by<K, F>(self, f: F) -> Query<S, O, Dest, M::Staged, I>
     where
         M: StagedMode,
         K: IntoOrder<O>,
         F: Fn(&O::Proxy) -> K,
     {
-        Query::start(self.source, self.plan.order_by(f))
+        Query::from_input(self.source, self.plan.order_by(f))
     }
 }
 
-impl<S: LinqSource, O: Queryable, M> Query<S, O, (), M> {
-    pub fn select<P, NextDest, F>(self, f: F) -> Query<S, P::Out, NextDest, Projected>
+impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, (), M, I> {
+    pub fn select<P, NextDest, F>(self, f: F) -> Query<S, P::Out, NextDest, Projected, I>
     where P: IntoSelect<O>, F: Fn(&O::Proxy) -> P {
-        Query::start(self.source, self.plan.select(f))
+        Query::from_input(self.source, self.plan.select(f))
     }
 
-    pub fn distinct<NextDest>(self) -> Query<S, O, NextDest, Projected> {
-        Query::start(self.source, self.plan.distinct())
+    pub fn distinct<NextDest>(self) -> Query<S, O, NextDest, Projected, I> {
+        Query::from_input(self.source, self.plan.distinct())
     }
 }
-impl<S: LinqSource, O: Queryable, Dest, M> Query<S, O, Dest, M> {
-    pub fn apply<N, Next: ComposeMode<M>>(self, spec: &Plan<O, N, Next>) -> Query<S, N, Dest, Next::Output> {
-        Query::start(self.source, self.plan.then(spec))
+impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M, I> {
+    pub fn apply<N, Next: ComposeMode<M>>(
+        self,
+        spec: &Plan<O, N, Next>,
+    ) -> Query<S, N, Dest, Next::Output, I> {
+        Query::from_input(self.source, self.plan.then(spec))
     }
 
     pub fn apply_if<Next: ComposeMode<M, Output = M>>(
@@ -951,12 +967,12 @@ impl<S: LinqSource, O: Queryable, Dest, M> Query<S, O, Dest, M> {
 }
 
 // --- Generic pins on `Dest = ()` ---
-impl<S: LinqSource, Out, M> Query<S, Out, (), M> {
-    pub fn all(self) -> Query<S, Out, Vec<Out>, M> {
-        Query::start(self.source, self.plan)
+impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, (), M, I> {
+    pub fn all(self) -> Query<S, Out, Vec<Out>, M, I> {
+        Query::from_input(self.source, self.plan)
     }
-    pub fn one(self) -> Query<S, Out, Option<Out>, M> {
-        Query::start(self.source, self.plan)
+    pub fn one(self) -> Query<S, Out, Option<Out>, M, I> {
+        Query::from_input(self.source, self.plan)
     }
 }
 
@@ -980,14 +996,14 @@ pub trait Terminals: LinqSource {
     fn run_exists(self, plan: LogicalPlan<Self::Entity>) -> Self::Exists;
 }
 
-impl<S: Terminals, Out, M> Query<S, Out, (), M> {
+impl<S: Terminals, Out, M, I: QueryInput<S>> Query<S, Out, (), M, I> {
     /// Number of rows the pipeline yields (after its `skip`/`take` windows).
     pub fn count(self) -> S::Count {
-        self.source.run_count(self.plan.logical)
+        self.source.resolve().run_count(self.plan.logical)
     }
     /// Whether the pipeline yields at least one row.
     pub fn exists(self) -> S::Exists {
-        self.source.run_exists(self.plan.logical)
+        self.source.resolve().run_exists(self.plan.logical)
     }
 }
 
@@ -995,17 +1011,21 @@ impl<S: Terminals, Out, M> Query<S, Out, (), M> {
 // Bounded cardinality decisions
 // ============================================================================
 
-impl<S: CardinalitySource, Out, M> Query<S, Out, (), M> {
+impl<S: CardinalitySource, Out, M, I: QueryInput<S>> Query<S, Out, (), M, I> {
     /// Whether at least `n` rows qualify after the query's stages.
     /// A zero threshold succeeds without reading the source.
     pub fn at_least(self, n: usize) -> S::Decision {
-        self.source.run_cardinality(self.plan.logical, Cardinality::AtLeast(n))
+        self.source
+            .resolve()
+            .run_cardinality(self.plan.logical, Cardinality::AtLeast(n))
     }
 
     /// Whether exactly one row qualifies after the query's stages.
     /// Equal projected values still count as separate rows.
     pub fn is_unique(self) -> S::Decision {
-        self.source.run_cardinality(self.plan.logical, Cardinality::ExactlyOne)
+        self.source
+            .resolve()
+            .run_cardinality(self.plan.logical, Cardinality::ExactlyOne)
     }
 }
 
@@ -1161,12 +1181,12 @@ pub trait Collect<Out>: Sized {
     }
 }
 
-impl<Out: FromRow> Collect<Out> for Vec<Out> {
+impl<Out> Collect<Out> for Vec<Out> {
     fn from_vec(rows: Vec<Out>) -> Self {
         rows
     }
 }
-impl<Out: FromRow> Collect<Out> for Option<Out> {
+impl<Out> Collect<Out> for Option<Out> {
     const FETCH: Fetch = Fetch::First;
     fn from_vec(rows: Vec<Out>) -> Self {
         rows.into_iter().next()
@@ -1183,15 +1203,15 @@ macro_rules! collect_all {
     )+};
 }
 collect_all! {
-    impl[Out: FromRow] Out => VecDeque<Out>;
-    impl[Out: FromRow + Eq + Hash, H: BuildHasher + Default] Out => HashSet<Out, H>;
-    impl[Out: FromRow + Ord] Out => BTreeSet<Out>;
-    impl[K: FromRow + Eq + Hash, V: FromRow, H: BuildHasher + Default] (K, V) => HashMap<K, V, H>;
-    impl[K: FromRow + Ord, V: FromRow] (K, V) => BTreeMap<K, V>;
+    impl[Out] Out => VecDeque<Out>;
+    impl[Out: Eq + Hash, H: BuildHasher + Default] Out => HashSet<Out, H>;
+    impl[Out: Ord] Out => BTreeSet<Out>;
+    impl[K: Eq + Hash, V, H: BuildHasher + Default] (K, V) => HashMap<K, V, H>;
+    impl[K: Ord, V] (K, V) => BTreeMap<K, V>;
 }
 
 /// `let rows: Vec<_> = db.query(..).await?`.
-impl<S, Out, Dest, M> IntoFuture for Query<S, Out, Dest, M>
+impl<S, Out, Dest, M, I: QueryInput<S>> IntoFuture for Query<S, Out, Dest, M, I>
 where
     S: AsyncExecutor,
     Out: FromRow,
@@ -1210,14 +1230,14 @@ where
 }
 
 /// Blocking terminals: `store.query(..).to_vec()?`.
-impl<S: Executor, Out: FromRow, M> Query<S, Out, (), M> {
+impl<S: Executor, Out: FromRow, M, I: QueryInput<S>> Query<S, Out, (), M, I> {
     pub fn to_vec(self) -> Result<Vec<Out>, S::Error> {
-        Vec::collect(&self.source, &self.plan)
+        Vec::collect(&self.source.resolve(), &self.plan)
     }
     pub fn first(self) -> Result<Option<Out>, S::Error> {
-        Option::collect(&self.source, &self.plan)
+        Option::collect(&self.source.resolve(), &self.plan)
     }
     pub fn collect_into<Dest: Collect<Out>>(self) -> Result<Dest, S::Error> {
-        Dest::collect(&self.source, &self.plan)
+        Dest::collect(&self.source.resolve(), &self.plan)
     }
 }

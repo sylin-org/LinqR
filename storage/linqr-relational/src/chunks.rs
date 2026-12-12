@@ -346,6 +346,7 @@ impl CompiledRelational {
 pub enum RelationalShapeRefusal {
     UncheckedStandaloneSum,
     SummaryShape,
+    UncheckedIntegerArithmetic,
     UncheckedDecimalArithmetic,
 }
 
@@ -1665,10 +1666,10 @@ fn render_expr(
         }
         ExprNode::Arith(op, l, r) => {
             let kind = ctx.ty(id).kind;
+            if dialect == RelationalDialect::SqliteHeadless && kind == ValueKind::I64 {
+                return Err(RelationalShapeRefusal::UncheckedIntegerArithmetic);
+            }
             if kind == ValueKind::Decimal {
-                if matches!(op, ArithOp::Div) {
-                    return Err(RelationalShapeRefusal::UncheckedDecimalArithmetic);
-                }
                 match dialect {
                     RelationalDialect::SqliteHeadless => {
                         return Err(RelationalShapeRefusal::UncheckedDecimalArithmetic);
@@ -1680,7 +1681,7 @@ fn render_expr(
                             ArithOp::Add => "_linqr_dec_add",
                             ArithOp::Sub => "_linqr_dec_sub",
                             ArithOp::Mul => "_linqr_dec_mul",
-                            ArithOp::Div => unreachable!(),
+                            ArithOp::Div => "_linqr_dec_div",
                         };
                         let mut c = ChunkList::from_raw(format!("{udf}("));
                         c.append(lhs);
@@ -1690,14 +1691,16 @@ fn render_expr(
                         return Ok(c);
                     }
                     RelationalDialect::Postgres => {
-                        let lhs = render_expr(ctx, dialect, *l, col_prefix, binds)?;
-                        let rhs = render_expr(ctx, dialect, *r, col_prefix, binds)?;
                         let sym = match op {
                             ArithOp::Add => "+",
                             ArithOp::Sub => "-",
                             ArithOp::Mul => "*",
-                            ArithOp::Div => unreachable!(),
+                            ArithOp::Div => {
+                                return Err(RelationalShapeRefusal::UncheckedDecimalArithmetic);
+                            }
                         };
+                        let lhs = render_expr(ctx, dialect, *l, col_prefix, binds)?;
+                        let rhs = render_expr(ctx, dialect, *r, col_prefix, binds)?;
                         let mut raw = ChunkList::from_raw("(");
                         raw.append(lhs);
                         raw.push_raw(&format!(" {sym} "));

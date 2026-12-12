@@ -26,7 +26,7 @@ pub fn arbitrary_row<T: Queryable>() -> impl Strategy<Value = GeneratedRow<T>> {
         .iter()
         .map(column)
         .collect::<Vec<_>>()
-        .prop_map(|values| GeneratedRow(T::from_row(&mut values.into_iter())))
+        .prop_map(|values| GeneratedRow(T::try_from_row(&mut values.into_iter()).expect("valid generated row")))
 }
 
 fn column(col: &ColumnDef) -> BoxedStrategy<Scalar> {

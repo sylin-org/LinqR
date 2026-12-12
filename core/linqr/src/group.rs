@@ -16,16 +16,16 @@ use crate::collections::{
     visit_selected, MemSource,
 };
 use crate::entity::{ColumnType, FromRow, Queryable};
+use crate::join::QueryInput;
 use crate::ir::{
     eval_expr, eval_group_row, eval_post_group_stages, AggregateAcc, AggregateOp, EvalError,
     ExprId, ExprNode, FieldId, GroupFold, GroupSlot, GroupSpec, LogicalPlan, LogicalStage,
     OrderState, Plan, PlanArena, Projected, Real, Scalar, ValueKind, WholeRow, WholeRowMode,
 };
-use crate::query::{IntoSelect, LinqSource, MeasureExpr, Query};
+use crate::query::{Collect, IntoSelect, LinqSource, MeasureExpr, Query};
 use std::borrow::Borrow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::hash::{BuildHasher, Hash};
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::Deref;
 
@@ -188,14 +188,18 @@ fn append_group_stage<T: Queryable, Out: FromRow>(
 /// A query whose rows are partitioned by a key. Built by `group_by`; consumed by `.select(..)`
 /// (portable across all sources, or retaining `g.rows()` on in-memory sources) or by in-memory
 /// member destinations (`Groups`, `HashMap`, `BTreeMap`, `Vec`, `for .. in`).
-pub struct Grouped<S: LinqSource, K> {
-    source: S,
+pub struct Grouped<S: LinqSource, K, I = S> {
+    source: I,
     plan: Plan<S::Entity>,
     key: Vec<ExprId>,
     _key: PhantomData<fn() -> K>,
 }
 
-fn start<S, P, F>(source: S, mut plan: Plan<S::Entity>, f: F) -> Grouped<S, P::Out>
+fn start<S, P, F, I: QueryInput<S>>(
+    source: I,
+    mut plan: Plan<S::Entity>,
+    f: F,
+) -> Grouped<S, P::Out, I>
 where
     S: LinqSource,
     P: IntoSelect<S::Entity>,
@@ -222,14 +226,14 @@ pub trait GroupBy: LinqSource {
 }
 impl<S: LinqSource> GroupBy for S {}
 
-impl<S: LinqSource, M: WholeRowMode> Query<S, S::Entity, (), M> {
+impl<S: LinqSource, M: WholeRowMode, I: QueryInput<S>> Query<S, S::Entity, (), M, I> {
     /// Groups the rows this query yields. Stages written before it run before the grouping.
-    pub fn group_by<P, F>(self, f: F) -> Grouped<S, P::Out>
+    pub fn group_by<P, F>(self, f: F) -> Grouped<S, P::Out, I>
     where
         P: IntoSelect<S::Entity>,
         F: Fn(&<S::Entity as Queryable>::Proxy) -> P,
     {
-        let (source, plan) = self.into_parts();
+        let (source, plan) = (self.source, self.plan);
         start(source, Plan::from_logical(plan.logical), f)
     }
 }
@@ -237,20 +241,20 @@ impl<S: LinqSource, M: WholeRowMode> Query<S, S::Entity, (), M> {
 /// A projected [`Query<S, O, (), Projected>`] (such as after `.select(..)` or `Joined::select(..)`)
 /// partitioned by a key `K`. Portable `.select(|g| ..)` shapes fuse directly into `S`'s [`Plan`]
 /// for full server-side pushdown; member-retaining destinations run in memory when `S: MemSource`.
-pub struct ProjectedGrouped<S: LinqSource, O: Queryable, K> {
-    source: S,
+pub struct ProjectedGrouped<S: LinqSource, O: Queryable, K, I = S> {
+    source: I,
     base: Plan<S::Entity, O, Projected>,
     inner: PlanGrouped<O, K>,
 }
 
-impl<S: LinqSource, O: Queryable> Query<S, O, (), Projected> {
+impl<S: LinqSource, O: Queryable, I: QueryInput<S>> Query<S, O, (), Projected, I> {
     /// Groups projected rows `O`, preserving server-side pushdown when followed by a portable `.select(|g| ..)`.
-    pub fn group_by<P, F>(self, f: F) -> ProjectedGrouped<S, O, P::Out>
+    pub fn group_by<P, F>(self, f: F) -> ProjectedGrouped<S, O, P::Out, I>
     where
         P: IntoSelect<O>,
         F: Fn(&O::Proxy) -> P,
     {
-        let (source, base) = self.into_parts();
+        let (source, base) = (self.source, self.plan);
         ProjectedGrouped {
             source,
             base,
@@ -260,32 +264,34 @@ impl<S: LinqSource, O: Queryable> Query<S, O, (), Projected> {
 }
 
 #[doc(hidden)]
-pub trait BuildProjectedGroupSelect<S: LinqSource, O: Queryable, K, Sh, NextDest> {
+pub trait BuildProjectedGroupSelect<S: LinqSource, O: Queryable, K, Sh, NextDest, I: QueryInput<S>>
+{
     type Selected;
     fn build(
-        source: S,
+        source: I,
         base: Plan<S::Entity, O, Projected>,
         inner: PlanGrouped<O, K>,
         shape: Sh,
     ) -> Self::Selected;
 }
 
-impl<S: LinqSource, O: Queryable, K, Sh: PortableGroupShape, NextDest>
-    BuildProjectedGroupSelect<S, O, K, Sh, NextDest> for PortableKind
+impl<S: LinqSource, O: Queryable, K, Sh: PortableGroupShape, NextDest, I: QueryInput<S>>
+    BuildProjectedGroupSelect<S, O, K, Sh, NextDest, I> for PortableKind
 {
-    type Selected = Query<S, Sh::Out, NextDest, Projected>;
+    type Selected = Query<S, Sh::Out, NextDest, Projected, I>;
     fn build(
-        source: S,
+        source: I,
         base: Plan<S::Entity, O, Projected>,
         inner: PlanGrouped<O, K>,
         shape: Sh,
     ) -> Self::Selected {
         let suffix = append_group_stage::<O, Sh::Out>(inner.plan, inner.key, &shape);
-        Query::start(source, base.then(&suffix))
+        Query::from_input(source, base.then(&suffix))
     }
 }
 
-impl<S, O, K, Sh, NextDest> BuildProjectedGroupSelect<S, O, K, Sh, NextDest> for RowsKind
+impl<S, O, K, Sh, NextDest, I: QueryInput<S>> BuildProjectedGroupSelect<S, O, K, Sh, NextDest, I>
+    for RowsKind
 where
     S: LinqSource,
     O: Queryable,
@@ -294,13 +300,13 @@ where
 {
     type Selected = Aggregated<Query<S, O, (), Projected>, Sh, NextDest>;
     fn build(
-        source: S,
+        source: I,
         base: Plan<S::Entity, O, Projected>,
         inner: PlanGrouped<O, K>,
         shape: Sh,
     ) -> Self::Selected {
         Aggregated {
-            source: Query::start(source, base),
+            source: Query::start(source.resolve(), base),
             plan: inner.plan,
             key: inner.key,
             shape,
@@ -309,14 +315,14 @@ where
     }
 }
 
-impl<S: LinqSource, O: Queryable, K> ProjectedGrouped<S, O, K> {
+impl<S: LinqSource, O: Queryable, K, I: QueryInput<S>> ProjectedGrouped<S, O, K, I> {
     pub fn select<Sh, NextDest, F>(
         mut self,
         f: F,
-    ) -> <Sh::Kind as BuildProjectedGroupSelect<S, O, K, Sh, NextDest>>::Selected
+    ) -> <Sh::Kind as BuildProjectedGroupSelect<S, O, K, Sh, NextDest, I>>::Selected
     where
         Sh: SlotKind,
-        Sh::Kind: BuildProjectedGroupSelect<S, O, K, Sh, NextDest>,
+        Sh::Kind: BuildProjectedGroupSelect<S, O, K, Sh, NextDest, I>,
         F: FnOnce(&Group<O, K, Query<S, O, (), Projected>>) -> Sh,
     {
         let group = Group {
@@ -326,7 +332,7 @@ impl<S: LinqSource, O: Queryable, K> ProjectedGrouped<S, O, K> {
         };
         let shape = f(&group);
         self.inner.plan.logical.data_mut().arena = group.arena.into_inner();
-        <Sh::Kind as BuildProjectedGroupSelect<S, O, K, Sh, NextDest>>::build(
+        <Sh::Kind as BuildProjectedGroupSelect<S, O, K, Sh, NextDest, I>>::build(
             self.source,
             self.base,
             self.inner,
@@ -339,7 +345,7 @@ impl<S: LinqSource, O: Queryable, K> ProjectedGrouped<S, O, K> {
         Query<S, O, (), Projected>: MemSource<Entity = O>,
     {
         Grouped {
-            source: Query::start(self.source, self.base),
+            source: Query::start(self.source.resolve(), self.base),
             plan: self.inner.plan,
             key: self.inner.key,
             _key: PhantomData,
@@ -353,6 +359,7 @@ pub struct PortableKind;
 pub struct RowsKind;
 
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(message = "a group projection can include `g.rows()` at most once")]
 pub trait CombineGroupKind<Rhs> {
     type Out;
 }
@@ -365,9 +372,6 @@ impl CombineGroupKind<RowsKind> for PortableKind {
 impl CombineGroupKind<PortableKind> for RowsKind {
     type Out = RowsKind;
 }
-impl CombineGroupKind<RowsKind> for RowsKind {
-    type Out = RowsKind;
-}
 
 #[doc(hidden)]
 pub trait SlotKind {
@@ -375,28 +379,28 @@ pub trait SlotKind {
 }
 
 #[doc(hidden)]
-pub trait BuildGroupSelect<S: LinqSource, K, Sh, NextDest> {
+pub trait BuildGroupSelect<S: LinqSource, K, Sh, NextDest, I: QueryInput<S>> {
     type Selected;
-    fn build(source: S, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Sh) -> Self::Selected;
+    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Sh) -> Self::Selected;
 }
 
-impl<S: LinqSource, K, Sh: PortableGroupShape, NextDest> BuildGroupSelect<S, K, Sh, NextDest>
+impl<S: LinqSource, K, Sh: PortableGroupShape, NextDest,I:QueryInput<S>> BuildGroupSelect<S, K, Sh, NextDest,I>
     for PortableKind
 {
-    type Selected = Query<S, Sh::Out, NextDest, Projected>;
-    fn build(source: S, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Sh) -> Self::Selected {
+    type Selected = Query<S, Sh::Out, NextDest, Projected, I>;
+    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Sh) -> Self::Selected {
         let grouped_plan = append_group_stage::<S::Entity, Sh::Out>(plan, key, &shape);
-        Query::start(source, grouped_plan)
+        Query::from_input(source, grouped_plan)
     }
 }
 
-impl<S: MemSource, K, Sh: GroupShape<S::Entity, S::Item>, NextDest>
-    BuildGroupSelect<S, K, Sh, NextDest> for RowsKind
+impl<S: MemSource, K, Sh: GroupShape<S::Entity, S::Item>, NextDest, I: QueryInput<S>>
+    BuildGroupSelect<S, K, Sh, NextDest, I> for RowsKind
 {
     type Selected = Aggregated<S, Sh, NextDest>;
-    fn build(source: S, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Sh) -> Self::Selected {
+    fn build(source: I, plan: Plan<S::Entity>, key: Vec<ExprId>, shape: Sh) -> Self::Selected {
         Aggregated {
-            source,
+            source: source.resolve(),
             plan,
             key,
             shape,
@@ -405,7 +409,7 @@ impl<S: MemSource, K, Sh: GroupShape<S::Entity, S::Item>, NextDest>
     }
 }
 
-impl<S: LinqSource, K> Grouped<S, K> {
+impl<S: LinqSource, K, I: QueryInput<S>> Grouped<S, K, I> {
     /// Folds each group into one row. Portable shapes (`g.key`, `g.count()`, `g.sum(..)`,
     /// `g.min(..)`, `g.max(..)`, `g.avg(..)`, and tuples thereof) return a [`Query`] usable across
     /// in-memory and database sources; shapes requesting `g.rows()` return an in-memory
@@ -413,10 +417,10 @@ impl<S: LinqSource, K> Grouped<S, K> {
     pub fn select<Sh, NextDest, F>(
         self,
         f: F,
-    ) -> <Sh::Kind as BuildGroupSelect<S, K, Sh, NextDest>>::Selected
+    ) -> <Sh::Kind as BuildGroupSelect<S, K, Sh, NextDest, I>>::Selected
     where
         Sh: SlotKind,
-        Sh::Kind: BuildGroupSelect<S, K, Sh, NextDest>,
+        Sh::Kind: BuildGroupSelect<S, K, Sh, NextDest, I>,
         F: FnOnce(&Group<S::Entity, K, S>) -> Sh,
     {
         let Grouped {
@@ -432,11 +436,11 @@ impl<S: LinqSource, K> Grouped<S, K> {
         };
         let shape = f(&group);
         plan.logical.data_mut().arena = group.arena.into_inner();
-        <Sh::Kind as BuildGroupSelect<S, K, Sh, NextDest>>::build(source, plan, key, shape)
+        <Sh::Kind as BuildGroupSelect<S, K, Sh, NextDest, I>>::build(source, plan, key, shape)
     }
 }
 
-impl<S: MemSource, K> Grouped<S, K> {
+impl<S: MemSource, K, I: QueryInput<S>> Grouped<S, K, I> {
     fn with_members(self) -> Aggregated<S, (Key<K>, Rows<S::Item>)>
     where
         K: FromRow,
@@ -455,10 +459,6 @@ pub struct Aggregated<S: MemSource, Sh, Dest = ()> {
 }
 
 impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>, Dest> Aggregated<S, Sh, Dest> {
-    fn run(self) -> Vec<Sh::Out> {
-        self.eval_vec().expect("in-memory query succeeded")
-    }
-
     fn eval_vec(self) -> Result<Vec<Sh::Out>, EvalError> {
         let Aggregated {
             source,
@@ -489,17 +489,21 @@ impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>, Dest> Aggregated<S, Sh, D
             shape.keep(acc, &mut Some(item));
             Ok(())
         })?;
-        Ok(groups
+        groups
             .into_iter()
             .map(|(k, acc)| shape.finish(acc, &k))
-            .collect())
+            .collect()
     }
 }
 
 impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> Aggregated<S, Sh> {
     /// Materializes the requested group rows, reporting expression and accumulation errors.
-    pub fn try_to_vec(self) -> Result<Vec<Sh::Out>, EvalError> {
+    pub fn to_vec(self) -> Result<Vec<Sh::Out>, EvalError> {
         self.eval_vec()
+    }
+
+    pub fn collect_into<Dest: Collect<Sh::Out>>(self) -> Result<Dest, EvalError> {
+        self.to_vec().map(Dest::from_vec)
     }
 }
 
@@ -769,7 +773,7 @@ pub trait GroupShape<T: Queryable, I> {
     fn init(&self) -> Self::Acc;
     fn observe(&self, acc: &mut Self::Acc, arena: &PlanArena, row: &T) -> Result<(), EvalError>;
     fn keep(&self, _acc: &mut Self::Acc, _item: &mut Option<I>) {}
-    fn finish(&self, acc: Self::Acc, key: &[Scalar]) -> Self::Out;
+    fn finish(&self, acc: Self::Acc, key: &[Scalar]) -> Result<Self::Out, EvalError>;
 }
 
 /// `g.key`.
@@ -803,8 +807,8 @@ impl<T: Queryable, I, K: FromRow> GroupShape<T, I> for Key<K> {
     fn observe(&self, _acc: &mut (), _arena: &PlanArena, _row: &T) -> Result<(), EvalError> {
         Ok(())
     }
-    fn finish(&self, _acc: (), key: &[Scalar]) -> K {
-        K::from_row(&mut key.iter().cloned())
+    fn finish(&self, _acc: (), key: &[Scalar]) -> Result<K, EvalError> {
+        Ok(K::try_from_row(&mut key.iter().cloned())?)
     }
 }
 
@@ -844,8 +848,8 @@ impl<T: Queryable, I> GroupShape<T, I> for Count {
         *acc += 1;
         Ok(())
     }
-    fn finish(&self, acc: u64, _key: &[Scalar]) -> u64 {
-        acc
+    fn finish(&self, acc: u64, _key: &[Scalar]) -> Result<u64, EvalError> {
+        Ok(acc)
     }
 }
 
@@ -918,8 +922,8 @@ impl<T: Queryable, I, V: SumTotal> GroupShape<T, I> for Sum<V> {
         };
         self.observe_value(acc, selected)
     }
-    fn finish(&self, acc: V, _key: &[Scalar]) -> V {
-        acc
+    fn finish(&self, acc: V, _key: &[Scalar]) -> Result<V, EvalError> {
+        Ok(acc)
     }
 }
 
@@ -989,15 +993,15 @@ impl<T: Queryable, I> GroupShape<T, I> for Avg {
     fn observe(&self, acc: &mut Mean, arena: &PlanArena, row: &T) -> Result<(), EvalError> {
         self.observe_value(acc, value(arena, self.expr, row)?)
     }
-    fn finish(&self, acc: Mean, _key: &[Scalar]) -> Option<f64> {
-        (acc.count > 0).then(|| {
+    fn finish(&self, acc: Mean, _key: &[Scalar]) -> Result<Option<f64>, EvalError> {
+        Ok((acc.count > 0).then(|| {
             let exact = acc.sum / acc.count as f64;
             if exact.is_finite() {
                 exact
             } else {
                 acc.running
             }
-        })
+        }))
     }
 }
 
@@ -1072,8 +1076,8 @@ impl<T: Queryable, I, V: ColumnType> GroupShape<T, I> for Extreme<V> {
     fn observe(&self, acc: &mut Option<Scalar>, arena: &PlanArena, row: &T) -> Result<(), EvalError> {
         self.observe_value(acc, value(arena, self.expr, row)?)
     }
-    fn finish(&self, acc: Option<Scalar>, _key: &[Scalar]) -> Option<V> {
-        acc.map(V::from_scalar)
+    fn finish(&self, acc: Option<Scalar>, _key: &[Scalar]) -> Result<Option<V>, EvalError> {
+        Ok(acc.map(V::try_from_scalar).transpose()?)
     }
 }
 
@@ -1092,13 +1096,10 @@ impl<T: Queryable, I> GroupShape<T, I> for Rows<I> {
         Ok(())
     }
     fn keep(&self, acc: &mut Vec<I>, item: &mut Option<I>) {
-        acc.push(
-            item.take()
-                .expect("`g.rows()` may appear once in a group projection"),
-        );
+        acc.extend(item.take());
     }
-    fn finish(&self, acc: Vec<I>, _key: &[Scalar]) -> Vec<I> {
-        acc
+    fn finish(&self, acc: Vec<I>, _key: &[Scalar]) -> Result<Vec<I>, EvalError> {
+        Ok(acc)
     }
 }
 
@@ -1205,8 +1206,8 @@ macro_rules! tuple_group_shape {
             fn keep(&self, acc: &mut Self::Acc, item: &mut Option<I>) {
                 $(self.$i.keep(&mut acc.$i, item);)+
             }
-            fn finish(&self, acc: Self::Acc, key: &[Scalar]) -> Self::Out {
-                ($(self.$i.finish(acc.$i, key),)+)
+            fn finish(&self, acc: Self::Acc, key: &[Scalar]) -> Result<Self::Out, EvalError> {
+                Ok(($(self.$i.finish(acc.$i, key)?,)+))
             }
         }
     };
@@ -1216,21 +1217,6 @@ tuple_group_shape!(A.0, B.1, C.2);
 tuple_group_shape!(A.0, B.1, C.2, D.3);
 tuple_group_shape!(A.0, B.1, C.2, D.3, E.4);
 tuple_group_shape!(A.0, B.1, C.2, D.3, E.4, F.5);
-
-impl<S: MemSource, K: FromRow> crate::collections::DefaultVec for Grouped<S, K> {
-    type Item = (K, Vec<S::Item>);
-    fn materialize(self) -> Vec<Self::Item> {
-        self.into()
-    }
-}
-impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> crate::collections::DefaultVec
-    for Aggregated<S, Sh>
-{
-    type Item = Sh::Out;
-    fn materialize(self) -> Vec<Self::Item> {
-        self.run()
-    }
-}
 
 /// An in-memory member-keeping grouped projection is a deferred source for the next stage.
 impl<S, Sh> LinqSource for Aggregated<S, Sh>
@@ -1249,11 +1235,8 @@ where
 {
     type Item = Sh::Out;
     const ORDER: OrderState = S::ORDER;
-    fn into_items(self) -> Vec<Self::Item> {
-        self.run()
-    }
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
-        self.try_to_vec()
+        self.to_vec()
     }
 }
 
@@ -1438,7 +1421,7 @@ pub trait Aggregates: AggregateSource {
 }
 impl<S: AggregateSource> Aggregates for S {}
 
-impl<S: AggregateSource, O: Queryable, M> Query<S, O, (), M> {
+impl<S: AggregateSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S, O, (), M, I> {
     fn single_expr<P: IntoSelect<O>, F: Fn(&O::Proxy) -> P>(&mut self, f: F) -> ExprId {
         match self.plan.measure(f) {
             MeasureExpr::SourceField(field) => self.plan.logical.field_expr(field),
@@ -1572,7 +1555,7 @@ impl<S: MemSource> AggregateSource for S {
                 }
                 other => unreachable!("unexpected sum total kind: {other:?}"),
             };
-            return Ok(Out::from_row(&mut scalars.into_iter()));
+            return Ok(Out::try_from_row(&mut scalars.into_iter())?);
         }
         // Fast path for single-measure `min` / `max` / `avg` via `FoldColumn` direct field visitor.
         if let [op] = ops.as_slice() {
@@ -1586,7 +1569,7 @@ impl<S: MemSource> AggregateSource for S {
                 };
                 consumer.measure(&plan, MeasureExpr::Expression(expr))?;
                 let out_scalar = acc.finish();
-                return Ok(Out::from_row(&mut std::iter::once(out_scalar)));
+                return Ok(Out::try_from_row(&mut std::iter::once(out_scalar))?);
             }
         }
         // General single-pass multi-measure fold over 64-row selection blocks.
@@ -1606,7 +1589,7 @@ impl<S: MemSource> AggregateSource for S {
             Ok(true)
         })?;
         let scalars: Vec<Scalar> = accs.into_iter().map(AggregateAcc::finish).collect();
-        Ok(Out::from_row(&mut scalars.into_iter()))
+        Ok(Out::try_from_row(&mut scalars.into_iter())?)
     }
 }
 
@@ -1650,7 +1633,7 @@ fn eval_mem_grouped_aggregate<S: MemSource, Out: FromRow>(
         }
     }
     let scalars: Vec<Scalar> = accs.into_iter().map(AggregateAcc::finish).collect();
-    Ok(Out::from_row(&mut scalars.into_iter()))
+    Ok(Out::try_from_row(&mut scalars.into_iter())?)
 }
 
 struct FoldColumn<'a, S: MemSource, F, const COUNT: bool> {
@@ -1925,76 +1908,19 @@ fn fold_sum<S: MemSource, V: SumTotal, const COUNT: bool>(
 // Destinations for member-retaining in-memory grouping (`Aggregated` and `Grouped`)
 // ============================================================================
 
-impl<S: MemSource, Sh: GroupShape<S::Entity, S::Item>> IntoIterator for Aggregated<S, Sh> {
-    type Item = Sh::Out;
-    type IntoIter = std::vec::IntoIter<Sh::Out>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.run().into_iter()
+impl<S: MemSource, K: FromRow, I: QueryInput<S>> Grouped<S, K, I> {
+    /// Materializes groups and their members in order of first appearance.
+    pub fn to_vec(self) -> Result<Vec<(K, Vec<S::Item>)>, EvalError> {
+        self.with_members().to_vec()
+    }
+
+    pub fn collect_into<Dest: Collect<(K, Vec<S::Item>)>>(self) -> Result<Dest, EvalError> {
+        self.to_vec().map(Dest::from_vec)
     }
 }
 
-impl<O, S: MemSource, Sh: GroupShape<S::Entity, S::Item, Out = O>>
-    From<Aggregated<S, Sh, Vec<O>>> for Vec<O>
-{
-    fn from(a: Aggregated<S, Sh, Vec<O>>) -> Self {
-        a.run()
-    }
-}
-impl<O, S: MemSource, Sh: GroupShape<S::Entity, S::Item, Out = O>>
-    From<Aggregated<S, Sh, VecDeque<O>>> for VecDeque<O>
-{
-    fn from(a: Aggregated<S, Sh, VecDeque<O>>) -> Self {
-        a.run().into()
-    }
-}
-impl<
-        A: Eq + Hash,
-        B,
-        H: BuildHasher + Default,
-        S: MemSource,
-        Sh: GroupShape<S::Entity, S::Item, Out = (A, B)>,
-    > From<Aggregated<S, Sh, HashMap<A, B, H>>> for HashMap<A, B, H>
-{
-    fn from(a: Aggregated<S, Sh, HashMap<A, B, H>>) -> Self {
-        a.run().into_iter().collect()
-    }
-}
-impl<A: Ord, B, S: MemSource, Sh: GroupShape<S::Entity, S::Item, Out = (A, B)>>
-    From<Aggregated<S, Sh, BTreeMap<A, B>>> for BTreeMap<A, B>
-{
-    fn from(a: Aggregated<S, Sh, BTreeMap<A, B>>) -> Self {
-        a.run().into_iter().collect()
-    }
-}
-
-/// `for (key, members) in source.group_by(..)`.
-impl<S: MemSource, K: FromRow> IntoIterator for Grouped<S, K> {
-    type Item = (K, Vec<S::Item>);
-    type IntoIter = std::vec::IntoIter<(K, Vec<S::Item>)>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.with_members().run().into_iter()
-    }
-}
-impl<I, K: FromRow, S: MemSource<Item = I>> From<Grouped<S, K>> for Vec<(K, Vec<I>)> {
-    fn from(g: Grouped<S, K>) -> Self {
-        g.with_members().run()
-    }
-}
-impl<I, K: FromRow + Eq + Hash, H: BuildHasher + Default, S: MemSource<Item = I>>
-    From<Grouped<S, K>> for HashMap<K, Vec<I>, H>
-{
-    fn from(g: Grouped<S, K>) -> Self {
-        g.with_members().run().into_iter().collect()
-    }
-}
-impl<I, K: FromRow + Ord, S: MemSource<Item = I>> From<Grouped<S, K>> for BTreeMap<K, Vec<I>> {
-    fn from(g: Grouped<S, K>) -> Self {
-        g.with_members().run().into_iter().collect()
-    }
-}
-impl<I, K: GroupKey, S: MemSource<Item = I>> From<Grouped<S, K>> for Groups<K, I> {
-    fn from(g: Grouped<S, K>) -> Self {
-        let entries = g.with_members().run();
+impl<K: GroupKey, I> Collect<(K, Vec<I>)> for Groups<K, I> {
+    fn from_vec(entries: Vec<(K, Vec<I>)>) -> Self {
         let index = entries
             .iter()
             .enumerate()
@@ -2004,62 +1930,14 @@ impl<I, K: GroupKey, S: MemSource<Item = I>> From<Grouped<S, K>> for Groups<K, I
     }
 }
 
-impl<S, O, K> IntoIterator for ProjectedGrouped<S, O, K>
-where
-    S: LinqSource,
-    O: Queryable,
-    K: FromRow,
-    Query<S, O, (), Projected>: MemSource<Entity = O>,
-{
-    type Item = (K, Vec<<Query<S, O, (), Projected> as MemSource>::Item>);
-    type IntoIter = std::vec::IntoIter<Self::Item>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.into_mem_grouped().into_iter()
+impl<S: MemSource, O: Queryable, K: FromRow, I: QueryInput<S>> ProjectedGrouped<S, O, K, I> {
+    /// Materializes groups and their projected members in order of first appearance.
+    pub fn to_vec(self) -> Result<Vec<(K, Vec<O>)>, EvalError> {
+        self.into_mem_grouped().to_vec()
     }
-}
-impl<I, K, S, O> From<ProjectedGrouped<S, O, K>> for Vec<(K, Vec<I>)>
-where
-    S: LinqSource,
-    O: Queryable,
-    K: FromRow,
-    Query<S, O, (), Projected>: MemSource<Entity = O, Item = I>,
-{
-    fn from(g: ProjectedGrouped<S, O, K>) -> Self {
-        Vec::from(g.into_mem_grouped())
-    }
-}
-impl<I, K, H, S, O> From<ProjectedGrouped<S, O, K>> for HashMap<K, Vec<I>, H>
-where
-    S: LinqSource,
-    O: Queryable,
-    K: FromRow + Eq + Hash,
-    H: BuildHasher + Default,
-    Query<S, O, (), Projected>: MemSource<Entity = O, Item = I>,
-{
-    fn from(g: ProjectedGrouped<S, O, K>) -> Self {
-        HashMap::from(g.into_mem_grouped())
-    }
-}
-impl<I, K, S, O> From<ProjectedGrouped<S, O, K>> for BTreeMap<K, Vec<I>>
-where
-    S: LinqSource,
-    O: Queryable,
-    K: FromRow + Ord,
-    Query<S, O, (), Projected>: MemSource<Entity = O, Item = I>,
-{
-    fn from(g: ProjectedGrouped<S, O, K>) -> Self {
-        BTreeMap::from(g.into_mem_grouped())
-    }
-}
-impl<I, K, S, O> From<ProjectedGrouped<S, O, K>> for Groups<K, I>
-where
-    S: LinqSource,
-    O: Queryable,
-    K: GroupKey,
-    Query<S, O, (), Projected>: MemSource<Entity = O, Item = I>,
-{
-    fn from(g: ProjectedGrouped<S, O, K>) -> Self {
-        Groups::from(g.into_mem_grouped())
+
+    pub fn collect_into<Dest: Collect<(K, Vec<O>)>>(self) -> Result<Dest, EvalError> {
+        self.to_vec().map(Dest::from_vec)
     }
 }
 
@@ -2187,7 +2065,7 @@ impl<'a, T: Queryable> MemSource for Members<'_, &'a T> {
     fn as_rows(&self) -> Option<crate::collections::prepared::Rows<'_, T>> {
         Some(crate::collections::prepared::Rows::Refs(self.0))
     }
-    fn into_items(self) -> Vec<&'a T> {
-        self.0.to_vec()
+    fn try_into_items(self) -> Result<Vec<&'a T>, EvalError> {
+        Ok(self.0.to_vec())
     }
 }

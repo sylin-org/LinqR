@@ -12,7 +12,7 @@ Use `linqr::prelude::*` and derive `Queryable` on the row types. The ticket exam
 ## 1. Is any ticket open?
 
 ```rust
-let any_open = tickets.query(|t| t.open).exists();
+let any_open = tickets.query(|t| t.open).exists()?;
 ```
 
 **Result** · `true`. The second ticket is the first match. Vec can answer as soon as it finds it.
@@ -24,14 +24,14 @@ let open = tickets.query(|t| t.open);
 let points = open.sum(|t| t.points)?;
 ```
 
-**Result** · `21`. Binding `open` describes a query. The sum scans the Vec once and adds 5, 8 and 8. If the caller also needs the rows, an explicit Vec binding inside `#[linqr::queries]` requests them immediately.
+**Result** · `21`. Binding `open` describes a query. The sum scans the Vec once and adds 5, 8 and 8. Call `.to_vec()?` when the caller also needs the rows.
 
 ```rust
-let open: Vec<_> = tickets.query(|t| t.open);
+let open = tickets.query(|t| t.open).to_vec()?;
 let points = open.sum(|t| t.points)?;
 ```
 
-Here `open` holds three `&Ticket` references and the sum reads those three rows. In plain Rust, `.to_vec()` makes the same request.
+Here `open` holds three `&Ticket` references and the sum reads those three rows.
 
 ## 3. Which tickets go on the first page?
 
@@ -40,7 +40,7 @@ let first_page = tickets.query(|t| t.open)
     .order_by(|t| (t.points.desc(), t.id))
     .take(2)
     .select(|t| t.id)
-    .to_vec();
+    .to_vec()?;
 ```
 
 **Result** · `[3, 4]`. The closed 13-point ticket is filtered out before ranking. Descending points put the two 8-point tickets first, and ascending ID breaks the tie. To get the next page, insert `.skip(2)` before `.take(2)`.
@@ -49,8 +49,8 @@ let first_page = tickets.query(|t| t.open)
 
 ```rust
 let priority_backlog = q!(Ticket => |t| t.open && t.points >= 8);
-let here = tickets.query(&priority_backlog).count();
-let elsewhere = other_queue.query(&priority_backlog).exists();
+let here = tickets.query(&priority_backlog).count()?;
+let elsewhere = other_queue.query(&priority_backlog).exists()?;
 ```
 
 **Result** · `here` is `2`. If the other queue contains only a closed 8-point ticket, `elsewhere` is `false`. Both sources use the same named predicate. To save the ordering and window as well, build a full plan.
@@ -58,7 +58,7 @@ let elsewhere = other_queue.query(&priority_backlog).exists();
 ```rust
 let top_open = Ticket::plan().query(&priority_backlog)
     .order_by(|t| (t.points.desc(), t.id)).take(1);
-let next_id = tickets.apply(&top_open).select(|t| t.id).first();
+let next_id = tickets.apply(&top_open).select(|t| t.id).first()?;
 ```
 
 The result is `Some(3)`. The plan selects one ticket before the caller asks for its ID.
@@ -69,7 +69,7 @@ The result is `Some(3)`. The plan selects one ticket before the caller asks for 
 let workload = tickets.query(|t| t.open)
     .group_by(|t| t.owner)
     .select(|g| (g.key, g.count(), g.sum(|t| t.points)))
-    .to_vec();
+    .to_vec()?;
 ```
 
 **Result** · `[(7, 2, 13), (9, 1, 8)]`. Each output row contains an owner, a ticket count, and a point total. On in-memory collections groups appear in first-appearance order; the same detached `Ticket::plan().query(|t| t.open).group_by(|t| t.owner).select(|g| (g.key, g.count(), g.sum(|t| t.points))).order_by(|r| r.0)` runs server-side on SQLite and MongoDB.
@@ -92,7 +92,7 @@ let orders = db.collection::<Order>("orders");
 let items = db.collection::<OrderItem>("items");
 ```
 
-Both handles come from one database binding (`SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`,
+Use `.sum(..).await?` on SQLite, PostgreSQL, and async MongoDB. Both handles come from one database binding (`SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`,
 `MongoDatabase`, or `AsyncMongoDatabase`). Adding `.select(|o, i| (o.region, i.item_value * i.item_count))`
 turns the join into a projected stream that composes directly into `.group_by(..)`, `.order_by(..)`,
 `.watch()`, or `.paging()`. [Supported join shapes](../README.md#projected-joins-relationship-filters-and-distinct-across-topologies)
@@ -176,7 +176,7 @@ and MongoDB uses one ordered aggregation.
 let waiting = orders.query(|o| o.status == Status::Paid)
     .without(items.on(|o, i| o.id == i.order_id))
     .select(|o| o.id)
-    .to_vec();
+    .to_vec()?;
 ```
 
 `without` keeps each paid order that has no matching item. `with` keeps each paid order
@@ -185,12 +185,29 @@ occurrence. Collections, `SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`, and
 `MongoDatabase` / `AsyncMongoDatabase` all support this relationship filter within one
 database binding. [Supported join shapes](../README.md#projected-joins-relationship-filters-and-distinct-across-topologies)
 
+Save both inputs when you want to run the same question on another pair of sources.
+
+```rust
+let waiting = orders.query(|o| o.status == Status::Paid)
+    .without(items.on(|o, i| o.id == i.order_id))
+    .select(|o| o.id)
+    .plan();
+
+let local = waiting.bind((&orders, &items)).to_vec()?;
+let remote: Vec<_> = waiting.bind((&db_orders, &db_items)).await?;
+```
+
+`waiting.describe()` shows the paid filter, relationship and projection with captured values
+redacted. Both supplied handles must agree on the backend. Each supplies its own scope.
+For a saved three-way join, pass `(&orders, &items, &prices)`. A nested relationship such as
+`orders.with(items.on(..)).without(refunds.on(..))` binds `((&orders, &items), &refunds)`.
+
 For repeated in-memory checks over the same right rows, keep a shared indexed view:
 
 ```rust
 let indexed = items.indexed();
-let supplied = orders.with(indexed.on(|o, i| o.id == i.order_id)).count();
-let waiting = orders.without(indexed.on(|o, i| o.id == i.order_id)).count();
+let supplied = orders.with(indexed.on(|o, i| o.id == i.order_id)).count()?;
+let waiting = orders.without(indexed.on(|o, i| o.id == i.order_id)).count()?;
 ```
 
 The first execution builds the key set on demand. The next execution reuses it and
@@ -202,7 +219,7 @@ and call `indexed()` on the result. Floating-point keys use the regular checked 
 
 ```rust
 let line_value = |i: &ProxyOf<OrderItem>| i.item_value * i.item_count;
-let values = items.select(&line_value).to_vec();
+let values = items.select(&line_value).to_vec()?;
 let total = items.sum(&line_value)?;
 ```
 

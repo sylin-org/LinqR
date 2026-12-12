@@ -101,6 +101,12 @@ source can use core directly. The core is what the project is measured by.
   controls how many rows the caller receives per pull. Its position reads the observer's count.
 - `linqr-conformance` uses only the public API of `linqr` and `linqr-storage`, and judges an
   adapter's error by its kind, never by its reason.
+- **Reuse database fixtures in every adapter.** Create each table, collection or equivalent
+  once per schema and independent input in the suite. Reuse the driver and replace only the
+  rows between sequential cases, including retries, shrinking and conformance mutants.
+  Give concurrent writers and self-join inputs separate fixtures. Clean up at suite teardown.
+  Verify stable object identity or a bounded creation count on the live engine. Reserve
+  per-case DDL for tests specifically exercising schema or lifecycle changes.
 - Claims match evidence. A compile pass is not runtime evidence; an in-process engine is not a
   database; a passing SQLite test is not support for another engine. Record unsupported cases.
 - Unadorned closures and `q!` stay interchangeable. A position one frontend gains, the other gains

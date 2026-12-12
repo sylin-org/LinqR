@@ -201,7 +201,7 @@ pub trait PagingSource<Out, M>: LinqSource {
         M: 'a;
 }
 
-impl<S: PagingSource<O, M>, O, M> Query<S, O, (), M> {
+impl<S: PagingSource<O, M>, O, M, I: crate::join::QueryInput<S>> Query<S, O, (), M, I> {
     pub fn paging<'a>(self) -> S::Pager<'a>
     where
         S: 'a,

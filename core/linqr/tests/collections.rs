@@ -70,27 +70,27 @@ fn ids<'a>(rows: impl IntoIterator<Item = &'a Item>) -> Vec<u64> {
 fn borrowed_sources_yield_references_without_cloning_any_row() {
     let data = items();
 
-    let open: Vec<&Item> = data.query(|i| !i.done).order_by(|i| (i.weight, SortDir::Desc)).into();
+    let open: Vec<&Item> = data.query(|i| !i.done).order_by(|i| (i.weight, SortDir::Desc)).collect_into().unwrap();
     assert_eq!(ids(open.iter().copied()), [1, 2, 4]);
     assert!(std::ptr::eq(open[0], &data[0]), "the result points into the source");
 
-    let heaviest: Option<&Item> = data.as_slice().order_by(|i| (i.weight, SortDir::Desc)).into();
+    let heaviest: Option<&Item> = data.as_slice().order_by(|i| (i.weight, SortDir::Desc)).collect_into().unwrap();
     assert_eq!(heaviest.map(|i| i.id), Some(1));
 
     let array: [Item; 2] = [data[1].clone(), data[2].clone()];
     let deque: VecDeque<Item> = data.iter().cloned().collect();
     CLONES.with(|c| c.set(0));
-    let from_array: Vec<&Item> = array.query(q!(|i| i.kind == Kind::Feature)).into();
-    let from_deque: VecDeque<&Item> = deque.query(|i| i.note.is_some()).order_by(|i| i.id).into();
-    let as_set: BTreeSet<&Item> = data.query(|i| i.done).into();
-    let as_hash: HashSet<&Item> = data.query(|i| i.kind == Kind::Bug).into();
+    let from_array: Vec<&Item> = array.query(q!(|i| i.kind == Kind::Feature)).collect_into().unwrap();
+    let from_deque: VecDeque<&Item> = deque.query(|i| i.note.is_some()).order_by(|i| i.id).collect_into().unwrap();
+    let as_set: BTreeSet<&Item> = data.query(|i| i.done).collect_into().unwrap();
+    let as_hash: HashSet<&Item> = data.query(|i| i.kind == Kind::Bug).collect_into().unwrap();
     assert_eq!(ids(from_array), [2]);
     assert_eq!(ids(from_deque), [2, 4]);
     assert_eq!(ids(as_set), [3, 5]);
     assert_eq!(as_hash.len(), 2);
 
-    assert_eq!(data.query(|i| !i.done).count(), 3);
-    assert!(data.query(|i| i.weight > 7).exists());
+    assert_eq!(data.query(|i| !i.done).count().unwrap(), 3);
+    assert!(data.query(|i| i.weight > 7).exists().unwrap());
     assert_eq!(clones(), 0, "no query above cloned a row");
 }
 
@@ -142,17 +142,17 @@ fn an_entity_needs_no_trait_but_queryable() {
             Level::Low => false,
         })
         .order_by(q!(|p| (p.origin.level, p.id)))
-        .into();
+        .collect_into().unwrap();
     assert_eq!(urgent.iter().map(|p| p.id).collect::<Vec<_>>(), [2, 3]);
 
     // `q!` compares the enum without `PartialEq`; the closure form uses `matches!`.
-    let by_macro: Vec<&Parcel> = data.query(q!(|p| p.origin.level == Level::High && p.fragile)).into();
-    let by_closure: Vec<&Parcel> = data.query(|p| matches!(p.origin.level, Level::High) && p.fragile).into();
+    let by_macro: Vec<&Parcel> = data.query(q!(|p| p.origin.level == Level::High && p.fragile)).collect_into().unwrap();
+    let by_closure: Vec<&Parcel> = data.query(|p| matches!(p.origin.level, Level::High) && p.fragile).collect_into().unwrap();
     assert_eq!(by_macro.len(), 1);
     assert!(std::ptr::eq(by_macro[0], by_closure[0]));
 
     // Owned rows from a borrowed source are rebuilt column by column: no `Clone` involved.
-    let copies: Vec<Parcel> = data.query(|p| p.origin.region == "south").order_by(|p| p.id).into();
+    let copies: Vec<Parcel> = data.query(|p| p.origin.region == "south").order_by(|p| p.id).collect_into().unwrap();
     assert_eq!(copies.len(), 2);
     assert_eq!((copies[0].id, copies[0].label.as_str(), copies[0].origin.region.as_str()), (2, "glass", "south"));
     assert!(matches!(copies[1].origin.level, Level::High));
@@ -160,28 +160,28 @@ fn an_entity_needs_no_trait_but_queryable() {
 
     // An owned source moves: the surviving row's heap buffer is the original one.
     let buffer = data[2].label.as_ptr();
-    let mut moved: Vec<Parcel> = data.into_source().query(|p| !p.fragile).order_by(|p| (p.id, SortDir::Desc)).into();
+    let mut moved: Vec<Parcel> = data.into_source().query(|p| !p.fragile).order_by(|p| (p.id, SortDir::Desc)).collect_into().unwrap();
     assert_eq!(moved.iter().map(|p| p.id).collect::<Vec<_>>(), [3, 1]);
     assert_eq!(moved[0].label.as_ptr(), buffer, "moved, not copied");
 
-    assert_eq!(moved.retain_query(|p| p.origin.region == "north"), 1);
-    let labels: Vec<String> = moved.select(|p| p.label).into();
+    assert_eq!(moved.retain_query(|p| p.origin.region == "north").unwrap(), 1);
+    let labels: Vec<String> = moved.select(|p| p.label).collect_into().unwrap();
     assert_eq!(labels, ["books"]);
 }
 
 #[test]
 fn an_owned_source_moves_surviving_rows_into_the_result() {
     let data = items();
-    let open: Vec<Item> = data.into_source().query(|i| !i.done).order_by(|i| i.weight).skip(1).into();
+    let open: Vec<Item> = data.into_source().query(|i| !i.done).order_by(|i| i.weight).skip(1).collect_into().unwrap();
     assert_eq!(ids(&open), [2, 1]);
 
     let deque: VecDeque<Item> = items().into();
     CLONES.with(|c| c.set(0));
-    let first_done: Option<Item> = deque.into_source().query(q!(|i| i.done)).order_by(|i| (i.id, SortDir::Desc)).into();
+    let first_done: Option<Item> = deque.into_source().query(q!(|i| i.done)).order_by(|i| (i.id, SortDir::Desc)).collect_into().unwrap();
     assert_eq!(first_done.map(|i| i.id), Some(5));
 
     let mut total = 0;
-    for item in items().into_source().query(|i| i.kind != Kind::Chore) {
+    for item in items().into_source().query(|i| i.kind != Kind::Chore).to_vec().unwrap() {
         total += item.weight;
     }
     assert_eq!(total, 18);
@@ -198,14 +198,14 @@ fn sets_and_maps_are_sources_and_report_their_order() {
     CLONES.with(|c| c.set(0));
 
     // A hash-based source has no order of its own, so a deterministic result needs a total sort.
-    let from_hash_set: Vec<&Item> = hash_set.query(|i| !i.done).order_by(|i| i.id).into();
-    let from_hash_map: Vec<&Item> = hash_map.query(|i| !i.done).order_by(|i| i.id).into();
+    let from_hash_set: Vec<&Item> = hash_set.query(|i| !i.done).order_by(|i| i.id).collect_into().unwrap();
+    let from_hash_map: Vec<&Item> = hash_map.query(|i| !i.done).order_by(|i| i.id).collect_into().unwrap();
     assert_eq!(ids(from_hash_set), [1, 2, 4]);
     assert_eq!(ids(from_hash_map), [1, 2, 4]);
 
     // Ordered collections iterate deterministically: by `Ord` for the set, by key for the map.
-    let from_tree_set: Vec<&Item> = tree_set.query(|i| i.done).into();
-    let from_tree_map: Vec<&Item> = tree_map.query(|i| !i.done).take(2).into();
+    let from_tree_set: Vec<&Item> = tree_set.query(|i| i.done).collect_into().unwrap();
+    let from_tree_map: Vec<&Item> = tree_map.query(|i| !i.done).take(2).collect_into().unwrap();
     assert_eq!(ids(from_tree_set), [3, 5]);
     assert_eq!(ids(from_tree_map), [1, 2], "map values in key order: 'crash on save', 'dark mode'");
     assert_eq!(clones(), 0);
@@ -229,12 +229,12 @@ fn sets_and_maps_are_sources_and_report_their_order() {
 #[test]
 fn every_standard_container_is_a_destination() {
     let data = items();
-    let names: VecDeque<String> = data.order_by(|i| i.id).take(2).select(|i| i.name).into();
-    let kinds: BTreeSet<Kind> = data.select(|i| i.kind).into();
-    let weights: HashSet<i64> = data.query(|i| i.done).select(q!(|i| i.weight)).into();
-    let by_id: BTreeMap<u64, String> = data.query(|i| i.kind == Kind::Bug).select(|i| (i.id, i.name)).into();
-    let done_by_id: HashMap<u64, bool> = data.select(|i| (i.id, i.done)).into();
-    let owned_set: BTreeSet<Item> = data.query(|i| i.done).into();
+    let names: VecDeque<String> = data.order_by(|i| i.id).take(2).select(|i| i.name).collect_into().unwrap();
+    let kinds: BTreeSet<Kind> = data.select(|i| i.kind).collect_into().unwrap();
+    let weights: HashSet<i64> = data.query(|i| i.done).select(q!(|i| i.weight)).collect_into().unwrap();
+    let by_id: BTreeMap<u64, String> = data.query(|i| i.kind == Kind::Bug).select(|i| (i.id, i.name)).collect_into().unwrap();
+    let done_by_id: HashMap<u64, bool> = data.select(|i| (i.id, i.done)).collect_into().unwrap();
+    let owned_set: BTreeSet<Item> = data.query(|i| i.done).collect_into().unwrap();
 
     assert_eq!(names, ["crash on save", "dark mode"]);
     assert_eq!(kinds.into_iter().collect::<Vec<_>>(), [Kind::Bug, Kind::Feature, Kind::Chore]);
@@ -246,11 +246,11 @@ fn every_standard_container_is_a_destination() {
 }
 
 #[test]
-fn a_query_is_an_iterator_and_projects_lazily_without_cloning_rows() {
+fn projected_rows_can_be_iterated_without_cloning_source_rows() {
     let data = items();
-    let total: i64 = data.query(|i| !i.done).select(|i| i.weight).into_iter().sum();
-    let longest = data.select(|i| (i.id, i.name)).into_iter().max_by_key(|(_, name)| name.len()).map(|(id, _)| id);
-    let mut it = data.order_by(|i| i.id).select(q!(|i| i.weight * 10)).into_iter();
+    let total: i64 = data.query(|i| !i.done).select(|i| i.weight).to_vec().unwrap().into_iter().sum();
+    let longest = data.select(|i| (i.id, i.name)).to_vec().unwrap().into_iter().max_by_key(|(_, name)| name.len()).map(|(id, _)| id);
+    let mut it = data.order_by(|i| i.id).select(q!(|i| i.weight * 10)).to_vec().unwrap().into_iter();
     assert_eq!(total, 16);
     assert_eq!(longest, Some(1));
     assert_eq!((it.next(), it.len()), (Some(80), 4));
@@ -260,16 +260,16 @@ fn a_query_is_an_iterator_and_projects_lazily_without_cloning_rows() {
 #[test]
 fn retain_query_filters_in_place_and_counts_removals() {
     let mut list = items();
-    assert_eq!(list.retain_query(|i| !i.done), 2);
+    assert_eq!(list.retain_query(|i| !i.done).unwrap(), 2);
     assert_eq!(ids(&list), [1, 2, 4]);
-    assert_eq!(list.retain_query(q!(|i| i.kind == Kind::Bug && i.weight >= 5)), 2);
+    assert_eq!(list.retain_query(q!(|i| i.kind == Kind::Bug && i.weight >= 5)).unwrap(), 2);
     assert_eq!(ids(&list), [1]);
 
     let mut deque: VecDeque<Item> = items().into();
     let mut set: HashSet<Item> = items().into_iter().collect();
     CLONES.with(|c| c.set(0));
-    assert_eq!(deque.retain_query(|i| i.note.is_none()), 2);
-    assert_eq!(set.retain_query(|i| i.name.len() > 9usize), 2);
+    assert_eq!(deque.retain_query(|i| i.note.is_none()).unwrap(), 2);
+    assert_eq!(set.retain_query(|i| i.name.len() > 9usize).unwrap(), 2);
     assert_eq!(ids(&deque), [1, 3, 5]);
     assert_eq!(set.len(), 3);
     assert_eq!(clones(), 0);
@@ -282,17 +282,17 @@ fn one_detached_plan_applies_to_every_in_memory_source() {
     let set: BTreeSet<Item> = data.iter().cloned().collect();
     let map: HashMap<u64, Item> = data.iter().map(|i| (i.id, i.clone())).collect();
 
-    let from_vec: Vec<&Item> = data.apply(&spec).into();
-    let from_slice: Vec<Item> = data.as_slice().apply(&spec).into();
-    let from_set: Vec<&Item> = set.apply(&spec).into();
-    let from_map: Vec<&Item> = map.apply(&spec).into();
-    let from_owned: Vec<Item> = data.clone().into_source().apply(&spec).into();
+    let from_vec: Vec<&Item> = data.apply(&spec).collect_into().unwrap();
+    let from_slice: Vec<Item> = data.as_slice().apply(&spec).collect_into().unwrap();
+    let from_set: Vec<&Item> = set.apply(&spec).collect_into().unwrap();
+    let from_map: Vec<&Item> = map.apply(&spec).collect_into().unwrap();
+    let from_owned: Vec<Item> = data.clone().into_source().apply(&spec).collect_into().unwrap();
     for got in [ids(from_vec), ids(&from_slice), ids(from_set), ids(from_map), ids(&from_owned)] {
         assert_eq!(got, [2, 1]);
     }
 
     // A plan can also extend a query that already has stages.
-    let heavy_first: Vec<&Item> = data.query(|i| i.weight >= 5).apply(&spec).into();
+    let heavy_first: Vec<&Item> = data.query(|i| i.weight >= 5).apply(&spec).collect_into().unwrap();
     assert_eq!(ids(heavy_first), [2, 1]);
     assert_eq!(spec.stages().len(), 3, "applying a plan leaves it unchanged");
 }
@@ -315,7 +315,7 @@ fn the_sort_fast_path_does_not_change_what_a_branching_closure_means() {
     assert!(matches!(sort_key(&explicit), ExprNode::CaseWhen { .. }));
     assert!(matches!(sort_key(&plain), ExprNode::Field(_)), "a plain column stays a column");
 
-    let rows: Vec<&Item> = data.apply(&explicit).into();
+    let rows: Vec<&Item> = data.apply(&explicit).collect_into().unwrap();
     assert_eq!(ids(rows), [1, 2, 4, 3, 5]);
 }
 
@@ -346,4 +346,19 @@ fn every_expression_node_carries_its_type() {
             assert_eq!((node.ty.kind, node.ty.nullable), (ValueKind::Bool, false));
         }
     }
+}
+
+#[test]
+fn retain_query_leaves_each_collection_intact_when_a_predicate_fails() {
+    let mut list = vec![2i64, 0, 4];
+    let mut deque = VecDeque::from([2i64, 0, 4]);
+    let mut set = HashSet::from([2i64, 0, 4]);
+
+    let error = Err(EvalError::DivisionByZero);
+    assert_eq!(list.retain_query(q!(|n| 1 / *n > 0)), error);
+    assert_eq!(deque.retain_query(q!(|n| 1 / *n > 0)), error);
+    assert_eq!(set.retain_query(q!(|n| 1 / *n > 0)), error);
+    assert_eq!(list, [2, 0, 4]);
+    assert_eq!(deque, [2, 0, 4]);
+    assert_eq!(set, HashSet::from([2, 0, 4]));
 }

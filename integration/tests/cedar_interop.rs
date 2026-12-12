@@ -123,7 +123,7 @@ async fn cedar_partial_authorization_matches_vec_sqlite_and_live_mongodb() -> an
     let response = Authorizer::new().is_authorized_partial(&request(), &policies, &entities);
     assert_eq!(response.decision(), None);
     let plan = lift_authorization::<Record>(&response)?;
-    let local: Vec<i64> = rows.apply(&plan).order_by(|p| p.id).select(|p| p.id).into();
+    let local: Vec<i64> = rows.apply(&plan).order_by(|p| p.id).select(|p| p.id).collect_into().unwrap();
     assert_eq!(local, expected);
     let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&rows)?));
     let sql: Vec<i64> = sqlite
@@ -228,7 +228,7 @@ fn a_policy_when_clause_preserves_rule_selection_and_string_literals() -> anyhow
     let plan = policy.compliant_plan();
     let clause = emit_when(&plan)?;
     let cedar: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
-    let expected: Vec<i64> = rows.apply(&plan).select(|p| p.id).into();
+    let expected: Vec<i64> = rows.apply(&plan).select(|p| p.id).collect_into().unwrap();
     assert_eq!(expected.len(), 3);
     assert_eq!(allowed_ids(&cedar, &entities(&rows), &rows), expected);
     assert_eq!(
@@ -372,7 +372,7 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
         .scoped_filter(&filter)
         .order_by(|p| p.id)
         .select(|p| p.id)
-        .into();
+        .collect_into().unwrap();
     assert_eq!(expected, [1, 3]);
 
     // 1. Emit LinqR Filter<T> -> Cedar `when` clause and verify Cedar's Authorizer agrees with zero errors.
@@ -401,7 +401,7 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
         .scoped_filter(&lifted)
         .order_by(|p| p.id)
         .select(|p| p.id)
-        .into();
+        .collect_into().unwrap();
     assert_eq!(vec_ids, expected);
 
     let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&rows)?));

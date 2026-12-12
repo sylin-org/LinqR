@@ -154,7 +154,7 @@ async fn both_frontends_in_every_position_without_annotations() -> anyhow::Resul
         .when(true, q!(|p| p.price < 800))
         .when_some(Some(2u64), |p, floor| p.id >= floor)
         .order_by(q!(|p| (p.category, (p.price, SortDir::Desc))))
-        .into();
+        .collect_into().unwrap();
     let sql: Vec<Product> = db
         .query(|p| p.available)
         .and(q!(|p| p.price >= min))
@@ -176,11 +176,11 @@ async fn both_frontends_in_every_position_without_annotations() -> anyhow::Resul
     // type is written once (core/linqr/tests/ui/q_bound_to_let_needs_type.rs is the untyped version).
     let cheap = q!(|p: &ProductProxy| p.price < 300);
     assert_eq!(db.query(&cheap).count().await?, 2);
-    assert_eq!(data.query(&cheap).query(|p| p.available).count(), 0);
+    assert_eq!(data.query(&cheap).query(|p| p.available).count().unwrap(), 0);
 
     // `for` over a sync source, either frontend.
     let mut seen = Vec::new();
-    for p in data.query(q!(|p| p.featured)).order_by(|p| (p.id, SortDir::Desc)) {
+    for p in data.query(q!(|p| p.featured)).order_by(|p| (p.id, SortDir::Desc)).to_vec().unwrap() {
         seen.push(p.id);
     }
     assert_eq!(seen, vec![6, 3]);
@@ -246,7 +246,7 @@ async fn q_lowers_let_match_and_if_to_case_when() -> anyhow::Result<()> {
             };
             (p.id, final_price)
         }))
-        .into();
+        .collect_into().unwrap();
 
     assert_eq!(concolic, native);
     assert_eq!(explicit, native);
@@ -331,8 +331,8 @@ fn numbers(rows: &[Ticket]) -> Vec<u64> {
 macro_rules! ticket_case {
     ($db:expr, $data:expr, |$t:ident| $body:expr) => {{
         let native: Vec<u64> = $data.iter().filter(|$t| $body).map(|x| x.number).collect();
-        let mem_c: Vec<Ticket> = $data.query(|$t| $body).into();
-        let mem_q: Vec<Ticket> = $data.query(q!(|$t| $body)).into();
+        let mem_c: Vec<Ticket> = $data.query(|$t| $body).collect_into().unwrap();
+        let mem_q: Vec<Ticket> = $data.query(q!(|$t| $body)).collect_into().unwrap();
         let sql_c: Vec<Ticket> = $db.query(|$t| $body).await?;
         let sql_q: Vec<Ticket> = $db.query(q!(|$t| $body)).await?;
         let what = stringify!($body);
@@ -341,9 +341,9 @@ macro_rules! ticket_case {
         assert_eq!(numbers(&sql_c), native, "closure/sqlite: {what}");
         assert_eq!(numbers(&sql_q), native, "q!/sqlite: {what}");
         // Explicit terminals, both frontends, sync and async.
-        assert_eq!($data.query(|$t| $body).count(), native.len());
+        assert_eq!($data.query(|$t| $body).count().unwrap(), native.len());
         assert_eq!($db.query(q!(|$t| $body)).count().await?, native.len());
-        assert_eq!($data.query(q!(|$t| $body)).exists(), !native.is_empty());
+        assert_eq!($data.query(q!(|$t| $body)).exists().unwrap(), !native.is_empty());
         assert_eq!($db.query(|$t| $body).exists().await?, !native.is_empty());
         native
     }};

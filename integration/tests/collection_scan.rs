@@ -42,9 +42,9 @@ proptest! {
         }
         let reference = linqr::ir::eval_unfused_items(None, &plan, rows.iter().collect());
         if let Ok(selected) = &reference {
-            prop_assert_eq!(rows.apply(&plan).count(), selected.len());
-            prop_assert_eq!(rows.apply(&plan).exists(), !selected.is_empty());
-            let ids: Vec<u64> = rows.apply(&plan).select(|r| r.id).to_vec();
+            prop_assert_eq!(rows.apply(&plan).count().unwrap(), selected.len());
+            prop_assert_eq!(rows.apply(&plan).exists().unwrap(), !selected.is_empty());
+            let ids: Vec<u64> = rows.apply(&plan).select(|r| r.id).to_vec().unwrap();
             prop_assert_eq!(ids, selected.iter().map(|r| r.id).collect::<Vec<_>>());
         }
         let expected = reference.and_then(|selected| selected.into_iter()

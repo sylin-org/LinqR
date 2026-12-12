@@ -199,7 +199,7 @@ fn watching_an_unknown_length_source_uses_one_scan_and_take_zero_leaves_it_unrea
         type Item = i64;
         const ORDER: OrderState = OrderState::TotalOrder;
 
-        fn into_items(self) -> Vec<i64> {
+        fn try_into_items(self) -> Result<Vec<i64>, EvalError> {
             panic!("the source supports a scan")
         }
 
@@ -264,9 +264,9 @@ fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
         .or(|_| true)
         .take(2)
         .select(|i| i.id)
-        .to_vec();
+        .to_vec().unwrap();
     assert_eq!(widener, vec![3, 4]);
-    assert_eq!((&tenant_42).apply(&Filter::empty()).count(), 3);
+    assert_eq!((&tenant_42).apply(&Filter::empty()).count().unwrap(), 3);
     assert_eq!((&tenant_42).sum(|i| i.price).unwrap(), 120);
 
     // Chained `.scoped(..)` narrows monotonically and never exposes unscoped input total:
@@ -276,7 +276,7 @@ fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
     let collected: Vec<&Item> = open_42
         .on_start(|facts| start_facts = Some(facts))
         .on_tap(|row| tapped.push(row.id))
-        .to_vec();
+        .to_vec().unwrap();
     assert_eq!(start_facts.unwrap().input_total, None);
     assert_eq!(tapped, vec![4, 5]);
     assert_eq!(collected.len(), 2);
@@ -295,10 +295,22 @@ fn composable_tap_observers_chain_and_materialize_to_vec() {
         .on_percent(|p| percents_a.push(p))
         .on_percent(|p| percents_b.push(p))
         .on_tap(|v| tapped.push(*v))
-        .to_vec();
+        .to_vec().unwrap();
 
     assert_eq!(out, vec![20, 40]);
     assert_eq!(tapped, vec![20, 40]);
     assert_eq!(percents_a, vec![0, 50, 100]);
     assert_eq!(percents_b, vec![0, 50, 100]);
+}
+
+#[test]
+fn watched_materialization_reports_projection_failure() {
+    let rows = vec![1i64, 0];
+    let mut tapped = Vec::new();
+    let result = rows
+        .select(q!(|n| 10 / *n))
+        .on_tap(|n| tapped.push(*n))
+        .to_vec();
+    assert_eq!(result, Err(EvalError::DivisionByZero));
+    assert_eq!(tapped, [10]);
 }

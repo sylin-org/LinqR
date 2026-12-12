@@ -26,6 +26,8 @@ pub use pg::{
 pub enum SqlxRefusal {
     /// Headless SQLite cannot guarantee checked 64-bit integer overflow/division-by-zero semantics in a policy predicate.
     CheckedSqlitePredicate,
+    UncheckedIntegerArithmetic,
+    UncheckedDecimalArithmetic,
     WherePlanShape,
     UnsupportedAggregateShape,
     EmbeddedNul { param_index: usize },
@@ -35,8 +37,6 @@ pub enum SqlxRefusal {
     CrossDatabaseJoin,
     /// A mandatory scope on a table handle requires a filter-only plan.
     FilterPlanRequired,
-    /// Synchronous `Joined::sum` cannot block on a current-thread Tokio runtime.
-    SyncSumOnCurrentThreadRuntime,
 }
 
 impl std::fmt::Display for SqlxRefusal {
@@ -45,6 +45,8 @@ impl std::fmt::Display for SqlxRefusal {
             Self::CheckedSqlitePredicate => {
                 f.write_str("headless SQLite cannot preserve checked arithmetic in a WHERE predicate")
             }
+            Self::UncheckedIntegerArithmetic => f.write_str("headless SQLite cannot evaluate checked integer arithmetic"),
+            Self::UncheckedDecimalArithmetic => f.write_str("the SQL dialect cannot preserve exact decimal arithmetic for this operation"),
             Self::WherePlanShape => f.write_str("a SQL WHERE predicate requires a filter-only plan"),
             Self::UnsupportedAggregateShape => {
                 f.write_str("standalone sum or unsupported summary shape in headless SQL compilation")
@@ -62,17 +64,20 @@ impl std::fmt::Display for SqlxRefusal {
             Self::FilterPlanRequired => {
                 f.write_str("a mandatory table scope requires a filter-only plan")
             }
-            Self::SyncSumOnCurrentThreadRuntime => {
-                f.write_str("synchronous Joined::sum cannot block inside a single-threaded Tokio runtime; use `.select(..).sum(..).await` or a multi-thread runtime")
-            }
         }
     }
 }
 
 impl std::error::Error for SqlxRefusal {}
 
-pub(crate) fn map_shape_refusal(_: RelationalShapeRefusal) -> SqlxRefusal {
-    SqlxRefusal::UnsupportedAggregateShape
+pub(crate) fn map_shape_refusal(reason: RelationalShapeRefusal) -> SqlxRefusal {
+    match reason {
+        RelationalShapeRefusal::UncheckedIntegerArithmetic => SqlxRefusal::UncheckedIntegerArithmetic,
+        RelationalShapeRefusal::UncheckedDecimalArithmetic => SqlxRefusal::UncheckedDecimalArithmetic,
+        RelationalShapeRefusal::UncheckedStandaloneSum | RelationalShapeRefusal::SummaryShape => {
+            SqlxRefusal::UnsupportedAggregateShape
+        }
+    }
 }
 
 pub(crate) fn map_value_issue(issue: RelationalValueIssue) -> StorageError {

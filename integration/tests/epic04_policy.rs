@@ -138,7 +138,7 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_write_scope() -> anyho
         (policy.compliant_plan(), compliant),
         (policy.violating_plan(), violating),
     ] {
-        let local: Vec<i64> = invoices.apply(&plan).select(|invoice| invoice.id).into();
+        let local: Vec<i64> = invoices.apply(&plan).select(|invoice| invoice.id).collect_into().unwrap();
         let database: Vec<i64> = sqlite
             .apply(&plan)
             .order_by(|invoice| invoice.id)

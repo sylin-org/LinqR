@@ -1,4 +1,4 @@
-//! What relational adapters share. Today: how an entity maps onto a table and its columns.
+//! Shared table mapping, query preparation, SQL compilation and parameter binding.
 //!
 //! An entity says nothing about storage. A relational adapter names the table and the columns
 //! with [`table_name`] and [`column_name`], which apply a default rule unless the entity carries
@@ -22,6 +22,9 @@
 //! ```
 
 use linqr::entity::{ColumnDef, Schema};
+
+mod query;
+pub use query::{RelationalDatabase, RelationalQuery};
 
 pub mod chunks;
 pub use chunks::{

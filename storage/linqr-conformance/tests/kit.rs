@@ -1,5 +1,5 @@
 //! The kit checked against itself: a driver that refuses everything must not be compliant,
-//! and the reference physical-template evaluator verifies all 34 capabilities and catches every mutant.
+//! and the reference physical-template evaluator verifies every capability and catches every mutant.
 
 use linqr::Queryable;
 use linqr_conformance::*;
@@ -129,10 +129,10 @@ impl ConformanceTarget for ReferenceDriver {
         let out = eval_fused_multi_projected(&row_tpl, &rebound_params, &[rows])
             .map_err(map_eval_err)?;
         let restored = restore_output_enums(out, T::schema());
-        Ok(restored
+        restored
             .into_iter()
-            .map(|r| T::from_row(&mut r.into_iter()))
-            .collect())
+            .map(|r| T::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
+            .collect()
     }
 
     fn execute_count<T: TckEntity>(
@@ -231,15 +231,14 @@ impl ConformanceTarget for ReferenceDriver {
 }
 
 #[test]
-fn reference_driver_is_certified_across_all_34_capabilities_and_every_mutant_is_caught() {
-    assert_eq!(CapabilityTag::ALL.len(), 34);
+fn reference_driver_is_certified_across_every_capability_and_mutant() {
     let report = certify(&ReferenceDriver).unwrap_or_else(|why| panic!("{why}"));
     assert!(report.is_compliant());
     assert!(report.missing_mandatory.is_empty());
     assert_eq!(
         report.verified_capabilities.len(),
-        34,
-        "ReferenceDriver must verify all 34/34 capabilities: {:#?}",
+        CapabilityTag::ALL.len(),
+        "ReferenceDriver must verify every capability: {:#?}",
         report.outcomes
     );
     assert_eq!(

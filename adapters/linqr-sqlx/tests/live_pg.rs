@@ -3,42 +3,16 @@
 //!
 //! Discovers PostgreSQL from `LINQR_TEST_POSTGRES_URI` or `127.0.0.1:5432`. Without a reachable
 //! server, normal `cargo test` prints `SKIPPED` and passes; `cargo test -p linqr-sqlx --test live_pg -- --include-ignored`
-//! enforces that a live server is reachable and certifies all 34/34 capabilities + all 11 mutants.
+//! enforces that a live server is reachable and certifies the supported capabilities.
 
 use linqr::prelude::*;
 use linqr::Decimal;
 use linqr_conformance::fixture::*;
 use linqr_conformance::*;
-use linqr_sqlx::live::{discover_uri, LOCAL_URI, URI_ENV};
+use linqr_sqlx::live::{discover_uri, Fixture, LOCAL_URI, URI_ENV};
 use linqr_sqlx::{PgDatabase, SqlxRefusal};
 use linqr_storage::*;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-
-struct SharedPg {
-    rt: tokio::runtime::Runtime,
-    db: PgDatabase,
-}
-
-fn shared_pg() -> Option<&'static SharedPg> {
-    static PG: OnceLock<Option<SharedPg>> = OnceLock::new();
-    PG.get_or_init(|| {
-        let Some(uri) = discover_uri() else {
-            eprintln!("SKIPPED: no PostgreSQL at {LOCAL_URI} and {URI_ENV} is not set");
-            return None;
-        };
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("tokio runtime for live_pg");
-        let db = rt
-            .block_on(PgDatabase::connect(&uri))
-            .unwrap_or_else(|why| panic!("PostgreSQL at {uri} is unusable: {why}"));
-        Some(SharedPg { rt, db })
-    })
-    .as_ref()
-}
 
 fn next_table_name(tag: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -50,10 +24,12 @@ fn next_table_name(tag: &str) -> String {
     )
 }
 
-#[derive(Clone)]
-struct PgTarget(&'static SharedPg);
+struct PgTarget<'a> {
+    rt: &'a tokio::runtime::Runtime,
+    fixture: Fixture<'a>,
+}
 
-impl ConformanceTarget for PgTarget {
+impl ConformanceTarget for PgTarget<'_> {
     const NAME: &'static str = "linqr-sqlx (postgres)";
 
     fn execute_rows<T: TckEntity>(
@@ -62,13 +38,12 @@ impl ConformanceTarget for PgTarget {
         tpl: &PhysicalTemplate,
         params: &[Scalar],
     ) -> Result<Vec<T>, StorageError> {
-        let tbl = next_table_name("r");
-        self.0.rt.block_on(async {
-            self.0.db.create_table_named(&tbl, seed).await?;
-            let res = self.0.db.exec_template_rows(tpl, params, std::slice::from_ref(&tbl)).await;
-            let _ = self.0.db.drop_table(&tbl).await;
-            res
-        })
+        let table = self.fixture.load(0, seed)?;
+        self.rt.block_on(table.database().exec_template_rows(
+            tpl,
+            params,
+            &[table.name().to_owned()],
+        ))
     }
 
     fn execute_count<T: TckEntity>(
@@ -77,13 +52,12 @@ impl ConformanceTarget for PgTarget {
         tpl: &PhysicalTemplate,
         params: &[Scalar],
     ) -> Result<usize, StorageError> {
-        let tbl = next_table_name("c");
-        self.0.rt.block_on(async {
-            self.0.db.create_table_named(&tbl, seed).await?;
-            let res = self.0.db.exec_template_count(tpl, params, std::slice::from_ref(&tbl)).await;
-            let _ = self.0.db.drop_table(&tbl).await;
-            res
-        })
+        let table = self.fixture.load(0, seed)?;
+        self.rt.block_on(table.database().exec_template_count(
+            tpl,
+            params,
+            &[table.name().to_owned()],
+        ))
     }
 
     fn execute_exists<T: TckEntity>(
@@ -92,13 +66,12 @@ impl ConformanceTarget for PgTarget {
         tpl: &PhysicalTemplate,
         params: &[Scalar],
     ) -> Result<bool, StorageError> {
-        let tbl = next_table_name("e");
-        self.0.rt.block_on(async {
-            self.0.db.create_table_named(&tbl, seed).await?;
-            let res = self.0.db.exec_template_exists(tpl, params, std::slice::from_ref(&tbl)).await;
-            let _ = self.0.db.drop_table(&tbl).await;
-            res
-        })
+        let table = self.fixture.load(0, seed)?;
+        self.rt.block_on(table.database().exec_template_exists(
+            tpl,
+            params,
+            &[table.name().to_owned()],
+        ))
     }
 
     fn execute_aggregate<T: TckEntity>(
@@ -107,13 +80,12 @@ impl ConformanceTarget for PgTarget {
         tpl: &PhysicalTemplate,
         params: &[Scalar],
     ) -> Result<Vec<Scalar>, StorageError> {
-        let tbl = next_table_name("a");
-        self.0.rt.block_on(async {
-            self.0.db.create_table_named(&tbl, seed).await?;
-            let res = self.0.db.exec_template_aggregate(tpl, params, std::slice::from_ref(&tbl)).await;
-            let _ = self.0.db.drop_table(&tbl).await;
-            res
-        })
+        let table = self.fixture.load(0, seed)?;
+        self.rt.block_on(table.database().exec_template_aggregate(
+            tpl,
+            params,
+            &[table.name().to_owned()],
+        ))
     }
 
     fn execute_projected<T: TckEntity>(
@@ -122,13 +94,12 @@ impl ConformanceTarget for PgTarget {
         tpl: &PhysicalTemplate,
         params: &[Scalar],
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let tbl = next_table_name("p");
-        self.0.rt.block_on(async {
-            self.0.db.create_table_named(&tbl, seed).await?;
-            let res = self.0.db.exec_template_projected(tpl, params, std::slice::from_ref(&tbl)).await;
-            let _ = self.0.db.drop_table(&tbl).await;
-            res
-        })
+        let table = self.fixture.load(0, seed)?;
+        self.rt.block_on(table.database().exec_template_projected(
+            tpl,
+            params,
+            &[table.name().to_owned()],
+        ))
     }
 
     fn execute_multi_projected<L: TckEntity, R: TckEntity>(
@@ -138,25 +109,14 @@ impl ConformanceTarget for PgTarget {
         tpl: &PhysicalTemplate,
         params: &[Scalar],
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let left_tbl = next_table_name("ml");
-        let right_tbl = next_table_name("mr");
-        self.0.rt.block_on(async {
-            self.0.db.create_table_named(&left_tbl, left_seed).await?;
-            if let Err(e) = self.0.db.create_table_named(&right_tbl, right_seed).await {
-                let _ = self.0.db.drop_table(&left_tbl).await;
-                return Err(e);
-            }
-            let slots = relation_slot_count(tpl);
-            let mut tables = Vec::with_capacity(slots);
-            tables.push(left_tbl.clone());
-            for _ in 1..slots {
-                tables.push(right_tbl.clone());
-            }
-            let res = self.0.db.exec_template_projected(tpl, params, &tables).await;
-            let _ = self.0.db.drop_table(&left_tbl).await;
-            let _ = self.0.db.drop_table(&right_tbl).await;
-            res
-        })
+        let left = self.fixture.load(0, left_seed)?;
+        let right = self.fixture.load(1, right_seed)?;
+        let mut tables = vec![right.name().to_owned(); relation_slot_count(tpl)];
+        tables[0] = left.name().to_owned();
+        self.rt.block_on(
+            left.database()
+                .exec_template_projected(tpl, params, &tables),
+        )
     }
 }
 
@@ -174,10 +134,23 @@ fn a_postgresql_server_is_reachable() {
 }
 
 #[test]
-fn postgres_is_certified_across_all_34_capabilities_and_every_mutant_is_caught() {
-    let Some(pg) = shared_pg() else { return };
-    let report = certify(&PgTarget(pg)).unwrap_or_else(|why| panic!("{why}"));
-    let expected: Vec<CapabilityTag> = CapabilityTag::ALL.to_vec();
+fn postgres_is_certified_across_its_supported_capabilities_and_every_mutant_is_caught() {
+    let Some(uri) = discover_uri() else {
+        eprintln!("SKIPPED: no PostgreSQL at {LOCAL_URI} and {URI_ENV} is not set");
+        return;
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let target = PgTarget {
+        rt: &rt,
+        fixture: Fixture::connect(&rt, &uri).unwrap(),
+    };
+    let report = certify(&target).unwrap_or_else(|why| panic!("{why}"));
+    let expected: Vec<CapabilityTag> = CapabilityTag::ALL.iter().copied()
+        .filter(|capability| *capability != CapabilityTag::ExactDecimalDivision)
+        .collect();
     assert_eq!(
         report
             .verified_capabilities
@@ -190,7 +163,7 @@ fn postgres_is_certified_across_all_34_capabilities_and_every_mutant_is_caught()
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn live_pg_database_supports_scoped_joins_semi_joins_decimal_grouping_watch_and_paging(
 ) -> anyhow::Result<()> {
     let Some(uri) = discover_uri() else {
@@ -290,11 +263,20 @@ async fn live_pg_database_supports_scoped_joins_semi_joins_decimal_grouping_watc
         vec![("NA-EAST".to_owned(), 2, Decimal::new(30000, 2))]
     );
 
-    // Synchronous `Joined::sum` inside multi-thread tokio test:
     let joined_gross: Decimal = (&tenant_orders)
         .join((&lines).on(|o, l| o.id == l.order_id))
-        .sum(|_, l| l.qty * l.unit_price)?;
+        .sum(|_, l| l.qty * l.unit_price)
+        .await?;
     assert_eq!(joined_gross, Decimal::new(300, 0));
+
+    let invalid = (&tenant_orders)
+        .join((&lines).on(|o, l| o.id < l.order_id))
+        .sum(|_, l| l.qty * l.unit_price)
+        .await;
+    assert!(matches!(
+        invalid,
+        Err(StorageError::Eval(EvalError::UnsupportedJoin(_)))
+    ));
 
     // Watched execution with exact output total + async pager:
     let counted_orders = tenant_orders.clone().with_exact_output_total();
@@ -332,4 +314,36 @@ async fn live_pg_database_supports_scoped_joins_semi_joins_decimal_grouping_watc
     db.drop_table(&orders_name).await?;
     db.drop_table(&lines_name).await?;
     Ok(())
+}
+
+#[test]
+fn fixtures_keep_table_identity_and_reset_each_input_independently() {
+    let Some(uri) = discover_uri() else { return };
+    #[derive(Queryable)]
+    struct Item {
+        id: i64,
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fixture = Fixture::connect(&rt, &uri).unwrap();
+    let left = fixture.load(0, &[Item { id: 1 }]).unwrap();
+    let right = fixture.load(1, &[Item { id: 2 }]).unwrap();
+    let oid = || {
+        rt.block_on(
+            sqlx::query_scalar::<_, i64>("SELECT to_regclass($1)::oid::bigint")
+                .bind(left.name())
+                .fetch_one(left.database().pool()),
+        )
+        .unwrap()
+    };
+    let first = oid();
+    fixture.load::<Item>(0, &[]).unwrap();
+    assert_eq!(oid(), first);
+    assert_eq!(rt.block_on(left.query(|i| i.id > 0).count()).unwrap(), 0);
+    fixture.load(0, &[Item { id: 3 }]).unwrap();
+    assert_eq!(oid(), first);
+    assert_eq!(rt.block_on(left.query(|i| i.id == 3).count()).unwrap(), 1);
+    assert_eq!(rt.block_on(right.query(|i| i.id == 2).count()).unwrap(), 1);
 }

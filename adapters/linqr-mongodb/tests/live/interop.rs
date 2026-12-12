@@ -111,7 +111,7 @@ fn the_server_validator_agrees_with_the_filter_and_its_complement() {
         record(3, "A", 5, Some("blocked")),
         record(4, "A", 8, Some("other")),
     ];
-    let anomaly_ids: Vec<i64> = rows.apply(&violating).select(|p| p.id).into();
+    let anomaly_ids: Vec<i64> = rows.apply(&violating).select(|p| p.id).to_vec().unwrap();
     assert_eq!(anomaly_ids, [2, 3]);
     for row in &rows {
         let mut document = to_document(row).unwrap();
@@ -167,7 +167,8 @@ fn a_saved_scope_is_sealed_and_checked_batches_reject_before_writing() {
         .order_by(|p| p.quantity)
         .take(2)
         .select(|p| p.id)
-        .into();
+        .to_vec()
+        .unwrap();
     let selected: Vec<i64> = scope
         .order_by(|p| p.quantity)
         .take(2)

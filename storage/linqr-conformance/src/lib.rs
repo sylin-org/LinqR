@@ -6,9 +6,7 @@
 //!   2. Mandatory baseline capabilities, so a driver that rejects everything does not pass.
 //!   3. `OrderState`-aware comparison: exact sequence equality for `TotalOrder`,
 //!      bag/multiset equality for `UnorderedBag` / `PartialOrder`.
-//!   4. Deliberately broken mutant drivers (`RejectAllDriver`, `FilterDroppingDriver`,
-//!      `SortReversingDriver`, `OffsetIgnoringDriver`, `LexicalEnumSortDriver`, and others)
-//!      that must fail the suite.
+//!   4. Deliberately broken drivers that reject all plans or sabotage a driver under test.
 //!
 //! The kit is generic over the entity and over the driver a mutant wraps, so the
 //! same cases and the same sabotage run against the relational and the document provider.
@@ -83,6 +81,8 @@ pub enum CapabilityTag {
     DistinctStage,
     /// Exact `Decimal` storage, comparison, ordering, checked `+`/`-`/`*` arithmetic, `sum`, `min`, `max`, `avg`, and `group_by` keys.
     DecimalColumnAndArith,
+    /// Exact `Decimal` division with distinct zero, inexact quotient, and overflow errors.
+    ExactDecimalDivision,
     /// Server-side `.with(..)` and `.without(..)` semi-join relationship filters (including scoped and windowed inputs).
     SemiJoinWithWithout,
     /// Server-side multi-relation equijoin `.join(..).select(..)` composed into `group_by`, `HAVING`, `ORDER BY`, and checked `Decimal`/`i64` sums.
@@ -123,6 +123,7 @@ impl CapabilityTag {
         CapabilityTag::StringContains,
         CapabilityTag::DistinctStage,
         CapabilityTag::DecimalColumnAndArith,
+        CapabilityTag::ExactDecimalDivision,
         CapabilityTag::SemiJoinWithWithout,
         CapabilityTag::InnerJoinProjectAndGroup,
     ];
@@ -178,6 +179,10 @@ fn column_values<T: Queryable>(rows: &[T]) -> Vec<Vec<Scalar>> {
 /// Abstract driver under test by `linqr-conformance`.
 pub trait ConformanceTarget {
     const NAME: &'static str;
+    /// Label to use in the report for this driver instance.
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
     fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError>;
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError>;
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError>;
@@ -255,260 +260,227 @@ impl ConformanceTarget for RejectAllDriver {
     }
 }
 
-/// A mutant: a real driver handed a sabotaged copy of the template.
-macro_rules! mutant {
-    ($(#[$doc:meta])* $name:ident, $label:literal, $sabotage:expr) => {
-        $(#[$doc])*
-        #[derive(Clone)]
-        pub struct $name<D>(pub D);
+type Sabotage = fn(&mut PhysicalTemplate);
 
-        impl<D: ConformanceTarget> ConformanceTarget for $name<D> {
-            const NAME: &'static str = $label;
-
-            fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
-                let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
-                self.0.execute_rows(seed, &sabotage(tpl), params)
-            }
-            fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
-                let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
-                self.0.execute_aggregate(seed, &sabotage(tpl), params)
-            }
-            fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
-                let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
-                self.0.execute_projected(seed, &sabotage(tpl), params)
-            }
-            fn execute_multi_projected<L: TckEntity, R: TckEntity>(
-                &self,
-                left_seed: &[L],
-                right_seed: &[R],
-                tpl: &PhysicalTemplate,
-                params: &[Scalar],
-            ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-                let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
-                self.0.execute_multi_projected(left_seed, right_seed, &sabotage(tpl), params)
-            }
-            fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
-                let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
-                self.0.execute_count(seed, &sabotage(tpl), params)
-            }
-            fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
-                let sabotage: fn(&PhysicalTemplate) -> PhysicalTemplate = $sabotage;
-                self.0.execute_exists(seed, &sabotage(tpl), params)
-            }
-        }
-    };
+/// Reuses the same instantiated test suite for every sabotage of a given driver.
+struct Mutated<'a, D> {
+    driver: &'a D,
+    name: &'static str,
+    sabotage: Sabotage,
 }
 
-mutant!(
-    /// Mutant 2: silently ignores every filter (both pre-group and post-group).
-    FilterDroppingDriver, "Mutant::FilterDroppingDriver", |tpl| {
-        let mut t = tpl.clone();
-        for seg in &mut t.groups {
-            for b in &mut seg.blocks {
-                b.filter = None;
-            }
+impl<D> Mutated<'_, D> {
+    fn mutate(&self, template: &PhysicalTemplate) -> PhysicalTemplate {
+        let mut template = template.clone();
+        (self.sabotage)(&mut template);
+        template
+    }
+}
+
+impl<D: ConformanceTarget> ConformanceTarget for Mutated<'_, D> {
+    const NAME: &'static str = "Mutant";
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
+        self.driver.execute_rows(seed, &self.mutate(tpl), params)
+    }
+
+    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
+        self.driver.execute_count(seed, &self.mutate(tpl), params)
+    }
+
+    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
+        self.driver.execute_exists(seed, &self.mutate(tpl), params)
+    }
+
+    fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+        self.driver.execute_aggregate(seed, &self.mutate(tpl), params)
+    }
+
+    fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        self.driver.execute_projected(seed, &self.mutate(tpl), params)
+    }
+
+    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
+        &self,
+        left_seed: &[L],
+        right_seed: &[R],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        self.driver.execute_multi_projected(left_seed, right_seed, &self.mutate(tpl), params)
+    }
+}
+
+/// Silently ignores every filter, both before and after grouping.
+fn drop_filters(t: &mut PhysicalTemplate) {
+    for seg in &mut t.groups {
+        for b in &mut seg.blocks {
+            b.filter = None;
         }
+    }
+    for b in &mut t.blocks {
+        b.filter = None;
+    }
+}
+
+/// Silently ignores post-group (`HAVING`) filters while preserving pre-group `WHERE` filters.
+fn drop_having(t: &mut PhysicalTemplate) {
+    if !t.groups.is_empty() {
         for b in &mut t.blocks {
             b.filter = None;
         }
-        t
     }
-);
+}
 
-mutant!(
-    /// Silently ignores post-group (`HAVING`) filters while preserving pre-group `WHERE` filters.
-    HavingDroppingDriver, "Mutant::HavingDroppingDriver", |tpl| {
-        let mut t = tpl.clone();
-        if !t.groups.is_empty() {
-            for b in &mut t.blocks {
-                b.filter = None;
+/// Ignores membership predicates over ordinary columns.
+fn ignore_membership(t: &mut PhysicalTemplate) {
+    for node in &mut t.nodes {
+        if let ExprNode::InSet(field, _) = node.op {
+            // Keep the concolic enum subset tests used by other capabilities intact.
+            if t.schema.col(field).variants.is_none() {
+                node.op = ExprNode::ConstBool(true);
             }
         }
-        t
     }
-);
+}
 
-mutant!(
-    /// Ignores membership predicates over ordinary columns.
-    MembershipIgnoringDriver, "Mutant::MembershipIgnoringDriver", |tpl| {
-        let mut t = tpl.clone();
-        for node in &mut t.nodes {
-            if let ExprNode::InSet(field, _) = node.op {
-                // Keep the concolic enum subset tests used by other capabilities intact.
-                if t.schema.col(field).variants.is_none() {
-                    node.op = ExprNode::ConstBool(true);
-                }
-            }
-        }
-        t
-    }
-);
-
-mutant!(
-    /// Mutant 3: flips `Asc` <-> `Desc`.
-    SortReversingDriver, "Mutant::SortReversingDriver", |tpl| {
-        let mut t = tpl.clone();
-        for seg in &mut t.groups {
-            for b in &mut seg.blocks {
-                if let PhysicalOrdering::By(keys) = &mut b.ordering {
-                    for k in keys {
-                        k.dir = if k.dir == SortDir::Asc { SortDir::Desc } else { SortDir::Asc };
-                    }
-                }
-            }
-        }
-        for b in &mut t.blocks {
+/// Reverses each sort key.
+fn reverse_sort(t: &mut PhysicalTemplate) {
+    for seg in &mut t.groups {
+        for b in &mut seg.blocks {
             if let PhysicalOrdering::By(keys) = &mut b.ordering {
                 for k in keys {
                     k.dir = if k.dir == SortDir::Asc { SortDir::Desc } else { SortDir::Asc };
                 }
             }
         }
-        t
     }
-);
-
-mutant!(
-    /// Mutant 4: honors `Take` while silently dropping the `skip` of an `Offset`.
-    OffsetIgnoringDriver, "Mutant::OffsetIgnoringDriver", |tpl| {
-        let mut t = tpl.clone();
-        for seg in &mut t.groups {
-            for b in &mut seg.blocks {
-                if let PhysicalWindow::Offset { take, .. } = b.window {
-                    b.window = take.map_or(PhysicalWindow::Unbounded, PhysicalWindow::Take);
-                }
+    for b in &mut t.blocks {
+        if let PhysicalOrdering::By(keys) = &mut b.ordering {
+            for k in keys {
+                k.dir = if k.dir == SortDir::Asc { SortDir::Desc } else { SortDir::Asc };
             }
         }
-        for b in &mut t.blocks {
+    }
+}
+
+/// Honors `Take` while silently dropping the `skip` of an `Offset`.
+fn ignore_offset(t: &mut PhysicalTemplate) {
+    for seg in &mut t.groups {
+        for b in &mut seg.blocks {
             if let PhysicalWindow::Offset { take, .. } = b.window {
                 b.window = take.map_or(PhysicalWindow::Unbounded, PhysicalWindow::Take);
             }
         }
-        t
     }
-);
+    for b in &mut t.blocks {
+        if let PhysicalWindow::Offset { take, .. } = b.window {
+            b.window = take.map_or(PhysicalWindow::Unbounded, PhysicalWindow::Take);
+        }
+    }
+}
 
-mutant!(
-    /// Drops windows before the final block of a count.
-    EarlierCountWindowDroppingDriver, "Mutant::EarlierCountWindowDroppingDriver", |tpl| {
-        let mut t = tpl.clone();
-        if matches!(t.demand, TerminalDemand::Count) {
-            if let Some((_, preceding)) = t.blocks.split_last_mut() {
-                for block in preceding {
-                    block.window = PhysicalWindow::Unbounded;
-                }
+/// Drops windows before the final block of a count.
+fn drop_earlier_count_windows(t: &mut PhysicalTemplate) {
+    if matches!(t.demand, TerminalDemand::Count) {
+        if let Some((_, preceding)) = t.blocks.split_last_mut() {
+            for block in preceding {
+                block.window = PhysicalWindow::Unbounded;
             }
         }
-        t
     }
-);
+}
 
-mutant!(
-    /// Mutant 5: orders enums by their stored name. It hands the wrapped driver a
-    /// schema whose variant tables are sorted alphabetically, which is exactly what a provider
-    /// does when it sorts the text column (or the JSON string) directly.
-    LexicalEnumSortDriver, "Mutant::LexicalEnumSortDriver", |tpl| {
-        // Node types carry the variant tables drivers rank by; sorting them by name is what a
-        // provider does when it orders the stored text directly.
-        let mut t = tpl.clone();
-        for node in &mut t.nodes {
-            if let ValueKind::Enum(meta) = node.ty.kind {
-                let mut sorted = meta.variants.to_vec();
-                sorted.sort_unstable();
-                node.ty.kind = ValueKind::Enum(EnumMeta { variants: Box::leak(sorted.into_boxed_slice()) }); // test-only driver
+/// Orders enums by their stored name. It hands the wrapped driver a
+/// schema whose variant tables are sorted alphabetically, which is exactly what a provider
+/// does when it sorts the text column (or the JSON string) directly.
+fn sort_enums_lexically(t: &mut PhysicalTemplate) {
+    // Node types carry the variant tables drivers rank by; sorting them by name is what a
+    // provider does when it orders the stored text directly.
+    for node in &mut t.nodes {
+        if let ValueKind::Enum(meta) = node.ty.kind {
+            let mut sorted = meta.variants.to_vec();
+            sorted.sort_unstable();
+            node.ty.kind = ValueKind::Enum(EnumMeta { variants: Box::leak(sorted.into_boxed_slice()) }); // test-only driver
+        }
+    }
+}
+
+/// Replaces substring `.contains(..)` predicates with `true`.
+fn ignore_contains(t: &mut PhysicalTemplate) {
+    for node in &mut t.nodes {
+        if matches!(node.op, ExprNode::Contains(_, _)) {
+            node.op = ExprNode::ConstBool(true);
+        }
+    }
+}
+
+/// Drops unwindowed, unsorted `.distinct()` stages into duplicate-preserving projections or counts.
+fn drop_distinct(t: &mut PhysicalTemplate) {
+    if t.groups.len() == 1
+        && t.groups[0].group.distinct
+        && t.blocks.iter().all(|b| {
+            b.filter.is_none()
+                && matches!(b.ordering, PhysicalOrdering::Unordered)
+                && b.window == PhysicalWindow::Unbounded
+        })
+    {
+        match t.demand {
+            TerminalDemand::Rows(_) => {
+                t.demand = TerminalDemand::Rows(ProjectionShape::Exprs(
+                    t.groups[0].group.keys.clone(),
+                ));
+                t.blocks = std::mem::take(&mut t.groups[0].blocks);
+                t.groups.clear();
+            }
+            TerminalDemand::Count | TerminalDemand::Exists => {
+                t.blocks = std::mem::take(&mut t.groups[0].blocks);
+                t.groups.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Inverts `.with(..)` (`EXISTS`) <-> `.without(..)` (`NOT EXISTS`) semi-join predicates.
+fn invert_semi_joins(t: &mut PhysicalTemplate) {
+    fn flip_blocks(blocks: &mut [QueryBlock]) {
+        for b in blocks {
+            for sj in &mut b.semi_joins {
+                sj.presence = !sj.presence;
+                for seg in &mut sj.right.groups {
+                    flip_blocks(&mut seg.blocks);
+                }
+                flip_blocks(&mut sj.right.blocks);
             }
         }
-        t
     }
-);
-
-mutant!(
-    /// Replaces substring `.contains(..)` predicates with `true`.
-    ContainsIgnoringDriver, "Mutant::ContainsIgnoringDriver", |tpl| {
-        let mut t = tpl.clone();
-        for node in &mut t.nodes {
-            if matches!(node.op, ExprNode::Contains(_, _)) {
-                node.op = ExprNode::ConstBool(true);
-            }
-        }
-        t
+    for seg in &mut t.groups {
+        flip_blocks(&mut seg.blocks);
     }
-);
+    flip_blocks(&mut t.blocks);
+}
 
-mutant!(
-    /// Drops unwindowed, unsorted `.distinct()` stages into duplicate-preserving projections or counts.
-    DistinctDroppingDriver, "Mutant::DistinctDroppingDriver", |tpl| {
-        let mut t = tpl.clone();
-        if t.groups.len() == 1
-            && t.groups[0].group.distinct
-            && t.blocks.iter().all(|b| {
-                b.filter.is_none()
-                    && matches!(b.ordering, PhysicalOrdering::Unordered)
-                    && b.window == PhysicalWindow::Unbounded
-            })
-        {
-            match t.demand {
-                TerminalDemand::Rows(_) => {
-                    t.demand = TerminalDemand::Rows(ProjectionShape::Exprs(
-                        t.groups[0].group.keys.clone(),
-                    ));
-                    t.blocks = std::mem::take(&mut t.groups[0].blocks);
-                    t.groups.clear();
-                }
-                TerminalDemand::Count | TerminalDemand::Exists => {
-                    t.blocks = std::mem::take(&mut t.groups[0].blocks);
-                    t.groups.clear();
-                }
-                _ => {}
-            }
-        }
-        t
-    }
-);
-
-mutant!(
-    /// Inverts `.with(..)` (`EXISTS`) <-> `.without(..)` (`NOT EXISTS`) semi-join predicates.
-    SemiJoinInvertingDriver, "Mutant::SemiJoinInvertingDriver", |tpl| {
-        fn flip_blocks(blocks: &mut [QueryBlock]) {
-            for b in blocks {
-                for sj in &mut b.semi_joins {
-                    sj.presence = !sj.presence;
-                    for seg in &mut sj.right.groups {
-                        flip_blocks(&mut seg.blocks);
-                    }
-                    flip_blocks(&mut sj.right.blocks);
-                }
-            }
-        }
-        let mut t = tpl.clone();
-        for seg in &mut t.groups {
-            flip_blocks(&mut seg.blocks);
-        }
-        flip_blocks(&mut t.blocks);
-        t
-    }
-);
-
-mutant!(
-    /// Silently drops post-step join predicates and right-input filters on inner joins.
-    JoinFilterDroppingDriver, "Mutant::JoinFilterDroppingDriver", |tpl| {
-        let mut t = tpl.clone();
-        if let Some(join) = &mut t.join {
-            for step in &mut join.steps {
-                step.filters.clear();
-                for seg in &mut step.right.groups {
-                    for b in &mut seg.blocks {
-                        b.filter = None;
-                    }
-                }
-                for b in &mut step.right.blocks {
+/// Silently drops post-step join predicates and right-input filters on inner joins.
+fn drop_join_filters(t: &mut PhysicalTemplate) {
+    if let Some(join) = &mut t.join {
+        for step in &mut join.steps {
+            step.filters.clear();
+            for seg in &mut step.right.groups {
+                for b in &mut seg.blocks {
                     b.filter = None;
                 }
             }
+            for b in &mut step.right.blocks {
+                b.filter = None;
+            }
         }
-        t
     }
-);
+}
 
 // ============================================================================
 // Internal multi-relation source wrapper over `StorageRelation<()>`
@@ -544,17 +516,17 @@ impl<T: Queryable> LinqSource for TckTable<T> {
 struct TckJoinBackend(StorageRelation<()>);
 
 impl JoinBackend for TckJoinBackend {
-    type Error = StorageError;
+    type Sum<V: linqr::group::SumTotal> = Result<V, StorageError>;
     type Source<Shape: Queryable> = JoinedSource<Self, Shape>;
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
         JoinedSource::new(tree)
     }
 
-    fn sum<V: linqr::group::SumTotal>(
+    fn sum<Shape: Queryable, V: linqr::group::SumTotal>(
         _tree: JoinTree<Self>,
-        _measure: JoinExpression,
-    ) -> Result<V, Self::Error> {
+        _measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
+    ) -> Self::Sum<V> {
         Err(StorageError::unsupported("tck relation builder"))
     }
 }
@@ -858,6 +830,33 @@ fn check_projected<D: ConformanceTarget, T: TckEntity>(
             reason: format!(
                 "order_state={order_state:?}, expected {expected:?}, got {other:?}"
             ),
+        },
+    });
+}
+
+fn check_projected_error<D: ConformanceTarget, T: TckEntity>(
+    driver: &D,
+    outcomes: &mut Vec<TckOutcome>,
+    seed: &[T],
+    case_name: &'static str,
+    capability: CapabilityTag,
+    plan: &LogicalPlan<T>,
+    expected: EvalError,
+) {
+    let (tpl, params) = lower_to_physical(
+        None,
+        plan,
+        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+    );
+    assert_eq!(eval_unfused_projected(None, plan, seed), Err(expected.clone()));
+    assert_eq!(eval_fused_projected(&tpl, &params, seed), Err(expected.clone()));
+    outcomes.push(match driver.execute_projected(seed, &tpl, &params) {
+        Err(StorageError::Eval(actual)) if actual == expected => TckOutcome::Verified(capability),
+        Err(err) if err.is_refusal() => TckOutcome::Unsupported(capability),
+        other => TckOutcome::Failed {
+            case_name,
+            capability,
+            reason: format!("expected {expected:?}, got {other:?}"),
         },
     });
 }
@@ -2027,36 +2026,56 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             unit_price: max_dec,
             rebate: None,
         }];
-        let mul_ovf_plan = LedgerLine::plan()
-            .order_by(|l| l.id)
-            .select(|l| l.unit_price * l.qty);
-        assert_eq!(
-            eval_unfused_projected(None, &mul_ovf_plan, &overflow_lines),
-            Err(EvalError::ArithmeticOverflow),
+        let tiny = Decimal::new(1, Decimal::MAX_SCALE);
+        for (case_name, plan) in [
+            (
+                "decimal_mul_overflow",
+                LedgerLine::plan().select(|l| l.unit_price * l.qty),
+            ),
+            (
+                "decimal_addition_cannot_round_away_left_operand",
+                LedgerLine::plan().select(q!(|l| tiny + l.unit_price)),
+            ),
+            (
+                "decimal_subtraction_cannot_round_away_right_operand",
+                LedgerLine::plan().select(q!(|l| l.unit_price - tiny)),
+            ),
+        ] {
+            check_projected_error(
+                driver,
+                &mut outcomes,
+                &overflow_lines,
+                case_name,
+                CapabilityTag::DecimalColumnAndArith,
+                &plan,
+                EvalError::ArithmeticOverflow,
+            );
+        }
+
+        let precise_product = LedgerLine {
+            id: 1,
+            order_id: 1,
+            line_no: 1,
+            sku: "EXACT".into(),
+            // A 36-digit coefficient that normalizes to the integer 10000001.
+            unit_price: dec("37252902984619140625e-28"),
+            qty: dec("2684354828435456"),
+            rebate: None,
+        };
+        let almost_one = dec("1.0000000000000000000000000001");
+        let rounded_product = LedgerLine {
+            unit_price: almost_one,
+            qty: almost_one,
+            ..precise_product.clone()
+        };
+        let product = LedgerLine::plan().select(q!(|l| l.unit_price * l.qty));
+        check_projected(
+            driver, &mut outcomes, &[precise_product], "decimal_product_normalizes_exactly",
+            CapabilityTag::DecimalColumnAndArith, &product, OrderState::UnorderedBag,
         );
-        let (mul_ovf_tpl, mul_ovf_params) = lower_to_physical(
-            None,
-            &mul_ovf_plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        );
-        assert_eq!(
-            eval_fused_projected(&mul_ovf_tpl, &mul_ovf_params, &overflow_lines),
-            Err(EvalError::ArithmeticOverflow),
-        );
-        outcomes.push(
-            match driver.execute_projected(&overflow_lines, &mul_ovf_tpl, &mul_ovf_params) {
-                Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
-                    TckOutcome::Verified(CapabilityTag::DecimalColumnAndArith)
-                }
-                Err(e) if e.is_refusal() => {
-                    TckOutcome::Unsupported(CapabilityTag::DecimalColumnAndArith)
-                }
-                other => TckOutcome::Failed {
-                    case_name: "decimal_mul_overflow",
-                    capability: CapabilityTag::DecimalColumnAndArith,
-                    reason: format!("expected ArithmeticOverflow multiplying max Decimal by 2, got {other:?}"),
-                },
-            },
+        check_projected_error(
+            driver, &mut outcomes, &[rounded_product], "decimal_product_detects_rounded_digits",
+            CapabilityTag::DecimalColumnAndArith, &product, EvalError::ArithmeticOverflow,
         );
 
         let sum_ovf_lines = vec![
@@ -2239,6 +2258,49 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         );
     }
 
+    // ExactDecimalDivision: the same checked quotient in predicates and projections.
+    {
+        let capability = CapabilityTag::ExactDecimalDivision;
+        let line = |id, numerator, denominator| LedgerLine {
+            id,
+            order_id: 1,
+            line_no: 1,
+            sku: "DIV".into(),
+            qty: dec(denominator),
+            unit_price: dec(numerator),
+            rebate: None,
+        };
+        let rows = [
+            line(1, "21", "14"),
+            line(2, "-6", "0.5"),
+            line(3, "2e-28", "2"),
+            line(4, "1", "3"),
+        ];
+        let safe = LedgerLine::plan().query(|l| l.id < 4).order_by(|l| l.id);
+        let plan = safe.select(|l| (l.id, l.unit_price / l.qty));
+        check_projected(
+            driver, &mut outcomes, &rows, "decimal_division_projects_exact_values", capability,
+            &plan, OrderState::TotalOrder,
+        );
+        let zero = Decimal::ZERO;
+        check_rows(
+            driver, &mut outcomes, &rows[..3], "decimal_division_filters_exact_values", capability,
+            LedgerLine::plan().query(q!(|l| l.unit_price / l.qty > zero)).order_by(|l| l.id),
+        );
+
+        let plan = LedgerLine::plan().select(q!(|l| l.unit_price / l.qty));
+        for (row, expected, case_name) in [
+            (line(1, "0", "0"), EvalError::DivisionByZero, "decimal_division_zero"),
+            (line(1, "1", "3"), EvalError::InexactDivision, "decimal_division_repeats"),
+            (line(1, "1e-28", "2"), EvalError::InexactDivision, "decimal_division_exceeds_scale"),
+            (line(1, "79228162514264337593543950335", "2"), EvalError::ArithmeticOverflow, "decimal_division_overflows_coefficient"),
+        ] {
+            check_projected_error(
+                driver, &mut outcomes, &[row], case_name, capability, &plan, expected,
+            );
+        }
+    }
+
     // 27. SemiJoinWithWithout: `.with(..)` and `.without(..)` lowered via `StorageRelation<()>` +
     //     `lower_relation_to_physical` and compared against `eval_fused_multi_projected` and
     //     in-memory execution.
@@ -2285,7 +2347,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (src, plan) = q.into_parts();
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .with((&lines_seed).on(|o, l| o.id == l.order_id))
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_basic_with_unordered",
@@ -2304,7 +2366,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .with((&lines_seed).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_basic_with_ordered",
@@ -2325,7 +2387,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .without((&lines_seed).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_basic_without",
@@ -2354,7 +2416,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .on(|o, l| o.id == l.order_id),
                 )
                 .order_by(|o| o.id)
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_with_filtered_right",
@@ -2381,7 +2443,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .on(|o, l| o.id == l.order_id),
                 )
                 .order_by(|o| o.id)
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_without_filtered_right_explicit",
@@ -2414,7 +2476,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let mem: Vec<&LedgerOrder> = mem_left
                 .with(mem_right.query(|l| l.line_no >= 2).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             assert!(
                 mem.is_empty(),
                 "every tenant-7 line with line_no >= 2 has a rebate and must be sealed out by right scope"
@@ -2442,7 +2504,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let mem2: Vec<&LedgerOrder> = mem_left2
                 .with(mem_right2.query(|l| l.line_no >= 1).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_sealed_scopes_left_and_right_matches_tenant_7_only",
@@ -2465,7 +2527,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .order_by(|o| o.id)
                 .take(2)
                 .with((&lines_seed).on(|o, l| o.id == l.order_id))
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             assert_eq!(mem.len(), 1, "take(2) keeps [1, 2], then .with keeps [1]");
             run_semi(
                 &mut outcomes,
@@ -2505,7 +2567,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .on(|o, l| o.id == l.order_id),
                 )
                 .order_by(|o| o.id)
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             assert_eq!(mem.len(), 1);
             assert_eq!(mem[0].id, 3);
             run_semi(
@@ -2549,7 +2611,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .query(move |o, l| o.tenant_id == 7 && l.qty >= two)
                 .select(|o, l| (o.customer.clone(), l.sku.clone(), l.unit_price * l.qty))
                 .order_by(|r| (r.0.clone(), r.1.clone(), r.2))
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             let mem1_scalars: Vec<Vec<Scalar>> =
                 mem1.iter().map(Queryable::leaf_scalars).collect();
             check_multi_projected(
@@ -2605,7 +2667,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
                 .query(|g| g.1 >= 2)
                 .order_by(|g| g.0.clone())
-                .to_vec();
+                .to_vec().expect("valid conformance fixture");
             assert_eq!(
                 mem2,
                 vec![
@@ -2656,7 +2718,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         .collect();
 
     TckReport {
-        driver_name: D::NAME,
+        driver_name: driver.name(),
         outcomes,
         verified_capabilities,
         missing_mandatory,
@@ -2672,7 +2734,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
 /// `Ok(report)` means the driver is compliant and each mutant was caught on every capability it
 /// sabotages that the honest driver verified. A driver passes nothing by refusing everything
 /// (mandatory baseline) and the suite is shown able to fail against this very driver (mutants).
-pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, String> {
+pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
     use CapabilityTag::*;
 
     let report = run_conformance_suite(driver);
@@ -2683,7 +2745,8 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         ));
     }
 
-    let caught = |mutant: TckReport, sabotaged: &[CapabilityTag], exact: bool| -> Result<(), String> {
+    let caught = |name: &'static str, sabotage: Sabotage, sabotaged: &[CapabilityTag], exact: bool| -> Result<(), String> {
+        let mutant = run_conformance_suite(&Mutated { driver, name, sabotage });
         let expected: Vec<_> = sabotaged.iter().copied().filter(|c| report.verified_capabilities.contains(c)).collect();
         if let Some(missed) = expected.iter().find(|c| !mutant.failed(**c)) {
             return Err(format!("{} around {} was not caught on {missed:?}", mutant.driver_name, report.driver_name));
@@ -2695,7 +2758,7 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         Ok(())
     };
     caught(
-        run_conformance_suite(&FilterDroppingDriver(driver.clone())),
+        "Mutant::FilterDroppingDriver", drop_filters,
         &[
             BasicFilter,
             NullableTwoValuedEq,
@@ -2712,18 +2775,19 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
             GroupByAggregate,
             StringContains,
             DecimalColumnAndArith,
+            ExactDecimalDivision,
             InnerJoinProjectAndGroup,
         ],
         false,
     )?;
     caught(
-        run_conformance_suite(&HavingDroppingDriver(driver.clone())),
+        "Mutant::HavingDroppingDriver", drop_having,
         &[GroupByAggregate, InnerJoinProjectAndGroup],
         true,
     )?;
-    caught(run_conformance_suite(&MembershipIgnoringDriver(driver.clone())), &[InSet], true)?;
+    caught("Mutant::MembershipIgnoringDriver", ignore_membership, &[InSet], true)?;
     caught(
-        run_conformance_suite(&SortReversingDriver(driver.clone())),
+        "Mutant::SortReversingDriver", reverse_sort,
         &[
             TotalOrderSort,
             EnumDeclarationOrderSort,
@@ -2745,7 +2809,7 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         false,
     )?;
     caught(
-        run_conformance_suite(&OffsetIgnoringDriver(driver.clone())),
+        "Mutant::OffsetIgnoringDriver", ignore_offset,
         &[
             WindowTakeOffset,
             WindowedCount,
@@ -2757,10 +2821,10 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         ],
         false,
     )?;
-    caught(run_conformance_suite(&EarlierCountWindowDroppingDriver(driver.clone())), &[BoundedCount], false)?;
+    caught("Mutant::EarlierCountWindowDroppingDriver", drop_earlier_count_windows, &[BoundedCount], false)?;
     // Ordering enums by stored name breaks enum-order sort/comparison/extremes and nothing else.
     caught(
-        run_conformance_suite(&LexicalEnumSortDriver(driver.clone())),
+        "Mutant::LexicalEnumSortDriver", sort_enums_lexically,
         &[
             EnumDeclarationOrderSort,
             EnumOrderedComparison,
@@ -2771,22 +2835,22 @@ pub fn certify<D: ConformanceTarget + Clone>(driver: &D) -> Result<TckReport, St
         true,
     )?;
     caught(
-        run_conformance_suite(&ContainsIgnoringDriver(driver.clone())),
+        "Mutant::ContainsIgnoringDriver", ignore_contains,
         &[StringContains],
         true,
     )?;
     caught(
-        run_conformance_suite(&DistinctDroppingDriver(driver.clone())),
+        "Mutant::DistinctDroppingDriver", drop_distinct,
         &[DistinctStage],
         true,
     )?;
     caught(
-        run_conformance_suite(&SemiJoinInvertingDriver(driver.clone())),
+        "Mutant::SemiJoinInvertingDriver", invert_semi_joins,
         &[SemiJoinWithWithout],
         true,
     )?;
     caught(
-        run_conformance_suite(&JoinFilterDroppingDriver(driver.clone())),
+        "Mutant::JoinFilterDroppingDriver", drop_join_filters,
         &[InnerJoinProjectAndGroup],
         true,
     )?;

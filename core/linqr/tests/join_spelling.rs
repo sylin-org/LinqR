@@ -1,7 +1,7 @@
 //! Feasibility experiment for the join spelling in the v0.3 design. Only this test
 //! defines the join methods. The entities, generated proxies, expression recorder,
 //! checked arithmetic and Vec executor come from LinqR.
-use linqr::prelude::{EvalError, Plan, Query, Queryable, Val};
+use linqr::prelude::{CollectionResults, EvalError, Plan, Query, Queryable, Val};
 use linqr::query::LinqSource;
 
 #[derive(Queryable, PartialEq)]
@@ -154,12 +154,12 @@ where
 {
     fn sum<'a>(self, selector: impl Fn(&L::Proxy, &R::Proxy) -> Val<i64>) -> Result<i64, EvalError>
     where
-        Left: IntoIterator<Item = &'a L>,
+        Left: CollectionResults<Item = &'a L>,
     {
         // Materialize candidates only in this test oracle, at the terminal. Use
         // LinqR's captured filter and sum to test binding, cardinality and overflow.
         let mut pairs = Vec::new();
-        for left in self.left {
+        for left in self.left.to_vec()? {
             pairs.extend(self.right.iter().map(|right| left.pair(right)));
         }
         pairs.as_slice().apply(&self.relationship).sum(|pair| {

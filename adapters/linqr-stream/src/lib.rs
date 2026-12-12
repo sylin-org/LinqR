@@ -28,7 +28,7 @@ use linqr::cardinality::{Cardinality, CardinalitySource};
 use linqr::collections::MemItem;
 use linqr::group::{AggregateSource, SumTotal};
 use linqr::ir::{
-    eval_expr, AggregateAcc, AggregateOp, Filter, LogicalPlan, LogicalStage, Scalar,
+    eval_expr, AggregateAcc, AggregateOp, ExprId, Filter, LogicalPlan, LogicalStage, Scalar,
 };
 use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
@@ -555,12 +555,14 @@ fn decode_collected_feed<T: Queryable, Out: FromRow>(
     collected: CollectedRows<T>,
 ) -> Result<Vec<Out>, FeedError> {
     match collected {
-        CollectedRows::Entities(items) => Ok(items.into_iter().map(|it| it.into_out()).collect()),
+        CollectedRows::Entities(items) => items
+            .into_iter()
+            .map(|item| item.into_out().map_err(FeedError::from))
+            .collect(),
         CollectedRows::Projected(rows) => rows
             .into_iter()
-            .map(|r| {
-                Out::try_from_row(&mut r.into_iter())
-                    .map_err(|_| FeedError::Evaluation(EvalError::NonFiniteFloat))
+            .map(|row| {
+                Out::try_from_row(&mut row.into_iter()).map_err(|error| EvalError::from(error).into())
             })
             .collect(),
     }
@@ -604,8 +606,7 @@ where
                 .into_iter()
                 .map(AggregateAcc::finish)
                 .collect();
-            Out::try_from_row(&mut scalars.into_iter())
-                .map_err(|_| FeedError::Evaluation(EvalError::NonFiniteFloat))
+            Ok(Out::try_from_row(&mut scalars.into_iter()).map_err(EvalError::from)?)
         };
         let arena = this.plan.arena();
         for _ in 0..ROWS_PER_POLL {
@@ -959,18 +960,21 @@ impl<T: Queryable> JoinSource for FeedRelated<T> {
 impl<T: Queryable> JoinStart for FeedRelated<T> {}
 
 impl JoinBackend for FeedJoin {
-    type Error = FeedError;
+    type Sum<V: SumTotal> = FeedErrFuture<V>;
     type Source<Shape: Queryable> = FeedJoined<Shape>;
 
     fn into_source<Shape: Queryable>(_tree: JoinTree<Self>) -> Self::Source<Shape> {
         FeedJoined(std::marker::PhantomData)
     }
 
-    fn sum<V: SumTotal>(
+    fn sum<Shape: Queryable, V: SumTotal>(
         _tree: JoinTree<Self>,
-        _measure: JoinExpression,
-    ) -> Result<V, Self::Error> {
-        Err(FeedError::UnsupportedJoin)
+        measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
+    ) -> Self::Sum<V> {
+        FeedErrFuture::new(match measure {
+            Ok(_) => FeedError::UnsupportedJoin,
+            Err(error) => error.into(),
+        })
     }
 }
 

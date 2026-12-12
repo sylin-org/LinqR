@@ -46,13 +46,13 @@ fn main() {
         .unwrap();
     let compliant = policy.compliant_plan();
     assert!(rows.as_slice().validate(&policy).is_ok());
-    assert_eq!(rows.apply(&compliant).count(), rows.len());
+    assert_eq!(rows.apply(&compliant).count().unwrap(), rows.len());
 
     let native = sample(|| {
         assert!(black_box(&rows).iter().all(|row| row.paid && row.total > 0));
     });
     let selection = sample(|| {
-        assert_eq!(black_box(&rows).apply(&compliant).count(), rows.len());
+        assert_eq!(black_box(&rows).apply(&compliant).count().unwrap(), rows.len());
     });
     let validation = sample(|| {
         assert!(black_box(rows.as_slice()).validate(&policy).is_ok());

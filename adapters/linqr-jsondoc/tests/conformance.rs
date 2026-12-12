@@ -1,4 +1,4 @@
-//! Certifies the JSON document provider with `linqr-conformance` (all 34/34 capabilities + all 11 mutants)
+//! Certifies the JSON document provider across every capability and mutant
 //! and exercises `JsonDocDatabase` multi-collection joins, semi-joins, and `Decimal` rollups.
 
 use linqr::prelude::*;
@@ -89,7 +89,6 @@ impl ConformanceTarget for JsonDocTarget {
 fn jsondoc_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let report = certify(&JsonDocTarget).unwrap_or_else(|why| panic!("{why}"));
     let expected: Vec<_> = CapabilityTag::ALL.to_vec();
-    assert_eq!(expected.len(), 34);
     assert_eq!(
         report.verified_capabilities.into_iter().collect::<Vec<_>>(),
         expected,

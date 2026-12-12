@@ -232,11 +232,24 @@ impl Mul<i64> for Val<i64> {
         Val::new(driver_intern(ExprNode::Arith(ArithOp::Mul, self.id, r)))
     }
 }
+impl Div<Val<i64>> for Val<i64> {
+    type Output = Val<i64>;
+    fn div(self, rhs: Val<i64>) -> Val<i64> {
+        Val::new(driver_intern(ExprNode::Arith(ArithOp::Div, self.id, rhs.id)))
+    }
+}
 impl Div<i64> for Val<i64> {
     type Output = Val<i64>;
     fn div(self, rhs: i64) -> Val<i64> {
         let r = driver_bind_param(Scalar::I64(rhs));
         Val::new(driver_intern(ExprNode::Arith(ArithOp::Div, self.id, r)))
+    }
+}
+impl Div<Val<i64>> for i64 {
+    type Output = Val<i64>;
+    fn div(self, rhs: Val<i64>) -> Val<i64> {
+        let l = driver_bind_param(Scalar::I64(self));
+        Val::new(driver_intern(ExprNode::Arith(ArithOp::Div, l, rhs.id)))
     }
 }
 
@@ -249,6 +262,15 @@ impl Val<i64> {
 /// A comparison of an integer column with a constant, reduced to the `Eq` / `Ge` basis so that
 /// `x > 100` and `x >= 101` record the same decision.
 fn cmp_int(id: ExprId, op: CmpOp, k: i64) -> bool {
+    if k == i64::MAX && matches!(op, CmpOp::Gt | CmpOp::Le)
+        && DRIVER.with(|driver| {
+            let context = driver.borrow();
+            (id.0 as usize) < context.arena.nodes.len() && context.arena.is_fallible(id)
+        })
+    {
+        let rhs = driver_bind_param(Scalar::I64(k));
+        return driver_decide(driver_intern(ExprNode::Cmp(op, id, rhs)));
+    }
     {
         let (basis_op, norm_k, invert) = match op {
             CmpOp::Eq => (CmpOp::Eq, k, false),

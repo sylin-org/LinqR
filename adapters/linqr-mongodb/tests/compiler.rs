@@ -24,6 +24,17 @@ fn pipeline<T: Queryable>(plan: &Plan<T>) -> Vec<Document> {
     art.bind(&params).unwrap()
 }
 
+fn checked_integer(lhs: &str, rhs: Document, calculation: Document) -> Document {
+    doc! { "$let": {
+        "vars": { "l": { "$toDecimal": lhs }, "r": { "$toDecimal": rhs } },
+        "in": { "$convert": {
+            "input": calculation,
+            "to": "long",
+            "onError": { "$toLong": { "$concat": ["linqr.sum.overflow:", { "$type": "$_id" }] } },
+        } },
+    } }
+}
+
 #[test]
 fn validator_binds_the_filter_and_refuses_other_plan_shapes() {
     let plan = Product::plan().query(|p| p.name.trim() == "$literal-looking");
@@ -44,6 +55,17 @@ fn validator_binds_the_filter_and_refuses_other_plan_shapes() {
 
     let checked = Product::plan().query(|p| p.price + 1 > p.discount.unwrap_or(0));
     assert!(matches!(MongoArtifact::validator(&checked), Err(StorageError::Unsupported(_))));
+}
+
+#[test]
+fn compiler_and_validator_refuse_exact_decimal_division() {
+    let plan = LedgerLine::plan().query(|l| l.unit_price / l.qty > Decimal::ZERO);
+    let (template, _) = lower_to_physical(None, &plan, ROWS);
+    assert!(matches!(
+        MongoCompiler::compile(&template),
+        Err(MongoRefusal::Operator("exact Decimal division")),
+    ));
+    assert!(matches!(MongoArtifact::validator(&plan), Err(StorageError::Unsupported(_))));
 }
 
 #[test]
@@ -119,8 +141,13 @@ fn predicates_use_query_operators_where_those_are_two_valued() {
 #[test]
 fn expressions_wrap_parameters_in_literal_and_rank_enums() {
     let arithmetic = pipeline(&Product::plan().query(|p| p.price - p.discount.unwrap_or(0) >= 600));
+    let subtract = checked_integer(
+        "$price",
+        doc! { "$ifNull": ["$discount", { "$literal": 0i64 }] },
+        doc! { "$subtract": ["$$l", "$$r"] },
+    );
     assert_eq!(arithmetic[0], doc! { "$match": { "$expr": { "$gte": [
-        { "$subtract": ["$price", { "$ifNull": ["$discount", { "$literal": 0i64 }] }] },
+        subtract,
         { "$literal": 600i64 },
     ] } } });
 
@@ -157,13 +184,18 @@ fn scalar_terminals_and_projections_have_their_own_tails() {
 
     let nothing: Vec<Product> = Vec::new();
     let projected: Query<_, _, (), _> = nothing.select(|p| (p.id, p.price * 2, p.tag));
-    let (tpl, params) = lower_to_physical(None, projected.plan(), ROWS);
+    let (tpl, params) = lower_to_physical(None, &projected.plan(), ROWS);
     let art = MongoCompiler::compile(&tpl).unwrap();
     assert_eq!(art.projected(), Some(3));
+    let multiply = checked_integer(
+        "$price",
+        doc! { "$literal": 2i64 },
+        doc! { "$multiply": ["$$l", "$$r"] },
+    );
     assert_eq!(art.bind(&params).unwrap(), [doc! { "$project": {
         "_id": 0,
         "c0": "$id",
-        "c1": { "$multiply": ["$price", { "$literal": 2i64 }] },
+        "c1": multiply,
         "c2": "$tag",
     } }]);
 

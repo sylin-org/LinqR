@@ -16,6 +16,27 @@ published; depend on them by path or git.
 Look up a query in the [operator cheat sheet](docs/QUICKSHEET.md), follow the
 [worked scenarios](docs/SCENARIOS.md), or use the [database adapter manual](docs/ADAPTERS.md) to integrate an engine.
 
+A query that uses two collections can be saved without keeping either collection alive.
+
+```rust
+# use linqr::prelude::*;
+# #[derive(Queryable)] struct Ticket { id: i64, open: bool }
+# #[derive(Queryable)] struct Assignment { ticket_id: i64 }
+# let tickets = vec![Ticket { id: 1, open: true }, Ticket { id: 2, open: true }];
+# let assignments = vec![Assignment { ticket_id: 1 }];
+let unassigned = tickets.query(|t| t.open)
+    .without(assignments.on(|t, a| t.id == a.ticket_id))
+    .plan();
+
+let any = unassigned.bind((&tickets, &assignments)).exists()?;
+# assert!(any);
+# Ok::<(), linqr::EvalError>(())
+```
+
+`unassigned.describe()` includes both inputs with values redacted. Bind the same plan to
+a compatible pair of async database handles and finish with `.exists().await?`. Each handle
+retains its own scope. See [semantic reliability](docs/adr/0028-semantic-reliability.md).
+
 ## Core, storage and adapters
 
 The repository has three tiers, each depending only on the ones before it.
@@ -36,7 +57,7 @@ to be run somewhere else is here, and nothing here names a particular engine.
 | Crate | What it is | Depends on |
 | --- | --- | --- |
 | `linqr-storage` | lowering single- and multi-relation plans to a value-free physical template, the adapter contract, `ArtifactCache`, and `StorageError` | `linqr` |
-| `linqr-conformance` | the 34-capability + 11-mutant kit that certifies whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
+| `linqr-conformance` | the 35-capability + 11-mutant kit that certifies whether an adapter is correct; an adapter's `[dev-dependencies]` | `linqr`, `linqr-storage` |
 | `linqr-relational` | relational topology ring: table and column naming, `#[relational(..)]`, dialect-aware `SqlChunk` compilation (including `INNER JOIN`, `EXISTS`, `DISTINCT`, `GROUP BY`, `Decimal`), and `BindRecipe` parameter encoding | `linqr`, `linqr-storage` |
 | `linqr-document` | document topology ring: dotted paths, two-valued null guards, enum ranking, `$lookup` joins and semi-joins, `$group`, distinct `$group`, checked `Decimal` / integer folds, and shared `ArtifactCache<DocPipeline>` | `linqr`, `linqr-storage` |
 
@@ -55,10 +76,10 @@ stream adapter polls a caller-supplied feed.
 
 | Crate | Engine / Target | Depends on | Standing |
 | --- | --- | --- | --- |
-| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (all 34/34 capabilities + 11 mutants); `SqliteDatabase` multi-table joins and semi-joins, checked `i64` and `Decimal` UDFs, watched cursors, summaries, headless SQL and `WHERE` fragments |
-| `linqr-sqlx` | live PostgreSQL (`PgDatabase`) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | certified against live PostgreSQL 17 (all 34/34 capabilities + 11 mutants); native `NUMERIC` `Decimal`, multi-table joins, semi-joins, watched streams, pagers, and zero-`rusqlite` `QueryBuilder` chunk binding |
-| `linqr-mongodb` | MongoDB | `linqr-storage`, `linqr-document`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2 (32/34 capabilities + 11 mutants); native BSON `Decimal128`, 100% sync `MongoCollection`/`MongoDatabase` and native async `AsyncMongoCollection`/`AsyncMongoDatabase`, `$lookup` joins, `$expr` validators |
-| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `linqr-document`, `serde_json` | certified (all 34/34 capabilities + 11 mutants); `JsonDocDatabase` multi-collection reference engine sharing `linqr-document`'s `ArtifactCache<DocPipeline>`, not a store to deploy |
+| `linqr-sqlite` | SQLite | `linqr-storage`, `linqr-relational`, `rusqlite` (bundled) | certified (all 35/35 capabilities + 11 mutants); `SqliteDatabase` multi-table joins and semi-joins, checked `i64` and `Decimal` UDFs, watched cursors, summaries, headless SQL and `WHERE` fragments |
+| `linqr-sqlx` | live PostgreSQL (`PgDatabase`) plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` | `linqr`, `linqr-storage`, `linqr-relational`, `sqlx` | certified against live PostgreSQL 17 (34/35 capabilities + 11 mutants); native `NUMERIC` `Decimal`, multi-table joins, semi-joins, watched streams, pagers, and zero-`rusqlite` `QueryBuilder` chunk binding |
+| `linqr-mongodb` | MongoDB | `linqr-storage`, `linqr-document`, `mongodb` (BSON through `mongodb::bson`) | certified against standalone `mongod` 9.0.2 (32/35 capabilities + 11 mutants); native BSON `Decimal128`, 100% sync `MongoCollection`/`MongoDatabase` and native async `AsyncMongoCollection`/`AsyncMongoDatabase`, `$lookup` joins, `$expr` validators |
+| `linqr-jsondoc` | an in-process JSON document interpreter | `linqr-storage`, `linqr-document`, `serde_json` | certified (all 35/35 capabilities + 11 mutants); `JsonDocDatabase` multi-collection reference engine sharing `linqr-document`'s `ArtifactCache<DocPipeline>`, not a store to deploy |
 | `linqr-stream` | any `Stream<Item = T>` of queryable rows | `linqr`, `futures-core` | container, count, existence, cardinality, single-pass $O(1)$ checked `i64`/`u64`/`f64`/`Decimal` `sum` and `summarize`, watched, and micro-batch `paging` execution in arrival order (zero-poll refusal of sorts, `group_by`, `distinct`, and joins) |
 | `linqr-garde` | `garde` struct validation (Rust 1.87+) | `linqr`, `linqr-rules`, `garde` | maps `Policy<T>` structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde::Report` field paths |
 | `linqr-cedar` | `cedar-policy` (Rust 1.89+) | `linqr`, `cedar-policy` | emits Cedar `when` clauses and lifts partial-evaluation residuals into `Filter<T>` (booleans, signed/unsigned ints, strings including `.contains(..)`, unit enums, `is_in`, and `has`-guarded `Option<T>`) |
@@ -171,8 +192,8 @@ changes. `usize`, `isize`, `i128` and `u128` are not column types.
 
 ## Starting with a vector
 
-A vector destination asks for matching rows now. In a function marked `#[linqr::queries]`,
-the local binding can say exactly that. This example runs as a doctest.
+Call `.to_vec()?` to collect matching rows. A query on a borrowed collection yields references
+to whole rows. A projection such as `.select(|t| t.points)` yields computed values.
 
 ```rust
 use linqr::prelude::*;
@@ -180,11 +201,9 @@ use linqr::prelude::*;
 #[derive(Queryable)]
 struct Ticket { open: bool, points: i64 }
 
-#[linqr::queries]
 fn open_points(tickets: &[Ticket]) -> Result<i64, EvalError> {
-    let open_tickets: Vec<_> = tickets.query(|t| t.open);
-    let points = open_tickets.sum(|t| t.points)?;
-    Ok(points)
+    let open_tickets = tickets.query(|t| t.open).to_vec()?;
+    open_tickets.sum(|t| t.points)
 }
 
 let tickets = vec![Ticket { open: true, points: 5 }, Ticket { open: false, points: 9 }];
@@ -192,17 +211,14 @@ assert_eq!(open_points(&tickets)?, 5);
 # Ok::<(), EvalError>(())
 ```
 
-Here `Vec<_>` holds references into `tickets`. An explicit `Vec<Ticket>` copies matching
-rows. With `tickets.into_source()`, the result owns the matching tickets by move. A projection
-such as `.select(|t| t.points)` yields the computed values.
+Use `.collect_into()?` to choose a destination, such as `Vec<Ticket>` to copy matching rows.
+With `tickets.into_source()`, the result moves the matching tickets. Inside a function marked
+`#[linqr::queries]`, `let open: Result<Vec<_>, _> = tickets.query(|t| t.open);` also runs the query
+and returns its result.
 
-The attribute recognizes local vector bindings for in-memory queries, including a previously
-bound query. Within that function, `let open = tickets.query(|t| t.open).into();` also asks
-for the default vector. Plain Rust expresses the same request with
-`let open = tickets.query(|t| t.open).to_vec();`. In both forms the vector can be queried again.
-When the only result you need is the total, `tickets.query(|t| t.open).sum(|t| t.points)?`
-filters and sums the vector in one pass. For a query you intend to refine later, bind the query and call its
-terminal at the point of use.
+Collection terminals return `Result`, including `.count()`, `.exists()` and `.first()`. When the
+only result you need is the total, `tickets.query(|t| t.open).sum(|t| t.points)?` filters and
+sums in one pass.
 
 ## Watching results
 
@@ -210,8 +226,9 @@ terminal at the point of use.
 `.on_start()` receives the facts for this execution. `.on_percent()` receives integer
 percentages only when the source has an exact total for the quantity being measured. Multiple
 tap callbacks compose in registration order, and a tapped query can either finish for its
-progress report (`.run()` / `.await`) or materialize directly into containers via `.all()`,
-`.one()`, `.to_vec()`, or `.try_to_vec()` (pre-allocating when `RunFacts::output_total` is known).
+progress report (`.run()?` or `.await?`) or collect the rows (`.to_vec()?` for synchronous
+queries, `.all().await?` or `.one().await?` for async queries). The watcher pre-allocates when
+`RunFacts::output_total` is known.
 
 ```rust
 use linqr::prelude::*;
@@ -310,44 +327,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --- Two frontends, the same methods -------------------------------------------------------
     // An unadorned closure: plain Rust, full completion and rustfmt. `q!`: the same body, captured
     // in a single run. Captured values (`min`) become bound parameters in both.
-    let by_closure: Vec<&Ticket> = tickets.query(|t| t.open && t.points >= min).into();
-    let by_macro: Vec<&Ticket> = tickets.query(q!(|t| t.open && t.points >= min)).into();
+    let by_closure: Vec<&Ticket> = tickets.query(|t| t.open && t.points >= min).to_vec()?;
+    let by_macro: Vec<&Ticket> = tickets.query(q!(|t| t.open && t.points >= min)).to_vec()?;
     assert_eq!(ids(by_closure), [1, 2, 5]);
     assert_eq!(ids(by_macro), [1, 2, 5]);
 
     // A detached, reusable specification names its entity; no proxy type appears.
     let urgent = q!(Ticket => |t| t.meta.priority >= Priority::High);
-    let urgent_open: Vec<&Ticket> = tickets.query(&urgent).query(|t| t.open).into();
+    let urgent_open: Vec<&Ticket> = tickets.query(&urgent).query(|t| t.open).to_vec()?;
     assert_eq!(ids(urgent_open), [2, 4, 5]);
 
     // --- Ordering ------------------------------------------------------------------------------
     // `.order_by` is a stable sort of the stream it receives: the latest call is the primary key
     // and earlier calls break its ties. A tuple lists keys primary first.
-    let stacked: Vec<&Ticket> = tickets.order_by(|t| t.id).order_by(|t| (t.meta.priority, SortDir::Desc)).into();
-    let composite: Vec<&Ticket> = tickets.order_by(|t| ((t.meta.priority, SortDir::Desc), t.id)).into();
+    let stacked: Vec<&Ticket> = tickets.order_by(|t| t.id).order_by(|t| (t.meta.priority, SortDir::Desc)).to_vec()?;
+    let composite: Vec<&Ticket> = tickets.order_by(|t| ((t.meta.priority, SortDir::Desc), t.id)).to_vec()?;
     assert_eq!(ids(stacked), [2, 5, 4, 1, 3]);
     assert_eq!(ids(composite), [2, 5, 4, 1, 3]);
 
     // Stages run in the order written: the two cheapest tickets, then the open ones among them.
-    let cheap_then_open: Vec<&Ticket> = tickets.order_by(|t| t.points).take(2).query(|t| t.open).into();
+    let cheap_then_open: Vec<&Ticket> = tickets.order_by(|t| t.points).take(2).query(|t| t.open).to_vec()?;
     assert_eq!(ids(cheap_then_open), [4]);
 
     // --- Destinations --------------------------------------------------------------------------
     // The container is chosen by the destination type. A borrowed collection can hand back
     // references into itself (no row is copied) or owned rows. Row counts and existence checks
     // are different queries, so they are spelled out.
-    let top: Option<&Ticket> = tickets.order_by(|t| (t.points, SortDir::Desc)).into();
-    let owned: Vec<Ticket> = tickets.query(|t| !t.open).into();
-    let titles: HashMap<u64, String> = tickets.query(|t| !t.open).select(|t| (t.id, t.title)).into();
-    let points: BTreeMap<u64, i64> = tickets.query(|t| !t.open).select(|t| (t.id, t.points)).into();
-    let weights: Vec<i64> = tickets.order_by(|t| t.id).select(q!(|t| if t.open { t.points * 2 } else { 0 })).into();
+    let top: Option<&Ticket> = tickets.order_by(|t| (t.points, SortDir::Desc)).first()?;
+    let owned: Vec<Ticket> = tickets.query(|t| !t.open).collect_into()?;
+    let titles: HashMap<u64, String> = tickets.query(|t| !t.open).select(|t| (t.id, t.title)).collect_into()?;
+    let points: BTreeMap<u64, i64> = tickets.query(|t| !t.open).select(|t| (t.id, t.points)).collect_into()?;
+    let weights: Vec<i64> = tickets.order_by(|t| t.id).select(q!(|t| if t.open { t.points * 2 } else { 0 })).to_vec()?;
     assert_eq!(top.map(|t| t.id), Some(5));
     assert_eq!(ids(&owned), [3]);
     assert_eq!(titles, HashMap::from([(3, "update docs".to_string())]));
     assert_eq!(points, BTreeMap::from([(3, 1)]));
     assert_eq!(weights, [10, 16, 0, 6, 26]);
-    assert_eq!(tickets.query(|t| t.open).count(), 4);
-    assert!(!tickets.query(|t| t.points > 100).exists());
+    assert_eq!(tickets.query(|t| t.open).count()?, 4);
+    assert!(!tickets.query(|t| t.points > 100).exists()?);
 
     // Ask for the total directly, or iterate matching rows in order.
     let total = tickets.query(|t| t.open).sum(|t| t.points)?;
@@ -357,6 +374,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .query(|t| t.tenant_id == 42 && t.open)
         .order_by(|t| t.id)
         .select(q!(|t| Summary { id: t.id, priority: t.meta.priority, weight: t.points * 2 }))
+        .to_vec()?
     {
         seen.push(s);
     }
@@ -366,15 +384,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Arrays, `VecDeque`, sets and maps are sources too; a map is queried through its values.
     let by_id: HashMap<u64, Ticket> = seed().into_iter().map(|t| (t.id, t)).collect();
     let critical: Vec<&Ticket> =
-        by_id.query(|t| matches!(t.meta.priority, Priority::Critical)).order_by(|t| t.id).into();
+        by_id.query(|t| matches!(t.meta.priority, Priority::Critical)).order_by(|t| t.id).to_vec()?;
     assert_eq!(ids(critical), [2, 5]);
 
     // Bind the same detached plan to each source. The destination requests the rows.
     let backlog: Plan<Ticket> =
         Ticket::plan().query(|t| t.open).order_by(|t| ((t.meta.priority, SortDir::Desc), t.id)).take(3);
-    let from_vec: Vec<&Ticket> = tickets.apply(&backlog).into();
-    let from_map: Vec<&Ticket> = by_id.apply(&backlog).into();
-    let queue: VecDeque<u64> = tickets.apply(&backlog).select(|t| t.id).into();
+    let from_vec: Vec<&Ticket> = tickets.apply(&backlog).to_vec()?;
+    let from_map: Vec<&Ticket> = by_id.apply(&backlog).to_vec()?;
+    let queue: VecDeque<u64> = tickets.apply(&backlog).select(|t| t.id).collect_into()?;
     assert_eq!(ids(from_vec), [2, 5, 4]);
     assert_eq!(ids(from_map), [2, 5, 4]);
     assert_eq!(queue, [2, 5, 4]);
@@ -382,8 +400,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // In-place filtering returns how many rows it removed. An owned source moves the surviving
     // rows into the result.
     let mut working = seed();
-    assert_eq!(working.retain_query(|t| t.open), 1);
-    let large: Vec<Ticket> = working.into_source().query(|t| t.points >= 8).into();
+    assert_eq!(working.retain_query(|t| t.open)?, 1);
+    let large: Vec<Ticket> = working.into_source().query(|t| t.points >= 8).to_vec()?;
     assert_eq!(ids(&large), [2, 5]);
 
     // --- The same query on three engines -------------------------------------------------------
@@ -394,7 +412,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .query(|t| t.open && t.meta.reviewer.is_none())
         .order_by(|t| ((t.meta.priority, SortDir::Desc), t.id))
         .skip(1)
-        .into();
+        .to_vec()?;
     let from_sqlite: Vec<Ticket> = sqlite
         .query(|t| t.open && t.meta.reviewer.is_none())
         .order_by(|t| ((t.meta.priority, SortDir::Desc), t.id))
@@ -460,7 +478,7 @@ let tickets = vec![
 
 // Groups with their members. Groups come in order of first appearance, members in the
 // stream's order, and nothing is copied: the members are references into `tickets`.
-let by_tenant: Groups<u64, &Ticket> = tickets.group_by(|t| t.tenant_id).into();
+let by_tenant: Groups<u64, &Ticket> = tickets.group_by(|t| t.tenant_id).collect_into()?;
 assert_eq!(by_tenant.keys().copied().collect::<Vec<_>>(), [42, 99]);
 for (tenant, members) in &by_tenant {
     assert!(members.iter().all(|t| t.tenant_id == *tenant));
@@ -471,11 +489,11 @@ assert_eq!(by_tenant.get(&42).len(), 3);
 assert!(by_tenant.get(&7).is_empty());
 
 // A group is also a source: query it like any collection.
-let open: Vec<&Ticket> = by_tenant.get(&42).query(|t| t.open).order_by(|t| (t.points, SortDir::Desc)).into();
+let open: Vec<&Ticket> = by_tenant.get(&42).query(|t| t.open).order_by(|t| (t.points, SortDir::Desc)).to_vec()?;
 assert_eq!(open.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 1]);
 
 // The key needs no `Eq`, `Hash` or `Ord`: here it is a bare enum.
-let by_priority: Groups<Priority, &Ticket> = tickets.group_by(q!(|t| t.priority)).into();
+let by_priority: Groups<Priority, &Ticket> = tickets.group_by(q!(|t| t.priority)).collect_into()?;
 assert_eq!(by_priority.get(&Priority::High).len(), 2);
 
 // A projection folds each group into one row. No member list is built unless `g.rows()` asks.
@@ -483,14 +501,15 @@ let totals: BTreeMap<u64, (u64, i64)> = tickets
     .query(|t| t.points > 1)
     .group_by(|t| t.tenant_id)
     .select(|g| (g.key, (g.count(), g.sum(|t| t.points))))
-    .into();
+    .collect_into()?;
 assert_eq!(totals, BTreeMap::from([(42, (3, 16))]));
 
 let busiest = tickets.group_by(|t| t.tenant_id)
     .select(|g| (g.key, g.count()))
     .order_by(|r| (r.1.desc(), r.0))
-    .first();
+    .first()?;
 assert_eq!(busiest, Some((42, 3)));
+# Ok::<(), EvalError>(())
 ```
 
 Group and whole-query measures (`sum`, `min`, `max`, `avg`, and multi-measure `summarize`) accept
@@ -502,7 +521,7 @@ For a source that also implements Rust's `Ord`, `Aggregates::min(&numbers, |n| *
 `Aggregates::max(&numbers, |n| *n)` disambiguate the source methods. On a query, use
 `.min(..)` or `.max(..)` directly. Standard in-memory
 containers work as destinations too: `HashMap<K, Vec<&T>>`, `BTreeMap<K, Vec<&T>>`,
-`Vec<(K, Vec<&T>)>`, or a `for` loop over the grouped query.
+`Vec<(K, Vec<&T>)>`, or a `for` loop over the groups returned by `.to_vec()?`.
 
 ### MongoDB
 
@@ -549,8 +568,8 @@ Inner equijoins (`.join(rhs.on(..))`), semi-joins (`.with(..)` / `.without(..)`)
 share one query language across Rust collections, `SqliteDatabase`, `PgDatabase` (PostgreSQL),
 `JsonDocDatabase`, and `MongoDatabase` / `AsyncMongoDatabase`. After `.join(..)`, calling
 `.select(|a, b| ..)` projects a stream of rows that composes directly into `.query`, `.order_by`,
-`.distinct`, `.group_by`, `.summarize`, `.watch`, and `.paging`; on borrowed slices, `.pairs()` also
-yields zero-copy `Vec<(&A, &B)>` references.
+`.distinct`, `.group_by`, `.summarize`, `.watch`, and `.paging`. On borrowed slices, `.pairs()?` yields
+zero-copy `Vec<(&A, &B)>` references.
 
 ```rust
 # use linqr::prelude::*;
@@ -578,7 +597,7 @@ let regions: Vec<String> = orders
     .select(|o| o.region)
     .distinct()
     .order_by(|r| *r)
-    .to_vec();
+    .to_vec()?;
 assert_eq!(regions, ["NA"]);
 
 let by_region: Vec<(String, u64, Decimal)> = orders
@@ -588,7 +607,7 @@ let by_region: Vec<(String, u64, Decimal)> = orders
     .group_by(|r| r.0)
     .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
     .order_by(|r| r.0)
-    .try_to_vec()?;
+    .to_vec()?;
 assert_eq!(by_region, [("NA".into(), 2, dec("36.00"))]);
 # Ok::<(), linqr::EvalError>(())
 ```
@@ -596,7 +615,9 @@ assert_eq!(by_region, [("NA".into(), 2, dec("36.00"))]);
 To run the same multi-relation query on SQLite, PostgreSQL, or MongoDB, obtain the input handles
 from one database binding (`SqliteDatabase`, `PgDatabase`, `MongoDatabase`, or
 `AsyncMongoDatabase`). Each side's mandatory `.scoped(..)` filter and pre-join stages apply before
-matching, and cross-database handle combinations are refused before touching the engine.
+matching, and cross-database handle combinations are refused before touching the engine. A direct
+joined `.sum(..)` uses `.await?` on SQLite, PostgreSQL, and async MongoDB. Collections,
+`JsonDocDatabase`, and sync MongoDB return the result directly with `?`.
 
 ### What the tour shows
 
@@ -619,15 +640,14 @@ matching, and cross-database handle combinations are refused before touching the
   `.into_source()`, and provider handles. Hash-based collections have no order of their own, so
   a window over one needs an `order_by` that ends in the unique key to select the same rows
   every time; `Plan::has_nondeterministic_window` reports the case.
-- **Destinations.** `Vec`, `VecDeque`, `Option`, `HashSet`, `BTreeSet`, `HashMap`, `BTreeMap`
-  and `for` loops are chosen by type; `.count()` and `.exists()` are explicit. In-memory sources
-  answer immediately (`.into()`), provider handles are awaited, and `JsonDocStore` can also be
-  queried synchronously (`.to_vec()?`, `.first()?`).
+- **Destinations.** `.collect_into()?` collects into a typed `Vec`, `VecDeque`, `Option`, `HashSet`,
+  `BTreeSet`, `HashMap` or `BTreeMap`. In-memory and synchronous provider terminals return a
+  `Result`. Async providers use `.await?`. For a `for` loop, collect rows with `.to_vec()?`.
 - **Borrowing.** A query over a borrowed collection that has no projection can be collected as
   `Vec<&T>`, `VecDeque<&T>`, `Option<&T>`, `HashSet<&T>` or `BTreeSet<&T>` without cloning a row.
   Asking for owned rows copies each surviving row once, column by column (no `Clone` impl is
-  used); an owned source moves them. Direct iteration and `.first()` return the same element
-  type as `.to_vec()`. A `Vec<&T>` remains a query source over `T`.
+  used); an owned source moves them. `.first()?` returns one element of the same type as
+  `.to_vec()?`. A `Vec<&T>` remains a query source over `T`.
 - **Plans and typed filters are values.** `Entity::plan()` builds a detached `Plan<T>`;
   `Entity::filter(|p| ..)` builds a compile-time filter-only `Filter<T>` (`Plan<T, T, Predicate>`)
   whose `.not()` and `.or_plan(&other)` operations are infallible and which widens seamlessly into
@@ -714,6 +734,7 @@ Without a server they print `SKIPPED` and pass; the last two commands above fail
 | Capture, canonical form, replay drift and compile diagnostics | `core/linqr/tests/capture.rs`, `core/linqr/tests/ui` |
 | Collection sources, destinations, plan reuse, projections and checked arithmetic | `core/linqr/tests/collections.rs`, `core/linqr/tests/vec_api.rs` |
 | Flat join bindings, stable fan-out, self-joins and checked sum | `core/linqr/tests/join_api.rs` |
+| Save once and rebind relationships and joins across collections and databases | `integration/tests/semantic_plans.rs` |
 | Grouping and column types in both frontends | `core/linqr/tests/grouping.rs`, `core/linqr/tests/types.rs` |
 | Conformance and refusal behavior | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
 | MongoDB pipelines and live execution, including tenant filters and joined sums | `adapters/linqr-mongodb/tests/compiler.rs`, `adapters/linqr-mongodb/tests/live.rs` |
@@ -748,6 +769,7 @@ the kit looks only at whether an adapter refused, failed or answered, never at w
 | `StringContains` |  | verified | verified | verified | verified |
 | `DistinctStage` |  | verified | verified | verified | verified |
 | `DecimalColumnAndArith` |  | verified | verified | verified | verified |
+| `ExactDecimalDivision` |  | verified | refused | verified | refused |
 | `SemiJoinWithWithout` |  | verified | verified | verified | verified |
 | `InnerJoinProjectAndGroup` |  | verified | verified | verified | verified |
 | `Utf8ByteLen` |  | verified | verified | verified | verified |
@@ -810,7 +832,7 @@ qualifies. Aggregates consume masks from the same executor. Both closure syntaxe
 
 #### Saved plans and typed expressions on Vec
 
-These searches use `tickets.query(|t| t.points < limit).exists()`. The sum uses
+These searches use `tickets.query(|t| t.points < limit).exists()?`. The sum uses
 `tickets.query(|t| t.open).sum(|t| t.points)?`. Each input has 100,000 tickets.
 The saved case constructs a detached filter once and applies it to the current vector on
 every call. The `#[queries]` case keeps the ordinary closure syntax in a function whose
@@ -901,14 +923,14 @@ chain.
 - Providers: standard collections, live `Stream` feeds, SQLite (`linqr-sqlite`), PostgreSQL
   (`linqr-sqlx`, certified against `postgres:17-alpine`), an in-process JSON document engine
   (`linqr-jsondoc`), and MongoDB (`linqr-mongodb`, certified against standalone `mongod` 9.0.2).
-- `AsyncMongoCollection` / `AsyncMongoDatabase` and `PgDatabase` execute async commands natively on
-  Tokio, and `AsyncSqliteDb` / `SqliteDatabase` offload blocking SQLite work onto `spawn_blocking`
-  when a Tokio runtime is active; synchronous `MongoCollection` / `MongoDatabase` execute 100%
-  synchronously (`?`) and block the calling thread per round trip. Managed SQLite stores check
-  `i64` and `Decimal` arithmetic across filters, sorts, projections, and aggregates; PostgreSQL
-  checks `Decimal` (`NUMERIC`) and sum accumulators; MongoDB checks `Decimal128` arithmetic and
-  integer/decimal sum pipelines while ordinary MongoDB integer filter and projection pipelines use
-  server arithmetic.
+- `AsyncMongoCollection`, `AsyncMongoDatabase` and `PgDatabase` execute asynchronous commands
+  natively. `AsyncSqliteDb` and `SqliteDatabase` offload SQLite work to Tokio's `spawn_blocking`
+  or a worker thread outside Tokio. `MongoCollection` and `MongoDatabase` are synchronous.
+- `i64` arithmetic is checked, including MongoDB predicates and projections. Decimal division
+  accepts only an exact result that fits the coefficient and scale. A zero divisor, inexact
+  quotient and overflow have distinct evaluation errors. Managed SQLite and JsonDoc support
+  exact Decimal division. PostgreSQL and MongoDB refuse it at compilation. Headless SQLite
+  refuses arithmetic that requires managed checked functions.
 - Each database and document provider supports single-source and multi-relation rows, count,
   existence, bounded cardinality, `.distinct()`, `.with` / `.without` semi-joins, projected
   `.join(..).select(..)`, unified aggregates (`sum`, `min`, `max`, `avg`, `summarize`), portable

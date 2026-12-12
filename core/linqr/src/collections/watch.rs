@@ -97,7 +97,7 @@ impl<S: MemSource, Out: FromRow> WatchSource<Out, Projected> for S {
                 observer.advance_input(n as u64);
             })?;
             for row in rows {
-                observer.emit(Out::from_row(&mut row.into_iter()));
+                observer.emit(Out::try_from_row(&mut row.into_iter())?);
             }
             return Ok(observer.finish());
         }

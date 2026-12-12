@@ -1,0 +1,14 @@
+error[E0277]: a group projection can include `g.rows()` at most once
+ --> tests/ui/duplicate_group_members.rs:5:35
+  |
+5 |     let _ = rows.group_by(|n| *n).select::<_, (), _>(|g| (g.rows(), g.rows()));
+  |                                   ^^^^^^ the trait `linqr::group::CombineGroupKind<linqr::group::RowsKind>` is not implemented for `linqr::group::RowsKind`
+  |
+help: the trait `CombineGroupKind<linqr::group::RowsKind>` is not implemented for `linqr::group::RowsKind`
+      but trait `CombineGroupKind<linqr::group::PortableKind>` is implemented for it
+ --> src/group.rs
+  |
+  | impl CombineGroupKind<PortableKind> for RowsKind {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: for that trait implementation, expected `linqr::group::PortableKind`, found `linqr::group::RowsKind`
+  = note: required for `(Rows<&i64>, Rows<&i64>)` to implement `linqr::group::SlotKind`

@@ -2,6 +2,32 @@
 
 An adapter lets a caller write `db.query(|t| t.open).count().await?` and get the count from the database. It owns the handle, storage names, value conversions, native command, and driver errors. The domain type needs only `#[derive(Queryable)]`. A small first implementation can certify with six capabilities.
 
+## Choose the owner before writing code
+
+| Concern | Reuse |
+| --- | --- |
+| Query composition, source slots, checked arithmetic, progress, paging | `linqr`. Keep account rules and credentials outside the expression. |
+| Shape lowering, parameter positions, relation order, scalar decoding | `linqr-storage`. Use `lower_bound_join` with borrowed leaves. Convert normalized rows through `decode_row` or `decode_rows`. |
+| SQL queries | `linqr-relational`. Implement `RelationalDatabase` for handle identity and cross-database refusal. `RelationalQuery::table`, `related` and `joined` prepare the same fields. `bound_count` respects a smaller existing window. |
+| Document queries | `linqr-document`. Read `DocPipeline::result`, `columns()` and `empty_defaults()`. Never infer the result from the spelling of the last stage. |
+| Driver behavior | The adapter owns connection identity, scope, scheduling, wire encoding, cursor behavior and execution errors. |
+
+A joined sum should call `Self::into_source(tree).run_expr_sum(plan, expr)` after checking the
+captured measure. For asynchronous drivers, await that operation inside the native future.
+Test on a single-threaded runtime. A refused feed must consume zero upstream rows.
+An adapter can refuse exact Decimal division if the engine cannot distinguish overflow,
+zero divisors and a quotient requiring rounding. Test all three cases and a negative exact
+quotient. Do not round a value to make it fit.
+
+## Reusing driver resources
+
+Open a database handle once for the lifetime of the workload. Derive typed collection or
+table handles from it. `AsyncMongoDatabase::new` accepts the driver's database, and
+`PgDatabase::new` accepts an existing SQLx pool. The corresponding `connect` constructors
+create new clients or pools. Calling them in a query loop defeats reuse. Let the driver
+manage connection limits. An embedded store can use a single connection and a dedicated
+reader for a cursor. Keep live connections, sessions and cursors out of saved plans.
+
 ## What to build
 
 | Piece | First implementation | Reference |
@@ -10,7 +36,7 @@ An adapter lets a caller write `db.query(|t| t.open).count().await?` and get the
 | Read handle | Implement `LinqSource<Entity = T>`, `Executor<Error = StorageError>`, and `Terminals` for a borrowed typed handle. A caller can reuse the handle after a query. | [SQLite handle and terminals](../adapters/linqr-sqlite/src/lib.rs) |
 | Compiler | Implement `PlanCompiler`. Its input is a `&PhysicalTemplate`. Its output is a native artifact or an adapter-defined refusal. | [Storage contract](../storage/linqr-storage/src/lib.rs) |
 | Database boundary | Bind this invocation’s values, execute the native command, and decode its result. Keep the names, driver types and stored representations in the adapter. | [MongoDB compiler and codec](../adapters/linqr-mongodb/src/lib.rs) |
-| Tests | Give the kit a cloneable `ConformanceTarget` backed by the actual engine. Exercise the public handle separately. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
+| Tests | Give the kit a `ConformanceTarget` backed by the actual engine. Exercise the public handle separately. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
 
 ## Wire one query end to end
 
@@ -112,9 +138,9 @@ Certification requires every baseline tag to verify and every executed case to a
 | --- | --- |
 | Stages | `MultiBlockStageBarrier` covers a filter or sort on the far side of a window. `DistinctStage` covers `.distinct()` over single, nullable, enum, and projected composite rows followed by sorts and windows. |
 | Text and enums | `Utf8ByteLen`, `UnicodeCharCount`, `StringContains`, `NulInText`, `EnumDeclarationOrderSort`, `EnumOrderedComparison`, `CharColumn`. Specify collation. Use the variant table for enum rank. |
-| Stored values | `NestedValuePath`, `IntegerWidths`, `DecimalColumnAndArith`, `BytesEquality`, `BytesOrder`, `FloatOrder`, `NonFiniteFloatGuard`, `TimestampOrder`, `SubMillisecondTimestamps`, `DateOrder`, `UuidColumn`. Test writes, bound values and reads at representation boundaries. |
+| Stored values | `NestedValuePath`, `IntegerWidths`, `DecimalColumnAndArith`, `ExactDecimalDivision`, `BytesEquality`, `BytesOrder`, `FloatOrder`, `NonFiniteFloatGuard`, `TimestampOrder`, `SubMillisecondTimestamps`, `DateOrder`, `UuidColumn`. Test writes, bound values and reads at representation boundaries. |
 | Whole-query aggregates | Implement `AggregateSource`, translate `TerminalDemand::Aggregate(Vec<AggregateOp>)`, and override the kit’s `execute_aggregate` to claim `CheckedSum`, `CountAndCheckedSum`, and `WholeQueryExtremesAndAvg`. Check `Sum` selectors and running totals in query order (`[i64::MAX, 1, -1]` must fail on the second addition). Empty and all-null inputs yield `0` for `Sum` and `Null` (`None`) for `Min`, `Max`, and `Avg`. Order enum extremes by declaration rank. |
-| Joins and semi-joins | Implement `JoinSource`, `RelationshipBackend`, and `JoinBackend` (`type Source<Shape: Queryable>`) over `StorageRelation<Meta>`, `lower_relation_to_physical`, and `lower_join_to_physical`, and override `execute_multi_projected` on `ConformanceTarget` to claim `SemiJoinWithWithout` and `InnerJoinProjectAndGroup`. Lower each input's sealed scope and windows before matching, preserve multiplicity, and refuse cross-database handle combinations. |
+| Joins and semi-joins | Implement `JoinSource`, `RelationshipBackend`, and `JoinBackend` (`type Source<Shape: Queryable>` and `type Sum<V: SumTotal>`) over `StorageRelation<Meta>`, `lower_relation_to_physical` and `lower_bound_join`, and override `execute_multi_projected` on `ConformanceTarget` to claim `SemiJoinWithWithout` and `InnerJoinProjectAndGroup`. Lower each input's sealed scope and windows before matching, preserve multiplicity, and refuse cross-database handle combinations. |
 | Server-side `group_by` | Translate `PhysicalTemplate::groups` (`GroupSegment { blocks, group: GroupSpec }`) and `ExprNode::GroupSlot { generation, slot, ty }`, then override `execute_projected` on `ConformanceTarget` to claim `GroupByAggregate`. Preserve null group buckets, composite keys, declaration-order enum extremes, and post-group `HAVING` filters, sorts, and windows. [Public execution contracts](ARCHITECTURE.md) |
 
 ## Choose the error at the boundary
@@ -131,6 +157,7 @@ Attach the adapter’s concrete error as the reason. A caller that knows the eng
 ## Verify before claiming support
 
 - **Certify the actual engine.** Implement `execute_rows`, `execute_count` and `execute_exists` on the test target. Seed isolated data for each case. Use the same compiler, binder, decoder and driver as the public handle. Call `linqr_conformance::certify(&target)` and assert the advertised capability set. Certification runs deliberately broken variants against the target to check that the tests detect their faults.
+- **Reuse fixtures in every database adapter.** Create one storage object per schema and independent input for the suite. Replace rows between sequential cases, including shrinking and conformance mutants. Give parallel writers and self-joins independent inputs. Clean up once at teardown. Verify stable object identity or count create commands on the live engine. Only tests of schema changes or lifecycle need per-case DDL. See [PostgreSQL](../adapters/linqr-sqlx/tests/live_pg.rs), [MongoDB](../adapters/linqr-mongodb/tests/live.rs) and the [generated comparisons](../integration/tests/algebra.rs).
 - **Test the handle too.** Run a whole-entity fetch, a scalar and tuple projection, first on empty input, and both closure frontends. Reuse one query shape with two bound values. For scoped handles, mix tenants and exercise `take`, `or`, count and existence. For joins, reuse the same key in both tenants and duplicate a matching row.
 - **Compare with the reference.** Add the engine to the generated query comparisons in `integration/tests/algebra.rs`. Exercise nulls, stable ties, windows, guarded arithmetic and error cases. Verify the deployed engine/version explicitly. A skipped live test supplies no evidence for that configuration.
 - **Record the result.** Add verified capabilities and refusals to the README matrix and known verification gaps to the roadmap. When a new semantic capability is introduced, give the kit a case that a deliberately broken implementation fails.

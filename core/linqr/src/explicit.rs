@@ -235,13 +235,9 @@ impl OrdSem for i64 {}
 impl OrdSem for u64 {}
 impl OrdSem for usize {}
 
-/// Types supporting checked addition, subtraction, and multiplication in the IR.
+/// Types supporting checked addition, subtraction, multiplication, and division in the IR.
 pub trait NumSem {}
 impl NumSem for i64 {}
-
-/// Types supporting checked integer division in the IR.
-pub trait DivSem: NumSem {}
-impl DivSem for i64 {}
 
 fn mk_or(a: &mut PlanArena, l: ExprId, r: ExprId) -> ExprId {
     a.mk_or(l, r)
@@ -501,7 +497,7 @@ pub mod ops {
     pub fn add<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Add, l, r) }
     pub fn sub<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Sub, l, r) }
     pub fn mul<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Mul, l, r) }
-    pub fn div<T: DivSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Div, l, r) }
+    pub fn div<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Div, l, r) }
 
     /// Pins an operand to an `Ex<V>` (the `else` value of an `if` / `match`).
     pub fn value<V>(a: &mut PlanArena, x: impl Operand<V>) -> Ex<V> { x.into_ex(a) }

@@ -108,7 +108,7 @@ fn relationship_filters_use_one_aggregate_and_keep_both_scopes() -> Result<(), S
         )
         .skip(1)
         .select(q!(|o| o.id))
-        .to_vec();
+        .to_vec()?;
     assert_eq!(present, reference);
     assert_eq!(present, [2, 1]);
 

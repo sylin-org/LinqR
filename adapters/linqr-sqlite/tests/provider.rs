@@ -13,6 +13,19 @@ fn refused(error: &StorageError) -> Option<&SqliteRefusal> {
     matches!(error, StorageError::Value(_)).then(|| error.reason::<SqliteRefusal>()).flatten()
 }
 
+#[test]
+fn headless_sqlite_refuses_checked_arithmetic() {
+    let decimal = LedgerLine::plan().select(|l| l.unit_price / l.qty);
+    let error = compile_sqlite(&decimal).unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported(_)));
+    assert_eq!(error.reason::<SqliteRefusal>(), Some(&SqliteRefusal::DecimalArithmetic));
+
+    let integer = Product::plan().select(|p| p.price / p.discount.unwrap_or(1));
+    let error = compile_sqlite(&integer).unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported(_)));
+    assert_eq!(error.reason::<SqliteRefusal>(), Some(&SqliteRefusal::IntegerArithmetic));
+}
+
 fn multi_tenant_seed() -> Vec<Product> {
     vec![
         // Tenant 99 rows occupy the lowest IDs (1, 2), so `tenant_db.take(2)` would expose a cross-tenant slot leak.
@@ -246,7 +259,7 @@ async fn a_relational_attribute_names_the_table_and_columns() -> Result<(), Stor
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn sqlite_database_multi_table_joins_semi_joins_and_self_joins() -> Result<(), StorageError> {
     let dec = |s: &str| s.parse::<linqr::Decimal>().unwrap();
     let db = SqliteDatabase::open_in_memory()?;
@@ -341,8 +354,18 @@ async fn sqlite_database_multi_table_joins_semi_joins_and_self_joins() -> Result
 
     let total: linqr::Decimal = scoped_orders
         .join(lines.on(|o, l| o.id == l.order_id))
-        .sum(|_, l| l.qty * l.unit_price)?;
+        .sum(|_, l| l.qty * l.unit_price)
+        .await?;
     assert_eq!(total, dec("251.25"));
+
+    let invalid = scoped_orders
+        .join(lines.on(|o, l| o.id < l.order_id))
+        .sum(|_, l| l.qty * l.unit_price)
+        .await;
+    assert!(matches!(
+        invalid,
+        Err(StorageError::Eval(EvalError::UnsupportedJoin(_)))
+    ));
 
     assert_eq!(
         scoped_orders

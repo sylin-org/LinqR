@@ -12,7 +12,7 @@
 mod fold;
 
 pub use fold::{
-    COUNTED_ROW_FIELD, COUNTED_TOTAL_FIELD, INVALID_COLUMN_TAG, NON_FINITE_TAG, OVERFLOW_TAG,
+    lower_decimal128_product, COUNTED_ROW_FIELD, COUNTED_TOTAL_FIELD, INVALID_COLUMN_TAG, NON_FINITE_TAG, OVERFLOW_TAG,
     ZERO_DIVISOR_TAG,
 };
 pub use linqr_storage::{ArtifactCache, PhysicalTemplate, PlanCompiler, RelationSlot};
@@ -44,6 +44,10 @@ pub enum DocVal {
     Str(String),
     Doc(Vec<(String, DocVal)>),
     Arr(Vec<DocVal>),
+    /// Exact fixed-point division, for interpreters that can preserve the decimal domain.
+    ExactDecimalDiv(Box<[DocVal; 2]>),
+    /// Exact fixed-point multiplication, with lowering available for Decimal128 engines.
+    ExactDecimalMul(Box<[DocVal; 2]>),
     /// Runtime query parameter hole (bound from `&[Scalar]` at execution time).
     Param(ParamId),
     /// String parameter bound as an anchored, PCRE-escaped prefix regex (`^prefix`).
@@ -106,17 +110,49 @@ impl std::error::Error for DocShapeRefusal {}
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocPipeline {
     pub stages: Vec<DocVal>,
-    /// Number of projected values per row (`c0..cN`); `None` when the pipeline yields whole documents.
-    pub projected: Option<usize>,
-    /// Output [`ValueType`] of each projected or aggregate slot.
+    /// Result contract emitted alongside the stages. Consumers never infer it from operator names.
+    pub result: DocumentResult,
+    /// Output types in slot order.
     pub outputs: Vec<ValueType>,
-    /// Default scalar tuple synthesized when an ungrouped `TerminalDemand::Aggregate` pipeline matches zero documents.
-    pub empty_defaults: Option<Vec<Scalar>>,
     /// Non-`None` when the pipeline relies on byte-wise ordering of `ValueKind::Bytes` (supported
     /// by `linqr-jsondoc`, refused by engines such as MongoDB that order binary by length first).
     pub bytes_order_op: Option<&'static str>,
     /// Number of `RelationSlot`s referenced (`>= 1`).
     pub relation_slots: usize,
+}
+
+/// The shape of one execution. Aggregate defaults apply only to empty aggregate results.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DocumentResult {
+    Documents,
+    Projected,
+    Aggregate(Vec<Scalar>),
+    Count,
+    Exists,
+}
+
+impl DocPipeline {
+    pub fn projected(&self) -> Option<usize> {
+        match self.result {
+            DocumentResult::Projected | DocumentResult::Aggregate(_) => Some(self.outputs.len()),
+            _ => None,
+        }
+    }
+
+    pub fn empty_defaults(&self) -> Option<&[Scalar]> {
+        match &self.result {
+            DocumentResult::Aggregate(defaults) => Some(defaults),
+            _ => None,
+        }
+    }
+
+    /// Both JSON and BSON expose projected fields under the same ordered names.
+    pub fn columns(&self) -> impl Iterator<Item = (String, ValueType)> + '_ {
+        self.outputs
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| (format!("c{i}"), *ty))
+    }
 }
 
 /// Escapes every character that is special in a PCRE pattern and anchors with `^`.
@@ -144,7 +180,6 @@ pub(crate) struct FoldCaptures {
 pub(crate) struct Cx<'a> {
     pub(crate) schema: &'static Schema,
     pub(crate) nodes: &'a [TypedNode],
-    pub(crate) checked_eval: bool,
     pub(crate) strip_left_prefix: usize,
     pub(crate) fold: Option<&'a RefCell<FoldCaptures>>,
     pub(crate) bytes_order_op: &'a Cell<Option<&'static str>>,
@@ -199,35 +234,6 @@ impl Cx<'_> {
         self.ty(id).nullable
     }
 
-    fn has_decimal_arith(&self, id: ExprId) -> bool {
-        match self.node(id) {
-            ExprNode::Arith(_, l, r) => {
-                self.ty(id).kind == ValueKind::Decimal
-                    || self.has_decimal_arith(*l)
-                    || self.has_decimal_arith(*r)
-            }
-            ExprNode::Not(x)
-            | ExprNode::IsNull(x)
-            | ExprNode::IsNotNull(x)
-            | ExprNode::Trim(x)
-            | ExprNode::ByteLen(x)
-            | ExprNode::CharCount(x)
-            | ExprNode::StartsWith(x, _)
-            | ExprNode::Contains(x, _) => self.has_decimal_arith(*x),
-            ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| self.has_decimal_arith(c)),
-            ExprNode::Cmp(_, l, r)
-            | ExprNode::EqNullable(l, r)
-            | ExprNode::NeNullable(l, r)
-            | ExprNode::Coalesce(l, r) => self.has_decimal_arith(*l) || self.has_decimal_arith(*r),
-            ExprNode::CaseWhen { arms, else_expr } => {
-                arms.iter()
-                    .any(|&(c, v)| self.has_decimal_arith(c) || self.has_decimal_arith(v))
-                    || self.has_decimal_arith(*else_expr)
-            }
-            _ => false,
-        }
-    }
-
     /// Aggregation expression with LinqR's two-valued, null-as-absent semantics.
     pub(crate) fn agg(&self, id: ExprId) -> DocVal {
         let many = |op: &str, v: &[ExprId]| {
@@ -239,7 +245,7 @@ impl Cx<'_> {
             ExprNode::GroupSlot { generation, slot, .. } => self.group_slot(*generation, *slot),
             ExprNode::Param(p) => d([("$literal", DocVal::Param(*p))]),
             ExprNode::Not(x) => d([("$not", arr([self.agg(*x)]))]),
-            ExprNode::And(v) | ExprNode::Or(v) if self.checked_eval || self.has_decimal_arith(id) => {
+            ExprNode::And(v) | ExprNode::Or(v) if expression_is_fallible(self.nodes, id) => {
                 let and = matches!(self.node(id), ExprNode::And(_));
                 v.iter().rev().fold(lit_bool(and), |rest, &child| {
                     let test = self.agg(child);
@@ -286,7 +292,7 @@ impl Cx<'_> {
                 if kind == ValueKind::Decimal {
                     return fold::checked_decimal_arith(*op, a, b);
                 }
-                if self.checked_eval && kind == ValueKind::I64 {
+                if kind == ValueKind::I64 {
                     return fold::checked_i64_arith(*op, a, b);
                 }
                 match op {
@@ -412,8 +418,7 @@ impl Cx<'_> {
         match self.node(id) {
             ExprNode::ConstBool(true) => DocVal::Doc(Vec::new()),
             ExprNode::And(_) | ExprNode::Or(_)
-                if (self.checked_eval || self.has_decimal_arith(id))
-                    && expression_is_fallible(self.nodes, id) =>
+                if expression_is_fallible(self.nodes, id) =>
             {
                 d([("$expr", self.agg(id))])
             }
@@ -663,7 +668,6 @@ fn compile_subquery(
     let cx = Cx {
         schema: sub.schema,
         nodes: &sub.nodes,
-        checked_eval: !sub.groups.is_empty(),
         strip_left_prefix: 0,
         fold: None,
         bytes_order_op,
@@ -751,8 +755,6 @@ impl DocumentCompiler {
         exact_output_total: bool,
     ) -> Result<DocPipeline, DocShapeRefusal> {
         let bytes_order_op = Cell::new(None);
-        let root_checked =
-            !tpl.groups.is_empty() || matches!(tpl.demand, TerminalDemand::Aggregate(_));
         let mut out = Vec::new();
 
         // 1. Multi-relation `INNER JOIN` tree (if any).
@@ -819,7 +821,6 @@ impl DocumentCompiler {
                     let step_cx = Cx {
                         schema: tpl.schema,
                         nodes: &tpl.nodes,
-                        checked_eval: root_checked,
                         strip_left_prefix: strip_left,
                         fold: None,
                         bytes_order_op: &bytes_order_op,
@@ -835,7 +836,6 @@ impl DocumentCompiler {
         let cx = Cx {
             schema: tpl.schema,
             nodes: &tpl.nodes,
-            checked_eval: root_checked,
             strip_left_prefix: 0,
             fold: None,
             bytes_order_op: &bytes_order_op,
@@ -847,14 +847,13 @@ impl DocumentCompiler {
         let established = cx.compile_block_slice(&tpl.blocks, &mut out)?;
 
         // 3. Terminal demand stage.
-        let mut projected = None;
-        let mut empty_defaults = None;
         let last_group: Option<&GroupSegment> = tpl.groups.last();
-        match &tpl.demand {
+        let result = match &tpl.demand {
             TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => {
                 if matches!(tpl.demand, TerminalDemand::First(_)) {
                     out.push(d([("$limit", lit_i64(1))]));
                 }
+                let mut projected = None;
                 if exact_output_total {
                     projected = cx.counted_projection(
                         last_group.map(|g| &g.group),
@@ -886,24 +885,31 @@ impl DocumentCompiler {
                         }
                     }
                 }
+                if projected.is_some() {
+                    DocumentResult::Projected
+                } else {
+                    DocumentResult::Documents
+                }
             }
             TerminalDemand::Aggregate(ops) => {
                 cx.compile_aggregate_demand(ops, &established, &mut out)?;
-                projected = Some(ops.len());
-                empty_defaults = Some(ops.iter().map(|op| op.empty_scalar()).collect());
+                DocumentResult::Aggregate(ops.iter().map(|op| op.empty_scalar()).collect())
             }
-            TerminalDemand::Count => out.push(d([("$count", lit_str("n"))])),
+            TerminalDemand::Count => {
+                out.push(d([("$count", lit_str("n"))]));
+                DocumentResult::Count
+            }
             TerminalDemand::Exists => {
                 out.push(d([("$limit", lit_i64(1))]));
                 out.push(d([("$project", d([("_id", lit_i32(1))]))]));
+                DocumentResult::Exists
             }
-        }
+        };
 
         Ok(DocPipeline {
             stages: out,
-            projected,
+            result,
             outputs: tpl.output_types(),
-            empty_defaults,
             bytes_order_op: bytes_order_op.get(),
             relation_slots: count_relation_slots(tpl),
         })
@@ -920,7 +926,6 @@ pub fn compile_filter_matcher(
     let cx = Cx {
         schema: tpl.schema,
         nodes: &tpl.nodes,
-        checked_eval: false,
         strip_left_prefix: 0,
         fold: None,
         bytes_order_op: &bytes_order_op,
@@ -1018,7 +1023,7 @@ mod tests {
         let root1 = on1_arena.intern(ExprNode::Cmp(CmpOp::Eq, l1, r1));
         let on1 = linqr_storage::JoinExpression {
             schema: linqr::join::Pair::<Order, Line>::schema(),
-            arena: on1_arena,
+            arena: on1_arena.into(),
             root: root1,
         };
 
@@ -1029,7 +1034,7 @@ mod tests {
         let root2 = on2_arena.intern(ExprNode::Cmp(CmpOp::Eq, l2, r2));
         let on2 = linqr_storage::JoinExpression {
             schema: Three::schema(),
-            arena: on2_arena,
+            arena: on2_arena.into(),
             root: root2,
         };
 
@@ -1040,7 +1045,7 @@ mod tests {
         let f0_root = f0_arena.intern(ExprNode::Cmp(CmpOp::Eq, f_tenant, p_seven));
         let f0 = linqr_storage::JoinExpression {
             schema: linqr::join::Pair::<Order, Line>::schema(),
-            arena: f0_arena,
+            arena: f0_arena.into(),
             root: f0_root,
         };
 

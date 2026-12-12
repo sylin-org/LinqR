@@ -26,16 +26,18 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 
 ## Get a result
 
+Collection terminals return `Result<_, EvalError>`. Use `?` to propagate evaluation errors.
+
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `exists` | Whether any row survives. Vec can stop at the first hit. | `open.exists()` |
-| `at_least` | Whether at least the requested number of rows survive. | `open.at_least(2)` |
-| `is_unique` | Whether exactly one row survives. Duplicate projected values still represent separate rows. | `tickets.query(\|t\| t.id == id).is_unique()` |
-| `count` | Number of surviving rows, including the effect of a window. | `open.take(3).count()` |
-| `first` | First result in query order, or `None`. | `open.order_by(\|t\| t.id).first()` |
-| `to_vec` | Collect results. A borrowed Vec yields row references by default. | `open.to_vec()` |
-| `into` | Collect into the requested destination type. | `let rows: Vec<&Ticket> = open.into();` |
-| `for … in` | Visit each in-memory result in query order. | `for ticket in open { visit(ticket); }` |
+| `exists` | Whether any row survives. A scan can stop once it finds a match and can rule out an upstream error. | `open.exists()?` |
+| `at_least` | Whether at least the requested number of rows survive. | `open.at_least(2)?` |
+| `is_unique` | Whether exactly one row survives. Duplicate projected values still represent separate rows. | `tickets.query(\|t\| t.id == id).is_unique()?` |
+| `count` | Number of surviving rows, including the effect of a window. | `open.take(3).count()?` |
+| `first` | First result in query order, or `None`. | `open.order_by(\|t\| t.id).first()?` |
+| `to_vec` | Collect results. A borrowed Vec yields row references by default. | `open.to_vec()?` |
+| `collect_into` | Collect into the requested destination type. | `let rows: Vec<Ticket> = open.collect_into()?;` |
+| `for … in` | Visit each in-memory result in query order. | `for ticket in open.to_vec()? { visit(ticket); }` |
 | `sum` | Checked total on collections (`?`), `MongoCollection` (`?`), `JsonDocStore` (`?`), and async `AsyncSqliteDb`, `AsyncMongoCollection`, `AsyncJsonDocDb`, and `Feed` (`.await?`). Skips nulls and totals zero on empty input. | `open.sum(\|t\| t.points)?` or `db.query(\|t\| t.open).sum(\|t\| t.points).await?` |
 | `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query into a tuple or `#[derive(Projection)]` struct. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points), g.avg(\|t\| t.points)))?` |
 | `min` | Smallest present value (declaration order for enums), or `None`, across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore`. | `open.min(\|t\| t.points)?` or `db.query(\|t\| t.open).min(\|t\| t.points).await?` |
@@ -43,10 +45,10 @@ Import `linqr::prelude::*` and derive `Queryable` on your row type. In the table
 | `avg` | Overflow-safe mean of present values as `Option<f64>` across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore`. | `open.avg(\|t\| t.points)?` or `db.query(\|t\| t.open).avg(\|t\| t.points).await?` |
 | `all` | Request all provider rows as a Vec. | `db.query(\|t\| t.open).all().await?` |
 | `one` | Request the first provider row as an `Option`. | `db.query(\|t\| t.open).one().await?` |
-| `await` | Fetch a provider result. Provider counts and existence checks also use `.await?`. MongoDB’s checked sum uses `?` directly. | `let rows: Vec<Ticket> = db.query(\|t\| t.open).await?;` |
-| `#[linqr::queries]` | Inside an annotated function, an explicit Vec binding collects immediately. | `let rows: Vec<_> = tickets.query(\|t\| t.open);` |
-| `into_source` | Consume an owned Vec or VecDeque and move whole rows into the result. | `tickets.into_source().query(\|t\| t.open).to_vec()` |
-| `retain_query` | Keep matches in place and return the number removed. Supports Vec, VecDeque and HashSet. | `tickets.retain_query(\|t\| t.open)` |
+| `await` | Fetch from an async source. Its row, count, existence and sum terminals use `.await?`. | `let rows: Vec<Ticket> = db.query(\|t\| t.open).await?;` |
+| `#[linqr::queries]` | In an annotated function, a `Result<Vec<_>, _>` binding requests execution. | `let rows: Result<Vec<_>, _> = tickets.query(\|t\| t.open);` |
+| `into_source` | Consume an owned Vec or VecDeque and move whole rows into the result. | `tickets.into_source().query(\|t\| t.open).to_vec()?` |
+| `retain_query` | Keep matches in place and return the number removed. Supports Vec, VecDeque and HashSet. A predicate error leaves the collection intact. | `tickets.retain_query(\|t\| t.open)?` |
 
 ## Move a summary to a database
 
@@ -74,7 +76,7 @@ standalone `#[tokio::main]` example, enable Tokio's `macros` and `rt-multi-threa
 | Operator | What it does | Example |
 | --- | --- | --- |
 | `on_start` | Read the source's startup facts once for this execution. | `open.on_start(\|f\| println!("{:?}", f.input_total)).run()?` |
-| `on_each` | Receive each materialized result. Multiple taps compose, and `.all()` / `.one()` / `.to_vec()` can materialize directly through the taps. | `open.select(\|t\| t.id).on_each(\|id\| ids.push(id)).run()?` |
+| `on_each` | Receive each materialized result. Multiple taps compose, and `.all().await?`, `.one().await?` and `.to_vec()?` can materialize directly through the taps. | `open.select(\|t\| t.id).on_each(\|id\| ids.push(id)).run()?` |
 | `on_percent` | Report changes against an exact input or output total. Unknown totals produce no events. | `open.on_percent(\|p\| println!("{p}%")).run()?` |
 | `watch` | Run for its counters alone. Vec uses `.run()?`. SQLite, MongoDB and live feeds use `.await?`. | `let progress = feed.query(\|t\| t.open).watch().await?;` |
 | `with_batch_size` | Request a MongoDB cursor batch size and expose it in the startup facts. | `let source = db.with_batch_size(NonZeroU32::new(100).unwrap());` |
@@ -88,8 +90,8 @@ standalone `#[tokio::main]` example, enable Tokio's `macros` and `rt-multi-threa
 | `pull` | Deliver up to the requested number of rows, or `None` at exhaustion. | `pages.pull(20)?` on Vec, `pages.pull(20).await?` on SQLite and MongoDB |
 | `position` / `total` / `percent` | Read delivered rows, exact selected count when available, and percent of that count delivered. | `(pages.position(), pages.total(), pages.percent())` |
 
-Cardinality decisions return a Boolean on collections. Await them on feeds and database
-handles, where errors can be returned. An open feed answers when it reaches a decisive bound
+Cardinality decisions return `Result<bool, EvalError>` on collections. Await them on feeds and
+async database handles. An open feed answers when it reaches a decisive bound
 or when its input closes.
 
 ## Name and combine queries
@@ -97,33 +99,34 @@ or when its input closes.
 | Operator | What it does | Example |
 | --- | --- | --- |
 | `Entity::plan()` / `Entity::filter(..)` | Start a reusable `Plan<Entity>` or a compile-time filter-only `Filter<Entity>` (infallible `.not()` / `.or_plan()`). | `let urgent = Ticket::filter(\|t\| t.points >= 8);` |
-| `apply` | Bind a saved plan to a source, or append it to a query. A terminal requests the result. | `tickets.apply(&backlog).exists()` |
+| `apply` | Bind a saved plan to a source, or append it to a query. A terminal requests the result. | `tickets.apply(&backlog).exists()?` |
 | `then` | Append a saved plan written for the first plan’s output. | `backlog.then(&highest_points)` |
 | `try_or_plan` / `try_not` | Combine filter-only plans or complement one. Return an error for a plan containing sort, window or projection stages. | `backlog.try_or_plan(&urgent)?` or `backlog.try_not()?` |
 | `describe` | Display plan stages and fields with parameter values redacted. | `backlog.describe()` |
 | `or_plan` / `not` | Combine two filter-only plans by logical OR, or take a filter-only plan's complement. | `backlog.or_plan(&urgent)` or `backlog.not()` |
-| `plan()` | Inspect the plan attached to a query. | `open.plan().stages()` |
+| `plan()` | Inspect a single source or save every branch of a relationship or join. | `let pending = orders.without(items.on(\|o, i\| o.id == i.order_id)).plan();` |
+| `bind` | Supply the handles for a multi-input plan in occurrence order. | `pending.bind((&orders, &items)).exists()?` |
 | `q!` | Write an explicit single-source expression, or name a reusable predicate. | `let urgent = q!(Ticket => \|t\| t.points >= 8);` |
 | Named scalar | Reuse a function or closure over the entity proxy in a projection or aggregate. | `let points = \|t: &ProxyOf<Ticket>\| t.points * rate; tickets.sum(&points)?` |
 
 ## Groups and joins
 
-For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticket> = by_owner.into();`.
+For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticket> = by_owner.collect_into()?;`.
 
 | Operator | What it does | Example |
 | --- | --- | --- |
 | `group_by` | Partition rows by one or more key expressions. Portable measure projections push down server-side on SQLite, PostgreSQL/SQLx, MongoDB, and `JsonDocStore`; `Feed` refuses `group_by` upfront without polling. | `let by_owner = tickets.group_by(\|t\| t.owner);` |
 | `select` | Produce one result per group (`g.key`, `g.count()`, `g.sum(..)`, `g.avg(..)`, `g.min(..)`, `g.max(..)`, or in-memory `g.rows()`) into a value, tuple, or `#[derive(Projection)]` struct. | `by_owner.select(\|g\| (g.key, g.sum(\|t\| t.points)))` |
-| `key` / `rows` | Read a group’s key or request its members in encounter order. | `by_owner.select(\|g\| (g.key, g.rows()))` |
-| `try_to_vec` | Collect a grouped projection and propagate evaluation errors. | `by_owner.select(\|g\| g.sum(\|t\| t.points)).try_to_vec()?` |
+| `key` / `rows` | Read a group’s key or request one list of its members in encounter order. | `by_owner.select(\|g\| (g.key, g.rows()))` |
+| `to_vec` | Collect a grouped projection and propagate evaluation errors. | `by_owner.select(\|g\| g.sum(\|t\| t.points)).to_vec()?` |
 | `get` / `as_slice` | Look up the members for a key. An absent key yields an empty slice. | `groups.get(&owner).as_slice()` |
 | `contains_key` | Test whether a group exists. | `groups.contains_key(&owner)` |
 | `keys` / `iter` | Visit the keys or the key/member pairs in encounter order. | `groups.keys()` or `groups.iter()` |
 | `len` / `is_empty` | Count groups or check whether there are any. | `groups.len()` or `groups.is_empty()` |
-| `join` / `on` | Inner equijoin across two non-null keys. Supports `.select(\|a, b\| ..)` into a query stream (`group_by`, `summarize`, `order_by`, `watch`, `paging`), `.sum(..)`, and in-memory zero-copy `.pairs()`. Available on collections, `SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`, and `MongoDatabase` / `AsyncMongoDatabase`. | `orders.join(items.on(\|o, i\| o.id == i.order_id)).select(\|o, i\| (o.region, i.qty * i.unit_price))` |
+| `join` / `on` | Inner equijoin across two non-null keys. Supports `.select(\|a, b\| ..)` into a query stream (`group_by`, `summarize`, `order_by`, `watch`, `paging`), `.sum(..)`, and in-memory zero-copy `.pairs()?`. Available on collections, `SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`, and `MongoDatabase` / `AsyncMongoDatabase`. | `orders.join(items.on(\|o, i\| o.id == i.order_id)).select(\|o, i\| (o.region, i.qty * i.unit_price))` |
 | `with` / `without` | Keep each left row that has a match or has no match across collections, `SqliteDatabase`, `PgDatabase`, `JsonDocDatabase`, and `MongoDatabase` / `AsyncMongoDatabase`. | `orders.without(items.on(\|o, i\| o.id == i.order_id))` |
 | `indexed` | Borrow a fixed in-memory right input and reuse its relationship key index across calls. | `let keys = items.indexed(); orders.with(keys.on(\|o, i\| o.id == i.order_id))` |
-| `query` / `sum` | Filter joined bindings or compute a checked total across matches. | `joined.query(\|_, i\| i.item_count > 0).sum(\|_, i\| i.item_value * i.item_count)?` |
+| `query` / `sum` | Filter joined bindings or compute a checked total across matches. Await the sum on SQLite, PostgreSQL, and async MongoDB. | `joined.query(\|_, i\| i.item_count > 0).sum(\|_, i\| i.item_value * i.item_count)?` |
 
 ## Inside a row expression
 
@@ -133,7 +136,7 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `<` / `<=` / `>` / `>=` | Compare ordered values, including compatible fields on the same row. | `t.points >= t.budget` |
 | `&&` / `\|\|` / `!` | Combine or negate predicates. | `t.open && (t.points >= 5 \|\| !t.flagged)` |
 | `is_true` / `is_false` | Read a symbolic Boolean field marked `#[linqr(val)]` in an ordinary closure. | `t.reviewed.is_true()` |
-| `+` / `-` / `*` / `/` | Compute checked `i64` or `Decimal` expressions. Use `q!` for a field divisor. | `q!(\|t\| (t.points + t.budget) * 2 / t.budget - 1)` |
+| `+` / `-` / `*` / `/` | Compute checked `i64` or `Decimal` expressions. Decimal division must be exact. Both frontends accept field divisors. | `lines.select(\|l\| l.total / l.quantity).to_vec()?` |
 | `is_in` | Match any member of a supplied slice or array on a direct column. An empty list matches nothing. | `tickets.query(\|t\| t.id.is_in(&ids))` |
 | `between` | Test an inclusive range. | `tickets.query(\|t\| t.points.between(2, 8))` |
 | `starts_with` / `contains` | Test a text prefix or exact UTF-8 substring. | `t.title.starts_with("fix") && t.title.contains("auth")` |
@@ -160,5 +163,5 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `explain` / `explain_with` | Describe failed rules and evaluated clauses, optionally veiling values through a `ScalarPresenter`. | `policy.explain_with(&ticket, &guard.presenter(&context))` |
 | `merge` | Combine rules from another `Policy<T>` into one shared arena, rejecting duplicates. | `policy.merge(&compliance)?` |
 | `audit_slice` / `audit_async` | Audit in-memory slices or push `violating_filter()` down to an async source and explain only returned rows. | `db.audit_async(&policy).await?` |
-| `compliant_filter` / `violating_filter` | Reuse the required rules or their complement as a typed `Filter<T>` (or `Plan<T>` via `*_plan()`). | `tickets.apply(&policy.violating_filter()).count()` |
+| `compliant_filter` / `violating_filter` | Reuse the required rules or their complement as a typed `Filter<T>` (or `Plan<T>` via `*_plan()`). | `tickets.apply(&policy.violating_filter()).count()?` |
 | `Guard::check` / `source.guarded(..)` | Enforce filter, sort and projection rules (including multi-relation `guard_a.join(&guard_b)` and in-flow `sum`/`summarize`) directly in the query flow. | `db.guarded(&guard, &context).query(\|t\| t.open).count().await?` |

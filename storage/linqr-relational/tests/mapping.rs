@@ -63,7 +63,7 @@ fn the_entity_itself_is_unchanged() {
         Person { id: 1, name: "Ada".into(), role: Role::Admin, contact: Contact { email: "a@x".into(), phone: None } },
         Person { id: 2, name: "Bo".into(), role: Role::Guest, contact: Contact { email: "b@x".into(), phone: None } },
     ];
-    let found: Vec<&Person> = people.query(q!(|p| p.role == Role::Guest && p.name == "Bo")).into();
+    let found: Vec<&Person> = people.query(q!(|p| p.role == Role::Guest && p.name == "Bo")).collect_into().unwrap();
     assert_eq!(found.len(), 1);
     let _ = (&found[0].contact.phone, Role::Admin, UserAccount { id: 1, active: true }.active, Box { id: 1 }.id, Category { id: 1, title: String::new() }.title.len());
 }

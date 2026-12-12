@@ -683,7 +683,7 @@ impl Cx {
 }
 
 
-/// Enables destination-directed materialization for explicitly vector-typed query bindings.
+/// Enables scoped capture and materialization for query bindings typed as `Result<Vec<T>, E>`.
 #[proc_macro_attribute]
 pub fn queries(args: TokenStream, item: TokenStream) -> TokenStream {
     use syn::visit_mut::VisitMut;
@@ -697,38 +697,32 @@ pub fn queries(args: TokenStream, item: TokenStream) -> TokenStream {
         fn visit_local_mut(&mut self, local: &mut syn::Local) {
             syn::visit_mut::visit_local_mut(self, local);
             let Some(init) = &mut local.init else { return };
-            let destination = match &local.pat {
-                Pat::Type(pat) => {
-                    let syn::Type::Path(ty) = &*pat.ty else { return };
-                    let Some(last) = ty.path.segments.last() else { return };
-                    if last.ident != "Vec" { return }
-                    let syn::PathArguments::AngleBracketed(args) = &last.arguments else { return };
-                    Some(matches!(args.args.first(), Some(syn::GenericArgument::Type(syn::Type::Infer(_)))))
-                }
-                Pat::Ident(_) => None,
-                _ => return,
-            };
-            let rhs = &*init.expr;
-            let (input, explicit_into) = match rhs {
-                Expr::MethodCall(call) if call.method == "into" && call.args.is_empty() => (&*call.receiver, true),
-                _ => (rhs, false),
-            };
-            let query_call = matches!(input, Expr::MethodCall(call) if matches!(call.method.to_string().as_str(),
+            let Pat::Type(pat) = &local.pat else { return };
+            let syn::Type::Path(result) = &*pat.ty else { return };
+            let Some(result) = result.path.segments.last() else { return };
+            if result.ident != "Result" { return }
+            let syn::PathArguments::AngleBracketed(result) = &result.arguments else { return };
+            let Some(syn::GenericArgument::Type(syn::Type::Path(vector))) = result.args.first() else { return };
+            let Some(vector) = vector.path.segments.last() else { return };
+            if vector.ident != "Vec" { return }
+            let syn::PathArguments::AngleBracketed(vector) = &vector.arguments else { return };
+            let input = &*init.expr;
+            if !matches!(input, Expr::MethodCall(call) if matches!(call.method.to_string().as_str(),
                 "query" | "order_by" | "select" | "group_by" | "take" | "skip" |
-                "when_some" | "when" | "unless" | "and" | "or" | "apply"));
-            // Leave unrelated conversions and inference-sensitive expressions such as collect() alone.
-            let saved = matches!(input, Expr::Path(path) if path.path.get_ident().is_some());
-            if !(query_call || saved && destination.is_some()) { return }
-            if destination.is_none() && !explicit_into { return }
-            init.expr = if destination == Some(false) {
-                syn::parse_quote_spanned!(input.span()=> ::core::convert::Into::into(#input))
+                "when_some" | "when" | "unless" | "and" | "or" | "apply"))
+            {
+                return;
+            }
+            let terminal: Ident = if matches!(vector.args.first(), Some(syn::GenericArgument::Type(syn::Type::Infer(_)))) {
+                Ident::new("to_vec", input.span())
             } else {
-                syn::parse_quote_spanned!(input.span()=> {
-                    #[allow(unused_imports)]
-                    use ::linqr::collections::ConvertBinding as _;
-                    ::linqr::collections::Binding(#input).resolve()
-                })
+                Ident::new("collect_into", input.span())
             };
+            init.expr = syn::parse_quote_spanned!(input.span()=> {
+                #[allow(unused_imports)]
+                use ::linqr::collections::CollectionResults as _;
+                (#input).#terminal()
+            });
         }
     }
     let mut scoped = ScopedCalls::default();

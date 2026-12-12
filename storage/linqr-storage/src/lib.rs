@@ -86,6 +86,16 @@ impl StorageError {
         None
     }
 }
+/// Decode a normalized row after the driver has converted native values to scalars.
+pub fn decode_row<Out: FromRow>(row: Vec<Scalar>) -> Result<Out, StorageError> {
+    Out::try_from_row(&mut row.into_iter()).map_err(StorageError::engine)
+}
+
+/// Decode a result set in order, stopping at the first malformed row.
+pub fn decode_rows<Out: FromRow>(rows: Vec<Vec<Scalar>>) -> Result<Vec<Out>, StorageError> {
+    rows.into_iter().map(decode_row).collect()
+}
+
 impl From<EvalError> for StorageError {
     fn from(e: EvalError) -> Self {
         StorageError::Eval(e)
@@ -772,7 +782,9 @@ pub fn lower_to_physical<T: Queryable>(
     (template, params)
 }
 
-fn bound_template_window(template: &mut PhysicalTemplate, bound: usize) {
+/// Caps the final physical window without widening an existing take or reviving an empty window.
+/// Apply to a lowered count when a bounded cardinality decision permits early termination.
+pub fn bound_template_window(template: &mut PhysicalTemplate, bound: usize) {
     let last = template
         .blocks
         .last_mut()
@@ -1063,19 +1075,22 @@ pub fn lower_relation_bounded_count<T: Queryable, Meta: Clone>(
     Ok((tpl, params, relations))
 }
 
-fn lower_join_tree<Meta: Clone>(
-    tree: &JoinTree<StorageRelation<Meta>>,
+fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
+    tree: &'a JoinTree<Leaf>,
+    relation: &impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
+    check: &impl Fn(&'a Leaf, &'a Leaf) -> Result<(), E>,
     root_arena: &mut PlanArena,
     shared_params: &mut Vec<Scalar>,
     relations: &mut Vec<Meta>,
-) -> Result<(PhysicalSubquery, Vec<PhysicalJoinStep>), EvalError> {
+) -> Result<(&'a Leaf, PhysicalSubquery, Vec<PhysicalJoinStep>), E> {
     match tree {
-        JoinTree::Invalid(err) => Err(err.clone()),
-        JoinTree::Source(base_rel) => {
+        JoinTree::Invalid(err) => Err(err.clone().into()),
+        JoinTree::Source(first) => {
+            let base_rel = relation(first);
             relations.push(base_rel.meta.clone());
             // Base order matters if the join preserves deterministic scan order or windows inside base.
             let base = lower_subquery_relation(base_rel, shared_params, relations, true)?;
-            Ok((base, Vec::new()))
+            Ok((first, base, Vec::new()))
         }
         JoinTree::Inner {
             left,
@@ -1083,7 +1098,10 @@ fn lower_join_tree<Meta: Clone>(
             on,
             left_width,
         } => {
-            let (base, mut steps) = lower_join_tree(left, root_arena, shared_params, relations)?;
+            let (first, base, mut steps) =
+                lower_join_tree(left, relation, check, root_arena, shared_params, relations)?;
+            check(first, right)?;
+            let right = relation(right);
             let (left_key, right_key) = on.equality_keys(*left_width)?;
             let slot = RelationSlot(relations.len() as u16);
             relations.push(right.meta.clone());
@@ -1096,16 +1114,17 @@ fn lower_join_tree<Meta: Clone>(
                 left_width: *left_width as u16,
                 filters: Vec::new(),
             });
-            Ok((base, steps))
+            Ok((first, base, steps))
         }
         JoinTree::Filter(inner, expr) => {
-            let (base, mut steps) = lower_join_tree(inner, root_arena, shared_params, relations)?;
+            let (first, base, mut steps) =
+                lower_join_tree(inner, relation, check, root_arena, shared_params, relations)?;
             let fid = root_arena.import_expr(&expr.arena, expr.root);
             let step = steps
                 .last_mut()
                 .ok_or(EvalError::UnsupportedJoin("filter without inner join step"))?;
             step.filters.push(fid);
-            Ok((base, steps))
+            Ok((first, base, steps))
         }
     }
 }
@@ -1118,16 +1137,55 @@ pub fn lower_join_to_physical<Shape: Queryable, Meta: Clone>(
     post_plan: &LogicalPlan<Shape>,
     demand: TerminalDemand,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
+    let (_, template, params, slots) = lower_join(
+        tree,
+        post_plan,
+        demand,
+        |relation| relation,
+        |_, _| Ok::<_, EvalError>(()),
+    )?;
+    Ok((template, params, slots))
+}
+
+/// Lower directly from adapter leaves, borrowing each relation in encounter order.
+/// The first leaf supplies the execution handle. The adapter defines binding identity
+/// and the error for mixing execution contexts. No mapped tree or cloned plans are needed.
+pub fn lower_bound_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a>(
+    tree: &'a JoinTree<Leaf>,
+    post_plan: &LogicalPlan<Shape>,
+    demand: TerminalDemand,
+    relation: impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
+    compatible: impl Fn(&'a Leaf, &'a Leaf) -> bool,
+    refusal: impl Fn() -> StorageError,
+) -> Result<(&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<Meta>), StorageError> {
+    lower_join(tree, post_plan, demand, relation, |first, next| {
+        compatible(first, next).then_some(()).ok_or_else(&refusal)
+    })
+}
+
+fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
+    tree: &'a JoinTree<Leaf>,
+    post_plan: &LogicalPlan<Shape>,
+    demand: TerminalDemand,
+    relation: impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
+    check: impl Fn(&'a Leaf, &'a Leaf) -> Result<(), E>,
+) -> Result<(&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<Meta>), E> {
     let mut shared_params: Vec<Scalar> = Vec::new();
     let mut relations: Vec<Meta> = Vec::new();
     let mut root_arena = PlanArena::for_schema(Shape::schema());
 
-    let (base, steps) =
-        lower_join_tree(tree, &mut root_arena, &mut shared_params, &mut relations)?;
+    let (first, base, steps) = lower_join_tree(
+        tree,
+        &relation,
+        &check,
+        &mut root_arena,
+        &mut shared_params,
+        &mut relations,
+    )?;
     if steps.is_empty() {
         return Err(EvalError::UnsupportedJoin(
             "expected at least one inner join step",
-        ));
+        ).into());
     }
 
     let mut ordered_stages: Vec<LoweredStage> = Vec::new();
@@ -1154,6 +1212,7 @@ pub fn lower_join_to_physical<Shape: Queryable, Meta: Clone>(
     let param_kinds = shared_params.iter().map(Scalar::kind).collect();
 
     Ok((
+        first,
         PhysicalTemplate {
             schema: Shape::schema(),
             nodes: root_arena.nodes,
@@ -1178,52 +1237,6 @@ pub fn lower_join_bounded_count<Shape: Queryable, Meta: Clone>(
         lower_join_to_physical(tree, post_plan, TerminalDemand::Count)?;
     bound_template_window(&mut tpl, bound);
     Ok((tpl, params, relations))
-}
-
-/// Lowers `Joined::sum` (`JoinBackend::sum`) into a value-free [`PhysicalTemplate`] with
-/// `TerminalDemand::Aggregate([AggregateOp::Sum { expr, total }])`.
-pub fn lower_join_sum_to_physical<Meta: Clone>(
-    tree: &JoinTree<StorageRelation<Meta>>,
-    measure: &JoinExpression,
-    total: ValueKind,
-) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
-    let mut shared_params: Vec<Scalar> = Vec::new();
-    let mut relations: Vec<Meta> = Vec::new();
-    let mut root_arena = PlanArena::for_schema(measure.schema);
-
-    let (base, steps) =
-        lower_join_tree(tree, &mut root_arena, &mut shared_params, &mut relations)?;
-    if steps.is_empty() {
-        return Err(EvalError::UnsupportedJoin(
-            "expected at least one inner join step",
-        ));
-    }
-
-    let measure_expr = root_arena.import_expr(&measure.arena, measure.root);
-    let demand = TerminalDemand::Aggregate(vec![AggregateOp::Sum {
-        expr: measure_expr,
-        total,
-    }]);
-    let (groups, blocks) = partition_and_fuse_stages(&mut root_arena, Vec::new(), None, true);
-
-    let offset = shared_params.len() as u16;
-    shift_node_params(&mut root_arena.nodes, offset);
-    shared_params.extend(root_arena.params);
-    let param_kinds = shared_params.iter().map(Scalar::kind).collect();
-
-    Ok((
-        PhysicalTemplate {
-            schema: measure.schema,
-            nodes: root_arena.nodes,
-            param_kinds,
-            join: Some(PhysicalJoinSpec { base, steps }),
-            groups,
-            blocks,
-            demand,
-        },
-        shared_params,
-        relations,
-    ))
 }
 
 // ============================================================================
@@ -1812,15 +1825,15 @@ mod tests {
     struct TestJoinBackend(StorageRelation<&'static str>);
 
     impl JoinBackend for TestJoinBackend {
-        type Error = StorageError;
+        type Sum<V: linqr::group::SumTotal> = Result<V, StorageError>;
         type Source<Shape: Queryable> = JoinedSource<Self, Shape>;
         fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
             JoinedSource::new(tree)
         }
-        fn sum<V: linqr::group::SumTotal>(
+        fn sum<Shape: Queryable, V: linqr::group::SumTotal>(
             _tree: JoinTree<Self>,
-            _measure: JoinExpression,
-        ) -> Result<V, Self::Error> {
+            _measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
+        ) -> Self::Sum<V> {
             Err(StorageError::unsupported("test stub"))
         }
     }
@@ -2001,7 +2014,8 @@ mod tests {
             .group_by(|r| r.0.clone())
             .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
             .order_by(|r| r.0.clone())
-            .to_vec();
+            .to_vec()
+            .unwrap();
 
         let multi_rows = eval_fused_multi_projected(
             &tpl_a,
@@ -2011,7 +2025,7 @@ mod tests {
         .unwrap();
         let multi_decoded: Vec<(String, u64, Decimal)> = multi_rows
             .into_iter()
-            .map(|r| FromRow::from_row(&mut r.into_iter()))
+            .map(|r| FromRow::try_from_row(&mut r.into_iter()).expect("valid fixture row"))
             .collect();
         assert_eq!(multi_decoded, mem_expected);
         assert_eq!(

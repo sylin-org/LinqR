@@ -25,27 +25,30 @@ mod relationships;
 #[path = "live/interop.rs"]
 mod interop;
 
-/// The adapter the conformance kit drives: a fresh collection per case.
-#[derive(Clone)]
-struct MongoTarget(&'static mongodb::sync::Database);
+/// Certification runs cases sequentially. The entire run, including its mutants,
+/// shares one pair of collections. Separate tests have their own fixtures.
+struct MongoTarget {
+    left: live::Fixture,
+    right: live::Fixture,
+}
 
 impl ConformanceTarget for MongoTarget {
     const NAME: &'static str = "linqr-mongodb";
 
     fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
-        Scratch::seeded(self.0, seed)?.0.exec_rows(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+        self.left.load(seed)?.exec_rows(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
     fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
-        Scratch::seeded(self.0, seed)?.0.exec_aggregate(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+        self.left.load(seed)?.exec_aggregate(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
     fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        Scratch::seeded(self.0, seed)?.0.exec_projected(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+        self.left.load(seed)?.exec_projected(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
-        Scratch::seeded(self.0, seed)?.0.exec_count(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+        self.left.load(seed)?.exec_count(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
-        Scratch::seeded(self.0, seed)?.0.exec_exists(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
+        self.left.load(seed)?.exec_exists(&MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?, params)
     }
     fn execute_multi_projected<L: TckEntity, R: TckEntity>(
         &self,
@@ -55,15 +58,15 @@ impl ConformanceTarget for MongoTarget {
         params: &[Scalar],
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let art = MongoCompiler::compile(tpl).map_err(StorageError::unsupported)?;
-        let left = Scratch::seeded(self.0, left_seed)?;
-        let right = Scratch::seeded(self.0, right_seed)?;
+        let left = self.left.load(left_seed)?;
+        let right = self.right.load(right_seed)?;
         let slots = relation_slot_count(tpl);
         let mut relations = Vec::with_capacity(slots);
-        relations.push(left.0.collection().name().to_owned());
+        relations.push(left.collection().name().to_owned());
         for _ in 1..slots {
-            relations.push(right.0.collection().name().to_owned());
+            relations.push(right.collection().name().to_owned());
         }
-        left.0.exec_multi_projected(&art, params, &relations)
+        left.exec_multi_projected(&art, params, &relations)
     }
 }
 
@@ -78,10 +81,16 @@ fn a_mongodb_server_is_reachable() {
 #[test]
 fn mongodb_is_certified_and_every_mutant_wrapped_around_it_is_caught() {
     let Some(db) = database() else { return };
-    let report = certify(&MongoTarget(db)).unwrap_or_else(|why| panic!("{why}"));
+    let db = MongoDatabase::new(db.clone());
+    let target = MongoTarget { left: live::Fixture::new(&db), right: live::Fixture::new(&db) };
+    let report = certify(&target).unwrap_or_else(|why| panic!("{why}"));
     // The server orders binary data by length before content, and its dates hold milliseconds;
     // the adapter refuses that sort and those instants.
-    let refused = [CapabilityTag::BytesOrder, CapabilityTag::SubMillisecondTimestamps];
+    let refused = [
+        CapabilityTag::BytesOrder,
+        CapabilityTag::SubMillisecondTimestamps,
+        CapabilityTag::ExactDecimalDivision,
+    ];
     let expected: Vec<CapabilityTag> = CapabilityTag::ALL.iter().copied().filter(|c| !refused.contains(c)).collect();
     assert_eq!(report.verified_capabilities.iter().copied().collect::<Vec<_>>(), expected, "{:#?}", report.outcomes);
 }
@@ -243,7 +252,7 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
     let spec = Product::plan().query(|p| p.discount.is_some()).order_by(|p| (p.price, SortDir::Desc)).take(2);
     let from_server: Vec<Product> = c.apply(&spec).to_vec().unwrap();
     let local = catalog();
-    let from_slice: Vec<&Product> = local.apply(&spec).into();
+    let from_slice: Vec<&Product> = local.apply(&spec).to_vec().unwrap();
     assert_eq!(ids(Ok(from_server)), from_slice.iter().map(|p| p.id).collect::<Vec<_>>());
 }
 
@@ -313,22 +322,24 @@ fn the_server_behaviours_the_lowering_is_built_around() {
 }
 
 #[test]
-fn arithmetic_at_the_limits_is_an_error_or_a_recorded_gap() {
+fn checked_integer_arithmetic_at_the_limits_reports_evaluation_errors() {
     let Some(db) = database() else { return };
     let c = Scratch::seeded(db, &catalog()).unwrap();
     let c = &c.0;
 
-    // Division by zero is an error here as in the reference evaluator (the server raises it).
     let by_zero: Result<Vec<Product>, StorageError> = c.query(|p| p.price / 0 > 0).to_vec();
-    assert!(matches!(by_zero, Err(StorageError::Engine(_))), "{by_zero:?}");
+    assert!(matches!(by_zero, Err(StorageError::Eval(EvalError::DivisionByZero))), "{by_zero:?}");
 
-    // Overflow is not: the server continues in floating point. A projected overflow is refused
-    // when the row is decoded, because a double is not an integer column value.
     let overflow: Result<Vec<i64>, StorageError> = c.select(|p| p.price + i64::MAX).to_vec();
-    assert!(matches!(overflow, Err(StorageError::Engine(_))), "{overflow:?}");
-    // Inside a predicate it is not detected. The reference evaluator reports an error here.
-    let undetected: Result<Vec<Product>, StorageError> = c.query(|p| p.price + i64::MAX > 0).to_vec();
-    assert_eq!(undetected.map(|rows| rows.len()).ok(), Some(6), "known gap: see docs/ROADMAP.md");
+    assert!(matches!(overflow, Err(StorageError::Eval(EvalError::ArithmeticOverflow))), "{overflow:?}");
+    let overflow: Result<Vec<Product>, StorageError> = c.query(|p| p.price + i64::MAX > 0).to_vec();
+    assert!(matches!(overflow, Err(StorageError::Eval(EvalError::ArithmeticOverflow))), "{overflow:?}");
+
+    let limits = Scratch::seeded(db, &[i64::MIN, i64::MAX]).unwrap();
+    let quotient: Vec<i64> = limits.0.order_by(|v| *v).select(|v| *v / 3).to_vec().unwrap();
+    assert_eq!(quotient, [i64::MIN / 3, i64::MAX / 3]);
+    let overflow: Result<Vec<i64>, StorageError> = limits.0.select(q!(|v| *v / -1)).to_vec();
+    assert!(matches!(overflow, Err(StorageError::Eval(EvalError::ArithmeticOverflow))), "{overflow:?}");
 }
 
 #[test]
@@ -556,7 +567,7 @@ fn out_of_range_bson_values_return_engine_error_instead_of_panicking() -> Result
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn async_mongo_database_supports_decimal128_joins_semi_joins_grouping_watch_and_paging(
 ) -> anyhow::Result<()> {
     let Some(uri) = live::discover_uri() else {
@@ -632,6 +643,21 @@ async fn async_mongo_database_supports_decimal128_joins_semi_joins_grouping_watc
     lines.insert_ordered(&lines_seed).await?;
 
     let t7_orders = orders.scoped(|o| o.tenant_id == 7);
+
+    let joined_total = (&t7_orders)
+        .join((&lines).on(|o, l| o.id == l.order_id))
+        .sum(|_, l| l.qty * l.unit_price)
+        .await?;
+    assert_eq!(joined_total, linqr::Decimal::new(300, 0));
+
+    let invalid = (&t7_orders)
+        .join((&lines).on(|o, l| o.id < l.order_id))
+        .sum(|_, l| l.qty * l.unit_price)
+        .await;
+    assert!(matches!(
+        invalid,
+        Err(StorageError::Eval(EvalError::UnsupportedJoin(_)))
+    ));
 
     // Async semi-joins `.with` / `.without`:
     let with_ids: Vec<u64> = (&t7_orders)

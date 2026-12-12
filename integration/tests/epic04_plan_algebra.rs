@@ -157,7 +157,7 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
         );
         let (sql, _) = compile_cached_sqlite(&tpl).unwrap();
         let (doc, _) = compile_cached_jsondoc(&tpl).unwrap();
-        let vec_rows: Vec<Entry> = rows.apply(&plan).into();
+        let vec_rows: Vec<Entry> = rows.apply(&plan).collect_into().unwrap();
         for (engine, actual) in [
             ("Vec", vec_rows),
             ("unfused", eval_unfused_rows(None, &plan, &rows).unwrap()),

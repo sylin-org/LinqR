@@ -326,10 +326,6 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             ) -> ::core::result::Result<Self, #root::entity::DecodeError> {
                 ::core::result::Result::Ok(Self { #(#from_row)* })
             }
-            fn from_row(__it: &mut dyn ::core::iter::Iterator<Item = #root::ir::Scalar>) -> Self {
-                <Self as #root::entity::FromRow>::try_from_row(__it)
-                    .unwrap_or_else(|e| panic!("{e}"))
-            }
             fn from_entity(row: &dyn ::core::any::Any) -> ::core::option::Option<Self> {
                 row.downcast_ref::<Self>().map(#q::duplicate)
             }

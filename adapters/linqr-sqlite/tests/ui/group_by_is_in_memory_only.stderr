@@ -1,18 +1,8 @@
-error[E0277]: the trait bound `&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>: MemSource` is not satisfied
- --> tests/ui/group_by_is_in_memory_only.rs:7:87
+error[E0599]: the method `to_vec` exists for struct `Grouped<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>, u64, &linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>>`, but its trait bounds were not satisfied
+ --> tests/ui/group_by_is_in_memory_only.rs:5:57
   |
-7 |     let _: Groups<u64, Product> = db.query(|p| p.available).group_by(|p| p.tenant_id).into();
-  |                                                                                       ^^^^ the trait `MemSource` is not implemented for `&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>`
+5 |     db.query(|p| p.available).group_by(|p| p.tenant_id).to_vec().unwrap();
+  |                                                         ^^^^^^ method cannot be called due to unsatisfied trait bounds
   |
-  = help: the following other types implement trait `MemSource`:
-            &'a BTreeMap<K, T>
-            &'a BTreeSet<T>
-            &'a HashMap<K, T, H>
-            &'a HashSet<T, H>
-            &'a Vec<E>
-            &'a VecDeque<T>
-            &'a [T; N]
-            &'a [T]
-          and $N others
-  = note: required for `linqr::group::Groups<u64, linqr_conformance::linqr_fixture::Product>` to implement `From<Grouped<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>, u64>>`
-  = note: required for `Grouped<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>, u64>` to implement `Into<linqr::group::Groups<u64, linqr_conformance::linqr_fixture::Product>>`
+  = note: the following trait bounds were not satisfied:
+          `&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>: MemSource`

@@ -9,7 +9,7 @@
 //!   normalized so trailing fractional zeros and `-0` collapse to one value.
 //!
 //! All four have equality, `<` and a sort order in both frontends; [`Decimal`] also supports
-//! checked `+`, `-`, `*`, `sum`, `min`, `max`, and `avg`.
+//! checked `+`, `-`, `*`, `/`, `sum`, `min`, `max`, and `avg`.
 
 use crate::capture::{driver_bind_param, driver_decide, driver_intern, IntoScalar, LinqField, Val};
 use crate::entity::{
@@ -18,10 +18,10 @@ use crate::entity::{
 };
 use crate::explicit::{Cap, EqSem, Ex, NumSem, Operand, OrdSem};
 use crate::group::Measure;
-use crate::ir::{ArithOp, CmpOp, ExprId, ExprNode, FieldId, PlanArena, Scalar};
+use crate::ir::{ArithOp, CmpOp, EvalError, ExprId, ExprNode, FieldId, PlanArena, Scalar};
 use std::cmp::Ordering;
 use std::fmt;
-use std::ops::{Add, Mul, Neg, Sub};
+use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -468,6 +468,51 @@ impl Decimal {
         let mag = U192::mul_u128(self.mantissa.unsigned_abs(), rhs.mantissa.unsigned_abs())?;
         Self::from_u192_scaled(neg, mag, self.scale + rhs.scale)
     }
+
+    /// Divides exactly, returning `None` for a zero divisor or a quotient outside the
+    /// representable range or precision. The quotient is never rounded.
+    pub fn checked_div(self, rhs: Self) -> Option<Self> {
+        self.div_exact(rhs).ok()
+    }
+
+    pub(crate) fn div_exact(self, rhs: Self) -> Result<Self, EvalError> {
+        if rhs.is_zero() {
+            return Err(EvalError::DivisionByZero);
+        }
+        if self.is_zero() {
+            return Ok(Self::ZERO);
+        }
+        let dividend = self.mantissa.unsigned_abs();
+        let divisor = rhs.mantissa.unsigned_abs();
+        let mut quotient = Some(dividend / divisor);
+        let mut remainder = dividend % divisor;
+        let mut scale = i16::from(self.scale) - i16::from(rhs.scale);
+
+        // Generate digits both to absorb a negative scale and to finish the exact quotient.
+        // Each step multiplies at most a 96-bit value by ten.
+        // A terminating fractional expansion ends with a nonzero digit, so an oversized
+        // coefficient cannot be recovered by removing trailing fractional zeros.
+        while scale < 0 || remainder != 0 {
+            if scale == i16::from(Self::MAX_SCALE) {
+                return Err(EvalError::InexactDivision);
+            }
+            remainder *= 10;
+            quotient = quotient.and_then(|m| {
+                let next = m * 10 + remainder / divisor;
+                (next <= Self::MAX_MANTISSA as u128).then_some(next)
+            });
+            remainder %= divisor;
+            scale += 1;
+        }
+
+        let quotient = quotient.ok_or(EvalError::ArithmeticOverflow)?;
+        let mantissa = if self.is_negative() ^ rhs.is_negative() {
+            -(quotient as i128)
+        } else {
+            quotient as i128
+        };
+        Self::try_new(mantissa, scale as u8).ok_or(EvalError::ArithmeticOverflow)
+    }
 }
 
 impl Default for Decimal {
@@ -505,6 +550,13 @@ impl Mul<Decimal> for Decimal {
     fn mul(self, rhs: Decimal) -> Self {
         self.checked_mul(rhs)
             .expect("Decimal multiplication overflow")
+    }
+}
+
+impl Div<Decimal> for Decimal {
+    type Output = Self;
+    fn div(self, rhs: Decimal) -> Self {
+        self.div_exact(rhs).expect("Decimal division failed")
     }
 }
 
@@ -863,6 +915,27 @@ impl Mul<Val<Decimal>> for Decimal {
     type Output = Val<Decimal>;
     fn mul(self, rhs: Val<Decimal>) -> Val<Decimal> {
         rhs * self
+    }
+}
+
+impl Div<Val<Decimal>> for Val<Decimal> {
+    type Output = Val<Decimal>;
+    fn div(self, rhs: Val<Decimal>) -> Val<Decimal> {
+        Val::new(driver_intern(ExprNode::Arith(ArithOp::Div, self.id, rhs.id)))
+    }
+}
+impl Div<Decimal> for Val<Decimal> {
+    type Output = Val<Decimal>;
+    fn div(self, rhs: Decimal) -> Val<Decimal> {
+        let r = driver_bind_param(Scalar::Decimal(rhs));
+        Val::new(driver_intern(ExprNode::Arith(ArithOp::Div, self.id, r)))
+    }
+}
+impl Div<Val<Decimal>> for Decimal {
+    type Output = Val<Decimal>;
+    fn div(self, rhs: Val<Decimal>) -> Val<Decimal> {
+        let l = driver_bind_param(Scalar::Decimal(self));
+        Val::new(driver_intern(ExprNode::Arith(ArithOp::Div, l, rhs.id)))
     }
 }
 

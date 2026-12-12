@@ -5,5 +5,5 @@ fn main() {
     let _: Vec<(u64, i64)> = rows
         .query(|p| p.available)
         .select(q!(|p| (p.id, match p.tier { Tier::Vip => p.price, Tier::Clearance => 0 })))
-        .into();
+        .collect_into().unwrap();
 }

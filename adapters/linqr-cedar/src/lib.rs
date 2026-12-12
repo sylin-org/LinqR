@@ -135,7 +135,7 @@ mod tests {
         ];
 
         for filter in &filters {
-            let expected: Vec<i64> = (&rows).apply(filter).select(|p| p.id).into();
+            let expected: Vec<i64> = (&rows).apply(filter).select(|p| p.id).to_vec().unwrap();
             let clause = emit_when(filter).unwrap();
             let cedar: PolicySet =
                 format!("permit (principal, action, resource) {clause};")
@@ -150,7 +150,7 @@ mod tests {
                 &Entities::empty(),
             );
             let lifted = lift_authorization::<Item>(&partial).unwrap();
-            let actual: Vec<i64> = (&rows).apply(&lifted).select(|p| p.id).into();
+            let actual: Vec<i64> = (&rows).apply(&lifted).select(|p| p.id).to_vec().unwrap();
             assert_eq!(actual, expected);
         }
 
@@ -166,7 +166,7 @@ mod tests {
             &Entities::empty(),
         );
         let lifted = lift_authorization::<Item>(&partial).unwrap();
-        let actual: Vec<i64> = (&rows).apply(&lifted).select(|p| p.id).into();
+        let actual: Vec<i64> = (&rows).apply(&lifted).select(|p| p.id).to_vec().unwrap();
         assert_eq!(actual, vec![1]);
 
         // Unsupported `like` patterns (suffix, prefix, multi-wildcard, exact) cleanly refuse to lift:

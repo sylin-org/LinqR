@@ -2,14 +2,14 @@
 //! multi-relation guard composition, and veiled presentation for LinqR plans.
 
 use linqr::cardinality::{Cardinality, CardinalitySource};
-use linqr::collections::MemSource;
+use linqr::collections::{CollectionResults, MemSource};
 use linqr::entity::{ColumnDef, FromRow, Schema};
 use linqr::group::AggregateSource;
 use linqr::ir::{
     AggregateOp, EvalError, ExprId, ExprNode, FieldId, Filter, GroupSlot, GroupSpec, LogicalPlan,
-    LogicalStage, PlanArena, Projected, Scalar,
+    LogicalStage, PlanArena, Scalar,
 };
-use linqr::join::{JoinExpression, JoinTree, JoinedTreeSource, Pair};
+use linqr::join::{JoinExpression, JoinTree, JoinedTreeSource, Pair, QueryInput};
 use linqr::query::{AsyncExecutor, Executor, Fetch, LinqSource, Query, Terminals};
 use linqr::scoped::{prepend_scope_logical, prepend_scope_logical_ops, prepend_scope_plan};
 use linqr::Queryable;
@@ -730,6 +730,24 @@ impl<'g, S: LinqSource + Clone, Ctx, T> Clone for Guarded<'g, S, Ctx, T> {
 }
 
 impl<'g, S: LinqSource, Ctx, T> Guarded<'g, S, Ctx, T> {
+    fn authorize(
+        &self,
+        plan: &LogicalPlan<S::Entity>,
+        demand: GuardDemand,
+        ops: &[AggregateOp],
+    ) -> Result<(), Denied>
+    where
+        T: GuardScope<S::Entity>,
+    {
+        self.guard.check_demand_with_ops_and_extra(
+            plan,
+            demand,
+            ops,
+            &self.extra_touches,
+            self.context,
+        )
+    }
+
     /// Attaches a sealed mandatory row scope ahead of stage 0 without charging caller column checks
     /// against the security scope itself.
     pub fn with_row_scope(mut self, scope: Filter<S::Entity>) -> Self {
@@ -851,11 +869,34 @@ impl<B, L: Queryable, R: Queryable, Ctx> GuardSourceExt<Guard<Ctx, Pair<L, R>>, 
     }
 }
 
-impl<S: JoinedTreeSource<Entity = Pair<L, R>>, L: Queryable, R: Queryable, Out, M, Ctx>
-    GuardSourceExt<Guard<Ctx, Pair<L, R>>, Ctx> for Query<S, Out, (), M>
+#[doc(hidden)]
+pub struct GuardedJoinedInput<S>(S);
+
+impl<S: LinqSource> QueryInput<S> for GuardedJoinedInput<S> {
+    type Spec = ();
+    type Handles = S;
+
+    fn split(self) -> (Self::Spec, Self::Handles) {
+        ((), self.0)
+    }
+}
+
+impl<S, L, R, Out, M, Ctx, I> GuardSourceExt<Guard<Ctx, Pair<L, R>>, Ctx>
+    for Query<S, Out, (), M, I>
+where
+    S: JoinedTreeSource<Entity = Pair<L, R>>,
+    L: Queryable,
+    R: Queryable,
+    I: QueryInput<S>,
 {
     type Output<'g>
-        = Query<Guarded<'g, S, Ctx, Pair<L, R>>, Out, (), M>
+        = Query<
+        Guarded<'g, S, Ctx, Pair<L, R>>,
+        Out,
+        (),
+        M,
+        GuardedJoinedInput<Guarded<'g, S, Ctx, Pair<L, R>>>,
+    >
     where
         Self: 'g,
         Ctx: 'g;
@@ -880,7 +921,7 @@ impl<S: JoinedTreeSource<Entity = Pair<L, R>>, L: Queryable, R: Queryable, Out, 
             mandatory_scope: None,
             extra_touches: touches.into_iter().collect(),
         };
-        guarded.apply(&plan)
+        Query::from_input(GuardedJoinedInput(guarded), plan)
     }
 }
 
@@ -896,13 +937,7 @@ impl<S: Executor, Ctx, T: GuardScope<S::Entity>> Executor for Guarded<'_, S, Ctx
         plan: &LogicalPlan<S::Entity>,
         fetch: Fetch,
     ) -> Result<Vec<Out>, Self::Error> {
-        self.guard.check_demand_with_ops_and_extra(
-            plan,
-            GuardDemand::Rows,
-            &[],
-            &self.extra_touches,
-            self.context,
-        )?;
+        self.authorize(plan, GuardDemand::Rows, &[])?;
         let effective = self.effective_plan(plan);
         self.source
             .fetch(&effective, fetch)
@@ -910,31 +945,22 @@ impl<S: Executor, Ctx, T: GuardScope<S::Entity>> Executor for Guarded<'_, S, Ctx
     }
 
     fn count(&self, plan: &LogicalPlan<S::Entity>) -> Result<usize, Self::Error> {
-        self.guard.check_demand_with_ops_and_extra(
-            plan,
-            GuardDemand::ScalarAggregate,
-            &[],
-            &self.extra_touches,
-            self.context,
-        )?;
+        self.authorize(plan, GuardDemand::ScalarAggregate, &[])?;
         let effective = self.effective_plan(plan);
         self.source.count(&effective).map_err(GuardedError::Source)
     }
 
     fn exists(&self, plan: &LogicalPlan<S::Entity>) -> Result<bool, Self::Error> {
-        self.guard.check_demand_with_ops_and_extra(
-            plan,
-            GuardDemand::ScalarAggregate,
-            &[],
-            &self.extra_touches,
-            self.context,
-        )?;
+        self.authorize(plan, GuardDemand::ScalarAggregate, &[])?;
         let effective = self.effective_plan(plan);
         self.source.exists(&effective).map_err(GuardedError::Source)
     }
 }
 
-/// Polls an inner source future or immediately resolves an upfront [`Denied`] guard check.
+/// Holds the outcome of an upfront guard check and the permitted source's result or future.
+///
+/// Await this value for an asynchronous source. Call [`GuardedFuture::into_result`]
+/// for a synchronous aggregate source.
 pub enum GuardedFuture<F, T> {
     Denied(Option<Denied>),
     Running(F, PhantomData<fn() -> T>),
@@ -962,31 +988,19 @@ where
     }
 }
 
-/// Result returned by [`AggregateSource`] on [`Guarded`].
-///
-/// For asynchronous sources (`R: Future<Output = Result<Out, E>>`), this implements
-/// [`Future<Output = Result<Out, GuardedError<E>>>`] directly so `.sum(..).await?` /
-/// `.summarize(..).await?` works in-flow. For synchronous sources (`R = Result<Out, E>`), call
-/// [`GuardedAggregate::into_result`] (or `Result::from(..)`) to obtain
-/// `Result<Out, GuardedError<E>>`.
-pub enum GuardedAggregate<R, Out> {
-    Denied(Option<Denied>),
-    Inner(R, PhantomData<fn() -> Out>),
-}
-
-impl<Out, E> GuardedAggregate<Result<Out, E>, Out> {
+impl<Out, E> GuardedFuture<Result<Out, E>, Out> {
     /// Extracts the synchronous `Result<Out, GuardedError<E>>`.
     pub fn into_result(self) -> Result<Out, GuardedError<E>> {
         match self {
             Self::Denied(slot) => Err(GuardedError::Denied(
-                slot.expect("GuardedAggregate already consumed"),
+                slot.expect("guard outcome already consumed"),
             )),
-            Self::Inner(res, _) => res.map_err(GuardedError::Source),
+            Self::Running(res, _) => res.map_err(GuardedError::Source),
         }
     }
 
     pub fn is_ok(&self) -> bool {
-        matches!(self, Self::Inner(Ok(_), _))
+        matches!(self, Self::Running(Ok(_), _))
     }
 
     pub fn is_err(&self) -> bool {
@@ -1008,59 +1022,30 @@ impl<Out, E> GuardedAggregate<Result<Out, E>, Out> {
     }
 }
 
-impl<Out, E> From<GuardedAggregate<Result<Out, E>, Out>> for Result<Out, GuardedError<E>> {
-    fn from(agg: GuardedAggregate<Result<Out, E>, Out>) -> Self {
+impl<Out, E> From<GuardedFuture<Result<Out, E>, Out>> for Result<Out, GuardedError<E>> {
+    fn from(agg: GuardedFuture<Result<Out, E>, Out>) -> Self {
         agg.into_result()
-    }
-}
-
-impl<F, Out, E> Future for GuardedAggregate<F, Out>
-where
-    F: Future<Output = Result<Out, E>>,
-{
-    type Output = Result<Out, GuardedError<E>>;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        match this {
-            GuardedAggregate::Denied(slot) => std::task::Poll::Ready(Err(GuardedError::Denied(
-                slot.take()
-                    .expect("GuardedAggregate polled after completion"),
-            ))),
-            GuardedAggregate::Inner(fut, _) => unsafe { std::pin::Pin::new_unchecked(fut) }
-                .poll(cx)
-                .map(|res| res.map_err(GuardedError::Source)),
-        }
     }
 }
 
 impl<'g, S: AggregateSource, Ctx, T: GuardScope<S::Entity>> AggregateSource
     for Guarded<'g, S, Ctx, T>
 {
-    type AggregateResult<Out: FromRow> = GuardedAggregate<S::AggregateResult<Out>, Out>;
+    type AggregateResult<Out: FromRow> = GuardedFuture<S::AggregateResult<Out>, Out>;
 
     fn run_aggregate<Out: FromRow>(
         self,
         plan: LogicalPlan<S::Entity>,
         ops: Vec<AggregateOp>,
     ) -> Self::AggregateResult<Out> {
-        if let Err(denied) = self.guard.check_demand_with_ops_and_extra(
-            &plan,
-            GuardDemand::ScalarAggregate,
-            &ops,
-            &self.extra_touches,
-            self.context,
-        ) {
-            return GuardedAggregate::Denied(Some(denied));
+        if let Err(denied) = self.authorize(&plan, GuardDemand::ScalarAggregate, &ops) {
+            return GuardedFuture::Denied(Some(denied));
         }
         let (effective, effective_ops) = match &self.mandatory_scope {
             Some(scope) => prepend_scope_logical_ops(scope, &plan, &ops),
             None => (plan, ops),
         };
-        GuardedAggregate::Inner(
+        GuardedFuture::Running(
             self.source.run_aggregate(effective, effective_ops),
             PhantomData,
         )
@@ -1078,13 +1063,7 @@ impl<'g, S: AsyncExecutor, Ctx: Sync, T: GuardScope<S::Entity>> AsyncExecutor
         plan: LogicalPlan<S::Entity>,
         fetch: Fetch,
     ) -> Self::FetchFuture<Out> {
-        if let Err(denied) = self.guard.check_demand_with_ops_and_extra(
-            &plan,
-            GuardDemand::Rows,
-            &[],
-            &self.extra_touches,
-            self.context,
-        ) {
+        if let Err(denied) = self.authorize(&plan, GuardDemand::Rows, &[]) {
             return GuardedFuture::Denied(Some(denied));
         }
         let effective = self.effective_plan(&plan);
@@ -1105,13 +1084,7 @@ where
     type Exists = GuardedFuture<S::Exists, bool>;
 
     fn run_count(self, plan: LogicalPlan<S::Entity>) -> Self::Count {
-        if let Err(denied) = self.guard.check_demand_with_ops_and_extra(
-            &plan,
-            GuardDemand::ScalarAggregate,
-            &[],
-            &self.extra_touches,
-            self.context,
-        ) {
+        if let Err(denied) = self.authorize(&plan, GuardDemand::ScalarAggregate, &[]) {
             return GuardedFuture::Denied(Some(denied));
         }
         let effective = self.effective_plan(&plan);
@@ -1119,13 +1092,7 @@ where
     }
 
     fn run_exists(self, plan: LogicalPlan<S::Entity>) -> Self::Exists {
-        if let Err(denied) = self.guard.check_demand_with_ops_and_extra(
-            &plan,
-            GuardDemand::ScalarAggregate,
-            &[],
-            &self.extra_touches,
-            self.context,
-        ) {
+        if let Err(denied) = self.authorize(&plan, GuardDemand::ScalarAggregate, &[]) {
             return GuardedFuture::Denied(Some(denied));
         }
         let effective = self.effective_plan(&plan);
@@ -1145,13 +1112,7 @@ where
         plan: LogicalPlan<S::Entity>,
         question: Cardinality,
     ) -> Self::Decision {
-        if let Err(denied) = self.guard.check_demand_with_ops_and_extra(
-            &plan,
-            GuardDemand::ScalarAggregate,
-            &[],
-            &self.extra_touches,
-            self.context,
-        ) {
+        if let Err(denied) = self.authorize(&plan, GuardDemand::ScalarAggregate, &[]) {
             return GuardedFuture::Denied(Some(denied));
         }
         let effective = self.effective_plan(&plan);
@@ -1162,138 +1123,54 @@ where
     }
 }
 
-/// Fallible synchronous execution methods for in-memory [`MemSource`] collections wrapped in [`Guarded`].
-pub trait GuardedCollectionQuery<Out, E> {
-    fn try_collect_vec(self) -> Result<Vec<Out>, GuardedError<E>>;
-    fn try_count(self) -> Result<usize, GuardedError<E>>;
-    fn try_exists(self) -> Result<bool, GuardedError<E>>;
+/// Fallible synchronous execution for guarded collection queries.
+pub trait GuardedCollectionQuery {
+    type Item;
+
+    fn to_vec(self) -> Result<Vec<Self::Item>, GuardedError<EvalError>>;
+    fn count(self) -> Result<usize, GuardedError<EvalError>>;
+    fn exists(self) -> Result<bool, GuardedError<EvalError>>;
 }
 
-macro_rules! impl_guarded_whole_row {
-    ($($mode:ty),+) => {$(
-        impl<'g, S: MemSource, Ctx, T: GuardScope<S::Entity>> GuardedCollectionQuery<S::Item, EvalError>
-            for Query<Guarded<'g, S, Ctx, T>, S::Entity, (), $mode>
-        where
-            S::Item: Send,
-        {
-            fn try_collect_vec(self) -> Result<Vec<S::Item>, GuardedError<EvalError>> {
-                let (guarded, plan) = self.into_parts();
-                guarded.guard.check_demand_with_ops_and_extra(
-                    &plan,
-                    GuardDemand::Rows,
-                    &[],
-                    &guarded.extra_touches,
-                    guarded.context,
-                )?;
-                let effective = guarded.effective_typed_plan(&plan);
-                guarded
-                    .source
-                    .apply::<(), _, _>(&effective)
-                    .watch()
-                    .try_to_vec()
-                    .map_err(GuardedError::Source)
-            }
-
-            fn try_count(self) -> Result<usize, GuardedError<EvalError>> {
-                let (guarded, plan) = self.into_parts();
-                guarded.guard.check_demand_with_ops_and_extra(
-                    &plan,
-                    GuardDemand::ScalarAggregate,
-                    &[],
-                    &guarded.extra_touches,
-                    guarded.context,
-                )?;
-                let effective = guarded.effective_typed_plan(&plan);
-                let progress = guarded
-                    .source
-                    .apply::<(), _, _>(&effective)
-                    .watch()
-                    .run()
-                    .map_err(GuardedError::Source)?;
-                Ok(progress.yielded as usize)
-            }
-
-            fn try_exists(self) -> Result<bool, GuardedError<EvalError>> {
-                let (guarded, plan) = self.into_parts();
-                guarded.guard.check_demand_with_ops_and_extra(
-                    &plan,
-                    GuardDemand::ScalarAggregate,
-                    &[],
-                    &guarded.extra_touches,
-                    guarded.context,
-                )?;
-                let effective = guarded.effective_typed_plan(&plan).take(1);
-                let progress = guarded
-                    .source
-                    .apply::<(), _, _>(&effective)
-                    .watch()
-                    .run()
-                    .map_err(GuardedError::Source)?;
-                Ok(progress.yielded > 0)
-            }
-        }
-    )+};
-}
-
-impl_guarded_whole_row!(linqr::WholeRow, linqr::Predicate);
-
-impl<'g, S: MemSource, Out: FromRow + Send, Ctx, T: GuardScope<S::Entity>>
-    GuardedCollectionQuery<Out, EvalError> for Query<Guarded<'g, S, Ctx, T>, Out, (), Projected>
+impl<'g, S, Out, Ctx, T, M, I> GuardedCollectionQuery
+    for Query<Guarded<'g, S, Ctx, T>, Out, (), M, I>
+where
+    S: MemSource,
+    T: GuardScope<S::Entity>,
+    I: QueryInput<Guarded<'g, S, Ctx, T>>,
+    Query<S, Out, (), M>: CollectionResults,
 {
-    fn try_collect_vec(self) -> Result<Vec<Out>, GuardedError<EvalError>> {
+    type Item = <Query<S, Out, (), M> as CollectionResults>::Item;
+
+    fn to_vec(self) -> Result<Vec<Self::Item>, GuardedError<EvalError>> {
         let (guarded, plan) = self.into_parts();
-        guarded.guard.check_demand_with_ops_and_extra(
-            &plan,
-            GuardDemand::Rows,
-            &[],
-            &guarded.extra_touches,
-            guarded.context,
-        )?;
+        guarded.authorize(&plan, GuardDemand::Rows, &[])?;
         let effective = guarded.effective_typed_plan(&plan);
         guarded
             .source
             .apply::<(), _, _>(&effective)
-            .watch()
-            .try_to_vec()
+            .to_vec()
             .map_err(GuardedError::Source)
     }
 
-    fn try_count(self) -> Result<usize, GuardedError<EvalError>> {
+    fn count(self) -> Result<usize, GuardedError<EvalError>> {
         let (guarded, plan) = self.into_parts();
-        guarded.guard.check_demand_with_ops_and_extra(
-            &plan,
-            GuardDemand::ScalarAggregate,
-            &[],
-            &guarded.extra_touches,
-            guarded.context,
-        )?;
-        let effective = guarded.effective_typed_plan(&plan);
-        let progress = guarded
+        guarded.authorize(&plan, GuardDemand::ScalarAggregate, &[])?;
+        let effective = guarded.effective_plan(&plan);
+        guarded
             .source
-            .apply::<(), _, _>(&effective)
-            .watch()
-            .run()
-            .map_err(GuardedError::Source)?;
-        Ok(progress.yielded as usize)
+            .run_count(effective)
+            .map_err(GuardedError::Source)
     }
 
-    fn try_exists(self) -> Result<bool, GuardedError<EvalError>> {
+    fn exists(self) -> Result<bool, GuardedError<EvalError>> {
         let (guarded, plan) = self.into_parts();
-        guarded.guard.check_demand_with_ops_and_extra(
-            &plan,
-            GuardDemand::ScalarAggregate,
-            &[],
-            &guarded.extra_touches,
-            guarded.context,
-        )?;
-        let effective = guarded.effective_typed_plan(&plan).take(1);
-        let progress = guarded
+        guarded.authorize(&plan, GuardDemand::ScalarAggregate, &[])?;
+        let effective = guarded.effective_plan(&plan);
+        guarded
             .source
-            .apply::<(), _, _>(&effective)
-            .watch()
-            .run()
-            .map_err(GuardedError::Source)?;
-        Ok(progress.yielded > 0)
+            .run_exists(effective)
+            .map_err(GuardedError::Source)
     }
 }
 
@@ -1620,6 +1497,30 @@ mod tests {
     }
 
     #[test]
+    fn guarded_collection_terminals_use_their_own_demand() {
+        let orders = sample_orders();
+        let guard = Guard::new().with(OrderPolicy);
+        let low = Ctx::default();
+
+        let classified = || (&orders).guarded(&guard, &low).select(|o| o.budget);
+        assert_eq!(classified().count().unwrap(), 2);
+        assert!(classified().exists().unwrap());
+        assert!(matches!(
+            classified().to_vec(),
+            Err(GuardedError::Denied(ref denial)) if denial.field == "budget"
+        ));
+
+        let signed = vec![1_i64];
+        assert!(matches!(
+            (&signed)
+                .guarded(&guard, &low)
+                .select(|value| *value / 0)
+                .to_vec(),
+            Err(GuardedError::Source(EvalError::DivisionByZero))
+        ));
+    }
+
+    #[test]
     fn multi_relation_guard_join_enforces_policies_across_both_relations() {
         let orders = sample_orders();
         let lines = sample_lines();
@@ -1634,7 +1535,7 @@ mod tests {
             .join((&lines).on(|o, l| o.id == l.order_id))
             .select(|o, l| (o.id, l.sku, l.price))
             .guarded(&joined_guard, &low)
-            .try_collect_vec()
+            .to_vec()
             .unwrap();
         assert_eq!(public_rows.len(), 3);
         assert_eq!(low.order_audits.load(Ordering::SeqCst), 0);
@@ -1645,7 +1546,7 @@ mod tests {
             .join((&lines).on(|o, l| o.id == l.order_id))
             .select(|o, l| (o.id, l.unit_cost))
             .guarded(&joined_guard, &low)
-            .try_collect_vec()
+            .to_vec()
             .unwrap_err();
         assert!(matches!(
             err_right,
@@ -1658,7 +1559,7 @@ mod tests {
             .query(|o, _| o.customer_note.contains("VIP"))
             .select(|o, l| (o.id, l.price))
             .guarded(&joined_guard, &low)
-            .try_collect_vec()
+            .to_vec()
             .unwrap_err();
         assert!(matches!(
             err_left_filter,
@@ -1704,7 +1605,7 @@ mod tests {
             .join((&lines).on(|o, l| o.id == l.order_id))
             .select(|o, l| (o.budget, l.unit_cost))
             .guarded(&joined_guard, &budget_only)
-            .try_collect_vec()
+            .to_vec()
             .unwrap_err();
         assert!(matches!(
             err_mixed,

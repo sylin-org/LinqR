@@ -121,6 +121,33 @@ fn checked_sum_follows_left_then_right_order() {
 }
 
 #[test]
+fn joined_sum_reads_only_the_selected_measure() -> Result<(), EvalError> {
+    #[derive(Queryable)]
+    struct Reading {
+        order_id: i64,
+        amount: i64,
+        reading: f64,
+    }
+
+    let orders = vec![Order {
+        id: 1,
+        status: Status::Paid,
+    }];
+    let readings = vec![Reading {
+        order_id: 1,
+        amount: 7,
+        reading: f64::NAN,
+    }];
+    let joined = || orders.join(readings.on(|order, reading| order.id == reading.order_id));
+    assert_eq!(joined().sum(|_, reading| reading.amount)?, 7);
+    assert_eq!(
+        joined().sum(|_, reading| reading.reading),
+        Err(EvalError::NonFiniteFloat)
+    );
+    Ok(())
+}
+
+#[test]
 fn native_vector_join_keeps_its_normal_spelling() {
     let words = vec![String::from("orders"), String::from("items")];
     assert_eq!(words.join("/"), "orders/items");

@@ -39,17 +39,17 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
             .await?;
     }
 
-    let projection_offset = 500_i64;
+    let projection_cutoff = 1_i64;
     let plan = Record::plan()
         .query(|row| row.tenant == 42)
         .order_by(|row| row.id)
         .take(2)
         .query(|row| row.name.starts_with(prefix))
-        .select(q!(|row| (row.id, row.id + projection_offset)));
+        .select(q!(|row| (row.id, if row.id > projection_cutoff { row.tenant } else { row.id })));
     let statement = compile_sqlite(&plan)?;
     assert_eq!(statement.binds().len(), 3);
     assert_eq!(statement.outputs().len(), 2);
-    assert!(statement.sql().starts_with("SELECT _q1.id, (_q1.id + ?2)"));
+    assert!(statement.sql().starts_with("SELECT _q1.id, CASE WHEN (_q1.id > ?2)"));
     let mut builder = QueryBuilder::new("");
     push_sqlite(&mut builder, &statement);
     assert!(!builder.sql().contains(prefix));
@@ -57,7 +57,7 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
         .build_query_as::<(i64, i64)>()
         .fetch_all(&mut *transaction)
         .await?;
-    assert_eq!(rows, [(2, 502)]);
+    assert_eq!(rows, [(2, 42)]);
 
     let exact = Record::plan()
         .query(|row| row.name == prefix)
@@ -119,6 +119,24 @@ fn headless_policy_predicates_refuse_unchecked_sqlite_arithmetic() {
             .unwrap_err()
             .reason::<SqlxRefusal>(),
         Some(SqlxRefusal::CheckedSqlitePredicate),
+    ));
+}
+
+#[test]
+fn headless_sql_refuses_arithmetic_it_cannot_evaluate_exactly() {
+    use linqr_conformance::fixture::LedgerLine;
+
+    let decimal = LedgerLine::plan().select(q!(|l| l.unit_price / l.qty));
+    for error in [compile_sqlite(&decimal).unwrap_err(), compile_postgres(&decimal).unwrap_err()] {
+        assert!(matches!(
+            error.reason::<SqlxRefusal>(),
+            Some(SqlxRefusal::UncheckedDecimalArithmetic),
+        ));
+    }
+    let integer = Record::plan().select(|r| r.id + 1);
+    assert!(matches!(
+        compile_sqlite(&integer).unwrap_err().reason::<SqlxRefusal>(),
+        Some(SqlxRefusal::UncheckedIntegerArithmetic),
     ));
 }
 

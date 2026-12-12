@@ -61,7 +61,7 @@ sources! {
     impl[K, T: Queryable] BTreeMap<K, T>;
     impl[K, T: Queryable] &BTreeMap<K, T>;
     impl[T: Queryable, O: Queryable, M] Plan<T, O, M>;
-    impl[S: LinqSource, O: Queryable, D, M] Query<S, O, D, M>;
+    impl[S: LinqSource, O: Queryable, D, M, I] Query<S, O, D, M, I>;
 }
 
 pub struct Operand<T>(pub T);

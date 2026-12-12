@@ -8,7 +8,7 @@
 
 mod eval;
 
-pub use linqr_document::{DocPipeline, DocShapeRefusal, DocVal, DocumentCompiler};
+pub use linqr_document::{DocPipeline, DocShapeRefusal, DocVal, DocumentCompiler, DocumentResult};
 
 use linqr::cardinality::{Cardinality, CardinalitySource};
 use linqr::group::SumTotal;
@@ -233,29 +233,6 @@ pub enum DocOutput {
     Exists(bool),
 }
 
-fn is_count_pipeline(art: &DocPipeline) -> bool {
-    matches!(
-        art.stages.last(),
-        Some(DocVal::Doc(pairs)) if pairs.len() == 1 && pairs[0].0 == "$count"
-    )
-}
-
-fn is_exists_pipeline(art: &DocPipeline) -> bool {
-    matches!(
-        art.stages.last(),
-        Some(DocVal::Doc(pairs))
-            if pairs.len() == 1
-                && pairs[0].0 == "$project"
-                && matches!(
-                    &pairs[0].1,
-                    DocVal::Doc(p)
-                        if p.len() == 1
-                            && p[0].0 == "_id"
-                            && matches!(p[0].1, DocVal::I32(1) | DocVal::I64(1))
-                )
-    )
-}
-
 pub fn run_pipeline(
     art: &DocPipeline,
     docs: &[Value],
@@ -270,43 +247,31 @@ pub fn run_pipeline_multi(
     params: &[Scalar],
 ) -> Result<DocOutput, StorageError> {
     let out_docs = eval::exec_pipeline_docs(art, relations, params)?;
-    if is_count_pipeline(art) {
-        let n = match out_docs.first().and_then(|d| d.get("n")) {
-            None => 0,
-            Some(v) => v
-                .as_u64()
-                .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
-                .ok_or_else(|| StorageError::engine(format!("unexpected count result {v}")))?
-                as usize,
-        };
-        return Ok(DocOutput::Count(n));
-    }
-    if is_exists_pipeline(art) {
-        return Ok(DocOutput::Exists(!out_docs.is_empty()));
-    }
-    if let Some(defaults) = &art.empty_defaults {
-        return match out_docs.first() {
-            Some(doc) => {
-                let vals = (0..art.outputs.len())
-                    .map(|i| doc.get(format!("c{i}")).cloned().unwrap_or(Value::Null))
-                    .collect();
-                Ok(DocOutput::Aggregate(vals))
-            }
-            None => Ok(DocOutput::Aggregate(defaults.iter().map(bind).collect())),
-        };
-    }
-    if let Some(width) = art.projected {
-        let rows = out_docs
-            .into_iter()
-            .map(|doc| {
-                (0..width)
-                    .map(|i| doc.get(format!("c{i}")).cloned().unwrap_or(Value::Null))
-                    .collect()
-            })
-            .collect();
-        return Ok(DocOutput::Rows(rows));
-    }
-    Ok(DocOutput::Docs(out_docs))
+    let values = |doc: &Value| {
+        art.columns()
+            .map(|(key, _)| doc.get(key).cloned().unwrap_or(Value::Null))
+            .collect()
+    };
+    Ok(match &art.result {
+        DocumentResult::Count => {
+            let count = match out_docs.first() {
+                None => 0,
+                Some(doc) => doc
+                    .get("n")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| StorageError::engine("expected a nonnegative document count"))?,
+            };
+            DocOutput::Count(count)
+        }
+        DocumentResult::Exists => DocOutput::Exists(!out_docs.is_empty()),
+        DocumentResult::Aggregate(defaults) => DocOutput::Aggregate(match out_docs.first() {
+            Some(doc) => values(doc),
+            None => defaults.iter().map(bind).collect(),
+        }),
+        DocumentResult::Projected => DocOutput::Rows(out_docs.iter().map(values).collect()),
+        DocumentResult::Documents => DocOutput::Docs(out_docs),
+    })
 }
 
 // ============================================================================
@@ -593,7 +558,14 @@ fn exec_multi_aggregate(
     relations: &[&[Value]],
     params: &[Scalar],
 ) -> Result<Vec<Scalar>, StorageError> {
-    match run_pipeline_multi(art, relations, params)? {
+    decode_aggregate_output(art, run_pipeline_multi(art, relations, params)?)
+}
+
+fn decode_aggregate_output(
+    art: &DocPipeline,
+    output: DocOutput,
+) -> Result<Vec<Scalar>, StorageError> {
+    match output {
         DocOutput::Aggregate(vals) => vals
             .into_iter()
             .zip(&art.outputs)
@@ -665,37 +637,16 @@ struct JsonDocRelMeta {
 #[derive(Clone)]
 pub struct JsonDocJoin(StorageRelation<JsonDocRelMeta>);
 
-fn check_join_groups(rels: &[JsonDocRelMeta]) -> Result<(), StorageError> {
-    let Some(first) = rels.first() else {
-        return Ok(());
-    };
-    for other in &rels[1..] {
-        match (&first.join_group, &other.join_group) {
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
-            (None, None) => {}
-            _ => return Err(StorageError::unsupported(JsonDocRefusal::DifferentDatabase)),
-        }
+fn same_group(first: &JsonDocRelMeta, other: &JsonDocRelMeta) -> bool {
+    match (&first.join_group, &other.join_group) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
     }
-    Ok(())
 }
 
-fn map_join_tree(tree: &JoinTree<JsonDocJoin>) -> JoinTree<StorageRelation<JsonDocRelMeta>> {
-    match tree {
-        JoinTree::Source(b) => JoinTree::Source(b.0.clone()),
-        JoinTree::Invalid(e) => JoinTree::Invalid(e.clone()),
-        JoinTree::Filter(inner, expr) => JoinTree::Filter(Box::new(map_join_tree(inner)), expr.clone()),
-        JoinTree::Inner {
-            left,
-            right,
-            on,
-            left_width,
-        } => JoinTree::Inner {
-            left: Box::new(map_join_tree(left)),
-            right: right.0.clone(),
-            on: on.clone(),
-            left_width: *left_width,
-        },
-    }
+fn different_database() -> StorageError {
+    StorageError::unsupported(JsonDocRefusal::DifferentDatabase)
 }
 
 impl<T: DocEntity> JoinSource for &JsonDocStore<T> {
@@ -725,12 +676,31 @@ impl<T: DocEntity> JoinSource for &ScopedJsonDocStore<T> {
 impl<T: DocEntity> JoinStart for &JsonDocStore<T> {}
 impl<T: DocEntity> JoinStart for &ScopedJsonDocStore<T> {}
 
+/// An executable input with a typed row shape.
 #[doc(hidden)]
-#[derive(Clone)]
-pub struct JsonDocRelated<T> {
-    relation: StorageRelation<JsonDocRelMeta>,
+pub struct JsonDocSource<T, I> {
+    input: I,
     entity: PhantomData<fn() -> T>,
 }
+
+impl<T, I: Clone> Clone for JsonDocSource<T, I> {
+    fn clone(&self) -> Self {
+        Self {
+            input: self.input.clone(),
+            entity: PhantomData,
+        }
+    }
+}
+
+impl<T: Queryable, I> LinqSource for JsonDocSource<T, I> {
+    type Entity = T;
+}
+
+#[doc(hidden)]
+pub type JsonDocRelated<T> = JsonDocSource<T, JsonDocJoin>;
+
+/// Joined multi-collection query source over a [`JsonDocDatabase`].
+pub type JsonDocJoined<T> = JsonDocSource<T, JoinTree<JsonDocJoin>>;
 
 impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for JsonDocJoin {
     type Filtered = JsonDocRelated<S::Entity>;
@@ -744,26 +714,116 @@ impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for JsonDocJoin {
     ) -> Self::Filtered {
         let left_rel = left.join_leaf(plan).0;
         JsonDocRelated {
-            relation: left_rel.with_semi_join(right.0, on, presence),
+            input: JsonDocJoin(left_rel.with_semi_join(right.0, on, presence)),
             entity: PhantomData,
         }
     }
 }
 
-impl<T: DocEntity> LinqSource for JsonDocRelated<T> {
-    type Entity = T;
-}
-
 impl<T: DocEntity> JoinSource for JsonDocRelated<T> {
     type Backend = JsonDocJoin;
     fn join_leaf(self, plan: LogicalPlan<T>) -> JsonDocJoin {
-        JsonDocJoin(self.relation.with_plan(&plan))
+        JsonDocJoin(self.input.0.with_plan(&plan))
     }
 }
 
 impl<T: DocEntity> JoinStart for JsonDocRelated<T> {}
 
-impl<T: DocEntity> Executor for JsonDocRelated<T> {
+impl<T: Queryable> JsonDocJoined<T> {
+    pub fn new(tree: JoinTree<JsonDocJoin>) -> Self {
+        Self {
+            input: tree,
+            entity: PhantomData,
+        }
+    }
+}
+
+impl<Shape: Queryable> linqr::join::JoinedTreeSource for JsonDocJoined<Shape> {
+    type Backend = JsonDocJoin;
+
+    fn join_tree(&self) -> Option<&JoinTree<Self::Backend>> {
+        Some(&self.input)
+    }
+}
+
+impl JoinBackend for JsonDocJoin {
+    type Sum<V: SumTotal> = Result<V, StorageError>;
+    type Source<Shape: Queryable> = JsonDocJoined<Shape>;
+
+    fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
+        JsonDocJoined::new(tree)
+    }
+
+    fn sum<Shape: Queryable, V: SumTotal>(
+        tree: JoinTree<Self>,
+        measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
+    ) -> Self::Sum<V> {
+        let (plan, expr) = measure?;
+        Self::into_source(tree).run_expr_sum(plan, expr)
+    }
+}
+
+type DocumentQuery = (PhysicalTemplate, Vec<Scalar>, Vec<JsonDocRelMeta>);
+
+trait DocumentInput {
+    fn lower<T: Queryable>(
+        &self,
+        plan: &LogicalPlan<T>,
+        demand: TerminalDemand,
+    ) -> Result<DocumentQuery, StorageError>;
+}
+
+impl DocumentInput for JsonDocJoin {
+    fn lower<T: Queryable>(
+        &self,
+        plan: &LogicalPlan<T>,
+        demand: TerminalDemand,
+    ) -> Result<DocumentQuery, StorageError> {
+        Ok(lower_relation_to_physical(&self.0, plan, demand)?)
+    }
+}
+
+impl DocumentInput for JoinTree<JsonDocJoin> {
+    fn lower<T: Queryable>(
+        &self,
+        plan: &LogicalPlan<T>,
+        demand: TerminalDemand,
+    ) -> Result<DocumentQuery, StorageError> {
+        let (_, template, params, relations) = lower_bound_join(
+            self,
+            plan,
+            demand,
+            |leaf| &leaf.0,
+            |a, b| same_group(a.0.meta(), b.0.meta()),
+            different_database,
+        )?;
+        Ok((template, params, relations))
+    }
+}
+
+// Every terminal observes the same relation order, including nested semi-joins.
+fn run_documents(
+    (template, params, rels): DocumentQuery,
+) -> Result<(Arc<DocPipeline>, DocOutput), StorageError> {
+    if let Some((first, rest)) = rels.split_first() {
+        if !rest.iter().all(|other| same_group(first, other)) {
+            return Err(different_database());
+        }
+    }
+    let (art, _) = compile_cached_jsondoc(&template).map_err(StorageError::unsupported)?;
+    let slices: Vec<_> = rels.iter().map(|r| r.docs.as_slice()).collect();
+    let output = run_pipeline_multi(&art, &slices, &params)?;
+    Ok((art, output))
+}
+
+fn count_documents(query: DocumentQuery) -> Result<usize, StorageError> {
+    match run_documents(query)?.1 {
+        DocOutput::Count(n) => Ok(n),
+        _ => Err(StorageError::engine("expected a count pipeline")),
+    }
+}
+
+impl<T: Queryable, I: DocumentInput> Executor for JsonDocSource<T, I> {
     type Error = StorageError;
 
     fn fetch<Out: FromRow>(
@@ -771,251 +831,56 @@ impl<T: DocEntity> Executor for JsonDocRelated<T> {
         plan: &LogicalPlan<T>,
         fetch: Fetch,
     ) -> Result<Vec<Out>, StorageError> {
-        let (tpl, params, rels) = lower_relation_to_physical(&self.relation, plan, fetch.into())?;
-        check_join_groups(&rels)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-        decode_output_rows::<T, Out>(&art, run_pipeline_multi(&art, &slices, &params)?)
+        let (art, output) = run_documents(self.input.lower(plan, fetch.into())?)?;
+        decode_output_rows::<T, Out>(&art, output)
     }
-
     fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
-        let (tpl, params, rels) =
-            lower_relation_to_physical(&self.relation, plan, TerminalDemand::Count)?;
-        check_join_groups(&rels)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-        match run_pipeline_multi(&art, &slices, &params)? {
-            DocOutput::Count(n) => Ok(n),
-            _ => Err(StorageError::engine("expected a count pipeline")),
-        }
+        count_documents(self.input.lower(plan, TerminalDemand::Count)?)
     }
-
     fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
-        let (tpl, params, rels) =
-            lower_relation_to_physical(&self.relation, plan, TerminalDemand::Exists)?;
-        check_join_groups(&rels)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-        match run_pipeline_multi(&art, &slices, &params)? {
+        match run_documents(self.input.lower(plan, TerminalDemand::Exists)?)?.1 {
             DocOutput::Exists(b) => Ok(b),
             _ => Err(StorageError::engine("expected an exists pipeline")),
         }
     }
 }
 
-impl<T: DocEntity> Terminals for JsonDocRelated<T> {
+impl<T: Queryable, I: DocumentInput> Terminals for JsonDocSource<T, I> {
     type Count = Result<usize, StorageError>;
     type Exists = Result<bool, StorageError>;
 
     fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
         Executor::count(&self, &plan)
     }
-
     fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
         Executor::exists(&self, &plan)
     }
 }
 
-impl<T: DocEntity> CardinalitySource for JsonDocRelated<T> {
+impl<T: Queryable, I: DocumentInput> CardinalitySource for JsonDocSource<T, I> {
     type Decision = Result<bool, StorageError>;
-
     fn run_cardinality(self, plan: LogicalPlan<T>, question: Cardinality) -> Self::Decision {
         if let Some(answer) = question.decisive(0) {
             return Ok(answer);
         }
-        let bound = question.bound();
-        let selected = if i64::try_from(bound).is_ok() {
-            let (tpl, params, rels) = lower_relation_bounded_count(&self.relation, &plan, bound)?;
-            check_join_groups(&rels)?;
-            let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-            let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-            match run_pipeline_multi(&art, &slices, &params)? {
-                DocOutput::Count(n) => n,
-                _ => return Err(StorageError::engine("expected a count pipeline")),
-            }
-        } else {
-            Executor::count(&self, &plan)?
-        };
-        Ok(question.finish(selected))
+        let mut query = self.input.lower(&plan, TerminalDemand::Count)?;
+        if i64::try_from(question.bound()).is_ok() {
+            bound_template_window(&mut query.0, question.bound());
+        }
+        Ok(question.finish(count_documents(query)?))
     }
 }
 
-impl<T: DocEntity> AggregateSource for JsonDocRelated<T> {
+impl<T: Queryable, I: DocumentInput> AggregateSource for JsonDocSource<T, I> {
     type AggregateResult<Out: FromRow> = Result<Out, StorageError>;
-
     fn run_aggregate<Out: FromRow>(
         self,
         plan: LogicalPlan<T>,
         ops: Vec<AggregateOp>,
     ) -> Self::AggregateResult<Out> {
-        let (tpl, params, rels) =
-            lower_relation_to_physical(&self.relation, &plan, TerminalDemand::Aggregate(ops))?;
-        check_join_groups(&rels)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-        let scalars = exec_multi_aggregate(&art, &slices, &params)?;
-        Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
-    }
-}
-
-/// Joined multi-collection query source over a [`JsonDocDatabase`].
-pub struct JsonDocJoined<Shape: Queryable> {
-    tree: JoinTree<JsonDocJoin>,
-    _shape: PhantomData<fn() -> Shape>,
-}
-
-impl<Shape: Queryable> Clone for JsonDocJoined<Shape> {
-    fn clone(&self) -> Self {
-        Self {
-            tree: self.tree.clone(),
-            _shape: PhantomData,
-        }
-    }
-}
-
-impl<Shape: Queryable> JsonDocJoined<Shape> {
-    pub fn new(tree: JoinTree<JsonDocJoin>) -> Self {
-        Self {
-            tree,
-            _shape: PhantomData,
-        }
-    }
-
-    fn tree(&self) -> &JoinTree<JsonDocJoin> {
-        &self.tree
-    }
-}
-
-impl<Shape: Queryable> LinqSource for JsonDocJoined<Shape> {
-    type Entity = Shape;
-}
-
-impl<Shape: Queryable> linqr::join::JoinedTreeSource for JsonDocJoined<Shape> {
-    type Backend = JsonDocJoin;
-
-    fn join_tree(&self) -> Option<&JoinTree<Self::Backend>> {
-        Some(&self.tree)
-    }
-}
-
-impl JoinBackend for JsonDocJoin {
-    type Error = StorageError;
-    type Source<Shape: Queryable> = JsonDocJoined<Shape>;
-
-    fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
-        JsonDocJoined::new(tree)
-    }
-
-    fn sum<V: SumTotal>(tree: JoinTree<Self>, measure: JoinExpression) -> Result<V, StorageError> {
-        let (tpl, params, rels) =
-            lower_join_sum_to_physical(&map_join_tree(&tree), &measure, V::KIND)?;
-        check_join_groups(&rels)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-        let mut scalars = exec_multi_aggregate(&art, &slices, &params)?;
-        let scalar = scalars
-            .pop()
-            .ok_or_else(|| StorageError::engine("expected sum scalar"))?;
-        V::try_from_scalar(scalar).map_err(StorageError::engine)
-    }
-}
-
-impl<Shape: Queryable> Executor for JsonDocJoined<Shape> {
-    type Error = StorageError;
-
-    fn fetch<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<Shape>,
-        fetch: Fetch,
-    ) -> Result<Vec<Out>, StorageError> {
-        let (tpl, params, rels) =
-            lower_join_to_physical(&map_join_tree(self.tree()), plan, fetch.into())?;
-        check_join_groups(&rels)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-        decode_output_rows::<Shape, Out>(&art, run_pipeline_multi(&art, &slices, &params)?)
-    }
-
-    fn count(&self, plan: &LogicalPlan<Shape>) -> Result<usize, StorageError> {
-        let (tpl, params, rels) =
-            lower_join_to_physical(&map_join_tree(self.tree()), plan, TerminalDemand::Count)?;
-        check_join_groups(&rels)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-        match run_pipeline_multi(&art, &slices, &params)? {
-            DocOutput::Count(n) => Ok(n),
-            _ => Err(StorageError::engine("expected a count pipeline")),
-        }
-    }
-
-    fn exists(&self, plan: &LogicalPlan<Shape>) -> Result<bool, StorageError> {
-        let (tpl, params, rels) =
-            lower_join_to_physical(&map_join_tree(self.tree()), plan, TerminalDemand::Exists)?;
-        check_join_groups(&rels)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-        match run_pipeline_multi(&art, &slices, &params)? {
-            DocOutput::Exists(b) => Ok(b),
-            _ => Err(StorageError::engine("expected an exists pipeline")),
-        }
-    }
-}
-
-impl<Shape: Queryable> Terminals for JsonDocJoined<Shape> {
-    type Count = Result<usize, StorageError>;
-    type Exists = Result<bool, StorageError>;
-
-    fn run_count(self, plan: LogicalPlan<Shape>) -> Self::Count {
-        Executor::count(&self, &plan)
-    }
-
-    fn run_exists(self, plan: LogicalPlan<Shape>) -> Self::Exists {
-        Executor::exists(&self, &plan)
-    }
-}
-
-impl<Shape: Queryable> CardinalitySource for JsonDocJoined<Shape> {
-    type Decision = Result<bool, StorageError>;
-
-    fn run_cardinality(self, plan: LogicalPlan<Shape>, question: Cardinality) -> Self::Decision {
-        if let Some(answer) = question.decisive(0) {
-            return Ok(answer);
-        }
-        let bound = question.bound();
-        let selected = if i64::try_from(bound).is_ok() {
-            let (tpl, params, rels) =
-                lower_join_bounded_count(&map_join_tree(self.tree()), &plan, bound)?;
-            check_join_groups(&rels)?;
-            let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-            let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-            match run_pipeline_multi(&art, &slices, &params)? {
-                DocOutput::Count(n) => n,
-                _ => return Err(StorageError::engine("expected a count pipeline")),
-            }
-        } else {
-            Executor::count(&self, &plan)?
-        };
-        Ok(question.finish(selected))
-    }
-}
-
-impl<Shape: Queryable> AggregateSource for JsonDocJoined<Shape> {
-    type AggregateResult<Out: FromRow> = Result<Out, StorageError>;
-
-    fn run_aggregate<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Shape>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateResult<Out> {
-        let (tpl, params, rels) = lower_join_to_physical(
-            &map_join_tree(self.tree()),
-            &plan,
-            TerminalDemand::Aggregate(ops),
-        )?;
-        check_join_groups(&rels)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        let slices: Vec<&[Value]> = rels.iter().map(|r| r.docs.as_slice()).collect();
-        let scalars = exec_multi_aggregate(&art, &slices, &params)?;
+        let (art, output) =
+            run_documents(self.input.lower(&plan, TerminalDemand::Aggregate(ops))?)?;
+        let scalars = decode_aggregate_output(&art, output)?;
         Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
     }
 }

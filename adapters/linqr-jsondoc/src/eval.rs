@@ -10,7 +10,7 @@ use linqr::Decimal;
 use linqr_document::{
     DocPipeline, DocVal, INVALID_COLUMN_TAG, NON_FINITE_TAG, OVERFLOW_TAG, ZERO_DIVISOR_TAG,
 };
-use linqr_storage::{EvalError, ParamId, Scalar, StorageError};
+use linqr_storage::{ArithOp, EvalError, ParamId, Scalar, StorageError};
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::str::FromStr;
@@ -389,6 +389,9 @@ fn eval_literal(val: &DocVal, env: &Env<'_>) -> Result<JVal, StorageError> {
         DocVal::Param(p) => env.param(*p)?.clone(),
         DocVal::PrefixRegex(p) => JVal::Str(env.prefix_str(*p)?.to_owned()),
         DocVal::Relation(slot) => JVal::I64(i64::from(slot.0)),
+        DocVal::ExactDecimalDiv(_) | DocVal::ExactDecimalMul(_) => {
+            return Err(StorageError::engine("unexpected arithmetic in a literal"));
+        }
         DocVal::Arr(items) => {
             JVal::Arr(items.iter().map(|i| eval_literal(i, env)).collect::<Result<_, _>>()?)
         }
@@ -412,6 +415,21 @@ fn eval_agg(expr: &DocVal, doc: &JVal, env: &mut Env<'_>) -> Result<JVal, Storag
         DocVal::Param(p) => Ok(env.param(*p)?.clone()),
         DocVal::PrefixRegex(p) => Ok(JVal::Str(env.prefix_str(*p)?.to_owned())),
         DocVal::Relation(slot) => Ok(JVal::I64(i64::from(slot.0))),
+        DocVal::ExactDecimalDiv(operands) | DocVal::ExactDecimalMul(operands) => {
+            let left = eval_agg(&operands[0], doc, env)?;
+            let right = eval_agg(&operands[1], doc, env)?;
+            if left.is_null_or_missing() || right.is_null_or_missing() {
+                return Ok(JVal::Null);
+            }
+            let (Some(left), Some(right)) = (left.as_decimal(), right.as_decimal()) else {
+                return Err(StorageError::engine("invalid operands for exact decimal arithmetic"));
+            };
+            let op = match expr {
+                DocVal::ExactDecimalDiv(_) => ArithOp::Div,
+                _ => ArithOp::Mul,
+            };
+            Ok(JVal::Decimal(op.checked_decimal(left, right)?))
+        }
         DocVal::Str(s) => {
             if let Some(var_path) = s.strip_prefix("$$") {
                 if var_path == "ROOT" {
@@ -1586,6 +1604,8 @@ pub(crate) fn doc_val_to_json(v: &DocVal) -> Value {
         DocVal::Param(p) => json!({ "$param": p.0 }),
         DocVal::PrefixRegex(p) => json!({ "$prefixRegex": p.0 }),
         DocVal::Relation(slot) => json!({ "$relation": slot.0 }),
+        DocVal::ExactDecimalDiv(operands) => json!({ "$exactDecimalDiv": operands.each_ref().map(doc_val_to_json) }),
+        DocVal::ExactDecimalMul(operands) => json!({ "$exactDecimalMul": operands.each_ref().map(doc_val_to_json) }),
         DocVal::Arr(items) => Value::Array(items.iter().map(doc_val_to_json).collect()),
         DocVal::Doc(pairs) => {
             let mut map = Map::with_capacity(pairs.len());

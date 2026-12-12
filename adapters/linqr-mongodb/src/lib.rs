@@ -56,8 +56,6 @@ pub enum MongoRefusal {
     MissingParameter { param_index: usize },
     /// A caller omitted a foreign collection name required by a multi-relation pipeline.
     MissingRelation { slot: usize },
-    /// Synchronous `Joined::sum` cannot block inside a single-threaded Tokio runtime.
-    SyncSumOnCurrentThreadRuntime,
 }
 
 impl std::fmt::Display for MongoRefusal {
@@ -89,9 +87,6 @@ impl std::fmt::Display for MongoRefusal {
             MongoRefusal::MissingRelation { slot } => {
                 write!(f, "missing foreign collection name for relation slot {slot}")
             }
-            MongoRefusal::SyncSumOnCurrentThreadRuntime => f.write_str(
-                "synchronous Joined::sum cannot block inside a single-threaded Tokio runtime; use `.select(..).sum(..).await` or a multi-thread runtime",
-            ),
         }
     }
 }
@@ -104,9 +99,59 @@ fn map_doc_refusal(err: DocShapeRefusal) -> MongoRefusal {
     }
 }
 
-fn check_mongo_pipeline(pipe: Arc<DocPipeline>) -> Result<MongoArtifact, MongoRefusal> {
+fn check_mongo_pipeline(mut pipe: Arc<DocPipeline>) -> Result<MongoArtifact, MongoRefusal> {
+    fn check_arithmetic(value: &DocVal, needs_product: &mut bool) -> Result<(), MongoRefusal> {
+        match value {
+            DocVal::ExactDecimalDiv(_) => {
+                return Err(MongoRefusal::Operator("exact Decimal division"))
+            }
+            DocVal::ExactDecimalMul(operands) => {
+                *needs_product = true;
+                operands
+                    .iter()
+                    .try_for_each(|value| check_arithmetic(value, needs_product))?;
+            }
+            DocVal::Doc(fields) => fields
+                .iter()
+                .try_for_each(|(_, value)| check_arithmetic(value, needs_product))?,
+            DocVal::Arr(items) => items
+                .iter()
+                .try_for_each(|value| check_arithmetic(value, needs_product))?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn lower_product(value: DocVal) -> DocVal {
+        match value {
+            DocVal::ExactDecimalMul(operands) => {
+                let [left, right] = *operands;
+                linqr_document::lower_decimal128_product(lower_product(left), lower_product(right))
+            }
+            DocVal::Doc(fields) => DocVal::Doc(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k, lower_product(v)))
+                    .collect(),
+            ),
+            DocVal::Arr(items) => DocVal::Arr(items.into_iter().map(lower_product).collect()),
+            other => other,
+        }
+    }
+
     if let Some(op) = pipe.bytes_order_op {
         return Err(MongoRefusal::Operator(op));
+    }
+    let mut needs_product = false;
+    for stage in &pipe.stages {
+        check_arithmetic(stage, &mut needs_product)?;
+    }
+    if needs_product {
+        let stages = &mut Arc::make_mut(&mut pipe).stages;
+        *stages = std::mem::take(stages)
+            .into_iter()
+            .map(lower_product)
+            .collect();
     }
     Ok(MongoArtifact { inner: pipe })
 }
@@ -181,6 +226,16 @@ fn bind_doc_val<S: AsRef<str>>(
         DocVal::I32(n) => Bson::Int32(*n),
         DocVal::I64(n) => Bson::Int64(*n),
         DocVal::F64(v) => Bson::Double(*v),
+        DocVal::ExactDecimalDiv(_) => {
+            return Err(StorageError::unsupported(MongoRefusal::Operator(
+                "exact Decimal division",
+            )));
+        }
+        DocVal::ExactDecimalMul(_) => {
+            return Err(StorageError::unsupported(MongoRefusal::Operator(
+                "untranslated exact Decimal multiplication",
+            )));
+        }
         DocVal::Str(s) => Bson::String(s.clone()),
         DocVal::Doc(pairs) => {
             let mut doc = Document::new();
@@ -243,7 +298,7 @@ impl MongoArtifact {
     }
 
     pub fn projected(&self) -> Option<usize> {
-        self.inner.projected
+        self.inner.projected()
     }
 
     pub fn outputs(&self) -> &[ValueType] {
@@ -251,7 +306,7 @@ impl MongoArtifact {
     }
 
     pub fn empty_defaults(&self) -> Option<&[Scalar]> {
-        self.inner.empty_defaults.as_deref()
+        self.inner.empty_defaults()
     }
 
     /// Binds a single-collection aggregation pipeline for execution on a caller-owned MongoDB
@@ -500,19 +555,19 @@ pub(crate) fn document_values<T: MongoEntity>(doc: &Document) -> Result<Vec<Scal
     Ok(values)
 }
 
+fn decode_columns(art: &MongoArtifact, doc: &Document) -> Result<Vec<Scalar>, StorageError> {
+    art.doc_pipeline()
+        .columns()
+        .map(|(key, ty)| decode(ty, doc.get(key)))
+        .collect()
+}
+
 pub(crate) fn decode_out<T: MongoEntity, Out: FromRow>(
     art: &MongoArtifact,
     doc: &Document,
 ) -> Result<Out, StorageError> {
     match art.projected() {
-        Some(width) => {
-            let outputs = art.outputs();
-            let mut row = Vec::with_capacity(width);
-            for (i, &out_ty) in outputs.iter().enumerate().take(width) {
-                row.push(decode(out_ty, doc.get(format!("c{i}")))?);
-            }
-            Out::try_from_row(&mut row.into_iter()).map_err(StorageError::engine)
-        }
+        Some(_) => decode_row(decode_columns(art, doc)?),
         None if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Out>() => {
             Out::try_from_row(&mut document_values::<T>(doc)?.into_iter())
                 .map_err(StorageError::engine)
@@ -531,8 +586,8 @@ pub(crate) fn simple_collation() -> mongodb::options::Collation {
 pub(crate) fn decode_count_docs(docs: &[Document]) -> Result<usize, StorageError> {
     match docs.first().map(|doc| doc.get("n")) {
         None => Ok(0),
-        Some(Some(Bson::Int32(n))) => Ok(*n as usize),
-        Some(Some(Bson::Int64(n))) => Ok(*n as usize),
+        Some(Some(Bson::Int32(n))) => usize::try_from(*n).map_err(engine),
+        Some(Some(Bson::Int64(n))) => usize::try_from(*n).map_err(engine),
         Some(other) => Err(engine(format!("unexpected count result {other:?}"))),
     }
 }
@@ -542,12 +597,7 @@ pub(crate) fn decode_aggregate_docs(
     docs: &[Document],
 ) -> Result<Vec<Scalar>, StorageError> {
     match docs.first() {
-        Some(doc) => art
-            .outputs()
-            .iter()
-            .enumerate()
-            .map(|(i, &ty)| decode(ty, doc.get(format!("c{i}"))))
-            .collect(),
+        Some(doc) => decode_columns(art, doc),
         None => art
             .empty_defaults()
             .map(|s| s.to_vec())
@@ -783,19 +833,7 @@ pub(crate) fn decode_projected_docs<T: MongoEntity>(
     docs: &[Document],
 ) -> Result<Vec<Vec<Scalar>>, StorageError> {
     match art.projected() {
-        Some(width) => {
-            let outputs = art.outputs();
-            docs.iter()
-                .map(|doc| {
-                    outputs
-                        .iter()
-                        .enumerate()
-                        .take(width)
-                        .map(|(i, &ty)| decode(ty, doc.get(format!("c{i}"))))
-                        .collect()
-                })
-                .collect()
-        }
+        Some(_) => docs.iter().map(|doc| decode_columns(art, doc)).collect(),
         None => docs.iter().map(document_values::<T>).collect(),
     }
 }
@@ -962,27 +1000,52 @@ pub mod live {
         })
     }
 
-    /// A uniquely named collection holding `rows`, dropped with the value.
-    pub struct Scratch<T: crate::MongoEntity>(pub crate::MongoCollection<T>);
+    /// One private collection per independent test input. Sequential cases can replace
+    /// their rows without repeatedly creating and dropping the collection and its index.
+    pub struct Fixture {
+        db: crate::MongoDatabase,
+        name: String,
+    }
+
+    impl Fixture {
+        pub fn new(db: &crate::MongoDatabase) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            Self {
+                db: db.clone(),
+                name: format!("c{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+            }
+        }
+
+        /// Finish reading the previous case before loading the next, including during shrinking.
+        pub fn load<T: crate::MongoEntity>(
+            &self,
+            rows: &[T],
+        ) -> Result<crate::MongoCollection<T>, crate::StorageError> {
+            let coll = self.db.collection(&self.name);
+            crate::off_runtime(|| coll.collection().delete_many(mongodb::bson::doc! {}).run())
+                .map_err(crate::engine)?;
+            coll.insert_ordered(rows)?;
+            Ok(coll)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let coll = self.db.database().collection::<mongodb::bson::Document>(&self.name);
+            let _ = crate::off_runtime(|| coll.drop().run());
+        }
+    }
+
+    /// Typed collection and the fixture that keeps it alive for a single dataset.
+    pub struct Scratch<T: crate::MongoEntity>(pub crate::MongoCollection<T>, pub Fixture);
 
     impl<T: crate::MongoEntity> Scratch<T> {
         pub fn seeded(
             db: &mongodb::sync::Database,
             rows: &[T],
         ) -> Result<Self, crate::StorageError> {
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let name = format!("c{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-            let mut coll = crate::MongoCollection::new(db.collection(&name));
-            coll.db = Some(db.clone());
-            let scratch = Scratch(coll);
-            scratch.0.insert_ordered(rows)?;
-            Ok(scratch)
-        }
-    }
-
-    impl<T: crate::MongoEntity> Drop for Scratch<T> {
-        fn drop(&mut self) {
-            let _ = crate::off_runtime(|| self.0.collection().drop().run());
+            let fixture = Fixture::new(&crate::MongoDatabase::new(db.clone()));
+            Ok(Self(fixture.load(rows)?, fixture))
         }
     }
 

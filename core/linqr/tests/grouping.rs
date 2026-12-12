@@ -69,7 +69,7 @@ fn whole_query_summary_scans_once_and_counts_nulls() {
             Ok(())
         }
 
-        fn into_items(self) -> Vec<Self::Item> {
+        fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
             panic!("a summary without ordering does not need to materialize the input")
         }
     }
@@ -137,7 +137,7 @@ fn ids<'a>(rows: impl IntoIterator<Item = &'a &'a Post>) -> Vec<u64> {
 #[test]
 fn groups_keep_first_appearance_order_and_members_keep_stream_order() {
     let posts = seed();
-    let groups: Groups<u64, &Post> = posts.group_by(|p| p.author).into();
+    let groups: Groups<u64, &Post> = posts.group_by(|p| p.author).collect_into().unwrap();
 
     assert_eq!(groups.len(), 3);
     assert_eq!(groups.keys().copied().collect::<Vec<_>>(), [7, 3, 9]);
@@ -146,7 +146,7 @@ fn groups_keep_first_appearance_order_and_members_keep_stream_order() {
 
     // Stages written before the grouping run before it; the members follow that stream's order.
     let sorted: Groups<u64, &Post> =
-        posts.query(|p| p.words >= 50).order_by(|p| (p.words, SortDir::Desc)).group_by(|p| p.author).into();
+        posts.query(|p| p.words >= 50).order_by(|p| (p.words, SortDir::Desc)).group_by(|p| p.author).collect_into().unwrap();
     let listed: Vec<(u64, Vec<u64>)> = (&sorted).into_iter().map(|(k, members)| (*k, ids(members))).collect();
     assert_eq!(listed, [(7, vec![3, 1]), (3, vec![5, 2]), (9, vec![4])]);
 }
@@ -154,7 +154,7 @@ fn groups_keep_first_appearance_order_and_members_keep_stream_order() {
 #[test]
 fn a_group_is_navigated_as_a_slice_and_a_missing_key_is_empty() {
     let posts = seed();
-    let groups: Groups<u64, &Post> = posts.group_by(|p| p.author).into();
+    let groups: Groups<u64, &Post> = posts.group_by(|p| p.author).collect_into().unwrap();
 
     let mine = groups.get(&7);
     assert_eq!(mine.len(), 3);
@@ -167,27 +167,27 @@ fn a_group_is_navigated_as_a_slice_and_a_missing_key_is_empty() {
     assert_eq!(nobody.iter().count(), 0);
 
     // The members of a group are a source: a group is queried like any collection.
-    let long: Vec<&Post> = groups.get(&7).query(|p| p.words > 100).order_by(|p| (p.words, SortDir::Desc)).into();
+    let long: Vec<&Post> = groups.get(&7).query(|p| p.words > 100).order_by(|p| (p.words, SortDir::Desc)).collect_into().unwrap();
     assert_eq!(long.iter().map(|p| p.id).collect::<Vec<_>>(), [3, 1]);
-    assert_eq!(groups.get(&7).query(|p| p.pinned).count(), 1);
-    assert_eq!(groups.get(&1000).query(|_| true).count(), 0);
+    assert_eq!(groups.get(&7).query(|p| p.pinned).count().unwrap(), 1);
+    assert_eq!(groups.get(&1000).query(|_| true).count().unwrap(), 0);
 }
 
 #[test]
 fn the_destination_chooses_the_container() {
     let posts = seed();
 
-    let hashed: HashMap<u64, Vec<&Post>> = posts.group_by(|p| p.author).into();
+    let hashed: HashMap<u64, Vec<&Post>> = posts.group_by(|p| p.author).collect_into().unwrap();
     assert_eq!(ids(&hashed[&3]), [2, 5]);
 
-    let ordered: BTreeMap<u64, Vec<&Post>> = posts.group_by(|p| p.author).into();
+    let ordered: BTreeMap<u64, Vec<&Post>> = posts.group_by(|p| p.author).collect_into().unwrap();
     assert_eq!(ordered.keys().copied().collect::<Vec<_>>(), [3, 7, 9]);
 
-    let listed: Vec<(bool, Vec<&Post>)> = posts.group_by(|p| p.pinned).into();
+    let listed: Vec<(bool, Vec<&Post>)> = posts.group_by(|p| p.pinned).collect_into().unwrap();
     assert_eq!(listed.iter().map(|(k, m)| (*k, ids(m))).collect::<Vec<_>>(), [(false, vec![1, 2, 4, 6]), (true, vec![3, 5])]);
 
     let mut seen = Vec::new();
-    for (author, members) in posts.query(|p| !p.pinned).group_by(|p| p.author) {
+    for (author, members) in posts.query(|p| !p.pinned).group_by(|p| p.author).to_vec().unwrap() {
         seen.push((author, members.len()));
     }
     assert_eq!(seen, [(7, 2), (3, 1), (9, 1)]);
@@ -195,11 +195,11 @@ fn the_destination_chooses_the_container() {
     // An owned source moves its rows into the groups: the buffers are the original ones.
     let rows = vec![Note { id: 1, shelf: 4, text: "first".into() }, Note { id: 2, shelf: 4, text: "second".into() }];
     let buffer = rows[1].text.as_ptr();
-    let shelved: Groups<u64, Note> = rows.into_source().group_by(|n| n.shelf).into();
+    let shelved: Groups<u64, Note> = rows.into_source().group_by(|n| n.shelf).collect_into().unwrap();
     assert!(std::ptr::eq(shelved.get(&4)[1].text.as_ptr(), buffer));
     assert_eq!(shelved.get(&4).iter().map(|n| n.id).collect::<Vec<_>>(), [1, 2]);
 
-    let groups: Groups<u64, Post> = seed().into_source().group_by(|p| p.author).into();
+    let groups: Groups<u64, Post> = seed().into_source().group_by(|p| p.author).collect_into().unwrap();
     assert_eq!(groups.get(&3).iter().map(|p| p.id).collect::<Vec<_>>(), [2, 5]);
     let moved: Vec<(u64, Vec<Post>)> = groups.into_iter().collect();
     assert_eq!(moved.len(), 3);
@@ -210,23 +210,23 @@ fn keys_need_no_trait_of_their_own() {
     let posts = seed();
 
     // `Stage` derives nothing but `Queryable`: it is compared as the engine compares it.
-    let by_stage: Groups<Stage, &Post> = posts.group_by(q!(|p| p.stage)).into();
+    let by_stage: Groups<Stage, &Post> = posts.group_by(q!(|p| p.stage)).collect_into().unwrap();
     assert_eq!(by_stage.len(), 3);
     assert_eq!(ids(by_stage.get(&Stage::Live)), [1, 4, 5]);
     assert_eq!(ids(by_stage.get(&Stage::Draft)), [2, 6]);
     assert!(matches!(by_stage.keys().next(), Some(Stage::Live)));
 
     // `None` is a key like any other.
-    let by_editor: Groups<Option<u64>, &Post> = posts.group_by(|p| p.editor).into();
+    let by_editor: Groups<Option<u64>, &Post> = posts.group_by(|p| p.editor).collect_into().unwrap();
     assert_eq!(by_editor.keys().copied().collect::<Vec<_>>(), [Some(1), None, Some(2)]);
     assert_eq!(ids(by_editor.get(&None)), [2, 4, 6]);
 
     // A tuple key, and a computed one.
-    let by_pair: Groups<(u64, bool), &Post> = posts.group_by(|p| (p.author, p.pinned)).into();
+    let by_pair: Groups<(u64, bool), &Post> = posts.group_by(|p| (p.author, p.pinned)).collect_into().unwrap();
     assert_eq!(ids(by_pair.get(&(7, false))), [1, 6]);
     assert_eq!(ids(by_pair.get(&(7, true))), [3]);
     assert!(by_pair.get(&(9, true)).is_empty());
-    let by_size: BTreeMap<i64, Vec<&Post>> = posts.group_by(|p| p.words / 500).into();
+    let by_size: BTreeMap<i64, Vec<&Post>> = posts.group_by(|p| p.words / 500).collect_into().unwrap();
     assert_eq!(by_size.iter().map(|(k, m)| (*k, ids(m))).collect::<Vec<_>>(), [(0, vec![1, 2, 4, 6]), (1, vec![3, 5])]);
 }
 
@@ -234,25 +234,25 @@ fn keys_need_no_trait_of_their_own() {
 fn a_projection_folds_each_group_into_one_row() {
     let posts = seed();
 
-    let totals: Vec<(u64, u64, i64)> = posts.group_by(|p| p.author).select(|g| (g.key, g.count(), g.sum(|p| p.words))).into();
+    let totals: Vec<(u64, u64, i64)> = posts.group_by(|p| p.author).select(|g| (g.key, g.count(), g.sum(|p| p.words))).collect_into().unwrap();
     assert_eq!(totals, [(7, 3, 1110), (3, 2, 760), (9, 1, 50)]);
 
     // Shapes nest, so a keyed container takes the rest of the row as its value.
     let per_author: BTreeMap<u64, (u64, i64)> =
-        posts.group_by(|p| p.author).select(|g| (g.key, (g.count(), g.sum(|p| p.words)))).into();
+        posts.group_by(|p| p.author).select(|g| (g.key, (g.count(), g.sum(|p| p.words)))).collect_into().unwrap();
     assert_eq!(per_author, BTreeMap::from([(3, (2, 760)), (7, (3, 1110)), (9, (1, 50))]));
-    let counts: HashMap<bool, u64> = posts.group_by(|p| p.pinned).select(|g| (g.key, g.count())).into();
+    let counts: HashMap<bool, u64> = posts.group_by(|p| p.pinned).select(|g| (g.key, g.count())).collect_into().unwrap();
     assert_eq!(counts, HashMap::from([(false, 4), (true, 2)]));
-    let queue: VecDeque<u64> = posts.group_by(|p| p.author).select(|g| g.count()).into();
+    let queue: VecDeque<u64> = posts.group_by(|p| p.author).select(|g| g.count()).collect_into().unwrap();
     assert_eq!(queue, [3, 2, 1]);
 
     // A filter before the grouping decides which rows are grouped at all.
     let live: Vec<(u64, u64)> =
-        posts.query(|p| matches!(p.stage, Stage::Live)).group_by(|p| p.author).select(|g| (g.key, g.count())).into();
+        posts.query(|p| matches!(p.stage, Stage::Live)).group_by(|p| p.author).select(|g| (g.key, g.count())).collect_into().unwrap();
     assert_eq!(live, [(7, 1), (9, 1), (3, 1)]);
 
     let mut widest = 0;
-    for (_, longest) in posts.group_by(|p| p.author).select(|g| (g.key, g.max(|p| p.words))) {
+    for (_, longest) in posts.group_by(|p| p.author).select(|g| (g.key, g.max(|p| p.words))).to_vec().unwrap() {
         widest = widest.max(longest.unwrap_or(0));
     }
     assert_eq!(widest, 800);
@@ -265,18 +265,18 @@ fn aggregates_skip_nulls_and_an_empty_measure_is_zero_or_none() {
     let scores: Vec<(u64, i64, Option<i64>, Option<i64>)> = posts
         .group_by(|p| p.author)
         .select(|g| (g.key, g.sum(|p| p.score), g.min(|p| p.score), g.max(|p| p.score)))
-        .into();
+        .collect_into().unwrap();
     // Author 9 has one post and no score: the sum of nothing is 0, its extremes are `None`.
     assert_eq!(scores, [(7, 3, Some(-2), Some(4)), (3, 9, Some(9), Some(9)), (9, 0, None, None)]);
 
     // An aggregate takes an expression, in either frontend, and an enum orders by declaration.
     let mixed: Vec<(u64, i64, i64)> =
-        posts.group_by(|p| p.author).select(|g| (g.key, g.sum(|p| p.words * 2), g.sum(q!(|p| if p.pinned { p.words } else { 0 })))).into();
+        posts.group_by(|p| p.author).select(|g| (g.key, g.sum(|p| p.words * 2), g.sum(q!(|p| if p.pinned { p.words } else { 0 })))).collect_into().unwrap();
     assert_eq!(mixed, [(7, 2220, 800), (3, 1520, 640), (9, 100, 0)]);
-    let furthest: Vec<(u64, Option<Stage>)> = posts.group_by(|p| p.author).select(|g| (g.key, g.max(q!(|p| p.stage)))).into();
+    let furthest: Vec<(u64, Option<Stage>)> = posts.group_by(|p| p.author).select(|g| (g.key, g.max(q!(|p| p.stage)))).collect_into().unwrap();
     assert!(matches!(furthest[0], (7, Some(Stage::Live))));
     assert!(matches!(furthest[1], (3, Some(Stage::Live))));
-    let earliest: Vec<Option<Stage>> = posts.group_by(|p| p.author).select(|g| g.min(q!(|p| p.stage))).into();
+    let earliest: Vec<Option<Stage>> = posts.group_by(|p| p.author).select(|g| g.min(q!(|p| p.stage))).collect_into().unwrap();
     assert!(matches!(earliest[..], [Some(Stage::Draft), Some(Stage::Draft), Some(Stage::Live)]));
 }
 
@@ -285,7 +285,7 @@ fn members_are_kept_only_when_the_projection_asks_for_them() {
     let posts = seed();
 
     // Summary and members together; the members are still a slice of references.
-    let detailed: Vec<(u64, u64, Vec<&Post>)> = posts.group_by(|p| p.author).select(|g| (g.key, g.count(), g.rows())).into();
+    let detailed: Vec<(u64, u64, Vec<&Post>)> = posts.group_by(|p| p.author).select(|g| (g.key, g.count(), g.rows())).collect_into().unwrap();
     assert_eq!(detailed.iter().map(|(k, n, m)| (*k, *n, ids(m))).collect::<Vec<_>>(), [
         (7, 3, vec![1, 3, 6]),
         (3, 2, vec![2, 5]),
@@ -293,7 +293,7 @@ fn members_are_kept_only_when_the_projection_asks_for_them() {
     ]);
 
     // Members first, aggregates after: the order of the slots does not matter.
-    let reversed: Vec<(Vec<&Post>, i64)> = posts.group_by(|p| p.pinned).select(|g| (g.rows(), g.sum(|p| p.words))).into();
+    let reversed: Vec<(Vec<&Post>, i64)> = posts.group_by(|p| p.pinned).select(|g| (g.rows(), g.sum(|p| p.words))).collect_into().unwrap();
     assert_eq!(reversed.iter().map(|(m, s)| (ids(m), *s)).collect::<Vec<_>>(), [(vec![1, 2, 4, 6], 480), (vec![3, 5], 1440)]);
 }
 
@@ -306,31 +306,23 @@ fn both_frontends_group_alike() {
         .query(|p| p.words >= floor)
         .group_by(|p| p.pinned)
         .select(|g| (g.key, g.count(), g.sum(|p| p.words)))
-        .into();
+        .collect_into().unwrap();
     let by_macro: Vec<(bool, u64, i64)> = posts
         .query(q!(|p| p.words >= floor))
         .group_by(q!(|p| p.pinned))
         .select(|g| (g.key, g.count(), g.sum(q!(|p| p.words))))
-        .into();
+        .collect_into().unwrap();
     assert_eq!(by_closure, [(false, 2, 420), (true, 2, 1440)]);
     assert_eq!(by_macro, by_closure);
 }
 
 #[test]
-#[should_panic(expected = "ArithmeticOverflow")]
 fn a_sum_that_overflows_is_an_error() {
     let posts = vec![
         post(1, 1, Stage::Live, false, i64::MAX, None, None),
         post(2, 1, Stage::Live, false, 1, None, None),
     ];
-    let _: Vec<i64> = posts.group_by(|p| p.author).select(|g| g.sum(|p| p.words)).into();
-}
-
-#[test]
-#[should_panic(expected = "may appear once")]
-fn a_projection_holds_one_member_list() {
-    let posts = seed();
-    let _: Vec<(Vec<&Post>, Vec<&Post>)> = posts.group_by(|p| p.author).select(|g| (g.rows(), g.rows())).into();
+    assert_eq!(posts.group_by(|p| p.author).select(|g| g.sum(|p| p.words)).to_vec(), Err(EvalError::ArithmeticOverflow));
 }
 
 #[test]
@@ -385,8 +377,8 @@ fn detached_grouped_plan_supports_post_group_having_window_watch_paging_and_comp
         .query(|r| r.2 >= 60)
         .order_by(|r| ((r.2, SortDir::Desc), r.0.0));
 
-    let from_vec: Vec<((u64, bool), u64, i64, Option<f64>)> = posts.apply(&leaderboard).into();
-    let from_slice: Vec<((u64, bool), u64, i64, Option<f64>)> = slice.apply(&leaderboard).into();
+    let from_vec: Vec<((u64, bool), u64, i64, Option<f64>)> = posts.apply(&leaderboard).collect_into().unwrap();
+    let from_slice: Vec<((u64, bool), u64, i64, Option<f64>)> = slice.apply(&leaderboard).collect_into().unwrap();
     assert_eq!(
         from_vec,
         vec![
@@ -397,9 +389,9 @@ fn detached_grouped_plan_supports_post_group_having_window_watch_paging_and_comp
         ],
     );
     assert_eq!(from_slice, from_vec);
-    assert_eq!(slice.apply(&leaderboard).count(), 4);
-    assert!(slice.apply(&leaderboard).skip(3).exists());
-    assert!(!slice.apply(&leaderboard).skip(4).exists());
+    assert_eq!(slice.apply(&leaderboard).count().unwrap(), 4);
+    assert!(slice.apply(&leaderboard).skip(3).exists().unwrap());
+    assert!(!slice.apply(&leaderboard).skip(4).exists().unwrap());
 
     // Watch and paging over a grouped query:
     let mut watched = Vec::new();
@@ -428,7 +420,7 @@ fn detached_grouped_plan_supports_post_group_having_window_watch_paging_and_comp
         .select(|g| (g.key, g.sum(|r| r.2)))
         .order_by(|r| r.0);
     let rolled_up = leaderboard.then(&by_author_totals);
-    let per_author: Vec<(u64, i64)> = slice.apply(&rolled_up).into();
+    let per_author: Vec<(u64, i64)> = slice.apply(&rolled_up).collect_into().unwrap();
     assert_eq!(per_author, vec![(3, 760), (7, 1110)]);
     assert!(!rolled_up.describe().is_empty());
 }

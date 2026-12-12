@@ -122,19 +122,19 @@ async fn guarded_flow_allows_unreferenced_scalar_aggregates_and_enforces_row_acc
         audited: AtomicUsize::new(0),
     };
 
-    // 1. In-memory guarded source: `.try_count()` and `.try_exists()` over `id` succeed without
+    // 1. In-memory guarded source: `.count()` and `.exists()` over `id` succeed without
     //    clearance because `phone` is never projected in a scalar aggregate!
     assert_eq!(
         rows.guarded(&guard, &low_privilege)
             .query(|r| r.id >= 2)
-            .try_count()
+            .count()
             .unwrap(),
         2
     );
     assert!(
         rows.guarded(&guard, &low_privilege)
             .query(|r| r.id == 3)
-            .try_exists()
+            .exists()
             .unwrap()
     );
     // Projecting only `id` also succeeds without clearance:
@@ -142,7 +142,7 @@ async fn guarded_flow_allows_unreferenced_scalar_aggregates_and_enforces_row_acc
         rows.guarded(&guard, &low_privilege)
             .query(|r| r.id >= 2)
             .select(|r| r.id)
-            .try_collect_vec()
+            .to_vec()
             .unwrap(),
         vec![2, 3]
     );
@@ -150,7 +150,7 @@ async fn guarded_flow_allows_unreferenced_scalar_aggregates_and_enforces_row_acc
     let err = rows
         .guarded(&guard, &low_privilege)
         .query(|r| r.id >= 2)
-        .try_collect_vec()
+        .to_vec()
         .err()
         .unwrap();
     assert!(matches!(

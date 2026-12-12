@@ -38,10 +38,10 @@
 | First, only, last, indexed row | `First`, `Single`, `Last`, `ElementAt` and default variants | Async versions | Provider-specific. MongoDB documents `First` and `Single`. | `first` in memory and `one().await?` on database handles yield an `Option`. No dedicated last, indexed, or exactly-one terminal. |
 | Numeric and custom reduction | `Sum`, `Average`, `Min`, `Max`, `MinBy`, `MaxBy`, `Aggregate` | Async counterparts, including awaited accumulator overloads | Many fixed aggregates translate. Arbitrary accumulators remain local unless a provider implements them. | `sum`, `avg`, `min`, `max`, and multi-measure `summarize` across collections, `Feed`, SQLite, MongoDB, and `JsonDocStore` through `AggregateSource` (with checked `i64` sum overflow and declaration-order enum extremes). No general fold or `min_by`/`max_by` terminal. |
 | Group and look up | `GroupBy`, `ToLookup`, `CountBy`, `AggregateBy` | `GroupBy`, `ToLookupAsync`, `CountBy`, `AggregateBy` | EF Core translates common grouped scalar aggregates. The MongoDB driver supports `GroupBy`. Other shapes vary. | Portable `group_by(..).select(..)` shapes (`g.key`, `g.count()`, `g.sum`, `g.min`, `g.max`, `g.avg`) lower into `Plan<T>` and push down server-side on SQLite, `linqr-sqlx` (SQLite/PostgreSQL), MongoDB, and `JsonDocStore`. Member-retaining shapes (`Groups`, `g.rows()`) run on in-memory collections; `Feed` refuses `group_by` upfront without polling. |
-| Inner joins | Key selectors and result selector or tuple output | Corresponding join, with awaited overloads | Common equijoins translate. Composite key support depends on provider. | `.join(items.on(...))` compares one non-null key on each side, supporting `.select(\|a, b\| ..)` into a composable stream (`group_by`, `summarize`, `order_by`, `watch`, `paging`), `.sum(..)`, and zero-copy `.pairs()` across collections, SQLite (`SqliteDatabase`), PostgreSQL (`PgDatabase`), `JsonDocDatabase`, and MongoDB (`MongoDatabase` / `AsyncMongoDatabase`). Composite keys remain absent. |
+| Inner joins | Key selectors and result selector or tuple output | Corresponding join, with awaited overloads | Common equijoins translate. Composite key support depends on provider. | `.join(items.on(...))` compares one non-null key on each side, supporting `.select(\|a, b\| ..)` into a composable stream (`group_by`, `summarize`, `order_by`, `watch`, `paging`), `.sum(..)` across collections, SQLite (`SqliteDatabase`), PostgreSQL (`PgDatabase`), `JsonDocDatabase`, and MongoDB (`MongoDatabase` / `AsyncMongoDatabase`). Borrowed collections also support zero-copy `.pairs()?`. Composite keys remain absent. |
 | Left, right, full, group join | `LeftJoin`, `RightJoin`, `FullJoin`, `GroupJoin` | Same named operators | All four have a `Queryable` API. Translation still depends on provider and shape. MongoDB documents `GroupJoin`. | No outer or group joins. |
 | Sequence equality | `SequenceEqual`, with comparer | `SequenceEqualAsync` | Queryable API exists. Translation varies. | No query terminal for sequence equality. |
-| Collection destinations and ownership | `ToList`, `ToArray`, `ToDictionary`, `ToHashSet`, `ToLookup`, among others | Async collection terminals | EF Core offers `ToListAsync` and other materializers. | `to_vec` and typed `into` for supported local destinations, plus provider fetch. Borrowed sources can yield references. Owned Vec and VecDeque can move rows. `retain_query` mutates supported collections in place. |
+| Collection destinations and ownership | `ToList`, `ToArray`, `ToDictionary`, `ToHashSet`, `ToLookup`, among others | Async collection terminals | EF Core offers `ToListAsync` and other materializers. | `to_vec` and `collect_into` for supported local destinations, plus provider fetch. Borrowed sources can yield references. Owned Vec and VecDeque can move rows. `retain_query` mutates supported collections in place. |
 
 [Enumerable API](https://learn.microsoft.com/en-us/dotnet/api/system.linq.enumerable?view=net-11.0) · [AsyncEnumerable API](https://learn.microsoft.com/en-us/dotnet/api/system.linq.asyncenumerable?view=net-11.0) · [Queryable API](https://learn.microsoft.com/en-us/dotnet/api/system.linq.queryable?view=net-11.0) · [.NET 11 join additions](https://learn.microsoft.com/en-us/dotnet/core/whats-new/dotnet-11/libraries) · [EF Core translations](https://learn.microsoft.com/en-us/ef/core/querying/complex-query-operators) · [EF Core client evaluation](https://learn.microsoft.com/en-us/ef/core/querying/client-eval) · [MongoDB LINQ translations](https://www.mongodb.com/docs/drivers/csharp/current/aggregation/linq/)
 
@@ -49,7 +49,7 @@
 
 | Capability | .NET LINQ 11 | LinqR 0.1.0 |
 | --- | --- | --- |
-| Deferred local execution | Most sequence-producing operators defer execution until enumeration. Streaming operators can produce rows incrementally. Sorts and groupings need buffering. | Queries are deferred until execution or materialization. Ordinary in-memory query iteration prepares selected items up front. The separate watcher can emit during a prepared scan. |
+| Deferred local execution | Most sequence-producing operators defer execution until enumeration. Streaming operators can produce rows incrementally. Sorts and groupings need buffering. | Queries are deferred until execution or materialization. In-memory materialization returns a fallible collection. The separate watcher can emit during a prepared scan. |
 | Short circuit | Operators such as `Any`, `First`, and `Take` can stop reading early. Upstream sort or grouping can change what must be consumed. | Vec `exists` has first-candidate fast paths. Feeds stop at an exhausted `take`, including before an upstream poll for `take(0)`. Vec watches can examine a block beyond the final selected row. |
 | Async row stream | `await foreach` over `IAsyncEnumerable<T>`, with composable pull-based operators and cancellation tokens. EF Core can expose a provider stream through `AsAsyncEnumerable`. | `Feed::new(stream)` supplies arrivals. Vec, SQLite, MongoDB, and feeds share callback dispatch. A watched query returns progress and delivers rows through callbacks. |
 | Async predicates and selectors | Many local async operators accept `ValueTask`-returning delegates and a cancellation token. | Captured expressions are synchronous. Source retrieval can be asynchronous. Hooks are synchronous callbacks on the executing or awaiting task. |
@@ -70,6 +70,7 @@
 | `.distinct()` | Yes (preserves first-appearance order) | Yes | Yes | Yes | Yes | Refused before polling |
 | Sort and ordered paging | Yes | Yes | Yes | Yes | Yes | Sort refused before polling |
 | Ordinary rows, first, count, exists | Yes | Yes | Yes | Yes (sync & native async) | Yes | Async terminals in arrival order |
+| Exact fixed-point division | Yes | Yes, managed | Refused | Refused | Yes | Yes, per row |
 | Checked sum, `min`, `max`, `avg`, and multi-measure `summarize` (`i64`, `u64`, `f64`, `Decimal`) | Yes | Yes | Yes | Yes (`Vec<u8>` `min`/`max` refused) | Yes | Yes, single-pass $O(1)$ fold |
 | Grouping (`group_by`) | Yes (measures and `g.rows()`/`Groups`) | Yes (portable measure projections) | Yes (portable measure projections) | Yes (portable measure projections) | Yes (portable measure projections) | Refused before polling |
 | Projected inner join (`.join(..).select(..)`) + post-join `group_by` / `sum` | Yes (plus zero-copy `.pairs()`) | Yes (`SqliteDatabase`) | Yes (`PgDatabase`) | Yes (`MongoDatabase` & `AsyncMongoDatabase`) | Yes (`JsonDocDatabase`) | Refused before polling |
@@ -85,14 +86,14 @@ SQLite is currently an in-memory store. MongoDB conformance runs against a stand
 
 | Question | .NET LINQ and providers | LinqR |
 | --- | --- | --- |
-| Does a typed assignment trigger execution? | Changing a variable's declared type does not materialize a query. A terminal or enumeration executes it. | A supported explicit Vec binding in `#[linqr::queries]` requests materialization. Plain Rust uses `.into()` or `.to_vec()`. |
+| Does a typed assignment trigger execution? | Changing a variable's declared type does not materialize a query. A terminal or enumeration executes it. | `#[linqr::queries]` supports `Result<Vec<_>, _>` bindings. Ordinary code uses `to_vec()?` or `collect_into()?`. |
 | What does a second sort mean? | `ThenBy` adds a secondary key. A second `OrderBy` establishes a new primary ordering. | A later `order_by` becomes primary and keeps previous order for ties. Put the primary and secondary keys in one tuple when the intent is a single ordering. |
 | What happens with missing values? | CLR nullable behavior applies locally. EF Core typically compensates for SQL three-valued logic. Server behavior remains provider-dependent. | Optional equality is two-valued, including absence equaling absence. Checked `sum` skips null values and returns zero on an empty input. `avg`, `min` and `max` return `None` when no value is present across local and server execution. |
 | What do lengths measure? | .NET local string length counts UTF-16 code units. Provider string functions depend on the backend. | `len()` means UTF-8 bytes and `chars().count()` means Unicode scalar values. Adapters certify these separately. |
 | Which values are portable? | Local LINQ can work with decimals, nested objects and sequences, and caller-defined types. Database translations depend on mappings and the provider. | Supports numeric (`i8`..`i64`, `u8`..`u64`, `f32`, `f64`, `Decimal`) and text scalars, enums, byte strings, dates, timestamps, UUIDs, and one level of nested value fields. Queryable list fields and optional nested structs remain absent. MongoDB refuses sub-millisecond timestamps and byte-string ordering. |
 | Can the caller choose equality and ordering? | Local operators expose comparer overloads. Database translation of custom comparers or collation depends on the provider. | Captured expressions use the query language's type semantics. Sort direction is configurable per key. There is no portable overload for passing a user comparer. |
 | Where can custom code run? | Local delegates can invoke application code. EF Core can evaluate parts of the top-level projection on the client. | The expression must fit a frontend and the selected backend. Adapters surface refusals for recognized unsupported operations. Once results are delivered, caller code can run in `on_each` or in native Rust iteration. |
-| How do numbers and errors travel? | CLR overloads define their types and checked behavior locally. Provider arithmetic, coercion and exceptions depend on translation. | The capture language supports checked `i64` arithmetic in memory. Selected MongoDB sum pipelines preserve checked accumulation. Ordinary SQLite and MongoDB arithmetic still has parity gaps. Supported terminals expose typed errors, and some invalid decodes can still panic. |
+| How do numbers and errors travel? | CLR overloads define their types and checked behavior locally. Provider arithmetic, coercion and exceptions depend on translation. | In-memory evaluation and decoding return `Result`. Arithmetic includes checked `i64` and exact Decimal division. Providers preserve the requested semantics or refuse the expression. |
 | What counts as 100%? | Application-defined when progress is added around a query. | Completion of the measured quantity. An early window can finish before 100% of input has been examined. A run without a meaningful denominator emits no percentage. |
 
 [EF Core null comparisons](https://learn.microsoft.com/en-us/ef/core/querying/null-comparisons) · [LinqR column types](../README.md#column-types) · [LinqR frontend differences](../README.md#differences-between-the-frontends) · [LinqR limits](../README.md#limits)
@@ -106,7 +107,7 @@ bool anyOpen = tickets.Any(t => t.Open);
 ```
 
 ```rust
-let any_open = tickets.query(|t| t.open).exists();
+let any_open = tickets.query(|t| t.open).exists()?;
 ```
 
 For the first ten open IDs, the .NET function can be applied to each compatible provider source. LinqR makes the reusable shape a typed plan value. Here both execution paths request rows explicitly.
@@ -121,7 +122,7 @@ var ids = await FirstOpenIds(db.Tickets).ToListAsync();
 ```rust
 let first_open_ids = Ticket::plan().query(|t| t.open)
     .order_by(|t| t.id).take(10).select(|t| t.id);
-let ids = tickets.apply(&first_open_ids).to_vec();
+let ids = tickets.apply(&first_open_ids).to_vec()?;
 sqlite.apply(&first_open_ids).on_each(show_id).await?;
 ```
 

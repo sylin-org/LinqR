@@ -1,8 +1,8 @@
 //! Deferred joins and relationship filters. Each predicate uses a schema with separate field ranges
 //! for the two inputs, including when both occurrences have the same entity type.
-use crate::capture::{capture_predicate, capture_values, Val};
+use crate::capture::{capture_predicate, capture_values, Leaf, Val};
 use crate::collections::{try_run, MemSource};
-use crate::entity::{EncodeError, NotAColumn};
+use crate::entity::NotAColumn;
 use crate::group::{SumTotal, Summable};
 use crate::ir::*;
 use crate::query::{LinqSource, Query, SelectShape, Terminals};
@@ -11,6 +11,9 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, OnceLock};
+
+mod plan;
+pub use plan::*;
 
 /// Right input with a predicate whose signature is supplied by the consuming join.
 pub struct Relationship<I, P, F> {
@@ -56,27 +59,41 @@ pub trait JoinInput: Sized {
     type Row: Queryable;
     type Backend: JoinBackend;
     type Source: JoinSource<Entity = Self::Row, Backend = Self::Backend>;
-    fn into_join_parts(self) -> (Self::Source, LogicalPlan<Self::Row>);
-    fn into_join_leaf(self) -> Self::Backend {
-        let (source, plan) = self.into_join_parts();
-        source.join_leaf(plan)
-    }
+    type Spec: BindInput<Self::Handles, Source = Self::Source>;
+    type Handles;
+    fn into_branch(self) -> (Branch<Self::Row, Self::Spec>, Self::Handles);
 }
 impl<S: JoinSource> JoinInput for S {
     type Row = S::Entity;
     type Backend = S::Backend;
     type Source = S;
-    fn into_join_parts(self) -> (S, LogicalPlan<Self::Row>) {
-        (self, S::Entity::plan().logical)
+    type Spec = ();
+    type Handles = S;
+    fn into_branch(self) -> (Branch<Self::Row, ()>, S) {
+        (
+            Branch {
+                input: (),
+                plan: S::Entity::plan().logical,
+            },
+            self,
+        )
     }
 }
-impl<S: JoinSource, M: crate::ir::WholeRowMode> JoinInput for Query<S, S::Entity, (), M> {
+impl<S: JoinSource, M: WholeRowMode, I: QueryInput<S>> JoinInput for Query<S, S::Entity, (), M, I> {
     type Row = S::Entity;
     type Backend = S::Backend;
     type Source = S;
-    fn into_join_parts(self) -> (S, LogicalPlan<Self::Row>) {
-        let (source, plan) = self.into_parts();
-        (source, plan.logical)
+    type Spec = I::Spec;
+    type Handles = I::Handles;
+    fn into_branch(self) -> (Branch<Self::Row, I::Spec>, I::Handles) {
+        let (input, handles) = self.source.split();
+        (
+            Branch {
+                input,
+                plan: self.plan.logical,
+            },
+            handles,
+        )
     }
 }
 
@@ -84,7 +101,7 @@ impl<S: JoinSource, M: crate::ir::WholeRowMode> JoinInput for Query<S, S::Entity
 /// so the prelude preserves the standard library's string and slice join methods.
 #[doc(hidden)]
 pub trait JoinStart: JoinInput {}
-impl<S: JoinSource, M: crate::ir::WholeRowMode> JoinStart for Query<S, S::Entity, (), M> {}
+impl<S: JoinSource, M: WholeRowMode, I: QueryInput<S>> JoinStart for Query<S, S::Entity, (), M, I> {}
 impl<'a, E: crate::collections::VecElement + 'a> JoinStart for &'a Vec<E> where
     E::Row: Field<Leaf = NotAColumn>
 {
@@ -108,11 +125,12 @@ where
 #[derive(Clone)]
 pub struct JoinExpression {
     pub schema: &'static Schema,
-    pub arena: PlanArena,
+    pub arena: Arc<PlanArena>,
     pub root: ExprId,
 }
 
 #[doc(hidden)]
+#[derive(Clone)]
 pub enum JoinTree<B> {
     Source(B),
     Invalid(EvalError),
@@ -133,12 +151,15 @@ pub trait JoinedTreeSource: LinqSource {
 
 #[doc(hidden)]
 pub trait JoinBackend: Sized {
-    type Error: From<EvalError>;
+    type Sum<V: SumTotal>;
     type Source<Shape: Queryable>: JoinedTreeSource<Entity = Shape, Backend = Self>;
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape>;
 
-    fn sum<V: SumTotal>(tree: JoinTree<Self>, measure: JoinExpression) -> Result<V, Self::Error>;
+    fn sum<Shape: Queryable, V: SumTotal>(
+        tree: JoinTree<Self>,
+        measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
+    ) -> Self::Sum<V>;
 }
 
 /// Source integration for relationship filters that preserve the left row type.
@@ -188,38 +209,6 @@ impl<B: Clone, Shape> Clone for JoinedSource<B, Shape> {
     }
 }
 
-impl<B: Clone> Clone for JoinTree<B> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Source(b) => Self::Source(b.clone()),
-            Self::Invalid(e) => Self::Invalid(e.clone()),
-            Self::Filter(inner, expr) => Self::Filter(
-                Box::new((**inner).clone()),
-                JoinExpression {
-                    schema: expr.schema,
-                    arena: expr.arena.clone(),
-                    root: expr.root,
-                },
-            ),
-            Self::Inner {
-                left,
-                right,
-                on,
-                left_width,
-            } => Self::Inner {
-                left: Box::new((**left).clone()),
-                right: right.clone(),
-                on: JoinExpression {
-                    schema: on.schema,
-                    arena: on.arena.clone(),
-                    root: on.root,
-                },
-                left_width: *left_width,
-            },
-        }
-    }
-}
-
 impl<B, Shape: Queryable> LinqSource for JoinedSource<B, Shape> {
     type Entity = Shape;
 }
@@ -232,9 +221,10 @@ impl<B, Shape: Queryable> JoinedTreeSource for JoinedSource<B, Shape> {
 }
 
 /// A deferred query over two or more row bindings.
-pub struct Joined<B, T, const N: usize> {
-    tree: JoinTree<B>,
-    shape: PhantomData<fn() -> T>,
+pub struct Joined<B, T, const N: usize, Ps, H> {
+    plan: JoinPlan<T, N, Ps>,
+    handles: H,
+    backend: PhantomData<fn() -> B>,
 }
 
 // A synthetic scope row gives the existing capture frontends separate field IDs
@@ -245,9 +235,6 @@ impl<L: Queryable, R: Queryable> FromRow for Pair<L, R> {
     const WIDTH: usize = L::LEAVES + R::LEAVES;
     fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
         Ok(Self(L::try_from_row(it)?, R::try_from_row(it)?))
-    }
-    fn from_row(it: &mut dyn Iterator<Item = Scalar>) -> Self {
-        Self::try_from_row(it).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 #[doc(hidden)]
@@ -351,7 +338,7 @@ fn predicate<T: Queryable>(f: impl Fn(&T::Proxy) -> bool) -> Result<JoinExpressi
     let root = capture_predicate::<T, _>(&mut arena, f);
     Ok(JoinExpression {
         schema,
-        arena,
+        arena: Arc::new(arena),
         root,
     })
 }
@@ -393,17 +380,36 @@ where
     L: Queryable,
     R: Queryable<Proxy = P>,
 {
-    type Output = Joined<I::Backend, Pair<L, R>, 2>;
+    type Output = Joined<
+        I::Backend,
+        Pair<L, R>,
+        2,
+        (Branch<L, I::Spec>, Branch<R, J::Spec>),
+        (I::Handles, J::Handles),
+    >;
     fn join(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool>) -> Self::Output {
         let on = predicate::<Pair<L, R>>(|p| (relationship.predicate)(&p.0, &p.1));
-        Joined::append(
-            JoinTree::Source(self.into_join_leaf()),
-            relationship.input.into_join_leaf(),
-            on,
-            L::LEAVES,
+        let (left, lh) = self.into_branch();
+        let (right, rh) = relationship.input.into_branch();
+        Joined::new(
+            JoinTree::Source(()).append(on, L::LEAVES),
+            (left, right),
+            (lh, rh),
         )
     }
 }
+
+type InputBranch<I> = Branch<<I as JoinInput>::Row, <I as JoinInput>::Spec>;
+type RelatedQuery<I, J> = Query<
+    <<I as JoinInput>::Backend as RelationshipBackend<<I as JoinInput>::Source>>::Filtered,
+    <I as JoinInput>::Row,
+    (),
+    WholeRow,
+    Bound<
+        RelatedPlan<InputBranch<I>, InputBranch<J>>,
+        (<I as JoinInput>::Handles, <J as JoinInput>::Handles),
+    >,
+>;
 
 impl<I, J, L, R, P> With<Relationship<J, P, fn(&L::Proxy, &P) -> bool>> for I
 where
@@ -413,7 +419,7 @@ where
     L: Queryable,
     R: Queryable<Proxy = P>,
 {
-    type Output = Query<<I::Backend as RelationshipBackend<I::Source>>::Filtered, L>;
+    type Output = RelatedQuery<I, J>;
 
     fn with(self, relationship: Relationship<J, P, fn(&L::Proxy, &P) -> bool>) -> Self::Output {
         related(self, relationship, true)
@@ -428,7 +434,7 @@ fn related<I, J, L, R, P>(
     left: I,
     right: Relationship<J, P, fn(&L::Proxy, &P) -> bool>,
     presence: bool,
-) -> Query<<I::Backend as RelationshipBackend<I::Source>>::Filtered, L>
+) -> RelatedQuery<I, J>
 where
     I: JoinInput<Row = L>,
     I::Backend: RelationshipBackend<I::Source>,
@@ -437,77 +443,101 @@ where
     R: Queryable<Proxy = P>,
 {
     let on = predicate::<Pair<L, R>>(|p| (right.predicate)(&p.0, &p.1));
-    let (left, plan) = left.into_join_parts();
-    let source = I::Backend::related(left, plan, right.input.into_join_leaf(), on, presence);
-    Query::start(source, L::plan())
+    let (left, lh) = left.into_branch();
+    let (right, rh) = right.input.into_branch();
+    Query::from_input(
+        Bound {
+            spec: RelatedPlan {
+                left,
+                right,
+                on,
+                presence,
+            },
+            handles: (lh, rh),
+        },
+        L::plan(),
+    )
 }
 
-impl<B, T, const N: usize> Joined<B, T, N> {
-    fn append(
-        left: JoinTree<B>,
-        right: B,
-        on: Result<JoinExpression, EvalError>,
-        left_width: usize,
-    ) -> Self {
-        let tree = match on {
+impl JoinTree<()> {
+    fn append(self, on: Result<JoinExpression, EvalError>, left_width: usize) -> Self {
+        match on {
             Ok(on) => JoinTree::Inner {
-                left: Box::new(left),
-                right,
+                left: Box::new(self),
+                right: (),
                 on,
                 left_width,
             },
             Err(error) => JoinTree::Invalid(error),
-        };
-        Self {
-            tree,
-            shape: PhantomData,
-        }
-    }
-    fn filter(self, condition: Result<JoinExpression, EvalError>) -> Self {
-        let tree = match condition {
-            Ok(condition) => JoinTree::Filter(Box::new(self.tree), condition),
-            Err(error) => JoinTree::Invalid(error),
-        };
-        Self {
-            tree,
-            shape: PhantomData,
         }
     }
 }
 
-fn sum_expression<T, V>(f: impl Fn(&T::Proxy) -> Val<V>) -> JoinExpression
+impl<B, T, const N: usize, Ps, H> Joined<B, T, N, Ps, H> {
+    fn new(tree: JoinTree<()>, branches: Ps, handles: H) -> Self {
+        Self {
+            plan: JoinPlan {
+                tree,
+                branches,
+                shape: PhantomData,
+            },
+            handles,
+            backend: PhantomData,
+        }
+    }
+    /// The complete join, independent of the original source handles.
+    pub fn plan(&self) -> JoinPlan<T, N, Ps>
+    where
+        Ps: Clone,
+    {
+        self.plan.clone()
+    }
+
+    fn into_tree(self) -> JoinTree<B>
+    where
+        Ps: JoinLeaves<H, Backend = B>,
+    {
+        self.plan.into_tree(self.handles)
+    }
+    fn filter(mut self, condition: Result<JoinExpression, EvalError>) -> Self {
+        self.plan.tree = match condition {
+            Ok(condition) => JoinTree::Filter(Box::new(self.plan.tree), condition),
+            Err(error) => JoinTree::Invalid(error),
+        };
+        self
+    }
+}
+
+fn sum_measure<T, V>(f: impl Fn(&T::Proxy) -> Val<V>) -> Result<(LogicalPlan<T>, ExprId), EvalError>
 where
     T: Queryable,
     V: ColumnType,
 {
-    use crate::capture::{capture_values, Leaf};
-    let schema = T::schema();
-    let mut arena = PlanArena::for_schema(schema);
-    let ids = capture_values::<T, Val<V>, _, _>(&mut arena, 1, f, |v, sink| sink(v.term()));
-    JoinExpression {
-        schema,
-        arena,
-        root: ids[0],
-    }
+    check_scope::<T>()?;
+    let mut plan = T::plan().logical;
+    let ids = capture_values::<T, Val<V>, _, _>(&mut plan.data_mut().arena, 1, f, |v, sink| {
+        sink(v.term())
+    });
+    Ok((plan, ids[0]))
 }
 
 macro_rules! joined_scope {
     ($arity:literal, $shape:ty; $($ty:ident => $($field:tt),+);+) => {
-        impl<Backend, $($ty: Queryable),+> Joined<Backend, $shape, $arity> {
+        impl<Backend:JoinBackend, Ps: JoinLeaves<H,Backend=Backend>, H, $($ty: Queryable),+> Joined<Backend, $shape, $arity, Ps,H> {
             pub fn query(self, f: impl Fn($(&$ty::Proxy),+) -> bool) -> Self {
                 self.filter(predicate::<$shape>(|p| f($(&p$(.$field)+),+)))
             }
         }
 
-        impl<Backend: JoinBackend, $($ty: Queryable),+> Joined<Backend, $shape, $arity> {
+        impl<Backend: JoinBackend, Ps: JoinLeaves<H,Backend=Backend>, H, $($ty: Queryable),+> Joined<Backend, $shape, $arity, Ps,H> {
             /// Projects each matching joined tuple into a [`Queryable`] output `P::Out` (a value,
             /// tuple of up to six columns, or `#[derive(Projection)]` struct), returning an
             /// ordinary [`Query`] stream supporting `.query(..)`, `.group_by(..)`, `.summarize(..)`,
             /// `.order_by(..)`, `.skip(..)`, `.take(..)`, `.distinct()`, `.watch()`, and `.paging()`.
             pub fn select<P, NextDest, F>(
-                self,
+                mut self,
                 f: F,
-            ) -> Query<Backend::Source<$shape>, P::Out, NextDest, Projected>
+            ) -> Query<Backend::Source<$shape>, P::Out, NextDest, Projected, Bound<JoinPlan<$shape,$arity,Ps>,H>>
             where
                 P: SelectShape,
                 F: Fn($(&$ty::Proxy),+) -> P,
@@ -518,8 +548,9 @@ macro_rules! joined_scope {
                     data.projections = (0..P::Out::WIDTH)
                         .map(|_| data.arena.intern(ExprNode::ConstBool(false)))
                         .collect();
-                    return Query::start(
-                        Backend::into_source::<$shape>(JoinTree::Invalid(err)),
+                    self.plan.tree = JoinTree::Invalid(err);
+                    return Query::from_input(
+                        Bound { spec: self.plan, handles: self.handles },
                         Plan::from_logical(dummy.logical),
                     );
                 }
@@ -536,48 +567,49 @@ macro_rules! joined_scope {
                     data.projection_start = data.stages.len();
                     data.refresh_mask();
                 }
-                Query::start(
-                    Backend::into_source::<$shape>(self.tree),
+                Query::from_input(
+                    Bound { spec: self.plan, handles: self.handles },
                     Plan::from_logical(plan.logical),
                 )
             }
 
+            /// Adds the selected values with checked arithmetic.
             pub fn sum<V: Summable>(self, f: impl Fn($(&$ty::Proxy),+) -> Val<V>)
-                -> Result<V::Total, Backend::Error> {
-                check_scope::<$shape>()?;
-                Backend::sum(self.tree, sum_expression::<$shape, V>(|p| f($(&p$(.$field)+),+)))
+                -> Backend::Sum<V::Total> {
+                Backend::sum(self.into_tree(), sum_measure::<$shape, V>(|p| f($(&p$(.$field)+),+)))
             }
         }
 
-        impl<Backend: JoinBackend, $($ty: Queryable),+> Joined<Backend, $shape, $arity>
+        impl<Backend: JoinBackend, Ps: JoinLeaves<H,Backend=Backend>, H, $($ty: Queryable),+> Joined<Backend, $shape, $arity, Ps,H>
         where
             Backend::Source<$shape>: Terminals<Entity = $shape>,
         {
             pub fn count(self) -> <Backend::Source<$shape> as Terminals>::Count {
-                Backend::into_source::<$shape>(self.tree).run_count(<$shape>::plan().logical)
+                Backend::into_source::<$shape>(self.into_tree()).run_count(<$shape>::plan().logical)
             }
 
             pub fn exists(self) -> <Backend::Source<$shape> as Terminals>::Exists {
-                Backend::into_source::<$shape>(self.tree).run_exists(<$shape>::plan().logical)
+                Backend::into_source::<$shape>(self.into_tree()).run_exists(<$shape>::plan().logical)
             }
         }
     };
 }
 
 macro_rules! next_join {
-    ($arity:literal, $shape:ty; $($ty:ident => $($field:tt),+);+) => {
-        impl<Backend, I, R, P, $($ty),+> Join<Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> bool>>
-            for Joined<Backend, $shape, $arity>
+    ($arity:literal, $shape:ty, $($n:tt : $ps:ident $h:ident),+; $($ty:ident => $($field:tt),+);+) => {
+        impl<Backend, I, R, P, $($ps, $h,)+ $($ty),+> Join<Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> bool>>
+            for Joined<Backend, $shape, $arity, ($($ps,)+),($($h,)+)>
         where
             Backend: JoinBackend,
             I: JoinInput<Row = R, Backend = Backend>,
             R: Queryable<Proxy = P>,
             $($ty: Queryable),+
         {
-            type Output = Joined<Backend, Pair<$shape, R>, { $arity + 1 }>;
+            type Output = Joined<Backend, Pair<$shape, R>, { $arity + 1 }, ($($ps,)+ InputBranch<I>), ($($h,)+ I::Handles)>;
             fn join(self, next: Relationship<I, P, fn($(&$ty::Proxy,)+ &P) -> bool>) -> Self::Output {
                 let on = predicate::<Pair<$shape, R>>(|p| (next.predicate)($(&p.0$(.$field)+,)+ &p.1));
-                Joined::append(self.tree, next.input.into_join_leaf(), on, <$shape>::LEAVES)
+                let (right,rh) = next.input.into_branch();
+                Joined::new(self.plan.tree.append(on, <$shape>::LEAVES), ($(self.plan.branches.$n,)+right), ($(self.handles.$n,)+rh))
             }
         }
     };
@@ -586,8 +618,8 @@ macro_rules! next_join {
 joined_scope!(2, Pair<A, B>; A => 0; B => 1);
 joined_scope!(3, Pair<Pair<A, B>, C>; A => 0,0; B => 0,1; C => 1);
 joined_scope!(4, Pair<Pair<Pair<A, B>, C>, D>; A => 0,0,0; B => 0,0,1; C => 0,1; D => 1);
-next_join!(2, Pair<A, B>; A => 0; B => 1);
-next_join!(3, Pair<Pair<A, B>, C>; A => 0,0; B => 0,1; C => 1);
+next_join!(2, Pair<A, B>, 0:P0 H0, 1:P1 H1; A => 0; B => 1);
+next_join!(3, Pair<Pair<A, B>, C>, 0:P0 H0, 1:P1 H1, 2:P2 H2; A => 0,0; B => 0,1; C => 1);
 
 struct Rows<'a> {
     len: usize,
@@ -641,10 +673,14 @@ impl MemoryJoin<'_> {
     fn keys(self, field: FieldId) -> Result<RelationshipIndex, EvalError> {
         let build = || {
             let rows = (self.read)()?;
-            Ok(Arc::new((0..rows.len)
-                .map(|i| (rows.read)(i, field))
-                .filter(|key| *key != Scalar::Null)
-                .collect()))
+            let mut keys = HashSet::new();
+            for i in 0..rows.len {
+                let key = (rows.read)(i, field).checked()?;
+                if key != Scalar::Null {
+                    keys.insert(key);
+                }
+            }
+            Ok(Arc::new(keys))
         };
         if let Some(indexes) = self.indexes {
             let mut indexes = indexes.lock().expect("relationship index lock");
@@ -794,10 +830,6 @@ impl<S: MemSource> MemSource for MemoryRelated<'_, S> {
     type Item = S::Item;
     const ORDER: OrderState = S::ORDER;
 
-    fn into_items(self) -> Vec<Self::Item> {
-        self.try_into_items().expect("in-memory query succeeded")
-    }
-
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
         let on = self.on?;
         let left_width = S::Entity::LEAVES;
@@ -824,19 +856,21 @@ impl<S: MemSource> MemSource for MemoryRelated<'_, S> {
             return Ok(selected);
         }
         let keys = self.right.keys(right_key)?;
-        let mut left = try_run(self.left, &self.plan)?;
-        left.retain(|item| keys.contains(&item.borrow().field_scalar(left_key)) == self.presence);
-        Ok(left)
+        let mut selected = Vec::new();
+        crate::collections::visit_selected(self.left, &self.plan, |item| {
+            let key = item.borrow().field_scalar(left_key).checked()?;
+            if keys.contains(&key) == self.presence {
+                selected.push(item);
+            }
+            Ok(())
+        })?;
+        Ok(selected)
     }
 }
 
 impl<'a, Shape: Queryable> MemSource for JoinedSource<MemoryJoin<'a>, Shape> {
     type Item = Shape;
     const ORDER: OrderState = OrderState::TotalOrder;
-
-    fn into_items(self) -> Vec<Self::Item> {
-        self.try_into_items().expect("in-memory joined query succeeded")
-    }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
         let mut out = Vec::new();
@@ -845,8 +879,7 @@ impl<'a, Shape: Queryable> MemSource for JoinedSource<MemoryJoin<'a>, Shape> {
             for i in 0..Shape::LEAVES {
                 scalars.push(row(FieldId(i as u16)).checked()?);
             }
-            let item = Shape::try_from_row(&mut scalars.into_iter())
-                .map_err(|e| EvalError::InvalidValue(EncodeError(e.0)))?;
+            let item = Shape::try_from_row(&mut scalars.into_iter())?;
             out.push(item);
             Ok(())
         })?;
@@ -854,17 +887,20 @@ impl<'a, Shape: Queryable> MemSource for JoinedSource<MemoryJoin<'a>, Shape> {
     }
 }
 
-impl<'a, A: Queryable, B: Queryable> Joined<MemoryJoin<'a>, Pair<A, B>, 2> {
+impl<'a, Ps: JoinLeaves<H, Backend = MemoryJoin<'a>>, H, A: Queryable, B: Queryable>
+    Joined<MemoryJoin<'a>, Pair<A, B>, 2, Ps, H>
+{
     /// Materializes zero-copy borrowed entity reference pairs `(&A, &B)` without cloning rows.
     /// Available only on in-memory borrowed sources (`MemoryJoin`).
-    pub fn try_pairs(self) -> Result<Vec<(&'a A, &'a B)>, EvalError> {
+    pub fn pairs(self) -> Result<Vec<(&'a A, &'a B)>, EvalError> {
         let mut out = Vec::new();
-        self.tree.visit_with_refs(&mut |_row, refs| {
-            let a = refs[0]
-                .downcast_ref::<A>()
+        self.into_tree().visit_with_refs(&mut |_row, refs| {
+            let a = refs
+                .get(0)
+                .and_then(|slot| slot.downcast_ref::<A>())
                 .ok_or(EvalError::UnsupportedJoin("left join source does not lend borrowed references"))?;
-            let b = refs[1]
-                .downcast_ref::<B>()
+            let b = refs.get(1)
+                .and_then(|slot| slot.downcast_ref::<B>())
                 .ok_or(EvalError::UnsupportedJoin("right join source does not lend borrowed references"))?;
             out.push((a, b));
             Ok(())
@@ -872,63 +908,94 @@ impl<'a, A: Queryable, B: Queryable> Joined<MemoryJoin<'a>, Pair<A, B>, 2> {
         Ok(out)
     }
 
-    /// Materializes zero-copy borrowed entity reference pairs `(&A, &B)` without cloning rows.
-    pub fn pairs(self) -> Vec<(&'a A, &'a B)> {
-        self.try_pairs().expect("in-memory joined pairs succeeded")
-    }
 }
 
-impl<'a, A: Queryable, B: Queryable, C: Queryable> Joined<MemoryJoin<'a>, Pair<Pair<A, B>, C>, 3> {
-    pub fn try_tuples(self) -> Result<Vec<(&'a A, &'a B, &'a C)>, EvalError> {
+impl<
+        'a,
+        Ps: JoinLeaves<H, Backend = MemoryJoin<'a>>,
+        H,
+        A: Queryable,
+        B: Queryable,
+        C: Queryable,
+    > Joined<MemoryJoin<'a>, Pair<Pair<A, B>, C>, 3, Ps, H>
+{
+    pub fn tuples(self) -> Result<Vec<(&'a A, &'a B, &'a C)>, EvalError> {
         let mut out = Vec::new();
-        self.tree.visit_with_refs(&mut |_row, refs| {
-            let a = refs[0].downcast_ref::<A>().ok_or(EvalError::UnsupportedJoin("join input 0 is not borrowed"))?;
-            let b = refs[1].downcast_ref::<B>().ok_or(EvalError::UnsupportedJoin("join input 1 is not borrowed"))?;
-            let c = refs[2].downcast_ref::<C>().ok_or(EvalError::UnsupportedJoin("join input 2 is not borrowed"))?;
+        self.into_tree().visit_with_refs(&mut |_row, refs| {
+            let a = refs
+                .get(0)
+                .and_then(|slot| slot.downcast_ref::<A>())
+                .ok_or(EvalError::UnsupportedJoin("join input 0 is not borrowed"))?;
+            let b = refs
+                .get(1)
+                .and_then(|slot| slot.downcast_ref::<B>())
+                .ok_or(EvalError::UnsupportedJoin("join input 1 is not borrowed"))?;
+            let c = refs
+                .get(2)
+                .and_then(|slot| slot.downcast_ref::<C>())
+                .ok_or(EvalError::UnsupportedJoin("join input 2 is not borrowed"))?;
             out.push((a, b, c));
             Ok(())
         })?;
         Ok(out)
     }
 
-    pub fn tuples(self) -> Vec<(&'a A, &'a B, &'a C)> {
-        self.try_tuples().expect("in-memory joined tuples succeeded")
-    }
 }
 
-impl<'a, A: Queryable, B: Queryable, C: Queryable, D: Queryable>
-    Joined<MemoryJoin<'a>, Pair<Pair<Pair<A, B>, C>, D>, 4>
+impl<
+        'a,
+        Ps: JoinLeaves<H, Backend = MemoryJoin<'a>>,
+        H,
+        A: Queryable,
+        B: Queryable,
+        C: Queryable,
+        D: Queryable,
+    > Joined<MemoryJoin<'a>, Pair<Pair<Pair<A, B>, C>, D>, 4, Ps, H>
 {
-    pub fn try_tuples(self) -> Result<Vec<(&'a A, &'a B, &'a C, &'a D)>, EvalError> {
+    pub fn tuples(self) -> Result<Vec<(&'a A, &'a B, &'a C, &'a D)>, EvalError> {
         let mut out = Vec::new();
-        self.tree.visit_with_refs(&mut |_row, refs| {
-            let a = refs[0].downcast_ref::<A>().ok_or(EvalError::UnsupportedJoin("join input 0 is not borrowed"))?;
-            let b = refs[1].downcast_ref::<B>().ok_or(EvalError::UnsupportedJoin("join input 1 is not borrowed"))?;
-            let c = refs[2].downcast_ref::<C>().ok_or(EvalError::UnsupportedJoin("join input 2 is not borrowed"))?;
-            let d = refs[3].downcast_ref::<D>().ok_or(EvalError::UnsupportedJoin("join input 3 is not borrowed"))?;
+        self.into_tree().visit_with_refs(&mut |_row, refs| {
+            let a = refs
+                .get(0)
+                .and_then(|slot| slot.downcast_ref::<A>())
+                .ok_or(EvalError::UnsupportedJoin("join input 0 is not borrowed"))?;
+            let b = refs
+                .get(1)
+                .and_then(|slot| slot.downcast_ref::<B>())
+                .ok_or(EvalError::UnsupportedJoin("join input 1 is not borrowed"))?;
+            let c = refs
+                .get(2)
+                .and_then(|slot| slot.downcast_ref::<C>())
+                .ok_or(EvalError::UnsupportedJoin("join input 2 is not borrowed"))?;
+            let d = refs
+                .get(3)
+                .and_then(|slot| slot.downcast_ref::<D>())
+                .ok_or(EvalError::UnsupportedJoin("join input 3 is not borrowed"))?;
             out.push((a, b, c, d));
             Ok(())
         })?;
         Ok(out)
     }
 
-    pub fn tuples(self) -> Vec<(&'a A, &'a B, &'a C, &'a D)> {
-        self.try_tuples().expect("in-memory joined tuples succeeded")
-    }
 }
 
 impl JoinBackend for MemoryJoin<'_> {
-    type Error = EvalError;
+    type Sum<V: SumTotal> = Result<V, EvalError>;
     type Source<Shape: Queryable> = JoinedSource<Self, Shape>;
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
         JoinedSource::new(tree)
     }
 
-    fn sum<V: SumTotal>(tree: JoinTree<Self>, measure: JoinExpression) -> Result<V, EvalError> {
+    fn sum<Shape: Queryable, V: SumTotal>(
+        tree: JoinTree<Self>,
+        measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
+    ) -> Self::Sum<V> {
+        let (plan, expr) = measure?;
+        let arena = plan.arena();
         let mut total = V::ZERO;
         tree.visit(&mut |row| {
-            let value = measure.evaluate(row)?;
+            let value = eval_fields(&arena.nodes, &arena.params, expr, row)?;
             total = total.add(&value).ok_or(EvalError::ArithmeticOverflow)?;
             Ok(())
         })?;
@@ -991,13 +1058,13 @@ impl<'r> JoinTree<MemoryJoin<'r>> {
                 }
                 let mut index: HashMap<Scalar, Vec<usize>> = HashMap::new();
                 for i in 0..rows.len {
-                    let key = (rows.read)(i, right_key);
+                    let key = (rows.read)(i, right_key).checked()?;
                     if key != Scalar::Null {
                         index.entry(key).or_default().push(i);
                     }
                 }
                 left.visit_with_refs(&mut |left, left_refs| {
-                    if let Some(matches) = index.get(&left(left_key)) {
+                    if let Some(matches) = index.get(&left(left_key).checked()?) {
                         for &i in matches {
                             let right = |field| (rows.read)(i, field);
                             combined.clear();

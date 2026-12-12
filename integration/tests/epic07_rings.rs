@@ -296,19 +296,19 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
     // -------------------------------------------------------------------------
     let t1_orders: Vec<InvoiceOrder> = orders
         .query(|o| o.tenant_id == 1)
-        .to_vec()
+        .to_vec().unwrap()
         .into_iter()
         .cloned()
         .collect();
     let t1_lines: Vec<InvoiceLine> = lines
         .query(|l| l.tenant_id == 1)
-        .to_vec()
+        .to_vec().unwrap()
         .into_iter()
         .cloned()
         .collect();
     let t1_refunds: Vec<RefundClaim> = refunds
         .query(|r| r.tenant_id == 1)
-        .to_vec()
+        .to_vec().unwrap()
         .into_iter()
         .cloned()
         .collect();
@@ -321,7 +321,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
                 .query(|l| l.tenant_id == 1 && l.sku.contains("GPU."))
                 .on(|o, l| o.id == l.order_id),
         )
-        .pairs();
+        .pairs().unwrap();
     assert_eq!(borrowed_pairs.len(), 2);
     assert!(std::ptr::eq(borrowed_pairs[0].0, &orders[0]));
     assert!(std::ptr::eq(borrowed_pairs[0].1, &lines[0]));
@@ -338,9 +338,9 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         .distinct()
         .order_by(q!(|r| *r));
     let expected_regions = vec!["EU".to_string(), "NA".to_string()];
-    assert_eq!(t1_orders.apply(&distinct_plan).to_vec(), expected_regions);
+    assert_eq!(t1_orders.apply(&distinct_plan).to_vec().unwrap(), expected_regions);
     assert_eq!(
-        (&t1_orders[..]).apply(&distinct_plan_q).to_vec(),
+        (&t1_orders[..]).apply(&distinct_plan_q).to_vec().unwrap(),
         expected_regions
     );
 
@@ -350,7 +350,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         .without((&t1_refunds).on(|o, r| o.id == r.order_id))
         .order_by(|o| o.id)
         .select(|o| o.id)
-        .to_vec();
+        .to_vec().unwrap();
     assert_eq!(expected_settled_ids, vec![1, 2, 3]);
 
     // Slice scoped semi-join agreement:
@@ -363,7 +363,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .without(scoped_refund_slice.on(|o, r| o.id == r.order_id))
             .order_by(|o| o.id)
             .select(|o| o.id)
-            .to_vec(),
+            .to_vec().unwrap(),
         expected_settled_ids
     );
 
@@ -380,7 +380,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
         .group_by(|row| row.0)
         .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
         .order_by(|r| r.0)
-        .to_vec();
+        .to_vec().unwrap();
     assert_eq!(
         expected_tier_rollup,
         vec![
@@ -485,6 +485,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
             .without(sq_refunds.on(|o, r| o.id == r.order_id))
             .join(sq_lines.on(|o, l| o.id == l.order_id))
             .sum(|_, l| l.qty * l.unit_price - l.rebate.unwrap_or(zero))
+            .await
             .unwrap(),
         expected_net_total
     );

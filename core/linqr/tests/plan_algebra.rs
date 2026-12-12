@@ -40,16 +40,16 @@ fn the_complement_includes_null_and_respects_set_algebra() {
     let value = above(20);
     let open = Row::plan().query(|row| row.open);
     let both = value.clone().then(&open);
-    assert_eq!(rows.apply(&both).count(), 1);
-    assert_eq!(rows.apply(&both.clone().not()).count(), 3);
+    assert_eq!(rows.apply(&both).count().unwrap(), 1);
+    assert_eq!(rows.apply(&both.clone().not()).count().unwrap(), 3);
     let de_morgan = value.clone().not().try_or_plan(&open.clone().not()).unwrap();
-    assert_eq!(rows.apply(&de_morgan).count(), 3);
+    assert_eq!(rows.apply(&de_morgan).count().unwrap(), 3);
     // Canonical De Morgan & commutative `or_plan` normalize to identical expressions:
     let commuted = open.not().try_or_plan(&value.not()).unwrap();
     let complemented = both.clone().not();
     assert_eq!(de_morgan.to_string(), commuted.to_string());
     assert_eq!(de_morgan.to_string(), complemented.to_string());
-    assert_eq!(rows.apply(&Row::plan().not()).count(), 0);
+    assert_eq!(rows.apply(&Row::plan().not()).count().unwrap(), 0);
     assert!(matches!(
         both.clone().take(1).try_not(),
         Err(PlanAlgebraError::ExpectedFilterOnly)
@@ -64,7 +64,7 @@ fn the_complement_includes_null_and_respects_set_algebra() {
         .take_opt(Some(1))
         .apply_if(false, &Row::plan().not())
         .apply_when_some(None::<i64>, above);
-    assert_eq!(query.count(), 1);
+    assert_eq!(query.count().unwrap(), 1);
 }
 
 #[derive(Queryable)]
@@ -138,27 +138,27 @@ fn typed_filter_composes_infallibly_and_widens_on_sort_or_window() {
     let complement: Filter<Row> = conj.clone().not();
     let de_morgan: Filter<Row> = high.not().or_plan(&open.clone().not());
     assert_eq!(complement.to_string(), de_morgan.to_string());
-    assert_eq!(rows.apply(&conj).count(), 1);
-    assert_eq!(rows.apply(&complement).count(), 3);
+    assert_eq!(rows.apply(&conj).count().unwrap(), 1);
+    assert_eq!(rows.apply(&complement).count().unwrap(), 3);
 
     // Borrowing rows (`&Row`), `group_by`, and dead-sort pruning work directly on `Filter<Row>`:
-    let borrowed: Vec<&Row> = rows.apply(&open).to_vec();
+    let borrowed: Vec<&Row> = rows.apply(&open).to_vec().unwrap();
     assert_eq!(borrowed.len(), 3);
     let grouped: Vec<(bool, u64)> = rows
         .apply(&open)
         .group_by(|r| r.open)
         .select(|g| (g.key, g.count()))
-        .into_iter()
-        .collect();
+        .to_vec()
+        .unwrap();
     assert_eq!(grouped, vec![(true, 3)]);
 
     // Adding `.order_by` or `.take` widens `Filter<Row>` to `Plan<Row>` (`WholeRow` mode):
     let staged: Plan<Row> = conj.order_by(|r| r.open).take(1);
     assert!(Filter::<Row>::try_from(staged.clone()).is_err());
     assert!(Filter::<Row>::try_from(Plan::<Row>::from(open)).is_ok());
-    assert_eq!(rows.apply(&staged).count(), 1);
+    assert_eq!(rows.apply(&staged).count().unwrap(), 1);
 
     // Dead-sort pruning on collections preserves exact count/existence and fallible sort errors:
-    assert_eq!(rows.query(|r| r.open).order_by(|r| r.value).count(), 3);
-    assert!(rows.query(|r| r.open).order_by(|r| r.value).exists());
+    assert_eq!(rows.query(|r| r.open).order_by(|r| r.value).count().unwrap(), 3);
+    assert!(rows.query(|r| r.open).order_by(|r| r.value).exists().unwrap());
 }

@@ -16,7 +16,7 @@ use linqr::watch::{Progress, RunFacts, WatchSource, Watcher};
 use linqr::{Decimal, Filter, LinqSource, Plan, Queryable};
 use linqr_relational::{
     bind_relational_params, check_relational_scalar, column_name, compile_relational, quote_ident,
-    table_name, CompiledRelational, RelationalDialect,
+    table_name, CompiledRelational, RelationalDatabase, RelationalDialect, RelationalQuery,
 };
 use linqr_storage::*;
 use sqlx::postgres::PgRow;
@@ -177,6 +177,16 @@ pub struct PgDatabase {
     pool: PgPool,
 }
 
+impl RelationalDatabase for PgDatabase {
+    fn same_database(&self, other: &Self) -> bool {
+        self.db_id == other.db_id
+    }
+
+    fn cross_database_join() -> StorageError {
+        StorageError::unsupported(SqlxRefusal::CrossDatabaseJoin)
+    }
+}
+
 impl PgDatabase {
     /// Wraps an existing caller-owned [`PgPool`].
     pub fn new(pool: PgPool) -> Self {
@@ -244,6 +254,15 @@ impl PgDatabase {
         seed: &[T],
     ) -> Result<AsyncPgTable<T>, StorageError> {
         let name = name.into();
+        let rows = Self::encode_seed(seed)?;
+        self.drop_table(&name).await?;
+        self.create_schema::<T>(&name, "UNLOGGED").await?;
+        let table = self.table_named(name);
+        self.insert_seed(&table, &rows).await?;
+        Ok(table)
+    }
+
+    fn encode_seed<T: Queryable>(seed: &[T]) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let schema = T::schema();
         let n_cols = schema.columns.len();
 
@@ -258,6 +277,15 @@ impl PgDatabase {
             encoded_rows.push(vals);
         }
 
+        Ok(encoded_rows)
+    }
+
+    async fn create_schema<T: Queryable>(
+        &self,
+        name: &str,
+        kind: &str,
+    ) -> Result<(), StorageError> {
+        let schema = T::schema();
         let col_defs: Vec<String> = schema
             .columns
             .iter()
@@ -282,16 +310,24 @@ impl PgDatabase {
             })
             .collect();
 
-        let quoted = quote_ident(&name);
-        sqlx::query(&format!("DROP TABLE IF EXISTS {quoted}"))
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx_error)?;
-        sqlx::query(&format!("CREATE UNLOGGED TABLE {quoted} ({})", col_defs.join(", ")))
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx_error)?;
+        let quoted = quote_ident(name);
+        sqlx::query(&format!(
+            "CREATE {kind} TABLE {quoted} ({})",
+            col_defs.join(", ")
+        ))
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
+    }
 
+    async fn insert_seed<T: Queryable>(
+        &self,
+        table: &AsyncPgTable<T>,
+        encoded_rows: &[Vec<Scalar>],
+    ) -> Result<(), StorageError> {
+        let schema = T::schema();
+        let quoted = quote_ident(table.name());
         if !encoded_rows.is_empty() {
             let col_names: Vec<String> = schema
                 .columns
@@ -361,7 +397,7 @@ impl PgDatabase {
             }
         }
 
-        Ok(self.table_named(name))
+        Ok(())
     }
 
     pub async fn exec_template_projected(
@@ -381,9 +417,7 @@ impl PgDatabase {
         tables: &[String],
     ) -> Result<Vec<T>, StorageError> {
         let rows = self.exec_template_projected(tpl, params, tables).await?;
-        rows.into_iter()
-            .map(|r| T::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
-            .collect()
+        decode_rows(rows)
     }
 
     pub async fn exec_template_count(
@@ -588,9 +622,7 @@ impl<Out: FromRow> AsyncRows for PgRows<Out> {
 
     async fn next(&mut self) -> Result<Option<Out>, StorageError> {
         if let Some(scalars) = self.rows.recv().await {
-            return Out::try_from_row(&mut scalars.into_iter())
-                .map(Some)
-                .map_err(StorageError::engine);
+            return decode_row(scalars).map(Some);
         }
         if let Some(worker) = self.worker.take() {
             match worker.await {
@@ -762,98 +794,22 @@ impl<Shape: Queryable> PgJoined<Shape> {
     }
 }
 
-fn extract_pg_join_tree(
-    tree: &JoinTree<PgJoin>,
-) -> Result<(PgDatabase, JoinTree<StorageRelation<String>>), StorageError> {
-    fn walk(
-        node: &JoinTree<PgJoin>,
-        db_slot: &mut Option<PgDatabase>,
-    ) -> Result<JoinTree<StorageRelation<String>>, StorageError> {
-        match node {
-            JoinTree::Invalid(err) => Ok(JoinTree::Invalid(err.clone())),
-            JoinTree::Source(leaf) => {
-                if let Some(existing) = db_slot {
-                    if existing.db_id != leaf.db.db_id {
-                        return Err(StorageError::unsupported(SqlxRefusal::CrossDatabaseJoin));
-                    }
-                } else {
-                    *db_slot = Some(leaf.db.clone());
-                }
-                Ok(JoinTree::Source(leaf.relation.clone()))
-            }
-            JoinTree::Filter(inner, expr) => {
-                Ok(JoinTree::Filter(Box::new(walk(inner, db_slot)?), expr.clone()))
-            }
-            JoinTree::Inner {
-                left,
-                right,
-                on,
-                left_width,
-            } => {
-                let left_mapped = walk(left, db_slot)?;
-                if let Some(existing) = db_slot {
-                    if existing.db_id != right.db.db_id {
-                        return Err(StorageError::unsupported(SqlxRefusal::CrossDatabaseJoin));
-                    }
-                } else {
-                    *db_slot = Some(right.db.clone());
-                }
-                Ok(JoinTree::Inner {
-                    left: Box::new(left_mapped),
-                    right: right.relation.clone(),
-                    on: on.clone(),
-                    left_width: *left_width,
-                })
-            }
-        }
-    }
-
-    let mut db = None;
-    let mapped = walk(tree, &mut db)?;
-    match db {
-        Some(db) => Ok((db, mapped)),
-        None => match mapped {
-            JoinTree::Invalid(err) => Err(err.into()),
-            _ => Err(StorageError::unsupported(SqlxRefusal::CrossDatabaseJoin)),
-        },
-    }
-}
-
 impl JoinBackend for PgJoin {
-    type Error = StorageError;
+    type Sum<V: SumTotal> = BoxFuture<'static, Result<V, StorageError>>;
     type Source<Shape: Queryable> = PgJoined<Shape>;
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
         PgJoined::new(tree)
     }
 
-    fn sum<V: SumTotal>(tree: JoinTree<Self>, measure: JoinExpression) -> Result<V, Self::Error> {
-        let (db, mapped) = extract_pg_join_tree(&tree)?;
-        let (tpl, params, tables) = lower_join_sum_to_physical(&mapped, &measure, V::KIND)?;
-        let fut = async move {
-            let mut scalars = db.exec_template_aggregate(&tpl, &params, &tables).await?;
-            let scalar = scalars
-                .pop()
-                .ok_or_else(|| StorageError::engine("PostgreSQL join sum returned zero columns"))?;
-            V::try_from_scalar(scalar).map_err(StorageError::engine)
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => match handle.runtime_flavor() {
-                tokio::runtime::RuntimeFlavor::MultiThread => {
-                    tokio::task::block_in_place(|| handle.block_on(fut))
-                }
-                _ => Err(StorageError::unsupported(
-                    SqlxRefusal::SyncSumOnCurrentThreadRuntime,
-                )),
-            },
-            Err(_) => {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(StorageError::engine)?;
-                rt.block_on(fut)
-            }
-        }
+    fn sum<Shape: Queryable, V: SumTotal>(
+        tree: JoinTree<Self>,
+        measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
+    ) -> Self::Sum<V> {
+        Box::pin(async move {
+            let (plan, expr) = measure?;
+            Self::into_source(tree).run_expr_sum(plan, expr).await
+        })
     }
 }
 
@@ -868,7 +824,7 @@ impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for PgJoin {
         presence: bool,
     ) -> Self::Filtered {
         let left_leaf = left.join_leaf(plan);
-        let on = if left_leaf.db.db_id != right.db.db_id {
+        let on = if !left_leaf.db.same_database(&right.db) {
             Err(EvalError::UnsupportedJoin(
                 "all tables in a PostgreSQL semi-join must belong to the same PgDatabase",
             ))
@@ -912,185 +868,23 @@ macro_rules! pg_table_source {
 
         impl<T: Queryable> JoinStart for &$handle<T> {}
 
-        impl<'a, T: Queryable> AsyncExecutor for &'a $handle<T> {
-            type Error = StorageError;
-            type FetchFuture<Out: FromRow> = TryMapFuture<
-                BoxFuture<'a, Result<Vec<Vec<Scalar>>, StorageError>>,
-                fn(Vec<Vec<Scalar>>) -> Result<Vec<Out>, StorageError>,
-            >;
+        impl<T: Queryable> PgSource for &$handle<T> {
+            type Tables = [String; 1];
 
-            fn fetch_async<Out: FromRow>(
-                self,
-                plan: LogicalPlan<T>,
-                fetch: Fetch,
-            ) -> Self::FetchFuture<Out> {
-                let $this = self;
-                let db = $this.db.clone();
-                let name = $this.name.clone();
-                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
-                let fut: BoxFuture<'a, Result<Vec<Vec<Scalar>>, StorageError>> =
-                    Box::pin(async move {
-                        let (tpl, params) = lower_to_physical(scope.as_ref(), &plan, fetch.into());
-                        db.exec_template_projected(&tpl, &params, &[name]).await
-                    });
-                TryMapFuture::new(fut, |rows| {
-                    rows.into_iter()
-                        .map(|r| Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
-                        .collect()
-                })
-            }
-        }
-
-        impl<'a, T: Queryable> Terminals for &'a $handle<T> {
-            type Count = BoxFuture<'a, Result<usize, StorageError>>;
-            type Exists = BoxFuture<'a, Result<bool, StorageError>>;
-
-            fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
-                let $this = self;
-                let db = $this.db.clone();
-                let name = $this.name.clone();
-                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
-                Box::pin(async move {
-                    let (tpl, params) =
-                        lower_to_physical(scope.as_ref(), &plan, TerminalDemand::Count);
-                    db.exec_template_count(&tpl, &params, &[name]).await
-                })
-            }
-
-            fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
-                let $this = self;
-                let db = $this.db.clone();
-                let name = $this.name.clone();
-                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
-                Box::pin(async move {
-                    let (tpl, params) =
-                        lower_to_physical(scope.as_ref(), &plan, TerminalDemand::Exists);
-                    db.exec_template_exists(&tpl, &params, &[name]).await
-                })
-            }
-        }
-
-        impl<'a, T: Queryable> CardinalitySource for &'a $handle<T> {
-            type Decision = BoxFuture<'a, Result<bool, StorageError>>;
-
-            fn run_cardinality(
-                self,
-                plan: LogicalPlan<T>,
-                question: Cardinality,
-            ) -> Self::Decision {
-                let $this = self;
-                let db = $this.db.clone();
-                let name = $this.name.clone();
-                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
-                Box::pin(async move {
-                    let bound = question.bound();
-                    if let Some(answer) = question.decisive(0) {
-                        return Ok(answer);
-                    }
-                    let (tpl, params) = if i64::try_from(bound).is_ok() {
-                        lower_bounded_count(scope.as_ref(), &plan, bound)
-                    } else {
-                        lower_to_physical(scope.as_ref(), &plan, TerminalDemand::Count)
-                    };
-                    let selected = db.exec_template_count(&tpl, &params, &[name]).await?;
-                    Ok(question.finish(selected))
-                })
-            }
-        }
-
-        impl<'a, T: Queryable> AggregateSource for &'a $handle<T> {
-            type AggregateResult<Out: FromRow> = TryMapFuture<
-                BoxFuture<'a, Result<Vec<Scalar>, StorageError>>,
-                fn(Vec<Scalar>) -> Result<Out, StorageError>,
-            >;
-
-            fn run_aggregate<Out: FromRow>(
-                self,
-                plan: LogicalPlan<T>,
-                ops: Vec<AggregateOp>,
-            ) -> Self::AggregateResult<Out> {
-                let $this = self;
-                let db = $this.db.clone();
-                let name = $this.name.clone();
-                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
-                let fut: BoxFuture<'a, Result<Vec<Scalar>, StorageError>> = Box::pin(async move {
-                    let (tpl, params) =
-                        lower_to_physical(scope.as_ref(), &plan, TerminalDemand::Aggregate(ops));
-                    db.exec_template_aggregate(&tpl, &params, &[name]).await
-                });
-                TryMapFuture::new(fut, |scalars| {
-                    Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
-                })
-            }
-        }
-
-        impl<T: Queryable, Out: FromRow, M> PagingSource<Out, M> for &$handle<T> {
-            type Pager<'a>
-                = PgPager<'a, Out>
-            where
-                Self: 'a,
-                M: 'a;
-
-            fn open_pager<'a>(self, plan: Plan<T, Out, M>) -> Self::Pager<'a>
-            where
-                Self: 'a,
-                Out: 'a,
-                M: 'a,
-            {
-                let $this = self;
-                let db = $this.db.clone();
-                let name = $this.name.clone();
-                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
-                let exact = $this.exact_output_total;
-                AsyncPager::new(Box::pin(async move {
-                    let (tpl, params) = lower_to_physical(
-                        scope.as_ref(),
-                        &plan,
-                        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-                    );
-                    db.open_stream(&tpl, &params, vec![name], exact).await
-                }))
-            }
-        }
-
-        impl<T: Queryable, Out: FromRow, M> WatchSource<Out, M> for &$handle<T> {
-            type Item = Out;
-            type Error = StorageError;
-            type Run<'a>
-                = PgWatch<'a>
-            where
-                Self: 'a,
-                M: 'a;
-
-            fn run_watch<'a>(
-                self,
-                plan: Plan<T, Out, M>,
-                watcher: Watcher<'a, Out>,
-            ) -> Self::Run<'a>
-            where
-                Self: 'a,
-                Out: 'a,
-                M: 'a,
-            {
-                let $this = self;
-                let db = $this.db.clone();
-                let name = $this.name.clone();
-                let scope: Option<Plan<T>> = Option::<&Plan<T>>::cloned($scope);
-                let exact = $this.exact_output_total;
-                Box::pin(async move {
-                    let (tpl, params) = lower_to_physical(
-                        scope.as_ref(),
-                        &plan,
-                        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-                    );
-                    let (facts, mut rows) =
-                        db.open_stream::<Out>(&tpl, &params, vec![name], exact).await?;
-                    let mut observer = watcher.begin(facts);
-                    while let Some(row) = rows.next().await? {
-                        observer.emit(row);
-                    }
-                    Ok(observer.finish())
-                })
+            fn prepare(
+                &self,
+                plan: &LogicalPlan<T>,
+                demand: TerminalDemand,
+            ) -> Result<RelationalQuery<'_, PgDatabase, Self::Tables>, StorageError> {
+                let $this = *self;
+                Ok(RelationalQuery::table(
+                    &$this.db,
+                    &$this.name,
+                    $scope,
+                    plan,
+                    demand,
+                    $this.exact_output_total,
+                ))
             }
         }
     };
@@ -1120,159 +914,6 @@ impl<T: Queryable> JoinSource for PgRelated<T> {
 
 impl<T: Queryable> JoinStart for PgRelated<T> {}
 
-impl<T: Queryable> AsyncExecutor for PgRelated<T> {
-    type Error = StorageError;
-    type FetchFuture<Out: FromRow> = TryMapFuture<
-        BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>>,
-        fn(Vec<Vec<Scalar>>) -> Result<Vec<Out>, StorageError>,
-    >;
-
-    fn fetch_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<T>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        let fut: BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>> =
-            Box::pin(async move {
-                let (tpl, params, tables) =
-                    lower_relation_to_physical(&self.relation, &plan, fetch.into())?;
-                self.db.exec_template_projected(&tpl, &params, &tables).await
-            });
-        TryMapFuture::new(fut, |rows| {
-            rows.into_iter()
-                .map(|r| Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
-                .collect()
-        })
-    }
-}
-
-impl<T: Queryable> Terminals for PgRelated<T> {
-    type Count = BoxFuture<'static, Result<usize, StorageError>>;
-    type Exists = BoxFuture<'static, Result<bool, StorageError>>;
-
-    fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
-        Box::pin(async move {
-            let (tpl, params, tables) =
-                lower_relation_to_physical(&self.relation, &plan, TerminalDemand::Count)?;
-            self.db.exec_template_count(&tpl, &params, &tables).await
-        })
-    }
-
-    fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
-        Box::pin(async move {
-            let (tpl, params, tables) =
-                lower_relation_to_physical(&self.relation, &plan, TerminalDemand::Exists)?;
-            self.db.exec_template_exists(&tpl, &params, &tables).await
-        })
-    }
-}
-
-impl<T: Queryable> CardinalitySource for PgRelated<T> {
-    type Decision = BoxFuture<'static, Result<bool, StorageError>>;
-
-    fn run_cardinality(self, plan: LogicalPlan<T>, question: Cardinality) -> Self::Decision {
-        Box::pin(async move {
-            let bound = question.bound();
-            if let Some(answer) = question.decisive(0) {
-                return Ok(answer);
-            }
-            let (tpl, params, tables) = if i64::try_from(bound).is_ok() {
-                lower_relation_bounded_count(&self.relation, &plan, bound)?
-            } else {
-                lower_relation_to_physical(&self.relation, &plan, TerminalDemand::Count)?
-            };
-            let selected = self.db.exec_template_count(&tpl, &params, &tables).await?;
-            Ok(question.finish(selected))
-        })
-    }
-}
-
-impl<T: Queryable> AggregateSource for PgRelated<T> {
-    type AggregateResult<Out: FromRow> = TryMapFuture<
-        BoxFuture<'static, Result<Vec<Scalar>, StorageError>>,
-        fn(Vec<Scalar>) -> Result<Out, StorageError>,
-    >;
-
-    fn run_aggregate<Out: FromRow>(
-        self,
-        plan: LogicalPlan<T>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateResult<Out> {
-        let fut: BoxFuture<'static, Result<Vec<Scalar>, StorageError>> = Box::pin(async move {
-            let (tpl, params, tables) =
-                lower_relation_to_physical(&self.relation, &plan, TerminalDemand::Aggregate(ops))?;
-            self.db.exec_template_aggregate(&tpl, &params, &tables).await
-        });
-        TryMapFuture::new(fut, |scalars| {
-            Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
-        })
-    }
-}
-
-impl<T: Queryable, Out: FromRow, M> PagingSource<Out, M> for PgRelated<T> {
-    type Pager<'a>
-        = PgPager<'a, Out>
-    where
-        Self: 'a,
-        M: 'a;
-
-    fn open_pager<'a>(self, plan: Plan<T, Out, M>) -> Self::Pager<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        M: 'a,
-    {
-        AsyncPager::new(Box::pin(async move {
-            let (tpl, params, tables) = lower_relation_to_physical(
-                &self.relation,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            self.db
-                .open_stream(&tpl, &params, tables, self.exact_output_total)
-                .await
-        }))
-    }
-}
-
-impl<T: Queryable, Out: FromRow, M> WatchSource<Out, M> for PgRelated<T> {
-    type Item = Out;
-    type Error = StorageError;
-    type Run<'a>
-        = PgWatch<'a>
-    where
-        Self: 'a,
-        M: 'a;
-
-    fn run_watch<'a>(self, plan: Plan<T, Out, M>, watcher: Watcher<'a, Out>) -> Self::Run<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        M: 'a,
-    {
-        Box::pin(async move {
-            let (tpl, params, tables) = lower_relation_to_physical(
-                &self.relation,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            let (facts, mut rows) = self
-                .db
-                .open_stream::<Out>(&tpl, &params, tables, self.exact_output_total)
-                .await?;
-            let mut observer = watcher.begin(facts);
-            while let Some(row) = rows.next().await? {
-                observer.emit(row);
-            }
-            Ok(observer.finish())
-        })
-    }
-}
-
-// ============================================================================
-// Source traits for `PgJoined<Shape>`
-// ============================================================================
-
 impl<Shape: Queryable> LinqSource for PgJoined<Shape> {
     type Entity = Shape;
 }
@@ -1285,172 +926,289 @@ impl<Shape: Queryable> JoinedTreeSource for PgJoined<Shape> {
     }
 }
 
-impl<Shape: Queryable> AsyncExecutor for PgJoined<Shape> {
-    type Error = StorageError;
-    type FetchFuture<Out: FromRow> = TryMapFuture<
-        BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>>,
-        fn(Vec<Vec<Scalar>>) -> Result<Vec<Out>, StorageError>,
-    >;
+trait PgSource: LinqSource + Send + Sync {
+    type Tables: AsRef<[String]> + Into<Vec<String>> + Send;
 
-    fn fetch_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Shape>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        let tree = self.tree;
-        let fut: BoxFuture<'static, Result<Vec<Vec<Scalar>>, StorageError>> =
-            Box::pin(async move {
-                let (db, mapped) = extract_pg_join_tree(&tree)?;
-                let (tpl, params, tables) =
-                    lower_join_to_physical(&mapped, &plan, fetch.into())?;
-                db.exec_template_projected(&tpl, &params, &tables).await
-            });
-        TryMapFuture::new(fut, |rows| {
-            rows.into_iter()
-                .map(|r| Out::try_from_row(&mut r.into_iter()).map_err(StorageError::engine))
-                .collect()
-        })
+    fn prepare(
+        &self,
+        plan: &LogicalPlan<Self::Entity>,
+        demand: TerminalDemand,
+    ) -> Result<RelationalQuery<'_, PgDatabase, Self::Tables>, StorageError>;
+
+    async fn open_rows<Out>(
+        &self,
+        plan: &LogicalPlan<Self::Entity>,
+    ) -> Result<(RunFacts, PgRows<Out>), StorageError> {
+        let prepared = self.prepare(
+            plan,
+            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        )?;
+        prepared
+            .db
+            .open_stream(
+                &prepared.template,
+                &prepared.params,
+                prepared.tables.into(),
+                prepared.exact_output_total,
+            )
+            .await
     }
 }
 
-impl<Shape: Queryable> Terminals for PgJoined<Shape> {
-    type Count = BoxFuture<'static, Result<usize, StorageError>>;
-    type Exists = BoxFuture<'static, Result<bool, StorageError>>;
+impl<T: Queryable> PgSource for PgRelated<T> {
+    type Tables = Vec<String>;
 
-    fn run_count(self, plan: LogicalPlan<Shape>) -> Self::Count {
-        let tree = self.tree;
-        Box::pin(async move {
-            let (db, mapped) = extract_pg_join_tree(&tree)?;
-            let (tpl, params, tables) =
-                lower_join_to_physical(&mapped, &plan, TerminalDemand::Count)?;
-            db.exec_template_count(&tpl, &params, &tables).await
-        })
-    }
-
-    fn run_exists(self, plan: LogicalPlan<Shape>) -> Self::Exists {
-        let tree = self.tree;
-        Box::pin(async move {
-            let (db, mapped) = extract_pg_join_tree(&tree)?;
-            let (tpl, params, tables) =
-                lower_join_to_physical(&mapped, &plan, TerminalDemand::Exists)?;
-            db.exec_template_exists(&tpl, &params, &tables).await
-        })
+    fn prepare(
+        &self,
+        plan: &LogicalPlan<T>,
+        demand: TerminalDemand,
+    ) -> Result<RelationalQuery<'_, PgDatabase>, StorageError> {
+        RelationalQuery::related(
+            &self.db,
+            &self.relation,
+            plan,
+            demand,
+            self.exact_output_total,
+        )
     }
 }
 
-impl<Shape: Queryable> CardinalitySource for PgJoined<Shape> {
-    type Decision = BoxFuture<'static, Result<bool, StorageError>>;
+impl<Shape: Queryable> PgSource for PgJoined<Shape> {
+    type Tables = Vec<String>;
 
-    fn run_cardinality(self, plan: LogicalPlan<Shape>, question: Cardinality) -> Self::Decision {
-        let tree = self.tree;
-        Box::pin(async move {
-            let bound = question.bound();
-            if let Some(answer) = question.decisive(0) {
-                return Ok(answer);
+    fn prepare(
+        &self,
+        plan: &LogicalPlan<Shape>,
+        demand: TerminalDemand,
+    ) -> Result<RelationalQuery<'_, PgDatabase>, StorageError> {
+        RelationalQuery::joined(&self.tree, plan, demand, |leaf| (&leaf.db, &leaf.relation))
+    }
+}
+
+macro_rules! pg_execution {
+    ([$($source_lt:lifetime,)?] $source:ty, $row:ident, $future_lt:lifetime) => {
+        impl<$($source_lt,)? $row: Queryable> AsyncExecutor for $source {
+            type Error = StorageError;
+            type FetchFuture<Out: FromRow> = TryMapFuture<
+                BoxFuture<$future_lt, Result<Vec<Vec<Scalar>>, StorageError>>,
+                fn(Vec<Vec<Scalar>>) -> Result<Vec<Out>, StorageError>,
+            >;
+
+            fn fetch_async<Out: FromRow>(
+                self,
+                plan: LogicalPlan<$row>,
+                fetch: Fetch,
+            ) -> Self::FetchFuture<Out> {
+                let future: BoxFuture<$future_lt, Result<Vec<Vec<Scalar>>, StorageError>> =
+                    Box::pin(async move {
+                        let prepared = self.prepare(&plan, fetch.into())?;
+                        prepared.db.exec_template_projected(
+                            &prepared.template,
+                            &prepared.params,
+                            prepared.tables.as_ref(),
+                        ).await
+                    });
+                TryMapFuture::new(future, decode_rows::<Out>)
             }
-            let (db, mapped) = extract_pg_join_tree(&tree)?;
-            let (tpl, params, tables) = if i64::try_from(bound).is_ok() {
-                lower_join_bounded_count(&mapped, &plan, bound)?
-            } else {
-                lower_join_to_physical(&mapped, &plan, TerminalDemand::Count)?
-            };
-            let selected = db.exec_template_count(&tpl, &params, &tables).await?;
-            Ok(question.finish(selected))
-        })
-    }
-}
+        }
 
-impl<Shape: Queryable> AggregateSource for PgJoined<Shape> {
-    type AggregateResult<Out: FromRow> = TryMapFuture<
-        BoxFuture<'static, Result<Vec<Scalar>, StorageError>>,
-        fn(Vec<Scalar>) -> Result<Out, StorageError>,
-    >;
+        impl<$($source_lt,)? $row: Queryable> Terminals for $source {
+            type Count = BoxFuture<$future_lt, Result<usize, StorageError>>;
+            type Exists = BoxFuture<$future_lt, Result<bool, StorageError>>;
 
-    fn run_aggregate<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Shape>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateResult<Out> {
-        let tree = self.tree;
-        let fut: BoxFuture<'static, Result<Vec<Scalar>, StorageError>> = Box::pin(async move {
-            let (db, mapped) = extract_pg_join_tree(&tree)?;
-            let (tpl, params, tables) =
-                lower_join_to_physical(&mapped, &plan, TerminalDemand::Aggregate(ops))?;
-            db.exec_template_aggregate(&tpl, &params, &tables).await
-        });
-        TryMapFuture::new(fut, |scalars| {
-            Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
-        })
-    }
-}
-
-impl<Shape: Queryable, Out: FromRow, M> PagingSource<Out, M> for PgJoined<Shape> {
-    type Pager<'a>
-        = PgPager<'a, Out>
-    where
-        Self: 'a,
-        M: 'a;
-
-    fn open_pager<'a>(self, plan: Plan<Shape, Out, M>) -> Self::Pager<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        M: 'a,
-    {
-        let tree = self.tree;
-        AsyncPager::new(Box::pin(async move {
-            let (db, mapped) = extract_pg_join_tree(&tree)?;
-            let (tpl, params, tables) = lower_join_to_physical(
-                &mapped,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            db.open_stream(&tpl, &params, tables, false).await
-        }))
-    }
-}
-
-impl<Shape: Queryable, Out: FromRow, M> WatchSource<Out, M> for PgJoined<Shape> {
-    type Item = Out;
-    type Error = StorageError;
-    type Run<'a>
-        = PgWatch<'a>
-    where
-        Self: 'a,
-        M: 'a;
-
-    fn run_watch<'a>(self, plan: Plan<Shape, Out, M>, watcher: Watcher<'a, Out>) -> Self::Run<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        M: 'a,
-    {
-        let tree = self.tree;
-        Box::pin(async move {
-            let (db, mapped) = extract_pg_join_tree(&tree)?;
-            let (tpl, params, tables) = lower_join_to_physical(
-                &mapped,
-                &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            )?;
-            let (facts, mut rows) = db.open_stream::<Out>(&tpl, &params, tables, false).await?;
-            let mut observer = watcher.begin(facts);
-            while let Some(row) = rows.next().await? {
-                observer.emit(row);
+            fn run_count(self, plan: LogicalPlan<$row>) -> Self::Count {
+                Box::pin(async move {
+                    let prepared = self.prepare(&plan, TerminalDemand::Count)?;
+                    prepared.db.exec_template_count(
+                        &prepared.template,
+                        &prepared.params,
+                        prepared.tables.as_ref(),
+                    ).await
+                })
             }
-            Ok(observer.finish())
-        })
-    }
+
+            fn run_exists(self, plan: LogicalPlan<$row>) -> Self::Exists {
+                Box::pin(async move {
+                    let prepared = self.prepare(&plan, TerminalDemand::Exists)?;
+                    prepared.db.exec_template_exists(
+                        &prepared.template,
+                        &prepared.params,
+                        prepared.tables.as_ref(),
+                    ).await
+                })
+            }
+        }
+
+        impl<$($source_lt,)? $row: Queryable> CardinalitySource for $source {
+            type Decision = BoxFuture<$future_lt, Result<bool, StorageError>>;
+
+            fn run_cardinality(self, plan: LogicalPlan<$row>, question: Cardinality) -> Self::Decision {
+                Box::pin(async move {
+                    if let Some(answer) = question.decisive(0) {
+                        return Ok(answer);
+                    }
+                    let mut prepared = self.prepare(&plan, TerminalDemand::Count)?;
+                    prepared.bound_count(question.bound());
+                    let selected = prepared.db.exec_template_count(
+                        &prepared.template,
+                        &prepared.params,
+                        prepared.tables.as_ref(),
+                    ).await?;
+                    Ok(question.finish(selected))
+                })
+            }
+        }
+
+        impl<$($source_lt,)? $row: Queryable> AggregateSource for $source {
+            type AggregateResult<Out: FromRow> = TryMapFuture<
+                BoxFuture<$future_lt, Result<Vec<Scalar>, StorageError>>,
+                fn(Vec<Scalar>) -> Result<Out, StorageError>,
+            >;
+
+            fn run_aggregate<Out: FromRow>(
+                self,
+                plan: LogicalPlan<$row>,
+                ops: Vec<AggregateOp>,
+            ) -> Self::AggregateResult<Out> {
+                let future: BoxFuture<$future_lt, Result<Vec<Scalar>, StorageError>> =
+                    Box::pin(async move {
+                        let prepared =
+                            self.prepare(&plan, TerminalDemand::Aggregate(ops))?;
+                        prepared.db.exec_template_aggregate(
+                            &prepared.template,
+                            &prepared.params,
+                            prepared.tables.as_ref(),
+                        ).await
+                    });
+                TryMapFuture::new(future, decode_row::<Out>)
+            }
+        }
+
+        impl<$($source_lt,)? $row: Queryable, Out: FromRow, M> PagingSource<Out, M> for $source {
+            type Pager<'a>
+                = PgPager<'a, Out>
+            where
+                Self: 'a,
+                M: 'a;
+
+            fn open_pager<'a>(self, plan: Plan<$row, Out, M>) -> Self::Pager<'a>
+            where
+                Self: 'a,
+                Out: 'a,
+                M: 'a,
+            {
+                AsyncPager::new(Box::pin(async move { self.open_rows(&plan).await }))
+            }
+        }
+
+        impl<$($source_lt,)? $row: Queryable, Out: FromRow, M> WatchSource<Out, M> for $source {
+            type Item = Out;
+            type Error = StorageError;
+            type Run<'a>
+                = PgWatch<'a>
+            where
+                Self: 'a,
+                M: 'a;
+
+            fn run_watch<'a>(self, plan: Plan<$row, Out, M>, watcher: Watcher<'a, Out>) -> Self::Run<'a>
+            where
+                Self: 'a,
+                Out: 'a,
+                M: 'a,
+            {
+                Box::pin(async move {
+                    let (facts, mut rows) = self.open_rows(&plan).await?;
+                    let mut observer = watcher.begin(facts);
+                    while let Some(row) = rows.next().await? {
+                        observer.emit(row);
+                    }
+                    Ok(observer.finish())
+                })
+            }
+        }
+    };
 }
+
+pg_execution!(['table,] &'table AsyncPgTable<T>, T, 'table);
+pg_execution!(['table,] &'table ScopedPgTable<T>, T, 'table);
+pg_execution!([] PgRelated<T>, T, 'static);
+pg_execution!([] PgJoined<Shape>, Shape, 'static);
 
 // ============================================================================
 // Live PostgreSQL server discovery helper for test suites
 // ============================================================================
 
-/// How the workspace's live suites discover a PostgreSQL server.
+/// Server discovery and session-scoped fixtures for live PostgreSQL suites.
 pub mod live {
+    use super::{map_sqlx_error, quote_ident, AsyncPgTable, PgDatabase, Queryable, StorageError};
+    use std::any::TypeId;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
+
+    /// One private session per sequential test suite. PostgreSQL removes its temporary
+    /// tables on disconnect, even when a failing case unwinds. Separate input positions
+    /// keep self-joins independent. Load outside the runtime, before reading each case.
+    pub struct Fixture<'a> {
+        rt: &'a tokio::runtime::Runtime,
+        db: PgDatabase,
+        names: RefCell<HashMap<(TypeId, usize), String>>,
+    }
+
+    impl<'a> Fixture<'a> {
+        pub fn connect(rt: &'a tokio::runtime::Runtime, uri: &str) -> Result<Self, StorageError> {
+            let pool = rt
+                .block_on(async {
+                    sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(1)
+                        .max_lifetime(None)
+                        .idle_timeout(None)
+                        .after_connect(|conn, _| {
+                            Box::pin(async move {
+                                sqlx::query("SET search_path TO pg_temp, pg_catalog")
+                                    .execute(conn)
+                                    .await?;
+                                Ok(())
+                            })
+                        })
+                        .connect(uri)
+                        .await
+                })
+                .map_err(map_sqlx_error)?;
+            Ok(Self {
+                rt,
+                db: PgDatabase::new(pool),
+                names: RefCell::new(HashMap::new()),
+            })
+        }
+
+        pub fn load<T: Queryable>(
+            &self,
+            slot: usize,
+            rows: &[T],
+        ) -> Result<AsyncPgTable<T>, StorageError> {
+            let encoded = PgDatabase::encode_seed(rows)?;
+            let mut names = self.names.borrow_mut();
+            let key = (TypeId::of::<T>(), slot);
+            let name = if let Some(name) = names.get(&key) {
+                let sql = format!("DELETE FROM pg_temp.{}", quote_ident(name));
+                self.rt
+                    .block_on(sqlx::query(&sql).execute(self.db.pool()))
+                    .map_err(map_sqlx_error)?;
+                name.clone()
+            } else {
+                let name = format!("linqr_fixture_{}", names.len());
+                self.rt
+                    .block_on(self.db.create_schema::<T>(&name, "TEMP"))?;
+                names.insert(key, name.clone());
+                name
+            };
+            let table = self.db.table_named(name);
+            self.rt.block_on(self.db.insert_seed(&table, &encoded))?;
+            Ok(table)
+        }
+    }
 
     pub const URI_ENV: &str = "LINQR_TEST_POSTGRES_URI";
     pub const LOCAL_URI: &str = "postgres://linqr:linqr@127.0.0.1:5432/linqr_test";

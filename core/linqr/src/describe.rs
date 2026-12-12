@@ -55,10 +55,7 @@ impl crate::ir::PlanArena {
 impl<T: Queryable> LogicalPlan<T> {
     /// Describes the stages in execution order with captured values redacted.
     pub fn describe(&self) -> String {
-        self.describe_with(
-            |column| column.path.join("."),
-            |id, _, _| format!("p{} [REDACTED]", id.0),
-        )
+        self.describe_from(self.schema().entity.to_owned())
     }
 
     /// Formats the plan using a caller-owned presentation policy.
@@ -88,7 +85,23 @@ impl<T: Queryable> LogicalPlan<T> {
         field: impl Fn(&ColumnDef) -> String,
         parameter: impl Fn(ParamId, Option<&ColumnDef>, &Scalar) -> String,
     ) -> String {
-        let mut result = self.schema().entity.to_owned();
+        self.describe_stages(self.schema().entity.to_owned(), field, parameter)
+    }
+
+    pub(crate) fn describe_from(&self, input: String) -> String {
+        self.describe_stages(
+            input,
+            |column| column.path.join("."),
+            |id, _, _| format!("p{} [REDACTED]", id.0),
+        )
+    }
+
+    fn describe_stages(
+        &self,
+        mut result: String,
+        field: impl Fn(&ColumnDef) -> String,
+        parameter: impl Fn(ParamId, Option<&ColumnDef>, &Scalar) -> String,
+    ) -> String {
         let expr = |root| self.format_expr(root, &field, &parameter);
         for stage in self.stages() {
             match stage {

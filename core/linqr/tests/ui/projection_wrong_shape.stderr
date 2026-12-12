@@ -36,29 +36,33 @@ error[E0277]: the trait bound `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bo
            and $N others
    = note: required for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier)` to implement `SelectShape`
 
-error[E0277]: the trait bound `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>: From<Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>>` is not satisfied
+error[E0599]: the method `collect_into` exists for struct `Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>`, but its trait bounds were not satisfied
   --> tests/ui/projection_wrong_shape.rs:18:10
    |
-18 |         .into();
-   |          ^^^^ unsatisfied trait bound
+16 |       let _: Vec<(u64, u64, i64, i64, bool, bool, Tier)> = rows
+   |  __________________________________________________________-
+17 | |         .select(|p| (p.id, p.tenant_id, p.price, p.price, p.available, p.featured, p.tier))
+18 | |         .collect_into().unwrap();
+   | |         -^^^^^^^^^^^^ method cannot be called due to unsatisfied trait bounds
+   | |_________|
    |
-   = help: the trait `From<Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>>` is not implemented for `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>`
-   = help: the following other types implement trait `From<T>`:
-             `Vec<&T>` implements `From<Query<S, T, Vec<&T>, M>>`
-             `Vec<(K, Vec<I>)>` implements `From<Grouped<S, K>>`
-             `Vec<(K, Vec<I>)>` implements `From<ProjectedGrouped<S, O, K>>`
-             `Vec<O>` implements `From<Aggregated<S, Sh, Vec<O>>>`
-             `Vec<Out>` implements `From<Query<S, Out, Vec<Out>, M>>`
-             `Vec<T, A>` implements `From<BinaryHeap<T, A>>`
-             `Vec<T, A>` implements `From<Box<[T], A>>`
-             `Vec<T, A>` implements `From<VecDeque<T, A>>`
-           and $N others
-   = note: required for `Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>` to implement `Into<Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>>`
+   |
+  ::: src/query.rs
+   |
+   |   pub struct Query<S: LinqSource, Out, Dest = (), Mode = WholeRow, I = S> {
+   |   ----------------------------------------------------------------------- doesn't satisfy `_: Iterator`
+   |
+   = note: the following trait bounds were not satisfied:
+           `&Vec<linqr_fixture::Product>: Executor`
+           `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier): ColumnType`
+           which is required by `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier): FromRow`
+           `Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>: Iterator`
+           which is required by `&mut Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, linqr_fixture::Tier), _, Projected>: Iterator`
 
 error[E0277]: the trait bound `BriefProj<Val<u64>, Val<String>>: SelectShape` is not satisfied
   --> tests/ui/projection_wrong_shape.rs:21:30
    |
-21 |     let _: Vec<Brief> = rows.select(|p| BriefProj { id: p.id, price: p.name }).into();
+21 |     let _: Vec<Brief> = rows.select(|p| BriefProj { id: p.id, price: p.name }).collect_into().unwrap();
    |                              ^^^^^^ unsatisfied trait bound
    |
 help: the trait `SelectShape` is not implemented for `BriefProj<Val<u64>, Val<String>>`
@@ -77,7 +81,7 @@ help: the trait `SelectShape` is conditionally implemented for `BriefProj<__P0, 
 error[E0308]: mismatched types
   --> tests/ui/projection_wrong_shape.rs:22:37
    |
-22 |     let _: Vec<Brief> = rows.select(q!(|p| BriefProj { id: p.id, price: p.name })).into();
+22 |     let _: Vec<Brief> = rows.select(q!(|p| BriefProj { id: p.id, price: p.name })).collect_into().unwrap();
    |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Ex<i64>`, found `Ex<String>`
    |
    = note: expected struct `Ex<i64>`
