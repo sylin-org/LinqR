@@ -8,11 +8,11 @@
 //! [`ExplainSource`], and [`Monitor`](linqr::Monitor) instrumentation.
 
 use crate::plan::{
-    bound_template_window, decode_row, decode_rows, lower_bound_join, lower_bounded_count,
-    lower_relation_to_physical, lower_to_physical, Inspection, PhysicalTemplate, ProjectionShape,
+    bound_template_window, decode_row, decode_rows, lower_bound_join,
+    lower_relation_to_physical, Inspection, PhysicalTemplate,
     StorageError, StorageRelation, TerminalDemand,
 };
-use linqr::guard::{Permit, Permitted};
+use linqr::guard::{Permit, Permitted, PermittedJoinSource};
 use linqr::inspect::ExplainSource;
 use linqr::ir::{
     AggregateOp, EvalError, Filter, LogicalPlan, Plan, RecordedTouch, Scalar, Schema,
@@ -23,7 +23,7 @@ use linqr::join::{
 };
 use linqr::query::IntoFilter;
 use linqr::{
-    AsyncAdapter, AsyncCursor, AsyncExecutor, BoxFuture, Cardinality, DualAdapter, Executor, Fetch,
+    AsyncAdapter, AsyncCursor, AsyncExecutor, BoxFuture, Cardinality, Executor, Fetch,
     FromRow, LinqSource, PlanAlgebraError, Queryable, ReadyCursor, RowSource, RunFacts,
     SyncAdapter, SyncCursor, SyncRowSource,
 };
@@ -50,7 +50,7 @@ pub struct PhysicalRequest<'a> {
 
 /// Base contract implemented by every storage driver plugged into [`Db`].
 pub trait DriverBase: Clone {
-    /// Execution family marker (`SyncAdapter`, `DualAdapter`, or `AsyncAdapter`).
+    /// Execution family marker (`SyncAdapter` or `AsyncAdapter`).
     type Family;
     /// Native explanation returned by [`ExplainSource`].
     type Explanation;
@@ -74,7 +74,7 @@ pub trait DriverBase: Clone {
     fn explain_error(error: StorageError) -> Self::Explanation;
 }
 
-/// Synchronous physical execution contract for `SyncAdapter` and `DualAdapter` drivers.
+/// Synchronous physical execution contract.
 pub trait SyncDriver: DriverBase {
     type Cursor<'a>: SyncCursor<Item = Vec<Scalar>, Error = StorageError>
     where
@@ -91,7 +91,7 @@ pub trait SyncDriver: DriverBase {
         Self: 'a;
 }
 
-/// Asynchronous physical execution contract for `AsyncAdapter` and `DualAdapter` drivers.
+/// Asynchronous physical execution contract for `AsyncAdapter` drivers.
 pub trait AsyncDriver<'a>: DriverBase + Send + Sync {
     type Cursor<'c>: AsyncCursor<Item = Vec<Scalar>, Error = StorageError> + Send
     where
@@ -131,10 +131,10 @@ pub trait AsyncDriver<'a>: DriverBase + Send + Sync {
 }
 
 // ============================================================================
-// Family-dispatched row cursor bridge (coherence-safe across Sync/Dual/Async)
+// Row cursor dispatch for synchronous and native async drivers
 // ============================================================================
 
-/// Internal bridge unifying cursor opening across `SyncAdapter`, `AsyncAdapter`, and `DualAdapter`
+/// Internal bridge unifying cursor opening across ready and native async drivers
 /// without overlapping trait implementations.
 #[doc(hidden)]
 pub trait FamilyRowDriver<'d, F>: DriverBase {
@@ -156,7 +156,7 @@ pub trait FamilyRowDriver<'d, F>: DriverBase {
         Self: 'c;
 }
 
-/// Synchronous cursor companion for `SyncAdapter` and `DualAdapter` drivers.
+/// Synchronous operations on the same cursor used by the async interface.
 #[doc(hidden)]
 pub trait FamilySyncRowDriver<'d, F>: FamilyRowDriver<'d, F> {
     fn open_row_cursor_sync<'c>(
@@ -261,132 +261,12 @@ where
     }
 }
 
-/// Cursor produced by a [`DualAdapter`] driver, supporting synchronous or asynchronous pulls.
-#[doc(hidden)]
-pub enum DualRowCursor<S, A> {
-    Sync(S),
-    Async(A),
-}
-
-/// Future returned by [`DualRowCursor::next_item`].
-#[doc(hidden)]
-pub enum DualNextFuture<AFut> {
-    Sync(Option<Result<Option<Vec<Scalar>>, StorageError>>),
-    Async(AFut),
-}
-
-impl<AFut> Future for DualNextFuture<AFut>
+// A native async source gains synchronous pulls when its cursor supports
+// them too. Mixing sync and async pulls does not change the cursor type.
+impl<'d, D> FamilySyncRowDriver<'d, AsyncAdapter> for D
 where
-    AFut: Future<Output = Result<Option<Vec<Scalar>>, StorageError>>,
-{
-    type Output = Result<Option<Vec<Scalar>>, StorageError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        match this {
-            Self::Sync(slot) => Poll::Ready(
-                slot.take()
-                    .expect("DualNextFuture polled after completion"),
-            ),
-            Self::Async(fut) => unsafe { Pin::new_unchecked(fut) }.poll(cx),
-        }
-    }
-}
-
-impl<S, A> AsyncCursor for DualRowCursor<S, A>
-where
-    S: SyncCursor<Item = Vec<Scalar>, Error = StorageError>,
-    A: AsyncCursor<Item = Vec<Scalar>, Error = StorageError>,
-{
-    type Item = Vec<Scalar>;
-    type Error = StorageError;
-    type NextFuture<'c>
-        = DualNextFuture<A::NextFuture<'c>>
-    where
-        Self: 'c;
-
-    fn output_total(&self) -> Option<u64> {
-        match self {
-            Self::Sync(c) => c.output_total(),
-            Self::Async(c) => c.output_total(),
-        }
-    }
-
-    fn take_seen_input(&mut self) -> u64 {
-        match self {
-            Self::Sync(c) => c.take_seen_input(),
-            Self::Async(c) => c.take_seen_input(),
-        }
-    }
-
-    fn next_item(&mut self) -> Self::NextFuture<'_> {
-        match self {
-            Self::Sync(c) => DualNextFuture::Sync(Some(c.next_item())),
-            Self::Async(c) => DualNextFuture::Async(c.next_item()),
-        }
-    }
-}
-
-/// Maps an async cursor open future into [`DualRowCursor::Async`].
-#[doc(hidden)]
-pub struct MapDualOpenFuture<Fut, S> {
-    fut: Fut,
-    _sync: PhantomData<fn() -> S>,
-}
-
-impl<Fut, S, A> Future for MapDualOpenFuture<Fut, S>
-where
-    Fut: Future<Output = Result<(RunFacts, A), StorageError>>,
-{
-    type Output = Result<(RunFacts, DualRowCursor<S, A>), StorageError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
-        match fut.poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(res) => {
-                Poll::Ready(res.map(|(facts, cursor)| (facts, DualRowCursor::Async(cursor))))
-            }
-        }
-    }
-}
-
-impl<'d, D> FamilyRowDriver<'d, DualAdapter> for D
-where
-    D: SyncDriver<Family = DualAdapter> + AsyncDriver<'d, Family = DualAdapter>,
-{
-    type RowCursor<'c>
-        = DualRowCursor<<D as SyncDriver>::Cursor<'c>, <D as AsyncDriver<'d>>::Cursor<'c>>
-    where
-        Self: 'c;
-    type OpenRowFuture<'c>
-        = MapDualOpenFuture<
-        BoxFuture<'c, Result<(RunFacts, <D as AsyncDriver<'d>>::Cursor<'c>), StorageError>>,
-        <D as SyncDriver>::Cursor<'c>,
-    >
-    where
-        Self: 'c;
-
-    fn open_row_cursor_async<'c>(
-        self,
-        template: PhysicalTemplate,
-        params: Vec<Scalar>,
-        relations: Vec<String>,
-        exact_output_total: bool,
-    ) -> Self::OpenRowFuture<'c>
-    where
-        Self: 'c,
-    {
-        MapDualOpenFuture {
-            fut: self.open_cursor_async(template, params, relations, exact_output_total),
-            _sync: PhantomData,
-        }
-    }
-}
-
-impl<'d, D> FamilySyncRowDriver<'d, DualAdapter> for D
-where
-    D: SyncDriver<Family = DualAdapter> + AsyncDriver<'d, Family = DualAdapter>,
+    D: SyncDriver<Family = AsyncAdapter> + AsyncDriver<'d> + 'static,
+    for<'c> D: AsyncDriver<'d, Cursor<'c> = <D as SyncDriver>::Cursor<'c>>,
 {
     fn open_row_cursor_sync<'c>(
         self,
@@ -396,7 +276,6 @@ where
         Self: 'c,
     {
         self.open_cursor_sync(req)
-            .map(|(facts, cursor)| (facts, DualRowCursor::Sync(cursor)))
     }
 
     fn next_row_cursor_sync<'c>(
@@ -405,12 +284,7 @@ where
     where
         Self: 'c,
     {
-        match cursor {
-            DualRowCursor::Sync(c) => c.next_item(),
-            DualRowCursor::Async(_) => {
-                unreachable!("sync row cursor opened via open_rows_sync is always Sync")
-            }
-        }
+        SyncCursor::next_item(cursor)
     }
 }
 
@@ -659,16 +533,27 @@ pub struct Open;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sealed;
 
-/// Universal queryable handle to a table or collection inside a [`Db`] driver `D`.
-///
-/// `mandatory_scope` stays strictly private and is always lowered ahead of stage 0.
-/// Calling `.scoped(..)` transitions `Access` from [`Open`] to [`Sealed`], hiding raw driver
-/// and relation-retargeting escape hatches at compile time.
-pub struct Dataset<'a, D, T: Queryable, Access = Open> {
-    driver: D,
-    name: Arc<str>,
-    mandatory_scope: Option<Filter<T>>,
-    _entity: PhantomData<fn() -> (&'a (), T, Access)>,
+/// Universal table or collection handle. The input selects how to lower the
+/// relation, while the access marker determines whether it can be retargeted.
+/// Only open tables expose their driver. Scoped predicates precede all user stages.
+pub struct Dataset<'a, D, T, Access = Open, I = StoreJoin<'a, D>> {
+    input: I,
+    _entity: PhantomData<fn() -> (&'a (), D, T, Access)>,
+}
+
+impl<'a, D, T, A, I> Dataset<'a, D, T, A, I> {
+    fn bind(input: I) -> Self {
+        Self {
+            input,
+            _entity: PhantomData,
+        }
+    }
+}
+
+impl<D, T, A, I: Clone> Clone for Dataset<'_, D, T, A, I> {
+    fn clone(&self) -> Self {
+        Self::bind(self.input.clone())
+    }
 }
 
 /// Alias of [`Dataset`] for relational adapters.
@@ -682,23 +567,12 @@ pub type ScopedTable<'a, D, T> = Dataset<'a, D, T, Sealed>;
 /// Alias of a capability-sealed document [`Collection`].
 pub type ScopedCollection<'a, D, T> = Dataset<'a, D, T, Sealed>;
 
-impl<D: Clone, T: Queryable, Access> Clone for Dataset<'_, D, T, Access> {
-    fn clone(&self) -> Self {
-        Self {
-            driver: self.driver.clone(),
-            name: Arc::clone(&self.name),
-            mandatory_scope: self.mandatory_scope.clone(),
-            _entity: PhantomData,
-        }
-    }
-}
-
 impl<D: fmt::Debug, T: Queryable, Access> fmt::Debug for Dataset<'_, D, T, Access> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dataset")
-            .field("driver", &self.driver)
-            .field("name", &self.name)
-            .field("scoped", &self.mandatory_scope.is_some())
+            .field("driver", &self.input.driver)
+            .field("name", self.input.relation.meta())
+            .field("scoped", &self.input.relation.has_scope())
             .finish()
     }
 }
@@ -714,27 +588,27 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
     }
 
     pub fn named(driver: D, name: impl Into<String>) -> Self {
-        Self {
+        Self::bind(StoreJoin {
             driver,
-            name: Arc::from(name.into()),
-            mandatory_scope: None,
-            _entity: PhantomData,
-        }
+            relation: Arc::new(StorageRelation::from_table::<T>(name.into(), None)),
+            cross_database: false,
+            _lt: PhantomData,
+        })
     }
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.name = Arc::from(name.into());
+        self.input.relation = Arc::new(StorageRelation::from_table::<T>(name.into(), None));
         self
     }
 
     pub fn driver(&self) -> &D {
-        &self.driver
+        &self.input.driver
     }
 }
 
 impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
     pub fn name(&self) -> &str {
-        &self.name
+        self.input.relation.meta()
     }
 
     /// Seals a mandatory predicate ahead of stage 0 and transitions to [`Sealed`], hiding
@@ -754,16 +628,9 @@ impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
     where
         D: Clone,
     {
-        let mandatory_scope = Some(match &self.mandatory_scope {
-            Some(existing) => existing.clone().then(filter),
-            None => filter.clone(),
-        });
-        Dataset {
-            driver: self.driver.clone(),
-            name: Arc::clone(&self.name),
-            mandatory_scope,
-            _entity: PhantomData,
-        }
+        let mut leaf = self.input.clone();
+        Arc::make_mut(&mut leaf.relation).push_mandatory_scope(filter);
+        Dataset::bind(leaf)
     }
 
     /// Validates and seals a filter-only [`Plan`] ahead of stage 0.
@@ -784,22 +651,15 @@ impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
     {
         self.scoped_filter(permit.__sealed_row_scope())
     }
+}
 
-    /// Wraps this dataset with a server-pushed [`Permit`], enforcing both its sealed row scope
-    /// ahead of stage 0 and column-level authorization across query execution terminals and joins.
-    pub fn permit(&self, permit: &Permit<T>) -> Permitted<Dataset<'a, D, T, Sealed>>
-    where
-        D: Clone,
-        D: DriverBase,
-        T: Queryable,
-    {
-        let sealed = Dataset {
-            driver: self.driver.clone(),
-            name: Arc::clone(&self.name),
-            mandatory_scope: self.mandatory_scope.clone(),
-            _entity: PhantomData,
-        };
-        Permitted::new(sealed, permit.clone())
+impl<'a, D: DriverBase, T: Queryable, A, I: Clone> Dataset<'a, D, T, A, I>
+where
+    Dataset<'a, D, T, Sealed, I>: LinqSource<Entity = T>,
+{
+    /// Apply row and column restrictions without exposing the original input.
+    pub fn permit(&self, permit: &Permit<T>) -> Permitted<Dataset<'a, D, T, Sealed, I>> {
+        Permitted::new(Dataset::bind(self.input.clone()), permit.clone())
     }
 }
 
@@ -810,7 +670,7 @@ impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
 /// Join and semi-join leaf carrying the driver handle and lowered [`StorageRelation`].
 pub struct StoreJoin<'a, D> {
     driver: D,
-    relation: StorageRelation<String>,
+    relation: Arc<StorageRelation<String>>,
     cross_database: bool,
     _lt: PhantomData<&'a ()>,
 }
@@ -827,39 +687,19 @@ impl<D: Clone> Clone for StoreJoin<'_, D> {
 }
 
 /// Multi-relation joined source returned by [`StoreJoin`].
-pub struct StoreJoinedSource<'a, D, Shape: Queryable> {
-    tree: JoinTree<StoreJoin<'a, D>>,
-    _shape: PhantomData<fn() -> Shape>,
-}
+pub type StoreJoinedSource<'a, D, Shape> =
+    Dataset<'a, D, Shape, Sealed, JoinTree<StoreJoin<'a, D>>>;
 
-impl<D: Clone, Shape: Queryable> Clone for StoreJoinedSource<'_, D, Shape> {
-    fn clone(&self) -> Self {
-        Self {
-            tree: self.tree.clone(),
-            _shape: PhantomData,
-        }
-    }
-}
-
-impl<'a, D, Shape: Queryable> StoreJoinedSource<'a, D, Shape> {
+impl<'a, D, Shape> StoreJoinedSource<'a, D, Shape> {
     pub fn tree(&self) -> &JoinTree<StoreJoin<'a, D>> {
-        &self.tree
-    }
-}
-
-impl<D: DriverBase, Shape: Queryable> LinqSource for StoreJoinedSource<'_, D, Shape> {
-    type Entity = Shape;
-    type Family = D::Family;
-
-    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
-        self.tree.collect_backend_touches(out);
+        &self.input
     }
 }
 
 impl<'a, D: DriverBase, Shape: Queryable> JoinedTreeSource for StoreJoinedSource<'a, D, Shape> {
     type Backend = StoreJoin<'a, D>;
     fn join_tree(&self) -> Option<&JoinTree<Self::Backend>> {
-        Some(&self.tree)
+        Some(self.tree())
     }
 }
 
@@ -868,10 +708,7 @@ impl<'a, D: DriverBase> JoinBackend for StoreJoin<'a, D> {
     type Source<Shape: Queryable> = StoreJoinedSource<'a, D, Shape>;
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
-        StoreJoinedSource {
-            tree,
-            _shape: PhantomData,
-        }
+        StoreJoinedSource::bind(tree)
     }
 
     fn leaf_touches(&self, base_offset: usize, out: &mut Vec<RecordedTouch>) -> usize {
@@ -882,33 +719,7 @@ impl<'a, D: DriverBase> JoinBackend for StoreJoin<'a, D> {
 
 /// Semi-joined (`.has(..)` / `.lacks(..)` / `.with(..)` / `.without(..)`) query source preserving
 /// the left entity `T`.
-pub struct RelatedDataset<'a, D, T> {
-    driver: D,
-    relation: StorageRelation<String>,
-    cross_database: bool,
-    _entity: PhantomData<fn() -> (&'a (), T)>,
-}
-
-impl<D: Clone, T> Clone for RelatedDataset<'_, D, T> {
-    fn clone(&self) -> Self {
-        Self {
-            driver: self.driver.clone(),
-            relation: self.relation.clone(),
-            cross_database: self.cross_database,
-            _entity: PhantomData,
-        }
-    }
-}
-
-impl<D, T> RelatedDataset<'_, D, T> {
-    pub fn permit(&self, permit: &Permit<T>) -> Permitted<Self>
-    where
-        D: Clone + DriverBase,
-        T: Queryable,
-    {
-        Permitted::new(self.clone(), permit.clone())
-    }
-}
+pub type RelatedDataset<'a, D, T> = Dataset<'a, D, T, Sealed, StoreJoin<'a, D>>;
 
 impl<'a, D: DriverBase, S> RelationshipBackend<S> for StoreJoin<'a, D>
 where
@@ -927,12 +738,16 @@ where
         let cross_database = left_leaf.cross_database
             || right.cross_database
             || !left_leaf.driver.same_database(&right.driver);
-        RelatedDataset {
+        RelatedDataset::bind(StoreJoin {
             driver: left_leaf.driver,
-            relation: left_leaf.relation.with_semi_join(right.relation, on, presence),
+            relation: Arc::new(Arc::unwrap_or_clone(left_leaf.relation).with_semi_join(
+                Arc::unwrap_or_clone(right.relation),
+                on,
+                presence,
+            )),
             cross_database,
-            _entity: PhantomData,
-        }
+            _lt: PhantomData,
+        })
     }
 }
 
@@ -949,20 +764,20 @@ struct PreparedRequest<D> {
 }
 
 impl<D> PreparedRequest<D> {
-    fn as_ref(&self) -> PhysicalRequest<'_> {
-        PhysicalRequest {
-            template: self.template.clone(),
-            params: self.params.clone(),
+    fn dispatch<R>(self, run: impl FnOnce(D, PhysicalRequest<'_>) -> R) -> R {
+        run(self.driver, PhysicalRequest {
+            template: self.template,
+            params: self.params,
             relations: &self.relations,
             exact_output_total: self.exact_output_total,
-        }
+        })
     }
 
     fn fetch_sync<Out: FromRow>(self) -> Result<Vec<Out>, StorageError>
     where
         D: SyncDriver,
     {
-        let rows = self.driver.query_rows_sync(self.as_ref())?;
+        let rows = self.dispatch(|d, req| d.query_rows_sync(req))?;
         decode_rows::<Out>(rows)
     }
 
@@ -970,21 +785,21 @@ impl<D> PreparedRequest<D> {
     where
         D: SyncDriver,
     {
-        self.driver.query_count_sync(self.as_ref())
+        self.dispatch(|d, req| d.query_count_sync(req))
     }
 
     fn exists_sync(self) -> Result<bool, StorageError>
     where
         D: SyncDriver,
     {
-        self.driver.query_exists_sync(self.as_ref())
+        self.dispatch(|d, req| d.query_exists_sync(req))
     }
 
     fn cardinality_sync(self, question: Cardinality) -> Result<bool, StorageError>
     where
         D: SyncDriver,
     {
-        let count = self.driver.query_count_sync(self.as_ref())?;
+        let count = self.count_sync()?;
         Ok(question.finish(count))
     }
 
@@ -992,7 +807,7 @@ impl<D> PreparedRequest<D> {
     where
         D: SyncDriver,
     {
-        let rows = self.driver.query_rows_sync(self.as_ref())?;
+        let rows = self.dispatch(|d, req| d.query_rows_sync(req))?;
         decode_aggregate_row::<Out>(rows)
     }
 
@@ -1002,13 +817,7 @@ impl<D> PreparedRequest<D> {
     where
         D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F> + 'c,
     {
-        let req = PhysicalRequest {
-            template: self.template,
-            params: self.params,
-            relations: &self.relations,
-            exact_output_total: self.exact_output_total,
-        };
-        let (facts, cursor) = self.driver.open_row_cursor_sync(req)?;
+        let (facts, cursor) = self.dispatch(|driver, req| driver.open_row_cursor_sync(req))?;
         Ok((
             facts,
             DecodedCursor {
@@ -1131,17 +940,23 @@ impl<D> PreparedRequest<D> {
         D: DriverBase,
     {
         match res {
-            Ok(req) => req.driver.explain_request(req.as_ref(), description),
+            Ok(req) => req.dispatch(|d, req| d.explain_request(req, description)),
             Err(err) => D::explain_error(err),
         }
     }
 }
 
-fn bound_opt(bound: Option<usize>) -> Option<usize> {
-    bound.filter(|&b| i64::try_from(b).is_ok())
-}
+// Input types describe only the part of lowering that depends on topology.
+// A bounded count and a request for progress mean the same thing for every input.
+trait Input<D: DriverBase, T: Queryable>: Clone {
+    fn prior_touches(&self, _out: &mut Vec<RecordedTouch>) {}
 
-impl<D: Clone, T: Queryable, Access> Dataset<'_, D, T, Access> {
+    fn lower(
+        &self,
+        plan: &LogicalPlan<T>,
+        demand: TerminalDemand,
+    ) -> Result<(D, PhysicalTemplate, Vec<Scalar>, Vec<String>), StorageError>;
+
     fn prepare_request(
         &self,
         plan: &LogicalPlan<T>,
@@ -1149,39 +964,12 @@ impl<D: Clone, T: Queryable, Access> Dataset<'_, D, T, Access> {
         bound: Option<usize>,
         exact_output_total: bool,
     ) -> Result<PreparedRequest<D>, StorageError> {
-        let scope = self.mandatory_scope.as_deref();
-        let (template, params) = match bound_opt(bound) {
-            Some(limit) => lower_bounded_count(scope, plan, limit)?,
-            None => lower_to_physical(scope, plan, demand)?,
-        };
-        Ok(PreparedRequest {
-            driver: self.driver.clone(),
-            template,
-            params,
-            relations: vec![self.name.as_ref().to_owned()],
-            exact_output_total,
-        })
-    }
-}
-
-impl<D: DriverBase, T: Queryable> RelatedDataset<'_, D, T> {
-    fn prepare_request(
-        &self,
-        plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
-        bound: Option<usize>,
-        exact_output_total: bool,
-    ) -> Result<PreparedRequest<D>, StorageError> {
-        if self.cross_database {
-            return Err(D::cross_database_error());
-        }
-        let (mut template, mut params, relations) =
-            lower_relation_to_physical(&self.relation, plan, demand)?;
-        if let Some(limit) = bound_opt(bound) {
+        let (driver, mut template, mut params, relations) = self.lower(plan, demand)?;
+        if let Some(limit) = bound.filter(|&n| i64::try_from(n).is_ok()) {
             bound_template_window(&mut template, &mut params, limit)?;
         }
         Ok(PreparedRequest {
-            driver: self.driver.clone(),
+            driver,
             template,
             params,
             relations,
@@ -1190,112 +978,120 @@ impl<D: DriverBase, T: Queryable> RelatedDataset<'_, D, T> {
     }
 }
 
-fn prepare_join_request<'d, D: DriverBase, Shape: Queryable>(
-    tree: &JoinTree<StoreJoin<'d, D>>,
-    plan: &LogicalPlan<Shape>,
-    demand: TerminalDemand,
-    bound: Option<usize>,
-    exact_output_total: bool,
-) -> Result<PreparedRequest<D>, StorageError> {
-    let (first, mut template, mut params, relations) = lower_bound_join(
-        tree,
-        plan,
-        demand,
-        |leaf| &leaf.relation,
-        |a, b| !a.cross_database && !b.cross_database && a.driver.same_database(&b.driver),
-        D::cross_database_error,
-    )?;
-    if first.cross_database {
-        return Err(D::cross_database_error());
+impl<D: DriverBase, T: Queryable> Input<D, T> for StoreJoin<'_, D> {
+    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.relation.collect_user_touches(Some(0), out);
     }
-    if let Some(limit) = bound_opt(bound) {
-        bound_template_window(&mut template, &mut params, limit)?;
-    }
-    Ok(PreparedRequest {
-        driver: first.driver.clone(),
-        template,
-        params,
-        relations,
-        exact_output_total,
-    })
-}
 
-// ============================================================================
-// LinqR source trait implementations: `Dataset`, `&Dataset`, & `Permitted<Dataset>`
-// ============================================================================
-
-impl<D: DriverBase, T: Queryable, Access> LinqSource for Dataset<'_, D, T, Access> {
-    type Entity = T;
-    type Family = D::Family;
-}
-
-impl<D: DriverBase, T: Queryable, Access> LinqSource for &Dataset<'_, D, T, Access> {
-    type Entity = T;
-    type Family = D::Family;
-}
-
-impl<'d, D: DriverBase, T: Queryable, Access> JoinSource for Dataset<'d, D, T, Access> {
-    type Backend = StoreJoin<'d, D>;
-
-    fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
-        let relation = StorageRelation::from_table::<T>(
-            self.name.as_ref().to_owned(),
-            self.mandatory_scope.as_deref(),
-        )
-        .with_plan(&plan);
-        StoreJoin {
-            driver: self.driver,
-            relation,
-            cross_database: false,
-            _lt: PhantomData,
+    fn lower(
+        &self,
+        plan: &LogicalPlan<T>,
+        demand: TerminalDemand,
+    ) -> Result<(D, PhysicalTemplate, Vec<Scalar>, Vec<String>), StorageError> {
+        if self.cross_database {
+            return Err(D::cross_database_error());
         }
+        let (template, params, names) = lower_relation_to_physical(&self.relation, plan, demand)?;
+        Ok((self.driver.clone(), template, params, names))
+    }
+}
+
+impl<D: DriverBase, T: Queryable> Input<D, T> for JoinTree<StoreJoin<'_, D>> {
+    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.collect_backend_touches(out);
     }
 
+    fn lower(
+        &self,
+        plan: &LogicalPlan<T>,
+        demand: TerminalDemand,
+    ) -> Result<(D, PhysicalTemplate, Vec<Scalar>, Vec<String>), StorageError> {
+        let (first, template, params, names) = lower_bound_join(
+            self,
+            plan,
+            demand,
+            |leaf| &leaf.relation,
+            |a, b| !a.cross_database && !b.cross_database && a.driver.same_database(&b.driver),
+            D::cross_database_error,
+        )?;
+        if first.cross_database {
+            return Err(D::cross_database_error());
+        }
+        Ok((first.driver.clone(), template, params, names))
+    }
+}
+
+impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> LinqSource for Dataset<'_, D, T, A, I> {
+    type Entity = T;
+    type Family = D::Family;
+
+    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.input.prior_touches(out);
+    }
+}
+
+impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> LinqSource for &Dataset<'_, D, T, A, I> {
+    type Entity = T;
+    type Family = D::Family;
+
+    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.input.prior_touches(out);
+    }
+}
+
+impl<'a, D: DriverBase, T: Queryable, A> JoinSource for Dataset<'a, D, T, A> {
+    type Backend = StoreJoin<'a, D>;
+
+    fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
+        let mut leaf = self.input;
+        leaf.relation = Arc::new(Arc::unwrap_or_clone(leaf.relation).with_plan(&plan));
+        leaf
+    }
+}
+
+impl<'a, D: DriverBase, T: Queryable, A> PermittedJoinSource for Dataset<'a, D, T, A> {
     fn permitted_join_leaf(
         self,
-        permit: &Permit<Self::Entity>,
+        permit: &Permit<T>,
         prior_touches: Vec<RecordedTouch>,
-        user_plan: LogicalPlan<Self::Entity>,
+        user_plan: LogicalPlan<T>,
     ) -> Self::Backend {
-        let mut relation = StorageRelation::from_table::<T>(
-            self.name.as_ref().to_owned(),
-            self.mandatory_scope.as_deref(),
+        let mut leaf = self.input;
+        let mut relation = Arc::unwrap_or_clone(leaf.relation);
+        relation.push_mandatory_scope(permit.__sealed_row_scope());
+        leaf.relation = Arc::new(
+            relation
+                .with_leaf_guard(permit.__leaf_column_checker(), prior_touches)
+                .with_plan(&user_plan),
         );
-        relation.push_mandatory_scope(permit.__sealed_row_scope());
-        let relation = relation
-            .with_leaf_guard(permit.__leaf_column_checker(), prior_touches)
-            .with_plan(&user_plan);
-        StoreJoin {
-            driver: self.driver,
-            relation,
-            cross_database: false,
-            _lt: PhantomData,
-        }
+        leaf
     }
 }
 
-impl<'d, D: DriverBase, T: Queryable, Access> JoinSource for &Dataset<'d, D, T, Access> {
-    type Backend = StoreJoin<'d, D>;
+impl<'a, D: DriverBase, T: Queryable, A> JoinSource for &Dataset<'a, D, T, A> {
+    type Backend = StoreJoin<'a, D>;
 
-    fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
+    fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
         self.clone().join_leaf(plan)
     }
+}
 
+impl<'a, D: DriverBase, T: Queryable, A> PermittedJoinSource for &Dataset<'a, D, T, A> {
     fn permitted_join_leaf(
         self,
-        permit: &Permit<Self::Entity>,
+        permit: &Permit<T>,
         prior_touches: Vec<RecordedTouch>,
-        user_plan: LogicalPlan<Self::Entity>,
+        user_plan: LogicalPlan<T>,
     ) -> Self::Backend {
         self.clone()
             .permitted_join_leaf(permit, prior_touches, user_plan)
     }
 }
 
-impl<D: DriverBase, T: Queryable, Access> JoinStart for Dataset<'_, D, T, Access> {}
-impl<D: DriverBase, T: Queryable, Access> JoinStart for &Dataset<'_, D, T, Access> {}
+impl<'a, D: DriverBase, T: Queryable, A> JoinStart for Dataset<'a, D, T, A> {}
+impl<'a, D: DriverBase, T: Queryable, A> JoinStart for &Dataset<'a, D, T, A> {}
 
-impl<D: SyncDriver, T: Queryable, Access> Executor for Dataset<'_, D, T, Access> {
+impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for Dataset<'_, D, T, A, I> {
     type Error = StorageError;
 
     fn exec_fetch<Out: FromRow>(
@@ -1303,17 +1099,20 @@ impl<D: SyncDriver, T: Queryable, Access> Executor for Dataset<'_, D, T, Access>
         plan: &LogicalPlan<Self::Entity>,
         fetch: Fetch,
     ) -> Result<Vec<Out>, Self::Error> {
-        self.prepare_request(plan, fetch.into(), None, false)?
+        self.input
+            .prepare_request(plan, fetch.into(), None, false)?
             .fetch_sync()
     }
 
     fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error> {
-        self.prepare_request(plan, TerminalDemand::Count, None, false)?
+        self.input
+            .prepare_request(plan, TerminalDemand::Count, None, false)?
             .count_sync()
     }
 
     fn exec_exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool, Self::Error> {
-        self.prepare_request(plan, TerminalDemand::Exists, None, false)?
+        self.input
+            .prepare_request(plan, TerminalDemand::Exists, None, false)?
             .exists_sync()
     }
 
@@ -1322,7 +1121,8 @@ impl<D: SyncDriver, T: Queryable, Access> Executor for Dataset<'_, D, T, Access>
         plan: &LogicalPlan<Self::Entity>,
         question: Cardinality,
     ) -> Result<bool, Self::Error> {
-        self.prepare_request(plan, TerminalDemand::Count, Some(question.bound()), false)?
+        self.input
+            .prepare_request(plan, TerminalDemand::Count, Some(question.bound()), false)?
             .cardinality_sync(question)
     }
 
@@ -1331,12 +1131,13 @@ impl<D: SyncDriver, T: Queryable, Access> Executor for Dataset<'_, D, T, Access>
         plan: &LogicalPlan<Self::Entity>,
         ops: &[AggregateOp],
     ) -> Result<Out, Self::Error> {
-        self.prepare_request(plan, TerminalDemand::Aggregate(ops.to_vec()), None, false)?
+        self.input
+            .prepare_request(plan, TerminalDemand::Aggregate(ops.to_vec()), None, false)?
             .aggregate_sync()
     }
 }
 
-impl<D: SyncDriver, T: Queryable, Access> Executor for &Dataset<'_, D, T, Access> {
+impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for &Dataset<'_, D, T, A, I> {
     type Error = StorageError;
 
     fn exec_fetch<Out: FromRow>(
@@ -1372,7 +1173,49 @@ impl<D: SyncDriver, T: Queryable, Access> Executor for &Dataset<'_, D, T, Access
     }
 }
 
-impl<'d, D: AsyncDriver<'d>, T: Queryable, Access> AsyncExecutor for Dataset<'d, D, T, Access> {
+impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
+    for Dataset<'d, D, T, A, I>
+{
+    type Error = StorageError;
+    type FetchFuture<Out: FromRow> =
+        DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
+    type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
+    type BoolFuture = BoxFuture<'d, Result<bool, StorageError>>;
+    type AggregateFuture<Out: FromRow> =
+        DecodeAggregateFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
+
+    fn fetch_async<Out: FromRow>(
+        self,
+        plan: LogicalPlan<T>,
+        fetch: Fetch,
+    ) -> Self::FetchFuture<Out> {
+        (&self).fetch_async(plan, fetch)
+    }
+
+    fn count_async(self, plan: LogicalPlan<T>) -> Self::CountFuture {
+        (&self).count_async(plan)
+    }
+
+    fn exists_async(self, plan: LogicalPlan<T>) -> Self::BoolFuture {
+        (&self).exists_async(plan)
+    }
+
+    fn cardinality_async(self, plan: LogicalPlan<T>, question: Cardinality) -> Self::BoolFuture {
+        (&self).cardinality_async(plan, question)
+    }
+
+    fn aggregate_async<Out: FromRow>(
+        self,
+        plan: LogicalPlan<T>,
+        ops: Vec<AggregateOp>,
+    ) -> Self::AggregateFuture<Out> {
+        (&self).aggregate_async(plan, ops)
+    }
+}
+
+impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
+    for &Dataset<'d, D, T, A, I>
+{
     type Error = StorageError;
     type FetchFuture<Out: FromRow> =
         DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
@@ -1386,11 +1229,11 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, Access> AsyncExecutor for Dataset<'d,
         plan: LogicalPlan<Self::Entity>,
         fetch: Fetch,
     ) -> Self::FetchFuture<Out> {
-        PreparedRequest::fetch_async(self.prepare_request(&plan, fetch.into(), None, false))
+        PreparedRequest::fetch_async(self.input.prepare_request(&plan, fetch.into(), None, false))
     }
 
     fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture {
-        PreparedRequest::count_async(self.prepare_request(
+        PreparedRequest::count_async(self.input.prepare_request(
             &plan,
             TerminalDemand::Count,
             None,
@@ -1399,7 +1242,7 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, Access> AsyncExecutor for Dataset<'d,
     }
 
     fn exists_async(self, plan: LogicalPlan<Self::Entity>) -> Self::BoolFuture {
-        PreparedRequest::exists_async(self.prepare_request(
+        PreparedRequest::exists_async(self.input.prepare_request(
             &plan,
             TerminalDemand::Exists,
             None,
@@ -1413,7 +1256,8 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, Access> AsyncExecutor for Dataset<'d,
         question: Cardinality,
     ) -> Self::BoolFuture {
         PreparedRequest::cardinality_async(
-            self.prepare_request(&plan, TerminalDemand::Count, Some(question.bound()), false),
+            self.input
+                .prepare_request(&plan, TerminalDemand::Count, Some(question.bound()), false),
             question,
         )
     }
@@ -1423,7 +1267,7 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, Access> AsyncExecutor for Dataset<'d,
         plan: LogicalPlan<Self::Entity>,
         ops: Vec<AggregateOp>,
     ) -> Self::AggregateFuture<Out> {
-        PreparedRequest::aggregate_async(self.prepare_request(
+        PreparedRequest::aggregate_async(self.input.prepare_request(
             &plan,
             TerminalDemand::Aggregate(ops),
             None,
@@ -1432,1029 +1276,130 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, Access> AsyncExecutor for Dataset<'d,
     }
 }
 
-impl<'d, D: AsyncDriver<'d>, T: Queryable, Access> AsyncExecutor for &Dataset<'d, D, T, Access> {
-    type Error = StorageError;
-    type FetchFuture<Out: FromRow> =
-        DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
-    type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
-    type BoolFuture = BoxFuture<'d, Result<bool, StorageError>>;
-    type AggregateFuture<Out: FromRow> =
-        DecodeAggregateFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
+// Both receiver forms prepare directly from a borrow. A cursor on &dataset
+// must not clone the input tree just to dispatch an owned physical request.
+macro_rules! dataset_readers {
+    ($($borrow:tt)*) => {
+        impl<'d, D, F, T, Out, Mode, A, I: Input<D, T>> RowSource<Out, Mode> for $($borrow)* Dataset<'d, D, T, A, I>
+        where
+            D: DriverBase<Family = F> + FamilyRowDriver<'d, F>,
+            T: Queryable,
+            Out: FromRow,
+        {
+            type Item = Out;
+            type Error = StorageError;
+            type Cursor<'c>
+                = DecodedCursor<D::RowCursor<'c>, Out>
+            where
+                Self: 'c,
+                Out: 'c,
+                Mode: 'c;
+            type OpenFuture<'c>
+                = OpenDecodedFuture<D::OpenRowFuture<'c>, Out>
+            where
+                Self: 'c,
+                Out: 'c,
+                Mode: 'c;
 
-    fn fetch_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        PreparedRequest::fetch_async(self.prepare_request(&plan, fetch.into(), None, false))
-    }
+            fn open_rows<'c>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'c>
+            where
+                Self: 'c,
+                Out: 'c,
+                Mode: 'c,
+            {
+                self.open_rows_with_options(plan, true)
+            }
 
-    fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture {
-        PreparedRequest::count_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Count,
-            None,
-            false,
-        ))
-    }
-
-    fn exists_async(self, plan: LogicalPlan<Self::Entity>) -> Self::BoolFuture {
-        PreparedRequest::exists_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Exists,
-            None,
-            false,
-        ))
-    }
-
-    fn cardinality_async(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Self::BoolFuture {
-        PreparedRequest::cardinality_async(
-            self.prepare_request(&plan, TerminalDemand::Count, Some(question.bound()), false),
-            question,
-        )
-    }
-
-    fn aggregate_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateFuture<Out> {
-        PreparedRequest::aggregate_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Aggregate(ops),
-            None,
-            false,
-        ))
-    }
-}
-
-impl<'d, D, F, T, Out, Mode, Access> RowSource<Out, Mode> for Dataset<'d, D, T, Access>
-where
-    D: DriverBase<Family = F> + FamilyRowDriver<'d, F>,
-    T: Queryable,
-    Out: FromRow,
-{
-    type Item = Out;
-    type Error = StorageError;
-    type Cursor<'c>
-        = DecodedCursor<D::RowCursor<'c>, Out>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c;
-    type OpenFuture<'c>
-        = OpenDecodedFuture<D::OpenRowFuture<'c>, Out>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c;
-
-    fn open_rows<'c>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'c>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.open_rows_with_options(plan, true)
-    }
-
-    fn open_rows_with_options<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'c>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        PreparedRequest::open_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            None,
-            exact_output_total,
-        ))
-    }
-}
-
-impl<'d, D, F, T, Out, Mode, Access> RowSource<Out, Mode> for &Dataset<'d, D, T, Access>
-where
-    D: DriverBase<Family = F> + FamilyRowDriver<'d, F>,
-    T: Queryable,
-    Out: FromRow,
-{
-    type Item = Out;
-    type Error = StorageError;
-    type Cursor<'c>
-        = DecodedCursor<D::RowCursor<'c>, Out>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c;
-    type OpenFuture<'c>
-        = OpenDecodedFuture<D::OpenRowFuture<'c>, Out>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c;
-
-    fn open_rows<'c>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'c>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.clone().open_rows_with_options(plan, true)
-    }
-
-    fn open_rows_with_options<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'c>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.clone().open_rows_with_options(plan, exact_output_total)
-    }
-}
-
-impl<'d, D, F, T, Out, Mode, Access> SyncRowSource<Out, Mode> for Dataset<'d, D, T, Access>
-where
-    D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F>,
-    T: Queryable,
-    Out: FromRow,
-{
-    fn open_rows_sync<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.open_rows_sync_with_options(plan, true)
-    }
-
-    fn open_rows_sync_with_options<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.prepare_request(
-            &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            None,
-            exact_output_total,
-        )?
-        .open_sync()
-    }
-
-    fn next_row_sync<'c>(
-        cursor: &mut Self::Cursor<'c>,
-    ) -> Result<Option<Self::Item>, Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        D::next_row_cursor_sync(&mut cursor.inner)?
-            .map(decode_row::<Out>)
-            .transpose()
-    }
-}
-
-impl<'d, D, F, T, Out, Mode, Access> SyncRowSource<Out, Mode> for &Dataset<'d, D, T, Access>
-where
-    D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F>,
-    T: Queryable,
-    Out: FromRow,
-{
-    fn open_rows_sync<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.clone().open_rows_sync_with_options(plan, true)
-    }
-
-    fn open_rows_sync_with_options<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.clone()
-            .open_rows_sync_with_options(plan, exact_output_total)
-    }
-
-    fn next_row_sync<'c>(
-        cursor: &mut Self::Cursor<'c>,
-    ) -> Result<Option<Self::Item>, Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        D::next_row_cursor_sync(&mut cursor.inner)?
-            .map(decode_row::<Out>)
-            .transpose()
-    }
-}
-
-impl<D: DriverBase, T: Queryable, Access> ExplainSource for Dataset<'_, D, T, Access> {
-    type Explanation = D::Explanation;
-    type Demand = Inspection;
-
-    fn explain_plan(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        demand: Self::Demand,
-        description: String,
-    ) -> Self::Explanation {
-        PreparedRequest::explain_with(
-            self.prepare_request(&plan, demand.demand, demand.bound, false),
-            description,
-        )
-    }
-}
-
-impl<D: DriverBase, T: Queryable, Access> ExplainSource for &Dataset<'_, D, T, Access> {
-    type Explanation = D::Explanation;
-    type Demand = Inspection;
-
-    fn explain_plan(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        demand: Self::Demand,
-        description: String,
-    ) -> Self::Explanation {
-        self.clone().explain_plan(plan, demand, description)
-    }
-}
-
-// ============================================================================
-// LinqR source trait implementations: `RelatedDataset`, `&RelatedDataset`, & `Permitted<RelatedDataset>`
-// ============================================================================
-
-impl<D: DriverBase, T: Queryable> LinqSource for RelatedDataset<'_, D, T> {
-    type Entity = T;
-    type Family = D::Family;
-
-    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
-        self.relation.collect_user_touches(Some(0), out);
-    }
-}
-
-impl<D: DriverBase, T: Queryable> LinqSource for &RelatedDataset<'_, D, T> {
-    type Entity = T;
-    type Family = D::Family;
-
-    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
-        self.relation.collect_user_touches(Some(0), out);
-    }
-}
-
-impl<'d, D: DriverBase, T: Queryable> JoinSource for RelatedDataset<'d, D, T> {
-    type Backend = StoreJoin<'d, D>;
-
-    fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
-        StoreJoin {
-            driver: self.driver,
-            relation: self.relation.with_plan(&plan),
-            cross_database: self.cross_database,
-            _lt: PhantomData,
+            fn open_rows_with_options<'c>(
+                self,
+                plan: Plan<Self::Entity, Out, Mode>,
+                exact_output_total: bool,
+            ) -> Self::OpenFuture<'c>
+            where
+                Self: 'c,
+                Out: 'c,
+                Mode: 'c,
+            {
+                PreparedRequest::open_async(self.input.prepare_request(
+                    &plan,
+                    TerminalDemand::ROWS,
+                    None,
+                    exact_output_total,
+                ))
+            }
         }
-    }
 
-    fn permitted_join_leaf(
-        self,
-        permit: &Permit<Self::Entity>,
-        prior_touches: Vec<RecordedTouch>,
-        user_plan: LogicalPlan<Self::Entity>,
-    ) -> Self::Backend {
-        let mut relation = self.relation;
-        relation.push_mandatory_scope(permit.__sealed_row_scope());
-        let relation = relation
-            .with_leaf_guard(permit.__leaf_column_checker(), prior_touches)
-            .with_plan(&user_plan);
-        StoreJoin {
-            driver: self.driver,
-            relation,
-            cross_database: self.cross_database,
-            _lt: PhantomData,
+        impl<'d, D, F, T, Out, Mode, A, I: Input<D, T>> SyncRowSource<Out, Mode> for $($borrow)* Dataset<'d, D, T, A, I>
+        where
+            D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F>,
+            T: Queryable,
+            Out: FromRow,
+        {
+            fn open_rows_sync<'c>(
+                self,
+                plan: Plan<Self::Entity, Out, Mode>,
+            ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
+            where
+                Self: 'c,
+                Out: 'c,
+                Mode: 'c,
+            {
+                self.open_rows_sync_with_options(plan, true)
+            }
+
+            fn open_rows_sync_with_options<'c>(
+                self,
+                plan: Plan<Self::Entity, Out, Mode>,
+                exact_output_total: bool,
+            ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
+            where
+                Self: 'c,
+                Out: 'c,
+                Mode: 'c,
+            {
+                self.input.prepare_request(
+                    &plan,
+                    TerminalDemand::ROWS,
+                    None,
+                    exact_output_total,
+                )?
+                .open_sync()
+            }
+
+            fn next_row_sync<'c>(
+                cursor: &mut Self::Cursor<'c>,
+            ) -> Result<Option<Self::Item>, Self::Error>
+            where
+                Self: 'c,
+                Out: 'c,
+                Mode: 'c,
+            {
+                D::next_row_cursor_sync(&mut cursor.inner)?
+                    .map(decode_row::<Out>)
+                    .transpose()
+            }
         }
-    }
+
+        impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> ExplainSource for $($borrow)* Dataset<'_, D, T, A, I> {
+            type Explanation = D::Explanation;
+            type Demand = Inspection;
+
+            fn explain_plan(
+                self,
+                plan: LogicalPlan<Self::Entity>,
+                demand: Self::Demand,
+                description: String,
+            ) -> Self::Explanation {
+                PreparedRequest::explain_with(
+                    self.input.prepare_request(&plan, demand.demand, demand.bound, false),
+                    description,
+                )
+            }
+        }
+    };
 }
-
-impl<'d, D: DriverBase, T: Queryable> JoinSource for &RelatedDataset<'d, D, T> {
-    type Backend = StoreJoin<'d, D>;
-
-    fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
-        self.clone().join_leaf(plan)
-    }
-
-    fn permitted_join_leaf(
-        self,
-        permit: &Permit<Self::Entity>,
-        prior_touches: Vec<RecordedTouch>,
-        user_plan: LogicalPlan<Self::Entity>,
-    ) -> Self::Backend {
-        self.clone()
-            .permitted_join_leaf(permit, prior_touches, user_plan)
-    }
-}
-
-impl<D: DriverBase, T: Queryable> JoinStart for RelatedDataset<'_, D, T> {}
-impl<D: DriverBase, T: Queryable> JoinStart for &RelatedDataset<'_, D, T> {}
-
-impl<D: SyncDriver, T: Queryable> Executor for RelatedDataset<'_, D, T> {
-    type Error = StorageError;
-
-    fn exec_fetch<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        fetch: Fetch,
-    ) -> Result<Vec<Out>, Self::Error> {
-        self.prepare_request(plan, fetch.into(), None, false)?
-            .fetch_sync()
-    }
-
-    fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error> {
-        self.prepare_request(plan, TerminalDemand::Count, None, false)?
-            .count_sync()
-    }
-
-    fn exec_exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool, Self::Error> {
-        self.prepare_request(plan, TerminalDemand::Exists, None, false)?
-            .exists_sync()
-    }
-
-    fn exec_cardinality(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Result<bool, Self::Error> {
-        self.prepare_request(plan, TerminalDemand::Count, Some(question.bound()), false)?
-            .cardinality_sync(question)
-    }
-
-    fn exec_aggregate<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        ops: &[AggregateOp],
-    ) -> Result<Out, Self::Error> {
-        self.prepare_request(plan, TerminalDemand::Aggregate(ops.to_vec()), None, false)?
-            .aggregate_sync()
-    }
-}
-
-impl<D: SyncDriver, T: Queryable> Executor for &RelatedDataset<'_, D, T> {
-    type Error = StorageError;
-
-    fn exec_fetch<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        fetch: Fetch,
-    ) -> Result<Vec<Out>, Self::Error> {
-        (*self).exec_fetch(plan, fetch)
-    }
-
-    fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error> {
-        (*self).exec_count(plan)
-    }
-
-    fn exec_exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool, Self::Error> {
-        (*self).exec_exists(plan)
-    }
-
-    fn exec_cardinality(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Result<bool, Self::Error> {
-        (*self).exec_cardinality(plan, question)
-    }
-
-    fn exec_aggregate<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        ops: &[AggregateOp],
-    ) -> Result<Out, Self::Error> {
-        (*self).exec_aggregate(plan, ops)
-    }
-}
-
-impl<'d, D: AsyncDriver<'d>, T: Queryable> AsyncExecutor for RelatedDataset<'d, D, T> {
-    type Error = StorageError;
-    type FetchFuture<Out: FromRow> =
-        DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
-    type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
-    type BoolFuture = BoxFuture<'d, Result<bool, StorageError>>;
-    type AggregateFuture<Out: FromRow> =
-        DecodeAggregateFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
-
-    fn fetch_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        PreparedRequest::fetch_async(self.prepare_request(&plan, fetch.into(), None, false))
-    }
-
-    fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture {
-        PreparedRequest::count_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Count,
-            None,
-            false,
-        ))
-    }
-
-    fn exists_async(self, plan: LogicalPlan<Self::Entity>) -> Self::BoolFuture {
-        PreparedRequest::exists_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Exists,
-            None,
-            false,
-        ))
-    }
-
-    fn cardinality_async(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Self::BoolFuture {
-        PreparedRequest::cardinality_async(
-            self.prepare_request(&plan, TerminalDemand::Count, Some(question.bound()), false),
-            question,
-        )
-    }
-
-    fn aggregate_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateFuture<Out> {
-        PreparedRequest::aggregate_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Aggregate(ops),
-            None,
-            false,
-        ))
-    }
-}
-
-impl<'d, D: AsyncDriver<'d>, T: Queryable> AsyncExecutor for &RelatedDataset<'d, D, T> {
-    type Error = StorageError;
-    type FetchFuture<Out: FromRow> =
-        DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
-    type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
-    type BoolFuture = BoxFuture<'d, Result<bool, StorageError>>;
-    type AggregateFuture<Out: FromRow> =
-        DecodeAggregateFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
-
-    fn fetch_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        PreparedRequest::fetch_async(self.prepare_request(&plan, fetch.into(), None, false))
-    }
-
-    fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture {
-        PreparedRequest::count_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Count,
-            None,
-            false,
-        ))
-    }
-
-    fn exists_async(self, plan: LogicalPlan<Self::Entity>) -> Self::BoolFuture {
-        PreparedRequest::exists_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Exists,
-            None,
-            false,
-        ))
-    }
-
-    fn cardinality_async(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Self::BoolFuture {
-        PreparedRequest::cardinality_async(
-            self.prepare_request(&plan, TerminalDemand::Count, Some(question.bound()), false),
-            question,
-        )
-    }
-
-    fn aggregate_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateFuture<Out> {
-        PreparedRequest::aggregate_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Aggregate(ops),
-            None,
-            false,
-        ))
-    }
-}
-
-impl<'d, D, F, T, Out, Mode> RowSource<Out, Mode> for RelatedDataset<'d, D, T>
-where
-    D: DriverBase<Family = F> + FamilyRowDriver<'d, F>,
-    T: Queryable,
-    Out: FromRow,
-{
-    type Item = Out;
-    type Error = StorageError;
-    type Cursor<'c>
-        = DecodedCursor<D::RowCursor<'c>, Out>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c;
-    type OpenFuture<'c>
-        = OpenDecodedFuture<D::OpenRowFuture<'c>, Out>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c;
-
-    fn open_rows<'c>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'c>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.open_rows_with_options(plan, true)
-    }
-
-    fn open_rows_with_options<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'c>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        PreparedRequest::open_async(self.prepare_request(
-            &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            None,
-            exact_output_total,
-        ))
-    }
-}
-
-impl<'d, D, F, T, Out, Mode> RowSource<Out, Mode> for &RelatedDataset<'d, D, T>
-where
-    D: DriverBase<Family = F> + FamilyRowDriver<'d, F>,
-    T: Queryable,
-    Out: FromRow,
-{
-    type Item = Out;
-    type Error = StorageError;
-    type Cursor<'c>
-        = DecodedCursor<D::RowCursor<'c>, Out>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c;
-    type OpenFuture<'c>
-        = OpenDecodedFuture<D::OpenRowFuture<'c>, Out>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c;
-
-    fn open_rows<'c>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'c>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.clone().open_rows_with_options(plan, true)
-    }
-
-    fn open_rows_with_options<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'c>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.clone().open_rows_with_options(plan, exact_output_total)
-    }
-}
-
-impl<'d, D, F, T, Out, Mode> SyncRowSource<Out, Mode> for RelatedDataset<'d, D, T>
-where
-    D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F>,
-    T: Queryable,
-    Out: FromRow,
-{
-    fn open_rows_sync<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.open_rows_sync_with_options(plan, true)
-    }
-
-    fn open_rows_sync_with_options<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.prepare_request(
-            &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            None,
-            exact_output_total,
-        )?
-        .open_sync()
-    }
-
-    fn next_row_sync<'c>(
-        cursor: &mut Self::Cursor<'c>,
-    ) -> Result<Option<Self::Item>, Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        D::next_row_cursor_sync(&mut cursor.inner)?
-            .map(decode_row::<Out>)
-            .transpose()
-    }
-}
-
-impl<'d, D, F, T, Out, Mode> SyncRowSource<Out, Mode> for &RelatedDataset<'d, D, T>
-where
-    D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F>,
-    T: Queryable,
-    Out: FromRow,
-{
-    fn open_rows_sync<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.clone().open_rows_sync_with_options(plan, true)
-    }
-
-    fn open_rows_sync_with_options<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.clone()
-            .open_rows_sync_with_options(plan, exact_output_total)
-    }
-
-    fn next_row_sync<'c>(
-        cursor: &mut Self::Cursor<'c>,
-    ) -> Result<Option<Self::Item>, Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        D::next_row_cursor_sync(&mut cursor.inner)?
-            .map(decode_row::<Out>)
-            .transpose()
-    }
-}
-
-impl<D: DriverBase, T: Queryable> ExplainSource for RelatedDataset<'_, D, T> {
-    type Explanation = D::Explanation;
-    type Demand = Inspection;
-
-    fn explain_plan(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        demand: Self::Demand,
-        description: String,
-    ) -> Self::Explanation {
-        PreparedRequest::explain_with(
-            self.prepare_request(&plan, demand.demand, demand.bound, false),
-            description,
-        )
-    }
-}
-
-impl<D: DriverBase, T: Queryable> ExplainSource for &RelatedDataset<'_, D, T> {
-    type Explanation = D::Explanation;
-    type Demand = Inspection;
-
-    fn explain_plan(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        demand: Self::Demand,
-        description: String,
-    ) -> Self::Explanation {
-        self.clone().explain_plan(plan, demand, description)
-    }
-}
-
-// ============================================================================
-// LinqR source trait implementations: `JoinedSource<StoreJoin<'d, D>, Shape>`
-// ============================================================================
-
-impl<'d, D: SyncDriver, Shape: Queryable> Executor for StoreJoinedSource<'d, D, Shape> {
-    type Error = StorageError;
-
-    fn exec_fetch<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        fetch: Fetch,
-    ) -> Result<Vec<Out>, Self::Error> {
-        prepare_join_request(self.tree(), plan, fetch.into(), None, false)?.fetch_sync()
-    }
-
-    fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error> {
-        prepare_join_request(self.tree(), plan, TerminalDemand::Count, None, false)?.count_sync()
-    }
-
-    fn exec_exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool, Self::Error> {
-        prepare_join_request(self.tree(), plan, TerminalDemand::Exists, None, false)?.exists_sync()
-    }
-
-    fn exec_cardinality(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Result<bool, Self::Error> {
-        prepare_join_request(
-            self.tree(),
-            plan,
-            TerminalDemand::Count,
-            Some(question.bound()),
-            false,
-        )?
-        .cardinality_sync(question)
-    }
-
-    fn exec_aggregate<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        ops: &[AggregateOp],
-    ) -> Result<Out, Self::Error> {
-        prepare_join_request(
-            self.tree(),
-            plan,
-            TerminalDemand::Aggregate(ops.to_vec()),
-            None,
-            false,
-        )?
-        .aggregate_sync()
-    }
-}
-
-impl<'d, D: AsyncDriver<'d>, Shape: Queryable> AsyncExecutor
-    for StoreJoinedSource<'d, D, Shape>
-{
-    type Error = StorageError;
-    type FetchFuture<Out: FromRow> =
-        DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
-    type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
-    type BoolFuture = BoxFuture<'d, Result<bool, StorageError>>;
-    type AggregateFuture<Out: FromRow> =
-        DecodeAggregateFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
-
-    fn fetch_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        PreparedRequest::fetch_async(prepare_join_request(
-            self.tree(),
-            &plan,
-            fetch.into(),
-            None,
-            false,
-        ))
-    }
-
-    fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture {
-        PreparedRequest::count_async(prepare_join_request(
-            self.tree(),
-            &plan,
-            TerminalDemand::Count,
-            None,
-            false,
-        ))
-    }
-
-    fn exists_async(self, plan: LogicalPlan<Self::Entity>) -> Self::BoolFuture {
-        PreparedRequest::exists_async(prepare_join_request(
-            self.tree(),
-            &plan,
-            TerminalDemand::Exists,
-            None,
-            false,
-        ))
-    }
-
-    fn cardinality_async(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Self::BoolFuture {
-        PreparedRequest::cardinality_async(
-            prepare_join_request(
-                self.tree(),
-                &plan,
-                TerminalDemand::Count,
-                Some(question.bound()),
-                false,
-            ),
-            question,
-        )
-    }
-
-    fn aggregate_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateFuture<Out> {
-        PreparedRequest::aggregate_async(prepare_join_request(
-            self.tree(),
-            &plan,
-            TerminalDemand::Aggregate(ops),
-            None,
-            false,
-        ))
-    }
-}
-
-impl<'d, D, F, Shape, Out, Mode> RowSource<Out, Mode> for StoreJoinedSource<'d, D, Shape>
-where
-    D: DriverBase<Family = F> + FamilyRowDriver<'d, F>,
-    Shape: Queryable,
-    Out: FromRow,
-{
-    type Item = Out;
-    type Error = StorageError;
-    type Cursor<'c>
-        = DecodedCursor<D::RowCursor<'c>, Out>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c;
-    type OpenFuture<'c>
-        = OpenDecodedFuture<D::OpenRowFuture<'c>, Out>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c;
-
-    fn open_rows<'c>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'c>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.open_rows_with_options(plan, true)
-    }
-
-    fn open_rows_with_options<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'c>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        PreparedRequest::open_async(prepare_join_request(
-            self.tree(),
-            &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            None,
-            exact_output_total,
-        ))
-    }
-}
-
-impl<'d, D, F, Shape, Out, Mode> SyncRowSource<Out, Mode> for StoreJoinedSource<'d, D, Shape>
-where
-    D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F>,
-    Shape: Queryable,
-    Out: FromRow,
-{
-    fn open_rows_sync<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        self.open_rows_sync_with_options(plan, true)
-    }
-
-    fn open_rows_sync_with_options<'c>(
-        self,
-        plan: Plan<Self::Entity, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        prepare_join_request(
-            self.tree(),
-            &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            None,
-            exact_output_total,
-        )?
-        .open_sync()
-    }
-
-    fn next_row_sync<'c>(
-        cursor: &mut Self::Cursor<'c>,
-    ) -> Result<Option<Self::Item>, Self::Error>
-    where
-        Self: 'c,
-        Out: 'c,
-        Mode: 'c,
-    {
-        D::next_row_cursor_sync(&mut cursor.inner)?
-            .map(decode_row::<Out>)
-            .transpose()
-    }
-}
-
-impl<'d, D: DriverBase, Shape: Queryable> ExplainSource for StoreJoinedSource<'d, D, Shape> {
-    type Explanation = D::Explanation;
-    type Demand = Inspection;
-
-    fn explain_plan(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        demand: Self::Demand,
-        description: String,
-    ) -> Self::Explanation {
-        PreparedRequest::explain_with(
-            prepare_join_request(self.tree(), &plan, demand.demand, demand.bound, false),
-            description,
-        )
-    }
-}
+dataset_readers!();
+dataset_readers!(&);
 
 // ============================================================================
 // Unit tests

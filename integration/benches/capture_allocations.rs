@@ -57,4 +57,32 @@ fn main() {
     report!("flag then sum",
         |_| Product::plan().query(|p| p.available).sum(|p| p.price),
         |_| Product::plan().query(q!(|p| p.available)).sum(q!(|p| p.price)));
+
+    #[derive(Queryable)]
+    struct Ticket {
+        open: bool,
+        points: i64,
+    }
+    let tickets = vec![Ticket {
+        open: true,
+        points: 9,
+    }];
+    let filter = Ticket::plan().query(|t| t.open);
+    let search = filter.clone().exists();
+    let total = filter.clone().sum(|t| t.points);
+    let bind = count(|_| black_box(&tickets).exec(&total));
+    let saved = count(|_| black_box(&tickets).apply(&filter).exists().run().unwrap());
+    let hit = count(|_| black_box(&tickets).exec(&search).run().unwrap());
+    let sum = count(|_| black_box(&tickets).exec(&total).run().unwrap());
+    let ready = count(|_| {
+        use std::future::{Future, IntoFuture};
+        use std::task::{Context, Poll, Waker};
+        let mut fut = std::pin::pin!(black_box(&tickets).exec(&total).into_future());
+        assert_eq!(
+            fut.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(9))
+        );
+    });
+    println!("Allocations per 1,000 warm Vec calls: bind {bind}, apply + exists {saved}, saved exists {hit}, saved sum {sum}, first poll {ready}");
+    assert_eq!([bind, saved, hit, sum, ready], [0; 5]);
 }

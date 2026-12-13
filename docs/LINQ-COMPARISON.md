@@ -13,7 +13,7 @@ and check the [semantic differences](#semantic-differences-that-matter-in-a-port
 | Author a query | Extension methods or C# query syntax. | Rust method chains with ordinary proxy closures or the explicit `q!` / `filter!` macros, including multi-row `q!(|a, b| ..)` joins. |
 | Named predicate | Save a `Func<T,bool>` or `Expression<Func<T,bool>>`. | `filter!(T => |x| ..)` returns a composable `Filter<T>` (`&`, `|`, `!`); `q!(T => |x, arg: V| ..)` builds a reusable filter factory. |
 | Reuse a complete query | `IQueryable<T>` retains its source; compiled queries cache shapes. | `T::plan()` describes stages without a source. `.apply(&plan)` binds it to any compatible collection, database `Dataset`, or `Feed`. |
-| Scope & govern a source | Compose a prefiltered source or EF Core model-level query filters. | `.scoped(..)` and unified row+column `Permit<T>` (`.permit(&permit, &ctx)`) seal mandatory predicates ahead of stage 0 and enforce column usage. |
+| Scope & govern a source | Compose a prefiltered source or EF Core model-level query filters. | `.scoped(..)` and unified row+column `Permit<T>` (`.permit(&permit)`) seal mandatory predicates ahead of stage 0 and enforce column usage. |
 | Unified execution & observation | Sync `Enumerable` vs async `AsyncEnumerable` / EF Core `*Async` methods. | Every terminal returns a lazy `Exec`: `.await` works across all sources (zero Tokio in core), `.run()` executes synchronously on sync sources, and `.monitor(mon)` attaches a `Monitor`. |
 
 ## Sequence operators

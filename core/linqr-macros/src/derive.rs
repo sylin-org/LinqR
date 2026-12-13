@@ -600,9 +600,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             ) {
                 let start = out.len();
                 <#name as #root::entity::Field>::push_columns(prefix, col_name, out);
-                for c in &mut out[start..] {
-                    c.nullable = true;
-                }
+                #root::entity::ColumnDef::optional_object(&mut out[start..], prefix.len() + 1);
             }
             #[allow(unused_variables)]
             fn make_opt_proxy_at(
@@ -911,7 +909,7 @@ pub fn projection(input: &DeriveInput) -> Result<Ts> {
             fn push_ops(
                 &self,
                 intern_field: &mut dyn ::std::ops::FnMut(#root::ir::FieldId) -> #root::ir::ExprId,
-                out: &mut ::std::vec::Vec<#root::ir::AggregateOp>,
+                out: &mut dyn ::std::ops::FnMut(#root::ir::AggregateOp),
             ) {
                 #(#root::group::SummaryShape::push_ops(&self.#names, intern_field, out);)*
             }

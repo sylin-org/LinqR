@@ -1,6 +1,9 @@
 error[E0599]: the method `run` exists for struct `Exec<AsyncTickets, Question<Ticket, AllOp<Ticket, WholeRow>>>`, but its trait bounds were not satisfied
   --> tests/ui/sync_run_on_async_only_source.rs:56:50
    |
+12 | struct AsyncTickets;
+   | ------------------- doesn't satisfy `AsyncTickets: Executor`
+...
 56 |     let _ = AsyncTickets.query(|t| t.open).all().run();
    |                                                  ^^^ method cannot be called due to unsatisfied trait bounds
    |
@@ -10,4 +13,10 @@ error[E0599]: the method `run` exists for struct `Exec<AsyncTickets, Question<Ti
    | --------------------------- doesn't satisfy `_: QuestionSync<AsyncTickets, (), AsyncAdapter>`
    |
    = note: the following trait bounds were not satisfied:
-           `AllOp<Ticket, WholeRow>: QuestionSync<AsyncTickets, (), linqr::AsyncAdapter>`
+           `AsyncTickets: Executor`
+           which is required by `AllOp<Ticket, WholeRow>: QuestionSync<AsyncTickets, (), linqr::AsyncAdapter>`
+note: the trait `Executor` must be implemented
+  --> src/query.rs
+   |
+   | pub trait Executor: LinqSource {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

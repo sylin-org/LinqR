@@ -5,7 +5,7 @@ use linqr_mongodb::compile_cached_mongo;
 use linqr_sqlite::{compile_cached_sqlite, Sqlite};
 use linqr_store::{
     decode_rows, eval_fused_rows, eval_unfused_rows, lower_to_physical, PhysicalRequest,
-    ProjectionShape, SyncDriver, TerminalDemand,
+    SyncDriver, TerminalDemand,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, FileFailurePersistence};
@@ -46,7 +46,7 @@ fn membership_reuses_one_template_and_rebinds_each_list() {
     let plans = [vec![], vec![1, 4, 9], (0..200).collect()].map(|values| {
         let plan = Sample::plan().query(q!(|p| p.id.is_in(&values)));
         let probed = Sample::plan().query(|p| p.id.is_in(&values));
-        let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+        let demand = TerminalDemand::ROWS;
         let (template, params) = lower_to_physical(None, &plan, demand.clone()).unwrap();
         assert!(template == lower_to_physical(None, &probed, demand).unwrap().0);
         assert_eq!(
@@ -167,7 +167,7 @@ proptest! {
         let explicit = Sample::plan().query(q!(|p| p.quantity.is_in(&values) != negate));
         for plan in [probed, explicit] {
             let plan = plan.order_by(|p| p.id);
-            let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
+            let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::ROWS).unwrap();
             prop_assert_eq!(ids(&eval_unfused_rows(None, &plan, &rows).unwrap()), &expected[..]);
             prop_assert_eq!(ids(&eval_fused_rows(&tpl, &params, &rows).unwrap()), &expected[..]);
             prop_assert_eq!(ids(&(&sql_table).apply(&plan).all().run().unwrap()), &expected[..]);

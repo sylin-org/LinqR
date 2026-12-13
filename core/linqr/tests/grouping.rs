@@ -102,6 +102,49 @@ fn whole_query_summary_scans_once_and_counts_nulls() {
 }
 
 #[test]
+fn direct_sums_preserve_the_selected_population_and_wide_integer_domain() {
+    let mut posts: Vec<_> = (0..130)
+        .map(|id| {
+            post(
+                id,
+                0,
+                Stage::Live,
+                matches!(id, 0 | 64 | 129),
+                42,
+                None,
+                None,
+            )
+        })
+        .collect();
+    posts[0].words = i64::MAX;
+    posts[64].words = 1;
+    posts[129].words = -1;
+    posts[0].author = u64::MAX;
+    posts[1].author = 1;
+    let selected = Post::plan().query(|p| p.pinned);
+    let summary = selected
+        .clone()
+        .summarize(|g| (g.count(), g.sum(|p| p.words)));
+    let refs: Vec<_> = posts.iter().collect();
+    assert_eq!(posts.exec(&summary).run(), Ok((3, i64::MAX)));
+    assert_eq!(refs.exec(&summary).run(), Ok((3, i64::MAX)));
+    assert_eq!(
+        posts.apply(&selected).sum(q!(|p| p.author)).run(),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        posts.query(|p| p.id < 2).sum(|p| p.author).run(),
+        Err(EvalError::ArithmeticOverflow)
+    );
+    assert_eq!(posts.query(|p| p.words < 0).sum(|p| p.words).run(), Ok(-1));
+    assert_eq!(
+        posts.apply(&selected).take(2).sum(|p| p.words).run(),
+        Err(EvalError::ArithmeticOverflow)
+    );
+    assert_eq!(posts.apply(&selected).skip(1).sum(|p| p.words).run(), Ok(0));
+}
+
+#[test]
 fn whole_query_summary_uses_associative_integer_sum() {
     let mut posts = seed();
     let posts = &mut posts[..3];

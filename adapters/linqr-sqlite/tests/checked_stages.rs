@@ -222,7 +222,7 @@ async fn streaming_sqlite_cursor_evaluates_lazily_supports_uncounted_and_aborts_
         let mut sync_cur = table.apply(&fallible_proj).rows();
         assert_eq!(sync_cur.pull_sync(2)?, Some(vec![11, 21]));
         assert_eq!(sync_cur.total(), Some(80));
-        // Drop early before reaching row 80: connection mutex must be released immediately.
+        // Dropping early releases the statement without reaching row 80.
     }
 
     // 2. Uncounted async cursor skips `COUNT(*) OVER ()` (`total() == None`), streams bounded
@@ -241,6 +241,130 @@ async fn streaming_sqlite_cursor_evaluates_lazily_supports_uncounted_and_aborts_
     assert!(matches!(
         err,
         linqr::PageError::Source(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_queries_and_two_readers_progress_across_refill_boundaries() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Reading>()?;
+    for n in [1, 2, 31, 32, 33, 34, 64, 65, 97] {
+        let rows: Vec<_> = (1..=n)
+            .map(|id| Reading {
+                id,
+                numerator: id,
+                denominator: 1,
+            })
+            .collect();
+        db.replace_rows(&rows)?;
+        let mut a = (&table).order_by(|r| r.id).rows().uncounted();
+        let mut b = (&table).order_by(|r| r.id.desc()).rows();
+        for id in 1..=n {
+            let (ascending, descending) = if id == 1 || (id - 2) / 32 % 2 == 1 {
+                (a.next_sync()?, b.next().await?)
+            } else {
+                (a.next().await?, b.next_sync()?)
+            };
+            assert_eq!(ascending.unwrap().id, id);
+            assert_eq!(descending.unwrap().id, n + 1 - id);
+            if id == 1 && n > 32 {
+                assert!(db.with_connection(|_| ()).is_err());
+            }
+            if id % 32 == 1 {
+                assert_eq!((&table).count().run()?, n as usize);
+                assert_eq!((&table).count().await?, n as usize);
+                (&table).query(|r| r.id == id).explain()?;
+            }
+        }
+        assert_eq!(b.total(), Some(n as u64));
+        assert!(a.next_sync()?.is_none());
+        assert!(b.next().await?.is_none());
+        db.with_connection(|_| ())?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow::Result<()> {
+    use linqr::guard::{AccessDecision, ColumnUsage, GuardContributor, GuardedError};
+    use linqr::ir::ColumnDef;
+
+    #[derive(Queryable)]
+    struct Entry {
+        #[linqr(key)]
+        id: i64,
+        active: bool,
+        score: i64,
+        label: String,
+    }
+    struct HideId;
+    impl GuardContributor<()> for HideId {
+        fn check_column(&self, col: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+            if col.path == ["id"] {
+                AccessDecision::Deny("private key".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+    let rows: Vec<_> = (1..=5)
+        .rev()
+        .map(|id| Entry {
+            id,
+            active: id > 1,
+            score: 3,
+            label: format!("r{id}"),
+        })
+        .collect();
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Entry>()?;
+    db.insert(&rows)?;
+    let visible = Permit::new(
+        Entry::filter(|r| r.active),
+        Guard::for_entity::<Entry>(),
+        (),
+    );
+    let denied = Permit::new(Entry::filter(|r| r.active), Guard::new().with(HideId), ());
+    let ordered = Entry::plan()
+        .order_by(|r| r.score)
+        .select(|r| r.label.clone());
+    let first = ordered.clone().seek_after(None, 2);
+    assert_eq!(first.plan().projections().len(), 3);
+    let local = (&rows).permit(&visible).exec(&first).run()?;
+    assert_eq!(local.items, ["r2", "r3"]);
+    assert_eq!(table.permit(&visible).exec(&first).await?, local);
+    let unscoped = (&table).exec(&first);
+    assert!(unscoped.explain()?.logical.contains("seek_after(limit=2)"));
+    assert_eq!(unscoped.run()?.items, ["r1", "r2"]);
+
+    let next = ordered.clone().seek_after(local.next_cursor.as_ref(), 2);
+    let last = table.permit(&visible).exec(&next).run()?;
+    assert_eq!(last.items, ["r4", "r5"]);
+    assert!(!last.has_more);
+    assert_eq!((&rows).permit(&visible).exec(&next).await?, last);
+    // The implicit tie-breaker is absent from the user's projection.
+    for page in [&first, &next] {
+        assert!(matches!(table.permit(&denied).exec(page).await,
+            Err(GuardedError::Denied(d)) if d.field == "id"));
+        assert!(matches!((&rows).permit(&denied).exec(page).run(),
+            Err(GuardedError::Denied(d)) if d.field == "id"));
+    }
+    let forbidden = Entry::plan()
+        .query(|r| r.id > 0)
+        .order_by(|r| r.score)
+        .select(|r| r.label.clone())
+        .seek_after(None, 0);
+    assert!(matches!(table.permit(&denied).exec(&forbidden).await,
+        Err(GuardedError::Denied(d)) if d.field == "id"));
+    let bad = "invalid".parse().unwrap();
+    let invalid_token = ordered.clone().seek_after(Some(&bad), 2);
+    assert!(matches!((&rows).permit(&denied).exec(&invalid_token).run(),
+        Err(GuardedError::Denied(d)) if d.field == "id"));
+    let invalid = ordered.seek_after(None, 0);
+    assert!(matches!(
+        table.permit(&denied).exec(&invalid).await,
+        Err(GuardedError::Source(SeekError::ZeroLimit))
     ));
     Ok(())
 }

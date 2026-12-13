@@ -15,7 +15,7 @@ use std::fmt::Debug;
 fn three_oracles<T: Queryable + PartialEq + Debug>(data: &[T], plan: &Plan<T>) -> Vec<T> {
     let unfused = eval_unfused_rows(None, plan, data).unwrap();
     let (tpl, params) =
-        lower_to_physical(None, plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns))
+        lower_to_physical(None, plan, TerminalDemand::ROWS)
             .unwrap();
     let fused = eval_fused_rows(&tpl, &params, data).unwrap();
     let art = SqliteCompiler::compile(&tpl).unwrap();
@@ -30,7 +30,7 @@ fn three_oracles<T: Queryable + PartialEq + Debug>(data: &[T], plan: &Plan<T>) -
 
 fn block_orderings<T: Queryable>(plan: &Plan<T>) -> Vec<usize> {
     let (tpl, _) =
-        lower_to_physical(None, plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns))
+        lower_to_physical(None, plan, TerminalDemand::ROWS)
             .unwrap();
     tpl.blocks
         .iter()

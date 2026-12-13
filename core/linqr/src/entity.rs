@@ -112,6 +112,9 @@ pub struct ColumnDef {
     pub ty: ColType,
     pub domain: ScalarDomain,
     pub nullable: bool,
+    /// Path depth of the nearest optional object in which this leaf is required.
+    /// An independently optional scalar has no such requirement.
+    pub(crate) required_in: Option<usize>,
     /// Reading a value from its Rust representation can fail validation.
     pub validates: bool,
     /// For an enum column: its variants in declaration order.
@@ -121,6 +124,18 @@ pub struct ColumnDef {
 }
 
 impl ColumnDef {
+    /// Flatten an optional object without discarding which of its children
+    /// must exist together. Inner optional objects keep their own boundary.
+    #[doc(hidden)]
+    pub fn optional_object(columns: &mut [Self], depth: usize) {
+        for col in columns {
+            if !col.nullable {
+                col.required_in = Some(depth);
+                col.nullable = true;
+            }
+        }
+    }
+
     pub fn note(&self, owner: &str, key: &str) -> Option<&'static str> {
         find_note(self.notes, owner, key)
     }
@@ -237,28 +252,11 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Direct register-level reader for numeric columns in `sum` / `summarize` loops.
-#[doc(hidden)]
-pub enum SumRead<C> {
-    Signed(fn(&C) -> Option<i64>),
-    Unsigned(fn(&C) -> Option<u64>),
-    Float(fn(&C) -> Option<f64>),
-}
-impl<C> Copy for SumRead<C> {}
-impl<C> Clone for SumRead<C> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
 /// A Rust type that can be a column.
 pub trait ColumnType: Sized + 'static {
     /// Optional direct reader with the same value and kind as `to_scalar`.
     #[doc(hidden)]
     const SCAN_READ: Option<NativeRead<Self>> = None;
-    /// Optional register-level numeric reader bypassing `Scalar` construction in `sum` / `summarize`.
-    #[doc(hidden)]
-    const SUM_READ: Option<SumRead<Self>> = None;
     /// True unless every Rust value encodes as a valid scalar. Custom columns
     /// are conservative by default, including when their storage kind is numeric.
     const VALIDATES: bool = true;
@@ -302,8 +300,6 @@ pub fn is_primitive_integer<C: ColumnType>() -> bool {
 impl ColumnType for u64 {
     const SCAN_READ: Option<NativeRead<Self>> =
         Some(NativeRead::Unsigned(|v| *v));
-    const SUM_READ: Option<SumRead<Self>> =
-        Some(SumRead::Unsigned(|v| Some(*v)));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::U64;
     const DOMAIN: ScalarDomain = ScalarDomain::Unsigned { min: 0, max: u64::MAX };
@@ -337,8 +333,6 @@ impl ColumnType for usize {
 impl ColumnType for i64 {
     const SCAN_READ: Option<NativeRead<Self>> =
         Some(NativeRead::Signed(|v| *v));
-    const SUM_READ: Option<SumRead<Self>> =
-        Some(SumRead::Signed(|v| Some(*v)));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::I64;
     const DOMAIN: ScalarDomain = ScalarDomain::Signed { min: i64::MIN, max: i64::MAX };
@@ -362,8 +356,6 @@ macro_rules! narrow_int_column {
         impl ColumnType for $t {
             const SCAN_READ: Option<NativeRead<Self>> =
                 Some(NativeRead::Signed(|v| i64::from(*v)));
-            const SUM_READ: Option<SumRead<Self>> =
-                Some(SumRead::Signed(|v| Some(i64::from(*v))));
             const VALIDATES: bool = false;
             const COL: ColType = ColType::I64;
             const DOMAIN: ScalarDomain = ScalarDomain::Signed {
@@ -389,8 +381,6 @@ macro_rules! narrow_int_column {
 narrow_int_column!(i8, i16, i32, u8, u16, u32);
 
 impl ColumnType for f64 {
-    const SUM_READ: Option<SumRead<Self>> =
-        Some(SumRead::Float(|v| Some(*v)));
     const COL: ColType = ColType::F64;
     const DOMAIN: ScalarDomain = ScalarDomain::F64;
     #[inline]
@@ -409,20 +399,16 @@ impl ColumnType for f64 {
 }
 /// Stored as `f64`: every `f32` widens to one exactly and narrows back to itself.
 impl ColumnType for f32 {
-    const SUM_READ: Option<SumRead<Self>> =
-        Some(SumRead::Float(|v| Some(f64::from(*v))));
     const COL: ColType = ColType::F64;
     const DOMAIN: ScalarDomain = ScalarDomain::F32;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::F64(crate::ir::Real(f64::from(*self))) }
     fn dup(&self) -> Self { *self }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
-        let wide = f64::try_from_scalar(s)?;
-        let narrow = wide as f32;
-        if !narrow.is_finite() {
-            return Err(DecodeError(format!("{wide} is out of range for f32")));
+        if !Self::DOMAIN.contains(&s) {
+            return Err(DecodeError(format!("{s:?} is not exactly representable as f32")));
         }
-        Ok(narrow)
+        f64::try_from_scalar(s).map(|v| v as f32)
     }
     fn from_scalar(s: Scalar) -> Self {
         Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
@@ -507,34 +493,9 @@ impl ColumnType for String {
         Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
 }
-fn opt_sum_signed<T: ColumnType>(v: &Option<T>) -> Option<i64> {
-    let Some(SumRead::Signed(f)) = T::SUM_READ else {
-        unreachable!()
-    };
-    v.as_ref().and_then(f)
-}
-fn opt_sum_unsigned<T: ColumnType>(v: &Option<T>) -> Option<u64> {
-    let Some(SumRead::Unsigned(f)) = T::SUM_READ else {
-        unreachable!()
-    };
-    v.as_ref().and_then(f)
-}
-fn opt_sum_float<T: ColumnType>(v: &Option<T>) -> Option<f64> {
-    let Some(SumRead::Float(f)) = T::SUM_READ else {
-        unreachable!()
-    };
-    v.as_ref().and_then(f)
-}
-
 impl<T: ColumnType> ColumnType for Option<T> {
     const SCAN_READ: Option<NativeRead<Self>> = match T::SCAN_READ {
         Some(_) => Some(NativeRead::Nullable(|v| v.as_ref().and_then(|v| T::SCAN_READ?.key(v)))),
-        None => None,
-    };
-    const SUM_READ: Option<SumRead<Self>> = match T::SUM_READ {
-        Some(SumRead::Signed(_)) => Some(SumRead::Signed(opt_sum_signed::<T>)),
-        Some(SumRead::Unsigned(_)) => Some(SumRead::Unsigned(opt_sum_unsigned::<T>)),
-        Some(SumRead::Float(_)) => Some(SumRead::Float(opt_sum_float::<T>)),
         None => None,
     };
     const VALIDATES: bool = T::VALIDATES;
@@ -1262,6 +1223,7 @@ pub fn leaf_column<C: ColumnType>(prefix: &[&'static str], name: &'static str) -
         ty: C::COL,
         domain: C::DOMAIN,
         nullable: C::NULLABLE,
+        required_in: None,
         validates: C::VALIDATES,
         variants: C::VARIANTS,
         notes: &[],

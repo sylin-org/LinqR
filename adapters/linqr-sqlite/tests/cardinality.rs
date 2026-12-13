@@ -31,7 +31,7 @@ async fn bounded_count_applies_to_the_final_scoped_selection() -> Result<(), Sto
         .take(4)
         .query(q!(|r| r.active));
 
-    // DualAdapter: both `.run()` and `.await` agree.
+    // AsyncAdapter: both `.run()` and `.await` agree.
     assert!(tenant.query(|r| r.active).take(1).is_unique().run()?);
     assert!(tenant.query(|r| r.active).take(1).is_unique().await?);
     assert!(!tenant.order_by(|r| r.id).take(1).query(|r| r.active).is_unique().run()?);

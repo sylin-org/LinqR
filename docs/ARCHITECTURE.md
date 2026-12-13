@@ -46,7 +46,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `storage/linqr-store` | storage | zero-dep `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler + `advise_indexes`, `doc` pipeline compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
 | `storage/linqr-conformance` | storage | 41 capability cases, order-state comparison, 20 sabotage mutant drivers, `certify`, schema-driven row generation |
-| `adapters/linqr-sqlite` | adapter | zero-Tokio, zero-`serde_json` `Sqlite` (`in_memory`, `open`), `DualDriver` (sync `.run()` + worker-thread `.await`), checked integer/float/decimal UDFs, Unicode case folding, headless `compile_sqlite` |
+| `adapters/linqr-sqlite` | adapter | zero-Tokio, zero-`serde_json` `Sqlite` (`in_memory`, `open`), `SyncDriver` and `AsyncDriver` (one cursor for both), checked integer/float/decimal UDFs, Unicode case folding, headless `compile_sqlite` |
 | `adapters/linqr-sqlx` | adapter & bridge | `Postgres` (`pool`, `tx`, `connect`) over `sqlx`, plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
 | `adapters/linqr-jsondoc` | adapter | zero-`serde_json` in-process document store (`JsonDoc::new()`) interpreting `linqr_store::doc::DocPipeline` |
 | `adapters/linqr-mongodb` | adapter | `Mongo` (native async) and `MongoSync` (sync) over `linqr_store::doc`, BSON `Decimal128`, `$lookup` composite & left joins, `$expr` collection validators |
@@ -99,18 +99,26 @@ share the exact struct name without leaking `*Proj` wrapper types.
 
 ## 2. Unified execution (`Exec`), cursors (`Rows`), and observation (`Monitor`)
 
-Building a `Plan`, `Query`, or `Question` performs no I/O. Every terminal (`all`, `one`,
-`collect`, `count`, `exists`, `at_least`, `is_unique`, `find`, `every`, `none`, `top`,
-`bottom`, `pluck`, `sum`, `avg`, `min`, `max`, `summarize`, `seek_after`, `audit`) returns
-`Exec<S, K>`:
+[ADR 0044](adr/0044-query-execution-ownership.md) explains how LinqR separates
+reusable intent from the state of each invocation.
 
-- **Universal `.await`:** `Exec` implements `std::future::IntoFuture` for every source family
-  (`InMemory` polls ready in zero allocations; `SyncAdapter` runs inline; `DualAdapter` such as
-  `Sqlite` offloads onto a scoped worker thread without Tokio; `AsyncAdapter` such as `Postgres`,
-  `Mongo`, and `Feed` awaits the native driver future).
-- **Compile-time gated `.run()`:** Synchronous sources (`Vec`, slices, maps, `Sqlite`, `JsonDoc`,
-  `MongoSync`) implement `ExecSync`, while async-only sources reject `.run()` at compile time with
-  a dedicated diagnostic.
+| Owner | Lifetime | Responsibility |
+| --- | --- | --- |
+| `Plan` and `Question` | Reusable across sources | The ordered operations, captured values and terminal. A seek question holds the rewritten plan and the layout for decoding a page. |
+| `Exec` | One source binding | Pair a question with its source and optional observer. Building the handle performs no I/O. |
+| Run or open cursor | One execution | Check access against the current source, apply its mandatory scope, obtain rows or a scalar, and track progress, errors and cancellation. Totals can become known after the first pull. |
+
+- **Execution.** Use `.await` on any supported source and `.run()` on synchronous sources.
+  For `InMemory` and `SyncAdapter` a single future calls `QuestionSync` on first poll.
+  A synchronous terminal needs no separate async implementation in those families.
+  `AsyncAdapter` uses the driver's own future and can independently support `.run()`.
+  A saved question stays borrowed through synchronous execution and first-poll
+  execution. An asynchronous driver takes ownership when it needs the plan.
+  [ADR 0045](adr/0045-suspended-sqlite-readers.md) covers SQLite's shared cursor.
+- **Restrictions.** `Restricted<S, Cap>` carries a row filter, a borrowed guard or
+  a permit. Row-only scopes preserve the source error type. Each checked terminal
+  declares its access once for both delivery modes. Storage keeps mandatory row
+  filters on relation leaves so each join input is scoped before its first stage.
 - **Single pull cursor (`Rows`):** `.rows()` opens a pull-based cursor supporting `.next()`,
   `.pull(n)` (`pull_sync(n)`), `.pages(n)`, `.try_for_each`, and synchronous `position()`,
   `total()`, and `percent()` readers. Dropping `Rows` or cancelling an in-flight `pull` drops the
@@ -120,10 +128,23 @@ Building a `Plan`, `Query`, or `Question` performs no I/O. Every terminal (`all`
 
 ## 3. Lowering, associative sums, and `linqr-store`
 
-`lower_to_physical` and `lower_join_to_physical` place any sealed scope or `Permit` filter ahead
-of stage 0, fuse stages into `QueryBlock`s, normalize sorts, prune unobserved dead columns
-(`needed_fields` / `needed_branch_fields`), and emit a value-free, relation-name-free
-`PhysicalTemplate` keyed in `ArtifactCache`.
+A table is a single `StorageRelation` leaf. A relationship extends this leaf,
+and a join tree connects leaves. All three use `Dataset` execution. A single
+`prepare_request` applies the terminal bound and attaches the request for an exact
+total. Fetch, count, existence, aggregates, cursors and explanation dispatch from
+that request. The open table is the only shape that exposes the driver or renaming.
+
+`lower_to_physical` hands a single leaf to `lower_relation_to_physical`.
+A join binds its branches before entering the same `finish_relation` step.
+This step fuses stages into `QueryBlock`s, normalizes sorts, prunes unused
+columns and produces the value-free, relation-name-free `PhysicalTemplate`
+used by `ArtifactCache`.
+
+A question stores up to two measures inline and keeps larger summaries in
+declaration order. Vec borrows these measures. Its integer reductions consume
+the same 64-row masks as other terminals. Sparse blocks visit the set bits.
+Dense blocks zero rejected primitive lanes before widening. Checked expressions
+and custom or nullable fields keep their selected-row evaluation order.
 
 Integer `.sum()` accumulates associatively in `i128` / `u128` and checks the target integer range
 at completion, allowing SQL and MongoDB engines to execute native set-based sums without artificial

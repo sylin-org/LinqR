@@ -926,7 +926,7 @@ fn check_projected<D: ConformanceTarget, T: TckEntity>(
     let (tpl, params) = lower_to_physical(
         None,
         plan,
-        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        TerminalDemand::ROWS,
     ).unwrap();
     assert_eq!(
         eval_fused_projected(&tpl, &params, seed).expect("fused projected query succeeded"),
@@ -959,7 +959,7 @@ fn check_projected_error<D: ConformanceTarget, T: TckEntity>(
     let (tpl, params) = lower_to_physical(
         None,
         plan,
-        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        TerminalDemand::ROWS,
     ).unwrap();
     assert_eq!(eval_unfused_projected(None, plan, seed), Err(expected.clone()));
     assert_eq!(eval_fused_projected(&tpl, &params, seed), Err(expected.clone()));
@@ -1037,7 +1037,7 @@ fn check_rows<D: ConformanceTarget, T: TckEntity>(
 ) {
     let expected = eval_unfused_rows(None, &plan, seed).expect("reference oracle succeeded");
     let order_state = plan.order_state(OrderState::UnorderedBag);
-    let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
+    let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::ROWS).unwrap();
     outcomes.push(match driver.execute_rows(seed, &tpl, &params) {
         Ok(actual) if rows_match_by_order_state(&column_values(&expected), &column_values(&actual), order_state) => TckOutcome::Verified(cap),
         Ok(actual) => TckOutcome::Failed {
@@ -1371,7 +1371,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params) = lower_to_physical(
                 None,
                 plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                TerminalDemand::ROWS,
             ).unwrap();
             assert_eq!(
                 eval_fused_projected(&tpl, &params, data).expect("fused grouped query succeeded"),
@@ -1459,7 +1459,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         let (ov_tpl, ov_params) = lower_to_physical(
             None,
             &cancel_group,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            TerminalDemand::ROWS,
         ).unwrap();
         assert_eq!(
             eval_fused_projected(&ov_tpl, &ov_params, &group_overflow_rows),
@@ -1720,7 +1720,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         let (tpl, params) = lower_to_physical(
             None,
             &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            TerminalDemand::ROWS,
         ).unwrap();
         match driver.execute_rows(&nul_seed, &tpl, &params) {
             Ok(actual) => {
@@ -1858,7 +1858,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     {
         let refused = |case_name: &'static str, seed: &[Measurement], plan: Plan<Measurement>| {
             assert_eq!(eval_unfused_rows(None, &plan, seed).err(), Some(EvalError::NonFiniteFloat), "the reference refuses {case_name}");
-            let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
+            let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::ROWS).unwrap();
             match driver.execute_rows(seed, &tpl, &params) {
                 Err(StorageError::Value(_)) => TckOutcome::Verified(CapabilityTag::NonFiniteFloatGuard),
                 Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::NonFiniteFloatGuard),
@@ -2612,7 +2612,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_relation_to_physical(
                 &rel_src.0,
                 &trailing_plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                TerminalDemand::ROWS,
             )
             .expect("valid semi-join lowering");
             let mem_scalars: Vec<Vec<Scalar>> =
@@ -2919,7 +2919,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl1, params1, rels1) = lower_join_to_physical(
                 &map_tck_join_tree(src1.tree()),
                 &plan1,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                TerminalDemand::ROWS,
             )
             .expect("valid inner join projection lowering");
             let mem1: Vec<(String, String, Decimal)> = (&orders_seed)
@@ -2969,7 +2969,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl2, params2, rels2) = lower_join_to_physical(
                 &map_tck_join_tree(src2.tree()),
                 &plan2,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                TerminalDemand::ROWS,
             )
             .expect("valid joined rollup lowering");
             let mem_orders = (&orders_seed).scoped(|o| o.tenant_id == 7);
@@ -3316,7 +3316,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 let (tpl, params) = lower_to_physical(
                     None,
                     prepared.logical_plan(),
-                    TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                    TerminalDemand::ROWS,
                 )
                 .unwrap();
                 let fused_rows = eval_fused_projected(&tpl, &params, seed)
@@ -3450,7 +3450,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_join_to_physical(
                 &map_tck_join_tree(src.tree()),
                 &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                TerminalDemand::ROWS,
             )
             .expect("valid composite inner join lowering");
             let mem: Vec<(u64, u64, String)> = (&comp_orders)
@@ -3490,7 +3490,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_join_to_physical(
                 &map_tck_join_tree(src.tree()),
                 &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                TerminalDemand::ROWS,
             )
             .expect("valid composite left join lowering");
             let mem: Vec<(u64, Option<u64>, Option<String>)> = (&comp_orders)
@@ -3536,7 +3536,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_join_to_physical(
                 &map_tck_join_tree(src.tree()),
                 &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                TerminalDemand::ROWS,
             )
             .expect("valid composite left join explicit lowering");
             let mem: Vec<(u64, Option<u64>, Option<String>)> = (&comp_orders)
@@ -3578,7 +3578,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_join_to_physical(
                 &map_tck_join_tree(src.tree()),
                 &plan,
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                TerminalDemand::ROWS,
             )
             .expect("valid scoped filtered left join lowering");
             let mem_orders = (&comp_orders).scoped(|o| o.tenant_id == 7);

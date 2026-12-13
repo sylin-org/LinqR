@@ -1603,10 +1603,11 @@ impl<T: Queryable> Clone for LogicalPlan<T> {
         let snapshot = match &self.snapshot {
             Snapshot::Built(data) => Snapshot::Built(data.clone()),
             Snapshot::Inline { filter, tree } => {
-                // The first detached copy establishes one logical tree for all subsequent users,
-                // including executors that inspect it. A fresh compact query still needs no tree.
-                let data = tree.get_or_init(|| Arc::new(PlanData::from_filter(*filter)));
-                Snapshot::Inline { filter: *filter, tree: OnceLock::from(data.clone()) }
+                // Copy the compact expression without forcing arena construction.
+                Snapshot::Inline {
+                    filter: *filter,
+                    tree: tree.clone(),
+                }
             }
         };
         Self { snapshot }
@@ -1726,15 +1727,27 @@ impl<T: Queryable> LogicalPlan<T> {
 
     /// Whether this plan can be composed as a single whole-row predicate.
     pub fn is_filter_only(&self) -> bool {
-        self.projections().is_empty()
-            && self.stages().iter().all(|stage| matches!(stage, LogicalStage::Filter(_)))
+        match &self.snapshot {
+            Snapshot::Inline { .. } => true,
+            Snapshot::Built(data) => {
+                data.projections.is_empty()
+                    && data
+                        .stages
+                        .iter()
+                        .all(|s| matches!(s, LogicalStage::Filter(_)))
+            }
+        }
     }
 
     /// True if any stage in this plan performs a `group_by` fold.
     pub fn has_group(&self) -> bool {
-        self.stages()
-            .iter()
-            .any(|stage| matches!(stage, LogicalStage::Group(_)))
+        match &self.snapshot {
+            Snapshot::Inline { .. } => false,
+            Snapshot::Built(data) => data
+                .stages
+                .iter()
+                .any(|s| matches!(s, LogicalStage::Group(_))),
+        }
     }
 
     /// Leaf `FieldId`s of `T` actually needed to evaluate this plan.
@@ -3032,6 +3045,23 @@ mod compact_capture {
         check!(|t| t.points != lo, Signed(FieldId(2), Ne, lo));
         check!(|t| t.id <= max, Unsigned(FieldId(0), Le, max));
         assert_eq!(compact(&Ticket::filter(|t| lo < t.points)), Signed(FieldId(2), Ge, 8));
+    }
+
+    #[test]
+    fn cardinality_keeps_inline_questions_compact() {
+        let rows = vec![Ticket {
+            id: 1,
+            open: true,
+            points: 1,
+            escalated: false,
+        }];
+        let filter = Ticket::filter(|t| t.open);
+        let query = rows.apply(&filter).exists();
+        assert!(query.question().plan().is_filter_only());
+        assert!(!query.question().plan().has_group());
+        let question = query.question().clone();
+        assert!(rows.exec(&question).run().unwrap());
+        assert_eq!(compact(question.plan()), compact(&filter));
     }
 
     #[test]

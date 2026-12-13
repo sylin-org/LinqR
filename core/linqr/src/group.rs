@@ -22,7 +22,7 @@ use crate::question::{Question, Measures};
 use crate::ir::{
     eval_expr, eval_group_row, AggregateAcc, AggregateOp, EvalError,
     ExprId, ExprNode, FieldId, GroupSlot, GroupSpec, LogicalPlan, LogicalStage,
-    Mean, OrderState, Plan, PlanArena, Projected, Real, Scalar, ValueKind, WholeRow, WholeRowMode,
+    Mean, OrderState, Plan, PlanArena, Projected, Scalar, ValueKind, WholeRow, WholeRowMode,
 };
 use crate::query::{Collect, IntoSelect, LinqSource, MeasureExpr, Query};
 use std::borrow::Borrow;
@@ -676,20 +676,6 @@ pub trait SumTotal: ColumnType + Copy {
     fn add_acc_i64(acc: Self::Acc, value: i64) -> Option<Self::Acc> {
         Self::add_acc(acc, &Scalar::I64(value))
     }
-    #[doc(hidden)]
-    #[inline]
-    fn add_acc_u64(acc: Self::Acc, value: u64) -> Option<Self::Acc> {
-        Self::add_acc(acc, &Scalar::U64(value))
-    }
-    #[doc(hidden)]
-    #[inline]
-    fn add_acc_f64(acc: Self::Acc, value: f64) -> Result<Self::Acc, EvalError> {
-        if !value.is_finite() {
-            return Err(EvalError::NonFiniteFloat);
-        }
-        Self::add_acc(acc, &Scalar::F64(Real(value)))
-            .ok_or(EvalError::ArithmeticOverflow)
-    }
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError>;
     /// Convenience single-step addition (kept for compatibility).
     fn add(self, value: &Scalar) -> Option<Self>;
@@ -740,17 +726,6 @@ impl SumTotal for f64 {
         };
         next.is_finite().then_some(next)
     }
-    #[inline(always)]
-    fn add_acc_f64(acc: Self::Acc, value: f64) -> Result<Self::Acc, EvalError> {
-        if !value.is_finite() {
-            return Err(EvalError::NonFiniteFloat);
-        }
-        let next = acc + value;
-        if !next.is_finite() {
-            return Err(EvalError::ArithmeticOverflow);
-        }
-        Ok(next)
-    }
     #[inline]
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
         Ok(acc)
@@ -773,10 +748,6 @@ impl SumTotal for u64 {
             Scalar::I64(v) => u128::try_from(*v).ok().and_then(|v| acc.checked_add(v)),
             other => panic!("expected an integer, got {:?}", other.kind()),
         }
-    }
-    #[inline(always)]
-    fn add_acc_u64(acc: Self::Acc, value: u64) -> Option<Self::Acc> {
-        acc.checked_add(u128::from(value))
     }
     #[inline]
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
@@ -834,7 +805,7 @@ pub trait SummaryShape {
     fn push_ops(
         &self,
         intern_field: &mut dyn FnMut(FieldId) -> ExprId,
-        out: &mut Vec<AggregateOp>,
+        out: &mut dyn FnMut(AggregateOp),
     );
 }
 
@@ -906,9 +877,9 @@ impl SummaryShape for Count {
     fn push_ops(
         &self,
         _intern_field: &mut dyn FnMut(FieldId) -> ExprId,
-        out: &mut Vec<AggregateOp>,
+        out: &mut dyn FnMut(AggregateOp),
     ) {
-        out.push(AggregateOp::Count);
+        out(AggregateOp::Count);
     }
 }
 impl<T: Queryable, I> GroupShape<T, I> for Count {
@@ -957,13 +928,13 @@ impl<V: SumTotal> SummaryShape for Sum<V> {
     fn push_ops(
         &self,
         intern_field: &mut dyn FnMut(FieldId) -> ExprId,
-        out: &mut Vec<AggregateOp>,
+        out: &mut dyn FnMut(AggregateOp),
     ) {
         let expr = match self.measure {
             MeasureExpr::SourceField(fid) => intern_field(fid),
             MeasureExpr::Expression(e) => e,
         };
-        out.push(AggregateOp::Sum {
+        out(AggregateOp::Sum {
             expr,
             total: V::KIND,
         });
@@ -1023,9 +994,9 @@ impl SummaryShape for Avg {
     fn push_ops(
         &self,
         _intern_field: &mut dyn FnMut(FieldId) -> ExprId,
-        out: &mut Vec<AggregateOp>,
+        out: &mut dyn FnMut(AggregateOp),
     ) {
-        out.push(AggregateOp::Avg { expr: self.expr });
+        out(AggregateOp::Avg { expr: self.expr });
     }
 }
 
@@ -1079,14 +1050,14 @@ impl<V: ColumnType> SummaryShape for Extreme<V> {
     fn push_ops(
         &self,
         _intern_field: &mut dyn FnMut(FieldId) -> ExprId,
-        out: &mut Vec<AggregateOp>,
+        out: &mut dyn FnMut(AggregateOp),
     ) {
         let op = if self.largest {
             AggregateOp::Max { expr: self.expr }
         } else {
             AggregateOp::Min { expr: self.expr }
         };
-        out.push(op);
+        out(op);
     }
 }
 impl<V> ObserveValue<Option<Scalar>> for Extreme<V> {
@@ -1231,7 +1202,7 @@ macro_rules! tuple_group_shape {
             fn push_ops(
                 &self,
                 intern_field: &mut dyn FnMut(FieldId) -> ExprId,
-                out: &mut Vec<AggregateOp>,
+                out: &mut dyn FnMut(AggregateOp),
             ) {
                 $(self.$i.push_ops(intern_field, out);)+
             }
@@ -1447,27 +1418,28 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
             };
             build(&summary)
         };
-        let mut ops = Vec::new();
-        shape.push_ops(&mut |fid| self.logical.field_expr(fid), &mut ops);
-        Question::new(self.logical, Measures::new(ops))
+        let measures = Measures::build(|emit| {
+            shape.push_ops(&mut |fid| self.logical.field_expr(fid), emit);
+        });
+        Question::new(self.logical, measures)
     }
 }
 
 // ============================================================================
-// In-memory aggregate evaluation (with `SumRead` register fast paths)
+// In-memory aggregate evaluation
 // ============================================================================
 
 pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
     source: S,
-    plan: LogicalPlan<S::Entity>,
-    ops: Vec<AggregateOp>,
+    plan: &LogicalPlan<S::Entity>,
+    ops: &[AggregateOp],
 ) -> Result<Out, EvalError> {
-    source.authorize_mem_plan(&plan, crate::ir::ProjectionAccess::Measures(&ops))?;
+    source.authorize_mem_plan(plan, crate::ir::ProjectionAccess::Measures(ops))?;
     if plan.has_group() {
-        return eval_mem_grouped_aggregate(source, &plan, &ops);
+        return eval_mem_grouped_aggregate(source, plan, ops);
     }
     // A saved sum and a count/sum pair share the immediate checked fold.
-    let single = match ops.as_slice() {
+    let single = match ops {
         [AggregateOp::Sum { expr, total }] => Some((*expr, *total, false)),
         [AggregateOp::Count, AggregateOp::Sum { expr, total }] => Some((*expr, *total, true)),
         _ => None,
@@ -1491,26 +1463,26 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
                 .chain(std::iter::once(sum.to_scalar())))
         }
         return Ok(match total {
-            ValueKind::I64 => Out::try_from_row(&mut reduce::<_, i64>(source, &plan, expr, count)?)?,
-            ValueKind::U64 => Out::try_from_row(&mut reduce::<_, u64>(source, &plan, expr, count)?)?,
-            ValueKind::F64 => Out::try_from_row(&mut reduce::<_, f64>(source, &plan, expr, count)?)?,
+            ValueKind::I64 => Out::try_from_row(&mut reduce::<_, i64>(source, plan, expr, count)?)?,
+            ValueKind::U64 => Out::try_from_row(&mut reduce::<_, u64>(source, plan, expr, count)?)?,
+            ValueKind::F64 => Out::try_from_row(&mut reduce::<_, f64>(source, plan, expr, count)?)?,
             ValueKind::Decimal => {
-                Out::try_from_row(&mut reduce::<_, crate::value::Decimal>(source, &plan, expr, count)?)?
+                Out::try_from_row(&mut reduce::<_, crate::value::Decimal>(source, plan, expr, count)?)?
             }
             other => unreachable!("unexpected sum total kind: {other:?}"),
         });
     }
     // Fast path for single-measure `min` / `max` / `avg` via `FoldColumn` direct field visitor.
-    if let [op] = ops.as_slice() {
+    if let [op] = ops {
         if let Some(expr) = op.expr() {
             let mut acc = AggregateAcc::from_op(*op);
-            let (source, selection) = prepare(source, &plan)?;
+            let (source, selection) = prepare(source, plan)?;
             let consumer = FoldColumn::<_, _, false> {
                 source,
                 selection,
                 observe: |val| acc.step_scalar(val),
             };
-            consumer.measure(&plan, MeasureExpr::Expression(expr))?;
+            consumer.measure(plan, MeasureExpr::Expression(expr))?;
             let out_scalar = acc.finish()?;
             return Ok(Out::try_from_row(&mut std::iter::once(out_scalar))?);
         }
@@ -1518,10 +1490,10 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
     // General single-pass multi-measure fold over 64-row selection blocks.
     let arena = plan.arena();
     let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
-    let (source, mut selection) = prepare(source, &plan)?;
+    let (source, mut selection) = prepare(source, plan)?;
     selection.blocks(source, |rows, mask| {
         rows.visit(mask, |row| {
-            for (acc, &op) in accs.iter_mut().zip(&ops) {
+            for (acc, &op) in accs.iter_mut().zip(ops) {
                 match op.expr() {
                     None => acc.step_scalar(Scalar::Null)?,
                     Some(expr) => acc.step_scalar(value(arena, expr, row)?)?,
@@ -1748,62 +1720,40 @@ impl<S: MemSource, V: SumTotal, const COUNT: bool> ColumnVisitor<S::Entity>
     type Out = Result<(u64, V), EvalError>;
     #[inline]
     fn column<C: ColumnType>(mut self, read: impl Fn(&S::Entity) -> &C) -> Self::Out {
-        use crate::entity::SumRead;
-        match C::SUM_READ {
-            Some(SumRead::Signed(get)) => {
+        use crate::collections::prepared::NativeRead;
+        macro_rules! integers {
+            ($reader:ident, $wide:ty, $narrow:ty, $scalar:ident) => {{
                 let mut count = 0;
-                let mut total = V::ZERO_ACC;
+                let mut sum: $wide = 0;
                 self.selection.blocks(self.source, |rows, mask| {
                     if COUNT {
                         count += u64::from(mask.count_ones());
                     }
-                    rows.visit(mask, |row| {
-                        if let Some(n) = get(read(row)) {
-                            total = V::add_acc_i64(total, n).ok_or(EvalError::ArithmeticOverflow)?;
-                        }
-                        Ok(())
-                    })?;
+                    let block = rows.integer_sum(mask, |row, keep| {
+                        let Some(NativeRead::$reader(key)) = C::SCAN_READ else {
+                            unreachable!()
+                        };
+                        <$wide>::from(key(read(row)) & <$narrow>::from(keep).wrapping_neg())
+                    });
+                    sum = sum
+                        .checked_add(block)
+                        .ok_or(EvalError::ArithmeticOverflow)?;
                     Ok(true)
                 })?;
-                Ok((count, V::finish_acc(total)?))
-            }
-            Some(SumRead::Unsigned(get)) => {
-                let mut count = 0;
-                let mut total = V::ZERO_ACC;
-                self.selection.blocks(self.source, |rows, mask| {
-                    if COUNT {
-                        count += u64::from(mask.count_ones());
-                    }
-                    rows.visit(mask, |row| {
-                        if let Some(n) = get(read(row)) {
-                            total = V::add_acc_u64(total, n).ok_or(EvalError::ArithmeticOverflow)?;
-                        }
-                        Ok(())
-                    })?;
-                    Ok(true)
-                })?;
-                Ok((count, V::finish_acc(total)?))
-            }
-            Some(SumRead::Float(get)) => {
-                let mut count = 0;
-                let mut total = V::ZERO_ACC;
-                self.selection.blocks(self.source, |rows, mask| {
-                    if COUNT {
-                        count += u64::from(mask.count_ones());
-                    }
-                    rows.visit(mask, |row| {
-                        if let Some(n) = get(read(row)) {
-                            total = V::add_acc_f64(total, n)?;
-                        }
-                        Ok(())
-                    })?;
-                    Ok(true)
-                })?;
-                Ok((count, V::finish_acc(total)?))
-            }
-            None => self.run_scalar(|row| read(row).to_scalar().finite()),
+                let value = <$narrow>::try_from(sum).map_err(|_| EvalError::ArithmeticOverflow)?;
+                return Ok((count, V::try_from_scalar(Scalar::$scalar(value))?));
+            }};
         }
+        if crate::entity::is_primitive_integer::<C>() {
+            match C::SCAN_READ {
+                Some(NativeRead::Signed(_)) => integers!(Signed, i128, i64, I64),
+                Some(NativeRead::Unsigned(_)) => integers!(Unsigned, u128, u64, U64),
+                _ => {}
+            }
+        }
+        self.run_scalar(|row| read(row).to_scalar().finite())
     }
+
     #[inline]
     fn indirect(self, field: crate::ir::FieldId) -> Self::Out {
         self.run_scalar(|row| row.field_scalar(field).finite())

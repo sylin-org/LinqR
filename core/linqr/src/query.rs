@@ -712,6 +712,11 @@ impl<T: Queryable> Filter<T> {
     /// Infallibly complements a typed `Filter<T>`.
     pub fn not(self) -> Self { self.combine_filters(None) }
 
+    /// Rows accepted by this filter and rejected by `other`.
+    pub fn except(&self, other: &Self) -> Self {
+        self & !other
+    }
+
     /// Infallibly disjoins two typed `Filter<T>` predicates.
     pub fn or_plan(self, other: &Self) -> Self { self.combine_filters(Some(other)) }
 
@@ -1006,11 +1011,11 @@ pub trait LinqSource: Sized {
     fn prior_touches(&self, _out: &mut Vec<crate::ir::RecordedTouch>) {}
 
     /// Bind a saved [`Question`] to this source, returning a lazy [`Exec`] handle.
-    fn exec<K>(self, question: &Question<Self::Entity, K>) -> Exec<Self, Question<Self::Entity, K>>
-    where
-        K: Clone,
-    {
-        Exec::new(self, question.clone())
+    fn exec<K>(
+        self,
+        question: &Question<Self::Entity, K>,
+    ) -> Exec<Self, &Question<Self::Entity, K>> {
+        Exec::new(self, question)
     }
 
     fn query<R, F>(self, f: F) -> Query<Self, Self::Entity>

@@ -86,9 +86,15 @@ fn explicit_nested_and_flat_fields_survive_composition() {
 fn saved_plan_shares_inspection_and_isolates_edits_and_scan_state() {
     let tickets = tickets();
     let points = Ticket::plan().query(q!(|t| t.points >= 5));
+    // Cold copies can run entirely inline. Once an arena is requested,
+    // subsequent bindings must share that inspection until an edit.
+    let cold = tickets.apply(&points);
+    let arena = points.arena();
+    assert_eq!(cold.count().run().unwrap(), 3);
     let first = tickets.apply(&points);
     let second = tickets.apply(&points);
-    assert!(std::ptr::eq(first.plan().arena(), second.plan().arena()));
+    assert!(std::ptr::eq(first.plan().arena(), arena));
+    assert!(std::ptr::eq(second.plan().arena(), arena));
     assert_eq!(first.count().run().unwrap(), 3);
     assert_eq!(second.count().run().unwrap(), 3);
 

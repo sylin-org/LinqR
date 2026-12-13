@@ -100,6 +100,8 @@ pub mod prelude {
     pub use crate::scoped::{ScopeExt, Scoped};
     pub use crate::seek::{Cursor, SeekError, SeekPage};
     pub use crate::value::{Date, Decimal, Timestamp, Uuid};
+    #[cfg(feature = "verify")]
+    pub use crate::verify::{Proof, Satisfiability, Verify};
     pub use linqr_macros::{filter, guard, q, rules, Projection, Queryable, Validatable};
 }
 
@@ -109,7 +111,7 @@ pub use entity::{
     ColumnType, DecodeError, EncodeError, FromRow, HasKey, ProxyOf, Queryable, QueryableEnum,
 };
 pub use exec::{
-    AsyncAdapter, DualAdapter, Exec, ExecAsync, ExecReport, ExecSync, InMemory, SyncAdapter,
+    AsyncAdapter, Exec, ExecAsync, ExecReport, ExecSync, InMemory, SyncAdapter,
 };
 pub use ir::{
     AggregateOp, CaptureError, Delta, EvalError, Filter, GroupSlot, GroupSpec, Plan, Predicate,

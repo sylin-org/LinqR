@@ -13,4 +13,4 @@ license.workspace = true
 [dependencies]
 linqr = { workspace = true, features = ["guard", "policy"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }

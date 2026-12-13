@@ -17,7 +17,7 @@ A small implementation can certify with [six capabilities](#mandatory-certificat
 | Concern | Reuse |
 | --- | --- |
 | Query composition, source slots, checked arithmetic, `Exec`, `Rows`, `Monitor`, `seek_after` | `linqr`. Keep account rules and credentials outside the expression. |
-| Universal `Db<D>` / `Dataset<D, T>` handles, shape lowering, parameter positions, relation order, `ArtifactCache`, scalar decoding | `linqr-store`. Implement `DriverBase` plus `SyncDriver`, `AsyncDriver`, or `DualDriver`. Convert normalized rows through `decode_row` or `decode_rows`. |
+| Universal `Db<D>` / `Dataset<D, T>` handles, shape lowering, parameter positions, relation order, `ArtifactCache`, scalar decoding | `linqr-store`. Implement `DriverBase` plus `SyncDriver`, `AsyncDriver`, or both. Convert normalized rows through `decode_row` or `decode_rows`. |
 | SQL queries and index DDL advice | `linqr_store::sql` (`features = ["sql"]`). Compile `SqlTemplate` chunks for `Dialect`s and inspect `advise_indexes`. |
 | Document queries | `linqr_store::doc` (`features = ["doc"]`). Read `DocPipeline::result`, `columns()` and `empty_defaults()`. Never infer the result from the spelling of the last stage. |
 | Driver behavior | The adapter owns connection identity, scheduling, wire encoding, cursor behavior and execution errors. |
@@ -44,10 +44,48 @@ Report unsupported shapes before execution when the limitation is known during c
 | Piece | First implementation | Reference |
 | --- | --- | --- |
 | Adapter crate | Add `adapters/linqr-<engine>` to the workspace. Depend on `linqr` and `linqr-store` (`features = ["sql"]` or `features = ["doc"]`), plus the engine driver. Add `linqr-conformance` as a dev dependency. | [SQLite manifest](../adapters/linqr-sqlite/Cargo.toml) · [MongoDB manifest](../adapters/linqr-mongodb/Cargo.toml) |
-| Driver implementation | Implement `DriverBase` and `SyncDriver`, `AsyncDriver`, or `DualDriver` for your driver type, then wrap it in `linqr_store::Db::new(driver)`. `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `AggregateSource`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
+| Driver implementation | Implement `DriverBase` and `SyncDriver`, `AsyncDriver`, or both for your driver type, then wrap it in `linqr_store::Db::new(driver)`. `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
 | Compiler | Implement `PlanCompiler`. Its input is a `&PhysicalTemplate`. Its output is a native artifact or an adapter-defined refusal. | [Store contract](../storage/linqr-store/src/lib.rs) |
 | Database boundary | Bind this invocation’s values and relation names, execute the native command, and decode its result into canonical `Scalar`s. | [SQLite driver](../adapters/linqr-sqlite/src/lib.rs) · [MongoDB driver](../adapters/linqr-mongodb/src/driver.rs) |
 | Tests | Give the kit a `ConformanceTarget` backed by the actual database with reused table/collection fixtures. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
+
+Use `SyncAdapter` for a synchronous driver. Its async interface runs the
+synchronous answer on first poll. Use `AsyncAdapter` when the driver provides
+its own futures. If the driver also implements `SyncDriver`, use the same cursor
+type in both implementations. The next pull can switch from sync to async.
+
+Keep cursor state independent of the worker handling a particular request.
+Test a reader paused at a batch boundary while a second query runs on the
+same connection. Exercise both sides of that boundary, cancellation during
+refill, and two readers advancing independently. Keep the statement and its
+snapshot alive for the reader's lifetime.
+
+The store shell implements `linqr::guard::PermittedJoinSource` for tables and relationship
+queries. A custom join source opts into this capability only when it can preserve the
+mandatory row scope ahead of every user stage and check column access on each input.
+Test a denied column used only inside a join, even when the result omits that column.
+
+## Preparing an execution
+
+Let `Dataset` handle terminal bounds, requested totals, cursor opening and explanation
+for tables, relationships and joins. The driver receives a `PhysicalRequest` with a
+value-free template and this invocation's arguments and relation names. Keep readers,
+queue state and cancellation handles local to the run.
+
+For direct lowering, request `TerminalDemand::ROWS` or `TerminalDemand::FIRST`.
+The plan owns the projection. Lowering imports the selected expressions into
+the physical arena. A driver receives `TerminalDemand<ProjectionShape>` and
+decodes those columns in order.
+
+A keyset page arrives as an ordinary bounded projection. Return the projected cells
+in order, including the trailing cursor keys and up to one lookahead row. The core
+decodes the page. A boundary such as `linqr-wire` can call `compile_seek_plan` to
+obtain the visible columns and a prepared question. Compile against the permit for
+this request and execute that question directly. Never reuse a scoped question for
+another permit. Cursor tokens encode the actual ordering values. Choose ordering
+keys the caller may see, including the implicit tie-breaker. Check these keys as
+projected columns even if the endpoint discards them. Validate access before
+reporting a malformed cursor or a zero limit.
 
 ## Lowering and caching
 

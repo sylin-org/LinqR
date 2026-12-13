@@ -67,6 +67,13 @@ Matching tickets worth `0, 8, 0, 3` points produce **0, 8, 11**.
 
 [Run a complete example](docs/COMPATIBILITY.md#try-it-locally) · [Connect SQLite, PostgreSQL, MongoDB or a feed](docs/PROVIDERS.md)
 
+## What changed when the rule changed?
+
+A filter can also explain a decision. With the `verify` feature,
+`before.compare(&after).added.materialize::<Ticket>()?` can produce a ticket that
+only the new rule accepts. [Run the example](docs/COMPATIBILITY.md#try-it-locally)
+to check that ticket against both rules and reuse one question on a vector, SQLite and a feed.
+
 ## Go further
 
 [Operator quicksheet](docs/QUICKSHEET.md) · [Worked examples](docs/SCENARIOS.md) · [Query reference](docs/QUERY.md) · [.NET LINQ comparison](docs/LINQ-COMPARISON.md)

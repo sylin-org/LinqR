@@ -158,6 +158,23 @@ fn filter_macro_and_boolean_algebra_compose_cleanly() {
     let both = &a & &b;
     let either = &a | &b;
     let closed = !&a;
+    for eligible in [b.clone(), Ticket::filter(q!(|t| t.points >= 5))] {
+        assert_eq!(
+            rows.apply(&eligible.except(&a))
+                .select(|t| t.id)
+                .all()
+                .run(),
+            Ok(vec![3])
+        );
+        assert_eq!(
+            rows.apply(&a.except(&eligible))
+                .select(|t| t.id)
+                .all()
+                .run(),
+            Ok(vec![1])
+        );
+        assert_eq!(rows.apply(&a.except(&a)).count().run(), Ok(0));
+    }
 
     assert_eq!(rows.apply(&both).select(|t| t.id).all().run().unwrap(), vec![2]);
     assert_eq!(rows.apply(&either).select(|t| t.id).all().run().unwrap(), vec![1, 2, 3]);

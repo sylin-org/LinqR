@@ -17,7 +17,7 @@
 //! - [`scalar_row_to_json`] and [`rows_to_json`] encode projected [`ScalarRow`]s
 //!   back into JSON objects, applying any [`Permit`] veil or redaction.
 
-use linqr::entity::{ColType, ColumnDef, Queryable, ScalarDomain, Schema, SymVal};
+use linqr::entity::{ColType, ColumnDef, FromRow, Queryable, ScalarDomain, Schema, SymVal};
 use linqr::exec::{AllOp, ExecAsync, ExecSync, SeekOp};
 use linqr::explicit::{with_arena, Ex, Q};
 use linqr::guard::{ColumnUsage, Denied, GuardDemand, Permit};
@@ -27,7 +27,7 @@ use linqr::ir::{
 };
 use linqr::query::LinqSource;
 use linqr::question::Question;
-use linqr::seek::{Cursor, SeekError, SeekPage};
+use linqr::seek::{Cursor, PreparedSeek, SeekError, SeekPage};
 use linqr::value::{Date, Decimal, Timestamp, Uuid};
 use linqr::PlanAlgebraError;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -738,6 +738,37 @@ fn parse_unsigned_int(field: &str, col: &ColumnDef, value: &Value) -> Result<Sca
     Ok(Scalar::U64(unsigned))
 }
 
+// Compare integral JSON values with the actual binary value before accepting
+// the conversion. Keep the spelling until the field width is known: parsing to
+// f64 first would lose information above 2^53 and double-round some fractions.
+fn preserves_integer(raw: &str, rounded: f64) -> bool {
+    let magnitude = raw.trim_start_matches('-');
+    let (mantissa, exponent) = magnitude
+        .split_once(['e', 'E'])
+        .map_or((magnitude, 0), |(m, e)| {
+            (m, e.parse::<i64>().unwrap_or(i64::MIN))
+        });
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return true;
+    }
+    if rounded == 0.0 {
+        return false;
+    }
+    let core = significant.trim_end_matches('0');
+    let scale = exponent
+        .saturating_sub(fraction.len() as i64)
+        .saturating_add((significant.len() - core.len()) as i64);
+    if scale < 0 {
+        // A fractional literal has the same rounding semantics as a Rust literal.
+        return true;
+    }
+    let actual = format!("{:.0}", rounded.abs());
+    actual.trim_end_matches('0') == core && (actual.len() - core.len()) as i64 == scale
+}
+
 fn parse_f64(field: &str, col: &ColumnDef, value: &Value) -> Result<Scalar, WireError> {
     let Some(num) = value.as_number() else {
         return Err(WireError::TypeMismatch {
@@ -746,21 +777,18 @@ fn parse_f64(field: &str, col: &ColumnDef, value: &Value) -> Result<Scalar, Wire
             detail: format!("got {value}"),
         });
     };
-    let f = num.as_f64().ok_or_else(|| WireError::ValueOutOfRange {
+    let raw = num.as_str();
+    let value = match col.domain {
+        ScalarDomain::F32 => raw.parse::<f32>().map(f64::from),
+        _ => raw.parse::<f64>(),
+    };
+    let invalid = || WireError::ValueOutOfRange {
         field: field.to_owned(),
-        detail: format!("{num} is not representable as finite f64"),
-    })?;
-    if !f.is_finite() {
-        return Err(WireError::ValueOutOfRange {
-            field: field.to_owned(),
-            detail: "float must be finite".into(),
-        });
-    }
-    if matches!(col.domain, ScalarDomain::F32) && !(f as f32).is_finite() {
-        return Err(WireError::ValueOutOfRange {
-            field: field.to_owned(),
-            detail: format!("{f} exceeds finite f32 range"),
-        });
+        detail: format!("{num} is not representable in {:?}", col.domain),
+    };
+    let f = value.map_err(|_| invalid())?;
+    if !f.is_finite() || !preserves_integer(raw, f) {
+        return Err(invalid());
     }
     Ok(Scalar::F64(Real(if f == 0.0 { 0.0 } else { f })))
 }
@@ -1542,41 +1570,6 @@ fn compile_user_filter<T: Queryable>(
     Ok(filter)
 }
 
-fn compile_unprojected_user_plan<T: Queryable>(
-    wire: &WireQuery,
-    permit: Option<&Permit<T>>,
-    limits: WireLimits,
-) -> Result<Plan<T>, WireError> {
-    let base_filter = compile_user_filter(wire, permit)?;
-    let sort_specs = resolve_sort_specs(&wire.order_by, permit)?;
-    let effective_take = resolve_take(wire.take, limits)?;
-
-    if let Some(raw_cursor) = &wire.cursor {
-        if wire.skip.is_some() {
-            return Err(WireError::InvalidCursor(
-                "skip cannot be combined with cursor".into(),
-            ));
-        }
-        let limit = effective_take.unwrap_or(limits.max_take);
-        if limit == 0 {
-            return Err(WireError::InvalidCursor(
-                "seek limit must be greater than zero".into(),
-            ));
-        }
-        let cursor = Cursor::from_str(raw_cursor).expect("Cursor::from_str is infallible");
-        let sorted_only = apply_sort_specs(base_filter.into_plan(), &sort_specs);
-        let prepared = sorted_only
-            .prepare_seek(Some(&cursor), limit)
-            .map_err(map_seek_error)?;
-        return Ok(prepared.into_windowed_plan());
-    }
-
-    let plan = apply_sort_specs(base_filter.into_plan(), &sort_specs)
-        .skip_opt(wire.skip)
-        .take_opt(effective_take);
-    Ok(plan)
-}
-
 fn resolve_projection<T: Queryable>(
     select: Option<&[String]>,
     permit: Option<&Permit<T>>,
@@ -1614,7 +1607,73 @@ fn resolve_projection<T: Queryable>(
     }
 }
 
+impl WireSeekPage {
+    fn encode<T: Queryable>(
+        page: SeekPage<ScalarRow>,
+        cols: &[&ColumnDef],
+        permit: Option<&Permit<T>>,
+    ) -> Self {
+        Self {
+            items: rows_to_json(cols, &page.items, permit),
+            next_cursor: page.next_cursor.map(Cursor::into_string),
+            has_more: page.has_more,
+        }
+    }
+}
+
 impl WireQuery {
+    fn ordered<T: Queryable>(&self, permit: Option<&Permit<T>>) -> Result<Plan<T>, WireError> {
+        let filter = compile_user_filter(self, permit)?;
+        let order = resolve_sort_specs(&self.order_by, permit)?;
+        Ok(apply_sort_specs(filter.into_plan(), &order))
+    }
+
+    fn prepare_page<T: Queryable, Out: FromRow, M>(
+        &self,
+        plan: Plan<T, Out, M>,
+        permit: Option<&Permit<T>>,
+        limits: WireLimits,
+    ) -> Result<PreparedSeek<T, Out>, WireError> {
+        if self.skip.is_some() {
+            return Err(WireError::InvalidCursor(
+                "skip cannot be combined with cursor pagination".into(),
+            ));
+        }
+        let limit = resolve_take(self.take, limits)?.unwrap_or(limits.max_take);
+        let cursor = self
+            .cursor
+            .as_deref()
+            .map(|raw| Cursor::from_str(raw).expect("Cursor::from_str is infallible"));
+        let page = plan.seek_after(cursor.as_ref(), limit);
+        let page = match permit {
+            Some(p) => p.__permit_seek(page)?,
+            None => page,
+        };
+        page.into_prepared_seek().map_err(map_seek_error)
+    }
+
+    fn window<T: Queryable>(
+        &self,
+        plan: Plan<T>,
+        limits: WireLimits,
+    ) -> Result<Plan<T>, WireError> {
+        Ok(plan
+            .skip_opt(self.skip)
+            .take_opt(resolve_take(self.take, limits)?))
+    }
+
+    fn project<T: Queryable>(
+        &self,
+        plan: Plan<T>,
+        permit: Option<&Permit<T>>,
+    ) -> Result<(Vec<&'static ColumnDef>, Plan<T, ScalarRow, Projected>), WireError> {
+        let (ids, cols) = resolve_projection(self.select.as_deref(), permit)?;
+        let projected = plan
+            .select_fields(&ids)
+            .map_err(|_| WireError::EmptyProjection)?;
+        Ok((cols, projected))
+    }
+
     /// Compiles `self.filter` into an authorized [`Filter<T>`], prepending `permit`'s
     /// mandatory row scope ahead of user predicates when `permit` is `Some`.
     pub fn compile_filter<T: Queryable>(
@@ -1636,7 +1695,13 @@ impl WireQuery {
         permit: Option<&Permit<T>>,
         limits: WireLimits,
     ) -> Result<Plan<T>, WireError> {
-        let plan = compile_unprojected_user_plan(self, permit, limits)?;
+        let plan = self.ordered(permit)?;
+        if self.cursor.is_some() {
+            return Ok(self
+                .prepare_page(plan, permit, limits)?
+                .into_windowed_plan());
+        }
+        let plan = self.window(plan, limits)?;
         if let Some(p) = permit {
             p.check(&plan)?;
             return Ok(p.__scope_plan(&plan));
@@ -1656,11 +1721,12 @@ impl WireQuery {
         permit: Option<&Permit<T>>,
         limits: WireLimits,
     ) -> Result<(Vec<&'static ColumnDef>, Plan<T, ScalarRow, Projected>), WireError> {
-        let unprojected = compile_unprojected_user_plan(self, permit, limits)?;
-        let (field_ids, cols) = resolve_projection(self.select.as_deref(), permit)?;
-        let projected = unprojected
-            .select_fields(&field_ids)
-            .map_err(|_| WireError::EmptyProjection)?;
+        if self.cursor.is_some() {
+            let (cols, page) = self.projected_page(permit, limits)?;
+            return Ok((cols, page.into_projected_window()));
+        }
+        let (cols, projected) =
+            self.project(self.window(self.ordered(permit)?, limits)?, permit)?;
         if let Some(p) = permit {
             p.check(&projected)?;
             return Ok((cols, p.__scope_plan(&projected)));
@@ -1668,56 +1734,24 @@ impl WireQuery {
         Ok((cols, projected))
     }
 
-    /// Compiles this [`WireQuery`] into an unwindowed projected [`Plan`] (with `permit`'s
-    /// mandatory row scope sealed ahead of stage 0) paired with a validated [`Cursor`] and
-    /// page `limit`, ready for `.seek_after(cursor.as_ref(), limit)`.
+    /// Returns the visible columns and a reusable, authorized seek question.
+    /// Its logical plan includes the cursor predicate and hidden ordering keys.
     pub fn compile_seek_plan<T: Queryable>(
         &self,
         permit: Option<&Permit<T>>,
         limits: WireLimits,
-    ) -> Result<
-        (
-            Vec<&'static ColumnDef>,
-            Plan<T, ScalarRow, Projected>,
-            Option<Cursor>,
-            usize,
-        ),
-        WireError,
-    > {
-        if self.skip.is_some() {
-            return Err(WireError::InvalidCursor(
-                "skip cannot be combined with cursor pagination".into(),
-            ));
-        }
-        let limit = resolve_take(self.take, limits)?.unwrap_or(limits.max_take);
-        if limit == 0 {
-            return Err(WireError::InvalidCursor(
-                "seek limit must be greater than zero".into(),
-            ));
-        }
-        let filter = compile_user_filter(self, permit)?;
-        let sort_specs = resolve_sort_specs(&self.order_by, permit)?;
-        let unprojected = apply_sort_specs(filter.into_plan(), &sort_specs);
-        let (field_ids, cols) = resolve_projection(self.select.as_deref(), permit)?;
-        let projected = unprojected
-            .select_fields(&field_ids)
-            .map_err(|_| WireError::EmptyProjection)?;
+    ) -> Result<(Vec<&'static ColumnDef>, Question<T, SeekOp<ScalarRow>>), WireError> {
+        let (cols, page) = self.projected_page(permit, limits)?;
+        Ok((cols, page.into_question()))
+    }
 
-        let cursor = self
-            .cursor
-            .as_deref()
-            .map(|raw| Cursor::from_str(raw).expect("Cursor::from_str is infallible"));
-        let prepared = projected
-            .prepare_seek(cursor.as_ref(), limit)
-            .map_err(map_seek_error)?;
-
-        let scoped_projected = if let Some(p) = permit {
-            p.check(prepared.logical_plan())?;
-            p.__scope_plan(&projected)
-        } else {
-            projected
-        };
-        Ok((cols, scoped_projected, cursor, limit))
+    fn projected_page<T: Queryable>(
+        &self,
+        permit: Option<&Permit<T>>,
+        limits: WireLimits,
+    ) -> Result<(Vec<&'static ColumnDef>, PreparedSeek<T, ScalarRow>), WireError> {
+        let (cols, projected) = self.project(self.ordered(permit)?, permit)?;
+        Ok((cols, self.prepare_page(projected, permit, limits)?))
     }
 
     /// Atomically compiles, authorizes (both [`Permit`] column usages and mandatory row scope),
@@ -1822,18 +1856,11 @@ impl WireQuery {
         S: LinqSource,
         Question<S::Entity, SeekOp<ScalarRow>>: ExecSync<S, Output = SeekPage<ScalarRow>>,
     {
-        let (cols, projected, cursor, limit) =
-            self.compile_seek_plan::<S::Entity>(permit, limits)?;
-        let page = source
-            .apply(&projected)
-            .seek_after(cursor.as_ref(), limit)
+        let (cols, question) = self.compile_seek_plan::<S::Entity>(permit, limits)?;
+        let page = linqr::Exec::new(source, question)
             .run()
             .map_err(WireExecError::Source)?;
-        Ok(WireSeekPage {
-            items: rows_to_json(&cols, &page.items, permit),
-            next_cursor: page.next_cursor.map(|c| c.into_string()),
-            has_more: page.has_more,
-        })
+        Ok(WireSeekPage::encode(page, &cols, permit))
     }
 
     /// Atomically compiles, authorizes, executes stateless keyset pagination asynchronously against
@@ -1848,18 +1875,11 @@ impl WireQuery {
         S: LinqSource,
         Question<S::Entity, SeekOp<ScalarRow>>: ExecAsync<S, Output = SeekPage<ScalarRow>>,
     {
-        let (cols, projected, cursor, limit) =
-            self.compile_seek_plan::<S::Entity>(permit, limits)?;
-        let page = source
-            .apply(&projected)
-            .seek_after(cursor.as_ref(), limit)
+        let (cols, question) = self.compile_seek_plan::<S::Entity>(permit, limits)?;
+        let page = linqr::Exec::new(source, question)
             .await
             .map_err(WireExecError::Source)?;
-        Ok(WireSeekPage {
-            items: rows_to_json(&cols, &page.items, permit),
-            next_cursor: page.next_cursor.map(|c| c.into_string()),
-            has_more: page.has_more,
-        })
+        Ok(WireSeekPage::encode(page, &cols, permit))
     }
 }
 

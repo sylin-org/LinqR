@@ -2,7 +2,7 @@
 //!
 //! [`Scoped`] keeps its [`Filter`] private so user query stages — including `.or(..)` and
 //! leading `.take(..)` / `.skip(..)` windows — can never inspect, widen, or bypass it.
-//! Database adapters enforce their own `Scoped*` handles on the server via `lower_to_physical`.
+//! Storage enforces mandatory row filters on each relation before lowering its user stages.
 
 use crate::collections::{try_run, MemSource};
 use crate::entity::Queryable;
@@ -12,20 +12,43 @@ use crate::ir::{
 use crate::query::{IntoFilter, LinqSource, PlanAlgebraError};
 use std::borrow::Borrow;
 
-/// A source wrapper carrying a private, mandatory row filter ahead of stage 0.
-pub struct Scoped<S: LinqSource> {
-    source: S,
-    mandatory_scope: Filter<S::Entity>,
+/// A source with a private capability. Narrowing never exposes the underlying source.
+#[derive(Clone)]
+pub struct Restricted<S: LinqSource, Cap> {
+    pub(crate) source: S,
+    pub(crate) auth: Cap,
 }
 
-impl<S: LinqSource + Clone> Clone for Scoped<S> {
-    fn clone(&self) -> Self {
-        Self {
-            source: self.source.clone(),
-            mandatory_scope: self.mandatory_scope.clone(),
-        }
+/// Row-only scopes keep the source error type. Checked capabilities wrap it.
+#[doc(hidden)]
+pub trait Capability {
+    type Family<F>;
+}
+
+impl<T: Queryable> Capability for Filter<T> {
+    type Family<F> = F;
+}
+
+impl<S: LinqSource, Cap: Capability> LinqSource for Restricted<S, Cap> {
+    type Entity = S::Entity;
+    type Family = Cap::Family<S::Family>;
+
+    fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
+        self.source.prior_touches(out);
     }
 }
+
+impl<S: LinqSource + Clone, Cap: Capability + Clone> LinqSource for &Restricted<S, Cap> {
+    type Entity = S::Entity;
+    type Family = Cap::Family<S::Family>;
+
+    fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
+        self.source.prior_touches(out);
+    }
+}
+
+/// A source carrying a mandatory row filter ahead of stage 0.
+pub type Scoped<S> = Restricted<S, Filter<<S as LinqSource>::Entity>>;
 
 impl<S: LinqSource + Clone> Scoped<S> {
     /// Narrows this scoped source further by conjoining an additional mandatory predicate.
@@ -36,7 +59,7 @@ impl<S: LinqSource + Clone> Scoped<S> {
     {
         Self {
             source: self.source.clone(),
-            mandatory_scope: self.mandatory_scope.clone().query(f),
+            auth: self.auth.clone().query(f),
         }
     }
 
@@ -44,7 +67,7 @@ impl<S: LinqSource + Clone> Scoped<S> {
     pub fn scoped_filter(&self, filter: &Filter<S::Entity>) -> Self {
         Self {
             source: self.source.clone(),
-            mandatory_scope: self.mandatory_scope.clone().then(filter),
+            auth: self.auth.clone().then(filter),
         }
     }
 }
@@ -53,12 +76,12 @@ impl<S: LinqSource> Scoped<S> {
     pub(crate) fn new(source: S, mandatory_scope: Filter<S::Entity>) -> Self {
         Self {
             source,
-            mandatory_scope,
+            auth: mandatory_scope,
         }
     }
 
     pub(crate) fn into_scoped_parts(self) -> (S, Filter<S::Entity>) {
-        (self.source, self.mandatory_scope)
+        (self.source, self.auth)
     }
 }
 
@@ -88,18 +111,13 @@ pub trait ScopeExt: MemSource {
 
 impl<S: MemSource> ScopeExt for S {}
 
-impl<S: MemSource> LinqSource for Scoped<S> {
-    type Entity = S::Entity;
-    type Family = crate::exec::InMemory;
-}
-
 impl<S: MemSource> MemSource for Scoped<S> {
     type Item = S::Item;
     const ORDER: OrderState = S::ORDER;
 
     fn validate_input(&self) -> Result<(), EvalError> {
         self.source.validate_input()?;
-        self.mandatory_scope.validate()
+        self.auth.validate()
     }
 
     fn authorize_mem_plan(
@@ -128,19 +146,19 @@ impl<S: MemSource> MemSource for Scoped<S> {
         Self::Item: 'a,
     {
         self.validate_input()?;
-        let merged = prepend_scope_logical(&self.mandatory_scope, &plan);
+        let merged = prepend_scope_logical(&self.auth, &plan);
         self.source.open_mem_cursor(merged, facts, map)
     }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
-        try_run(self.source, &self.mandatory_scope)
+        try_run(self.source, &self.auth)
     }
 
     fn try_visit_until(
         self,
         mut visit: impl FnMut(Self::Item) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
-        let mut keep = crate::collections::keeper(self.mandatory_scope.prepare()?);
+        let mut keep = crate::collections::keeper(self.auth.prepare()?);
         self.source.try_visit_until(|item| {
             if keep(item.borrow())? {
                 visit(item)
@@ -158,18 +176,12 @@ impl<S: MemSource> MemSource for Scoped<S> {
     }
 }
 
-impl<S: MemSource + Clone> LinqSource for &Scoped<S> {
-    type Entity = S::Entity;
-    type Family = crate::exec::InMemory;
-}
-
 impl<S: MemSource + Clone> MemSource for &Scoped<S> {
     type Item = S::Item;
     const ORDER: OrderState = S::ORDER;
 
     fn validate_input(&self) -> Result<(), EvalError> {
-        self.source.validate_input()?;
-        self.mandatory_scope.validate()
+        Scoped::<S>::validate_input(self)
     }
 
     fn authorize_mem_plan(
@@ -177,14 +189,14 @@ impl<S: MemSource + Clone> MemSource for &Scoped<S> {
         plan: &LogicalPlan<Self::Entity>,
         projection: crate::ir::ProjectionAccess<'_>,
     ) -> Result<(), EvalError> {
-        self.source.authorize_mem_plan(plan, projection)
+        Scoped::<S>::authorize_mem_plan(self, plan, projection)
     }
 
     fn collect_mem_guards(
         &self,
         out: &mut Vec<(&'static crate::entity::Schema, crate::join::LeafPermitChecker)>,
     ) {
-        self.source.collect_mem_guards(out);
+        Scoped::<S>::collect_mem_guards(self, out);
     }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {

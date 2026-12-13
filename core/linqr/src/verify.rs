@@ -41,23 +41,41 @@ impl Witness {
             .map(|(_, s)| s)
     }
 
-    /// Hydrates a full entity `T` from this witness, filling unconstrained columns with valid
-    /// type-appropriate default scalars (`None` for nullable columns, zero / first variant /
-    /// empty value otherwise).
+    /// Hydrates a full entity, filling required siblings of present objects
+    /// with type-appropriate defaults and leaving unconstrained options absent.
     pub fn materialize<T: Queryable>(&self) -> Result<T, DecodeError> {
+        self.complete()?
+            .ok_or_else(|| DecodeError::new("inconsistent optional object"))
+    }
+
+    // None rules out an impossible assignment. A decode error instead means
+    // that we could not construct a representative, so no proof follows.
+    fn complete<T: Queryable>(&self) -> Result<Option<T>, DecodeError> {
         let schema = T::schema();
         let mut scalars = Vec::with_capacity(schema.columns.len());
         for (idx, col) in schema.columns.iter().enumerate() {
-            if let Some((_, val)) = self.0.iter().find(|(p, _)| p == &col.path) {
-                scalars.push(val.clone());
-            } else {
-                let fid = FieldId(idx as u16);
-                let default = T::visit_column(fid, DefaultColumnScalar(col))
-                    .ok_or_else(|| DecodeError::new(format!("cannot synthesize default for {}", col.path.join("."))))?;
-                scalars.push(default);
-            }
+            let required = !col.nullable
+                || col.required_in.is_some_and(|depth| {
+                    let parent = &col.path[..depth];
+                    self.0.iter().any(|(path, value)| {
+                        path.starts_with(parent) && !matches!(value, Scalar::Null)
+                    })
+                });
+            scalars.push(match self.get(&col.path) {
+                Some(Scalar::Null) if required => return Ok(None),
+                Some(value) => value.clone(),
+                None if !required => Scalar::Null,
+                None => T::visit_column(FieldId(idx as u16), DefaultColumnScalar(col)).ok_or_else(
+                    || {
+                        DecodeError::new(format!(
+                            "cannot synthesize default for {}",
+                            col.path.join(".")
+                        ))
+                    },
+                )?,
+            });
         }
-        T::try_from_row(&mut scalars.into_iter())
+        T::try_from_row(&mut scalars.into_iter()).map(Some)
     }
 }
 
@@ -463,9 +481,6 @@ impl<T: Queryable> ColumnVisitor<T> for DefaultColumnScalar<'_> {
     }
 
     fn column<C: ColumnType>(self, _: impl Fn(&T) -> &C) -> Self::Out {
-        if C::NULLABLE {
-            return Some(Scalar::Null);
-        }
         if let Some(s) = default_domain_scalar(self.0) {
             if C::try_from_scalar(s.clone()).is_ok() {
                 return Some(s);
@@ -497,9 +512,6 @@ impl<T: Queryable> ColumnVisitor<T> for DefaultColumnScalar<'_> {
 }
 
 fn default_domain_scalar(col: &crate::entity::ColumnDef) -> Option<Scalar> {
-    if col.nullable {
-        return Some(Scalar::Null);
-    }
     match col.domain {
         ScalarDomain::Bool => Some(Scalar::Bool(false)),
         ScalarDomain::Signed { min, max } => Some(Scalar::I64(0i64.clamp(min, max))),
@@ -590,14 +602,12 @@ fn sample_for_domain(
             for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
-                    Scalar::I64(n) => cuts.push(i128::from(*n)),
+                    Scalar::I64(n) => cuts.push(*n),
                     _ => return None,
                 }
             }
-            for n in sample_discrete_i128(i128::from(min), i128::from(max), &cuts, k) {
-                if let Ok(v) = i64::try_from(n) {
-                    push_valid(Scalar::I64(v), &mut values, &mut complete);
-                }
+            for n in sample_integers(min, max, cuts, k) {
+                push_valid(Scalar::I64(n), &mut values, &mut complete);
             }
         }
         ScalarDomain::Unsigned { min, max } => {
@@ -605,14 +615,12 @@ fn sample_for_domain(
             for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
-                    Scalar::U64(n) => cuts.push(u128::from(*n)),
+                    Scalar::U64(n) => cuts.push(*n),
                     _ => return None,
                 }
             }
-            for n in sample_discrete_u128(u128::from(min), u128::from(max), &cuts, k) {
-                if let Ok(v) = u64::try_from(n) {
-                    push_valid(Scalar::U64(v), &mut values, &mut complete);
-                }
+            for n in sample_integers(min, max, cuts, k) {
+                push_valid(Scalar::U64(n), &mut values, &mut complete);
             }
         }
         ScalarDomain::Date { min, max } => {
@@ -620,14 +628,12 @@ fn sample_for_domain(
             for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
-                    Scalar::Date(d) => cuts.push(i128::from(*d)),
+                    Scalar::Date(n) => cuts.push(*n),
                     _ => return None,
                 }
             }
-            for n in sample_discrete_i128(i128::from(min), i128::from(max), &cuts, k) {
-                if let Ok(d) = i32::try_from(n) {
-                    push_valid(Scalar::Date(d), &mut values, &mut complete);
-                }
+            for n in sample_integers(min, max, cuts, k) {
+                push_valid(Scalar::Date(n), &mut values, &mut complete);
             }
         }
         ScalarDomain::Timestamp { min, max } => {
@@ -635,14 +641,12 @@ fn sample_for_domain(
             for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
-                    Scalar::Timestamp(ts) => cuts.push(i128::from(*ts)),
+                    Scalar::Timestamp(n) => cuts.push(*n),
                     _ => return None,
                 }
             }
-            for n in sample_discrete_i128(i128::from(min), i128::from(max), &cuts, k) {
-                if let Ok(ts) = i64::try_from(n) {
-                    push_valid(Scalar::Timestamp(ts), &mut values, &mut complete);
-                }
+            for n in sample_integers(min, max, cuts, k) {
+                push_valid(Scalar::Timestamp(n), &mut values, &mut complete);
             }
         }
         ScalarDomain::Uuid => {
@@ -654,7 +658,7 @@ fn sample_for_domain(
                     _ => return None,
                 }
             }
-            for u in sample_discrete_u128(0, u128::MAX, &cuts, k) {
+            for u in sample_integers(0, u128::MAX, cuts, k) {
                 push_valid(Scalar::Uuid(u), &mut values, &mut complete);
             }
         }
@@ -667,9 +671,7 @@ fn sample_for_domain(
                     _ => return None,
                 }
             }
-            let (sampled, dec_complete) = sample_decimals(&cuts, k);
-            complete &= dec_complete;
-            for d in sampled {
+            for d in sample_ordered(cuts, k, Decimal::ZERO, Decimal::next_down, Decimal::next_up) {
                 push_valid(Scalar::Decimal(d), &mut values, &mut complete);
             }
         }
@@ -682,7 +684,7 @@ fn sample_for_domain(
                     _ => return None,
                 }
             }
-            for rank in sample_discrete_i128(-F32_MAX_RANK, F32_MAX_RANK, &cuts, k) {
+            for rank in sample_integers(-F32_MAX_RANK, F32_MAX_RANK, cuts, k) {
                 let v = f64::from(rank_to_f32(rank));
                 push_valid(Scalar::F64(Real(v)), &mut values, &mut complete);
             }
@@ -696,7 +698,7 @@ fn sample_for_domain(
                     _ => return None,
                 }
             }
-            for rank in sample_discrete_i128(-F64_MAX_RANK, F64_MAX_RANK, &cuts, k) {
+            for rank in sample_integers(-F64_MAX_RANK, F64_MAX_RANK, cuts, k) {
                 let v = rank_to_f64(rank);
                 push_valid(Scalar::F64(Real(v)), &mut values, &mut complete);
             }
@@ -772,34 +774,29 @@ fn sample_for_domain(
             }
             match col.ty {
                 ColType::I64 => {
-                    let cuts: Vec<i128> = constraints
+                    let cuts = constraints
                         .cuts
                         .iter()
                         .filter_map(|s| match s {
-                            Scalar::I64(n) => Some(i128::from(*n)),
+                            Scalar::I64(n) => Some(*n),
                             _ => None,
                         })
                         .collect();
-                    for n in sample_discrete_i128(i128::from(i64::MIN), i128::from(i64::MAX), &cuts, k)
-                    {
-                        if let Ok(v) = i64::try_from(n) {
-                            push_valid(Scalar::I64(v), &mut values, &mut complete);
-                        }
+                    for n in sample_integers(i64::MIN, i64::MAX, cuts, k) {
+                        push_valid(Scalar::I64(n), &mut values, &mut complete);
                     }
                 }
                 ColType::U64 => {
-                    let cuts: Vec<u128> = constraints
+                    let cuts = constraints
                         .cuts
                         .iter()
                         .filter_map(|s| match s {
-                            Scalar::U64(n) => Some(u128::from(*n)),
+                            Scalar::U64(n) => Some(*n),
                             _ => None,
                         })
                         .collect();
-                    for n in sample_discrete_u128(0, u128::from(u64::MAX), &cuts, k) {
-                        if let Ok(v) = u64::try_from(n) {
-                            push_valid(Scalar::U64(v), &mut values, &mut complete);
-                        }
+                    for n in sample_integers(u64::MIN, u64::MAX, cuts, k) {
+                        push_valid(Scalar::U64(n), &mut values, &mut complete);
                     }
                 }
                 _ => return None,
@@ -880,230 +877,50 @@ fn rank_to_f64(rank: i128) -> f64 {
     }
 }
 
-fn sample_discrete_i128(min_b: i128, max_b: i128, raw_cuts: &[i128], k: usize) -> BTreeSet<i128> {
-    let mut out = BTreeSet::new();
-    let mut cuts: Vec<i128> = raw_cuts
-        .iter()
-        .copied()
-        .filter(|&c| c >= min_b && c <= max_b)
-        .collect();
+/// With k comparable fields, at most k distinct values can occupy any open
+/// interval between literals. Keep every cut and walk the actual domain up
+/// to k steps into each gap. Adjacent cuts have no representatives between them.
+fn sample_ordered<T: Ord + Copy>(
+    mut cuts: Vec<T>,
+    k: usize,
+    anchor: T,
+    previous: impl Fn(T) -> Option<T>,
+    next: impl Fn(T) -> Option<T>,
+) -> BTreeSet<T> {
     cuts.sort_unstable();
     cuts.dedup();
-
-    if cuts.is_empty() {
-        let start = 0i128.clamp(min_b, max_b);
-        for d in 0..(k as i128) {
-            if let Some(v) = start.checked_add(d) {
-                if v <= max_b {
-                    out.insert(v);
-                }
-            }
-        }
-        let mut cur = min_b;
-        while out.len() < k && cur <= max_b {
-            out.insert(cur);
-            match cur.checked_add(1) {
-                Some(next) => cur = next,
-                None => break,
-            }
-        }
+    let mut out = BTreeSet::new();
+    let Some(&first) = cuts.first() else {
+        out.extend(std::iter::successors(Some(anchor), |&x| next(x)).take(k));
+        let remaining = k - out.len();
+        out.extend(std::iter::successors(previous(anchor), |&x| previous(x)).take(remaining));
         return out;
-    }
-
-    // Below `cuts[0]`
-    let first = cuts[0];
-    for step in 1..=(k as i128) {
-        if let Some(v) = first.checked_sub(step) {
-            if v >= min_b {
-                out.insert(v);
-            }
-        }
-    }
-
-    // Each cut and up to `k` elements in `(cuts[i], cuts[i+1])` (or above `cuts.last()`)
-    for (idx, &c) in cuts.iter().enumerate() {
-        out.insert(c);
-        let upper_exclusive = cuts.get(idx + 1).copied();
-        for step in 1..=(k as i128) {
-            let Some(v) = c.checked_add(step) else {
-                break;
-            };
-            if v > max_b {
-                break;
-            }
-            if upper_exclusive.is_some_and(|u| v >= u) {
-                break;
-            }
-            out.insert(v);
-        }
+    };
+    out.extend(std::iter::successors(previous(first), |&x| previous(x)).take(k));
+    for (i, &cut) in cuts.iter().enumerate() {
+        out.insert(cut);
+        let upper = cuts.get(i + 1);
+        out.extend(
+            std::iter::successors(next(cut), |&x| next(x))
+                .take_while(|x| upper.is_none_or(|end| x < end))
+                .take(k),
+        );
     }
     out
 }
 
-fn sample_discrete_u128(min_b: u128, max_b: u128, raw_cuts: &[u128], k: usize) -> BTreeSet<u128> {
-    let mut out = BTreeSet::new();
-    let mut cuts: Vec<u128> = raw_cuts
-        .iter()
-        .copied()
-        .filter(|&c| c >= min_b && c <= max_b)
-        .collect();
-    cuts.sort_unstable();
-    cuts.dedup();
-
-    if cuts.is_empty() {
-        for d in 0..(k as u128) {
-            if let Some(v) = min_b.checked_add(d) {
-                if v <= max_b {
-                    out.insert(v);
-                }
-            }
-        }
-        return out;
-    }
-
-    let first = cuts[0];
-    for step in 1..=(k as u128) {
-        if let Some(v) = first.checked_sub(step) {
-            if v >= min_b {
-                out.insert(v);
-            }
-        }
-    }
-
-    for (idx, &c) in cuts.iter().enumerate() {
-        out.insert(c);
-        let upper_exclusive = cuts.get(idx + 1).copied();
-        for step in 1..=(k as u128) {
-            let Some(v) = c.checked_add(step) else {
-                break;
-            };
-            if v > max_b {
-                break;
-            }
-            if upper_exclusive.is_some_and(|u| v >= u) {
-                break;
-            }
-            out.insert(v);
-        }
-    }
-    out
-}
-
-fn sample_decimals(raw_cuts: &[Decimal], k: usize) -> (BTreeSet<Decimal>, bool) {
-    let mut out = BTreeSet::new();
-    let mut cuts = raw_cuts.to_vec();
-    cuts.sort();
-    cuts.dedup();
-
-    if cuts.is_empty() {
-        for d in 0..(k as i64) {
-            out.insert(Decimal::from(d));
-        }
-        return (out, true);
-    }
-
-    let first = cuts[0];
-    let mut below = 0usize;
-    let mut cur_below = first;
-    for step in 1..=(k as i64) {
-        if let Some(v) = first.checked_sub(Decimal::from(step)) {
-            if v < cur_below {
-                out.insert(v);
-                cur_below = v;
-                below += 1;
-                continue;
-            }
-        }
-        break;
-    }
-    while below < k {
-        let Some(prev) = cur_below.next_down() else {
-            break;
-        };
-        out.insert(prev);
-        cur_below = prev;
-        below += 1;
-    }
-
-    for (idx, &c) in cuts.iter().enumerate() {
-        out.insert(c);
-        if let Some(&next) = cuts.get(idx + 1) {
-            let denom = Decimal::from((k + 1) as i64);
-            let mut inserted = 0usize;
-            let mut last_in = c;
-            if let Some(d) = next.checked_sub(c) {
-                if let Some(step) = d.checked_div(denom) {
-                    if step > Decimal::ZERO {
-                        for t in 1..=(k as i64) {
-                            if let Some(v) = c.checked_add(step * Decimal::from(t)) {
-                                if v > last_in && v < next {
-                                    out.insert(v);
-                                    last_in = v;
-                                    inserted += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if inserted < k {
-                if let Some(d) = next.checked_sub(c) {
-                    for pow10 in [10i64, 100, 1_000] {
-                        if let Some(step) = d.checked_div(Decimal::from(pow10)) {
-                            if step > Decimal::ZERO {
-                                for t in 1..=(k as i64) {
-                                    if let Some(v) = last_in.checked_add(step * Decimal::from(t)) {
-                                        if v > last_in && v < next && inserted < k {
-                                            out.insert(v);
-                                            last_in = v;
-                                            inserted += 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if inserted == k {
-                            break;
-                        }
-                    }
-                }
-            }
-            while inserted < k {
-                let Some(up) = last_in.next_up() else {
-                    break;
-                };
-                if up >= next {
-                    break;
-                }
-                out.insert(up);
-                last_in = up;
-                inserted += 1;
-            }
-        } else {
-            let mut above = 0usize;
-            let mut cur_above = c;
-            for step in 1..=(k as i64) {
-                if let Some(v) = c.checked_add(Decimal::from(step)) {
-                    if v > cur_above {
-                        out.insert(v);
-                        cur_above = v;
-                        above += 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-            while above < k {
-                let Some(up) = cur_above.next_up() else {
-                    break;
-                };
-                out.insert(up);
-                cur_above = up;
-                above += 1;
-            }
-        }
-    }
-    (out, true)
+fn sample_integers<T>(min: T, max: T, mut cuts: Vec<T>, k: usize) -> BTreeSet<T>
+where
+    T: Ord + Copy + From<u8> + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
+{
+    cuts.retain(|&x| (min..=max).contains(&x));
+    sample_ordered(
+        cuts,
+        k,
+        T::from(0).clamp(min, max),
+        |x| (x > min).then(|| x - T::from(1)),
+        |x| (x < max).then(|| x + T::from(1)),
+    )
 }
 
 fn char_to_dense(c: char) -> u32 {
@@ -1122,10 +939,10 @@ fn dense_to_char(d: u32) -> Option<char> {
 
 fn sample_chars(raw_cuts: &[char], k: usize) -> Vec<char> {
     let max_d = char_to_dense(char::MAX);
-    let cuts: Vec<u128> = raw_cuts.iter().map(|&c| u128::from(char_to_dense(c))).collect();
-    sample_discrete_u128(0, u128::from(max_d), &cuts, k)
+    let cuts = raw_cuts.iter().copied().map(char_to_dense).collect();
+    sample_integers(0, max_d, cuts, k)
         .into_iter()
-        .filter_map(|d| u32::try_from(d).ok().and_then(dense_to_char))
+        .filter_map(dense_to_char)
         .collect()
 }
 
@@ -1461,7 +1278,19 @@ fn search<T: Queryable>(
                     (schema.columns[i].path.clone(), row[i].clone())
                 })
                 .collect();
-            return Satisfiable(Witness(fields));
+            let witness = Witness(fields);
+            let entity = match witness.complete::<T>() {
+                Ok(None) => continue,
+                Ok(Some(entity)) => entity,
+                Err(_) => {
+                    all_complete = false;
+                    continue;
+                }
+            };
+            match (a.matches(&entity), b.matches(&entity)) {
+                (Ok(x), Ok(y)) if test(x, y) => return Satisfiable(witness),
+                _ => all_complete = false,
+            }
         }
     }
     if all_complete {
@@ -1493,6 +1322,96 @@ mod tests {
         code: String,
         quota: u8,
         note: Option<String>,
+    }
+
+    #[derive(Queryable)]
+    struct Audit {
+        note: Option<String>,
+        actor: String,
+        score: i64,
+    }
+
+    #[derive(Queryable)]
+    struct Event {
+        id: i64,
+        audit: Option<Audit>,
+    }
+
+    #[derive(Queryable)]
+    struct Envelope {
+        event: Option<Event>,
+    }
+
+    #[test]
+    fn optional_ancestors_follow_present_descendants_in_both_frontends() {
+        let explicit = filter!(Envelope => |e| e.event.audit.score == Some(5));
+        let plain = Envelope::filter(|e| e.event.audit.score == Some(5));
+        let row = explicit
+            .is_satisfiable()
+            .materialize::<Envelope>()
+            .unwrap()
+            .unwrap();
+        assert!(plain.matches(&row).unwrap());
+        assert!(row.event.unwrap().audit.unwrap().note.is_none());
+
+        let missing = Envelope::filter(|e| e.event.is_none());
+        assert_eq!(missing.is_disjoint(&explicit), Proof::Proven);
+        let parent_only = Envelope::filter(|e| e.event.is_some() && e.event.audit.is_none());
+        let row = parent_only
+            .is_satisfiable()
+            .materialize::<Envelope>()
+            .unwrap()
+            .unwrap();
+        assert!(row.event.unwrap().audit.is_none());
+    }
+
+    #[test]
+    fn ordered_representatives_cover_short_intervals_at_both_extremes() {
+        for (min, max) in [(0_u8, 5), (250, 255)] {
+            for mask in 0..64 {
+                let cuts: Vec<_> = (min..=max)
+                    .filter(|x| mask & (1 << (x - min)) != 0)
+                    .collect();
+                for k in 1..=3 {
+                    let samples = sample_integers(min, max, cuts.clone(), k);
+                    for cut in &cuts {
+                        assert!(samples.contains(cut));
+                    }
+                    for gap in 0..=cuts.len() {
+                        let in_gap = |x: &u8| cuts.binary_search(x) == Err(gap);
+                        let available = (min..=max).filter(in_gap).count();
+                        assert_eq!(
+                            samples.iter().copied().filter(in_gap).count(),
+                            available.min(k)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn witnesses_respect_optional_objects_and_independently_optional_children() {
+        let absent = Event::filter(|e| e.audit.is_none());
+        let scored = Event::filter(|e| e.audit.score == Some(5));
+        let impossible = Event::filter(|e| e.audit.is_none() && e.audit.score == Some(5));
+        assert_eq!(impossible.is_satisfiable(), Satisfiability::Unsatisfiable);
+        assert_eq!(absent.is_disjoint(&scored), Proof::Proven);
+        let row = absent
+            .compare(&scored)
+            .added
+            .materialize::<Event>()
+            .unwrap()
+            .unwrap();
+        assert!(!absent.matches(&row).unwrap());
+        assert!(scored.matches(&row).unwrap());
+        assert!(row.audit.unwrap().note.is_none());
+        let row = absent
+            .is_satisfiable()
+            .materialize::<Event>()
+            .unwrap()
+            .unwrap();
+        assert!(row.audit.is_none());
     }
 
     #[test]
@@ -1630,6 +1549,19 @@ mod tests {
             .unwrap()
             .expect("must find witness in (10^27, 10^27 + 1) at scale 1");
         assert!(huge_chain.matches(&huge_w).unwrap());
+
+        // A high-precision interval with room for two ordered values, even
+        // when a fixed-width arithmetic stride would exceed the mantissa.
+        let ceiling = Decimal::try_new(6 * 10i128.pow(28) + 1, 27).unwrap();
+        let interval = FloatAndDecimalProbe::filter(move |s| {
+            s.dec_a > Decimal::ZERO && s.dec_a < s.dec_b && s.dec_b < ceiling
+        });
+        let row = interval
+            .is_satisfiable()
+            .materialize::<FloatAndDecimalProbe>()
+            .unwrap()
+            .unwrap();
+        assert!(interval.matches(&row).unwrap());
 
         // Verify `Decimal::next_up` / `next_down` round-trip across tricky 96-bit scale boundaries:
         let tricky = [

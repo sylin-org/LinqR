@@ -11,7 +11,7 @@ use linqr::{
 };
 use linqr_store::{
     eval_fused_aggregate, eval_fused_count, eval_fused_projected, lower_bounded_count,
-    lower_to_physical, ProjectionShape, StorageError, TerminalDemand,
+    lower_to_physical, StorageError, TerminalDemand,
 };
 use linqr_stream::FeedError;
 use std::future::{ready, Ready};
@@ -86,17 +86,8 @@ impl Entries {
         validate_inputs(scope, plan)?;
         if buffered(plan) {
             let rows = self.inventory()?;
-            let shape = if plan.projections().is_empty() {
-                ProjectionShape::AllEntityColumns
-            } else {
-                ProjectionShape::Exprs(plan.projections().to_vec())
-            };
-            let demand = match fetch {
-                Fetch::First => TerminalDemand::First(shape),
-                Fetch::All => TerminalDemand::Rows(shape),
-            };
             let (template, params) =
-                lower_to_physical(scope.map(|s| &**s), plan, demand)?;
+                lower_to_physical(scope.map(|s| &**s), plan, fetch.into())?;
             let selected = eval_fused_projected(&template, &params, &rows)?;
             return decode_scalar_rows(selected);
         }

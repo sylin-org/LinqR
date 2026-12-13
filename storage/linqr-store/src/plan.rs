@@ -151,8 +151,8 @@ pub fn enum_value(meta: EnumMeta, name: &str) -> Option<Scalar> {
 impl From<Fetch> for TerminalDemand {
     fn from(fetch: Fetch) -> Self {
         match fetch {
-            Fetch::All => TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-            Fetch::First => TerminalDemand::First(ProjectionShape::AllEntityColumns),
+            Fetch::All => TerminalDemand::ROWS,
+            Fetch::First => TerminalDemand::FIRST,
         }
     }
 }
@@ -322,12 +322,19 @@ pub enum ProjectionShape {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum TerminalDemand {
-    Rows(ProjectionShape),
-    First(ProjectionShape),
+pub enum TerminalDemand<P = ()> {
+    Rows(P),
+    First(P),
     Aggregate(Vec<AggregateOp>),
     Count,
     Exists,
+}
+
+// A logical request cannot supply a second projection. Only lowering
+// binds the plan's expressions to the physical arena.
+impl TerminalDemand {
+    pub const ROWS: Self = Self::Rows(());
+    pub const FIRST: Self = Self::First(());
 }
 
 /// Inspection uses the same terminal and final physical window as execution.
@@ -391,12 +398,12 @@ impl<O> From<linqr::question::Measures<O>> for TerminalDemand {
 }
 impl<Out, Mode> From<linqr::exec::AllOp<Out, Mode>> for TerminalDemand {
     fn from(_: linqr::exec::AllOp<Out, Mode>) -> Self {
-        Self::Rows(ProjectionShape::AllEntityColumns)
+        Self::ROWS
     }
 }
 impl<Out, Mode> From<linqr::exec::OneOp<Out, Mode>> for TerminalDemand {
     fn from(_: linqr::exec::OneOp<Out, Mode>) -> Self {
-        Self::First(ProjectionShape::AllEntityColumns)
+        Self::FIRST
     }
 }
 impl<Out, Dest: Collect<Out>, Mode> From<linqr::exec::CollectOp<Out, Dest, Mode>>
@@ -408,12 +415,12 @@ impl<Out, Dest: Collect<Out>, Mode> From<linqr::exec::CollectOp<Out, Dest, Mode>
 }
 impl<Out> From<linqr::exec::SeekOp<Out>> for TerminalDemand {
     fn from(_: linqr::exec::SeekOp<Out>) -> Self {
-        Self::Rows(ProjectionShape::AllEntityColumns)
+        Self::ROWS
     }
 }
 impl<T: Queryable> From<linqr::exec::AuditOp<T>> for TerminalDemand {
     fn from(_: linqr::exec::AuditOp<T>) -> Self {
-        Self::Rows(ProjectionShape::AllEntityColumns)
+        Self::ROWS
     }
 }
 
@@ -459,7 +466,7 @@ pub struct PhysicalTemplate {
     pub blocks: Vec<QueryBlock>,
     /// Fallible outputs consumed by count or existence after all windows.
     pub projection_checks: Vec<ExprId>,
-    pub demand: TerminalDemand,
+    pub demand: TerminalDemand<ProjectionShape>,
 }
 
 impl PhysicalTemplate {
@@ -728,7 +735,7 @@ fn fuse_stage_slice(
     Ok(blocks)
 }
 
-fn demand_is_order_sensitive(arena: &PlanArena, demand: &TerminalDemand) -> bool {
+fn demand_is_order_sensitive(arena: &PlanArena, demand: &TerminalDemand<ProjectionShape>) -> bool {
     match demand {
         TerminalDemand::Count | TerminalDemand::Exists => false,
         TerminalDemand::Rows(_) | TerminalDemand::First(_) => true,
@@ -794,7 +801,7 @@ fn map_demand<T: Queryable>(
     arena: &mut PlanArena,
     prepared: PreparedPlan<'_, T>,
     demand: TerminalDemand,
-) -> (TerminalDemand, Vec<ExprId>) {
+) -> (TerminalDemand<ProjectionShape>, Vec<ExprId>) {
     let user_plan = prepared.plan();
     let checks = if matches!(demand, TerminalDemand::Count | TerminalDemand::Exists) {
         user_plan
@@ -804,50 +811,20 @@ fn map_demand<T: Queryable>(
     } else {
         Vec::new()
     };
+    let projection = |arena: &mut PlanArena| match user_plan.projections() {
+        [] => ProjectionShape::AllEntityColumns,
+        exprs => ProjectionShape::Exprs(
+            exprs.iter().map(|&id| arena.import_expr(user_plan.arena(), id)).collect(),
+        ),
+    };
     let mapped = match demand {
         TerminalDemand::Aggregate(ops) => TerminalDemand::Aggregate(
             ops.into_iter()
                 .map(|op| op.import_into(arena, user_plan.arena()))
                 .collect(),
         ),
-        TerminalDemand::Rows(ProjectionShape::AllEntityColumns) => {
-            if user_plan.projections().is_empty() {
-                TerminalDemand::Rows(ProjectionShape::AllEntityColumns)
-            } else {
-                let p = user_plan
-                    .projections()
-                    .iter()
-                    .map(|&e| arena.import_expr(user_plan.arena(), e))
-                    .collect();
-                TerminalDemand::Rows(ProjectionShape::Exprs(p))
-            }
-        }
-        TerminalDemand::Rows(ProjectionShape::Exprs(exprs)) => {
-            let p = exprs
-                .into_iter()
-                .map(|e| arena.import_expr(user_plan.arena(), e))
-                .collect();
-            TerminalDemand::Rows(ProjectionShape::Exprs(p))
-        }
-        TerminalDemand::First(ProjectionShape::AllEntityColumns) => {
-            if user_plan.projections().is_empty() {
-                TerminalDemand::First(ProjectionShape::AllEntityColumns)
-            } else {
-                let p = user_plan
-                    .projections()
-                    .iter()
-                    .map(|&e| arena.import_expr(user_plan.arena(), e))
-                    .collect();
-                TerminalDemand::First(ProjectionShape::Exprs(p))
-            }
-        }
-        TerminalDemand::First(ProjectionShape::Exprs(exprs)) => {
-            let p = exprs
-                .into_iter()
-                .map(|e| arena.import_expr(user_plan.arena(), e))
-                .collect();
-            TerminalDemand::First(ProjectionShape::Exprs(p))
-        }
+        TerminalDemand::Rows(()) => TerminalDemand::Rows(projection(arena)),
+        TerminalDemand::First(()) => TerminalDemand::First(projection(arena)),
         TerminalDemand::Count => TerminalDemand::Count,
         TerminalDemand::Exists => TerminalDemand::Exists,
     };
@@ -910,55 +887,9 @@ pub fn lower_to_physical<T: Queryable>(
     if let Some(scope) = mandatory_scope {
         scope.validate()?;
     }
-    let prepared = user_plan.prepare()?;
-    let mut arena = prepared.execution_arena();
-    let mut ordered_stages: Vec<LoweredStage> = Vec::new();
-    let unique_key = T::KEY;
-
-    // 1. The mandatory row-authorization scope always runs before stage 0, so `take`/`skip` cannot leak tenant counts.
-    if let Some(scope_plan) = mandatory_scope {
-        for st in scope_plan.stages() {
-            if let LogicalStage::Filter(fid) = st {
-                let imported = arena.import_expr(scope_plan.arena(), *fid);
-                ordered_stages.push(LoweredStage::Logical(LogicalStage::Filter(imported)));
-            }
-        }
-    }
-
-    // 2. Append user stages in exact call order.
-    for st in user_plan.stages() {
-        ordered_stages.push(LoweredStage::Logical(import_logical_stage(
-            &mut arena,
-            user_plan.arena(),
-            st,
-        )));
-    }
-
-    let (mapped_demand, projection_checks) = map_demand(&mut arena, prepared, demand);
-
-    // If `First`, append a monotonic `Take(1)` stage at the very end of the pipeline.
-    if matches!(mapped_demand, TerminalDemand::First(_)) {
-        ordered_stages.push(LoweredStage::Logical(LogicalStage::Take(1)));
-    }
-
-    // 3. Partition at `Group` barriers and fuse each segment into `Vec<QueryBlock>`.
-    let final_order_sens =
-        !projection_checks.is_empty() || demand_is_order_sensitive(&arena, &mapped_demand);
-    let (groups, blocks) =
-        partition_and_fuse_stages(&mut arena, ordered_stages, unique_key, final_order_sens)?;
-    let param_kinds = arena.params.iter().map(|s| s.kind()).collect();
-    let params = arena.params;
-    let template = PhysicalTemplate {
-        schema: T::schema(),
-        nodes: arena.nodes,
-        param_kinds,
-        join: None,
-        groups,
-        blocks,
-        projection_checks,
-        demand: mapped_demand,
-    };
-    Ok((template, params))
+    let relation = StorageRelation::from_table::<T>((), mandatory_scope);
+    let (template, values, _) = lower_relation_to_physical(&relation, user_plan, demand)?;
+    Ok((template, values))
 }
 
 /// Caps the final physical window without widening an existing take or reviving an empty window.
@@ -1075,6 +1006,10 @@ impl<Meta> StorageRelation<Meta> {
             leaf_guard: None,
             prior_touches: Vec::new(),
         }
+    }
+
+    pub(crate) fn has_scope(&self) -> bool {
+        !self.mandatory_scope.is_empty()
     }
 
     pub fn meta(&self) -> &Meta {
@@ -1396,10 +1331,25 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
         }
     }
 
-    for st in trailing_plan.stages() {
+    let (template, params) =
+        finish_relation(prepared, demand, arena, ordered_stages, shared_params, None)?;
+    Ok((template, params, relations))
+}
+
+// Every input topology becomes a stream of rows before applying the
+// caller's stages. Keep demand, grouping, ordering and parameter offsets here.
+fn finish_relation<T: Queryable>(
+    prepared: PreparedPlan<'_, T>,
+    demand: TerminalDemand,
+    mut arena: PlanArena,
+    mut ordered_stages: Vec<LoweredStage>,
+    mut shared_params: Vec<Scalar>,
+    join: Option<PhysicalJoinSpec>,
+) -> Result<(PhysicalTemplate, Vec<Scalar>), EvalError> {
+    for st in prepared.plan().stages() {
         ordered_stages.push(LoweredStage::Logical(import_logical_stage(
             &mut arena,
-            trailing_plan.arena(),
+            prepared.plan().arena(),
             st,
         )));
     }
@@ -1423,27 +1373,14 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
             schema: T::schema(),
             nodes: arena.nodes,
             param_kinds,
-            join: None,
+            join,
             groups,
             blocks,
             projection_checks,
             demand: mapped_demand,
         },
         shared_params,
-        relations,
     ))
-}
-
-/// Bounded count counterpart to [`lower_relation_to_physical`].
-pub fn lower_relation_bounded_count<T: Queryable, Meta: Clone>(
-    relation: &StorageRelation<Meta>,
-    trailing_plan: &LogicalPlan<T>,
-    bound: usize,
-) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
-    let (mut tpl, mut params, relations) =
-        lower_relation_to_physical(relation, trailing_plan, TerminalDemand::Count)?;
-    bound_template_window(&mut tpl, &mut params, bound)?;
-    Ok((tpl, params, relations))
 }
 
 fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
@@ -1648,62 +1585,22 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
     // After the last match the pair is an ordinary row. Its predicates
     // share short-circuiting, window demand and checked evaluation with
     // all subsequent stages. Earlier steps stay on their own join inputs.
-    let mut ordered_stages: Vec<_> = steps
+    let ordered_stages: Vec<_> = steps
         .last_mut()
         .unwrap()
         .filters
         .drain(..)
         .map(|f| LoweredStage::Logical(LogicalStage::Filter(f)))
         .collect();
-    for st in post_plan.stages() {
-        ordered_stages.push(LoweredStage::Logical(import_logical_stage(
-            &mut root_arena,
-            post_plan.arena(),
-            st,
-        )));
-    }
-
-    let (mapped_demand, projection_checks) = map_demand(&mut root_arena, prepared, demand);
-    if matches!(mapped_demand, TerminalDemand::First(_)) {
-        ordered_stages.push(LoweredStage::Logical(LogicalStage::Take(1)));
-    }
-
-    let final_order_sens =
-        !projection_checks.is_empty() || demand_is_order_sensitive(&root_arena, &mapped_demand);
-    let (mut groups, mut blocks) =
-        partition_and_fuse_stages(&mut root_arena, ordered_stages, Shape::KEY, final_order_sens)?;
-    let offset = next_slot(shared_params.len(), root_arena.params.len())?.0;
-    shift_local_params(&mut root_arena.nodes, &mut groups, &mut blocks, offset);
-    shared_params.extend(root_arena.params);
-    let param_kinds = shared_params.iter().map(Scalar::kind).collect();
-
-    Ok((
-        first,
-        PhysicalTemplate {
-            schema: Shape::schema(),
-            nodes: root_arena.nodes,
-            param_kinds,
-            join: Some(PhysicalJoinSpec { base, steps }),
-            groups,
-            blocks,
-            projection_checks,
-            demand: mapped_demand,
-        },
+    let (template, params) = finish_relation(
+        prepared,
+        demand,
+        root_arena,
+        ordered_stages,
         shared_params,
-        relations,
-    ))
-}
-
-/// Bounded count counterpart to [`lower_join_to_physical`].
-pub fn lower_join_bounded_count<Shape: Queryable, Meta: Clone>(
-    tree: &JoinTree<StorageRelation<Meta>>,
-    post_plan: &LogicalPlan<Shape>,
-    bound: usize,
-) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
-    let (mut tpl, mut params, relations) =
-        lower_join_to_physical(tree, post_plan, TerminalDemand::Count)?;
-    bound_template_window(&mut tpl, &mut params, bound)?;
-    Ok((tpl, params, relations))
+        Some(PhysicalJoinSpec { base, steps }),
+    )?;
+    Ok((first, template, params, relations))
 }
 
 // ============================================================================
@@ -2241,7 +2138,7 @@ mod tests {
         let (rows_tpl, _) = lower_to_physical::<Product>(
             None,
             &sorted,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            TerminalDemand::ROWS,
         )
         .unwrap();
         assert!(matches!(rows_tpl.blocks[0].ordering, PhysicalOrdering::By(_)));
@@ -2325,7 +2222,7 @@ mod tests {
         let (tpl, params) = lower_to_physical(
             Some(&scope),
             &grouped,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            TerminalDemand::ROWS,
         )
         .unwrap();
         assert_eq!(tpl.groups.len(), 1);
@@ -2595,7 +2492,7 @@ mod tests {
                 lower_join_to_physical(
                     &map_tree(src.tree()),
                     &plan,
-                    TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                    TerminalDemand::ROWS,
                 )
                 .unwrap()
             };
@@ -2658,7 +2555,7 @@ mod tests {
         let (semi_tpl, semi_params, semi_rels) = lower_relation_to_physical(
             &rel_src.0,
             &rel_plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            TerminalDemand::ROWS,
         )
         .unwrap();
         assert_eq!(semi_rels, vec!["orders", "lines"]);
@@ -2749,7 +2646,7 @@ mod tests {
         let (tpl, params, rels) = lower_join_to_physical(
             &map_tree(src.tree()),
             &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            TerminalDemand::ROWS,
         )
         .unwrap();
         assert_eq!(rels, vec!["orders", "lines"]);

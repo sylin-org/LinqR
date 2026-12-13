@@ -6,6 +6,24 @@ Read each row independently. The engine applies stages in the order written.
 
 [Worked examples](SCENARIOS.md) · [Query semantics](QUERY.md) · [Choose a source](PROVIDERS.md)
 
+## Save a rule and use it
+
+Use `linqr::prelude::*`. The `verify` feature includes `Verify` in the prelude.
+The examples assume `tickets: Vec<Ticket>` and a function returning `Result`.
+
+| Intent | Example |
+| --- | --- |
+| Name a predicate | `let open = Ticket::filter(\|t\| t.open);` |
+| Test an optional field | `Ticket::filter(\|t\| t.open && t.assignee.is_none())` requires `None`. An empty string inside `Some` is present. |
+| Ask once | `let points = open.sum(\|t\| t.points);` |
+| Execute on a vector | `let total = tickets.exec(&points).run()?;` |
+| Create an in-memory SQLite fixture | `let db = linqr_sqlite::Sqlite::in_memory()?; let table = db.create_table::<Ticket>()?; db.insert(&tickets)?;` |
+| Execute on SQLite | `let total = (&table).exec(&points).await?;` Use `db.table::<Ticket>()` to open an existing table. |
+| Follow arrivals | `let feed = linqr_stream::Feed::new(incoming);` Use `futures_util::stream::iter(tickets)` for a finite input. |
+| Collect changes on a finite feed | `use futures_util::TryStreamExt; let values: Vec<_> = feed.changes(&points).try_collect().await?;` Equal consecutive answers are suppressed. |
+| Find a newly accepted row | `let change = before.compare(&after); let example = change.added.materialize::<Ticket>()?;` Use `removed` for the converse. |
+| Replay a witness | `if let Some(t) = example { assert!(!before.matches(&t)? && after.matches(&t)?); }` Both `Unknown` and `Unsatisfiable` return `None`. |
+
 ## Build a query
 
 | Operator | What it does | Example |
@@ -20,7 +38,7 @@ Read each row independently. The engine applies stages in the order written.
 | `select_fields` | Project a runtime-chosen list of column paths into `ScalarRow`s. | `Ticket::plan().select_fields(&["id", "title"])?` |
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
 | `scoped` / `scoped_filter` | Seal a mandatory row filter ahead of caller stages on any source. | `table.scoped(\|t\| t.tenant_id == tenant)` |
-| `permit` | Enforce a unified row-scope + column-usage `Permit<T>` on any source. | `table.permit(&permit, &ctx)` |
+| `permit` | Enforce a unified row-scope + column-usage `Permit<T>` on any source. | `table.permit(&permit)` |
 
 ## Execute a terminal (`Exec`)
 
@@ -64,6 +82,7 @@ async databases, streams) or `.run()?` on synchronous sources (`Vec`, slices, `S
 | Operator | What it does | Example |
 | --- | --- | --- |
 | `filter!(T => \|x\| ..)` | Build a `Filter<T>` directly; combine with `&`, `\|`, `!`. | `let active = filter!(Ticket => \|t\| t.open) & !archived;` |
+| `except(&other)` | Keep rows accepted by this filter and rejected by the other. | `let newly_eligible = after.except(&before).count();` |
 | `Filter::{matches, classify, transition}` | Evaluate a `Filter<T>` on one row or classify `(before, after)` into a `Delta`. | `active.transition(Some(&old), Some(&new))?` |
 | `inner_join` / `left_join` | Flat composite-key inner and left outer joins (`NullableRow<R>` on the right of `left_join`, multi-row `q!(\|a, b\| ..)` supported). | `orders.left_join(&items, q!(\|o, i\| o.id == i.order_id))` |
 | `has` / `lacks` / `with` / `without` | Semi-joins and anti-joins (plus `has_qualified` / `having` and `Rel<A, B>` `has_rel` / `lacks_rel`). | `orders.has(&items, \|o, i\| o.id == i.order_id)` |

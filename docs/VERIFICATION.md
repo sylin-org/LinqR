@@ -33,7 +33,7 @@ cargo test --locked -p linqr-sqlx --test live_pg -- --include-ignored
 | Coverage | Tests |
 | --- | --- |
 | Capture, >128-column proxies, canonical form, replay drift and compile diagnostics | `core/linqr/tests/capture.rs`, `core/linqr/tests/ui` |
-| Unified `Exec`, pull-based `Rows`/`Pages`, `Monitor` lifecycle hooks and cancellation | `core/linqr/tests/exec_and_monitor.rs`, `integration/tests/minimal.rs` |
+| Unified `Exec`, pull-based `Rows`/`Pages`, `Monitor` lifecycle hooks and cancellation | `core/linqr/src/exec.rs`, `core/linqr/tests/step4_features.rs`, `integration/tests/questions.rs` |
 | `#[rules]` (`#[must]` / `#[should]`), `Policy<T>`, `Guard`, `Permit<T>`, `verify` v2 and `Router<T>` | `core/linqr/src/{policy.rs, guard.rs, verify.rs, router.rs}`, `integration/tests/epic04_*.rs` |
 | Dynamic `ScalarRow`, backward column pruning, `seek_after`, composite & `left_join`, `Rel<A, B>` | `core/linqr/tests/join_api.rs`, `storage/linqr-store/tests/*`, `adapters/linqr-wire/tests/wire.rs` |
 | 41 conformance capabilities and 20 sabotage mutants across SQLite, PostgreSQL 17, JsonDoc and MongoDB 8.0+ | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
@@ -48,11 +48,40 @@ cargo test --locked -p linqr-sqlx --test live_pg -- --include-ignored
 Run `cargo test --locked -p linqr-doc-tests` to execute every published Rust example
 in `README.md` and `docs/*.md` via `docs/tests/cases.rs`.
 
+## Local checks for reusable questions
+
+- `core/linqr/src/exec.rs` defines a test terminal with only a synchronous answer.
+  Both a collection and a synchronous adapter can await it. Neither runs until polled.
+- `adapters/linqr-sqlite/tests/checked_stages.rs` executes one projected seek
+  question on Vec and SQLite with different scopes. It checks both pages, the
+  implicit key, denial, inspection and a zero limit. `adapters/linqr-wire/tests/wire.rs`
+  covers JSON projection and paging.
+- `adapters/linqr-sqlite/src/driver.rs` checks the 32-row batch bound over 128
+  and 100,000 rows, worker reuse and prompt cancellation of a queued job.
+  `checked_stages.rs` interleaves readers and nested queries at 1, 2, 31, 32,
+  33, 34, 64, 65 and 97 rows. SQLite may use additional memory for sorting or window functions.
+- The [rule change example](COMPATIBILITY.md#try-it-locally) replays a generated
+  ticket through two filters and checks the Vec, SQLite and feed results against
+  ordinary Rust. The [quicksheet](QUICKSHEET.md) gives the individual calls.
+
+For a separate usability check, give a fresh reader only the quicksheet and a
+starter manifest with dependencies enabled. Ask for a rule change, a concrete
+newly accepted ticket, one saved sum, two snapshot results and the running answers
+from a finite feed. A blind coding agent completed the exercise on its first
+`cargo run` with six input rows. Both snapshots returned 20 and the feed emitted
+`[3, 11, 20]`. This tests discoverability with dependencies supplied. It does
+not measure human onboarding or package setup.
+
 ## Measured cost of capture
 
 Run `cargo bench --locked -p linqr-integration --bench frontends` and
 `cargo bench --locked -p linqr-integration --bench capture_allocations` to measure
 plain-closure and `q!` capture latency and heap allocation counts per plan shape.
+The allocation probe also asserts zero allocations across 1,000 warm Vec calls
+for each of five operations — binding a saved question, applying a saved filter
+and testing existence, running a saved existence question, running a saved sum,
+and polling the saved sum to completion. The fixture has one matching row.
+These checks exclude capture, initialization, observers and output collections.
 
 ## The open-tickets benchmark
 
@@ -60,3 +89,91 @@ Run `cargo bench --locked -p linqr-integration --bench open_tickets -- --plan-re
 (and `-- --hit-positions`, `-- --questions`, or `-- --mongo`) to compare 64-row bitmask
 scans, first-hit prefix seeking, saved plans, and checked server-side aggregations against
 native Rust iterators and handwritten database queries.
+
+### Local measurements
+
+The fixture has 100,000 tickets. Each mode asserts its results. The open-ticket
+sum is 412,899. SQLite runs in memory.
+
+```sh
+cargo bench --locked -p linqr-integration --bench open_tickets -- --plan-reuse
+cargo bench --locked -p linqr-integration --bench open_tickets -- --local-pipeline
+cargo bench --locked -p linqr-integration --bench open_tickets -- --density
+```
+
+The search, sum and SQLite tables show medians of three optimized processes on
+an Intel Core i7-12700KF with Windows x86-64 and rustc 1.98.1 MSVC. Each process
+warms up the operation and reports the median of seven timed batches. The first
+SQLite execution is timed once per process. First-hit results near a nanosecond
+are sensitive to the benchmark loop and compiler optimizations.
+
+The benchmark processes in these tables use logical processor 4 (Windows
+affinity mask 0x10). The commands above use the default scheduler unless you
+set affinity. The three pinned medians for the saved sum were 82.40, 92.94, 97.04 µs.
+With default scheduling, the same binary recorded 85.42, 88.62 and 144.29 µs.
+These samples show how much a single measurement can vary.
+
+| Vec operation | Rust iterator | Plain closure | `q!` | Saved filter | Saved question |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First ticket matches | 0.6 ns | 210.3 ns | 103.2 ns | 44.0 ns | 31.9 ns |
+| No ticket matches | 29.14 µs | 23.34 µs | 25.79 µs | 23.89 µs | 21.08 µs |
+| Sum open points | 50.25 µs | 85.61 µs | 86.52 µs | 82.99 µs | 92.94 µs |
+
+A saved filter still builds its terminal. A saved question includes the terminal.
+Both LinqR and Rust accumulate signed points in `i128` and check the final `i64`
+result. The two capture frontends use the same scan. The timings describe this
+build and make no assumption about SIMD instructions.
+
+The density sweep uses one separate process and a deterministic distribution
+of open tickets. Every run computes the same sum as its matching Rust loop.
+
+| Open tickets | Rust iterator | Saved sum question |
+| ---: | ---: | ---: |
+| 0% | 48.98 µs | 37.49 µs |
+| 1% | 51.86 µs | 39.29 µs |
+| 10% | 48.56 µs | 51.13 µs |
+| 25% | 48.96 µs | 80.09 µs |
+| 50% | 48.65 µs | 85.23 µs |
+| 90% | 48.23 µs | 83.68 µs |
+| 100% | 48.52 µs | 81.88 µs |
+
+| SQLite sum | Median | Range across processes |
+| --- | ---: | ---: |
+| First artifact lookup and execution | 2.50 ms | 2.50–2.51 ms |
+| Warm saved question | 2.47 ms | 2.41–2.52 ms |
+| Handwritten SQL with `_linqr_sum_i64` | 2.45 ms | 2.43–2.49 ms |
+| Built-in `SUM` on these in-range values | 2.21 ms | 2.20–2.28 ms |
+
+The first invocation asserts an artifact cache miss after seeding SQLite.
+Warm queries assert cache hits. Handwritten queries include statement preparation
+on the same connection. Built-in `SUM` can overflow on intermediate values.
+
+| Uncounted SQLite cursor | Median | p95 |
+| --- | ---: | ---: |
+| Open through first row | 2.8 µs | 3.4 µs |
+| Drop waiting pull and reader | 0.2 µs | 0.3 µs |
+| Drop active reader through next reader's first row | 3.1 µs | 3.4 µs |
+
+Each process discards five warm-ups and samples 100 iterations. Columns are
+medians of the three process statistics. The queued pull waits behind an
+exclusive connection callback. Dropping the pull measures caller time. An
+ordinary paused cursor releases the connection between refills. The final
+line includes closing the first statement and returning the next reader's
+first row. Timings exclude exact totals and long-running statements.
+
+### Core feature cost
+
+Run `cargo check --locked --offline -p linqr --lib` with `CARGO_PROFILE_DEV_DEBUG=0`
+and `CARGO_INCREMENTAL=0`. Use an empty `CARGO_TARGET_DIR` per configuration and
+repeat the command once in that directory. The figures include Cargo startup and
+locally cached dependencies. They are wall-clock medians over three rotations
+of the configuration order on the same machine.
+
+| Core flags | Empty target | Unchanged repeat |
+| --- | ---: | ---: |
+| `--no-default-features` | 7.37 s | 0.26 s |
+| Defaults (`policy`, `guard`) | 7.71 s | 0.29 s |
+| `--no-default-features --features full` | 7.68 s | 0.25 s |
+
+The default and full ranges overlap. These numbers cover library checking,
+excluding application code generation and linking.

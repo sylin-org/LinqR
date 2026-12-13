@@ -130,7 +130,11 @@ where
             match &mut this.phase {
                 WatchPhase::Done => return Poll::Ready(None),
                 WatchPhase::RunNow => {
-                    let fut = this.question.clone().exec_async(this.source.clone(), ());
+                    let fut = <Question<S::Entity, K> as ExecAsync<S>>::exec_async(
+                        this.question.clone(),
+                        this.source.clone(),
+                        (),
+                    );
                     this.phase = WatchPhase::Running(fut);
                 }
                 WatchPhase::WaitSignal => {
@@ -138,8 +142,7 @@ where
                     match signals.poll_next(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Some(_)) => {
-                            let fut = this.question.clone().exec_async(this.source.clone(), ());
-                            this.phase = WatchPhase::Running(fut);
+                            this.phase = WatchPhase::RunNow;
                         }
                         Poll::Ready(None) => {
                             this.phase = WatchPhase::Done;

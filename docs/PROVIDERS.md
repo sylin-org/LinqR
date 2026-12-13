@@ -16,13 +16,13 @@ can report about progress. Unsupported operations return an [error](#errors).
 | Source | Dependency | Execution |
 | --- | --- | --- |
 | Rust collections | `linqr` | Borrow, move or collect rows synchronously (`.run()?`) or via `.await?`. |
-| SQLite | `linqr-sqlite` | `Sqlite::in_memory()` and `Sqlite::open(path)` run synchronously (`.run()?`) or asynchronously (`.await?`, offloading onto a scoped worker thread with zero Tokio dependency). |
+| SQLite | `linqr-sqlite` | `Sqlite::in_memory()` and `Sqlite::open(path)` run synchronously (`.run()?`) or asynchronously (`.await?`, offloading onto one worker per active async connection with zero Tokio dependency). |
 | PostgreSQL | `linqr-sqlx` | `Postgres::pool(pool)` and `Postgres::tx(&mut tx)` run asynchronous queries through SQLx. |
 | JSON documents | `linqr-jsondoc` | `JsonDoc::new()` executes document pipelines in process via `.run()?` or `.await?` without `serde_json`. |
 | MongoDB | `linqr-mongodb` | `MongoSync::db(&db)` runs synchronously (`.run()?`); `Mongo::db(&db)` and `Mongo::connect(..)` use the native async driver (`.await?`). |
 | Live streams | `linqr-stream` | `Feed` consumes an async stream as rows arrive. |
 | Files | `linqr-fs` | [List entries or follow changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
-| Guarded wire JSON | `linqr-wire` | Exposes `Guard`-filtered JSON Schema / MCP descriptors and executes bounded `ScalarRow` JSON queries. |
+| Guarded wire JSON | `linqr-wire` | Exposes `Guard`-filtered JSON Schema / MCP descriptors and executes bounded `ScalarRow` JSON queries. Comparisons and `in` lists bind JSON numbers to the field’s float width. Values outside the finite range are refused. |
 
 ## Try the ticket queries
 
@@ -67,6 +67,15 @@ Wrap a PostgreSQL pool with `Postgres::pool(pool)` or an active transaction with
 `table_named::<Ticket>("backlog")` for an existing table.
 `Sqlite::open(path)` opens a file-backed SQLite database; use SQLx for a caller-owned
 SQLx SQLite connection. For MongoDB, [wrap a driver database](#mongodb-execution).
+
+Managed SQLite cursors keep one statement per reader and deliver one row
+at startup, then up to 32 rows per refill. A paused reader leaves the connection available to other queries.
+Sync reads run on the calling thread. Async reads share a worker that starts on
+demand. A reader can alternate between `pull_sync` and `pull`. Dropping a reader
+cancels pending work and releases its statement at the next opportunity.
+`with_connection` requires exclusive mutable access. Close suspended statements
+first or the call returns an error. SQLite's own transaction and locking rules
+still apply.
 
 **Use PostgreSQL fixture helpers only on disposable data.** `create_table`
 and `create_table_named` drop and recreate the target table.
@@ -188,7 +197,7 @@ the first arithmetic error.
 | --- | --- | --- |
 | Vec / slices | `.run()?` or `.await?` | Exact input length. A projection, sort or window can also preserve a known output count. |
 | `linqr_mongodb::Mongo` (`Dataset`) | `.await?` | `rows()` cursors compute the exact post-query count in the same aggregation (`RunFacts::output(n)`), or skip counting with `.rows().uncounted()`. |
-| `linqr_sqlite::Sqlite` (`Dataset`) | `.run()?` or `.await?` | Streams rows on demand through a 32-row bounded cursor (`COUNT(*) OVER ()` for `rows()`, omitted on `.rows().uncounted()`). Holds the single-connection lock while open and releases it immediately on exhaustion or drop. |
+| `linqr_sqlite::Sqlite` (`Dataset`) | `.run()?` or `.await?` | Streams rows on demand through a 32-row bounded cursor (`COUNT(*) OVER ()` for `rows()`, omitted on `.rows().uncounted()`). Each refill releases the connection before delivering the batch. |
 | `linqr_sqlx::Postgres` (`Dataset`) | `.await?` | Streams rows from SQLx pool cursors with `COUNT(*) OVER ()` exact post-query totals (omitted on `.rows().uncounted()`); active transaction cursors materialize on `&mut Transaction`. |
 | `linqr_stream::Feed::new(stream)` | `.await?` | An open stream counts arrivals and yielded rows (`RunFacts::stream()`). Its total stays unknown. |
 

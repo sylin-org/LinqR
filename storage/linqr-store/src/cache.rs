@@ -154,7 +154,7 @@ mod tests {
     struct Compiler;
 
     impl PlanCompiler for Compiler {
-        type Artifact = TerminalDemand;
+        type Artifact = TerminalDemand<ProjectionShape>;
         type Refusal = io::Error;
 
         fn compile(template: &PhysicalTemplate) -> Result<Self::Artifact, Self::Refusal> {
@@ -172,9 +172,9 @@ mod tests {
     #[test]
     fn retention_and_metrics_track_hits_evictions_and_compile_failures() {
         let cache = ArtifactCache::with_capacity(2);
-        let rows = template(TerminalDemand::Rows(ProjectionShape::AllEntityColumns));
+        let rows = template(TerminalDemand::ROWS);
         let count = template(TerminalDemand::Count);
-        let first = template(TerminalDemand::First(ProjectionShape::AllEntityColumns));
+        let first = template(TerminalDemand::FIRST);
         let exists = template(TerminalDemand::Exists);
 
         let (retained_rows, hit) = cache.get_or_compile::<Compiler>(&rows).unwrap();

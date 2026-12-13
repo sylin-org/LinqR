@@ -63,7 +63,7 @@ async fn distinguishes_take_then_filter_from_filter_then_take_across_all_three_o
     let (tpl_a, params_a) = lower_to_physical(
         None,
         &plan_take_first,
-        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        TerminalDemand::ROWS,
     )
     .unwrap();
     assert_eq!(
@@ -95,7 +95,7 @@ async fn distinguishes_take_then_filter_from_filter_then_take_across_all_three_o
     let (tpl_b, params_b) = lower_to_physical(
         None,
         &plan_filter_first,
-        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        TerminalDemand::ROWS,
     )
     .unwrap();
     assert_eq!(
@@ -133,7 +133,7 @@ async fn fuses_take_then_skip_and_preserves_take_zero_cardinality() {
     let (tpl, params) = lower_to_physical(
         None,
         &plan,
-        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        TerminalDemand::ROWS,
     )
     .unwrap();
     assert_eq!(tpl.blocks.len(), 1);
@@ -171,7 +171,7 @@ fn checked_arithmetic_does_not_reorder_fallible_expression_ahead_of_guard() {
     let (tpl, params) = lower_to_physical(
         None,
         &plan,
-        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+        TerminalDemand::ROWS,
     )
     .unwrap();
     let fused = eval_fused_rows(&tpl, &params, &data).unwrap();
@@ -509,7 +509,7 @@ fn proptest_three_oracle_equivalence() {
         let (tpl_rows, params_rows) = lower_to_physical(
             None,
             &plan,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            TerminalDemand::ROWS,
         ).unwrap();
         let oracle_b = eval_fused_rows(&tpl_rows, &params_rows, &dataset).unwrap();
         let art_rows = SqliteCompiler::compile(&tpl_rows).unwrap();
@@ -530,7 +530,7 @@ fn proptest_three_oracle_equivalence() {
         let (tpl_q, params_q) = lower_to_physical(
             None,
             &plan_q,
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            TerminalDemand::ROWS,
         ).unwrap();
         let q_sql: Vec<Product> = run_raw_rows(sqlite_db.driver(), &sql_rel, &tpl_q, &params_q);
         prop_assert!(
@@ -741,7 +741,7 @@ fn proptest_six_way_equivalence_on_nested_entity() {
             };
         }
 
-        let demand = || TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+        let demand = || TerminalDemand::ROWS;
         let order_state = plan.order_state(OrderState::UnorderedBag);
         let same = |a: &[WorkItem], b: &[WorkItem]| rows_match_by_order_state(a, b, order_state);
 
@@ -1079,7 +1079,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         let (tpl_g, params_g) = lower_to_physical(
             None,
             &grouped,
-            TerminalDemand::Rows(ProjectionShape::Exprs(grouped.projections().to_vec())),
+            TerminalDemand::ROWS,
         ).unwrap();
         let fused_scalars = eval_fused_projected(&tpl_g, &params_g, &dataset).unwrap();
         let sql_scalars = run_raw_projected(sqlite_db.driver(), &sqlite_rel, &tpl_g, &params_g);
@@ -1398,7 +1398,7 @@ proptest! {
         let (tpl, params, slots) = lower_join_to_physical(
             &map_slot_tree(&slot_src.0),
             &post_plan,
-            TerminalDemand::Rows(ProjectionShape::Exprs(post_plan.projections().to_vec())),
+            TerminalDemand::ROWS,
         )
         .unwrap();
         prop_assert_eq!(slots, vec![0usize, 1usize]);
@@ -1922,7 +1922,7 @@ fn proptest_wildcards_agree_across_paths_plans_and_streams() {
         prop_assert_eq!(data.apply(&saved).exists().run().unwrap(), expected);
         prop_assert_eq!(data.apply(&explicit).exists().run().unwrap(), expected);
         prop_assert_eq!(data.query(|f| f.path.matches(&pattern)).exists().run().unwrap(), expected);
-        let (tpl, params) = lower_to_physical(None, &saved, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
+        let (tpl, params) = lower_to_physical(None, &saved, TerminalDemand::ROWS).unwrap();
         prop_assert_eq!(eval_fused_rows(&tpl, &params, &data).unwrap().len(), usize::from(expected));
         let feed = linqr_stream::Feed::new(futures_util::stream::iter(data));
         prop_assert_eq!(rt.block_on(async { feed.apply(&saved).exists().await }).unwrap(), expected);

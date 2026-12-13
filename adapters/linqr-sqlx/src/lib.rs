@@ -19,7 +19,7 @@ use linqr_store::sql::{
     RelationalValue, RelationalValueIssue, SqlChunk,
 };
 use linqr_store::{
-    lower_to_physical, ArtifactCache, ArtifactCacheStats, EvalError, PlanCompiler, ProjectionShape,
+    lower_to_physical, ArtifactCache, ArtifactCacheStats, EvalError, PlanCompiler,
     TerminalDemand, ValueType,
 };
 use sqlx::{Postgres as SqlxPostgres, QueryBuilder, Sqlite as SqlxSqliteBackend};
@@ -270,7 +270,7 @@ define_statement!(PostgresStatement, PlaceholderStyle::DollarNumbered);
 pub fn compile_sqlite<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<SqliteStatement, StorageError> {
-    let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+    let demand = TerminalDemand::ROWS;
     let (template, params) = lower_to_physical(None, plan, demand)?;
     let (artifact, _) = SQLITE_CACHE
         .get_or_compile::<SqliteChunkCompiler>(&template)
@@ -317,7 +317,7 @@ pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
 pub fn compile_postgres<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<PostgresStatement, StorageError> {
-    let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+    let demand = TerminalDemand::ROWS;
     let (template, params) = lower_to_physical(None, plan, demand)?;
     let (artifact, _) = POSTGRES_CACHE
         .get_or_compile::<PostgresChunkCompiler>(&template)

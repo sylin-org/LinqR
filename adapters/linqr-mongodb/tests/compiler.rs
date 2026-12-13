@@ -7,7 +7,7 @@ use linqr::Decimal;
 use linqr_conformance::fixture::*;
 use linqr_mongodb::*;
 use linqr_store::{
-    lower_to_physical, PlanCompiler, ProjectionShape, Scalar, StorageError, TerminalDemand,
+    lower_to_physical, PlanCompiler, Scalar, StorageError, TerminalDemand,
     ValueKind, ValueType,
 };
 use mongodb::bson::{doc, Document};
@@ -18,7 +18,7 @@ fn refused(error: &StorageError) -> Option<&MongoRefusal> {
         .flatten()
 }
 
-const ROWS: TerminalDemand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+const ROWS: TerminalDemand = TerminalDemand::ROWS;
 
 fn lower<T: Queryable>(plan: &Plan<T>, demand: TerminalDemand) -> (MongoArtifact, Vec<Scalar>) {
     let (tpl, params) = lower_to_physical(None, plan, demand).unwrap();

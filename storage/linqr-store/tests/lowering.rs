@@ -2,7 +2,7 @@
 
 use linqr::prelude::*;
 use linqr_fixture::*;
-use linqr_store::{lower_relation_to_physical, lower_to_physical, ProjectionShape, StorageRelation, TerminalDemand};
+use linqr_store::{lower_relation_to_physical, lower_to_physical, StorageRelation, TerminalDemand};
 use std::cell::Cell;
 
 #[test]
@@ -11,9 +11,9 @@ fn canonicalizes_commuted_and_demorgan_equivalent_closures() {
     let p2 = Product::plan().query(|p| !(!p.available || p.price <= 399 || p.category != "GPU"));
     let p3 = Product::plan().query(|p| 399 < p.price && p.available && p.category == "GPU");
 
-    let (tpl1, binds1) = lower_to_physical(None, &p1, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
-    let (tpl2, binds2) = lower_to_physical(None, &p2, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
-    let (tpl3, binds3) = lower_to_physical(None, &p3, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
+    let (tpl1, binds1) = lower_to_physical(None, &p1, TerminalDemand::ROWS).unwrap();
+    let (tpl2, binds2) = lower_to_physical(None, &p2, TerminalDemand::ROWS).unwrap();
+    let (tpl3, binds3) = lower_to_physical(None, &p3, TerminalDemand::ROWS).unwrap();
 
     // Equal templates share one cache entry and one compiled artifact in every provider.
     assert!(tpl1 == tpl2, "commuted conjunction lowers to the same template");

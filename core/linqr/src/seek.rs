@@ -440,19 +440,24 @@ impl<E> SeekError<E> {
 /// collections or database drivers.
 pub struct PreparedSeek<T: Queryable, Out> {
     exec_plan: LogicalPlan<T>,
-    limit: usize,
+    layout: SeekLayout,
+    _out: PhantomData<fn() -> Out>,
+}
+
+/// Only the row split and page boundary survive dispatch. In particular an
+/// async cursor need not retain a second copy of the plan or cursor token.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SeekLayout {
+    pub(crate) limit: usize,
     out_width: usize,
     key_len: usize,
-    _out: PhantomData<fn() -> Out>,
 }
 
 impl<T: Queryable, Out> Clone for PreparedSeek<T, Out> {
     fn clone(&self) -> Self {
         Self {
             exec_plan: self.exec_plan.clone(),
-            limit: self.limit,
-            out_width: self.out_width,
-            key_len: self.key_len,
+            layout: self.layout,
             _out: PhantomData,
         }
     }
@@ -462,29 +467,82 @@ impl<T: Queryable, Out> fmt::Debug for PreparedSeek<T, Out> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreparedSeek")
             .field("plan", &self.exec_plan)
-            .field("limit", &self.limit)
-            .field("out_width", &self.out_width)
-            .field("key_len", &self.key_len)
+            .field("limit", &self.layout.limit)
+            .field("out_width", &self.layout.out_width)
+            .field("key_len", &self.layout.key_len)
             .finish()
     }
 }
 
+impl<T: Queryable, Out> crate::Question<T, crate::exec::SeekOp<Out>> {
+    /// Inspect deferred errors after the full set of requested columns has been checked.
+    pub fn into_prepared_seek(self) -> Result<PreparedSeek<T, Out>, SeekError> {
+        let (exec_plan, op) = self.into_parts();
+        Ok(PreparedSeek {
+            exec_plan,
+            layout: op.layout?,
+            _out: PhantomData,
+        })
+    }
+}
+
 impl<T: Queryable> PreparedSeek<T, T> {
-    /// Converts a whole-row prepared seek plan into a `Plan<T>` bounded by `Take(self.limit)`
-    /// without trailing key projections, ready for `.select_fields(..)` or whole-row execution.
-    pub fn into_windowed_plan(mut self) -> Plan<T> {
-        let data = self.exec_plan.data_mut();
-        data.projections.clear();
-        data.projection_start = 0;
-        if let Some(LogicalStage::Take(n)) = data.stages.last_mut() {
-            *n = self.limit;
-        }
-        data.refresh_mask();
-        Plan::from_logical(self.exec_plan)
+    pub fn into_windowed_plan(self) -> Plan<T> {
+        Plan::from_logical(self.window(0))
     }
 }
 
 impl<T: Queryable, Out> PreparedSeek<T, Out> {
+    /// Discard only the trailing key projection and the lookahead row.
+    pub fn into_projected_window(self) -> Plan<T, Out, crate::ir::Projected> {
+        let width = self.layout.out_width;
+        Plan::from_logical(self.window(width))
+    }
+
+    fn window(mut self, width: usize) -> LogicalPlan<T> {
+        let data = self.exec_plan.data_mut();
+        data.projections.truncate(width);
+        if width == 0 {
+            data.projection_start = 0;
+        }
+        if let Some(LogicalStage::Take(n)) = data.stages.last_mut() {
+            *n = self.layout.limit;
+        }
+        data.refresh_mask();
+        self.exec_plan
+    }
+
+    // Preserve the complete column demand even if binding a token fails.
+    // The only suffix built by seek_shape is the effective sort and lookahead.
+    pub(crate) fn bind_cursor(&mut self, cursor: Option<&Cursor>) -> Result<(), SeekError> {
+        if let Some(cur) = cursor {
+            let data = self.exec_plan.data_mut();
+            let index = data.stages.len() - 2;
+            let LogicalStage::Sort(effective_keys) = &data.stages[index] else {
+                unreachable!("prepared seek ends with sort and take");
+            };
+            let tokens = cur.decode_tokens().map_err(SeekError::InvalidCursor)?;
+            if tokens.len() != effective_keys.len() {
+                return Err(SeekError::InvalidCursor(format!(
+                    "expected {} sort key values, got {}",
+                    effective_keys.len(),
+                    tokens.len()
+                )));
+            }
+            let mut vals = Vec::with_capacity(tokens.len());
+            for (idx, (tok, key_spec)) in tokens.into_iter().zip(effective_keys).enumerate() {
+                let ty = data.arena.ty(key_spec.expr);
+                vals.push(validate_cursor_token(tok, ty, idx)?);
+            }
+            let seek_pred = build_seek_predicate(&mut data.arena, effective_keys, &vals);
+            data.stages.insert(index, LogicalStage::Filter(seek_pred));
+            data.projection_start += 1;
+            data.refresh_mask();
+            self.exec_plan.validate().map_err(SeekError::Source)?;
+        }
+        Ok(())
+    }
+
     pub fn logical_plan(&self) -> &LogicalPlan<T> {
         &self.exec_plan
     }
@@ -494,7 +552,15 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
     }
 
     pub fn limit(&self) -> usize {
-        self.limit
+        self.layout.limit
+    }
+
+    /// Detach this prepared question for execution on any compatible source.
+    pub fn into_question(self) -> crate::Question<T, crate::exec::SeekOp<Out>> {
+        crate::Question::new(
+            self.exec_plan,
+            crate::exec::SeekOp::from_layout(Ok(self.layout)),
+        )
     }
 
     /// Consumes the `limit + 1` projected scalar rows returned by executing [`Self::logical_plan`],
@@ -503,25 +569,34 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
     where
         Out: FromRow,
     {
+        self.layout.finish(raw_rows.into_iter())
+    }
+}
+
+impl SeekLayout {
+    pub(crate) fn finish<Out: FromRow>(
+        self,
+        raw_rows: impl ExactSizeIterator<Item = Vec<Scalar>>,
+    ) -> Result<SeekPage<Out>, DecodeError> {
         let has_more = raw_rows.len() > self.limit;
         let keep = raw_rows.len().min(self.limit);
         let expected_width = self.out_width + self.key_len;
         let mut items = Vec::with_capacity(keep);
         let mut last_keys: Option<Vec<Scalar>> = None;
 
-        for (idx, mut row) in raw_rows.into_iter().take(self.limit).enumerate() {
+        for (idx, mut row) in raw_rows.take(self.limit).enumerate() {
             if row.len() != expected_width {
                 return Err(DecodeError::new(format!(
                     "seek row width mismatch: expected {expected_width}, got {}",
                     row.len()
                 )));
             }
-            let keys = row.split_off(self.out_width);
-            let item = Out::try_from_row(&mut row.into_iter())?;
-            items.push(item);
             if has_more && idx + 1 == keep {
-                last_keys = Some(keys);
+                last_keys = Some(row.split_off(self.out_width));
+            } else {
+                row.truncate(self.out_width);
             }
+            items.push(Out::try_from_row(&mut row.into_iter())?);
         }
 
         let next_cursor = match last_keys {
@@ -640,6 +715,12 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
         cursor: Option<&Cursor>,
         limit: usize,
     ) -> Result<PreparedSeek<T, Out>, SeekError> {
+        let mut prepared = self.seek_shape(limit)?;
+        prepared.bind_cursor(cursor)?;
+        Ok(prepared)
+    }
+
+    pub(crate) fn seek_shape(&self, limit: usize) -> Result<PreparedSeek<T, Out>, SeekError> {
         if limit == 0 {
             return Err(SeekError::ZeroLimit);
         }
@@ -732,25 +813,6 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
             )));
         }
 
-        // 2. Validate cursor and synthesize seek predicate BEFORE Sort.
-        if let Some(cur) = cursor {
-            let tokens = cur.decode_tokens().map_err(SeekError::InvalidCursor)?;
-            if tokens.len() != effective_keys.len() {
-                return Err(SeekError::InvalidCursor(format!(
-                    "expected {} sort key values, got {}",
-                    effective_keys.len(),
-                    tokens.len()
-                )));
-            }
-            let mut vals = Vec::with_capacity(tokens.len());
-            for (idx, (tok, key_spec)) in tokens.into_iter().zip(&effective_keys).enumerate() {
-                let ty = data.arena.ty(key_spec.expr);
-                vals.push(validate_cursor_token(tok, ty, idx)?);
-            }
-            let seek_pred = build_seek_predicate(&mut data.arena, &effective_keys, &vals);
-            data.stages.push(LogicalStage::Filter(seek_pred));
-        }
-
         // 3. Trailing Sort(effective_keys).
         let key_len = effective_keys.len();
         data.stages.push(LogicalStage::Sort(effective_keys.clone()));
@@ -782,9 +844,11 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
 
         Ok(PreparedSeek {
             exec_plan: out_plan.logical,
-            limit,
-            out_width,
-            key_len,
+            layout: SeekLayout {
+                limit,
+                out_width,
+                key_len,
+            },
             _out: PhantomData,
         })
     }

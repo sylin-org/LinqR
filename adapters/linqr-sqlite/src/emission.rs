@@ -6,7 +6,7 @@ use linqr::ir::expression_is_fallible;
 use linqr::{Plan, Queryable};
 use linqr_store::{
     lower_to_physical, ArtifactCache, ArtifactCacheStats, PhysicalTemplate, PlanCompiler,
-    ProjectionShape, StorageError, TerminalDemand, ValueType,
+    StorageError, TerminalDemand, ValueType,
 };
 use rusqlite::types::Value;
 
@@ -71,7 +71,7 @@ impl std::fmt::Debug for SqliteStatement {
 pub fn compile_sqlite<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<SqliteStatement, StorageError> {
-    let demand = TerminalDemand::Rows(ProjectionShape::AllEntityColumns);
+    let demand = TerminalDemand::ROWS;
     let (template, params) = lower_to_physical(None, plan, demand)?;
     let (artifact, _) = HEADLESS_CACHE
         .get_or_compile::<HeadlessSqliteCompiler>(&template)

@@ -53,6 +53,7 @@ pub struct Bound<P, H> {
     pub(super) handles: H,
 }
 impl<S: LinqSource, Out, M, P: InputPlan, H> Query<S, Out, M, Bound<P, H>> {
+    #[cfg(feature = "guard")]
     pub(crate) fn collect_bound_input_touches(&self, out: &mut Vec<RecordedTouch>) {
         self.source.spec.collect_touches(out);
     }

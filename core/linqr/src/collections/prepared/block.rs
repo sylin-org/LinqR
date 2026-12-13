@@ -118,11 +118,17 @@ impl<'a, T> Rows<'a, T> {
         #[inline]
         fn prefix<I>(rows: &[I], test: impl Fn(&I) -> bool) -> usize {
             const GROUP: usize = 16;
-            let mut groups = rows.chunks_exact(GROUP);
+            let Some((first, rest)) = rows.split_first() else {
+                return 0;
+            };
+            if test(first) {
+                return 0;
+            }
+            let mut groups = rest.chunks_exact(GROUP);
             for (i, group) in groups.by_ref().enumerate() {
                 let group: &[I; GROUP] = group.try_into().unwrap();
                 if let Some(j) = group.iter().position(&test) {
-                    return i * GROUP + j;
+                    return 1 + i * GROUP + j;
                 }
             }
             let tail = groups.remainder();
@@ -152,6 +158,42 @@ impl<'a, T> Rows<'a, T> {
             active &= active - 1;
         }
         Ok(matched)
+    }
+
+    /// Each block holds at most 64 lanes. Their 64-bit values always fit
+    /// in the corresponding 128-bit accumulator. Only primitive columns use
+    /// this path, so dense blocks can zero rejected lanes before widening.
+    #[inline]
+    pub(crate) fn integer_sum<N>(self, mask: u64, read: impl Fn(&T, bool) -> N) -> N
+    where
+        N: Default + std::ops::AddAssign,
+    {
+        let mut total = N::default();
+        if mask.count_ones() as usize * 4 < self.len() {
+            self.visit(mask, |row| {
+                total += read(row, true);
+                Ok(())
+            })
+            .expect("infallible integer read");
+            return total;
+        }
+        #[inline]
+        fn dense<I, N: Default + std::ops::AddAssign>(
+            rows: &[I],
+            mut mask: u64,
+            read: impl Fn(&I, bool) -> N,
+        ) -> N {
+            let mut total = N::default();
+            for row in rows {
+                total += read(row, mask & 1 != 0);
+                mask >>= 1;
+            }
+            total
+        }
+        match self {
+            Self::Values(s) => dense(s, mask, read),
+            Self::Refs(s) => dense(s, mask, |row, keep| read(row, keep)),
+        }
     }
 
     #[inline]

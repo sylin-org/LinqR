@@ -3,7 +3,7 @@
 //! Open a database with [`Sqlite::in_memory`], [`Sqlite::open`], or [`Sqlite::from_connection`] to
 //! get a [`Db<'static, SqliteDriver>`](linqr_store::Db), then create and query [`Table`] handles
 //! synchronously (`.run()`, `.rows().next_sync()`) or asynchronously (`.await`, `.rows().next().await`)
-//! via LinqR's [`DualAdapter`](linqr::DualAdapter) execution model.
+//! via LinqR's [`AsyncAdapter`](linqr::AsyncAdapter) execution model.
 //!
 //! [`SqliteCompiler`] lowers a [`PhysicalTemplate`](linqr_store::PhysicalTemplate) into SQL and a
 //! binding recipe. Managed connections register `_linqr_*` scalar and aggregate UDFs for checked

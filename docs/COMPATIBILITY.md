@@ -25,6 +25,16 @@ cargo run --locked --manifest-path examples/tickets/Cargo.toml
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 ```
 
+The [rule change example](../examples/tickets/examples/rule_change.rs) finds a
+newly eligible ticket, then counts how many sample tickets the new rule
+admits. Vec and SQLite return `2`. The feed emits `[1, 2]` as the two tickets
+arrive. The example also checks the workload in points against a Rust loop.
+It runs entirely in memory.
+
+```sh
+cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
+```
+
 To use Vec and SQLite in a separate application, add both crates from crates.io.
 The `linqr` prelude includes the derive macros, `Exec`, `Rows` and `Monitor`.
 

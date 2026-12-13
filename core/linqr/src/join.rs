@@ -107,20 +107,6 @@ pub trait With<D>: Sized {
 pub trait JoinSource: LinqSource {
     type Backend: JoinBackend;
     fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend;
-
-    /// Lowers a [`Permitted`](crate::guard::Permitted) source into a join leaf while keeping its
-    /// sealed mandatory row scope separate from user column-usage touches.
-    fn permitted_join_leaf(
-        self,
-        permit: &crate::guard::Permit<Self::Entity>,
-        mut prior_touches: Vec<RecordedTouch>,
-        user_plan: LogicalPlan<Self::Entity>,
-    ) -> Self::Backend {
-        user_plan.collect_schema_stage_touches(true, &mut prior_touches);
-        let scoped = crate::scoped::prepend_scope_logical(permit.__sealed_row_scope(), &user_plan);
-        self.join_leaf(scoped)
-            .apply_leaf_permit(prior_touches, permit.__leaf_column_checker())
-    }
 }
 
 #[doc(hidden)]
@@ -352,15 +338,6 @@ pub trait JoinBackend: Sized {
     fn leaf_touches(&self, _base_offset: usize, _out: &mut Vec<RecordedTouch>) -> usize {
         0
     }
-
-    /// Replaces user touches and attaches a per-column [`Permit`](crate::guard::Permit) checker.
-    fn apply_leaf_permit(
-        self,
-        _user_touches: Vec<RecordedTouch>,
-        _checker: Option<LeafPermitChecker>,
-    ) -> Self {
-        self
-    }
 }
 
 /// Source integration for relationship filters that preserve the left row type.
@@ -543,9 +520,7 @@ where
         let _ = const { crate::entity::require_left_join_witness::<R>() };
         let start = out.len();
         R::push_columns(prefix, out);
-        for c in &mut out[start..] {
-            c.nullable = true;
-        }
+        ColumnDef::optional_object(&mut out[start..], prefix.len());
     }
     fn schema() -> &'static Schema {
         crate::flat::schema::<Self>()
@@ -1071,6 +1046,7 @@ impl<B, T, const N: usize, Ps, H> Joined<B, T, N, Ps, H> {
         self.plan.into_tree(self.handles)
     }
 
+    #[cfg(feature = "guard")]
     pub(crate) fn into_joined_source(self) -> B::Source<T>
     where
         B: JoinBackend,
@@ -1148,10 +1124,10 @@ macro_rules! joined_scope {
                     Backend::into_source::<$shape>(self.into_tree()),
                     crate::Question::new(
                         plan,
-                        crate::question::Measures::new(vec![AggregateOp::Sum {
+                        crate::question::Measures::build(|emit| emit(AggregateOp::Sum {
                             expr,
                             total: <<M::Value as Summable>::Total as SumTotal>::KIND,
-                        }]),
+                        })),
                     ),
                 )
             }
@@ -2067,23 +2043,6 @@ impl JoinBackend for MemoryJoin<'_> {
             }
         }
         self.width
-    }
-
-    fn apply_leaf_permit(
-        mut self,
-        user_touches: Vec<RecordedTouch>,
-        checker: Option<LeafPermitChecker>,
-    ) -> Self {
-        self.touches = user_touches;
-        self.leaf_guard = match (self.leaf_guard, checker) {
-            (None, g) => g,
-            (Some(a), None) => Some(a),
-            (Some(a), Some(b)) => Some(Arc::new(move |s, f, u| {
-                a(s, f, u)?;
-                b(s, f, u)
-            })),
-        };
-        self
     }
 }
 type Visit<'a> = dyn FnMut(&dyn Fn(FieldId) -> Scalar) -> Result<(), EvalError> + 'a;

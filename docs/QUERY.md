@@ -85,10 +85,16 @@ let urgent_open: Vec<&Ticket> = tickets.query(&urgent).query(|t| t.open).all().r
 | Wide entities | Direct proxy fields allow >128-column structs under default recursion limits | Single-pass AST lowering with zero replay budget |
 | Rebinding values | capture a closure with current values | `q!(Ticket => \|t, min: i64\| t.points >= min)` returns a callable filter factory; `filter!(Ticket => \|t\| ..)` returns a `Filter<Ticket>` |
 
+When `linqr-wire` parses a floating-point parameter, an integer must be
+exactly representable at the field's width. For an `f32`, `16777216` is
+accepted and `16777217` is refused, including `16777217.0` and `1.6777217e7`.
+Fractional values such as `0.1` round directly at the target width. Nonzero
+values that underflow to zero are refused.
+
 ## Plans, filters and questions
 
 `Ticket::plan()` creates a source-free `Plan<Ticket>`. A `Filter<T>` (`Plan<T, T, Predicate>`)
-supports `&`, `|`, `!`, `.not()`, `.or_plan(&other)`, and single-row `.matches(&row)`,
+supports `&`, `|`, `!`, `.not()`, `.or_plan(&other)`, `.except(&other)`, and single-row `.matches(&row)`,
 `.classify(before, after)`, and `.transition(before, after)`. Adding order or a window widens it
 to a whole-row plan. Use `source.apply(&plan)` to bind a plan to any source.
 
@@ -107,6 +113,10 @@ tickets
     .run()?;
 assert_eq!(seen.into_inner().unwrap(), [(4, 29)]);
 ```
+
+The lazy handle returned by `exec(&summary)` borrows `summary`. Keep the
+question in scope until the handle runs. For a one-off call, chain the terminal
+directly on the query.
 
 ## Bind and compare filters
 
@@ -129,6 +139,17 @@ assert!(matches!(urgent.is_subset_of(&critical), Proof::Counterexample(_)));
 floats, `Date`, `Timestamp`, `Uuid`, `char`, `String` prefixes/suffixes and ordering, byte strings,
 field-to-field inequality chains, `Witness::materialize::<T>()`, and `policy.audit_rules()`.
 
+To measure a rule change on real data, run `after.except(&before).count()`.
+Reverse the filters to count rows that leave the set. The
+[rule change example](../examples/tickets/examples/rule_change.rs) runs one
+question against Vec, SQLite and a feed.
+
+To find a possible new match independently of the data, use `before.compare(&after).added`. A witness
+materializes into an entity that passes the new filter and fails the old one. Required
+fields of a present nested object receive type-valid defaults when unconstrained.
+Independent optional fields can remain absent. Inspect the verdict before materializing
+if you need to distinguish `Unsatisfiable` from `Unknown`. Both yield `Ok(None)`.
+
 ## Order, windows and keyset pagination
 
 Sorting is stable: the last `order_by` is primary and earlier calls break ties.
@@ -143,6 +164,17 @@ let cheap_then_open = tickets.order_by(|t| t.points).take(2).query(|t| t.open).a
 
 For stateless keyset pagination over a totally ordered query, call `.seek_after(cursor.as_ref(), limit)`
 to obtain a `SeekPage<Out>` with `items` and `next_cursor: Option<Cursor>`.
+On a detached plan this creates a reusable question for one page. LinqR prepares
+the cursor comparison, any implicit tie-breaker and the extra lookahead row once.
+Pass the question to `source.exec(&page)`. Each permitted source checks every key,
+including keys omitted from the output, and applies its own row scope. Build a new
+question for the next cursor. Treat the cursor as opaque in application code.
+It encodes the ordering values, so only share it with callers allowed to read those keys.
+
+A malformed page request fails when run, before any source read. An access
+denial takes precedence over a malformed token or a zero limit. A guarded
+execution reports access failures as `GuardedError::Denied` and page errors as
+`GuardedError::Source(SeekError::…)`.
 
 ## Borrow, copy or move
 
@@ -212,7 +244,7 @@ let from_sqlite: Vec<Ticket> = sqlite.apply(&filtered).all().await?;
 let from_docs: Vec<Ticket> = docs.apply(&filtered).all().await?;
 ```
 
-`.scoped(..)` and `.permit(&permit, &ctx)` seal a mandatory filter ahead of stage 0 across all terminals:
+`.scoped(..)` and `.permit(&permit)` seal a mandatory filter ahead of stage 0 across all terminals:
 
 <!-- example: scope -->
 ```rust

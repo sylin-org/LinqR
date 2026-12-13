@@ -1,4 +1,4 @@
-//! SQLite provider: live sync & async (`DualAdapter`) execution, sealed row scopes & `Permit`s,
+//! SQLite provider: live sync & async (`AsyncAdapter`) execution, sealed row scopes & `Permit`s,
 //! value-free cached artifacts, literal prefix/suffix matching, NUL guards, composite & left joins,
 //! `seek_after`, and full 41-capability certification with table fixture reuse.
 
@@ -10,7 +10,7 @@ use linqr_conformance::*;
 use linqr_sqlite::*;
 use linqr_store::{
     decode_rows, lower_to_physical, PhysicalRequest, PhysicalTemplate, PlanCompiler,
-    ProjectionShape, Scalar, StorageError, SyncDriver, TerminalDemand,
+    Scalar, StorageError, SyncDriver, TerminalDemand,
 };
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -109,7 +109,7 @@ impl GuardContributor<()> for DenyDiscount {
 }
 
 #[tokio::test]
-async fn dual_adapter_scope_permit_seek_and_cache() -> anyhow::Result<()> {
+async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let seed = multi_tenant_seed();
     let db = Sqlite::in_memory()?;
     let products_tbl = db.create_table::<Product>()?;
@@ -371,7 +371,7 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
 
     let plan = Person::plan().query(|p| p.name == "Bo");
     let (tpl, _) =
-        lower_to_physical(None, &plan, TerminalDemand::Rows(ProjectionShape::AllEntityColumns))
+        lower_to_physical(None, &plan, TerminalDemand::ROWS)
             .unwrap();
     let sql = SqliteCompiler::compile(&tpl).expect("supported").sql;
     assert!(

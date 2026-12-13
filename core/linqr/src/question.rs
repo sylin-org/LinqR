@@ -70,14 +70,45 @@ pub struct Exists;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotExists;
 
+// Keep a scalar and the common (count, measure) pair in the question.
+// Larger summaries spill once, in declaration order.
+#[derive(Clone)]
+enum Ops {
+    Inline {
+        values: [AggregateOp; 2],
+        len: usize,
+    },
+    Many(Vec<AggregateOp>),
+}
+
 /// Terminal evaluating one or more whole-query [`AggregateOp`]s.
 pub struct Measures<O> {
-    ops: Vec<AggregateOp>,
+    ops: Ops,
     output: PhantomData<fn() -> O>,
 }
 
 impl<O> Measures<O> {
+    #[cfg(feature = "guard")]
     pub(crate) fn new(ops: Vec<AggregateOp>) -> Self {
+        Self {
+            ops: Ops::Many(ops),
+            output: PhantomData,
+        }
+    }
+
+    pub(crate) fn build(emit: impl FnOnce(&mut dyn FnMut(AggregateOp))) -> Self {
+        let mut ops = Ops::Inline {
+            values: [AggregateOp::Count; 2],
+            len: 0,
+        };
+        emit(&mut |op| match &mut ops {
+            Ops::Inline { values, len } if *len < values.len() => {
+                values[*len] = op;
+                *len += 1;
+            }
+            Ops::Inline { values, .. } => ops = Ops::Many(vec![values[0], values[1], op]),
+            Ops::Many(values) => values.push(op),
+        });
         Self {
             ops,
             output: PhantomData,
@@ -85,17 +116,26 @@ impl<O> Measures<O> {
     }
 
     pub fn ops(&self) -> &[AggregateOp] {
-        &self.ops
+        match &self.ops {
+            Ops::Inline { values, len } => &values[..*len],
+            Ops::Many(values) => values,
+        }
     }
 
     pub fn into_ops(self) -> Vec<AggregateOp> {
-        self.ops
+        match self.ops {
+            Ops::Inline { values, len } => values[..len].to_vec(),
+            Ops::Many(values) => values,
+        }
     }
 }
 
 impl<O> Clone for Measures<O> {
     fn clone(&self) -> Self {
-        Self::new(self.ops.clone())
+        Self {
+            ops: self.ops.clone(),
+            output: PhantomData,
+        }
     }
 }
 
@@ -103,7 +143,7 @@ impl<O> Terminal for Measures<O> {
     fn describe<T: Queryable>(&self, plan: &LogicalPlan<T>) -> String {
         struct Redacted;
         impl ScalarPresenter for Redacted {}
-        self.ops
+        self.ops()
             .iter()
             .map(|op| {
                 let name = match op {

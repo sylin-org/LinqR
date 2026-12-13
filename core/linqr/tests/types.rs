@@ -75,6 +75,19 @@ fn chars_and_bytes_have_equality_and_a_sort_order() {
 }
 
 #[test]
+fn f32_decoding_requires_an_exact_widened_value() {
+    use linqr::{ir::Real, ColumnType};
+
+    for n in [0.0_f32, -0.0, 0.1, f32::from_bits(1), f32::MAX, 16_777_218.0] {
+        let scalar = Scalar::F64(Real(f64::from(n)));
+        assert_eq!(f32::try_from_scalar(scalar).unwrap().to_bits(), n.to_bits());
+    }
+    for n in [0.1_f64, 16_777_217.0, f64::MIN_POSITIVE, f64::MAX, f64::INFINITY, f64::NAN] {
+        assert!(f32::try_from_scalar(Scalar::F64(Real(n))).is_err(), "{n}");
+    }
+}
+
+#[test]
 fn floats_compare_by_value_and_negative_zero_is_zero() {
     let rows = seed();
     let cut = 0.25;

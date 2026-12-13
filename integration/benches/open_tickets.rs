@@ -42,6 +42,7 @@ fn plan_reuse() {
     let mut tickets = tickets(100_000);
     let threshold = black_box(0i64);
     let filter = Ticket::plan().query(|t| t.points < threshold);
+    let search = filter.clone().exists();
     for (name, first_points, expected, reps) in [("first", -1, 1, 100_000), ("miss", 0, 0, 100)] {
         tickets[0].points = first_points;
         println!("Search {name}");
@@ -69,17 +70,22 @@ fn plan_reuse() {
         measure("LinqR saved", reps, expected, || {
             i64::from(black_box(&tickets).apply(&filter).exists().run().unwrap())
         });
+        measure("LinqR saved question", reps, expected, || {
+            i64::from(black_box(&tickets).exec(&search).run().unwrap())
+        });
     }
 
     println!("Sum open");
     let open = Ticket::plan().query(|t| t.open);
     let total = 412_899;
-    measure("Rust checked iterator", 50, total, || {
-        black_box(&tickets)
+    // Match LinqR's final range check even on cancelling intermediate sums.
+    measure("Rust wide iterator", 50, total, || {
+        let sum = black_box(&tickets)
             .iter()
             .filter(|t| t.open)
-            .try_fold(0i64, |n, t| n.checked_add(t.points))
-            .unwrap()
+            .map(|t| i128::from(t.points))
+            .sum::<i128>();
+        i64::try_from(sum).unwrap()
     });
     measure("LinqR plain", 50, total, || {
         black_box(&tickets)
@@ -170,7 +176,38 @@ fn hit_positions() {
     }
 }
 
+fn density() {
+    let mut rows = tickets(100_000);
+    let total = Ticket::plan().query(|t| t.open).sum(|t| t.points);
+    for percent in [0, 1, 10, 25, 50, 90, 100] {
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.open = (i * 7919) % 100 < percent;
+        }
+        let native = || {
+            let sum: i128 = black_box(&rows)
+                .iter()
+                .filter(|r| r.open)
+                .map(|r| i128::from(r.points))
+                .sum();
+            i64::try_from(sum).unwrap()
+        };
+        let expected = native();
+        println!("Open {percent}%");
+        measure("Rust wide iterator", 50, expected, native);
+        measure("LinqR saved question", 50, expected, || {
+            black_box(&rows).exec(&total).run().unwrap()
+        });
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().any(|arg| arg == "--density") {
+        density();
+        return Ok(());
+    }
+    if std::env::args().any(|arg| arg == "--local-pipeline") {
+        return local_pipeline();
+    }
     if std::env::args().any(|arg| arg == "--questions") {
         questions();
         return Ok(());
@@ -428,4 +465,115 @@ fn questions() {
     measure("Saved prefix", 20, expected, || {
         black_box(&data).apply(&text).count().run().unwrap() as i64
     });
+}
+
+// Run by itself so "cold" means the first artifact lookup in this process.
+fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
+    use linqr_sqlite::{sqlite_cache_stats, Sqlite};
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let rows = tickets(100_000);
+    let expected: i64 = rows.iter().filter(|t| t.open).map(|t| t.points).sum();
+    let total = Ticket::plan().query(|t| t.open).sum(|t| t.points);
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table_named::<Ticket>("tickets")?;
+    db.insert_named("tickets", &rows)?;
+    let before = sqlite_cache_stats();
+    let start = Instant::now();
+    let value = (&table).exec(&total).run()?;
+    let elapsed = start.elapsed();
+    assert_eq!(value, expected);
+    let cold = sqlite_cache_stats();
+    assert_eq!(cold.misses - before.misses, 1);
+    println!(
+        "SQLite first artifact + sum: {:.3} us",
+        elapsed.as_secs_f64() * 1e6
+    );
+
+    measure("SQLite saved warm", 10, expected, || {
+        (&table).exec(&total).run().unwrap()
+    });
+    assert!(sqlite_cache_stats().hits > cold.hits);
+    for (label, sql) in [
+        (
+            "SQLite handwritten checked",
+            "SELECT _linqr_sum_i64(points) FROM tickets WHERE open",
+        ),
+        (
+            "SQLite builtin on in-range data",
+            "SELECT SUM(points) FROM tickets WHERE open",
+        ),
+    ] {
+        measure(label, 10, expected, || {
+            db.with_connection(|conn| conn.query_row(sql, [], |row| row.get::<_, i64>(0)))
+                .unwrap()
+                .unwrap()
+        });
+    }
+
+    // A live reader now releases the connection between batches. Hold
+    // exclusive access briefly to put cancellation under real contention.
+    let mut first = Vec::new();
+    let mut cancelled = Vec::new();
+    let mut reused = Vec::new();
+    for trial in 0..105 {
+        let start = Instant::now();
+        let mut owner = (&table).rows().uncounted();
+        let item = owner.pull_sync(1)?.unwrap();
+        let first_elapsed = start.elapsed();
+        assert_eq!(item[0].points, rows[0].points);
+        assert_eq!(item[0].open, rows[0].open);
+        let start = Instant::now();
+        drop(owner);
+        let mut next = (&table).rows().uncounted();
+        assert!(next.pull_sync(1)?.is_some());
+        let reuse_elapsed = start.elapsed();
+        drop(next);
+        let cancel_elapsed = db.with_connection(|_| {
+            let mut waiter = (&table).rows().uncounted();
+            let mut pull = Box::pin(waiter.pull(1));
+            assert!(pull
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            let start = Instant::now();
+            drop(pull);
+            drop(waiter);
+            start.elapsed()
+        })?;
+        if trial >= 5 {
+            first.push(first_elapsed);
+            cancelled.push(cancel_elapsed);
+            reused.push(reuse_elapsed);
+        }
+    }
+    for (label, mut samples) in [
+        ("First row", first),
+        ("Cancel queued cursor", cancelled),
+        ("Drop active through next first row", reused),
+    ] {
+        samples.sort_unstable();
+        println!(
+            "{label}: {:.3} us median, {:.3} us p95",
+            samples[49].as_secs_f64() * 1e6,
+            samples[94].as_secs_f64() * 1e6
+        );
+    }
+
+    let threshold = black_box(8_i64);
+    measure("Capture plain", 10_000, 1, || {
+        black_box(Ticket::plan().query(|t| t.open && t.points >= threshold))
+            .capture_error()
+            .is_none() as i64
+    });
+    measure("Capture q!", 10_000, 1, || {
+        black_box(Ticket::plan().query(q!(|t| t.open && t.points >= threshold)))
+            .capture_error()
+            .is_none() as i64
+    });
+    measure("Saved complete question", 50, expected, || {
+        black_box(&rows).exec(&total).run().unwrap()
+    });
+    Ok(())
 }

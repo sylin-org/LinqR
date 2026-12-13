@@ -295,11 +295,143 @@ fn wire_query_compiles_seek_plan_and_rejects_skip_with_cursor() {
         "take": 2
     }))
     .unwrap();
-    let (cols, projected, cursor, limit) = seek_q
+    let (cols, question) = seek_q
         .compile_seek_plan::<Ticket>(Some(&permit), limits)
         .unwrap();
     assert_eq!(cols.len(), 2);
-    assert!(cursor.is_none());
-    assert_eq!(limit, 2);
-    assert!(projected.prepare_seek(None, limit).is_ok());
+    assert!(matches!(
+        question.plan().stages().last(),
+        Some(linqr::ir::LogicalStage::Take(3))
+    ));
+    assert_eq!(question.plan().projections().len(), cols.len() + 1);
+}
+
+#[derive(Queryable)]
+struct Reading {
+    gain: f32,
+    wide: f64,
+}
+
+#[test]
+fn wire_binds_comparisons_and_membership_in_the_declared_float_domain() {
+    let bind = |field: &str, op: &str, value| {
+        let query = json!({"filter": {"field":field, "op":op, "value":value}});
+        WireQuery::from_json_str(&query.to_string())
+            .unwrap()
+            .compile_filter::<Reading>(None)
+    };
+    for (field, literal) in [
+        ("gain", "16777217"),
+        ("gain", "16777217.0"),
+        ("gain", "167772170e-1"),
+        ("gain", "-1.6777217e7"),
+        ("wide", "9007199254740993"),
+        ("wide", "9.007199254740993e15"),
+        ("wide", "18446744073709551617"),
+        ("gain", "1e-100"),
+    ] {
+        for op in ["eq", "lt", "ge", "in"] {
+            let value = if op == "in" {
+                format!("[0.1,{literal}]")
+            } else {
+                literal.into()
+            };
+            let raw = format!(r#"{{"filter":{{"field":"{field}","op":"{op}","value":{value}}}}}"#);
+            let result = WireQuery::from_json_str(&raw)
+                .unwrap()
+                .compile_filter::<Reading>(None);
+            assert!(
+                matches!(result, Err(WireError::ValueOutOfRange { .. })),
+                "{raw}"
+            );
+        }
+    }
+    bind("gain", "eq", json!(16777218)).unwrap();
+    bind("wide", "eq", json!(9007199254740994_i64)).unwrap();
+    let narrow = bind("gain", "eq", json!(0.1)).unwrap();
+    let typed = Reading::filter(|r| r.gain == 0.1_f32);
+    assert_eq!(narrow.params_unredacted(), typed.params_unredacted());
+    let wide = bind("wide", "eq", json!(0.1)).unwrap();
+    let set = bind("gain", "in", json!([0.1, 16777216])).unwrap();
+    for gain in [0.1_f32, 0.1_f32.next_up(), 16_777_216.0, 16_777_218.0] {
+        let row = Reading { gain, wide: 0.1 };
+        assert_eq!(narrow.matches(&row).unwrap(), gain == 0.1_f32);
+        assert_eq!(
+            set.matches(&row).unwrap(),
+            [0.1_f32, 16_777_216.0].contains(&gain)
+        );
+        assert!(wide.matches(&row).unwrap());
+    }
+    assert!(matches!(
+        bind("gain", "eq", json!(1e100)),
+        Err(WireError::ValueOutOfRange { .. })
+    ));
+}
+
+#[test]
+fn authorized_wire_seek_reuses_the_window_and_omits_keys_from_items() {
+    #[derive(Queryable)]
+    struct Item {
+        #[linqr(key)]
+        id: i64,
+        weight: i64,
+        label: String,
+    }
+    let items: Vec<_> = (1..=4)
+        .rev()
+        .map(|id| Item {
+            id,
+            weight: 5,
+            label: format!("r{id}"),
+        })
+        .collect();
+    let permit = Permit::new(Item::filter(|i| i.id > 1), Guard::for_entity::<Item>(), ());
+    let limits = WireLimits::default();
+    let mut wire = WireQuery::from_json_value(json!({
+        "order_by": [{"field": "weight", "dir": "asc"}], "take": 2, "select": ["label"]
+    }))
+    .unwrap();
+    struct DenyId;
+    impl GuardContributor<()> for DenyId {
+        fn check_column(&self, col: &ColumnDef, usage: ColumnUsage, _: &()) -> AccessDecision {
+            if col.path == ["id"] && usage == ColumnUsage::Project {
+                AccessDecision::Deny("private key".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+    let denied = Permit::new(Item::filter(|_| true), Guard::new().with(DenyId), ());
+    assert!(matches!(
+        wire.compile_seek_plan(Some(&denied), limits),
+        Err(WireError::AccessDenied(d)) if d.field == "id"
+    ));
+    let first = wire
+        .execute_seek_sync(&items, Some(&permit), limits)
+        .unwrap();
+    assert_eq!(first.items, [json!({"label":"r2"}), json!({"label":"r3"})]);
+    assert!(first.has_more);
+    wire.cursor = Some(first.next_cursor.unwrap());
+    let (columns, next) = wire.compile_seek_plan(Some(&permit), limits).unwrap();
+    let rows = items.exec(&next).run().unwrap();
+    assert_eq!(
+        rows_to_json(&columns, &rows.items, Some(&permit)),
+        [json!({"label":"r4"})]
+    );
+    let mut fut = Box::pin(wire.execute_seek_async(&items, Some(&permit), limits));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let std::task::Poll::Ready(Ok(last)) = fut.as_mut().poll(&mut cx) else {
+        panic!("in-memory seek must complete on first poll")
+    };
+    assert_eq!(last.items, [json!({"label":"r4"})]);
+    assert_eq!(
+        wire.execute_sync(&items, Some(&permit), limits).unwrap(),
+        last.items
+    );
+    assert!(matches!(
+        wire.compile_scalar_plan(Some(&denied), limits),
+        Err(WireError::AccessDenied(d)) if d.field == "id"
+    ));
+    assert!(!last.has_more);
+    assert!(last.next_cursor.is_none());
 }

@@ -3,7 +3,7 @@ use crate::{
     column_name, compile_cached_counted_sqlite, compile_cached_sqlite, quote_ident, table_name,
     validate_and_bind_params, PlaceholderStyle, SqliteArtifact, SqliteRefusal,
 };
-use linqr::{AsyncCursor, BoxFuture, DualAdapter, Queryable, RunFacts, SyncCursor};
+use linqr::{AsyncAdapter, AsyncCursor, BoxFuture, Queryable, RunFacts, SyncCursor};
 use linqr_store::sql::{check_relational_scalar, RelationalValueIssue};
 use linqr_store::{
     enum_value, AsyncDriver, ColType, DriverBase, ExecutionPlan, FieldId, PhysicalRequest,
@@ -11,10 +11,12 @@ use linqr_store::{
     ValueKind, ValueType,
 };
 use rusqlite::{types::Value as SqlValue, Connection};
-use std::collections::VecDeque;
+
+mod session;
+use session::{Batch, Session};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 
@@ -22,7 +24,7 @@ use std::thread::{self, JoinHandle};
 // Worker thread & zero-dependency Future for AsyncDriver<'static>
 // ============================================================================
 
-type WorkerJob = Box<dyn FnOnce(&Connection) + Send + 'static>;
+type WorkerJob = Box<dyn FnOnce(&mut Session) + Send + 'static>;
 
 struct WorkerHandle {
     tx: Option<mpsc::Sender<WorkerJob>>,
@@ -30,17 +32,18 @@ struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    fn spawn(conn: Arc<Mutex<Connection>>) -> Result<Self, StorageError> {
+    fn spawn(conn: Arc<Mutex<Session>>) -> Result<Self, StorageError> {
         let (tx, rx) = mpsc::channel::<WorkerJob>();
         let thread = thread::Builder::new()
             .name("linqr-sqlite-worker".to_owned())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let guard = match conn.lock() {
+                    let mut guard = match conn.lock() {
                         Ok(g) => g,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    job(&guard);
+                    job(&mut guard);
+                    guard.reap();
                 }
             })
             .map_err(StorageError::engine)?;
@@ -59,76 +62,96 @@ impl WorkerHandle {
     }
 }
 
+// The caller owns the queued payload. The worker holds only a weak ticket
+// until it has the connection, so cancelling also discards parameters and wakers.
+type Pending<R> = Box<dyn FnOnce(&mut Session, CompletionSlot<R>) + Send>;
+
 struct SharedState<R> {
-    result: Option<R>,
+    pending: Option<Pending<R>>,
+    result: Option<Result<R, StorageError>>,
     waker: Option<Waker>,
-    completed: bool,
 }
 
-/// Zero-dependency oneshot future completed by [`SqliteDriver`]'s background worker thread.
-struct WorkerFuture<R> {
-    state: Arc<Mutex<SharedState<R>>>,
+struct Reply<R> {
+    state: Mutex<SharedState<R>>,
+    cv: Condvar,
+}
+
+struct WorkerFuture<R>(Arc<Reply<R>>);
+
+impl<R> WorkerFuture<R> {
+    fn wait(self) -> Result<R, StorageError> {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(result) = state.result.take() {
+                return result;
+            }
+            state = self.0.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 impl<R> Future for WorkerFuture<R> {
-    type Output = R;
+    type Output = Result<R, StorageError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(res) = guard.result.take() {
-            return Poll::Ready(res);
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(result) = state.result.take() {
+            return Poll::Ready(result);
         }
-        assert!(
-            !guard.completed,
-            "SQLite WorkerFuture polled after completion"
-        );
-        match &mut guard.waker {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            slot => *slot = Some(cx.waker().clone()),
+        if let Some(waker) = &mut state.waker {
+            waker.clone_from(cx.waker());
+        } else {
+            state.waker = Some(cx.waker().clone());
         }
         Poll::Pending
     }
 }
 
-struct CompletionSlot<R>(Option<Arc<Mutex<SharedState<Result<R, StorageError>>>>>);
+struct CompletionSlot<R>(Weak<Reply<R>>);
 
 impl<R> CompletionSlot<R> {
+    fn run(self, conn: &mut Session) {
+        let Some(reply) = self.0.upgrade() else {
+            return;
+        };
+        let job = reply
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .take()
+            .expect("worker job admitted once");
+        drop(reply);
+        job(conn, self);
+    }
+
     fn complete(mut self, value: Result<R, StorageError>) {
-        if let Some(state) = self.0.take() {
-            let waker = {
-                let mut guard = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.result = Some(value);
-                guard.completed = true;
-                guard.waker.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
+        self.send(value);
+    }
+
+    fn send(&mut self, value: Result<R, StorageError>) {
+        let Some(reply) = std::mem::take(&mut self.0).upgrade() else {
+            return;
+        };
+        let waker = {
+            let mut state = reply.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.result = Some(value);
+            state.waker.take()
+        };
+        reply.cv.notify_one();
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 }
 
 impl<R> Drop for CompletionSlot<R> {
     fn drop(&mut self) {
-        if let Some(state) = self.0.take() {
-            let waker = {
-                let mut guard = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !guard.completed {
-                    guard.result = Some(Err(StorageError::engine(
-                        "SQLite worker job aborted before completion",
-                    )));
-                    guard.completed = true;
-                    guard.waker.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
+        if self.0.strong_count() != 0 {
+            self.send(Err(StorageError::engine(
+                "SQLite worker job aborted before completion",
+            )));
         }
     }
 }
@@ -138,7 +161,7 @@ impl<R> Drop for CompletionSlot<R> {
 // ============================================================================
 
 struct SqliteInner {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<Session>>,
     worker: Mutex<Option<WorkerHandle>>,
 }
 
@@ -158,7 +181,7 @@ impl Drop for SqliteInner {
 }
 
 /// Managed SQLite driver implementing [`DriverBase`], [`SyncDriver`], and
-/// [`AsyncDriver<'static>`] (`DualAdapter`).
+/// [`AsyncDriver<'static>`] (`AsyncAdapter`).
 ///
 /// Synchronous `.run()` executions run directly on the guarded connection without a thread hop,
 /// while `.await` executions dispatch work onto a dedicated background `std::thread` owned by
@@ -180,53 +203,59 @@ impl SqliteDriver {
         register_checked_functions(&conn)?;
         Ok(Self {
             inner: Arc::new(SqliteInner {
-                conn: Arc::new(Mutex::new(conn)),
+                conn: Arc::new(Mutex::new(Session::new(conn))),
                 worker: Mutex::new(None),
             }),
         })
     }
 
-    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Session>, StorageError> {
         self.inner
             .conn
             .lock()
+            .map(|mut session| {
+                session.reap();
+                session
+            })
             .map_err(|_| StorageError::engine("SQLite connection lock poisoned"))
+    }
+
+    fn submit<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Session, CompletionSlot<R>) + Send + 'static,
+    ) -> Result<WorkerFuture<R>, StorageError> {
+        let reply = Arc::new(Reply {
+            state: Mutex::new(SharedState {
+                pending: Some(Box::new(job)),
+                result: None,
+                waker: None,
+            }),
+            cv: Condvar::new(),
+        });
+        let slot = CompletionSlot(Arc::downgrade(&reply));
+        let mut worker = self
+            .inner
+            .worker
+            .lock()
+            .map_err(|_| StorageError::engine("SQLite worker lock poisoned"))?;
+        if worker.is_none() {
+            *worker = Some(WorkerHandle::spawn(Arc::clone(&self.inner.conn))?);
+        }
+        worker
+            .as_ref()
+            .expect("initialized worker")
+            .send(Box::new(move |conn| slot.run(conn)))?;
+        Ok(WorkerFuture(reply))
     }
 
     fn dispatch_async<R: Send + 'static>(
         &self,
         job: impl FnOnce(&Connection) -> Result<R, StorageError> + Send + 'static,
     ) -> BoxFuture<'static, Result<R, StorageError>> {
-        let state = Arc::new(Mutex::new(SharedState {
-            result: None,
-            waker: None,
-            completed: false,
-        }));
-        let slot = CompletionSlot(Some(Arc::clone(&state)));
-
-        let send_res = (|| -> Result<(), StorageError> {
-            let mut worker_guard = self
-                .inner
-                .worker
-                .lock()
-                .map_err(|_| StorageError::engine("SQLite worker lock poisoned"))?;
-            if worker_guard.is_none() {
-                *worker_guard = Some(WorkerHandle::spawn(Arc::clone(&self.inner.conn))?);
-            }
-            worker_guard
-                .as_ref()
-                .expect("initialized worker")
-                .send(Box::new(move |conn| {
-                    let res = job(conn);
-                    slot.complete(res);
-                }))
-        })();
-
-        if let Err(err) = send_res {
-            return Box::pin(std::future::ready(Err(err)));
+        match self.submit(move |conn, slot| slot.complete(job(conn))) {
+            Ok(reply) => Box::pin(reply),
+            Err(err) => Box::pin(std::future::ready(Err(err))),
         }
-
-        Box::pin(WorkerFuture { state })
     }
 
     // ------------------------------------------------------------------------
@@ -317,12 +346,13 @@ impl SqliteDriver {
     }
 
     /// Runs `f` with exclusive mutable access to the underlying `rusqlite::Connection`.
+    /// Returns an error while a suspended reader owns a statement on this connection.
     pub fn with_connection<R>(
         &self,
         f: impl FnOnce(&mut Connection) -> R,
     ) -> Result<R, StorageError> {
         let mut conn = self.lock_conn()?;
-        Ok(f(&mut conn))
+        Ok(f(conn.exclusive()?))
     }
 }
 
@@ -332,94 +362,71 @@ impl SqliteDriver {
 
 const CURSOR_BUFFER_CAP: usize = 32;
 
-struct CursorStreamState {
-    queue: VecDeque<Result<Vec<Scalar>, StorageError>>,
-    closed: bool,
-    aborted: bool,
-    consumer_waker: Option<Waker>,
+/// An open statement yields at each batch boundary. Only an actual async
+/// read uses the worker. A pending refill belongs to the reader, so cancelling
+/// just a single pull cannot lose the rows produced by that refill.
+pub struct SqliteCursor {
+    driver: SqliteDriver,
+    token: Option<Arc<()>>,
+    batch: Batch,
+    refill: Option<WorkerFuture<Batch>>,
+    total: Option<u64>,
 }
 
-struct CursorStream {
-    state: Mutex<CursorStreamState>,
-    cv: Condvar,
-}
-
-struct CursorStartup {
-    state: Mutex<SharedState<Result<Option<u64>, StorageError>>>,
-    cv: Condvar,
-}
-
-impl CursorStartup {
-    fn complete(&self, res: Result<Option<u64>, StorageError>) {
-        let waker = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.result = Some(res);
-            guard.completed = true;
-            guard.waker.take()
-        };
-        self.cv.notify_all();
-        if let Some(w) = waker {
-            w.wake();
+impl SqliteCursor {
+    fn new(driver: SqliteDriver) -> Self {
+        Self {
+            driver,
+            token: Some(Arc::new(())),
+            batch: Batch::default(),
+            refill: None,
+            total: None,
         }
     }
-}
 
-/// Demand-driven, bounded-memory pull cursor streaming rows from a SQLite statement.
-///
-/// Buffers at most 32 decoded rows in memory (`Condvar`-backpressured) and immediately aborts
-/// the underlying SQLite statement and releases the connection mutex when dropped early.
-pub struct SqliteCursor {
-    stream: Arc<CursorStream>,
-    producer: Option<JoinHandle<()>>,
-    total: Option<u64>,
+    fn key(&self) -> Weak<()> {
+        Arc::downgrade(self.token.as_ref().unwrap())
+    }
+
+    fn started(mut self, (total, batch): (Option<u64>, Batch)) -> (RunFacts, Self) {
+        self.total = total;
+        self.batch = batch;
+        (total.map_or_else(RunFacts::unknown, RunFacts::output), self)
+    }
 }
 
 impl Drop for SqliteCursor {
     fn drop(&mut self) {
-        {
-            let mut st = self
-                .stream
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            st.aborted = true;
-        }
-        self.stream.cv.notify_all();
-        if let Some(handle) = self.producer.take() {
-            let _ = handle.join();
+        self.token.take();
+        if !self.batch.done {
+            // Do not wait for an unrelated query. An occupied session also
+            // reaps cancelled statements at the next handoff.
+            if let Ok(mut session) = self.driver.inner.conn.try_lock() {
+                session.reap();
+            }
         }
     }
 }
 
-pub struct SqliteNextFuture<'c> {
-    stream: &'c CursorStream,
-}
+pub struct SqliteNextFuture<'c>(&'c mut SqliteCursor);
 
 impl Future for SqliteNextFuture<'_> {
     type Output = Result<Option<Vec<Scalar>>, StorageError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut st = self
-            .stream
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(item) = st.queue.pop_front() {
-            drop(st);
-            self.stream.cv.notify_one();
-            return Poll::Ready(item.map(Some));
+        let cursor = &mut *self.get_mut().0;
+        if cursor.batch.needs_refill() {
+            if cursor.refill.is_none() {
+                let key = cursor.key();
+                cursor.refill = Some(cursor.driver.submit(move |session, reply| {
+                    reply.complete(session.step(&key));
+                })?);
+            }
+            let batch = std::task::ready!(Pin::new(cursor.refill.as_mut().unwrap()).poll(cx));
+            cursor.refill = None;
+            cursor.batch = batch?;
         }
-        if st.closed {
-            return Poll::Ready(Ok(None));
-        }
-        match &mut st.consumer_waker {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            slot => *slot = Some(cx.waker().clone()),
-        }
-        Poll::Pending
+        Poll::Ready(cursor.batch.next())
     }
 }
 
@@ -432,26 +439,13 @@ impl SyncCursor for SqliteCursor {
     }
 
     fn next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
-        let mut st = self
-            .stream
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            if let Some(item) = st.queue.pop_front() {
-                drop(st);
-                self.stream.cv.notify_one();
-                return item.map(Some);
-            }
-            if st.closed {
-                return Ok(None);
-            }
-            st = self
-                .stream
-                .cv
-                .wait(st)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.batch.needs_refill() {
+            self.batch = match self.refill.take() {
+                Some(pending) => pending.wait()?,
+                None => self.driver.lock_conn()?.step(&self.key())?,
+            };
         }
+        self.batch.next()
     }
 }
 
@@ -466,95 +460,18 @@ impl AsyncCursor for SqliteCursor {
     fn output_total(&self) -> Option<u64> {
         self.total
     }
-
     fn next_item(&mut self) -> Self::NextFuture<'_> {
-        SqliteNextFuture {
-            stream: &self.stream,
-        }
+        SqliteNextFuture(self)
     }
 }
 
-struct OpenSqliteCursorFuture {
-    startup: Arc<CursorStartup>,
-    stream: Arc<CursorStream>,
-    producer: Option<JoinHandle<()>>,
-    completed: bool,
-}
-
-impl Future for OpenSqliteCursorFuture {
-    type Output = Result<(RunFacts, SqliteCursor), StorageError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let res_opt = {
-            let mut guard = self
-                .startup
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(res) = guard.result.take() {
-                Some(res)
-            } else {
-                match &mut guard.waker {
-                    Some(w) if w.will_wake(cx.waker()) => {}
-                    slot => *slot = Some(cx.waker().clone()),
-                }
-                None
-            }
-        };
-        let Some(res) = res_opt else {
-            return Poll::Pending;
-        };
-        self.completed = true;
-        match res {
-            Ok(total) => {
-                let facts = match total {
-                    Some(n) => RunFacts::output(n),
-                    None => RunFacts::unknown(),
-                };
-                let cursor = SqliteCursor {
-                    stream: Arc::clone(&self.stream),
-                    producer: self.producer.take(),
-                    total,
-                };
-                Poll::Ready(Ok((facts, cursor)))
-            }
-            Err(err) => {
-                if let Some(handle) = self.producer.take() {
-                    let _ = handle.join();
-                }
-                Poll::Ready(Err(err))
-            }
-        }
-    }
-}
-
-impl Drop for OpenSqliteCursorFuture {
-    fn drop(&mut self) {
-        if !self.completed {
-            {
-                let mut st = self
-                    .stream
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                st.aborted = true;
-            }
-            self.stream.cv.notify_all();
-            if let Some(handle) = self.producer.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-}
-
-fn spawn_streaming_cursor(
-    conn_mutex: Arc<Mutex<Connection>>,
+fn prepare_reader(
     template: &PhysicalTemplate,
     params: &[Scalar],
     relations: &[String],
-    exact_output_total: bool,
-) -> Result<(Arc<CursorStartup>, Arc<CursorStream>, JoinHandle<()>), StorageError> {
-    let (artifact, _) = if exact_output_total {
+    counted: bool,
+) -> Result<session::Reader, StorageError> {
+    let (artifact, _) = if counted {
         compile_cached_counted_sqlite(template)
     } else {
         compile_cached_sqlite(template)
@@ -563,175 +480,17 @@ fn spawn_streaming_cursor(
     let sql = artifact
         .chunks
         .render_with_tables(PlaceholderStyle::QuestionNumbered, relations);
-    let sql_params = validate_and_bind_params(&artifact.binds, params)?;
-
-    let startup = Arc::new(CursorStartup {
-        state: Mutex::new(SharedState {
-            result: None,
-            waker: None,
-            completed: false,
-        }),
-        cv: Condvar::new(),
-    });
-    let stream = Arc::new(CursorStream {
-        state: Mutex::new(CursorStreamState {
-            queue: VecDeque::with_capacity(CURSOR_BUFFER_CAP),
-            closed: false,
-            aborted: false,
-            consumer_waker: None,
-        }),
-        cv: Condvar::new(),
-    });
-
-    let startup_worker = Arc::clone(&startup);
-    let stream_worker = Arc::clone(&stream);
-    let handle = thread::Builder::new()
-        .name("linqr-sqlite-cursor".to_owned())
-        .spawn(move || {
-            let conn = match conn_mutex.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let mut stmt = match conn.prepare(&sql) {
-                Ok(s) => s,
-                Err(e) => {
-                    startup_worker.complete(Err(engine(e)));
-                    return;
-                }
-            };
-            let mut rows = match stmt.query(rusqlite::params_from_iter(sql_params)) {
-                Ok(r) => r,
-                Err(e) => {
-                    startup_worker.complete(Err(engine(e)));
-                    return;
-                }
-            };
-            let width = artifact.outputs.len();
-
-            if exact_output_total {
-                match rows.next() {
-                    Ok(None) => {
-                        {
-                            let mut st = stream_worker
-                                .state
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            st.closed = true;
-                        }
-                        startup_worker.complete(Ok(Some(0)));
-                        return;
-                    }
-                    Err(e) => {
-                        startup_worker.complete(Err(engine(e)));
-                        return;
-                    }
-                    Ok(Some(first)) => {
-                        let total_i64: i64 = match first.get(width) {
-                            Ok(n) => n,
-                            Err(e) => {
-                                startup_worker.complete(Err(engine(e)));
-                                return;
-                            }
-                        };
-                        let total_u64 = match u64::try_from(total_i64) {
-                            Ok(n) => n,
-                            Err(_) => {
-                                startup_worker.complete(Err(StorageError::engine(
-                                    "negative SQLite cursor count",
-                                )));
-                                return;
-                            }
-                        };
-                        let first_decoded = read_scalars(first, width)
-                            .map_err(engine)
-                            .and_then(|raw| decode_row(raw, &artifact.outputs));
-                        match first_decoded {
-                            Ok(decoded) => {
-                                let mut st = stream_worker
-                                    .state
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                st.queue.push_back(Ok(decoded));
-                                drop(st);
-                                startup_worker.complete(Ok(Some(total_u64)));
-                            }
-                            Err(err) => {
-                                startup_worker.complete(Err(err));
-                                return;
-                            }
-                        }
-                    }
-                }
-            } else {
-                startup_worker.complete(Ok(None));
-            }
-
-            loop {
-                {
-                    let mut st = stream_worker
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    while st.queue.len() >= CURSOR_BUFFER_CAP && !st.aborted {
-                        st = stream_worker
-                            .cv
-                            .wait(st)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    }
-                    if st.aborted {
-                        break;
-                    }
-                }
-                let next_res = match rows.next() {
-                    Ok(None) => None,
-                    Ok(Some(row)) => Some(
-                        read_scalars(row, width)
-                            .map_err(engine)
-                            .and_then(|raw| decode_row(raw, &artifact.outputs)),
-                    ),
-                    Err(e) => Some(Err(engine(e))),
-                };
-                let mut st = stream_worker
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match next_res {
-                    None => {
-                        st.closed = true;
-                        let waker = st.consumer_waker.take();
-                        drop(st);
-                        stream_worker.cv.notify_all();
-                        if let Some(w) = waker {
-                            w.wake();
-                        }
-                        break;
-                    }
-                    Some(item) => {
-                        let is_err = item.is_err();
-                        st.queue.push_back(item);
-                        if is_err {
-                            st.closed = true;
-                        }
-                        let waker = st.consumer_waker.take();
-                        drop(st);
-                        stream_worker.cv.notify_all();
-                        if let Some(w) = waker {
-                            w.wake();
-                        }
-                        if is_err {
-                            break;
-                        }
-                    }
-                }
-            }
-        })
-        .map_err(StorageError::engine)?;
-
-    Ok((startup, stream, handle))
+    let values = validate_and_bind_params(&artifact.binds, params)?;
+    Ok(session::Reader {
+        artifact,
+        sql,
+        values,
+        counted,
+    })
 }
 
 impl DriverBase for SqliteDriver {
-    type Family = DualAdapter;
+    type Family = AsyncAdapter;
     type Explanation = Result<ExecutionPlan, StorageError>;
 
     fn default_relation_name(&self, schema: &'static Schema) -> String {
@@ -841,46 +600,15 @@ impl SyncDriver for SqliteDriver {
     where
         Self: 'a,
     {
-        let (startup, stream, handle) = spawn_streaming_cursor(
-            Arc::clone(&self.inner.conn),
+        let reader = prepare_reader(
             &req.template,
             &req.params,
             req.relations,
             req.exact_output_total,
         )?;
-        let res = {
-            let mut guard = startup
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while !guard.completed {
-                guard = startup
-                    .cv
-                    .wait(guard)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-            guard.result.take().expect("completed startup result")
-        };
-        match res {
-            Ok(total) => {
-                let facts = match total {
-                    Some(n) => RunFacts::output(n),
-                    None => RunFacts::unknown(),
-                };
-                Ok((
-                    facts,
-                    SqliteCursor {
-                        stream,
-                        producer: Some(handle),
-                        total,
-                    },
-                ))
-            }
-            Err(err) => {
-                let _ = handle.join();
-                Err(err)
-            }
-        }
+        let cursor = SqliteCursor::new(self);
+        let first = cursor.driver.lock_conn()?.open(cursor.key(), reader)?;
+        Ok(cursor.started(first))
     }
 }
 
@@ -940,21 +668,18 @@ impl AsyncDriver<'static> for SqliteDriver {
     where
         Self: 'c,
     {
-        match spawn_streaming_cursor(
-            Arc::clone(&self.inner.conn),
-            &template,
-            &params,
-            &relations,
-            exact_output_total,
-        ) {
-            Ok((startup, stream, handle)) => Box::pin(OpenSqliteCursorFuture {
-                startup,
-                stream,
-                producer: Some(handle),
-                completed: false,
-            }),
-            Err(err) => Box::pin(std::future::ready(Err(err))),
-        }
+        Box::pin(async move {
+            let reader = prepare_reader(&template, &params, &relations, exact_output_total)?;
+            let cursor = SqliteCursor::new(self);
+            let key = cursor.key();
+            let first = cursor
+                .driver
+                .submit(move |session, reply| {
+                    reply.complete(session.open(key, reader));
+                })?
+                .await?;
+            Ok(cursor.started(first))
+        })
     }
 }
 
@@ -1251,5 +976,106 @@ fn with_savepoint<R>(
             ));
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(linqr::Queryable)]
+    struct Sample {
+        id: i64,
+    }
+
+    #[test]
+    fn an_idle_reader_bounds_decoded_rows_and_keeps_one_worker() {
+        use linqr_store::{lower_to_physical, TerminalDemand};
+        let driver = SqliteDriver::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        driver.create_table_named::<Sample>("samples").unwrap();
+        let (template, params) = lower_to_physical(
+            None,
+            &linqr::Plan::<Sample>::new(),
+            TerminalDemand::ROWS,
+        )
+        .unwrap();
+        let worker_id = || {
+            driver
+                .submit(|_, reply| reply.complete(Ok(thread::current().id())))
+                .unwrap()
+                .wait()
+                .unwrap()
+        };
+        for n in [128, 100_000] {
+            driver
+                .execute_batch(&format!(
+                    "DELETE FROM samples;
+                 INSERT INTO samples WITH RECURSIVE series(n) AS
+                 (VALUES (1) UNION ALL SELECT n + 1 FROM series WHERE n < {n})
+                 SELECT n FROM series"
+                ))
+                .unwrap();
+            let reader = prepare_reader(&template, &params, &["samples".into()], false).unwrap();
+            let cursor = SqliteCursor::new(driver.clone());
+            let first = driver
+                .lock_conn()
+                .unwrap()
+                .open(cursor.key(), reader)
+                .unwrap();
+            let (_, mut cursor) = cursor.started(first);
+            assert_eq!(cursor.batch.rows.len(), 1);
+            assert_eq!(
+                SyncCursor::next_item(&mut cursor).unwrap(),
+                Some(vec![Scalar::I64(1)])
+            );
+            assert_eq!(
+                SyncCursor::next_item(&mut cursor).unwrap(),
+                Some(vec![Scalar::I64(2)])
+            );
+            assert_eq!(cursor.batch.rows.len(), CURSOR_BUFFER_CAP - 1);
+            assert!(!cursor.batch.done);
+            if n == 128 {
+                assert!(driver.inner.worker.lock().unwrap().is_none());
+            }
+            let worker = worker_id();
+            for _ in 1..CURSOR_BUFFER_CAP {
+                SyncCursor::next_item(&mut cursor).unwrap().unwrap();
+            }
+            // Cancel a pending async pull, then resume synchronously without losing a batch.
+            {
+                let _busy = driver.lock_conn().unwrap();
+                let mut pending = std::pin::pin!(AsyncCursor::next_item(&mut cursor));
+                assert!(pending
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending());
+            }
+            assert_eq!(
+                SyncCursor::next_item(&mut cursor).unwrap(),
+                Some(vec![Scalar::I64(34)])
+            );
+            drop(cursor);
+            assert_eq!(worker_id(), worker);
+            driver.with_connection(|_| ()).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelled_job_releases_its_payload_before_admission_and_never_runs() {
+        let driver = SqliteDriver::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let payload = Arc::new(());
+        let weak = Arc::downgrade(&payload);
+        let conn = driver.lock_conn().unwrap();
+        let cancelled = driver
+            .submit(move |_, _: CompletionSlot<()>| {
+                drop(payload);
+                panic!("a cancelled job reached SQLite");
+            })
+            .unwrap();
+        drop(cancelled);
+        assert!(weak.upgrade().is_none());
+        drop(conn);
+        let barrier = driver.submit(|_, reply| reply.complete(Ok(()))).unwrap();
+        barrier.wait().unwrap();
     }
 }
