@@ -17,14 +17,17 @@
 //! - [`scalar_row_to_json`] and [`rows_to_json`] encode projected [`ScalarRow`]s
 //!   back into JSON objects, applying any [`Permit`] veil or redaction.
 
-use linqr::entity::{ColType, ColumnDef, Queryable, Schema, SymVal};
+use linqr::entity::{ColType, ColumnDef, Queryable, ScalarDomain, Schema, SymVal};
+use linqr::exec::{AllOp, ExecAsync, ExecSync, SeekOp};
 use linqr::explicit::{with_arena, Ex, Q};
 use linqr::guard::{ColumnUsage, Denied, GuardDemand, Permit};
 use linqr::ir::{
-    CmpOp, ExprId, ExprNode, FieldId, Filter, LogicalStage, Plan, PlanArena, Projected, Real,
-    Scalar, ScalarRow, SortDir,
+    CmpOp, ExprId, ExprNode, FieldId, Filter, Plan, PlanArena, Projected, Real, Scalar, ScalarRow,
+    SortDir,
 };
-use linqr::seek::{Cursor, SeekError};
+use linqr::query::LinqSource;
+use linqr::question::Question;
+use linqr::seek::{Cursor, SeekError, SeekPage};
 use linqr::value::{Date, Decimal, Timestamp, Uuid};
 use linqr::PlanAlgebraError;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -106,6 +109,49 @@ impl From<serde_json::Error> for WireError {
     fn from(err: serde_json::Error) -> Self {
         Self::Json(err.to_string())
     }
+}
+
+/// Combined compilation or source-execution error returned by [`WireQuery::execute_sync`]
+/// and [`WireQuery::execute_async`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireExecError<E> {
+    /// Parsing, validation, [`WireLimits`], or [`Permit`] column authorization failed before execution.
+    Wire(WireError),
+    /// The underlying [`LinqSource`] failed during query execution.
+    Source(E),
+}
+
+impl<E: fmt::Display> fmt::Display for WireExecError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wire(err) => err.fmt(f),
+            Self::Source(err) => err.fmt(f),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for WireExecError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Wire(err) => Some(err),
+            Self::Source(err) => Some(err),
+        }
+    }
+}
+
+impl<E> From<WireError> for WireExecError<E> {
+    fn from(err: WireError) -> Self {
+        Self::Wire(err)
+    }
+}
+
+/// JSON-serialized stateless keyset page returned by [`WireQuery::execute_seek_sync`]
+/// and [`WireQuery::execute_seek_async`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireSeekPage {
+    pub items: Vec<Value>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
 }
 
 /// Server-enforced row limit policy applied when compiling a [`WireQuery`].
@@ -274,50 +320,44 @@ fn permitted_usages<T: Queryable>(col: &ColumnDef, permit: Option<&Permit<T>>) -
     usages
 }
 
-fn narrow_int_bounds(col: &ColumnDef) -> Option<(i128, i128)> {
-    match col.note("wire", "int")? {
-        "i8" => Some((i128::from(i8::MIN), i128::from(i8::MAX))),
-        "i16" => Some((i128::from(i16::MIN), i128::from(i16::MAX))),
-        "i32" => Some((i128::from(i32::MIN), i128::from(i32::MAX))),
-        "i64" => Some((i128::from(i64::MIN), i128::from(i64::MAX))),
-        "u8" => Some((0, i128::from(u8::MAX))),
-        "u16" => Some((0, i128::from(u16::MAX))),
-        "u32" => Some((0, i128::from(u32::MAX))),
-        "u64" => Some((0, i128::from(u64::MAX))),
-        _ => None,
-    }
-}
-
 fn column_type_schema(col: &ColumnDef, include_nullable: bool) -> Value {
     let mut map = Map::new();
     let base_type = match col.ty {
         ColType::I64 => {
             map.insert("format".into(), Value::String("int64".into()));
-            if let Some((min, max)) = narrow_int_bounds(col) {
-                if let (Ok(min_i), Ok(max_i)) = (i64::try_from(min), i64::try_from(max)) {
-                    map.insert("minimum".into(), json!(min_i));
-                    map.insert("maximum".into(), json!(max_i));
+            if let ScalarDomain::Signed { min, max } = col.domain {
+                if min > i64::MIN || max < i64::MAX {
+                    map.insert("minimum".into(), json!(min));
+                    map.insert("maximum".into(), json!(max));
                 }
             }
             "integer"
         }
         ColType::U64 => {
             map.insert("format".into(), Value::String("uint64".into()));
-            if let Some((min, max)) = narrow_int_bounds(col) {
-                if let (Ok(min_u), Ok(max_u)) = (u64::try_from(min), u64::try_from(max)) {
-                    map.insert("minimum".into(), json!(min_u));
-                    map.insert("maximum".into(), json!(max_u));
-                } else {
-                    map.insert("minimum".into(), json!(0));
+            map.insert("minimum".into(), json!(0));
+            if let ScalarDomain::Unsigned { min, max } = col.domain {
+                map.insert("minimum".into(), json!(min));
+                if max < u64::MAX {
+                    map.insert("maximum".into(), json!(max));
                 }
-            } else {
-                map.insert("minimum".into(), json!(0));
             }
             "integer"
         }
-        ColType::F64 => "number",
+        ColType::F64 => {
+            if matches!(col.domain, ScalarDomain::F32) {
+                map.insert("format".into(), Value::String("float".into()));
+            }
+            "number"
+        }
         ColType::Bool => "boolean",
-        ColType::Text => "string",
+        ColType::Text => {
+            if matches!(col.domain, ScalarDomain::Char) {
+                map.insert("minLength".into(), json!(1));
+                map.insert("maxLength".into(), json!(1));
+            }
+            "string"
+        }
         ColType::Bytes => {
             map.insert("format".into(), Value::String("hex".into()));
             map.insert("contentEncoding".into(), Value::String("hex".into()));
@@ -399,6 +439,7 @@ pub fn entity_json_schema<T: Queryable>(permit: Option<&Permit<T>>) -> Value {
 
 fn allowed_ops_for_column(col: &ColumnDef) -> Vec<&'static str> {
     let mut ops = match col.ty {
+        ColType::Text if matches!(col.domain, ScalarDomain::Char) => vec!["eq", "ne", "in"],
         ColType::Text => vec![
             "eq",
             "ne",
@@ -652,9 +693,8 @@ fn parse_signed_int(field: &str, col: &ColumnDef, value: &Value) -> Result<Scala
         });
     };
 
-    if let Some((min, max)) = narrow_int_bounds(col) {
-        let wide = i128::from(signed);
-        if wide < min || wide > max {
+    if let ScalarDomain::Signed { min, max } = col.domain {
+        if signed < min || signed > max {
             return Err(WireError::ValueOutOfRange {
                 field: field.to_owned(),
                 detail: format!("{signed} is outside [{min}, {max}]"),
@@ -687,9 +727,8 @@ fn parse_unsigned_int(field: &str, col: &ColumnDef, value: &Value) -> Result<Sca
         });
     };
 
-    if let Some((min, max)) = narrow_int_bounds(col) {
-        let wide = i128::from(unsigned);
-        if wide < min || wide > max {
+    if let ScalarDomain::Unsigned { min, max } = col.domain {
+        if unsigned < min || unsigned > max {
             return Err(WireError::ValueOutOfRange {
                 field: field.to_owned(),
                 detail: format!("{unsigned} is outside [{min}, {max}]"),
@@ -699,7 +738,7 @@ fn parse_unsigned_int(field: &str, col: &ColumnDef, value: &Value) -> Result<Sca
     Ok(Scalar::U64(unsigned))
 }
 
-fn parse_f64(field: &str, value: &Value) -> Result<Scalar, WireError> {
+fn parse_f64(field: &str, col: &ColumnDef, value: &Value) -> Result<Scalar, WireError> {
     let Some(num) = value.as_number() else {
         return Err(WireError::TypeMismatch {
             field: field.to_owned(),
@@ -715,6 +754,12 @@ fn parse_f64(field: &str, value: &Value) -> Result<Scalar, WireError> {
         return Err(WireError::ValueOutOfRange {
             field: field.to_owned(),
             detail: "float must be finite".into(),
+        });
+    }
+    if matches!(col.domain, ScalarDomain::F32) && !(f as f32).is_finite() {
+        return Err(WireError::ValueOutOfRange {
+            field: field.to_owned(),
+            detail: format!("{f} exceeds finite f32 range"),
         });
     }
     Ok(Scalar::F64(Real(if f == 0.0 { 0.0 } else { f })))
@@ -932,31 +977,42 @@ fn parse_rfc3339_str(field: &str, s: &str) -> Result<Timestamp, WireError> {
     Ok(Timestamp::from_micros(total))
 }
 
-fn parse_timestamp(field: &str, value: &Value) -> Result<Scalar, WireError> {
-    match value {
-        Value::String(s) => Ok(Scalar::Timestamp(parse_rfc3339_str(field, s)?.micros())),
+fn parse_timestamp(field: &str, col: &ColumnDef, value: &Value) -> Result<Scalar, WireError> {
+    let us = match value {
+        Value::String(s) => parse_rfc3339_str(field, s)?.micros(),
         Value::Number(num) => {
             if let Some(us) = num.as_i64() {
-                Ok(Scalar::Timestamp(us))
+                us
             } else if num.is_u64() {
-                Err(WireError::ValueOutOfRange {
+                return Err(WireError::ValueOutOfRange {
                     field: field.to_owned(),
                     detail: format!("{num} overflows signed 64-bit timestamp microseconds"),
-                })
+                });
             } else {
-                Err(WireError::TypeMismatch {
+                return Err(WireError::TypeMismatch {
                     field: field.to_owned(),
                     expected: "RFC3339 timestamp or integer microseconds".into(),
                     detail: format!("got non-integer number {num}"),
-                })
+                });
             }
         }
-        other => Err(WireError::TypeMismatch {
-            field: field.to_owned(),
-            expected: "RFC3339 timestamp or integer microseconds".into(),
-            detail: format!("got {other}"),
-        }),
+        other => {
+            return Err(WireError::TypeMismatch {
+                field: field.to_owned(),
+                expected: "RFC3339 timestamp or integer microseconds".into(),
+                detail: format!("got {other}"),
+            });
+        }
+    };
+    if let ScalarDomain::Timestamp { min, max } = col.domain {
+        if us < min || us > max {
+            return Err(WireError::ValueOutOfRange {
+                field: field.to_owned(),
+                detail: format!("{us} is outside [{min}, {max}]"),
+            });
+        }
     }
+    Ok(Scalar::Timestamp(us))
 }
 
 fn parse_decimal(field: &str, value: &Value) -> Result<Scalar, WireError> {
@@ -1007,7 +1063,7 @@ fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value) -> Result<
     match col.ty {
         ColType::I64 => parse_signed_int(field, col, value),
         ColType::U64 => parse_unsigned_int(field, col, value),
-        ColType::F64 => parse_f64(field, value),
+        ColType::F64 => parse_f64(field, col, value),
         ColType::Bool => value
             .as_bool()
             .map(Scalar::Bool)
@@ -1016,14 +1072,22 @@ fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value) -> Result<
                 expected: "boolean".into(),
                 detail: format!("got {value}"),
             }),
-        ColType::Text => value
-            .as_str()
-            .map(|s| Scalar::Str(s.to_owned()))
-            .ok_or_else(|| WireError::TypeMismatch {
-                field: field.to_owned(),
-                expected: "string".into(),
-                detail: format!("got {value}"),
-            }),
+        ColType::Text => {
+            let Some(s) = value.as_str() else {
+                return Err(WireError::TypeMismatch {
+                    field: field.to_owned(),
+                    expected: "string".into(),
+                    detail: format!("got {value}"),
+                });
+            };
+            if matches!(col.domain, ScalarDomain::Char) && s.chars().count() != 1 {
+                return Err(WireError::ValueOutOfRange {
+                    field: field.to_owned(),
+                    detail: format!("char column requires a single Unicode scalar value, got `{s}`"),
+                });
+            }
+            Ok(Scalar::Str(s.to_owned()))
+        }
         ColType::Bytes => parse_bytes(field, value),
         ColType::Date => {
             let Some(s) = value.as_str() else {
@@ -1033,9 +1097,18 @@ fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value) -> Result<
                     detail: format!("got {value}"),
                 });
             };
-            Ok(Scalar::Date(parse_iso_date_str(field, s)?.days()))
+            let days = parse_iso_date_str(field, s)?.days();
+            if let ScalarDomain::Date { min, max } = col.domain {
+                if days < min || days > max {
+                    return Err(WireError::ValueOutOfRange {
+                        field: field.to_owned(),
+                        detail: format!("date `{s}` is outside column domain"),
+                    });
+                }
+            }
+            Ok(Scalar::Date(days))
         }
-        ColType::Timestamp => parse_timestamp(field, value),
+        ColType::Timestamp => parse_timestamp(field, col, value),
         ColType::Uuid => {
             let Some(s) = value.as_str() else {
                 return Err(WireError::TypeMismatch {
@@ -1187,11 +1260,14 @@ fn compile_predicate<T: Queryable>(
             Ok(compile_eq_ne(arena, field_expr, col, op == WireOp::Ne, scalar))
         }
         WireOp::Lt | WireOp::Le | WireOp::Gt | WireOp::Ge => {
-            if col.ty == ColType::Bool {
+            if col.ty == ColType::Bool || matches!(col.domain, ScalarDomain::Char) {
                 return Err(WireError::TypeMismatch {
                     field: field.to_owned(),
                     expected: "ordered column".into(),
-                    detail: format!("operator `{}` is not supported on boolean columns", op.as_str()),
+                    detail: format!(
+                        "operator `{}` is not supported on unordered columns",
+                        op.as_str()
+                    ),
                 });
             }
             let v = value.ok_or_else(|| WireError::TypeMismatch {
@@ -1251,7 +1327,7 @@ fn compile_predicate<T: Queryable>(
         | WireOp::EndsWith
         | WireOp::Icontains
         | WireOp::Ieq => {
-            if col.ty != ColType::Text {
+            if col.ty != ColType::Text || matches!(col.domain, ScalarDomain::Char) {
                 return Err(WireError::TypeMismatch {
                     field: field.to_owned(),
                     expected: "text column".into(),
@@ -1423,12 +1499,55 @@ fn map_seek_error<E: fmt::Display>(err: SeekError<E>) -> WireError {
     }
 }
 
-fn compile_unprojected_plan<T: Queryable>(
+fn compile_user_filter<T: Queryable>(
+    wire: &WireQuery,
+    permit: Option<&Permit<T>>,
+) -> Result<Filter<T>, WireError> {
+    let Some(ref root) = wire.filter else {
+        return Ok(Filter::empty());
+    };
+    let schema = T::schema();
+    let mut wire_err: Option<WireError> = None;
+    let built = Filter::<T>::try_from_expr(|arena| {
+        match compile_filter_node(arena, schema, permit, root) {
+            Ok(id) => id,
+            Err(err) => {
+                wire_err = Some(err);
+                arena.intern(ExprNode::ConstBool(false))
+            }
+        }
+    });
+    if let Some(err) = wire_err {
+        return Err(err);
+    }
+    let filter = match built {
+        Ok(f) => f,
+        Err(PlanAlgebraError::Capture(cap)) => {
+            return Err(WireError::ValueOutOfRange {
+                field: "<filter>".into(),
+                detail: cap.to_string(),
+            });
+        }
+        Err(other) => {
+            return Err(WireError::TypeMismatch {
+                field: "<filter>".into(),
+                expected: "boolean predicate".into(),
+                detail: other.to_string(),
+            });
+        }
+    };
+    if let Some(p) = permit {
+        p.check_demand(&filter, GuardDemand::ScalarAggregate)?;
+    }
+    Ok(filter)
+}
+
+fn compile_unprojected_user_plan<T: Queryable>(
     wire: &WireQuery,
     permit: Option<&Permit<T>>,
     limits: WireLimits,
 ) -> Result<Plan<T>, WireError> {
-    let base_filter = wire.compile_filter(permit)?;
+    let base_filter = compile_user_filter(wire, permit)?;
     let sort_specs = resolve_sort_specs(&wire.order_by, permit)?;
     let effective_take = resolve_take(wire.take, limits)?;
 
@@ -1445,49 +1564,11 @@ fn compile_unprojected_plan<T: Queryable>(
             ));
         }
         let cursor = Cursor::from_str(raw_cursor).expect("Cursor::from_str is infallible");
-        let sorted_only = apply_sort_specs(base_filter.clone().into_plan(), &sort_specs);
+        let sorted_only = apply_sort_specs(base_filter.into_plan(), &sort_specs);
         let prepared = sorted_only
             .prepare_seek(Some(&cursor), limit)
             .map_err(map_seek_error)?;
-
-        let lp = prepared.logical_plan();
-        let stages = lp.stages();
-        let seek_expr = match stages.get(stages.len().wrapping_sub(3)) {
-            Some(LogicalStage::Filter(id)) => *id,
-            _ => {
-                return Err(WireError::InvalidCursor(
-                    "unexpected prepared seek filter stage".into(),
-                ))
-            }
-        };
-        let effective_sort = match stages.get(stages.len().wrapping_sub(2)) {
-            Some(LogicalStage::Sort(keys)) => {
-                let mut out = Vec::with_capacity(keys.len());
-                for spec in keys {
-                    match lp.arena().node(spec.expr) {
-                        ExprNode::Field(fid) => out.push((*fid, spec.dir)),
-                        _ => {
-                            return Err(WireError::InvalidCursor(
-                                "unexpected non-field key in seek sort".into(),
-                            ))
-                        }
-                    }
-                }
-                out
-            }
-            _ => {
-                return Err(WireError::InvalidCursor(
-                    "unexpected prepared seek sort stage".into(),
-                ))
-            }
-        };
-
-        let seek_filter =
-            Filter::<T>::try_from_expr(|arena| arena.import_expr(lp.arena(), seek_expr))
-                .map_err(|e| WireError::InvalidCursor(e.to_string()))?;
-        let combined_filter = base_filter.then(&seek_filter);
-        let plan = apply_sort_specs(combined_filter.into_plan(), &effective_sort).take(limit);
-        return Ok(plan);
+        return Ok(prepared.into_windowed_plan());
     }
 
     let plan = apply_sort_specs(base_filter.into_plan(), &sort_specs)
@@ -1534,68 +1615,39 @@ fn resolve_projection<T: Queryable>(
 }
 
 impl WireQuery {
-    /// Compiles only `self.filter` into an authorized [`Filter<T>`].
+    /// Compiles `self.filter` into an authorized [`Filter<T>`], prepending `permit`'s
+    /// mandatory row scope ahead of user predicates when `permit` is `Some`.
     pub fn compile_filter<T: Queryable>(
         &self,
         permit: Option<&Permit<T>>,
     ) -> Result<Filter<T>, WireError> {
-        let Some(ref root) = self.filter else {
-            return Ok(Filter::empty());
-        };
-        let schema = T::schema();
-        let mut wire_err: Option<WireError> = None;
-        let built = Filter::<T>::try_from_expr(|arena| {
-            match compile_filter_node(arena, schema, permit, root) {
-                Ok(id) => id,
-                Err(err) => {
-                    wire_err = Some(err);
-                    arena.intern(ExprNode::ConstBool(false))
-                }
-            }
-        });
-        if let Some(err) = wire_err {
-            return Err(err);
-        }
-        let filter = match built {
-            Ok(f) => f,
-            Err(PlanAlgebraError::Capture(cap)) => {
-                return Err(WireError::ValueOutOfRange {
-                    field: "<filter>".into(),
-                    detail: cap.to_string(),
-                });
-            }
-            Err(other) => {
-                return Err(WireError::TypeMismatch {
-                    field: "<filter>".into(),
-                    expected: "boolean predicate".into(),
-                    detail: other.to_string(),
-                });
-            }
-        };
-        if let Some(p) = permit {
-            p.check_demand(&filter, GuardDemand::ScalarAggregate)?;
-        }
-        Ok(filter)
+        let user_filter = compile_user_filter(self, permit)?;
+        Ok(match permit {
+            Some(p) => p.__scope_plan(&user_filter),
+            None => user_filter,
+        })
     }
 
     /// Compiles this [`WireQuery`] into a whole-row [`Plan<T>`], verifying that
-    /// `permit` allows all filter, sort, and whole-row projected columns and
-    /// enforcing `limits`.
+    /// `permit` allows all filter, sort, and whole-row projected columns,
+    /// prepending `permit`'s mandatory row scope ahead of stage 0, and enforcing `limits`.
     pub fn compile_whole_plan<T: Queryable>(
         &self,
         permit: Option<&Permit<T>>,
         limits: WireLimits,
     ) -> Result<Plan<T>, WireError> {
-        let plan = compile_unprojected_plan(self, permit, limits)?;
+        let plan = compile_unprojected_user_plan(self, permit, limits)?;
         if let Some(p) = permit {
             p.check(&plan)?;
+            return Ok(p.__scope_plan(&plan));
         }
         Ok(plan)
     }
 
     /// Compiles this [`WireQuery`] into a column-projected
-    /// [`Plan<T, ScalarRow, Projected>`] via `Plan::select_fields`, returning the
-    /// selected column descriptors alongside the authorized plan.
+    /// [`Plan<T, ScalarRow, Projected>`] via `Plan::select_fields`, verifying user column
+    /// permissions, prepending `permit`'s mandatory row scope ahead of stage 0, and returning
+    /// the selected column descriptors alongside the authorized plan.
     ///
     /// When `self.select` is `None`, all columns permitted for
     /// [`ColumnUsage::Project`] are selected.
@@ -1604,19 +1656,21 @@ impl WireQuery {
         permit: Option<&Permit<T>>,
         limits: WireLimits,
     ) -> Result<(Vec<&'static ColumnDef>, Plan<T, ScalarRow, Projected>), WireError> {
-        let unprojected = compile_unprojected_plan(self, permit, limits)?;
+        let unprojected = compile_unprojected_user_plan(self, permit, limits)?;
         let (field_ids, cols) = resolve_projection(self.select.as_deref(), permit)?;
         let projected = unprojected
             .select_fields(&field_ids)
             .map_err(|_| WireError::EmptyProjection)?;
         if let Some(p) = permit {
             p.check(&projected)?;
+            return Ok((cols, p.__scope_plan(&projected)));
         }
         Ok((cols, projected))
     }
 
-    /// Compiles this [`WireQuery`] into an unwindowed projected [`Plan`] paired
-    /// with a validated [`Cursor`] and page `limit`, ready for `.seek_after(cursor.as_ref(), limit)`.
+    /// Compiles this [`WireQuery`] into an unwindowed projected [`Plan`] (with `permit`'s
+    /// mandatory row scope sealed ahead of stage 0) paired with a validated [`Cursor`] and
+    /// page `limit`, ready for `.seek_after(cursor.as_ref(), limit)`.
     pub fn compile_seek_plan<T: Queryable>(
         &self,
         permit: Option<&Permit<T>>,
@@ -1641,7 +1695,7 @@ impl WireQuery {
                 "seek limit must be greater than zero".into(),
             ));
         }
-        let filter = self.compile_filter(permit)?;
+        let filter = compile_user_filter(self, permit)?;
         let sort_specs = resolve_sort_specs(&self.order_by, permit)?;
         let unprojected = apply_sort_specs(filter.into_plan(), &sort_specs);
         let (field_ids, cols) = resolve_projection(self.select.as_deref(), permit)?;
@@ -1657,10 +1711,155 @@ impl WireQuery {
             .prepare_seek(cursor.as_ref(), limit)
             .map_err(map_seek_error)?;
 
-        if let Some(p) = permit {
+        let scoped_projected = if let Some(p) = permit {
             p.check(prepared.logical_plan())?;
-        }
-        Ok((cols, projected, cursor, limit))
+            p.__scope_plan(&projected)
+        } else {
+            projected
+        };
+        Ok((cols, scoped_projected, cursor, limit))
+    }
+
+    /// Atomically compiles, authorizes (both [`Permit`] column usages and mandatory row scope),
+    /// executes synchronously against `source`, and serializes veiled flat JSON row objects.
+    pub fn execute_sync<S>(
+        &self,
+        source: S,
+        permit: Option<&Permit<S::Entity>>,
+        limits: WireLimits,
+    ) -> Result<Vec<Value>, WireExecError<<Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecSync<S>>::Error>>
+    where
+        S: LinqSource,
+        Question<S::Entity, AllOp<ScalarRow, Projected>>: ExecSync<S, Output = Vec<ScalarRow>>,
+    {
+        let (cols, plan) = self.compile_scalar_plan::<S::Entity>(permit, limits)?;
+        let rows = source
+            .apply(&plan)
+            .all()
+            .run()
+            .map_err(WireExecError::Source)?;
+        Ok(rows_to_json(&cols, &rows, permit))
+    }
+
+    /// Atomically compiles, authorizes (both [`Permit`] column usages and mandatory row scope),
+    /// executes asynchronously against `source`, and serializes veiled flat JSON row objects.
+    pub async fn execute_async<S>(
+        &self,
+        source: S,
+        permit: Option<&Permit<S::Entity>>,
+        limits: WireLimits,
+    ) -> Result<Vec<Value>, WireExecError<<Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecAsync<S>>::Error>>
+    where
+        S: LinqSource,
+        Question<S::Entity, AllOp<ScalarRow, Projected>>: ExecAsync<S, Output = Vec<ScalarRow>>,
+    {
+        let (cols, plan) = self.compile_scalar_plan::<S::Entity>(permit, limits)?;
+        let rows = source
+            .apply(&plan)
+            .all()
+            .await
+            .map_err(WireExecError::Source)?;
+        Ok(rows_to_json(&cols, &rows, permit))
+    }
+
+    /// Atomically compiles, authorizes, executes synchronously against `source`, and serializes
+    /// veiled nested JSON row objects following each column's structural `path`.
+    pub fn execute_nested_sync<S>(
+        &self,
+        source: S,
+        permit: Option<&Permit<S::Entity>>,
+        limits: WireLimits,
+    ) -> Result<Vec<Value>, WireExecError<<Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecSync<S>>::Error>>
+    where
+        S: LinqSource,
+        Question<S::Entity, AllOp<ScalarRow, Projected>>: ExecSync<S, Output = Vec<ScalarRow>>,
+    {
+        let (cols, plan) = self.compile_scalar_plan::<S::Entity>(permit, limits)?;
+        let rows = source
+            .apply(&plan)
+            .all()
+            .run()
+            .map_err(WireExecError::Source)?;
+        Ok(rows
+            .iter()
+            .map(|r| scalar_row_to_nested_json(&cols, r, permit))
+            .collect())
+    }
+
+    /// Atomically compiles, authorizes, executes asynchronously against `source`, and serializes
+    /// veiled nested JSON row objects following each column's structural `path`.
+    pub async fn execute_nested_async<S>(
+        &self,
+        source: S,
+        permit: Option<&Permit<S::Entity>>,
+        limits: WireLimits,
+    ) -> Result<Vec<Value>, WireExecError<<Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecAsync<S>>::Error>>
+    where
+        S: LinqSource,
+        Question<S::Entity, AllOp<ScalarRow, Projected>>: ExecAsync<S, Output = Vec<ScalarRow>>,
+    {
+        let (cols, plan) = self.compile_scalar_plan::<S::Entity>(permit, limits)?;
+        let rows = source
+            .apply(&plan)
+            .all()
+            .await
+            .map_err(WireExecError::Source)?;
+        Ok(rows
+            .iter()
+            .map(|r| scalar_row_to_nested_json(&cols, r, permit))
+            .collect())
+    }
+
+    /// Atomically compiles, authorizes, executes stateless keyset pagination synchronously against
+    /// `source`, and returns a veiled [`WireSeekPage`].
+    pub fn execute_seek_sync<S>(
+        &self,
+        source: S,
+        permit: Option<&Permit<S::Entity>>,
+        limits: WireLimits,
+    ) -> Result<WireSeekPage, WireExecError<<Question<S::Entity, SeekOp<ScalarRow>> as ExecSync<S>>::Error>>
+    where
+        S: LinqSource,
+        Question<S::Entity, SeekOp<ScalarRow>>: ExecSync<S, Output = SeekPage<ScalarRow>>,
+    {
+        let (cols, projected, cursor, limit) =
+            self.compile_seek_plan::<S::Entity>(permit, limits)?;
+        let page = source
+            .apply(&projected)
+            .seek_after(cursor.as_ref(), limit)
+            .run()
+            .map_err(WireExecError::Source)?;
+        Ok(WireSeekPage {
+            items: rows_to_json(&cols, &page.items, permit),
+            next_cursor: page.next_cursor.map(|c| c.into_string()),
+            has_more: page.has_more,
+        })
+    }
+
+    /// Atomically compiles, authorizes, executes stateless keyset pagination asynchronously against
+    /// `source`, and returns a veiled [`WireSeekPage`].
+    pub async fn execute_seek_async<S>(
+        &self,
+        source: S,
+        permit: Option<&Permit<S::Entity>>,
+        limits: WireLimits,
+    ) -> Result<WireSeekPage, WireExecError<<Question<S::Entity, SeekOp<ScalarRow>> as ExecAsync<S>>::Error>>
+    where
+        S: LinqSource,
+        Question<S::Entity, SeekOp<ScalarRow>>: ExecAsync<S, Output = SeekPage<ScalarRow>>,
+    {
+        let (cols, projected, cursor, limit) =
+            self.compile_seek_plan::<S::Entity>(permit, limits)?;
+        let page = source
+            .apply(&projected)
+            .seek_after(cursor.as_ref(), limit)
+            .await
+            .map_err(WireExecError::Source)?;
+        Ok(WireSeekPage {
+            items: rows_to_json(&cols, &page.items, permit),
+            next_cursor: page.next_cursor.map(|c| c.into_string()),
+            has_more: page.has_more,
+        })
     }
 }
 

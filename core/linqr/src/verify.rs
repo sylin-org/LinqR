@@ -19,12 +19,11 @@
 //! [`Proof::Unknown`].
 
 use crate::collections::prepared::ColumnVisitor;
-use crate::entity::{ColType, DecodeError, SymVal};
+use crate::entity::{ColType, DecodeError, ScalarDomain, SymVal};
 use crate::ir::{eval_fields, ExprId, ExprNode as N, FieldId, LogicalStage, PlanArena, Real};
 #[cfg(feature = "policy")]
 use crate::policy::{Policy, RuleSeverity};
 use crate::prelude::*;
-use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
 
 const PRODUCT_BUDGET: usize = 65_536;
@@ -460,18 +459,23 @@ impl<T: Queryable> ColumnVisitor<T> for DefaultColumnScalar<'_> {
     type Out = Option<Scalar>;
 
     fn indirect(self, _: FieldId) -> Self::Out {
-        None
+        default_domain_scalar(self.0)
     }
 
     fn column<C: ColumnType>(self, _: impl Fn(&T) -> &C) -> Self::Out {
         if C::NULLABLE {
             return Some(Scalar::Null);
         }
+        if let Some(s) = default_domain_scalar(self.0) {
+            if C::try_from_scalar(s.clone()).is_ok() {
+                return Some(s);
+            }
+        }
         let candidates = match self.0.ty {
-            ColType::Bool => vec![Scalar::Bool(false)],
+            ColType::Bool => vec![Scalar::Bool(false), Scalar::Bool(true)],
             ColType::U64 => vec![Scalar::U64(0), Scalar::U64(1)],
             ColType::I64 => vec![Scalar::I64(0), Scalar::I64(1)],
-            ColType::F64 => vec![Scalar::F64(Real(0.0))],
+            ColType::F64 => vec![Scalar::F64(Real(0.0)), Scalar::F64(Real(1.0))],
             ColType::Text => vec![Scalar::Str(String::new()), Scalar::Str("a".into())],
             ColType::Sym => {
                 let variants = self.0.variants.unwrap_or(&[]);
@@ -492,6 +496,35 @@ impl<T: Queryable> ColumnVisitor<T> for DefaultColumnScalar<'_> {
     }
 }
 
+fn default_domain_scalar(col: &crate::entity::ColumnDef) -> Option<Scalar> {
+    if col.nullable {
+        return Some(Scalar::Null);
+    }
+    match col.domain {
+        ScalarDomain::Bool => Some(Scalar::Bool(false)),
+        ScalarDomain::Signed { min, max } => Some(Scalar::I64(0i64.clamp(min, max))),
+        ScalarDomain::Unsigned { min, max } => Some(Scalar::U64(0u64.clamp(min, max))),
+        ScalarDomain::F32 | ScalarDomain::F64 => Some(Scalar::F64(Real(0.0))),
+        ScalarDomain::Decimal => Some(Scalar::Decimal(Decimal::ZERO)),
+        ScalarDomain::Char => Some(Scalar::Str("a".into())),
+        ScalarDomain::Text => Some(Scalar::Str(String::new())),
+        ScalarDomain::Bytes => Some(Scalar::Bytes(Vec::new())),
+        ScalarDomain::Date { min, max } => Some(Scalar::Date(0i32.clamp(min, max))),
+        ScalarDomain::Timestamp { min, max } => Some(Scalar::Timestamp(0i64.clamp(min, max))),
+        ScalarDomain::Uuid => Some(Scalar::Uuid(0)),
+        ScalarDomain::Enum(variants) => {
+            (!variants.is_empty()).then_some(Scalar::Sym(SymVal { ord: 0, variants }))
+        }
+        ScalarDomain::Custom => None,
+    }
+}
+
+struct DomainSamples {
+    values: Vec<Scalar>,
+    /// True iff `values` is order-type complete for `k = density` over this column's Rust domain.
+    complete: bool,
+}
+
 struct Representatives<'a> {
     col: &'a crate::entity::ColumnDef,
     constraints: &'a FieldConstraints,
@@ -499,37 +532,48 @@ struct Representatives<'a> {
 }
 
 impl<T: Queryable> ColumnVisitor<T> for Representatives<'_> {
-    type Out = Option<Vec<Scalar>>;
+    type Out = Option<DomainSamples>;
 
     fn indirect(self, _: FieldId) -> Self::Out {
-        None
+        sample_for_domain(self.col, self.constraints, self.density, &|s| {
+            self.col.domain.contains(s)
+        })
     }
 
     fn column<C: ColumnType>(self, _: impl Fn(&T) -> &C) -> Self::Out {
-        fn supports<C: 'static, V: 'static>() -> bool {
-            TypeId::of::<C>() == TypeId::of::<V>() || TypeId::of::<C>() == TypeId::of::<Option<V>>()
+        sample_for_domain(self.col, self.constraints, self.density, &|s| {
+            C::try_from_scalar(s.clone()).is_ok()
+        })
+    }
+}
+
+fn sample_for_domain(
+    col: &crate::entity::ColumnDef,
+    constraints: &FieldConstraints,
+    density: usize,
+    accept_non_null: &dyn Fn(&Scalar) -> bool,
+) -> Option<DomainSamples> {
+    let k = density.max(1);
+    let mut values = BTreeSet::new();
+    if col.nullable {
+        values.insert(Scalar::Null);
+    }
+    let mut complete = !matches!(col.domain, ScalarDomain::Custom)
+        && (!col.validates || matches!(col.domain, ScalarDomain::F32 | ScalarDomain::F64));
+    let push_valid = |s: Scalar, set: &mut BTreeSet<Scalar>, comp: &mut bool| {
+        if accept_non_null(&s) {
+            set.insert(s);
+        } else {
+            *comp = false;
         }
+    };
 
-        let k = self.density.max(1);
-        let mut values = BTreeSet::new();
-        if C::NULLABLE {
-            values.insert(Scalar::Null);
+    match col.domain {
+        ScalarDomain::Bool => {
+            push_valid(Scalar::Bool(false), &mut values, &mut complete);
+            push_valid(Scalar::Bool(true), &mut values, &mut complete);
         }
-
-        let push_valid = |s: Scalar, set: &mut BTreeSet<Scalar>| {
-            if C::try_from_scalar(s.clone()).is_ok() {
-                set.insert(s);
-            }
-        };
-
-        if supports::<C, bool>() {
-            push_valid(Scalar::Bool(false), &mut values);
-            push_valid(Scalar::Bool(true), &mut values);
-            return Some(values.into_iter().collect());
-        }
-
-        if self.col.ty == ColType::Sym {
-            let variants = self.col.variants?;
+        ScalarDomain::Enum(variants) => {
             for ord in 0..variants.len() {
                 push_valid(
                     Scalar::Sym(SymVal {
@@ -537,87 +581,73 @@ impl<T: Queryable> ColumnVisitor<T> for Representatives<'_> {
                         variants,
                     }),
                     &mut values,
+                    &mut complete,
                 );
             }
-            return Some(values.into_iter().collect());
         }
-
-        // Signed integers (`i8`, `i16`, `i32`, `i64`, `isize`)
-        if let Some((min_b, max_b)) = signed_int_bounds::<C>() {
+        ScalarDomain::Signed { min, max } => {
             let mut cuts = Vec::new();
-            for s in &self.constraints.cuts {
+            for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
                     Scalar::I64(n) => cuts.push(i128::from(*n)),
                     _ => return None,
                 }
             }
-            for n in sample_discrete_i128(min_b, max_b, &cuts, k) {
+            for n in sample_discrete_i128(i128::from(min), i128::from(max), &cuts, k) {
                 if let Ok(v) = i64::try_from(n) {
-                    push_valid(Scalar::I64(v), &mut values);
+                    push_valid(Scalar::I64(v), &mut values, &mut complete);
                 }
             }
-            return Some(values.into_iter().collect());
         }
-
-        // Unsigned integers (`u8`, `u16`, `u32`, `u64`, `usize`)
-        if let Some((min_b, max_b)) = unsigned_int_bounds::<C>() {
+        ScalarDomain::Unsigned { min, max } => {
             let mut cuts = Vec::new();
-            for s in &self.constraints.cuts {
+            for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
-                    Scalar::U64(n) => cuts.push(*n as u128),
+                    Scalar::U64(n) => cuts.push(u128::from(*n)),
                     _ => return None,
                 }
             }
-            for n in sample_discrete_u128(min_b, max_b, &cuts, k) {
+            for n in sample_discrete_u128(u128::from(min), u128::from(max), &cuts, k) {
                 if let Ok(v) = u64::try_from(n) {
-                    push_valid(Scalar::U64(v), &mut values);
+                    push_valid(Scalar::U64(v), &mut values, &mut complete);
                 }
             }
-            return Some(values.into_iter().collect());
         }
-
-        // Date (`Scalar::Date(i32)`)
-        if supports::<C, Date>() {
+        ScalarDomain::Date { min, max } => {
             let mut cuts = Vec::new();
-            for s in &self.constraints.cuts {
+            for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
                     Scalar::Date(d) => cuts.push(i128::from(*d)),
                     _ => return None,
                 }
             }
-            for n in sample_discrete_i128(i128::from(i32::MIN), i128::from(i32::MAX), &cuts, k) {
+            for n in sample_discrete_i128(i128::from(min), i128::from(max), &cuts, k) {
                 if let Ok(d) = i32::try_from(n) {
-                    push_valid(Scalar::Date(d), &mut values);
+                    push_valid(Scalar::Date(d), &mut values, &mut complete);
                 }
             }
-            return Some(values.into_iter().collect());
         }
-
-        // Timestamp (`Scalar::Timestamp(i64)`)
-        if supports::<C, Timestamp>() {
+        ScalarDomain::Timestamp { min, max } => {
             let mut cuts = Vec::new();
-            for s in &self.constraints.cuts {
+            for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
                     Scalar::Timestamp(ts) => cuts.push(i128::from(*ts)),
                     _ => return None,
                 }
             }
-            for n in sample_discrete_i128(i128::from(i64::MIN), i128::from(i64::MAX), &cuts, k) {
+            for n in sample_discrete_i128(i128::from(min), i128::from(max), &cuts, k) {
                 if let Ok(ts) = i64::try_from(n) {
-                    push_valid(Scalar::Timestamp(ts), &mut values);
+                    push_valid(Scalar::Timestamp(ts), &mut values, &mut complete);
                 }
             }
-            return Some(values.into_iter().collect());
         }
-
-        // Uuid (`Scalar::Uuid(u128)`)
-        if supports::<C, Uuid>() {
+        ScalarDomain::Uuid => {
             let mut cuts = Vec::new();
-            for s in &self.constraints.cuts {
+            for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
                     Scalar::Uuid(u) => cuts.push(*u),
@@ -625,106 +655,104 @@ impl<T: Queryable> ColumnVisitor<T> for Representatives<'_> {
                 }
             }
             for u in sample_discrete_u128(0, u128::MAX, &cuts, k) {
-                push_valid(Scalar::Uuid(u), &mut values);
+                push_valid(Scalar::Uuid(u), &mut values, &mut complete);
             }
-            return Some(values.into_iter().collect());
         }
-
-        // Decimal (`Scalar::Decimal(Decimal)`)
-        if supports::<C, Decimal>() {
+        ScalarDomain::Decimal => {
             let mut cuts = Vec::new();
-            for s in &self.constraints.cuts {
+            for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
                     Scalar::Decimal(d) => cuts.push(*d),
                     _ => return None,
                 }
             }
-            for d in sample_decimals(&cuts, k) {
-                push_valid(Scalar::Decimal(d), &mut values);
+            let (sampled, dec_complete) = sample_decimals(&cuts, k);
+            complete &= dec_complete;
+            for d in sampled {
+                push_valid(Scalar::Decimal(d), &mut values, &mut complete);
             }
-            return Some(values.into_iter().collect());
         }
-
-        // Floats (`f64`, `f32`)
-        if supports::<C, f64>() || supports::<C, f32>() {
-            let is_f32 = supports::<C, f32>();
+        ScalarDomain::F32 => {
             let mut cuts = Vec::new();
-            for s in &self.constraints.cuts {
+            for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
-                    Scalar::F64(r) if r.is_finite() => cuts.push(r.0),
+                    Scalar::F64(r) if r.is_finite() => push_f32_bracket_ranks(r.0, &mut cuts),
                     _ => return None,
                 }
             }
-            for v in sample_floats(&cuts, k, is_f32) {
-                if v.is_finite() {
-                    let norm = if v == 0.0 { 0.0 } else { v };
-                    push_valid(Scalar::F64(Real(norm)), &mut values);
+            for rank in sample_discrete_i128(-F32_MAX_RANK, F32_MAX_RANK, &cuts, k) {
+                let v = f64::from(rank_to_f32(rank));
+                push_valid(Scalar::F64(Real(v)), &mut values, &mut complete);
+            }
+        }
+        ScalarDomain::F64 => {
+            let mut cuts = Vec::new();
+            for s in &constraints.cuts {
+                match s {
+                    Scalar::Null => {}
+                    Scalar::F64(r) if r.is_finite() => cuts.push(f64_to_rank(r.0)),
+                    _ => return None,
                 }
             }
-            return Some(values.into_iter().collect());
+            for rank in sample_discrete_i128(-F64_MAX_RANK, F64_MAX_RANK, &cuts, k) {
+                let v = rank_to_f64(rank);
+                push_valid(Scalar::F64(Real(v)), &mut values, &mut complete);
+            }
         }
-
-        // `char` / `Option<char>`
-        if supports::<C, char>() {
-            if self.constraints.uses_affix() {
+        ScalarDomain::Char => {
+            if constraints.uses_affix() {
                 return None;
             }
             let mut cuts = Vec::new();
-            for s in &self.constraints.cuts {
+            for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
                     Scalar::Str(st) => {
                         let mut chars = st.chars();
-                        let ch = chars.next()?;
-                        if chars.next().is_some() {
-                            return None;
+                        if let (Some(ch), None) = (chars.next(), chars.next()) {
+                            cuts.push(ch);
+                        } else if let Some(first) = st.chars().next() {
+                            cuts.push(first);
                         }
-                        cuts.push(ch);
                     }
                     _ => return None,
                 }
             }
             for ch in sample_chars(&cuts, k) {
-                push_valid(Scalar::Str(ch.to_string()), &mut values);
+                push_valid(Scalar::Str(ch.to_string()), &mut values, &mut complete);
             }
-            return Some(values.into_iter().collect());
         }
-
-        // `String` / `Option<String>`
-        if supports::<C, String>() {
+        ScalarDomain::Text => {
             let mut exact_cuts = Vec::new();
-            for s in &self.constraints.cuts {
+            for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
                     Scalar::Str(st) => exact_cuts.push(st.clone()),
                     _ => return None,
                 }
             }
-            if self.constraints.uses_affix() {
-                if self.constraints.uses_order || k > 1 {
+            if constraints.uses_affix() {
+                if constraints.uses_order || k > 1 {
                     return None;
                 }
                 for st in sample_strings_affix(
                     &exact_cuts,
-                    &self.constraints.prefixes,
-                    &self.constraints.suffixes,
+                    &constraints.prefixes,
+                    &constraints.suffixes,
                 )? {
-                    push_valid(Scalar::Str(st), &mut values);
+                    push_valid(Scalar::Str(st), &mut values, &mut complete);
                 }
             } else {
                 for st in sample_strings_order(&exact_cuts, k) {
-                    push_valid(Scalar::Str(st), &mut values);
+                    push_valid(Scalar::Str(st), &mut values, &mut complete);
                 }
             }
-            return Some(values.into_iter().collect());
         }
-
-        // `Vec<u8>` / `Option<Vec<u8>>`
-        if supports::<C, Vec<u8>>() {
+        ScalarDomain::Bytes => {
             let mut cuts = Vec::new();
-            for s in &self.constraints.cuts {
+            for s in &constraints.cuts {
                 match s {
                     Scalar::Null => {}
                     Scalar::Bytes(b) => cuts.push(b.clone()),
@@ -732,50 +760,123 @@ impl<T: Queryable> ColumnVisitor<T> for Representatives<'_> {
                 }
             }
             for b in sample_bytes_order(&cuts, k) {
-                push_valid(Scalar::Bytes(b), &mut values);
+                push_valid(Scalar::Bytes(b), &mut values, &mut complete);
             }
-            return Some(values.into_iter().collect());
         }
+        ScalarDomain::Custom => {
+            complete = false;
+            for s in &constraints.cuts {
+                if !matches!(s, Scalar::Null | Scalar::Invalid(_) | Scalar::List(_)) {
+                    push_valid(s.clone(), &mut values, &mut complete);
+                }
+            }
+            match col.ty {
+                ColType::I64 => {
+                    let cuts: Vec<i128> = constraints
+                        .cuts
+                        .iter()
+                        .filter_map(|s| match s {
+                            Scalar::I64(n) => Some(i128::from(*n)),
+                            _ => None,
+                        })
+                        .collect();
+                    for n in sample_discrete_i128(i128::from(i64::MIN), i128::from(i64::MAX), &cuts, k)
+                    {
+                        if let Ok(v) = i64::try_from(n) {
+                            push_valid(Scalar::I64(v), &mut values, &mut complete);
+                        }
+                    }
+                }
+                ColType::U64 => {
+                    let cuts: Vec<u128> = constraints
+                        .cuts
+                        .iter()
+                        .filter_map(|s| match s {
+                            Scalar::U64(n) => Some(u128::from(*n)),
+                            _ => None,
+                        })
+                        .collect();
+                    for n in sample_discrete_u128(0, u128::from(u64::MAX), &cuts, k) {
+                        if let Ok(v) = u64::try_from(n) {
+                            push_valid(Scalar::U64(v), &mut values, &mut complete);
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
 
-        None
+    Some(DomainSamples {
+        values: values.into_iter().collect(),
+        complete,
+    })
+}
+
+const F32_MAX_RANK: i128 = 0x7f7f_ffff;
+const F64_MAX_RANK: i128 = 0x7fef_ffff_ffff_ffff;
+
+fn f32_to_rank(v: f32) -> i128 {
+    debug_assert!(v.is_finite());
+    if v == 0.0 {
+        0
+    } else if v > 0.0 {
+        i128::from(v.to_bits())
+    } else {
+        -i128::from((-v).to_bits())
     }
 }
 
-fn signed_int_bounds<C: 'static>() -> Option<(i128, i128)> {
-    let t = TypeId::of::<C>();
-    if t == TypeId::of::<i8>() || t == TypeId::of::<Option<i8>>() {
-        Some((i128::from(i8::MIN), i128::from(i8::MAX)))
-    } else if t == TypeId::of::<i16>() || t == TypeId::of::<Option<i16>>() {
-        Some((i128::from(i16::MIN), i128::from(i16::MAX)))
-    } else if t == TypeId::of::<i32>() || t == TypeId::of::<Option<i32>>() {
-        Some((i128::from(i32::MIN), i128::from(i32::MAX)))
-    } else if t == TypeId::of::<u8>() || t == TypeId::of::<Option<u8>>() {
-        Some((0, i128::from(u8::MAX)))
-    } else if t == TypeId::of::<u16>() || t == TypeId::of::<Option<u16>>() {
-        Some((0, i128::from(u16::MAX)))
-    } else if t == TypeId::of::<u32>() || t == TypeId::of::<Option<u32>>() {
-        Some((0, i128::from(u32::MAX)))
-    } else if t == TypeId::of::<i64>()
-        || t == TypeId::of::<Option<i64>>()
-        || t == TypeId::of::<isize>()
-        || t == TypeId::of::<Option<isize>>()
-    {
-        Some((i128::from(i64::MIN), i128::from(i64::MAX)))
+fn rank_to_f32(rank: i128) -> f32 {
+    debug_assert!((-F32_MAX_RANK..=F32_MAX_RANK).contains(&rank));
+    if rank == 0 {
+        0.0
+    } else if rank > 0 {
+        f32::from_bits(rank as u32)
     } else {
-        None
+        -f32::from_bits((-rank) as u32)
     }
 }
 
-fn unsigned_int_bounds<C: 'static>() -> Option<(u128, u128)> {
-    let t = TypeId::of::<C>();
-    if t == TypeId::of::<u64>()
-        || t == TypeId::of::<Option<u64>>()
-        || t == TypeId::of::<usize>()
-        || t == TypeId::of::<Option<usize>>()
-    {
-        Some((0, u128::from(u64::MAX)))
+fn push_f32_bracket_ranks(v: f64, out: &mut Vec<i128>) {
+    if v >= f64::from(f32::MAX) {
+        out.push(F32_MAX_RANK);
+        return;
+    }
+    if v <= f64::from(f32::MIN) {
+        out.push(-F32_MAX_RANK);
+        return;
+    }
+    let approx = v as f32;
+    let approx_w = f64::from(approx);
+    let r = f32_to_rank(approx);
+    out.push(r);
+    if approx_w < v && r < F32_MAX_RANK {
+        out.push(r + 1);
+    } else if approx_w > v && r > -F32_MAX_RANK {
+        out.push(r - 1);
+    }
+}
+
+fn f64_to_rank(v: f64) -> i128 {
+    debug_assert!(v.is_finite());
+    if v == 0.0 {
+        0
+    } else if v > 0.0 {
+        i128::from(v.to_bits())
     } else {
-        None
+        -i128::from((-v).to_bits())
+    }
+}
+
+fn rank_to_f64(rank: i128) -> f64 {
+    debug_assert!((-F64_MAX_RANK..=F64_MAX_RANK).contains(&rank));
+    if rank == 0 {
+        0.0
+    } else if rank > 0 {
+        f64::from_bits(rank as u64)
+    } else {
+        -f64::from_bits((-rank) as u64)
     }
 }
 
@@ -888,43 +989,56 @@ fn sample_discrete_u128(min_b: u128, max_b: u128, raw_cuts: &[u128], k: usize) -
     out
 }
 
-fn sample_decimals(raw_cuts: &[Decimal], k: usize) -> BTreeSet<Decimal> {
+fn sample_decimals(raw_cuts: &[Decimal], k: usize) -> (BTreeSet<Decimal>, bool) {
     let mut out = BTreeSet::new();
     let mut cuts = raw_cuts.to_vec();
     cuts.sort();
     cuts.dedup();
 
-    let quantum = Decimal::new(1, 28);
-
     if cuts.is_empty() {
         for d in 0..(k as i64) {
             out.insert(Decimal::from(d));
         }
-        return out;
+        return (out, true);
     }
 
     let first = cuts[0];
+    let mut below = 0usize;
+    let mut cur_below = first;
     for step in 1..=(k as i64) {
         if let Some(v) = first.checked_sub(Decimal::from(step)) {
-            out.insert(v);
-        } else if let Some(v) = first.checked_sub(quantum * Decimal::from(step)) {
-            out.insert(v);
+            if v < cur_below {
+                out.insert(v);
+                cur_below = v;
+                below += 1;
+                continue;
+            }
         }
+        break;
+    }
+    while below < k {
+        let Some(prev) = cur_below.next_down() else {
+            break;
+        };
+        out.insert(prev);
+        cur_below = prev;
+        below += 1;
     }
 
     for (idx, &c) in cuts.iter().enumerate() {
         out.insert(c);
         if let Some(&next) = cuts.get(idx + 1) {
             let denom = Decimal::from((k + 1) as i64);
-            let diff = next.checked_sub(c);
             let mut inserted = 0usize;
-            if let Some(d) = diff {
+            let mut last_in = c;
+            if let Some(d) = next.checked_sub(c) {
                 if let Some(step) = d.checked_div(denom) {
                     if step > Decimal::ZERO {
                         for t in 1..=(k as i64) {
                             if let Some(v) = c.checked_add(step * Decimal::from(t)) {
-                                if v > c && v < next {
+                                if v > last_in && v < next {
                                     out.insert(v);
+                                    last_in = v;
                                     inserted += 1;
                                 }
                             }
@@ -933,114 +1047,63 @@ fn sample_decimals(raw_cuts: &[Decimal], k: usize) -> BTreeSet<Decimal> {
                 }
             }
             if inserted < k {
-                let mut cur = c;
-                while inserted < k {
-                    let Some(v) = cur.checked_add(quantum) else {
-                        break;
-                    };
-                    if v >= next {
-                        break;
+                if let Some(d) = next.checked_sub(c) {
+                    for pow10 in [10i64, 100, 1_000] {
+                        if let Some(step) = d.checked_div(Decimal::from(pow10)) {
+                            if step > Decimal::ZERO {
+                                for t in 1..=(k as i64) {
+                                    if let Some(v) = last_in.checked_add(step * Decimal::from(t)) {
+                                        if v > last_in && v < next && inserted < k {
+                                            out.insert(v);
+                                            last_in = v;
+                                            inserted += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if inserted == k {
+                            break;
+                        }
                     }
-                    out.insert(v);
-                    cur = v;
-                    inserted += 1;
                 }
             }
-        } else {
-            for step in 1..=(k as i64) {
-                if let Some(v) = c.checked_add(Decimal::from(step)) {
-                    out.insert(v);
-                } else if let Some(v) = c.checked_add(quantum * Decimal::from(step)) {
-                    out.insert(v);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn sample_floats(raw_cuts: &[f64], k: usize, is_f32: bool) -> Vec<f64> {
-    let mut out = Vec::new();
-    let mut cuts: Vec<f64> = raw_cuts
-        .iter()
-        .copied()
-        .map(|v| if v == 0.0 { 0.0 } else { v })
-        .collect();
-    cuts.sort_by(|a, b| a.total_cmp(b));
-    cuts.dedup_by(|a, b| a.total_cmp(b).is_eq());
-
-    let step_up = |v: f64| -> f64 {
-        if is_f32 {
-            f64::from((v as f32).next_up())
-        } else {
-            v.next_up()
-        }
-    };
-    let step_down = |v: f64| -> f64 {
-        if is_f32 {
-            f64::from((v as f32).next_down())
-        } else {
-            v.next_down()
-        }
-    };
-
-    if cuts.is_empty() {
-        for d in 0..k {
-            out.push(d as f64);
-        }
-        return out;
-    }
-
-    let mut cur = cuts[0];
-    for step in 1..=k {
-        let candidate = cuts[0] - (step as f64);
-        let v = if candidate < cur && candidate.is_finite() && (!is_f32 || (candidate as f32).is_finite()) {
-            if is_f32 { f64::from(candidate as f32) } else { candidate }
-        } else {
-            step_down(cur)
-        };
-        if v.is_finite() && v < cur {
-            out.push(v);
-            cur = v;
-        }
-    }
-
-    for (idx, &c) in cuts.iter().enumerate() {
-        out.push(c);
-        if let Some(&next) = cuts.get(idx + 1) {
-            let mut prev = c;
-            for rem in (1..=k).rev() {
-                let mid_raw = prev + (next - prev) / ((rem + 1) as f64);
-                let mid = if is_f32 { f64::from(mid_raw as f32) } else { mid_raw };
-                let v = if mid > prev && mid < next {
-                    mid
-                } else {
-                    step_up(prev)
+            while inserted < k {
+                let Some(up) = last_in.next_up() else {
+                    break;
                 };
-                if v > prev && v < next {
-                    out.push(v);
-                    prev = v;
-                } else {
+                if up >= next {
                     break;
                 }
+                out.insert(up);
+                last_in = up;
+                inserted += 1;
             }
         } else {
-            let mut prev = c;
-            for step in 1..=k {
-                let candidate = c + (step as f64);
-                let v = if candidate > prev && candidate.is_finite() && (!is_f32 || (candidate as f32).is_finite()) {
-                    if is_f32 { f64::from(candidate as f32) } else { candidate }
-                } else {
-                    step_up(prev)
-                };
-                if v.is_finite() && v > prev {
-                    out.push(v);
-                    prev = v;
+            let mut above = 0usize;
+            let mut cur_above = c;
+            for step in 1..=(k as i64) {
+                if let Some(v) = c.checked_add(Decimal::from(step)) {
+                    if v > cur_above {
+                        out.insert(v);
+                        cur_above = v;
+                        above += 1;
+                        continue;
+                    }
                 }
+                break;
+            }
+            while above < k {
+                let Some(up) = cur_above.next_up() else {
+                    break;
+                };
+                out.insert(up);
+                cur_above = up;
+                above += 1;
             }
         }
     }
-    out
+    (out, true)
 }
 
 fn char_to_dense(c: char) -> u32 {
@@ -1355,9 +1418,10 @@ fn search<T: Queryable>(
 
     let mut axes = Vec::with_capacity(merged_constraints.len());
     let mut size = 1usize;
+    let mut all_complete = true;
     for (id, (fc, density)) in &merged_constraints {
         let col = schema.col(*id);
-        let Some(values) = T::visit_column(
+        let Some(sampled) = T::visit_column(
             *id,
             Representatives {
                 col,
@@ -1367,7 +1431,12 @@ fn search<T: Queryable>(
         ) else {
             return Unknown;
         };
-        if values.is_empty() || values.len() > PRODUCT_BUDGET / size {
+        all_complete &= sampled.complete;
+        let values = sampled.values;
+        if values.is_empty() {
+            return if all_complete { Unsatisfiable } else { Unknown };
+        }
+        if values.len() > PRODUCT_BUDGET / size {
             return Unknown;
         }
         size *= values.len();
@@ -1395,7 +1464,11 @@ fn search<T: Queryable>(
             return Satisfiable(Witness(fields));
         }
     }
-    Unsatisfiable
+    if all_complete {
+        Unsatisfiable
+    } else {
+        Unknown
+    }
 }
 
 #[cfg(test)]
@@ -1490,6 +1563,111 @@ mod tests {
         });
         let deal = affix.is_satisfiable().materialize::<Deal>().unwrap().unwrap();
         assert!(affix.matches(&deal).unwrap());
+    }
+
+    #[derive(Clone, Debug, PartialEq, Queryable)]
+    struct FloatAndDecimalProbe {
+        gain: f32,
+        gain_b: f32,
+        wide_a: f64,
+        wide_b: f64,
+        dec_a: Decimal,
+        dec_b: Decimal,
+        letter: char,
+    }
+
+    #[test]
+    fn f32_ulp_boundary_subnormals_and_decimal_96bit_intervals_are_sound_and_complete() {
+        // 1. Exact P0.2 `f32` `2^24` ULP boundary (`16_777_216.0_f32` -> next representable is `16_777_218.0_f32`):
+        let above_2p24 = FloatAndDecimalProbe::filter(|s| s.gain > 16_777_216.0_f32);
+        let witness = above_2p24
+            .is_satisfiable()
+            .materialize::<FloatAndDecimalProbe>()
+            .unwrap()
+            .expect("must find witness >= 16_777_218.0_f32");
+        assert!(above_2p24.matches(&witness).unwrap());
+        assert!(witness.gain >= 16_777_218.0_f32);
+
+        // Between `16_777_216.0_f32` and `16_777_218.0_f32`, NO `f32` exists -> truly Unsatisfiable!
+        let squeezed_f32 = FloatAndDecimalProbe::filter(|s| {
+            s.gain > 16_777_216.0_f32 && s.gain < 16_777_218.0_f32
+        });
+        assert_eq!(squeezed_f32.is_satisfiable(), Satisfiability::Unsatisfiable);
+
+        // Subnormal `f32` chain (`0.0 < gain < gain_b < f32::from_bits(3)` has bits {1, 2} -> Satisfiable!):
+        let sub_3 = f32::from_bits(3);
+        let subnormal_chain = FloatAndDecimalProbe::filter(move |s| {
+            s.gain > 0.0_f32 && s.gain < s.gain_b && s.gain_b < sub_3
+        });
+        let sub_w = subnormal_chain
+            .is_satisfiable()
+            .materialize::<FloatAndDecimalProbe>()
+            .unwrap()
+            .expect("subnormal f32 chain witness");
+        assert!(subnormal_chain.matches(&sub_w).unwrap());
+
+        // 2. Exact P0.2 `Decimal` `10 < a && a < b && b < 11` (and high-magnitude `10^27 < a < b < 10^27 + 1`):
+        let dec_chain = FloatAndDecimalProbe::filter(|s| {
+            s.dec_a > Decimal::from(10)
+                && s.dec_a < s.dec_b
+                && s.dec_b < Decimal::from(11)
+        });
+        let dec_w = dec_chain
+            .is_satisfiable()
+            .materialize::<FloatAndDecimalProbe>()
+            .unwrap()
+            .expect("must find witness in (10, 11)");
+        assert!(dec_chain.matches(&dec_w).unwrap());
+
+        let huge_lo = Decimal::try_new(10i128.pow(27), 0).unwrap();
+        let huge_hi = Decimal::try_new(10i128.pow(27) + 1, 0).unwrap();
+        let huge_chain = FloatAndDecimalProbe::filter(move |s| {
+            s.dec_a > huge_lo && s.dec_a < s.dec_b && s.dec_b < huge_hi
+        });
+        let huge_w = huge_chain
+            .is_satisfiable()
+            .materialize::<FloatAndDecimalProbe>()
+            .unwrap()
+            .expect("must find witness in (10^27, 10^27 + 1) at scale 1");
+        assert!(huge_chain.matches(&huge_w).unwrap());
+
+        // Verify `Decimal::next_up` / `next_down` round-trip across tricky 96-bit scale boundaries:
+        let tricky = [
+            Decimal::ZERO,
+            Decimal::from(8),
+            Decimal::from(10),
+            Decimal::from(-10),
+            Decimal::try_new(Decimal::MAX_MANTISSA, 28).unwrap(),
+            Decimal::try_new(Decimal::MAX_MANTISSA, 1).unwrap(),
+            Decimal::try_new(-Decimal::MAX_MANTISSA, 28).unwrap(),
+        ];
+        for d in tricky {
+            let up = d.next_up().expect("below MAX");
+            assert!(up > d);
+            assert_eq!(up.next_down(), Some(d), "round-trip up/down failed at {d}");
+            let down = d.next_down().expect("above MIN");
+            assert!(down < d);
+            assert_eq!(down.next_up(), Some(d), "round-trip down/up failed at {d}");
+        }
+        assert_eq!(Decimal::MAX.next_up(), None);
+        assert_eq!(Decimal::MIN.next_down(), None);
+
+        // Adjacent ULP Decimal squeeze (`d < a < d.next_up()`) is genuinely Unsatisfiable:
+        let d10 = Decimal::from(10);
+        let d10_next = d10.next_up().unwrap();
+        let squeezed_dec = FloatAndDecimalProbe::filter(move |s| {
+            s.dec_a > d10 && s.dec_a < d10_next
+        });
+        assert_eq!(squeezed_dec.is_satisfiable(), Satisfiability::Unsatisfiable);
+
+        // 3. `char` witness materialization (`letter != 'a'` -> valid 1-Unicode-scalar `char` witness):
+        let char_ne = FloatAndDecimalProbe::filter(|s| s.letter != 'a');
+        let cw = char_ne
+            .is_satisfiable()
+            .materialize::<FloatAndDecimalProbe>()
+            .unwrap()
+            .unwrap();
+        assert_ne!(cw.letter, 'a');
     }
 
     #[cfg(feature = "policy")]

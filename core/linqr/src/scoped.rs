@@ -102,6 +102,21 @@ impl<S: MemSource> MemSource for Scoped<S> {
         self.mandatory_scope.validate()
     }
 
+    fn authorize_mem_plan(
+        &self,
+        plan: &LogicalPlan<Self::Entity>,
+        projection: crate::ir::ProjectionAccess<'_>,
+    ) -> Result<(), EvalError> {
+        self.source.authorize_mem_plan(plan, projection)
+    }
+
+    fn collect_mem_guards(
+        &self,
+        out: &mut Vec<(&'static crate::entity::Schema, crate::join::LeafPermitChecker)>,
+    ) {
+        self.source.collect_mem_guards(out);
+    }
+
     fn open_mem_cursor<'a, Out: 'a>(
         self,
         plan: LogicalPlan<Self::Entity>,
@@ -155,6 +170,21 @@ impl<S: MemSource + Clone> MemSource for &Scoped<S> {
     fn validate_input(&self) -> Result<(), EvalError> {
         self.source.validate_input()?;
         self.mandatory_scope.validate()
+    }
+
+    fn authorize_mem_plan(
+        &self,
+        plan: &LogicalPlan<Self::Entity>,
+        projection: crate::ir::ProjectionAccess<'_>,
+    ) -> Result<(), EvalError> {
+        self.source.authorize_mem_plan(plan, projection)
+    }
+
+    fn collect_mem_guards(
+        &self,
+        out: &mut Vec<(&'static crate::entity::Schema, crate::join::LeafPermitChecker)>,
+    ) {
+        self.source.collect_mem_guards(out);
     }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {

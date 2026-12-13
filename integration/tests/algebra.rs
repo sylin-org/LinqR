@@ -1758,12 +1758,58 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
             expected_left.clone()
         );
 
+        // 4. Metamorphic stateless pagination law across chained sorts, intervening filter, and `id.desc()`:
+        //    `concatenate(all seek_after pages) == execute(complete ordered query)` across all 5 engines.
+        let seek_plan = LedgerOrder::plan()
+            .order_by(|o| o.id.desc())
+            .query(move |o| o.credit >= floor_opt || o.credit.is_none())
+            .order_by(|o| o.credit)
+            .select(|o| (o.id, o.credit));
+        let expected_seek = orders.apply(&seek_plan).all().run().unwrap();
+        let page_size = 2usize;
+
+        let mut vec_pages = Vec::new();
+        let mut cur = None;
+        loop {
+            let page = orders.apply(&seek_plan).seek_after(cur.as_ref(), page_size).run().unwrap();
+            vec_pages.extend(page.items);
+            if !page.has_more {
+                break;
+            }
+            cur = page.next_cursor;
+        }
+        prop_assert_eq!(&vec_pages, &expected_seek);
+
+        let mut sq_pages = Vec::new();
+        let mut cur = None;
+        loop {
+            let page = sq_orders.apply(&seek_plan).seek_after(cur.as_ref(), page_size).run().unwrap();
+            sq_pages.extend(page.items);
+            if !page.has_more {
+                break;
+            }
+            cur = page.next_cursor;
+        }
+        prop_assert_eq!(&sq_pages, &expected_seek);
+
+        let mut jd_pages = Vec::new();
+        let mut cur = None;
+        loop {
+            let page = jd_orders.apply(&seek_plan).seek_after(cur.as_ref(), page_size).run().unwrap();
+            jd_pages.extend(page.items);
+            if !page.has_more {
+                break;
+            }
+            cur = page.next_cursor;
+        }
+        prop_assert_eq!(&jd_pages, &expected_seek);
+
         if let Some(fixture) = &pg {
             let pg_orders_owned = fixture.load(0, &orders).unwrap();
             let pg_lines_owned = fixture.load(1, &lines).unwrap();
             let pg_orders = &pg_orders_owned;
             let pg_lines = &pg_lines_owned;
-            let (pg_ids, pg_folded, pg_left) = rt.block_on(async {
+            let (pg_ids, pg_folded, pg_left, pg_pages) = rt.block_on(async {
                 let r1 = pg_orders.apply(&plan_q).all().await.unwrap();
                 let r2 = pg_orders.apply(&fold_c).all().await.unwrap();
                 let r3 = pg_orders
@@ -1773,11 +1819,26 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
                     .all()
                     .await
                     .unwrap();
-                (r1, r2, r3)
+                let mut pages = Vec::new();
+                let mut cur = None;
+                loop {
+                    let page = pg_orders
+                        .apply(&seek_plan)
+                        .seek_after(cur.as_ref(), page_size)
+                        .await
+                        .unwrap();
+                    pages.extend(page.items);
+                    if !page.has_more {
+                        break;
+                    }
+                    cur = page.next_cursor;
+                }
+                (r1, r2, r3, pages)
             });
             prop_assert_eq!(pg_ids, expected_ids.clone());
             prop_assert_eq!(pg_folded, expected_folded);
             prop_assert_eq!(pg_left, expected_left.clone());
+            prop_assert_eq!(&pg_pages, &expected_seek);
         }
 
         if let Some((ord, lin)) = &mongo {
@@ -1797,6 +1858,21 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
                     .unwrap(),
                 expected_left
             );
+            let mut mongo_pages = Vec::new();
+            let mut cur = None;
+            loop {
+                let page = ord_coll
+                    .apply(&seek_plan)
+                    .seek_after(cur.as_ref(), page_size)
+                    .run()
+                    .unwrap();
+                mongo_pages.extend(page.items);
+                if !page.has_more {
+                    break;
+                }
+                cur = page.next_cursor;
+            }
+            prop_assert_eq!(&mongo_pages, &expected_seek);
         }
     });
 }

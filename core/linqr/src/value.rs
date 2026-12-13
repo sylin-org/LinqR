@@ -14,7 +14,7 @@
 use crate::capture::{IntoScalar, Val};
 use crate::entity::{
     leaf_column, leaf_optional_field, ColType, ColumnDef, ColumnType, DecodeError, Field, FromRow,
-    NotNested, INERT_EXPR,
+    NotNested, ScalarDomain, INERT_EXPR,
 };
 use crate::expression::{Ex, NumSem, OrdSem};
 use crate::group::Measure;
@@ -196,6 +196,7 @@ impl fmt::Display for Uuid {
 impl ColumnType for Timestamp {
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Timestamp;
+    const DOMAIN: ScalarDomain = ScalarDomain::Timestamp { min: i64::MIN, max: i64::MAX };
     fn to_scalar(&self) -> Scalar { Scalar::Timestamp(self.0) }
     fn dup(&self) -> Self { *self }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
@@ -211,6 +212,7 @@ impl ColumnType for Timestamp {
 impl ColumnType for Date {
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Date;
+    const DOMAIN: ScalarDomain = ScalarDomain::Date { min: i32::MIN, max: i32::MAX };
     fn to_scalar(&self) -> Scalar { Scalar::Date(self.0) }
     fn dup(&self) -> Self { *self }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
@@ -226,6 +228,7 @@ impl ColumnType for Date {
 impl ColumnType for Uuid {
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Uuid;
+    const DOMAIN: ScalarDomain = ScalarDomain::Uuid;
     fn to_scalar(&self) -> Scalar { Scalar::Uuid(self.0) }
     fn dup(&self) -> Self { *self }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
@@ -321,8 +324,98 @@ impl U192 {
 impl Decimal {
     pub const MAX_SCALE: u8 = 28;
     pub const MAX_MANTISSA: i128 = (1i128 << 96) - 1;
+    pub const MIN: Self = Self {
+        mantissa: -Self::MAX_MANTISSA,
+        scale: 0,
+    };
+    pub const MAX: Self = Self {
+        mantissa: Self::MAX_MANTISSA,
+        scale: 0,
+    };
     pub const ZERO: Self = Self { mantissa: 0, scale: 0 };
     pub const ONE: Self = Self { mantissa: 1, scale: 0 };
+
+    /// Smallest representable [`Decimal`] strictly greater than `self`, or `None` at [`Self::MAX`].
+    pub fn next_up(self) -> Option<Self> {
+        if self == Self::MAX {
+            return None;
+        }
+        if self.mantissa == 0 {
+            return Some(Self {
+                mantissa: 1,
+                scale: Self::MAX_SCALE,
+            });
+        }
+        if self.mantissa < 0 {
+            return (-self).next_down().map(|d| -d);
+        }
+        let m = self.mantissa.unsigned_abs();
+        let max_m = Self::MAX_MANTISSA as u128;
+        let mut best: Option<Self> = None;
+        for t in 0..=Self::MAX_SCALE {
+            let candidate_m = if t >= self.scale {
+                let Some(factor) = 10u128.checked_pow(u32::from(t - self.scale)) else {
+                    continue;
+                };
+                let Some(scaled) = m.checked_mul(factor) else {
+                    continue;
+                };
+                scaled.checked_add(1)
+            } else {
+                let factor = 10u128.pow(u32::from(self.scale - t));
+                (m / factor).checked_add(1)
+            };
+            if let Some(cm) = candidate_m.filter(|&v| v <= max_m) {
+                if let Some(cand) = Self::try_new(cm as i128, t) {
+                    debug_assert!(cand > self);
+                    best = Some(match best {
+                        Some(prev) if prev <= cand => prev,
+                        _ => cand,
+                    });
+                }
+            }
+        }
+        best
+    }
+
+    /// Largest representable [`Decimal`] strictly less than `self`, or `None` at [`Self::MIN`].
+    pub fn next_down(self) -> Option<Self> {
+        if self == Self::MIN {
+            return None;
+        }
+        if self.mantissa == 0 {
+            return Some(Self {
+                mantissa: -1,
+                scale: Self::MAX_SCALE,
+            });
+        }
+        if self.mantissa < 0 {
+            return (-self).next_up().map(|d| -d);
+        }
+        let m = self.mantissa.unsigned_abs();
+        let max_m = Self::MAX_MANTISSA as u128;
+        let mut best: Option<Self> = None;
+        for t in self.scale..=Self::MAX_SCALE {
+            let factor = 10u128.pow(u32::from(t - self.scale));
+            let cm = match U192::mul_u128(m, factor) {
+                Some(prod) => match prod.as_u128() {
+                    Some(v) if v == 0 => 0,
+                    Some(v) => (v - 1).min(max_m),
+                    None => max_m,
+                },
+                None => max_m,
+            };
+            if let Some(cand) = Self::try_new(cm as i128, t) {
+                if cand < self {
+                    best = Some(match best {
+                        Some(prev) if prev >= cand => prev,
+                        _ => cand,
+                    });
+                }
+            }
+        }
+        best
+    }
 
     /// Constructs a normalized [`Decimal`], returning `None` if the normalized value exceeds
     /// 96-bit signed mantissa capacity or `scale > 28`.
@@ -704,6 +797,7 @@ impl FromStr for Decimal {
 impl ColumnType for Decimal {
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Decimal;
+    const DOMAIN: ScalarDomain = ScalarDomain::Decimal;
     fn to_scalar(&self) -> Scalar {
         Scalar::Decimal(*self)
     }

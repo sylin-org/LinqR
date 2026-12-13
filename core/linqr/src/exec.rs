@@ -51,13 +51,9 @@ pub struct DualAdapter;
 #[doc(hidden)]
 pub struct AsyncAdapter;
 
-/// Execution family wrapper for [`Guarded`](crate::guard::Guarded) sources.
+/// Execution family wrapper for [`Guarded`](crate::guard::Guarded) and [`Permitted`](crate::guard::Permitted) sources.
 #[doc(hidden)]
 pub struct GuardedFamily<F>(PhantomData<fn() -> F>);
-
-/// Execution family wrapper for [`Permitted`](crate::guard::Permitted) sources.
-#[doc(hidden)]
-pub struct PermittedFamily<F>(PhantomData<fn() -> F>);
 
 // ============================================================================
 // Core execution contracts

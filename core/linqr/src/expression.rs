@@ -358,7 +358,16 @@ impl<T> Ex<Option<T>> {
 }
 
 #[doc(hidden)]
-pub fn opt_struct_is_none(a: &mut PlanArena, base: u16, leaves: usize) -> Ex<bool> {
+pub fn opt_struct_is_none(
+    a: &mut PlanArena,
+    base: u16,
+    leaves: usize,
+    witness: Option<usize>,
+) -> Ex<bool> {
+    if let Some(w) = witness {
+        let f = a.intern(ExprNode::Field(FieldId(base + w as u16)));
+        return Ex::new(a.intern(ExprNode::IsNull(f)));
+    }
     let mut acc = None;
     for i in 0..leaves {
         let f = a.intern(ExprNode::Field(FieldId(base + i as u16)));

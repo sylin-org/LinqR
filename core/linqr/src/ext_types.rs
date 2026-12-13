@@ -135,13 +135,14 @@ macro_rules! external_value_type {
 
 #[cfg(feature = "uuid")]
 mod uuid_support {
-    use crate::entity::{ColType, ColumnType, DecodeError};
+    use crate::entity::{ColType, ColumnType, DecodeError, ScalarDomain};
     use crate::ir::Scalar;
 
     #[diagnostic::do_not_recommend]
     impl ColumnType for uuid::Uuid {
         const VALIDATES: bool = false;
         const COL: ColType = ColType::Uuid;
+        const DOMAIN: ScalarDomain = ScalarDomain::Uuid;
         fn to_scalar(&self) -> Scalar {
             Scalar::Uuid(self.as_u128())
         }
@@ -167,16 +168,22 @@ mod uuid_support {
 
 #[cfg(feature = "chrono")]
 mod chrono_support {
-    use crate::entity::{ColType, ColumnType, DecodeError, EncodeError};
+    use crate::entity::{ColType, ColumnType, DecodeError, EncodeError, ScalarDomain};
     use crate::ir::Scalar;
     use chrono::{DateTime, Datelike, NaiveDate, Utc};
 
     /// `NaiveDate::from_ymd_opt(1970, 1, 1).unwrap().num_days_from_ce()`.
     const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
+    const MIN_CHRONO_DAYS: i32 = DateTime::<Utc>::MIN_UTC.timestamp().div_euclid(86_400) as i32;
+    const MAX_CHRONO_DAYS: i32 = DateTime::<Utc>::MAX_UTC.timestamp().div_euclid(86_400) as i32;
 
     #[diagnostic::do_not_recommend]
     impl ColumnType for NaiveDate {
         const COL: ColType = ColType::Date;
+        const DOMAIN: ScalarDomain = ScalarDomain::Date {
+            min: MIN_CHRONO_DAYS,
+            max: MAX_CHRONO_DAYS,
+        };
         fn try_to_scalar(&self) -> Result<Scalar, EncodeError> {
             self.num_days_from_ce()
                 .checked_sub(UNIX_EPOCH_CE_DAYS)
@@ -213,6 +220,10 @@ mod chrono_support {
     #[diagnostic::do_not_recommend]
     impl ColumnType for DateTime<Utc> {
         const COL: ColType = ColType::Timestamp;
+        const DOMAIN: ScalarDomain = ScalarDomain::Timestamp {
+            min: DateTime::<Utc>::MIN_UTC.timestamp_micros(),
+            max: DateTime::<Utc>::MAX_UTC.timestamp_micros(),
+        };
         fn try_to_scalar(&self) -> Result<Scalar, EncodeError> {
             let nanos = self.timestamp_subsec_nanos();
             if nanos >= 1_000_000_000 {
@@ -263,7 +274,7 @@ mod chrono_support {
 
 #[cfg(feature = "time")]
 mod time_support {
-    use crate::entity::{ColType, ColumnType, DecodeError, EncodeError};
+    use crate::entity::{ColType, ColumnType, DecodeError, EncodeError, ScalarDomain};
     use crate::ir::Scalar;
     use time::{Date, OffsetDateTime, UtcOffset};
 
@@ -273,6 +284,10 @@ mod time_support {
     #[diagnostic::do_not_recommend]
     impl ColumnType for Date {
         const COL: ColType = ColType::Date;
+        const DOMAIN: ScalarDomain = ScalarDomain::Date {
+            min: Date::MIN.to_julian_day() - UNIX_EPOCH_JULIAN_DAY,
+            max: Date::MAX.to_julian_day() - UNIX_EPOCH_JULIAN_DAY,
+        };
         fn try_to_scalar(&self) -> Result<Scalar, EncodeError> {
             self.to_julian_day()
                 .checked_sub(UNIX_EPOCH_JULIAN_DAY)
@@ -308,6 +323,10 @@ mod time_support {
     #[diagnostic::do_not_recommend]
     impl ColumnType for OffsetDateTime {
         const COL: ColType = ColType::Timestamp;
+        const DOMAIN: ScalarDomain = ScalarDomain::Timestamp {
+            min: (time::PrimitiveDateTime::MIN.assume_utc().unix_timestamp_nanos() / 1_000) as i64,
+            max: (time::PrimitiveDateTime::MAX.assume_utc().unix_timestamp_nanos() / 1_000) as i64,
+        };
         fn try_to_scalar(&self) -> Result<Scalar, EncodeError> {
             if self.offset() != UtcOffset::UTC {
                 return Err(EncodeError::new(format!(
@@ -357,7 +376,7 @@ mod time_support {
 
 #[cfg(feature = "rust_decimal")]
 mod rust_decimal_support {
-    use crate::entity::{ColType, ColumnType, DecodeError};
+    use crate::entity::{ColType, ColumnType, DecodeError, ScalarDomain};
     use crate::expression::NumSem;
     use crate::group::{SumTotal, Summable};
     use crate::ir::{EvalError, Scalar, ValueKind};
@@ -381,6 +400,7 @@ mod rust_decimal_support {
     impl ColumnType for ExtDecimal {
         const VALIDATES: bool = false;
         const COL: ColType = ColType::Decimal;
+        const DOMAIN: ScalarDomain = ScalarDomain::Decimal;
         fn to_scalar(&self) -> Scalar {
             Scalar::Decimal(LinqrDecimal::from(*self))
         }
@@ -426,5 +446,121 @@ mod rust_decimal_support {
         fn add(self, value: &Scalar) -> Option<Self> {
             Self::add_acc(self, value)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(any(feature = "chrono", feature = "time"))]
+    use crate::entity::ColumnType;
+    use crate::entity::{FromRow, ScalarDomain};
+    use crate::ir::{ExprNode, LogicalStage};
+    use crate::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Queryable)]
+    struct ValidProfile {
+        note: Option<String>,
+        handle: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Queryable)]
+    struct Account {
+        id: u64,
+        tier: u8,
+        initial: char,
+        profile: Option<ValidProfile>,
+    }
+
+    #[test]
+    fn schema_preserves_narrow_domains_and_single_witness_optional_presence() {
+        let schema = Account::schema();
+        assert_eq!(
+            schema.columns[0].domain,
+            ScalarDomain::Unsigned { min: 0, max: u64::MAX }
+        );
+        assert_eq!(
+            schema.columns[1].domain,
+            ScalarDomain::Signed { min: 0, max: 255 }
+        );
+        assert_eq!(schema.columns[2].domain, ScalarDomain::Char);
+
+        let present_with_null_note = Account {
+            id: 1,
+            tier: 3,
+            initial: 'L',
+            profile: Some(ValidProfile {
+                note: None,
+                handle: "leo".into(),
+            }),
+        };
+        let absent = Account {
+            id: 2,
+            tier: 3,
+            initial: 'L',
+            profile: None,
+        };
+
+        // Round-trip through scalar rows preserves `Some(ValidProfile { note: None, .. })` vs `None`.
+        let rt_some =
+            <Account as FromRow>::try_from_row(&mut present_with_null_note.leaf_scalars().into_iter())
+                .unwrap();
+        let rt_none =
+            <Account as FromRow>::try_from_row(&mut absent.leaf_scalars().into_iter())
+                .unwrap();
+        assert_eq!(rt_some, present_with_null_note);
+        assert_eq!(rt_none, absent);
+
+        // `profile.is_none()` compiles to a single witness `IsNull(Field(..))` rather than an N-way `And`.
+        let is_none_filter = Account::filter(|a| a.profile.is_none());
+        let &[LogicalStage::Filter(root)] = is_none_filter.stages() else {
+            panic!("expected single filter stage");
+        };
+        assert!(matches!(is_none_filter.arena().node(root), ExprNode::IsNull(_)));
+        assert_eq!(is_none_filter.matches(&present_with_null_note), Ok(false));
+        assert_eq!(is_none_filter.matches(&absent), Ok(true));
+    }
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn chrono_domain_bounds_are_exact() {
+        let ScalarDomain::Date { min, max } = <chrono::NaiveDate as ColumnType>::DOMAIN else {
+            panic!("expected Date domain");
+        };
+        assert!(chrono::NaiveDate::try_from_scalar(Scalar::Date(min)).is_ok());
+        assert!(chrono::NaiveDate::try_from_scalar(Scalar::Date(max)).is_ok());
+        assert!(chrono::NaiveDate::try_from_scalar(Scalar::Date(min - 1)).is_err());
+        assert!(chrono::NaiveDate::try_from_scalar(Scalar::Date(max + 1)).is_err());
+
+        let ScalarDomain::Timestamp { min: tmin, max: tmax } =
+            <chrono::DateTime<chrono::Utc> as ColumnType>::DOMAIN
+        else {
+            panic!("expected Timestamp domain");
+        };
+        assert!(chrono::DateTime::<chrono::Utc>::try_from_scalar(Scalar::Timestamp(tmin)).is_ok());
+        assert!(chrono::DateTime::<chrono::Utc>::try_from_scalar(Scalar::Timestamp(tmax)).is_ok());
+        assert!(chrono::DateTime::<chrono::Utc>::try_from_scalar(Scalar::Timestamp(tmin - 1)).is_err());
+        assert!(chrono::DateTime::<chrono::Utc>::try_from_scalar(Scalar::Timestamp(tmax + 1)).is_err());
+    }
+
+    #[cfg(feature = "time")]
+    #[test]
+    fn time_domain_bounds_are_exact() {
+        let ScalarDomain::Date { min, max } = <time::Date as ColumnType>::DOMAIN else {
+            panic!("expected Date domain");
+        };
+        assert!(time::Date::try_from_scalar(Scalar::Date(min)).is_ok());
+        assert!(time::Date::try_from_scalar(Scalar::Date(max)).is_ok());
+        assert!(time::Date::try_from_scalar(Scalar::Date(min - 1)).is_err());
+        assert!(time::Date::try_from_scalar(Scalar::Date(max + 1)).is_err());
+
+        let ScalarDomain::Timestamp { min: tmin, max: tmax } =
+            <time::OffsetDateTime as ColumnType>::DOMAIN
+        else {
+            panic!("expected Timestamp domain");
+        };
+        assert!(time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(tmin)).is_ok());
+        assert!(time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(tmax)).is_ok());
+        assert!(time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(tmin - 1)).is_err());
+        assert!(time::OffsetDateTime::try_from_scalar(Scalar::Timestamp(tmax + 1)).is_err());
     }
 }

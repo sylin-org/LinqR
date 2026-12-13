@@ -148,6 +148,23 @@ pub trait RowSource<Out, Mode>: LinqSource {
         Self: 'a,
         Out: 'a,
         Mode: 'a;
+
+    /// Opens a cursor for `plan`, allowing the caller to opt out of computing `output_total`
+    /// (`exact_output_total = false` via [`Rows::uncounted`]).
+    fn open_rows_with_options<'a>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Self::OpenFuture<'a>
+    where
+        Self: 'a,
+        Out: 'a,
+        Mode: 'a,
+        Self: Sized,
+    {
+        let _ = exact_output_total;
+        self.open_rows(plan)
+    }
 }
 
 /// A [`RowSource`] that can also be opened and pulled synchronously without an async runtime.
@@ -165,6 +182,23 @@ pub trait SyncRowSource<Out, Mode>: RowSource<Out, Mode> {
         Self: 'a,
         Out: 'a,
         Mode: 'a;
+
+    /// Opens a cursor synchronously for `plan`, allowing the caller to opt out of computing
+    /// `output_total` (`exact_output_total = false` via [`Rows::uncounted`]).
+    fn open_rows_sync_with_options<'a>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Result<(RunFacts, Self::Cursor<'a>), Self::Error>
+    where
+        Self: 'a,
+        Out: 'a,
+        Mode: 'a,
+        Self: Sized,
+    {
+        let _ = exact_output_total;
+        self.open_rows_sync(plan)
+    }
 
     /// Pulls the next row synchronously from an open cursor.
     fn next_row_sync<'a>(
@@ -236,6 +270,7 @@ where
 {
     state: State<'a, S, Out, Mode, Mon>,
     delivered_to_caller: u64,
+    exact_output_total: bool,
 }
 
 impl<'a, S, Out, Mode> Rows<'a, S, Out, Mode, ()>
@@ -255,6 +290,7 @@ where
                 facts,
             },
             delivered_to_caller: 0,
+            exact_output_total: true,
         }
     }
 }
@@ -287,7 +323,21 @@ where
                 facts,
             },
             delivered_to_caller: self.delivered_to_caller,
+            exact_output_total: self.exact_output_total,
         }
+    }
+
+    /// Skips computing an exact `output_total` (`COUNT(*) OVER ()` / `$facet`) on database
+    /// drivers so unwindowed scans stream immediately without a counting pass.
+    ///
+    /// Panics if called after pulling has already started or completed.
+    pub fn uncounted(mut self) -> Self {
+        assert!(
+            matches!(self.state, State::Unopened { .. }),
+            "uncounted() must be called before pulling from Rows"
+        );
+        self.exact_output_total = false;
+        self
     }
 
     /// Converts this cursor into a fixed-size page cursor pulling `size` rows per step.
@@ -428,7 +478,9 @@ where
                 facts,
             } => {
                 let dispatch_start = Instant::now();
-                let opened = source.open_rows(plan).await;
+                let opened = source
+                    .open_rows_with_options(plan, self.exact_output_total)
+                    .await;
                 self.begin_run(monitor, dispatch_start, facts, opened)?
             }
             StepState::Active { cursor, run } => (cursor, run),
@@ -451,7 +503,8 @@ where
                 facts,
             } => {
                 let dispatch_start = Instant::now();
-                let opened = S::open_rows_sync(source, plan);
+                let opened =
+                    S::open_rows_sync_with_options(source, plan, self.exact_output_total);
                 self.begin_run(monitor, dispatch_start, facts, opened)?
             }
             StepState::Active { cursor, run } => (cursor, run),
@@ -598,6 +651,14 @@ where
     pub fn monitor<M: Observe<S::Item>>(self, monitor: M) -> Pages<'a, S, Out, Mode, M> {
         Pages {
             rows: self.rows.monitor(monitor),
+            size: self.size,
+        }
+    }
+
+    /// Skips computing an exact `output_total` on database drivers before pulling begins.
+    pub fn uncounted(self) -> Self {
+        Pages {
+            rows: self.rows.uncounted(),
             size: self.size,
         }
     }

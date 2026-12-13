@@ -187,9 +187,9 @@ the first arithmetic error.
 | Source | Open a cursor or terminal | Facts at startup |
 | --- | --- | --- |
 | Vec / slices | `.run()?` or `.await?` | Exact input length. A projection, sort or window can also preserve a known output count. |
-| `linqr_mongodb::Mongo` (`Dataset`) | `.await?` | `rows()` cursors compute the exact post-query count in the same aggregation (`RunFacts::output(n)`). |
-| `linqr_sqlite::Sqlite` (`Dataset`) | `.run()?` or `.await?` | `rows()` cursors obtain the exact post-query total via `COUNT(*) OVER ()` in the same SQL statement. |
-| `linqr_sqlx::Postgres` (`Dataset`) | `.await?` | Streams rows from SQLx with `COUNT(*) OVER ()` exact post-query totals. |
+| `linqr_mongodb::Mongo` (`Dataset`) | `.await?` | `rows()` cursors compute the exact post-query count in the same aggregation (`RunFacts::output(n)`), or skip counting with `.rows().uncounted()`. |
+| `linqr_sqlite::Sqlite` (`Dataset`) | `.run()?` or `.await?` | Streams rows on demand through a 32-row bounded cursor (`COUNT(*) OVER ()` for `rows()`, omitted on `.rows().uncounted()`). Holds the single-connection lock while open and releases it immediately on exhaustion or drop. |
+| `linqr_sqlx::Postgres` (`Dataset`) | `.await?` | Streams rows from SQLx pool cursors with `COUNT(*) OVER ()` exact post-query totals (omitted on `.rows().uncounted()`); active transaction cursors materialize on `&mut Transaction`. |
 | `linqr_stream::Feed::new(stream)` | `.await?` | An open stream counts arrivals and yielded rows (`RunFacts::stream()`). Its total stays unknown. |
 
 Attach a `Monitor::new()` via `.monitor(mon)` to any `Exec` or `Rows` cursor to observe startup

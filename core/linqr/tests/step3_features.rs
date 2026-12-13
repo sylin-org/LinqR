@@ -497,3 +497,123 @@ fn stateless_keyset_seek_after_handles_nullable_ties_projections_and_tampered_cu
         .unwrap_err();
     assert!(matches!(err, SeekError::InvalidCursor(_)));
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Queryable)]
+struct DeptTicket {
+    id: u64,
+    department: String,
+    priority: i64,
+    points: i64,
+    open: bool,
+}
+
+#[test]
+fn seek_after_preserves_inherited_sort_keys_and_directions_across_intervening_filters() {
+    let tickets = vec![
+        DeptTicket { id: 1, department: "ops".into(), priority: 10, points: 5, open: true },
+        DeptTicket { id: 2, department: "eng".into(), priority: 20, points: 5, open: true },
+        DeptTicket { id: 3, department: "sec".into(), priority: 30, points: 5, open: true },
+        DeptTicket { id: 4, department: "fin".into(), priority: 10, points: 9, open: false },
+    ];
+
+    // 1. P0.3 grouped reproducer: `order_by(key)` -> `query(count > 0)` -> `order_by(count)`.
+    // All 3 open departments tie on `count == 1`; inherited `r.0` tie-breaker must keep all 3 pages!
+    let grouped_q = || {
+        tickets
+            .as_slice()
+            .query(|t| t.open)
+            .group_by(|t| t.department.clone())
+            .select(|g| (g.key, g.count()))
+            .order_by(|r| r.0.clone())
+            .query(|r| r.1 > 0)
+            .order_by(|r| r.1)
+    };
+    let expected_grouped = grouped_q().all().run().unwrap();
+    assert_eq!(
+        expected_grouped,
+        vec![
+            ("eng".to_string(), 1),
+            ("ops".to_string(), 1),
+            ("sec".to_string(), 1),
+        ]
+    );
+
+    let mut cur = None;
+    let mut paged_grouped = Vec::new();
+    loop {
+        let page = grouped_q().seek_after(cur.as_ref(), 1).run().unwrap();
+        paged_grouped.extend(page.items);
+        match page.next_cursor {
+            Some(c) => cur = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(paged_grouped, expected_grouped);
+
+    // Grouped query WITHOUT unique group-key sort must be explicitly refused:
+    let non_unique_grouped = tickets
+        .as_slice()
+        .group_by(|t| t.department.clone())
+        .select(|g| (g.key, g.count()))
+        .order_by(|r| r.1)
+        .seek_after(None, 1)
+        .run();
+    assert!(matches!(
+        non_unique_grouped,
+        Err(SeekError::RequiresUniqueSortKey)
+    ));
+
+    // 2. H1 ungrouped reproducer A: `order_by(id.desc())` -> `query(open)` -> `order_by(points)`.
+    // Tied `points == 5` rows must keep `id DESC` (3, 2, 1), never overwritten with `id ASC`!
+    let desc_tie_q = || {
+        tickets
+            .as_slice()
+            .order_by(|t| t.id.desc())
+            .query(|t| t.open)
+            .order_by(|t| t.points)
+    };
+    let expected_desc_tie: Vec<DeptTicket> =
+        desc_tie_q().all().run().unwrap().into_iter().cloned().collect();
+    assert_eq!(
+        expected_desc_tie.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![3, 2, 1]
+    );
+    let mut cur = None;
+    let mut paged_desc_tie = Vec::new();
+    loop {
+        let page = desc_tie_q().seek_after(cur.as_ref(), 1).run().unwrap();
+        paged_desc_tie.extend(page.items);
+        match page.next_cursor {
+            Some(c) => cur = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(paged_desc_tie, expected_desc_tie);
+
+    // 3. H1 ungrouped reproducer B: `order_by(priority.desc())` -> `query(open)` -> `order_by(points)`.
+    // Intermediate `priority DESC` sort before filter must survive into cursor + tie-break on `id ASC`.
+    let multi_sort_q = || {
+        tickets
+            .as_slice()
+            .order_by(|t| t.priority.desc())
+            .query(|t| t.open)
+            .order_by(|t| t.points)
+    };
+    let expected_multi: Vec<DeptTicket> =
+        multi_sort_q().all().run().unwrap().into_iter().cloned().collect();
+    assert_eq!(
+        expected_multi.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![3, 2, 1]
+    );
+    let mut cur = None;
+    let mut paged_multi = Vec::new();
+    loop {
+        let page = multi_sort_q().seek_after(cur.as_ref(), 2).run().unwrap();
+        paged_multi.extend(page.items);
+        match page.next_cursor {
+            Some(c) => cur = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(paged_multi, expected_multi);
+}

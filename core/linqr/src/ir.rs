@@ -44,6 +44,32 @@ impl fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ColumnUsage {
+    Filter,
+    Sort,
+    Project,
+    Explain,
+}
+
+/// Output projection demand inspected during column-usage analysis.
+#[derive(Clone, Copy, Debug)]
+pub enum ProjectionAccess<'a> {
+    Rows,
+    Cardinality,
+    Measures(&'a [AggregateOp]),
+    StagesOnly,
+}
+
+/// Authoritative record of a column access collected from a logical plan, join branch, or semi-join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordedTouch {
+    /// Field index in the query's current output/composite schema.
+    Local(u16, ColumnUsage),
+    /// Field index on a specific leaf relation schema (used for semi-joins and pre-join branches).
+    Schema(&'static Schema, u16, ColumnUsage),
+}
+
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
@@ -59,6 +85,12 @@ pub enum EvalError {
     InvalidValue(EncodeError),
     /// A scalar could not be decoded into the query's requested Rust output.
     Decode(DecodeError),
+    /// A column guard or permit denied access to a column in a branch, join, or projection.
+    AccessDenied {
+        field: String,
+        usage: ColumnUsage,
+        reason: String,
+    },
 }
 
 impl fmt::Display for EvalError {
@@ -72,6 +104,9 @@ impl fmt::Display for EvalError {
             EvalError::NonFiniteFloat => f.write_str("a float that is NaN or infinite is not a value"),
             EvalError::InvalidValue(err) => fmt::Display::fmt(err, f),
             EvalError::Decode(err) => fmt::Display::fmt(err, f),
+            EvalError::AccessDenied { field, usage, .. } => {
+                write!(f, "access to {field} as {usage:?} was denied")
+            }
         }
     }
 }
@@ -1758,107 +1793,313 @@ impl<T: Queryable> LogicalPlan<T> {
     pub(crate) fn projection_start(&self) -> usize {
         match &self.snapshot { Snapshot::Inline { .. } => 0, Snapshot::Built(data) => data.projection_start }
     }
+}
 
-    /// Computes semantic `OrderState` starting from `initial` (`UnorderedBag` for a source with no row order, `TotalOrder` for a slice).
-    pub fn order_state(&self, initial: OrderState) -> OrderState {
+/// Uniqueness domain governing when a composite sort key establishes a [`OrderState::TotalOrder`].
+#[derive(Clone, Copy, Debug)]
+pub enum UniqueDomain<'a> {
+    Entity(Option<FieldId>),
+    Group(&'a GroupSpec),
+}
+
+/// Drops sort keys that cannot change row order (duplicate expressions and keys following the
+/// domain's unique key), while retaining fallible expressions so checked arithmetic errors are
+/// never optimized away. Returns `(normalized_keys, establishes_unique_order)`.
+pub fn normalize_sort_keys_with_uniqueness(
+    arena: &PlanArena,
+    keys: Vec<SortSpec>,
+    domain: &UniqueDomain<'_>,
+) -> (Vec<SortSpec>, bool) {
+    let mut out: Vec<SortSpec> = Vec::with_capacity(keys.len());
+    let mut total = matches!(domain, UniqueDomain::Group(spec) if spec.keys.is_empty());
+    let mut covered_group_keys = match domain {
+        UniqueDomain::Entity(_) => Vec::new(),
+        UniqueDomain::Group(spec) => vec![false; spec.keys.len()],
+    };
+    for k in keys {
+        let fallible = arena.is_fallible(k.expr);
+        if (total || out.iter().any(|o| o.expr == k.expr)) && !fallible {
+            continue;
+        }
+        match domain {
+            UniqueDomain::Entity(unique_key) => {
+                if matches!(arena.node(k.expr), ExprNode::Field(f) if Some(*f) == *unique_key) {
+                    total = true;
+                }
+            }
+            UniqueDomain::Group(spec) => {
+                if let ExprNode::GroupSlot {
+                    generation, slot, ..
+                } = arena.node(k.expr)
+                {
+                    if *generation == spec.generation {
+                        if let Some(GroupSlot::Key(idx)) = spec.slots.get(*slot as usize) {
+                            covered_group_keys[*idx] = true;
+                            if covered_group_keys.iter().all(|&c| c) {
+                                total = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(k);
+    }
+    (out, total)
+}
+
+/// Authoritative ordering summary of a [`LogicalPlan`] from an `initial` source order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveOrder {
+    pub state: OrderState,
+    /// Inherited composite sort keys in the plan's final row domain (`[primary, ..., tie_breaker]`).
+    pub keys: Vec<SortSpec>,
+    /// True iff `keys` alone uniquely identify every row in the final row domain.
+    pub keys_unique: bool,
+    /// True iff any non-zero `Skip` or `Take` ran while `state != OrderState::TotalOrder`.
+    pub has_nondeterministic_window: bool,
+}
+
+impl<T: Queryable> LogicalPlan<T> {
+    /// Computes the authoritative [`EffectiveOrder`] across all stages starting from `initial`.
+    pub fn effective_order(&self, initial: OrderState) -> EffectiveOrder {
+        let data = self.data();
+        let arena = &data.arena;
         let mut state = initial;
-        let mut post_group_unique: Option<Option<(u16, Vec<u16>)>> = None;
-        for st in &self.data().stages {
+        let mut domain = UniqueDomain::Entity(T::KEY);
+        let mut keys: Vec<SortSpec> = Vec::new();
+        let mut keys_unique = false;
+        let mut has_nondeterministic_window = false;
+
+        for st in &data.stages {
             match st {
                 LogicalStage::Group(spec) => {
-                    let unique_slots: Option<Vec<u16>> = (0..spec.keys.len())
-                        .map(|ki| {
-                            spec.slots
-                                .iter()
-                                .position(|s| *s == GroupSlot::Key(ki))
-                                .map(|pos| pos as u16)
-                        })
-                        .collect();
-                    post_group_unique = Some(unique_slots.map(|slots| (spec.generation, slots)));
-                    state = if initial == OrderState::TotalOrder && state == OrderState::TotalOrder {
+                    domain = UniqueDomain::Group(spec);
+                    keys.clear();
+                    keys_unique = spec.keys.is_empty();
+                    state = if keys_unique
+                        || (initial == OrderState::TotalOrder && state == OrderState::TotalOrder)
+                    {
                         OrderState::TotalOrder
                     } else {
                         OrderState::UnorderedBag
                     };
                 }
-                LogicalStage::Sort(keys) if !keys.is_empty() => {
-                    let includes_pk = match &post_group_unique {
-                        None => keys.iter().any(|k| {
-                            matches!(self.data().arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
-                        }),
-                        Some(Some((gen, req_slots))) => req_slots.iter().all(|req| {
-                            keys.iter().any(|k| {
-                                matches!(
-                                    self.data().arena.node(k.expr),
-                                    ExprNode::GroupSlot { generation, slot, .. }
-                                        if *generation == *gen && *slot == *req
-                                )
-                            })
-                        }),
-                        Some(None) => false,
-                    };
-                    state = if includes_pk || state == OrderState::TotalOrder {
+                LogicalStage::Sort(new_keys) if !new_keys.is_empty() => {
+                    let mut merged = new_keys.clone();
+                    merged.extend(keys);
+                    let (norm, unique) =
+                        normalize_sort_keys_with_uniqueness(arena, merged, &domain);
+                    keys = norm;
+                    keys_unique = unique;
+                    state = if unique || state == OrderState::TotalOrder {
                         OrderState::TotalOrder
                     } else {
                         OrderState::PartialOrder
                     };
                 }
+                LogicalStage::Skip(n) | LogicalStage::Take(n) => {
+                    if *n > 0 && state != OrderState::TotalOrder {
+                        has_nondeterministic_window = true;
+                    }
+                }
                 _ => {}
             }
         }
-        state
+
+        EffectiveOrder {
+            state,
+            keys,
+            keys_unique,
+            has_nondeterministic_window,
+        }
+    }
+
+    /// Computes semantic `OrderState` starting from `initial` (`UnorderedBag` for a source with no row order, `TotalOrder` for a slice).
+    pub fn order_state(&self, initial: OrderState) -> OrderState {
+        self.effective_order(initial).state
     }
 
     /// True if `Skip` or `Take` is applied while ordering is not `TotalOrder` (non-deterministic row selection).
     pub fn has_nondeterministic_window(&self, initial: OrderState) -> bool {
-        let mut state = initial;
-        let mut post_group_unique: Option<Option<(u16, Vec<u16>)>> = None;
-        for st in &self.data().stages {
-            match st {
-                LogicalStage::Group(spec) => {
-                    let unique_slots: Option<Vec<u16>> = (0..spec.keys.len())
-                        .map(|ki| {
-                            spec.slots
-                                .iter()
-                                .position(|s| *s == GroupSlot::Key(ki))
-                                .map(|pos| pos as u16)
-                        })
-                        .collect();
-                    post_group_unique = Some(unique_slots.map(|slots| (spec.generation, slots)));
-                    state = if initial == OrderState::TotalOrder && state == OrderState::TotalOrder {
-                        OrderState::TotalOrder
-                    } else {
-                        OrderState::UnorderedBag
-                    };
+        self.effective_order(initial).has_nondeterministic_window
+    }
+
+    /// Collects all `(FieldId, ColumnUsage)` touches across this plan's stages, resolving
+    /// post-group `GroupSlot` references back to their underlying source columns.
+    pub fn collect_local_stage_touches(
+        &self,
+        include_group_aggs: bool,
+        out: &mut Vec<(u16, ColumnUsage)>,
+    ) {
+        let arena = self.arena();
+        let group_specs: Vec<&GroupSpec> = self
+            .stages()
+            .iter()
+            .filter_map(|s| match s {
+                LogicalStage::Group(spec) => Some(spec),
+                _ => None,
+            })
+            .collect();
+        for stage in self.stages() {
+            collect_stage_expr_touches(
+                arena,
+                &group_specs,
+                stage,
+                include_group_aggs,
+                out,
+            );
+        }
+    }
+
+    /// Collects all stage touches of this plan tagged with `T::schema()`.
+    pub fn collect_schema_stage_touches(
+        &self,
+        include_group_aggs: bool,
+        out: &mut Vec<RecordedTouch>,
+    ) {
+        let schema = T::schema();
+        let mut local = Vec::new();
+        self.collect_local_stage_touches(include_group_aggs, &mut local);
+        for (fid, usage) in local {
+            out.push(RecordedTouch::Schema(schema, fid, usage));
+        }
+    }
+
+    /// Authoritative column-usage summary for this plan under `projection` demand, appending
+    /// `RecordedTouch::Local(fid, usage)` for every referenced stage and output column.
+    pub fn collect_plan_touches(
+        &self,
+        projection: ProjectionAccess<'_>,
+        out: &mut Vec<RecordedTouch>,
+    ) {
+        let include_group_aggs = !matches!(projection, ProjectionAccess::StagesOnly);
+        let mut local = Vec::new();
+        self.collect_local_stage_touches(include_group_aggs, &mut local);
+        let arena = self.arena();
+        let group_specs: Vec<&GroupSpec> = self
+            .stages()
+            .iter()
+            .filter_map(|s| match s {
+                LogicalStage::Group(spec) => Some(spec),
+                _ => None,
+            })
+            .collect();
+        let mut project = |expr| {
+            visit_resolved_touches(
+                arena,
+                &group_specs,
+                expr,
+                ColumnUsage::Project,
+                &mut local,
+            );
+        };
+        match projection {
+            ProjectionAccess::Rows if self.projections().is_empty() => {
+                if let Some(last_group) = group_specs.last() {
+                    for gs in &last_group.slots {
+                        match gs {
+                            GroupSlot::Key(k) => {
+                                visit_resolved_touches(
+                                    arena,
+                                    &group_specs,
+                                    last_group.keys[*k],
+                                    ColumnUsage::Project,
+                                    &mut local,
+                                );
+                            }
+                            GroupSlot::Aggregate(op) => {
+                                if let Some(expr) = op.expr() {
+                                    visit_resolved_touches(
+                                        arena,
+                                        &group_specs,
+                                        expr,
+                                        ColumnUsage::Project,
+                                        &mut local,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for id in 0..T::LEAVES {
+                        local.push((id as u16, ColumnUsage::Project));
+                    }
                 }
-                LogicalStage::Sort(keys) if !keys.is_empty() => {
-                    let includes_pk = match &post_group_unique {
-                        None => keys.iter().any(|k| {
-                            matches!(self.data().arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
-                        }),
-                        Some(Some((gen, req_slots))) => req_slots.iter().all(|req| {
-                            keys.iter().any(|k| {
-                                matches!(
-                                    self.data().arena.node(k.expr),
-                                    ExprNode::GroupSlot { generation, slot, .. }
-                                        if *generation == *gen && *slot == *req
-                                )
-                            })
-                        }),
-                        Some(None) => false,
-                    };
-                    state = if includes_pk || state == OrderState::TotalOrder {
-                        OrderState::TotalOrder
-                    } else {
-                        OrderState::PartialOrder
-                    };
+            }
+            ProjectionAccess::Rows => self.projections().iter().copied().for_each(&mut project),
+            ProjectionAccess::Cardinality => self.projection_checks().for_each(&mut project),
+            ProjectionAccess::Measures(ops) => {
+                ops.iter().filter_map(|op| op.expr()).for_each(&mut project)
+            }
+            ProjectionAccess::StagesOnly => {}
+        }
+        for (fid, usage) in local {
+            out.push(RecordedTouch::Local(fid, usage));
+        }
+    }
+}
+
+/// Resolves an expression (including post-group `GroupSlot` references) down to base `(field_id, ColumnUsage)` touches.
+pub fn visit_resolved_touches(
+    arena: &PlanArena,
+    groups: &[&GroupSpec],
+    id: ExprId,
+    usage: ColumnUsage,
+    out: &mut Vec<(u16, ColumnUsage)>,
+) {
+    match arena.node(id) {
+        ExprNode::Field(fid) => out.push((fid.0, usage)),
+        ExprNode::GroupSlot {
+            generation, slot, ..
+        } => {
+            if let Some(spec) = groups.iter().find(|g| g.generation == *generation) {
+                if let Some(gs) = spec.slots.get(*slot as usize) {
+                    match gs {
+                        GroupSlot::Key(k) => {
+                            visit_resolved_touches(arena, groups, spec.keys[*k], usage, out);
+                        }
+                        GroupSlot::Aggregate(op) => {
+                            if let Some(expr) = op.expr() {
+                                visit_resolved_touches(arena, groups, expr, usage, out);
+                            }
+                        }
+                    }
                 }
-                LogicalStage::Skip(n) if *n > 0 && state != OrderState::TotalOrder => return true,
-                LogicalStage::Take(n) if *n > 0 && state != OrderState::TotalOrder => return true,
-                _ => {}
             }
         }
-        false
+        node => node.visit_children(|child| visit_resolved_touches(arena, groups, child, usage, out)),
+    }
+}
+
+/// Collects `(field_id, ColumnUsage)` touches for a single [`LogicalStage`].
+pub fn collect_stage_expr_touches(
+    arena: &PlanArena,
+    groups: &[&GroupSpec],
+    stage: &LogicalStage,
+    include_group_aggs: bool,
+    out: &mut Vec<(u16, ColumnUsage)>,
+) {
+    match stage {
+        LogicalStage::Filter(expr) => {
+            visit_resolved_touches(arena, groups, *expr, ColumnUsage::Filter, out);
+        }
+        LogicalStage::Sort(keys) => {
+            for key in keys {
+                visit_resolved_touches(arena, groups, key.expr, ColumnUsage::Sort, out);
+            }
+        }
+        LogicalStage::Group(spec) => {
+            for &key in &spec.keys {
+                visit_resolved_touches(arena, groups, key, ColumnUsage::Sort, out);
+            }
+            if include_group_aggs {
+                for expr in spec.aggregates().filter_map(AggregateOp::expr) {
+                    visit_resolved_touches(arena, groups, expr, ColumnUsage::Project, out);
+                }
+            }
+        }
+        LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
     }
 }
 

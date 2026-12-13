@@ -576,8 +576,8 @@ impl<T: ColumnType> Val<Option<T>> {
 }
 
 #[doc(hidden)]
-pub fn opt_struct_is_none(base: u16, leaves: usize) -> bool {
-    probe(|a| expression::opt_struct_is_none(a, base, leaves))
+pub fn opt_struct_is_none(base: u16, leaves: usize, witness: Option<usize>) -> bool {
+    probe(|a| expression::opt_struct_is_none(a, base, leaves, witness))
 }
 
 // ============================================================================

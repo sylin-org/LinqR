@@ -14,7 +14,9 @@ use crate::plan::{
 };
 use linqr::guard::{Permit, Permitted};
 use linqr::inspect::ExplainSource;
-use linqr::ir::{AggregateOp, EvalError, Filter, LogicalPlan, Plan, Scalar, Schema};
+use linqr::ir::{
+    AggregateOp, EvalError, Filter, LogicalPlan, Plan, RecordedTouch, Scalar, Schema,
+};
 use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
     RelationshipBackend,
@@ -645,25 +647,42 @@ impl<'a, D: DriverBase> Db<'a, D> {
 }
 
 // ============================================================================
-// `Dataset<'a, D, T>`, `Table<'a, D, T>`, `Collection<'a, D, T>`
+// `Dataset<'a, D, T, Access>`, `Table`, `Collection`, `ScopedTable`, `ScopedCollection`
 // ============================================================================
+
+/// Access-state marker for an unrestricted [`Dataset`] handle (exposes `.driver()` and `.with_name(..)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Open;
+
+/// Access-state marker for a scoped [`Dataset`] handle. Irreversibly hides `.driver()` and `.with_name(..)`
+/// so a mandatory row scope cannot be bypassed through the underlying driver or by retargeting the relation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sealed;
 
 /// Universal queryable handle to a table or collection inside a [`Db`] driver `D`.
 ///
 /// `mandatory_scope` stays strictly private and is always lowered ahead of stage 0.
-pub struct Dataset<'a, D, T: Queryable> {
+/// Calling `.scoped(..)` transitions `Access` from [`Open`] to [`Sealed`], hiding raw driver
+/// and relation-retargeting escape hatches at compile time.
+pub struct Dataset<'a, D, T: Queryable, Access = Open> {
     driver: D,
     name: Arc<str>,
     mandatory_scope: Option<Filter<T>>,
-    _entity: PhantomData<fn() -> (&'a (), T)>,
+    _entity: PhantomData<fn() -> (&'a (), T, Access)>,
 }
 
 /// Alias of [`Dataset`] for relational adapters.
-pub type Table<'a, D, T> = Dataset<'a, D, T>;
+pub type Table<'a, D, T, Access = Open> = Dataset<'a, D, T, Access>;
 /// Alias of [`Dataset`] for document adapters.
-pub type Collection<'a, D, T> = Dataset<'a, D, T>;
+pub type Collection<'a, D, T, Access = Open> = Dataset<'a, D, T, Access>;
+/// Alias of a capability-sealed [`Dataset`].
+pub type ScopedDataset<'a, D, T> = Dataset<'a, D, T, Sealed>;
+/// Alias of a capability-sealed relational [`Table`].
+pub type ScopedTable<'a, D, T> = Dataset<'a, D, T, Sealed>;
+/// Alias of a capability-sealed document [`Collection`].
+pub type ScopedCollection<'a, D, T> = Dataset<'a, D, T, Sealed>;
 
-impl<D: Clone, T: Queryable> Clone for Dataset<'_, D, T> {
+impl<D: Clone, T: Queryable, Access> Clone for Dataset<'_, D, T, Access> {
     fn clone(&self) -> Self {
         Self {
             driver: self.driver.clone(),
@@ -674,7 +693,7 @@ impl<D: Clone, T: Queryable> Clone for Dataset<'_, D, T> {
     }
 }
 
-impl<D: fmt::Debug, T: Queryable> fmt::Debug for Dataset<'_, D, T> {
+impl<D: fmt::Debug, T: Queryable, Access> fmt::Debug for Dataset<'_, D, T, Access> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dataset")
             .field("driver", &self.driver)
@@ -684,7 +703,7 @@ impl<D: fmt::Debug, T: Queryable> fmt::Debug for Dataset<'_, D, T> {
     }
 }
 
-impl<D, T: Queryable> Dataset<'_, D, T> {
+impl<D, T: Queryable> Dataset<'_, D, T, Open> {
     pub fn new(driver: D) -> Self
     where
         D: DriverBase,
@@ -708,17 +727,19 @@ impl<D, T: Queryable> Dataset<'_, D, T> {
         self
     }
 
+    pub fn driver(&self) -> &D {
+        &self.driver
+    }
+}
+
+impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    pub fn driver(&self) -> &D {
-        &self.driver
-    }
-
-    /// Seals a mandatory predicate ahead of stage 0. Subsequent `.scoped(..)` calls narrow by
-    /// conjunction and never widen an existing scope.
-    pub fn scoped<R, F>(&self, f: F) -> Self
+    /// Seals a mandatory predicate ahead of stage 0 and transitions to [`Sealed`], hiding
+    /// `.driver()` and `.with_name(..)`. Subsequent `.scoped(..)` calls narrow by conjunction.
+    pub fn scoped<R, F>(&self, f: F) -> Dataset<'a, D, T, Sealed>
     where
         D: Clone,
         T: Queryable,
@@ -729,7 +750,7 @@ impl<D, T: Queryable> Dataset<'_, D, T> {
     }
 
     /// Seals a reusable typed [`Filter`] ahead of stage 0, conjoining onto any existing scope.
-    pub fn scoped_filter(&self, filter: &Filter<T>) -> Self
+    pub fn scoped_filter(&self, filter: &Filter<T>) -> Dataset<'a, D, T, Sealed>
     where
         D: Clone,
     {
@@ -737,7 +758,7 @@ impl<D, T: Queryable> Dataset<'_, D, T> {
             Some(existing) => existing.clone().then(filter),
             None => filter.clone(),
         });
-        Self {
+        Dataset {
             driver: self.driver.clone(),
             name: Arc::clone(&self.name),
             mandatory_scope,
@@ -746,7 +767,7 @@ impl<D, T: Queryable> Dataset<'_, D, T> {
     }
 
     /// Validates and seals a filter-only [`Plan`] ahead of stage 0.
-    pub fn try_scoped_plan(&self, plan: &Plan<T>) -> Result<Self, PlanAlgebraError>
+    pub fn try_scoped_plan(&self, plan: &Plan<T>) -> Result<Dataset<'a, D, T, Sealed>, PlanAlgebraError>
     where
         D: Clone,
         T: Queryable,
@@ -755,8 +776,8 @@ impl<D, T: Queryable> Dataset<'_, D, T> {
         Ok(self.scoped_filter(&filter))
     }
 
-    /// Seals `permit`'s row scope onto this handle while returning a [`Dataset`] usable in joins.
-    pub fn scoped_permit(&self, permit: &Permit<T>) -> Self
+    /// Seals `permit`'s row scope onto this handle while returning a [`ScopedDataset`] usable in joins.
+    pub fn scoped_permit(&self, permit: &Permit<T>) -> Dataset<'a, D, T, Sealed>
     where
         D: Clone,
         T: Queryable,
@@ -765,14 +786,20 @@ impl<D, T: Queryable> Dataset<'_, D, T> {
     }
 
     /// Wraps this dataset with a server-pushed [`Permit`], enforcing both its sealed row scope
-    /// ahead of stage 0 and column-level authorization across query execution terminals.
-    pub fn permit(&self, permit: &Permit<T>) -> Permitted<Self>
+    /// ahead of stage 0 and column-level authorization across query execution terminals and joins.
+    pub fn permit(&self, permit: &Permit<T>) -> Permitted<Dataset<'a, D, T, Sealed>>
     where
         D: Clone,
         D: DriverBase,
         T: Queryable,
     {
-        Permitted::new(self.clone(), permit.clone())
+        let sealed = Dataset {
+            driver: self.driver.clone(),
+            name: Arc::clone(&self.name),
+            mandatory_scope: self.mandatory_scope.clone(),
+            _entity: PhantomData,
+        };
+        Permitted::new(sealed, permit.clone())
     }
 }
 
@@ -823,6 +850,10 @@ impl<'a, D, Shape: Queryable> StoreJoinedSource<'a, D, Shape> {
 impl<D: DriverBase, Shape: Queryable> LinqSource for StoreJoinedSource<'_, D, Shape> {
     type Entity = Shape;
     type Family = D::Family;
+
+    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.tree.collect_backend_touches(out);
+    }
 }
 
 impl<'a, D: DriverBase, Shape: Queryable> JoinedTreeSource for StoreJoinedSource<'a, D, Shape> {
@@ -841,6 +872,11 @@ impl<'a, D: DriverBase> JoinBackend for StoreJoin<'a, D> {
             tree,
             _shape: PhantomData,
         }
+    }
+
+    fn leaf_touches(&self, base_offset: usize, out: &mut Vec<RecordedTouch>) -> usize {
+        self.relation.collect_user_touches(Some(base_offset), out);
+        self.relation.leaves()
     }
 }
 
@@ -865,10 +901,6 @@ impl<D: Clone, T> Clone for RelatedDataset<'_, D, T> {
 }
 
 impl<D, T> RelatedDataset<'_, D, T> {
-    pub fn driver(&self) -> &D {
-        &self.driver
-    }
-
     pub fn permit(&self, permit: &Permit<T>) -> Permitted<Self>
     where
         D: Clone + DriverBase,
@@ -1109,7 +1141,7 @@ fn bound_opt(bound: Option<usize>) -> Option<usize> {
     bound.filter(|&b| i64::try_from(b).is_ok())
 }
 
-impl<D: Clone, T: Queryable> Dataset<'_, D, T> {
+impl<D: Clone, T: Queryable, Access> Dataset<'_, D, T, Access> {
     fn prepare_request(
         &self,
         plan: &LogicalPlan<T>,
@@ -1189,20 +1221,20 @@ fn prepare_join_request<'d, D: DriverBase, Shape: Queryable>(
 }
 
 // ============================================================================
-// LinqR source trait implementations: `Dataset` & `&Dataset`
+// LinqR source trait implementations: `Dataset`, `&Dataset`, & `Permitted<Dataset>`
 // ============================================================================
 
-impl<D: DriverBase, T: Queryable> LinqSource for Dataset<'_, D, T> {
+impl<D: DriverBase, T: Queryable, Access> LinqSource for Dataset<'_, D, T, Access> {
     type Entity = T;
     type Family = D::Family;
 }
 
-impl<D: DriverBase, T: Queryable> LinqSource for &Dataset<'_, D, T> {
+impl<D: DriverBase, T: Queryable, Access> LinqSource for &Dataset<'_, D, T, Access> {
     type Entity = T;
     type Family = D::Family;
 }
 
-impl<'d, D: DriverBase, T: Queryable> JoinSource for Dataset<'d, D, T> {
+impl<'d, D: DriverBase, T: Queryable, Access> JoinSource for Dataset<'d, D, T, Access> {
     type Backend = StoreJoin<'d, D>;
 
     fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
@@ -1218,20 +1250,52 @@ impl<'d, D: DriverBase, T: Queryable> JoinSource for Dataset<'d, D, T> {
             _lt: PhantomData,
         }
     }
+
+    fn permitted_join_leaf(
+        self,
+        permit: &Permit<Self::Entity>,
+        prior_touches: Vec<RecordedTouch>,
+        user_plan: LogicalPlan<Self::Entity>,
+    ) -> Self::Backend {
+        let mut relation = StorageRelation::from_table::<T>(
+            self.name.as_ref().to_owned(),
+            self.mandatory_scope.as_deref(),
+        );
+        relation.push_mandatory_scope(permit.__sealed_row_scope());
+        let relation = relation
+            .with_leaf_guard(permit.__leaf_column_checker(), prior_touches)
+            .with_plan(&user_plan);
+        StoreJoin {
+            driver: self.driver,
+            relation,
+            cross_database: false,
+            _lt: PhantomData,
+        }
+    }
 }
 
-impl<'d, D: DriverBase, T: Queryable> JoinSource for &Dataset<'d, D, T> {
+impl<'d, D: DriverBase, T: Queryable, Access> JoinSource for &Dataset<'d, D, T, Access> {
     type Backend = StoreJoin<'d, D>;
 
     fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
         self.clone().join_leaf(plan)
     }
+
+    fn permitted_join_leaf(
+        self,
+        permit: &Permit<Self::Entity>,
+        prior_touches: Vec<RecordedTouch>,
+        user_plan: LogicalPlan<Self::Entity>,
+    ) -> Self::Backend {
+        self.clone()
+            .permitted_join_leaf(permit, prior_touches, user_plan)
+    }
 }
 
-impl<D: DriverBase, T: Queryable> JoinStart for Dataset<'_, D, T> {}
-impl<D: DriverBase, T: Queryable> JoinStart for &Dataset<'_, D, T> {}
+impl<D: DriverBase, T: Queryable, Access> JoinStart for Dataset<'_, D, T, Access> {}
+impl<D: DriverBase, T: Queryable, Access> JoinStart for &Dataset<'_, D, T, Access> {}
 
-impl<D: SyncDriver, T: Queryable> Executor for Dataset<'_, D, T> {
+impl<D: SyncDriver, T: Queryable, Access> Executor for Dataset<'_, D, T, Access> {
     type Error = StorageError;
 
     fn exec_fetch<Out: FromRow>(
@@ -1272,7 +1336,7 @@ impl<D: SyncDriver, T: Queryable> Executor for Dataset<'_, D, T> {
     }
 }
 
-impl<D: SyncDriver, T: Queryable> Executor for &Dataset<'_, D, T> {
+impl<D: SyncDriver, T: Queryable, Access> Executor for &Dataset<'_, D, T, Access> {
     type Error = StorageError;
 
     fn exec_fetch<Out: FromRow>(
@@ -1308,7 +1372,7 @@ impl<D: SyncDriver, T: Queryable> Executor for &Dataset<'_, D, T> {
     }
 }
 
-impl<'d, D: AsyncDriver<'d>, T: Queryable> AsyncExecutor for Dataset<'d, D, T> {
+impl<'d, D: AsyncDriver<'d>, T: Queryable, Access> AsyncExecutor for Dataset<'d, D, T, Access> {
     type Error = StorageError;
     type FetchFuture<Out: FromRow> =
         DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
@@ -1368,7 +1432,7 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable> AsyncExecutor for Dataset<'d, D, T> {
     }
 }
 
-impl<'d, D: AsyncDriver<'d>, T: Queryable> AsyncExecutor for &Dataset<'d, D, T> {
+impl<'d, D: AsyncDriver<'d>, T: Queryable, Access> AsyncExecutor for &Dataset<'d, D, T, Access> {
     type Error = StorageError;
     type FetchFuture<Out: FromRow> =
         DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
@@ -1428,7 +1492,7 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable> AsyncExecutor for &Dataset<'d, D, T> 
     }
 }
 
-impl<'d, D, F, T, Out, Mode> RowSource<Out, Mode> for Dataset<'d, D, T>
+impl<'d, D, F, T, Out, Mode, Access> RowSource<Out, Mode> for Dataset<'d, D, T, Access>
 where
     D: DriverBase<Family = F> + FamilyRowDriver<'d, F>,
     T: Queryable,
@@ -1450,6 +1514,19 @@ where
         Mode: 'c;
 
     fn open_rows<'c>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'c>
+    where
+        Self: 'c,
+        Out: 'c,
+        Mode: 'c,
+    {
+        self.open_rows_with_options(plan, true)
+    }
+
+    fn open_rows_with_options<'c>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Self::OpenFuture<'c>
     where
         Self: 'c,
         Out: 'c,
@@ -1459,12 +1536,12 @@ where
             &plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
             None,
-            true,
+            exact_output_total,
         ))
     }
 }
 
-impl<'d, D, F, T, Out, Mode> RowSource<Out, Mode> for &Dataset<'d, D, T>
+impl<'d, D, F, T, Out, Mode, Access> RowSource<Out, Mode> for &Dataset<'d, D, T, Access>
 where
     D: DriverBase<Family = F> + FamilyRowDriver<'d, F>,
     T: Queryable,
@@ -1491,11 +1568,24 @@ where
         Out: 'c,
         Mode: 'c,
     {
-        self.clone().open_rows(plan)
+        self.clone().open_rows_with_options(plan, true)
+    }
+
+    fn open_rows_with_options<'c>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Self::OpenFuture<'c>
+    where
+        Self: 'c,
+        Out: 'c,
+        Mode: 'c,
+    {
+        self.clone().open_rows_with_options(plan, exact_output_total)
     }
 }
 
-impl<'d, D, F, T, Out, Mode> SyncRowSource<Out, Mode> for Dataset<'d, D, T>
+impl<'d, D, F, T, Out, Mode, Access> SyncRowSource<Out, Mode> for Dataset<'d, D, T, Access>
 where
     D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F>,
     T: Queryable,
@@ -1510,11 +1600,24 @@ where
         Out: 'c,
         Mode: 'c,
     {
+        self.open_rows_sync_with_options(plan, true)
+    }
+
+    fn open_rows_sync_with_options<'c>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
+    where
+        Self: 'c,
+        Out: 'c,
+        Mode: 'c,
+    {
         self.prepare_request(
             &plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
             None,
-            true,
+            exact_output_total,
         )?
         .open_sync()
     }
@@ -1533,7 +1636,7 @@ where
     }
 }
 
-impl<'d, D, F, T, Out, Mode> SyncRowSource<Out, Mode> for &Dataset<'d, D, T>
+impl<'d, D, F, T, Out, Mode, Access> SyncRowSource<Out, Mode> for &Dataset<'d, D, T, Access>
 where
     D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F>,
     T: Queryable,
@@ -1548,7 +1651,21 @@ where
         Out: 'c,
         Mode: 'c,
     {
-        self.clone().open_rows_sync(plan)
+        self.clone().open_rows_sync_with_options(plan, true)
+    }
+
+    fn open_rows_sync_with_options<'c>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
+    where
+        Self: 'c,
+        Out: 'c,
+        Mode: 'c,
+    {
+        self.clone()
+            .open_rows_sync_with_options(plan, exact_output_total)
     }
 
     fn next_row_sync<'c>(
@@ -1565,7 +1682,7 @@ where
     }
 }
 
-impl<D: DriverBase, T: Queryable> ExplainSource for Dataset<'_, D, T> {
+impl<D: DriverBase, T: Queryable, Access> ExplainSource for Dataset<'_, D, T, Access> {
     type Explanation = D::Explanation;
     type Demand = Inspection;
 
@@ -1582,7 +1699,7 @@ impl<D: DriverBase, T: Queryable> ExplainSource for Dataset<'_, D, T> {
     }
 }
 
-impl<D: DriverBase, T: Queryable> ExplainSource for &Dataset<'_, D, T> {
+impl<D: DriverBase, T: Queryable, Access> ExplainSource for &Dataset<'_, D, T, Access> {
     type Explanation = D::Explanation;
     type Demand = Inspection;
 
@@ -1597,17 +1714,25 @@ impl<D: DriverBase, T: Queryable> ExplainSource for &Dataset<'_, D, T> {
 }
 
 // ============================================================================
-// LinqR source trait implementations: `RelatedDataset` & `&RelatedDataset`
+// LinqR source trait implementations: `RelatedDataset`, `&RelatedDataset`, & `Permitted<RelatedDataset>`
 // ============================================================================
 
 impl<D: DriverBase, T: Queryable> LinqSource for RelatedDataset<'_, D, T> {
     type Entity = T;
     type Family = D::Family;
+
+    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.relation.collect_user_touches(Some(0), out);
+    }
 }
 
 impl<D: DriverBase, T: Queryable> LinqSource for &RelatedDataset<'_, D, T> {
     type Entity = T;
     type Family = D::Family;
+
+    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.relation.collect_user_touches(Some(0), out);
+    }
 }
 
 impl<'d, D: DriverBase, T: Queryable> JoinSource for RelatedDataset<'d, D, T> {
@@ -1621,6 +1746,25 @@ impl<'d, D: DriverBase, T: Queryable> JoinSource for RelatedDataset<'d, D, T> {
             _lt: PhantomData,
         }
     }
+
+    fn permitted_join_leaf(
+        self,
+        permit: &Permit<Self::Entity>,
+        prior_touches: Vec<RecordedTouch>,
+        user_plan: LogicalPlan<Self::Entity>,
+    ) -> Self::Backend {
+        let mut relation = self.relation;
+        relation.push_mandatory_scope(permit.__sealed_row_scope());
+        let relation = relation
+            .with_leaf_guard(permit.__leaf_column_checker(), prior_touches)
+            .with_plan(&user_plan);
+        StoreJoin {
+            driver: self.driver,
+            relation,
+            cross_database: self.cross_database,
+            _lt: PhantomData,
+        }
+    }
 }
 
 impl<'d, D: DriverBase, T: Queryable> JoinSource for &RelatedDataset<'d, D, T> {
@@ -1628,6 +1772,16 @@ impl<'d, D: DriverBase, T: Queryable> JoinSource for &RelatedDataset<'d, D, T> {
 
     fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
         self.clone().join_leaf(plan)
+    }
+
+    fn permitted_join_leaf(
+        self,
+        permit: &Permit<Self::Entity>,
+        prior_touches: Vec<RecordedTouch>,
+        user_plan: LogicalPlan<Self::Entity>,
+    ) -> Self::Backend {
+        self.clone()
+            .permitted_join_leaf(permit, prior_touches, user_plan)
     }
 }
 
@@ -1858,11 +2012,24 @@ where
         Out: 'c,
         Mode: 'c,
     {
+        self.open_rows_with_options(plan, true)
+    }
+
+    fn open_rows_with_options<'c>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Self::OpenFuture<'c>
+    where
+        Self: 'c,
+        Out: 'c,
+        Mode: 'c,
+    {
         PreparedRequest::open_async(self.prepare_request(
             &plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
             None,
-            true,
+            exact_output_total,
         ))
     }
 }
@@ -1894,7 +2061,20 @@ where
         Out: 'c,
         Mode: 'c,
     {
-        self.clone().open_rows(plan)
+        self.clone().open_rows_with_options(plan, true)
+    }
+
+    fn open_rows_with_options<'c>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Self::OpenFuture<'c>
+    where
+        Self: 'c,
+        Out: 'c,
+        Mode: 'c,
+    {
+        self.clone().open_rows_with_options(plan, exact_output_total)
     }
 }
 
@@ -1913,11 +2093,24 @@ where
         Out: 'c,
         Mode: 'c,
     {
+        self.open_rows_sync_with_options(plan, true)
+    }
+
+    fn open_rows_sync_with_options<'c>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
+    where
+        Self: 'c,
+        Out: 'c,
+        Mode: 'c,
+    {
         self.prepare_request(
             &plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
             None,
-            true,
+            exact_output_total,
         )?
         .open_sync()
     }
@@ -1951,7 +2144,21 @@ where
         Out: 'c,
         Mode: 'c,
     {
-        self.clone().open_rows_sync(plan)
+        self.clone().open_rows_sync_with_options(plan, true)
+    }
+
+    fn open_rows_sync_with_options<'c>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
+    where
+        Self: 'c,
+        Out: 'c,
+        Mode: 'c,
+    {
+        self.clone()
+            .open_rows_sync_with_options(plan, exact_output_total)
     }
 
     fn next_row_sync<'c>(
@@ -2157,12 +2364,25 @@ where
         Out: 'c,
         Mode: 'c,
     {
+        self.open_rows_with_options(plan, true)
+    }
+
+    fn open_rows_with_options<'c>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Self::OpenFuture<'c>
+    where
+        Self: 'c,
+        Out: 'c,
+        Mode: 'c,
+    {
         PreparedRequest::open_async(prepare_join_request(
             self.tree(),
             &plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
             None,
-            true,
+            exact_output_total,
         ))
     }
 }
@@ -2182,12 +2402,25 @@ where
         Out: 'c,
         Mode: 'c,
     {
+        self.open_rows_sync_with_options(plan, true)
+    }
+
+    fn open_rows_sync_with_options<'c>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Result<(RunFacts, Self::Cursor<'c>), Self::Error>
+    where
+        Self: 'c,
+        Out: 'c,
+        Mode: 'c,
+    {
         prepare_join_request(
             self.tree(),
             &plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
             None,
-            true,
+            exact_output_total,
         )?
         .open_sync()
     }
@@ -2748,5 +2981,147 @@ mod tests {
         assert_eq!(calls[1].kind, "cursor");
         assert!(calls[1].exact_output_total);
         assert_eq!(calls[2].kind, "explain");
+    }
+
+    #[test]
+    fn guard_and_permitted_datasets_preserve_restrictions_across_joins_and_semi_joins() {
+        #[guard]
+        #[derive(Queryable, Clone, Debug, PartialEq)]
+        struct CostLine {
+            id: i64,
+            order_id: i64,
+            sku: String,
+            #[guard(class = "fin.cost")]
+            unit_cost: i64,
+        }
+
+        struct DenyClassified;
+        impl GuardContributor<()> for DenyClassified {
+            fn check_column(
+                &self,
+                column: &ColumnDef,
+                _usage: ColumnUsage,
+                _ctx: &(),
+            ) -> AccessDecision {
+                if column.note("guard", "class").is_some() {
+                    AccessDecision::Deny("classified".into())
+                } else {
+                    AccessDecision::Abstain
+                }
+            }
+        }
+
+        let driver = MockSyncDriver::new(
+            1,
+            vec![vec![Scalar::I64(10), Scalar::Str("sku-1".into())]],
+        );
+        let db = Db::new(driver.clone());
+        let orders: Table<'_, _, Order> = db.table();
+        let lines: Table<'_, _, CostLine> = db.table();
+
+        let guard = Guard::new().with(DenyClassified);
+        let joined_guard = Guard::for_entity::<Order>()
+            .with(DenyClassified)
+            .join(&Guard::for_entity::<CostLine>().with(DenyClassified));
+
+        // 1. Pre-join branch filter on `Order.secret` or `CostLine.unit_cost` is denied by `.guarded(..)`
+        let pre_left = (&orders)
+            .query(|o| o.secret == "vip")
+            .inner_join(&lines, |o, l| o.id == l.order_id)
+            .select(|o, l| (o.id, l.sku))
+            .guarded(&joined_guard, &())
+            .all()
+            .run();
+        assert!(matches!(
+            pre_left,
+            Err(GuardedError::Denied(ref d)) if d.field == "secret" && d.usage == ColumnUsage::Filter
+        ));
+
+        let pre_right = (&orders)
+            .left_join(
+                (&lines).query(|l| l.unit_cost > 0),
+                |o, l| o.id == l.order_id,
+            )
+            .select(|o, l| (o.id, l.sku))
+            .guarded(&joined_guard, &())
+            .all()
+            .run();
+        assert!(matches!(
+            pre_right,
+            Err(GuardedError::Denied(ref d)) if d.field == "unit_cost" && d.usage == ColumnUsage::Filter
+        ));
+
+        // 2. Semi-join right-branch filter on `CostLine.unit_cost` is denied by `.guarded(..)`
+        let semi_denied = (&orders)
+            .has(
+                (&lines).query(|l| l.unit_cost > 0),
+                |o, l| o.id == l.order_id,
+            )
+            .select(|o| o.id)
+            .guarded(&guard, &())
+            .all()
+            .run();
+        assert!(matches!(
+            semi_denied,
+            Err(GuardedError::Denied(ref d)) if d.field == "unit_cost" && d.usage == ColumnUsage::Filter
+        ));
+
+        // 3. System `.scoped(..)` mandatory predicates NEVER trip user column guards!
+        let scoped_orders: ScopedTable<'_, _, Order> = orders.scoped(|o| o.secret == "system_tag");
+        let scoped_ok = (&scoped_orders)
+            .inner_join(&lines, |o, l| o.id == l.order_id)
+            .select(|o, l| (o.id, l.sku))
+            .guarded(&guard, &())
+            .all()
+            .run()
+            .unwrap();
+        assert_eq!(scoped_ok, vec![(10, "sku-1".to_owned())]);
+
+        // 4. `Permitted<Table>` participates directly in `.inner_join(..)` and `.has(..)`,
+        //    prepending its mandatory row scope AND enforcing column rules!
+        let order_permit = Permit::new(Order::filter(|o| o.tenant == 42), guard.clone(), ());
+        let line_permit = Permit::new(CostLine::filter(|l| l.id > 0), guard.clone(), ());
+        let p_orders = orders.permit(&order_permit);
+        let p_lines = lines.permit(&line_permit);
+
+        let p_denied = (&p_orders)
+            .inner_join(&p_lines, |o, l| o.id == l.order_id)
+            .select(|o, l| (o.secret, l.sku))
+            .all()
+            .run();
+        assert!(matches!(
+            p_denied,
+            Err(StorageError::Eval(EvalError::AccessDenied { ref field, .. })) if field == "secret"
+        ));
+
+        let p_semi_denied = (&orders)
+            .has(
+                (&p_lines).query(|l| l.unit_cost > 100),
+                |o, l| o.id == l.order_id,
+            )
+            .count()
+            .run();
+        assert!(matches!(
+            p_semi_denied,
+            Err(StorageError::Eval(EvalError::AccessDenied { ref field, .. })) if field == "unit_cost"
+        ));
+
+        let driver2 = MockSyncDriver::new(
+            1,
+            vec![vec![Scalar::I64(10), Scalar::Str("sku-1".into())]],
+        );
+        let db2 = Db::new(driver2.clone());
+        let p_orders2 = db2.table::<Order>().permit(&order_permit);
+        let p_lines2 = db2.table::<CostLine>().permit(&line_permit);
+        let p_ok = (&p_orders2)
+            .inner_join(&p_lines2, |o, l| o.id == l.order_id)
+            .select(|o, l| (o.id, l.sku))
+            .all()
+            .run()
+            .unwrap();
+        assert_eq!(p_ok, vec![(10, "sku-1".to_owned())]);
+        let call = driver2.calls().pop().unwrap();
+        assert!(call.has_join);
+        assert!(call.params.contains(&Scalar::I64(42)));
     }
 }

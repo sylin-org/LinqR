@@ -999,6 +999,12 @@ pub trait LinqSource: Sized {
     #[doc(hidden)]
     type Family;
 
+    /// Collects any column accesses already embedded inside this source (such as pre-projected
+    /// stages, join branches, or semi-joins) so downstream [`Guard`](crate::guard::Guard) and
+    /// [`Permit`](crate::guard::Permit) wrappers inspect the complete query.
+    #[doc(hidden)]
+    fn prior_touches(&self, _out: &mut Vec<crate::ir::RecordedTouch>) {}
+
     /// Bind a saved [`Question`] to this source, returning a lazy [`Exec`] handle.
     fn exec<K>(self, question: &Question<Self::Entity, K>) -> Exec<Self, Question<Self::Entity, K>>
     where

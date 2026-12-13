@@ -55,11 +55,62 @@ fn find_note(notes: &[Note], owner: &str, key: &str) -> Option<&'static str> {
     notes.iter().find(|n| n.owner == owner && n.key == key).map(|n| n.value)
 }
 
+/// Exact non-null value domain of a leaf column's Rust type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ScalarDomain {
+    Bool,
+    Signed { min: i64, max: i64 },
+    Unsigned { min: u64, max: u64 },
+    F32,
+    F64,
+    Decimal,
+    Char,
+    Text,
+    Bytes,
+    Date { min: i32, max: i32 },
+    Timestamp { min: i64, max: i64 },
+    Uuid,
+    Enum(&'static [&'static str]),
+    /// A custom [`ColumnType`] whose Rust domain is validated by `try_from_scalar` / `try_to_scalar`.
+    Custom,
+}
+
+impl ScalarDomain {
+    /// Returns `true` when `s` is a valid non-null scalar in this domain.
+    pub fn contains(&self, s: &Scalar) -> bool {
+        match (*self, s) {
+            (Self::Bool, Scalar::Bool(_)) => true,
+            (Self::Signed { min, max }, Scalar::I64(v)) => *v >= min && *v <= max,
+            (Self::Unsigned { min, max }, Scalar::U64(v)) => *v >= min && *v <= max,
+            (Self::F32, Scalar::F64(v)) => v.0.is_finite() && (v.0 as f32).is_finite() && f64::from(v.0 as f32) == v.0,
+            (Self::F64, Scalar::F64(v)) => v.0.is_finite(),
+            (Self::Decimal, Scalar::Decimal(_)) => true,
+            (Self::Char, Scalar::Str(v)) => {
+                let mut chars = v.chars();
+                chars.next().is_some() && chars.next().is_none()
+            }
+            (Self::Text, Scalar::Str(_)) => true,
+            (Self::Bytes, Scalar::Bytes(_)) => true,
+            (Self::Date { min, max }, Scalar::Date(d)) => *d >= min && *d <= max,
+            (Self::Timestamp { min, max }, Scalar::Timestamp(us)) => *us >= min && *us <= max,
+            (Self::Uuid, Scalar::Uuid(_)) => true,
+            (Self::Enum(variants), Scalar::Sym(sym)) => {
+                (std::ptr::eq(sym.variants, variants) || sym.variants == variants)
+                    && (sym.ord as usize) < variants.len()
+            }
+            (Self::Custom, other) => !matches!(other, Scalar::Null | Scalar::Invalid(_) | Scalar::List(_)),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDef {
     /// Path from the root entity (`["meta", "priority"]`).
     pub path: Vec<&'static str>,
     pub ty: ColType,
+    pub domain: ScalarDomain,
     pub nullable: bool,
     /// Reading a value from its Rust representation can fail validation.
     pub validates: bool,
@@ -120,6 +171,17 @@ impl PartialEq for Schema {
     }
 }
 impl Eq for Schema {}
+impl PartialOrd for Schema {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Schema {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.entity, self as *const Schema as usize)
+            .cmp(&(other.entity, other as *const Schema as usize))
+    }
+}
 impl std::hash::Hash for Schema {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         (self as *const Schema as usize).hash(state)
@@ -201,6 +263,7 @@ pub trait ColumnType: Sized + 'static {
     /// are conservative by default, including when their storage kind is numeric.
     const VALIDATES: bool = true;
     const COL: ColType;
+    const DOMAIN: ScalarDomain = ScalarDomain::Custom;
     const NULLABLE: bool = false;
     const VARIANTS: Option<&'static [&'static str]> = None;
     fn to_scalar(&self) -> Scalar;
@@ -243,6 +306,7 @@ impl ColumnType for u64 {
         Some(SumRead::Unsigned(|v| Some(*v)));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::U64;
+    const DOMAIN: ScalarDomain = ScalarDomain::Unsigned { min: 0, max: u64::MAX };
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::U64(*self) }
     fn dup(&self) -> Self { *self }
@@ -259,6 +323,7 @@ impl ColumnType for u64 {
 impl ColumnType for usize {
     const VALIDATES: bool = false;
     const COL: ColType = ColType::U64;
+    const DOMAIN: ScalarDomain = ScalarDomain::Unsigned { min: 0, max: usize::MAX as u64 };
     fn to_scalar(&self) -> Scalar { Scalar::U64(*self as u64) }
     fn dup(&self) -> Self { *self }
     fn try_from_scalar(s: Scalar) -> Result<Self, DecodeError> {
@@ -276,6 +341,7 @@ impl ColumnType for i64 {
         Some(SumRead::Signed(|v| Some(*v)));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::I64;
+    const DOMAIN: ScalarDomain = ScalarDomain::Signed { min: i64::MIN, max: i64::MAX };
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::I64(*self) }
     fn dup(&self) -> Self { *self }
@@ -300,6 +366,10 @@ macro_rules! narrow_int_column {
                 Some(SumRead::Signed(|v| Some(i64::from(*v))));
             const VALIDATES: bool = false;
             const COL: ColType = ColType::I64;
+            const DOMAIN: ScalarDomain = ScalarDomain::Signed {
+                min: <$t>::MIN as i64,
+                max: <$t>::MAX as i64,
+            };
             #[inline]
             fn to_scalar(&self) -> Scalar { Scalar::I64(*self as i64) }
             fn dup(&self) -> Self { *self }
@@ -322,6 +392,7 @@ impl ColumnType for f64 {
     const SUM_READ: Option<SumRead<Self>> =
         Some(SumRead::Float(|v| Some(*v)));
     const COL: ColType = ColType::F64;
+    const DOMAIN: ScalarDomain = ScalarDomain::F64;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::F64(crate::ir::Real(*self)) }
     fn dup(&self) -> Self { *self }
@@ -341,6 +412,7 @@ impl ColumnType for f32 {
     const SUM_READ: Option<SumRead<Self>> =
         Some(SumRead::Float(|v| Some(f64::from(*v))));
     const COL: ColType = ColType::F64;
+    const DOMAIN: ScalarDomain = ScalarDomain::F32;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::F64(crate::ir::Real(f64::from(*self))) }
     fn dup(&self) -> Self { *self }
@@ -361,6 +433,7 @@ impl ColumnType for f32 {
 impl ColumnType for char {
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Text;
+    const DOMAIN: ScalarDomain = ScalarDomain::Char;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Str(self.to_string()) }
     fn dup(&self) -> Self { *self }
@@ -383,6 +456,7 @@ impl ColumnType for char {
 impl ColumnType for Vec<u8> {
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Bytes;
+    const DOMAIN: ScalarDomain = ScalarDomain::Bytes;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Bytes(self.clone()) }
     fn dup(&self) -> Self { self.clone() }
@@ -401,6 +475,7 @@ impl ColumnType for bool {
         Some(NativeRead::Flag(|v| *v));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Bool;
+    const DOMAIN: ScalarDomain = ScalarDomain::Bool;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Bool(*self) }
     fn dup(&self) -> Self { *self }
@@ -418,6 +493,7 @@ impl ColumnType for String {
     const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Text(String::as_str));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::Text;
+    const DOMAIN: ScalarDomain = ScalarDomain::Text;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Str(self.clone()) }
     fn dup(&self) -> Self { self.clone() }
@@ -463,6 +539,7 @@ impl<T: ColumnType> ColumnType for Option<T> {
     };
     const VALIDATES: bool = T::VALIDATES;
     const COL: ColType = T::COL;
+    const DOMAIN: ScalarDomain = T::DOMAIN;
     const NULLABLE: bool = true;
     const VARIANTS: Option<&'static [&'static str]> = T::VARIANTS;
     #[inline]
@@ -533,6 +610,12 @@ pub trait Field: Sized + 'static {
     /// Native Boolean reads are decisions even when the field uses a type alias.
     #[doc(hidden)]
     const NATIVE_FLAG: bool = false;
+    /// Index of the first guaranteed non-nullable leaf within this field, if one exists.
+    #[doc(hidden)]
+    const FIRST_NON_NULL_LEAF: Option<usize> = Some(0);
+    /// False only for `Option<Nested>` when `Nested` contains exclusively nullable columns.
+    #[doc(hidden)]
+    const VALID_FIELD: bool = true;
     type Proxy;
     /// `q!` navigation into a nested struct.
     type Fields: Copy;
@@ -743,6 +826,9 @@ pub trait OptionalField: Sized + 'static {
     type OptFields: Copy;
     type OptLeaf;
     const LEAVES: usize;
+    /// Guaranteed non-nullable leaf index inside `Self` distinguishing `Some(Self)` from `None`.
+    #[doc(hidden)]
+    const WITNESS_LEAF: Option<usize> = Some(0);
     fn opt_direct_field(_path: &[&str]) -> Option<FieldId> { None }
     fn push_opt_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
     fn make_opt_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field_base: u16) -> Self::OptProxy;
@@ -856,7 +942,31 @@ pub(crate) use leaf_optional_field;
 leaf_optional_field!(bool, u64, usize, i64, i8, i16, i32, u8, u16, u32, f64, f32, char, String, Vec<u8>);
 leaf_optional_field!(@body [<E: QueryableEnum + ColumnType>] E);
 
+#[doc(hidden)]
+#[inline(always)]
+pub const fn require_optional_witness<T: OptionalField>() -> usize {
+    match T::WITNESS_LEAF {
+        Some(idx) => idx,
+        None => panic!(
+            "Option<Nested> requires the nested Queryable struct to contain at least one non-nullable column so None and Some(..) remain distinct"
+        ),
+    }
+}
+
+#[doc(hidden)]
+#[inline(always)]
+pub const fn require_left_join_witness<T: OptionalField>() -> usize {
+    match T::WITNESS_LEAF {
+        Some(idx) => idx,
+        None => panic!(
+            "left_join requires the right-hand Queryable entity to contain at least one non-nullable column"
+        ),
+    }
+}
+
 impl<T: OptionalField> Field for Option<T> {
+    const FIRST_NON_NULL_LEAF: Option<usize> = None;
+    const VALID_FIELD: bool = T::WITNESS_LEAF.is_some();
     type Proxy = T::OptProxy;
     type Fields = T::OptFields;
     type Leaf = T::OptLeaf;
@@ -868,6 +978,7 @@ impl<T: OptionalField> Field for Option<T> {
         T::opt_direct_field(path)
     }
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
+        let _ = const { require_optional_witness::<T>() };
         T::push_opt_columns(prefix, name, out);
     }
     fn make_proxy_at(
@@ -875,15 +986,19 @@ impl<T: OptionalField> Field for Option<T> {
         probe: crate::capture::Probe,
         field_base: u16,
     ) -> Self::Proxy {
+        let _ = const { require_optional_witness::<T>() };
         T::make_opt_proxy_at(arena, probe, field_base)
     }
     fn inert_proxy() -> Self::Proxy {
+        let _ = const { require_optional_witness::<T>() };
         T::inert_opt_proxy()
     }
     fn fields_at(base: u16) -> Self::Fields {
+        let _ = const { require_optional_witness::<T>() };
         T::opt_fields_at(base)
     }
     fn leaf_at(arena: &mut PlanArena, base: u16) -> Self::Leaf {
+        let _ = const { require_optional_witness::<T>() };
         T::opt_leaf_at(arena, base)
     }
     fn make_nullable_proxy_at(
@@ -891,25 +1006,32 @@ impl<T: OptionalField> Field for Option<T> {
         probe: crate::capture::Probe,
         field_base: u16,
     ) -> Self::NullableProxy {
+        let _ = const { require_optional_witness::<T>() };
         T::make_opt_proxy_at(arena, probe, field_base)
     }
     fn inert_nullable_proxy() -> Self::NullableProxy {
+        let _ = const { require_optional_witness::<T>() };
         T::inert_opt_proxy()
     }
     fn nullable_fields_at(base: u16) -> Self::NullableFields {
+        let _ = const { require_optional_witness::<T>() };
         T::opt_fields_at(base)
     }
     fn nullable_leaf_at(arena: &mut PlanArena, base: u16) -> Self::NullableLeaf {
+        let _ = const { require_optional_witness::<T>() };
         T::opt_leaf_at(arena, base)
     }
     #[inline]
     fn scalar_at(&self, i: usize) -> Scalar {
+        let _ = const { require_optional_witness::<T>() };
         T::opt_scalar_at(self, i)
     }
     fn duplicate(&self) -> Self {
+        let _ = const { require_optional_witness::<T>() };
         T::opt_duplicate(self)
     }
     fn try_field_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
+        let _ = const { require_optional_witness::<T>() };
         T::opt_try_from_row(it)
     }
     #[inline]
@@ -1135,7 +1257,15 @@ pub trait HasKey: Queryable {
 pub fn leaf_column<C: ColumnType>(prefix: &[&'static str], name: &'static str) -> ColumnDef {
     let mut path = prefix.to_vec();
     path.push(name);
-    ColumnDef { path, ty: C::COL, nullable: C::NULLABLE, validates: C::VALIDATES, variants: C::VARIANTS, notes: &[] }
+    ColumnDef {
+        path,
+        ty: C::COL,
+        domain: C::DOMAIN,
+        nullable: C::NULLABLE,
+        validates: C::VALIDATES,
+        variants: C::VARIANTS,
+        notes: &[],
+    }
 }
 
 /// Placeholder id for the column handles of an inert proxy.

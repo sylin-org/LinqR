@@ -30,8 +30,8 @@ The `linqr` prelude includes the derive macros, `Exec`, `Rows` and `Monitor`.
 
 ```toml
 [dependencies]
-linqr = "=0.1.0-rc.1"
-linqr-sqlite = "=0.1.0-rc.1"
+linqr = "=0.2.0-rc.1"
+linqr-sqlite = "=0.2.0-rc.1"
 ```
 
 ## Choose dependencies

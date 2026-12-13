@@ -574,56 +574,12 @@ impl BlockBuilder {
     }
 }
 
-enum UniqueDomain<'a> {
-    Entity(Option<FieldId>),
-    Group(&'a GroupSpec),
-}
-
-/// Drops sort keys that cannot change the order: a repeated expression (rows tied on its first
-/// occurrence are tied on every later one), and everything after the domain's unique key (the
-/// entity's unique key before grouping, or all projected group keys after a `Group` barrier).
-/// Fallible keys are kept, so an evaluation error is never optimized away.
 fn normalize_sort_keys(
     arena: &PlanArena,
     keys: Vec<SortSpec>,
     domain: &UniqueDomain<'_>,
 ) -> Vec<SortSpec> {
-    let mut out: Vec<SortSpec> = Vec::with_capacity(keys.len());
-    let mut total = matches!(domain, UniqueDomain::Group(spec) if spec.keys.is_empty());
-    let mut covered_group_keys = match domain {
-        UniqueDomain::Entity(_) => Vec::new(),
-        UniqueDomain::Group(spec) => vec![false; spec.keys.len()],
-    };
-    for k in keys {
-        let fallible = arena.is_fallible(k.expr);
-        if (total || out.iter().any(|o| o.expr == k.expr)) && !fallible {
-            continue;
-        }
-        match domain {
-            UniqueDomain::Entity(unique_key) => {
-                if matches!(arena.node(k.expr), ExprNode::Field(f) if Some(*f) == *unique_key) {
-                    total = true;
-                }
-            }
-            UniqueDomain::Group(spec) => {
-                if let ExprNode::GroupSlot {
-                    generation, slot, ..
-                } = arena.node(k.expr)
-                {
-                    if *generation == spec.generation {
-                        if let Some(GroupSlot::Key(idx)) = spec.slots.get(*slot as usize) {
-                            covered_group_keys[*idx] = true;
-                            if covered_group_keys.iter().all(|&c| c) {
-                                total = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        out.push(k);
-    }
-    out
+    normalize_sort_keys_with_uniqueness(arena, keys, domain).0
 }
 
 fn fuse_stage_slice(
@@ -1089,6 +1045,8 @@ pub struct StorageRelation<Meta> {
     mandatory_scope: Vec<(PlanArena, ExprId)>,
     capture_error: Option<CaptureError>,
     ops: Vec<RelationOp<Meta>>,
+    leaf_guard: Option<LeafPermitChecker>,
+    prior_touches: Vec<RecordedTouch>,
 }
 
 impl<Meta> StorageRelation<Meta> {
@@ -1114,6 +1072,8 @@ impl<Meta> StorageRelation<Meta> {
             mandatory_scope: scope_preds,
             capture_error,
             ops: Vec::new(),
+            leaf_guard: None,
+            prior_touches: Vec::new(),
         }
     }
 
@@ -1123,6 +1083,121 @@ impl<Meta> StorageRelation<Meta> {
 
     pub fn schema(&self) -> &'static Schema {
         self.schema
+    }
+
+    pub fn leaves(&self) -> usize {
+        self.leaves
+    }
+
+    /// Appends an additional sealed mandatory scope (never counted as user column touches).
+    pub fn push_mandatory_scope<T: Queryable>(&mut self, scope: &LogicalPlan<T>) {
+        debug_assert_eq!(self.schema, T::schema());
+        self.capture_error = self.capture_error.or_else(|| scope.capture_error());
+        for st in scope.stages() {
+            if let LogicalStage::Filter(fid) = st {
+                self.mandatory_scope.push((scope.arena().clone(), *fid));
+            }
+        }
+    }
+
+    /// Attaches a per-column [`Permit`](linqr::guard::Permit) checker and any prior user touches.
+    pub fn with_leaf_guard(
+        mut self,
+        leaf_guard: Option<LeafPermitChecker>,
+        prior_touches: Vec<RecordedTouch>,
+    ) -> Self {
+        self.leaf_guard = match (self.leaf_guard, leaf_guard) {
+            (None, g) => g,
+            (Some(a), None) => Some(a),
+            (Some(a), Some(b)) => Some(std::sync::Arc::new(move |s, f, u| {
+                a(s, f, u)?;
+                b(s, f, u)
+            })),
+        };
+        self.prior_touches.extend(prior_touches);
+        self
+    }
+
+    /// Collects all user-authored column touches (excluding `mandatory_scope`), mapping this
+    /// relation's own columns onto `RecordedTouch::Local(base + fid, usage)` when
+    /// `local_offset == Some(base)` or `RecordedTouch::Schema(self.schema, fid, usage)` otherwise.
+    pub fn collect_user_touches(
+        &self,
+        local_offset: Option<usize>,
+        out: &mut Vec<RecordedTouch>,
+    ) {
+        let map_self = |fid: u16, usage: ColumnUsage| match local_offset {
+            Some(base) => RecordedTouch::Local(base as u16 + fid, usage),
+            None => RecordedTouch::Schema(self.schema, fid, usage),
+        };
+        for &touch in &self.prior_touches {
+            match touch {
+                RecordedTouch::Local(fid, u) => out.push(map_self(fid, u)),
+                RecordedTouch::Schema(s, fid, u) if s == self.schema => out.push(map_self(fid, u)),
+                other => out.push(other),
+            }
+        }
+        let mut group_specs: Vec<&GroupSpec> = Vec::new();
+        for op in &self.ops {
+            match op {
+                RelationOp::Logical { arena, stage } => {
+                    let mut local = Vec::new();
+                    collect_stage_expr_touches(arena, &group_specs, stage, true, &mut local);
+                    if let LogicalStage::Group(ref spec) = stage {
+                        group_specs.push(spec);
+                    }
+                    for (fid, u) in local {
+                        out.push(map_self(fid, u));
+                    }
+                }
+                RelationOp::SemiJoin {
+                    right,
+                    on,
+                    left_width,
+                    ..
+                } => {
+                    if let Ok(on_expr) = on {
+                        let mut raw = Vec::new();
+                        visit_resolved_touches(
+                            &on_expr.arena,
+                            &[],
+                            on_expr.root,
+                            ColumnUsage::Filter,
+                            &mut raw,
+                        );
+                        for (fid, u) in raw {
+                            if usize::from(fid) < *left_width {
+                                out.push(map_self(fid, u));
+                            } else {
+                                out.push(RecordedTouch::Schema(
+                                    right.schema,
+                                    fid - *left_width as u16,
+                                    u,
+                                ));
+                            }
+                        }
+                    }
+                    right.collect_user_touches(None, out);
+                }
+            }
+        }
+    }
+
+    fn collect_nested_guards(
+        &self,
+        include_self: bool,
+        extra: &mut Vec<(&'static Schema, LeafPermitChecker)>,
+    ) {
+        if include_self {
+            if let Some(ref g) = self.leaf_guard {
+                extra.push((self.schema, g.clone()));
+            }
+        }
+        for op in &self.ops {
+            if let RelationOp::SemiJoin { right, .. } = op {
+                right.collect_nested_guards(true, extra);
+            }
+        }
     }
 
     pub fn push_plan<T: Queryable>(&mut self, plan: &LogicalPlan<T>) {
@@ -1244,6 +1319,14 @@ fn lower_subquery_relation<Meta: Clone>(
     })
 }
 
+fn demand_projection_access(demand: &TerminalDemand) -> ProjectionAccess<'_> {
+    match demand {
+        TerminalDemand::Rows(_) | TerminalDemand::First(_) => ProjectionAccess::Rows,
+        TerminalDemand::Count | TerminalDemand::Exists => ProjectionAccess::Cardinality,
+        TerminalDemand::Aggregate(ops) => ProjectionAccess::Measures(ops),
+    }
+}
+
 /// Lowers a [`StorageRelation`] (carrying any chained `.with(..)` / `.without(..)` semi-joins and
 /// sealed mandatory scopes) plus a trailing `LogicalPlan<T>` and `TerminalDemand` into a value-free
 /// [`PhysicalTemplate`], unified parameter vector, and ordered `Vec<Meta>` per [`RelationSlot`].
@@ -1255,6 +1338,19 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
     debug_assert_eq!(relation.schema, T::schema());
     if let Some(error) = relation.capture_error {
         return Err(EvalError::Capture(error));
+    }
+    let slot = LeafGuardSlot {
+        schema: relation.schema,
+        width: relation.leaves,
+        check: relation.leaf_guard.clone(),
+    };
+    let mut extra_guards = Vec::new();
+    relation.collect_nested_guards(false, &mut extra_guards);
+    if slot.check.is_some() || !extra_guards.is_empty() {
+        let mut touches = Vec::new();
+        relation.collect_user_touches(Some(0), &mut touches);
+        trailing_plan.collect_plan_touches(demand_projection_access(&demand), &mut touches);
+        authorize_join_slots(&[slot], &extra_guards, &touches)?;
     }
     let prepared = trailing_plan.prepare()?;
     let mut shared_params: Vec<Scalar> = Vec::new();
@@ -1469,6 +1565,45 @@ pub fn lower_bound_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a>(
     })
 }
 
+fn collect_join_relation_guards<'a, Leaf, Meta: 'a>(
+    tree: &'a JoinTree<Leaf>,
+    relation: &impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
+    offset: &mut usize,
+    slots: &mut Vec<LeafGuardSlot>,
+    extra: &mut Vec<(&'static Schema, LeafPermitChecker)>,
+    touches: &mut Vec<RecordedTouch>,
+) {
+    match tree {
+        JoinTree::Invalid(_) => {}
+        JoinTree::Source(leaf) => {
+            let rel = relation(leaf);
+            rel.collect_user_touches(Some(*offset), touches);
+            slots.push(LeafGuardSlot {
+                schema: rel.schema,
+                width: rel.leaves,
+                check: rel.leaf_guard.clone(),
+            });
+            rel.collect_nested_guards(false, extra);
+            *offset += rel.leaves;
+        }
+        JoinTree::Filter(inner, _) => {
+            collect_join_relation_guards(inner, relation, offset, slots, extra, touches);
+        }
+        JoinTree::Inner { left, right, .. } | JoinTree::Left { left, right, .. } => {
+            collect_join_relation_guards(left, relation, offset, slots, extra, touches);
+            let rel = relation(right);
+            rel.collect_user_touches(Some(*offset), touches);
+            slots.push(LeafGuardSlot {
+                schema: rel.schema,
+                width: rel.leaves,
+                check: rel.leaf_guard.clone(),
+            });
+            rel.collect_nested_guards(false, extra);
+            *offset += rel.leaves;
+        }
+    }
+}
+
 fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
     tree: &'a JoinTree<Leaf>,
     post_plan: &LogicalPlan<Shape>,
@@ -1476,6 +1611,23 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
     relation: impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
     check: impl Fn(&'a Leaf, &'a Leaf) -> Result<(), E>,
 ) -> Result<(&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<Meta>), E> {
+    let mut guard_offset = 0usize;
+    let mut slots = Vec::new();
+    let mut extra_guards = Vec::new();
+    let mut touches = Vec::new();
+    collect_join_relation_guards(
+        tree,
+        &relation,
+        &mut guard_offset,
+        &mut slots,
+        &mut extra_guards,
+        &mut touches,
+    );
+    if slots.iter().any(|s| s.check.is_some()) || !extra_guards.is_empty() {
+        tree.collect_tree_condition_touches(&mut touches);
+        post_plan.collect_plan_touches(demand_projection_access(&demand), &mut touches);
+        authorize_join_slots(&slots, &extra_guards, &touches)?;
+    }
     let mut shared_params: Vec<Scalar> = Vec::new();
     let mut relations: Vec<Meta> = Vec::new();
     let prepared = post_plan.prepare().map_err(EvalError::from)?;

@@ -685,18 +685,27 @@ pub fn compile_relational(
     let last_block = &tpl.blocks[total_blocks - 1];
     // Exact totals belong to the selected rows. Counting the input to a LIMIT
     // would force the predicate to run on rows the query never demands.
-    let checked_output = match &tpl.demand {
+    let has_fallible_projection = match &tpl.demand {
         TerminalDemand::Rows(ProjectionShape::Exprs(ids))
         | TerminalDemand::First(ProjectionShape::Exprs(ids)) => {
             ids.iter().any(|&id| ctx.is_fallible(id))
+        }
+        _ => false,
+    };
+    let checked_output = match &tpl.demand {
+        TerminalDemand::Rows(ProjectionShape::Exprs(_))
+        | TerminalDemand::First(ProjectionShape::Exprs(_)) => {
+            has_fallible_projection
                 && (last_block.window != PhysicalWindow::Unbounded
                     || matches!(last_block.ordering, PhysicalOrdering::By(_))
-                    || last_block.checked_filter(ctx.nodes))
+                    || last_block.checked_filter(ctx.nodes)
+                    || count_output)
         }
         _ => !tpl.projection_checks.is_empty(),
     };
     let select_first =
         checked_output || (count_output && last_block.window != PhysicalWindow::Unbounded);
+    let mut precounted_col: Option<String> = None;
     if select_first {
         let input = ChunkList::from_raw(&current_cols_sql);
         let selected = render_block_subquery(
@@ -714,6 +723,33 @@ pub fn compile_relational(
         current_from = ChunkList::from_raw("(");
         current_from.append(selected);
         current_from.push_raw(") AS _selected");
+
+        if has_fallible_projection && count_output {
+            // Compute COUNT(*) OVER () and final delivery order over infallible base columns
+            // before evaluating fallible projections so streaming cursors evaluate projections
+            // strictly on demand rather than during window spooling.
+            let total_col = window_column(&ctx, &mut alias_seq);
+            let order = render_order(
+                &ctx,
+                dialect,
+                &last_block.ordering,
+                &current_alias,
+                None,
+                &mut binds,
+            )?;
+            let mut counted = ChunkList::from_raw(&format!(
+                "(SELECT _selected.*, COUNT(*) OVER () AS {total_col} FROM "
+            ));
+            counted.append(current_from);
+            if !order.is_empty() {
+                counted.push_raw(" ORDER BY ");
+                counted.append(order);
+            }
+            counted.push_raw(") AS _counted");
+            current_from = counted;
+            current_alias = "_counted".to_owned();
+            precounted_col = Some(total_col);
+        }
     }
     let chunks = match &tpl.demand {
         TerminalDemand::Rows(proj) | TerminalDemand::First(proj) => {
@@ -749,7 +785,9 @@ pub fn compile_relational(
                     ChunkList::join(cols, ", ")
                 }
             };
-            if count_output {
+            if let Some(ref total_col) = precounted_col {
+                select_cols.push_raw(&format!(", {current_alias}.{total_col}"));
+            } else if count_output {
                 select_cols.push_raw(", COUNT(*) OVER ()");
             }
             if select_first {
@@ -757,19 +795,21 @@ pub fn compile_relational(
                 sql.append(select_cols);
                 sql.push_raw(" FROM ");
                 sql.append(current_from);
-                // The window determines membership. The outer query also
-                // declares delivery order across the count/projection boundary.
-                let order = render_order(
-                    &ctx,
-                    dialect,
-                    &last_block.ordering,
-                    &current_alias,
-                    None,
-                    &mut binds,
-                )?;
-                if !order.is_empty() {
-                    sql.push_raw(" ORDER BY ");
-                    sql.append(order);
+                if !has_fallible_projection && precounted_col.is_none() {
+                    // The window determines membership. The outer query also
+                    // declares delivery order across the count/projection boundary.
+                    let order = render_order(
+                        &ctx,
+                        dialect,
+                        &last_block.ordering,
+                        &current_alias,
+                        None,
+                        &mut binds,
+                    )?;
+                    if !order.is_empty() {
+                        sql.push_raw(" ORDER BY ");
+                        sql.append(order);
+                    }
                 }
                 sql
             } else {

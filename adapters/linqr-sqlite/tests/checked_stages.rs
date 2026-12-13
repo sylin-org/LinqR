@@ -191,3 +191,56 @@ async fn wide_grouped_sums_keep_numeric_order() -> anyhow::Result<()> {
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn streaming_sqlite_cursor_evaluates_lazily_supports_uncounted_and_aborts_on_drop() -> anyhow::Result<()> {
+    let db = Sqlite::in_memory()?;
+    let table_owned = db.create_table_named::<Reading>("streaming_readings")?;
+    let mut seed: Vec<Reading> = (1..=80)
+        .map(|id| Reading {
+            id,
+            numerator: id * 10,
+            denominator: 1,
+        })
+        .collect();
+    // Row 80 overflows `numerator + 1` AND divides by zero!
+    seed[79] = Reading {
+        id: 80,
+        numerator: i64::MAX,
+        denominator: 0,
+    };
+    db.insert_named("streaming_readings", &seed)?;
+    let table = &table_owned;
+
+    let fallible_proj = Reading::plan()
+        .order_by(|r| r.id)
+        .select(|r| r.numerator + 1);
+
+    // 1. Default counted cursor computes `total() == Some(80)` over base columns WITHOUT
+    //    evaluating `numerator + 1` on row 80; pulling 2 rows and dropping aborts cleanly!
+    {
+        let mut sync_cur = table.apply(&fallible_proj).rows();
+        assert_eq!(sync_cur.pull_sync(2)?, Some(vec![11, 21]));
+        assert_eq!(sync_cur.total(), Some(80));
+        // Drop early before reaching row 80: connection mutex must be released immediately.
+    }
+
+    // 2. Uncounted async cursor skips `COUNT(*) OVER ()` (`total() == None`), streams bounded
+    //    batches, and aborts cleanly on drop before reaching row 80.
+    {
+        let mut async_cur = table.apply(&fallible_proj).rows().uncounted();
+        assert_eq!(async_cur.pull(5).await?, Some(vec![11, 21, 31, 41, 51]));
+        assert_eq!(async_cur.total(), None);
+    }
+
+    // 3. Immediately reusing the connection after dropping an open cursor works without contention,
+    //    and pulling all the way to row 80 surfaces the exact `ArithmeticOverflow`.
+    let mut full_cur = table.apply(&fallible_proj).rows().uncounted();
+    let _first_79 = full_cur.pull(79).await?;
+    let err = full_cur.pull(1).await.unwrap_err();
+    assert!(matches!(
+        err,
+        linqr::PageError::Source(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
+    ));
+    Ok(())
+}

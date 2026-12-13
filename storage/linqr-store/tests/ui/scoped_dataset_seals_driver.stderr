@@ -1,0 +1,13 @@
+error[E0599]: no method named `driver` found for struct `Dataset<'_, DummyDriver, Order, Sealed>` in the current scope
+  --> tests/ui/scoped_dataset_seals_driver.rs:40:33
+   |
+40 |     let _escape_driver = tenant.driver();
+   |                                 ^^^^^^ private field, not a method
+
+error[E0599]: no method named `with_name` found for struct `Dataset<'_, DummyDriver, Order, Sealed>` in the current scope
+  --> tests/ui/scoped_dataset_seals_driver.rs:41:33
+   |
+41 |     let _escape_rename = tenant.with_name("other_tenant_orders");
+   |                                 ^^^^^^^^^ method not found in `Dataset<'_, DummyDriver, Order, Sealed>`
+   |
+   = note: the method was found for `Dataset<'_, D, T>`

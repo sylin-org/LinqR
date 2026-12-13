@@ -1271,6 +1271,33 @@ where
 {
     type Entity = Sh::Out;
     type Family = crate::exec::InMemory;
+
+    fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
+        self.source.prior_touches(out);
+        let schema = S::Entity::schema();
+        self.plan.collect_schema_stage_touches(true, out);
+        let arena = self.plan.arena();
+        let mut key_touches = Vec::new();
+        for &k in &self.key {
+            crate::ir::visit_resolved_touches(
+                arena,
+                &[],
+                k,
+                crate::ir::ColumnUsage::Sort,
+                &mut key_touches,
+            );
+        }
+        for (fid, usage) in key_touches {
+            out.push(crate::ir::RecordedTouch::Schema(schema, fid, usage));
+        }
+        for id in 0..S::Entity::LEAVES {
+            out.push(crate::ir::RecordedTouch::Schema(
+                schema,
+                id as u16,
+                crate::ir::ColumnUsage::Project,
+            ));
+        }
+    }
 }
 impl<S, Sh> MemSource for Aggregated<S, Sh>
 where
@@ -1435,6 +1462,7 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
     plan: LogicalPlan<S::Entity>,
     ops: Vec<AggregateOp>,
 ) -> Result<Out, EvalError> {
+    source.authorize_mem_plan(&plan, crate::ir::ProjectionAccess::Measures(&ops))?;
     if plan.has_group() {
         return eval_mem_grouped_aggregate(source, &plan, &ops);
     }

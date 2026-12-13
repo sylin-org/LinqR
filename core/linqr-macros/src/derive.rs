@@ -154,6 +154,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     // Nested structs contribute a leaf count known only to rustc.
     let mut leaf_off = quote! { 0usize };
     let mut nested_visit_leaves = Vec::new();
+    let mut witness_steps: Vec<Box<dyn FnOnce(Ts) -> Ts>> = Vec::new();
 
     // Projection fields are columns by contract, including custom `ColumnType`-only types.
     for f in named.iter() {
@@ -236,7 +237,13 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                     #fld::fields_at(self.__base + (#lo) as u16)
                 }
             });
-            columns.push(quote! { #fld::push_columns(prefix, #col, out); });
+            columns.push(quote! {
+                const _: () = ::core::assert!(
+                    #fld::VALID_FIELD,
+                    "Option<Nested> requires the nested Queryable struct to contain at least one non-nullable column so None and Some(..) remain distinct"
+                );
+                #fld::push_columns(prefix, #col, out);
+            });
             if !attrs.notes.is_empty() {
                 let field_notes = &attrs.notes;
                 columns.push(quote! {
@@ -275,6 +282,18 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 }
             });
             duplicate.push(quote! { #fname: #root::entity::Field::duplicate(&self.#fname), });
+            {
+                let fld_c = fld.clone();
+                let lo_c = lo.clone();
+                witness_steps.push(Box::new(move |rest| {
+                    quote! {
+                        match #fld_c::FIRST_NON_NULL_LEAF {
+                            ::core::option::Option::Some(__w) => ::core::option::Option::Some((#lo_c) + __w),
+                            ::core::option::Option::None => #rest,
+                        }
+                    }
+                }));
+            }
             leaf_off = quote! { #lo + #n };
             continue;
         }
@@ -318,7 +337,26 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             #fname: #root::capture::Val::field(#fid),
         });
         inert_proxy.push(quote! { #fname: #root::capture::Val::new(#root::entity::INERT_EXPR), });
+        {
+            let fty_c = fty.clone();
+            let lo_c = lo.clone();
+            let root_c = root.clone();
+            witness_steps.push(Box::new(move |rest| {
+                quote! {
+                    if <#fty_c as #root_c::entity::ColumnType>::NULLABLE {
+                        #rest
+                    } else {
+                        ::core::option::Option::Some(#lo_c)
+                    }
+                }
+            }));
+        }
         leaf_off = quote! { #lo + 1usize };
+    }
+
+    let mut first_non_null_leaf = quote! { ::core::option::Option::None };
+    for step in witness_steps.into_iter().rev() {
+        first_non_null_leaf = step(first_non_null_leaf);
     }
 
     // A struct without a key is a value struct (usable nested, or as a keyless root).
@@ -457,7 +495,11 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         #[allow(dead_code)]
         impl #opt_proxy {
             pub fn is_none(&self) -> bool {
-                #root::capture::opt_struct_is_none(self.__base, <#name as #q>::LEAVES)
+                #root::capture::opt_struct_is_none(
+                    self.__base,
+                    <#name as #q>::LEAVES,
+                    <#name as #root::entity::OptionalField>::WITNESS_LEAF,
+                )
             }
             pub fn is_some(&self) -> bool {
                 !self.is_none()
@@ -469,6 +511,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                         __a,
                         self.__linqr.field_base(),
                         <#name as #q>::LEAVES,
+                        <#name as #root::entity::OptionalField>::WITNESS_LEAF,
                     ))
                 })
             }
@@ -479,6 +522,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                         __a,
                         self.__linqr.field_base(),
                         <#name as #q>::LEAVES,
+                        <#name as #root::entity::OptionalField>::WITNESS_LEAF,
                     );
                     #root::explicit::Q(#root::expression::ops::not(__a, n))
                 })
@@ -526,7 +570,12 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         #[allow(dead_code)]
         impl #opt_leaf {
             pub fn is_none(self, a: &mut #root::ir::PlanArena) -> #root::explicit::Ex<bool> {
-                #root::expression::opt_struct_is_none(a, self.__base, <#name as #q>::LEAVES)
+                #root::expression::opt_struct_is_none(
+                    a,
+                    self.__base,
+                    <#name as #q>::LEAVES,
+                    <#name as #root::entity::OptionalField>::WITNESS_LEAF,
+                )
             }
             pub fn is_some(self, a: &mut #root::ir::PlanArena) -> #root::explicit::Ex<bool> {
                 let n = self.is_none(a);
@@ -539,6 +588,8 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             type OptFields = #opt_fields;
             type OptLeaf = #opt_leaf;
             const LEAVES: usize = <#name as #q>::LEAVES;
+            const WITNESS_LEAF: ::core::option::Option<usize> =
+                <#name as #root::entity::Field>::FIRST_NON_NULL_LEAF;
             fn opt_direct_field(path: &[&str]) -> ::core::option::Option<#root::ir::FieldId> {
                 <#proxy as #root::entity::QProxy>::direct_field(path)
             }
@@ -607,7 +658,11 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                         #root::entity::DecodeError::new("row is missing values"),
                     );
                 }
-                if buf.iter().all(|s| *s == #root::ir::Scalar::Null) {
+                let witness_is_null = match <Self as #root::entity::OptionalField>::WITNESS_LEAF {
+                    ::core::option::Option::Some(w) => buf[w] == #root::ir::Scalar::Null,
+                    ::core::option::Option::None => true,
+                };
+                if witness_is_null && buf.iter().all(|s| *s == #root::ir::Scalar::Null) {
                     return ::core::result::Result::Ok(::core::option::Option::None);
                 }
                 <#name as #root::entity::FromRow>::try_from_row(&mut buf.into_iter())
@@ -729,6 +784,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
 
         // What a struct that holds this one as a field needs: its leaves are inlined there.
         impl #root::entity::Field for #name {
+            const FIRST_NON_NULL_LEAF: ::core::option::Option<usize> = #first_non_null_leaf;
             type Proxy = #proxy;
             type Fields = #fields_ty;
             type Leaf = #root::entity::NotAColumn;
@@ -934,6 +990,8 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
         impl #root::entity::ColumnType for #name {
             const VALIDATES: bool = false;
             const COL: #root::entity::ColType = #root::entity::ColType::Sym;
+            const DOMAIN: #root::entity::ScalarDomain =
+                #root::entity::ScalarDomain::Enum(<Self as #root::entity::QueryableEnum>::VARIANTS);
             const VARIANTS: ::core::option::Option<&'static [&'static str]> =
                 ::core::option::Option::Some(<Self as #root::entity::QueryableEnum>::VARIANTS);
             fn to_scalar(&self) -> #root::ir::Scalar {

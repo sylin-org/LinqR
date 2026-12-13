@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: Option<Nested> requires the nested Queryable struct to contain at least one non-nullable column so None and Some(..) remain distinct
+ --> tests/ui/optional_all_nullable_struct.rs:8:10
+  |
+8 | #[derive(Queryable)]
+  |          ^^^^^^^^^ evaluation of `<User as linqr::Queryable>::push_columns::_` failed here

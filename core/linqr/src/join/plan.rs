@@ -6,6 +6,7 @@ use super::*;
 #[doc(hidden)]
 pub trait InputPlan: Clone {
     fn describe_input(&self, entity: &str) -> String;
+    fn collect_touches(&self, _out: &mut Vec<RecordedTouch>) {}
 }
 
 #[doc(hidden)]
@@ -50,6 +51,11 @@ impl<S: LinqSource> QueryInput<S> for S {
 pub struct Bound<P, H> {
     pub(super) spec: P,
     pub(super) handles: H,
+}
+impl<S: LinqSource, Out, M, P: InputPlan, H> Query<S, Out, M, Bound<P, H>> {
+    pub(crate) fn collect_bound_input_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.source.spec.collect_touches(out);
+    }
 }
 impl<S, P, H> QueryInput<S> for Bound<P, H>
 where
@@ -148,6 +154,10 @@ impl<T: Queryable, P: InputPlan, const LEFT: bool> Branch<T, P, LEFT> {
         self.plan
             .describe_from(self.input.describe_input(T::schema().entity))
     }
+    pub(crate) fn collect_branch_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.input.collect_touches(out);
+        self.plan.collect_schema_stage_touches(true, out);
+    }
     fn leaf<H>(self, handle: H) -> <P::Source as JoinSource>::Backend
     where
         P: BindInput<H>,
@@ -199,6 +209,14 @@ impl<L: Queryable, R: Queryable, P: InputPlan, Q: InputPlan> InputPlan
             self.right.describe()
         )
     }
+
+    fn collect_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.left.collect_branch_touches(out);
+        self.right.collect_branch_touches(out);
+        if let Ok(on) = &self.on {
+            on.collect_pair_touches(L::schema(), L::LEAVES, R::schema(), out);
+        }
+    }
 }
 impl<L: Queryable, R: Queryable, P, Q, H, K> BindInput<(H, K)>
     for RelatedPlan<Branch<L, P>, Branch<R, Q>>
@@ -226,6 +244,13 @@ where
 #[doc(hidden)]
 pub trait Branches: Clone {
     fn descriptions(&self) -> impl Iterator<Item = String>;
+    /// Records every branch's touches (mapping branch-local `T_i` touches onto composite
+    /// `RecordedTouch::Local(offset + fid, usage)` while keeping external semi-join `Schema`
+    /// touches intact) and returns each branch's `(Schema, LEAVES)`.
+    fn collect_composite_branch_touches(
+        &self,
+        out: &mut Vec<RecordedTouch>,
+    ) -> Vec<(&'static Schema, usize)>;
 }
 #[doc(hidden)]
 pub trait JoinLeaves<H>: Branches {
@@ -233,11 +258,48 @@ pub trait JoinLeaves<H>: Branches {
     fn leaves(self, handles: H) -> impl Iterator<Item = Self::Backend>;
 }
 
+fn push_branch_composite<T: Queryable, P: InputPlan, const L: bool>(
+    branch: &Branch<T, P, L>,
+    base_offset: usize,
+    out: &mut Vec<RecordedTouch>,
+) {
+    // External inputs (e.g. semi-joins attached to this branch):
+    let mut nested = Vec::new();
+    branch.input.collect_touches(&mut nested);
+    for touch in nested {
+        match touch {
+            RecordedTouch::Schema(s, fid, u) if s == T::schema() => {
+                out.push(RecordedTouch::Local(base_offset as u16 + fid, u));
+            }
+            other => out.push(other),
+        }
+    }
+    let mut local = Vec::new();
+    branch.plan.collect_local_stage_touches(true, &mut local);
+    for (fid, u) in local {
+        out.push(RecordedTouch::Local(base_offset as u16 + fid, u));
+    }
+}
+
 macro_rules! branches {
     ($($n:tt : $t:ident $p:ident $h:ident $l:ident),+) => {
         impl<$($t: Queryable, $p: InputPlan, const $l: bool),+> Branches for ($(Branch<$t,$p,$l>,)+) {
             fn descriptions(&self) -> impl Iterator<Item=String> {
                 [$(self.$n.describe(),)+].into_iter()
+            }
+            fn collect_composite_branch_touches(
+                &self,
+                out: &mut Vec<RecordedTouch>,
+            ) -> Vec<(&'static Schema, usize)> {
+                let mut offset = 0usize;
+                let mut slices = Vec::new();
+                $(
+                    push_branch_composite(&self.$n, offset, out);
+                    slices.push(($t::schema(), $t::LEAVES));
+                    offset += $t::LEAVES;
+                )+
+                let _ = offset;
+                slices
             }
         }
         impl<B: JoinBackend, $($t: Queryable, $p: BindInput<$h>, $h, const $l: bool),+> JoinLeaves<($($h,)+)> for ($(Branch<$t,$p,$l>,)+)
@@ -351,6 +413,10 @@ impl<T, const N: usize, Ps: Branches> JoinPlan<T, N, Ps> {
 impl<T, const N: usize, Ps: Branches> InputPlan for JoinPlan<T, N, Ps> {
     fn describe_input(&self, _: &str) -> String {
         self.describe()
+    }
+    fn collect_touches(&self, out: &mut Vec<RecordedTouch>) {
+        let _slices = self.branches.collect_composite_branch_touches(out);
+        self.tree.collect_tree_condition_touches(out);
     }
 }
 impl<T: Queryable, const N: usize, Ps: JoinLeaves<H>, H> BindInput<H> for JoinPlan<T, N, Ps> {

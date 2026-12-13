@@ -225,7 +225,9 @@ pub struct Router<T: Queryable> {
     next_id: u64,
     subs: BTreeMap<SubId, SubEntry<T>>,
     fields: Vec<FieldIndex>,
+    field_subs: Vec<Vec<SubId>>,
     active_fields: Vec<u16>,
+    referenced_fields: Vec<u16>,
     always_candidates: Vec<SubId>,
     impossible_count: usize,
 }
@@ -236,7 +238,9 @@ impl<T: Queryable> Clone for Router<T> {
             next_id: self.next_id,
             subs: self.subs.clone(),
             fields: self.fields.clone(),
+            field_subs: self.field_subs.clone(),
             active_fields: self.active_fields.clone(),
+            referenced_fields: self.referenced_fields.clone(),
             always_candidates: self.always_candidates.clone(),
             impossible_count: self.impossible_count,
         }
@@ -268,7 +272,9 @@ impl<T: Queryable> Router<T> {
             next_id: 1,
             subs: BTreeMap::new(),
             fields: vec![FieldIndex::default(); num_cols],
+            field_subs: vec![Vec::new(); num_cols],
             active_fields: Vec::new(),
+            referenced_fields: Vec::new(),
             always_candidates: Vec::new(),
             impossible_count: 0,
         }
@@ -313,6 +319,11 @@ impl<T: Queryable> Router<T> {
             }
         }
 
+        for col_idx in 0..self.field_subs.len() {
+            if filter.mentions(FieldId(col_idx as u16)) {
+                self.field_subs[col_idx].push(id);
+            }
+        }
         self.refresh_active_fields();
         self.subs.insert(id, SubEntry { filter, receipts });
         Ok(id)
@@ -323,6 +334,11 @@ impl<T: Queryable> Router<T> {
         let Some(entry) = self.subs.remove(&id) else {
             return false;
         };
+        for col_idx in 0..self.field_subs.len() {
+            if entry.filter.mentions(FieldId(col_idx as u16)) {
+                self.field_subs[col_idx].retain(|&s| s != id);
+            }
+        }
         if entry.receipts.is_empty() {
             self.impossible_count = self.impossible_count.saturating_sub(1);
         }
@@ -384,9 +400,8 @@ impl<T: Queryable> Router<T> {
         if self.subs.is_empty() {
             return Ok(());
         }
-        let scalars = event.try_leaf_scalars()?;
         let mut candidates = BTreeSet::new();
-        self.collect_candidates(&scalars, &mut candidates);
+        self.collect_candidates(event, &mut candidates);
 
         for id in candidates {
             if let Some(sub) = self.subs.get(&id) {
@@ -411,12 +426,10 @@ impl<T: Queryable> Router<T> {
 
         let mut candidates = BTreeSet::new();
         if let Some(b) = before {
-            let scalars = b.try_leaf_scalars()?;
-            self.collect_candidates(&scalars, &mut candidates);
+            self.collect_candidates(b, &mut candidates);
         }
         if let Some(a) = after {
-            let scalars = a.try_leaf_scalars()?;
-            self.collect_candidates(&scalars, &mut candidates);
+            self.collect_candidates(a, &mut candidates);
         }
 
         let mut out = Vec::new();
@@ -430,21 +443,35 @@ impl<T: Queryable> Router<T> {
         Ok(out)
     }
 
-    fn collect_candidates(&self, scalars: &[Scalar], candidates: &mut BTreeSet<SubId>) {
+    fn collect_candidates(&self, event: &T, candidates: &mut BTreeSet<SubId>) {
         for &id in &self.always_candidates {
             candidates.insert(id);
         }
-        for &f in &self.active_fields {
-            let val = &scalars[f as usize];
-            self.fields[f as usize].probe(val, candidates);
+        for &f in &self.referenced_fields {
+            match event.field_scalar(FieldId(f)).checked() {
+                Err(_) => {
+                    for &id in &self.field_subs[f as usize] {
+                        candidates.insert(id);
+                    }
+                }
+                Ok(val) if self.fields[f as usize].is_active() => {
+                    self.fields[f as usize].probe(&val, candidates);
+                }
+                Ok(_) => {}
+            }
         }
     }
 
     fn refresh_active_fields(&mut self) {
         self.active_fields.clear();
+        self.referenced_fields.clear();
         for (idx, fi) in self.fields.iter().enumerate() {
-            if fi.is_active() {
+            let active = fi.is_active();
+            if active {
                 self.active_fields.push(idx as u16);
+            }
+            if active || !self.field_subs[idx].is_empty() {
+                self.referenced_fields.push(idx as u16);
             }
         }
     }
@@ -879,5 +906,90 @@ mod tests {
                 }
             )]
         );
+    }
+
+    #[test]
+    fn router_evaluates_only_referenced_fields_and_preserves_short_circuit_error_semantics() {
+        #[derive(Clone, Debug, PartialEq, Queryable)]
+        struct Telemetry {
+            id: u64,
+            tenant: u64,
+            active_metric: f64,
+            unrelated_metric: f64,
+        }
+
+        let mut router = Router::<Telemetry>::new();
+        let filters = vec![
+            // Short-circuits BEFORE `active_metric` when `tenant != 1`!
+            Telemetry::filter(|t| t.tenant == 1 && t.active_metric > 10.0),
+            // Does not mention `active_metric` or `unrelated_metric` at all!
+            Telemetry::filter(|t| t.tenant == 2),
+        ];
+        let ids: Vec<SubId> = filters
+            .iter()
+            .cloned()
+            .map(|f| router.subscribe(f).unwrap())
+            .collect();
+
+        let oracle = |ev: &Telemetry| -> Result<Vec<SubId>, EvalError> {
+            let mut expected = Vec::new();
+            for (id, f) in ids.iter().copied().zip(&filters) {
+                if f.matches(ev)? {
+                    expected.push(id);
+                }
+            }
+            Ok(expected)
+        };
+
+        // 1. Unreferenced `unrelated_metric = NAN` MUST NOT fail routing!
+        let ev_unrelated_nan = Telemetry {
+            id: 1,
+            tenant: 1,
+            active_metric: 25.0,
+            unrelated_metric: f64::NAN,
+        };
+        assert_eq!(router.route(&ev_unrelated_nan), oracle(&ev_unrelated_nan));
+        assert_eq!(router.route(&ev_unrelated_nan).unwrap(), vec![ids[0]]);
+
+        // 2. Referenced `active_metric = NAN`, but short-circuited by `tenant == 2` (`tenant == 1` is false)!
+        let ev_short_circuited_nan = Telemetry {
+            id: 2,
+            tenant: 2,
+            active_metric: f64::NAN,
+            unrelated_metric: f64::INFINITY,
+        };
+        assert_eq!(
+            router.route(&ev_short_circuited_nan),
+            oracle(&ev_short_circuited_nan)
+        );
+        assert_eq!(router.route(&ev_short_circuited_nan).unwrap(), vec![ids[1]]);
+
+        // 3. Referenced `active_metric = NAN` when `tenant == 1` DOES reach `active_metric > 10.0` -> `Err`!
+        let ev_reached_nan = Telemetry {
+            id: 3,
+            tenant: 1,
+            active_metric: f64::NAN,
+            unrelated_metric: 0.0,
+        };
+        assert_eq!(router.route(&ev_reached_nan), oracle(&ev_reached_nan));
+        assert!(matches!(
+            router.route(&ev_reached_nan),
+            Err(EvalError::NonFiniteFloat)
+        ));
+
+        // 4. Even when `active_metric` is on the LEFT of `&&` (not chosen as primary Eq trigger),
+        //    reaching `active_metric = NAN` on `tenant = 2` still fails identically to `Filter::matches`!
+        let left_nan_filter = Telemetry::filter(|t| t.active_metric > 10.0 && t.tenant == 1);
+        let left_id = router.subscribe(left_nan_filter.clone()).unwrap();
+        assert_eq!(
+            router.route(&ev_short_circuited_nan),
+            left_nan_filter
+                .matches(&ev_short_circuited_nan)
+                .map(|_| vec![left_id])
+        );
+        assert!(matches!(
+            router.route(&ev_short_circuited_nan),
+            Err(EvalError::NonFiniteFloat)
+        ));
     }
 }

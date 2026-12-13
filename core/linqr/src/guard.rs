@@ -1,8 +1,8 @@
-//! Check column use in a LinqR plan before it runs.
+//! Check column use and enforce sealed row capabilities in a LinqR plan before it runs.
 //!
 //! [`Guard`] combines application policies for the columns a terminal needs.
-//! [`Guarded`] applies those checks to a source. [`Permit`] unifies sealed row
-//! scoping and column-level authorization under a single zero-trust capability.
+//! [`Guarded`] and [`Permitted`] share one [`Restricted`] execution wrapper so column-usage
+//! checks, audit hooks, and mandatory row scopes apply uniformly across every terminal and join.
 
 use crate::cardinality::Cardinality;
 use crate::collections::MemSource;
@@ -10,13 +10,16 @@ use crate::entity::{ColumnDef, FromRow, Schema};
 #[cfg(feature = "policy")]
 use crate::exec::AuditOp;
 use crate::exec::{
-    AllOp, CollectOp, GuardedFamily, OneOp, PermittedFamily, QuestionAsync, QuestionSync, SeekOp,
+    AllOp, CollectOp, GuardedFamily, OneOp, QuestionAsync, QuestionSync, SeekOp,
 };
 use crate::ir::{
-    AggregateOp, ExprId, ExprNode, FieldId, Filter, GroupSlot, GroupSpec, LogicalPlan,
-    LogicalStage, Plan, PlanArena, Projected, Scalar,
+    AggregateOp, FieldId, Filter, LogicalPlan, Plan, Projected, ProjectionAccess, RecordedTouch,
+    Scalar, WholeRow,
 };
-use crate::join::{JoinExpression, JoinTree, JoinedSource, JoinedTreeSource, Pair, QueryInput};
+use crate::join::{
+    BindInput, Bound, InputPlan, JoinBackend, JoinLeaves, JoinSource, JoinStart, Joined,
+    LeafPermitChecker, Pair, QueryInput,
+};
 use crate::monitor::{ActiveRun, Observe, RunFacts, RunReport};
 use crate::query::{AsyncExecutor, Executor, Fetch, LinqSource, Query};
 use crate::question::{Exists, Measures, NotExists, RowCount};
@@ -32,32 +35,18 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+pub use crate::ir::ColumnUsage;
 pub use crate::ScalarPresenter;
 pub use linqr_macros::guard;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ColumnUsage {
-    Filter,
-    Sort,
-    Project,
-    Explain,
-}
 
 /// Terminal demand shape inspected by [`Guard::check_demand`] and [`Permit::check_demand`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardDemand {
-    /// Output rows or projected column values leave the query (`all`, `one`, `to_vec`, `paging`, `watch`).
+    /// Output rows or projected column values leave the query (`all`, `one`, `collect`, `rows`).
     Rows,
     /// Only row cardinality or existence leaves the query (`count`, `exists`, `at_least`, `is_unique`).
     /// Only output expressions that can fail are treated as projected.
     ScalarAggregate,
-}
-
-enum ProjectionAccess<'a> {
-    Rows,
-    Cardinality,
-    Measures(&'a [AggregateOp]),
-    StagesOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +61,16 @@ pub struct Denied {
     pub field: String,
     pub usage: ColumnUsage,
     pub reason: String,
+}
+
+impl Denied {
+    pub(crate) fn into_eval_error(self) -> crate::ir::EvalError {
+        crate::ir::EvalError::AccessDenied {
+            field: self.field,
+            usage: self.usage,
+            reason: self.reason,
+        }
+    }
 }
 
 impl std::fmt::Display for Denied {
@@ -134,13 +133,45 @@ pub struct AnyEntity;
 pub struct Entity<T>(PhantomData<fn() -> T>);
 
 mod sealed {
-    use crate::join::Pair;
+    use crate::entity::{Field, NotAColumn, OptionalField, QProxy};
+    use crate::join::{NullableRow, Pair};
     use crate::Queryable;
 
     pub trait GuardScope<E: Queryable> {}
     impl<E: Queryable> GuardScope<E> for super::AnyEntity {}
     impl<E: Queryable> GuardScope<E> for super::Entity<E> {}
-    impl<L: Queryable, R: Queryable> GuardScope<Pair<L, R>> for Pair<L, R> {}
+    impl<E> GuardScope<NullableRow<E>> for super::Entity<E>
+    where
+        E: Queryable + OptionalField,
+        E::OptProxy: QProxy,
+    {
+    }
+
+    pub trait PairSlotScope<E: Queryable> {}
+    impl<E: Queryable + Field<Leaf = NotAColumn>> PairSlotScope<E> for E {}
+    impl<E> PairSlotScope<NullableRow<E>> for E
+    where
+        E: Queryable + OptionalField + Field<Leaf = NotAColumn>,
+        E::OptProxy: QProxy,
+    {
+    }
+    impl<L1, R1, L2, R2> PairSlotScope<Pair<L1, R1>> for Pair<L2, R2>
+    where
+        L1: Queryable,
+        R1: Queryable,
+        L2: PairSlotScope<L1>,
+        R2: PairSlotScope<R1>,
+    {
+    }
+
+    impl<L1, R1, L2, R2> GuardScope<Pair<L1, R1>> for Pair<L2, R2>
+    where
+        L1: Queryable,
+        R1: Queryable,
+        L2: PairSlotScope<L1>,
+        R2: PairSlotScope<R1>,
+    {
+    }
 
     pub trait GuardedRelation {
         type Target: Queryable;
@@ -159,6 +190,7 @@ impl<T: sealed::GuardScope<E>, E: Queryable> GuardScope<E> for T {}
 
 enum GuardPolicy<Ctx> {
     Leaf {
+        bound_schema: Option<&'static Schema>,
         contributors: Vec<Arc<dyn GuardContributor<Ctx> + Send + Sync>>,
     },
     Joined {
@@ -173,7 +205,11 @@ enum GuardPolicy<Ctx> {
 impl<Ctx> Clone for GuardPolicy<Ctx> {
     fn clone(&self) -> Self {
         match self {
-            Self::Leaf { contributors } => Self::Leaf {
+            Self::Leaf {
+                bound_schema,
+                contributors,
+            } => Self::Leaf {
+                bound_schema: *bound_schema,
                 contributors: contributors.clone(),
             },
             Self::Joined {
@@ -194,8 +230,9 @@ impl<Ctx> Clone for GuardPolicy<Ctx> {
 }
 
 impl<Ctx> GuardPolicy<Ctx> {
-    fn leaf() -> Self {
+    fn leaf(bound_schema: Option<&'static Schema>) -> Self {
         Self::Leaf {
+            bound_schema,
             contributors: Vec::new(),
         }
     }
@@ -237,6 +274,39 @@ impl<Ctx> GuardPolicy<Ctx> {
         }
     }
 
+    fn contributors_for_schema(
+        &self,
+        target: &'static Schema,
+    ) -> Option<&[Arc<dyn GuardContributor<Ctx> + Send + Sync>]> {
+        match self {
+            Self::Leaf {
+                bound_schema: None,
+                contributors,
+            } => Some(contributors.as_slice()),
+            Self::Leaf {
+                bound_schema: Some(s),
+                contributors,
+            } => (*s == target || (s.entity == target.entity && s.columns.len() == target.columns.len()))
+                .then_some(contributors.as_slice()),
+            Self::Joined {
+                left_schema,
+                right_schema,
+                left,
+                right,
+                ..
+            } => {
+                if *left_schema == target {
+                    return left.contributors_for_schema(target);
+                }
+                if *right_schema == target {
+                    return right.contributors_for_schema(target);
+                }
+                left.contributors_for_schema(target)
+                    .or_else(|| right.contributors_for_schema(target))
+            }
+        }
+    }
+
     fn allowed_field(
         &self,
         id: u16,
@@ -245,7 +315,7 @@ impl<Ctx> GuardPolicy<Ctx> {
         context: &Ctx,
     ) -> Result<(), Denied> {
         match self {
-            Self::Leaf { contributors } => {
+            Self::Leaf { contributors, .. } => {
                 Self::allowed_column(contributors, schema.col(FieldId(id)), usage, context)
             }
             Self::Joined {
@@ -266,7 +336,7 @@ impl<Ctx> GuardPolicy<Ctx> {
 
     fn access_field(&self, id: u16, schema: &Schema, usage: ColumnUsage, context: &Ctx) {
         match self {
-            Self::Leaf { contributors } => {
+            Self::Leaf { contributors, .. } => {
                 Self::access_column(contributors, schema.col(FieldId(id)), usage, context);
             }
             Self::Joined {
@@ -285,6 +355,32 @@ impl<Ctx> GuardPolicy<Ctx> {
         }
     }
 
+    fn allowed_touch(
+        &self,
+        plan_schema: &'static Schema,
+        touch: RecordedTouch,
+        context: &Ctx,
+    ) -> Result<(), Denied> {
+        match touch {
+            RecordedTouch::Local(id, usage) => self.allowed_field(id, plan_schema, usage, context),
+            RecordedTouch::Schema(target, id, usage) => {
+                let contributors = self.contributors_for_schema(target).unwrap_or(&[]);
+                Self::allowed_column(contributors, target.col(FieldId(id)), usage, context)
+            }
+        }
+    }
+
+    fn access_touch(&self, plan_schema: &'static Schema, touch: RecordedTouch, context: &Ctx) {
+        match touch {
+            RecordedTouch::Local(id, usage) => self.access_field(id, plan_schema, usage, context),
+            RecordedTouch::Schema(target, id, usage) => {
+                if let Some(contributors) = self.contributors_for_schema(target) {
+                    Self::access_column(contributors, target.col(FieldId(id)), usage, context);
+                }
+            }
+        }
+    }
+
     fn resolve_by_path<'a>(
         &'a self,
         path: &[&str],
@@ -293,7 +389,7 @@ impl<Ctx> GuardPolicy<Ctx> {
         Option<&'static ColumnDef>,
     ) {
         match self {
-            Self::Leaf { contributors } => (contributors.as_slice(), None),
+            Self::Leaf { contributors, .. } => (contributors.as_slice(), None),
             Self::Joined {
                 left_schema,
                 right_schema,
@@ -350,7 +446,7 @@ impl<Ctx> Default for Guard<Ctx, AnyEntity> {
 impl<Ctx> Guard<Ctx, AnyEntity> {
     pub fn new() -> Self {
         Self {
-            policy: Arc::new(GuardPolicy::leaf()),
+            policy: Arc::new(GuardPolicy::leaf(None)),
             _target: PhantomData,
         }
     }
@@ -359,21 +455,24 @@ impl<Ctx> Guard<Ctx, AnyEntity> {
     /// via [`Guard::join`].
     pub fn for_entity<E: Queryable>() -> Guard<Ctx, Entity<E>> {
         Guard {
-            policy: Arc::new(GuardPolicy::leaf()),
+            policy: Arc::new(GuardPolicy::leaf(Some(E::schema()))),
             _target: PhantomData,
         }
     }
 
     /// Attaches a contributor to this guard.
     pub fn with(mut self, contributor: impl GuardContributor<Ctx> + Send + Sync + 'static) -> Self {
-        if let GuardPolicy::Leaf { contributors } = Arc::make_mut(&mut self.policy) {
+        if let GuardPolicy::Leaf { contributors, .. } = Arc::make_mut(&mut self.policy) {
             contributors.push(Arc::new(contributor));
         }
         self
     }
 
     /// Specializes a schema-agnostic guard to a specific entity `E` for multi-relation composition.
-    pub fn into_entity<E: Queryable>(self) -> Guard<Ctx, Entity<E>> {
+    pub fn into_entity<E: Queryable>(mut self) -> Guard<Ctx, Entity<E>> {
+        if let GuardPolicy::Leaf { bound_schema, .. } = Arc::make_mut(&mut self.policy) {
+            *bound_schema = Some(E::schema());
+        }
         Guard {
             policy: self.policy,
             _target: PhantomData,
@@ -408,7 +507,7 @@ impl<Ctx, E: Queryable> Default for Guard<Ctx, Entity<E>> {
 impl<Ctx, E: Queryable> Guard<Ctx, Entity<E>> {
     /// Attaches a contributor to this entity guard.
     pub fn with(mut self, contributor: impl GuardContributor<Ctx> + Send + Sync + 'static) -> Self {
-        if let GuardPolicy::Leaf { contributors } = Arc::make_mut(&mut self.policy) {
+        if let GuardPolicy::Leaf { contributors, .. } = Arc::make_mut(&mut self.policy) {
             contributors.push(Arc::new(contributor));
         }
         self
@@ -434,57 +533,6 @@ where
                 right: Arc::clone(&right.policy),
             }),
             _target: PhantomData,
-        }
-    }
-}
-
-fn visit_resolved(
-    arena: &PlanArena,
-    groups: &[&GroupSpec],
-    id: ExprId,
-    usage: ColumnUsage,
-    touches: &mut BTreeSet<(u16, ColumnUsage)>,
-) {
-    match arena.node(id) {
-        ExprNode::Field(fid) => {
-            touches.insert((fid.0, usage));
-        }
-        ExprNode::GroupSlot {
-            generation, slot, ..
-        } => {
-            if let Some(spec) = groups.iter().find(|g| g.generation == *generation) {
-                if let Some(gs) = spec.slots.get(*slot as usize) {
-                    match gs {
-                        GroupSlot::Key(k) => {
-                            visit_resolved(arena, groups, spec.keys[*k], usage, touches);
-                        }
-                        GroupSlot::Aggregate(op) => {
-                            if let Some(expr) = op.expr() {
-                                visit_resolved(arena, groups, expr, usage, touches);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        node => node.visit_children(|child| visit_resolved(arena, groups, child, usage, touches)),
-    }
-}
-
-fn collect_join_expr_touches(expr: &JoinExpression, touches: &mut BTreeSet<(u16, ColumnUsage)>) {
-    visit_resolved(&expr.arena, &[], expr.root, ColumnUsage::Filter, touches);
-}
-
-fn collect_join_tree_touches<B>(tree: &JoinTree<B>, touches: &mut BTreeSet<(u16, ColumnUsage)>) {
-    match tree {
-        JoinTree::Source(_) | JoinTree::Invalid(_) => {}
-        JoinTree::Filter(inner, condition) => {
-            collect_join_tree_touches(inner, touches);
-            collect_join_expr_touches(condition, touches);
-        }
-        JoinTree::Inner { left, on, .. } | JoinTree::Left { left, on, .. } => {
-            collect_join_tree_touches(left, touches);
-            collect_join_expr_touches(on, touches);
         }
     }
 }
@@ -536,80 +584,44 @@ impl<Ctx, T> Guard<Ctx, T> {
         &self,
         plan: &LogicalPlan<E>,
         projection: ProjectionAccess<'_>,
-        extra_touches: &[(u16, ColumnUsage)],
+        extra_touches: &[RecordedTouch],
         context: &Ctx,
     ) -> Result<(), Denied>
     where
         T: GuardScope<E>,
     {
-        let mut touches: BTreeSet<(u16, ColumnUsage)> = extra_touches.iter().copied().collect();
-        let arena = plan.arena();
-        let group_specs: Vec<&GroupSpec> = plan
-            .stages()
-            .iter()
-            .filter_map(|s| match s {
-                LogicalStage::Group(spec) => Some(spec),
-                _ => None,
-            })
-            .collect();
-        for stage in plan.stages() {
-            match stage {
-                LogicalStage::Filter(expr) => {
-                    visit_resolved(arena, &group_specs, *expr, ColumnUsage::Filter, &mut touches);
+        let plan_schema = plan.schema();
+        let mut raw = Vec::with_capacity(extra_touches.len() + 8);
+        for &t in extra_touches {
+            match t {
+                RecordedTouch::Schema(s, fid, u) if s == plan_schema => {
+                    raw.push(RecordedTouch::Local(fid, u));
                 }
-                LogicalStage::Sort(keys) => {
-                    for key in keys {
-                        visit_resolved(
-                            arena,
-                            &group_specs,
-                            key.expr,
-                            ColumnUsage::Sort,
-                            &mut touches,
-                        );
-                    }
-                }
-                LogicalStage::Group(spec) => {
-                    for &key in &spec.keys {
-                        visit_resolved(arena, &group_specs, key, ColumnUsage::Sort, &mut touches);
-                    }
-                    if !matches!(projection, ProjectionAccess::StagesOnly) {
-                        for expr in spec.aggregates().filter_map(AggregateOp::expr) {
-                            visit_resolved(
-                                arena,
-                                &group_specs,
-                                expr,
-                                ColumnUsage::Project,
-                                &mut touches,
-                            );
-                        }
-                    }
-                }
-                LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
+                other => raw.push(other),
             }
         }
-        let project = |expr| {
-            visit_resolved(arena, &group_specs, expr, ColumnUsage::Project, &mut touches);
-        };
-        match projection {
-            ProjectionAccess::Rows if plan.projections().is_empty() => {
-                for id in 0..E::LEAVES {
-                    touches.insert((id as u16, ColumnUsage::Project));
-                }
-            }
-            ProjectionAccess::Rows => plan.projections().iter().copied().for_each(project),
-            ProjectionAccess::Cardinality => plan.projection_checks().for_each(project),
-            ProjectionAccess::Measures(ops) => {
-                ops.iter().filter_map(|op| op.expr()).for_each(project)
-            }
-            ProjectionAccess::StagesOnly => {}
+        plan.collect_plan_touches(projection, &mut raw);
+        let touches: BTreeSet<RecordedTouch> = raw.into_iter().collect();
+
+        for &touch in &touches {
+            self.policy.allowed_touch(plan_schema, touch, context)?;
         }
-        let schema = plan.schema();
-        for &(id, usage) in &touches {
-            self.policy.allowed_field(id, schema, usage, context)?;
+        for touch in touches {
+            self.policy.access_touch(plan_schema, touch, context);
         }
-        for (id, usage) in touches {
-            self.policy.access_field(id, schema, usage, context);
-        }
+        Ok(())
+    }
+
+    fn check_single_field(
+        &self,
+        schema: &'static Schema,
+        fid: u16,
+        usage: ColumnUsage,
+        context: &Ctx,
+    ) -> Result<(), Denied> {
+        let touch = RecordedTouch::Local(fid, usage);
+        self.policy.allowed_touch(schema, touch, context)?;
+        self.policy.access_touch(schema, touch, context);
         Ok(())
     }
 
@@ -683,7 +695,7 @@ impl<Ctx> GuardContributor<Ctx> for Mask {
 }
 
 // ============================================================================
-// Unified zero-trust capability `Permit<T>` & `Permitted<S>`
+// Unified zero-trust capability `Permit<T>` & single `Restricted<S, Auth>` shell
 // ============================================================================
 
 trait ErasedEntityGuard<T: Queryable>: Send + Sync {
@@ -691,7 +703,13 @@ trait ErasedEntityGuard<T: Queryable>: Send + Sync {
         &self,
         plan: &LogicalPlan<T>,
         projection: ProjectionAccess<'_>,
-        extra_touches: &[(u16, ColumnUsage)],
+        extra_touches: &[RecordedTouch],
+    ) -> Result<(), Denied>;
+    fn check_single_field(
+        &self,
+        schema: &'static Schema,
+        fid: u16,
+        usage: ColumnUsage,
     ) -> Result<(), Denied>;
     fn is_column_allowed(&self, column: &ColumnDef, usage: ColumnUsage) -> bool;
     fn present(&self, column: &ColumnDef, value: &Scalar) -> String;
@@ -712,10 +730,20 @@ where
         &self,
         plan: &LogicalPlan<T>,
         projection: ProjectionAccess<'_>,
-        extra_touches: &[(u16, ColumnUsage)],
+        extra_touches: &[RecordedTouch],
     ) -> Result<(), Denied> {
         self.guard
             .check_access(plan, projection, extra_touches, &self.context)
+    }
+
+    fn check_single_field(
+        &self,
+        schema: &'static Schema,
+        fid: u16,
+        usage: ColumnUsage,
+    ) -> Result<(), Denied> {
+        self.guard
+            .check_single_field(schema, fid, usage, &self.context)
     }
 
     fn is_column_allowed(&self, column: &ColumnDef, usage: ColumnUsage) -> bool {
@@ -830,7 +858,7 @@ impl<T: Queryable> Permit<T> {
         &self,
         plan: &LogicalPlan<T>,
         projection: ProjectionAccess<'_>,
-        extra_touches: &[(u16, ColumnUsage)],
+        extra_touches: &[RecordedTouch],
     ) -> Result<(), Denied> {
         match &self.column_guard {
             Some(guard) => guard.check_access(plan, projection, extra_touches),
@@ -864,31 +892,158 @@ impl<T: Queryable> Permit<T> {
     pub fn __sealed_row_scope(&self) -> &Filter<T> {
         &self.row_scope
     }
+
+    /// Prepends this permit's sealed mandatory row scope ahead of stage 0 of `plan`.
+    #[doc(hidden)]
+    pub fn __scope_plan<Out, M>(&self, plan: &Plan<T, Out, M>) -> Plan<T, Out, M> {
+        Plan::from_logical(crate::scoped::prepend_scope_logical(&self.row_scope, plan))
+    }
+
+    /// Returns an erased per-column checker for multi-relation join/semi-join execution.
+    #[doc(hidden)]
+    pub fn __leaf_column_checker(&self) -> Option<LeafPermitChecker> {
+        let guard = Arc::clone(self.column_guard.as_ref()?);
+        Some(Arc::new(move |schema, fid, usage| {
+            guard
+                .check_single_field(schema, fid, usage)
+                .map_err(Denied::into_eval_error)
+        }))
+    }
 }
 
-/// Wraps any [`LinqSource`] with a unified [`Permit`], sealing both the row scope ahead of stage 0
-/// and column-level authorization across query execution terminals.
-pub struct Permitted<S: LinqSource> {
-    source: S,
-    permit: Permit<S::Entity>,
+/// Internal capability contract unifying [`Guarded`] (borrowed column guard) and [`Permitted`]
+/// (owned [`Permit`] with sealed mandatory row scope) onto one [`Restricted`] execution engine.
+#[doc(hidden)]
+pub trait GuardAuth<E: Queryable> {
+    fn authorize(
+        &self,
+        plan: &LogicalPlan<E>,
+        projection: ProjectionAccess<'_>,
+    ) -> Result<(), Denied>;
+
+    fn scope_plan(&self, plan: &LogicalPlan<E>) -> LogicalPlan<E> {
+        plan.clone()
+    }
+
+    fn scope_plan_ops(
+        &self,
+        plan: &LogicalPlan<E>,
+        ops: &[AggregateOp],
+    ) -> (LogicalPlan<E>, Vec<AggregateOp>) {
+        (plan.clone(), ops.to_vec())
+    }
 }
 
-impl<S: LinqSource + Clone> Clone for Permitted<S> {
+#[doc(hidden)]
+pub struct PermitAuth<E: Queryable> {
+    permit: Permit<E>,
+    extra_touches: Vec<RecordedTouch>,
+}
+
+impl<E: Queryable> Clone for PermitAuth<E> {
     fn clone(&self) -> Self {
         Self {
-            source: self.source.clone(),
             permit: self.permit.clone(),
+            extra_touches: self.extra_touches.clone(),
         }
     }
 }
 
-impl<S: LinqSource> Permitted<S> {
-    pub fn new(source: S, permit: Permit<S::Entity>) -> Self {
-        Self { source, permit }
+impl<E: Queryable> GuardAuth<E> for PermitAuth<E> {
+    fn authorize(
+        &self,
+        plan: &LogicalPlan<E>,
+        projection: ProjectionAccess<'_>,
+    ) -> Result<(), Denied> {
+        self.permit
+            .check_access(plan, projection, &self.extra_touches)
     }
 
-    fn scoped_plan(&self, plan: &LogicalPlan<S::Entity>) -> LogicalPlan<S::Entity> {
+    fn scope_plan(&self, plan: &LogicalPlan<E>) -> LogicalPlan<E> {
         crate::scoped::prepend_scope_logical(self.permit.__sealed_row_scope(), plan)
+    }
+
+    fn scope_plan_ops(
+        &self,
+        plan: &LogicalPlan<E>,
+        ops: &[AggregateOp],
+    ) -> (LogicalPlan<E>, Vec<AggregateOp>) {
+        crate::scoped::prepend_scope_logical_ops(self.permit.__sealed_row_scope(), plan, ops)
+    }
+}
+
+#[doc(hidden)]
+pub struct BorrowedGuard<'g, Ctx, T = AnyEntity> {
+    guard: &'g Guard<Ctx, T>,
+    context: &'g Ctx,
+    extra_touches: Vec<RecordedTouch>,
+}
+
+impl<Ctx, T> Clone for BorrowedGuard<'_, Ctx, T> {
+    fn clone(&self) -> Self {
+        Self {
+            guard: self.guard,
+            context: self.context,
+            extra_touches: self.extra_touches.clone(),
+        }
+    }
+}
+
+impl<E: Queryable, Ctx, T: GuardScope<E>> GuardAuth<E> for BorrowedGuard<'_, Ctx, T> {
+    fn authorize(
+        &self,
+        plan: &LogicalPlan<E>,
+        projection: ProjectionAccess<'_>,
+    ) -> Result<(), Denied> {
+        self.guard
+            .check_access(plan, projection, &self.extra_touches, self.context)
+    }
+}
+
+/// Single capability-restricted source wrapper powering both [`Guarded`] and [`Permitted`].
+pub struct Restricted<S: LinqSource, Auth> {
+    source: S,
+    auth: Auth,
+}
+
+impl<S: LinqSource + Clone, Auth: Clone> Clone for Restricted<S, Auth> {
+    fn clone(&self) -> Self {
+        Self {
+            source: self.source.clone(),
+            auth: self.auth.clone(),
+        }
+    }
+}
+
+/// Wraps any [`LinqSource`] with a unified [`Permit`], sealing both the row scope ahead of stage 0
+/// and column-level authorization across query execution terminals and joins.
+pub type Permitted<S> = Restricted<S, PermitAuth<<S as LinqSource>::Entity>>;
+
+/// Wraps any [`LinqSource`] so every query checks [`Guard::check_demand`] and fires `on_access`
+/// audit hooks before execution.
+pub type Guarded<'g, S, Ctx, T = AnyEntity> = Restricted<S, BorrowedGuard<'g, Ctx, T>>;
+
+impl<S: LinqSource> Permitted<S> {
+    pub fn new(source: S, permit: Permit<S::Entity>) -> Self {
+        let mut extra_touches = Vec::new();
+        source.prior_touches(&mut extra_touches);
+        Self {
+            source,
+            auth: PermitAuth {
+                permit,
+                extra_touches,
+            },
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn __into_permitted_parts(self) -> (S, Permit<S::Entity>, Vec<RecordedTouch>) {
+        (self.source, self.auth.permit, self.auth.extra_touches)
+    }
+
+    #[doc(hidden)]
+    pub fn __permitted_refs(&self) -> (&S, &Permit<S::Entity>, &[RecordedTouch]) {
+        (&self.source, &self.auth.permit, &self.auth.extra_touches)
     }
 }
 
@@ -901,183 +1056,27 @@ pub trait PermitSourceExt: MemSource {
 
 impl<S: MemSource> PermitSourceExt for S {}
 
-impl<S: LinqSource> LinqSource for Permitted<S> {
-    type Entity = S::Entity;
-    type Family = PermittedFamily<S::Family>;
-}
+impl<S: JoinSource> JoinSource for Permitted<S> {
+    type Backend = S::Backend;
 
-impl<S: Executor> Executor for Permitted<S> {
-    type Error = GuardedError<S::Error>;
-
-    fn exec_fetch<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<S::Entity>,
-        fetch: Fetch,
-    ) -> Result<Vec<Out>, Self::Error> {
-        self.permit.check_demand(plan, GuardDemand::Rows)?;
-        let scoped = self.scoped_plan(plan);
-        self.source
-            .exec_fetch(&scoped, fetch)
-            .map_err(GuardedError::Source)
-    }
-
-    fn exec_count(&self, plan: &LogicalPlan<S::Entity>) -> Result<usize, Self::Error> {
-        self.permit
-            .check_demand(plan, GuardDemand::ScalarAggregate)?;
-        let scoped = self.scoped_plan(plan);
-        self.source.exec_count(&scoped).map_err(GuardedError::Source)
-    }
-
-    fn exec_exists(&self, plan: &LogicalPlan<S::Entity>) -> Result<bool, Self::Error> {
-        self.permit
-            .check_demand(plan, GuardDemand::ScalarAggregate)?;
-        let scoped = self.scoped_plan(plan);
-        self.source.exec_exists(&scoped).map_err(GuardedError::Source)
-    }
-
-    fn exec_cardinality(
-        &self,
-        plan: &LogicalPlan<S::Entity>,
-        question: Cardinality,
-    ) -> Result<bool, Self::Error> {
-        let projection = if question.bound() == 0 {
-            ProjectionAccess::StagesOnly
-        } else {
-            ProjectionAccess::Cardinality
-        };
-        self.permit.check_access(plan, projection, &[])?;
-        let scoped = self.scoped_plan(plan);
-        self.source
-            .exec_cardinality(&scoped, question)
-            .map_err(GuardedError::Source)
-    }
-
-    fn exec_aggregate<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<S::Entity>,
-        ops: &[AggregateOp],
-    ) -> Result<Out, Self::Error> {
-        self.permit.check_aggregate(plan, ops)?;
-        let (scoped, mapped_ops) = crate::scoped::prepend_scope_logical_ops(
-            self.permit.__sealed_row_scope(),
-            plan,
-            ops,
-        );
-        self.source
-            .exec_aggregate(&scoped, &mapped_ops)
-            .map_err(GuardedError::Source)
+    fn join_leaf(self, user_plan: LogicalPlan<Self::Entity>) -> Self::Backend {
+        let (inner, permit, touches) = self.__into_permitted_parts();
+        inner.permitted_join_leaf(&permit, touches, user_plan)
     }
 }
 
-impl<S: AsyncExecutor> AsyncExecutor for Permitted<S> {
-    type Error = GuardedError<S::Error>;
-    type FetchFuture<Out: FromRow> = GuardedAsyncFuture<S::FetchFuture<Out>>;
-    type CountFuture = GuardedAsyncFuture<S::CountFuture>;
-    type BoolFuture = GuardedAsyncFuture<S::BoolFuture>;
-    type AggregateFuture<Out: FromRow> = GuardedAsyncFuture<S::AggregateFuture<Out>>;
+impl<S: JoinSource + Clone> JoinSource for &Permitted<S> {
+    type Backend = S::Backend;
 
-    fn fetch_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<S::Entity>,
-        fetch: Fetch,
-    ) -> Self::FetchFuture<Out> {
-        if let Err(denied) = self.permit.check_demand(&plan, GuardDemand::Rows) {
-            return GuardedAsyncFuture::Denied(Some(denied));
-        }
-        let scoped = self.scoped_plan(&plan);
-        GuardedAsyncFuture::Running(self.source.fetch_async::<Out>(scoped, fetch))
-    }
-
-    fn count_async(self, plan: LogicalPlan<S::Entity>) -> Self::CountFuture {
-        if let Err(denied) = self.permit.check_demand(&plan, GuardDemand::ScalarAggregate) {
-            return GuardedAsyncFuture::Denied(Some(denied));
-        }
-        let scoped = self.scoped_plan(&plan);
-        GuardedAsyncFuture::Running(self.source.count_async(scoped))
-    }
-
-    fn exists_async(self, plan: LogicalPlan<S::Entity>) -> Self::BoolFuture {
-        if let Err(denied) = self.permit.check_demand(&plan, GuardDemand::ScalarAggregate) {
-            return GuardedAsyncFuture::Denied(Some(denied));
-        }
-        let scoped = self.scoped_plan(&plan);
-        GuardedAsyncFuture::Running(self.source.exists_async(scoped))
-    }
-
-    fn cardinality_async(
-        self,
-        plan: LogicalPlan<S::Entity>,
-        question: Cardinality,
-    ) -> Self::BoolFuture {
-        let projection = if question.bound() == 0 {
-            ProjectionAccess::StagesOnly
-        } else {
-            ProjectionAccess::Cardinality
-        };
-        if let Err(denied) = self.permit.check_access(&plan, projection, &[]) {
-            return GuardedAsyncFuture::Denied(Some(denied));
-        }
-        let scoped = self.scoped_plan(&plan);
-        GuardedAsyncFuture::Running(self.source.cardinality_async(scoped, question))
-    }
-
-    fn aggregate_async<Out: FromRow>(
-        self,
-        plan: LogicalPlan<S::Entity>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateFuture<Out> {
-        if let Err(denied) = self.permit.check_aggregate(&plan, &ops) {
-            return GuardedAsyncFuture::Denied(Some(denied));
-        }
-        let (scoped, mapped_ops) = crate::scoped::prepend_scope_logical_ops(
-            self.permit.__sealed_row_scope(),
-            &plan,
-            &ops,
-        );
-        GuardedAsyncFuture::Running(self.source.aggregate_async::<Out>(scoped, mapped_ops))
+    fn join_leaf(self, user_plan: LogicalPlan<Self::Entity>) -> Self::Backend {
+        self.clone().join_leaf(user_plan)
     }
 }
 
-// ============================================================================
-// Flow-integrated `Guarded<'g, S, Ctx, T>` source contributor
-// ============================================================================
+impl<S: JoinSource + JoinStart> JoinStart for Permitted<S> {}
+impl<S: JoinSource + JoinStart + Clone> JoinStart for &Permitted<S> {}
 
-/// Wraps any [`LinqSource`] so every query checks [`Guard::check_demand`] and fires `on_access`
-/// audit hooks before execution. Apply a trusted scope to the source before wrapping it.
-pub struct Guarded<'g, S: LinqSource, Ctx, T = AnyEntity> {
-    source: S,
-    guard: &'g Guard<Ctx, T>,
-    context: &'g Ctx,
-    extra_touches: Vec<(u16, ColumnUsage)>,
-}
-
-impl<'g, S: LinqSource + Clone, Ctx, T> Clone for Guarded<'g, S, Ctx, T> {
-    fn clone(&self) -> Self {
-        Self {
-            source: self.source.clone(),
-            guard: self.guard,
-            context: self.context,
-            extra_touches: self.extra_touches.clone(),
-        }
-    }
-}
-
-impl<'g, S: LinqSource, Ctx, T> Guarded<'g, S, Ctx, T> {
-    fn authorize(
-        &self,
-        plan: &LogicalPlan<S::Entity>,
-        projection: ProjectionAccess<'_>,
-    ) -> Result<(), Denied>
-    where
-        T: GuardScope<S::Entity>,
-    {
-        self.guard
-            .check_access(plan, projection, &self.extra_touches, self.context)
-    }
-}
-
-/// Extension attaching a [`Guard`] and caller context to any [`LinqSource`] or projected joined
-/// [`Query`].
+/// Extension attaching a [`Guard`] and caller context to any [`LinqSource`], [`Query`], or [`Joined`] query.
 pub trait GuardSourceExt<G, Ctx>: Sized {
     type Output<'g>
     where
@@ -1090,78 +1089,31 @@ pub trait GuardSourceExt<G, Ctx>: Sized {
         Self: 'g;
 }
 
-impl<S: LinqSource, Ctx> GuardSourceExt<Guard<Ctx, AnyEntity>, Ctx> for S {
-    type Output<'g>
-        = Guarded<'g, Self, Ctx, AnyEntity>
-    where
-        Self: 'g,
-        Ctx: 'g;
-
-    fn guarded<'g>(
-        self,
-        guard: &'g Guard<Ctx, AnyEntity>,
-        context: &'g Ctx,
-    ) -> Self::Output<'g>
-    where
-        Self: 'g,
-    {
-        Guarded {
-            source: self,
-            guard,
-            context,
-            extra_touches: Vec::new(),
-        }
-    }
-}
-
-impl<S: LinqSource, Ctx> GuardSourceExt<Guard<Ctx, Entity<S::Entity>>, Ctx> for S {
-    type Output<'g>
-        = Guarded<'g, Self, Ctx, Entity<S::Entity>>
-    where
-        Self: 'g,
-        Ctx: 'g;
-
-    fn guarded<'g>(
-        self,
-        guard: &'g Guard<Ctx, Entity<S::Entity>>,
-        context: &'g Ctx,
-    ) -> Self::Output<'g>
-    where
-        Self: 'g,
-    {
-        Guarded {
-            source: self,
-            guard,
-            context,
-            extra_touches: Vec::new(),
-        }
-    }
-}
-
-impl<B: crate::join::JoinBackend, L: Queryable, R: Queryable, Ctx>
-    GuardSourceExt<Guard<Ctx, Pair<L, R>>, Ctx> for JoinedSource<B, Pair<L, R>>
+impl<S, Ctx, Scope> GuardSourceExt<Guard<Ctx, Scope>, Ctx> for S
+where
+    S: LinqSource,
+    Scope: GuardScope<S::Entity>,
 {
     type Output<'g>
-        = Guarded<'g, Self, Ctx, Pair<L, R>>
+        = Guarded<'g, Self, Ctx, Scope>
     where
         Self: 'g,
+        Scope: 'g,
         Ctx: 'g;
 
-    fn guarded<'g>(
-        self,
-        guard: &'g Guard<Ctx, Pair<L, R>>,
-        context: &'g Ctx,
-    ) -> Self::Output<'g>
+    fn guarded<'g>(self, guard: &'g Guard<Ctx, Scope>, context: &'g Ctx) -> Self::Output<'g>
     where
         Self: 'g,
     {
-        let mut touches = BTreeSet::new();
-        collect_join_tree_touches(self.tree(), &mut touches);
-        Guarded {
+        let mut extra_touches = Vec::new();
+        self.prior_touches(&mut extra_touches);
+        Restricted {
             source: self,
-            guard,
-            context,
-            extra_touches: touches.into_iter().collect(),
+            auth: BorrowedGuard {
+                guard,
+                context,
+                extra_touches,
+            },
         }
     }
 }
@@ -1178,54 +1130,139 @@ impl<S: LinqSource> QueryInput<S> for GuardedJoinedInput<S> {
     }
 }
 
-impl<S, L, R, Out, M, Ctx, I> GuardSourceExt<Guard<Ctx, Pair<L, R>>, Ctx>
-    for Query<S, Out, M, I>
+impl<S, Ctx, Scope> GuardSourceExt<Guard<Ctx, Scope>, Ctx> for Query<S, S::Entity, WholeRow, S>
 where
-    S: JoinedTreeSource<Entity = Pair<L, R>>,
-    L: Queryable,
-    R: Queryable,
-    I: QueryInput<S>,
+    S: LinqSource,
+    Scope: GuardScope<S::Entity>,
 {
     type Output<'g>
         = Query<
-        Guarded<'g, S, Ctx, Pair<L, R>>,
-        Out,
-        M,
-        GuardedJoinedInput<Guarded<'g, S, Ctx, Pair<L, R>>>,
+        Guarded<'g, S, Ctx, Scope>,
+        S::Entity,
+        WholeRow,
+        GuardedJoinedInput<Guarded<'g, S, Ctx, Scope>>,
     >
     where
         Self: 'g,
+        Scope: 'g,
         Ctx: 'g;
 
-    fn guarded<'g>(
-        self,
-        guard: &'g Guard<Ctx, Pair<L, R>>,
-        context: &'g Ctx,
-    ) -> Self::Output<'g>
+    fn guarded<'g>(self, guard: &'g Guard<Ctx, Scope>, context: &'g Ctx) -> Self::Output<'g>
     where
         Self: 'g,
     {
         let (source, plan) = self.into_parts();
-        let mut touches = BTreeSet::new();
-        if let Some(tree) = source.join_tree() {
-            collect_join_tree_touches(tree, &mut touches);
-        }
-        let guarded = Guarded {
+        let mut extra_touches = Vec::new();
+        source.prior_touches(&mut extra_touches);
+        let guarded = Restricted {
             source,
-            guard,
-            context,
-            extra_touches: touches.into_iter().collect(),
+            auth: BorrowedGuard {
+                guard,
+                context,
+                extra_touches,
+            },
         };
         Query::from_input(GuardedJoinedInput(guarded), plan)
     }
 }
 
-impl<S: LinqSource, Ctx, T> LinqSource for Guarded<'_, S, Ctx, T> {
-    type Entity = S::Entity;
-    type Family = GuardedFamily<S::Family>;
+impl<S, Out, M, P, H, Ctx, Scope> GuardSourceExt<Guard<Ctx, Scope>, Ctx>
+    for Query<S, Out, M, Bound<P, H>>
+where
+    S: LinqSource,
+    P: InputPlan + BindInput<H, Source = S>,
+    Scope: GuardScope<S::Entity>,
+{
+    type Output<'g>
+        = Query<
+        Guarded<'g, S, Ctx, Scope>,
+        Out,
+        M,
+        GuardedJoinedInput<Guarded<'g, S, Ctx, Scope>>,
+    >
+    where
+        Self: 'g,
+        Scope: 'g,
+        Ctx: 'g;
+
+    fn guarded<'g>(self, guard: &'g Guard<Ctx, Scope>, context: &'g Ctx) -> Self::Output<'g>
+    where
+        Self: 'g,
+    {
+        // Collect all logical branch and semi-join touches BEFORE `into_parts()` lowers `Bound<P, H>`!
+        let mut extra_touches = Vec::new();
+        self.collect_bound_input_touches(&mut extra_touches);
+        let (source, plan) = self.into_parts();
+        source.prior_touches(&mut extra_touches);
+        let guarded = Restricted {
+            source,
+            auth: BorrowedGuard {
+                guard,
+                context,
+                extra_touches,
+            },
+        };
+        Query::from_input(GuardedJoinedInput(guarded), plan)
+    }
 }
 
-impl<S: Executor, Ctx, T: GuardScope<S::Entity>> Executor for Guarded<'_, S, Ctx, T> {
+impl<B, Shape, const N: usize, Ps, H, Ctx, Scope> GuardSourceExt<Guard<Ctx, Scope>, Ctx>
+    for Joined<B, Shape, N, Ps, H>
+where
+    B: JoinBackend,
+    Shape: Queryable,
+    Ps: JoinLeaves<H, Backend = B>,
+    Scope: GuardScope<Shape>,
+{
+    type Output<'g>
+        = Guarded<'g, B::Source<Shape>, Ctx, Scope>
+    where
+        Self: 'g,
+        Scope: 'g,
+        Ctx: 'g;
+
+    fn guarded<'g>(self, guard: &'g Guard<Ctx, Scope>, context: &'g Ctx) -> Self::Output<'g>
+    where
+        Self: 'g,
+    {
+        let mut extra_touches = Vec::new();
+        self.plan().collect_touches(&mut extra_touches);
+        let source = self.into_joined_source();
+        source.prior_touches(&mut extra_touches);
+        Restricted {
+            source,
+            auth: BorrowedGuard {
+                guard,
+                context,
+                extra_touches,
+            },
+        }
+    }
+}
+
+// ============================================================================
+// Single execution implementation for `Restricted<S, Auth>` (`Guarded` & `Permitted`)
+// ============================================================================
+
+impl<S: LinqSource, Auth> LinqSource for Restricted<S, Auth> {
+    type Entity = S::Entity;
+    type Family = GuardedFamily<S::Family>;
+
+    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.source.prior_touches(out);
+    }
+}
+
+impl<S: LinqSource + Clone, Auth: Clone> LinqSource for &Restricted<S, Auth> {
+    type Entity = S::Entity;
+    type Family = GuardedFamily<S::Family>;
+
+    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
+        self.source.prior_touches(out);
+    }
+}
+
+impl<S: Executor, Auth: GuardAuth<S::Entity>> Executor for Restricted<S, Auth> {
     type Error = GuardedError<S::Error>;
 
     fn exec_fetch<Out: FromRow>(
@@ -1233,20 +1270,23 @@ impl<S: Executor, Ctx, T: GuardScope<S::Entity>> Executor for Guarded<'_, S, Ctx
         plan: &LogicalPlan<S::Entity>,
         fetch: Fetch,
     ) -> Result<Vec<Out>, Self::Error> {
-        self.authorize(plan, ProjectionAccess::Rows)?;
+        self.auth.authorize(plan, ProjectionAccess::Rows)?;
+        let scoped = self.auth.scope_plan(plan);
         self.source
-            .exec_fetch(plan, fetch)
+            .exec_fetch(&scoped, fetch)
             .map_err(GuardedError::Source)
     }
 
     fn exec_count(&self, plan: &LogicalPlan<S::Entity>) -> Result<usize, Self::Error> {
-        self.authorize(plan, ProjectionAccess::Cardinality)?;
-        self.source.exec_count(plan).map_err(GuardedError::Source)
+        self.auth.authorize(plan, ProjectionAccess::Cardinality)?;
+        let scoped = self.auth.scope_plan(plan);
+        self.source.exec_count(&scoped).map_err(GuardedError::Source)
     }
 
     fn exec_exists(&self, plan: &LogicalPlan<S::Entity>) -> Result<bool, Self::Error> {
-        self.authorize(plan, ProjectionAccess::Cardinality)?;
-        self.source.exec_exists(plan).map_err(GuardedError::Source)
+        self.auth.authorize(plan, ProjectionAccess::Cardinality)?;
+        let scoped = self.auth.scope_plan(plan);
+        self.source.exec_exists(&scoped).map_err(GuardedError::Source)
     }
 
     fn exec_cardinality(
@@ -1259,9 +1299,10 @@ impl<S: Executor, Ctx, T: GuardScope<S::Entity>> Executor for Guarded<'_, S, Ctx
         } else {
             ProjectionAccess::Cardinality
         };
-        self.authorize(plan, projection)?;
+        self.auth.authorize(plan, projection)?;
+        let scoped = self.auth.scope_plan(plan);
         self.source
-            .exec_cardinality(plan, question)
+            .exec_cardinality(&scoped, question)
             .map_err(GuardedError::Source)
     }
 
@@ -1270,14 +1311,16 @@ impl<S: Executor, Ctx, T: GuardScope<S::Entity>> Executor for Guarded<'_, S, Ctx
         plan: &LogicalPlan<S::Entity>,
         ops: &[AggregateOp],
     ) -> Result<Out, Self::Error> {
-        self.authorize(plan, ProjectionAccess::Measures(ops))?;
+        self.auth
+            .authorize(plan, ProjectionAccess::Measures(ops))?;
+        let (scoped, mapped_ops) = self.auth.scope_plan_ops(plan, ops);
         self.source
-            .exec_aggregate(plan, ops)
+            .exec_aggregate(&scoped, &mapped_ops)
             .map_err(GuardedError::Source)
     }
 }
 
-impl<'g, S: AsyncExecutor, Ctx, T: GuardScope<S::Entity>> AsyncExecutor for Guarded<'g, S, Ctx, T> {
+impl<S: AsyncExecutor, Auth: GuardAuth<S::Entity>> AsyncExecutor for Restricted<S, Auth> {
     type Error = GuardedError<S::Error>;
     type FetchFuture<Out: FromRow> = GuardedAsyncFuture<S::FetchFuture<Out>>;
     type CountFuture = GuardedAsyncFuture<S::CountFuture>;
@@ -1289,24 +1332,27 @@ impl<'g, S: AsyncExecutor, Ctx, T: GuardScope<S::Entity>> AsyncExecutor for Guar
         plan: LogicalPlan<S::Entity>,
         fetch: Fetch,
     ) -> Self::FetchFuture<Out> {
-        if let Err(denied) = self.authorize(&plan, ProjectionAccess::Rows) {
+        if let Err(denied) = self.auth.authorize(&plan, ProjectionAccess::Rows) {
             return GuardedAsyncFuture::Denied(Some(denied));
         }
-        GuardedAsyncFuture::Running(self.source.fetch_async::<Out>(plan, fetch))
+        let scoped = self.auth.scope_plan(&plan);
+        GuardedAsyncFuture::Running(self.source.fetch_async::<Out>(scoped, fetch))
     }
 
     fn count_async(self, plan: LogicalPlan<S::Entity>) -> Self::CountFuture {
-        if let Err(denied) = self.authorize(&plan, ProjectionAccess::Cardinality) {
+        if let Err(denied) = self.auth.authorize(&plan, ProjectionAccess::Cardinality) {
             return GuardedAsyncFuture::Denied(Some(denied));
         }
-        GuardedAsyncFuture::Running(self.source.count_async(plan))
+        let scoped = self.auth.scope_plan(&plan);
+        GuardedAsyncFuture::Running(self.source.count_async(scoped))
     }
 
     fn exists_async(self, plan: LogicalPlan<S::Entity>) -> Self::BoolFuture {
-        if let Err(denied) = self.authorize(&plan, ProjectionAccess::Cardinality) {
+        if let Err(denied) = self.auth.authorize(&plan, ProjectionAccess::Cardinality) {
             return GuardedAsyncFuture::Denied(Some(denied));
         }
-        GuardedAsyncFuture::Running(self.source.exists_async(plan))
+        let scoped = self.auth.scope_plan(&plan);
+        GuardedAsyncFuture::Running(self.source.exists_async(scoped))
     }
 
     fn cardinality_async(
@@ -1319,10 +1365,11 @@ impl<'g, S: AsyncExecutor, Ctx, T: GuardScope<S::Entity>> AsyncExecutor for Guar
         } else {
             ProjectionAccess::Cardinality
         };
-        if let Err(denied) = self.authorize(&plan, projection) {
+        if let Err(denied) = self.auth.authorize(&plan, projection) {
             return GuardedAsyncFuture::Denied(Some(denied));
         }
-        GuardedAsyncFuture::Running(self.source.cardinality_async(plan, question))
+        let scoped = self.auth.scope_plan(&plan);
+        GuardedAsyncFuture::Running(self.source.cardinality_async(scoped, question))
     }
 
     fn aggregate_async<Out: FromRow>(
@@ -1330,16 +1377,13 @@ impl<'g, S: AsyncExecutor, Ctx, T: GuardScope<S::Entity>> AsyncExecutor for Guar
         plan: LogicalPlan<S::Entity>,
         ops: Vec<AggregateOp>,
     ) -> Self::AggregateFuture<Out> {
-        if let Err(denied) = self.authorize(&plan, ProjectionAccess::Measures(&ops)) {
+        if let Err(denied) = self.auth.authorize(&plan, ProjectionAccess::Measures(&ops)) {
             return GuardedAsyncFuture::Denied(Some(denied));
         }
-        GuardedAsyncFuture::Running(self.source.aggregate_async::<Out>(plan, ops))
+        let (scoped, mapped_ops) = self.auth.scope_plan_ops(&plan, &ops);
+        GuardedAsyncFuture::Running(self.source.aggregate_async::<Out>(scoped, mapped_ops))
     }
 }
-
-// ============================================================================
-// Lazy `Exec` (`QuestionSync` / `QuestionAsync`) and `Rows` (`RowSource` / `SyncRowSource`)
-// ============================================================================
 
 #[inline]
 fn fail_monitor<Item: ?Sized, Mon: Observe<Item>, Err: Display>(monitor: Mon, err: &Err) {
@@ -1449,13 +1493,13 @@ where
     }
 }
 
-macro_rules! impl_guarded_simple_question {
+macro_rules! impl_restricted_simple_question {
     ($(impl[$($g:tt)*] $op:ty => |$this:ident| $proj:expr;)+) => {$(
-        impl<S, Mon, F, Ctx, T, $($g)*>
-            QuestionSync<Guarded<'_, S, Ctx, T>, Mon, GuardedFamily<F>> for $op
+        impl<S, Mon, F, Auth, $($g)*>
+            QuestionSync<Restricted<S, Auth>, Mon, GuardedFamily<F>> for $op
         where
             S: LinqSource<Family = F>,
-            T: GuardScope<S::Entity>,
+            Auth: GuardAuth<S::Entity>,
             Self: QuestionSync<S, Mon, F>,
         {
             type Item = <Self as QuestionSync<S, Mon, F>>::Item;
@@ -1464,7 +1508,7 @@ macro_rules! impl_guarded_simple_question {
 
             fn answer_sync(
                 self,
-                source: Guarded<'_, S, Ctx, T>,
+                source: Restricted<S, Auth>,
                 plan: LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(Self::Output, RunReport), Self::Error>
@@ -1472,311 +1516,22 @@ macro_rules! impl_guarded_simple_question {
                 Mon: Observe<Self::Item>,
             {
                 let $this = &self;
-                if let Err(denied) = source.authorize(&plan, $proj) {
+                if let Err(denied) = source.auth.authorize(&plan, $proj) {
                     let err = GuardedError::Denied(denied);
                     fail_monitor::<Self::Item, _, _>(monitor, &err);
                     return Err(err);
                 }
-                self.answer_sync(source.source, plan, monitor)
-                    .map_err(GuardedError::Source)
-            }
-        }
-
-        impl<S, Mon, F, Ctx, T, $($g)*>
-            QuestionAsync<Guarded<'_, S, Ctx, T>, Mon, GuardedFamily<F>> for $op
-        where
-            S: LinqSource<Family = F>,
-            T: GuardScope<S::Entity>,
-            Self: QuestionAsync<S, Mon, F>,
-        {
-            type Item = <Self as QuestionAsync<S, Mon, F>>::Item;
-            type Output = <Self as QuestionAsync<S, Mon, F>>::Output;
-            type Error = GuardedError<<Self as QuestionAsync<S, Mon, F>>::Error>;
-            type Fut = GuardedExecFuture<
-                <Self as QuestionAsync<S, Mon, F>>::Fut,
-                <Self as QuestionAsync<S, Mon, F>>::Error,
-            >;
-
-            fn answer_async(
-                self,
-                source: Guarded<'_, S, Ctx, T>,
-                plan: LogicalPlan<S::Entity>,
-                monitor: Mon,
-            ) -> Self::Fut
-            where
-                Mon: Observe<Self::Item>,
-            {
-                let $this = &self;
-                if let Err(denied) = source.authorize(&plan, $proj) {
-                    let err = GuardedError::Denied(denied);
-                    fail_monitor::<Self::Item, _, _>(monitor, &err);
-                    return GuardedExecFuture::Denied(Some(err));
-                }
-                GuardedExecFuture::Running(self.answer_async(source.source, plan, monitor))
-            }
-        }
-    )+};
-}
-
-impl_guarded_simple_question! {
-    impl[Out, Mode] AllOp<Out, Mode> => |_this| ProjectionAccess::Rows;
-    impl[Out, Mode] OneOp<Out, Mode> => |_this| ProjectionAccess::Rows;
-    impl[Out, Dest, Mode] CollectOp<Out, Dest, Mode> => |_this| ProjectionAccess::Rows;
-    impl[] RowCount => |_this| ProjectionAccess::Cardinality;
-    impl[] Exists => |_this| ProjectionAccess::Cardinality;
-    impl[] NotExists => |_this| ProjectionAccess::Cardinality;
-    impl[] Cardinality => |this| if this.bound() == 0 {
-        ProjectionAccess::StagesOnly
-    } else {
-        ProjectionAccess::Cardinality
-    };
-}
-
-impl<S, Out, Mon, F, Ctx, T> QuestionSync<Guarded<'_, S, Ctx, T>, Mon, GuardedFamily<F>>
-    for Measures<Out>
-where
-    S: LinqSource<Family = F>,
-    T: GuardScope<S::Entity>,
-    Self: QuestionSync<S, Mon, F>,
-{
-    type Item = <Self as QuestionSync<S, Mon, F>>::Item;
-    type Output = <Self as QuestionSync<S, Mon, F>>::Output;
-    type Error = GuardedError<<Self as QuestionSync<S, Mon, F>>::Error>;
-
-    fn answer_sync(
-        self,
-        source: Guarded<'_, S, Ctx, T>,
-        plan: LogicalPlan<S::Entity>,
-        monitor: Mon,
-    ) -> Result<(Self::Output, RunReport), Self::Error>
-    where
-        Mon: Observe<Self::Item>,
-    {
-        if let Err(denied) = source.authorize(&plan, ProjectionAccess::Measures(self.ops())) {
-            let err = GuardedError::Denied(denied);
-            fail_monitor::<Self::Item, _, _>(monitor, &err);
-            return Err(err);
-        }
-        self.answer_sync(source.source, plan, monitor)
-            .map_err(GuardedError::Source)
-    }
-}
-
-impl<S, Out, Mon, F, Ctx, T> QuestionAsync<Guarded<'_, S, Ctx, T>, Mon, GuardedFamily<F>>
-    for Measures<Out>
-where
-    S: LinqSource<Family = F>,
-    T: GuardScope<S::Entity>,
-    Self: QuestionAsync<S, Mon, F>,
-{
-    type Item = <Self as QuestionAsync<S, Mon, F>>::Item;
-    type Output = <Self as QuestionAsync<S, Mon, F>>::Output;
-    type Error = GuardedError<<Self as QuestionAsync<S, Mon, F>>::Error>;
-    type Fut = GuardedExecFuture<
-        <Self as QuestionAsync<S, Mon, F>>::Fut,
-        <Self as QuestionAsync<S, Mon, F>>::Error,
-    >;
-
-    fn answer_async(
-        self,
-        source: Guarded<'_, S, Ctx, T>,
-        plan: LogicalPlan<S::Entity>,
-        monitor: Mon,
-    ) -> Self::Fut
-    where
-        Mon: Observe<Self::Item>,
-    {
-        if let Err(denied) = source.authorize(&plan, ProjectionAccess::Measures(self.ops())) {
-            let err = GuardedError::Denied(denied);
-            fail_monitor::<Self::Item, _, _>(monitor, &err);
-            return GuardedExecFuture::Denied(Some(err));
-        }
-        GuardedExecFuture::Running(self.answer_async(source.source, plan, monitor))
-    }
-}
-
-impl<S, Out, Mon, F, Ctx, T> QuestionSync<Guarded<'_, S, Ctx, T>, Mon, GuardedFamily<F>>
-    for SeekOp<Out>
-where
-    S: LinqSource<Family = F>,
-    T: GuardScope<S::Entity>,
-    Out: FromRow,
-    Self: QuestionSync<S, Mon, F, Item = SeekPage<Out>, Output = SeekPage<Out>>,
-    <Self as QuestionSync<S, Mon, F>>::Error: SeekErrorExt,
-{
-    type Item = SeekPage<Out>;
-    type Output = SeekPage<Out>;
-    type Error =
-        SeekError<GuardedError<<<Self as QuestionSync<S, Mon, F>>::Error as SeekErrorExt>::Inner>>;
-
-    fn answer_sync(
-        self,
-        source: Guarded<'_, S, Ctx, T>,
-        plan: LogicalPlan<S::Entity>,
-        monitor: Mon,
-    ) -> Result<(Self::Output, RunReport), Self::Error>
-    where
-        Mon: Observe<Self::Item>,
-    {
-        let typed_plan = Plan::<S::Entity, Out, Projected>::from_logical(plan.clone());
-        if let Ok(prepared) = typed_plan.prepare_seek(self.cursor(), self.limit()) {
-            let exec_plan = prepared.into_logical_plan();
-            if let Err(denied) = source.authorize(&exec_plan, ProjectionAccess::Rows) {
-                let err = SeekError::Source(GuardedError::Denied(denied));
-                fail_monitor::<Self::Item, _, _>(monitor, &err);
-                return Err(err);
-            }
-        }
-        self.answer_sync(source.source, plan, monitor)
-            .map_err(SeekErrorExt::into_guarded)
-    }
-}
-
-impl<S, Out, Mon, F, Ctx, T> QuestionAsync<Guarded<'_, S, Ctx, T>, Mon, GuardedFamily<F>>
-    for SeekOp<Out>
-where
-    S: LinqSource<Family = F>,
-    T: GuardScope<S::Entity>,
-    Out: FromRow,
-    Self: QuestionAsync<S, Mon, F, Item = SeekPage<Out>, Output = SeekPage<Out>>,
-    <Self as QuestionAsync<S, Mon, F>>::Error: SeekErrorExt,
-{
-    type Item = SeekPage<Out>;
-    type Output = SeekPage<Out>;
-    type Error = SeekError<
-        GuardedError<<<Self as QuestionAsync<S, Mon, F>>::Error as SeekErrorExt>::Inner>,
-    >;
-    type Fut = GuardedSeekFuture<
-        <Self as QuestionAsync<S, Mon, F>>::Fut,
-        <Self as QuestionAsync<S, Mon, F>>::Error,
-    >;
-
-    fn answer_async(
-        self,
-        source: Guarded<'_, S, Ctx, T>,
-        plan: LogicalPlan<S::Entity>,
-        monitor: Mon,
-    ) -> Self::Fut
-    where
-        Mon: Observe<Self::Item>,
-    {
-        let typed_plan = Plan::<S::Entity, Out, Projected>::from_logical(plan.clone());
-        if let Ok(prepared) = typed_plan.prepare_seek(self.cursor(), self.limit()) {
-            let exec_plan = prepared.into_logical_plan();
-            if let Err(denied) = source.authorize(&exec_plan, ProjectionAccess::Rows) {
-                let err = SeekError::Source(GuardedError::Denied(denied));
-                fail_monitor::<Self::Item, _, _>(monitor, &err);
-                return GuardedSeekFuture::Denied(Some(err));
-            }
-        }
-        GuardedSeekFuture::Running(self.answer_async(source.source, plan, monitor))
-    }
-}
-
-#[cfg(feature = "policy")]
-impl<S, Mon, F, Ctx, T> QuestionSync<Guarded<'_, S, Ctx, T>, Mon, GuardedFamily<F>>
-    for AuditOp<S::Entity>
-where
-    S: LinqSource<Family = F>,
-    T: GuardScope<S::Entity>,
-    Self: QuestionSync<S, Mon, F>,
-{
-    type Item = <Self as QuestionSync<S, Mon, F>>::Item;
-    type Output = <Self as QuestionSync<S, Mon, F>>::Output;
-    type Error = GuardedError<<Self as QuestionSync<S, Mon, F>>::Error>;
-
-    fn answer_sync(
-        self,
-        source: Guarded<'_, S, Ctx, T>,
-        plan: LogicalPlan<S::Entity>,
-        monitor: Mon,
-    ) -> Result<(Self::Output, RunReport), Self::Error>
-    where
-        Mon: Observe<Self::Item>,
-    {
-        let combined =
-            Plan::<S::Entity>::from_logical(plan.clone()).then(&self.policy().violating_filter());
-        if let Err(denied) = source.authorize(&combined.logical, ProjectionAccess::Rows) {
-            let err = GuardedError::Denied(denied);
-            fail_monitor::<Self::Item, _, _>(monitor, &err);
-            return Err(err);
-        }
-        self.answer_sync(source.source, plan, monitor)
-            .map_err(GuardedError::Source)
-    }
-}
-
-#[cfg(feature = "policy")]
-impl<S, Mon, F, Ctx, T> QuestionAsync<Guarded<'_, S, Ctx, T>, Mon, GuardedFamily<F>>
-    for AuditOp<S::Entity>
-where
-    S: LinqSource<Family = F>,
-    T: GuardScope<S::Entity>,
-    Self: QuestionAsync<S, Mon, F>,
-{
-    type Item = <Self as QuestionAsync<S, Mon, F>>::Item;
-    type Output = <Self as QuestionAsync<S, Mon, F>>::Output;
-    type Error = GuardedError<<Self as QuestionAsync<S, Mon, F>>::Error>;
-    type Fut = GuardedExecFuture<
-        <Self as QuestionAsync<S, Mon, F>>::Fut,
-        <Self as QuestionAsync<S, Mon, F>>::Error,
-    >;
-
-    fn answer_async(
-        self,
-        source: Guarded<'_, S, Ctx, T>,
-        plan: LogicalPlan<S::Entity>,
-        monitor: Mon,
-    ) -> Self::Fut
-    where
-        Mon: Observe<Self::Item>,
-    {
-        let combined =
-            Plan::<S::Entity>::from_logical(plan.clone()).then(&self.policy().violating_filter());
-        if let Err(denied) = source.authorize(&combined.logical, ProjectionAccess::Rows) {
-            let err = GuardedError::Denied(denied);
-            fail_monitor::<Self::Item, _, _>(monitor, &err);
-            return GuardedExecFuture::Denied(Some(err));
-        }
-        GuardedExecFuture::Running(self.answer_async(source.source, plan, monitor))
-    }
-}
-
-macro_rules! impl_permitted_simple_question {
-    ($(impl[$($g:tt)*] $op:ty => |$this:ident| $proj:expr;)+) => {$(
-        impl<S, Mon, F, $($g)*> QuestionSync<Permitted<S>, Mon, PermittedFamily<F>> for $op
-        where
-            S: LinqSource<Family = F>,
-            Self: QuestionSync<S, Mon, F>,
-        {
-            type Item = <Self as QuestionSync<S, Mon, F>>::Item;
-            type Output = <Self as QuestionSync<S, Mon, F>>::Output;
-            type Error = GuardedError<<Self as QuestionSync<S, Mon, F>>::Error>;
-
-            fn answer_sync(
-                self,
-                source: Permitted<S>,
-                plan: LogicalPlan<S::Entity>,
-                monitor: Mon,
-            ) -> Result<(Self::Output, RunReport), Self::Error>
-            where
-                Mon: Observe<Self::Item>,
-            {
-                let $this = &self;
-                if let Err(denied) = source.permit.check_access(&plan, $proj, &[]) {
-                    let err = GuardedError::Denied(denied);
-                    fail_monitor::<Self::Item, _, _>(monitor, &err);
-                    return Err(err);
-                }
-                let scoped = source.scoped_plan(&plan);
+                let scoped = source.auth.scope_plan(&plan);
                 self.answer_sync(source.source, scoped, monitor)
                     .map_err(GuardedError::Source)
             }
         }
 
-        impl<S, Mon, F, $($g)*> QuestionAsync<Permitted<S>, Mon, PermittedFamily<F>> for $op
+        impl<S, Mon, F, Auth, $($g)*>
+            QuestionAsync<Restricted<S, Auth>, Mon, GuardedFamily<F>> for $op
         where
             S: LinqSource<Family = F>,
+            Auth: GuardAuth<S::Entity>,
             Self: QuestionAsync<S, Mon, F>,
         {
             type Item = <Self as QuestionAsync<S, Mon, F>>::Item;
@@ -1789,7 +1544,7 @@ macro_rules! impl_permitted_simple_question {
 
             fn answer_async(
                 self,
-                source: Permitted<S>,
+                source: Restricted<S, Auth>,
                 plan: LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Self::Fut
@@ -1797,19 +1552,19 @@ macro_rules! impl_permitted_simple_question {
                 Mon: Observe<Self::Item>,
             {
                 let $this = &self;
-                if let Err(denied) = source.permit.check_access(&plan, $proj, &[]) {
+                if let Err(denied) = source.auth.authorize(&plan, $proj) {
                     let err = GuardedError::Denied(denied);
                     fail_monitor::<Self::Item, _, _>(monitor, &err);
                     return GuardedExecFuture::Denied(Some(err));
                 }
-                let scoped = source.scoped_plan(&plan);
+                let scoped = source.auth.scope_plan(&plan);
                 GuardedExecFuture::Running(self.answer_async(source.source, scoped, monitor))
             }
         }
     )+};
 }
 
-impl_permitted_simple_question! {
+impl_restricted_simple_question! {
     impl[Out, Mode] AllOp<Out, Mode> => |_this| ProjectionAccess::Rows;
     impl[Out, Mode] OneOp<Out, Mode> => |_this| ProjectionAccess::Rows;
     impl[Out, Dest, Mode] CollectOp<Out, Dest, Mode> => |_this| ProjectionAccess::Rows;
@@ -1823,9 +1578,11 @@ impl_permitted_simple_question! {
     };
 }
 
-impl<S, Out, Mon, F> QuestionSync<Permitted<S>, Mon, PermittedFamily<F>> for Measures<Out>
+impl<S, Out, Mon, F, Auth> QuestionSync<Restricted<S, Auth>, Mon, GuardedFamily<F>>
+    for Measures<Out>
 where
     S: LinqSource<Family = F>,
+    Auth: GuardAuth<S::Entity>,
     Self: QuestionSync<S, Mon, F>,
 {
     type Item = <Self as QuestionSync<S, Mon, F>>::Item;
@@ -1834,32 +1591,33 @@ where
 
     fn answer_sync(
         self,
-        source: Permitted<S>,
+        source: Restricted<S, Auth>,
         plan: LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Self::Output, RunReport), Self::Error>
     where
         Mon: Observe<Self::Item>,
     {
-        if let Err(denied) = source.permit.check_aggregate(&plan, self.ops()) {
+        if let Err(denied) = source
+            .auth
+            .authorize(&plan, ProjectionAccess::Measures(self.ops()))
+        {
             let err = GuardedError::Denied(denied);
             fail_monitor::<Self::Item, _, _>(monitor, &err);
             return Err(err);
         }
-        let (scoped, mapped_ops) = crate::scoped::prepend_scope_logical_ops(
-            source.permit.__sealed_row_scope(),
-            &plan,
-            self.ops(),
-        );
+        let (scoped, mapped_ops) = source.auth.scope_plan_ops(&plan, self.ops());
         Measures::<Out>::new(mapped_ops)
             .answer_sync(source.source, scoped, monitor)
             .map_err(GuardedError::Source)
     }
 }
 
-impl<S, Out, Mon, F> QuestionAsync<Permitted<S>, Mon, PermittedFamily<F>> for Measures<Out>
+impl<S, Out, Mon, F, Auth> QuestionAsync<Restricted<S, Auth>, Mon, GuardedFamily<F>>
+    for Measures<Out>
 where
     S: LinqSource<Family = F>,
+    Auth: GuardAuth<S::Entity>,
     Self: QuestionAsync<S, Mon, F>,
 {
     type Item = <Self as QuestionAsync<S, Mon, F>>::Item;
@@ -1872,32 +1630,32 @@ where
 
     fn answer_async(
         self,
-        source: Permitted<S>,
+        source: Restricted<S, Auth>,
         plan: LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Self::Fut
     where
         Mon: Observe<Self::Item>,
     {
-        if let Err(denied) = source.permit.check_aggregate(&plan, self.ops()) {
+        if let Err(denied) = source
+            .auth
+            .authorize(&plan, ProjectionAccess::Measures(self.ops()))
+        {
             let err = GuardedError::Denied(denied);
             fail_monitor::<Self::Item, _, _>(monitor, &err);
             return GuardedExecFuture::Denied(Some(err));
         }
-        let (scoped, mapped_ops) = crate::scoped::prepend_scope_logical_ops(
-            source.permit.__sealed_row_scope(),
-            &plan,
-            self.ops(),
-        );
+        let (scoped, mapped_ops) = source.auth.scope_plan_ops(&plan, self.ops());
         GuardedExecFuture::Running(
             Measures::<Out>::new(mapped_ops).answer_async(source.source, scoped, monitor),
         )
     }
 }
 
-impl<S, Out, Mon, F> QuestionSync<Permitted<S>, Mon, PermittedFamily<F>> for SeekOp<Out>
+impl<S, Out, Mon, F, Auth> QuestionSync<Restricted<S, Auth>, Mon, GuardedFamily<F>> for SeekOp<Out>
 where
     S: LinqSource<Family = F>,
+    Auth: GuardAuth<S::Entity>,
     Out: FromRow,
     Self: QuestionSync<S, Mon, F, Item = SeekPage<Out>, Output = SeekPage<Out>>,
     <Self as QuestionSync<S, Mon, F>>::Error: SeekErrorExt,
@@ -1909,7 +1667,7 @@ where
 
     fn answer_sync(
         self,
-        source: Permitted<S>,
+        source: Restricted<S, Auth>,
         plan: LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Self::Output, RunReport), Self::Error>
@@ -1919,22 +1677,22 @@ where
         let typed_plan = Plan::<S::Entity, Out, Projected>::from_logical(plan.clone());
         if let Ok(prepared) = typed_plan.prepare_seek(self.cursor(), self.limit()) {
             let exec_plan = prepared.into_logical_plan();
-            if let Err(denied) = source.permit.check_access(&exec_plan, ProjectionAccess::Rows, &[])
-            {
+            if let Err(denied) = source.auth.authorize(&exec_plan, ProjectionAccess::Rows) {
                 let err = SeekError::Source(GuardedError::Denied(denied));
                 fail_monitor::<Self::Item, _, _>(monitor, &err);
                 return Err(err);
             }
         }
-        let scoped = source.scoped_plan(&plan);
+        let scoped = source.auth.scope_plan(&plan);
         self.answer_sync(source.source, scoped, monitor)
             .map_err(SeekErrorExt::into_guarded)
     }
 }
 
-impl<S, Out, Mon, F> QuestionAsync<Permitted<S>, Mon, PermittedFamily<F>> for SeekOp<Out>
+impl<S, Out, Mon, F, Auth> QuestionAsync<Restricted<S, Auth>, Mon, GuardedFamily<F>> for SeekOp<Out>
 where
     S: LinqSource<Family = F>,
+    Auth: GuardAuth<S::Entity>,
     Out: FromRow,
     Self: QuestionAsync<S, Mon, F, Item = SeekPage<Out>, Output = SeekPage<Out>>,
     <Self as QuestionAsync<S, Mon, F>>::Error: SeekErrorExt,
@@ -1951,7 +1709,7 @@ where
 
     fn answer_async(
         self,
-        source: Permitted<S>,
+        source: Restricted<S, Auth>,
         plan: LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Self::Fut
@@ -1961,22 +1719,23 @@ where
         let typed_plan = Plan::<S::Entity, Out, Projected>::from_logical(plan.clone());
         if let Ok(prepared) = typed_plan.prepare_seek(self.cursor(), self.limit()) {
             let exec_plan = prepared.into_logical_plan();
-            if let Err(denied) = source.permit.check_access(&exec_plan, ProjectionAccess::Rows, &[])
-            {
+            if let Err(denied) = source.auth.authorize(&exec_plan, ProjectionAccess::Rows) {
                 let err = SeekError::Source(GuardedError::Denied(denied));
                 fail_monitor::<Self::Item, _, _>(monitor, &err);
                 return GuardedSeekFuture::Denied(Some(err));
             }
         }
-        let scoped = source.scoped_plan(&plan);
+        let scoped = source.auth.scope_plan(&plan);
         GuardedSeekFuture::Running(self.answer_async(source.source, scoped, monitor))
     }
 }
 
 #[cfg(feature = "policy")]
-impl<S, Mon, F> QuestionSync<Permitted<S>, Mon, PermittedFamily<F>> for AuditOp<S::Entity>
+impl<S, Mon, F, Auth> QuestionSync<Restricted<S, Auth>, Mon, GuardedFamily<F>>
+    for AuditOp<S::Entity>
 where
     S: LinqSource<Family = F>,
+    Auth: GuardAuth<S::Entity>,
     Self: QuestionSync<S, Mon, F>,
 {
     type Item = <Self as QuestionSync<S, Mon, F>>::Item;
@@ -1985,7 +1744,7 @@ where
 
     fn answer_sync(
         self,
-        source: Permitted<S>,
+        source: Restricted<S, Auth>,
         plan: LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Self::Output, RunReport), Self::Error>
@@ -1995,23 +1754,25 @@ where
         let combined =
             Plan::<S::Entity>::from_logical(plan.clone()).then(&self.policy().violating_filter());
         if let Err(denied) = source
-            .permit
-            .check_access(&combined.logical, ProjectionAccess::Rows, &[])
+            .auth
+            .authorize(&combined.logical, ProjectionAccess::Rows)
         {
             let err = GuardedError::Denied(denied);
             fail_monitor::<Self::Item, _, _>(monitor, &err);
             return Err(err);
         }
-        let scoped = source.scoped_plan(&plan);
+        let scoped = source.auth.scope_plan(&plan);
         self.answer_sync(source.source, scoped, monitor)
             .map_err(GuardedError::Source)
     }
 }
 
 #[cfg(feature = "policy")]
-impl<S, Mon, F> QuestionAsync<Permitted<S>, Mon, PermittedFamily<F>> for AuditOp<S::Entity>
+impl<S, Mon, F, Auth> QuestionAsync<Restricted<S, Auth>, Mon, GuardedFamily<F>>
+    for AuditOp<S::Entity>
 where
     S: LinqSource<Family = F>,
+    Auth: GuardAuth<S::Entity>,
     Self: QuestionAsync<S, Mon, F>,
 {
     type Item = <Self as QuestionAsync<S, Mon, F>>::Item;
@@ -2024,7 +1785,7 @@ where
 
     fn answer_async(
         self,
-        source: Permitted<S>,
+        source: Restricted<S, Auth>,
         plan: LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Self::Fut
@@ -2034,14 +1795,14 @@ where
         let combined =
             Plan::<S::Entity>::from_logical(plan.clone()).then(&self.policy().violating_filter());
         if let Err(denied) = source
-            .permit
-            .check_access(&combined.logical, ProjectionAccess::Rows, &[])
+            .auth
+            .authorize(&combined.logical, ProjectionAccess::Rows)
         {
             let err = GuardedError::Denied(denied);
             fail_monitor::<Self::Item, _, _>(monitor, &err);
             return GuardedExecFuture::Denied(Some(err));
         }
-        let scoped = source.scoped_plan(&plan);
+        let scoped = source.auth.scope_plan(&plan);
         GuardedExecFuture::Running(self.answer_async(source.source, scoped, monitor))
     }
 }
@@ -2111,10 +1872,10 @@ where
     }
 }
 
-impl<'g, S, Out, Mode, Ctx, T> RowSource<Out, Mode> for Guarded<'g, S, Ctx, T>
+impl<S, Out, Mode, Auth> RowSource<Out, Mode> for Restricted<S, Auth>
 where
     S: RowSource<Out, Mode>,
-    T: GuardScope<S::Entity>,
+    Auth: GuardAuth<S::Entity>,
 {
     type Item = S::Item;
     type Error = GuardedError<S::Error>;
@@ -2132,7 +1893,7 @@ where
         Mode: 'a;
 
     fn initial_facts(&self, plan: &LogicalPlan<Self::Entity>) -> RunFacts {
-        self.source.initial_facts(plan)
+        self.source.initial_facts(&self.auth.scope_plan(plan))
     }
 
     fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'a>
@@ -2141,17 +1902,34 @@ where
         Out: 'a,
         Mode: 'a,
     {
-        if let Err(denied) = self.authorize(&plan, ProjectionAccess::Rows) {
+        self.open_rows_with_options(plan, true)
+    }
+
+    fn open_rows_with_options<'a>(
+        self,
+        plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
+    ) -> Self::OpenFuture<'a>
+    where
+        Self: 'a,
+        Out: 'a,
+        Mode: 'a,
+    {
+        if let Err(denied) = self.auth.authorize(&plan, ProjectionAccess::Rows) {
             return GuardedOpenFuture::Denied(Some(denied));
         }
-        GuardedOpenFuture::Opening(self.source.open_rows(plan))
+        let scoped = Plan::from_logical(self.auth.scope_plan(&plan));
+        GuardedOpenFuture::Opening(
+            self.source
+                .open_rows_with_options(scoped, exact_output_total),
+        )
     }
 }
 
-impl<'g, S, Out, Mode, Ctx, T> SyncRowSource<Out, Mode> for Guarded<'g, S, Ctx, T>
+impl<S, Out, Mode, Auth> SyncRowSource<Out, Mode> for Restricted<S, Auth>
 where
     S: SyncRowSource<Out, Mode>,
-    T: GuardScope<S::Entity>,
+    Auth: GuardAuth<S::Entity>,
 {
     fn open_rows_sync<'a>(
         self,
@@ -2162,81 +1940,24 @@ where
         Out: 'a,
         Mode: 'a,
     {
-        self.authorize(&plan, ProjectionAccess::Rows)?;
-        let (facts, cursor) = self
-            .source
-            .open_rows_sync(plan)
-            .map_err(GuardedError::Source)?;
-        Ok((facts, GuardedCursor(cursor)))
+        self.open_rows_sync_with_options(plan, true)
     }
 
-    fn next_row_sync<'a>(
-        cursor: &mut Self::Cursor<'a>,
-    ) -> Result<Option<Self::Item>, Self::Error>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        S::next_row_sync(&mut cursor.0).map_err(GuardedError::Source)
-    }
-}
-
-impl<S, Out, Mode> RowSource<Out, Mode> for Permitted<S>
-where
-    S: RowSource<Out, Mode>,
-{
-    type Item = S::Item;
-    type Error = GuardedError<S::Error>;
-    type Cursor<'a>
-        = GuardedCursor<S::Cursor<'a>>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a;
-    type OpenFuture<'a>
-        = GuardedOpenFuture<S::OpenFuture<'a>>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a;
-
-    fn initial_facts(&self, plan: &LogicalPlan<Self::Entity>) -> RunFacts {
-        self.source.initial_facts(&self.scoped_plan(plan))
-    }
-
-    fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        if let Err(denied) = self.permit.check_demand(&plan, GuardDemand::Rows) {
-            return GuardedOpenFuture::Denied(Some(denied));
-        }
-        let scoped = Plan::from_logical(self.scoped_plan(&plan));
-        GuardedOpenFuture::Opening(self.source.open_rows(scoped))
-    }
-}
-
-impl<S, Out, Mode> SyncRowSource<Out, Mode> for Permitted<S>
-where
-    S: SyncRowSource<Out, Mode>,
-{
-    fn open_rows_sync<'a>(
+    fn open_rows_sync_with_options<'a>(
         self,
         plan: Plan<Self::Entity, Out, Mode>,
+        exact_output_total: bool,
     ) -> Result<(RunFacts, Self::Cursor<'a>), Self::Error>
     where
         Self: 'a,
         Out: 'a,
         Mode: 'a,
     {
-        self.permit.check_demand(&plan, GuardDemand::Rows)?;
-        let scoped = Plan::from_logical(self.scoped_plan(&plan));
+        self.auth.authorize(&plan, ProjectionAccess::Rows)?;
+        let scoped = Plan::from_logical(self.auth.scope_plan(&plan));
         let (facts, cursor) = self
             .source
-            .open_rows_sync(scoped)
+            .open_rows_sync_with_options(scoped, exact_output_total)
             .map_err(GuardedError::Source)?;
         Ok((facts, GuardedCursor(cursor)))
     }
@@ -2256,6 +1977,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::{EvalError, LogicalStage};
     use crate::prelude::*;
     use std::future::IntoFuture;
     use std::pin::Pin;
@@ -2590,7 +2312,6 @@ mod tests {
             ..Ctx::default()
         };
 
-        // Sync MemSource: public aggregate succeeds even though classified fields exist:
         let id_sum = orders
             .clone()
             .guarded(&guard, &low)
@@ -2599,7 +2320,6 @@ mod tests {
             .unwrap();
         assert_eq!(id_sum, 3);
 
-        // Sync MemSource: classified `budget` aggregate is denied upfront:
         let denied = orders
             .clone()
             .guarded(&guard, &low)
@@ -2611,7 +2331,6 @@ mod tests {
             GuardedError::Denied(ref d) if d.field == "budget" && d.usage == ColumnUsage::Project
         ));
 
-        // Sync MemSource: permitted with finance clearance + sealed row scope:
         let summary = orders
             .clone()
             .scoped(|o| o.region == "NA")
@@ -2637,7 +2356,6 @@ mod tests {
         );
         assert_eq!(finance.order_audits.load(Ordering::SeqCst), 1);
 
-        // Async source: denied filter OR denied aggregate op short-circuits with ZERO invocations!
         let calls = Arc::new(AtomicUsize::new(0));
         let mock_denied_op = AsyncMockSource {
             rows: orders.clone(),
@@ -2674,7 +2392,6 @@ mod tests {
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        // Async source: permitted aggregate executes and resolves via Future!
         let mock_ok = AsyncMockSource {
             rows: orders,
             invocations: Arc::clone(&calls),
@@ -2807,7 +2524,6 @@ mod tests {
         let line_guard = Guard::for_entity::<LineItem>().with(LinePolicy);
         let joined_guard = order_guard.join(&line_guard);
 
-        // 1. Public columns across both relations succeed with zero clearances:
         let low = Ctx::default();
         let public_rows = (&orders)
             .join((&lines).on(|o, l| o.id == l.order_id))
@@ -2820,7 +2536,6 @@ mod tests {
         assert_eq!(low.order_audits.load(Ordering::SeqCst), 0);
         assert_eq!(low.line_audits.load(Ordering::SeqCst), 0);
 
-        // 2. Projecting classified right-side `unit_cost` is denied by `line_guard`:
         let err_right = (&orders)
             .join((&lines).on(|o, l| o.id == l.order_id))
             .select(|o, l| (o.id, l.unit_cost))
@@ -2833,7 +2548,6 @@ mod tests {
             GuardedError::Denied(ref d) if d.field == "unit_cost" && d.usage == ColumnUsage::Project
         ));
 
-        // 3. Filtering classified left-side `customer_note` pre-select is denied by `order_guard`:
         let err_left_filter = (&orders)
             .join((&lines).on(|o, l| o.id == l.order_id))
             .query(|o, _| o.customer_note.contains("VIP"))
@@ -2848,8 +2562,6 @@ mod tests {
                 if d.field == "customer_note" && d.usage == ColumnUsage::Filter
         ));
 
-        // 4. Joined in-flow aggregate: denied without cost clearance, succeeds with cost clearance
-        //    and routes audit hook specifically to `line_audits`!
         let err_agg = (&orders)
             .join((&lines).on(|o, l| o.id == l.order_id))
             .select(|o, l| (o.id, l.unit_cost))
@@ -2877,7 +2589,6 @@ mod tests {
         assert_eq!(cost_only.order_audits.load(Ordering::SeqCst), 0);
         assert_eq!(cost_only.line_audits.load(Ordering::SeqCst), 1);
 
-        // 5. Partial clearance (budget allowed, cost denied) still rejects when both are touched:
         let budget_only = Ctx {
             allow_budget: true,
             ..Ctx::default()
@@ -2894,6 +2605,132 @@ mod tests {
             GuardedError::Denied(ref d) if d.field == "unit_cost"
         ));
         assert_eq!(budget_only.order_audits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn guard_survives_pre_join_branches_semi_joins_left_joins_post_select_and_permitted_leaves() {
+        let orders = sample_orders();
+        let lines = sample_lines();
+
+        let order_guard = Guard::for_entity::<Order>().with(OrderPolicy);
+        let line_guard = Guard::for_entity::<LineItem>().with(LinePolicy);
+        let joined_guard = order_guard.join(&line_guard);
+        let any_guard = Guard::new().with(OrderPolicy).with(LinePolicy);
+        let low = Ctx::default();
+
+        // 1. P0.1: Pre-join branch filter on left OR right input MUST be caught identically to post-join filter!
+        let pre_left = (&orders)
+            .query(|o| o.customer_note.contains("VIP"))
+            .inner_join(&lines, |o, l| o.id == l.order_id)
+            .select(|o, l| (o.id, l.sku))
+            .guarded(&joined_guard, &low)
+            .all()
+            .run();
+        assert!(matches!(
+            pre_left,
+            Err(GuardedError::Denied(ref d)) if d.field == "customer_note" && d.usage == ColumnUsage::Filter
+        ));
+
+        let pre_right = (&orders)
+            .left_join(
+                (&lines).query(|l| l.unit_cost > Decimal::ZERO),
+                |o, l| o.id == l.order_id,
+            )
+            .select(|o, l| (o.id, l.sku))
+            .guarded(&joined_guard, &low)
+            .all()
+            .run();
+        assert!(matches!(
+            pre_right,
+            Err(GuardedError::Denied(ref d)) if d.field == "unit_cost" && d.usage == ColumnUsage::Filter
+        ));
+
+        // 2. H2: Semi-join (`.has` / `.with`) right-branch and `on` touches MUST be caught!
+        let semi_ok = (&orders)
+            .has(
+                (&lines).query(|l| l.price > Decimal::ZERO),
+                |o, l| o.id == l.order_id,
+            )
+            .select(|o| o.id)
+            .guarded(&any_guard, &low)
+            .all()
+            .run()
+            .unwrap();
+        assert!(!semi_ok.is_empty());
+
+        let semi_denied = (&orders)
+            .has(
+                (&lines).query(|l| l.unit_cost > Decimal::ZERO),
+                |o, l| o.id == l.order_id,
+            )
+            .select(|o| o.id)
+            .guarded(&any_guard, &low)
+            .all()
+            .run();
+        assert!(matches!(
+            semi_denied,
+            Err(GuardedError::Denied(ref d)) if d.field == "unit_cost" && d.usage == ColumnUsage::Filter
+        ));
+
+        // Even a single-entity `order_guard` rejects unpermitted classified columns on a semi-joined right table!
+        let semi_single_guard = (&orders)
+            .has(
+                (&lines).query(|l| l.unit_cost > Decimal::ZERO),
+                |o, l| o.id == l.order_id,
+            )
+            .select(|o| o.id)
+            .guarded(&order_guard, &low)
+            .all()
+            .run();
+        assert!(matches!(
+            semi_single_guard,
+            Err(GuardedError::Denied(ref d)) if d.field == "unit_cost"
+        ));
+
+        // 3. Post-select `.guarded(..)` on single-table in-memory query catches upstream filter!
+        let post_select_denied = (&orders)
+            .query(|o| o.customer_note.contains("VIP"))
+            .select(|o| o.id)
+            .guarded(&any_guard, &low)
+            .all()
+            .run();
+        assert!(matches!(
+            post_select_denied,
+            Err(GuardedError::Denied(ref d)) if d.field == "customer_note" && d.usage == ColumnUsage::Filter
+        ));
+
+        // 4. `Permitted` leaves participate directly in `inner_join`, `left_join`, and `.has`!
+        let na_order_permit = Permit::new(
+            Order::filter(|o| o.region == "NA"),
+            Guard::for_entity::<Order>().with(OrderPolicy),
+            Ctx::default(),
+        );
+        let public_line_permit = Permit::new(
+            LineItem::filter(|l| l.price >= Decimal::new(2000, 2)),
+            Guard::for_entity::<LineItem>().with(LinePolicy),
+            Ctx::default(),
+        );
+
+        let permitted_join = (&orders)
+            .permit(&na_order_permit)
+            .inner_join((&lines).permit(&public_line_permit), |o, l| o.id == l.order_id)
+            .select(|o, l| (o.id, l.sku))
+            .all()
+            .run()
+            .unwrap();
+        assert_eq!(permitted_join, vec![(1, "WIDGET-PRO".to_string())]);
+
+        // Projecting denied `l.unit_cost` across `Permitted` join leaves is rejected before row output!
+        let permitted_join_denied = (&orders)
+            .permit(&na_order_permit)
+            .inner_join((&lines).permit(&public_line_permit), |o, l| o.id == l.order_id)
+            .select(|o, l| (o.id, l.unit_cost))
+            .all()
+            .run();
+        assert!(matches!(
+            permitted_join_denied,
+            Err(EvalError::AccessDenied { ref field, usage: ColumnUsage::Project, .. }) if field == "unit_cost"
+        ));
     }
 
     #[test]
@@ -2932,18 +2769,13 @@ mod tests {
             ..Ctx::default()
         };
 
-        // Denied -> "[REDACTED]"
         let base = Guard::new().with(OrderPolicy);
         assert_eq!(base.present(budget_col, &val, &low), "[REDACTED]");
-        // Permitted, no veil -> exact normalized decimal display
         assert_eq!(base.present(budget_col, &val, &finance), "150.5");
-        // Permitted + Mask (`veil = "zero"`) -> Decimal::ZERO ("0")
         let masked = Guard::new().with(OrderPolicy).with(Mask);
         assert_eq!(masked.present(budget_col, &val, &finance), "0");
-        // Permitted + Redact -> "[REDACTED]"
         let redacted = Guard::new().with(OrderPolicy).with(Redact);
         assert_eq!(redacted.present(budget_col, &val, &finance), "[REDACTED]");
-        // Permitted + custom veil -> custom formatted band
         let banded = Guard::new().with(OrderPolicy).with(BandVeil);
         assert_eq!(banded.present(budget_col, &val, &finance), "<200");
     }
@@ -2970,7 +2802,8 @@ mod tests {
             "150.5"
         );
 
-        let deny_all_classified: Permit<Order> = Permit::from_guard(Guard::<Ctx>::new(), Ctx::default());
+        let deny_all_classified: Permit<Order> =
+            Permit::from_guard(Guard::<Ctx>::new(), Ctx::default());
         assert!(!deny_all_classified.is_column_allowed(budget_col, ColumnUsage::Project));
         assert!(deny_all_classified.is_column_allowed(id_col, ColumnUsage::Project));
 
@@ -2996,7 +2829,6 @@ mod tests {
             "0"
         );
 
-        // Narrowed permit cannot escape NA row scope even with `.or(...)`:
         let narrowed = finance_permit.and_filter(&Order::filter(|o| o.id == 1));
         let rows = (&orders)
             .permit(&narrowed)
@@ -3033,7 +2865,6 @@ mod tests {
             .unwrap();
         assert!(is_one);
 
-        // Async Permitted short-circuits with ZERO invocations on denied column and enforces row scope:
         let calls = Arc::new(AtomicUsize::new(0));
         let denied_async = Permitted::new(
             AsyncMockSource {

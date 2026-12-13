@@ -7,9 +7,10 @@ use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_wire::{
     entity_json_schema, mcp_query_tool_descriptor, rows_to_json, scalar_row_to_nested_json,
-    WireError, WireLimits, WireQuery,
+    WireError, WireExecError, WireLimits, WireQuery,
 };
 use serde_json::json;
+use std::future::Future;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
 enum TicketState {
@@ -85,6 +86,9 @@ fn permit_filtered_json_schema_and_mcp_tool_descriptor_hide_denied_columns() {
     );
     // Nested path uses dotted notation.
     assert!(props.contains_key("meta.region"));
+    // Narrow integer `priority: u8` carries authoritative [0, 255] bounds from `ColumnDef::domain`.
+    assert_eq!(props["priority"]["minimum"], json!(0));
+    assert_eq!(props["priority"]["maximum"], json!(255));
 
     let mcp = mcp_query_tool_descriptor::<Ticket>(
         "query_tickets",
@@ -118,6 +122,16 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
     assert!(matches!(
         denied_q.compile_filter::<Ticket>(Some(&permit)),
         Err(WireError::AccessDenied(_))
+    ));
+
+    // Out-of-range narrow integer `u8` literal (300 > 255) is refused before touching any store.
+    let out_of_range = WireQuery::from_json_value(json!({
+        "filter": { "field": "priority", "op": "eq", "value": 300 }
+    }))
+    .unwrap();
+    assert!(matches!(
+        out_of_range.compile_filter::<Ticket>(Some(&permit)),
+        Err(WireError::ValueOutOfRange { ref field, .. }) if field == "priority"
     ));
 
     // Over-limit `take` is refused.
@@ -178,6 +192,60 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
             },
         },
     ];
+
+    // Even against a raw `(&seed)` source (without manually calling `.permit(&permit)`),
+    // `compile_scalar_plan` already embedded `permit`'s mandatory row scope ahead of stage 0!
+    let raw_rows = (&seed).apply(&plan).all().run().unwrap();
+    assert_eq!(raw_rows.len(), 1);
+
+    // Atomic `execute_sync` / `execute_nested_sync` / `execute_async` enforce row scope,
+    // column guards, limits, and scalar veiling in one step — even when the Permit's
+    // mandatory row scope references a column (`secret_token`) denied to user filters!
+    let strict_permit = Permit::new(
+        Ticket::filter(|t| t.tenant_id == 42 && t.secret_token == "tok-1"),
+        Guard::new().with(SupportGuard),
+        (),
+    );
+    let atomic_flat = query
+        .execute_sync(&seed, Some(&strict_permit), limits)
+        .unwrap();
+    assert_eq!(
+        atomic_flat,
+        vec![json!({
+            "id": 1,
+            "title": "Billing webhook timeout",
+            "customer_email": "***@acme.io",
+            "meta.region": "us-east"
+        })]
+    );
+
+    let atomic_nested = query
+        .execute_nested_sync(&seed, Some(&strict_permit), limits)
+        .unwrap();
+    assert_eq!(
+        atomic_nested,
+        vec![json!({
+            "id": 1,
+            "title": "Billing webhook timeout",
+            "customer_email": "***@acme.io",
+            "meta": { "region": "us-east" }
+        })]
+    );
+
+    // Polling `execute_async` directly verifies async parity on the same atomic pipeline.
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let mut fut = Box::pin(query.execute_async(&seed, Some(&strict_permit), limits));
+    let async_out = match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(res) => res.unwrap(),
+        std::task::Poll::Pending => panic!("in-memory execute_async must resolve immediately"),
+    };
+    assert_eq!(async_out, atomic_flat);
+
+    assert!(matches!(
+        denied_q.execute_sync(&seed, Some(&strict_permit), limits),
+        Err(WireExecError::Wire(WireError::AccessDenied(_)))
+    ));
 
     let rows = seed.permit(&permit).apply(&plan).all().run().unwrap();
     assert_eq!(rows.len(), 1);

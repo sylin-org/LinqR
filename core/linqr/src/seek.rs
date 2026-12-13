@@ -469,6 +469,21 @@ impl<T: Queryable, Out> fmt::Debug for PreparedSeek<T, Out> {
     }
 }
 
+impl<T: Queryable> PreparedSeek<T, T> {
+    /// Converts a whole-row prepared seek plan into a `Plan<T>` bounded by `Take(self.limit)`
+    /// without trailing key projections, ready for `.select_fields(..)` or whole-row execution.
+    pub fn into_windowed_plan(mut self) -> Plan<T> {
+        let data = self.exec_plan.data_mut();
+        data.projections.clear();
+        data.projection_start = 0;
+        if let Some(LogicalStage::Take(n)) = data.stages.last_mut() {
+            *n = self.limit;
+        }
+        data.refresh_mask();
+        Plan::from_logical(self.exec_plan)
+    }
+}
+
 impl<T: Queryable, Out> PreparedSeek<T, Out> {
     pub fn logical_plan(&self) -> &LogicalPlan<T> {
         &self.exec_plan
@@ -638,20 +653,30 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
             return Err(SeekError::WindowBeforeSeek);
         }
 
-        let mut sort_start = stages.len();
-        while sort_start > 0 && matches!(stages[sort_start - 1], LogicalStage::Sort(_)) {
-            sort_start -= 1;
-        }
-        if sort_start == stages.len() {
+        let src_arena = self.arena();
+        let eff = self.effective_order(OrderState::UnorderedBag);
+        if eff.keys.is_empty() {
             return Err(SeekError::RequiresOrderBy);
+        }
+
+        // Strip only consecutive trailing infallible `Sort` stages; the synthesized trailing
+        // `Sort(effective_keys)` subsumes them while preserving earlier checked barriers.
+        let mut sort_start = stages.len();
+        while sort_start > 0 {
+            if let LogicalStage::Sort(keys) = &stages[sort_start - 1] {
+                if keys.iter().all(|k| !src_arena.is_fallible(k.expr)) {
+                    sort_start -= 1;
+                    continue;
+                }
+            }
+            break;
         }
 
         let mut out_plan = Plan::<T>::new();
         let data = out_plan.logical.data_mut();
         data.arena = PlanArena::for_schema(T::schema());
-        let src_arena = self.arena();
 
-        // 1. Prefix stages before the trailing `Sort`(s).
+        // 1. Prefix stages before the stripped trailing infallible `Sort`(s).
         for stage in &stages[..sort_start] {
             let imported = match stage {
                 LogicalStage::Filter(id) => {
@@ -673,32 +698,18 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
             data.stages.push(imported);
         }
 
-        // Collect consecutive trailing Sort stages in reverse stage order so
-        // `.order_by(a).order_by(b)` gives `[b_keys..., a_keys...]`.
-        let mut effective_keys = Vec::new();
-        for stage in stages[sort_start..].iter().rev() {
-            if let LogicalStage::Sort(keys) = stage {
-                for k in keys {
-                    effective_keys.push(SortSpec {
-                        expr: data.arena.import_expr(src_arena, k.expr),
-                        dir: k.dir,
-                    });
-                }
-            }
-        }
-        if effective_keys.is_empty() {
-            return Err(SeekError::RequiresOrderBy);
-        }
+        // 2. Authoritative inherited sort keys from `LogicalPlan::effective_order`.
+        let mut effective_keys: Vec<SortSpec> = eff
+            .keys
+            .iter()
+            .map(|k| SortSpec {
+                expr: data.arena.import_expr(src_arena, k.expr),
+                dir: k.dir,
+            })
+            .collect();
 
         let has_group = self.has_group();
-        let has_pk_in_effective = !has_group
-            && effective_keys.iter().any(|k| {
-                matches!(data.arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
-            });
-
-        if self.order_state(OrderState::UnorderedBag) != OrderState::TotalOrder
-            || (!has_group && !has_pk_in_effective)
-        {
+        if !eff.keys_unique {
             if !has_group {
                 if let Some(pk) = T::KEY {
                     let expr = data.arena.intern(ExprNode::Field(pk));

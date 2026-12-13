@@ -170,7 +170,19 @@ impl SqliteCompiler {
 // Artifact cache, keyed on the value-free `PhysicalTemplate`
 // ============================================================================
 
+pub struct CountedSqliteCompiler;
+
+impl PlanCompiler for CountedSqliteCompiler {
+    type Artifact = SqliteArtifact;
+    type Refusal = SqliteRefusal;
+
+    fn compile(tpl: &PhysicalTemplate) -> Result<Self::Artifact, SqliteRefusal> {
+        SqliteCompiler::compile_for_dialect(tpl, RelationalDialect::SqliteChecked, true)
+    }
+}
+
 static ARTIFACT_CACHE: ArtifactCache<SqliteArtifact> = ArtifactCache::new();
+static COUNTED_ARTIFACT_CACHE: ArtifactCache<SqliteArtifact> = ArtifactCache::new();
 
 /// Cache activity for ordinary managed SQLite artifacts.
 pub fn sqlite_cache_stats() -> ArtifactCacheStats {
@@ -182,6 +194,13 @@ pub fn compile_cached_sqlite(
     tpl: &PhysicalTemplate,
 ) -> Result<(Arc<SqliteArtifact>, bool), SqliteRefusal> {
     ARTIFACT_CACHE.get_or_compile::<SqliteCompiler>(tpl)
+}
+
+/// Returns the compiled counted cursor artifact (`COUNT(*) OVER ()`) and whether it was a cache hit.
+pub fn compile_cached_counted_sqlite(
+    tpl: &PhysicalTemplate,
+) -> Result<(Arc<SqliteArtifact>, bool), SqliteRefusal> {
+    COUNTED_ARTIFACT_CACHE.get_or_compile::<CountedSqliteCompiler>(tpl)
 }
 
 fn relational_to_sql(val: RelationalValue) -> SqlValue {

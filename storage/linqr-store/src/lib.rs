@@ -20,8 +20,9 @@ pub mod doc;
 
 pub use cache::{ArtifactCache, ArtifactCacheStats, PlanCompiler};
 pub use driver::{
-    AsyncDriver, Collection, Dataset, Db, DriverBase, PhysicalRequest, RelatedDataset, StoreJoin,
-    StoreJoinedSource, SyncDriver, Table,
+    AsyncDriver, Collection, Dataset, Db, DriverBase, Open, PhysicalRequest, RelatedDataset,
+    ScopedCollection, ScopedDataset, ScopedTable, Sealed, StoreJoin, StoreJoinedSource, SyncDriver,
+    Table,
 };
 pub use inspect::*;
 pub use linqr::{AsyncCursor, ReadyCursor, RunFacts, SyncCursor};

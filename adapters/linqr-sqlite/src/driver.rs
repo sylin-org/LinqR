@@ -1,7 +1,7 @@
 use crate::udf::{engine, register_checked_functions, wide_unsigned};
 use crate::{
-    column_name, compile_cached_sqlite, quote_ident, table_name, validate_and_bind_params,
-    PlaceholderStyle, SqliteArtifact, SqliteRefusal,
+    column_name, compile_cached_counted_sqlite, compile_cached_sqlite, quote_ident, table_name,
+    validate_and_bind_params, PlaceholderStyle, SqliteArtifact, SqliteRefusal,
 };
 use linqr::{AsyncCursor, BoxFuture, DualAdapter, Queryable, RunFacts, SyncCursor};
 use linqr_store::sql::{check_relational_scalar, RelationalValueIssue};
@@ -14,7 +14,7 @@ use rusqlite::{types::Value as SqlValue, Connection};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 
@@ -330,10 +330,97 @@ impl SqliteDriver {
 // DriverBase, SyncDriver, AsyncDriver<'static>, and SqliteCursor
 // ============================================================================
 
-/// Pull cursor over rows materialized from a SQLite query.
+const CURSOR_BUFFER_CAP: usize = 32;
+
+struct CursorStreamState {
+    queue: VecDeque<Result<Vec<Scalar>, StorageError>>,
+    closed: bool,
+    aborted: bool,
+    consumer_waker: Option<Waker>,
+}
+
+struct CursorStream {
+    state: Mutex<CursorStreamState>,
+    cv: Condvar,
+}
+
+struct CursorStartup {
+    state: Mutex<SharedState<Result<Option<u64>, StorageError>>>,
+    cv: Condvar,
+}
+
+impl CursorStartup {
+    fn complete(&self, res: Result<Option<u64>, StorageError>) {
+        let waker = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.result = Some(res);
+            guard.completed = true;
+            guard.waker.take()
+        };
+        self.cv.notify_all();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+/// Demand-driven, bounded-memory pull cursor streaming rows from a SQLite statement.
+///
+/// Buffers at most 32 decoded rows in memory (`Condvar`-backpressured) and immediately aborts
+/// the underlying SQLite statement and releases the connection mutex when dropped early.
 pub struct SqliteCursor {
-    rows: VecDeque<Vec<Scalar>>,
+    stream: Arc<CursorStream>,
+    producer: Option<JoinHandle<()>>,
     total: Option<u64>,
+}
+
+impl Drop for SqliteCursor {
+    fn drop(&mut self) {
+        {
+            let mut st = self
+                .stream
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.aborted = true;
+        }
+        self.stream.cv.notify_all();
+        if let Some(handle) = self.producer.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub struct SqliteNextFuture<'c> {
+    stream: &'c CursorStream,
+}
+
+impl Future for SqliteNextFuture<'_> {
+    type Output = Result<Option<Vec<Scalar>>, StorageError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut st = self
+            .stream
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(item) = st.queue.pop_front() {
+            drop(st);
+            self.stream.cv.notify_one();
+            return Poll::Ready(item.map(Some));
+        }
+        if st.closed {
+            return Poll::Ready(Ok(None));
+        }
+        match &mut st.consumer_waker {
+            Some(w) if w.will_wake(cx.waker()) => {}
+            slot => *slot = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
 }
 
 impl SyncCursor for SqliteCursor {
@@ -345,7 +432,26 @@ impl SyncCursor for SqliteCursor {
     }
 
     fn next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
-        Ok(self.rows.pop_front())
+        let mut st = self
+            .stream
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(item) = st.queue.pop_front() {
+                drop(st);
+                self.stream.cv.notify_one();
+                return item.map(Some);
+            }
+            if st.closed {
+                return Ok(None);
+            }
+            st = self
+                .stream
+                .cv
+                .wait(st)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
     }
 }
 
@@ -353,7 +459,7 @@ impl AsyncCursor for SqliteCursor {
     type Item = Vec<Scalar>;
     type Error = StorageError;
     type NextFuture<'c>
-        = std::future::Ready<Result<Option<Self::Item>, Self::Error>>
+        = SqliteNextFuture<'c>
     where
         Self: 'c;
 
@@ -362,8 +468,266 @@ impl AsyncCursor for SqliteCursor {
     }
 
     fn next_item(&mut self) -> Self::NextFuture<'_> {
-        std::future::ready(Ok(self.rows.pop_front()))
+        SqliteNextFuture {
+            stream: &self.stream,
+        }
     }
+}
+
+struct OpenSqliteCursorFuture {
+    startup: Arc<CursorStartup>,
+    stream: Arc<CursorStream>,
+    producer: Option<JoinHandle<()>>,
+    completed: bool,
+}
+
+impl Future for OpenSqliteCursorFuture {
+    type Output = Result<(RunFacts, SqliteCursor), StorageError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let res_opt = {
+            let mut guard = self
+                .startup
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(res) = guard.result.take() {
+                Some(res)
+            } else {
+                match &mut guard.waker {
+                    Some(w) if w.will_wake(cx.waker()) => {}
+                    slot => *slot = Some(cx.waker().clone()),
+                }
+                None
+            }
+        };
+        let Some(res) = res_opt else {
+            return Poll::Pending;
+        };
+        self.completed = true;
+        match res {
+            Ok(total) => {
+                let facts = match total {
+                    Some(n) => RunFacts::output(n),
+                    None => RunFacts::unknown(),
+                };
+                let cursor = SqliteCursor {
+                    stream: Arc::clone(&self.stream),
+                    producer: self.producer.take(),
+                    total,
+                };
+                Poll::Ready(Ok((facts, cursor)))
+            }
+            Err(err) => {
+                if let Some(handle) = self.producer.take() {
+                    let _ = handle.join();
+                }
+                Poll::Ready(Err(err))
+            }
+        }
+    }
+}
+
+impl Drop for OpenSqliteCursorFuture {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut st = self
+                    .stream
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.aborted = true;
+            }
+            self.stream.cv.notify_all();
+            if let Some(handle) = self.producer.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn spawn_streaming_cursor(
+    conn_mutex: Arc<Mutex<Connection>>,
+    template: &PhysicalTemplate,
+    params: &[Scalar],
+    relations: &[String],
+    exact_output_total: bool,
+) -> Result<(Arc<CursorStartup>, Arc<CursorStream>, JoinHandle<()>), StorageError> {
+    let (artifact, _) = if exact_output_total {
+        compile_cached_counted_sqlite(template)
+    } else {
+        compile_cached_sqlite(template)
+    }
+    .map_err(StorageError::unsupported)?;
+    let sql = artifact
+        .chunks
+        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations);
+    let sql_params = validate_and_bind_params(&artifact.binds, params)?;
+
+    let startup = Arc::new(CursorStartup {
+        state: Mutex::new(SharedState {
+            result: None,
+            waker: None,
+            completed: false,
+        }),
+        cv: Condvar::new(),
+    });
+    let stream = Arc::new(CursorStream {
+        state: Mutex::new(CursorStreamState {
+            queue: VecDeque::with_capacity(CURSOR_BUFFER_CAP),
+            closed: false,
+            aborted: false,
+            consumer_waker: None,
+        }),
+        cv: Condvar::new(),
+    });
+
+    let startup_worker = Arc::clone(&startup);
+    let stream_worker = Arc::clone(&stream);
+    let handle = thread::Builder::new()
+        .name("linqr-sqlite-cursor".to_owned())
+        .spawn(move || {
+            let conn = match conn_mutex.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(s) => s,
+                Err(e) => {
+                    startup_worker.complete(Err(engine(e)));
+                    return;
+                }
+            };
+            let mut rows = match stmt.query(rusqlite::params_from_iter(sql_params)) {
+                Ok(r) => r,
+                Err(e) => {
+                    startup_worker.complete(Err(engine(e)));
+                    return;
+                }
+            };
+            let width = artifact.outputs.len();
+
+            if exact_output_total {
+                match rows.next() {
+                    Ok(None) => {
+                        {
+                            let mut st = stream_worker
+                                .state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            st.closed = true;
+                        }
+                        startup_worker.complete(Ok(Some(0)));
+                        return;
+                    }
+                    Err(e) => {
+                        startup_worker.complete(Err(engine(e)));
+                        return;
+                    }
+                    Ok(Some(first)) => {
+                        let total_i64: i64 = match first.get(width) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                startup_worker.complete(Err(engine(e)));
+                                return;
+                            }
+                        };
+                        let total_u64 = match u64::try_from(total_i64) {
+                            Ok(n) => n,
+                            Err(_) => {
+                                startup_worker.complete(Err(StorageError::engine(
+                                    "negative SQLite cursor count",
+                                )));
+                                return;
+                            }
+                        };
+                        let first_decoded = read_scalars(first, width)
+                            .map_err(engine)
+                            .and_then(|raw| decode_row(raw, &artifact.outputs));
+                        match first_decoded {
+                            Ok(decoded) => {
+                                let mut st = stream_worker
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                st.queue.push_back(Ok(decoded));
+                                drop(st);
+                                startup_worker.complete(Ok(Some(total_u64)));
+                            }
+                            Err(err) => {
+                                startup_worker.complete(Err(err));
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else {
+                startup_worker.complete(Ok(None));
+            }
+
+            loop {
+                {
+                    let mut st = stream_worker
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    while st.queue.len() >= CURSOR_BUFFER_CAP && !st.aborted {
+                        st = stream_worker
+                            .cv
+                            .wait(st)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    if st.aborted {
+                        break;
+                    }
+                }
+                let next_res = match rows.next() {
+                    Ok(None) => None,
+                    Ok(Some(row)) => Some(
+                        read_scalars(row, width)
+                            .map_err(engine)
+                            .and_then(|raw| decode_row(raw, &artifact.outputs)),
+                    ),
+                    Err(e) => Some(Err(engine(e))),
+                };
+                let mut st = stream_worker
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match next_res {
+                    None => {
+                        st.closed = true;
+                        let waker = st.consumer_waker.take();
+                        drop(st);
+                        stream_worker.cv.notify_all();
+                        if let Some(w) = waker {
+                            w.wake();
+                        }
+                        break;
+                    }
+                    Some(item) => {
+                        let is_err = item.is_err();
+                        st.queue.push_back(item);
+                        if is_err {
+                            st.closed = true;
+                        }
+                        let waker = st.consumer_waker.take();
+                        drop(st);
+                        stream_worker.cv.notify_all();
+                        if let Some(w) = waker {
+                            w.wake();
+                        }
+                        if is_err {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(StorageError::engine)?;
+
+    Ok((startup, stream, handle))
 }
 
 impl DriverBase for SqliteDriver {
@@ -477,21 +841,46 @@ impl SyncDriver for SqliteDriver {
     where
         Self: 'a,
     {
-        let exact = req.exact_output_total;
-        let rows = self.query_rows_sync(req)?;
-        let len = rows.len() as u64;
-        let facts = if exact {
-            RunFacts::output(len)
-        } else {
-            RunFacts::unknown()
+        let (startup, stream, handle) = spawn_streaming_cursor(
+            Arc::clone(&self.inner.conn),
+            &req.template,
+            &req.params,
+            req.relations,
+            req.exact_output_total,
+        )?;
+        let res = {
+            let mut guard = startup
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !guard.completed {
+                guard = startup
+                    .cv
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            guard.result.take().expect("completed startup result")
         };
-        Ok((
-            facts,
-            SqliteCursor {
-                rows: rows.into(),
-                total: exact.then_some(len),
-            },
-        ))
+        match res {
+            Ok(total) => {
+                let facts = match total {
+                    Some(n) => RunFacts::output(n),
+                    None => RunFacts::unknown(),
+                };
+                Ok((
+                    facts,
+                    SqliteCursor {
+                        stream,
+                        producer: Some(handle),
+                        total,
+                    },
+                ))
+            }
+            Err(err) => {
+                let _ = handle.join();
+                Err(err)
+            }
+        }
     }
 }
 
@@ -551,24 +940,21 @@ impl AsyncDriver<'static> for SqliteDriver {
     where
         Self: 'c,
     {
-        self.dispatch_async(move |conn| {
-            let (artifact, _) =
-                compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
-            let rows = exec_scalar_rows_on_conn(conn, &artifact, &relations, &params)?;
-            let len = rows.len() as u64;
-            let facts = if exact_output_total {
-                RunFacts::output(len)
-            } else {
-                RunFacts::unknown()
-            };
-            Ok((
-                facts,
-                SqliteCursor {
-                    rows: rows.into(),
-                    total: exact_output_total.then_some(len),
-                },
-            ))
-        })
+        match spawn_streaming_cursor(
+            Arc::clone(&self.inner.conn),
+            &template,
+            &params,
+            &relations,
+            exact_output_total,
+        ) {
+            Ok((startup, stream, handle)) => Box::pin(OpenSqliteCursorFuture {
+                startup,
+                stream,
+                producer: Some(handle),
+                completed: false,
+            }),
+            Err(err) => Box::pin(std::future::ready(Err(err))),
+        }
     }
 }
 
