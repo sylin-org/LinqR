@@ -7,9 +7,9 @@ by default. Its `sqlite` feature adds the managed driver and a runtime.
 The workspace requires Rust 1.89 or later. CI checks every workspace library on
 the compiler version declared in the [workspace manifest](../Cargo.toml).
 
-LinqR 0.1.0-rc.1 is distributed from source under your choice of [MIT](../LICENSE-MIT)
-or [Apache-2.0](../LICENSE-APACHE). Pin the engine and adapters to the same
-checkout or Git revision. Commit your application's lockfile.
+LinqR is available under your choice of [MIT](../LICENSE-MIT) or
+[Apache-2.0](../LICENSE-APACHE). Pin the engine and adapters to the same
+release and commit your application's lockfile.
 
 ## Try it locally
 
@@ -24,13 +24,13 @@ cargo run --locked --manifest-path examples/tickets/Cargo.toml
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 ```
 
-To evaluate the release from a separate application, use the same tag for every
-crate. Cargo fetches the LinqR sources directly from GitHub.
+To use Vec and SQLite in a separate application, add both crates from crates.io.
+The `linqr` prelude includes the derive macros.
 
 ```toml
 [dependencies]
-linqr = { git = "https://github.com/sylin-org/LinqR.git", tag = "v0.1.0-rc.1" }
-linqr-sqlite = { git = "https://github.com/sylin-org/LinqR.git", tag = "v0.1.0-rc.1" }
+linqr = "=0.1.0-rc.1"
+linqr-sqlite = "=0.1.0-rc.1"
 ```
 
 ## Choose dependencies

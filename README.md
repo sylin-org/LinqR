@@ -40,10 +40,10 @@ Matching tickets worth `0, 8, 0, 3` points produce **0, 8, 11**.
 
 ## Quick start
 
-1. Add `linqr` to `[dependencies]` in `Cargo.toml`. Pin the release candidate to its Git tag.
+1. Add [`linqr`](https://crates.io/crates/linqr) to `[dependencies]` in `Cargo.toml`.
 
    ```toml
-   linqr = { git = "https://github.com/sylin-org/LinqR.git", tag = "v0.1.0-rc.1" }
+   linqr = "=0.1.0-rc.1"
    ```
 
 2. Import the prelude and derive `Queryable` on your type.

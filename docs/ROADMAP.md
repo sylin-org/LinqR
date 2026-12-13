@@ -931,7 +931,7 @@ change the result and must remain observable.
 | 21.4 Group access | Core and guard | One list of member computations drives folding and column access. A trusted scope belongs to the underlying source. |
 | 21.5 Delivery | Watcher | Choose one consuming callback or collector. Any number of borrowing observers can participate. |
 | 21.6 Verification | CI | Run the complete algebra target with both databases required, and exercise optional columns with all core features. |
-| 21.7 Adoption | Examples and distribution | A standalone application runs one saved question against Vec and SQLite and checks the answer against Rust. Pin the candidate by Git tag and describe the stability boundary. |
+| 21.7 Adoption | Examples and distribution | A standalone application runs one saved question against Vec and SQLite and checks the answer against Rust. Pin the candidate by crate version and describe the stability boundary. |
 
 ## Adapters
 

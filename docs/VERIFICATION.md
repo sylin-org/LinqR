@@ -2,6 +2,20 @@
 
 [Provider conformance](PROVIDERS.md#conformance-matrix) · [Test coverage](#test-coverage) · [Capture](#measured-cost-of-capture) · [Open tickets](#the-open-tickets-benchmark)
 
+## Release verification
+
+Run `cargo publish --workspace --locked --registry crates-io --dry-run` from a
+clean checkout to build the public archives without uploading them. Only
+packages that opt in to crates.io are distributed. Tests that use the private
+fixtures and conformance kit run from the repository.
+
+A `v<workspace version>` tag on `sylin-org/LinqR` publishes to crates.io after
+the tagged commit passes CI and Cargo verifies the full set of archives. The
+[publisher](../.github/publish.py) reads dependency order from Cargo, starting
+with the ticket example. New names are subject to registry rate limits. Rerun
+a failed job on the same tag to resume. The publisher checks archive checksums
+before skipping existing versions and stops on a mismatch or a yanked version.
+
 ## Test coverage
 
 Three checks cover different failure modes. The collection executor must
