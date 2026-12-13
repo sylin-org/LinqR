@@ -5,6 +5,7 @@ use cedar_policy::{
 };
 use cedar_policy_core::est::Clause;
 use linqr::entity::{Schema, SymVal};
+use linqr::guard::{Guard, GuardScope, Permit};
 use linqr::ir::{
     CmpOp, ExprId, ExprNode, FieldId, PlanArena, Scalar, ValueKind, ValueType, MAX_ARENA_NODES,
 };
@@ -133,6 +134,29 @@ pub fn lift_authorization<T: Queryable>(
     let root = cx.allocate(|arena| arena.mk_and(permits, permitted))?;
     Filter::try_from_expr(|arena| arena.import_expr(&cx.arena, root))
         .map_err(|_| CedarLiftRefusal::ExpectedBoolean)
+}
+
+/// Lifts the allow decision for a Cedar partial-evaluation response into a unified [`Permit<T>`]
+/// enforcing the lifted row filter with no column restrictions.
+pub fn lift_permit<T: Queryable>(
+    response: &PartialResponse,
+) -> Result<Permit<T>, CedarLiftRefusal> {
+    Ok(Permit::from_filter(lift_authorization::<T>(response)?))
+}
+
+/// Lifts the allow decision for a Cedar partial-evaluation response and pairs the resulting row
+/// filter with a column [`Guard`] and `context` into a unified [`Permit<T>`].
+pub fn lift_permit_with_guard<T, Ctx, Scope>(
+    response: &PartialResponse,
+    guard: Guard<Ctx, Scope>,
+    context: Ctx,
+) -> Result<Permit<T>, CedarLiftRefusal>
+where
+    T: Queryable,
+    Ctx: Send + Sync + 'static,
+    Scope: GuardScope<T> + Send + Sync + 'static,
+{
+    Ok(Permit::new(lift_authorization::<T>(response)?, guard, context))
 }
 
 struct Lift<'a> {

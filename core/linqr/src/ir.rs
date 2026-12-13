@@ -14,6 +14,7 @@ pub const MAX_DECISIONS_PER_PROBE: usize = 64;
 pub const MAX_TOTAL_DECISIONS: usize = 2_048;
 
 /// Why LinqR could not safely finish capturing an expression.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureError {
     ArenaNodes,
@@ -43,6 +44,7 @@ impl fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
     Capture(CaptureError),
@@ -356,6 +358,33 @@ impl ArithOp {
     }
 
     #[inline]
+    pub(crate) fn checked_u64(self, left: u64, right: u64) -> Result<u64, EvalError> {
+        match self {
+            Self::Add => left.checked_add(right),
+            Self::Sub => left.checked_sub(right),
+            Self::Mul => left.checked_mul(right),
+            Self::Div if right == 0 => return Err(EvalError::DivisionByZero),
+            Self::Div => left.checked_div(right),
+        }
+        .ok_or(EvalError::ArithmeticOverflow)
+    }
+
+    #[inline]
+    pub(crate) fn checked_f64(self, left: f64, right: f64) -> Result<f64, EvalError> {
+        let res = match self {
+            Self::Add => left + right,
+            Self::Sub => left - right,
+            Self::Mul => left * right,
+            Self::Div if right == 0.0 => return Err(EvalError::DivisionByZero),
+            Self::Div => left / right,
+        };
+        if !res.is_finite() {
+            return Err(EvalError::ArithmeticOverflow);
+        }
+        Ok(res)
+    }
+
+    #[inline]
     pub fn checked_decimal(
         self,
         left: crate::value::Decimal,
@@ -371,6 +400,7 @@ impl ArithOp {
     }
 }
 
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExprNode {
     ConstBool(bool),
@@ -387,9 +417,12 @@ pub enum ExprNode {
     NeNullable(ExprId, ExprId),
     Coalesce(ExprId, ExprId),
     Trim(ExprId),
+    Lower(ExprId),
+    Upper(ExprId),
     ByteLen(ExprId),   // Rust `str::len()` (UTF-8 octets: "é".len() == 2)
     CharCount(ExprId), // Rust `str::chars().count()` (Unicode scalar values: "é" == 1, "a\0b" == 3)
     StartsWith(ExprId, ParamId),
+    EndsWith(ExprId, ParamId),
     Contains(ExprId, ParamId),
     Matches(ExprId, ParamId, Option<char>),
     InSet(ExprId, ParamId), // Single `ParamId` holding `Scalar::List`
@@ -418,12 +451,13 @@ pub enum AggregateOp {
 impl AggregateOp {
     /// A checked total can fail even when its selector is a plain field.
     pub fn can_error(self, arena: &PlanArena) -> bool {
-        self.checks_accumulator() || self.expr().is_some_and(|x| arena.can_error(x))
+        matches!(self, Self::Sum { .. } | Self::Avg { .. })
+            || self.expr().is_some_and(|x| arena.can_error(x))
     }
 
     /// Whether measure state can fail independently of reading a valid operand.
     pub fn checks_accumulator(self) -> bool {
-        matches!(self, Self::Sum { .. } | Self::Avg { .. })
+        matches!(self, Self::Sum { total: ValueKind::F64, .. })
     }
 
     #[inline]
@@ -587,6 +621,7 @@ impl EnumMeta {
     }
 }
 
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ValueKind {
     /// The type of a bare `NULL` (a `None` parameter).
@@ -652,8 +687,8 @@ impl ExprNode {
     pub fn visit_children(&self, mut visit: impl FnMut(ExprId)) {
         use ExprNode::*;
         match self {
-            Not(x) | IsNull(x) | IsNotNull(x) | Trim(x) | ByteLen(x) | CharCount(x)
-            | StartsWith(x, _) | Contains(x, _) | Matches(x, _, _) | InSet(x, _) => visit(*x),
+            Not(x) | IsNull(x) | IsNotNull(x) | Trim(x) | Lower(x) | Upper(x) | ByteLen(x) | CharCount(x)
+            | StartsWith(x, _) | EndsWith(x, _) | Contains(x, _) | Matches(x, _, _) | InSet(x, _) => visit(*x),
             And(items) | Or(items) => items.iter().copied().for_each(visit),
             Cmp(_, a, b) | Arith(_, a, b) | EqNullable(a, b) | NeNullable(a, b)
             | Coalesce(a, b) => { visit(*a); visit(*b); }
@@ -760,7 +795,9 @@ impl PlanArena {
                 let (l, r) = (self.ty(*l), self.ty(*r));
                 ValueType { kind: merge(l, r).kind, nullable: l.nullable && r.nullable }
             }
-            ExprNode::Trim(x) => ValueType::of(ValueKind::Str, self.ty(*x).nullable),
+            ExprNode::Trim(x) | ExprNode::Lower(x) | ExprNode::Upper(x) => {
+                ValueType::of(ValueKind::Str, self.ty(*x).nullable)
+            }
             ExprNode::ByteLen(x) | ExprNode::CharCount(x) => ValueType::of(ValueKind::U64, self.ty(*x).nullable),
             ExprNode::CaseWhen { arms, else_expr } => {
                 arms.iter().fold(self.ty(*else_expr), |acc, &(_, v)| merge(self.ty(v), acc))
@@ -776,6 +813,7 @@ impl PlanArena {
             | ExprNode::EqNullable(..)
             | ExprNode::NeNullable(..)
             | ExprNode::StartsWith(..)
+            | ExprNode::EndsWith(..)
             | ExprNode::Contains(..)
             | ExprNode::Matches(..)
             | ExprNode::InSet(..) => ValueType::BOOL,
@@ -937,6 +975,9 @@ impl PlanArena {
             ExprNode::GroupSlot { .. } => 19,
             ExprNode::Contains(..) => 20,
             ExprNode::Matches(..) => 21,
+            ExprNode::EndsWith(..) => 22,
+            ExprNode::Lower(_) => 23,
+            ExprNode::Upper(_) => 24,
         }
     }
 
@@ -969,6 +1010,8 @@ impl PlanArena {
             | (N::IsNull(x), N::IsNull(y))
             | (N::IsNotNull(x), N::IsNotNull(y))
             | (N::Trim(x), N::Trim(y))
+            | (N::Lower(x), N::Lower(y))
+            | (N::Upper(x), N::Upper(y))
             | (N::ByteLen(x), N::ByteLen(y))
             | (N::CharCount(x), N::CharCount(y)) => self.cmp_structural(*x, *y),
             (N::And(x), N::And(y)) | (N::Or(x), N::Or(y)) => self.cmp_list(x, y),
@@ -986,6 +1029,7 @@ impl PlanArena {
                 self.cmp_structural(*l1, *l2).then_with(|| self.cmp_structural(*r1, *r2))
             }
             (N::StartsWith(x, p), N::StartsWith(y, q))
+            | (N::EndsWith(x, p), N::EndsWith(y, q))
             | (N::Contains(x, p), N::Contains(y, q)) => {
                 self.cmp_structural(*x, *y).then_with(|| self.param(*p).cmp(self.param(*q)))
             }
@@ -1061,7 +1105,7 @@ impl PlanArena {
                 }
                 result
             }
-            ExprNode::StartsWith(value, _) | ExprNode::Contains(value, _)
+            ExprNode::StartsWith(value, _) | ExprNode::EndsWith(value, _) | ExprNode::Contains(value, _)
             | ExprNode::Matches(value, _, _)
                 if self.ty(value).nullable && !self.is_fallible(id) =>
             {
@@ -1192,6 +1236,14 @@ impl PlanArena {
                 let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
                 self.intern(ExprNode::Trim(nx))
             }
+            ExprNode::Lower(x) => {
+                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
+                self.intern(ExprNode::Lower(nx))
+            }
+            ExprNode::Upper(x) => {
+                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
+                self.intern(ExprNode::Upper(nx))
+            }
             ExprNode::ByteLen(x) => {
                 let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
                 self.intern(ExprNode::ByteLen(nx))
@@ -1204,6 +1256,11 @@ impl PlanArena {
                 let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
                 let npid = self.alloc_param_id(other.param(pid).clone());
                 self.intern(ExprNode::StartsWith(nt, npid))
+            }
+            ExprNode::EndsWith(t, pid) => {
+                let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
+                let npid = self.alloc_param_id(other.param(pid).clone());
+                self.intern(ExprNode::EndsWith(nt, npid))
             }
             ExprNode::Matches(t, pid, separator) => {
                 let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
@@ -1328,6 +1385,78 @@ impl WholeRowMode for WholeRow {}
 /// A statically guaranteed filter-only plan over `T`.
 pub type Filter<T> = Plan<T, T, Predicate>;
 
+/// How a row's membership in a [`Filter`] changed between `before` and `after`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transition {
+    Unmatched,
+    Entered,
+    Modified,
+    Exited,
+}
+
+/// Change-data-capture transition event classified by [`Filter::transition`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delta<R> {
+    Entered(R),
+    Modified { before: R, after: R },
+    Exited(R),
+}
+
+/// A dynamically-typed row of [`Scalar`] values produced by [`Plan::select_fields`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ScalarRow(pub Vec<Scalar>);
+
+impl ScalarRow {
+    pub fn new(values: Vec<Scalar>) -> Self {
+        Self(values)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn as_slice(&self) -> &[Scalar] {
+        &self.0
+    }
+    pub fn into_vec(self) -> Vec<Scalar> {
+        self.0
+    }
+    pub fn get(&self, index: usize) -> Option<&Scalar> {
+        self.0.get(index)
+    }
+}
+
+impl std::ops::Index<usize> for ScalarRow {
+    type Output = Scalar;
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.0[index]
+    }
+}
+
+impl IntoIterator for ScalarRow {
+    type Item = Scalar;
+    type IntoIter = std::vec::IntoIter<Scalar>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a ScalarRow {
+    type Item = &'a Scalar;
+    type IntoIter = std::slice::Iter<'a, Scalar>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl FromRow for ScalarRow {
+    const WIDTH: usize = 0;
+    fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
+        Ok(Self(it.collect()))
+    }
+}
+
 /// A reusable specification, including the type and ownership of its output.
 pub struct Plan<T: Queryable, Out = T, Mode = WholeRow> {
     pub(crate) logical: LogicalPlan<T>,
@@ -1347,6 +1476,39 @@ impl<T: Queryable, O, M> fmt::Debug for Plan<T, O, M> {
 impl<T: Queryable, O, M> Plan<T, O, M> {
     pub(crate) fn from_logical(logical: LogicalPlan<T>) -> Self {
         Self { logical, output: PhantomData }
+    }
+}
+impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
+    /// Projects a runtime-selected list of leaf `FieldId`s into [`ScalarRow`] outputs.
+    pub fn select_fields(
+        mut self,
+        fields: &[FieldId],
+    ) -> Result<Plan<T, ScalarRow, Projected>, DecodeError> {
+        if fields.is_empty() {
+            return Err(DecodeError::new("select_fields requires at least one column"));
+        }
+        for &fid in fields {
+            if usize::from(fid.0) >= T::LEAVES {
+                return Err(DecodeError::new(format!(
+                    "field index {} is out of range for {} ({} columns)",
+                    fid.0,
+                    T::NAME,
+                    T::LEAVES
+                )));
+            }
+        }
+        if self.logical.capture_error().is_some() {
+            return Ok(Plan::from_logical(self.logical));
+        }
+        let data = self.logical.data_mut();
+        let projections = fields
+            .iter()
+            .map(|&fid| data.arena.intern(ExprNode::Field(fid)))
+            .collect();
+        data.projections = projections;
+        data.projection_start = data.stages.len();
+        data.refresh_mask();
+        Ok(Plan::from_logical(self.logical))
     }
 }
 impl<T: Queryable> Default for Plan<T> {
@@ -1538,6 +1700,17 @@ impl<T: Queryable> LogicalPlan<T> {
         self.stages()
             .iter()
             .any(|stage| matches!(stage, LogicalStage::Group(_)))
+    }
+
+    /// Leaf `FieldId`s of `T` actually needed to evaluate this plan.
+    /// When `projects_whole_row` is `true` and `projections` is empty (and no `Group` stage replaced the row),
+    /// all `0..T::LEAVES` are needed; otherwise only referenced fields (`mentions(fid)`) are returned.
+    pub fn needed_fields(&self, projects_whole_row: bool) -> Vec<FieldId> {
+        let all = projects_whole_row && self.projections().is_empty() && !self.has_group();
+        (0..T::LEAVES)
+            .map(|i| FieldId(i as u16))
+            .filter(|&fid| all || self.mentions(fid))
+            .collect()
     }
 
     pub(crate) fn from_known_filter(filter: KnownExpr) -> Self {
@@ -1837,6 +2010,8 @@ pub(crate) fn eval_row(
             match (lv, rv) {
                 (Scalar::Null, _) | (_, Scalar::Null) => Scalar::Null,
                 (Scalar::I64(a), Scalar::I64(b)) => Scalar::I64(op.checked(a, b)?),
+                (Scalar::U64(a), Scalar::U64(b)) => Scalar::U64(op.checked_u64(a, b)?),
+                (Scalar::F64(a), Scalar::F64(b)) => Scalar::F64(Real(op.checked_f64(a.0, b.0)?)),
                 (Scalar::Decimal(a), Scalar::Decimal(b)) => {
                     Scalar::Decimal(op.checked_decimal(a, b)?)
                 }
@@ -1856,6 +2031,16 @@ pub(crate) fn eval_row(
             Scalar::Null => Scalar::Null,
             _ => unreachable!(),
         },
+        ExprNode::Lower(x) => match rec(*x)? {
+            Scalar::Str(s) => Scalar::Str(s.to_lowercase()),
+            Scalar::Null => Scalar::Null,
+            _ => unreachable!(),
+        },
+        ExprNode::Upper(x) => match rec(*x)? {
+            Scalar::Str(s) => Scalar::Str(s.to_uppercase()),
+            Scalar::Null => Scalar::Null,
+            _ => unreachable!(),
+        },
         ExprNode::ByteLen(x) => match rec(*x)? {
             Scalar::Str(s) => Scalar::U64(s.len() as u64),
             Scalar::Null => Scalar::Null,
@@ -1870,6 +2055,13 @@ pub(crate) fn eval_row(
             params[pid.0 as usize].validate()?;
             match (rec(*t)?, &params[pid.0 as usize]) {
                 (Scalar::Str(s), Scalar::Str(prefix)) => Scalar::Bool(s.starts_with(prefix)),
+                _ => Scalar::Bool(false),
+            }
+        }
+        ExprNode::EndsWith(t, pid) => {
+            params[pid.0 as usize].validate()?;
+            match (rec(*t)?, &params[pid.0 as usize]) {
+                (Scalar::Str(s), Scalar::Str(suffix)) => Scalar::Bool(s.ends_with(suffix.as_str())),
                 _ => Scalar::Bool(false),
             }
         }
@@ -1962,8 +2154,8 @@ impl Mean {
 #[derive(Clone, Debug)]
 pub enum AggregateAcc {
     Count(u64),
-    SumI64(i64),
-    SumU64(u64),
+    SumI64(i128),
+    SumU64(u128),
     SumF64(f64),
     SumDecimal(crate::value::Decimal),
     Min(Option<Scalar>),
@@ -2004,16 +2196,16 @@ impl AggregateAcc {
             Self::Count(_) => unreachable!(),
             Self::SumI64(acc) => {
                 let addend = match value {
-                    Scalar::I64(v) => v,
-                    Scalar::U64(v) => i64::try_from(v).map_err(|_| EvalError::ArithmeticOverflow)?,
+                    Scalar::I64(v) => i128::from(v),
+                    Scalar::U64(v) => i128::from(v),
                     other => panic!("expected integer scalar, got {:?}", other.kind()),
                 };
                 *acc = acc.checked_add(addend).ok_or(EvalError::ArithmeticOverflow)?;
             }
             Self::SumU64(acc) => {
                 let addend = match value {
-                    Scalar::U64(v) => v,
-                    Scalar::I64(v) => u64::try_from(v).map_err(|_| EvalError::ArithmeticOverflow)?,
+                    Scalar::U64(v) => u128::from(v),
+                    Scalar::I64(v) => u128::try_from(v).map_err(|_| EvalError::ArithmeticOverflow)?,
                     other => panic!("expected unsigned integer scalar, got {:?}", other.kind()),
                 };
                 *acc = acc.checked_add(addend).ok_or(EvalError::ArithmeticOverflow)?;
@@ -2049,16 +2241,20 @@ impl AggregateAcc {
         Ok(())
     }
 
-    pub fn finish(self) -> Scalar {
-        match self {
+    pub fn finish(self) -> Result<Scalar, EvalError> {
+        Ok(match self {
             Self::Count(n) => Scalar::U64(n),
-            Self::SumI64(n) => Scalar::I64(n),
-            Self::SumU64(n) => Scalar::U64(n),
+            Self::SumI64(n) => {
+                Scalar::I64(i64::try_from(n).map_err(|_| EvalError::ArithmeticOverflow)?)
+            }
+            Self::SumU64(n) => {
+                Scalar::U64(u64::try_from(n).map_err(|_| EvalError::ArithmeticOverflow)?)
+            }
             Self::SumF64(v) => Scalar::F64(Real(v)),
             Self::SumDecimal(d) => Scalar::Decimal(d),
             Self::Min(best) | Self::Max(best) => best.unwrap_or(Scalar::Null),
             Self::Avg(mean) => mean.finish().map_or(Scalar::Null, |v| Scalar::F64(Real(v))),
-        }
+        })
     }
 }
 
@@ -2141,7 +2337,7 @@ impl<'a> GroupFold<'a> {
         Ok(())
     }
 
-    pub fn finish(self) -> Vec<Vec<Scalar>> {
+    pub fn finish(self) -> Result<Vec<Vec<Scalar>>, EvalError> {
         let slots = &self.spec.slots;
         self.groups
             .into_iter()
@@ -2152,11 +2348,11 @@ impl<'a> GroupFold<'a> {
                     match slot {
                         GroupSlot::Key(idx) => out.push(key[*idx].clone()),
                         GroupSlot::Aggregate(_) => {
-                            out.push(acc_iter.next().expect("matching aggregate slot").finish());
+                            out.push(acc_iter.next().expect("matching aggregate slot").finish()?);
                         }
                     }
                 }
-                out
+                Ok(out)
             })
             .collect()
     }
@@ -2257,7 +2453,7 @@ pub fn eval_post_group_stages(
                 for row in std::mem::take(&mut selection).apply(rows, check(generation))? {
                     fold.observe_group_row(generation, &row)?;
                 }
-                rows = fold.finish();
+                rows = fold.finish()?;
                 generation = spec.generation;
             }
         }
@@ -2401,7 +2597,7 @@ pub fn eval_unfused_projected<T: Queryable>(
             &arena.params,
             &plan.stages()[group_pos + 1..],
             spec.generation,
-            fold.finish(),
+            fold.finish()?,
             usize::MAX,
         )?;
         project_group_rows(&arena.nodes, &arena.params, gen, grouped, plan.projections())
@@ -2456,7 +2652,7 @@ pub fn eval_unfused_aggregate<T: Queryable>(
             &arena.params,
             &plan.stages()[group_pos + 1..],
             spec.generation,
-            fold.finish(),
+            fold.finish()?,
             usize::MAX,
         )?;
         for row in &grouped {
@@ -2480,7 +2676,7 @@ pub fn eval_unfused_aggregate<T: Queryable>(
             Ok(())
         })?;
     }
-    Ok(accs.into_iter().map(AggregateAcc::finish).collect())
+    accs.into_iter().map(AggregateAcc::finish).collect()
 }
 
 /// `eval_unfused_rows` over items that are, or borrow, the entity: `&T` for a borrowed collection,

@@ -11,7 +11,7 @@ exclude.workspace = true
 license.workspace = true
 
 [dependencies]
-linqr.workspace = true
+linqr = { workspace = true, features = ["guard"] }
 cedar-policy = { version = "=4.15.0", default-features = false, features = ["partial-eval"] }
 cedar-policy-core = { version = "=4.15.0", default-features = false }
 serde_json.workspace = true

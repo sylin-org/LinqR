@@ -13,13 +13,13 @@
 
 #[doc(hidden)]
 pub mod prepared;
-mod paging;
-mod watch;
 
+use crate::cardinality::Cardinality;
 use crate::entity::{ColumnType, FromRow, Queryable};
-use crate::ir::{EvalError, eval_expr, LogicalPlan, OrderState, Projected, Scalar};
-use crate::cardinality::{Cardinality, CardinalitySource};
-use crate::query::{Collect, Fetch, IntoFilter, LinqSource, Query, Terminals};
+use crate::ir::{eval_expr, EvalError, LogicalPlan, LogicalStage, OrderState, Plan, Projected, Scalar};
+use crate::monitor::{unmonitored_report, ActiveRun, Observe, RunFacts, RunReport};
+use crate::query::{Collect, Fetch, IntoFilter, LinqSource, Query};
+use crate::rows::{ReadyCursor, RowSource, SyncCursor, SyncRowSource};
 use std::any::Any;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -82,13 +82,18 @@ pub trait MemSource: LinqSource {
     /// This must never pull input or evaluate a row.
     fn validate_input(&self) -> Result<(), EvalError> { Ok(()) }
 
-    /// Open a resumable selection. A source with its own predicate prepends
-    /// that predicate before the scan opens, so one cursor owns all demand.
     #[doc(hidden)]
-    fn page_rows<'a>(self, plan: LogicalPlan<Self::Entity>)
-        -> Box<dyn Iterator<Item = Result<Self::Item, EvalError>> + 'a>
-    where Self: Sized + 'a, Self::Item: 'a {
-        paging::page_rows(self, plan)
+    fn open_mem_cursor<'a, Out: 'a>(
+        self,
+        plan: LogicalPlan<Self::Entity>,
+        facts: RunFacts,
+        map: impl FnMut(Self::Item, &LogicalPlan<Self::Entity>) -> Result<Out, EvalError> + 'a,
+    ) -> Result<(RunFacts, MemRowCursor<'a, Out>), EvalError>
+    where
+        Self: 'a,
+        Self::Item: 'a,
+    {
+        open_mem_streaming_cursor(self, plan, facts, map)
     }
 
     #[doc(hidden)]
@@ -129,6 +134,7 @@ macro_rules! borrowed_source {
     ($(impl[$($g:tt)*] $src:ty, $order:ident, |$s:ident| $items:expr $(, rows = $slice:expr)?;)+) => {$(
         impl<'a, T: Queryable, $($g)*> LinqSource for &'a $src {
             type Entity = T;
+            type Family = crate::exec::InMemory;
         }
         impl<'a, T: Queryable, $($g)*> MemSource for &'a $src {
             type Item = &'a T;
@@ -202,7 +208,10 @@ impl<C: ColumnType> VecElement for Option<C> {
     type Borrowed<'a> = &'a Self;
     fn row(&self) -> &Self { self }
 }
-impl<E: VecElement> LinqSource for &Vec<E> { type Entity = E::Row; }
+impl<E: VecElement> LinqSource for &Vec<E> {
+    type Entity = E::Row;
+    type Family = crate::exec::InMemory;
+}
 impl<'a, E: VecElement> MemSource for &'a Vec<E> {
     type Item = E::Borrowed<'a>;
     const ORDER: OrderState = OrderState::TotalOrder;
@@ -239,6 +248,7 @@ macro_rules! owned_source {
         }
         impl<T: Queryable> LinqSource for Owned<$src<T>> {
             type Entity = T;
+            type Family = crate::exec::InMemory;
         }
         impl<T: Queryable> MemSource for Owned<$src<T>> {
             type Item = T;
@@ -320,7 +330,7 @@ pub(crate) fn grouped_population<S: MemSource>(
     }
     eval_post_group_stages(
         &arena.nodes, &arena.params, &plan.stages()[group_pos + 1..],
-        spec.generation, fold.finish(), limit,
+        spec.generation, fold.finish()?, limit,
     )
 }
 
@@ -382,33 +392,32 @@ fn selected_count<S: MemSource>(
     Ok(selected.min(limit))
 }
 
-impl<S: MemSource> Terminals for S {
-    type Count = Result<usize, EvalError>;
-    type Exists = Result<bool, EvalError>;
-    fn run_count(self, plan: LogicalPlan<S::Entity>) -> Self::Count {
-        selected_count(self, &plan, usize::MAX)
-    }
-    fn run_exists(self, plan: LogicalPlan<S::Entity>) -> Self::Exists {
-        selected_count(self, &plan, 1).map(|count| count != 0)
-    }
+pub(crate) fn mem_count<S: MemSource>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+) -> Result<usize, EvalError> {
+    selected_count(source, plan, usize::MAX)
 }
 
-impl<S: MemSource> CardinalitySource for S {
-    type Decision = Result<bool, EvalError>;
+pub(crate) fn mem_exists<S: MemSource>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+) -> Result<bool, EvalError> {
+    selected_count(source, plan, 1).map(|n| n != 0)
+}
 
-    fn run_cardinality(
-        self,
-        plan: LogicalPlan<S::Entity>,
-        question: Cardinality,
-    ) -> Self::Decision {
-        let cap = question.bound();
-        if cap == 0 {
-            self.validate_input()?;
-            plan.validate()?;
-            return Ok(true);
-        }
-        selected_count(self, &plan, cap).map(|n| question.finish(n))
+pub(crate) fn mem_cardinality<S: MemSource>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+    question: Cardinality,
+) -> Result<bool, EvalError> {
+    let cap = question.bound();
+    if cap == 0 {
+        source.validate_input()?;
+        plan.validate()?;
+        return Ok(true);
     }
+    selected_count(source, plan, cap).map(|n| question.finish(n))
 }
 
 pub(crate) fn project_item<T: Queryable, I: MemItem<T>, O: FromRow>(
@@ -444,65 +453,156 @@ fn collect_projected<S: MemSource, Out: FromRow>(
     Ok(results)
 }
 
-/// Fallible materialization for in-memory queries.
-pub trait CollectionResults: Sized {
-    type Item;
-
-    /// The first selected row in the query's established order.
-    fn first(self) -> Result<Option<Self::Item>, EvalError>;
-
-    /// The selected rows. A whole-row query over a borrowed collection yields references.
-    fn to_vec(self) -> Result<Vec<Self::Item>, EvalError>;
-
-    /// Runs the query into the requested destination, borrowing or copying entities as specified.
-    fn collect_into<Dest: CollectionDestination<Self>>(self) -> Result<Dest, EvalError> {
-        Dest::collect_query(self)
-    }
-}
-
-fn limit_to_first<T: Queryable>(plan: &mut LogicalPlan<T>) {
+pub(crate) fn limit_to_first<T: Queryable>(plan: &mut LogicalPlan<T>) {
     let data = plan.data_mut();
-    data.stages.push(crate::ir::LogicalStage::Take(1));
+    data.stages.push(LogicalStage::Take(1));
     data.refresh_mask();
 }
 
-impl<S: MemSource, Out: FromRow, I: crate::join::QueryInput<S>> CollectionResults
-    for Query<S, Out, (), Projected, I>
-{
-    type Item = Out;
-
-    fn first(mut self) -> Result<Option<Out>, EvalError> {
-        limit_to_first(&mut self.plan.logical);
-        Ok(self.to_vec()?.into_iter().next())
+pub(crate) fn mem_facts<S: MemSource>(
+    source: &S,
+    plan: &LogicalPlan<S::Entity>,
+) -> RunFacts {
+    let input = source.exact_len();
+    let mut upper = input;
+    let mut exact = input.is_some();
+    if plan.known_filter().is_some() {
+        exact = false;
+    } else if !plan.is_empty_plan() {
+        for stage in plan.stages() {
+            match stage {
+                LogicalStage::Filter(_) | LogicalStage::Group(_) => exact = false,
+                LogicalStage::Sort(_) => {}
+                LogicalStage::Skip(n) => upper = upper.map(|limit| limit.saturating_sub(*n)),
+                LogicalStage::Take(n) => upper = Some(upper.map_or(*n, |limit| limit.min(*n))),
+            }
+        }
     }
-
-    fn to_vec(self) -> Result<Vec<Out>, EvalError> {
-        let (source, plan) = self.into_parts();
-        collect_projected(source, &plan)
+    let output = if exact || upper == Some(0) { upper } else { None };
+    match (input, output) {
+        (Some(input), output) => RunFacts::collection(input as u64, output.map(|n| n as u64)),
+        (None, Some(output)) => RunFacts::stream().with_output_total(output as u64),
+        (None, None) => RunFacts::stream(),
     }
 }
 
-impl<S: MemSource, M: crate::ir::WholeRowMode, I: crate::join::QueryInput<S>> CollectionResults
-    for Query<S, S::Entity, (), M, I>
-{
-    type Item = S::Item;
-
-    fn first(mut self) -> Result<Option<S::Item>, EvalError> {
-        limit_to_first(&mut self.plan.logical);
-        Ok(self.to_vec()?.into_iter().next())
+pub(crate) fn exec_mem_whole_all<S: MemSource, Mon: Observe<S::Item>>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+    monitor: Mon,
+) -> Result<(Vec<S::Item>, RunReport), EvalError> {
+    let facts = mem_facts(&source, plan);
+    if !Mon::ACTIVE {
+        let rows = try_run(source, plan)?;
+        let len = rows.len() as u64;
+        return Ok((rows, unmonitored_report(facts, len)));
     }
+    let mut run = ActiveRun::begin(monitor, std::time::Instant::now(), facts);
+    let mut out = Vec::new();
+    let res = prepared::observe(source, plan, |event| match event {
+        prepared::ScanEvent::Scanned(n) => {
+            run.advance_input(n as u64);
+            Ok(())
+        }
+        prepared::ScanEvent::Selected(item) => {
+            run.observe_item(&item);
+            out.push(item);
+            Ok(())
+        }
+    });
+    match res {
+        Ok(()) => Ok((out, run.complete())),
+        Err(err) => {
+            run.fail(&err);
+            Err(err)
+        }
+    }
+}
 
-    fn to_vec(self) -> Result<Vec<S::Item>, EvalError> {
-        let (source, plan) = self.into_parts();
-        try_run(source, &plan)
+pub(crate) fn exec_mem_projected_all<S: MemSource, Out: FromRow, Mon: Observe<Out>>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+    monitor: Mon,
+) -> Result<(Vec<Out>, RunReport), EvalError> {
+    let facts = mem_facts(&source, plan);
+    if !Mon::ACTIVE {
+        let rows = collect_projected(source, plan)?;
+        let len = rows.len() as u64;
+        return Ok((rows, unmonitored_report(facts, len)));
+    }
+    let mut run = ActiveRun::begin(monitor, std::time::Instant::now(), facts);
+    if plan.has_group() {
+        let (generation, rows) = match grouped_population(
+            source,
+            plan,
+            usize::MAX,
+            Some(&mut |n| run.advance_input(n as u64)),
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                run.fail(&err);
+                return Err(err);
+            }
+        };
+        let arena = plan.arena();
+        let projected = match crate::ir::project_group_rows(
+            &arena.nodes,
+            &arena.params,
+            generation,
+            rows,
+            plan.projections(),
+        ) {
+            Ok(rows) => rows,
+            Err(err) => {
+                run.fail(&err);
+                return Err(err);
+            }
+        };
+        let mut out = Vec::with_capacity(projected.len());
+        for row in projected {
+            match Out::try_from_row(&mut row.into_iter()) {
+                Ok(val) => {
+                    run.observe_item(&val);
+                    out.push(val);
+                }
+                Err(err) => {
+                    let err = EvalError::from(err);
+                    run.fail(&err);
+                    return Err(err);
+                }
+            }
+        }
+        return Ok((out, run.complete()));
+    }
+    let mut values = Vec::new();
+    let mut out = Vec::new();
+    let res = prepared::observe(source, plan, |event| match event {
+        prepared::ScanEvent::Scanned(n) => {
+            run.advance_input(n as u64);
+            Ok(())
+        }
+        prepared::ScanEvent::Selected(item) => {
+            let val = project_item(item, plan, &mut values)?;
+            run.observe_item(&val);
+            out.push(val);
+            Ok(())
+        }
+    });
+    match res {
+        Ok(()) => Ok((out, run.complete())),
+        Err(err) => {
+            run.fail(&err);
+            Err(err)
+        }
     }
 }
 
 // Grouping consumes the actual output rows (including projected group members).
-impl<S: MemSource, O: Queryable> LinqSource for Query<S, O, (), Projected> {
+impl<S: MemSource, O: Queryable> LinqSource for Query<S, O, Projected> {
     type Entity = O;
+    type Family = crate::exec::InMemory;
 }
-impl<S: MemSource, O: Queryable> MemSource for Query<S, O, (), Projected> {
+impl<S: MemSource, O: Queryable> MemSource for Query<S, O, Projected> {
     type Item = O;
     const ORDER: OrderState = S::ORDER;
     fn validate_input(&self) -> Result<(), EvalError> {
@@ -510,25 +610,36 @@ impl<S: MemSource, O: Queryable> MemSource for Query<S, O, (), Projected> {
         self.plan.validate()
     }
     fn try_into_items(self) -> Result<Vec<O>, EvalError> {
-        self.to_vec()
+        let (source, plan) = self.into_parts();
+        collect_projected(source, &plan)
     }
 }
 
-/// A destination for an in-memory query.
-pub trait CollectionDestination<Q>: Sized {
-    fn collect_query(query: Q) -> Result<Self, EvalError>;
+/// Destination collection adapter for in-memory queries executed via [`Exec`](crate::Exec).
+pub trait MemCollect<S: MemSource, Out, Mode>: Sized {
+    type Item;
+    fn collect_mem<Mon: Observe<Self::Item>>(
+        source: S,
+        plan: LogicalPlan<S::Entity>,
+        monitor: Mon,
+    ) -> Result<(Self, RunReport), EvalError>;
 }
 
 // Owned destinations can also copy complete entities from borrowed sources.
 macro_rules! owned_dest {
     ($(impl[$($g:tt)*] $out:ty => $dest:ty;)+) => {$(
-        impl<S: MemSource, M, I: crate::join::QueryInput<S>, $($g)*> CollectionDestination<Query<S, $out, (), M, I>> for $dest {
-            fn collect_query(q: Query<S, $out, (), M, I>) -> Result<Self, EvalError> {
-                let (source, mut plan) = q.into_parts();
+        impl<S: MemSource, Mode, $($g)*> MemCollect<S, $out, Mode> for $dest {
+            type Item = $out;
+            fn collect_mem<Mon: Observe<$out>>(
+                source: S,
+                mut plan: LogicalPlan<S::Entity>,
+                monitor: Mon,
+            ) -> Result<(Self, RunReport), EvalError> {
                 if let Fetch::First = <Self as Collect<$out>>::FETCH {
-                    limit_to_first(&mut plan.logical);
+                    limit_to_first(&mut plan);
                 }
-                collect_projected(source, &plan).map(<Self as Collect<$out>>::from_vec)
+                exec_mem_projected_all(source, &plan, monitor)
+                    .map(|(rows, rep)| (<Self as Collect<$out>>::from_vec(rows), rep))
             }
         }
     )+};
@@ -545,16 +656,22 @@ owned_dest! {
 
 // Borrowed destinations are available for a whole-row query over borrowed entities.
 macro_rules! borrowed_dest {
-    ($(impl[$($b:tt)*] $dest:ty;)+) => {$(
-        impl<'a, T: Queryable + $($b)*, M: crate::ir::WholeRowMode, S: MemSource<Entity = T, Item = &'a T>, I: crate::join::QueryInput<S>>
-            CollectionDestination<Query<S, T, (), M, I>> for $dest
+    ($(impl[$($g:tt)*] $dest:ty $([where $($w:tt)*])?;)+) => {$(
+        impl<'a, T: Queryable, Mode: crate::ir::WholeRowMode, S: MemSource<Entity = T, Item = &'a T>, $($g)*>
+            MemCollect<S, T, Mode> for $dest
+        $(where $($w)*)?
         {
-            fn collect_query(q: Query<S, T, (), M, I>) -> Result<Self, EvalError> {
-                let (source, mut plan) = q.into_parts();
+            type Item = &'a T;
+            fn collect_mem<Mon: Observe<&'a T>>(
+                source: S,
+                mut plan: LogicalPlan<S::Entity>,
+                monitor: Mon,
+            ) -> Result<(Self, RunReport), EvalError> {
                 if let Fetch::First = <Self as Collect<&'a T>>::FETCH {
-                    limit_to_first(&mut plan.logical);
+                    limit_to_first(&mut plan);
                 }
-                try_run(source, &plan).map(<Self as Collect<&'a T>>::from_vec)
+                exec_mem_whole_all(source, &plan, monitor)
+                    .map(|(rows, rep)| (<Self as Collect<&'a T>>::from_vec(rows), rep))
             }
         }
     )+};
@@ -563,8 +680,278 @@ borrowed_dest! {
     impl[] Vec<&'a T>;
     impl[] Option<&'a T>;
     impl[] VecDeque<&'a T>;
-    impl[Eq + Hash] HashSet<&'a T>;
-    impl[Ord] BTreeSet<&'a T>;
+    impl[H: BuildHasher + Default] HashSet<&'a T, H> [where T: Eq + Hash];
+    impl[] BTreeSet<&'a T> [where T: Ord];
+}
+
+enum MemPull<'a, Item> {
+    Empty,
+    Stream(Box<dyn FnMut(&mut u64) -> Result<Option<Item>, EvalError> + 'a>),
+}
+
+/// Pull-first synchronous cursor over an in-memory [`MemSource`].
+pub struct MemRowCursor<'a, Item> {
+    output_total: Option<u64>,
+    seen_delta: u64,
+    pull: MemPull<'a, Item>,
+}
+
+impl<'a, Item> MemRowCursor<'a, Item> {
+    fn empty(output_total: Option<u64>) -> Self {
+        Self {
+            output_total,
+            seen_delta: 0,
+            pull: MemPull::Empty,
+        }
+    }
+}
+
+impl<Item> SyncCursor for MemRowCursor<'_, Item> {
+    type Item = Item;
+    type Error = EvalError;
+
+    fn output_total(&self) -> Option<u64> {
+        self.output_total
+    }
+
+    fn take_seen_input(&mut self) -> u64 {
+        std::mem::take(&mut self.seen_delta)
+    }
+
+    fn next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
+        match &mut self.pull {
+            MemPull::Empty => Ok(None),
+            MemPull::Stream(next) => match next(&mut self.seen_delta) {
+                Ok(Some(item)) => Ok(Some(item)),
+                Ok(None) => {
+                    self.pull = MemPull::Empty;
+                    Ok(None)
+                }
+                Err(err) => {
+                    self.pull = MemPull::Empty;
+                    Err(err)
+                }
+            },
+        }
+    }
+}
+
+fn open_mem_streaming_cursor<'a, S: MemSource + 'a, Out: 'a>(
+    source: S,
+    plan: LogicalPlan<S::Entity>,
+    facts: RunFacts,
+    mut map: impl FnMut(S::Item, &LogicalPlan<S::Entity>) -> Result<Out, EvalError> + 'a,
+) -> Result<(RunFacts, MemRowCursor<'a, Out>), EvalError> {
+    let (input, mut position, seen_delta, direct_source, single_row) =
+        prepared::prepare_paging_observed(source, &plan)?;
+    if position.done {
+        return Ok((
+            facts,
+            MemRowCursor {
+                output_total: facts.output_total,
+                seen_delta,
+                pull: MemPull::Empty,
+            },
+        ));
+    }
+    let mut iter = input.page_items()?;
+    let mut block = Vec::new();
+    let mut pending = VecDeque::new();
+    let pull = MemPull::Stream(Box::new(move |seen| loop {
+        if let Some(item) = pending.pop_front() {
+            return map(item, &plan).map(Some);
+        }
+        let Some(mask) = position.next_block(
+            &plan,
+            &mut *iter,
+            &mut block,
+            single_row,
+            if direct_source { Some(&mut *seen) } else { None },
+        )? else {
+            return Ok(None);
+        };
+        for (i, item) in block.drain(..).enumerate() {
+            if mask & (1u64 << i) != 0 {
+                pending.push_back(item);
+            }
+        }
+    }));
+    Ok((
+        facts,
+        MemRowCursor {
+            output_total: facts.output_total,
+            seen_delta,
+            pull,
+        },
+    ))
+}
+
+impl<S, M> RowSource<S::Entity, M> for S
+where
+    S: MemSource,
+    M: crate::ir::WholeRowMode,
+{
+    type Item = S::Item;
+    type Error = EvalError;
+    type Cursor<'a>
+        = ReadyCursor<MemRowCursor<'a, S::Item>>
+    where
+        Self: 'a,
+        S::Entity: 'a,
+        M: 'a;
+    type OpenFuture<'a>
+        = std::future::Ready<Result<(RunFacts, Self::Cursor<'a>), EvalError>>
+    where
+        Self: 'a,
+        S::Entity: 'a,
+        M: 'a;
+
+    fn initial_facts(&self, plan: &LogicalPlan<Self::Entity>) -> RunFacts {
+        mem_facts(self, plan)
+    }
+
+    fn open_rows<'a>(self, plan: Plan<Self::Entity, S::Entity, M>) -> Self::OpenFuture<'a>
+    where
+        Self: 'a,
+        S::Entity: 'a,
+        M: 'a,
+    {
+        std::future::ready(Self::open_rows_sync(self, plan))
+    }
+}
+
+impl<S, M> SyncRowSource<S::Entity, M> for S
+where
+    S: MemSource,
+    M: crate::ir::WholeRowMode,
+{
+    fn open_rows_sync<'a>(
+        self,
+        plan: Plan<Self::Entity, S::Entity, M>,
+    ) -> Result<(RunFacts, Self::Cursor<'a>), EvalError>
+    where
+        Self: 'a,
+        S::Entity: 'a,
+        M: 'a,
+    {
+        self.validate_input()?;
+        plan.logical.validate()?;
+        let facts = mem_facts(&self, &plan.logical);
+        if facts.output_total == Some(0) {
+            return Ok((facts, ReadyCursor(MemRowCursor::empty(facts.output_total))));
+        }
+        let (facts, cursor) =
+            self.open_mem_cursor(plan.logical, facts, |item, _| Ok(item))?;
+        Ok((facts, ReadyCursor(cursor)))
+    }
+
+    fn next_row_sync<'a>(cursor: &mut Self::Cursor<'a>) -> Result<Option<Self::Item>, EvalError>
+    where
+        Self: 'a,
+        S::Entity: 'a,
+        M: 'a,
+    {
+        SyncCursor::next_item(cursor)
+    }
+}
+
+impl<S, Out> RowSource<Out, Projected> for S
+where
+    S: MemSource,
+    Out: FromRow,
+{
+    type Item = Out;
+    type Error = EvalError;
+    type Cursor<'a>
+        = ReadyCursor<MemRowCursor<'a, Out>>
+    where
+        Self: 'a,
+        Out: 'a;
+    type OpenFuture<'a>
+        = std::future::Ready<Result<(RunFacts, Self::Cursor<'a>), EvalError>>
+    where
+        Self: 'a,
+        Out: 'a;
+
+    fn initial_facts(&self, plan: &LogicalPlan<Self::Entity>) -> RunFacts {
+        mem_facts(self, plan)
+    }
+
+    fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Projected>) -> Self::OpenFuture<'a>
+    where
+        Self: 'a,
+        Out: 'a,
+    {
+        std::future::ready(Self::open_rows_sync(self, plan))
+    }
+}
+
+impl<S, Out> SyncRowSource<Out, Projected> for S
+where
+    S: MemSource,
+    Out: FromRow,
+{
+    fn open_rows_sync<'a>(
+        self,
+        plan: Plan<Self::Entity, Out, Projected>,
+    ) -> Result<(RunFacts, Self::Cursor<'a>), EvalError>
+    where
+        Self: 'a,
+        Out: 'a,
+    {
+        self.validate_input()?;
+        plan.logical.validate()?;
+        let facts = mem_facts(&self, &plan.logical);
+        if facts.output_total == Some(0) {
+            return Ok((facts, ReadyCursor(MemRowCursor::empty(facts.output_total))));
+        }
+        if plan.logical.has_group() {
+            let mut seen_delta = 0u64;
+            let (generation, rows) = grouped_population(
+                self,
+                &plan.logical,
+                usize::MAX,
+                Some(&mut |n| seen_delta = seen_delta.saturating_add(n as u64)),
+            )?;
+            let arena = plan.logical.arena();
+            let projected = crate::ir::project_group_rows(
+                &arena.nodes,
+                &arena.params,
+                generation,
+                rows,
+                plan.logical.projections(),
+            )?;
+            let mut iter = projected.into_iter();
+            let pull = MemPull::Stream(Box::new(move |_| match iter.next() {
+                Some(row) => Out::try_from_row(&mut row.into_iter())
+                    .map(Some)
+                    .map_err(EvalError::from),
+                None => Ok(None),
+            }));
+            return Ok((
+                facts,
+                ReadyCursor(MemRowCursor {
+                    output_total: facts.output_total,
+                    seen_delta,
+                    pull,
+                }),
+            ));
+        }
+        let mut values = Vec::new();
+        let (facts, cursor) =
+            self.open_mem_cursor(plan.logical, facts, move |item, plan| {
+                project_item(item, plan, &mut values)
+            })?;
+        Ok((facts, ReadyCursor(cursor)))
+    }
+
+    fn next_row_sync<'a>(cursor: &mut Self::Cursor<'a>) -> Result<Option<Self::Item>, EvalError>
+    where
+        Self: 'a,
+        Out: 'a,
+    {
+        SyncCursor::next_item(cursor)
+    }
 }
 
 /// In-place filtering with a query predicate: `tickets.retain_query(|t| t.open)`.

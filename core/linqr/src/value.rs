@@ -13,8 +13,8 @@
 
 use crate::capture::{IntoScalar, Val};
 use crate::entity::{
-    leaf_column, ColType, ColumnDef, ColumnType, DecodeError, Field, NotNested,
-    INERT_EXPR,
+    leaf_column, leaf_optional_field, ColType, ColumnDef, ColumnType, DecodeError, Field, FromRow,
+    NotNested, INERT_EXPR,
 };
 use crate::expression::{Ex, NumSem, OrdSem};
 use crate::group::Measure;
@@ -733,6 +733,9 @@ macro_rules! value_type {
             fn direct_field(path: &[&str]) -> Option<FieldId> { path.is_empty().then_some(FieldId(0)) }
             type Fields = NotNested;
             type Leaf = Ex<$t>;
+            type NullableProxy = Val<Option<Self>>;
+            type NullableFields = NotNested;
+            type NullableLeaf = Ex<Option<Self>>;
             const LEAVES: usize = 1;
             fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
                 out.push(leaf_column::<Self>(prefix, name));
@@ -745,9 +748,20 @@ macro_rules! value_type {
             fn leaf_at(a: &mut PlanArena, base: u16) -> Ex<$t> {
                 Ex::new(a.intern(ExprNode::Field(FieldId(base))))
             }
+            fn make_nullable_proxy_at(_: &mut PlanArena, _: crate::capture::Probe, field_base: u16) -> Self::NullableProxy {
+                Val::field(FieldId(field_base))
+            }
+            fn inert_nullable_proxy() -> Self::NullableProxy { Val::new(INERT_EXPR) }
+            fn nullable_fields_at(_: u16) -> Self::NullableFields { NotNested }
+            fn nullable_leaf_at(a: &mut PlanArena, base: u16) -> Self::NullableLeaf {
+                Ex::new(a.intern(ExprNode::Field(FieldId(base))))
+            }
             #[inline]
             fn scalar_at(&self, _: usize) -> Scalar { self.to_scalar() }
             fn duplicate(&self) -> Self { *self }
+            fn try_field_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
+                <Self as FromRow>::try_from_row(it)
+            }
             #[inline]
             fn scan_leaf<Root: crate::entity::Queryable, const BASE: u16>(
                 offset: usize,
@@ -783,6 +797,7 @@ macro_rules! value_type {
 
         impl OrdSem for $t {}
         crate::capture::reversed_comparison!($t);
+        leaf_optional_field!($t);
     )+};
 }
 value_type!(Timestamp, Date, Uuid, Decimal);

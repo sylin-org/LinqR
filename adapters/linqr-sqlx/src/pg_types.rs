@@ -1,6 +1,6 @@
 use crate::{map_value_issue, SqlxRefusal};
-use linqr_relational::{bind_relational_params, BindRecipe, RelationalDialect, RelationalValue};
-use linqr_storage::{ColType, Scalar, StorageError};
+use linqr_store::sql::{bind_relational_params, BindRecipe, RelationalDialect, RelationalValue};
+use linqr_store::{ColType, Scalar, StorageError};
 use sqlx::encode::IsNull;
 use sqlx::error::BoxDynError;
 use sqlx::postgres::types::Oid;

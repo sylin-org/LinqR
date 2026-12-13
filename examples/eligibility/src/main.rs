@@ -1,11 +1,12 @@
 //! One rebate policy for intake, a live feed, and a PostgreSQL backfill.
 mod comparison;
 
+use linqr::policy::{Policy, PolicyExt};
 use linqr::prelude::*;
-use linqr_rules::{Policy, PolicyExt};
 use linqr_sqlx::{compile_postgres_where, push_postgres, PostgresStatement};
 use linqr_stream::Feed;
 use sqlx::{Connection, PgConnection, Postgres, QueryBuilder};
+use std::sync::Mutex;
 
 #[derive(Clone, Queryable)]
 struct Invoice {
@@ -62,13 +63,14 @@ async fn main() -> anyhow::Result<()> {
         let intake = policy.triage(&invoices);
         let eligible = policy.compliant_plan();
         let ids = eligible.clone().select(|i| i.id);
-        let local = invoices.apply(&ids).to_vec()?;
-        let mut arrivals = Vec::new();
+        let local: Vec<i64> = invoices.apply(&ids).all().run()?;
+        let arrivals = Mutex::new(Vec::new());
         Feed::new(futures_util::stream::iter(invoices.iter().cloned()))
             .apply(&ids)
-            .on_each(|id| arrivals.push(id))
-            .run()
+            .all()
+            .monitor(Monitor::new().on_item(|id: &i64, _| arrivals.lock().unwrap().push(*id)))
             .await?;
+        let arrivals = arrivals.into_inner().unwrap();
 
         let predicate = compile_postgres_where(&eligible)?;
         let historical = backfill(&predicate, batch, false)

@@ -73,6 +73,7 @@ fn paid_sum_and_ordinary_chaining() -> Result<(), EvalError> {
             .query(|o| o.status == Status::Paid)
             .join(items.on(|o, i| o.id == i.order_id))
             .sum(|_, i| i.item_value * i.item_count)
+            .run()
     };
     assert_eq!(total(&items)?, 35);
     items.push(items[0].duplicate());
@@ -88,7 +89,8 @@ fn paid_sum_and_ordinary_chaining() -> Result<(), EvalError> {
         .join(products.on(|_, i, p| i.item_value == p.id))
         .join(orders.on(|o, _, _, copy| o.id == copy.id))
         .query(|o, _, p, copy| o.status == Status::Paid && p.available && copy.id == o.id)
-        .sum(|_, i, p, _| p.id * i.item_count)?;
+        .sum(|_, i, p, _| p.id * i.item_count)
+        .run()?;
     assert_eq!(chained, 40);
     Ok(())
 }
@@ -111,11 +113,13 @@ fn checked_sum_follows_left_then_right_order() {
         orders
             .join(items.on(|o, i| o.id == i.order_id))
             .sum(|_, i| i.item_value * i.item_count)
+            .run()
     };
-    assert_eq!(total([i64::MAX, 1, -1]), Err(EvalError::ArithmeticOverflow));
+    assert_eq!(total([i64::MAX, 1, -1]), Ok(i64::MAX));
     assert_eq!(total([i64::MAX, -1, 1]), Ok(i64::MAX));
+    assert_eq!(total([i64::MAX, 1, 1]), Err(EvalError::ArithmeticOverflow));
     assert!(matches!(
-        orders.join(orders.on(|o, r| o.id < r.id)).sum(|o, _| o.id),
+        orders.join(orders.on(|o, r| o.id < r.id)).sum(|o, _| o.id).run(),
         Err(EvalError::UnsupportedJoin(_))
     ));
 }
@@ -139,9 +143,9 @@ fn joined_sum_reads_only_the_selected_measure() -> Result<(), EvalError> {
         reading: f64::NAN,
     }];
     let joined = || orders.join(readings.on(|order, reading| order.id == reading.order_id));
-    assert_eq!(joined().sum(|_, reading| reading.amount)?, 7);
+    assert_eq!(joined().sum(|_, reading| reading.amount).run()?, 7);
     assert_eq!(
-        joined().sum(|_, reading| reading.reading),
+        joined().sum(|_, reading| reading.reading).run(),
         Err(EvalError::NonFiniteFloat)
     );
     Ok(())
@@ -152,4 +156,316 @@ fn native_vector_join_keeps_its_normal_spelling() {
     let words = vec![String::from("orders"), String::from("items")];
     assert_eq!(words.join("/"), "orders/items");
     assert_eq!(["orders", "items"].join("/"), "orders/items");
+}
+
+#[derive(Queryable, Debug, PartialEq)]
+struct TenantOrder {
+    tenant: i64,
+    id: i64,
+    paid: bool,
+    total: i64,
+}
+
+#[derive(Queryable, Debug, PartialEq)]
+struct TenantLine {
+    tenant: i64,
+    order_id: i64,
+    qty: i64,
+    price: i64,
+}
+
+#[derive(Queryable, Debug, PartialEq)]
+struct TenantRefund {
+    tenant: i64,
+    order_id: i64,
+    cents: i64,
+}
+
+#[derive(Projection, Debug, PartialEq)]
+struct LineSummary {
+    order_id: i64,
+    subtotal: i64,
+}
+
+#[rules]
+#[allow(dead_code)]
+impl TenantOrder {
+    pub fn is_active(&self) -> bool {
+        self.paid && self.total > 0
+    }
+}
+
+#[rules]
+#[allow(dead_code)]
+impl TenantLine {
+    pub fn subtotal(&self) -> i64 {
+        self.qty * self.price
+    }
+}
+
+const TENANT_ORDER_LINES: Rel<TenantOrder, TenantLine> =
+    Rel::new(|o, l| o.tenant == l.tenant && o.id == l.order_id);
+
+impl RelatedTo<TenantRefund> for TenantOrder {
+    fn rel(o: &TenantOrderProxy, r: &TenantRefundProxy) -> bool {
+        o.tenant == r.tenant && o.id == r.order_id
+    }
+}
+
+#[test]
+fn composite_keys_inner_left_has_lacks_and_qualified() -> Result<(), EvalError> {
+    let orders = vec![
+        TenantOrder { tenant: 1, id: 10, paid: true, total: 500 },
+        TenantOrder { tenant: 1, id: 20, paid: false, total: 100 },
+        TenantOrder { tenant: 2, id: 10, paid: true, total: 800 },
+    ];
+    let lines = vec![
+        TenantLine { tenant: 1, order_id: 10, qty: 2, price: 30 },
+        TenantLine { tenant: 1, order_id: 10, qty: 4, price: 25 },
+        TenantLine { tenant: 2, order_id: 10, qty: 3, price: 20 },
+    ];
+
+    let inner = orders
+        .inner_join(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
+        .select(|o, l| (o.tenant, o.id, l.qty))
+        .all()
+        .run()?;
+    assert_eq!(inner, vec![(1, 10, 2), (1, 10, 4), (2, 10, 3)]);
+
+    let with_lines = orders
+        .has(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
+        .select(|o| (o.tenant, o.id))
+        .all()
+        .run()?;
+    assert_eq!(with_lines, vec![(1, 10), (2, 10)]);
+
+    let without_lines = orders
+        .lacks(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
+        .select(|o| (o.tenant, o.id))
+        .all()
+        .run()?;
+    assert_eq!(without_lines, vec![(1, 20)]);
+
+    let multi_line = orders
+        .has_qualified(
+            lines.having(|m| m.at_least(2)),
+            |o, l| o.tenant == l.tenant && o.id == l.order_id,
+        )
+        .select(|o| (o.tenant, o.id))
+        .all()
+        .run()?;
+    assert_eq!(multi_line, vec![(1, 10)]);
+
+    let one_or_fewer = orders
+        .lacks_qualified(
+            lines.having(|m| m.at_least(2)),
+            |o, l| o.tenant == l.tenant && o.id == l.order_id,
+        )
+        .select(|o| (o.tenant, o.id))
+        .all()
+        .run()?;
+    assert_eq!(one_or_fewer, vec![(1, 20), (2, 10)]);
+
+    Ok(())
+}
+
+#[test]
+fn composite_f64_keys_keep_neg_zero_eq_and_reject_nan() {
+    #[derive(Queryable)]
+    struct LeftF {
+        bucket: i64,
+        k: f64,
+    }
+    #[derive(Queryable)]
+    struct RightF {
+        bucket: i64,
+        k: f64,
+        v: i64,
+    }
+
+    let left = vec![LeftF { bucket: 1, k: -0.0 }];
+    let right = vec![RightF { bucket: 1, k: 0.0, v: 42 }];
+    assert_eq!(
+        left.left_join(&right, |l, r| l.bucket == r.bucket && l.k == r.k)
+            .select(|_, r| r.v)
+            .all()
+            .run(),
+        Ok(vec![Some(42)])
+    );
+
+    let nan_right = vec![RightF { bucket: 1, k: f64::NAN, v: 1 }];
+    assert_eq!(
+        left.inner_join(&nan_right, |l, r| l.bucket == r.bucket && l.k == r.k)
+            .count()
+            .run(),
+        Err(EvalError::NonFiniteFloat)
+    );
+}
+
+#[test]
+fn left_join_pairs_filter_select_sum_and_empty_right() -> Result<(), EvalError> {
+    let orders = vec![
+        TenantOrder { tenant: 1, id: 10, paid: true, total: 500 },
+        TenantOrder { tenant: 1, id: 20, paid: false, total: 100 },
+        TenantOrder { tenant: 2, id: 10, paid: true, total: 800 },
+    ];
+    let refunds = vec![
+        TenantRefund { tenant: 1, order_id: 10, cents: 50 },
+        TenantRefund { tenant: 2, order_id: 10, cents: 250 },
+    ];
+
+    let pairs = orders
+        .left_join(&refunds, |o, r| o.tenant == r.tenant && o.id == r.order_id)
+        .pairs()
+        .run()?;
+    assert_eq!(
+        pairs,
+        vec![
+            (&orders[0], Some(&refunds[0])),
+            (&orders[1], None),
+            (&orders[2], Some(&refunds[1])),
+        ]
+    );
+
+    let plain = orders
+        .left_join(&refunds, |o, r| o.tenant == r.tenant && o.id == r.order_id)
+        .query(|_, r| r.is_none() || r.cents < Some(100))
+        .select(|o, r| (o.id, r.cents))
+        .all()
+        .run()?;
+    let explicit = orders
+        .left_join(&refunds, q!(|o, r| o.tenant == r.tenant && o.id == r.order_id))
+        .query(q!(|_, r| r.is_none() || r.cents < Some(100)))
+        .select(q!(|o, r| (o.id, r.cents)))
+        .all()
+        .run()?;
+    assert_eq!(plain, explicit);
+    assert_eq!(plain, vec![(10, Some(50)), (20, None)]);
+
+    let refund_sum = orders
+        .left_join(&refunds, |o, r| o.tenant == r.tenant && o.id == r.order_id)
+        .sum(|_, r| r.cents)
+        .run()?;
+    assert_eq!(refund_sum, 300);
+
+    let empty: Vec<TenantRefund> = Vec::new();
+    let all_none = orders
+        .left_join(&empty, |o, r| o.tenant == r.tenant && o.id == r.order_id)
+        .pairs()
+        .run()?;
+    assert_eq!(
+        all_none,
+        vec![(&orders[0], None), (&orders[1], None), (&orders[2], None)]
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_binding_q_and_rules_on_two_and_three_bindings() -> Result<(), EvalError> {
+    let orders = vec![
+        TenantOrder { tenant: 1, id: 10, paid: true, total: 500 },
+        TenantOrder { tenant: 1, id: 20, paid: false, total: 100 },
+        TenantOrder { tenant: 2, id: 10, paid: true, total: 800 },
+    ];
+    let lines = vec![
+        TenantLine { tenant: 1, order_id: 10, qty: 2, price: 30 },
+        TenantLine { tenant: 1, order_id: 10, qty: 5, price: 20 },
+        TenantLine { tenant: 2, order_id: 10, qty: 3, price: 25 },
+    ];
+    let refunds = vec![TenantRefund { tenant: 1, order_id: 10, cents: 50 }];
+    let min_sub = 70_i64;
+
+    let via_q = orders
+        .inner_join(&lines, q!(|o, l| o.tenant == l.tenant && o.id == l.order_id))
+        .query(q!(|o, l| o.is_active() && l.subtotal() >= min_sub))
+        .select(q!(|o, l| LineSummary {
+            order_id: o.id,
+            subtotal: l.subtotal(),
+        }))
+        .all()
+        .run()?;
+    assert_eq!(
+        via_q,
+        vec![
+            LineSummary { order_id: 10, subtotal: 100 },
+            LineSummary { order_id: 10, subtotal: 75 },
+        ]
+    );
+
+    let sum_3way_q = orders
+        .inner_join(&lines, q!(|o, l| o.tenant == l.tenant && o.id == l.order_id))
+        .left_join(&refunds, q!(|o, _, r| o.tenant == r.tenant && o.id == r.order_id))
+        .query(q!(|o, l, r| o.is_active() && l.subtotal() >= min_sub && r.is_some()))
+        .sum(q!(|_, l, _| l.subtotal()))
+        .run()?;
+    assert_eq!(sum_3way_q, 100);
+    Ok(())
+}
+
+#[test]
+fn flat_joins_capture_locals_and_declared_rel_related_to() -> Result<(), EvalError> {
+    let orders = vec![
+        TenantOrder { tenant: 1, id: 10, paid: true, total: 500 },
+        TenantOrder { tenant: 1, id: 20, paid: false, total: 100 },
+    ];
+    let lines = vec![
+        TenantLine { tenant: 1, order_id: 10, qty: 2, price: 30 },
+        TenantLine { tenant: 1, order_id: 20, qty: 1, price: 40 },
+    ];
+    let refunds = vec![TenantRefund { tenant: 1, order_id: 10, cents: 50 }];
+
+    let via_rel = orders
+        .join(lines.via(TENANT_ORDER_LINES))
+        .select(|o, l| (o.id, l.subtotal()))
+        .all()
+        .run()?;
+    assert_eq!(via_rel, vec![(10, 60), (20, 40)]);
+
+    let with_refund = orders.has_rel(&refunds).select(|o| o.id).all().run()?;
+    assert_eq!(with_refund, vec![10]);
+
+    let no_refund = orders.lacks_rel(&refunds).select(|o| o.id).all().run()?;
+    assert_eq!(no_refund, vec![20]);
+
+    let min_qty = 2_i64;
+    let filtered = orders
+        .inner_join(
+            lines.query(|l| l.qty >= min_qty),
+            |o, l| o.tenant == l.tenant && o.id == l.order_id,
+        )
+        .select(|o, l| (o.id, l.qty))
+        .all()
+        .run()?;
+    assert_eq!(filtered, vec![(10, 2)]);
+    Ok(())
+}
+
+#[test]
+fn join_tree_needed_branch_fields_prunes_unused_columns() {
+    use linqr::join::JoinedTreeSource;
+
+    let orders = vec![TenantOrder { tenant: 1, id: 10, paid: true, total: 500 }];
+    let lines = vec![TenantLine { tenant: 1, order_id: 10, qty: 2, price: 30 }];
+    let refunds = vec![TenantRefund { tenant: 1, order_id: 10, cents: 50 }];
+
+    let q = orders
+        .inner_join(&lines, |o, l| o.tenant == l.tenant && o.id == l.order_id)
+        .left_join(&refunds, |o, _, r| o.tenant == r.tenant && o.id == r.order_id)
+        .query(|o, _, _| o.paid)
+        .select(|_, l, r| (l.qty, r.cents));
+
+    let (source, plan) = q.into_parts();
+    let tree = source.join_tree().expect("join tree");
+    let needed = tree.needed_branch_fields(
+        &[TenantOrder::LEAVES, TenantLine::LEAVES, TenantRefund::LEAVES],
+        |f| plan.mentions(f),
+    );
+    assert_eq!(
+        needed,
+        vec![
+            vec![TenantOrder::F_TENANT, TenantOrder::F_ID, TenantOrder::F_PAID],
+            vec![TenantLine::F_TENANT, TenantLine::F_ORDER_ID, TenantLine::F_QTY],
+            vec![TenantRefund::F_TENANT, TenantRefund::F_ORDER_ID, TenantRefund::F_CENTS],
+        ]
+    );
 }

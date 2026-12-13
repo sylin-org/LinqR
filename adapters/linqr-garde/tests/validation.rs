@@ -1,7 +1,7 @@
 use garde::Validate;
+use linqr::policy::{Policy, RuleSeverity};
 use linqr::prelude::*;
 use linqr_garde::GardePolicyExt;
-use linqr_rules::{Policy, RuleSeverity};
 
 #[derive(Queryable)]
 struct Limits {
@@ -98,7 +98,7 @@ fn a_row_report_maps_failures_to_nested_and_top_level_fields() {
 
 #[test]
 fn multi_clause_conjunction_flags_all_broken_structural_paths_even_with_rule_labels() {
-    #[linqr_rules::rules]
+    #[linqr::rules]
     #[derive(Queryable)]
     struct LineItem {
         #[rule(label = "Ordered quantity")]
@@ -128,7 +128,7 @@ fn multi_clause_conjunction_flags_all_broken_structural_paths_even_with_rule_lab
 
 #[test]
 fn garde_attributes_contains_and_decimal_predicates_across_nested_paths_and_custom_derive() {
-    #[linqr_rules::rules]
+    #[linqr::rules]
     #[derive(Queryable)]
     struct Pricing {
         #[rule(label = "Unit price")]
@@ -137,7 +137,7 @@ fn garde_attributes_contains_and_decimal_predicates_across_nested_paths_and_cust
         discount: Decimal,
     }
 
-    #[linqr_rules::rules]
+    #[linqr::rules]
     #[derive(Queryable)]
     struct Quote {
         #[rule(label = "Notes")]

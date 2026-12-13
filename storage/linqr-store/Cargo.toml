@@ -1,0 +1,25 @@
+[package]
+name = "linqr-store"
+description = "Zero-dependency storage engine, physical DAG lowering, universal Db/Dataset shell, and SQL/document compilers for LinqR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+readme.workspace = true
+exclude.workspace = true
+license.workspace = true
+
+[features]
+default = ["sql", "doc"]
+sql = ["dep:linqr-store-macros"]
+doc = []
+
+[dependencies]
+linqr.workspace = true
+linqr-store-macros = { workspace = true, optional = true }
+
+[dev-dependencies]
+linqr = { workspace = true, features = ["full"] }
+linqr-fixture.workspace = true
+trybuild.workspace = true

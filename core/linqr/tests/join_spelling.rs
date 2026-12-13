@@ -1,7 +1,7 @@
 //! Feasibility experiment for the join spelling in the v0.3 design. Only this test
 //! defines the join methods. The entities, generated proxies, expression recorder,
 //! checked arithmetic and Vec executor come from LinqR.
-use linqr::prelude::{CollectionResults, EvalError, Plan, Query, Queryable, Val};
+use linqr::prelude::{EvalError, Plan, Query, Queryable, Val};
 use linqr::query::LinqSource;
 
 #[derive(Queryable, PartialEq)]
@@ -140,32 +140,30 @@ trait Join<L: Queryable>: Sized {
     }
 }
 
-impl<S, L> Join<L> for Query<S, L, ()>
+impl<S, L> Join<L> for Query<S, L>
 where
     L: Queryable,
     S: LinqSource<Entity = L>,
 {
 }
 
-impl<Left, L, R> Joined<'_, Left, L, R>
+impl<'a, S, L, R> Joined<'_, Query<S, L>, L, R>
 where
+    S: linqr::collections::MemSource<Entity = L, Item = &'a L, Family = linqr::InMemory>,
     L: PairWith<R>,
     R: Queryable,
 {
-    fn sum<'a>(self, selector: impl Fn(&L::Proxy, &R::Proxy) -> Val<i64>) -> Result<i64, EvalError>
-    where
-        Left: CollectionResults<Item = &'a L>,
-    {
+    fn sum(self, selector: impl Fn(&L::Proxy, &R::Proxy) -> Val<i64>) -> Result<i64, EvalError> {
         // Materialize candidates only in this test oracle, at the terminal. Use
         // LinqR's captured filter and sum to test binding, cardinality and overflow.
         let mut pairs = Vec::new();
-        for left in self.left.to_vec()? {
+        for left in self.left.all().run()? {
             pairs.extend(self.right.iter().map(|right| left.pair(right)));
         }
         pairs.as_slice().apply(&self.relationship).sum(|pair| {
             let (left, right) = L::bindings(pair);
             selector(left, right)
-        })
+        }).run()
     }
 }
 
@@ -337,7 +335,7 @@ mod borrowed_predicate {
             }
         }
     }
-    impl<L: Queryable, S: LinqSource<Entity = L>> Attach<L> for Query<S, L, ()> {}
+    impl<L: Queryable, S: LinqSource<Entity = L>> Attach<L> for Query<S, L> {}
 
     #[test]
     fn an_ampersand_preserves_capture_syntax_and_snapshots_values() {

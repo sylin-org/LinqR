@@ -32,6 +32,7 @@ pub(crate) enum Input<S: MemSource> {
 }
 impl<S: MemSource> crate::query::LinqSource for Input<S> {
     type Entity = S::Entity;
+    type Family = crate::exec::InMemory;
 }
 impl<S: MemSource> MemSource for Input<S> {
     type Item = S::Item;
@@ -40,6 +41,16 @@ impl<S: MemSource> MemSource for Input<S> {
         match self {
             Self::Source(s) => s.try_into_items(),
             Self::Buffered(items) => Ok(items),
+        }
+    }
+    fn page_items<'a>(self) -> Result<Box<dyn Iterator<Item = S::Item> + 'a>, EvalError>
+    where
+        Self: 'a,
+        Self::Item: 'a,
+    {
+        match self {
+            Self::Source(s) => s.page_items(),
+            Self::Buffered(items) => Ok(Box::new(items.into_iter())),
         }
     }
     fn as_rows(&self) -> Option<Rows<'_, S::Entity>> {
@@ -310,14 +321,21 @@ impl ScanPosition {
         plan: &LogicalPlan<T>,
         input: &mut dyn Iterator<Item = I>,
         block: &mut Vec<I>,
+        single_row: bool,
+        mut seen: Option<&mut u64>,
     ) -> Result<Option<u64>, EvalError> {
+        block.clear();
         if self.done { return Ok(None); }
         let segment = &plan.prepare()?.recipe().last;
         let mut scan = Selection::resume(plan.arena(), segment, std::mem::take(self));
-        block.extend(input.take(scan.width()));
+        let width = if single_row { 1 } else { scan.width() };
+        block.extend(input.take(width));
         if block.is_empty() {
             self.done = true;
             return Ok(None);
+        }
+        if let Some(seen) = seen.as_deref_mut() {
+            *seen = seen.saturating_add(block.len() as u64);
         }
         let mask = borrowed(block, |rows| scan.mask(rows));
         *self = scan.position;
@@ -325,13 +343,31 @@ impl ScanPosition {
     }
 }
 
-pub(super) fn prepare_paging<S: MemSource>(
+pub(super) fn prepare_paging_observed<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
-) -> Result<(Input<S>, ScanPosition), EvalError> {
-    let (input, scan) =
-        prepare_with(source, plan, false, true, |scan, input| scan.collect(input))?;
-    Ok((input, scan.position))
+) -> Result<(Input<S>, ScanPosition, u64, bool, bool), EvalError> {
+    let mut seen_during_sort = 0u64;
+    let (input, scan) = prepare_with(source, plan, false, true, |scan, input| match input {
+        Input::Source(source) => {
+            let mut buffer = Vec::new();
+            scan.visit_items::<true, S>(source, |step| match step {
+                ScanEvent::Scanned(n) => {
+                    seen_during_sort = seen_during_sort.saturating_add(n as u64);
+                    Ok(())
+                }
+                ScanEvent::Selected(item) => {
+                    buffer.push(item);
+                    Ok(())
+                }
+            })?;
+            Ok(buffer)
+        }
+        Input::Buffered(_) => scan.collect(input),
+    })?;
+    let direct_source = matches!(&input, Input::Source(_));
+    let single_row = matches!(&input, Input::Source(s) if s.as_rows().is_none());
+    Ok((input, scan.position, seen_during_sort, direct_source, single_row))
 }
 
 // `retain_query` builds a filter-only plan. It can reuse the same bound predicates.

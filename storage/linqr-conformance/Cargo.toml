@@ -13,6 +13,6 @@ proptest = ["dep:proptest"]
 
 [dependencies]
 linqr.workspace = true
-linqr-storage.workspace = true
+linqr-store = { workspace = true, default-features = false }
 linqr-fixture.workspace = true
 proptest = { workspace = true, optional = true }

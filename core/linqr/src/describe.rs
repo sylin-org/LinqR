@@ -212,6 +212,11 @@ fn format_expression(
             write_expr(out, *id);
             write!(out, ", {})", parameter(*param)).unwrap();
         }
+        ExprNode::EndsWith(id, param) => {
+            out.push_str("ends_with(");
+            write_expr(out, *id);
+            write!(out, ", {})", parameter(*param)).unwrap();
+        }
         ExprNode::Matches(id, param, separator) => {
             out.push_str("matches(");
             write_expr(out, *id);
@@ -228,6 +233,8 @@ fn format_expression(
         | ExprNode::IsNull(operand)
         | ExprNode::IsNotNull(operand)
         | ExprNode::Trim(operand)
+        | ExprNode::Lower(operand)
+        | ExprNode::Upper(operand)
         | ExprNode::ByteLen(operand)
         | ExprNode::CharCount(operand) => {
             let name = match arena.node(id) {
@@ -235,6 +242,8 @@ fn format_expression(
                 ExprNode::IsNull(_) => "is_null",
                 ExprNode::IsNotNull(_) => "is_not_null",
                 ExprNode::Trim(_) => "trim",
+                ExprNode::Lower(_) => "lower",
+                ExprNode::Upper(_) => "upper",
                 ExprNode::ByteLen(_) => "byte_len",
                 _ => "char_count",
             };

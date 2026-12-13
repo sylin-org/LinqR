@@ -1,9 +1,7 @@
 //! Successive answers, independent of transport and of the population being observed.
 use futures_core::Stream;
-use futures_util::{stream, StreamExt};
+use linqr::exec::ExecAsync;
 use linqr::prelude::*;
-use linqr::question::{Answer, Response};
-use linqr::watch::{Delivery, Observation, Watcher};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -15,7 +13,7 @@ pub enum ChangeKind {
     Removed,
 }
 
-/// Presence is separate from value. In particular Some(&None) is an answer.
+/// Presence is separate from value. In particular `Some(&None)` is an answer.
 pub fn transition<T: PartialEq>(old: Option<&T>, new: Option<&T>) -> Option<ChangeKind> {
     match (old, new) {
         (None, Some(_)) => Some(ChangeKind::Added),
@@ -32,6 +30,7 @@ pub struct Changes<S, T> {
     previous: Option<T>,
     remaining: Option<usize>,
 }
+
 impl<S, T> Unpin for Changes<S, T> {}
 
 impl<S, T, E> Changes<S, T>
@@ -51,16 +50,6 @@ where
     pub fn take(mut self, n: usize) -> Self {
         self.remaining = Some(self.remaining.map_or(n, |old| old.min(n)));
         self
-    }
-
-    pub fn watch<'a>(self) -> Observation<'a, Self, T> {
-        Observation::new(self)
-    }
-    pub fn on_each<'a>(self, f: impl FnMut(T) + Send + 'a) -> Observation<'a, Self, T, linqr::watch::Consuming> {
-        self.watch().on_each(f)
-    }
-    pub fn on_start<'a>(self, f: impl FnOnce(RunFacts) + Send + 'a) -> Observation<'a, Self, T> {
-        self.watch().on_start(f)
     }
 }
 
@@ -106,70 +95,119 @@ where
     }
 }
 
-impl<'a, S, T, E> Delivery<'a, T> for Changes<S, T>
+enum WatchPhase<Fut> {
+    RunNow,
+    WaitSignal,
+    Running(Fut),
+    Done,
+}
+
+/// Signal-driven stream re-evaluating a [`Question`] once on subscription and then only when
+/// `signals` yields an invalidation item.
+pub struct WatchOn<S: LinqSource, K, Signals, Fut> {
+    source: S,
+    question: Question<S::Entity, K>,
+    signals: Signals,
+    phase: WatchPhase<Fut>,
+}
+
+impl<S, K, Signals> Stream
+    for WatchOn<S, K, Signals, <Question<S::Entity, K> as ExecAsync<S, ()>>::Fut>
 where
-    S: Stream<Item = Result<T, E>> + Send + 'a,
-    T: Clone + PartialEq + Send + 'a,
-    E: 'a,
+    S: LinqSource + Clone,
+    K: Clone,
+    Question<S::Entity, K>: ExecAsync<S, ()>,
+    Signals: Stream,
 {
-    type Run = Pin<Box<dyn Future<Output = Result<Progress, E>> + Send + 'a>>;
-    fn deliver(mut self, callbacks: Watcher<'a, T>) -> Self::Run {
-        Box::pin(async move {
-            let mut observer = callbacks.begin(RunFacts::unknown());
-            while let Some(value) = self.next().await {
-                observer.emit(value?);
+    type Item = Result<
+        <Question<S::Entity, K> as ExecAsync<S, ()>>::Output,
+        <Question<S::Entity, K> as ExecAsync<S, ()>>::Error,
+    >;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = unsafe { self.get_unchecked_mut() };
+        loop {
+            match &mut this.phase {
+                WatchPhase::Done => return Poll::Ready(None),
+                WatchPhase::RunNow => {
+                    let fut = this.question.clone().exec_async(this.source.clone(), ());
+                    this.phase = WatchPhase::Running(fut);
+                }
+                WatchPhase::WaitSignal => {
+                    let signals = unsafe { Pin::new_unchecked(&mut this.signals) };
+                    match signals.poll_next(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Some(_)) => {
+                            let fut = this.question.clone().exec_async(this.source.clone(), ());
+                            this.phase = WatchPhase::Running(fut);
+                        }
+                        Poll::Ready(None) => {
+                            this.phase = WatchPhase::Done;
+                            return Poll::Ready(None);
+                        }
+                    }
+                }
+                WatchPhase::Running(fut) => {
+                    let pinned = unsafe { Pin::new_unchecked(fut) };
+                    match pinned.poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(res) => {
+                            this.phase = WatchPhase::WaitSignal;
+                            return Poll::Ready(Some(res.map(|(out, _report)| out)));
+                        }
+                    }
+                }
             }
-            Ok(observer.finish())
-        })
+        }
     }
 }
 
-/// Re-run a saved question once now, then once per signal. Signals are supplied by
-/// the caller, who can register an invalidation source before opening the result.
-pub trait Observe: LinqSource + Clone {
-    fn changes_on<K, T, E, M, Signals>(
+/// Re-evaluates `question` against `source` once immediately, then once per signal yielded by
+/// `signals`, suppressing consecutive equal answers via [`Changes`].
+///
+/// Evaluation occurs only on initial subscription and on explicit items from `signals` (never on
+/// a background polling timer).
+pub fn watch_on<S, K, Signals>(
+    source: S,
+    question: &Question<S::Entity, K>,
+    signals: Signals,
+) -> Changes<
+    WatchOn<S, K, Signals, <Question<S::Entity, K> as ExecAsync<S, ()>>::Fut>,
+    <Question<S::Entity, K> as ExecAsync<S, ()>>::Output,
+>
+where
+    S: LinqSource + Clone,
+    K: Clone,
+    Question<S::Entity, K>: ExecAsync<S, ()>,
+    <Question<S::Entity, K> as ExecAsync<S, ()>>::Output: Clone + PartialEq,
+    Signals: Stream,
+{
+    Changes::new(WatchOn {
+        source,
+        question: question.clone(),
+        signals,
+        phase: WatchPhase::RunNow,
+    })
+}
+
+/// Extension trait adding [`watch_on`](WatchOnExt::watch_on) to any cloneable [`LinqSource`].
+pub trait WatchOnExt: LinqSource + Clone {
+    fn watch_on<K, Signals>(
         self,
         question: &Question<Self::Entity, K>,
         signals: Signals,
-    ) -> Changes<impl Stream<Item = Result<T, E>>, T>
+    ) -> Changes<
+        WatchOn<Self, K, Signals, <Question<Self::Entity, K> as ExecAsync<Self, ()>>::Fut>,
+        <Question<Self::Entity, K> as ExecAsync<Self, ()>>::Output,
+    >
     where
-        K: Answer<Self>,
-        K::Output: Response<M, Value = T, Error = E>,
-        Signals: Stream<Item = ()>,
-        T: Clone + PartialEq,
+        K: Clone,
+        Question<Self::Entity, K>: ExecAsync<Self, ()>,
+        <Question<Self::Entity, K> as ExecAsync<Self, ()>>::Output: Clone + PartialEq,
+        Signals: Stream,
     {
-        let state = (self, question.clone(), Box::pin(signals), true);
-        Changes::new(stream::unfold(
-            state,
-            |(source, q, mut signals, first)| async move {
-                if !first {
-                    signals.next().await?;
-                }
-                let answer = source.clone().run(&q).pending().await;
-                Some((answer, (source, q, signals, false)))
-            },
-        ))
-    }
-
-    /// A synchronous snapshot answers once. An async source refreshes on the Tokio timer.
-    /// Each delay starts when the consumer asks for the next answer.
-    /// Use changes_on for native invalidations or another cadence.
-    #[cfg(feature = "polling")]
-    fn changes<K, T, E, M>(
-        self,
-        question: &Question<Self::Entity, K>,
-    ) -> Changes<impl Stream<Item = Result<T, E>>, T>
-    where
-        K: Answer<Self>,
-        K::Output: Response<M, Value = T, Error = E>,
-        T: Clone + PartialEq,
-    {
-        let ticks =
-            stream::repeat_with(|| ()).take(if K::Output::IMMEDIATE { 0 } else { usize::MAX });
-        self.changes_on(
-            question,
-            ticks.then(|()| async { tokio::time::sleep(std::time::Duration::from_secs(1)).await }),
-        )
+        watch_on(self, question, signals)
     }
 }
-impl<S: LinqSource + Clone> Observe for S {}
+
+impl<S: LinqSource + Clone> WatchOnExt for S {}

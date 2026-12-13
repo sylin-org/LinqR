@@ -17,6 +17,9 @@ macro_rules! external_value_type {
             }
             type Fields = crate::entity::NotNested;
             type Leaf = crate::explicit::Ex<$t>;
+            type NullableProxy = crate::capture::Val<Option<Self>>;
+            type NullableFields = crate::entity::NotNested;
+            type NullableLeaf = crate::explicit::Ex<Option<Self>>;
             const LEAVES: usize = 1;
             fn push_columns(
                 prefix: &[&'static str],
@@ -43,12 +46,35 @@ macro_rules! external_value_type {
                     a.intern(crate::ir::ExprNode::Field(crate::ir::FieldId(base))),
                 )
             }
+            fn make_nullable_proxy_at(
+                _: &mut crate::ir::PlanArena,
+                _: crate::capture::Probe,
+                field_base: u16,
+            ) -> Self::NullableProxy {
+                crate::capture::Val::field(crate::ir::FieldId(field_base))
+            }
+            fn inert_nullable_proxy() -> Self::NullableProxy {
+                crate::capture::Val::new(crate::entity::INERT_EXPR)
+            }
+            fn nullable_fields_at(_: u16) -> Self::NullableFields {
+                crate::entity::NotNested
+            }
+            fn nullable_leaf_at(a: &mut crate::ir::PlanArena, base: u16) -> Self::NullableLeaf {
+                crate::explicit::Ex::new(
+                    a.intern(crate::ir::ExprNode::Field(crate::ir::FieldId(base))),
+                )
+            }
             #[inline]
             fn scalar_at(&self, _: usize) -> crate::ir::Scalar {
                 crate::entity::ColumnType::to_scalar(self)
             }
             fn duplicate(&self) -> Self {
                 *self
+            }
+            fn try_field_from_row(
+                it: &mut dyn Iterator<Item = crate::ir::Scalar>,
+            ) -> Result<Self, crate::entity::DecodeError> {
+                <Self as crate::entity::FromRow>::try_from_row(it)
             }
             #[inline]
             fn scan_leaf<Root: crate::entity::Queryable, const BASE: u16>(
@@ -93,6 +119,7 @@ macro_rules! external_value_type {
         #[diagnostic::do_not_recommend]
         impl crate::expression::OrdSem for $t {}
         crate::capture::reversed_comparison!($t);
+        crate::entity::leaf_optional_field!($t);
         impl crate::collections::VecElement for $t {
             type Row = Self;
             type Borrowed<'a> = &'a Self;
@@ -333,7 +360,7 @@ mod rust_decimal_support {
     use crate::entity::{ColType, ColumnType, DecodeError};
     use crate::expression::NumSem;
     use crate::group::{SumTotal, Summable};
-    use crate::ir::{Scalar, ValueKind};
+    use crate::ir::{EvalError, Scalar, ValueKind};
     use crate::value::Decimal as LinqrDecimal;
     use rust_decimal::Decimal as ExtDecimal;
 
@@ -377,17 +404,27 @@ mod rust_decimal_support {
     }
 
     impl SumTotal for ExtDecimal {
+        type Acc = Self;
         const ZERO: Self = ExtDecimal::ZERO;
+        const ZERO_ACC: Self::Acc = ExtDecimal::ZERO;
         const KIND: ValueKind = ValueKind::Decimal;
         #[inline]
-        fn add(self, value: &Scalar) -> Option<Self> {
+        fn add_acc(acc: Self::Acc, value: &Scalar) -> Option<Self::Acc> {
             match value {
-                Scalar::Null => Some(self),
-                Scalar::Decimal(v) => LinqrDecimal::from(self)
+                Scalar::Null => Some(acc),
+                Scalar::Decimal(v) => LinqrDecimal::from(acc)
                     .checked_add(*v)
                     .map(ExtDecimal::from),
                 other => panic!("expected a decimal, got {:?}", other.kind()),
             }
+        }
+        #[inline]
+        fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
+            Ok(acc)
+        }
+        #[inline]
+        fn add(self, value: &Scalar) -> Option<Self> {
+            Self::add_acc(self, value)
         }
     }
 }

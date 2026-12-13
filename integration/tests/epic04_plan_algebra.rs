@@ -1,10 +1,10 @@
 use linqr::ir::{CmpOp, ExprNode, FieldId};
 use linqr::prelude::*;
 use linqr_conformance::{arbitrary_row, GeneratedRow};
-use linqr_jsondoc::{compile_cached_jsondoc, JsonDocStore};
-use linqr_mongodb::{compile_cached_mongo, live};
-use linqr_sqlite::{compile_cached_sqlite, SqliteStore};
-use linqr_storage::{
+use linqr_jsondoc::JsonDoc;
+use linqr_mongodb::live;
+use linqr_sqlite::Sqlite;
+use linqr_store::{
     eval_fused_rows, eval_unfused_rows, lower_to_physical, ProjectionShape, TerminalDemand,
 };
 use mongodb::sync::Database;
@@ -87,8 +87,12 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
             row
         })
         .collect();
-    let sqlite = SqliteStore::open_in_memory(&rows).unwrap();
-    let json = JsonDocStore::new(&rows).unwrap();
+    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sqlite_table = sqlite_db.create_table::<Entry>().unwrap();
+    sqlite_db.insert(&rows).unwrap();
+    let json_db = JsonDoc::new();
+    json_db.replace(&rows).unwrap();
+    let json_coll = json_db.collection::<Entry>();
     let mongo = mongo.map(|db| live::Scratch::seeded(db, &rows).unwrap());
 
     let quantity = FieldId(1);
@@ -154,22 +158,33 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
             None,
             &plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-        ).unwrap();
-        let (sql, _) = compile_cached_sqlite(&tpl).unwrap();
-        let (doc, _) = compile_cached_jsondoc(&tpl).unwrap();
-        let vec_rows: Vec<Entry> = rows.apply(&plan).collect_into().unwrap();
+        )
+        .unwrap();
+        let vec_rows: Vec<Entry> = rows
+            .apply(&plan)
+            .all()
+            .run()
+            .unwrap()
+            .into_iter()
+            .map(|r| Entry {
+                id: r.id,
+                quantity: r.quantity,
+                ceiling: r.ceiling,
+                amount: r.amount,
+                active: r.active,
+            })
+            .collect();
         for (engine, actual) in [
             ("Vec", vec_rows),
             ("unfused", eval_unfused_rows(None, &plan, &rows).unwrap()),
             ("fused", eval_fused_rows(&tpl, &params, &rows).unwrap()),
-            ("SQLite", sqlite.exec_artifact_rows(&sql, &params).unwrap()),
-            ("JSON documents", json.exec_rows(&doc, &params).unwrap()),
+            ("SQLite", (&sqlite_table).apply(&plan).all().run().unwrap()),
+            ("JSON documents", (&json_coll).apply(&plan).all().run().unwrap()),
         ] {
             prop_assert_eq!(ids(&actual), &expected[..], "{} on {}", name, engine);
         }
         if let Some(mongo) = &mongo {
-            let (artifact, _) = compile_cached_mongo(&tpl).unwrap();
-            let actual = mongo.0.exec_rows(&artifact, &params).unwrap();
+            let actual = (&mongo.0).apply(&plan).all().run().unwrap();
             prop_assert_eq!(ids(&actual), &expected[..], "{} on MongoDB", name);
         }
     }
@@ -193,7 +208,6 @@ fn nullable_complements_and_de_morgan_agree_with_live_mongodb() {
     let Some(db) = live::database() else {
         return;
     };
-    // Keep a separate case budget for a live database round trip for every plan.
     let mut runner = TestRunner::new(Config {
         failure_persistence: None,
         ..Config::with_cases(24)

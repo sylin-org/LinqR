@@ -156,10 +156,16 @@ impl<T: Queryable> ColumnVisitor<T> for Readable {
     }
 }
 
+pub(super) enum TextMatch {
+    StartsWith,
+    EndsWith,
+    Contains,
+}
+
 pub(super) enum Test {
     Pair(CmpOp, FieldId, bool),
     Null(bool),
-    Text(String, bool),
+    Text(String, TextMatch),
 }
 
 struct Inspect<'a, R>(R, &'a Test);
@@ -172,9 +178,12 @@ impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for Inspect<'_, R> {
         let key = C::SCAN_READ.unwrap();
         match self.1 {
             Test::Null(is_null) => self.0.matching(|r| key.key(read(r)).is_none() == *is_null),
-            Test::Text(pattern, prefix) => self.0.matching(|r| match key.key(read(r)) {
-                Some(Key::Text(text)) if *prefix => text.starts_with(pattern),
-                Some(Key::Text(text)) => text.contains(pattern.as_str()),
+            Test::Text(pattern, kind) => self.0.matching(|r| match key.key(read(r)) {
+                Some(Key::Text(text)) => match kind {
+                    TextMatch::StartsWith => text.starts_with(pattern.as_str()),
+                    TextMatch::EndsWith => text.ends_with(pattern.as_str()),
+                    TextMatch::Contains => text.contains(pattern.as_str()),
+                },
                 _ => false,
             }),
             Test::Pair(op, other, nullable) => {
@@ -291,7 +300,9 @@ impl<T: Queryable> Predicate<T> {
                     Box::new(Test::Null(matches!(arena.node(id), ExprNode::IsNull(_)))),
                 )
             }
-            ExprNode::StartsWith(x, slot) | ExprNode::Contains(x, slot) => {
+            ExprNode::StartsWith(x, slot)
+            | ExprNode::EndsWith(x, slot)
+            | ExprNode::Contains(x, slot) => {
                 let ExprNode::Field(f) = arena.node(*x) else {
                     return None;
                 };
@@ -301,13 +312,13 @@ impl<T: Queryable> Predicate<T> {
                 if !T::visit_column(*f, Readable) {
                     return None;
                 }
-                Self::Inspect(
-                    *f,
-                    Box::new(Test::Text(
-                        s.clone(),
-                        matches!(arena.node(id), ExprNode::StartsWith(..)),
-                    )),
-                )
+                let kind = match arena.node(id) {
+                    ExprNode::StartsWith(..) => TextMatch::StartsWith,
+                    ExprNode::EndsWith(..) => TextMatch::EndsWith,
+                    ExprNode::Contains(..) => TextMatch::Contains,
+                    _ => unreachable!(),
+                };
+                Self::Inspect(*f, Box::new(Test::Text(s.clone(), kind)))
             }
             ExprNode::Cmp(_, l, r) | ExprNode::EqNullable(l, r) | ExprNode::NeNullable(l, r)
                 if matches!(

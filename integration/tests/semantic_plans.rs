@@ -1,7 +1,7 @@
 //! The original data and handles need not live as long as the query.
 use linqr::prelude::*;
-use linqr_jsondoc::JsonDocDatabase;
-use linqr_sqlite::SqliteDatabase;
+use linqr_jsondoc::JsonDoc;
+use linqr_sqlite::Sqlite;
 
 #[derive(Debug, Queryable)]
 struct Ticket {
@@ -67,7 +67,7 @@ async fn without_keeps_both_inputs_and_rebinds_across_engines() -> anyhow::Resul
             .query(|t| t.open && t.id < ceiling)
             .without(work.query(|w| w.points > 0).on(|t, w| t.id == w.ticket));
         let saved = query.plan();
-        let result = query.to_vec()?;
+        let result = query.all().run()?;
         assert_eq!(result.len(), 1);
         assert!(std::ptr::eq(result[0], &tickets[1]));
         saved
@@ -91,22 +91,27 @@ async fn without_keeps_both_inputs_and_rebinds_across_engines() -> anyhow::Resul
     assert!(!description.contains("987654321"));
     let tickets = tickets();
     let work = work();
-    assert_eq!(saved.bind((&tickets, &work)).count()?, 1);
-    assert_eq!(saved.bind((&tickets, &Vec::<Work>::new())).count()?, 2);
-    assert_eq!(saved.bind((&tickets, &work)).first()?.unwrap().id, 2);
+    assert_eq!(saved.bind((&tickets, &work)).count().run()?, 1);
+    assert_eq!(saved.bind((&tickets, &Vec::<Work>::new())).count().run()?, 2);
+    assert_eq!(saved.bind((&tickets, &work)).one().run()?.unwrap().id, 2);
 
-    let db = SqliteDatabase::open_in_memory()?;
-    let t = db.create_table_named("tickets", &tickets)?;
-    let w = db.create_table_named("work", &work)?;
-    let found: Vec<Ticket> = saved.bind((&t, &w)).await?;
+    let db = Sqlite::in_memory()?;
+    let t = db.create_table_named::<Ticket>("tickets")?;
+    db.insert_named("tickets", &tickets)?;
+    let w = db.create_table_named::<Work>("work")?;
+    db.insert_named("work", &work)?;
+    let found: Vec<Ticket> = saved.bind((&t, &w)).all().await?;
     assert_eq!(found.iter().map(|t| t.id).collect::<Vec<_>>(), [2]);
     let scoped = t.scoped(|t| t.id == 1);
     assert!(!saved.bind((&scoped, &w)).exists().await?);
     assert_eq!(saved.bind((&scoped, &w)).plan().describe(), description);
-    let docs = JsonDocDatabase::new();
-    let t = docs.insert("tickets", &tickets)?;
-    let w = docs.insert("work", &work)?;
-    assert_eq!(saved.bind((&t, &w)).to_vec()?[0].id, 2);
+
+    let docs = JsonDoc::new();
+    docs.replace_named("tickets", &tickets)?;
+    docs.replace_named("work", &work)?;
+    let dt = docs.collection_named::<Ticket>("tickets");
+    let dw = docs.collection_named::<Work>("work");
+    assert_eq!(saved.bind((&dt, &dw)).all().run()?[0].id, 2);
     Ok(())
 }
 
@@ -140,23 +145,29 @@ async fn a_join_is_reusable_before_and_after_projection_grouping_and_windowing(
             "missing {part} in {description}"
         );
     }
-    assert_eq!(raw.bind((&tickets, &work)).sum(|_, w| w.points)?, 20);
+    assert_eq!(raw.bind((&tickets, &work)).sum(|_, w| w.points).run()?, 20);
     let expected = [(7, 2, 20)];
-    assert_eq!(saved.bind((&tickets, &work)).to_vec()?, expected);
-    let db = SqliteDatabase::open_in_memory()?;
-    let t = db.create_table_named("tickets", &tickets)?;
-    let w = db.create_table_named("work", &work)?;
+    assert_eq!(saved.bind((&tickets, &work)).all().run()?, expected);
+
+    let db = Sqlite::in_memory()?;
+    let t = db.create_table_named::<Ticket>("tickets")?;
+    db.insert_named("tickets", &tickets)?;
+    let w = db.create_table_named::<Work>("work")?;
+    db.insert_named("work", &work)?;
     assert_eq!(raw.bind((&t, &w)).sum(|_, w| w.points).await?, 20);
     let joined = saved.bind((&t, &w));
-    let evidence = joined.explain().await?;
+    let evidence = joined.explain()?;
     assert_eq!(evidence.logical, description);
     assert!(!evidence.steps.is_empty());
     let found = joined.all().await?;
     assert_eq!(found, expected);
-    let docs = JsonDocDatabase::new();
-    let t = docs.insert("tickets", &tickets)?;
-    let w = docs.insert("work", &work)?;
-    assert_eq!(saved.bind((&t, &w)).to_vec()?, expected);
+
+    let docs = JsonDoc::new();
+    docs.replace_named("tickets", &tickets)?;
+    docs.replace_named("work", &work)?;
+    let dt = docs.collection_named::<Ticket>("tickets");
+    let dw = docs.collection_named::<Work>("work");
+    assert_eq!(saved.bind((&dt, &dw)).all().run()?, expected);
     Ok(())
 }
 
@@ -176,15 +187,15 @@ fn repeated_types_bind_by_occurrence_and_nested_relationships_keep_their_inputs(
         .without(second.on(|t, s| t.id == s.id))
         .select(|t| t.id)
         .plan();
-    assert_eq!(saved.bind(((&tickets, &work), &second)).to_vec()?, [2]);
-    assert_eq!(saved.bind(((&second, &work), &tickets)).count()?, 0);
+    assert_eq!(saved.bind(((&tickets, &work), &second)).all().run()?, [2]);
+    assert_eq!(saved.bind(((&second, &work), &tickets)).count().run()?, 0);
     let joined = tickets
         .join(work.on(|t, w| t.id == w.ticket))
         .join(second.on(|t, _, s| t.id == s.id))
         .join(work.on(|_, _, s, w| s.id == w.ticket))
         .query(|_, w, _, other| w.points > other.points);
     let plan = joined.plan();
-    let pairs = plan.bind((&tickets, &work, &second, &work)).tuples()?;
+    let pairs = plan.bind((&tickets, &work, &second, &work)).tuples().run()?;
     assert_eq!(pairs.len(), 1);
     assert!(std::ptr::eq(pairs[0].0, &tickets[0]));
     assert!(std::ptr::eq(pairs[0].2, &second[0]));

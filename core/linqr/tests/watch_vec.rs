@@ -1,8 +1,5 @@
 use linqr::collections::MemSource;
-use linqr::ir::{EvalError, OrderState};
 use linqr::prelude::*;
-use linqr::query::LinqSource;
-use linqr::watch::RunFacts;
 use std::cell::Cell;
 
 #[derive(Queryable)]
@@ -29,7 +26,8 @@ fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
     let rows = tickets(5);
     let mut borrowed = Vec::new();
     rows.query(|r| r.open)
-        .on_each(|r| borrowed.push(r))
+        .all()
+        .monitor(Monitor::new().on_item(|r: &&Ticket, _| borrowed.push(*r)))
         .run()
         .unwrap();
     assert_eq!(borrowed.len(), 3);
@@ -38,21 +36,25 @@ fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
     let mut from_refs = Vec::new();
     borrowed
         .skip(1)
-        .on_each(|r| from_refs.push(r))
+        .all()
+        .monitor(Monitor::new().on_item(|r: &&Ticket, _| from_refs.push(*r)))
         .run()
         .unwrap();
     assert!(std::ptr::eq(from_refs[0], &rows[2]));
 
-    let title = rows[2].title.as_ptr();
-    let mut owned = Vec::new();
-    rows.into_source()
+    let title = rows[2].title.as_ptr() as usize;
+    let mut seen_ptr = None;
+    let owned = rows
+        .into_source()
         .skip(2)
         .take(1)
-        .on_each(|r| owned.push(r))
+        .all()
+        .monitor(Monitor::new().on_item(|r: &Ticket, _| seen_ptr = Some(r.title.as_ptr() as usize)))
         .run()
         .unwrap();
     assert_eq!(owned.len(), 1);
-    assert_eq!(owned[0].title.as_ptr(), title);
+    assert_eq!(owned[0].title.as_ptr() as usize, title);
+    assert_eq!(seen_ptr, Some(title));
 }
 
 #[test]
@@ -60,14 +62,21 @@ fn filtered_runs_measure_input_even_when_every_row_is_rejected() {
     let rows = tickets(200);
     let mut facts = None;
     let mut percents = Vec::new();
-    let progress = rows
+    let (out, report) = rows
         .query(|r| r.id < 0)
-        .on_start(|start| facts = Some(start))
-        .on_each(|_| panic!("the predicate rejects every row"))
-        .on_percent(|percent| percents.push(percent))
+        .all()
+        .monitor(
+            Monitor::new()
+                .on_start(|start| facts = Some(start))
+                .on_item(|_, _| panic!("the predicate rejects every row"))
+                .on_percent(|percent| percents.push(percent)),
+        )
+        .report()
         .run()
         .unwrap();
+    assert!(out.is_empty());
 
+    let progress = report.progress;
     assert_eq!(facts, Some(RunFacts::collection(200, None)));
     assert_eq!(progress.seen, Some(200));
     assert_eq!(progress.yielded, 0);
@@ -81,13 +90,15 @@ fn filtered_runs_measure_input_even_when_every_row_is_rejected() {
 fn a_small_filtered_batch_reports_each_input_row() {
     let rows = tickets(4);
     let mut percents = Vec::new();
-    let progress = rows
+    let (_, report) = rows
         .query(|r| r.open)
-        .on_percent(|p| percents.push(p))
+        .all()
+        .monitor(Monitor::new().on_percent(|p| percents.push(p)))
+        .report()
         .run()
         .unwrap();
-    assert_eq!(progress.seen, Some(4));
-    assert_eq!(progress.yielded, 2);
+    assert_eq!(report.progress.seen, Some(4));
+    assert_eq!(report.progress.yielded, 2);
     assert_eq!(percents, [0, 25, 50, 75, 100]);
 }
 
@@ -96,15 +107,21 @@ fn take_after_filter_can_complete_with_input_left_unscanned() {
     let rows = tickets(256);
     let mut ids = Vec::new();
     let mut percents = Vec::new();
-    let progress = rows
+    let (_, report) = rows
         .query(q!(|r| r.id >= 4))
         .take(2)
         .select(|r| r.id)
-        .on_each(|id| ids.push(id))
-        .on_percent(|percent| percents.push(percent))
+        .all()
+        .monitor(
+            Monitor::new()
+                .on_item(|id: &i64, _| ids.push(*id))
+                .on_percent(|percent| percents.push(percent)),
+        )
+        .report()
         .run()
         .unwrap();
 
+    let progress = report.progress;
     assert_eq!(ids, [4, 5]);
     assert_eq!(progress.facts, RunFacts::collection(256, None));
     assert!((6..256).contains(&progress.seen.unwrap()));
@@ -116,7 +133,7 @@ fn take_after_filter_can_complete_with_input_left_unscanned() {
 fn sorting_and_windowing_keep_stage_order_and_count_the_source_once() {
     let rows = tickets(192);
     let mut ids = Vec::new();
-    let progress = rows
+    let (_, report) = rows
         .order_by(|r| (r.id, SortDir::Desc))
         .query(|r| r.open)
         .take(8)
@@ -124,10 +141,13 @@ fn sorting_and_windowing_keep_stage_order_and_count_the_source_once() {
         .skip(1)
         .take(3)
         .select(q!(|r| r.id))
-        .on_each(|id| ids.push(id))
+        .all()
+        .monitor(Monitor::new().on_item(|id: &i64, _| ids.push(*id)))
+        .report()
         .run()
         .unwrap();
 
+    let progress = report.progress;
     assert_eq!(ids, [180, 190, 184]);
     assert_eq!(progress.facts, RunFacts::collection(192, None));
     assert_eq!(progress.seen, Some(192));
@@ -139,16 +159,22 @@ fn a_window_without_filters_has_an_exact_output_total() {
     let rows = tickets(20);
     let mut ids = Vec::new();
     let mut percents = Vec::new();
-    let progress = rows
+    let (_, report) = rows
         .order_by(|r| (r.id, SortDir::Desc))
         .skip(2)
         .take(4)
         .select(|r| r.id)
-        .on_each(|id| ids.push(id))
-        .on_percent(|p| percents.push(p))
+        .all()
+        .monitor(
+            Monitor::new()
+                .on_item(|id: &i64, _| ids.push(*id))
+                .on_percent(|p| percents.push(p)),
+        )
+        .report()
         .run()
         .unwrap();
 
+    let progress = report.progress;
     assert_eq!(progress.facts, RunFacts::collection(20, Some(4)));
     assert_eq!(progress.seen, Some(20));
     assert_eq!(ids, [17, 16, 15, 14]);
@@ -177,11 +203,18 @@ fn a_watched_window_stops_before_a_later_filter_error() {
         .apply(&plan)
         .take(1)
         .select(q!(|r| r.increment + 1))
-        .on_each(|n| yielded.push(n))
+        .all()
+        .monitor(Monitor::new().on_item(|n: &i64, _| yielded.push(*n)))
         .run();
     assert!(matches!(result, Err(EvalError::ArithmeticOverflow)));
     assert!(yielded.is_empty());
-    assert!(rows.apply(&plan).take(0).watch().run().is_ok());
+    assert!(rows
+        .apply(&plan)
+        .take(0)
+        .all()
+        .monitor(Monitor::new())
+        .run()
+        .is_ok());
 }
 
 #[test]
@@ -190,6 +223,7 @@ fn watching_an_unknown_length_source_uses_one_scan_and_take_zero_leaves_it_unrea
 
     impl LinqSource for Counted<'_> {
         type Entity = i64;
+        type Family = linqr::InMemory;
     }
 
     impl MemSource for Counted<'_> {
@@ -216,24 +250,30 @@ fn watching_an_unknown_length_source_uses_one_scan_and_take_zero_leaves_it_unrea
 
     let reads = Cell::new(0);
     let mut percents = Vec::new();
-    let empty = Counted(&reads)
+    let (empty_rows, empty_report) = Counted(&reads)
         .take(0)
-        .on_percent(|p| percents.push(p))
+        .all()
+        .monitor(Monitor::new().on_percent(|p| percents.push(p)))
+        .report()
         .run()
         .unwrap();
+    assert!(empty_rows.is_empty());
     assert_eq!(reads.get(), 0);
-    assert_eq!(empty.seen, Some(0));
-    assert_eq!(empty.yielded, 0);
+    assert_eq!(empty_report.progress.seen, Some(0));
+    assert_eq!(empty_report.progress.yielded, 0);
     assert_eq!(percents, [0, 100]);
 
-    let progress = Counted(&reads)
+    let (selected, report) = Counted(&reads)
         .query(|n| *n > 1)
-        .on_percent(|_| panic!("this source exposes no denominator"))
+        .all()
+        .monitor(Monitor::new().on_percent(|_| panic!("this source exposes no denominator")))
+        .report()
         .run()
         .unwrap();
+    assert_eq!(selected, [2, 3]);
     assert_eq!(reads.get(), 4);
-    assert_eq!(progress.seen, Some(4));
-    assert_eq!(progress.yielded, 2);
+    assert_eq!(report.progress.seen, Some(4));
+    assert_eq!(report.progress.yielded, 2);
 }
 
 #[test]
@@ -286,20 +326,25 @@ fn scoped_collections_defeat_or_broadening_and_window_slot_leakage() {
         .or(|_| true)
         .take(2)
         .select(|i| i.id)
-        .to_vec()
+        .all()
+        .run()
         .unwrap();
     assert_eq!(widener, vec![3, 4]);
-    assert_eq!((&tenant_42).apply(&Filter::empty()).count().unwrap(), 3);
-    assert_eq!((&tenant_42).sum(|i| i.price).unwrap(), 120);
+    assert_eq!((&tenant_42).apply(&Filter::empty()).count().run().unwrap(), 3);
+    assert_eq!((&tenant_42).sum(|i| i.price).run().unwrap(), 120);
 
     // Chained `.scoped(..)` narrows monotonically and never exposes unscoped input total:
     let open_42 = tenant_42.scoped(|i| i.open);
     let mut start_facts = None;
     let mut tapped = Vec::new();
     let collected: Vec<&Item> = open_42
-        .on_start(|facts| start_facts = Some(facts))
-        .on_tap(|row| tapped.push(row.id))
-        .to_vec()
+        .all()
+        .monitor(
+            Monitor::new()
+                .on_start(|facts| start_facts = Some(facts))
+                .on_item(|row: &&Item, _| tapped.push(row.id)),
+        )
+        .run()
         .unwrap();
     assert_eq!(start_facts.unwrap().input_total, None);
     assert_eq!(tapped, vec![4, 5]);
@@ -316,10 +361,14 @@ fn composable_tap_observers_chain_and_materialize_to_vec() {
     let out: Vec<i64> = rows
         .take(2)
         .select(q!(|x| *x * 2))
-        .on_percent(|p| percents_a.push(p))
-        .on_percent(|p| percents_b.push(p))
-        .on_tap(|v| tapped.push(*v))
-        .to_vec()
+        .all()
+        .monitor(
+            Monitor::new()
+                .on_percent(|p| percents_a.push(p))
+                .on_percent(|p| percents_b.push(p))
+                .on_item(|v: &i64, _| tapped.push(*v)),
+        )
+        .run()
         .unwrap();
 
     assert_eq!(out, vec![20, 40]);
@@ -332,41 +381,68 @@ fn composable_tap_observers_chain_and_materialize_to_vec() {
 fn watched_materialization_reports_projection_failure() {
     let rows = vec![1i64, 0];
     let mut tapped = Vec::new();
+    let mut errored = None;
+    let mut finished = false;
     let result = rows
         .select(q!(|n| 10 / *n))
-        .on_tap(|n| tapped.push(*n))
-        .to_vec();
+        .all()
+        .monitor(
+            Monitor::new()
+                .on_item(|n: &i64, _| tapped.push(*n))
+                .on_error(|err, p| errored = Some((err.to_string(), p.yielded)))
+                .on_finish(|_| finished = true),
+        )
+        .run();
     assert_eq!(result, Err(EvalError::DivisionByZero));
     assert_eq!(tapped, [10]);
+    assert!(errored.is_some());
+    assert_eq!(errored.unwrap().1, 1);
+    assert!(!finished);
 }
 
 #[test]
 fn finish_reports_one_run_including_empty_and_failed_delivery() {
     let rows = tickets(8);
     let mut reports = Vec::new();
+    let mut mon = LifecycleMonitor::new().on_finish(|r| reports.push(r));
     let filtered = rows
         .query(|r| r.open)
-        .on_finish(|r| reports.push(r))
-        .to_vec()
+        .all()
+        .monitor(&mut mon)
+        .run()
         .unwrap();
     assert_eq!(filtered.len(), 4);
-    assert_eq!(reports.len(), 1);
+
+    let (empty_rows, empty_report) = rows
+        .query(|r| r.id < 0)
+        .all()
+        .monitor(&mut mon)
+        .report()
+        .run()
+        .unwrap();
+    assert!(empty_rows.is_empty());
+    drop(mon);
+
+    assert_eq!(reports.len(), 2);
     let report = reports[0];
     assert_eq!(report.progress.yielded, 4);
     assert!(report.opened_after <= report.first_row_after.unwrap());
     assert!(report.first_row_after.unwrap() <= report.elapsed);
 
-    let empty = rows
-        .query(|r| r.id < 0)
-        .on_finish(|r| reports.push(r))
-        .run()
-        .unwrap();
-    assert_eq!(reports[1].progress, empty);
+    assert_eq!(reports[1], empty_report);
+    assert_eq!(reports[1].progress.yielded, 0);
     assert_eq!(reports[1].first_row_after, None);
 
+    let mut error_fired = false;
     let failed = rows
         .query(|r| r.id / r.lane > 1)
-        .on_finish(|_| panic!("failed run"))
+        .all()
+        .monitor(
+            Monitor::new()
+                .on_finish(|_| panic!("failed run"))
+                .on_error(|_, _| error_fired = true),
+        )
         .run();
     assert!(failed.is_err());
+    assert!(error_fired);
 }

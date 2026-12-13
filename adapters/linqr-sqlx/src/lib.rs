@@ -1,33 +1,43 @@
-//! Run LinqR queries on PostgreSQL or embed them in an existing SQLx transaction.
+//! Run LinqR queries on PostgreSQL and SQLite pools and caller-owned uncommitted transactions,
+//! or embed compiled SQL fragments into existing [`sqlx::QueryBuilder`] statements.
 //!
-//! [`PgDatabase`] uses a SQLx connection pool. Its [`AsyncPgTable`] handles execute
-//! queries on PostgreSQL and stream results back to Rust.
+//! Use [`Postgres::pool`], [`Postgres::from_pool`], [`Postgres::connect`], or [`Postgres::tx`]
+//! for PostgreSQL, and [`SqlxSqlite::pool`], [`SqlxSqlite::from_pool`], [`SqlxSqlite::connect`],
+//! or [`SqlxSqlite::tx`] for headless SQLite. Each returns a [`Db`] handle backed by
+//! [`linqr_store`] with full query, join, semi-join, sealed scope, [`Permit`](linqr::guard::Permit),
+//! [`Rows`](linqr::Rows) cursor, and [`Monitor`](linqr::Monitor) support.
 //!
 //! For a caller-owned statement, compile a full query or a filter and use
-//! [`push_postgres`] or [`push_sqlite`] to append structured SQL and typed
-//! parameters to a [`QueryBuilder`]. This path needs neither SQL text parsing
-//! nor a `rusqlite` connection.
+//! [`push_postgres`], [`push_postgres_with_tables`], [`push_sqlite`], or
+//! [`push_sqlite_with_tables`] to append structured SQL and typed parameters to a [`QueryBuilder`].
 
 use linqr::ir::expression_is_fallible;
 use linqr::{Plan, Queryable};
-use linqr_relational::{
+use linqr_store::sql::{
     bind_relational_params, compile_relational, compile_relational_where, quote_ident, BindRecipe,
     ChunkList, CompiledRelational, PlaceholderStyle, RelationalDialect, RelationalShapeRefusal,
     RelationalValue, RelationalValueIssue, SqlChunk,
 };
-use linqr_storage::{
-    lower_to_physical, ArtifactCache, ArtifactCacheStats, PhysicalTemplate, PlanCompiler, ProjectionShape,
-    StorageError, TerminalDemand, ValueType,
+use linqr_store::{
+    lower_to_physical, ArtifactCache, ArtifactCacheStats, EvalError, PlanCompiler, ProjectionShape,
+    TerminalDemand, ValueType,
 };
-use sqlx::{Postgres, QueryBuilder, Sqlite};
+use sqlx::{Postgres as SqlxPostgres, QueryBuilder, Sqlite as SqlxSqliteBackend};
 
+mod cursor;
 mod pg;
 mod pg_types;
+mod sqlite;
+
 use pg_types::{bind_postgres_params, push_postgres_array, PgDate, PgTimestamp};
-pub use pg::{
-    live, AsyncPgTable, PgDatabase, PgJoin, PgJoined, PgPager, PgRelated, PgRows, PgWatch,
-    ScopedPgTable,
+
+pub use cursor::SqlxCursor;
+pub use linqr_store::{
+    Collection, Dataset, Db, ExecutionPlan, PhysicalTemplate, PlanStep, StepKind, StorageError,
+    Table,
 };
+pub use pg::{live, Postgres, PostgresDriver};
+pub use sqlite::{SqlxSqlite, SqlxSqliteDriver};
 
 /// Why the SQLx adapter declines a plan shape or bound parameter value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,12 +50,13 @@ pub enum SqlxRefusal {
     FloatMembership,
     WherePlanShape,
     UnsupportedAggregateShape,
+    UnsupportedOperator(&'static str),
     EmbeddedNul { param_index: usize },
     NonFiniteFloat,
     UnsignedOverflow { value: u64 },
     PostgresDateRange,
     PostgresTimestampRange,
-    /// Tables participating in one PostgreSQL join or semi-join must belong to the same [`PgDatabase`].
+    /// Tables participating in one SQLx join or semi-join must belong to the same database or transaction.
     CrossDatabaseJoin,
     /// A mandatory scope on a table handle requires a filter-only plan.
     FilterPlanRequired,
@@ -58,24 +69,37 @@ impl std::fmt::Display for SqlxRefusal {
                 f.write_str("headless SQLite cannot preserve checked arithmetic in a WHERE predicate")
             }
             Self::TextPattern => f.write_str("wildcard text predicates are unsupported"),
-            Self::UncheckedIntegerArithmetic => f.write_str("headless SQLite cannot evaluate checked integer arithmetic"),
-            Self::FloatMembership => f.write_str("headless SQLite cannot decode exact floating-point membership sets"),
-            Self::UncheckedDecimalArithmetic => f.write_str("the SQL dialect cannot preserve exact decimal arithmetic for this operation"),
+            Self::UncheckedIntegerArithmetic => {
+                f.write_str("headless SQLite cannot evaluate checked integer arithmetic")
+            }
+            Self::FloatMembership => {
+                f.write_str("headless SQLite cannot decode exact floating-point membership sets")
+            }
+            Self::UncheckedDecimalArithmetic => f.write_str(
+                "the SQL dialect cannot preserve exact decimal arithmetic for this operation",
+            ),
             Self::WherePlanShape => f.write_str("a SQL WHERE predicate requires a filter-only plan"),
             Self::UnsupportedAggregateShape => {
                 f.write_str("standalone sum or unsupported summary shape in headless SQL compilation")
             }
+            Self::UnsupportedOperator(reason) => f.write_str(reason),
             Self::EmbeddedNul { param_index } => {
                 write!(f, "parameter {param_index} contains an embedded NUL byte")
             }
-            Self::NonFiniteFloat => f.write_str("NaN and infinite floats are not valid SQL column values"),
+            Self::NonFiniteFloat => {
+                f.write_str("NaN and infinite floats are not valid SQL column values")
+            }
             Self::UnsignedOverflow { value } => {
                 write!(f, "{value} exceeds signed 64-bit SQL integer capacity")
             }
-            Self::PostgresDateRange => f.write_str("date is outside the shared finite PostgreSQL DATE range"),
-            Self::PostgresTimestampRange => f.write_str("timestamp is outside the shared finite PostgreSQL TIMESTAMPTZ range"),
+            Self::PostgresDateRange => {
+                f.write_str("date is outside the shared finite PostgreSQL DATE range")
+            }
+            Self::PostgresTimestampRange => {
+                f.write_str("timestamp is outside the shared finite PostgreSQL TIMESTAMPTZ range")
+            }
             Self::CrossDatabaseJoin => {
-                f.write_str("all tables in a PostgreSQL join or semi-join must belong to the same PgDatabase")
+                f.write_str("all tables in a SQLx join or semi-join must belong to the same database")
             }
             Self::FilterPlanRequired => {
                 f.write_str("a mandatory table scope requires a filter-only plan")
@@ -89,11 +113,18 @@ impl std::error::Error for SqlxRefusal {}
 pub(crate) fn map_shape_refusal(reason: RelationalShapeRefusal) -> SqlxRefusal {
     match reason {
         RelationalShapeRefusal::TextPattern => SqlxRefusal::TextPattern,
-        RelationalShapeRefusal::UncheckedIntegerArithmetic => SqlxRefusal::UncheckedIntegerArithmetic,
+        RelationalShapeRefusal::UncheckedIntegerArithmetic => {
+            SqlxRefusal::UncheckedIntegerArithmetic
+        }
         RelationalShapeRefusal::FloatMembership => SqlxRefusal::FloatMembership,
-        RelationalShapeRefusal::UncheckedDecimalArithmetic => SqlxRefusal::UncheckedDecimalArithmetic,
+        RelationalShapeRefusal::UncheckedDecimalArithmetic => {
+            SqlxRefusal::UncheckedDecimalArithmetic
+        }
         RelationalShapeRefusal::UncheckedStandaloneSum | RelationalShapeRefusal::SummaryShape => {
             SqlxRefusal::UnsupportedAggregateShape
+        }
+        RelationalShapeRefusal::UnsupportedOperator(reason) => {
+            SqlxRefusal::UnsupportedOperator(reason)
         }
     }
 }
@@ -111,7 +142,18 @@ pub(crate) fn map_value_issue(issue: RelationalValueIssue) -> StorageError {
     }
 }
 
-struct SqliteChunkCompiler;
+pub(crate) fn map_sqlx_error(err: sqlx::Error) -> StorageError {
+    if let sqlx::Error::Database(ref db_err) = err {
+        match db_err.code().as_deref() {
+            Some("22012") => return EvalError::DivisionByZero.into(),
+            Some("22003") => return EvalError::ArithmeticOverflow.into(),
+            _ => {}
+        }
+    }
+    StorageError::engine(err)
+}
+
+pub(crate) struct SqliteChunkCompiler;
 impl PlanCompiler for SqliteChunkCompiler {
     type Artifact = CompiledRelational;
     type Refusal = SqlxRefusal;
@@ -132,12 +174,17 @@ impl PlanCompiler for PostgresChunkCompiler {
     }
 }
 
-static SQLITE_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
+pub(crate) static SQLITE_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
 pub(crate) static POSTGRES_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
 
 /// Cache activity for SQLx statements targeting SQLite.
 pub fn sqlite_cache_stats() -> ArtifactCacheStats {
     SQLITE_CACHE.stats()
+}
+
+/// Cache activity for SQLite artifacts that attach exact output totals.
+pub fn counted_sqlite_cache_stats() -> ArtifactCacheStats {
+    sqlite::SQLITE_COUNTED_CACHE.stats()
 }
 
 /// Cache activity for ordinary PostgreSQL artifacts used in SQLx.
@@ -249,14 +296,21 @@ pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
     let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count)?;
     if let Some(expr) = template.blocks[0].filter {
         if expression_is_fallible(&template.nodes, expr) {
-            return Err(StorageError::unsupported(SqlxRefusal::CheckedSqlitePredicate));
+            return Err(StorageError::unsupported(
+                SqlxRefusal::CheckedSqlitePredicate,
+            ));
         }
     }
     let (chunks, binds) = compile_relational_where(&template, RelationalDialect::SqliteHeadless)
         .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
     let values = bind_relational_params(&binds, &params, RelationalDialect::SqliteHeadless)
         .map_err(map_value_issue)?;
-    Ok(SqliteStatement::from_parts(chunks, binds, values, Vec::new()))
+    Ok(SqliteStatement::from_parts(
+        chunks,
+        binds,
+        values,
+        Vec::new(),
+    ))
 }
 
 /// Compiles a `SELECT` statement for PostgreSQL using cached relational chunks.
@@ -290,21 +344,45 @@ pub fn compile_postgres_where<T: Queryable, Out, Mode>(
     let (chunks, binds) = compile_relational_where(&template, RelationalDialect::Postgres)
         .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
     let values = bind_postgres_params(&binds, &params)?;
-    Ok(PostgresStatement::from_parts(chunks, binds, values, Vec::new()))
+    Ok(PostgresStatement::from_parts(
+        chunks,
+        binds,
+        values,
+        Vec::new(),
+    ))
 }
 
 /// Appends a compiled SQLite statement or `WHERE` fragment directly to a caller's [`QueryBuilder<Sqlite>`]
 /// by walking its structured [`SqlChunk`]s — with zero SQL text re-lexing.
 pub fn push_sqlite<'args>(
-    builder: &mut QueryBuilder<'args, Sqlite>,
+    builder: &mut QueryBuilder<'args, SqlxSqliteBackend>,
     statement: &'args SqliteStatement,
 ) {
-    for chunk in statement.chunks() {
+    push_sqlite_chunks(builder, &statement.chunks, &statement.values, None);
+}
+
+/// Appends a compiled SQLite statement to a caller's [`QueryBuilder<Sqlite>`], substituting
+/// quoted runtime table names for each [`linqr_store::RelationSlot`] in `tables`.
+pub fn push_sqlite_with_tables<'args>(
+    builder: &mut QueryBuilder<'args, SqlxSqliteBackend>,
+    statement: &'args SqliteStatement,
+    tables: &[String],
+) {
+    push_sqlite_chunks(builder, &statement.chunks, &statement.values, Some(tables));
+}
+
+pub(crate) fn push_sqlite_chunks<'args>(
+    builder: &mut QueryBuilder<'args, SqlxSqliteBackend>,
+    chunks: &ChunkList,
+    values: &'args [RelationalValue],
+    tables: Option<&[String]>,
+) {
+    for chunk in chunks.as_slice() {
         match chunk {
             SqlChunk::Raw(raw) => {
                 builder.push(raw);
             }
-            SqlChunk::Bind(slot) => match &statement.values()[*slot] {
+            SqlChunk::Bind(slot) => match &values[*slot] {
                 RelationalValue::Null => {
                     builder.push_bind(Option::<i64>::None);
                 }
@@ -323,11 +401,19 @@ pub fn push_sqlite<'args>(
                 RelationalValue::Bytes(value) => {
                     builder.push_bind(value.as_slice());
                 }
-                RelationalValue::Date(_) | RelationalValue::Timestamp(_) | RelationalValue::Uuid(_)
-                | RelationalValue::Array(..) => unreachable!("SQLite uses integer, blob, and JSON bindings"),
+                RelationalValue::Date(_)
+                | RelationalValue::Timestamp(_)
+                | RelationalValue::Uuid(_)
+                | RelationalValue::Array(..) => {
+                    unreachable!("SQLite uses integer, blob, and JSON bindings")
+                }
             },
-            SqlChunk::Table { default_name, .. } => {
-                builder.push(default_name);
+            SqlChunk::Table { slot, default_name } => {
+                if let Some(name) = tables.and_then(|t| t.get(usize::from(slot.0))) {
+                    builder.push(quote_ident(name));
+                } else {
+                    builder.push(default_name);
+                }
             }
         }
     }
@@ -336,16 +422,16 @@ pub fn push_sqlite<'args>(
 /// Appends a compiled PostgreSQL statement or `WHERE` fragment directly to a caller's [`QueryBuilder<Postgres>`]
 /// by walking its structured [`SqlChunk`]s — renumbering `$n` slots automatically in text order.
 pub fn push_postgres<'args>(
-    builder: &mut QueryBuilder<'args, Postgres>,
+    builder: &mut QueryBuilder<'args, SqlxPostgres>,
     statement: &'args PostgresStatement,
 ) {
     push_postgres_chunks(builder, &statement.chunks, &statement.values, None);
 }
 
 /// Appends a compiled PostgreSQL statement to a caller's [`QueryBuilder<Postgres>`], substituting
-/// quoted runtime table names for each [`linqr_storage::RelationSlot`] in `tables`.
+/// quoted runtime table names for each [`linqr_store::RelationSlot`] in `tables`.
 pub fn push_postgres_with_tables<'args>(
-    builder: &mut QueryBuilder<'args, Postgres>,
+    builder: &mut QueryBuilder<'args, SqlxPostgres>,
     statement: &'args PostgresStatement,
     tables: &[String],
 ) {
@@ -353,7 +439,7 @@ pub fn push_postgres_with_tables<'args>(
 }
 
 pub(crate) fn push_postgres_chunks<'args>(
-    builder: &mut QueryBuilder<'args, Postgres>,
+    builder: &mut QueryBuilder<'args, SqlxPostgres>,
     chunks: &ChunkList,
     values: &'args [RelationalValue],
     tables: Option<&[String]>,

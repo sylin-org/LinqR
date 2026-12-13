@@ -1,9 +1,11 @@
 //! Independent expectations after capture, projection, ordering and observation.
 use super::{mongo_database, observable::evaluated};
 use linqr::prelude::*;
-use linqr_jsondoc::JsonDocDatabase;
+use linqr_jsondoc::JsonDoc;
 use linqr_mongodb::live;
-use linqr_sqlite::SqliteDatabase;
+use linqr_sqlite::Sqlite;
+use linqr_store::StorageError;
+use std::sync::Mutex;
 
 #[derive(Queryable, Debug)]
 struct Reading {
@@ -34,10 +36,16 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let sqlite = SqliteDatabase::open_in_memory()?;
-    let sq = sqlite.create_table(&rows)?;
-    let db = JsonDocDatabase::new();
-    let js = db.insert("readings", &rows)?;
+    let sqlite = Sqlite::in_memory()?;
+    let sq_owned = sqlite.create_table::<Reading>()?;
+    sqlite.insert(&rows)?;
+    let sq = &sq_owned;
+
+    let db = JsonDoc::new();
+    db.replace_named("readings", &rows)?;
+    let js_owned = db.collection_named::<Reading>("readings");
+    let js = &js_owned;
+
     let pg = linqr_sqlx::live::discover_uri()
         .map(|uri| linqr_sqlx::live::Fixture::connect(&rt, &uri).unwrap());
     assert!(pg.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none());
@@ -49,8 +57,8 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
         ($plan:expr, $expected:expr) => {{
             let p = $plan;
             let expected = $expected;
-            assert_eq!(rows.apply(&p).to_vec(), expected, "Vec {p}");
-            assert_eq!(evaluated(js.apply(&p).to_vec()), expected, "JsonDoc {p}");
+            assert_eq!(rows.apply(&p).all().run(), expected, "Vec {p}");
+            assert_eq!(evaluated(js.apply(&p).all().run()), expected, "JsonDoc {p}");
             assert_eq!(
                 evaluated(rt.block_on(async { sq.apply(&p).all().await })),
                 expected,
@@ -64,7 +72,11 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
                 );
             }
             if let Some(coll) = &coll {
-                assert_eq!(evaluated(coll.apply(&p).to_vec()), expected, "MongoDB {p}");
+                assert_eq!(
+                    evaluated(coll.apply(&p).all().run()),
+                    expected,
+                    "MongoDB {p}"
+                );
             }
         }};
     }
@@ -84,19 +96,34 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     truth_table!(|r| (r.a || r.b) == r.c, q!(|r| (r.a || r.b) == r.c));
     truth_table!(|r| r.c == (r.a && r.b), q!(|r| r.c == (r.a && r.b)));
 
-    // A projected flag becomes a checked expression at composition. The
-    // short-circuit order comes from the reads, even when declared in reverse.
     #[derive(Projection)]
-    struct Flags { high: bool, valid: bool, id: i64 }
-    let flags = Reading::plan().order_by(|r| r.id)
-        .select(q!(|r| Flags { high: 9 / r.divisor > 0, valid: r.divisor != 0, id: r.id }));
-    for guard in [Flags::plan().query(|f| f.valid && f.high),
-                  Flags::plan().query(q!(|f| f.valid && f.high))] {
-        check!(flags.clone().then(&guard).select(|f| f.id), Ok(vec![0, 2, 3, 4, 5, 6, 7]));
+    struct Flags {
+        high: bool,
+        valid: bool,
+        id: i64,
     }
-    for eager in [Flags::plan().query(|f| f.high && f.valid),
-                  Flags::plan().query(q!(|f| f.high && f.valid))] {
-        check!(flags.clone().then(&eager).select(|f| f.id), Err(EvalError::DivisionByZero));
+    let flags = Reading::plan().order_by(|r| r.id).select(q!(|r| Flags {
+        high: 9 / r.divisor > 0,
+        valid: r.divisor != 0,
+        id: r.id
+    }));
+    for guard in [
+        Flags::plan().query(|f| f.valid && f.high),
+        Flags::plan().query(q!(|f| f.valid && f.high)),
+    ] {
+        check!(
+            flags.clone().then(&guard).select(|f| f.id),
+            Ok(vec![0, 2, 3, 4, 5, 6, 7])
+        );
+    }
+    for eager in [
+        Flags::plan().query(|f| f.high && f.valid),
+        Flags::plan().query(q!(|f| f.high && f.valid)),
+    ] {
+        check!(
+            flags.clone().then(&eager).select(|f| f.id),
+            Err(EvalError::DivisionByZero)
+        );
     }
 
     let grouped = Reading::plan()
@@ -107,14 +134,13 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     check!(grouped.clone().query(|r| r.1 > 5), Ok(vec![(1, 10)]));
     check!(grouped.clone().query(q!(|r| r.1 == 2)), Ok(vec![(0, 2)]));
     let sum = grouped.sum(|r| r.1);
-    assert_eq!(js.run(&sum)?, 12);
+    assert_eq!(js.exec(&sum).run()?, 12);
     if let Some(coll) = &coll {
-        assert_eq!(coll.run(&sum)?, 12);
+        assert_eq!(coll.exec(&sum).run()?, 12);
     }
 
     let ordered = Reading::plan().order_by(|r| r.id);
     let checked = ordered.clone().query(|r| 9 / r.divisor > 0);
-    // Each filter, window and measure advances on the same input row.
     for p in [
         checked.clone(),
         checked.clone().take(1),
@@ -123,20 +149,20 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     ] {
         let sum = p.sum(|r| r.price + 1);
         let expected = Err(EvalError::ArithmeticOverflow);
-        assert_eq!(rows.run(&sum), expected);
-        assert_eq!(evaluated(js.run(&sum)), expected);
+        assert_eq!(rows.exec(&sum).run(), expected);
+        assert_eq!(evaluated(js.exec(&sum).run()), expected);
         assert_eq!(
-            evaluated(rt.block_on(async { sq.run(&sum).await })),
+            evaluated(rt.block_on(async { sq.exec(&sum).await })),
             expected
         );
         if let Some(pg) = &table {
             assert_eq!(
-                evaluated(rt.block_on(async { pg.run(&sum).await })),
+                evaluated(rt.block_on(async { pg.exec(&sum).await })),
                 expected
             );
         }
         if let Some(coll) = &coll {
-            assert_eq!(evaluated(coll.run(&sum)), expected);
+            assert_eq!(evaluated(coll.exec(&sum).run()), expected);
         }
     }
     let summary = ordered
@@ -156,44 +182,45 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
                 g.max(|r| r.id),
             )
         });
-    let expected = rows.run(&summary)?;
+    let expected = rows.exec(&summary).run()?;
     assert_eq!(expected, (2, 8, Some(4.0), Some(3), Some(5)));
-    assert_eq!(js.run(&summary)?, expected);
+    assert_eq!(js.exec(&summary).run()?, expected);
     if let Some(coll) = &coll {
-        assert_eq!(coll.run(&summary)?, expected);
+        assert_eq!(coll.exec(&summary).run()?, expected);
     }
     let bounded = checked.clone().take(1).select(|r| r.id);
     check!(bounded.clone(), Ok(vec![0]));
     macro_rules! observe {
         ($source:expr) => {{
-            let counted = (*$source).clone().with_exact_output_total();
-            for (source, total) in [($source, None), (&counted, Some(1))] {
-                let mut pager = source.apply(&bounded).paging();
-                assert_eq!(pager.pull(1).await?, Some(vec![0]));
-                assert_eq!(pager.total(), total);
-                drop(pager);
-                let mut ids = vec![];
-                source
-                    .apply(&bounded)
-                    .on_each(|id| ids.push(id))
-                    .run()
-                    .await?;
-                assert_eq!(ids, [0]);
-                let mut pages = source
-                    .order_by(|r| r.id.desc())
-                    .skip(2)
-                    .take(3)
-                    .select(|r| r.id)
-                    .paging();
-                assert_eq!(pages.pull(2).await?, Some(vec![5, 4]));
-                assert_eq!(pages.total(), total.map(|_| 3));
-                assert_eq!(pages.pull(2).await?, Some(vec![3]));
-                assert_eq!(pages.position(), 3);
-            }
+            let source = $source;
+            let mut pager = source.apply(&bounded).rows();
+            assert_eq!(pager.pull(1).await?, Some(vec![0]));
+            assert_eq!(pager.total(), Some(1));
+            drop(pager);
+
+            let ids = Mutex::new(Vec::new());
+            source
+                .apply(&bounded)
+                .rows()
+                .monitor(Monitor::new().on_item(|id: &i64, _| ids.lock().unwrap().push(*id)))
+                .try_for_each::<StorageError, _>(async |_| Ok(()))
+                .await?;
+            assert_eq!(ids.into_inner().unwrap(), [0]);
+
+            let mut pages = source
+                .order_by(|r| r.id.desc())
+                .skip(2)
+                .take(3)
+                .select(|r| r.id)
+                .rows();
+            assert_eq!(pages.pull(2).await?, Some(vec![5, 4]));
+            assert_eq!(pages.total(), Some(3));
+            assert_eq!(pages.pull(2).await?, Some(vec![3]));
+            assert_eq!(pages.position(), 3);
         }};
     }
     rt.block_on(async {
-        observe!(&sq);
+        observe!(sq);
         if let Some(pg) = &table {
             observe!(pg);
         }
@@ -205,37 +232,82 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     ] {
         check!(p.query(|r| r.id > 0).take(0).select(|r| r.id), Ok(vec![]));
     }
-    // An early false prevents the checked join filter. A late false must
-    // preserve the check, while an empty window requests no joined row.
+
     macro_rules! join {
         ($s:expr) => {
             $s.join($s.on(|l, r| l.id == r.id))
         };
     }
-    macro_rules! check_join {
-        ($s:expr, $($wait:tt)*) => {{
-            let result = join!($s).query(|l, r| l.id / r.divisor > 0).query(|_, _| false).count() $($wait)*;
+    macro_rules! check_join_sync {
+        ($s:expr) => {{
+            let result = join!($s)
+                .query(|l, r| l.id / r.divisor > 0)
+                .query(|_, _| false)
+                .count()
+                .run();
             assert_eq!(evaluated(result), Err(EvalError::DivisionByZero));
-            assert_eq!(join!($s).query(|_, _| false).query(|l, r| l.id / r.divisor > 0).count() $($wait)* ?, 0);
-            assert_eq!(join!($s).query(|l, r| l.id / r.divisor > 0)
-                .select(|l, _| l.id).take(0).count() $($wait)* ?, 0);
+            assert_eq!(
+                join!($s)
+                    .query(|_, _| false)
+                    .query(|l, r| l.id / r.divisor > 0)
+                    .count()
+                    .run()?,
+                0
+            );
+            assert_eq!(
+                join!($s)
+                    .query(|l, r| l.id / r.divisor > 0)
+                    .select(|l, _| l.id)
+                    .take(0)
+                    .count()
+                    .run()?,
+                0
+            );
+        }};
+    }
+    macro_rules! check_join_async {
+        ($s:expr) => {{
+            let result = join!($s)
+                .query(|l, r| l.id / r.divisor > 0)
+                .query(|_, _| false)
+                .count()
+                .await;
+            assert_eq!(evaluated(result), Err(EvalError::DivisionByZero));
+            assert_eq!(
+                join!($s)
+                    .query(|_, _| false)
+                    .query(|l, r| l.id / r.divisor > 0)
+                    .count()
+                    .await?,
+                0
+            );
+            assert_eq!(
+                join!($s)
+                    .query(|l, r| l.id / r.divisor > 0)
+                    .select(|l, _| l.id)
+                    .take(0)
+                    .count()
+                    .await?,
+                0
+            );
         }};
     }
     assert_eq!(
         join!(&rows)
             .query(|l, r| l.id / r.divisor > 0)
             .query(|_, _| false)
-            .count(),
+            .count()
+            .run(),
         Err(EvalError::DivisionByZero)
     );
-    check_join!(js.clone(),);
+    check_join_sync!(js);
     if let Some(coll) = &coll {
-        check_join!(coll.clone(),);
+        check_join_sync!(coll);
     }
     rt.block_on(async {
-        check_join!(sq.clone(), .await);
+        check_join_async!(sq);
         if let Some(pg) = &table {
-            check_join!(pg.clone(), .await);
+            check_join_async!(pg);
         }
         Ok::<_, anyhow::Error>(())
     })?;

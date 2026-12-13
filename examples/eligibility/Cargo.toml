@@ -9,7 +9,6 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 linqr = { path = "../../core/linqr" }
-linqr-rules = { path = "../../rules/linqr-rules" }
 linqr-stream = { path = "../../adapters/linqr-stream" }
 linqr-sqlx = { path = "../../adapters/linqr-sqlx" }
 futures-util = "0.3"

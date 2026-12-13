@@ -25,32 +25,35 @@ that switches those stages answers a different question.
 `serde` separates a Rust type from the format that encodes it. LinqR separates
 the meaning of a query from the source that answers it.
 
-- A domain crate derives `Queryable` and writes queries using the fields of its
-  own types. The default `linqr` dependency includes collection execution and
-  requires no database driver or serialization framework.
-- An adapter uses the public execution contracts to connect a source. It can
+- A domain crate derives `Queryable` and writes queries, policies, guards,
+  static filter proofs and standing-query routers using the fields of its own
+  types. `linqr` has zero external dependencies: no database driver, no async
+  runtime and no serialization framework.
+- An adapter uses `linqr-store` (or `linqr` directly for streams) to connect a
+  source through the universal `Db<D>` and `Dataset<D, T>` handles. It can
   specialize execution wherever it can preserve the required behavior.
 - The [conformance kit](docs/PROVIDERS.md#conformance-matrix) checks database
   adapters against the reference behavior. Deliberately faulty implementations
   establish that the checks can detect a wrong answer.
 
-## Core, storage and adapters
+## Core, store and adapters
 
-The core owns query composition, expression semantics and in-memory execution.
-It can scan a collection, stop at a first match, combine filtering and aggregation
-in one pass, or reuse an index over an immutable input. These are engine choices.
-The caller still writes the question.
+The core (`linqr`) owns query composition, expression semantics, domain policies,
+column/row guards (`Permit<T>`), formal filter verification, standing-query event
+routing (`Router<T>`), unified lazy execution (`Exec`), pull cursors (`Rows`),
+execution observation (`Monitor`) and in-memory execution.
 
-Storage translates a logical plan into a physical template and separates the
-values for this run. Relational adapters share SQL compilation. Document
-adapters share pipeline compilation. Each database adapter binds the request,
-executes it and decodes the result. The database chooses indexes, access paths
-and join algorithms. Stream sources can use the core directly.
+The store tier (`linqr-store`) translates a logical plan or multi-relation join
+DAG into a value-free `PhysicalTemplate` and separates the bound values for this
+run. Relational adapters share `linqr_store::sql` (including index DDL advice).
+Document adapters share `linqr_store::doc`. Both share zero external dependencies.
+Each database adapter binds the request, executes it and decodes the result.
+The database chooses indexes, access paths and join algorithms. Stream sources
+use the core directly.
 
 That division gives third-party adapters the same tools as the providers in
-this repository. A new source is useful evidence about the design. It should
-be possible to add one without teaching the core its storage format or dialect.
-See the [architecture](docs/ARCHITECTURE.md) and [adapter guide](docs/ADAPTERS.md).
+this repository with the fewest moving parts. See the [architecture](docs/ARCHITECTURE.md)
+and [adapter guide](docs/ADAPTERS.md).
 
 ## Attention is the scarce resource
 
@@ -58,18 +61,17 @@ A reviewer should be able to spot a change in a business rule by reading the
 query. This matters whether a person or a coding agent wrote it. Every extra
 mapping, callback or temporary collection is another place to look for a mistake.
 
-A plan also gives tools something concrete to inspect. They can compare
-[filters](docs/QUERY.md#bind-and-compare-filters), [check column access](docs/SCENARIOS.md#13-check-a-plan-before-sending-it-to-a-provider)
-and [inspect a database plan](docs/PROVIDERS.md#inspect-a-run). A scoped handle
-applies its mandatory filter before caller stages. The application supplies
-the policy and decides which handles to expose.
+A plan also gives tools something concrete to inspect. They can formally compare
+[filters](docs/QUERY.md#bind-and-compare-filters), [govern row and column access](docs/SCENARIOS.md#13-check-a-plan-before-sending-it-to-a-provider),
+expose a Guard-filtered safe query plane (`linqr-wire`) and [inspect a database plan](docs/PROVIDERS.md#inspect-a-run).
+A scoped or permitted handle applies its mandatory filter before caller stages.
 
 ## Principles
 
 1. **Separate the query from the run.** A detached plan holds the query.
-   Each execution supplies its data, scope and callbacks. A pager owns its
-   position. A live subscription remembers its last answer. The engine keeps
-   no identity map or history of returned entities.
+   Each `Exec` or `Rows` traversal supplies its data, scope and `Monitor`.
+   A cursor owns its position. A live subscription remembers its last answer.
+   The engine keeps no identity map or history of returned entities.
 2. **One meaning.** Plain closures and `q!` supply operands and control flow.
    Core defines values, ordering and observable errors once. A source must
    preserve those semantics or report that it cannot execute the request.
@@ -82,8 +84,8 @@ the policy and decides which handles to expose.
 5. **Require evidence.** Check each database capability against the reference
    evaluator and prove that the test catches a deliberately broken adapter.
 6. **Reuse mechanisms.** Give each responsibility one owner. When two features
-   need the same behavior, share the implementation. A pager reads the same
-   progress counters that a watcher reports.
+   need the same behavior, share the implementation. `Rows` paging reads the
+   same progress counters that `Monitor` reports.
 7. **Break and rebuild during pre-release.** Backward compatibility carries no
    weight in design decisions. Replace a misaligned design across the workspace
    in one change. Update the callers, tests and documentation together. Remove
@@ -103,5 +105,5 @@ the policy and decides which handles to expose.
 - **Arbitrary code translation.** LinqR captures pure expressions over typed
   proxies. The [query reference](docs/QUERY.md#differences-between-the-frontends)
   describes the supported syntax. Raw SQL stays outside a LinqR plan.
-- **A portable wire format or authorization protocol.** Plans are in-process
-  Rust values. Applications own transport, permissions and trust boundaries.
+- **Implicit wire trust.** `linqr` plans are in-process Rust values; boundary
+  wire deserialization lives in `linqr-wire` behind explicit `Guard` and window caps.

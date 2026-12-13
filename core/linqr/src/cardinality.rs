@@ -1,8 +1,5 @@
 //! Boolean questions about the number of rows selected by a query.
 
-use crate::ir::LogicalPlan;
-use crate::query::LinqSource;
-
 /// A question that can be answered from a bounded count of selected rows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cardinality {
@@ -30,24 +27,5 @@ impl Cardinality {
             Self::AtLeast(n) => selected >= n,
             Self::ExactlyOne => selected == 1,
         }
-    }
-}
-
-/// How a source answers a bounded cardinality question.
-pub trait CardinalitySource: LinqSource {
-    type Decision;
-
-    fn run_cardinality(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Self::Decision;
-
-    fn at_least(self, n: usize) -> Self::Decision {
-        self.run_cardinality(crate::ir::Plan::new().logical, Cardinality::AtLeast(n))
-    }
-
-    fn is_unique(self) -> Self::Decision {
-        self.run_cardinality(crate::ir::Plan::new().logical, Cardinality::ExactlyOne)
     }
 }

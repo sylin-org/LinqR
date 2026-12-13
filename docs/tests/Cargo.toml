@@ -12,13 +12,9 @@ name = "guides"
 path = "guides.rs"
 
 [dev-dependencies]
-linqr.workspace = true
-linqr-verify.workspace = true
-linqr-rules.workspace = true
-linqr-guard.workspace = true
+linqr = { workspace = true, features = ["full"] }
 linqr-cedar.workspace = true
-linqr-storage.workspace = true
-linqr-relational.workspace = true
+linqr-store = { workspace = true, features = ["sql", "doc"] }
 linqr-sqlite.workspace = true
 linqr-sqlx.workspace = true
 linqr-jsondoc.workspace = true

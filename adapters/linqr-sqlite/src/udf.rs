@@ -1,0 +1,501 @@
+use linqr_store::{AggregateAcc, AggregateOp, ArithOp, EvalError, ExprId, Real, Scalar, StorageError};
+use rusqlite::{
+    functions::FunctionFlags,
+    types::{Value as SqlValue, ValueRef},
+    Connection,
+};
+
+pub(crate) const SQLITE_DIV_ZERO_MARKER: &str = "linqr.eval.div_zero";
+pub(crate) const SQLITE_INEXACT_DIV_MARKER: &str = "linqr.eval.inexact_div";
+pub(crate) const SQLITE_OVERFLOW_MARKER: &str = "linqr.eval.overflow";
+pub(crate) const SQLITE_NON_FINITE_MARKER: &str = "linqr.eval.non_finite";
+
+pub(crate) fn engine(e: rusqlite::Error) -> StorageError {
+    let msg = e.to_string();
+    if msg.contains(SQLITE_DIV_ZERO_MARKER) {
+        return EvalError::DivisionByZero.into();
+    }
+    if msg.contains(SQLITE_INEXACT_DIV_MARKER) {
+        return EvalError::InexactDivision.into();
+    }
+    if msg.contains(SQLITE_OVERFLOW_MARKER) || msg.contains("integer overflow") {
+        return EvalError::ArithmeticOverflow.into();
+    }
+    if msg.contains(SQLITE_NON_FINITE_MARKER) {
+        return EvalError::NonFiniteFloat.into();
+    }
+    StorageError::engine(msg)
+}
+
+fn eval_err_to_sqlite(err: EvalError) -> rusqlite::Error {
+    match err {
+        EvalError::DivisionByZero => rusqlite::Error::UserFunctionError(SQLITE_DIV_ZERO_MARKER.into()),
+        EvalError::InexactDivision => {
+            rusqlite::Error::UserFunctionError(SQLITE_INEXACT_DIV_MARKER.into())
+        }
+        EvalError::ArithmeticOverflow => {
+            rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+        }
+        EvalError::NonFiniteFloat => {
+            rusqlite::Error::UserFunctionError(SQLITE_NON_FINITE_MARKER.into())
+        }
+        other => rusqlite::Error::UserFunctionError(other.to_string().into()),
+    }
+}
+
+// Values past SQLite's signed range use a fixed-width digit string. SQLite
+// orders all integers first, then sorts these equal-width strings numerically.
+// Decode at the next numeric operation as well as at the driver boundary.
+pub(crate) fn wide_unsigned(bytes: &[u8]) -> rusqlite::Result<u64> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|text| text.len() == 20 && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|&n| n > i64::MAX as u64)
+        .ok_or_else(|| rusqlite::Error::UserFunctionError("invalid unsigned total".into()))
+}
+
+fn decode_u64_arg(v: ValueRef<'_>) -> rusqlite::Result<Option<u64>> {
+    let overflow = || rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into());
+    match v {
+        ValueRef::Null => Ok(None),
+        ValueRef::Integer(n) => u64::try_from(n).map(Some).map_err(|_| overflow()),
+        ValueRef::Text(bytes) => wide_unsigned(bytes).map(Some),
+        other => Err(rusqlite::Error::UserFunctionError(
+            format!("expected unsigned integer, got {other:?}").into(),
+        )),
+    }
+}
+
+fn encode_u64_value(value: u64) -> SqlValue {
+    if let Ok(signed) = i64::try_from(value) {
+        SqlValue::Integer(signed)
+    } else {
+        SqlValue::Text(format!("{value:020}"))
+    }
+}
+
+fn decode_f64_arg(v: ValueRef<'_>) -> rusqlite::Result<Option<f64>> {
+    match v {
+        ValueRef::Null => Ok(None),
+        ValueRef::Real(val) => {
+            if !val.is_finite() {
+                return Err(rusqlite::Error::UserFunctionError(
+                    SQLITE_NON_FINITE_MARKER.into(),
+                ));
+            }
+            Ok(Some(val))
+        }
+        ValueRef::Integer(n) => Ok(Some(n as f64)),
+        other => Err(rusqlite::Error::UserFunctionError(
+            format!("expected float, got {other:?}").into(),
+        )),
+    }
+}
+
+fn decode_decimal_arg(v: ValueRef<'_>) -> rusqlite::Result<Option<linqr::Decimal>> {
+    match v {
+        ValueRef::Null => Ok(None),
+        ValueRef::Blob(bytes) => {
+            let arr: [u8; 24] = bytes.try_into().map_err(|_| {
+                rusqlite::Error::UserFunctionError(
+                    format!("expected 24-byte decimal blob, got {} bytes", bytes.len()).into(),
+                )
+            })?;
+            let dec = linqr::Decimal::from_ordered_bytes(arr).ok_or_else(|| {
+                rusqlite::Error::UserFunctionError("invalid 24-byte decimal blob".into())
+            })?;
+            Ok(Some(dec))
+        }
+        other => Err(rusqlite::Error::UserFunctionError(
+            format!("expected decimal blob, got {other:?}").into(),
+        )),
+    }
+}
+
+/// Accumulates signed 64-bit integers in `i128` across all rows so associative cancellations
+/// like `[i64::MAX, 1, -1]` succeed, and range-checks `i64::try_from` in `finalize`.
+struct CheckedSumI64;
+impl rusqlite::functions::Aggregate<i128, i64> for CheckedSumI64 {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<i128> {
+        Ok(0)
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut i128,
+    ) -> rusqlite::Result<()> {
+        match ctx.get_raw(0) {
+            ValueRef::Null => Ok(()),
+            ValueRef::Integer(n) => {
+                *acc = acc.checked_add(i128::from(n)).ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+                })?;
+                Ok(())
+            }
+            other => Err(rusqlite::Error::UserFunctionError(
+                format!("expected integer in _linqr_sum_i64, got {other:?}").into(),
+            )),
+        }
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<i128>,
+    ) -> rusqlite::Result<i64> {
+        i64::try_from(acc.unwrap_or(0))
+            .map_err(|_| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))
+    }
+}
+
+struct CheckedSumU64;
+impl rusqlite::functions::Aggregate<u128, SqlValue> for CheckedSumU64 {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<u128> {
+        Ok(0)
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut u128,
+    ) -> rusqlite::Result<()> {
+        let Some(value) = decode_u64_arg(ctx.get_raw(0))? else {
+            return Ok(());
+        };
+        *acc = acc
+            .checked_add(u128::from(value))
+            .ok_or_else(|| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))?;
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<u128>,
+    ) -> rusqlite::Result<SqlValue> {
+        let total = u64::try_from(acc.unwrap_or(0))
+            .map_err(|_| rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into()))?;
+        Ok(encode_u64_value(total))
+    }
+}
+
+struct CheckedSumF64;
+impl rusqlite::functions::Aggregate<f64, f64> for CheckedSumF64 {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<f64> {
+        Ok(0.0)
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut f64,
+    ) -> rusqlite::Result<()> {
+        let Some(x) = decode_f64_arg(ctx.get_raw(0))? else {
+            return Ok(());
+        };
+        let next = *acc + x;
+        if !next.is_finite() {
+            return Err(rusqlite::Error::UserFunctionError(
+                SQLITE_OVERFLOW_MARKER.into(),
+            ));
+        }
+        *acc = next;
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<f64>,
+    ) -> rusqlite::Result<f64> {
+        Ok(acc.unwrap_or(0.0))
+    }
+}
+
+struct CheckedSumDecimal;
+impl rusqlite::functions::Aggregate<linqr::Decimal, SqlValue> for CheckedSumDecimal {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<linqr::Decimal> {
+        Ok(linqr::Decimal::ZERO)
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut linqr::Decimal,
+    ) -> rusqlite::Result<()> {
+        if let Some(d) = decode_decimal_arg(ctx.get_raw(0))? {
+            *acc = acc.checked_add(d).ok_or_else(|| {
+                rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<linqr::Decimal>,
+    ) -> rusqlite::Result<SqlValue> {
+        Ok(SqlValue::Blob(
+            acc.unwrap_or(linqr::Decimal::ZERO)
+                .to_ordered_bytes()
+                .to_vec(),
+        ))
+    }
+}
+
+fn finalize_avg(acc: Option<AggregateAcc>) -> rusqlite::Result<SqlValue> {
+    match acc.map(AggregateAcc::finish) {
+        None => Ok(SqlValue::Null),
+        Some(Ok(Scalar::Null)) => Ok(SqlValue::Null),
+        Some(Ok(Scalar::F64(v))) => Ok(SqlValue::Real(v.0)),
+        Some(Err(err)) => Err(eval_err_to_sqlite(err)),
+        other => unreachable!("unexpected avg output: {other:?}"),
+    }
+}
+
+struct CheckedAvg;
+impl rusqlite::functions::Aggregate<AggregateAcc, SqlValue> for CheckedAvg {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<AggregateAcc> {
+        Ok(AggregateAcc::from_op(AggregateOp::Avg { expr: ExprId(0) }))
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut AggregateAcc,
+    ) -> rusqlite::Result<()> {
+        let scalar = match ctx.get_raw(0) {
+            ValueRef::Null => Scalar::Null,
+            ValueRef::Integer(n) => Scalar::I64(n),
+            ValueRef::Text(bytes) => Scalar::U64(wide_unsigned(bytes)?),
+            ValueRef::Real(v) => {
+                if !v.is_finite() {
+                    return Err(rusqlite::Error::UserFunctionError(
+                        SQLITE_NON_FINITE_MARKER.into(),
+                    ));
+                }
+                Scalar::F64(Real(v))
+            }
+            other => {
+                return Err(rusqlite::Error::UserFunctionError(
+                    format!("expected number in _linqr_avg, got {other:?}").into(),
+                ))
+            }
+        };
+        acc.step_scalar(scalar).map_err(eval_err_to_sqlite)
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<AggregateAcc>,
+    ) -> rusqlite::Result<SqlValue> {
+        finalize_avg(acc)
+    }
+}
+
+struct CheckedAvgDecimal;
+impl rusqlite::functions::Aggregate<AggregateAcc, SqlValue> for CheckedAvgDecimal {
+    fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<AggregateAcc> {
+        Ok(AggregateAcc::from_op(AggregateOp::Avg { expr: ExprId(0) }))
+    }
+
+    fn step(
+        &self,
+        ctx: &mut rusqlite::functions::Context<'_>,
+        acc: &mut AggregateAcc,
+    ) -> rusqlite::Result<()> {
+        if let Some(d) = decode_decimal_arg(ctx.get_raw(0))? {
+            acc.step_scalar(Scalar::Decimal(d))
+                .map_err(eval_err_to_sqlite)?;
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _: &mut rusqlite::functions::Context<'_>,
+        acc: Option<AggregateAcc>,
+    ) -> rusqlite::Result<SqlValue> {
+        finalize_avg(acc)
+    }
+}
+
+pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), StorageError> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+
+    conn.create_scalar_function("_linqr_f64", 1, flags, |ctx| match ctx.get_raw(0) {
+        ValueRef::Null => Ok(SqlValue::Null),
+        ValueRef::Integer(bits) => {
+            let v = f64::from_bits(bits as u64);
+            if !v.is_finite() {
+                return Err(rusqlite::Error::UserFunctionError(
+                    SQLITE_NON_FINITE_MARKER.into(),
+                ));
+            }
+            Ok(SqlValue::Real(v))
+        }
+        other => Err(rusqlite::Error::UserFunctionError(
+            format!("expected integer bits in _linqr_f64, got {other:?}").into(),
+        )),
+    })
+    .map_err(engine)?;
+
+    // Full-Unicode case folding matching Rust `str::to_lowercase` / `str::to_uppercase`.
+    for (name, to_upper) in [("_linqr_lower", false), ("_linqr_upper", true)] {
+        conn.create_scalar_function(name, 1, flags, move |ctx| match ctx.get_raw(0) {
+            ValueRef::Null => Ok(SqlValue::Null),
+            ValueRef::Text(bytes) => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
+                Ok(SqlValue::Text(if to_upper {
+                    text.to_uppercase()
+                } else {
+                    text.to_lowercase()
+                }))
+            }
+            other => Err(rusqlite::Error::UserFunctionError(
+                format!("expected text in {name}, got {other:?}").into(),
+            )),
+        })
+        .map_err(engine)?;
+    }
+
+    // Checked signed 64-bit arithmetic.
+    let binop_i64 = |name: &'static str,
+                     op: fn(i64, i64) -> Result<i64, &'static str>|
+     -> Result<(), StorageError> {
+        conn.create_scalar_function(name, 2, flags, move |ctx| {
+            match (ctx.get_raw(0), ctx.get_raw(1)) {
+                (ValueRef::Null, _) | (_, ValueRef::Null) => Ok(SqlValue::Null),
+                (ValueRef::Integer(a), ValueRef::Integer(b)) => op(a, b)
+                    .map(SqlValue::Integer)
+                    .map_err(|marker| rusqlite::Error::UserFunctionError(marker.into())),
+                (a, b) => Err(rusqlite::Error::UserFunctionError(
+                    format!("unexpected operands in {name}: {a:?}, {b:?}").into(),
+                )),
+            }
+        })
+        .map_err(engine)
+    };
+
+    binop_i64("_linqr_add", |a, b| {
+        a.checked_add(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+    binop_i64("_linqr_sub", |a, b| {
+        a.checked_sub(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+    binop_i64("_linqr_mul", |a, b| {
+        a.checked_mul(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+    binop_i64("_linqr_div", |a, b| {
+        if b == 0 {
+            return Err(SQLITE_DIV_ZERO_MARKER);
+        }
+        a.checked_div(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+
+    // Checked unsigned 64-bit arithmetic.
+    let binop_u64 = |name: &'static str,
+                     op: fn(u64, u64) -> Result<u64, &'static str>|
+     -> Result<(), StorageError> {
+        conn.create_scalar_function(name, 2, flags, move |ctx| {
+            let (Some(a), Some(b)) = (
+                decode_u64_arg(ctx.get_raw(0))?,
+                decode_u64_arg(ctx.get_raw(1))?,
+            ) else {
+                return Ok(SqlValue::Null);
+            };
+            op(a, b)
+                .map(encode_u64_value)
+                .map_err(|marker| rusqlite::Error::UserFunctionError(marker.into()))
+        })
+        .map_err(engine)
+    };
+
+    binop_u64("_linqr_uadd", |a, b| {
+        a.checked_add(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+    binop_u64("_linqr_usub", |a, b| {
+        a.checked_sub(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+    binop_u64("_linqr_umul", |a, b| {
+        a.checked_mul(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+    binop_u64("_linqr_udiv", |a, b| {
+        if b == 0 {
+            return Err(SQLITE_DIV_ZERO_MARKER);
+        }
+        a.checked_div(b).ok_or(SQLITE_OVERFLOW_MARKER)
+    })?;
+
+    // Checked 64-bit float arithmetic (refusing division by zero and non-finite outputs).
+    let binop_f64 = |name: &'static str,
+                     op: fn(f64, f64) -> Result<f64, &'static str>|
+     -> Result<(), StorageError> {
+        conn.create_scalar_function(name, 2, flags, move |ctx| {
+            let (Some(a), Some(b)) = (
+                decode_f64_arg(ctx.get_raw(0))?,
+                decode_f64_arg(ctx.get_raw(1))?,
+            ) else {
+                return Ok(SqlValue::Null);
+            };
+            let res = op(a, b).map_err(|marker| rusqlite::Error::UserFunctionError(marker.into()))?;
+            if !res.is_finite() {
+                return Err(rusqlite::Error::UserFunctionError(
+                    SQLITE_OVERFLOW_MARKER.into(),
+                ));
+            }
+            Ok(SqlValue::Real(res))
+        })
+        .map_err(engine)
+    };
+
+    binop_f64("_linqr_fadd", |a, b| Ok(a + b))?;
+    binop_f64("_linqr_fsub", |a, b| Ok(a - b))?;
+    binop_f64("_linqr_fmul", |a, b| Ok(a * b))?;
+    binop_f64("_linqr_fdiv", |a, b| {
+        if b == 0.0 {
+            return Err(SQLITE_DIV_ZERO_MARKER);
+        }
+        Ok(a / b)
+    })?;
+
+    // Checked exact Decimal arithmetic.
+    for (name, op) in [
+        ("_linqr_dec_add", ArithOp::Add),
+        ("_linqr_dec_sub", ArithOp::Sub),
+        ("_linqr_dec_mul", ArithOp::Mul),
+        ("_linqr_dec_div", ArithOp::Div),
+    ] {
+        conn.create_scalar_function(name, 2, flags, move |ctx| {
+            let (Some(a), Some(b)) = (
+                decode_decimal_arg(ctx.get_raw(0))?,
+                decode_decimal_arg(ctx.get_raw(1))?,
+            ) else {
+                return Ok(SqlValue::Null);
+            };
+            op.checked_decimal(a, b)
+                .map(|d| SqlValue::Blob(d.to_ordered_bytes().to_vec()))
+                .map_err(eval_err_to_sqlite)
+        })
+        .map_err(engine)?;
+    }
+
+    conn.create_aggregate_function("_linqr_sum_i64", 1, flags, CheckedSumI64)
+        .map_err(engine)?;
+    conn.create_aggregate_function("_linqr_sum_u64", 1, flags, CheckedSumU64)
+        .map_err(engine)?;
+    conn.create_aggregate_function("_linqr_sum_f64", 1, flags, CheckedSumF64)
+        .map_err(engine)?;
+    conn.create_aggregate_function("_linqr_sum_dec", 1, flags, CheckedSumDecimal)
+        .map_err(engine)?;
+    conn.create_aggregate_function("_linqr_avg", 1, flags, CheckedAvg)
+        .map_err(engine)?;
+    conn.create_aggregate_function("_linqr_avg_dec", 1, flags, CheckedAvgDecimal)
+        .map_err(engine)?;
+    Ok(())
+}

@@ -2,9 +2,8 @@
 //! The application owns rendering and event framing. One subscription supplies both.
 use futures_util::{stream, TryStreamExt};
 use linqr::prelude::*;
-use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
-use linqr_stream::Observe;
-use std::sync::Arc;
+use linqr_sqlite::Sqlite;
+use linqr_stream::WatchOnExt;
 
 #[derive(Queryable)]
 struct Ticket {
@@ -15,20 +14,20 @@ struct Ticket {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let store = SqliteStore::open_in_memory(&Vec::<Ticket>::new())?;
-    let db = AsyncSqliteDb::new(Arc::new(store));
-    let writer = db.scoped(|t| t.id > 0);
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Ticket>()?;
+    let scoped = table.scoped(|t| t.id > 0);
     let points = Ticket::plan().query(|t| t.open).sum(|t| t.points);
 
     // Simulate two invalidations and one redundant notification. In a service, subscribe
     // to the writer's channel before opening the first read.
     let signals = stream::iter([(), (), ()]);
-    let mut answers = db.changes_on(&points, signals);
+    let mut answers = (&scoped).watch_on(&points, signals);
     let first = answers.try_next().await?.expect("initial answer");
     println!("<output>{first}</output>");
     assert_eq!(first, 0);
 
-    writer.insert_checked(&Ticket {
+    db.insert_one(&Ticket {
         id: 1,
         open: true,
         points: 8,
@@ -37,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
     assert_eq!(next, 8);
     println!("event: points\ndata: {next}\n");
 
-    writer.insert_checked(&Ticket {
+    db.insert_one(&Ticket {
         id: 2,
         open: false,
         points: 20,

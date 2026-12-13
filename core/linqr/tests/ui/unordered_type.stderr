@@ -5,14 +5,14 @@ error[E0277]: the trait bound `String: linqr::expression::OrdSem` is not satisfi
   |                                   ^^^^^^^^^^^^^^^^^^^^^ the trait `linqr::expression::OrdSem` is not implemented for `String`
   |
   = help: the following other types implement trait `linqr::expression::OrdSem`:
+            Option<T>
             Priority
             Tier
+            Vec<u8>
             f32
             f64
             i16
             i32
-            i64
-            i8
           and $N others
 note: required by a bound in `linqr::expression::ops::ge`
  --> src/expression.rs

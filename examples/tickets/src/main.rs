@@ -31,15 +31,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let urgent = Ticket::filter(|t| t.points >= 8);
     let open = q!(Ticket => |t| t.open);
-    assert_eq!(tickets.query(&open).apply(&urgent).count()?, 1);
+    assert_eq!(tickets.query(&open).apply(&urgent).count().run()?, 1);
 
     let search = Ticket::plan()
         .query(|t| t.open && t.title.contains_at_least(["Fix", "login"], 2))
         .order_by(|t| (t.points.desc(), t.id))
         .take(20);
     let workload = search.clone().sum(|t| t.points);
-    let total = tickets.run(&workload)?;
-    let expected: i64 = tickets.iter()
+    let total = tickets.exec(&workload).run()?;
+    let expected: i64 = tickets
+        .iter()
         .filter(|t| t.open && t.title.contains("Fix") && t.title.contains("login"))
         .map(|t| t.points)
         .sum();
@@ -60,21 +61,29 @@ async fn inspect(
     workload: &linqr::question::Question<Ticket, linqr::question::Measures<i64>>,
     expected: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
+    use linqr_sqlite::Sqlite;
+    use std::sync::Mutex;
 
-    let db = AsyncSqliteDb::new(SqliteStore::open_in_memory(tickets)?.into());
-    let ranked = db.apply(search);
-    println!("{}", ranked.explain().await?);
-    assert_eq!(db.run(workload).await?, expected);
-    let mut delivered = Vec::new();
-    let ids = db
+    let sqlite = Sqlite::in_memory()?;
+    let db = sqlite.create_table::<Ticket>()?;
+    sqlite.insert(tickets)?;
+    let ranked = (&db).apply(search);
+    println!("{}", ranked.explain()?);
+    assert_eq!((&db).exec(workload).await?, expected);
+    let delivered = Mutex::new(Vec::new());
+    let ids = (&db)
         .apply(search)
         .select(|t| t.id)
-        .on_tap(|id| delivered.push(*id))
-        .on_finish(|r| println!("Rows delivered = {} in {:?}", r.progress.yielded, r.elapsed))
         .all()
+        .monitor(
+            Monitor::new()
+                .on_item(|id: &i64, _| delivered.lock().unwrap().push(*id))
+                .on_finish(|r| {
+                    println!("Rows delivered = {} in {:?}", r.progress.yielded, r.elapsed)
+                }),
+        )
         .await?;
     assert_eq!(ids, [1]);
-    assert_eq!(ids, delivered);
+    assert_eq!(ids, delivered.into_inner().unwrap());
     Ok(())
 }

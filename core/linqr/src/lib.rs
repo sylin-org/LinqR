@@ -1,45 +1,37 @@
-//! LinqR is a native query engine for Rust.
+//! LinqR is a native domain modeling and query engine for Rust.
 //!
-//! Import the [prelude], derive `Queryable` on a row type and query a collection
-//! directly. Save a question when you need the same answer from several sources.
+//! Import the [prelude], derive `Queryable` on a row type and query any collection or database
+//! handle directly. Every terminal returns a lazy [`Exec`] handle that supports `.await` across
+//! all sources and `.run()` on synchronous sources.
 //!
 //! ```
 //! use linqr::prelude::*;
 //!
 //! #[derive(Queryable)]
-//! struct Invoice { paid: bool, days_overdue: i64 }
+//! struct Invoice { id: u64, paid: bool, days_overdue: i64 }
 //!
 //! let overdue = Invoice::plan().query(|i| !i.paid && i.days_overdue > 0).count();
 //! let invoices = vec![
-//!     Invoice { paid: false, days_overdue: 7 },
-//!     Invoice { paid: true, days_overdue: 3 },
+//!     Invoice { id: 1, paid: false, days_overdue: 7 },
+//!     Invoice { id: 2, paid: true, days_overdue: 3 },
 //! ];
 //!
-//! assert_eq!(invoices.run(&overdue)?, 1);
+//! assert_eq!(invoices.exec(&overdue).run()?, 1);
 //! # Ok::<(), linqr::EvalError>(())
 //! ```
 //!
-//! # From a query to an answer
+//! # Core Loci
 //!
-//! - A [`Plan`] describes which rows to select and how to transform them.
-//!   [`Query`] pairs a plan with a [`LinqSource`]. Use `source.apply(&plan)`
-//!   to keep composing a saved plan.
-//! - A [`Question`] pairs a plan with a terminal such as `count` or `sum`.
-//!   Use `source.run(&question)` to get the answer. An asynchronous source
-//!   returns a future.
-//! - The [collection executor](collections) evaluates the plan in memory.
-//!   Database adapters translate supported plans into native database requests.
-//!   Stream adapters evaluate incoming rows in arrival order.
-//!
-//! # Writing expressions
-//!
-//! Both plain closures and [`q!`] build typed expressions over a row proxy.
-//! Keep closures pure. Capture can call a plain closure more than once.
-//! The [prelude] includes the derives and macros from `linqr-macros`.
-//!
-//! The core defines the query language and the [execution contracts](query).
-//! `linqr-storage` and the database adapters own physical plans, storage mappings
-//! and driver calls.
+//! - **Entities & Rules:** `#[derive(Queryable)]` and `#[rules]` declare domain entities and
+//!   first-class `#[must]` / `#[should]` business invariants.
+//! - **Plans & Filters:** [`Plan`] and [`Filter`] (`&`, `|`, `!`) express pure relational algebra.
+//!   [`Query`] binds a plan to a [`LinqSource`]. [`Question`] pairs a plan with a terminal.
+//! - **Execution (`Exec` & `Rows`):** Every terminal returns a lazy [`Exec`] (`.await` everywhere,
+//!   `.run()` on synchronous sources) or pull-first [`Rows`] cursor (`.rows()`, `.pages(n)`,
+//!   `.try_for_each(async |item| ..)`).
+//! - **Observation (`Monitor` & `Observe`):** Runtime progress, per-item hooks, timing reports,
+//!   error hooks, and drop-safe cancellation live in standalone [`Monitor`] objects attached at
+//!   the leaf execution locus (`.monitor(&mut mon)` or `.report()`).
 
 // Derive output names `::linqr::..`; this alias lets it compile inside this crate and its tests.
 extern crate self as linqr;
@@ -49,50 +41,88 @@ pub mod cardinality;
 pub mod collections;
 mod describe;
 pub mod entity;
+pub mod exec;
 pub mod explicit;
 #[doc(hidden)]
 pub mod expression;
 mod ext_types;
 mod flat;
+#[cfg(feature = "guard")]
+pub mod guard;
 pub mod group;
-pub mod ir;
 pub mod inspect;
+pub mod ir;
 pub mod join;
-pub mod paging;
+pub mod monitor;
 mod pattern;
+#[cfg(feature = "policy")]
+pub mod policy;
 pub mod query;
 pub mod question;
+#[cfg(feature = "router")]
+pub mod router;
+pub mod rows;
 pub mod scoped;
+pub mod seek;
 pub mod streaming;
 pub mod value;
-pub mod watch;
+#[cfg(feature = "verify")]
+pub mod verify;
 
-/// Import the row derives, query operators and result types with `use linqr::prelude::*;`.
+/// Import the row derives, query operators, execution handles, and monitors with `use linqr::prelude::*;`.
 pub mod prelude {
     pub use crate::capture::{CharsVal, Leaf, Val};
-    pub use crate::entity::{ColumnType, DecodeError, EncodeError, FromRow, ProxyOf, Queryable, QueryableEnum};
+    pub use crate::collections::{IntoSource, RetainQuery};
+    pub use crate::entity::{
+        ColumnType, DecodeError, EncodeError, FromRow, HasKey, ProxyOf, Queryable, QueryableEnum,
+    };
+    pub use crate::exec::{Exec, ExecReport};
     pub use crate::explicit::{Ex, Pred, Q};
-    pub use crate::ir::{CaptureError, EvalError, Filter, OrderState, Plan, Predicate, Projected, Scalar, SortDir, WholeRow};
-    pub use crate::cardinality::CardinalitySource;
-    pub use crate::collections::{CollectionResults, IntoSource, RetainQuery};
+    pub use crate::group::{GroupBy, Groups};
+    #[cfg(feature = "guard")]
+    pub use crate::guard::{Guard, GuardSourceExt, Permit, PermitSourceExt};
     pub use crate::inspect::ExplainSource;
+    pub use crate::ir::{
+        CaptureError, Delta, EvalError, Filter, OrderState, Plan, Predicate, Projected, Scalar,
+        ScalarRow, SortDir, Transition, WholeRow,
+    };
+    pub use crate::join::{
+        FlatJoinExt, HasExt, IndexRelationships, Join, On, Rel, RelatedTo, With,
+    };
+    pub use crate::monitor::{LifecycleMonitor, Monitor, Observe, Progress, RunFacts, RunReport};
+    #[cfg(feature = "policy")]
+    pub use crate::policy::{Policy, PolicyExt, Rejected, RuleSeverity, Validate, Violation};
+    pub use crate::query::{LinqSource, Query, SortDirection};
     pub use crate::question::Question;
-    pub use crate::group::{AggregateSource, Aggregates, GroupBy, Groups, Summarize};
-    pub use crate::join::{IndexRelationships, Join, On, With};
-    pub use crate::paging::PagingExt;
-    pub use crate::query::{LinqSource, Query, SortDirection, Terminals};
+    #[cfg(feature = "router")]
+    pub use crate::router::{Router, SubId};
+    pub use crate::rows::{PageError, Pages, Rows, RowsExt};
     pub use crate::scoped::{ScopeExt, Scoped};
+    pub use crate::seek::{Cursor, SeekError, SeekPage};
     pub use crate::value::{Date, Decimal, Timestamp, Uuid};
-    pub use crate::watch::{Progress, RunFacts, RunReport, WatchExt};
-    pub use linqr_macros::{q, queries, Projection, Queryable};
+    pub use linqr_macros::{filter, guard, q, rules, Projection, Queryable, Validatable};
 }
 
+pub use cardinality::Cardinality;
 pub use describe::ScalarPresenter;
+pub use entity::{
+    ColumnType, DecodeError, EncodeError, FromRow, HasKey, ProxyOf, Queryable, QueryableEnum,
+};
+pub use exec::{
+    AsyncAdapter, DualAdapter, Exec, ExecAsync, ExecReport, ExecSync, InMemory, SyncAdapter,
+};
+pub use ir::{
+    AggregateOp, CaptureError, Delta, EvalError, Filter, GroupSlot, GroupSpec, Plan, Predicate,
+    Projected, ScalarRow, SortDir, Transition, WholeRow,
+};
+pub use join::{FlatJoinExt, HasExt, Rel, RelatedTo};
+pub use linqr_macros::{filter, guard, q, rules, Projection, Queryable, Validatable};
+pub use monitor::{LifecycleMonitor, Monitor, Observe, Progress, RunFacts, RunReport};
+pub use query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqSource, PlanAlgebraError, Query};
 pub use question::Question;
-pub use entity::{ColumnType, DecodeError, EncodeError, FromRow, ProxyOf, Queryable, QueryableEnum};
-pub use group::AggregateSource;
-pub use ir::{AggregateOp, CaptureError, EvalError, Filter, GroupSlot, GroupSpec, Plan, Predicate, Projected, SortDir, WholeRow};
-pub use linqr_macros::{q, queries, Projection, Queryable};
-pub use query::{AsyncExecutor, BoxFuture, LinqSource, PlanAlgebraError, Query};
+pub use rows::{
+    AsyncCursor, PageError, Pages, ReadyCursor, RowSource, Rows, RowsExt, SyncCursor, SyncRowSource,
+};
 pub use scoped::{ScopeExt, Scoped};
+pub use seek::{Cursor, SeekError, SeekPage};
 pub use value::{Date, Decimal, Timestamp, Uuid};

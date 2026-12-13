@@ -1,8 +1,9 @@
 # Compatibility and adoption
 
-Start with the `linqr` crate to run queries on Rust collections. The
-[standalone consumer](../examples/tickets/Cargo.toml) uses just that dependency
-by default. Its `sqlite` feature adds the managed driver and a runtime.
+Start with the `linqr` crate to run queries, domain policies and guards on Rust
+collections. The [standalone consumer](../examples/tickets/Cargo.toml) uses just
+that dependency by default. Its `sqlite` feature adds the managed SQLite driver
+and a runtime.
 
 The workspace requires Rust 1.89 or later. CI checks every workspace library on
 the compiler version declared in the [workspace manifest](../Cargo.toml).
@@ -17,7 +18,7 @@ Run the [ticket search](../examples/tickets/src/main.rs) from the repository roo
 It ranks open login fixes and checks a saved sum against an independent Rust
 calculation. Expect `Open ticket points = 8`. With SQLite enabled, the same
 question runs on a database. The example checks the total and the IDs observed
-during collection, then prints the plan and number of delivered rows.
+by `Monitor` during collection, then prints the plan and number of delivered rows.
 
 ```sh
 cargo run --locked --manifest-path examples/tickets/Cargo.toml
@@ -25,7 +26,7 @@ cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 ```
 
 To use Vec and SQLite in a separate application, add both crates from crates.io.
-The `linqr` prelude includes the derive macros.
+The `linqr` prelude includes the derive macros, `Exec`, `Rows` and `Monitor`.
 
 ```toml
 [dependencies]
@@ -38,12 +39,15 @@ linqr-sqlite = "=0.1.0-rc.1"
 Start with the [core dependency](../README.md#quick-start). Use a local path or
 pin the same Git revision for every LinqR crate.
 
-- For collections, `linqr` supplies the derive, prelude and execution.
+- For collections, policies (`policy` default), guards (`guard` default), static
+  filter proofs (`verify`) and standing-query routing (`router`), `linqr`
+  supplies everything with zero external dependencies.
 - Add the [adapter for your source](PROVIDERS.md) in the crate that uses it.
-  Async SQLite examples use Tokio. Feed examples use `linqr-stream` and
-  `futures-util` for stream construction and `TryStreamExt`.
-- For a [new database adapter](ADAPTERS.md), depend on `linqr-storage` and
-  put `linqr-conformance` under `[dev-dependencies]`.
+  `linqr-sqlite` runs synchronously or asynchronously without requiring Tokio.
+  Feed examples use `linqr-stream` and `futures-util` for stream construction
+  and `TryStreamExt`.
+- For a [new database adapter](ADAPTERS.md), depend on `linqr-store` (`features = ["sql"]`
+  or `features = ["doc"]`) and put `linqr-conformance` under `[dev-dependencies]`.
 
 ## What to pin
 
@@ -53,15 +57,15 @@ pin the same Git revision for every LinqR crate.
   Individual manifests declare a language floor. Optional features,
   adapters and the resolved dependency graph can require newer compilers. The full
   workspace includes Cedar, which requires at least 1.89.
-- **Database.** The live jobs target PostgreSQL 17 and standalone MongoDB 8.0.
+- **Database.** The live jobs target PostgreSQL 17 and standalone MongoDB 8.0+.
   SQLite uses the bundled library. Test the plans with your own indexes, engine
   version, collation and data distribution. A planner can choose a different plan
   for the next request. The [adapter matrix](PROVIDERS.md#conformance-matrix)
   records the tested capabilities and limitations.
 - **Application.** Use the [operator sheet](QUICKSHEET.md) for the public query
   surface. Keep expression nodes, physical templates, parameter slots and compiled
-  artifacts inside one process and revision. Store application inputs if queries
-  need to survive a restart.
+  artifacts inside one process and revision. Use `linqr-wire` if external clients
+  or agents submit JSON queries against a guarded schema.
 
 ## Upgrading
 

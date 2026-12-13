@@ -11,9 +11,6 @@
 //! Both frontends use the same typed expressions. Rust infers types from `Ex<T>` (a typed handle to an arena node) and
 //! `Operand<T>` (anything usable as a `T` value: another `Ex<T>`, or a captured Rust value).
 
-#[doc(hidden)]
-pub mod scoped;
-
 use crate::ir::*;
 pub use crate::expression::{Cap, Ex, Operand};
 
@@ -127,8 +124,12 @@ impl<K1: ExSortKey, K2: ExSortKey, K3: ExSortKey> ExSortKeys for (K1, K2, K3) {
 }
 
 /// The typed column accessors for the proxy a `q!` closure received.
-pub fn fields_of<P: QProxy>(_: &P) -> P::Fields {
-    P::fields()
+pub fn fields_of<P: QProxy>(p: &P) -> P::Fields {
+    if P::FLAT {
+        P::fields()
+    } else {
+        p.with_ctx(|ctx| P::fields_at(ctx.field_base()))
+    }
 }
 /// The arena lent to a `q!` closure for the duration of its single call.
 pub fn with_arena<P: QProxy, R>(p: &P, f: impl FnOnce(&mut PlanArena) -> R) -> R {
@@ -143,16 +144,6 @@ thread_local! {
 pub(crate) fn flat_ctx<R>(f: impl FnOnce(&ProxyCtx) -> R) -> R {
     let ctx = FLAT_CTX.with(|slot| slot.borrow().clone()).expect("a flat query capture is active");
     f(&ctx)
-}
-
-// Plain scalar/tuple probes have no explicit arena, while an initial explicit call
-// (including a nested one) has a context scoped to that call.
-pub(crate) fn initial_schema<P: QProxy>(p: &P) -> Option<&'static crate::entity::Schema> {
-    if P::FLAT {
-        FLAT_CTX.with_borrow(|ctx| ctx.as_ref().and_then(|ctx| ctx.initial_schema()))
-    } else {
-        p.with_ctx(|ctx| ctx.initial_schema())
-    }
 }
 
 /// Flat proxies use a scoped context. Derived proxies own the context for this call.

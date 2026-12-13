@@ -63,17 +63,17 @@ fn type_aliases_nested_native_scanners_and_val_bool_not_work_seamlessly() {
     let unadorned: Vec<u64> = rows
         .query(|r| r.enabled && !r.cold_flag && r.meta.updated_cents >= 100 && r.amount >= 400)
         .select(|r| r.id)
-        .collect_into().unwrap();
+        .collect().run().unwrap();
     let explicit: Vec<u64> = rows
         .query(q!(|r| r.enabled && !r.cold_flag && r.meta.updated_cents >= 100 && r.amount >= 400))
         .select(q!(|r| r.id))
-        .collect_into().unwrap();
+        .collect().run().unwrap();
     assert_eq!(unadorned, vec![1]);
     assert_eq!(explicit, vec![1]);
     let nested = AliasedRow::plan().query(|r| r.meta.active && r.enabled && !r.cold_flag);
     let explicit = AliasedRow::plan().query(q!(|r| r.meta.active && r.enabled && !r.cold_flag));
     assert_eq!(nested.describe(), explicit.describe());
-    assert_eq!(rows.apply(&nested).select(|r| r.id).to_vec().unwrap(), [1]);
+    assert_eq!(rows.apply(&nested).select(|r| r.id).all().run().unwrap(), [1]);
 }
 
 #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,9 +94,8 @@ struct EnumHeavy {
     flag: bool,
 }
 
-#[queries]
 fn count_enum_heavy(rows: &Vec<EnumHeavy>) -> usize {
-    rows.query(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D).count().unwrap()
+    rows.query(q!(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D)).count().run().unwrap()
 }
 
 #[test]
@@ -105,8 +104,8 @@ fn symbolic_enums_and_native_flags_share_one_predicate() {
         EnumHeavy { id: 1, q1: Quad::B, q2: Quad::A, q3: Quad::C, flag: true },
         EnumHeavy { id: 2, q1: Quad::B, q2: Quad::A, q3: Quad::D, flag: true },
     ];
-    assert_eq!(rows.query(q!(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D)).count().unwrap(), 1);
-    assert_eq!(rows.query(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D).count().unwrap(), 1);
+    assert_eq!(rows.query(q!(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D)).count().run().unwrap(), 1);
+    assert_eq!(rows.query(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D).count().run().unwrap(), 1);
     assert_eq!(count_enum_heavy(&rows), 1);
 }
 
@@ -163,11 +162,11 @@ fn ecosystem_value_types_round_trip_and_refuse_unrepresentable_precision() {
     let u1: Vec<ExtUuid> = events
         .query(|e| e.chrono_day >= c_day && e.chrono_at >= c_at && e.time_at >= t_at)
         .select(|e| e.id)
-        .collect_into().unwrap();
+        .collect().run().unwrap();
     let u2: Vec<ExtUuid> = events
         .query(q!(|e| e.chrono_day >= c_day && e.chrono_at >= c_at && e.time_at >= t_at))
         .select(q!(|e| e.id))
-        .collect_into().unwrap();
+        .collect().run().unwrap();
     assert_eq!(u1, vec![id1]);
     assert_eq!(u2, vec![id1]);
 
@@ -182,9 +181,9 @@ fn ecosystem_value_types_round_trip_and_refuse_unrepresentable_precision() {
 
     let mut invalid = events;
     invalid[1].chrono_at = sub_micro_chrono;
-    assert_eq!(invalid.select(|e| e.chrono_at).exists(), Ok(true));
-    assert!(matches!(invalid.select(|e| e.chrono_at).count(), Err(EvalError::InvalidValue(_))));
-    assert!(matches!(invalid.select(q!(|e| e.chrono_at)).count(), Err(EvalError::InvalidValue(_))));
+    assert_eq!(invalid.select(|e| e.chrono_at).exists().run(), Ok(true));
+    assert!(matches!(invalid.select(|e| e.chrono_at).count().run(), Err(EvalError::InvalidValue(_))));
+    assert!(matches!(invalid.select(q!(|e| e.chrono_at)).count().run(), Err(EvalError::InvalidValue(_))));
     let events = invalid;
 
     let non_utc_time = t_at.to_offset(UtcOffset::from_hms(2, 0, 0).unwrap());

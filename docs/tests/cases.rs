@@ -36,11 +36,15 @@ mod readme {
             assignee: None,
             points,
         });
-        let too_large = db.create_table_named("oversized", &overflow)?;
-        assert_eq!(overflow.run(&workload), Err(EvalError::ArithmeticOverflow));
+        let too_large = db.create_table_named::<Ticket>("oversized")?;
+        db.insert_named("oversized", &overflow)?;
+        assert_eq!(
+            overflow.exec(&workload).run(),
+            Err(EvalError::ArithmeticOverflow)
+        );
         assert!(matches!(
-            too_large.run(&workload).await,
-            Err(linqr_storage::StorageError::Eval(
+            (&too_large).exec(&workload).await,
+            Err(linqr_store::StorageError::Eval(
                 EvalError::ArithmeticOverflow
             ))
         ));
@@ -49,10 +53,9 @@ mod readme {
 }
 
 mod reference {
-    use linqr_jsondoc::{AsyncJsonDocDb, JsonDocStore};
-    use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
+    use linqr_jsondoc::JsonDoc;
+    use linqr_sqlite::Sqlite;
     use std::collections::{BTreeMap, HashMap, VecDeque};
-    use std::sync::Arc;
     example!(entity);
     fn ticket(
         id: u64,
@@ -132,8 +135,16 @@ mod reference {
         assert_eq!(ids(from_vec), [2, 5, 4]);
         assert_eq!(ids(from_map), [2, 5, 4]);
         assert_eq!(queue, [2, 5, 4]);
-        let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&tickets)?));
-        let docs = AsyncJsonDocDb::new(Arc::new(JsonDocStore::new(&tickets)?));
+        let sqlite_db = Sqlite::in_memory()?;
+        let sqlite_owned = sqlite_db.create_table::<Ticket>()?;
+        sqlite_db.insert(&tickets)?;
+        let sqlite = &sqlite_owned;
+
+        let json_db = JsonDoc::new();
+        json_db.replace(&tickets)?;
+        let docs_owned = json_db.collection::<Ticket>();
+        let docs = &docs_owned;
+
         example!(sources);
         assert_eq!(ids(in_memory), [5, 4, 1]);
         assert_eq!(ids(&from_sqlite), [5, 4, 1]);
@@ -144,18 +155,13 @@ mod reference {
                 .exists()
                 .await?
         );
-        let backlog_in_sqlite: Vec<Ticket> = sqlite.apply(&backlog).await?;
+        let backlog_in_sqlite: Vec<Ticket> = sqlite.apply(&backlog).all().await?;
         assert_eq!(ids(&backlog_in_sqlite), [2, 5, 4]);
         example!(scope);
         assert_eq!(ids(&widened), [1, 2, 3, 4]);
         assert_eq!(ids(&first_two), [2, 1]);
-        assert_eq!(
-            docs.scoped(|t| t.tenant_id == 99)
-                .query(|_| true)
-                .count()
-                .await?,
-            1
-        );
+        let tenant99 = docs.scoped(|t| t.tenant_id == 99);
+        assert_eq!((&tenant99).query(|_| true).count().await?, 1);
         Ok(())
     }
 }
@@ -234,7 +240,8 @@ fn unsupported_mean() {
 mod scenarios {
     use futures_util::stream;
     use linqr::prelude::*;
-    use linqr_sqlite::SqliteDatabase;
+    use linqr_sqlite::Sqlite;
+    use std::sync::Mutex;
 
     #[derive(Queryable)]
     struct Ticket {
@@ -286,8 +293,9 @@ mod scenarios {
         example!(workload);
         assert_eq!(workload, [(7, 2, 13), (9, 1, 8)]);
         example!(pages);
-        let store = SqliteDatabase::open_in_memory()?;
-        let db = store.create_table(&tickets)?;
+        let store = Sqlite::in_memory()?;
+        let db = store.create_table::<Ticket>()?;
+        store.insert(&tickets)?;
         example!(backlog);
         example!(totals);
         assert_eq!(totals, (3, 21));
@@ -300,17 +308,21 @@ mod scenarios {
         let incoming = stream::iter(backlog_rows());
         example!(watch_ids);
         assert_eq!(
-            (local.yielded, from_sqlite.yielded, streamed.yielded),
+            (
+                local.progress.yielded,
+                from_sqlite.progress.yielded,
+                streamed.progress.yielded
+            ),
             (3, 3, 3)
         );
         example!(any);
         assert!(any_open);
-        let mut observed = vec![];
-        let show_id = |id| observed.push(id);
+        let observed = Mutex::new(vec![]);
+        let show_id = |id| observed.lock().unwrap().push(id);
         example!(first_ids);
         assert_eq!(ids, [2, 3, 4]);
-        assert_eq!(observed, ids);
-        let ranked = db.order_by(|t| t.id).select(|t| t.id);
+        assert_eq!(observed.into_inner().unwrap(), ids);
+        let ranked = (&db).order_by(|t| t.id).select(|t| t.id);
         let mut rendered = vec![];
         let mut render = |page: Vec<i64>| rendered.extend(page);
         example!(draw);
@@ -373,9 +385,11 @@ mod scenarios {
     #[tokio::test]
     async fn relations() -> anyhow::Result<()> {
         let (orders, items) = order_rows();
-        let db = SqliteDatabase::open_in_memory()?;
-        let db_orders = db.create_table(&orders)?;
-        let db_items = db.create_table(&items)?;
+        let db = Sqlite::in_memory()?;
+        let db_orders = db.create_table::<Order>()?;
+        db.insert(&orders)?;
+        let db_items = db.create_table::<OrderItem>()?;
+        db.insert(&items)?;
         example!(paid);
         assert_eq!(paid_total, 35);
         example!(waiting);
@@ -390,25 +404,26 @@ mod scenarios {
         assert_eq!(values, [20, 15, 100]);
         assert_eq!(total, 135);
         example!(having);
-        assert_eq!(large.select(|o| o.id).to_vec()?, [1]);
-        assert_eq!(ready.select(|o| o.id).to_vec()?, [1]);
+        assert_eq!(large.select(|o| o.id).all().run()?, [1]);
+        assert_eq!(ready.select(|o| o.id).all().run()?, [1]);
         Ok(())
     }
 
     #[tokio::test]
     async fn policies() -> anyhow::Result<()> {
+        use linqr::guard::Guard;
         use linqr_cedar::cedar_policy::{Authorizer, Context, Entities, PolicySet, Request};
-        use linqr_rules::PolicyAuditExt;
         use sqlx::Connection;
         let tickets = backlog_rows();
-        let store = SqliteDatabase::open_in_memory()?;
-        let db = store.create_table(&tickets)?;
+        let store = Sqlite::in_memory()?;
+        let db = store.create_table::<Ticket>()?;
+        store.insert(&tickets)?;
         example!(rules);
         assert_eq!(triage.accepted.len(), 3);
         assert_eq!(archived.len(), 1);
         assert_eq!(archived[0].id, 1);
 
-        let guard = linqr_guard::Guard::for_entity::<Ticket>();
+        let guard = Guard::for_entity::<Ticket>();
         let context = ();
         example!(guard);
         assert!(!summary.to_string().is_empty());
@@ -460,7 +475,8 @@ mod scenarios {
                 total: 9,
             },
         ];
-        let db = store.create_table(&invoices)?;
+        let db = store.create_table::<Invoice>()?;
+        store.insert(&invoices)?;
         example!(rate);
         assert_eq!(rejected_ids, [1]);
         assert_eq!(violations.len(), 1);
@@ -470,7 +486,7 @@ mod scenarios {
 
     #[test]
     fn mongodb_guides() -> anyhow::Result<()> {
-        use linqr_mongodb::{live, MongoDatabase};
+        use linqr_mongodb::{live, MongoSync};
         let Some(uri) = live::discover_uri() else {
             anyhow::ensure!(
                 std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none(),
@@ -492,10 +508,11 @@ mod scenarios {
                 self.0.drop().run().expect("drop disposable guide database");
             }
         }
-        let _cleanup = Cleanup(db.database().clone());
+        let raw_db = db.database().clone();
+        let _cleanup = Cleanup(raw_db.clone());
         let (left, right) = order_rows();
-        orders.insert_ordered(&left)?;
-        items.insert_ordered(&right)?;
+        db.insert_ordered_named("orders", &left)?;
+        db.insert_ordered_named("items", &right)?;
         example!(paid);
         assert_eq!(paid_total, 35);
         {
@@ -521,26 +538,25 @@ mod scenarios {
                 points,
                 assignee: assignee.map(String::from),
             });
-            let handle = db.collection("scoped");
-            handle.insert_ordered(&data)?;
-            let collection = handle.collection().clone();
+            db.insert_ordered_named("scoped", &data)?;
             example!(mongo_scope);
             assert_eq!((urgent.len(), urgent[0].id, points, open), (1, 1, 13, 2));
         }
-        db.collection("tickets").insert_ordered(&backlog_rows())?;
+        db.insert_ordered_named("tickets", &backlog_rows())?;
         tokio::runtime::Runtime::new()?.block_on(async {
             let client = mongodb::Client::with_uri_str(uri).await?;
-            let collection = client.database(database_name).collection("tickets");
+            let raw_async_db = client.database(database_name);
             let open_ids = Ticket::plan().query(|t| t.open).select(|t| t.id);
-            let mut ids = vec![];
-            let mut percentages = vec![];
-            let show_id = |id| ids.push(id);
-            let show_percent = |p| percentages.push(p);
+            let ids = Mutex::new(vec![]);
+            let percentages = Mutex::new(vec![]);
+            let show_id = |id| ids.lock().unwrap().push(id);
+            let show_percent = |p| percentages.lock().unwrap().push(p);
             example!(mongo_watch);
-            assert_eq!(remote.yielded, 3);
+            assert_eq!(remote.progress.yielded, 3);
+            let mut ids = ids.into_inner().unwrap();
             ids.sort();
             assert_eq!(ids, [2, 3, 4]);
-            assert_eq!(percentages.last(), Some(&100));
+            assert_eq!(percentages.into_inner().unwrap().last(), Some(&100));
             Ok(())
         })
     }
@@ -568,9 +584,9 @@ async fn compiler_and_scope() -> anyhow::Result<()> {
     let (_, params) =
         prepare::<Row, linqr_sqlite::SqliteCompiler>(None, &plan, TerminalDemand::Count)?;
     assert!(!params.is_empty());
-    let db = linqr_sqlite::AsyncSqliteDb::new(std::sync::Arc::new(
-        linqr_sqlite::SqliteStore::open_in_memory(&rows)?,
-    ));
+    let sqlite = linqr_sqlite::Sqlite::in_memory()?;
+    let db = sqlite.create_table::<Row>()?;
+    sqlite.insert(&rows)?;
     example!(visible);
     assert_eq!(visible, 1);
     Ok(())
@@ -595,7 +611,7 @@ fn nullable_equality() -> anyhow::Result<()> {
         },
     ];
     example!(nullable);
-    assert_eq!((plain.count()?, explicit.count()?), (1, 1));
+    assert_eq!((plain.count().run()?, explicit.count().run()?), (1, 1));
     Ok(())
 }
 

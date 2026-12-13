@@ -3,7 +3,7 @@
 
 use linqr::Queryable;
 use linqr_conformance::*;
-use linqr_storage::*;
+use linqr_store::*;
 
 #[derive(Clone)]
 struct ReferenceDriver;
@@ -260,7 +260,7 @@ fn a_driver_that_rejects_everything_is_not_compliant() {
 
 #[test]
 fn a_total_order_is_compared_as_a_sequence_and_anything_else_as_a_bag() {
-    use linqr_storage::OrderState::*;
+    use linqr_store::OrderState::*;
     assert!(rows_match_by_order_state(&[1, 2, 2], &[2, 1, 2], UnorderedBag));
     assert!(rows_match_by_order_state(&[1, 2, 2], &[2, 1, 2], PartialOrder));
     assert!(!rows_match_by_order_state(&[1, 2, 2], &[2, 1, 2], TotalOrder));

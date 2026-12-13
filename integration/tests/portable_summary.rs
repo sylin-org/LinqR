@@ -1,8 +1,8 @@
 use linqr::prelude::*;
-use linqr_mongodb::{live, AsyncMongoCollection};
-use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
-use linqr_storage::StorageError;
-use std::sync::Arc;
+use linqr_mongodb::{live, Mongo};
+use linqr_sqlite::Sqlite;
+use linqr_store::StorageError;
+use std::future::IntoFuture;
 
 #[derive(Queryable)]
 struct Ticket {
@@ -51,17 +51,24 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
         },
     ];
     let backlog = Ticket::plan().query(|t| t.open).order_by(|t| t.id);
-    let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&rows)?));
+    let sqlite_db = Sqlite::in_memory()?;
+    let sqlite_owned = sqlite_db.create_table::<Ticket>()?;
+    sqlite_db.insert(&rows)?;
+    let sqlite = &sqlite_owned;
+
     let cases = [
         (backlog.clone().take(2), (2, 8)),
         (backlog.clone().take(1), (1, 0)),
         (backlog.clone().take(0), (0, 0)),
         (backlog.clone().skip(4).take(2).query(|t| t.id > 5), (1, -1)),
+        // Associative multiset `i64` sum: `[i64::MAX, 1, -1]` cancels to `i64::MAX`!
+        (backlog.clone().skip(2), (3, i64::MAX)),
     ];
     for (plan, expected) in &cases {
         assert_eq!(
             rows.apply(plan)
-                .summarize(|g| (g.count(), g.sum(|t| t.points)))?,
+                .summarize(|g| (g.count(), g.sum(|t| t.points)))
+                .run()?,
             *expected
         );
         assert_eq!(
@@ -72,17 +79,16 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
             *expected
         );
     }
-    let extremes = backlog.clone().skip(2);
+    let true_overflow = backlog.clone().skip(2).take(2);
     assert!(matches!(
         sqlite
-            .apply(&extremes)
+            .apply(&true_overflow)
             .summarize(|g| (g.count(), g.sum(|t| t.points)))
             .await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     assert_eq!(
-        sqlite
-            .scoped(|t| t.id < 4)
+        (&sqlite.scoped(|t| t.id < 4))
             .apply(&backlog)
             .summarize(|g| (g.count(), g.sum(q!(|t| t.points))))
             .await?,
@@ -94,9 +100,9 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
         return Ok(());
     };
     let scratch = live::Scratch::seeded(db, &rows)?;
-    let mongo =
-        AsyncMongoCollection::<Ticket>::connect(&uri, db.name(), scratch.0.collection().name())
-            .await?;
+    let mongo_db = Mongo::connect(&uri, db.name()).await?;
+    let mongo_owned = mongo_db.collection_named::<Ticket>(scratch.0.name());
+    let mongo = &mongo_owned;
     for (plan, expected) in cases {
         assert_eq!(
             mongo
@@ -108,14 +114,13 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
     }
     assert!(matches!(
         mongo
-            .apply(&extremes)
+            .apply(&true_overflow)
             .summarize(|g| (g.count(), g.sum(|t| t.points)))
             .await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     assert_eq!(
-        mongo
-            .scoped(|t| t.id < 4)
+        (&mongo.scoped(|t| t.id < 4))
             .apply(&backlog)
             .summarize(|g| (g.count(), g.sum(q!(|t| t.points))))
             .await?,
@@ -131,11 +136,14 @@ async fn mongo_summary_yields_while_waiting_for_server_handshake() -> anyhow::Re
         "mongodb://{}/?directConnection=true&serverSelectionTimeoutMS=5000",
         listener.local_addr()?
     );
-    let db = AsyncMongoCollection::<Ticket>::connect(&uri, "linqr", "tickets").await?;
+    let mongo_db = Mongo::connect(&uri, "linqr").await?;
+    let coll_owned = mongo_db.collection_named::<Ticket>("tickets");
+    let coll = &coll_owned;
     let plan = Ticket::plan().query(|t| t.open);
-    let result = db
+    let result = coll
         .apply(&plan)
-        .summarize(|g| (g.count(), g.sum(|t| t.points)));
+        .summarize(|g| (g.count(), g.sum(|t| t.points)))
+        .into_future();
     tokio::pin!(result);
     tokio::select! {
         biased;

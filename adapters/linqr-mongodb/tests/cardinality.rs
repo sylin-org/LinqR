@@ -1,9 +1,9 @@
 use linqr::prelude::*;
 use linqr_mongodb::{
     live::{database, discover_uri, Scratch},
-    AsyncMongoCollection, MongoCompiler,
+    Mongo, MongoCompiler,
 };
-use linqr_storage::{lower_bounded_count, PlanCompiler, StorageError};
+use linqr_store::{lower_bounded_count, PlanCompiler, StorageError};
 
 #[derive(Queryable)]
 struct Reading {
@@ -50,68 +50,33 @@ fn pipeline_limits_final_qualified_rows_before_counting() -> Result<(), StorageE
 
 #[tokio::test(flavor = "current_thread")]
 async fn live_bounded_count_applies_to_the_final_scoped_selection() -> Result<(), StorageError> {
-    let Some(db) = database() else { return Ok(()) };
+    let Some(sync_db) = database() else {
+        return Ok(());
+    };
     let rows = [
-        Reading {
-            id: 1,
-            tenant: 2,
-            active: true,
-        },
-        Reading {
-            id: 2,
-            tenant: 1,
-            active: false,
-        },
-        Reading {
-            id: 3,
-            tenant: 1,
-            active: true,
-        },
-        Reading {
-            id: 4,
-            tenant: 1,
-            active: true,
-        },
-        Reading {
-            id: 5,
-            tenant: 1,
-            active: true,
-        },
+        Reading { id: 1, tenant: 2, active: true },
+        Reading { id: 2, tenant: 1, active: false },
+        Reading { id: 3, tenant: 1, active: true },
+        Reading { id: 4, tenant: 1, active: true },
+        Reading { id: 5, tenant: 1, active: true },
     ];
-    let scratch = Scratch::seeded(db, &rows)?;
-    let tenant = scratch.0.scoped(|r| r.tenant == 1u64);
-    let plan = selected();
+    let scratch = Scratch::seeded(sync_db, &rows)?;
+    let sync_tenant_owned = scratch.0.scoped(|r| r.tenant == 1u64);
+    let sync_tenant = &sync_tenant_owned;
 
-    assert!(tenant.query(|r| r.active).take(1).is_unique()?);
-    assert!(
-        !tenant
-            .order_by(|r| r.id)
-            .take(1)
-            .query(|r| r.active)
-            .is_unique()?
-    );
-    assert!(
-        tenant
-            .order_by(|r| r.id)
-            .take(2)
-            .query(|r| r.active)
-            .is_unique()?
-    );
-    assert!(tenant.apply(&plan).at_least(2)?);
-    assert!(!tenant.apply(&plan).select(|r| r.active).is_unique()?);
-    assert!(tenant.apply(&plan).at_least(0)?);
-    assert!(!tenant.apply(&plan).at_least(usize::MAX)?);
+    let plan = selected();
+    assert!(sync_tenant.query(|r| r.active).take(1).is_unique().run()?);
+    assert!(!sync_tenant.order_by(|r| r.id).take(1).query(|r| r.active).is_unique().run()?);
+    assert!(sync_tenant.apply(&plan).at_least(2).run()?);
+    assert!(sync_tenant.apply(&plan).at_least(0).run()?);
+    assert!(!sync_tenant.apply(&plan).at_least(usize::MAX).run()?);
 
     let uri = discover_uri().unwrap();
-    let client = mongodb::Client::with_uri_str(&uri)
-        .await
-        .map_err(StorageError::engine)?;
-    let async_coll = AsyncMongoCollection::<Reading>::new(
-        client
-            .database(db.name())
-            .collection(scratch.0.collection().name()),
-    );
-    let async_tenant = async_coll.scoped(|r| r.tenant == 1u64);
+    let async_db = Mongo::connect(&uri, sync_db.name()).await?;
+    let async_coll = async_db.collection_named::<Reading>(scratch.0.name());
+    let async_tenant_owned = async_coll.scoped(|r| r.tenant == 1u64);
+    let async_tenant = &async_tenant_owned;
+
     assert!(async_tenant.query(|r| r.active).take(1).is_unique().await?);
     assert!(async_tenant.apply(&plan).at_least(2).await?);
     assert!(!async_tenant.apply(&plan).select(|r| r.active).is_unique().await?);

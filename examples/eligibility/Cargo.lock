@@ -204,7 +204,6 @@ dependencies = [
  "anyhow",
  "futures-util",
  "linqr",
- "linqr-rules",
  "linqr-sqlx",
  "linqr-stream",
  "sqlx",
@@ -631,58 +630,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "linqr-relational"
-version = "0.1.0-rc.1"
-dependencies = [
- "linqr",
- "linqr-relational-macros",
- "linqr-storage",
- "serde_json",
-]
-
-[[package]]
-name = "linqr-relational-macros"
-version = "0.1.0-rc.1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "linqr-rules"
-version = "0.1.0-rc.1"
-dependencies = [
- "linqr",
- "linqr-rules-macros",
-]
-
-[[package]]
-name = "linqr-rules-macros"
-version = "0.1.0-rc.1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "linqr-sqlx"
 version = "0.1.0-rc.1"
 dependencies = [
  "futures-core",
  "linqr",
- "linqr-relational",
- "linqr-storage",
+ "linqr-store",
  "sqlx",
  "tokio",
 ]
 
 [[package]]
-name = "linqr-storage"
+name = "linqr-store"
 version = "0.1.0-rc.1"
 dependencies = [
  "linqr",
+ "linqr-store-macros",
+]
+
+[[package]]
+name = "linqr-store-macros"
+version = "0.1.0-rc.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

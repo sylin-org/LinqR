@@ -36,33 +36,87 @@ error[E0277]: the trait bound `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bo
            and $N others
    = note: required for `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>)` to implement `SelectShape`
 
-error[E0599]: the method `collect_into` exists for struct `Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>), _, Projected>`, but its trait bounds were not satisfied
-  --> tests/ui/projection_wrong_shape.rs:18:10
+error[E0277]: the trait bound `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>: MemCollect<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>), Projected>` is not satisfied
+  --> tests/ui/projection_wrong_shape.rs:18:20
+   |
+18 |         .collect().run().unwrap();
+   |                    ^^^ unsatisfied trait bound
+   |
+   = help: the trait `MemCollect<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>), Projected>` is not implemented for `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>`
+help: the following other types implement trait `MemCollect<S, Out, Mode>`
+  --> src/collections.rs
+   |
+   |           impl<S: MemSource, Mode, $($g)*> MemCollect<S, $out, Mode> for $dest {
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Vec<Out>` implements `MemCollect<S, Out, Mode>`
+...
+   | / owned_dest! {
+   | |     impl[Out: FromRow] Out => Vec<Out>;
+   | |     impl[Out: FromRow] Out => Option<Out>;
+   | |     impl[Out: FromRow] Out => VecDeque<Out>;
+...  |
+   | |     impl[K: FromRow + Ord, V: FromRow] (K, V) => BTreeMap<K, V>;
+   | | }
+   | |_- in this macro invocation
+...
+   | /         impl<'a, T: Queryable, Mode: crate::ir::WholeRowMode, S: MemSource<Entity = T, Item = &'a T>, $($g)*>
+   | |             MemCollect<S, T, Mode> for $dest
+   | |____________________________________________^ `Vec<&T>` implements `MemCollect<S, T, Mode>`
+...
+   | / borrowed_dest! {
+   | |     impl[] Vec<&'a T>;
+   | |     impl[] Option<&'a T>;
+   | |     impl[] VecDeque<&'a T>;
+   | |     impl[H: BuildHasher + Default] HashSet<&'a T, H> [where T: Eq + Hash];
+   | |     impl[] BTreeSet<&'a T> [where T: Ord];
+   | | }
+   | |_- in this macro invocation
+   = note: required for `CollectOp<(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>), Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>, Projected>` to implement `QuestionSync<&Vec<linqr_fixture::Product>, (), linqr::InMemory>`
+   = note: this error originates in the macro `owned_dest` which comes from the expansion of the macro `borrowed_dest` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>: MemCollect<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>), Projected>` is not satisfied
+  --> tests/ui/projection_wrong_shape.rs:16:58
    |
 16 |       let _: Vec<(u64, u64, i64, i64, bool, bool, Tier)> = rows
-   |  __________________________________________________________-
+   |  __________________________________________________________^
 17 | |         .select(|p| (p.id, p.tenant_id, p.price, p.price, p.available, p.featured, p.tier))
-18 | |         .collect_into().unwrap();
-   | |         -^^^^^^^^^^^^ method cannot be called due to unsatisfied trait bounds
-   | |_________|
+18 | |         .collect().run().unwrap();
+   | |________________________^ unsatisfied trait bound
    |
+   = help: the trait `MemCollect<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>), Projected>` is not implemented for `Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>`
+help: the following other types implement trait `MemCollect<S, Out, Mode>`
+  --> src/collections.rs
    |
-  ::: src/query.rs
-   |
-   |   pub struct Query<S: LinqSource, Out, Dest = (), Mode = WholeRow, I = S> {
-   |   ----------------------------------------------------------------------- doesn't satisfy `_: Iterator`
-   |
-   = note: the following trait bounds were not satisfied:
-           `&Vec<linqr_fixture::Product>: Executor`
-           `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>): ColumnType`
-           which is required by `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>): FromRow`
-           `Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>), _, Projected>: Iterator`
-           which is required by `&mut Query<&Vec<linqr_fixture::Product>, (Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>), _, Projected>: Iterator`
+   |           impl<S: MemSource, Mode, $($g)*> MemCollect<S, $out, Mode> for $dest {
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Vec<Out>` implements `MemCollect<S, Out, Mode>`
+...
+   | / owned_dest! {
+   | |     impl[Out: FromRow] Out => Vec<Out>;
+   | |     impl[Out: FromRow] Out => Option<Out>;
+   | |     impl[Out: FromRow] Out => VecDeque<Out>;
+...  |
+   | |     impl[K: FromRow + Ord, V: FromRow] (K, V) => BTreeMap<K, V>;
+   | | }
+   | |_- in this macro invocation
+...
+   | /         impl<'a, T: Queryable, Mode: crate::ir::WholeRowMode, S: MemSource<Entity = T, Item = &'a T>, $($g)*>
+   | |             MemCollect<S, T, Mode> for $dest
+   | |____________________________________________^ `Vec<&T>` implements `MemCollect<S, T, Mode>`
+...
+   | / borrowed_dest! {
+   | |     impl[] Vec<&'a T>;
+   | |     impl[] Option<&'a T>;
+   | |     impl[] VecDeque<&'a T>;
+   | |     impl[H: BuildHasher + Default] HashSet<&'a T, H> [where T: Eq + Hash];
+   | |     impl[] BTreeSet<&'a T> [where T: Ord];
+   | | }
+   | |_- in this macro invocation
+   = note: required for `CollectOp<(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>), Vec<(u64, u64, i64, i64, bool, bool, linqr_fixture::Tier)>, Projected>` to implement `QuestionSync<&Vec<linqr_fixture::Product>, (), linqr::InMemory>`
+   = note: this error originates in the macro `owned_dest` which comes from the expansion of the macro `borrowed_dest` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: the trait bound `BriefProj<Val<u64>, Val<String>>: SelectShape` is not satisfied
   --> tests/ui/projection_wrong_shape.rs:21:30
    |
-21 |     let _: Vec<Brief> = rows.select(|p| BriefProj { id: p.id, price: p.name }).collect_into().unwrap();
+21 |     let _: Vec<Brief> = rows.select(|p| BriefProj { id: p.id, price: p.name }).collect().run().unwrap();
    |                              ^^^^^^ unsatisfied trait bound
    |
 help: the trait `SelectShape` is not implemented for `BriefProj<Val<u64>, Val<String>>`
@@ -81,7 +135,7 @@ help: the trait `SelectShape` is conditionally implemented for `BriefProj<__P0, 
 error[E0308]: mismatched types
   --> tests/ui/projection_wrong_shape.rs:22:37
    |
-22 |     let _: Vec<Brief> = rows.select(q!(|p| BriefProj { id: p.id, price: p.name })).collect_into().unwrap();
+22 |     let _: Vec<Brief> = rows.select(q!(|p| BriefProj { id: p.id, price: p.name })).collect().run().unwrap();
    |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Ex<i64>`, found `Ex<String>`
    |
    = note: expected struct `Ex<i64>`

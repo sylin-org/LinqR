@@ -1,8 +1,7 @@
-//! Build queries over a [`LinqSource`] and request results through [`Terminals`].
+//! Build queries over a [`LinqSource`] and execute them lazily through [`Exec`](crate::Exec) or [`Rows`](crate::Rows).
 //!
-//! A [`Query`] combines a source with the stages the caller has composed.
-//! [`Executor`] and [`AsyncExecutor`] describe how sources answer row, count and
-//! existence requests. Aggregates use [`crate::AggregateSource`].
+//! A [`Query`] combines a source with the relational stages the caller has composed.
+//! [`Executor`] and [`AsyncExecutor`] describe how sources execute finished plans.
 //!
 //! # One entry point for both frontends
 //!
@@ -26,12 +25,17 @@
 //! type keeps the `Fn` bound, so `|p| p.available && p.price >= min` needs no annotation.
 
 use crate::capture::*;
-use crate::cardinality::CardinalitySource;
+use crate::cardinality::Cardinality;
+use crate::entity::HasKey;
+use crate::exec::{AllOp, CollectOp, Exec, KeyArg, OneOp, SeekOp};
 use crate::explicit::{run_explicit, Ex, ExShape, ExSortKeys, Q};
-use crate::join::QueryInput;
 use crate::ir::*;
+use crate::join::QueryInput;
+use crate::question::{Exists, Measures, NotExists, Question, RowCount};
+use crate::seek::Cursor;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::future::{Future, IntoFuture};
+use std::fmt::Display;
+use std::future::Future;
 use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
 
@@ -303,7 +307,7 @@ impl<T: Queryable, V: ExShape> IntoSelect<T> for Q<V> {
 /// preserving `WholeRow` and `Projected` as themselves.
 #[doc(hidden)]
 pub trait StagedMode {
-    type Staged;
+    type Staged: StagedMode<Staged = Self::Staged>;
 }
 impl StagedMode for Predicate {
     type Staged = WholeRow;
@@ -485,6 +489,15 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         let plan = self.query(f);
         match plan.capture_error() { Some(error) => Err(error), None => Ok(plan) }
     }
+    /// Appends the two-valued negation of `f` as an ordered `Filter` stage.
+    pub fn unless<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(mut self, f: F) -> Self {
+        let Ok(e) = self.predicate(f) else { return self };
+        let plan = self.logical.data_mut();
+        let neg = plan.arena.mk_negated(e);
+        plan.stages.push(LogicalStage::Filter(neg));
+        plan.refresh_mask();
+        self
+    }
     pub fn order_by<K: IntoOrder<Out>, F: Fn(&Out::Proxy) -> K>(mut self, f: F) -> Plan<T, Out, M::Staged>
     where
         M: StagedMode,
@@ -580,6 +593,11 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         Plan::from_logical(self.logical)
     }
 
+    /// Composes another specification onto this plan. Alias for [`Plan::then`].
+    pub fn apply<N, Next: ComposeMode<M>>(self, other: &Plan<O, N, Next>) -> Plan<T, N, Next::Output> {
+        self.then(other)
+    }
+
     pub fn apply_if<Next: ComposeMode<M, Output = M>>(
         self,
         condition: bool,
@@ -669,7 +687,21 @@ impl<T: Queryable> TryFrom<Plan<T>> for Filter<T> {
     }
 }
 
+impl<T: Queryable> TryFrom<LogicalPlan<T>> for Filter<T> {
+    type Error = PlanAlgebraError;
+    fn try_from(logical: LogicalPlan<T>) -> Result<Self, Self::Error> {
+        if !logical.is_filter_only() {
+            return Err(PlanAlgebraError::ExpectedFilterOnly);
+        }
+        Ok(Plan::from_logical(logical))
+    }
+}
+
 impl<T: Queryable> Filter<T> {
+    /// Converts any whole-row plan (`WholeRow` or `Predicate`) into a `Filter<T>` if it has only filter stages.
+    pub fn try_from_plan<M: WholeRowMode>(plan: Plan<T, T, M>) -> Result<Self, PlanAlgebraError> {
+        Self::try_from(plan.logical)
+    }
     /// Builds a statically typed `Filter<T>` from the public expression arena.
     pub fn try_from_expr(
         build: impl FnOnce(&mut PlanArena) -> ExprId,
@@ -682,6 +714,171 @@ impl<T: Queryable> Filter<T> {
 
     /// Infallibly disjoins two typed `Filter<T>` predicates.
     pub fn or_plan(self, other: &Self) -> Self { self.combine_filters(Some(other)) }
+
+    /// Evaluates this filter against a single in-memory row.
+    pub fn matches(&self, row: &T) -> Result<bool, EvalError> {
+        self.validate()?;
+        if let Some(known) = self.known_filter() {
+            return eval_known(known, row);
+        }
+        if self.is_empty_plan() {
+            return Ok(true);
+        }
+        let arena = self.arena();
+        for stage in self.stages() {
+            if let LogicalStage::Filter(id) = stage {
+                if eval_expr(&arena.nodes, &arena.params, *id, row)? != Scalar::Bool(true) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Classifies how a row's membership in this filter changed between `before` and `after`.
+    pub fn classify(&self, before: Option<&T>, after: Option<&T>) -> Result<Transition, EvalError> {
+        self.validate()?;
+        let was = before.map(|r| self.matches(r)).transpose()?.unwrap_or(false);
+        let now = after.map(|r| self.matches(r)).transpose()?.unwrap_or(false);
+        Ok(match (was, now) {
+            (false, false) => Transition::Unmatched,
+            (false, true) => Transition::Entered,
+            (true, false) => Transition::Exited,
+            (true, true) => {
+                let (Some(b), Some(a)) = (before, after) else {
+                    unreachable!();
+                };
+                if b.try_leaf_scalars()? != a.try_leaf_scalars()? {
+                    Transition::Modified
+                } else {
+                    Transition::Unmatched
+                }
+            }
+        })
+    }
+
+    /// Produces a [`Delta`] event for a row change, or `None` when the row is unchanged or unmatched.
+    pub fn transition<R: std::borrow::Borrow<T>>(
+        &self,
+        before: Option<R>,
+        after: Option<R>,
+    ) -> Result<Option<Delta<R>>, EvalError> {
+        let tr = self.classify(
+            before.as_ref().map(std::borrow::Borrow::borrow),
+            after.as_ref().map(std::borrow::Borrow::borrow),
+        )?;
+        Ok(match tr {
+            Transition::Unmatched => None,
+            Transition::Entered => Some(Delta::Entered(after.expect("Entered requires after"))),
+            Transition::Modified => Some(Delta::Modified {
+                before: before.expect("Modified requires before"),
+                after: after.expect("Modified requires after"),
+            }),
+            Transition::Exited => Some(Delta::Exited(before.expect("Exited requires before"))),
+        })
+    }
+}
+
+fn eval_known<T: Queryable>(known: KnownExpr, row: &T) -> Result<bool, EvalError> {
+    match known {
+        KnownExpr::Field(fid) => Ok(row.field_scalar(fid).checked()? == Scalar::Bool(true)),
+        KnownExpr::Signed(fid, op, n) => {
+            let Scalar::I64(a) = row.field_scalar(fid).checked()? else {
+                unreachable!("signed known filter requires i64 scalar");
+            };
+            Ok(match op {
+                CmpOp::Eq => a == n,
+                CmpOp::Ne => a != n,
+                CmpOp::Lt => a < n,
+                CmpOp::Le => a <= n,
+                CmpOp::Gt => a > n,
+                CmpOp::Ge => a >= n,
+            })
+        }
+        KnownExpr::Unsigned(fid, op, n) => {
+            let Scalar::U64(a) = row.field_scalar(fid).checked()? else {
+                unreachable!("unsigned known filter requires u64 scalar");
+            };
+            Ok(match op {
+                CmpOp::Eq => a == n,
+                CmpOp::Ne => a != n,
+                CmpOp::Lt => a < n,
+                CmpOp::Le => a <= n,
+                CmpOp::Gt => a > n,
+                CmpOp::Ge => a >= n,
+            })
+        }
+    }
+}
+
+impl<T: Queryable> std::ops::BitAnd<Filter<T>> for Filter<T> {
+    type Output = Filter<T>;
+    fn bitand(self, rhs: Filter<T>) -> Filter<T> {
+        self.then(&rhs)
+    }
+}
+
+impl<T: Queryable> std::ops::BitAnd<&Filter<T>> for Filter<T> {
+    type Output = Filter<T>;
+    fn bitand(self, rhs: &Filter<T>) -> Filter<T> {
+        self.then(rhs)
+    }
+}
+
+impl<T: Queryable> std::ops::BitAnd<Filter<T>> for &Filter<T> {
+    type Output = Filter<T>;
+    fn bitand(self, rhs: Filter<T>) -> Filter<T> {
+        self.clone().then(&rhs)
+    }
+}
+
+impl<T: Queryable> std::ops::BitAnd<&Filter<T>> for &Filter<T> {
+    type Output = Filter<T>;
+    fn bitand(self, rhs: &Filter<T>) -> Filter<T> {
+        self.clone().then(rhs)
+    }
+}
+
+impl<T: Queryable> std::ops::BitOr<Filter<T>> for Filter<T> {
+    type Output = Filter<T>;
+    fn bitor(self, rhs: Filter<T>) -> Filter<T> {
+        self.or_plan(&rhs)
+    }
+}
+
+impl<T: Queryable> std::ops::BitOr<&Filter<T>> for Filter<T> {
+    type Output = Filter<T>;
+    fn bitor(self, rhs: &Filter<T>) -> Filter<T> {
+        self.or_plan(rhs)
+    }
+}
+
+impl<T: Queryable> std::ops::BitOr<Filter<T>> for &Filter<T> {
+    type Output = Filter<T>;
+    fn bitor(self, rhs: Filter<T>) -> Filter<T> {
+        self.combine_filters(Some(&rhs))
+    }
+}
+
+impl<T: Queryable> std::ops::BitOr<&Filter<T>> for &Filter<T> {
+    type Output = Filter<T>;
+    fn bitor(self, rhs: &Filter<T>) -> Filter<T> {
+        self.combine_filters(Some(rhs))
+    }
+}
+
+impl<T: Queryable> std::ops::Not for Filter<T> {
+    type Output = Filter<T>;
+    fn not(self) -> Filter<T> {
+        Filter::not(self)
+    }
+}
+
+impl<T: Queryable> std::ops::Not for &Filter<T> {
+    type Output = Filter<T>;
+    fn not(self) -> Filter<T> {
+        self.combine_filters(None)
+    }
 }
 
 impl<T: Queryable, M> Plan<T, T, M> {
@@ -731,29 +928,27 @@ impl<T: Queryable> PreparedPlan<'_, T> {
 // Sources
 // ============================================================================
 
-/// Unified pipeline struct. `plan` is private, so callers cannot mutate it or strip a handle's mandatory scope.
-/// `Out` is the element type (the entity, or a projected pair); `Dest` is the container the
-/// destination asks for (`Vec`, `Option`, `HashMap`), left as `()` until then.
-pub struct Query<S: LinqSource, Out, Dest = (), Mode = WholeRow, I = S> {
+/// Pure relational query pipeline bound to a source `I` resolving to `S`.
+/// `plan` is private so callers cannot mutate it directly or strip a handle's mandatory scope.
+/// Calling any terminal transitions to a lazy [`Exec`] or pull-first [`Rows`](crate::Rows) cursor.
+pub struct Query<S: LinqSource, Out = <S as LinqSource>::Entity, Mode = WholeRow, I = S> {
     pub(crate) source: I,
     pub(crate) plan: Plan<S::Entity, Out, Mode>,
-    _marker: PhantomData<fn() -> (Out, Dest)>,
+    _marker: PhantomData<fn() -> Out>,
 }
 
-impl<S: LinqSource, Out, Dest, M> Query<S, Out, Dest, M> {
+impl<S: LinqSource, Out, M> Query<S, Out, M> {
     pub(crate) fn start(source: S, plan: Plan<S::Entity, Out, M>) -> Self {
         Self::from_input(source, plan)
     }
-}
 
-impl<S: LinqSource, Out, M> Query<S, Out, (), M> {
     /// Save a reusable plan. The stages are shared until an edit and scopes stay on the handle.
     pub fn plan(&self) -> Plan<S::Entity, Out, M> {
         self.plan.clone()
     }
 }
 
-impl<S: LinqSource, Out, Dest, M, I: QueryInput<S>> Query<S, Out, Dest, M, I> {
+impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, M, I> {
     /// Resolves the input graph for execution and returns its remaining output stages.
     pub fn into_parts(self) -> (S, Plan<S::Entity, Out, M>) {
         (self.source.resolve(), self.plan)
@@ -768,53 +963,51 @@ impl<S: LinqSource, Out, Dest, M, I: QueryInput<S>> Query<S, Out, Dest, M, I> {
         }
     }
 
-    pub fn skip(self, n: usize) -> Query<S, Out, Dest, M::Staged, I>
+    pub fn skip(self, n: usize) -> Query<S, Out, M::Staged, I>
     where
         M: StagedMode,
     {
         Query::from_input(self.source, self.plan.skip(n))
     }
 
-    pub fn take(self, n: usize) -> Query<S, Out, Dest, M::Staged, I>
+    pub fn take(self, n: usize) -> Query<S, Out, M::Staged, I>
     where
         M: StagedMode,
     {
         Query::from_input(self.source, self.plan.take(n))
     }
 
-    pub fn take_opt(self, count: Option<usize>) -> Query<S, Out, Dest, M::Staged, I>
+    pub fn take_opt(self, count: Option<usize>) -> Query<S, Out, M::Staged, I>
     where
         M: StagedMode,
     {
         Query::from_input(self.source, self.plan.take_opt(count))
     }
 
-    pub fn skip_opt(self, count: Option<usize>) -> Query<S, Out, Dest, M::Staged, I>
+    pub fn skip_opt(self, count: Option<usize>) -> Query<S, Out, M::Staged, I>
     where
         M: StagedMode,
     {
         Query::from_input(self.source, self.plan.skip_opt(count))
     }
-
 }
 
 pub trait LinqSource: Sized {
     type Entity: Queryable;
 
-    /// Execute a complete question using this source's native terminal.
-    fn run<K: crate::question::Answer<Self>>(self, question: &crate::Question<Self::Entity, K>) -> K::Output {
-        question.clone().execute(self)
+    /// Execution family marker used by [`Exec`] for coherence-safe sync/async dispatch.
+    #[doc(hidden)]
+    type Family;
+
+    /// Bind a saved [`Question`] to this source, returning a lazy [`Exec`] handle.
+    fn exec<K>(self, question: &Question<Self::Entity, K>) -> Exec<Self, Question<Self::Entity, K>>
+    where
+        K: Clone,
+    {
+        Exec::new(self, question.clone())
     }
 
-    /// Deliver a terminal answer through the ordinary watcher. No work until run.
-    fn observe<'a, K, M>(self, question: &crate::Question<Self::Entity, K>)
-        -> crate::watch::Observation<'a, crate::question::Single<Self, K, M>,
-            <K::Output as crate::question::Response<M>>::Value>
-    where K: crate::question::Answer<Self>, K::Output: crate::question::Response<M> {
-        crate::watch::Observation::new(crate::question::Single::new(self, question.clone()))
-    }
-
-    fn query<Dest, R, F>(self, f: F) -> Query<Self, Self::Entity, Dest>
+    fn query<R, F>(self, f: F) -> Query<Self, Self::Entity>
     where
         R: IntoFilter<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
@@ -823,7 +1016,7 @@ pub trait LinqSource: Sized {
     }
 
     /// Starts a query, returning capture refusal before any terminal runs.
-    fn try_query<Dest, R, F>(self, f: F) -> Result<Query<Self, Self::Entity, Dest>, CaptureError>
+    fn try_query<R, F>(self, f: F) -> Result<Query<Self, Self::Entity>, CaptureError>
     where
         R: IntoFilter<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
@@ -831,12 +1024,34 @@ pub trait LinqSource: Sized {
         Ok(Query::start(self, Plan::new().try_query(f)?))
     }
 
-    fn when_some<Dest, V: Clone, R: IntoFilter<Self::Entity>, F>(self, value: Option<V>, f: F) -> Query<Self, Self::Entity, Dest>
-    where F: Fn(&<Self::Entity as Queryable>::Proxy, V) -> R {
+    fn unless<R, F>(self, f: F) -> Query<Self, Self::Entity>
+    where
+        R: IntoFilter<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
+    {
+        Query::start(self, Plan::new().unless(f))
+    }
+
+    fn when<R, F>(self, cond: bool, f: F) -> Query<Self, Self::Entity>
+    where
+        R: IntoFilter<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
+    {
+        Query::start(self, Plan::new()).when(cond, f)
+    }
+
+    fn when_some<V: Clone, R: IntoFilter<Self::Entity>, F>(
+        self,
+        value: Option<V>,
+        f: F,
+    ) -> Query<Self, Self::Entity>
+    where
+        F: Fn(&<Self::Entity as Queryable>::Proxy, V) -> R,
+    {
         Query::start(self, Plan::new()).when_some(value, f)
     }
 
-    fn order_by<Dest, K, F>(self, f: F) -> Query<Self, Self::Entity, Dest>
+    fn order_by<K, F>(self, f: F) -> Query<Self, Self::Entity>
     where
         K: IntoOrder<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> K,
@@ -844,42 +1059,196 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new().order_by(f))
     }
 
-    fn select<P, NextDest, F>(self, f: F) -> Query<Self, P::Out, NextDest, Projected>
+    fn select<P, F>(self, f: F) -> Query<Self, P::Out, Projected>
     where
         P: IntoSelect<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
     {
-        Query::<Self, Self::Entity, ()>::start(self, Plan::new()).select(f)
+        Query::<Self, Self::Entity>::start(self, Plan::new()).select(f)
     }
 
-    fn distinct<NextDest>(self) -> Query<Self, Self::Entity, NextDest, Projected> {
+    fn distinct(self) -> Query<Self, Self::Entity, Projected> {
         Query::start(self, Plan::new().distinct())
     }
 
-    fn take<Dest>(self, n: usize) -> Query<Self, Self::Entity, Dest> {
+    fn take(self, n: usize) -> Query<Self, Self::Entity> {
         Query::start(self, Plan::new().take(n))
     }
 
-    /// Binds a detached plan to this source. A terminal such as `.exists()` requests the result.
-    fn apply<Dest, O, M>(self, plan: &Plan<Self::Entity, O, M>) -> Query<Self, O, Dest, M> {
-        Query::start(self, plan.clone())
-    }
-
-    fn skip<Dest>(self, n: usize) -> Query<Self, Self::Entity, Dest> {
+    fn skip(self, n: usize) -> Query<Self, Self::Entity> {
         Query::start(self, Plan::new().skip(n))
     }
 
-    fn all(self) -> Query<Self, Self::Entity, Vec<Self::Entity>> {
-        Query::start(self, Plan::new())
+    /// Binds a detached plan to this source. Follow with a terminal such as `.all()` or `.exists()`.
+    fn apply<O, M>(self, plan: &Plan<Self::Entity, O, M>) -> Query<Self, O, M> {
+        Query::start(self, plan.clone())
     }
 
-    fn one(self) -> Query<Self, Self::Entity, Option<Self::Entity>> {
-        Query::start(self, Plan::new())
+    // --- Direct terminals on `LinqSource` (delegating to canonical `Query` terminals) ---
+
+    fn all(self) -> Exec<Self, Question<Self::Entity, AllOp<Self::Entity, WholeRow>>> {
+        Query::start(self, Plan::new()).all()
+    }
+
+    fn one(self) -> Exec<Self, Question<Self::Entity, OneOp<Self::Entity, WholeRow>>> {
+        Query::start(self, Plan::new()).one()
+    }
+
+    fn collect<Dest>(
+        self,
+    ) -> Exec<Self, Question<Self::Entity, CollectOp<Self::Entity, Dest, WholeRow>>> {
+        Query::start(self, Plan::new()).collect()
+    }
+
+    fn count(self) -> Exec<Self, Question<Self::Entity, RowCount>> {
+        Query::start(self, Plan::new()).count()
+    }
+
+    fn exists(self) -> Exec<Self, Question<Self::Entity, Exists>> {
+        Query::start(self, Plan::new()).exists()
+    }
+
+    fn at_least(self, n: usize) -> Exec<Self, Question<Self::Entity, Cardinality>> {
+        Query::start(self, Plan::new()).at_least(n)
+    }
+
+    fn is_unique(self) -> Exec<Self, Question<Self::Entity, Cardinality>> {
+        Query::start(self, Plan::new()).is_unique()
+    }
+
+    fn find<K: KeyArg<<Self::Entity as HasKey>::Key>>(
+        self,
+        key: K,
+    ) -> Exec<Self, Question<Self::Entity, OneOp<Self::Entity, WholeRow>>>
+    where
+        Self::Entity: HasKey,
+    {
+        Query::start(self, Plan::new()).find(key)
+    }
+
+    fn every<R, F>(self, f: F) -> Exec<Self, Question<Self::Entity, NotExists>>
+    where
+        R: IntoFilter<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
+    {
+        Query::start(self, Plan::new()).every(f)
+    }
+
+    fn none<R, F>(self, f: F) -> Exec<Self, Question<Self::Entity, NotExists>>
+    where
+        R: IntoFilter<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
+    {
+        Query::start(self, Plan::new()).none(f)
+    }
+
+    fn top<K, F>(
+        self,
+        n: usize,
+        f: F,
+    ) -> Exec<Self, Question<Self::Entity, AllOp<Self::Entity, WholeRow>>>
+    where
+        K: IntoOrder<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> K,
+    {
+        Query::start(self, Plan::new()).top(n, f)
+    }
+
+    fn bottom<K, F>(
+        self,
+        n: usize,
+        f: F,
+    ) -> Exec<Self, Question<Self::Entity, AllOp<Self::Entity, WholeRow>>>
+    where
+        K: IntoOrder<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> K,
+    {
+        Query::start(self, Plan::new()).bottom(n, f)
+    }
+
+    fn pluck<P, F>(self, f: F) -> Exec<Self, Question<Self::Entity, AllOp<P::Out, Projected>>>
+    where
+        P: IntoSelect<Self::Entity>,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        Query::start(self, Plan::new()).pluck(f)
+    }
+
+    fn sum<P, F>(
+        self,
+        f: F,
+    ) -> Exec<Self, Question<Self::Entity, Measures<crate::group::TotalOf<P::Out>>>>
+    where
+        P: IntoSelect<Self::Entity>,
+        P::Out: crate::group::Measure,
+        <P::Out as crate::group::Measure>::Base: crate::group::Summable,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        Query::start(self, Plan::new()).sum(f)
+    }
+
+    fn avg<P, F>(self, f: F) -> Exec<Self, Question<Self::Entity, Measures<Option<f64>>>>
+    where
+        P: IntoSelect<Self::Entity>,
+        P::Out: crate::group::Measure,
+        <P::Out as crate::group::Measure>::Base: crate::group::Summable,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        Query::start(self, Plan::new()).avg(f)
+    }
+
+    fn min<P, F>(
+        self,
+        f: F,
+    ) -> Exec<Self, Question<Self::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>
+    where
+        P: IntoSelect<Self::Entity>,
+        P::Out: crate::group::Measure,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        Query::start(self, Plan::new()).min(f)
+    }
+
+    fn max<P, F>(
+        self,
+        f: F,
+    ) -> Exec<Self, Question<Self::Entity, Measures<Option<<P::Out as crate::group::Measure>::Base>>>>
+    where
+        P: IntoSelect<Self::Entity>,
+        P::Out: crate::group::Measure,
+        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
+    {
+        Query::start(self, Plan::new()).max(f)
+    }
+
+    fn summarize<Sh: crate::group::SummaryShape>(
+        self,
+        build: impl FnOnce(&crate::group::Summary<'_, Self::Entity, Self::Entity, WholeRow>) -> Sh,
+    ) -> Exec<Self, Question<Self::Entity, Measures<Sh::Out>>> {
+        Query::start(self, Plan::new()).summarize(build)
+    }
+
+    fn seek_after(
+        self,
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Exec<Self, Question<Self::Entity, SeekOp<Self::Entity>>>
+    where
+        Self::Entity: FromRow,
+    {
+        Query::start(self, Plan::new()).seek_after(cursor, limit)
+    }
+
+    #[cfg(feature = "policy")]
+    fn audit(
+        self,
+        policy: &crate::policy::Policy<Self::Entity>,
+    ) -> Exec<Self, Question<Self::Entity, crate::exec::AuditOp<Self::Entity>>> {
+        Query::start(self, Plan::new()).audit(policy)
     }
 }
 
-
-impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M, I> {
+impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
     /// Appends an ordered `Filter` stage. Takes an unadorned closure or `q!(|p| ..)`.
     pub fn query<R, F>(mut self, f: F) -> Self
     where
@@ -911,7 +1280,9 @@ impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M
     /// Disjoins `f` only with the user's own trailing `Filter` stage (panics if called after `Take`/`Skip`,
     /// and never touches a scoped handle's sealed `mandatory_scope`).
     pub fn or<R, F>(self, f: F) -> Self
-    where R: IntoFilter<O>, F: Fn(&O::Proxy) -> R,
+    where
+        R: IntoFilter<O>,
+        F: Fn(&O::Proxy) -> R,
     {
         self.try_or(f).expect("or cannot cross a stage barrier")
     }
@@ -921,12 +1292,19 @@ impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
-        if self.plan.capture_error().is_some() { return Ok(self); }
+        if self.plan.capture_error().is_some() {
+            return Ok(self);
+        }
         let start = self.plan.projection_start();
-        if self.plan.stages()[start..].last().is_some_and(|stage| !matches!(stage, LogicalStage::Filter(_))) {
+        if self.plan.stages()[start..]
+            .last()
+            .is_some_and(|stage| !matches!(stage, LogicalStage::Filter(_)))
+        {
             return Err(PlanAlgebraError::TrailingStageBarrier);
         }
-        let Ok(rhs) = self.plan.predicate(f) else { return Ok(self) };
+        let Ok(rhs) = self.plan.predicate(f) else {
+            return Ok(self);
+        };
         let plan = self.plan.logical.data_mut();
         let start = plan.projection_start;
         match plan.stages[start..].last_mut() {
@@ -948,7 +1326,9 @@ impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
-        let Ok(e) = self.plan.predicate(f) else { return self };
+        let Ok(e) = self.plan.predicate(f) else {
+            return self;
+        };
         let plan = self.plan.logical.data_mut();
         let neg = plan.arena.mk_negated(e);
         plan.stages.push(LogicalStage::Filter(neg));
@@ -961,7 +1341,11 @@ impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
-        if cond { self.query(f) } else { self }
+        if cond {
+            self.query(f)
+        } else {
+            self
+        }
     }
 
     pub fn when_some<V, R, F>(self, opt: Option<V>, f: F) -> Self
@@ -977,7 +1361,7 @@ impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M
     }
 
     /// See `Plan::order_by` for the ordering law.
-    pub fn order_by<K, F>(self, f: F) -> Query<S, O, Dest, M::Staged, I>
+    pub fn order_by<K, F>(self, f: F) -> Query<S, O, M::Staged, I>
     where
         M: StagedMode,
         K: IntoOrder<O>,
@@ -985,23 +1369,23 @@ impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M
     {
         Query::from_input(self.source, self.plan.order_by(f))
     }
-}
 
-impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, (), M, I> {
-    pub fn select<P, NextDest, F>(self, f: F) -> Query<S, P::Out, NextDest, Projected, I>
-    where P: IntoSelect<O>, F: Fn(&O::Proxy) -> P {
+    pub fn select<P, F>(self, f: F) -> Query<S, P::Out, Projected, I>
+    where
+        P: IntoSelect<O>,
+        F: Fn(&O::Proxy) -> P,
+    {
         Query::from_input(self.source, self.plan.select(f))
     }
 
-    pub fn distinct<NextDest>(self) -> Query<S, O, NextDest, Projected, I> {
+    pub fn distinct(self) -> Query<S, O, Projected, I> {
         Query::from_input(self.source, self.plan.distinct())
     }
-}
-impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M, I> {
+
     pub fn apply<N, Next: ComposeMode<M>>(
         self,
         spec: &Plan<O, N, Next>,
-    ) -> Query<S, N, Dest, Next::Output, I> {
+    ) -> Query<S, N, Next::Output, I> {
         Query::from_input(self.source, self.plan.then(spec))
     }
 
@@ -1022,80 +1406,10 @@ impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M
         self.plan = self.plan.apply_when_some(value, spec);
         self
     }
-
-}
-
-// --- Generic pins on `Dest = ()` ---
-impl<S: LinqSource, Out, M, I: QueryInput<S>> Query<S, Out, (), M, I> {
-    pub fn all(self) -> Query<S, Out, Vec<Out>, M, I> {
-        Query::from_input(self.source, self.plan)
-    }
-    pub fn one(self) -> Query<S, Out, Option<Out>, M, I> {
-        Query::from_input(self.source, self.plan)
-    }
 }
 
 // ============================================================================
-// Explicit scalar terminals: `.count()` / `.exists()`
-// ============================================================================
-//
-// Destination inference covers containers only. A row count
-// and an existence check are different queries, not different containers for
-// the same rows, so they are spelled out: `let n: usize = q.await?` and `let b: bool = q.await?`
-// do not compile.
-//
-// Defined on `Dest = ()` so the method call pins `Dest` and nothing is left to infer:
-// `let n = db.query(..).count().await?;` needs no annotation.
-
-/// How a source answers `.count()` / `.exists()`: immediately for a collection, as a future for a source that runs the plan elsewhere.
-pub trait Terminals: LinqSource {
-    type Count;
-    type Exists;
-    fn run_count(self, plan: LogicalPlan<Self::Entity>) -> Self::Count;
-    fn run_exists(self, plan: LogicalPlan<Self::Entity>) -> Self::Exists;
-
-    /// Count the entire source using the same terminal as a filtered query.
-    fn count(self) -> Self::Count {
-        self.run_count(Plan::new().logical)
-    }
-
-    /// Does this source have at least one row?
-    fn exists(self) -> Self::Exists {
-        self.run_exists(Plan::new().logical)
-    }
-}
-
-impl<S: Terminals, Out, M, I: QueryInput<S>> Query<S, Out, (), M, I> {
-    /// Number of rows the pipeline yields (after its `skip`/`take` windows).
-    pub fn count(self) -> S::Count {
-        self.plan.count().execute(self.source.resolve())
-    }
-    /// Whether the pipeline yields at least one row.
-    pub fn exists(self) -> S::Exists {
-        self.plan.exists().execute(self.source.resolve())
-    }
-}
-
-// ============================================================================
-// Bounded cardinality decisions
-// ============================================================================
-
-impl<S: CardinalitySource, Out, M, I: QueryInput<S>> Query<S, Out, (), M, I> {
-    /// Whether at least `n` rows qualify after the query's stages.
-    /// A zero threshold succeeds without reading the source.
-    pub fn at_least(self, n: usize) -> S::Decision {
-        self.plan.at_least(n).execute(self.source.resolve())
-    }
-
-    /// Whether exactly one row qualifies after the query's stages.
-    /// Equal projected values still count as separate rows.
-    pub fn is_unique(self) -> S::Decision {
-        self.plan.is_unique().execute(self.source.resolve())
-    }
-}
-
-// ============================================================================
-// Sources that run a plan themselves
+// Sources that run a plan themselves (`Executor` and `AsyncExecutor`)
 // ============================================================================
 
 /// How many rows a query is asked for.
@@ -1108,142 +1422,72 @@ pub enum Fetch {
 /// A boxed `'a` future that is `Send` across threads.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Concrete destination-preserving future returned by [`Query::into_future`].
-/// Keeping `Dest` as a direct type parameter (rather than behind an associated type on `Dest`)
-/// allows `let rows: Vec<_> = db.query(..).await?` to back-propagate `Dest` across `.await`.
-pub struct CollectFuture<F, Out, Dest> {
-    fut: F,
-    map: fn(Vec<Out>) -> Dest,
-}
-
-impl<F, Out, E, Dest> Future for CollectFuture<F, Out, Dest>
-where
-    F: Future<Output = Result<Vec<Out>, E>>,
-{
-    type Output = Result<Dest, E>;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let map = self.map;
-        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
-        inner.poll(cx).map(|res| res.map(map))
-    }
-}
-
-/// Fallibly maps the `Ok` value of a `Result`-producing [`Future`] without an extra heap box.
-pub struct TryMapFuture<F, Map> {
-    fut: F,
-    map: Option<Map>,
-}
-
-impl<F, Map> TryMapFuture<F, Map> {
-    pub fn new(fut: F, map: Map) -> Self {
-        Self {
-            fut,
-            map: Some(map),
-        }
-    }
-}
-
-impl<F, T, E, Dest, Map> Future for TryMapFuture<F, Map>
-where
-    F: Future<Output = Result<T, E>>,
-    Map: FnOnce(T) -> Result<Dest, E>,
-{
-    type Output = Result<Dest, E>;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        match unsafe { std::pin::Pin::new_unchecked(&mut this.fut) }.poll(cx) {
-            std::task::Poll::Pending => std::task::Poll::Pending,
-            std::task::Poll::Ready(Err(err)) => {
-                this.map = None;
-                std::task::Poll::Ready(Err(err))
-            }
-            std::task::Poll::Ready(Ok(val)) => {
-                let map = this
-                    .map
-                    .take()
-                    .expect("TryMapFuture polled after completion");
-                std::task::Poll::Ready(map(val))
-            }
-        }
-    }
-}
-
-/// Zero-allocation immediate future wrapping a synchronous [`Executor`] fetch.
-pub struct SyncFetchFuture<S: LinqSource, Out> {
-    state: Option<(S, LogicalPlan<S::Entity>, Fetch)>,
-    _out: PhantomData<fn() -> Out>,
-}
-
-impl<S: LinqSource, Out> SyncFetchFuture<S, Out> {
-    pub fn new(source: S, plan: LogicalPlan<S::Entity>, fetch: Fetch) -> Self {
-        Self {
-            state: Some((source, plan, fetch)),
-            _out: PhantomData,
-        }
-    }
-}
-
-impl<S: Executor, Out: FromRow> Future for SyncFetchFuture<S, Out> {
-    type Output = Result<Vec<Out>, S::Error>;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        let (source, plan, fetch) = this
-            .state
-            .take()
-            .expect("SyncFetchFuture polled after completion");
-        std::task::Poll::Ready(source.fetch(&plan, fetch))
-    }
-}
-
-/// A source that is handed a finished plan and runs it itself, somewhere this crate knows
-/// nothing about, and may fail. This is the whole of what `linqr` asks of a synchronous source:
-/// how the plan is carried out, and what its errors mean, are the source's own business.
+/// Synchronous execution contract for sources that run a finished plan themselves (`Sqlite`, `JsonDoc`, `MongoSync`).
 pub trait Executor: LinqSource {
-    type Error;
-    /// The rows of `plan`, or its projection if it has one, decoded as `Out`.
-    fn fetch<Out: FromRow>(&self, plan: &LogicalPlan<Self::Entity>, fetch: Fetch) -> Result<Vec<Out>, Self::Error>;
-    fn count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error>;
-    fn exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool, Self::Error>;
+    type Error: Display;
+
+    fn exec_fetch<Out: FromRow>(
+        &self,
+        plan: &LogicalPlan<Self::Entity>,
+        fetch: Fetch,
+    ) -> Result<Vec<Out>, Self::Error>;
+
+    fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error>;
+
+    fn exec_exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool, Self::Error>;
+
+    fn exec_cardinality(
+        &self,
+        plan: &LogicalPlan<Self::Entity>,
+        question: Cardinality,
+    ) -> Result<bool, Self::Error>;
+
+    fn exec_aggregate<Out: FromRow>(
+        &self,
+        plan: &LogicalPlan<Self::Entity>,
+        ops: &[AggregateOp],
+    ) -> Result<Out, Self::Error>;
 }
 
-/// An asynchronous source that executes a finished plan and resolves without blocking the caller's executor.
+/// Asynchronous execution contract for sources that resolve plans without blocking the caller's executor.
 pub trait AsyncExecutor: LinqSource {
-    type Error;
-    type FetchFuture<Out: FromRow>: Future<Output = Result<Vec<Out>, Self::Error>> + Send;
+    type Error: Display;
+    type FetchFuture<Out: FromRow>: Future<Output = Result<Vec<Out>, Self::Error>>;
+    type CountFuture: Future<Output = Result<usize, Self::Error>>;
+    type BoolFuture: Future<Output = Result<bool, Self::Error>>;
+    type AggregateFuture<Out: FromRow>: Future<Output = Result<Out, Self::Error>>;
+
     fn fetch_async<Out: FromRow>(
         self,
         plan: LogicalPlan<Self::Entity>,
         fetch: Fetch,
     ) -> Self::FetchFuture<Out>;
+
+    fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture;
+
+    fn exists_async(self, plan: LogicalPlan<Self::Entity>) -> Self::BoolFuture;
+
+    fn cardinality_async(
+        self,
+        plan: LogicalPlan<Self::Entity>,
+        question: Cardinality,
+    ) -> Self::BoolFuture;
+
+    fn aggregate_async<Out: FromRow>(
+        self,
+        plan: LogicalPlan<Self::Entity>,
+        ops: Vec<AggregateOp>,
+    ) -> Self::AggregateFuture<Out>;
 }
 
-/// A container such a query can be awaited into. Implemented for `Vec`, `Option`, sets and maps
-/// only: scalars go through `.count()` / `.exists()`.
+/// A container that rows can be collected into via `.collect::<Dest>()`.
 #[diagnostic::on_unimplemented(
-    message = "a query cannot be awaited into `{Self}`",
-    note = "await into `Vec<_>`, `Option<_>` or `HashMap<_, _>`; for a row count or an existence check call `.count()` or `.exists()`"
+    message = "a query cannot be collected into `{Self}`",
+    note = "collect into `Vec<_>`, `Option<_>`, `VecDeque<_>`, `HashSet<_>`, `BTreeSet<_>`, `HashMap<_, _>`, `BTreeMap<_, _>`, or `Groups<_, _>`; for a count or existence check call `.count()` or `.exists()`"
 )]
 pub trait Collect<Out>: Sized {
     const FETCH: Fetch = Fetch::All;
     fn from_vec(rows: Vec<Out>) -> Self;
-    fn collect<S: Executor>(source: &S, plan: &LogicalPlan<S::Entity>) -> Result<Self, S::Error>
-    where
-        Out: FromRow,
-    {
-        source.fetch(plan, Self::FETCH).map(Self::from_vec)
-    }
 }
 
 impl<Out> Collect<Out> for Vec<Out> {
@@ -1251,13 +1495,14 @@ impl<Out> Collect<Out> for Vec<Out> {
         rows
     }
 }
+
 impl<Out> Collect<Out> for Option<Out> {
     const FETCH: Fetch = Fetch::First;
     fn from_vec(rows: Vec<Out>) -> Self {
         rows.into_iter().next()
     }
 }
-/// Every other container is "all rows, collected".
+
 macro_rules! collect_all {
     ($(impl[$($g:tt)*] $out:ty => $dest:ty;)+) => {$(
         impl<$($g)*> Collect<$out> for $dest {
@@ -1267,42 +1512,11 @@ macro_rules! collect_all {
         }
     )+};
 }
+
 collect_all! {
     impl[Out] Out => VecDeque<Out>;
     impl[Out: Eq + Hash, H: BuildHasher + Default] Out => HashSet<Out, H>;
     impl[Out: Ord] Out => BTreeSet<Out>;
     impl[K: Eq + Hash, V, H: BuildHasher + Default] (K, V) => HashMap<K, V, H>;
     impl[K: Ord, V] (K, V) => BTreeMap<K, V>;
-}
-
-/// `let rows: Vec<_> = db.query(..).await?`.
-impl<S, Out, Dest, M, I: QueryInput<S>> IntoFuture for Query<S, Out, Dest, M, I>
-where
-    S: AsyncExecutor,
-    Out: FromRow,
-    Dest: Collect<Out> + Send,
-{
-    type Output = Result<Dest, S::Error>;
-    type IntoFuture = CollectFuture<S::FetchFuture<Out>, Out, Dest>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        let (source, plan) = self.into_parts();
-        CollectFuture {
-            fut: source.fetch_async::<Out>(plan.logical, Dest::FETCH),
-            map: Dest::from_vec,
-        }
-    }
-}
-
-/// Blocking terminals: `store.query(..).to_vec()?`.
-impl<S: Executor, Out: FromRow, M, I: QueryInput<S>> Query<S, Out, (), M, I> {
-    pub fn to_vec(self) -> Result<Vec<Out>, S::Error> {
-        Vec::collect(&self.source.resolve(), &self.plan)
-    }
-    pub fn first(self) -> Result<Option<Out>, S::Error> {
-        Option::collect(&self.source.resolve(), &self.plan)
-    }
-    pub fn collect_into<Dest: Collect<Out>>(self) -> Result<Dest, S::Error> {
-        Dest::collect(&self.source.resolve(), &self.plan)
-    }
 }

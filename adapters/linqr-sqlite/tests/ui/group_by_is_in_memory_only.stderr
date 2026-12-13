@@ -1,8 +1,0 @@
-error[E0599]: the method `to_vec` exists for struct `Grouped<&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>, u64, &linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>>`, but its trait bounds were not satisfied
- --> tests/ui/group_by_is_in_memory_only.rs:5:57
-  |
-5 |     db.query(|p| p.available).group_by(|p| p.tenant_id).to_vec().unwrap();
-  |                                                         ^^^^^^ method cannot be called due to unsatisfied trait bounds
-  |
-  = note: the following trait bounds were not satisfied:
-          `&linqr_sqlite::AsyncSqliteDb<linqr_conformance::linqr_fixture::Product>: MemSource`

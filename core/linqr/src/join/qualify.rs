@@ -27,19 +27,19 @@ impl Criterion {
     pub(super) fn apply<T: Queryable>(
         self,
         plan: &mut LogicalPlan<T>,
-        key: FieldId,
+        keys: &[FieldId],
     ) -> Result<(), EvalError> {
         let (src, op) = self.measure;
         if let Some(e) = src.capture_error() {
             return Err(EvalError::Capture(e));
         }
-        let key = plan.field_expr(key);
+        let key_exprs: Vec<ExprId> = keys.iter().map(|&k| plan.field_expr(k)).collect();
         let measure = op.import_into(&mut plan.data_mut().arena, &src);
-        append_slots(
-            plan,
-            vec![key],
-            vec![GroupSlot::Key(0), GroupSlot::Aggregate(measure)],
-        );
+        let mut slots: Vec<GroupSlot> = (0..key_exprs.len())
+            .map(GroupSlot::Key)
+            .collect();
+        slots.push(GroupSlot::Aggregate(measure));
+        append_slots(plan, key_exprs, slots);
         let data = plan.data_mut();
         let output = data.projections.pop().expect("measure slot");
         let condition = data
@@ -62,6 +62,23 @@ impl<I: JoinInput> Having<I> {
         Relationship {
             input: self.0,
             predicate,
+            proxy: PhantomData,
+            criterion: self.1,
+        }
+    }
+
+    pub fn via<A: Queryable>(
+        self,
+        rel: Rel<A, I::Row>,
+    ) -> Relationship<
+        I,
+        <I::Row as Queryable>::Proxy,
+        fn(&A::Proxy, &<I::Row as Queryable>::Proxy) -> bool,
+        Qualified<I::Row>,
+    > {
+        Relationship {
+            input: self.0,
+            predicate: rel.0,
             proxy: PhantomData,
             criterion: self.1,
         }

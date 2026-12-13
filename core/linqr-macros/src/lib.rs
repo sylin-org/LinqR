@@ -1,80 +1,105 @@
-//! Build typed LinqR queries from Rust structs, enums and expressions.
+//! Build typed LinqR queries and domain rules from Rust structs, enums, and expressions.
 //!
-//! Import the derives, `q!` and `#[linqr::queries]` through `linqr`. The generated
-//! proxies support both plain closures and explicit capture.
-//!
-//! # `q!(|p| <body>)`
-//!
-//! Reads the closure's syntax and rewrites it into builder calls. It never runs the body more than
-//! once and never inspects resolved types; the emitted code is type-checked by rustc. The
-//! expansion is a closure `|p: &Proxy| -> Q<..>`, so it goes wherever an unadorned closure goes:
-//! `.query(q!(..))`, `.order_by(q!(..))`, `.select(q!(..))`.
-//!
-//! Translation rules (everything else is rejected with an error at the offending token):
-//!
-//! | Source                                  | Expansion                                          |
-//! | --------------------------------------- | -------------------------------------------------- |
-//! | a sub-expression not mentioning `p`     | captured value, bound as a parameter               |
-//! | `p.field`, `p.nested.field`             | typed column accessor                              |
-//! | `!x`, `x && y`, `x \|\| y`              | boolean nodes                                      |
-//! | `==  !=  <  <=  >  >=`                  | comparison nodes (null-safe for `Option` columns)  |
-//! | `+  -  *  /`                            | arithmetic nodes                                   |
-//! | `x.method(args)` where `x` mentions `p` | `Ex<T>::method(arena, args)`                       |
-//! | `helper(p, args)`                       | `helper(&Proxy, args) -> Pred`, called once        |
-//! | `matches!(x, A \| B)`                   | `x == A \|\| x == B`                               |
-//! | `(a, b, ..)`, `(a, (b, SortDir::Desc))` | projection tuple (up to 6) / sort keys             |
-//! | `NameProj { x: a, y: b }`               | projection into a `#[derive(Projection)]` struct   |
-//! | `if c { a } else if d { b } else { e }` | one `CASE WHEN c THEN a WHEN d THEN b ELSE e END`  |
-//! | `match x { A \| B => a, C if g => b, _ => c }` | one `CASE`, arms in order; rustc checks exhaustiveness |
-//! | `{ let v = ..; .. }`                    | bindings usable in the rest of the block           |
+//! Import the derives, `q!`, `filter!`, `#[rules]`, and `#[guard]` through `linqr`.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Span, TokenStream as Ts, TokenTree};
 use quote::{format_ident, quote, quote_spanned, ToTokens};
 use std::cell::RefCell;
 use syn::spanned::Spanned;
-use syn::{parse_macro_input, BinOp, Block, Error, Expr, ExprClosure, Member, Pat, Result, Stmt, Token, UnOp};
+use syn::{
+    parse_macro_input, BinOp, Block, Error, Expr, ExprClosure, Item, ItemStruct, Member, Pat,
+    Result, Stmt, Token, UnOp,
+};
 
 mod derive;
+mod guard;
+mod rules;
 
 #[proc_macro]
 pub fn q(input: TokenStream) -> TokenStream {
     let QInput { entity, closure } = parse_macro_input!(input as QInput);
-    match expand(entity.as_ref(), &closure) {
+    match expand(entity.as_ref(), &closure, false) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Builds a detached [`Filter<Entity>`](::linqr::ir::Filter) directly via single-pass `q!` syntax:
+/// `let urgent = filter!(Ticket => |t| t.open && t.points >= 8);`.
+#[proc_macro]
+pub fn filter(input: TokenStream) -> TokenStream {
+    let QInput { entity, closure } = parse_macro_input!(input as QInput);
+    let Some(ty) = entity.as_ref() else {
+        return Error::new(
+            closure.span(),
+            "filter! requires an entity type: `filter!(Entity => |x| ...)`",
+        )
+        .to_compile_error()
+        .into();
+    };
+    match expand(Some(ty), &closure, true) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
 }
 
 /// The one declaration an entity needs.
-///
-/// On a struct with named fields it generates `<Name>Proxy` (what unadorned closures receive),
-/// `<Name>Fields` (typed column accessors `q!` builds from), `F_<FIELD>` ids, and
-/// `impl Queryable` (schema, proxy construction, row <-> scalar conversion). On a unit-only enum
-/// it makes the enum a column type, stored by variant name and ordered by declaration.
-///
-/// Field types: `u64`, `i64`, `String`, `bool`, `Option<_>` of those, and any other type that
-/// derives `Queryable`: an enum is one column, a struct is a nested `1:1` value whose columns are
-/// inlined. No other trait is required of the type.
-///
-/// Optional overrides: `#[linqr(key)]` (default: the field `id`), and `#[linqr(val)]`, which keeps a `bool`
-/// field out of the combinations an unadorned closure is probed over. `#[linqr(note(..))]` is
-/// written by adapters' own attributes, not by hand.
 #[proc_macro_derive(Queryable, attributes(linqr))]
 pub fn derive_queryable(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);
-    derive::queryable(&input).unwrap_or_else(|e| e.to_compile_error()).into()
+    derive::queryable(&input)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
 }
 
-/// `q!(|p| ..)`, or `q!(Entity => |p| ..)` for a spec that is not passed straight to a query
-/// method (bound to a `let`, returned from a helper) and so has nothing to infer `p` from.
+/// A named output row usable in `.select(..)`, `.group_by(..).select(..)`, and `.summarize(..)`.
+#[proc_macro_derive(Projection, attributes(linqr))]
+pub fn derive_projection(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as syn::DeriveInput);
+    derive::projection(&input)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Defines domain methods usable on `&Entity`, in unadorned query closures, and in `q!`,
+/// and optionally harvests `#[must("CODE")]` / `#[warn("CODE")]` methods into `Entity::policy()`.
+#[proc_macro_attribute]
+pub fn rules(args: TokenStream, input: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(input as Item);
+    rules::expand_rules(args.into(), item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Derives `AsRef<[Row]>` and `Validate<Row>` for a newtype batch wrapper `struct Batch(Vec<Row>)`.
+#[proc_macro_derive(Validatable, attributes(validatable))]
+pub fn validatable(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as syn::DeriveInput);
+    rules::derive_validatable(input)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Attaches column access classifications and veiling modes (`#[guard("pii.email")]` or
+/// `#[guard(class = "pii.ssn", veil = "last4")]`) as schema notes read by `linqr::guard`.
+#[proc_macro_attribute]
+pub fn guard(args: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as ItemStruct);
+    guard::expand_guard(args.into(), item)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
 struct QInput {
     entity: Option<syn::Type>,
     closure: ExprClosure,
 }
+
 impl syn::parse::Parse for QInput {
     fn parse(input: syn::parse::ParseStream) -> Result<Self> {
-        let starts_closure = input.peek(Token![|]) || input.peek(Token![||]) || input.peek(Token![move]);
+        let starts_closure =
+            input.peek(Token![|]) || input.peek(Token![||]) || input.peek(Token![move]);
         let entity = if starts_closure {
             None
         } else {
@@ -82,65 +107,128 @@ impl syn::parse::Parse for QInput {
             input.parse::<Token![=>]>()?;
             Some(ty)
         };
-        Ok(QInput { entity, closure: input.parse()? })
+        Ok(QInput {
+            entity,
+            closure: input.parse()?,
+        })
     }
 }
 
-/// A named output row. Use `Name { .. }` in `q!` or the generated `NameProj { .. }` in an
-/// unadorned selector. Later operators can refer to the declared fields.
-#[proc_macro_derive(Projection, attributes(linqr))]
-pub fn derive_projection(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as syn::DeriveInput);
-    derive::projection(&input).unwrap_or_else(|e| e.to_compile_error()).into()
-}
-
-/// A translated operand: either an expression that already yields an `Ex<T>` (row-dependent),
-/// or a captured Rust value to be wrapped as `Cap(&(..))`.
 enum Tr {
     Row(Ts),
     Captured(Ts),
 }
 
-struct Cx {
+struct RowBinding {
     row: Ident,
-    /// `let` bindings inside the body whose value depends on the row (they hold an `Ex<T>`).
+    px: Ident,
+    fields: Ident,
+}
+
+struct Cx {
+    rows: Vec<RowBinding>,
     locals: RefCell<Vec<Ident>>,
-    /// Every `let` binding made inside the body.
     bound: RefCell<Vec<Ident>>,
-    /// `let __hN = helper(__px, args);`, run before the arena is borrowed.
     helpers: RefCell<Vec<Ts>>,
 }
 
 fn id(name: &str) -> Ident {
-    // Helper names are always resolved at the call site, whatever span the user tokens carry
-    // (they differ when `q!` is itself invoked from inside a `macro_rules!` body).
     Ident::new(name, Span::call_site())
 }
 
-fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
+fn expand(entity: Option<&syn::Type>, closure: &ExprClosure, into_filter: bool) -> Result<Ts> {
     let bad = || {
         Error::new(
             closure.inputs.span(),
-            "q! expects a closure with exactly one parameter, e.g. q!(|p| p.available) or q!(|p: &ProductProxy| ..)",
+            "q! expects row parameter(s) like `q!(|p| p.available)`, `q!(|a, b| a.id == b.a_id)`, or `q!(Entity => |p, min: i64| ..)`",
         )
     };
-    if closure.inputs.is_empty() || (closure.inputs.len() > 1 && entity.is_none()) {
+    if closure.inputs.is_empty() {
+        return Err(bad());
+    }
+
+    // Multi-row binding mode: `q!(|a, b| ...)` when `entity` is `None` and every parameter is an untyped ident.
+    if entity.is_none() && closure.inputs.len() > 1 {
+        let mut rows = Vec::with_capacity(closure.inputs.len());
+        let mut params = Vec::with_capacity(closure.inputs.len());
+        let mut field_inits = Vec::with_capacity(closure.inputs.len());
+        for (idx, input) in closure.inputs.iter().enumerate() {
+            let px = format_ident!("__px{idx}", span = Span::call_site());
+            let fields = format_ident!("__p{idx}", span = Span::call_site());
+            let row = match input {
+                Pat::Ident(pi) => {
+                    params.push(quote! { #px });
+                    pi.ident.clone()
+                }
+                Pat::Type(pt) => match &*pt.pat {
+                    Pat::Ident(pi) => {
+                        let ty = &pt.ty;
+                        params.push(quote! { #px: #ty });
+                        pi.ident.clone()
+                    }
+                    _ => return Err(bad()),
+                },
+                Pat::Wild(_) => {
+                    params.push(quote! { #px });
+                    format_ident!("__unused_row_{idx}")
+                }
+                _ => return Err(bad()),
+            };
+            field_inits.push(quote! {
+                #[allow(unused_variables)]
+                let #fields = ::linqr::explicit::fields_of(#px);
+            });
+            rows.push(RowBinding { row, px, fields });
+        }
+        let primary_px = rows[0].px.clone();
+        let cx = Cx {
+            rows,
+            locals: RefCell::default(),
+            bound: RefCell::default(),
+            helpers: RefCell::default(),
+        };
+        let body = cx.tr(&closure.body)?;
+        let root = cx.operand(&body);
+        let hoist = cx.hoist(&body, "__root");
+        let helpers = cx.helpers.take();
+        let capture = &closure.capture;
+        let (arena, ops, cap) = (id("__a"), id("__ops"), id("__Cap"));
+        return Ok(quote! {
+            #capture |#(#params),*| {
+                #[allow(unused_imports)]
+                use ::linqr::expression::{ops as #ops, Cap as #cap};
+                #(#field_inits)*
+                #(#helpers)*
+                ::linqr::explicit::with_arena(#primary_px, |#arena| {
+                    #hoist
+                    ::linqr::explicit::Q(::linqr::explicit::QRoot::root(#root, #arena))
+                })
+            }
+        });
+    }
+
+    if closure.inputs.len() > 1 && entity.is_none() {
         return Err(bad());
     }
     let mut names = Vec::new();
     let mut types = Vec::new();
     for argument in closure.inputs.iter().skip(1) {
         let Pat::Type(ty) = argument else {
-            return Err(Error::new(argument.span(), "name and type each argument, e.g. min: i64"));
+            return Err(Error::new(
+                argument.span(),
+                "name and type each argument, e.g. min: i64",
+            ));
         };
-        let Pat::Ident(name) = &*ty.pat else { return Err(bad()) };
+        let Pat::Ident(name) = &*ty.pat else {
+            return Err(bad());
+        };
         names.push(name.ident.clone());
         types.push(&ty.ty);
     }
     let px = id("__px");
+    let fields = id("__p");
     let (row, param) = match closure.inputs.first() {
         Some(Pat::Ident(pi)) => match entity {
-            // The proxy type is named for the caller, who only ever writes the entity.
             Some(ty) => (
                 pi.ident.clone(),
                 quote! { #px: &<#ty as ::linqr::entity::Queryable>::Proxy },
@@ -154,24 +242,52 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
             }
             _ => return Err(bad()),
         },
+        Some(Pat::Wild(_)) => match entity {
+            Some(ty) => (
+                format_ident!("__unused_row"),
+                quote! { #px: &<#ty as ::linqr::entity::Queryable>::Proxy },
+            ),
+            None => (format_ident!("__unused_row"), quote! { #px }),
+        },
         _ => return Err(bad()),
     };
-    let cx = Cx { row, locals: RefCell::default(), bound: RefCell::default(), helpers: RefCell::default() };
+    let cx = Cx {
+        rows: vec![RowBinding {
+            row: row.clone(),
+            px: px.clone(),
+            fields: fields.clone(),
+        }],
+        locals: RefCell::default(),
+        bound: RefCell::default(),
+        helpers: RefCell::default(),
+    };
     cx.locals.borrow_mut().extend(names.iter().cloned());
     cx.bound.borrow_mut().extend(names.iter().cloned());
-    if let Some(body) = names.is_empty().then(|| direct_body(&cx.row, &closure.body, &px, None)).flatten() {
+    if let Some(body) = names
+        .is_empty()
+        .then(|| direct_body(&row, &closure.body, &px))
+        .flatten()
+    {
         let capture = &closure.capture;
-        return Ok(quote! { #capture |#param| { #body } });
+        let pred = quote! { #capture |#param| { #body } };
+        return if into_filter {
+            let ty = entity.unwrap();
+            Ok(quote! { <#ty as ::linqr::entity::Queryable>::filter(#pred) })
+        } else {
+            Ok(pred)
+        };
     }
     let body = cx.tr(&closure.body)?;
     let root = cx.operand(&body);
     let hoist = cx.hoist(&body, "__root");
     let helpers = cx.helpers.take();
     let capture = &closure.capture;
-    let (arena, fields, ops, cap) = (id("__a"), id("__p"), id("__ops"), id("__Cap"));
-    let arguments = (!names.is_empty()).then(|| quote! {
-        let (#(#names,)*) = ::linqr::explicit::with_arena(#px, |#arena|
-            (#(#arena.argument::<#types>(),)*));
+    let (arena, ops, cap) = (id("__a"), id("__ops"), id("__Cap"));
+    let arguments = (!names.is_empty()).then(|| {
+        quote! {
+            let (#(#names,)*) = ::linqr::explicit::with_arena(#px, |#arena|
+                (#(#arena.argument::<#types>(),)*));
+        }
     });
     let predicate = quote! {
         #capture |#param| {
@@ -187,7 +303,14 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
             })
         }
     };
-    if names.is_empty() { return Ok(predicate); }
+    if names.is_empty() {
+        return if into_filter {
+            let ty = entity.unwrap();
+            Ok(quote! { <#ty as ::linqr::entity::Queryable>::filter(#predicate) })
+        } else {
+            Ok(predicate)
+        };
+    }
     let template = Ident::new("__linqr_template", Span::mixed_site());
     Ok(quote! {{
         let #template = <#entity as ::linqr::Queryable>::filter(#predicate);
@@ -196,7 +319,6 @@ fn expand(entity: Option<&syn::Type>, closure: &ExprClosure) -> Result<Ts> {
     }})
 }
 
-// One spelling table for direct, compound and attributed expressions.
 fn comparison(op: &BinOp, reverse: bool) -> Option<(&'static str, &'static str)> {
     Some(match (op, reverse) {
         (BinOp::Eq(_), _) => ("eq", "Eq"),
@@ -209,8 +331,7 @@ fn comparison(op: &BinOp, reverse: bool) -> Option<(&'static str, &'static str)>
     })
 }
 
-// A direct root keeps the same Q<Ex<C>> return as the general expansion, including in helpers.
-fn direct_body(row: &Ident, body: &Expr, px: &Ident, scoped: Option<(&Ts, &ExprClosure)>) -> Option<Ts> {
+fn direct_body(row: &Ident, body: &Expr, px: &Ident) -> Option<Ts> {
     fn ungroup(mut e: &Expr) -> &Expr {
         loop {
             e = match e {
@@ -227,19 +348,26 @@ fn direct_body(row: &Ident, body: &Expr, px: &Ident, scoped: Option<(&Ts, &ExprC
             members.push(&f.member);
             e = ungroup(&f.base);
         }
-        if matches!(e, Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) && matches!(&*u.expr, Expr::Path(p) if p.path.is_ident(row))) && members.is_empty() {
+        if matches!(e, Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) && matches!(&*u.expr, Expr::Path(p) if p.path.is_ident(row)))
+            && members.is_empty()
+        {
             return Some((quote! { &[] }, quote! { __fields.expr(__arena) }));
         }
-        if !matches!(e, Expr::Path(p) if p.path.is_ident(row)) { return None; }
+        if !matches!(e, Expr::Path(p) if p.path.is_ident(row)) {
+            return None;
+        }
         members.reverse();
         let (last, base) = members.split_last()?;
         let path = quote! { &[#(stringify!(#members)),*] };
         match last {
             Member::Named(name) => {
-                let nav: Option<Vec<_>> = base.iter().map(|m| match m {
-                    Member::Named(n) => Some(format_ident!("__{}", n, span = n.span())),
-                    _ => None,
-                }).collect();
+                let nav: Option<Vec<_>> = base
+                    .iter()
+                    .map(|m| match m {
+                        Member::Named(n) => Some(format_ident!("__{}", n, span = n.span())),
+                        _ => None,
+                    })
+                    .collect();
                 let nav = nav?;
                 Some((path, quote! { __fields #(.#nav())* .#name(__arena) }))
             }
@@ -251,13 +379,6 @@ fn direct_body(row: &Ident, body: &Expr, px: &Ident, scoped: Option<(&Ts, &ExprC
     }
     let body = ungroup(body);
     if let Some((path, access)) = field(row, body) {
-        if let Some((mode, f)) = scoped {
-            let (input, capture) = (&f.inputs, &f.capture);
-            return Some(quote! { #capture |#input| {
-                #[allow(unused_imports)] use ::linqr::explicit::scoped::{OtherSource as _, OtherRow as _};
-                (#mode).expression_mode().row(&#row).field(#path).value(|| #body)
-            } });
-        }
         return Some(quote! {
             ::linqr::explicit::direct_field(#px, #path, |__arena| {
                 let __fields = ::linqr::explicit::fields_of(#px); #access
@@ -270,30 +391,17 @@ fn direct_body(row: &Ident, body: &Expr, px: &Ident, scoped: Option<(&Ts, &ExprC
     } else {
         (field(row, &b.right)?, &*b.left, true)
     };
-    // Only simple external values. A method, block or another field retains the normal expansion.
     let value = ungroup(value);
     let integer_literal = |e: &Expr| matches!(e, Expr::Lit(l) if matches!(l.lit, syn::Lit::Int(_)));
     let eligible = integer_literal(value)
         || matches!(value, Expr::Path(p) if !p.path.is_ident(row) && !p.path.is_ident("None"))
         || matches!(value, Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) && integer_literal(&u.expr));
-    if !eligible { return None; }
+    if !eligible {
+        return None;
+    }
     let (method, op) = comparison(&b.op, reverse)?;
     let method = Ident::new(method, b.op.span());
     let op = Ident::new(op, b.op.span());
-    if let Some((mode, f)) = scoped {
-        let input = &f.inputs;
-        let rhs = Ident::new("__linqr_operand", Span::mixed_site());
-        let original_op = &b.op;
-        let original_field = if reverse { &b.right } else { &b.left };
-        let original = if reverse { quote! { *#rhs #original_op #original_field } } else { quote! { #original_field #original_op *#rhs } };
-        let capture = &f.capture;
-        return Some(quote! { #capture |#input| {
-            #[allow(unused_imports)] use ::linqr::explicit::scoped::{OtherSource as _, OtherRow as _, OtherOperand as _};
-            let #rhs = &(#value);
-            let __number = ::linqr::explicit::scoped::Operand(#rhs).integer();
-            (#mode).expression_mode().row(&#row).comparison(#path, ::linqr::ir::CmpOp::#op, __number).value(|| #original)
-        } });
-    }
     Some(quote! {
         let __fields = ::linqr::explicit::fields_of(#px);
         ::linqr::explicit::direct_compare(#px, #path, ::linqr::ir::CmpOp::#op,
@@ -302,17 +410,27 @@ fn direct_body(row: &Ident, body: &Expr, px: &Ident, scoped: Option<(&Ts, &ExprC
     })
 }
 
+fn match_operands(m: &syn::ExprMacro) -> Result<(Expr, Pat)> {
+    m.mac.parse_body_with(|input: syn::parse::ParseStream| {
+        let value = input.parse()?;
+        input.parse::<Token![,]>()?;
+        Ok((value, Pat::parse_multi_with_leading_vert(input)?))
+    })
+}
+
 impl Cx {
+    fn find_row(&self, ident: &Ident) -> Option<&RowBinding> {
+        self.rows.iter().find(|r| r.row == *ident)
+    }
+
     fn mentions_row(&self, ts: Ts) -> bool {
         ts.into_iter().any(|tt| match tt {
-            TokenTree::Ident(i) => i == self.row || self.locals.borrow().contains(&i),
+            TokenTree::Ident(i) => self.find_row(&i).is_some() || self.locals.borrow().contains(&i),
             TokenTree::Group(g) => self.mentions_row(g.stream()),
             _ => false,
         })
     }
 
-    /// `let <name> = <row expr>;` for row-dependent operands; nothing for captured ones.
-    /// Row operands are hoisted so only one `&mut` borrow of the arena is live at a time.
     fn hoist(&self, t: &Tr, name: &str) -> Ts {
         match t {
             Tr::Row(ts) => {
@@ -323,7 +441,6 @@ impl Cx {
         }
     }
 
-    /// The tokens to pass as an `impl Operand<T>` argument (after `hoist` with the same name).
     fn operand_named(&self, t: &Tr, name: &str) -> Ts {
         let cap_id = Ident::new("__Cap", Span::call_site());
         match t {
@@ -331,6 +448,7 @@ impl Cx {
             Tr::Captured(ts) => quote_spanned! { ts.span()=> #cap_id(&(#ts)) },
         }
     }
+
     fn operand(&self, t: &Tr) -> Ts {
         self.operand_named(t, "__root")
     }
@@ -343,20 +461,20 @@ impl Cx {
     }
 
     fn tr(&self, e: &Expr) -> Result<Tr> {
-        // Helper names are always resolved at the call site, whatever span the user tokens carry
-        // (they differ when `q!` is itself invoked from inside a `macro_rules!` body).
-        let (arena_id, row_id, ops_id) = (id("__a"), id("__p"), id("__ops"));
+        let (arena_id, ops_id) = (id("__a"), id("__ops"));
         if !self.mentions_row(e.to_token_stream()) {
             return Ok(Tr::Captured(e.to_token_stream()));
         }
         match e {
             Expr::Paren(p) => self.tr(&p.expr),
             Expr::Group(g) => self.tr(&g.expr),
-
             Expr::Block(b) => self.tr_block(&b.block),
 
-            // A `let` binding made earlier in the body that holds a row-dependent value.
-            Expr::Path(p) if p.path.get_ident().is_some_and(|i| self.locals.borrow().contains(i)) => {
+            Expr::Path(p)
+                if p.path
+                    .get_ident()
+                    .is_some_and(|i| self.locals.borrow().contains(i)) =>
+            {
                 Ok(Tr::Row(p.to_token_stream()))
             }
 
@@ -365,46 +483,61 @@ impl Cx {
                 "q!: the row itself is not a value; use one of its columns (p.column) or pass it to a predicate helper",
             )),
 
-            // `p.column`, or `p.nested.column` through a nested `1:1` value struct: every segment
-            // but the last navigates the typed accessors, the last one builds the column node.
-            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_))
-                && matches!(&*u.expr, Expr::Path(p) if p.path.is_ident(&self.row)) => {
+            Expr::Unary(u)
+                if matches!(u.op, UnOp::Deref(_))
+                    && matches!(&*u.expr, Expr::Path(p) if p.path.get_ident().is_some_and(|i| self.find_row(i).is_some())) =>
+            {
+                let Expr::Path(p) = &*u.expr else {
+                    unreachable!()
+                };
+                let row_id = &self.find_row(p.path.get_ident().unwrap()).unwrap().fields;
                 Ok(Tr::Row(quote! { #row_id.expr(#arena_id) }))
             }
+
             Expr::Field(f) => {
                 let mut members: Vec<&Member> = Vec::new();
                 let mut cur: &Expr = e;
-                let rooted = loop {
+                let root_binding = loop {
                     match cur {
                         Expr::Field(ef) => {
                             members.push(&ef.member);
                             cur = &ef.base;
                         }
-                        Expr::Path(p) => break p.path.is_ident(&self.row),
-                        _ => break false,
+                        Expr::Path(p) => break p.path.get_ident().and_then(|i| self.find_row(i)),
+                        _ => break None,
                     }
                 };
-                if !rooted {
-                    return self.unsupported(e, "field access on anything but the row (p.column, p.nested.column)");
-                }
+                let Some(binding) = root_binding else {
+                    return self.unsupported(
+                        e,
+                        "field access on anything but the row (p.column, p.nested.column)",
+                    );
+                };
+                let row_id = &binding.fields;
                 members.reverse();
                 if members.iter().all(|m| matches!(m, Member::Unnamed(_))) {
-                    return Ok(Tr::Row(quote! { #row_id #(.#members)* .expr(#arena_id) }));
+                    return Ok(Tr::Row(
+                        quote! { #row_id #(.#members)* .expr(#arena_id) },
+                    ));
                 }
                 if !members.iter().all(|m| matches!(m, Member::Named(_))) {
                     return self.unsupported(e, "mixed named and tuple field access");
                 }
-                let (last_member, base_members) = members.split_last().expect("at least one segment");
-                let Member::Named(last) = last_member else { unreachable!() };
+                let (last_member, base_members) =
+                    members.split_last().expect("at least one segment");
+                let Member::Named(last) = last_member else {
+                    unreachable!()
+                };
                 let nav = base_members.iter().map(|m| match m {
                     Member::Named(n) => format_ident!("__{}", n, span = n.span()),
                     Member::Unnamed(_) => unreachable!(),
                 });
                 let _ = f;
-                Ok(Tr::Row(quote_spanned! { last.span()=> #row_id #(.#nav())* .#last(#arena_id) }))
+                Ok(Tr::Row(
+                    quote_spanned! { last.span()=> #row_id #(.#nav())* .#last(#arena_id) },
+                ))
             }
 
-            // `NameProj { a: p.x, b: p.y - 1 }`: a `#[derive(Projection)]` struct of expressions.
             Expr::Struct(st) => {
                 if st.rest.is_some() || st.dot2_token.is_some() {
                     return self.unsupported(st, "struct update syntax (`..`)");
@@ -450,21 +583,22 @@ impl Cx {
                     },
                 };
                 let f = Ident::new(f, b.op.span());
-                // Let the opposite operand supply the type of a bare None. Text
-                // columns accept both borrowed and owned captured strings.
                 let operand = |expr: &Expr| match expr {
-                    Expr::Path(p) if p.path.is_ident("None") =>
-                        Ok(Tr::Row(quote! { #ops_id::none(#arena_id) })),
+                    Expr::Path(p) if p.path.is_ident("None") => {
+                        Ok(Tr::Row(quote! { #ops_id::none(#arena_id) }))
+                    }
                     _ => self.tr(expr),
                 };
                 let (l, r) = (operand(&b.left)?, operand(&b.right)?);
                 let (hl, hr) = (self.hoist(&l, "__l"), self.hoist(&r, "__r"));
                 let (ol, or) = (self.operand_named(&l, "__l"), self.operand_named(&r, "__r"));
-                Ok(Tr::Row(quote_spanned! { b.op.span()=> { #hl #hr #ops_id::#f(#arena_id, #ol, #or) } }))
+                Ok(Tr::Row(
+                    quote_spanned! { b.op.span()=> { #hl #hr #ops_id::#f(#arena_id, #ol, #or) } },
+                ))
             }
 
             Expr::MethodCall(m) => {
-                let is_row_recv = {
+                let row_recv = {
                     let mut r: &Expr = &m.receiver;
                     loop {
                         match r {
@@ -473,19 +607,29 @@ impl Cx {
                             _ => break,
                         }
                     }
-                    matches!(r, Expr::Path(p) if p.path.is_ident(&self.row))
+                    match r {
+                        Expr::Path(p) => p.path.get_ident().and_then(|i| self.find_row(i)),
+                        _ => None,
+                    }
                 };
-                if is_row_recv {
-                    if let Some(bad) = m.args.iter().find(|a| self.mentions_row(a.to_token_stream())) {
+                if let Some(binding) = row_recv {
+                    if let Some(bad) = m
+                        .args
+                        .iter()
+                        .find(|a| self.mentions_row(a.to_token_stream()))
+                    {
                         return self.unsupported(bad, "a column inside a rule method argument");
                     }
                     if let Some(bad) = m.args.iter().find(|a| {
                         let bound = self.bound.borrow();
                         Self::mentions_any(a.to_token_stream(), &bound)
                     }) {
-                        return self.unsupported(bad, "a binding made inside q! as a rule method argument");
+                        return self.unsupported(
+                            bad,
+                            "a binding made inside q! as a rule method argument",
+                        );
                     }
-                    let px = id("__px");
+                    let px = &binding.px;
                     let q_method = format_ident!("__linqr_q_{}", m.method, span = m.method.span());
                     let args = m.args.iter();
                     let name = format_ident!("__h{}", self.helpers.borrow().len());
@@ -500,38 +644,52 @@ impl Cx {
                         "calling a method on a captured value with a column as argument",
                     );
                 }
-                if let Some(bad) = m.args.iter().find(|a| self.mentions_row(a.to_token_stream())) {
+                if let Some(bad) = m
+                    .args
+                    .iter()
+                    .find(|a| self.mentions_row(a.to_token_stream()))
+                {
                     return self.unsupported(bad, "a column inside a method argument");
                 }
                 let recv = self.tr(&m.receiver)?;
-                let (h, o) = (self.hoist(&recv, "__recv"), self.operand_named(&recv, "__recv"));
+                let (h, o) = (
+                    self.hoist(&recv, "__recv"),
+                    self.operand_named(&recv, "__recv"),
+                );
                 let (method, args) = (&m.method, m.args.iter());
-                Ok(Tr::Row(quote_spanned! { m.method.span()=> { #h #o.#method(#arena_id #(, #args)*) } }))
+                Ok(Tr::Row(
+                    quote_spanned! { m.method.span()=> { #h #o.#method(#arena_id #(, #args)*) } },
+                ))
             }
 
-            // `helper(p, extra..)`: composition with another predicate.
             Expr::Call(c) => {
-                let is_row = |a: &Expr| matches!(a, Expr::Path(p) if p.path.is_ident(&self.row));
-                if !c.args.iter().any(is_row) {
+                let row_arg = |a: &Expr| match a {
+                    Expr::Path(p) => p.path.get_ident().and_then(|i| self.find_row(i)),
+                    _ => None,
+                };
+                if !c.args.iter().any(|a| row_arg(a).is_some()) {
                     return self.unsupported(
                         e,
                         "a function call on column values (pass the row itself to a predicate helper instead)",
                     );
                 }
-                let rest: Vec<&Expr> = c.args.iter().filter(|a| !is_row(a)).collect();
-                if let Some(bad) = rest.iter().find(|a| self.mentions_row(a.to_token_stream())) {
+                let rest: Vec<&Expr> = c.args.iter().filter(|a| row_arg(a).is_none()).collect();
+                if let Some(bad) = rest
+                    .iter()
+                    .find(|a| self.mentions_row(a.to_token_stream()))
+                {
                     return self.unsupported(*bad, "a column inside a helper argument");
                 }
                 if let Some(bad) = rest.iter().find(|a| {
                     let bound = self.bound.borrow();
                     Self::mentions_any(a.to_token_stream(), &bound)
                 }) {
-                    return self.unsupported(*bad, "a binding made inside q! as a helper argument");
+                    return self.unsupported(bad, "a binding made inside q! as a helper argument");
                 }
-                // The helper is itself a `q!` closure call. Run it before this closure borrows the
-                // arena (it borrows the same one through the proxy), and keep only its `Ex<bool>`.
-                let px = id("__px");
-                let args = c.args.iter().map(|a| if is_row(a) { px.to_token_stream() } else { a.to_token_stream() });
+                let args = c.args.iter().map(|a| match row_arg(a) {
+                    Some(b) => b.px.to_token_stream(),
+                    None => a.to_token_stream(),
+                });
                 let func = &c.func;
                 let name = format_ident!("__h{}", self.helpers.borrow().len());
                 self.helpers.borrow_mut().push(quote_spanned! { c.func.span()=>
@@ -562,19 +720,30 @@ impl Cx {
                 Ok(Tr::Row(quote! { { #(#lets)* (#(#elems,)*) } }))
             }
 
-            // `if c { a } else { b }` -> CASE WHEN c THEN a ELSE b END (an `else if` chain flattens).
             Expr::If(i) => {
                 let Some((_, else_branch)) = &i.else_branch else {
                     return self.unsupported(&i.if_token, "an `if` without `else`");
                 };
-                let (c, t, e) = (self.tr(&i.cond)?, self.tr_block(&i.then_branch)?, self.tr(else_branch)?);
-                let (hc, ht, he) = (self.hoist(&c, "__c"), self.hoist(&t, "__t"), self.hoist(&e, "__e"));
-                let (oc, ot, oe) =
-                    (self.operand_named(&c, "__c"), self.operand_named(&t, "__t"), self.operand_named(&e, "__e"));
-                Ok(Tr::Row(quote_spanned! { i.if_token.span()=> { #hc #ht #he #ops_id::case(#arena_id, #oc, #ot, #oe) } }))
+                let (c, t, e) = (
+                    self.tr(&i.cond)?,
+                    self.tr_block(&i.then_branch)?,
+                    self.tr(else_branch)?,
+                );
+                let (hc, ht, he) = (
+                    self.hoist(&c, "__c"),
+                    self.hoist(&t, "__t"),
+                    self.hoist(&e, "__e"),
+                );
+                let (oc, ot, oe) = (
+                    self.operand_named(&c, "__c"),
+                    self.operand_named(&t, "__t"),
+                    self.operand_named(&e, "__e"),
+                );
+                Ok(Tr::Row(
+                    quote_spanned! { i.if_token.span()=> { #hc #ht #he #ops_id::case(#arena_id, #oc, #ot, #oe) } },
+                ))
             }
 
-            // `match x { A | B => a, C if g => b, _ => c }` -> one CASE, arms tested top to bottom.
             Expr::Match(m) => {
                 if !self.mentions_row(m.expr.to_token_stream()) {
                     return self.unsupported(
@@ -586,16 +755,20 @@ impl Cx {
                     return self.unsupported(&m.match_token, "an empty match");
                 };
                 if last.guard.is_some() {
-                    return self.unsupported(&last.pat, "a guard on the last arm (the last arm becomes ELSE)");
+                    return self.unsupported(
+                        &last.pat,
+                        "a guard on the last arm (the last arm becomes ELSE)",
+                    );
                 }
                 let s = self.tr(&m.expr)?;
                 let (hs, os) = (self.hoist(&s, "__s"), self.operand_named(&s, "__s"));
 
-                // A never-called real `match` over the scrutinee's Rust type: rustc reports unknown
-                // variants and missing arms exactly as it would for ordinary code.
                 let check_arms = m.arms.iter().map(|arm| {
                     let pat = &arm.pat;
-                    let guard = arm.guard.as_ref().map(|_| quote! { if ::linqr::explicit::guard() });
+                    let guard = arm
+                        .guard
+                        .as_ref()
+                        .map(|_| quote! { if ::linqr::explicit::guard() });
                     quote_spanned! { pat.span()=> #pat #guard => (), }
                 });
                 let check = quote_spanned! { m.match_token.span()=>
@@ -613,16 +786,21 @@ impl Cx {
                     };
                     let cond = match (pat_cond, guard) {
                         (Some(pc), Some(g)) => {
-                            let (hg, og) = (self.hoist(&g, "__gd"), self.operand_named(&g, "__gd"));
+                            let (hg, og) =
+                                (self.hoist(&g, "__gd"), self.operand_named(&g, "__gd"));
                             quote! { { let __pc = #pc; #hg #ops_id::and(#arena_id, __pc, #og) } }
                         }
                         (Some(pc), None) => pc,
                         (None, Some(g)) => {
-                            let (hg, og) = (self.hoist(&g, "__gd"), self.operand_named(&g, "__gd"));
+                            let (hg, og) =
+                                (self.hoist(&g, "__gd"), self.operand_named(&g, "__gd"));
                             quote! { { #hg #ops_id::value::<bool>(#arena_id, #og) } }
                         }
                         (None, None) => {
-                            return self.unsupported(&arm.pat, "a catch-all arm that is not the last arm");
+                            return self.unsupported(
+                                &arm.pat,
+                                "a catch-all arm that is not the last arm",
+                            );
                         }
                     };
                     let body = self.tr(&arm.body)?;
@@ -649,8 +827,6 @@ impl Cx {
         })
     }
 
-    /// `{ let a = ..; let b = ..; tail }`. A binding whose value depends on the row holds an
-    /// `Ex<T>` and can be used in the rest of the block; any other binding is plain Rust.
     fn tr_block(&self, block: &Block) -> Result<Tr> {
         let Some((Stmt::Expr(tail, None), stmts)) = block.stmts.split_last() else {
             return self.unsupported(block, "a block without a final value expression");
@@ -685,8 +861,6 @@ impl Cx {
         })
     }
 
-    /// The condition "`scrutinee` matches `pat`" for unit-variant / literal patterns joined by `|`.
-    /// `None` for a wildcard.
     fn pat_cond(&self, scrutinee: &Ts, pat: &Pat) -> Result<Option<Ts>> {
         let (arena_id, ops_id, cap_id) = (id("__a"), id("__ops"), id("__Cap"));
         let cases: Vec<&Pat> = match pat {
@@ -698,7 +872,8 @@ impl Cx {
         }
         for c in &cases {
             if !matches!(c, Pat::Path(_) | Pat::Lit(_) | Pat::Ident(_)) {
-                return self.unsupported(*c, "this pattern form (only unit variants, literals and `_`)");
+                return self
+                    .unsupported(*c, "this pattern form (only unit variants, literals and `_`)");
             }
         }
         let mut cases = cases.into_iter();
@@ -708,359 +883,5 @@ impl Cx {
             #( let __acc = { let __n = #ops_id::eq(#arena_id, #scrutinee, #cap_id(&(#cases))); #ops_id::or(#arena_id, __acc, __n) }; )*
             __acc
         } }))
-    }
-}
-
-
-/// Enables scoped capture and materialization for query bindings typed as `Result<Vec<T>, E>`.
-#[proc_macro_attribute]
-pub fn queries(args: TokenStream, item: TokenStream) -> TokenStream {
-    use syn::visit_mut::VisitMut;
-    if !args.is_empty() {
-        return syn::Error::new(Span::call_site(), "queries takes no arguments").into_compile_error().into();
-    }
-    let mut function = syn::parse_macro_input!(item as syn::ItemFn);
-    struct Bindings;
-    impl VisitMut for Bindings {
-        fn visit_item_mut(&mut self, _: &mut syn::Item) {} // A nested item has its own context.
-        fn visit_local_mut(&mut self, local: &mut syn::Local) {
-            syn::visit_mut::visit_local_mut(self, local);
-            let Some(init) = &mut local.init else { return };
-            let Pat::Type(pat) = &local.pat else { return };
-            let syn::Type::Path(result) = &*pat.ty else { return };
-            let Some(result) = result.path.segments.last() else { return };
-            if result.ident != "Result" { return }
-            let syn::PathArguments::AngleBracketed(result) = &result.arguments else { return };
-            let Some(syn::GenericArgument::Type(syn::Type::Path(vector))) = result.args.first() else { return };
-            let Some(vector) = vector.path.segments.last() else { return };
-            if vector.ident != "Vec" { return }
-            let syn::PathArguments::AngleBracketed(vector) = &vector.arguments else { return };
-            let input = &*init.expr;
-            if !matches!(input, Expr::MethodCall(call) if matches!(call.method.to_string().as_str(),
-                "query" | "order_by" | "select" | "group_by" | "take" | "skip" |
-                "when_some" | "when" | "unless" | "and" | "or" | "apply"))
-            {
-                return;
-            }
-            let terminal: Ident = if matches!(vector.args.first(), Some(syn::GenericArgument::Type(syn::Type::Infer(_)))) {
-                Ident::new("to_vec", input.span())
-            } else {
-                Ident::new("collect_into", input.span())
-            };
-            init.expr = syn::parse_quote_spanned!(input.span()=> {
-                #[allow(unused_imports)]
-                use ::linqr::collections::CollectionResults as _;
-                (#input).#terminal()
-            });
-        }
-    }
-    let mut scoped = ScopedCalls::default();
-    syn::visit::Visit::visit_signature(&mut scoped, &function.sig);
-    syn::visit::Visit::visit_block(&mut scoped, &function.block);
-    Bindings.visit_block_mut(&mut function.block);
-    scoped.visit_block_mut(&mut function.block);
-    quote!(#function).into()
-}
-
-/// A source witness must be usable inside a captureless closure without capturing the
-/// receiver or evaluating it again. Unambiguous type annotations and zero-argument plan
-/// constructors provide that witness. Opaque or shadowed bindings keep their original call.
-#[derive(Default)]
-struct ScopedCalls {
-    bindings: std::collections::HashMap<Ident, usize>,
-    types: std::collections::HashMap<Ident, syn::Type>,
-    inferred: std::collections::HashMap<Ident, Ts>,
-}
-impl<'a> syn::visit::Visit<'a> for ScopedCalls {
-    fn visit_item(&mut self, _: &'a syn::Item) {}
-    fn visit_pat_ident(&mut self, pat: &'a syn::PatIdent) {
-        *self.bindings.entry(pat.ident.clone()).or_default() += 1;
-        syn::visit::visit_pat_ident(self, pat);
-    }
-    fn visit_pat_type(&mut self, p: &'a syn::PatType) {
-        if let Pat::Ident(pat) = &*p.pat {
-            struct Inferred(bool);
-            impl<'a> syn::visit::Visit<'a> for Inferred {
-                fn visit_type_infer(&mut self, _: &'a syn::TypeInfer) { self.0 = true; }
-                fn visit_type_impl_trait(&mut self, _: &'a syn::TypeImplTrait) { self.0 = true; }
-            }
-            let mut inferred = Inferred(false);
-            syn::visit::Visit::visit_type(&mut inferred, &p.ty);
-            if !inferred.0 { self.types.insert(pat.ident.clone(), (*p.ty).clone()); }
-        }
-        syn::visit::visit_pat_type(self, p);
-    }
-}
-impl ScopedCalls {
-    fn source(&self, e: &Expr) -> Option<Ts> {
-        match e {
-            Expr::Path(p) => {
-                let name = p.path.get_ident()?;
-                if self.bindings.get(name) != Some(&1) { return None; }
-                if let Some(mode) = self.inferred.get(name) { return Some(mode.clone()); }
-                let ty = self.types.get(name)?;
-                Some(quote! { ::linqr::explicit::scoped::witness::<#ty>() })
-            }
-            Expr::Call(c) if c.args.is_empty() && matches!(&*c.func, Expr::Path(p) if p.path.segments.len() > 1 && p.path.segments.last().is_some_and(|s| s.ident == "plan")) => {
-                let make = &c.func;
-                Some(quote! { ::linqr::explicit::scoped::returned(#make) })
-            }
-            Expr::Paren(p) => self.source(&p.expr),
-            Expr::MethodCall(c) if matches!(c.method.to_string().as_str(),
-                "query" | "and" | "or" | "unless" | "when" | "when_some" | "apply" |
-                "skip" | "take" | "skip_opt" | "take_opt" | "order_by" | "select") => self.source(&c.receiver),
-            _ => None,
-        }
-    }
-}
-
-fn match_operands(m: &syn::ExprMacro) -> Result<(Expr, Pat)> {
-    m.mac.parse_body_with(|input: syn::parse::ParseStream| {
-        let value = input.parse()?;
-        input.parse::<Token![,]>()?;
-        Ok((value, Pat::parse_multi_with_leading_vert(input)?))
-    })
-}
-
-fn scoped_predicate(row: &Ident, body: &Expr, mode: &Ts, f: &ExprClosure) -> Option<Ts> {
-    fn ungroup(mut e: &Expr) -> &Expr {
-        loop {
-            e = match e {
-                Expr::Paren(p) => &p.expr,
-                Expr::Group(g) => &g.expr,
-                _ => return e,
-            };
-        }
-    }
-    fn mentions(row: &Ident, ts: Ts) -> bool {
-        ts.into_iter().any(|tt| match tt {
-            TokenTree::Ident(i) => i == *row,
-            TokenTree::Group(g) => mentions(row, g.stream()),
-            _ => false,
-        })
-    }
-    fn extract_path(row: &Ident, expr: &Expr) -> Option<Ts> {
-        let mut members = Vec::new();
-        let mut e = ungroup(expr);
-        while let Expr::Field(f) = e {
-            members.push(&f.member);
-            e = ungroup(&f.base);
-        }
-        if matches!(e, Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) && matches!(&*u.expr, Expr::Path(p) if p.path.is_ident(row))) && members.is_empty() {
-            return Some(quote! { &[] });
-        }
-        if !matches!(e, Expr::Path(p) if p.path.is_ident(row)) || members.is_empty() {
-            return None;
-        }
-        members.reverse();
-        Some(quote! { &[#(stringify!(#members)),*] })
-    }
-    fn build(row: &Ident, expr: &Expr, bindings: &mut Vec<Ts>) -> Option<(Ts, Ts)> {
-        let e = ungroup(expr);
-        if let Some(path) = extract_path(row, e) {
-            return Some((
-                quote! { ::linqr::explicit::scoped::ScopedNode::Field(#path) },
-                e.to_token_stream(),
-            ));
-        }
-        match e {
-            Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(b), .. }) => {
-                let v = b.value;
-                Some((
-                    quote! { ::linqr::explicit::scoped::ScopedNode::ConstBool(#v) },
-                    e.to_token_stream(),
-                ))
-            }
-            Expr::Unary(u) if matches!(u.op, UnOp::Not(_)) => {
-                let (inner, orig) = build(row, &u.expr, bindings)?;
-                Some((
-                    quote! { ::linqr::explicit::scoped::ScopedNode::Not(::std::boxed::Box::new(#inner)) },
-                    quote! { !(#orig) },
-                ))
-            }
-            Expr::Binary(b) if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) => {
-                let (ln, lo) = build(row, &b.left, bindings)?;
-                let (rn, ro) = build(row, &b.right, bindings)?;
-                let raw_op = &b.op;
-                let variant = if matches!(b.op, BinOp::And(_)) {
-                    Ident::new("And", Span::call_site())
-                } else {
-                    Ident::new("Or", Span::call_site())
-                };
-                Some((
-                    quote! { ::linqr::explicit::scoped::ScopedNode::#variant(::std::boxed::Box::new(#ln), ::std::boxed::Box::new(#rn)) },
-                    quote! { (#lo) #raw_op (#ro) },
-                ))
-            }
-            Expr::Binary(b) => {
-                let raw_op = &b.op;
-                if let (Some(lp), Some(rp)) = (extract_path(row, &b.left), extract_path(row, &b.right)) {
-                    let op = Ident::new(comparison(&b.op, false)?.1, b.op.span());
-                    let (lt, rt) = (&b.left, &b.right);
-                    return Some((
-                        quote! { ::linqr::explicit::scoped::ScopedNode::CmpFields(#lp, ::linqr::ir::CmpOp::#op, #rp) },
-                        quote! { #lt #raw_op #rt },
-                    ));
-                }
-                let (path, field_ts, rhs, reverse) = if let Some(p) = extract_path(row, &b.left) {
-                    (p, &*b.left, ungroup(&b.right), false)
-                } else if let Some(p) = extract_path(row, &b.right) {
-                    (p, &*b.right, ungroup(&b.left), true)
-                } else {
-                    return None;
-                };
-                if mentions(row, rhs.to_token_stream()) {
-                    return None;
-                }
-                let op_str = comparison(&b.op, reverse)?.1;
-                if matches!(rhs, Expr::Path(p) if p.path.is_ident("None")) && matches!(op_str, "Eq" | "Ne") {
-                    let node = if op_str == "Eq" {
-                        quote! { ::linqr::explicit::scoped::ScopedNode::IsNull(#path) }
-                    } else {
-                        quote! { ::linqr::explicit::scoped::ScopedNode::IsNotNull(#path) }
-                    };
-                    let orig = if reverse {
-                        quote! { #rhs #raw_op #field_ts }
-                    } else {
-                        quote! { #field_ts #raw_op #rhs }
-                    };
-                    return Some((node, orig));
-                }
-                let idx = bindings.len();
-                let slot = Ident::new(&format!("__linqr_op_{idx}"), Span::mixed_site());
-                bindings.push(quote! { let #slot = &(#rhs); });
-                let op = Ident::new(op_str, b.op.span());
-                let orig = if reverse {
-                    quote! { (*#slot) #raw_op #field_ts }
-                } else {
-                    quote! { #field_ts #raw_op (*#slot) }
-                };
-                Some((
-                    quote! {
-                        ::linqr::explicit::scoped::ScopedNode::CmpScalar {
-                            path: #path,
-                            op: ::linqr::ir::CmpOp::#op,
-                            int_rhs: ::linqr::explicit::scoped::Operand(#slot).integer(),
-                            rhs: ::linqr::explicit::scoped::Operand(#slot).scalar(),
-                        }
-                    },
-                    orig,
-                ))
-            }
-            Expr::MethodCall(m) => {
-                let path = extract_path(row, &m.receiver)?;
-                let recv = &m.receiver;
-                match (m.method.to_string().as_str(), m.args.len()) {
-                    ("is_none", 0) => Some((
-                        quote! { ::linqr::explicit::scoped::ScopedNode::IsNull(#path) },
-                        e.to_token_stream(),
-                    )),
-                    ("is_some", 0) => Some((
-                        quote! { ::linqr::explicit::scoped::ScopedNode::IsNotNull(#path) },
-                        e.to_token_stream(),
-                    )),
-                    ("starts_with", 1) => {
-                        let arg = m.args.first()?;
-                        if mentions(row, arg.to_token_stream()) {
-                            return None;
-                        }
-                        let idx = bindings.len();
-                        let slot = Ident::new(&format!("__linqr_op_{idx}"), Span::mixed_site());
-                        bindings.push(quote! { let #slot = &(#arg); });
-                        Some((
-                            quote! { ::linqr::explicit::scoped::ScopedNode::StartsWith(#path, ::linqr::explicit::scoped::Operand(#slot).scalar()) },
-                            quote! { #recv.starts_with(*#slot) },
-                        ))
-                    }
-                    ("contains", 1) => {
-                        let arg = m.args.first()?;
-                        if mentions(row, arg.to_token_stream()) {
-                            return None;
-                        }
-                        let idx = bindings.len();
-                        let slot = Ident::new(&format!("__linqr_op_{idx}"), Span::mixed_site());
-                        bindings.push(quote! { let #slot = &(#arg); });
-                        Some((
-                            quote! { ::linqr::explicit::scoped::ScopedNode::Contains(#path, ::linqr::explicit::scoped::Operand(#slot).scalar()) },
-                            quote! { #recv.contains(*#slot) },
-                        ))
-                    }
-                    _ => None,
-                }
-            }
-            Expr::Macro(m) if m.mac.path.is_ident("matches") => {
-                let (scrutinee, pat) = match_operands(m).ok()?;
-                extract_path(row, &scrutinee)?;
-                let cases: Vec<&Pat> = match &pat {
-                    Pat::Or(o) => o.cases.iter().collect(),
-                    other => vec![other],
-                };
-                if cases.is_empty() || cases.iter().any(|c| !matches!(c, Pat::Path(_) | Pat::Lit(_))) {
-                    return None;
-                }
-                // Reuse comparison lowering and leave non-query receivers on native patterns.
-                let alternatives = cases.iter().map(|c| quote!(#scrutinee == #c))
-                    .reduce(|a, b| quote!(#a || #b))?;
-                let (node, _) = build(row, &syn::parse2(alternatives).ok()?, bindings)?;
-                let fallback = quote! {
-                    ::linqr::explicit::scoped::Operand(&#scrutinee)
-                        .test_pattern(&[#(#cases),*], |value| matches!(value, #pat))
-                };
-                Some((node, fallback))
-            }
-            _ => None,
-        }
-    }
-
-    let mut bindings = Vec::new();
-    let (node, orig) = build(row, body, &mut bindings)?;
-    let (input, capture) = (&f.inputs, &f.capture);
-    let fallback = Ident::new("__linqr_fallback", Span::mixed_site());
-    let built_node = Ident::new("__linqr_node", Span::mixed_site());
-    Some(quote! {
-        #capture |#input| {
-            #[allow(unused_imports)]
-            use ::linqr::explicit::scoped::{OtherSource as _, OtherRow as _, OtherOperand as _};
-            #(#bindings)*
-            let #fallback = || { #orig };
-            let #built_node = #node;
-            (#mode).expression_mode().row(&#row).predicate(#built_node).value(#fallback)
-        }
-    })
-}
-
-impl syn::visit_mut::VisitMut for ScopedCalls {
-    // Naming a chain must preserve its source witness. Carry only type evidence,
-    // never the initializer itself (it can consume the receiver or have effects).
-    fn visit_local_mut(&mut self, local: &mut syn::Local) {
-        if let (Pat::Ident(p), Some(init)) = (&local.pat, &local.init) {
-            if p.mutability.is_none() && p.by_ref.is_none() && p.subpat.is_none() {
-                if let Some(mode) = self.source(&init.expr) {
-                    self.inferred.insert(p.ident.clone(), mode);
-                }
-            }
-        }
-        syn::visit_mut::visit_local_mut(self, local);
-    }
-    fn visit_item_mut(&mut self, _: &mut syn::Item) {}
-    fn visit_expr_method_call_mut(&mut self, call: &mut syn::ExprMethodCall) {
-        let make = || {
-            let method = call.method.to_string();
-            if !matches!(method.as_str(), "query" | "and" | "or" | "unless" | "sum" | "avg" | "min" | "max") || call.args.len() != 1 { return None; }
-            let Expr::Closure(f) = call.args.first()? else { return None };
-            let Pat::Ident(p) = f.inputs.first()? else { return None };
-            if f.inputs.len() != 1 || f.asyncness.is_some() || !matches!(f.output, syn::ReturnType::Default) { return None; }
-            let mode = self.source(&call.receiver)?;
-            if let Some(direct) = direct_body(&p.ident, &f.body, &p.ident, Some((&mode, f))) {
-                return Some(direct);
-            }
-            if matches!(method.as_str(), "query" | "and" | "or" | "unless") {
-                return scoped_predicate(&p.ident, &f.body, &mode, f);
-            }
-            None
-        };
-        let transform = make();
-        syn::visit_mut::visit_expr_method_call_mut(self, call);
-        if let Some(arg) = transform { call.args[0] = syn::parse_quote!(#arg); }
     }
 }

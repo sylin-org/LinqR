@@ -9,7 +9,7 @@ mod lift;
 
 pub use cedar_policy;
 pub use emit::{emit_when, CedarEmitRefusal};
-pub use lift::{lift_authorization, CedarLiftRefusal};
+pub use lift::{lift_authorization, lift_permit, lift_permit_with_guard, CedarLiftRefusal};
 
 use linqr::ir::{CmpOp, ValueKind};
 
@@ -135,7 +135,7 @@ mod tests {
         ];
 
         for filter in &filters {
-            let expected: Vec<i64> = (&rows).apply(filter).select(|p| p.id).to_vec().unwrap();
+            let expected: Vec<i64> = (&rows).apply(filter).select(|p| p.id).all().run().unwrap();
             let clause = emit_when(filter).unwrap();
             let cedar: PolicySet =
                 format!("permit (principal, action, resource) {clause};")
@@ -150,7 +150,7 @@ mod tests {
                 &Entities::empty(),
             );
             let lifted = lift_authorization::<Item>(&partial).unwrap();
-            let actual: Vec<i64> = (&rows).apply(&lifted).select(|p| p.id).to_vec().unwrap();
+            let actual: Vec<i64> = (&rows).apply(&lifted).select(|p| p.id).all().run().unwrap();
             assert_eq!(actual, expected);
         }
 
@@ -166,7 +166,7 @@ mod tests {
             &Entities::empty(),
         );
         let lifted = lift_authorization::<Item>(&partial).unwrap();
-        let actual: Vec<i64> = (&rows).apply(&lifted).select(|p| p.id).to_vec().unwrap();
+        let actual: Vec<i64> = (&rows).apply(&lifted).select(|p| p.id).all().run().unwrap();
         assert_eq!(actual, vec![1]);
 
         // Unsupported `like` patterns (suffix, prefix, multi-wildcard, exact) cleanly refuse to lift:
@@ -259,5 +259,104 @@ mod tests {
             &Entities::empty(),
         );
         assert!(lift_authorization::<Item>(&partial).is_ok());
+    }
+
+    #[test]
+    fn lift_permit_combines_cedar_row_scope_and_column_guard() {
+        use linqr::entity::ColumnDef;
+        use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError};
+
+        struct DenyNote;
+        impl GuardContributor<()> for DenyNote {
+            fn check_column(
+                &self,
+                column: &ColumnDef,
+                _usage: ColumnUsage,
+                _context: &(),
+            ) -> AccessDecision {
+                if column.path == ["note"] {
+                    AccessDecision::Deny("note is restricted".into())
+                } else {
+                    AccessDecision::Abstain
+                }
+            }
+        }
+
+        let rows = vec![
+            Item {
+                id: 1,
+                label: "alpha".into(),
+                note: Some("VIP".into()),
+                price: Decimal::new(1000, 2),
+                discount: None,
+            },
+            Item {
+                id: 2,
+                label: "beta".into(),
+                note: Some("std".into()),
+                price: Decimal::new(2000, 2),
+                discount: None,
+            },
+        ];
+        let cedar: PolicySet =
+            r#"permit (principal, action, resource) when { resource has note && resource.note == "VIP" };"#
+                .parse()
+                .unwrap();
+        let partial = Authorizer::new().is_authorized_partial(
+            &partial_request(),
+            &cedar,
+            &Entities::empty(),
+        );
+
+        let row_only = lift_permit::<Item>(&partial).unwrap();
+        assert_eq!(
+            (&rows)
+                .permit(&row_only)
+                .select(|p| p.id)
+                .all()
+                .run()
+                .unwrap(),
+            vec![1]
+        );
+
+        let guard = Guard::new().with(DenyNote);
+        let guarded = lift_permit_with_guard::<Item, _, _>(&partial, guard, ()).unwrap();
+        assert_eq!(
+            (&rows)
+                .permit(&guarded)
+                .query(|p| p.id == 2)
+                .or(|p| p.id == 3)
+                .select(|p| p.id)
+                .all()
+                .run()
+                .unwrap(),
+            Vec::<i64>::new()
+        );
+        let denied = (&rows)
+            .permit(&guarded)
+            .select(|p| p.note)
+            .all()
+            .run()
+            .unwrap_err();
+        assert!(matches!(
+            denied,
+            GuardedError::Denied(ref d) if d.field == "note" && d.usage == ColumnUsage::Project
+        ));
+    }
+
+    #[test]
+    fn emit_when_refuses_unsupported_string_transforms_and_suffix() {
+        assert_eq!(
+            emit_when(&Item::filter(|p| p.label.ends_with("x"))),
+            Err(CedarEmitRefusal::UnsupportedExpression)
+        );
+        assert_eq!(
+            emit_when(&Item::filter(|p| p.label.to_lowercase() == "plain")),
+            Err(CedarEmitRefusal::UnsupportedExpression)
+        );
+        assert_eq!(
+            emit_when(&Item::filter(|p| p.label.to_uppercase() == "PLAIN")),
+            Err(CedarEmitRefusal::UnsupportedExpression)
+        );
     }
 }

@@ -90,6 +90,7 @@ impl<S: MemSource> ScopeExt for S {}
 
 impl<S: MemSource> LinqSource for Scoped<S> {
     type Entity = S::Entity;
+    type Family = crate::exec::InMemory;
 }
 
 impl<S: MemSource> MemSource for Scoped<S> {
@@ -101,10 +102,19 @@ impl<S: MemSource> MemSource for Scoped<S> {
         self.mandatory_scope.validate()
     }
 
-    fn page_rows<'a>(self, plan: LogicalPlan<Self::Entity>)
-        -> Box<dyn Iterator<Item = Result<Self::Item, EvalError>> + 'a>
-    where Self: 'a, Self::Item: 'a {
-        self.source.page_rows(prepend_scope_logical(&self.mandatory_scope, &plan))
+    fn open_mem_cursor<'a, Out: 'a>(
+        self,
+        plan: LogicalPlan<Self::Entity>,
+        facts: crate::monitor::RunFacts,
+        map: impl FnMut(Self::Item, &LogicalPlan<Self::Entity>) -> Result<Out, EvalError> + 'a,
+    ) -> Result<(crate::monitor::RunFacts, crate::collections::MemRowCursor<'a, Out>), EvalError>
+    where
+        Self: 'a,
+        Self::Item: 'a,
+    {
+        self.validate_input()?;
+        let merged = prepend_scope_logical(&self.mandatory_scope, &plan);
+        self.source.open_mem_cursor(merged, facts, map)
     }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
@@ -135,6 +145,7 @@ impl<S: MemSource> MemSource for Scoped<S> {
 
 impl<S: MemSource + Clone> LinqSource for &Scoped<S> {
     type Entity = S::Entity;
+    type Family = crate::exec::InMemory;
 }
 
 impl<S: MemSource + Clone> MemSource for &Scoped<S> {
@@ -146,14 +157,21 @@ impl<S: MemSource + Clone> MemSource for &Scoped<S> {
         self.mandatory_scope.validate()
     }
 
-    fn page_rows<'a>(self, plan: LogicalPlan<Self::Entity>)
-        -> Box<dyn Iterator<Item = Result<Self::Item, EvalError>> + 'a>
-    where Self: 'a, Self::Item: 'a {
-        Scoped::clone(self).page_rows(plan)
-    }
-
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
         Scoped::clone(self).try_into_items()
+    }
+
+    fn open_mem_cursor<'a, Out: 'a>(
+        self,
+        plan: LogicalPlan<Self::Entity>,
+        facts: crate::monitor::RunFacts,
+        map: impl FnMut(Self::Item, &LogicalPlan<Self::Entity>) -> Result<Out, EvalError> + 'a,
+    ) -> Result<(crate::monitor::RunFacts, crate::collections::MemRowCursor<'a, Out>), EvalError>
+    where
+        Self: 'a,
+        Self::Item: 'a,
+    {
+        Scoped::clone(self).open_mem_cursor(plan, facts, map)
     }
 
     fn try_visit_until(

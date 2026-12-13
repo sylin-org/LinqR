@@ -3,22 +3,23 @@
 //!   - `eval_unfused_rows`: the naive sequential stage interpreter (ground truth)
 //!   - `eval_fused_rows`: the evaluator of the fused multi-block template
 //!   - `SqliteCompiler` and `JsonDocCompiler` artifacts run on SQLite and on the document provider,
-//!     for plans captured by both frontends
+//!     plus live PostgreSQL and MongoDB when reachable, for plans captured by both frontends.
 
 #[path = "algebra/observable.rs"]
 mod observable;
 #[path = "algebra/stage_sequences.rs"]
 mod stage_sequences;
 
-use linqr_storage::*;
+use linqr::join::{JoinBackend, JoinSource, JoinStart, JoinTree, JoinedTreeSource};
 use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_conformance::rows_match_by_order_state;
 use linqr_jsondoc::*;
-use linqr_mongodb::{live, MongoCompiler, MongoDatabase};
+use linqr_mongodb::{live, MongoCompiler, MongoSync, MongoSyncDriver};
 use linqr_sqlite::*;
+use linqr_store::*;
 use proptest::prelude::*;
-use std::sync::Arc;
+use std::sync::Mutex;
 
 fn stage_order_fixture() -> Vec<Product> {
     (1..=8)
@@ -26,8 +27,11 @@ fn stage_order_fixture() -> Vec<Product> {
             id: i,
             tenant_id: 1,
             name: format!("Item-{i}"),
-            category: if i % 2 == 0 { "Even".into() } else { "Odd".into() },
-            // IDs 1, 2 are not available; IDs 3..=8 are.
+            category: if i % 2 == 0 {
+                "Even".into()
+            } else {
+                "Odd".into()
+            },
             available: i >= 3,
             featured: i % 3 == 0,
             adult_only: false,
@@ -46,68 +50,106 @@ fn stage_order_fixture() -> Vec<Product> {
 #[tokio::test]
 async fn distinguishes_take_then_filter_from_filter_then_take_across_all_three_oracles() {
     let data = stage_order_fixture();
-    let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&data).unwrap()));
+    let sqlite_db = Sqlite::in_memory().unwrap();
+    let db_owned = sqlite_db.create_table::<Product>().unwrap();
+    sqlite_db.insert(&data).unwrap();
+    let db = &db_owned;
 
-    // Query A: `order_by(id).take(4).query(|p| p.available)`
-    // Takes IDs [1, 2, 3, 4], then filters `available` -> must yield [3, 4] (2 rows).
-    let plan_take_first = Product::plan().order_by(|p| p.id).take(4).query(|p| p.available);
+    let plan_take_first = Product::plan()
+        .order_by(|p| p.id)
+        .take(4)
+        .query(|p| p.available);
     let unfused_a = eval_unfused_rows(None, &plan_take_first, &data).unwrap();
     let (tpl_a, params_a) = lower_to_physical(
         None,
         &plan_take_first,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    ).unwrap();
-    assert_eq!(tpl_a.blocks.len(), 2, "Take -> Filter must create a 2-block fusion barrier!");
+    )
+    .unwrap();
+    assert_eq!(
+        tpl_a.blocks.len(),
+        2,
+        "Take -> Filter must create a 2-block fusion barrier!"
+    );
     let fused_a = eval_fused_rows(&tpl_a, &params_a, &data).unwrap();
-    let sql_a: Vec<Product> = db.order_by(|p| p.id).take(4).query(|p| p.available).await.unwrap();
+    let sql_a: Vec<Product> = db
+        .order_by(|p| p.id)
+        .take(4)
+        .query(|p| p.available)
+        .all()
+        .await
+        .unwrap();
 
     assert_eq!(unfused_a, fused_a);
     assert_eq!(unfused_a, sql_a);
-    assert_eq!(sql_a.iter().map(|p| p.id).collect::<Vec<_>>(), vec![3, 4]);
+    assert_eq!(
+        sql_a.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
 
-    // Query B: `order_by(id).query(|p| p.available).take(4)`
-    // Filters `available` [3..=8], then takes 4 -> must yield [3, 4, 5, 6] (4 rows) in one fused block.
-    let plan_filter_first = Product::plan().order_by(|p| p.id).query(|p| p.available).take(4);
+    let plan_filter_first = Product::plan()
+        .order_by(|p| p.id)
+        .query(|p| p.available)
+        .take(4);
     let unfused_b = eval_unfused_rows(None, &plan_filter_first, &data).unwrap();
     let (tpl_b, params_b) = lower_to_physical(
         None,
         &plan_filter_first,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    ).unwrap();
-    assert_eq!(tpl_b.blocks.len(), 1, "Sort -> Filter -> Take must fuse into 1 QueryBlock!");
+    )
+    .unwrap();
+    assert_eq!(
+        tpl_b.blocks.len(),
+        1,
+        "Sort -> Filter -> Take must fuse into 1 QueryBlock!"
+    );
     let fused_b = eval_fused_rows(&tpl_b, &params_b, &data).unwrap();
-    let sql_b: Vec<Product> = db.order_by(|p| p.id).query(|p| p.available).take(4).await.unwrap();
+    let sql_b: Vec<Product> = db
+        .order_by(|p| p.id)
+        .query(|p| p.available)
+        .take(4)
+        .all()
+        .await
+        .unwrap();
 
     assert_eq!(unfused_b, fused_b);
     assert_eq!(unfused_b, sql_b);
-    assert_eq!(sql_b.iter().map(|p| p.id).collect::<Vec<_>>(), vec![3, 4, 5, 6]);
+    assert_eq!(
+        sql_b.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![3, 4, 5, 6]
+    );
 }
 
 #[tokio::test]
 async fn fuses_take_then_skip_and_preserves_take_zero_cardinality() {
     let data = stage_order_fixture();
-    let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&data).unwrap()));
+    let sqlite_db = Sqlite::in_memory().unwrap();
+    let db_owned = sqlite_db.create_table::<Product>().unwrap();
+    sqlite_db.insert(&data).unwrap();
+    let db = &db_owned;
 
-    // `order_by(id).take(6).skip(2)` -> items [1..=6] skip 2 -> [3, 4, 5, 6] (4 items, not 6)
     let plan = Product::plan().order_by(|p| p.id).take(6).skip(2);
     let unfused = eval_unfused_rows(None, &plan, &data).unwrap();
     let (tpl, params) = lower_to_physical(
         None,
         &plan,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(tpl.blocks.len(), 1);
     let fused = eval_fused_rows(&tpl, &params, &data).unwrap();
-    let sql_rows: Vec<Product> = db.order_by(|p| p.id).take(6).skip(2).await.unwrap();
+    let sql_rows: Vec<Product> = db.order_by(|p| p.id).take(6).skip(2).all().await.unwrap();
     let sql_cnt = db.order_by(|p| p.id).take(6).skip(2).count().await.unwrap();
 
     assert_eq!(unfused, fused);
     assert_eq!(unfused, sql_rows);
     assert_eq!(sql_cnt, 4);
-    assert_eq!(sql_rows.iter().map(|p| p.id).collect::<Vec<_>>(), vec![3, 4, 5, 6]);
+    assert_eq!(
+        sql_rows.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![3, 4, 5, 6]
+    );
 
-    // `.take(0)` across `Option<Product>`, `.count()`, and `.exists()`:
-    let opt_zero: Option<Product> = db.query(|p| p.available).take(0).await.unwrap();
+    let opt_zero: Option<Product> = db.query(|p| p.available).take(0).one().await.unwrap();
     let cnt_zero = db.query(|p| p.available).take(0).count().await.unwrap();
     let bool_zero = db.query(|p| p.available).take(0).exists().await.unwrap();
     assert_eq!(opt_zero, None);
@@ -118,7 +160,6 @@ async fn fuses_take_then_skip_and_preserves_take_zero_cardinality() {
 #[test]
 fn checked_arithmetic_does_not_reorder_fallible_expression_ahead_of_guard() {
     let mut data = stage_order_fixture();
-    // Row 0 has `price = i64::MAX`, which would overflow `p.price + 100`, but `p.available == false` guards it.
     data[0].available = false;
     data[0].price = i64::MAX;
 
@@ -131,32 +172,29 @@ fn checked_arithmetic_does_not_reorder_fallible_expression_ahead_of_guard() {
         None,
         &plan,
         TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    ).unwrap();
+    )
+    .unwrap();
     let fused = eval_fused_rows(&tpl, &params, &data).unwrap();
     assert_eq!(unfused, fused);
 
-    let store = SqliteStore::open_in_memory(&data).unwrap();
-    let sql_art = SqliteCompiler::compile(&tpl).unwrap();
-    let sql_rows = store.exec_artifact_rows(&sql_art, &params).unwrap();
+    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sql_table = sqlite_db.create_table::<Product>().unwrap();
+    sqlite_db.insert(&data).unwrap();
+    let sql_rows = (&sql_table).apply(&plan).all().run().unwrap();
     assert_eq!(unfused, sql_rows);
 
-    // Without the guard, SQLite's checked arithmetic reports the same EvalError::ArithmeticOverflow.
     let unguarded = Product::plan().query(|p| (p.price + 100) >= 300);
     assert_eq!(
         eval_unfused_rows(None, &unguarded, &data),
         Err(EvalError::ArithmeticOverflow)
     );
-    let (bad_tpl, bad_params) = lower_to_physical(
-        None,
-        &unguarded,
-        TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
-    ).unwrap();
-    let bad_art = SqliteCompiler::compile(&bad_tpl).unwrap();
-    let bad_err = store.exec_artifact_rows(&bad_art, &bad_params).unwrap_err();
-    assert!(matches!(bad_err, StorageError::Eval(EvalError::ArithmeticOverflow)));
+    let bad_err = (&sql_table).apply(&unguarded).all().run().unwrap_err();
+    assert!(matches!(
+        bad_err,
+        StorageError::Eval(EvalError::ArithmeticOverflow)
+    ));
 }
 
-// --- Property-based equivalence of the execution paths (`proptest`) ---
 #[derive(Clone, Debug)]
 enum OpStep {
     FilterAvailable,
@@ -173,35 +211,46 @@ enum OpStep {
 fn arb_product(id: u64) -> impl Strategy<Value = Product> {
     (
         1u64..=2,
-        prop_oneof![Just("Alpha".to_string()), Just("Café".to_string()), Just("100%_GPU".to_string())],
+        prop_oneof![
+            Just("Alpha".to_string()),
+            Just("Café".to_string()),
+            Just("100%_GPU".to_string())
+        ],
         prop_oneof![Just("GPU".to_string()), Just("Node".to_string())],
         any::<bool>(),
         any::<bool>(),
         0usize..3,
         -500i64..=1500,
         prop::option::of(0i64..=100),
-        prop::option::of(prop_oneof![Just("INTERNAL".to_string()), Just("VIP".to_string())]),
+        prop::option::of(prop_oneof![
+            Just("INTERNAL".to_string()),
+            Just("VIP".to_string())
+        ]),
     )
-        .prop_map(move |(tenant_id, name, category, available, featured, tier_i, price, discount, tag)| {
-            Product {
-                id,
-                tenant_id,
-                name,
-                category,
-                available,
-                featured,
-                adult_only: false,
-                tier: Tier::ALL[tier_i],
-                price,
-                discount,
-                tag,
-            }
-        })
+        .prop_map(
+            move |(tenant_id, name, category, available, featured, tier_i, price, discount, tag)| {
+                Product {
+                    id,
+                    tenant_id,
+                    name,
+                    category,
+                    available,
+                    featured,
+                    adult_only: false,
+                    tier: Tier::ALL[tier_i],
+                    price,
+                    discount,
+                    tag,
+                }
+            },
+        )
 }
 
 fn arb_dataset() -> impl Strategy<Value = Vec<Product>> {
     prop::collection::vec(0u8..1, 0..=12).prop_flat_map(|slots| {
-        let strats: Vec<_> = (0..slots.len()).map(|i| arb_product((i + 1) as u64)).collect();
+        let strats: Vec<_> = (0..slots.len())
+            .map(|i| arb_product((i + 1) as u64))
+            .collect();
         strats
     })
 }
@@ -220,10 +269,8 @@ fn arb_step() -> impl Strategy<Value = OpStep> {
     ]
 }
 
-// Give each property its own collections. Replacing their small datasets also
-// isolates shrink attempts, without creating a new collection and index per case.
-fn mongo_database() -> Option<MongoDatabase> {
-    let db = live::database().cloned().map(MongoDatabase::new);
+fn mongo_database() -> Option<Db<'static, MongoSyncDriver<'static>>> {
+    let db = live::database().cloned().map(MongoSync::from_db);
     assert!(
         db.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none(),
         "the live property gate requires MongoDB"
@@ -234,71 +281,164 @@ fn mongo_database() -> Option<MongoDatabase> {
 fn algebra_config() -> ProptestConfig {
     use proptest::test_runner::FileFailurePersistence;
     ProptestConfig {
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
         ..ProptestConfig::default()
     }
 }
 
+fn run_raw_rows<T: Queryable, D: SyncDriver>(
+    driver: &D,
+    rel: &str,
+    tpl: &PhysicalTemplate,
+    params: &[Scalar],
+) -> Vec<T> {
+    let rels = [rel.to_owned()];
+    let raw = driver
+        .query_rows_sync(PhysicalRequest {
+            template: tpl.clone(),
+            params: params.to_vec(),
+            relations: &rels,
+            exact_output_total: false,
+        })
+        .unwrap();
+    decode_rows::<T>(raw).unwrap()
+}
+
+fn run_raw_projected<D: SyncDriver>(
+    driver: &D,
+    rel: &str,
+    tpl: &PhysicalTemplate,
+    params: &[Scalar],
+) -> Vec<Vec<Scalar>> {
+    let rels = [rel.to_owned()];
+    driver
+        .query_rows_sync(PhysicalRequest {
+            template: tpl.clone(),
+            params: params.to_vec(),
+            relations: &rels,
+            exact_output_total: false,
+        })
+        .unwrap()
+}
+
+fn run_raw_count<D: SyncDriver>(
+    driver: &D,
+    rel: &str,
+    tpl: &PhysicalTemplate,
+    params: &[Scalar],
+) -> usize {
+    let rels = [rel.to_owned()];
+    driver
+        .query_count_sync(PhysicalRequest {
+            template: tpl.clone(),
+            params: params.to_vec(),
+            relations: &rels,
+            exact_output_total: false,
+        })
+        .unwrap()
+}
+
+fn run_raw_exists<D: SyncDriver>(
+    driver: &D,
+    rel: &str,
+    tpl: &PhysicalTemplate,
+    params: &[Scalar],
+) -> bool {
+    let rels = [rel.to_owned()];
+    driver
+        .query_exists_sync(PhysicalRequest {
+            template: tpl.clone(),
+            params: params.to_vec(),
+            relations: &rels,
+            exact_output_total: false,
+        })
+        .unwrap()
+}
+
 #[test]
 fn proptest_three_oracle_equivalence() {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let scratch = mongo_database().map(|db| live::Fixture::new(&db));
+    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sql_table = sqlite_db.create_table::<Product>().unwrap();
+    let sql_rel = sql_table.name().to_owned();
+    let json_db = JsonDoc::new();
+    let json_coll = json_db.collection::<Product>();
+    let json_rel = json_coll.name().to_owned();
 
     proptest!(algebra_config(), |(
         dataset in arb_dataset(),
         steps in prop::collection::vec(arb_step(), 1..=6),
         threshold in -500i64..=1500,
     )| {
+        sqlite_db.replace_rows(&dataset).unwrap();
+        json_db.replace(&dataset).unwrap();
+
         let below = dataset.iter().any(|p| p.price < threshold);
-        prop_assert_eq!(dataset.query(|p| p.price < threshold).exists().unwrap(), below);
-        prop_assert_eq!(dataset.query(q!(|p| p.price < threshold)).exists().unwrap(), below);
+        prop_assert_eq!(dataset.query(|p| p.price < threshold).exists().run().unwrap(), below);
+        prop_assert_eq!(dataset.query(q!(|p| p.price < threshold)).exists().run().unwrap(), below);
         let kept = dataset.iter().filter(|p| p.available && p.price < threshold).skip(1).take(5);
         let total = kept.clone().map(|p| p.price).sum::<i64>();
         let bound = Product::plan().query(|p| p.available && p.price < threshold).skip(1).take(5);
-        prop_assert_eq!(dataset.apply(&bound).count().unwrap(), kept.count());
-        prop_assert_eq!(dataset.apply(&bound).sum(|p| p.price), Ok(total));
+        prop_assert_eq!(dataset.apply(&bound).count().run().unwrap(), kept.count());
+        prop_assert_eq!(dataset.apply(&bound).sum(|p| p.price).run(), Ok(total));
         let population = dataset.iter().filter(|p| p.available && p.price < threshold).skip(1).take(5);
         let expected_summary = (population.clone().count() as u64, population.filter_map(|p| p.discount).sum::<i64>());
-        prop_assert_eq!(dataset.apply(&bound).summarize(|g| (g.count(), g.sum(|p| p.discount))), Ok(expected_summary));
+        prop_assert_eq!(dataset.apply(&bound).summarize(|g| (g.count(), g.sum(|p| p.discount))).run(), Ok(expected_summary));
         prop_assert_eq!(dataset.query(q!(|p| p.available && p.price < threshold)).skip(1).take(5)
-            .summarize(|g| (g.count(), g.sum(q!(|p| p.discount)))), Ok(expected_summary));
+            .summarize(|g| (g.count(), g.sum(q!(|p| p.discount)))).run(), Ok(expected_summary));
+
         let selection = bound.clone().select(|p| p.discount);
         let demand = TerminalDemand::Aggregate(vec![
-            AggregateOp::Count,
-            AggregateOp::Sum { expr: selection.projections()[0], total: ValueKind::I64 },
+            linqr::ir::AggregateOp::Count,
+            linqr::ir::AggregateOp::Sum { expr: selection.projections()[0], total: ValueKind::I64 },
         ]);
         let (template, params) = lower_to_physical(None, &selection, demand).unwrap();
         let expected_agg = vec![Scalar::U64(expected_summary.0), Scalar::I64(expected_summary.1)];
         prop_assert_eq!(eval_fused_aggregate(&template, &params, &dataset).unwrap(), expected_agg.clone());
-        let sqlite = SqliteStore::open_in_memory(&dataset).unwrap();
-        let artifact = linqr_sqlite::SqliteCompiler::compile(&template).unwrap();
-        prop_assert_eq!(sqlite.exec_artifact_aggregate(&artifact, &params).unwrap(), expected_agg.clone());
-        let doc_agg = JsonDocStore::new(&dataset).unwrap();
-        prop_assert_eq!(doc_agg.exec_aggregate(&JsonDocCompiler::compile(&template).unwrap(), &params).unwrap(), expected_agg);
-        // One detached projection, two independently opened executions and their own startup facts.
+        prop_assert_eq!(run_raw_projected(sqlite_db.driver(), &sql_rel, &template, &params), vec![expected_agg.clone()]);
+        prop_assert_eq!(run_raw_projected(json_db.driver(), &json_rel, &template, &params), vec![expected_agg]);
+
         let projected = bound.select(|p| p.id);
         let expected_ids: Vec<_> = dataset.iter().filter(|p| p.available && p.price < threshold)
             .skip(1).take(5).map(|p| p.id).collect();
-        let mut from_vec = Vec::new();
-        let vector = dataset.apply(&projected).on_each(|id| from_vec.push(id)).run().unwrap();
-        let mut from_feed = Vec::new();
-        let mut feed_percent = Vec::new();
+        let from_vec = Mutex::new(Vec::new());
+        let (_, vec_report) = dataset
+            .apply(&projected)
+            .all()
+            .monitor(Monitor::new().on_item(|id: &u64, _| from_vec.lock().unwrap().push(*id)))
+            .report()
+            .run()
+            .unwrap();
+        let from_feed = Mutex::new(Vec::new());
+        let feed_percent = Mutex::new(Vec::new());
         let feed = linqr_stream::Feed::new(futures_util::stream::iter(dataset.clone()));
-        let watch = feed.apply(&projected)
-            .on_each(|id| from_feed.push(id)).on_percent(|p| feed_percent.push(p));
-        let streamed = rt.block_on(watch.run()).unwrap();
-        prop_assert_eq!(from_vec, &expected_ids[..]);
-        prop_assert_eq!(from_feed, &expected_ids[..]);
-        prop_assert_eq!(vector.facts.input_total, Some(dataset.len() as u64));
-        prop_assert_eq!(streamed.facts, RunFacts::stream());
-        prop_assert_eq!(streamed.yielded, vector.yielded);
-        prop_assert!(feed_percent.is_empty());
+        let streamed = rt
+            .block_on(
+                feed.apply(&projected)
+                    .rows()
+                    .monitor(
+                        Monitor::new()
+                            .on_item(|id: &u64, _| from_feed.lock().unwrap().push(*id))
+                            .on_percent(|p| feed_percent.lock().unwrap().push(p)),
+                    )
+                    .try_for_each::<linqr_stream::FeedError, _>(async |_| Ok(())),
+            )
+            .unwrap();
+        prop_assert_eq!(from_vec.into_inner().unwrap(), &expected_ids[..]);
+        prop_assert_eq!(from_feed.into_inner().unwrap(), &expected_ids[..]);
+        prop_assert_eq!(vec_report.progress.facts.input_total, Some(dataset.len() as u64));
+        prop_assert_eq!(streamed.progress.facts, RunFacts::stream());
+        prop_assert_eq!(streamed.progress.yielded, vec_report.progress.yielded);
+        prop_assert!(feed_percent.into_inner().unwrap().is_empty());
         prop_assert_eq!(dataset.query(q!(|p| p.available && p.price < threshold)).skip(1).take(5)
-            .sum(q!(|p| p.price)), Ok(total));
+            .sum(q!(|p| p.price)).run(), Ok(total));
 
-        // The plan starts with a deterministic total order (`order_by(|p| p.id)`) whenever windows
-        // appear, so row identity across arbitrary `Skip`/`Take` sequences is well-defined on SQLite;
-        // without windows the results are compared as unordered multisets.
         let has_window = steps.iter().any(|s| matches!(s, OpStep::Skip(_) | OpStep::Take(_)));
         let mut plan = Product::plan();
         if has_window {
@@ -333,7 +473,6 @@ fn proptest_three_oracle_equivalence() {
             };
         }
 
-        // The same pipeline built through the explicit `q!` frontend.
         let mut plan_q = Product::plan();
         if has_window {
             plan_q = plan_q.order_by(q!(|p| p.id));
@@ -366,21 +505,15 @@ fn proptest_three_oracle_equivalence() {
             };
         }
 
-        // Oracle A: unfused sequential stage interpreter
         let oracle_a = eval_unfused_rows(None, &plan, &dataset).unwrap();
-
-        // Oracle B: fused multi-block `PhysicalTemplate` evaluator
         let (tpl_rows, params_rows) = lower_to_physical(
             None,
             &plan,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
         ).unwrap();
         let oracle_b = eval_fused_rows(&tpl_rows, &params_rows, &dataset).unwrap();
-
-        // Oracle C: compiled SQL executed on live SQLite (`rusqlite`)
-        let store = SqliteStore::open_in_memory(&dataset).unwrap();
         let art_rows = SqliteCompiler::compile(&tpl_rows).unwrap();
-        let oracle_c = store.exec_artifact_rows(&art_rows, &params_rows).unwrap();
+        let oracle_c: Vec<Product> = run_raw_rows(sqlite_db.driver(), &sql_rel, &tpl_rows, &params_rows);
 
         let order_state = plan.order_state(OrderState::UnorderedBag);
         prop_assert!(
@@ -393,14 +526,13 @@ fn proptest_three_oracle_equivalence() {
             art_rows.sql
         );
 
-        // The `q!`-built pipeline: same rows from the reference evaluator and from live SQLite.
         let q_mem = eval_unfused_rows(None, &plan_q, &dataset).unwrap();
         let (tpl_q, params_q) = lower_to_physical(
             None,
             &plan_q,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
         ).unwrap();
-        let q_sql = store.exec_artifact_rows(&SqliteCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+        let q_sql: Vec<Product> = run_raw_rows(sqlite_db.driver(), &sql_rel, &tpl_q, &params_q);
         prop_assert!(
             rows_match_by_order_state(&oracle_a, &q_mem, order_state),
             "closure plan != q! plan (reference evaluator) for steps={steps:?}"
@@ -410,13 +542,9 @@ fn proptest_three_oracle_equivalence() {
             "closure plan != q! plan (SQLite) for steps={steps:?}"
         );
 
-        // The document-tree provider, for both frontends' plans. With the reference
-        // pair (A, q! on the evaluator), the fused template (B) and SQLite for both frontends, that
-        // is six agreeing executions of every generated pipeline.
-        let docs = JsonDocStore::new(&dataset).unwrap();
         let pipeline = JsonDocCompiler::compile(&tpl_rows).unwrap();
-        let doc_c = docs.exec_rows(&pipeline, &params_rows).unwrap();
-        let doc_q = docs.exec_rows(&JsonDocCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+        let doc_c: Vec<Product> = run_raw_rows(json_db.driver(), &json_rel, &tpl_rows, &params_rows);
+        let doc_q: Vec<Product> = run_raw_rows(json_db.driver(), &json_rel, &tpl_q, &params_q);
         prop_assert!(
             rows_match_by_order_state(&oracle_a, &doc_c, order_state),
             "Unfused (A) != documents for steps={steps:?}, pipeline={}",
@@ -427,37 +555,33 @@ fn proptest_three_oracle_equivalence() {
             "closure plan != q! plan (documents) for steps={steps:?}"
         );
 
-        // `Count` and `Exists` demands are checked against oracle A as well.
         let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count).unwrap();
-        let art_cnt = SqliteCompiler::compile(&tpl_cnt).unwrap();
-        let sql_cnt = store.exec_artifact_scalar_u64(&art_cnt, &p_cnt).unwrap() as usize;
+        let sql_cnt = run_raw_count(sqlite_db.driver(), &sql_rel, &tpl_cnt, &p_cnt);
         prop_assert_eq!(sql_cnt, oracle_a.len());
 
         let (tpl_ex, p_ex) = lower_to_physical(None, &plan, TerminalDemand::Exists).unwrap();
-        let art_ex = SqliteCompiler::compile(&tpl_ex).unwrap();
-        let sql_ex = store.exec_artifact_scalar_u64(&art_ex, &p_ex).unwrap() != 0;
+        let sql_ex = run_raw_exists(sqlite_db.driver(), &sql_rel, &tpl_ex, &p_ex);
         prop_assert_eq!(sql_ex, !oracle_a.is_empty());
-        prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), oracle_a.len());
-        prop_assert_eq!(docs.exec_exists(&JsonDocCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !oracle_a.is_empty());
+        prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &tpl_cnt, &p_cnt), oracle_a.len());
+        prop_assert_eq!(run_raw_exists(json_db.driver(), &json_rel, &tpl_ex, &p_ex), !oracle_a.is_empty());
 
         let bound = (threshold.unsigned_abs() % 9) as usize;
         let expected = oracle_a.len();
-        prop_assert_eq!(dataset.apply(&plan).at_least(bound).unwrap(), expected >= bound);
-        prop_assert_eq!(dataset.apply(&plan_q).at_least(bound).unwrap(), expected >= bound);
-        prop_assert_eq!(dataset.apply(&plan).is_unique().unwrap(), expected == 1);
-        prop_assert_eq!(dataset.apply(&plan_q).is_unique().unwrap(), expected == 1);
+        prop_assert_eq!(dataset.apply(&plan).at_least(bound).run().unwrap(), expected >= bound);
+        prop_assert_eq!(dataset.apply(&plan_q).at_least(bound).run().unwrap(), expected >= bound);
+        prop_assert_eq!(dataset.apply(&plan).is_unique().run().unwrap(), expected == 1);
+        prop_assert_eq!(dataset.apply(&plan_q).is_unique().run().unwrap(), expected == 1);
         let (bounded, args) = lower_bounded_count(None, &plan, bound).unwrap();
-        let sql = SqliteCompiler::compile(&bounded).unwrap();
         prop_assert_eq!(eval_fused_rows(&bounded, &args, &dataset).unwrap().len(), expected.min(bound));
-        prop_assert_eq!(store.exec_artifact_scalar_u64(&sql, &args).unwrap() as usize, expected.min(bound));
-        prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&bounded).unwrap(), &args).unwrap(), expected.min(bound));
+        prop_assert_eq!(run_raw_count(sqlite_db.driver(), &sql_rel, &bounded, &args), expected.min(bound));
+        prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &bounded, &args), expected.min(bound));
 
-        // A live MongoDB server, when one is reachable: both frontends' plans, count and exists.
         if let Some(scratch) = &scratch {
             let mongo = scratch.load(&dataset).unwrap();
+            let mongo_rel = mongo.name().to_owned();
             let art = MongoCompiler::compile(&tpl_rows).unwrap();
-            let mongo_c = mongo.exec_rows(&art, &params_rows).unwrap();
-            let mongo_q = mongo.exec_rows(&MongoCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+            let mongo_c: Vec<Product> = run_raw_rows(mongo.driver(), &mongo_rel, &tpl_rows, &params_rows);
+            let mongo_q: Vec<Product> = run_raw_rows(mongo.driver(), &mongo_rel, &tpl_q, &params_q);
             prop_assert!(
                 rows_match_by_order_state(&oracle_a, &mongo_c, order_state),
                 "Unfused (A) != MongoDB for steps={steps:?}, pipeline={:?}",
@@ -467,21 +591,12 @@ fn proptest_three_oracle_equivalence() {
                 rows_match_by_order_state(&oracle_a, &mongo_q, order_state),
                 "closure plan != q! plan (MongoDB) for steps={steps:?}"
             );
-            let bounded_command = MongoCompiler::compile(&bounded).unwrap();
-            prop_assert_eq!(mongo.exec_count(&bounded_command, &args).unwrap(), expected.min(bound));
-            prop_assert_eq!(mongo.exec_count(&MongoCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), oracle_a.len());
-            prop_assert_eq!(mongo.exec_exists(&MongoCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !oracle_a.is_empty());
+            prop_assert_eq!(run_raw_count(mongo.driver(), &mongo_rel, &bounded, &args), expected.min(bound));
+            prop_assert_eq!(run_raw_count(mongo.driver(), &mongo_rel, &tpl_cnt, &p_cnt), oracle_a.len());
+            prop_assert_eq!(run_raw_exists(mongo.driver(), &mongo_rel, &tpl_ex, &p_ex), !oracle_a.is_empty());
         }
     });
 }
-
-// ============================================================================
-// Six-way equivalence over the nested entity (`WorkItem { meta: WorkMeta }`)
-// ============================================================================
-//
-// Every sort here ends in the unique key, so results are compared as exact sequences. That makes
-// the declaration-order enum sort, the computed key and the nested paths observable on every
-// engine, with or without a window.
 
 #[derive(Clone, Copy, Debug)]
 enum WorkStep {
@@ -503,19 +618,30 @@ enum WorkStep {
 
 fn arb_work_item(id: u64) -> impl Strategy<Value = WorkItem> {
     (
-        prop_oneof![Just("fix".to_string()), Just("Café 🦀".to_string()), Just("".to_string())],
+        prop_oneof![
+            Just("fix".to_string()),
+            Just("Café 🦀".to_string()),
+            Just("".to_string())
+        ],
         any::<bool>(),
         -20i64..=40,
         0i64..=6,
         0usize..4,
-        prop::option::of(prop_oneof![Just("ana".to_string()), Just("bo".to_string())]),
+        prop::option::of(prop_oneof![
+            Just("ana".to_string()),
+            Just("bo".to_string())
+        ]),
     )
         .prop_map(move |(title, done, points, updated_at, pri, reviewer)| WorkItem {
             id,
             title,
             done,
             points,
-            meta: WorkMeta { updated_at: updated_at * 50, priority: Priority::ALL[pri], reviewer },
+            meta: WorkMeta {
+                updated_at: updated_at * 50,
+                priority: Priority::ALL[pri],
+                reviewer,
+            },
         })
 }
 
@@ -541,6 +667,12 @@ fn arb_work_step() -> impl Strategy<Value = WorkStep> {
 #[test]
 fn proptest_six_way_equivalence_on_nested_entity() {
     let scratch = mongo_database().map(|db| live::Fixture::new(&db));
+    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sql_table = sqlite_db.create_table::<WorkItem>().unwrap();
+    let sql_rel = sql_table.name().to_owned();
+    let json_db = JsonDoc::new();
+    let json_coll = json_db.collection::<WorkItem>();
+    let json_rel = json_coll.name().to_owned();
 
     proptest!(algebra_config(), |(
         dataset in prop::collection::vec(0u8..1, 0..=12).prop_flat_map(|slots| {
@@ -548,6 +680,9 @@ fn proptest_six_way_equivalence_on_nested_entity() {
         }),
         steps in prop::collection::vec(arb_work_step(), 1..=6),
     )| {
+        sqlite_db.replace_rows(&dataset).unwrap();
+        json_db.replace(&dataset).unwrap();
+
         let has_window = steps.iter().any(|s| matches!(s, WorkStep::Skip(_) | WorkStep::Take(_)));
         let (mut plan, mut plan_q) = (WorkItem::plan(), WorkItem::plan());
         if has_window {
@@ -610,12 +745,10 @@ fn proptest_six_way_equivalence_on_nested_entity() {
         let order_state = plan.order_state(OrderState::UnorderedBag);
         let same = |a: &[WorkItem], b: &[WorkItem]| rows_match_by_order_state(a, b, order_state);
 
-        // 1. reference, unfused: closure plan and q! plan
         let reference = eval_unfused_rows(None, &plan, &dataset).unwrap();
         let reference_q = eval_unfused_rows(None, &plan_q, &dataset).unwrap();
         prop_assert!(same(&reference, &reference_q), "closure != q! (reference) for {steps:?}");
 
-        // 2. fused template
         let (tpl, params) = lower_to_physical(None, &plan, demand()).unwrap();
         let (tpl_q, params_q) = lower_to_physical(None, &plan_q, demand()).unwrap();
         let fused = eval_fused_rows(&tpl, &params, &dataset).unwrap();
@@ -624,39 +757,35 @@ fn proptest_six_way_equivalence_on_nested_entity() {
         let expected_points = reference.iter().map(|w| w.points).filter(|p| *p >= 0).collect::<Vec<_>>();
         let selected = plan.clone().select(|w| w.points).query(|p| *p >= 0);
         let selected_q = plan_q.clone().select(q!(|w| w.points)).query(q!(|p| *p >= 0));
-        prop_assert_eq!(dataset.apply(&selected).to_vec().unwrap(), &expected_points[..]);
-        prop_assert_eq!(dataset.apply(&selected_q).to_vec().unwrap(), &expected_points[..]);
+        prop_assert_eq!(dataset.apply(&selected).all().run().unwrap(), &expected_points[..]);
+        prop_assert_eq!(dataset.apply(&selected_q).all().run().unwrap(), &expected_points[..]);
 
-        // 3. live SQLite, flattened columns: closure plan and q! plan
-        let store = SqliteStore::open_in_memory(&dataset).unwrap();
         let sql = SqliteCompiler::compile(&tpl).unwrap();
-        let sqlite = store.exec_artifact_rows(&sql, &params).unwrap();
-        let sqlite_q = store.exec_artifact_rows(&SqliteCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+        let sqlite: Vec<WorkItem> = run_raw_rows(sqlite_db.driver(), &sql_rel, &tpl, &params);
+        let sqlite_q: Vec<WorkItem> = run_raw_rows(sqlite_db.driver(), &sql_rel, &tpl_q, &params_q);
         prop_assert!(same(&reference, &sqlite), "reference != SQLite for {steps:?}, sql={}", sql.sql);
         prop_assert!(same(&reference, &sqlite_q), "reference != SQLite (q!) for {steps:?}");
 
-        // 4. document tree, nested objects: closure plan and q! plan
-        let docs = JsonDocStore::new(&dataset).unwrap();
         let pipeline = JsonDocCompiler::compile(&tpl).unwrap();
-        let doc = docs.exec_rows(&pipeline, &params).unwrap();
-        let doc_q = docs.exec_rows(&JsonDocCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+        let doc: Vec<WorkItem> = run_raw_rows(json_db.driver(), &json_rel, &tpl, &params);
+        let doc_q: Vec<WorkItem> = run_raw_rows(json_db.driver(), &json_rel, &tpl_q, &params_q);
         prop_assert!(same(&reference, &doc), "reference != documents for {steps:?}, pipeline={}", pipeline.to_json());
         prop_assert!(same(&reference, &doc_q), "reference != documents (q!) for {steps:?}");
 
-        // Count, Exists, and checked Sum on both providers.
         let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count).unwrap();
         let (tpl_ex, p_ex) = lower_to_physical(None, &plan_q, TerminalDemand::Exists).unwrap();
-        prop_assert_eq!(store.exec_artifact_scalar_u64(&SqliteCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap() as usize, reference.len());
-        prop_assert_eq!(docs.exec_count(&JsonDocCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), reference.len());
-        prop_assert_eq!(store.exec_artifact_scalar_u64(&SqliteCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap() != 0, !reference.is_empty());
-        prop_assert_eq!(docs.exec_exists(&JsonDocCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !reference.is_empty());
+        prop_assert_eq!(run_raw_count(sqlite_db.driver(), &sql_rel, &tpl_cnt, &p_cnt), reference.len());
+        prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &tpl_cnt, &p_cnt), reference.len());
+        prop_assert_eq!(run_raw_exists(sqlite_db.driver(), &sql_rel, &tpl_ex, &p_ex), !reference.is_empty());
+        prop_assert_eq!(run_raw_exists(json_db.driver(), &json_rel, &tpl_ex, &p_ex), !reference.is_empty());
+
         let expected_sum = reference.iter().map(|row| row.points).sum::<i64>();
         let points_sel = plan.clone().select(|w| w.points);
         let points_sel_q = plan_q.clone().select(q!(|w| w.points));
         let (tpl_sum, p_sum) = lower_to_physical(
             None,
             &points_sel,
-            TerminalDemand::Aggregate(vec![AggregateOp::Sum {
+            TerminalDemand::Aggregate(vec![linqr::ir::AggregateOp::Sum {
                 expr: points_sel.projections()[0],
                 total: ValueKind::I64,
             }]),
@@ -664,42 +793,42 @@ fn proptest_six_way_equivalence_on_nested_entity() {
         let (tpl_sum_q, p_sum_q) = lower_to_physical(
             None,
             &points_sel_q,
-            TerminalDemand::Aggregate(vec![AggregateOp::Sum {
+            TerminalDemand::Aggregate(vec![linqr::ir::AggregateOp::Sum {
                 expr: points_sel_q.projections()[0],
                 total: ValueKind::I64,
             }]),
         ).unwrap();
-        let expected_sum_row = vec![Scalar::I64(expected_sum)];
+        let expected_sum_row = vec![vec![Scalar::I64(expected_sum)]];
         prop_assert_eq!(
-            store.exec_artifact_aggregate(&SqliteCompiler::compile(&tpl_sum).unwrap(), &p_sum).unwrap(),
+            run_raw_projected(sqlite_db.driver(), &sql_rel, &tpl_sum, &p_sum),
             expected_sum_row.clone(),
         );
         prop_assert_eq!(
-            store.exec_artifact_aggregate(&SqliteCompiler::compile(&tpl_sum_q).unwrap(), &p_sum_q).unwrap(),
+            run_raw_projected(sqlite_db.driver(), &sql_rel, &tpl_sum_q, &p_sum_q),
             expected_sum_row.clone(),
         );
         prop_assert_eq!(
-            docs.exec_aggregate(&JsonDocCompiler::compile(&tpl_sum).unwrap(), &p_sum).unwrap(),
+            run_raw_projected(json_db.driver(), &json_rel, &tpl_sum, &p_sum),
             expected_sum_row.clone(),
         );
         prop_assert_eq!(
-            docs.exec_aggregate(&JsonDocCompiler::compile(&tpl_sum_q).unwrap(), &p_sum_q).unwrap(),
+            run_raw_projected(json_db.driver(), &json_rel, &tpl_sum_q, &p_sum_q),
             expected_sum_row,
         );
 
-        // 5. a live MongoDB server, when one is reachable: closure plan and q! plan
         if let Some(scratch) = &scratch {
             let mongo = scratch.load(&dataset).unwrap();
+            let mongo_rel = mongo.name().to_owned();
             let art = MongoCompiler::compile(&tpl).unwrap();
             let sum = reference.iter().map(|row| row.points).sum::<i64>();
-            prop_assert_eq!(mongo.apply(&plan).sum(|w| w.points).unwrap(), sum);
-            prop_assert_eq!(mongo.apply(&plan_q).sum(q!(|w| w.points)).unwrap(), sum);
-            let got = mongo.exec_rows(&art, &params).unwrap();
-            let got_q = mongo.exec_rows(&MongoCompiler::compile(&tpl_q).unwrap(), &params_q).unwrap();
+            prop_assert_eq!((&mongo).apply(&plan).sum(|w| w.points).run().unwrap(), sum);
+            prop_assert_eq!((&mongo).apply(&plan_q).sum(q!(|w| w.points)).run().unwrap(), sum);
+            let got: Vec<WorkItem> = run_raw_rows(mongo.driver(), &mongo_rel, &tpl, &params);
+            let got_q: Vec<WorkItem> = run_raw_rows(mongo.driver(), &mongo_rel, &tpl_q, &params_q);
             prop_assert!(same(&reference, &got), "reference != MongoDB for {steps:?}, pipeline={:?}", art.bind(&params));
             prop_assert!(same(&reference, &got_q), "reference != MongoDB (q!) for {steps:?}");
-            prop_assert_eq!(mongo.exec_count(&MongoCompiler::compile(&tpl_cnt).unwrap(), &p_cnt).unwrap(), reference.len());
-            prop_assert_eq!(mongo.exec_exists(&MongoCompiler::compile(&tpl_ex).unwrap(), &p_ex).unwrap(), !reference.is_empty());
+            prop_assert_eq!(run_raw_count(mongo.driver(), &mongo_rel, &tpl_cnt, &p_cnt), reference.len());
+            prop_assert_eq!(run_raw_exists(mongo.driver(), &mongo_rel, &tpl_ex, &p_ex), !reference.is_empty());
         }
     });
 }
@@ -728,13 +857,18 @@ proptest! {
         let items: Vec<_> = right.into_iter().map(|(order_id, value, quantity)| {
             Item { order_id, value, quantity }
         }).collect();
+        // Per-row `value * quantity` is checked in `i64`; outer `.sum(..)` accumulates associatively in `i128`!
         let expected = orders.iter().filter(|o| o.paid)
             .flat_map(|o| items.iter().take(right_limit).filter(move |i| o.id == i.order_id))
-            .try_fold(0i64, |sum, i| sum.checked_add(i.value.checked_mul(i.quantity)?));
-        let expected = expected.ok_or(linqr::EvalError::ArithmeticOverflow);
+            .try_fold(0i128, |sum, i| {
+                let prod = i.value.checked_mul(i.quantity).ok_or(linqr::EvalError::ArithmeticOverflow)?;
+                Ok(sum + i128::from(prod))
+            })
+            .and_then(|wide| i64::try_from(wide).map_err(|_| linqr::EvalError::ArithmeticOverflow));
         let actual = orders.query(|o| o.paid)
             .join(linqr::LinqSource::take(&items, right_limit).on(|o, i| o.id == i.order_id))
-            .sum(|_, i| i.value * i.quantity);
+            .sum(|_, i| i.value * i.quantity)
+            .run();
         prop_assert_eq!(actual, expected);
 
         let (with, without): (Vec<_>, Vec<_>) = orders.iter().filter(|o| o.paid)
@@ -744,7 +878,7 @@ proptest! {
             let orders = orders.query(|o| o.paid);
             let matches: fn(&ProxyOf<Order>, &ProxyOf<Item>) -> bool = |o, i| o.id == i.order_id;
             let on = linqr::LinqSource::take(&items, right_limit).on(matches);
-            if available { orders.with(on).to_vec().unwrap() } else { orders.without(on).to_vec().unwrap() }
+            if available { orders.with(on).all().run().unwrap() } else { orders.without(on).all().run().unwrap() }
         };
         for (available, expected) in [(true, with), (false, without)] {
             let actual = related(available);
@@ -752,18 +886,18 @@ proptest! {
             prop_assert!(actual.into_iter().zip(&expected).all(|(a, e)| std::ptr::eq(a, *e)));
             let query = orders.query(|o| o.paid);
             let cached = if available {
-                query.with(indexed.on(|o, i| o.id == i.order_id)).to_vec().unwrap()
+                query.with(indexed.on(|o, i| o.id == i.order_id)).all().run().unwrap()
             } else {
-                query.without(indexed.on(|o, i| o.id == i.order_id)).to_vec().unwrap()
+                query.without(indexed.on(|o, i| o.id == i.order_id)).all().run().unwrap()
             };
             prop_assert_eq!(cached.len(), expected.len());
             prop_assert!(cached.into_iter().zip(expected).all(|(a, e)| std::ptr::eq(a, e)));
         }
 
         let mut pages = orders.query(q!(|o| o.paid)).order_by(|o| o.id)
-            .take(right_limit).select(q!(|o| o.id)).paging();
+            .take(right_limit).select(q!(|o| o.id)).rows();
         let mut paged = Vec::new();
-        while let Some(page) = pages.pull(1 + items.len() % 5).unwrap() {
+        while let Some(page) = pages.pull_sync(1 + items.len() % 5).unwrap() {
             paged.extend(page);
             prop_assert_eq!(pages.position(), paged.len() as u64);
         }
@@ -776,8 +910,19 @@ proptest! {
 
 #[test]
 fn proptest_grouped_and_aggregate_oracle_equivalence() {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let scratch = mongo_database().map(|db| live::Fixture::new(&db));
+    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sqlite_owned = sqlite_db.create_table::<WorkItem>().unwrap();
+    let sqlite_rel = sqlite_owned.name().to_owned();
+    let sqlite_tbl = &sqlite_owned;
+    let docs_db = JsonDoc::new();
+    let docs_owned = docs_db.collection::<WorkItem>();
+    let docs_rel = docs_owned.name().to_owned();
+    let docs = &docs_owned;
 
     proptest!(algebra_config(), |(
         dataset in prop::collection::vec(0u8..1, 0..=14).prop_flat_map(|slots| {
@@ -788,6 +933,9 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         window_skip in 0usize..=2,
         window_take in 0usize..=4,
     )| {
+        sqlite_db.replace_rows(&dataset).unwrap();
+        docs_db.replace(&dataset).unwrap();
+
         let slice: &[WorkItem] = &dataset;
         let filtered: Vec<&WorkItem> = dataset.iter().filter(|w| w.points >= min_points).collect();
         let expected_cnt = filtered.len() as u64;
@@ -813,9 +961,8 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         let base = WorkItem::plan().query(move |w| w.points >= min_points);
         let base_q = WorkItem::plan().query(q!(|w| w.points >= min_points));
 
-        // Whole-query `min`, `max`, `avg`, and 6-measure `summarize` across Vec, slice, Feed, SQLite, and JsonDoc.
-        prop_assert_eq!(dataset.apply(&base).min(|w| w.meta.priority).unwrap(), expected_min_pri);
-        prop_assert_eq!(slice.apply(&base_q).max(q!(|w| w.meta.priority)).unwrap(), expected_max_pri);
+        prop_assert_eq!(dataset.apply(&base).min(|w| w.meta.priority).run().unwrap(), expected_min_pri);
+        prop_assert_eq!(slice.apply(&base_q).max(q!(|w| w.meta.priority)).run().unwrap(), expected_max_pri);
         prop_assert_eq!(
             dataset.apply(&base).summarize(|g| (
                 g.count(),
@@ -824,7 +971,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
                 g.max(|w| w.points),
                 g.min(|w| w.meta.priority),
                 g.max(|w| w.meta.priority),
-            )).unwrap(),
+            )).run().unwrap(),
             expected_summary,
         );
         prop_assert_eq!(
@@ -835,12 +982,11 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
                 g.max(q!(|w| w.points)),
                 g.min(q!(|w| w.meta.priority)),
                 g.max(q!(|w| w.meta.priority)),
-            )).unwrap(),
+            )).run().unwrap(),
             expected_summary,
         );
 
-
-        let feed_summary = rt.block_on(
+        let feed_summary = rt.block_on(async {
             linqr_stream::Feed::new(futures_util::stream::iter(dataset.clone()))
                 .apply(&base)
                 .summarize(|g| (
@@ -851,22 +997,21 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
                     g.min(|w| w.meta.priority),
                     g.max(|w| w.meta.priority),
                 ))
-        ).unwrap();
+                .await
+        }).unwrap();
         prop_assert_eq!(feed_summary, expected_summary);
 
-        let store = Arc::new(SqliteStore::open_in_memory(&dataset).unwrap());
-        let sqlite_db = AsyncSqliteDb::new(Arc::clone(&store));
-        let docs = JsonDocStore::new(&dataset).unwrap();
-
         prop_assert_eq!(
-            rt.block_on(sqlite_db.apply(&base).summarize(|g| (
-                g.count(),
-                g.sum(|w| w.points),
-                g.min(|w| w.points),
-                g.max(|w| w.points),
-                g.min(|w| w.meta.priority),
-                g.max(|w| w.meta.priority),
-            ))).unwrap(),
+            rt.block_on(async {
+                sqlite_tbl.apply(&base).summarize(|g| (
+                    g.count(),
+                    g.sum(|w| w.points),
+                    g.min(|w| w.points),
+                    g.max(|w| w.points),
+                    g.min(|w| w.meta.priority),
+                    g.max(|w| w.meta.priority),
+                )).await
+            }).unwrap(),
             expected_summary,
         );
         prop_assert_eq!(
@@ -877,12 +1022,12 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
                 g.max(q!(|w| w.points)),
                 g.min(q!(|w| w.meta.priority)),
                 g.max(q!(|w| w.meta.priority)),
-            )).unwrap(),
+            )).run().unwrap(),
             expected_summary,
         );
 
-        let sql_avg = rt.block_on(sqlite_db.apply(&base).avg(|w| w.points)).unwrap();
-        let doc_avg = docs.apply(&base).avg(|w| w.points).unwrap();
+        let sql_avg = rt.block_on(async { sqlite_tbl.apply(&base).avg(|w| w.points).await }).unwrap();
+        let doc_avg = docs.apply(&base).avg(|w| w.points).run().unwrap();
         match (expected_avg, sql_avg, doc_avg) {
             (None, None, None) => {}
             (Some(e), Some(s), Some(d)) => {
@@ -892,7 +1037,6 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             other => prop_assert!(false, "avg mismatch: {other:?}"),
         }
 
-        // Grouped pipeline 1: composite `(done, priority)` key + HAVING + declaration-order sort + window.
         let grouped = base
             .clone()
             .group_by(|w| (w.done, w.meta.priority))
@@ -925,12 +1069,12 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             .skip(window_skip)
             .take(window_take);
 
-        let expected_groups = dataset.apply(&grouped).to_vec().unwrap();
-        prop_assert_eq!(slice.apply(&grouped_q).to_vec().unwrap(), expected_groups.clone());
-        prop_assert_eq!(sqlite_db.apply(&grouped).to_vec().unwrap(), expected_groups.clone());
-        prop_assert_eq!(rt.block_on(async { sqlite_db.apply::<Vec<_>, _, _>(&grouped_q).await }).unwrap(), expected_groups.clone());
-        prop_assert_eq!(docs.apply(&grouped).to_vec().unwrap(), expected_groups.clone());
-        prop_assert_eq!(docs.apply(&grouped_q).to_vec().unwrap(), expected_groups.clone());
+        let expected_groups = dataset.apply(&grouped).all().run().unwrap();
+        prop_assert_eq!(slice.apply(&grouped_q).all().run().unwrap(), expected_groups.clone());
+        prop_assert_eq!(sqlite_tbl.apply(&grouped).all().run().unwrap(), expected_groups.clone());
+        prop_assert_eq!(rt.block_on(async { sqlite_tbl.apply(&grouped_q).all().await }).unwrap(), expected_groups.clone());
+        prop_assert_eq!(docs.apply(&grouped).all().run().unwrap(), expected_groups.clone());
+        prop_assert_eq!(docs.apply(&grouped_q).all().run().unwrap(), expected_groups.clone());
 
         let (tpl_g, params_g) = lower_to_physical(
             None,
@@ -938,12 +1082,11 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             TerminalDemand::Rows(ProjectionShape::Exprs(grouped.projections().to_vec())),
         ).unwrap();
         let fused_scalars = eval_fused_projected(&tpl_g, &params_g, &dataset).unwrap();
-        let sql_scalars = store.exec_artifact_projected(&SqliteCompiler::compile(&tpl_g).unwrap(), &params_g).unwrap();
-        let doc_scalars = docs.exec_projected(&JsonDocCompiler::compile(&tpl_g).unwrap(), &params_g).unwrap();
+        let sql_scalars = run_raw_projected(sqlite_db.driver(), &sqlite_rel, &tpl_g, &params_g);
+        let doc_scalars = run_raw_projected(docs_db.driver(), &docs_rel, &tpl_g, &params_g);
         prop_assert_eq!(&fused_scalars, &sql_scalars);
         prop_assert_eq!(&fused_scalars, &doc_scalars);
 
-        // Grouped pipeline 2: nullable `Option<String>` key (`meta.reviewer`) with null bucket ordered first.
         let by_reviewer = base
             .clone()
             .group_by(|w| w.meta.reviewer)
@@ -960,13 +1103,14 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
                 g.max(q!(|w| w.meta.priority)),
             ))
             .order_by(q!(|r| r.0));
-        let expected_reviewers = dataset.apply(&by_reviewer).to_vec().unwrap();
-        prop_assert_eq!(slice.apply(&by_reviewer_q).to_vec().unwrap(), expected_reviewers.clone());
-        prop_assert_eq!(rt.block_on(async { sqlite_db.apply::<Vec<_>, _, _>(&by_reviewer).await }).unwrap(), expected_reviewers.clone());
-        prop_assert_eq!(docs.apply(&by_reviewer_q).to_vec().unwrap(), expected_reviewers.clone());
+        let expected_reviewers = dataset.apply(&by_reviewer).all().run().unwrap();
+        prop_assert_eq!(slice.apply(&by_reviewer_q).all().run().unwrap(), expected_reviewers.clone());
+        prop_assert_eq!(rt.block_on(async { sqlite_tbl.apply(&by_reviewer).all().await }).unwrap(), expected_reviewers.clone());
+        prop_assert_eq!(docs.apply(&by_reviewer_q).all().run().unwrap(), expected_reviewers.clone());
 
         if let Some(scratch) = &scratch {
             let mongo = scratch.load(&dataset).unwrap();
+            let mongo = &mongo;
             prop_assert_eq!(
                 mongo.apply(&base).summarize(|g| (
                     g.count(),
@@ -975,30 +1119,29 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
                     g.max(|w| w.points),
                     g.min(|w| w.meta.priority),
                     g.max(|w| w.meta.priority),
-                )).unwrap(),
+                )).run().unwrap(),
                 expected_summary,
             );
-            let mongo_avg = mongo.apply(&base).avg(|w| w.points).unwrap();
+            let mongo_avg = mongo.apply(&base).avg(|w| w.points).run().unwrap();
             match (expected_avg, mongo_avg) {
                 (None, None) => {}
                 (Some(e), Some(m)) => prop_assert!((e - m).abs() <= 1e-11, "mongo avg {m} != {e}"),
                 other => prop_assert!(false, "mongo avg mismatch: {other:?}"),
             }
-            prop_assert_eq!(mongo.apply(&grouped).to_vec().unwrap(), expected_groups);
-            prop_assert_eq!(mongo.apply(&by_reviewer_q).to_vec().unwrap(), expected_reviewers);
+            prop_assert_eq!(mongo.apply(&grouped).all().run().unwrap(), expected_groups);
+            prop_assert_eq!(mongo.apply(&by_reviewer_q).all().run().unwrap(), expected_reviewers);
         }
     });
 }
 
-// ============================================================================
-// Epic 07: `Decimal`, `.contains(..)`, `.distinct()`, semi-joins, and projected
-// `join -> select -> group_by` across both frontends and every topology ring
-// ============================================================================
-
 fn arb_ledger_order(id: u64) -> impl Strategy<Value = LedgerOrder> {
     (
         1u64..=2,
-        prop_oneof![Just("NA".to_string()), Just("EU".to_string()), Just("APAC".to_string())],
+        prop_oneof![
+            Just("NA".to_string()),
+            Just("EU".to_string()),
+            Just("APAC".to_string())
+        ],
         prop_oneof![
             Just("Acme.Corp".to_string()),
             Just("Globex*EU".to_string()),
@@ -1054,30 +1197,42 @@ struct SlotTable<T>(usize, std::marker::PhantomData<fn() -> T>);
 #[derive(Clone)]
 struct SlotJoin(StorageRelation<usize>);
 
+struct SlotJoinedSource<Shape: Queryable>(
+    JoinTree<SlotJoin>,
+    std::marker::PhantomData<fn() -> Shape>,
+);
+
 impl<T: Queryable> linqr::LinqSource for SlotTable<T> {
     type Entity = T;
+    type Family = linqr::SyncAdapter;
 }
 
 impl<T: Queryable> JoinSource for SlotTable<T> {
     type Backend = SlotJoin;
-    fn join_leaf(self, plan: LogicalPlan<T>) -> SlotJoin {
+    fn join_leaf(self, plan: linqr::ir::LogicalPlan<T>) -> SlotJoin {
         SlotJoin(StorageRelation::from_table::<T>(self.0, None).with_plan(&plan))
     }
 }
 
 impl<T: Queryable> JoinStart for SlotTable<T> {}
 
-impl JoinBackend for SlotJoin {
-    type Sum<V: linqr::group::SumTotal> = Result<V, StorageError>;
-    type Source<Shape: Queryable> = JoinedSource<Self, Shape>;
-    fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
-        JoinedSource::new(tree)
+impl<Shape: Queryable> linqr::LinqSource for SlotJoinedSource<Shape> {
+    type Entity = Shape;
+    type Family = linqr::SyncAdapter;
+}
+
+impl<Shape: Queryable> JoinedTreeSource for SlotJoinedSource<Shape> {
+    type Backend = SlotJoin;
+    fn join_tree(&self) -> Option<&JoinTree<SlotJoin>> {
+        Some(&self.0)
     }
-    fn sum<Shape: Queryable, V: linqr::group::SumTotal>(
-        _: JoinTree<Self>,
-        _: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
-    ) -> Self::Sum<V> {
-        unreachable!()
+}
+
+impl JoinBackend for SlotJoin {
+    type Family = linqr::SyncAdapter;
+    type Source<Shape: Queryable> = SlotJoinedSource<Shape>;
+    fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
+        SlotJoinedSource(tree, std::marker::PhantomData)
     }
 }
 
@@ -1085,12 +1240,32 @@ fn map_slot_tree(tree: &JoinTree<SlotJoin>) -> JoinTree<StorageRelation<usize>> 
     match tree {
         JoinTree::Source(s) => JoinTree::Source(s.0.clone()),
         JoinTree::Invalid(e) => JoinTree::Invalid(e.clone()),
-        JoinTree::Filter(inner, expr) => JoinTree::Filter(Box::new(map_slot_tree(inner)), expr.clone()),
-        JoinTree::Inner { left, right, on, left_width } => JoinTree::Inner {
+        JoinTree::Filter(inner, expr) => {
+            JoinTree::Filter(Box::new(map_slot_tree(inner)), expr.clone())
+        }
+        JoinTree::Inner {
+            left,
+            right,
+            on,
+            left_width,
+        } => JoinTree::Inner {
             left: Box::new(map_slot_tree(left)),
             right: right.0.clone(),
             on: on.clone(),
             left_width: *left_width,
+        },
+        JoinTree::Left {
+            left,
+            right,
+            on,
+            left_width,
+            right_width,
+        } => JoinTree::Left {
+            left: Box::new(map_slot_tree(left)),
+            right: right.0.clone(),
+            on: on.clone(),
+            left_width: *left_width,
+            right_width: *right_width,
         },
     }
 }
@@ -1106,9 +1281,6 @@ fn arb_needle() -> impl Strategy<Value = &'static str> {
     ]
 }
 
-// Uncapped property suite so `PROPTEST_CASES=20000` exercises 20,000 randomized
-// `Decimal` + `contains` + `distinct` + semi-join + `join -> select -> group_by`
-// pipelines across `Vec`, slices, `.pairs()`, both frontends, and `eval_fused_multi_projected`.
 proptest! {
     #![proptest_config(algebra_config())]
 
@@ -1126,7 +1298,6 @@ proptest! {
         let order_slice: &[LedgerOrder] = &orders;
         let line_slice: &[LedgerLine] = &lines;
 
-        // 1. `.contains(needle)` + `.distinct()` across unadorned closures and `q!`
         let distinct_plan = LedgerOrder::plan()
             .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
             .select(|o| o.region)
@@ -1144,10 +1315,9 @@ proptest! {
             .collect();
         expected_regions.sort();
         expected_regions.dedup();
-        prop_assert_eq!(orders.apply(&distinct_plan).to_vec().unwrap(), expected_regions.clone());
-        prop_assert_eq!(order_slice.apply(&distinct_plan_q).to_vec().unwrap(), expected_regions);
+        prop_assert_eq!(orders.apply(&distinct_plan).all().run().unwrap(), expected_regions.clone());
+        prop_assert_eq!(order_slice.apply(&distinct_plan_q).all().run().unwrap(), expected_regions);
 
-        // 2. `.with(..)` and `.without(..)` semi-joins vs ground-truth iterator partition
         let (expected_with, expected_without): (Vec<u64>, Vec<u64>) = {
             let (w, wo): (Vec<&LedgerOrder>, Vec<&LedgerOrder>) = orders
                 .iter()
@@ -1160,7 +1330,9 @@ proptest! {
                 .query(|o| o.tenant_id == 1)
                 .with((&lines).on(|o, l| o.id == l.order_id))
                 .select(|o| o.id)
-                .to_vec().unwrap(),
+                .all()
+                .run()
+                .unwrap(),
             expected_with
         );
         prop_assert_eq!(
@@ -1168,15 +1340,18 @@ proptest! {
                 .query(q!(|o| o.tenant_id == 1))
                 .without(line_slice.on(|o, l| o.id == l.order_id))
                 .select(q!(|o| o.id))
-                .to_vec().unwrap(),
+                .all()
+                .run()
+                .unwrap(),
             expected_without
         );
 
-        // 3. Projected `join -> select -> group_by -> select` + `eval_fused_multi_projected`
         let pairs = order_slice
             .query(|o| o.tenant_id == 1 && o.customer.contains(needle))
             .join(line_slice.on(|o, l| o.id == l.order_id))
-            .pairs().unwrap();
+            .pairs()
+            .run()
+            .unwrap();
         let expected_net: linqr::Decimal = pairs
             .iter()
             .fold(zero, |acc, (_, l)| {
@@ -1186,6 +1361,7 @@ proptest! {
             .query(|o| o.tenant_id == 1 && o.customer.contains(needle))
             .join((&lines).on(|o, l| o.id == l.order_id))
             .sum(move |_, l| l.qty * l.unit_price - l.rebate.unwrap_or(zero))
+            .run()
             .unwrap();
         prop_assert_eq!(actual_net, expected_net);
 
@@ -1196,7 +1372,9 @@ proptest! {
             .group_by(|row| row.0)
             .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
             .order_by(|r| r.0)
-            .to_vec().unwrap();
+            .all()
+            .run()
+            .unwrap();
         let grouped_q = order_slice
             .query(q!(|o| o.tenant_id == 1 && o.customer.contains(needle)))
             .join(line_slice.on(|o, l| o.id == l.order_id))
@@ -1204,11 +1382,12 @@ proptest! {
             .group_by(q!(|row| row.0))
             .select(|g| (g.key, g.count(), g.sum(q!(|row| row.1))))
             .order_by(q!(|r| r.0))
-            .to_vec().unwrap();
+            .all()
+            .run()
+            .unwrap();
         prop_assert_eq!(&grouped_vec, &grouped_q);
 
-        // Multi-relation physical lowering + `eval_fused_multi_projected` oracle check:
-        let slot_q: Query<_, _, (), Projected, _> = SlotTable::<LedgerOrder>(0, std::marker::PhantomData)
+        let slot_q = SlotTable::<LedgerOrder>(0, std::marker::PhantomData)
             .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
             .join(SlotTable::<LedgerLine>(1, std::marker::PhantomData).on(|o, l| o.id == l.order_id))
             .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
@@ -1217,7 +1396,7 @@ proptest! {
             .order_by(|r| r.0);
         let (slot_src, post_plan) = slot_q.into_parts();
         let (tpl, params, slots) = lower_join_to_physical(
-            &map_slot_tree(slot_src.tree()),
+            &map_slot_tree(&slot_src.0),
             &post_plan,
             TerminalDemand::Rows(ProjectionShape::Exprs(post_plan.projections().to_vec())),
         )
@@ -1239,7 +1418,10 @@ proptest! {
 
 #[test]
 fn proptest_epic07_cross_topology_oracles() {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let mongo = mongo_database().map(|db| (live::Fixture::new(&db), live::Fixture::new(&db)));
     let pg = linqr_sqlx::live::discover_uri().map(|uri| {
         linqr_sqlx::live::Fixture::connect(&rt, &uri)
@@ -1250,6 +1432,18 @@ fn proptest_epic07_cross_topology_oracles() {
         "the live property gate requires PostgreSQL"
     );
 
+    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sq_orders_owned = sqlite_db.create_table_named::<LedgerOrder>("orders").unwrap();
+    let sq_lines_owned = sqlite_db.create_table_named::<LedgerLine>("lines").unwrap();
+    let sq_orders = &sq_orders_owned;
+    let sq_lines = &sq_lines_owned;
+
+    let json_db = JsonDoc::new();
+    let jd_orders_owned = json_db.collection_named::<LedgerOrder>("orders");
+    let jd_lines_owned = json_db.collection_named::<LedgerLine>("lines");
+    let jd_orders = &jd_orders_owned;
+    let jd_lines = &jd_lines_owned;
+
     proptest!(algebra_config(), |(
         orders in prop::collection::vec(0u8..1, 0..=7).prop_flat_map(|slots| {
             (0..slots.len()).map(|i| arb_ledger_order((i + 1) as u64)).collect::<Vec<_>>()
@@ -1259,6 +1453,11 @@ fn proptest_epic07_cross_topology_oracles() {
         }),
         needle in arb_needle(),
     )| {
+        sqlite_db.replace_rows_named("orders", &orders).unwrap();
+        sqlite_db.replace_rows_named("lines", &lines).unwrap();
+        json_db.replace_named("orders", &orders).unwrap();
+        json_db.replace_named("lines", &lines).unwrap();
+
         let zero = linqr::Decimal::ZERO;
 
         let distinct_plan = LedgerOrder::plan()
@@ -1272,13 +1471,15 @@ fn proptest_epic07_cross_topology_oracles() {
             .distinct()
             .order_by(q!(|r| *r));
 
-        let expected_regions = orders.apply(&distinct_plan).to_vec().unwrap();
+        let expected_regions = orders.apply(&distinct_plan).all().run().unwrap();
         let expected_without: Vec<u64> = orders
             .query(|o| o.tenant_id == 1)
             .without((&lines).on(|o, l| o.id == l.order_id))
             .order_by(|o| o.id)
             .select(|o| o.id)
-            .to_vec().unwrap();
+            .all()
+            .run()
+            .unwrap();
         let expected_rollup: Vec<(Tier, u64, linqr::Decimal)> = orders
             .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
             .join((&lines).on(|o, l| o.id == l.order_id))
@@ -1286,24 +1487,23 @@ fn proptest_epic07_cross_topology_oracles() {
             .group_by(|row| row.0)
             .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
             .order_by(|r| r.0)
-            .to_vec().unwrap();
+            .all()
+            .run()
+            .unwrap();
         let expected_line_sum: linqr::Decimal = lines
             .query(move |l| l.sku.contains(needle))
             .sum(move |l| l.qty * l.unit_price - l.rebate.unwrap_or(zero))
+            .run()
             .unwrap();
 
-        // 1. `Feed` streaming Decimal sum + `.contains(..)`
-        let feed_sum = rt.block_on(
+        let feed_sum = rt.block_on(async {
             linqr_stream::Feed::new(futures_util::stream::iter(lines.clone()))
                 .query(move |l| l.sku.contains(needle))
                 .sum(move |l| l.qty * l.unit_price - l.rebate.unwrap_or(zero))
-        ).unwrap();
+                .await
+        }).unwrap();
         prop_assert_eq!(feed_sum, expected_line_sum);
 
-        // 2. `SqliteDatabase` (Relational Ring)
-        let sqlite_db = SqliteDatabase::open_in_memory().unwrap();
-        let sq_orders = sqlite_db.create_table_named("orders", &orders).unwrap();
-        let sq_lines = sqlite_db.create_table_named("lines", &lines).unwrap();
         prop_assert_eq!(
             rt.block_on(async { sq_orders.apply(&distinct_plan_q).all().await }).unwrap(),
             expected_regions.clone()
@@ -1335,38 +1535,37 @@ fn proptest_epic07_cross_topology_oracles() {
             expected_rollup.clone()
         );
 
-        // 3. `JsonDocDatabase` (Document Ring)
-        let json_db = JsonDocDatabase::new();
-        let jd_orders = json_db.insert("orders", &orders).unwrap();
-        let jd_lines = json_db.insert("lines", &lines).unwrap();
-        prop_assert_eq!(jd_orders.apply(&distinct_plan).to_vec().unwrap(), expected_regions.clone());
+        prop_assert_eq!(jd_orders.apply(&distinct_plan).all().run().unwrap(), expected_regions.clone());
         prop_assert_eq!(
             jd_orders
                 .query(q!(|o| o.tenant_id == 1))
-                .without((&jd_lines).on(|o, l| o.id == l.order_id))
+                .without(jd_lines.on(|o, l| o.id == l.order_id))
                 .order_by(q!(|o| o.id))
                 .select(q!(|o| o.id))
-                .to_vec()
+                .all()
+                .run()
                 .unwrap(),
             expected_without.clone()
         );
         prop_assert_eq!(
             jd_orders
                 .query(move |o| o.tenant_id == 1 && o.customer.contains(needle))
-                .join((&jd_lines).on(|o, l| o.id == l.order_id))
+                .join(jd_lines.on(|o, l| o.id == l.order_id))
                 .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
                 .group_by(|row| row.0)
                 .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
                 .order_by(|r| r.0)
-                .to_vec()
+                .all()
+                .run()
                 .unwrap(),
             expected_rollup.clone()
         );
 
-        // 4. Live PostgreSQL when reachable
         if let Some(fixture) = &pg {
-            let pg_orders = fixture.load(0, &orders).unwrap();
-            let pg_lines = fixture.load(1, &lines).unwrap();
+            let pg_orders_owned = fixture.load(0, &orders).unwrap();
+            let pg_lines_owned = fixture.load(1, &lines).unwrap();
+            let pg_orders = &pg_orders_owned;
+            let pg_lines = &pg_lines_owned;
             let (pg_regions, pg_without, pg_rollup) = rt.block_on(async {
                 let r1 = pg_orders.apply(&distinct_plan_q).all().await.unwrap();
                 let r2 = pg_orders
@@ -1394,26 +1593,29 @@ fn proptest_epic07_cross_topology_oracles() {
             prop_assert_eq!(pg_rollup, expected_rollup.clone());
         }
 
-        // 5. Live MongoDB (`MongoDatabase`) when reachable
         if let Some((ord, lin)) = &mongo {
-            let ord_coll = ord.load(&orders).unwrap();
-            let lin_coll = lin.load(&lines).unwrap();
-            let m_regions = ord_coll.apply(&distinct_plan).to_vec().unwrap();
+            let ord_owned = ord.load(&orders).unwrap();
+            let lin_owned = lin.load(&lines).unwrap();
+            let ord_coll = &ord_owned;
+            let lin_coll = &lin_owned;
+            let m_regions = ord_coll.apply(&distinct_plan).all().run().unwrap();
             let m_without = ord_coll
                 .query(q!(|o| o.tenant_id == 1))
-                .without((&lin_coll).on(|o, l| o.id == l.order_id))
+                .without(lin_coll.on(|o, l| o.id == l.order_id))
                 .order_by(q!(|o| o.id))
                 .select(q!(|o| o.id))
-                .to_vec()
+                .all()
+                .run()
                 .unwrap();
             let m_rollup = ord_coll
                 .query(q!(|o| o.tenant_id == 1 && o.customer.contains(needle)))
-                .join((&lin_coll).on(|o, l| o.id == l.order_id))
+                .join(lin_coll.on(|o, l| o.id == l.order_id))
                 .select(move |o, l| (o.tier, l.qty * l.unit_price - l.rebate.unwrap_or(zero)))
                 .group_by(q!(|row| row.0))
                 .select(|g| (g.key, g.count(), g.sum(q!(|row| row.1))))
                 .order_by(q!(|r| r.0))
-                .to_vec()
+                .all()
+                .run()
                 .unwrap();
             prop_assert_eq!(m_regions, expected_regions);
             prop_assert_eq!(m_without, expected_without);
@@ -1422,9 +1624,189 @@ fn proptest_epic07_cross_topology_oracles() {
     });
 }
 
-// An independent dynamic-programming oracle for whole-value wildcards. The
-// production matcher instead retries only the last wildcard without a matrix.
-fn wildcard_oracle<T: Eq>(value: &[T], pattern: &[T], star: T, single: impl Fn(&T, &T) -> bool) -> bool {
+// ============================================================================
+// Epic 22: Suffix matching (`EndsWith`), Unicode case folding (`Lower`/`Upper`),
+// `Option` ordering, composite & `left_join`, and `.has` / `.lacks` across
+// both frontends and all live engines.
+// ============================================================================
+
+#[test]
+fn proptest_rebuild_operators_and_left_join_across_oracles() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mongo = mongo_database().map(|db| (live::Fixture::new(&db), live::Fixture::new(&db)));
+    let pg = linqr_sqlx::live::discover_uri().map(|uri| {
+        linqr_sqlx::live::Fixture::connect(&rt, &uri)
+            .expect("reachable PostgreSQL must open a test pool")
+    });
+    assert!(
+        pg.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none(),
+        "the live property gate requires PostgreSQL"
+    );
+
+    let sqlite_db = Sqlite::in_memory().unwrap();
+    let sq_orders_owned = sqlite_db.create_table_named::<LedgerOrder>("orders").unwrap();
+    let sq_lines_owned = sqlite_db.create_table_named::<LedgerLine>("lines").unwrap();
+    let sq_orders = &sq_orders_owned;
+    let sq_lines = &sq_lines_owned;
+
+    let json_db = JsonDoc::new();
+    let jd_orders_owned = json_db.collection_named::<LedgerOrder>("orders");
+    let jd_lines_owned = json_db.collection_named::<LedgerLine>("lines");
+    let jd_orders = &jd_orders_owned;
+    let jd_lines = &jd_lines_owned;
+
+    let suffix_strat = prop_oneof![
+        Just("Corp"),
+        Just("*EU"),
+        Just("[Lab]"),
+        Just("Co"),
+        Just(""),
+    ];
+
+    proptest!(algebra_config(), |(
+        orders in prop::collection::vec(0u8..1, 0..=6).prop_flat_map(|slots| {
+            (0..slots.len()).map(|i| arb_ledger_order((i + 1) as u64)).collect::<Vec<_>>()
+        }),
+        lines in prop::collection::vec(0u8..1, 0..=8).prop_flat_map(|slots| {
+            (0..slots.len()).map(|i| arb_ledger_line((i + 1) as u64)).collect::<Vec<_>>()
+        }),
+        suffix in suffix_strat,
+        credit_floor in -100i64..=1000,
+    )| {
+        sqlite_db.replace_rows_named("orders", &orders).unwrap();
+        sqlite_db.replace_rows_named("lines", &lines).unwrap();
+        json_db.replace_named("orders", &orders).unwrap();
+        json_db.replace_named("lines", &lines).unwrap();
+
+        let floor_opt = Some(linqr::Decimal::new(credit_floor, 2));
+
+        // 1. `ends_with` + `Option<Decimal>` ordering (`None < Some(..)`) across all 5 engines & both frontends:
+        let plan_c = LedgerOrder::plan()
+            .query(move |o| o.customer.ends_with(suffix) && o.credit >= floor_opt)
+            .order_by(|o| (o.credit, o.id))
+            .select(|o| o.id);
+        let plan_q = LedgerOrder::plan()
+            .query(q!(|o| o.customer.ends_with(suffix) && o.credit >= floor_opt))
+            .order_by(q!(|o| (o.credit, o.id)))
+            .select(q!(|o| o.id));
+
+        let mut want_rows: Vec<&LedgerOrder> = orders
+            .iter()
+            .filter(|o| o.customer.ends_with(suffix) && o.credit >= floor_opt)
+            .collect();
+        want_rows.sort_by_key(|o| (o.credit, o.id));
+        let expected_ids: Vec<u64> = want_rows.into_iter().map(|o| o.id).collect();
+
+        prop_assert_eq!(orders.apply(&plan_c).all().run().unwrap(), expected_ids.clone());
+        prop_assert_eq!(orders.apply(&plan_q).all().run().unwrap(), expected_ids.clone());
+        prop_assert_eq!(sq_orders.apply(&plan_c).all().run().unwrap(), expected_ids.clone());
+        prop_assert_eq!(sq_orders.apply(&plan_q).all().run().unwrap(), expected_ids.clone());
+        prop_assert_eq!(jd_orders.apply(&plan_c).all().run().unwrap(), expected_ids.clone());
+        prop_assert_eq!(jd_orders.apply(&plan_q).all().run().unwrap(), expected_ids.clone());
+
+        // 2. Unicode case-folding (`to_lowercase`, `to_uppercase`, `iends_with`) on Vec, SQLite, JsonDoc, and Postgres:
+        let fold_c = LedgerOrder::plan()
+            .query(move |o| o.customer.iends_with(suffix))
+            .order_by(|o| o.id)
+            .select(|o| (o.id, o.customer.to_lowercase(), o.region.to_uppercase()));
+        let fold_q = LedgerOrder::plan()
+            .query(q!(|o| o.customer.iends_with(suffix)))
+            .order_by(q!(|o| o.id))
+            .select(q!(|o| (o.id, o.customer.to_lowercase(), o.region.to_uppercase())));
+        let expected_folded = orders.apply(&fold_c).all().run().unwrap();
+        prop_assert_eq!(orders.apply(&fold_q).all().run().unwrap(), expected_folded.clone());
+        prop_assert_eq!(sq_orders.apply(&fold_c).all().run().unwrap(), expected_folded.clone());
+        prop_assert_eq!(jd_orders.apply(&fold_q).all().run().unwrap(), expected_folded.clone());
+
+        // 3. Composite-key `left_join` with multi-row `q!(|o, l| ..)` and unadorned `|o, l|` across all 5 engines:
+        let expected_left: Vec<(u64, Option<u64>)> = orders
+            .left_join(&lines, |o, l| o.id == l.order_id && o.tenant_id == l.id)
+            .select(|o, l| (o.id, l.id))
+            .order_by(|r| (r.0, r.1))
+            .all()
+            .run()
+            .unwrap();
+        let vec_left_q: Vec<(u64, Option<u64>)> = orders
+            .left_join(&lines, q!(|o, l| o.id == l.order_id && o.tenant_id == l.id))
+            .select(q!(|o, l| (o.id, l.id)))
+            .order_by(q!(|r| (r.0, r.1)))
+            .all()
+            .run()
+            .unwrap();
+        prop_assert_eq!(&vec_left_q, &expected_left);
+        prop_assert_eq!(
+            sq_orders
+                .left_join(sq_lines, |o, l| o.id == l.order_id && o.tenant_id == l.id)
+                .select(|o, l| (o.id, l.id))
+                .order_by(|r| (r.0, r.1))
+                .all()
+                .run()
+                .unwrap(),
+            expected_left.clone()
+        );
+        prop_assert_eq!(
+            jd_orders
+                .left_join(jd_lines, q!(|o, l| o.id == l.order_id && o.tenant_id == l.id))
+                .select(q!(|o, l| (o.id, l.id)))
+                .order_by(q!(|r| (r.0, r.1)))
+                .all()
+                .run()
+                .unwrap(),
+            expected_left.clone()
+        );
+
+        if let Some(fixture) = &pg {
+            let pg_orders_owned = fixture.load(0, &orders).unwrap();
+            let pg_lines_owned = fixture.load(1, &lines).unwrap();
+            let pg_orders = &pg_orders_owned;
+            let pg_lines = &pg_lines_owned;
+            let (pg_ids, pg_folded, pg_left) = rt.block_on(async {
+                let r1 = pg_orders.apply(&plan_q).all().await.unwrap();
+                let r2 = pg_orders.apply(&fold_c).all().await.unwrap();
+                let r3 = pg_orders
+                    .left_join(pg_lines, q!(|o, l| o.id == l.order_id && o.tenant_id == l.id))
+                    .select(|o, l| (o.id, l.id))
+                    .order_by(|r| (r.0, r.1))
+                    .all()
+                    .await
+                    .unwrap();
+                (r1, r2, r3)
+            });
+            prop_assert_eq!(pg_ids, expected_ids.clone());
+            prop_assert_eq!(pg_folded, expected_folded);
+            prop_assert_eq!(pg_left, expected_left.clone());
+        }
+
+        if let Some((ord, lin)) = &mongo {
+            let ord_owned = ord.load(&orders).unwrap();
+            let lin_owned = lin.load(&lines).unwrap();
+            let ord_coll = &ord_owned;
+            let lin_coll = &lin_owned;
+            prop_assert_eq!(ord_coll.apply(&plan_c).all().run().unwrap(), expected_ids.clone());
+            prop_assert_eq!(ord_coll.apply(&plan_q).all().run().unwrap(), expected_ids);
+            prop_assert_eq!(
+                ord_coll
+                    .left_join(lin_coll, |o, l| o.id == l.order_id && o.tenant_id == l.id)
+                    .select(|o, l| (o.id, l.id))
+                    .order_by(|r| (r.0, r.1))
+                    .all()
+                    .run()
+                    .unwrap(),
+                expected_left
+            );
+        }
+    });
+}
+
+fn wildcard_oracle<T: Eq>(
+    value: &[T],
+    pattern: &[T],
+    star: T,
+    single: impl Fn(&T, &T) -> bool,
+) -> bool {
     let mut hits = vec![false; value.len() + 1];
     hits[0] = true;
     for token in pattern {
@@ -1444,7 +1826,7 @@ fn wildcard_oracle<T: Eq>(value: &[T], pattern: &[T], star: T, single: impl Fn(&
 
 #[test]
 fn proptest_wildcards_agree_across_paths_plans_and_streams() {
-    use linqr_fs::prelude::{EntryKind, FileEntry, Matching, PathMatches, ExplicitPathMatches};
+    use linqr_fs::prelude::{EntryKind, ExplicitPathMatches, FileEntry, Matching, PathMatches};
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     proptest!(algebra_config(), |(
         path in "[abé/]{1,12}",
@@ -1461,13 +1843,13 @@ fn proptest_wildcards_agree_across_paths_plans_and_streams() {
         }];
         let saved = linqr_fs::fs.files(".").matching(&pattern).plan();
         let explicit = FileEntry::plan().query(q!(|f| f.path.matches(&pattern)));
-        prop_assert_eq!(data.apply(&saved).exists().unwrap(), expected);
-        prop_assert_eq!(data.apply(&explicit).exists().unwrap(), expected);
-        prop_assert_eq!(data.query(|f| f.path.matches(&pattern)).exists().unwrap(), expected);
+        prop_assert_eq!(data.apply(&saved).exists().run().unwrap(), expected);
+        prop_assert_eq!(data.apply(&explicit).exists().run().unwrap(), expected);
+        prop_assert_eq!(data.query(|f| f.path.matches(&pattern)).exists().run().unwrap(), expected);
         let (tpl, params) = lower_to_physical(None, &saved, TerminalDemand::Rows(ProjectionShape::AllEntityColumns)).unwrap();
         prop_assert_eq!(eval_fused_rows(&tpl, &params, &data).unwrap().len(), usize::from(expected));
         let feed = linqr_stream::Feed::new(futures_util::stream::iter(data));
-        prop_assert_eq!(rt.block_on(feed.apply(&saved).exists()).unwrap(), expected);
+        prop_assert_eq!(rt.block_on(async { feed.apply(&saved).exists().await }).unwrap(), expected);
     });
 }
 

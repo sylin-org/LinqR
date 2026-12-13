@@ -66,6 +66,7 @@ fn column(col: &ColumnDef) -> BoxedStrategy<Scalar> {
         ColType::Decimal => (-1_000_000_000_000i64..=1_000_000_000_000i64, 0..=6u8)
             .prop_map(|(m, s)| Scalar::Decimal(linqr::Decimal::new(m, s)))
             .boxed(),
+        _ => unreachable!("unhandled ColType in arbitrary_row"),
     };
     if col.nullable {
         prop::option::of(value)

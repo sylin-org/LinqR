@@ -1,37 +1,35 @@
-//! Execute LinqR queries on MongoDB.
+//! Execute LinqR queries on MongoDB via [`Mongo`] (`AsyncAdapter`) and [`MongoSync`] (`SyncAdapter`).
 //!
-//! [`MongoCollection`] and [`MongoDatabase`] use the synchronous driver on a scoped
-//! helper thread. [`AsyncMongoCollection`] and [`AsyncMongoDatabase`] use the native
-//! async driver and support watched cursors and paging.
-//!
-//! `MongoCompiler` shares pipeline compilation and caching with
-//! [`linqr_document::DocumentCompiler`]. The adapter binds parameters and collection
-//! names to BSON, including native `Decimal128` values. It refuses byte-string
-//! ordering because MongoDB compares binary lengths before byte values.
+//! `MongoCompiler` shares pipeline compilation and caching with [`linqr_store::doc::DocumentCompiler`],
+//! binding parameters and foreign collection names to BSON (including native `Decimal128` values and
+//! PCRE `\z`-anchored suffix regexes) while refusing byte-string ordering because MongoDB compares
+//! binary lengths before byte values.
 
+mod driver;
 mod inspect;
-mod join;
-mod watch;
 
-pub use join::{
-    AsyncMongoDatabase, AsyncMongoJoin, AsyncMongoJoined, AsyncMongoRelated, MongoDatabase,
-    MongoJoin, MongoJoined, MongoRelated,
+pub use driver::{
+    AsyncCollection, Mongo, MongoCursor, MongoDriver, MongoSync, MongoSyncCursor, MongoSyncDriver,
+    SyncCollection,
 };
-pub use linqr_document::{escape_regex_prefix, DocPipeline, DocShapeRefusal, DocVal, SORT_FIELD_PREFIX};
-pub use watch::{AsyncMongoCollection, MongoPager, MongoRows, MongoWatch, ScopedAsyncMongoCollection};
+pub use linqr_store::doc::{
+    collection_name, escape_regex_prefix, escape_regex_suffix, DocPipeline, DocShapeRefusal,
+    DocVal, SORT_FIELD_PREFIX,
+};
+pub use linqr_store::{Collection, Dataset, Db, ExecutionPlan, PlanStep, StepKind, StorageError};
 
-use linqr::cardinality::{Cardinality, CardinalitySource};
-use linqr::group::AggregateSource;
-use linqr::query::IntoFilter;
-use linqr::{Decimal, LinqSource, Plan, Queryable};
-use linqr_document::{
+use linqr::{Decimal, Queryable};
+use linqr_store::doc::{
     compile_cached_counted_document, compile_cached_document, compile_filter_matcher,
-    NON_FINITE_TAG, OVERFLOW_TAG, ZERO_DIVISOR_TAG,
+    lower_decimal128_product, INVALID_COLUMN_TAG, NON_FINITE_TAG, OVERFLOW_TAG, ZERO_DIVISOR_TAG,
 };
-use linqr_storage::*;
+use linqr_store::{
+    enum_value, expression_is_fallible, lower_to_physical, ArtifactCache, ArtifactCacheStats,
+    EvalError, LogicalPlan, ParamId, PhysicalTemplate, PlanCompiler, ProjectionShape, Real, Scalar,
+    Schema, TerminalDemand, ValueKind, ValueType,
+};
 use mongodb::bson::{self, Bson, Document};
 use mongodb::error::ErrorKind;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 /// Why this adapter declines a query or a value. Travels inside [`StorageError`] as its source:
@@ -99,34 +97,41 @@ fn map_doc_refusal(err: DocShapeRefusal) -> MongoRefusal {
     }
 }
 
-fn check_mongo_pipeline(mut pipe: Arc<DocPipeline>) -> Result<MongoArtifact, MongoRefusal> {
-    fn check_arithmetic(value: &DocVal, needs_product: &mut bool) -> Result<(), MongoRefusal> {
-        match value {
-            DocVal::ExactDecimalDiv(_) => {
-                return Err(MongoRefusal::Operator("exact Decimal division"))
-            }
-            DocVal::ExactDecimalMul(operands) => {
-                *needs_product = true;
-                operands
-                    .iter()
-                    .try_for_each(|value| check_arithmetic(value, needs_product))?;
-            }
-            DocVal::Doc(fields) => fields
-                .iter()
-                .try_for_each(|(_, value)| check_arithmetic(value, needs_product))?,
-            DocVal::Arr(items) => items
-                .iter()
-                .try_for_each(|value| check_arithmetic(value, needs_product))?,
-            _ => {}
+fn check_mongo_doc_val(value: &DocVal, needs_product: &mut bool) -> Result<(), MongoRefusal> {
+    match value {
+        DocVal::ExactDecimalDiv(_) => {
+            return Err(MongoRefusal::Operator("exact Decimal division"));
         }
-        Ok(())
+        DocVal::ExactDecimalMul(operands) => {
+            *needs_product = true;
+            operands
+                .iter()
+                .try_for_each(|value| check_mongo_doc_val(value, needs_product))?;
+        }
+        DocVal::Doc(fields) => {
+            for (key, inner) in fields {
+                if matches!(key.as_str(), "$toLower" | "$toUpper") {
+                    return Err(MongoRefusal::Operator(
+                        "Unicode case folding (MongoDB $toLower/$toUpper are ASCII-only)",
+                    ));
+                }
+                check_mongo_doc_val(inner, needs_product)?;
+            }
+        }
+        DocVal::Arr(items) => items
+            .iter()
+            .try_for_each(|value| check_mongo_doc_val(value, needs_product))?,
+        _ => {}
     }
+    Ok(())
+}
 
+fn check_mongo_pipeline(mut pipe: Arc<DocPipeline>) -> Result<MongoArtifact, MongoRefusal> {
     fn lower_product(value: DocVal) -> DocVal {
         match value {
             DocVal::ExactDecimalMul(operands) => {
                 let [left, right] = *operands;
-                linqr_document::lower_decimal128_product(lower_product(left), lower_product(right))
+                lower_decimal128_product(lower_product(left), lower_product(right))
             }
             DocVal::Doc(fields) => DocVal::Doc(
                 fields
@@ -144,7 +149,7 @@ fn check_mongo_pipeline(mut pipe: Arc<DocPipeline>) -> Result<MongoArtifact, Mon
     }
     let mut needs_product = false;
     for stage in &pipe.stages {
-        check_arithmetic(stage, &mut needs_product)?;
+        check_mongo_doc_val(stage, &mut needs_product)?;
     }
     if needs_product {
         let stages = &mut Arc::make_mut(&mut pipe).stages;
@@ -163,6 +168,17 @@ fn check_mongo_pipeline(mut pipe: Arc<DocPipeline>) -> Result<MongoArtifact, Mon
 #[derive(Clone, Debug, PartialEq)]
 pub struct MongoArtifact {
     inner: Arc<DocPipeline>,
+}
+
+/// Escapes `raw` for PCRE suffix matching anchored strictly at the end of the string (`\z`, so a
+/// trailing `\n` does not match prematurely in PCRE).
+pub fn escape_pcre_suffix(raw: &str) -> String {
+    let mut pat = escape_regex_suffix(raw);
+    if pat.ends_with('$') {
+        pat.pop();
+        pat.push_str("\\z");
+    }
+    pat
 }
 
 pub(crate) fn bind_scalar(s: &Scalar) -> Result<Bson, StorageError> {
@@ -265,6 +281,20 @@ fn bind_doc_val<S: AsRef<str>>(
                 options: String::new(),
             })
         }
+        DocVal::SuffixRegex(p) => {
+            let Scalar::Str(raw) = parameter(params, *p)? else {
+                return Err(StorageError::value("a suffix parameter must be a string"));
+            };
+            if raw.contains('\0') {
+                return Err(StorageError::value(MongoRefusal::EmbeddedNul {
+                    param_index: p.0 as usize,
+                }));
+            }
+            Bson::RegularExpression(bson::Regex {
+                pattern: escape_pcre_suffix(raw),
+                options: String::new(),
+            })
+        }
         DocVal::Relation(slot) => {
             let idx = usize::from(slot.0);
             let name = relations
@@ -353,24 +383,24 @@ impl MongoArtifact {
                 "byte-string ordering in a row validator or scope",
             )));
         }
+        let mut needs_product = false;
+        check_mongo_doc_val(&matcher, &mut needs_product).map_err(StorageError::unsupported)?;
         let empty: [&str; 0] = [];
         bind_doc_stage(&matcher, &params, &empty)
     }
 }
 
 // ============================================================================
-// Compiler & shared `linqr-document` cache
+// Compiler & shared `linqr_store::doc` cache
 // ============================================================================
 
 static MONGO_CACHE: ArtifactCache<MongoArtifact> = ArtifactCache::new();
 static COUNTED_MONGO_CACHE: ArtifactCache<MongoArtifact> = ArtifactCache::new();
 
-/// Cache activity for ordinary MongoDB artifacts.
 pub fn mongo_cache_stats() -> ArtifactCacheStats {
     MONGO_CACHE.stats()
 }
 
-/// Cache activity for MongoDB artifacts that attach exact output totals.
 pub fn counted_mongo_cache_stats() -> ArtifactCacheStats {
     COUNTED_MONGO_CACHE.stats()
 }
@@ -399,8 +429,6 @@ impl PlanCompiler for CountedMongoCompiler {
     }
 }
 
-/// Returns the compiled pipeline (collaborating with `linqr-document`'s `ArtifactCache`) and
-/// whether it was a cache hit in `MongoCompiler`'s cache.
 pub fn compile_cached_mongo(
     tpl: &PhysicalTemplate,
 ) -> Result<(Arc<MongoArtifact>, bool), MongoRefusal> {
@@ -414,23 +442,28 @@ pub(crate) fn compile_cached_counted_mongo(
 }
 
 pub(crate) struct PreparedPipeline {
-    artifact: Arc<MongoArtifact>,
-    pipeline: Vec<Document>,
-    cache_hit: bool,
+    pub(crate) artifact: Arc<MongoArtifact>,
+    pub(crate) pipeline: Vec<Document>,
+    pub(crate) cache_hit: bool,
 }
 
-fn prepare_pipeline(
+pub(crate) fn prepare_pipeline(
     template: &PhysicalTemplate,
     params: &[Scalar],
     relations: &[String],
 ) -> Result<PreparedPipeline, StorageError> {
-    let (artifact, cache_hit) = compile_cached_mongo(template).map_err(StorageError::unsupported)?;
+    let (artifact, cache_hit) =
+        compile_cached_mongo(template).map_err(StorageError::unsupported)?;
     let pipeline = artifact.bind_with_relations(params, relations)?;
-    Ok(PreparedPipeline { artifact, pipeline, cache_hit })
+    Ok(PreparedPipeline {
+        artifact,
+        pipeline,
+        cache_hit,
+    })
 }
 
 // ============================================================================
-// Error mapping, BSON encoding / decoding, and sync collection handles
+// Error mapping and BSON encoding / decoding
 // ============================================================================
 
 /// Every `Queryable` entity is a MongoDB entity: the document shape comes from the schema.
@@ -444,6 +477,9 @@ pub(crate) fn engine(e: impl std::fmt::Display) -> StorageError {
 pub(crate) fn mongo_error(error: mongodb::error::Error) -> StorageError {
     if let ErrorKind::Command(command) = error.kind.as_ref() {
         if command.code == 241 {
+            if command.message.contains(INVALID_COLUMN_TAG) {
+                return StorageError::engine("invalid stored column value in MongoDB document");
+            }
             for (tag, cause) in [
                 (OVERFLOW_TAG, EvalError::ArithmeticOverflow),
                 (ZERO_DIVISOR_TAG, EvalError::DivisionByZero),
@@ -476,7 +512,8 @@ pub(crate) fn decode(ty: ValueType, v: Option<&Bson>) -> Result<Scalar, StorageE
         }
         (ValueKind::Str, Scalar::Str(v)) => Scalar::Str(v),
         (ValueKind::Bytes, Scalar::Bytes(v)) => Scalar::Bytes(v),
-        (ValueKind::F64, Scalar::F64(v)) => Scalar::F64(v),
+        (ValueKind::F64, Scalar::F64(v)) if v.is_finite() => Scalar::F64(v),
+        (ValueKind::F64, Scalar::F64(_)) => return Err(EvalError::NonFiniteFloat.into()),
         (ValueKind::Timestamp, Scalar::Timestamp(v)) => Scalar::Timestamp(v),
         (ValueKind::Date, Scalar::Timestamp(v))
             if v % MICROS_PER_DAY == 0 && i32::try_from(v / MICROS_PER_DAY).is_ok() =>
@@ -531,8 +568,7 @@ fn scalar_of(v: Option<&Bson>) -> Result<Scalar, StorageError> {
     })
 }
 
-/// The entity as a BSON document: one value per column at its schema path, so a nested struct is a
-/// sub-document and an enum is its variant name. `None` is written as an explicit null.
+/// Encodes an entity as a BSON document: one value per column at its schema path.
 pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, StorageError> {
     fn put(doc: &mut Document, path: &[&'static str], value: Bson) {
         match path {
@@ -557,14 +593,18 @@ pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, StorageError> {
     Ok(doc)
 }
 
-/// Hydrates an entity from a BSON document, column by column. A missing field reads as null.
+/// Hydrates an entity from a BSON document, column by column.
 pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, StorageError> {
-    T::try_from_row(&mut document_values::<T>(doc)?.into_iter()).map_err(StorageError::engine)
+    T::try_from_row(&mut document_values_by_schema(T::schema(), doc)?.into_iter())
+        .map_err(StorageError::engine)
 }
 
-pub(crate) fn document_values<T: MongoEntity>(doc: &Document) -> Result<Vec<Scalar>, StorageError> {
-    let mut values = Vec::with_capacity(T::LEAVES);
-    for col in &T::schema().columns {
+pub(crate) fn document_values_by_schema(
+    schema: &'static Schema,
+    doc: &Document,
+) -> Result<Vec<Scalar>, StorageError> {
+    let mut values = Vec::with_capacity(schema.columns.len());
+    for col in &schema.columns {
         let (last, parents) = col.path.split_last().expect("a column has a path");
         let mut cur = Some(doc);
         for seg in parents {
@@ -575,26 +615,11 @@ pub(crate) fn document_values<T: MongoEntity>(doc: &Document) -> Result<Vec<Scal
     Ok(values)
 }
 
-fn decode_columns(art: &MongoArtifact, doc: &Document) -> Result<Vec<Scalar>, StorageError> {
+pub(crate) fn decode_columns(art: &MongoArtifact, doc: &Document) -> Result<Vec<Scalar>, StorageError> {
     art.doc_pipeline()
         .columns()
         .map(|(key, ty)| decode(ty, doc.get(key)))
         .collect()
-}
-
-pub(crate) fn decode_out<T: MongoEntity, Out: FromRow>(
-    art: &MongoArtifact,
-    doc: &Document,
-) -> Result<Out, StorageError> {
-    match art.projected() {
-        Some(_) => decode_row(decode_columns(art, doc)?),
-        None if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Out>() => {
-            Out::try_from_row(&mut document_values::<T>(doc)?.into_iter())
-                .map_err(StorageError::engine)
-        }
-        None => Out::from_entity(&from_document::<T>(doc)?)
-            .ok_or_else(|| engine("the requested type cannot read this entity")),
-    }
 }
 
 pub(crate) fn simple_collation() -> mongodb::options::Collation {
@@ -625,377 +650,18 @@ pub(crate) fn decode_aggregate_docs(
     }
 }
 
-/// Synchronous queryable handle to one entity's MongoDB collection:
-/// `tickets.query(|t| ..).to_vec()?`, `tickets.query(|t| ..).count()?`.
-pub struct MongoCollection<T> {
-    pub(crate) coll: mongodb::sync::Collection<Document>,
-    pub(crate) db: Option<mongodb::sync::Database>,
-    pub(crate) _entity: PhantomData<fn() -> T>,
-    pub(crate) join_group: Arc<()>,
-    pub(crate) simple_collation: bool,
-}
-
-impl<T> Clone for MongoCollection<T> {
-    fn clone(&self) -> Self {
-        Self {
-            coll: self.coll.clone(),
-            db: self.db.clone(),
-            _entity: PhantomData,
-            join_group: self.join_group.clone(),
-            simple_collation: self.simple_collation,
-        }
-    }
-}
-
-impl<T: MongoEntity> MongoCollection<T> {
-    pub fn new(coll: mongodb::sync::Collection<Document>) -> Self {
-        Self {
-            coll,
-            db: None,
-            _entity: PhantomData,
-            join_group: Arc::new(()),
-            simple_collation: false,
-        }
-    }
-
-    /// Connects to `uri` and opens `collection` in `database`. Safe to call inside an async
-    /// runtime, unlike the driver's own synchronous constructor.
-    pub fn connect(uri: &str, database: &str, collection: &str) -> Result<Self, StorageError> {
-        off_runtime(|| {
-            let client = mongodb::sync::Client::with_uri_str(uri).map_err(engine)?;
-            let db = client.database(database);
-            let coll = db.collection(collection);
-            Ok(Self {
-                coll,
-                db: Some(db),
-                _entity: PhantomData,
-                join_group: Arc::new(()),
-                simple_collation: false,
-            })
-        })
-    }
-
-    pub fn collection(&self) -> &mongodb::sync::Collection<Document> {
-        &self.coll
-    }
-
-    /// Appends `rows`, numbering `_id` from the collection's current size so that source order
-    /// (ascending `_id`) is insertion order.
-    pub fn insert_ordered(&self, rows: &[T]) -> Result<(), StorageError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let mut docs = Vec::with_capacity(rows.len());
-        for row in rows {
-            docs.push(to_document(row)?);
-        }
-        off_runtime(|| {
-            let base = self
-                .coll
-                .count_documents(Document::new())
-                .run()
-                .map_err(engine)? as i64;
-            for (i, doc) in docs.iter_mut().enumerate() {
-                doc.insert("_id", base + i as i64);
-            }
-            self.coll.insert_many(docs).run().map(|_| ()).map_err(engine)
-        })
-    }
-
-    /// A handle that can only see documents matching `f`. The scope is held privately, kept apart
-    /// from the caller's stages, and becomes the pipeline's first `$match`.
-    pub fn scoped<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(&self, f: F) -> ScopedMongoCollection<T> {
-        self.seal_scope(Plan::new().query(f))
-    }
-
-    /// Seals a saved filter ahead of all caller-supplied query stages.
-    pub fn scoped_plan(&self, scope: &Plan<T>) -> Result<ScopedMongoCollection<T>, StorageError> {
-        MongoArtifact::validator(scope)?;
-        Ok(self.seal_scope(scope.clone()))
-    }
-
-    /// Seals a typed [`linqr::Filter`] ahead of all caller-supplied query stages.
-    pub fn scoped_filter(
-        &self,
-        filter: &linqr::Filter<T>,
-    ) -> Result<ScopedMongoCollection<T>, StorageError> {
-        let scope = filter.clone().into_plan();
-        MongoArtifact::validator(&scope)?;
-        Ok(self.seal_scope(scope))
-    }
-
-    fn seal_scope(&self, mandatory_scope: Plan<T>) -> ScopedMongoCollection<T> {
-        let mut inner = self.clone();
-        inner.simple_collation = true;
-        ScopedMongoCollection {
-            inner,
-            mandatory_scope,
-        }
-    }
-
-    pub(crate) fn run_pipeline(
-        &self,
-        pipeline: Vec<Document>,
-        force_simple_collation: bool,
-    ) -> Result<Vec<Document>, StorageError> {
-        let use_simple = self.simple_collation || force_simple_collation;
-        off_runtime(|| {
-            let mut aggregate = self.coll.aggregate(pipeline);
-            if use_simple {
-                aggregate = aggregate.collation(simple_collation());
-            }
-            let cursor = aggregate.run().map_err(mongo_error)?;
-            cursor.map(|doc| doc.map_err(mongo_error)).collect()
-        })
-    }
-
-    fn run(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<Document>, StorageError> {
-        self.run_pipeline(art.bind(params)?, false)
-    }
-
-    /// Runs a row-returning pipeline and hydrates entities.
-    pub fn exec_rows(&self, art: &MongoArtifact, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
-        self.run(art, params)?.iter().map(from_document).collect()
-    }
-
-    /// Entity rows (read through the schema) or projected rows (decoded value by value).
-    pub fn exec_out<Out: FromRow>(
-        &self,
-        art: &MongoArtifact,
-        params: &[Scalar],
-    ) -> Result<Vec<Out>, StorageError> {
-        self.run(art, params)?
-            .iter()
-            .map(|doc| decode_out::<T, Out>(art, doc))
-            .collect()
-    }
-
-    pub fn exec_count(
-        &self,
-        art: &MongoArtifact,
-        params: &[Scalar],
-    ) -> Result<usize, StorageError> {
-        decode_count_docs(&self.run(art, params)?)
-    }
-
-    pub fn exec_exists(
-        &self,
-        art: &MongoArtifact,
-        params: &[Scalar],
-    ) -> Result<bool, StorageError> {
-        Ok(!self.run(art, params)?.is_empty())
-    }
-
-    pub fn exec_projected(
-        &self,
-        art: &MongoArtifact,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let docs = self.run(art, params)?;
-        decode_projected_docs::<T>(art, &docs)
-    }
-
-    pub fn exec_multi_projected<S: AsRef<str>>(
-        &self,
-        art: &MongoArtifact,
-        params: &[Scalar],
-        relations: &[S],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let pipeline = art.bind_with_relations(params, relations)?;
-        let docs = self.run_pipeline(pipeline, true)?;
-        decode_projected_docs::<T>(art, &docs)
-    }
-
-    pub fn exec_aggregate(
-        &self,
-        art: &MongoArtifact,
-        params: &[Scalar],
-    ) -> Result<Vec<Scalar>, StorageError> {
-        let docs = self.run(art, params)?;
-        decode_aggregate_docs(art, &docs)
-    }
-
-    fn run_query(
-        &self,
-        scope: Option<&Plan<T>>,
-        plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
-    ) -> Result<(Arc<MongoArtifact>, Vec<Document>), StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, demand)?;
-        let PreparedPipeline { artifact: art, pipeline, .. } = prepare_pipeline(&tpl, &params, &[])?;
-        let docs = self.run_pipeline(pipeline, false)?;
-        Ok((art, docs))
-    }
-
-    fn cardinality(
-        &self,
-        scope: Option<&Plan<T>>,
-        plan: &LogicalPlan<T>,
-        question: Cardinality,
-    ) -> Result<bool, StorageError> {
-        let bound = question.bound();
-        let (tpl, params) = if i64::try_from(bound).is_ok() {
-            lower_bounded_count(scope, plan, bound)?
-        } else {
-            lower_to_physical(scope, plan, TerminalDemand::Count)?
-        };
-        if let Some(answer) = question.decisive(0) {
-            return Ok(answer);
-        }
-        let pipeline = prepare_pipeline(&tpl, &params, &[])?.pipeline;
-        let docs = self.run_pipeline(pipeline, false)?;
-        Ok(question.finish(decode_count_docs(&docs)?))
-    }
-}
-
-pub(crate) fn decode_projected_docs<T: MongoEntity>(
-    art: &MongoArtifact,
-    docs: &[Document],
-) -> Result<Vec<Vec<Scalar>>, StorageError> {
-    match art.projected() {
-        Some(_) => docs.iter().map(|doc| decode_columns(art, doc)).collect(),
-        None => docs.iter().map(document_values::<T>).collect(),
-    }
-}
-
-/// Document-scoped capability handle. `mandatory_scope` is private: a query built on this handle
-/// cannot read, replace, or widen it.
-pub struct ScopedMongoCollection<T: Queryable> {
-    pub(crate) inner: MongoCollection<T>,
-    pub(crate) mandatory_scope: Plan<T>,
-}
-
-impl<T: Queryable> Clone for ScopedMongoCollection<T> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            mandatory_scope: self.mandatory_scope.clone(),
-        }
-    }
-}
-
-impl<T: MongoEntity> ScopedMongoCollection<T> {
-    /// Checks the row against the sealed filter before inserting it.
-    pub fn insert_checked(&self, row: &T) -> Result<(), StorageError> {
-        self.insert_ordered_checked(std::slice::from_ref(row))
-    }
-
-    /// Checks every row against the sealed filter before starting an ordered batch insert.
-    pub fn insert_ordered_checked(&self, rows: &[T]) -> Result<(), StorageError> {
-        MongoArtifact::validator(&self.mandatory_scope)?;
-        for (index, row) in rows.iter().enumerate() {
-            check_row_scope(&self.mandatory_scope, row, index)?;
-        }
-        self.inner.insert_ordered(rows)
-    }
-}
-
-pub(crate) fn check_row_scope<T: MongoEntity>(
-    scope: &Plan<T>,
-    row: &T,
-    row_index: usize,
-) -> Result<(), StorageError> {
-    scope.validate()?;
-    let arena = scope.arena();
-    for stage in scope.stages() {
-        let LogicalStage::Filter(expr) = stage else {
-            return Err(StorageError::unsupported(MongoRefusal::FilterPlanRequired));
-        };
-        if eval_expr(&arena.nodes, &arena.params, *expr, row)? != Scalar::Bool(true) {
-            return Err(StorageError::value(MongoRefusal::ScopeViolation { row_index }));
-        }
-    }
-    Ok(())
-}
-
-macro_rules! mongo_source {
-    ($handle:ident, |$this:ident| $coll:expr, $scope:expr) => {
-        impl<T: MongoEntity> LinqSource for &$handle<T> {
-            type Entity = T;
-        }
-
-        impl<T: MongoEntity> Executor for &$handle<T> {
-            type Error = StorageError;
-            fn fetch<Out: FromRow>(
-                &self,
-                plan: &LogicalPlan<T>,
-                fetch: Fetch,
-            ) -> Result<Vec<Out>, StorageError> {
-                let $this = *self;
-                let (art, docs) = $coll.run_query($scope, plan, fetch.into())?;
-                docs.iter()
-                    .map(|doc| decode_out::<T, Out>(&art, doc))
-                    .collect()
-            }
-            fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
-                let $this = *self;
-                let (_, docs) = $coll.run_query($scope, plan, TerminalDemand::Count)?;
-                decode_count_docs(&docs)
-            }
-            fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
-                let $this = *self;
-                let (_, docs) = $coll.run_query($scope, plan, TerminalDemand::Exists)?;
-                Ok(!docs.is_empty())
-            }
-        }
-
-        impl<T: MongoEntity> AggregateSource for &$handle<T> {
-            type AggregateResult<Out: FromRow> = Result<Out, StorageError>;
-
-            fn run_aggregate<Out: FromRow>(
-                self,
-                plan: LogicalPlan<T>,
-                ops: Vec<AggregateOp>,
-            ) -> Result<Out, StorageError> {
-                let $this = self;
-                let (art, docs) = $coll.run_query($scope, &plan, TerminalDemand::Aggregate(ops))?;
-                let scalars = decode_aggregate_docs(&art, &docs)?;
-                Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
-            }
-        }
-
-        impl<T: MongoEntity> CardinalitySource for &$handle<T> {
-            type Decision = Result<bool, StorageError>;
-
-            fn run_cardinality(
-                self,
-                plan: LogicalPlan<T>,
-                question: Cardinality,
-            ) -> Self::Decision {
-                let $this = self;
-                $coll.cardinality($scope, &plan, question)
-            }
-        }
-
-        impl<T: MongoEntity> Terminals for &$handle<T> {
-            type Count = Result<usize, StorageError>;
-            type Exists = Result<bool, StorageError>;
-            fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
-                Executor::count(&self, &plan)
-            }
-            fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
-                Executor::exists(&self, &plan)
-            }
-        }
-    };
-}
-mongo_source!(MongoCollection, |c| c, None);
-mongo_source!(ScopedMongoCollection, |c| c.inner, Some(&c.mandatory_scope));
-
 // ============================================================================
-// Locating a server for the live test suites
+// Locating a server and reusable collection fixtures for live test suites
 // ============================================================================
 
-/// How the workspace's live suites find a MongoDB server.
 pub mod live {
+    use crate::{Collection, Db, MongoEntity, MongoSync, MongoSyncDriver, StorageError};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
 
     pub const URI_ENV: &str = "LINQR_TEST_MONGODB_URI";
     pub const LOCAL_URI: &str = "mongodb://127.0.0.1:27017";
 
-    /// `LINQR_TEST_MONGODB_URI` when set; otherwise the local default if something accepts a TCP
-    /// connection on `127.0.0.1:27017` within 150 ms; otherwise `None`.
     pub fn discover_uri() -> Option<String> {
         if let Ok(uri) = std::env::var(URI_ENV) {
             if !uri.trim().is_empty() {
@@ -1008,8 +674,6 @@ pub mod live {
             .map(|_| LOCAL_URI.to_owned())
     }
 
-    /// A scratch database for one test process. Collections are dropped by the tests that make
-    /// them; a database with no collections no longer exists on the server.
     pub fn scratch_database(uri: &str) -> Result<mongodb::sync::Database, String> {
         crate::off_runtime(|| {
             let client = mongodb::sync::Client::with_uri_str(uri).map_err(|e| e.to_string())?;
@@ -1021,15 +685,15 @@ pub mod live {
         })
     }
 
-    /// One private collection per independent test input. Sequential cases can replace
-    /// their rows without repeatedly creating and dropping the collection and its index.
+    /// Reusable private collection fixture: deletes & replaces documents between sequential cases
+    /// without dropping/recreating the collection until `Drop`.
     pub struct Fixture {
-        db: crate::MongoDatabase,
+        db: Db<'static, MongoSyncDriver<'static>>,
         name: String,
     }
 
     impl Fixture {
-        pub fn new(db: &crate::MongoDatabase) -> Self {
+        pub fn new(db: &Db<'static, MongoSyncDriver<'static>>) -> Self {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             Self {
                 db: db.clone(),
@@ -1037,41 +701,46 @@ pub mod live {
             }
         }
 
-        /// Finish reading the previous case before loading the next, including during shrinking.
-        pub fn load<T: crate::MongoEntity>(
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        pub fn db(&self) -> &Db<'static, MongoSyncDriver<'static>> {
+            &self.db
+        }
+
+        pub fn load<T: MongoEntity>(
             &self,
             rows: &[T],
-        ) -> Result<crate::MongoCollection<T>, crate::StorageError> {
-            let coll = self.db.collection(&self.name);
-            crate::off_runtime(|| coll.collection().delete_many(mongodb::bson::doc! {}).run())
-                .map_err(crate::engine)?;
-            coll.insert_ordered(rows)?;
-            Ok(coll)
+        ) -> Result<Collection<'static, MongoSyncDriver<'static>, T>, StorageError> {
+            self.db.replace_ordered_named(&self.name, rows)?;
+            Ok(self.db.collection_named(&self.name))
         }
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let coll = self.db.database().collection::<mongodb::bson::Document>(&self.name);
-            let _ = crate::off_runtime(|| coll.drop().run());
+            let coll = self.db.raw_collection(&self.name);
+            let _ = crate::off_runtime(move || coll.drop().run());
         }
     }
 
-    /// Typed collection and the fixture that keeps it alive for a single dataset.
-    pub struct Scratch<T: crate::MongoEntity>(pub crate::MongoCollection<T>, pub Fixture);
+    pub struct Scratch<T: MongoEntity>(
+        pub Collection<'static, MongoSyncDriver<'static>, T>,
+        pub Fixture,
+    );
 
-    impl<T: crate::MongoEntity> Scratch<T> {
+    impl<T: MongoEntity> Scratch<T> {
         pub fn seeded(
-            db: &mongodb::sync::Database,
+            raw_db: &mongodb::sync::Database,
             rows: &[T],
-        ) -> Result<Self, crate::StorageError> {
-            let fixture = Fixture::new(&crate::MongoDatabase::new(db.clone()));
+        ) -> Result<Self, StorageError> {
+            let db = MongoSync::from_db(raw_db.clone());
+            let fixture = Fixture::new(&db);
             Ok(Self(fixture.load(rows)?, fixture))
         }
     }
 
-    /// The scratch database of this process, connected once. Prints a notice and returns `None`
-    /// when no server is reachable; panics when one is reachable but unusable.
     pub fn database() -> Option<&'static mongodb::sync::Database> {
         static DB: std::sync::OnceLock<Option<mongodb::sync::Database>> =
             std::sync::OnceLock::new();

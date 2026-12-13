@@ -7,32 +7,35 @@ Rules for contributors and coding agents. Read [README.md](README.md) and
 ## Three tiers
 
 `core/` is LinqR: `linqr`, `linqr-macros`, and `linqr-fixture` for tests. `storage/` translates
-intent for engines: `linqr-storage`, `linqr-conformance`, `linqr-relational`. `adapters/` holds
-one crate per database or live source. Database adapters depend on storage and core. A stream
-source can use core directly. The core is what the project is measured by.
+intent for engines: `linqr-store` (`linqr-store-macros`) and `linqr-conformance`. `adapters/`
+holds one crate per database, live source, or boundary bridge (`linqr-sqlite`, `linqr-sqlx`,
+`linqr-jsondoc`, `linqr-mongodb`, `linqr-stream`, `linqr-fs`, `linqr-cedar`, `linqr-garde`,
+`linqr-wire`). Database adapters depend on `linqr-store` and `linqr`. A stream source or wire
+bridge can use `linqr` directly. The core is what the project is measured by.
 
-- **The core speaks only LinqR.** It describes what is asked for and what that means, and runs
-  it over Rust collections. Nothing in `core/` exists for the sake of an engine: no physical
-  plan, no driver contract, no storage error, no stored form of a value, no table, collection or
+- **The core speaks only LinqR.** It describes what is asked for and what that means, verifies
+  predicates, enforces policies and column/row guards, routes standing queries, and runs plans
+  over Rust collections. Nothing in `core/` exists for the sake of an engine: no physical plan,
+  no driver contract, no storage error, no stored form of a value, no table, collection or
   column name, no engine term. Its tests depend on nothing outside `core/`.
   Guards: `cargo tree -p linqr`, `core/linqr/tests/ui/storage_name_on_entity.rs`.
-- **Execution contracts carry logical intent.** `Executor` handles single-source rows,
-  count and existence. `AggregateSource` handles single-source aggregates and summaries. `JoinSource` and
-  `JoinBackend` carry deferred inputs and joined sums. `WatchSource` opens a run with the facts
-  the source can observe and dispatches its rows. Sources choose their error types.
-  Engine names, binding rules and translation belong to adapters.
-- **The storage tier names no engine.** It holds what every adapter needs (lowering, the
-  compile contract, the artifact cache, `StorageError` and its four kinds, the kit). What only
-  engines of one paradigm share goes in a topology ring crate for that paradigm (`linqr-relational`,
-  and sibling topology shapers such as `linqr-document` or `linqr-vector`), which collaborates with
-  `ArtifactCache`; database adapters consume `linqr-storage` and their topology ring crate rather
-  than lowering `core` plans or join trees directly.
+- **Execution contracts carry logical intent.** Every query terminal returns a lazy `Exec<S, K>`
+  (`.await` across all sources; `.run()` on synchronous sources). `Rows` drives pull-based row
+  streaming and `.pages(n)` batching. `Monitor` / `Observe` observe execution lifecycle facts,
+  items, percentages and timings outside the logical plan. `Executor` / `AsyncExecutor`,
+  `AggregateSource`, `JoinSource` / `JoinBackend`, and `RowSource` carry logical plans and let
+  sources choose their error types. Engine names, binding rules and translation belong to adapters.
+- **The storage tier names no engine.** `linqr-store` holds lowering, the compile contract,
+  `ArtifactCache`, `StorageError` and its four kinds, universal `Db<'a, D>` / `Dataset<'a, D, T>`
+  driver shells, SQL compilation and index advice (`feature = "sql"`), and document pipeline
+  compilation (`feature = "doc"`), with zero external dependencies.
 - **An adapter owns its engine.** Its stored forms, its decoding, its names, and its reasons for
-  refusing are defined in the adapter, and reach the caller inside a `StorageError` as its source. Do not add an engine's limit to a shared enum, and do
-  not teach `ColumnType::from_scalar` a stored form.
+  refusing are defined in the adapter, and reach the caller inside a `StorageError` as its source.
+  Do not add an engine's limit to a shared enum, and do not teach `ColumnType::from_scalar` a
+  stored form.
 - **A concern is declared by whoever handles it.** Something written beside an entity for an
-  adapter uses that adapter family's own attribute (`#[relational(..)]`), which reaches the
-  schema as a `Note` the core carries and never reads.
+  adapter uses that adapter family's own attribute (`#[relational(..)]` in `linqr-store`), which
+  reaches the schema as a `Note` the core carries and never reads.
 - A core change is justified by the core, never by an adapter's convenience.
 - What an adapter teaches about the semantics becomes a conformance capability or a recorded
   gap, so the next adapter inherits it.
@@ -40,9 +43,12 @@ source can use core directly. The core is what the project is measured by.
 
 ## Invariants
 
-1. **`linqr` stays dependency-light.** Its only dependency is `linqr-macros`. No storage engine,
-   no C library, no `serde`, no `serde_json`, no async runtime. Anything that needs one belongs in
-   an adapter crate. `linqr-storage` depends on `linqr` only. Check: `cargo tree -p linqr -e normal`.
+1. **`linqr` and `linqr-store` stay dependency-light.** `linqr`'s only normal dependency is
+   `linqr-macros` (unless optional external type bridges `uuid`, `chrono`, `time`, or
+   `rust_decimal` are enabled). `linqr-store` depends only on `linqr` and optional
+   `linqr-store-macros`. No storage engine, no C library, no `serde`, no `serde_json`, no async
+   runtime. Checks: `cargo tree -p linqr -e normal` and
+   `cargo tree -p linqr-store -e normal --all-features`.
 
 2. **Frontend polymorphism lives on the closure's return type.** `.query`, `.order_by` and
    `.select` are bounded as `F: Fn(&T::Proxy) -> R` with `R: IntoFilter<T>` (or `IntoOrder`,
@@ -50,14 +56,15 @@ source can use core directly. The core is what the project is measured by.
    parameter type and fails with `E0282`. Guard:
    `core/linqr/tests/ui/naive_arg_trait_loses_closure_inference.rs`.
 
-3. **`PhysicalTemplate` holds no runtime value** (`linqr-storage`). It carries the schema, expression nodes,
-   parameter kinds, blocks and demand. Parameter values travel beside it as `&[Scalar]`. Artifact
-   caches are keyed on the template, so a value inside it would be retained and reused.
+3. **`PhysicalTemplate` holds no runtime value** (`linqr-store`). It carries the schema,
+   expression nodes, parameter kinds, blocks and demand. Parameter values travel beside it as
+   `&[Scalar]` and relation names as `&[String]`. Artifact caches are keyed on the template, so
+   a value or table name inside it would be retained and reused.
 
-4. **A mandatory scope stays sealed.** `Scoped*` handles keep `mandatory_scope` private and pass
-   it to `lower_to_physical`, which applies it ahead of stage 0. No public API returns, replaces
-   or combines it with user stages. A security predicate is never evaluated after a window and
-   never on the client.
+4. **A mandatory scope stays sealed.** `Scoped` and `Permitted` handles keep their mandatory
+   row scope private and prepend it ahead of stage 0 across every terminal. No public API returns,
+   replaces or combines it with user stages. A security predicate is never evaluated after a
+   window and never on the client.
 
 5. **Canonicalization allocates nothing.** `PlanArena` orders and deduplicates operands by
    structural comparison of interned nodes. Do not introduce string keys or formatted
@@ -75,9 +82,10 @@ source can use core directly. The core is what the project is measured by.
 - Stages apply in the order written. A filter after `take` or `skip` is not moved before it.
 - Enums order by declaration position, never by stored name.
 - `len()` is UTF-8 bytes; `chars().count()` is Unicode scalar values.
-- Integer arithmetic is checked in the reference evaluators, the document adapter, managed SQLite
-  stores, and MongoDB sum pipelines. Headless SQL emission and ordinary MongoDB filter and
-  projection arithmetic have separate verification boundaries in the roadmap.
+- Per-row integer, `Decimal` and float arithmetic are checked across reference evaluators and
+  certified providers. Integer `.sum()` accumulates associatively in `i128` / `u128` and
+  range-checks at completion (`[i64::MAX, 1, -1]` sums to `i64::MAX`), while `Decimal` and
+  `f64` `.sum()` retain step-by-step domain and finiteness checks.
 - A value an engine cannot represent is refused (`StorageError::Value`, with the adapter's own
   reason), never truncated or coerced.
 - Floats order by numeric value and `-0.0` equals `0.0`. NaN and the infinities are not column
@@ -95,13 +103,13 @@ source can use core directly. The core is what the project is measured by.
   APIs, duplicate representations and compatibility shims. Update all affected tiers, examples,
   tests and documentation in the same change.
 - Apply the [mechanism reuse principle](VISION.md#principles) when designing a feature.
-  In the [paging design](docs/ROADMAP.md#pulling-pages-from-one-execution), the source supplies
-  the exact selected total when known, the run observer counts delivered rows, and the pager
-  controls how many rows the caller receives per pull. Its position reads the observer's count.
+  In `Rows` paging, the source supplies the exact selected total when known, the active monitor
+  counts delivered rows, and `Rows::pull` / `Pages` control how many rows the caller receives
+  per pull.
 - **One intent, one plan.** Express a convenience method through the canonical predicate at
   the caller's stage. Test plan structure and bound values, then test execution. Keep shorthand
   out of the evaluator and the provider. See [ADR 0029](docs/adr/0029-canonical-predicates-and-filesystem-changes.md).
-- `linqr-conformance` uses only the public API of `linqr` and `linqr-storage`, and judges an
+- `linqr-conformance` uses only the public API of `linqr` and `linqr-store`, and judges an
   adapter's error by its kind, never by its reason.
 - **Reuse database fixtures in every adapter.** Create each table, collection or equivalent
   once per schema and independent input in the suite. Reuse the driver and replace only the

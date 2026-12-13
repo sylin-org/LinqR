@@ -2,6 +2,7 @@
 //! Inspection borrows the query and leaves it available for execution.
 use crate::ir::LogicalPlan;
 use crate::join::{BindInput, InputPlan, QueryInput};
+use crate::question::Terminal;
 use crate::{LinqSource, Query, Queryable};
 
 /// A source chooses its own evidence, error type and sync or async delivery.
@@ -12,10 +13,14 @@ pub trait ExplainSource: LinqSource {
     /// Explain the actual terminal, using the same scope, bindings and compiler as execution.
     fn explain<K>(self, question: &crate::Question<Self::Entity, K>) -> Self::Explanation
     where
-        K: crate::question::Answer<Self>,
+        K: Terminal,
         Self::Demand: From<K>,
     {
-        self.explain_plan(question.plan().clone(), question.terminal().clone().into(), question.describe())
+        self.explain_plan(
+            question.plan().clone(),
+            question.terminal().clone().into(),
+            question.describe(),
+        )
     }
 
     fn explain_plan(
@@ -26,7 +31,7 @@ pub trait ExplainSource: LinqSource {
     ) -> Self::Explanation;
 }
 
-impl<S, O, M, I> Query<S, O, (), M, I>
+impl<S, O, M, I> Query<S, O, M, I>
 where
     S: ExplainSource,
     I: QueryInput<S> + Clone,
@@ -37,8 +42,10 @@ where
         let description = self
             .plan
             .describe_from(inputs.describe_input(S::Entity::schema().entity));
-        inputs
-            .attach(handles)
-            .explain_plan(self.plan.logical.clone(), crate::query::Fetch::All.into(), description)
+        inputs.attach(handles).explain_plan(
+            self.plan.logical.clone(),
+            crate::query::Fetch::All.into(),
+            description,
+        )
     }
 }

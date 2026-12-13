@@ -1,6 +1,6 @@
 [package]
 name = "linqr-sqlx"
-description = "Run LinqR queries on PostgreSQL and bind SQL fragments in caller-owned PostgreSQL and SQLite transactions."
+description = "Run LinqR queries on PostgreSQL and SQLite pools and caller-owned transactions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,14 +13,12 @@ license.workspace = true
 [dependencies]
 futures-core = "0.3"
 linqr.workspace = true
-linqr-storage.workspace = true
-linqr-relational.workspace = true
+linqr-store = { workspace = true, default-features = false, features = ["sql"] }
 sqlx = { version = "0.8.3", default-features = false, features = ["sqlite", "postgres", "json", "runtime-tokio", "uuid"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 anyhow.workspace = true
 linqr-conformance.workspace = true
 linqr-fixture.workspace = true
-linqr-rules.workspace = true
 tokio.workspace = true

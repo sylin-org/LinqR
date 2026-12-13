@@ -1,6 +1,6 @@
 [package]
 name = "linqr"
-description = "A native query engine for Rust. Write typed queries over collections and reuse them with database and stream adapters."
+description = "A native query engine for Rust. Write typed queries and domain rules over collections and reuse them with database and stream adapters."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,12 @@ exclude.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["policy", "guard"]
+policy = []
+guard = []
+verify = ["policy"]
+router = []
+full = ["policy", "guard", "verify", "router"]
 uuid = ["dep:uuid"]
 chrono = ["dep:chrono"]
 time = ["dep:time"]

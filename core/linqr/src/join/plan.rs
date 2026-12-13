@@ -98,7 +98,7 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, T, O, M> {
     }
 
     /// Supply the inputs in query order. The types enforce arity, row types and a common backend.
-    pub fn bind<H, Dest>(&self, handles: H) -> Query<P::Source, O, Dest, M, Bound<P, H>>
+    pub fn bind<H>(&self, handles: H) -> Query<P::Source, O, M, Bound<P, H>>
     where
         P: BindInput<H>,
         P::Source: LinqSource<Entity = T>,
@@ -112,7 +112,7 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, T, O, M> {
         )
     }
 }
-impl<S: LinqSource, O, M, P: BindInput<H, Source = S>, H> Query<S, O, (), M, Bound<P, H>> {
+impl<S: LinqSource, O, M, P: BindInput<H, Source = S>, H> Query<S, O, M, Bound<P, H>> {
     /// Saves all inputs and stages. Rebind the plan with `.bind((left, right))`.
     pub fn plan(&self) -> MultiPlan<P, S::Entity, O, M> {
         MultiPlan {
@@ -123,11 +123,11 @@ impl<S: LinqSource, O, M, P: BindInput<H, Source = S>, H> Query<S, O, (), M, Bou
 }
 
 #[doc(hidden)]
-pub struct Branch<T: Queryable, P> {
+pub struct Branch<T: Queryable, P, const LEFT: bool = false> {
     pub(super) input: P,
     pub(super) plan: LogicalPlan<T>,
 }
-impl<T: Queryable, P: Clone> Clone for Branch<T, P> {
+impl<T: Queryable, P: Clone, const LEFT: bool> Clone for Branch<T, P, LEFT> {
     fn clone(&self) -> Self {
         Self {
             input: self.input.clone(),
@@ -135,7 +135,15 @@ impl<T: Queryable, P: Clone> Clone for Branch<T, P> {
         }
     }
 }
-impl<T: Queryable, P: InputPlan> Branch<T, P> {
+impl<T: Queryable, P, const LEFT: bool> Branch<T, P, LEFT> {
+    pub(super) fn into_left(self) -> Branch<T, P, true> {
+        Branch {
+            input: self.input,
+            plan: self.plan,
+        }
+    }
+}
+impl<T: Queryable, P: InputPlan, const LEFT: bool> Branch<T, P, LEFT> {
     fn describe(&self) -> String {
         self.plan
             .describe_from(self.input.describe_input(T::schema().entity))
@@ -226,13 +234,13 @@ pub trait JoinLeaves<H>: Branches {
 }
 
 macro_rules! branches {
-    ($($n:tt : $t:ident $p:ident $h:ident),+) => {
-        impl<$($t: Queryable, $p: InputPlan),+> Branches for ($(Branch<$t,$p>,)+) {
+    ($($n:tt : $t:ident $p:ident $h:ident $l:ident),+) => {
+        impl<$($t: Queryable, $p: InputPlan, const $l: bool),+> Branches for ($(Branch<$t,$p,$l>,)+) {
             fn descriptions(&self) -> impl Iterator<Item=String> {
                 [$(self.$n.describe(),)+].into_iter()
             }
         }
-        impl<B: JoinBackend, $($t: Queryable, $p: BindInput<$h>, $h),+> JoinLeaves<($($h,)+)> for ($(Branch<$t,$p>,)+)
+        impl<B: JoinBackend, $($t: Queryable, $p: BindInput<$h>, $h, const $l: bool),+> JoinLeaves<($($h,)+)> for ($(Branch<$t,$p,$l>,)+)
         where $($p::Source: JoinSource<Entity=$t, Backend=B>,)+
         {
             type Backend = B;
@@ -242,9 +250,9 @@ macro_rules! branches {
         }
     }
 }
-branches!(0:T0 P0 H0, 1:T1 P1 H1);
-branches!(0:T0 P0 H0, 1:T1 P1 H1, 2:T2 P2 H2);
-branches!(0:T0 P0 H0, 1:T1 P1 H1, 2:T2 P2 H2, 3:T3 P3 H3);
+branches!(0:T0 P0 H0 L0, 1:T1 P1 H1 L1);
+branches!(0:T0 P0 H0 L0, 1:T1 P1 H1 L1, 2:T2 P2 H2 L2);
+branches!(0:T0 P0 H0 L0, 1:T1 P1 H1 L1, 2:T2 P2 H2 L2, 3:T3 P3 H3 L3);
 
 /// A source-independent join, including input stages, predicates and filters.
 pub struct JoinPlan<T, const N: usize, Ps> {
@@ -284,6 +292,12 @@ impl<T, const N: usize, Ps: Branches> JoinPlan<T, N, Ps> {
                     inputs.next().expect("join slot"),
                     on.describe()
                 ),
+                JoinTree::Left { left, on, .. } => format!(
+                    "{} | left_join ({}) on {}",
+                    render(left, inputs),
+                    inputs.next().expect("join slot"),
+                    on.describe()
+                ),
                 JoinTree::Filter(child, condition) => format!(
                     "{} | filter {}",
                     render(child, inputs),
@@ -311,6 +325,19 @@ impl<T, const N: usize, Ps: Branches> JoinPlan<T, N, Ps> {
                     right: inputs.next().expect("join slot"),
                     on,
                     left_width,
+                },
+                JoinTree::Left {
+                    left,
+                    on,
+                    left_width,
+                    right_width,
+                    ..
+                } => JoinTree::Left {
+                    left: Box::new(fill(*left, inputs)),
+                    right: inputs.next().expect("join slot"),
+                    on,
+                    left_width,
+                    right_width,
                 },
                 JoinTree::Filter(child, condition) => {
                     JoinTree::Filter(Box::new(fill(*child, inputs)), condition)

@@ -1,13 +1,12 @@
+use linqr::policy::{Policy, RuleSeverity};
 use linqr::prelude::*;
 use linqr_cedar::cedar_policy::{
     Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request,
 };
-use linqr_cedar::{emit_when, lift_authorization, CedarEmitRefusal, CedarLiftRefusal};
+use linqr_cedar::{emit_when, lift_authorization, lift_permit, CedarEmitRefusal, CedarLiftRefusal};
 use linqr_mongodb::live;
-use linqr_rules::{Policy, RuleSeverity};
-use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
+use linqr_sqlite::Sqlite;
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 #[derive(Queryable)]
 struct Details {
@@ -68,7 +67,6 @@ fn entities(rows: &[Record]) -> Entities {
             "parents": []
         })
     }));
-    // Cedar models absent optional attributes by omitting the key.
     for entity in &mut data {
         let attrs = entity["attrs"].as_object_mut().unwrap();
         if attrs.get("note") == Some(&Value::Null) {
@@ -123,23 +121,35 @@ async fn cedar_partial_authorization_matches_vec_sqlite_and_live_mongodb() -> an
     let response = Authorizer::new().is_authorized_partial(&request(), &policies, &entities);
     assert_eq!(response.decision(), None);
     let plan = lift_authorization::<Record>(&response)?;
-    let local: Vec<i64> = rows.apply(&plan).order_by(|p| p.id).select(|p| p.id).collect_into().unwrap();
+    let permit = lift_permit::<Record>(&response)?;
+
+    let local: Vec<i64> = rows
+        .permit(&permit)
+        .order_by(|p| p.id)
+        .select(|p| p.id)
+        .all()
+        .run()?;
     assert_eq!(local, expected);
-    let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&rows)?));
-    let sql: Vec<i64> = sqlite
+
+    let sqlite_db = Sqlite::in_memory()?;
+    let sqlite_table = sqlite_db.create_table::<Record>()?;
+    sqlite_db.insert(&rows)?;
+    let sql: Vec<i64> = (&sqlite_table)
         .apply(&plan)
         .order_by(|p| p.id)
         .select(|p| p.id)
+        .all()
         .await?;
     assert_eq!(sql, expected);
+
     if let Some(db) = live::database() {
         let mongo = live::Scratch::seeded(db, &rows)?;
-        let docs: Vec<i64> = mongo
-            .0
+        let docs: Vec<i64> = (&mongo.0)
             .apply(&plan)
             .order_by(|p| p.id)
             .select(|p| p.id)
-            .to_vec()?;
+            .all()
+            .run()?;
         assert_eq!(docs, expected);
     }
     Ok(())
@@ -228,7 +238,7 @@ fn a_policy_when_clause_preserves_rule_selection_and_string_literals() -> anyhow
     let plan = policy.compliant_plan();
     let clause = emit_when(&plan)?;
     let cedar: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
-    let expected: Vec<i64> = rows.apply(&plan).select(|p| p.id).collect_into().unwrap();
+    let expected: Vec<i64> = rows.apply(&plan).select(|p| p.id).all().run()?;
     assert_eq!(expected.len(), 3);
     assert_eq!(allowed_ids(&cedar, &entities(&rows), &rows), expected);
     assert_eq!(
@@ -372,10 +382,10 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
         .scoped_filter(&filter)
         .order_by(|p| p.id)
         .select(|p| p.id)
-        .collect_into().unwrap();
+        .all()
+        .run()?;
     assert_eq!(expected, [1, 3]);
 
-    // 1. Emit LinqR Filter<T> -> Cedar `when` clause and verify Cedar's Authorizer agrees with zero errors.
     let when_clause = emit_when(&filter)?;
     let also_require_some = emit_when(&RichRecord::filter(|p| p.note.is_some()))?;
     let forbid_none = emit_when(&RichRecord::filter(|p| p.note.is_none()))?;
@@ -385,7 +395,6 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
     let entities = rich_entities(&rows);
     assert_eq!(allowed_rich_ids(&cedar, &entities, &rows), expected);
 
-    // Verify `is_some` / `is_none` / `== Some(..)` in permit + forbid policies never trigger AttrDoesNotExist.
     let strict_cedar: PolicySet = format!(
         "permit (principal, action, resource) {when_clause} {also_require_some};\n\
          forbid (principal, action, resource) {forbid_none};"
@@ -393,7 +402,6 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
     .parse()?;
     assert_eq!(allowed_rich_ids(&strict_cedar, &entities, &rows), [3]);
 
-    // 2. Lift Cedar partial evaluation back into a typed Filter<RichRecord> and run on Vec, SQLite, and live MongoDB.
     let partial = Authorizer::new().is_authorized_partial(&request(), &cedar, &Entities::empty());
     let lifted: Filter<RichRecord> = lift_authorization::<RichRecord>(&partial)?;
 
@@ -401,29 +409,30 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
         .scoped_filter(&lifted)
         .order_by(|p| p.id)
         .select(|p| p.id)
-        .collect_into().unwrap();
+        .all()
+        .run()?;
     assert_eq!(vec_ids, expected);
 
-    let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&rows)?));
-    let sql_ids: Vec<i64> = sqlite
-        .scoped_filter(&lifted)?
+    let sqlite_db = Sqlite::in_memory()?;
+    let sqlite_table = sqlite_db.create_table::<RichRecord>()?;
+    sqlite_db.insert(&rows)?;
+    let sql_ids: Vec<i64> = (&sqlite_table.scoped_filter(&lifted))
         .order_by(|p| p.id)
         .select(|p| p.id)
+        .all()
         .await?;
     assert_eq!(sql_ids, expected);
 
     if let Some(db) = live::database() {
         let mongo = live::Scratch::seeded(db, &rows)?;
-        let mongo_ids: Vec<i64> = mongo
-            .0
-            .scoped_filter(&lifted)?
+        let mongo_ids: Vec<i64> = (&mongo.0.scoped_filter(&lifted))
             .order_by(|p| p.id)
             .select(|p| p.id)
-            .to_vec()?;
+            .all()
+            .run()?;
         assert_eq!(mongo_ids, expected);
     }
 
-    // 3. Refusal boundaries: float columns, enum ordering (declaration order != string order), and u64 > i64::MAX.
     assert_eq!(
         emit_when(&RichRecord::filter(q!(|p| p.ratio == 0.5))),
         Err(CedarEmitRefusal::UnsupportedAttribute("ratio".into())),

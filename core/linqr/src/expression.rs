@@ -147,11 +147,15 @@ pub trait OrdSem: ColumnType {}
 macro_rules! ordered {
     ($($t:ty),+) => { $(impl OrdSem for $t {})+ };
 }
-ordered!(i64, u64, usize, i8, i16, i32, u8, u16, u32, f64, f32);
+ordered!(i64, u64, usize, i8, i16, i32, u8, u16, u32, f64, f32, Vec<u8>);
+impl<T: OrdSem> OrdSem for Option<T> {}
 
 /// Types supporting checked addition, subtraction, multiplication, and division in the IR.
 pub trait NumSem: ColumnType {}
-impl NumSem for i64 {}
+macro_rules! numeric {
+    ($($t:ty),+) => { $(impl NumSem for $t {})+ };
+}
+numeric!(i64, i32, i16, i8, u64, u32, u16, u8, usize, f64, f32);
 
 pub(crate) fn in_set(arena: &mut PlanArena, id: ExprId, values: Vec<Scalar>) -> ExprId {
     if let Some(error) = arena.capture_error() { return arena.refuse(error); }
@@ -261,6 +265,10 @@ impl Ex<String> {
         let pid = a.alloc_param_id(Scalar::Str(prefix.to_owned()));
         Ex::new(a.intern(ExprNode::StartsWith(self.id, pid)))
     }
+    pub fn ends_with(self, a: &mut PlanArena, suffix: &str) -> Ex<bool> {
+        let pid = a.alloc_param_id(Scalar::Str(suffix.to_owned()));
+        Ex::new(a.intern(ExprNode::EndsWith(self.id, pid)))
+    }
     pub fn contains(self, a: &mut PlanArena, needle: &str) -> Ex<bool> {
         let pid = a.alloc_param_id(Scalar::Str(needle.to_owned()));
         Ex::new(a.intern(ExprNode::Contains(self.id, pid)))
@@ -277,6 +285,29 @@ impl Ex<String> {
     }
     pub fn trim(self, a: &mut PlanArena) -> Ex<String> {
         Ex::new(a.intern(ExprNode::Trim(self.id)))
+    }
+    pub fn to_lowercase(self, a: &mut PlanArena) -> Ex<String> {
+        Ex::new(a.intern(ExprNode::Lower(self.id)))
+    }
+    pub fn to_uppercase(self, a: &mut PlanArena) -> Ex<String> {
+        Ex::new(a.intern(ExprNode::Upper(self.id)))
+    }
+    pub fn icontains(self, a: &mut PlanArena, needle: &str) -> Ex<bool> {
+        self.to_lowercase(a).contains(a, &needle.to_lowercase())
+    }
+    pub fn istarts_with(self, a: &mut PlanArena, prefix: &str) -> Ex<bool> {
+        self.to_lowercase(a).starts_with(a, &prefix.to_lowercase())
+    }
+    pub fn iends_with(self, a: &mut PlanArena, suffix: &str) -> Ex<bool> {
+        self.to_lowercase(a).ends_with(a, &suffix.to_lowercase())
+    }
+    pub fn ieq(self, a: &mut PlanArena, other: &str) -> Ex<bool> {
+        let lower = self.to_lowercase(a);
+        ops::eq(a, lower, Cap(&other.to_lowercase()))
+    }
+    pub fn eq_ignore_case(self, a: &mut PlanArena, other: &str) -> Ex<bool> {
+        let lower = self.to_lowercase(a);
+        ops::eq(a, lower, Cap(&other.to_lowercase()))
     }
     /// Returns the UTF-8 byte length.
     pub fn len(self, a: &mut PlanArena) -> Ex<usize> {
@@ -324,6 +355,20 @@ impl<T> Ex<Option<T>> {
         let fb = Cap(&fallback).into_ex(a);
         Ex::new(a.intern(ExprNode::Coalesce(self.id, fb.id)))
     }
+}
+
+#[doc(hidden)]
+pub fn opt_struct_is_none(a: &mut PlanArena, base: u16, leaves: usize) -> Ex<bool> {
+    let mut acc = None;
+    for i in 0..leaves {
+        let f = a.intern(ExprNode::Field(FieldId(base + i as u16)));
+        let is_null = a.intern(ExprNode::IsNull(f));
+        acc = Some(match acc {
+            None => is_null,
+            Some(prev) => a.mk_and(prev, is_null),
+        });
+    }
+    Ex::new(acc.unwrap_or_else(|| a.intern(ExprNode::ConstBool(true))))
 }
 
 /// Non-null arguments whose scalar kind is stable for all bindings.

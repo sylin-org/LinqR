@@ -7,10 +7,11 @@
 
 use crate::{bytes_hex, decimal_str, from_hex, to_hex, JsonDocRefusal, BYTES_KEY, DECIMAL_KEY};
 use linqr::Decimal;
-use linqr_document::{
-    DocPipeline, DocVal, INVALID_COLUMN_TAG, NON_FINITE_TAG, OVERFLOW_TAG, ZERO_DIVISOR_TAG,
+use linqr_store::doc::{
+    escape_regex_prefix, escape_regex_suffix, DocPipeline, DocVal, INVALID_COLUMN_TAG,
+    NON_FINITE_TAG, OVERFLOW_TAG, ZERO_DIVISOR_TAG,
 };
-use linqr_storage::{ArithOp, EvalError, ParamId, Scalar, StorageError};
+use linqr_store::{ArithOp, EvalError, ParamId, Scalar, StorageError};
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::str::FromStr;
@@ -370,10 +371,10 @@ impl<'a> Env<'a> {
             .ok_or_else(|| StorageError::value(format!("missing parameter {}", id.0)))
     }
 
-    fn prefix_str(&self, id: ParamId) -> Result<&str, StorageError> {
+    fn regex_str(&self, id: ParamId, kind: &str) -> Result<&str, StorageError> {
         match self.raw_params.get(id.0 as usize) {
             Some(Scalar::Str(s)) => Ok(s.as_str()),
-            _ => Err(StorageError::value("a prefix parameter must be a string")),
+            _ => Err(StorageError::value(format!("a {kind} parameter must be a string"))),
         }
     }
 }
@@ -387,7 +388,8 @@ fn eval_literal(val: &DocVal, env: &Env<'_>) -> Result<JVal, StorageError> {
         DocVal::F64(x) => JVal::F64(*x),
         DocVal::Str(s) => JVal::Str(s.clone()),
         DocVal::Param(p) => env.param(*p)?.clone(),
-        DocVal::PrefixRegex(p) => JVal::Str(env.prefix_str(*p)?.to_owned()),
+        DocVal::PrefixRegex(p) => JVal::Str(escape_regex_prefix(env.regex_str(*p, "prefix")?)),
+        DocVal::SuffixRegex(p) => JVal::Str(escape_regex_suffix(env.regex_str(*p, "suffix")?)),
         DocVal::Relation(slot) => JVal::I64(i64::from(slot.0)),
         DocVal::ExactDecimalDiv(_) | DocVal::ExactDecimalMul(_) => {
             return Err(StorageError::engine("unexpected arithmetic in a literal"));
@@ -413,7 +415,8 @@ fn eval_agg(expr: &DocVal, doc: &JVal, env: &mut Env<'_>) -> Result<JVal, Storag
         DocVal::I64(n) => Ok(JVal::I64(*n)),
         DocVal::F64(x) => Ok(JVal::F64(*x)),
         DocVal::Param(p) => Ok(env.param(*p)?.clone()),
-        DocVal::PrefixRegex(p) => Ok(JVal::Str(env.prefix_str(*p)?.to_owned())),
+        DocVal::PrefixRegex(p) => Ok(JVal::Str(escape_regex_prefix(env.regex_str(*p, "prefix")?))),
+        DocVal::SuffixRegex(p) => Ok(JVal::Str(escape_regex_suffix(env.regex_str(*p, "suffix")?))),
         DocVal::Relation(slot) => Ok(JVal::I64(i64::from(slot.0))),
         DocVal::ExactDecimalDiv(operands) | DocVal::ExactDecimalMul(operands) => {
             let left = eval_agg(&operands[0], doc, env)?;
@@ -609,17 +612,23 @@ fn eval_agg_op(
                     }
                 }
                 JVal::I64(n) => JVal::I64(n.checked_abs().ok_or(EvalError::ArithmeticOverflow)?),
+                JVal::U64(n) => JVal::U64(n),
                 JVal::F64(x) => JVal::F64(x.abs()),
                 JVal::DecOverflow => JVal::DecOverflow,
                 other => return Err(StorageError::engine(format!("cannot $abs {other:?}"))),
             })
         }
         "$trunc" => {
-            let items = as_arr(arg)?;
-            let v = eval_agg(&items[0], doc, env)?;
-            let place = eval_agg(&items[1], doc, env)?
-                .as_i128()
-                .ok_or_else(|| StorageError::engine("$trunc place must be an integer"))?;
+            let (v, place) = match arg {
+                DocVal::Arr(items) => {
+                    let v = eval_agg(&items[0], doc, env)?;
+                    let place = eval_agg(&items[1], doc, env)?
+                        .as_i128()
+                        .ok_or_else(|| StorageError::engine("$trunc place must be an integer"))?;
+                    (v, place)
+                }
+                single => (eval_agg(single, doc, env)?, 0),
+            };
             match v {
                 JVal::Null | JVal::Missing => Ok(JVal::Null),
                 JVal::Decimal(d) => {
@@ -636,11 +645,21 @@ fn eval_agg_op(
                         Ok(JVal::Decimal(Decimal::ZERO))
                     }
                 }
+                JVal::DecDiv { trunc_i128, approx_f64 } => {
+                    if place == 0 {
+                        Ok(Decimal::try_new(trunc_i128, 0)
+                            .map_or(JVal::DecOverflow, JVal::Decimal))
+                    } else {
+                        let factor = 10f64.powi(place as i32);
+                        Ok(JVal::F64((approx_f64 * factor).trunc() / factor))
+                    }
+                }
                 JVal::F64(x) => {
                     let factor = 10f64.powi(place as i32);
                     Ok(JVal::F64((x * factor).trunc() / factor))
                 }
                 JVal::I64(n) => Ok(JVal::I64(n)),
+                JVal::U64(n) => Ok(JVal::U64(n)),
                 JVal::DecOverflow => Ok(JVal::DecOverflow),
                 other => Err(StorageError::engine(format!("cannot $trunc {other:?}"))),
             }
@@ -803,6 +822,16 @@ fn eval_agg_op(
                 _ => JVal::Null,
             })
         }
+        "$toLower" => match eval_agg(arg, doc, env)? {
+            JVal::Null | JVal::Missing => Ok(JVal::Null),
+            JVal::Str(s) => Ok(JVal::Str(s.to_lowercase())),
+            other => Err(StorageError::engine(format!("cannot $toLower {other:?}"))),
+        },
+        "$toUpper" => match eval_agg(arg, doc, env)? {
+            JVal::Null | JVal::Missing => Ok(JVal::Null),
+            JVal::Str(s) => Ok(JVal::Str(s.to_uppercase())),
+            other => Err(StorageError::engine(format!("cannot $toUpper {other:?}"))),
+        },
         "$strLenBytes" => match eval_agg(arg, doc, env)? {
             JVal::Str(s) => Ok(JVal::U64(s.len() as u64)),
             _ => Ok(JVal::Null),
@@ -826,18 +855,28 @@ fn eval_agg_op(
         "$regexMatch" => {
             let pairs = as_doc(arg)?;
             let input = eval_agg(doc_get(pairs, "input")?, doc, env)?;
-            let prefix = match doc_get(pairs, "regex")? {
-                DocVal::PrefixRegex(p) => env.prefix_str(*p)?,
-                other => {
+            let matched = match (input, doc_get(pairs, "regex")?) {
+                (JVal::Str(s), DocVal::PrefixRegex(p)) => {
+                    s.starts_with(env.regex_str(*p, "prefix")?)
+                }
+                (JVal::Str(s), DocVal::SuffixRegex(p)) => {
+                    s.ends_with(env.regex_str(*p, "suffix")?)
+                }
+                (_, DocVal::PrefixRegex(p)) => {
+                    let _ = env.regex_str(*p, "prefix")?;
+                    false
+                }
+                (_, DocVal::SuffixRegex(p)) => {
+                    let _ = env.regex_str(*p, "suffix")?;
+                    false
+                }
+                (_, other) => {
                     return Err(StorageError::engine(format!(
                         "unsupported $regexMatch pattern {other:?}"
                     )));
                 }
             };
-            Ok(match input {
-                JVal::Str(s) => JVal::Bool(s.starts_with(prefix)),
-                _ => JVal::Bool(false),
-            })
+            Ok(JVal::Bool(matched))
         }
         "$in" => {
             let items = as_arr(arg)?;
@@ -1174,13 +1213,21 @@ fn eval_field_predicate(
                         };
                         !items.iter().any(|x| jval_eq(x, field_val))
                     }
-                    "$regex" => {
-                        let DocVal::PrefixRegex(p) = rhs else {
-                            return Err(StorageError::engine("$regex expects PrefixRegex"));
-                        };
-                        let prefix = env.prefix_str(*p)?;
-                        matches!(field_val, JVal::Str(s) if s.starts_with(prefix))
-                    }
+                    "$regex" => match rhs {
+                        DocVal::PrefixRegex(p) => {
+                            let prefix = env.regex_str(*p, "prefix")?;
+                            matches!(field_val, JVal::Str(s) if s.starts_with(prefix))
+                        }
+                        DocVal::SuffixRegex(p) => {
+                            let suffix = env.regex_str(*p, "suffix")?;
+                            matches!(field_val, JVal::Str(s) if s.ends_with(suffix))
+                        }
+                        other => {
+                            return Err(StorageError::engine(format!(
+                                "$regex expects PrefixRegex or SuffixRegex, got {other:?}"
+                            )));
+                        }
+                    },
                     other => {
                         return Err(StorageError::engine(format!(
                             "unsupported query operator `{other}`"
@@ -1337,18 +1384,49 @@ fn run_stages(
                 }
             }
             "$unwind" => {
-                let DocVal::Str(path) = spec else {
-                    return Err(StorageError::engine("$unwind expects field path string"));
+                let (path, preserve) = match spec {
+                    DocVal::Str(path) => (path.as_str(), false),
+                    DocVal::Doc(pairs) => {
+                        let DocVal::Str(path) = doc_get(pairs, "path")? else {
+                            return Err(StorageError::engine("$unwind `path` must be a string"));
+                        };
+                        let preserve =
+                            match pairs.iter().find(|(k, _)| k == "preserveNullAndEmptyArrays") {
+                                Some((_, DocVal::Bool(b))) => *b,
+                                Some(_) => {
+                                    return Err(StorageError::engine(
+                                        "$unwind `preserveNullAndEmptyArrays` must be a bool",
+                                    ));
+                                }
+                                None => false,
+                            };
+                        (path.as_str(), preserve)
+                    }
+                    _ => {
+                        return Err(StorageError::engine(
+                            "$unwind expects path string or options doc",
+                        ));
+                    }
                 };
                 let field_name = path.strip_prefix('$').unwrap_or(path);
                 let mut next = Vec::new();
-                for doc in cur {
-                    if let Some(JVal::Arr(items)) = doc.get_field(field_name).cloned() {
-                        for item in items {
-                            let mut cloned = doc.clone();
-                            cloned.set_field(field_name.to_owned(), item);
-                            next.push(cloned);
+                for mut doc in cur {
+                    match doc.get_field(field_name).cloned() {
+                        Some(JVal::Arr(items)) if !items.is_empty() => {
+                            for item in items {
+                                let mut cloned = doc.clone();
+                                cloned.set_field(field_name.to_owned(), item);
+                                next.push(cloned);
+                            }
                         }
+                        Some(JVal::Arr(_)) if preserve => {
+                            doc.remove_field(field_name);
+                            next.push(doc);
+                        }
+                        Some(JVal::Null) | Some(JVal::Missing) | None if preserve => {
+                            next.push(doc);
+                        }
+                        _ => {}
                     }
                 }
                 cur = next;
@@ -1607,6 +1685,7 @@ pub(crate) fn doc_val_to_json(v: &DocVal) -> Value {
         DocVal::Str(s) => Value::String(s.clone()),
         DocVal::Param(p) => json!({ "$param": p.0 }),
         DocVal::PrefixRegex(p) => json!({ "$prefixRegex": p.0 }),
+        DocVal::SuffixRegex(p) => json!({ "$suffixRegex": p.0 }),
         DocVal::Relation(slot) => json!({ "$relation": slot.0 }),
         DocVal::ExactDecimalDiv(operands) => json!({ "$exactDecimalDiv": operands.each_ref().map(doc_val_to_json) }),
         DocVal::ExactDecimalMul(operands) => json!({ "$exactDecimalMul": operands.each_ref().map(doc_val_to_json) }),

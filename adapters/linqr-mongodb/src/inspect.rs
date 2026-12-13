@@ -1,5 +1,5 @@
-use super::{mongo_error, PreparedPipeline};
-use linqr_storage::{ExecutionPlan, PlanStep, StepKind, StorageError};
+use super::{mongo_error, off_runtime, PreparedPipeline};
+use linqr_store::{ExecutionPlan, PlanStep, StepKind, StorageError};
 use mongodb::bson::{doc, Bson, Document};
 
 /// Limit traversal to planner-owned fields. Rejected candidates, operands and
@@ -63,27 +63,45 @@ fn winning_steps(node: &Document, steps: &mut Vec<PlanStep>) {
     }
 }
 
-pub(crate) async fn explain(
-    coll: &mongodb::Collection<Document>,
+pub(crate) async fn explain_async(
+    db: &mongodb::Database,
+    coll_name: &str,
     prepared: PreparedPipeline,
-    simple_collation: bool,
     logical: String,
 ) -> Result<ExecutionPlan, StorageError> {
-    let mut aggregate = doc! {
-        "aggregate": coll.name(),
+    let aggregate = doc! {
+        "aggregate": coll_name,
         "pipeline": prepared.pipeline,
         "cursor": {},
+        "collation": { "locale": "simple" },
     };
-    if simple_collation {
-        aggregate.insert("collation", doc! { "locale": "simple" });
-    }
-    let db = coll.client().database(&coll.namespace().db);
     let command = doc! { "explain": aggregate, "verbosity": "queryPlanner" };
-    let mut request = db.run_command(command);
-    if let Some(criteria) = coll.selection_criteria() {
-        request = request.selection_criteria(criteria.clone());
-    }
-    let report = request.await.map_err(mongo_error)?;
+    let report = db.run_command(command).await.map_err(mongo_error)?;
+    let mut steps = Vec::new();
+    winning_steps(&report, &mut steps);
+    Ok(ExecutionPlan {
+        engine: "MongoDB",
+        logical,
+        cache_hit: prepared.cache_hit,
+        steps,
+    })
+}
+
+pub(crate) fn explain_sync(
+    db: &mongodb::sync::Database,
+    coll_name: &str,
+    prepared: PreparedPipeline,
+    logical: String,
+) -> Result<ExecutionPlan, StorageError> {
+    let aggregate = doc! {
+        "aggregate": coll_name,
+        "pipeline": prepared.pipeline,
+        "cursor": {},
+        "collation": { "locale": "simple" },
+    };
+    let command = doc! { "explain": aggregate, "verbosity": "queryPlanner" };
+    let db = db.clone();
+    let report = off_runtime(move || db.run_command(command).run()).map_err(mongo_error)?;
     let mut steps = Vec::new();
     winning_steps(&report, &mut steps);
     Ok(ExecutionPlan {

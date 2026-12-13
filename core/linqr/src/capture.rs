@@ -58,7 +58,12 @@ impl<T> Val<T> {
 
     fn handle(self) -> Handle {
         match self.owner.check() {
-            Ok(()) => self.handle,
+            Ok(()) => {
+                if Owner::current().0 != 0 {
+                    DRIVER.with_borrow_mut(|ctx| ctx.finish_lookup());
+                }
+                self.handle
+            }
             Err(error) => Handle::Expr(DRIVER.with_borrow_mut(|ctx| ctx.arena.refuse(error))),
         }
     }
@@ -81,7 +86,10 @@ impl<T> Operand<T> for Val<T> {
 }
 
 impl<T: OrdSem> Val<T> {
-    pub fn between(self, lo: T, hi: T) -> bool {
+    pub fn between(self, lo: T, hi: T) -> bool
+    where
+        for<'v> Cap<'v, T>: Operand<T>,
+    {
         probe(|a| self.expr(a).between(a, lo, hi))
     }
 }
@@ -235,6 +243,7 @@ impl DriverCtx {
     // A later operation needs a real node. Lower the preceding decisions in
     // encounter order so their parameters come before the new operation's.
     fn arena(&mut self) -> &mut PlanArena {
+        self.finish_lookup();
         for &(atom, _) in &self.path[self.lowered..] {
             atom.lower(&mut self.arena);
         }
@@ -340,7 +349,7 @@ arithmetic!(Div, div);
 
 // A foreign operator with the literal on the left needs a concrete Rust type.
 macro_rules! literal_arithmetic {
-    ($t:ty, $($trait:ident $op:ident),+) => {$(
+    ($t:ty; $($trait:ident $op:ident),+) => {$(
         impl $trait<Val<$t>> for $t {
             type Output = Val<$t>;
             fn $op(self, rhs: Val<$t>) -> Self::Output {
@@ -348,11 +357,13 @@ macro_rules! literal_arithmetic {
             }
         }
     )+};
+    ($($t:ty),+) => {$(
+        literal_arithmetic!($t; Add add, Sub sub, Mul mul, Div div);
+    )+};
 }
-literal_arithmetic!(i64, Div div);
-literal_arithmetic!(crate::value::Decimal, Add add, Sub sub, Mul mul, Div div);
+literal_arithmetic!(i64, i32, i16, i8, u64, u32, u16, u8, usize, f64, f32, crate::value::Decimal);
 #[cfg(feature = "rust_decimal")]
-literal_arithmetic!(rust_decimal::Decimal, Add add, Sub sub, Mul mul);
+literal_arithmetic!(rust_decimal::Decimal; Add add, Sub sub, Mul mul);
 
 impl<T: ColumnType> Val<T> {
     fn compare(self, op: CmpOp, rhs: impl Operand<T>) -> bool {
@@ -366,8 +377,8 @@ impl<T: ColumnType> Val<T> {
 }
 
 macro_rules! proxy_comparison {
-    ($bound:ident, $rhs:ty, $other:ident, $operand:expr) => {
-        impl<T: $bound> PartialEq<$rhs> for Val<T> {
+    ($eq_bound:ident, $ord_bound:ident, $rhs:ty, $other:ident, $operand:expr) => {
+        impl<T: $eq_bound> PartialEq<$rhs> for Val<T> {
             fn eq(&self, $other: &$rhs) -> bool {
                 self.compare(CmpOp::Eq, $operand)
             }
@@ -375,7 +386,7 @@ macro_rules! proxy_comparison {
                 self.compare(CmpOp::Ne, $operand)
             }
         }
-        impl<T: OrdSem> PartialOrd<$rhs> for Val<T> {
+        impl<T: $ord_bound> PartialOrd<$rhs> for Val<T> {
             fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
                 if self.lt(other) { Some(Ordering::Less) }
                 else if self.eq(other) { Some(Ordering::Equal) }
@@ -388,8 +399,8 @@ macro_rules! proxy_comparison {
         }
     };
 }
-proxy_comparison!(OrdSem, T, other, Cap(other));
-proxy_comparison!(ColumnType, Val<T>, other, *other);
+proxy_comparison!(OrdSem, OrdSem, T, other, Cap(other));
+proxy_comparison!(ColumnType, OrdSem, Val<T>, other, *other);
 
 macro_rules! reversed_comparison {
     ($($t:ty),+) => {$(
@@ -422,11 +433,6 @@ scalar_proxy!(i8, i16, i32, u8, u16, u32, f32, f64, char, Vec<u8>);
 
 // Offer exactly one optional literal per column so bare None remains inferable.
 // Text literals are borrowed, including Some("text").
-impl<T: OrdSem> PartialEq<Option<T>> for Val<Option<T>> {
-    fn eq(&self, other: &Option<T>) -> bool {
-        probe(|a| ops::eq(a, *self, Cap(other)))
-    }
-}
 macro_rules! literal_equality {
     ($($col:ty => $rhs:ty),+ $(,)?) => {$(
         impl PartialEq<$rhs> for Val<$col> {
@@ -438,10 +444,43 @@ literal_equality!(
     String => &str, String => String, Option<String> => Option<&str>,
     char => char, Option<char> => Option<char>,
     bool => bool, Option<bool> => Option<bool>,
-    Vec<u8> => &[u8], Vec<u8> => Vec<u8>, Option<Vec<u8>> => Option<Vec<u8>>,
+);
+macro_rules! literal_comparison {
+    ($($col:ty => $rhs:ty),+ $(,)?) => {$(
+        impl PartialEq<$rhs> for Val<$col> {
+            fn eq(&self, other: &$rhs) -> bool { self.compare(CmpOp::Eq, Cap(other)) }
+            fn ne(&self, other: &$rhs) -> bool { self.compare(CmpOp::Ne, Cap(other)) }
+        }
+        impl PartialOrd<$rhs> for Val<$col> {
+            fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                if self.lt(other) { Some(Ordering::Less) }
+                else if self.eq(other) { Some(Ordering::Equal) }
+                else { Some(Ordering::Greater) }
+            }
+            fn lt(&self, other: &$rhs) -> bool { self.compare(CmpOp::Lt, Cap(other)) }
+            fn le(&self, other: &$rhs) -> bool { self.compare(CmpOp::Le, Cap(other)) }
+            fn gt(&self, other: &$rhs) -> bool { self.compare(CmpOp::Gt, Cap(other)) }
+            fn ge(&self, other: &$rhs) -> bool { self.compare(CmpOp::Ge, Cap(other)) }
+        }
+    )+};
+}
+literal_comparison!(
+    Vec<u8> => &[u8],
 );
 impl<const N: usize> PartialEq<&[u8; N]> for Val<Vec<u8>> {
-    fn eq(&self, other: &&[u8; N]) -> bool { probe(|a| ops::eq(a, *self, Cap(other))) }
+    fn eq(&self, other: &&[u8; N]) -> bool { self.compare(CmpOp::Eq, Cap(other)) }
+    fn ne(&self, other: &&[u8; N]) -> bool { self.compare(CmpOp::Ne, Cap(other)) }
+}
+impl<const N: usize> PartialOrd<&[u8; N]> for Val<Vec<u8>> {
+    fn partial_cmp(&self, other: &&[u8; N]) -> Option<Ordering> {
+        if self.lt(other) { Some(Ordering::Less) }
+        else if self.eq(other) { Some(Ordering::Equal) }
+        else { Some(Ordering::Greater) }
+    }
+    fn lt(&self, other: &&[u8; N]) -> bool { self.compare(CmpOp::Lt, Cap(other)) }
+    fn le(&self, other: &&[u8; N]) -> bool { self.compare(CmpOp::Le, Cap(other)) }
+    fn gt(&self, other: &&[u8; N]) -> bool { self.compare(CmpOp::Gt, Cap(other)) }
+    fn ge(&self, other: &&[u8; N]) -> bool { self.compare(CmpOp::Ge, Cap(other)) }
 }
 
 impl Val<String> {
@@ -452,6 +491,9 @@ impl Val<String> {
     }
     pub fn starts_with(self, prefix: &str) -> bool {
         probe(|a| self.expr(a).starts_with(a, prefix))
+    }
+    pub fn ends_with(self, suffix: &str) -> bool {
+        probe(|a| self.expr(a).ends_with(a, suffix))
     }
     pub fn contains(self, needle: &str) -> bool {
         probe(|a| self.expr(a).contains(a, needle))
@@ -472,6 +514,27 @@ impl Val<String> {
     }
     pub fn trim(self) -> Val<String> {
         build(|a| self.expr(a).trim(a))
+    }
+    pub fn to_lowercase(self) -> Val<String> {
+        build(|a| self.expr(a).to_lowercase(a))
+    }
+    pub fn to_uppercase(self) -> Val<String> {
+        build(|a| self.expr(a).to_uppercase(a))
+    }
+    pub fn icontains(self, needle: &str) -> bool {
+        probe(|a| self.expr(a).icontains(a, needle))
+    }
+    pub fn istarts_with(self, prefix: &str) -> bool {
+        probe(|a| self.expr(a).istarts_with(a, prefix))
+    }
+    pub fn iends_with(self, suffix: &str) -> bool {
+        probe(|a| self.expr(a).iends_with(a, suffix))
+    }
+    pub fn ieq(self, other: &str) -> bool {
+        probe(|a| self.expr(a).ieq(a, other))
+    }
+    pub fn eq_ignore_case(self, other: &str) -> bool {
+        probe(|a| self.expr(a).eq_ignore_case(a, other))
     }
     /// Rust `str::len()` semantics: UTF-8 byte length (`"é".len() == 2`).
     pub fn len(self) -> Val<usize> {
@@ -510,6 +573,11 @@ impl<T: ColumnType> Val<Option<T>> {
     pub fn unwrap_or(self, fallback: T) -> Val<T> {
         build(|a| self.expr(a).unwrap_or(a, fallback))
     }
+}
+
+#[doc(hidden)]
+pub fn opt_struct_is_none(base: u16, leaves: usize) -> bool {
+    probe(|a| expression::opt_struct_is_none(a, base, leaves))
 }
 
 // ============================================================================

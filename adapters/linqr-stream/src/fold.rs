@@ -1,8 +1,10 @@
 //! One source-order driver for final answers and incremental answers.
 use super::*;
+use linqr::question::{Exists, Measures as MeasuresOp, NotExists, RowCount};
 
 pub type FeedDecision<S> = FeedFold<S, Tally<Cardinality>>;
 pub type FeedCount<S> = FeedFold<S, Tally<()>>;
+pub type FeedNotExists<S> = FeedFold<S, Tally<NotExists>>;
 pub type FeedAggregate<S, O> = FeedFold<S, Measures<<S as RowStream>::Item, O>>;
 
 pub trait Reduction<T: Queryable> {
@@ -33,6 +35,7 @@ pub trait CountAnswer: Copy {
     fn bound(self) -> usize;
     fn finish(self, n: usize) -> Self::Value;
 }
+
 impl CountAnswer for () {
     type Value = usize;
     fn bound(self) -> usize {
@@ -42,6 +45,7 @@ impl CountAnswer for () {
         n
     }
 }
+
 impl CountAnswer for Cardinality {
     type Value = bool;
     fn bound(self) -> usize {
@@ -51,6 +55,17 @@ impl CountAnswer for Cardinality {
         self.finish(n)
     }
 }
+
+impl CountAnswer for NotExists {
+    type Value = bool;
+    fn bound(self) -> usize {
+        1
+    }
+    fn finish(self, n: usize) -> bool {
+        n == 0
+    }
+}
+
 impl<T: Queryable, Q: CountAnswer> Reduction<T> for Tally<Q> {
     type Value = Q::Value;
     fn decisive(&self) -> bool {
@@ -72,6 +87,7 @@ pub struct Measures<T: Queryable, O> {
     accs: Vec<AggregateAcc>,
     out: std::marker::PhantomData<fn() -> O>,
 }
+
 impl<T: Queryable, O> Measures<T, O> {
     pub(super) fn new(plan: LogicalPlan<T>, ops: Vec<AggregateOp>) -> Self {
         let accs = ops.iter().copied().map(AggregateAcc::from_op).collect();
@@ -83,6 +99,7 @@ impl<T: Queryable, O> Measures<T, O> {
         }
     }
 }
+
 impl<T: Queryable, O: FromRow> Reduction<T> for Measures<T, O> {
     type Value = O;
     fn push(&mut self, stages: &mut StreamingStages<T>, row: &T) -> Result<bool, EvalError> {
@@ -100,8 +117,13 @@ impl<T: Queryable, O: FromRow> Reduction<T> for Measures<T, O> {
         Ok(true)
     }
     fn answer(&self) -> Result<Self::Value, FeedError> {
-        let mut values = self.accs.iter().cloned().map(AggregateAcc::finish);
-        Ok(O::try_from_row(&mut values).map_err(EvalError::from)?)
+        let values = self
+            .accs
+            .iter()
+            .cloned()
+            .map(AggregateAcc::finish)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(O::try_from_row(&mut values.into_iter()).map_err(EvalError::from)?)
     }
 }
 
@@ -114,6 +136,7 @@ where
     stream: Option<Pin<Box<S>>>,
     stages: Result<Option<StreamingStages<S::Item>>, FeedError>,
     reducer: R,
+    opened: bool,
     yielded: bool,
 }
 
@@ -137,6 +160,7 @@ where
             stream: Some(Box::pin(stream)),
             stages,
             reducer,
+            opened: false,
             yielded: false,
         }
     }
@@ -145,7 +169,16 @@ where
         let Some(stages) = self.stages.as_mut().map_err(|e| e.clone())? else {
             return Poll::Ready(Ok(Advance::Exhausted));
         };
+        if stages.is_done() {
+            return Poll::Ready(Ok(Advance::Exhausted));
+        }
         let stream = self.stream.as_mut().expect("polled after completion");
+        if !self.opened {
+            match std::task::ready!(stream.as_mut().poll_open(cx)) {
+                Ok(()) => self.opened = true,
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
         for _ in 0..ROWS_PER_POLL {
             if stages.is_done() {
                 return Poll::Ready(Ok(Advance::Exhausted));
@@ -204,5 +237,111 @@ where
             this.stream = None;
         }
         Poll::Ready(Some(answer))
+    }
+}
+
+/// A [`Question`] terminal capable of emitting rolling incremental answers as rows arrive on a [`Feed`].
+pub trait RollingQuestion<T: Queryable> {
+    type Value;
+    type Rolling<S: RowStream<Item = T>>: Stream<Item = Result<Self::Value, FeedError>>;
+
+    #[doc(hidden)]
+    fn start_rolling<S: RowStream<Item = T>>(
+        self,
+        stream: S,
+        scope: Option<&Filter<T>>,
+        plan: LogicalPlan<T>,
+    ) -> Self::Rolling<S>;
+}
+
+impl<T: Queryable> RollingQuestion<T> for RowCount {
+    type Value = usize;
+    type Rolling<S: RowStream<Item = T>> = FeedCount<S>;
+
+    fn start_rolling<S: RowStream<Item = T>>(
+        self,
+        stream: S,
+        scope: Option<&Filter<T>>,
+        plan: LogicalPlan<T>,
+    ) -> Self::Rolling<S> {
+        let effective = match scope {
+            Some(s) => prepend_scope_logical(s, &plan),
+            None => plan,
+        };
+        FeedFold::start(stream, effective, Tally::new(()))
+    }
+}
+
+impl<T: Queryable> RollingQuestion<T> for Exists {
+    type Value = bool;
+    type Rolling<S: RowStream<Item = T>> = FeedDecision<S>;
+
+    fn start_rolling<S: RowStream<Item = T>>(
+        self,
+        stream: S,
+        scope: Option<&Filter<T>>,
+        plan: LogicalPlan<T>,
+    ) -> Self::Rolling<S> {
+        let effective = match scope {
+            Some(s) => prepend_scope_logical(s, &plan),
+            None => plan,
+        };
+        FeedFold::start(stream, effective, Tally::new(Cardinality::AtLeast(1)))
+    }
+}
+
+impl<T: Queryable> RollingQuestion<T> for NotExists {
+    type Value = bool;
+    type Rolling<S: RowStream<Item = T>> = FeedNotExists<S>;
+
+    fn start_rolling<S: RowStream<Item = T>>(
+        self,
+        stream: S,
+        scope: Option<&Filter<T>>,
+        plan: LogicalPlan<T>,
+    ) -> Self::Rolling<S> {
+        let effective = match scope {
+            Some(s) => prepend_scope_logical(s, &plan),
+            None => plan,
+        };
+        FeedFold::start(stream, effective, Tally::new(NotExists))
+    }
+}
+
+impl<T: Queryable> RollingQuestion<T> for Cardinality {
+    type Value = bool;
+    type Rolling<S: RowStream<Item = T>> = FeedDecision<S>;
+
+    fn start_rolling<S: RowStream<Item = T>>(
+        self,
+        stream: S,
+        scope: Option<&Filter<T>>,
+        plan: LogicalPlan<T>,
+    ) -> Self::Rolling<S> {
+        let effective = match scope {
+            Some(s) => prepend_scope_logical(s, &plan),
+            None => plan,
+        };
+        FeedFold::start(stream, effective, Tally::new(self))
+    }
+}
+
+impl<T: Queryable, Out: FromRow> RollingQuestion<T> for MeasuresOp<Out> {
+    type Value = Out;
+    type Rolling<S: RowStream<Item = T>> = FeedAggregate<S, Out>;
+
+    fn start_rolling<S: RowStream<Item = T>>(
+        self,
+        stream: S,
+        scope: Option<&Filter<T>>,
+        plan: LogicalPlan<T>,
+    ) -> Self::Rolling<S> {
+        let ops = self.into_ops();
+        let (effective, ops) = match scope {
+            Some(s) => prepend_scope_logical_ops(s, &plan, &ops),
+            None => (plan, ops),
+        };
+        let measures = Measures::new(effective.clone(), ops);
+        FeedFold::start(stream, effective, measures)
     }
 }

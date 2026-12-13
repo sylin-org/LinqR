@@ -5,8 +5,8 @@
 //! individual paths within the validated row.
 
 use garde::error::{Path, Report};
+use linqr::policy::{Policy, RuleSeverity, Violation};
 use linqr::Queryable;
-use linqr_rules::{Policy, RuleSeverity, Violation};
 use std::collections::BTreeSet;
 
 pub trait GardePolicyExt<T: Queryable> {

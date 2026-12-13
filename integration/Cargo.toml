@@ -9,21 +9,16 @@ publish.workspace = true
 license.workspace = true
 
 [dev-dependencies]
-linqr.workspace = true
-linqr-rules.workspace = true
-linqr-verify.workspace = true
-linqr-guard.workspace = true
+linqr = { workspace = true, features = ["full"] }
 linqr-cedar.workspace = true
 linqr-garde.workspace = true
-linqr-storage.workspace = true
-linqr-document.workspace = true
+linqr-store = { workspace = true, features = ["sql", "doc"] }
 linqr-sqlite.workspace = true
 linqr-sqlx.workspace = true
-linqr-relational.workspace = true
 linqr-jsondoc.workspace = true
 linqr-mongodb.workspace = true
 rusqlite.workspace = true
-linqr-stream = { workspace = true, features = ["polling"] }
+linqr-stream.workspace = true
 linqr-fs.workspace = true
 futures-util = "0.3"
 mongodb.workspace = true

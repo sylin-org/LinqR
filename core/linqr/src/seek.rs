@@ -1,0 +1,780 @@
+//! Stateless keyset pagination (`seek_after`) over ordered queries.
+//!
+//! [`Plan::prepare_seek`] rewrites a sorted query into a single-round-trip
+//! [`PreparedSeek`] that applies a null-safe, direction-aware lexicographic seek
+//! predicate before sorting, requests `limit + 1` rows, and projects the caller's
+//! output columns alongside the sort-key columns needed to mint the next
+//! opaque [`Cursor`].
+
+use crate::entity::{DecodeError, FromRow, Queryable, SymVal};
+use crate::ir::{
+    CmpOp, EnumMeta, EvalError, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, OrderState,
+    Plan, PlanArena, Real, Scalar, SortDir, SortSpec, ValueKind, ValueType,
+};
+use crate::value::Decimal;
+use std::convert::Infallible;
+use std::fmt;
+use std::marker::PhantomData;
+use std::str::FromStr;
+
+const CURSOR_MAGIC: u8 = b'L';
+const CURSOR_VERSION: u8 = 1;
+const MAX_CURSOR_KEYS: usize = 32;
+const MAX_CURSOR_LEN: usize = 65_536;
+
+const TAG_NULL: u8 = 0;
+const TAG_BOOL: u8 = 1;
+const TAG_I64: u8 = 2;
+const TAG_U64: u8 = 3;
+const TAG_STR: u8 = 4;
+const TAG_SYM: u8 = 5;
+const TAG_BYTES: u8 = 6;
+const TAG_F64: u8 = 7;
+const TAG_TIMESTAMP: u8 = 8;
+const TAG_DATE: u8 = 9;
+const TAG_UUID: u8 = 10;
+const TAG_DECIMAL: u8 = 11;
+
+const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Opaque, URL-safe keyset pagination cursor.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Cursor(String);
+
+impl Cursor {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
+    pub(crate) fn encode(scalars: &[Scalar]) -> Result<Self, String> {
+        if scalars.len() > MAX_CURSOR_KEYS {
+            return Err(format!(
+                "cursor supports at most {MAX_CURSOR_KEYS} sort keys, got {}",
+                scalars.len()
+            ));
+        }
+        let mut buf = Vec::with_capacity(3 + scalars.len() * 9);
+        buf.push(CURSOR_MAGIC);
+        buf.push(CURSOR_VERSION);
+        buf.push(scalars.len() as u8);
+        for scalar in scalars {
+            encode_scalar(&mut buf, scalar)?;
+        }
+        Ok(Self(base64url_encode(&buf)))
+    }
+
+    pub(crate) fn decode_tokens(&self) -> Result<Vec<DecodedToken>, String> {
+        let bytes = base64url_decode(&self.0)?;
+        if bytes.len() < 3 || bytes[0] != CURSOR_MAGIC || bytes[1] != CURSOR_VERSION {
+            return Err("unrecognized cursor header".into());
+        }
+        let count = usize::from(bytes[2]);
+        if count > MAX_CURSOR_KEYS {
+            return Err(format!("cursor sort key count {count} exceeds {MAX_CURSOR_KEYS}"));
+        }
+        let mut pos = 3usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(decode_token(&bytes, &mut pos)?);
+        }
+        if pos != bytes.len() {
+            return Err("trailing bytes in cursor".into());
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn decode_scalars(&self) -> Result<Vec<Scalar>, String> {
+        self.decode_tokens()?
+            .into_iter()
+            .map(|tok| match tok {
+                DecodedToken::Scalar(s) => Ok(s),
+                DecodedToken::Enum { .. } => {
+                    Err("enum cursor key requires schema EnumMeta".into())
+                }
+            })
+            .collect()
+    }
+}
+
+impl fmt::Display for Cursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for Cursor {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(s.to_owned()))
+    }
+}
+
+impl AsRef<str> for Cursor {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum DecodedToken {
+    Scalar(Scalar),
+    Enum { ord: u16, name: String },
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(B64_URL[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_URL[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64_URL[((n >> 6) & 0x3f) as usize] as char);
+        out.push(B64_URL[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(B64_URL[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64_URL[((n >> 12) & 0x3f) as usize] as char);
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(B64_URL[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64_URL[((n >> 12) & 0x3f) as usize] as char);
+            out.push(B64_URL[((n >> 6) & 0x3f) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+#[inline]
+fn b64url_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    let rem = bytes.len() % 4;
+    if rem == 1 {
+        return Err("invalid base64url cursor length".into());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3 + rem);
+    let full_end = bytes.len() - rem;
+    let mut i = 0;
+    while i < full_end {
+        let a = b64url_val(bytes[i]).ok_or_else(|| "invalid base64url character".to_owned())?;
+        let b = b64url_val(bytes[i + 1]).ok_or_else(|| "invalid base64url character".to_owned())?;
+        let c = b64url_val(bytes[i + 2]).ok_or_else(|| "invalid base64url character".to_owned())?;
+        let d = b64url_val(bytes[i + 3]).ok_or_else(|| "invalid base64url character".to_owned())?;
+        let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+        i += 4;
+    }
+    match rem {
+        2 => {
+            let a = b64url_val(bytes[i]).ok_or_else(|| "invalid base64url character".to_owned())?;
+            let b = b64url_val(bytes[i + 1]).ok_or_else(|| "invalid base64url character".to_owned())?;
+            if b & 0x0f != 0 {
+                return Err("non-canonical trailing bits in cursor".into());
+            }
+            out.push((a << 2) | (b >> 4));
+        }
+        3 => {
+            let a = b64url_val(bytes[i]).ok_or_else(|| "invalid base64url character".to_owned())?;
+            let b = b64url_val(bytes[i + 1]).ok_or_else(|| "invalid base64url character".to_owned())?;
+            let c = b64url_val(bytes[i + 2]).ok_or_else(|| "invalid base64url character".to_owned())?;
+            if c & 0x03 != 0 {
+                return Err("non-canonical trailing bits in cursor".into());
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn encode_len_bytes(buf: &mut Vec<u8>, bytes: &[u8], what: &str) -> Result<(), String> {
+    if bytes.len() > MAX_CURSOR_LEN {
+        return Err(format!("{what} length {} exceeds {MAX_CURSOR_LEN}", bytes.len()));
+    }
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn encode_scalar(buf: &mut Vec<u8>, scalar: &Scalar) -> Result<(), String> {
+    match scalar {
+        Scalar::Null => buf.push(TAG_NULL),
+        Scalar::Bool(b) => {
+            buf.push(TAG_BOOL);
+            buf.push(u8::from(*b));
+        }
+        Scalar::I64(v) => {
+            buf.push(TAG_I64);
+            buf.extend_from_slice(&v.to_be_bytes());
+        }
+        Scalar::U64(v) => {
+            buf.push(TAG_U64);
+            buf.extend_from_slice(&v.to_be_bytes());
+        }
+        Scalar::Str(s) => {
+            buf.push(TAG_STR);
+            encode_len_bytes(buf, s.as_bytes(), "string sort key")?;
+        }
+        Scalar::Sym(sym) => {
+            let name = sym
+                .variants
+                .get(usize::from(sym.ord))
+                .ok_or_else(|| format!("invalid enum ordinal {}", sym.ord))?;
+            buf.push(TAG_SYM);
+            buf.extend_from_slice(&sym.ord.to_be_bytes());
+            encode_len_bytes(buf, name.as_bytes(), "enum variant name")?;
+        }
+        Scalar::Bytes(b) => {
+            buf.push(TAG_BYTES);
+            encode_len_bytes(buf, b, "byte sort key")?;
+        }
+        Scalar::F64(r) => {
+            if !r.is_finite() {
+                return Err("non-finite float cannot appear in cursor".into());
+            }
+            let normalized = if r.0 == 0.0 { 0.0f64 } else { r.0 };
+            buf.push(TAG_F64);
+            buf.extend_from_slice(&normalized.to_bits().to_be_bytes());
+        }
+        Scalar::Timestamp(us) => {
+            buf.push(TAG_TIMESTAMP);
+            buf.extend_from_slice(&us.to_be_bytes());
+        }
+        Scalar::Date(days) => {
+            buf.push(TAG_DATE);
+            buf.extend_from_slice(&days.to_be_bytes());
+        }
+        Scalar::Uuid(u) => {
+            buf.push(TAG_UUID);
+            buf.extend_from_slice(&u.to_be_bytes());
+        }
+        Scalar::Decimal(d) => {
+            buf.push(TAG_DECIMAL);
+            buf.extend_from_slice(&d.to_ordered_bytes());
+        }
+        Scalar::List(_) | Scalar::Invalid(_) => {
+            return Err(format!("unsupported scalar kind {:?} in cursor", scalar.kind()));
+        }
+    }
+    Ok(())
+}
+
+fn take_bytes<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], String> {
+    let end = pos
+        .checked_add(n)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| "truncated cursor payload".to_owned())?;
+    let slice = &bytes[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn read_u32_len_bytes<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
+    let raw = take_bytes(bytes, pos, 4)?;
+    let len = u32::from_be_bytes(raw.try_into().unwrap()) as usize;
+    if len > MAX_CURSOR_LEN {
+        return Err(format!("cursor field length {len} exceeds {MAX_CURSOR_LEN}"));
+    }
+    take_bytes(bytes, pos, len)
+}
+
+fn decode_token(bytes: &[u8], pos: &mut usize) -> Result<DecodedToken, String> {
+    let tag = take_bytes(bytes, pos, 1)?[0];
+    match tag {
+        TAG_NULL => Ok(DecodedToken::Scalar(Scalar::Null)),
+        TAG_BOOL => {
+            let b = take_bytes(bytes, pos, 1)?[0];
+            if b > 1 {
+                return Err(format!("invalid boolean byte {b} in cursor"));
+            }
+            Ok(DecodedToken::Scalar(Scalar::Bool(b != 0)))
+        }
+        TAG_I64 => {
+            let raw = take_bytes(bytes, pos, 8)?;
+            Ok(DecodedToken::Scalar(Scalar::I64(i64::from_be_bytes(raw.try_into().unwrap()))))
+        }
+        TAG_U64 => {
+            let raw = take_bytes(bytes, pos, 8)?;
+            Ok(DecodedToken::Scalar(Scalar::U64(u64::from_be_bytes(raw.try_into().unwrap()))))
+        }
+        TAG_STR => {
+            let slice = read_u32_len_bytes(bytes, pos)?;
+            let s = std::str::from_utf8(slice).map_err(|_| "invalid UTF-8 in cursor string".to_owned())?;
+            Ok(DecodedToken::Scalar(Scalar::Str(s.to_owned())))
+        }
+        TAG_SYM => {
+            let ord_raw = take_bytes(bytes, pos, 2)?;
+            let ord = u16::from_be_bytes(ord_raw.try_into().unwrap());
+            let slice = read_u32_len_bytes(bytes, pos)?;
+            let name = std::str::from_utf8(slice)
+                .map_err(|_| "invalid UTF-8 in cursor enum variant".to_owned())?
+                .to_owned();
+            Ok(DecodedToken::Enum { ord, name })
+        }
+        TAG_BYTES => {
+            let slice = read_u32_len_bytes(bytes, pos)?;
+            Ok(DecodedToken::Scalar(Scalar::Bytes(slice.to_vec())))
+        }
+        TAG_F64 => {
+            let raw = take_bytes(bytes, pos, 8)?;
+            let f = f64::from_bits(u64::from_be_bytes(raw.try_into().unwrap()));
+            if !f.is_finite() {
+                return Err("non-finite float in cursor".into());
+            }
+            let normalized = if f == 0.0 { 0.0f64 } else { f };
+            Ok(DecodedToken::Scalar(Scalar::F64(Real(normalized))))
+        }
+        TAG_TIMESTAMP => {
+            let raw = take_bytes(bytes, pos, 8)?;
+            Ok(DecodedToken::Scalar(Scalar::Timestamp(i64::from_be_bytes(
+                raw.try_into().unwrap(),
+            ))))
+        }
+        TAG_DATE => {
+            let raw = take_bytes(bytes, pos, 4)?;
+            Ok(DecodedToken::Scalar(Scalar::Date(i32::from_be_bytes(
+                raw.try_into().unwrap(),
+            ))))
+        }
+        TAG_UUID => {
+            let raw = take_bytes(bytes, pos, 16)?;
+            Ok(DecodedToken::Scalar(Scalar::Uuid(u128::from_be_bytes(
+                raw.try_into().unwrap(),
+            ))))
+        }
+        TAG_DECIMAL => {
+            let raw = take_bytes(bytes, pos, 24)?;
+            let d = Decimal::from_ordered_bytes(raw.try_into().unwrap())
+                .ok_or_else(|| "invalid decimal bytes in cursor".to_owned())?;
+            Ok(DecodedToken::Scalar(Scalar::Decimal(d)))
+        }
+        other => Err(format!("unknown cursor scalar tag {other}")),
+    }
+}
+
+/// One page returned by [`Query::seek_after`](crate::Query::seek_after) or [`PreparedSeek::finish_rows`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeekPage<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<Cursor>,
+    pub has_more: bool,
+}
+
+/// Errors returned when preparing or executing keyset pagination.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeekError<E = EvalError> {
+    ZeroLimit,
+    RequiresOrderBy,
+    RequiresUniqueSortKey,
+    WindowBeforeSeek,
+    InvalidCursor(String),
+    Source(E),
+}
+
+impl<E: fmt::Display> fmt::Display for SeekError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroLimit => f.write_str("seek limit must be greater than zero"),
+            Self::RequiresOrderBy => f.write_str("seek_after requires a trailing order_by"),
+            Self::RequiresUniqueSortKey => {
+                f.write_str("seek_after requires a total order including a unique key")
+            }
+            Self::WindowBeforeSeek => {
+                f.write_str("seek_after cannot be used on a plan that already has skip or take")
+            }
+            Self::InvalidCursor(reason) => write!(f, "invalid seek cursor: {reason}"),
+            Self::Source(err) => err.fmt(f),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for SeekError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Source(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl<E> SeekError<E> {
+    pub(crate) fn map_source<E2>(self, f: impl FnOnce(E) -> E2) -> SeekError<E2> {
+        match self {
+            Self::ZeroLimit => SeekError::ZeroLimit,
+            Self::RequiresOrderBy => SeekError::RequiresOrderBy,
+            Self::RequiresUniqueSortKey => SeekError::RequiresUniqueSortKey,
+            Self::WindowBeforeSeek => SeekError::WindowBeforeSeek,
+            Self::InvalidCursor(msg) => SeekError::InvalidCursor(msg),
+            Self::Source(e) => SeekError::Source(f(e)),
+        }
+    }
+}
+
+/// Compiled single-round-trip keyset seek plan ready for execution by in-memory
+/// collections or database drivers.
+pub struct PreparedSeek<T: Queryable, Out> {
+    exec_plan: LogicalPlan<T>,
+    limit: usize,
+    out_width: usize,
+    key_len: usize,
+    _out: PhantomData<fn() -> Out>,
+}
+
+impl<T: Queryable, Out> Clone for PreparedSeek<T, Out> {
+    fn clone(&self) -> Self {
+        Self {
+            exec_plan: self.exec_plan.clone(),
+            limit: self.limit,
+            out_width: self.out_width,
+            key_len: self.key_len,
+            _out: PhantomData,
+        }
+    }
+}
+
+impl<T: Queryable, Out> fmt::Debug for PreparedSeek<T, Out> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedSeek")
+            .field("plan", &self.exec_plan)
+            .field("limit", &self.limit)
+            .field("out_width", &self.out_width)
+            .field("key_len", &self.key_len)
+            .finish()
+    }
+}
+
+impl<T: Queryable, Out> PreparedSeek<T, Out> {
+    pub fn logical_plan(&self) -> &LogicalPlan<T> {
+        &self.exec_plan
+    }
+
+    pub fn into_logical_plan(self) -> LogicalPlan<T> {
+        self.exec_plan
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Consumes the `limit + 1` projected scalar rows returned by executing [`Self::logical_plan`],
+    /// decoding up to `limit` output items and building `next_cursor` iff `has_more` is `true`.
+    pub fn finish_rows(&self, raw_rows: Vec<Vec<Scalar>>) -> Result<SeekPage<Out>, DecodeError>
+    where
+        Out: FromRow,
+    {
+        let has_more = raw_rows.len() > self.limit;
+        let keep = raw_rows.len().min(self.limit);
+        let expected_width = self.out_width + self.key_len;
+        let mut items = Vec::with_capacity(keep);
+        let mut last_keys: Option<Vec<Scalar>> = None;
+
+        for (idx, mut row) in raw_rows.into_iter().take(self.limit).enumerate() {
+            if row.len() != expected_width {
+                return Err(DecodeError::new(format!(
+                    "seek row width mismatch: expected {expected_width}, got {}",
+                    row.len()
+                )));
+            }
+            let keys = row.split_off(self.out_width);
+            let item = Out::try_from_row(&mut row.into_iter())?;
+            items.push(item);
+            if has_more && idx + 1 == keep {
+                last_keys = Some(keys);
+            }
+        }
+
+        let next_cursor = match last_keys {
+            Some(keys) => Some(Cursor::encode(&keys).map_err(DecodeError::new)?),
+            None => None,
+        };
+
+        Ok(SeekPage {
+            items,
+            next_cursor,
+            has_more,
+        })
+    }
+}
+
+fn validate_cursor_token(token: DecodedToken, ty: ValueType, idx: usize) -> Result<Scalar, SeekError> {
+    match token {
+        DecodedToken::Scalar(Scalar::Null) => {
+            if ty.nullable || ty.kind == ValueKind::Null {
+                Ok(Scalar::Null)
+            } else {
+                Err(SeekError::InvalidCursor(format!(
+                    "null cursor value at key {idx} for non-nullable column"
+                )))
+            }
+        }
+        DecodedToken::Enum { ord, name } => match ty.kind {
+            ValueKind::Enum(EnumMeta { variants }) => {
+                if variants.get(usize::from(ord)).copied() == Some(name.as_str()) {
+                    Ok(Scalar::Sym(SymVal { ord, variants }))
+                } else {
+                    Err(SeekError::InvalidCursor(format!(
+                        "enum variant ({ord}, {name:?}) does not match sort key {idx}"
+                    )))
+                }
+            }
+            other => Err(SeekError::InvalidCursor(format!(
+                "enum cursor value at key {idx} does not match {other:?}"
+            ))),
+        },
+        DecodedToken::Scalar(scalar) => {
+            let ok = matches!(
+                (&scalar, ty.kind),
+                (Scalar::Bool(_), ValueKind::Bool)
+                    | (Scalar::I64(_), ValueKind::I64)
+                    | (Scalar::U64(_), ValueKind::U64)
+                    | (Scalar::Str(_), ValueKind::Str)
+                    | (Scalar::Bytes(_), ValueKind::Bytes)
+                    | (Scalar::F64(_), ValueKind::F64)
+                    | (Scalar::Timestamp(_), ValueKind::Timestamp)
+                    | (Scalar::Date(_), ValueKind::Date)
+                    | (Scalar::Uuid(_), ValueKind::Uuid)
+                    | (Scalar::Decimal(_), ValueKind::Decimal)
+            );
+            if ok {
+                Ok(scalar)
+            } else {
+                Err(SeekError::InvalidCursor(format!(
+                    "cursor scalar {:?} at key {idx} does not match {:?}",
+                    scalar.kind(),
+                    ty.kind
+                )))
+            }
+        }
+    }
+}
+
+fn after_expr(arena: &mut PlanArena, spec: SortSpec, val: &Scalar) -> ExprId {
+    match (spec.dir, val) {
+        (SortDir::Asc, Scalar::Null) => arena.intern(ExprNode::IsNotNull(spec.expr)),
+        (SortDir::Asc, _) => {
+            let param = arena.bind_param(val.clone());
+            arena.compare(CmpOp::Gt, spec.expr, param)
+        }
+        (SortDir::Desc, Scalar::Null) => arena.intern(ExprNode::ConstBool(false)),
+        (SortDir::Desc, _) => {
+            let param = arena.bind_param(val.clone());
+            let lt = arena.compare(CmpOp::Lt, spec.expr, param);
+            if arena.ty(spec.expr).nullable {
+                let is_null = arena.intern(ExprNode::IsNull(spec.expr));
+                arena.mk_or(lt, is_null)
+            } else {
+                lt
+            }
+        }
+    }
+}
+
+fn eq_expr(arena: &mut PlanArena, key: ExprId, val: &Scalar) -> ExprId {
+    if *val == Scalar::Null {
+        arena.intern(ExprNode::IsNull(key))
+    } else {
+        let param = arena.bind_param(val.clone());
+        arena.compare(CmpOp::Eq, key, param)
+    }
+}
+
+fn build_seek_predicate(arena: &mut PlanArena, keys: &[SortSpec], vals: &[Scalar]) -> ExprId {
+    debug_assert!(!keys.is_empty());
+    debug_assert_eq!(keys.len(), vals.len());
+    let m = keys.len();
+    let mut acc = after_expr(arena, keys[m - 1], &vals[m - 1]);
+    for i in (0..m - 1).rev() {
+        let eq = eq_expr(arena, keys[i].expr, &vals[i]);
+        let after = after_expr(arena, keys[i], &vals[i]);
+        let tie = arena.mk_and(eq, acc);
+        acc = arena.mk_or(after, tie);
+    }
+    acc
+}
+
+impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
+    /// Prepares this plan for stateless keyset pagination after `cursor` with page size `limit`.
+    pub fn prepare_seek(
+        &self,
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Result<PreparedSeek<T, Out>, SeekError> {
+        if limit == 0 {
+            return Err(SeekError::ZeroLimit);
+        }
+        self.validate().map_err(SeekError::Source)?;
+
+        let stages = self.stages();
+        if stages
+            .iter()
+            .any(|s| matches!(s, LogicalStage::Skip(_) | LogicalStage::Take(_)))
+        {
+            return Err(SeekError::WindowBeforeSeek);
+        }
+
+        let mut sort_start = stages.len();
+        while sort_start > 0 && matches!(stages[sort_start - 1], LogicalStage::Sort(_)) {
+            sort_start -= 1;
+        }
+        if sort_start == stages.len() {
+            return Err(SeekError::RequiresOrderBy);
+        }
+
+        let mut out_plan = Plan::<T>::new();
+        let data = out_plan.logical.data_mut();
+        data.arena = PlanArena::for_schema(T::schema());
+        let src_arena = self.arena();
+
+        // 1. Prefix stages before the trailing `Sort`(s).
+        for stage in &stages[..sort_start] {
+            let imported = match stage {
+                LogicalStage::Filter(id) => {
+                    LogicalStage::Filter(data.arena.import_expr(src_arena, *id))
+                }
+                LogicalStage::Sort(keys) => LogicalStage::Sort(
+                    keys.iter()
+                        .map(|k| SortSpec {
+                            expr: data.arena.import_expr(src_arena, k.expr),
+                            dir: k.dir,
+                        })
+                        .collect(),
+                ),
+                LogicalStage::Group(spec) => {
+                    LogicalStage::Group(spec.import_into(&mut data.arena, src_arena))
+                }
+                LogicalStage::Skip(_) | LogicalStage::Take(_) => unreachable!(),
+            };
+            data.stages.push(imported);
+        }
+
+        // Collect consecutive trailing Sort stages in reverse stage order so
+        // `.order_by(a).order_by(b)` gives `[b_keys..., a_keys...]`.
+        let mut effective_keys = Vec::new();
+        for stage in stages[sort_start..].iter().rev() {
+            if let LogicalStage::Sort(keys) = stage {
+                for k in keys {
+                    effective_keys.push(SortSpec {
+                        expr: data.arena.import_expr(src_arena, k.expr),
+                        dir: k.dir,
+                    });
+                }
+            }
+        }
+        if effective_keys.is_empty() {
+            return Err(SeekError::RequiresOrderBy);
+        }
+
+        let has_group = self.has_group();
+        let has_pk_in_effective = !has_group
+            && effective_keys.iter().any(|k| {
+                matches!(data.arena.node(k.expr), ExprNode::Field(fid) if Some(*fid) == T::KEY)
+            });
+
+        if self.order_state(OrderState::UnorderedBag) != OrderState::TotalOrder
+            || (!has_group && !has_pk_in_effective)
+        {
+            if !has_group {
+                if let Some(pk) = T::KEY {
+                    let expr = data.arena.intern(ExprNode::Field(pk));
+                    effective_keys.push(SortSpec {
+                        expr,
+                        dir: SortDir::Asc,
+                    });
+                } else {
+                    return Err(SeekError::RequiresUniqueSortKey);
+                }
+            } else {
+                return Err(SeekError::RequiresUniqueSortKey);
+            }
+        }
+
+        if effective_keys.len() > MAX_CURSOR_KEYS {
+            return Err(SeekError::InvalidCursor(format!(
+                "sort key count {} exceeds maximum {MAX_CURSOR_KEYS}",
+                effective_keys.len()
+            )));
+        }
+
+        // 2. Validate cursor and synthesize seek predicate BEFORE Sort.
+        if let Some(cur) = cursor {
+            let tokens = cur.decode_tokens().map_err(SeekError::InvalidCursor)?;
+            if tokens.len() != effective_keys.len() {
+                return Err(SeekError::InvalidCursor(format!(
+                    "expected {} sort key values, got {}",
+                    effective_keys.len(),
+                    tokens.len()
+                )));
+            }
+            let mut vals = Vec::with_capacity(tokens.len());
+            for (idx, (tok, key_spec)) in tokens.into_iter().zip(&effective_keys).enumerate() {
+                let ty = data.arena.ty(key_spec.expr);
+                vals.push(validate_cursor_token(tok, ty, idx)?);
+            }
+            let seek_pred = build_seek_predicate(&mut data.arena, &effective_keys, &vals);
+            data.stages.push(LogicalStage::Filter(seek_pred));
+        }
+
+        // 3. Trailing Sort(effective_keys).
+        let key_len = effective_keys.len();
+        data.stages.push(LogicalStage::Sort(effective_keys.clone()));
+
+        // 4. Take(limit + 1) to detect `has_more` in one round-trip.
+        data.stages
+            .push(LogicalStage::Take(limit.saturating_add(1)));
+
+        // 5. Projections: `[out_0..out_{k-1}, key_0..key_{m-1}]`.
+        let mut projections: Vec<ExprId> = if self.projections().is_empty() && !has_group {
+            (0..T::LEAVES)
+                .map(|i| data.arena.intern(ExprNode::Field(FieldId(i as u16))))
+                .collect()
+        } else {
+            self.projections()
+                .iter()
+                .map(|&id| data.arena.import_expr(src_arena, id))
+                .collect()
+        };
+        let out_width = projections.len();
+        for k in &effective_keys {
+            projections.push(k.expr);
+        }
+        data.projections = projections;
+        data.projection_start = data.stages.len();
+        data.refresh_mask();
+
+        out_plan.logical.validate().map_err(SeekError::Source)?;
+
+        Ok(PreparedSeek {
+            exec_plan: out_plan.logical,
+            limit,
+            out_width,
+            key_len,
+            _out: PhantomData,
+        })
+    }
+}

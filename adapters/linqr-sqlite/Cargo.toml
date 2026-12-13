@@ -12,13 +12,11 @@ license.workspace = true
 
 [dependencies]
 linqr.workspace = true
-linqr-storage.workspace = true
-linqr-relational.workspace = true
+linqr-store = { workspace = true, default-features = false, features = ["sql"] }
 rusqlite = { workspace = true, features = ["hooks", "functions"] }
-serde_json.workspace = true
-tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 linqr-conformance.workspace = true
 anyhow.workspace = true
-trybuild.workspace = true
+tempfile = "3"
+tokio.workspace = true

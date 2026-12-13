@@ -72,6 +72,24 @@ impl Field for Money {
     fn duplicate(&self) -> Self {
         self.dup()
     }
+    type NullableProxy = Val<Option<Money>>;
+    type NullableFields = NotNested;
+    type NullableLeaf = Ex<Option<Money>>;
+    fn make_nullable_proxy_at(_: &mut PlanArena, _: linqr::capture::Probe, f: u16) -> Self::NullableProxy {
+        Val::field(FieldId(f))
+    }
+    fn inert_nullable_proxy() -> Self::NullableProxy {
+        Val::new(ExprId(0))
+    }
+    fn nullable_fields_at(_: u16) -> Self::NullableFields {
+        NotNested
+    }
+    fn nullable_leaf_at(a: &mut PlanArena, b: u16) -> Self::NullableLeaf {
+        Ex::new(a.intern(ExprNode::Field(FieldId(b))))
+    }
+    fn try_field_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, entity::DecodeError> {
+        <Self as linqr::entity::FromRow>::try_from_row(it)
+    }
 }
 #[derive(Queryable)]
 struct Item {
@@ -80,9 +98,8 @@ struct Item {
 }
 fn assert_send_sync<T: Send + Sync>() {}
 
-#[queries]
 fn attributed(rows: &Vec<Item>, dollars: i64) -> usize {
-    rows.query(|r| r.cents >= dollars).count().unwrap()
+    rows.query(q!(|r| r.cents >= dollars)).count().run().unwrap()
 }
 
 // A custom filter may interpret a returned value as a predicate.
@@ -92,9 +109,8 @@ impl linqr::query::IntoFilter<Item> for Val<i64> {
     }
 }
 
-#[queries]
 fn custom_flag(rows: &Vec<Item>) -> usize {
-    rows.query(|r| r.code).count().unwrap()
+    rows.query(|r| r.code).count().run().unwrap()
 }
 
 #[test]
@@ -110,8 +126,8 @@ fn attributed_comparisons_preserve_domain_units_and_custom_filters() {
         },
     ];
     let dollars = 5i64;
-    assert_eq!(rows.query(|r| r.cents >= dollars).count().unwrap(), 1);
-    assert_eq!(rows.query(q!(|r| r.cents >= dollars)).count().unwrap(), 1);
+    assert_eq!(rows.query(|r| r.cents >= dollars).count().run().unwrap(), 1);
+    assert_eq!(rows.query(q!(|r| r.cents >= dollars)).count().run().unwrap(), 1);
     assert_eq!(attributed(&rows, dollars), 1);
     assert_eq!(custom_flag(&rows), 1);
 
@@ -121,7 +137,7 @@ fn attributed_comparisons_preserve_domain_units_and_custom_filters() {
     assert_eq!(Pair::direct_integer_field(&["0"]), None);
     assert_eq!(Pair::direct_integer_field(&["1"]), Some(FieldId(1)));
     let pairs = vec![(Money(Rc::new(450)), 1i64), (Money(Rc::new(650)), 2)];
-    assert_eq!(pairs.query(q!(|r| r.0 >= dollars)).count().unwrap(), 1);
+    assert_eq!(pairs.query(q!(|r| r.0 >= dollars)).count().run().unwrap(), 1);
 }
 
 #[test]
@@ -143,25 +159,25 @@ fn a_custom_scalar_column_reports_encoding_failures_in_predicates_and_sorts() {
     }];
     let dollars = 5i64;
     assert!(matches!(
-        rows.query(|r| r.cents >= dollars).exists(),
+        rows.query(|r| r.cents >= dollars).exists().run(),
         Err(EvalError::InvalidValue(_))
     ));
     assert!(matches!(
-        rows.as_slice().query(q!(|r| r.cents >= dollars)).count(),
+        rows.as_slice().query(q!(|r| r.cents >= dollars)).count().run(),
         Err(EvalError::InvalidValue(_))
     ));
     assert!(matches!(
-        rows.order_by(q!(|r| r.cents)).count(),
+        rows.order_by(q!(|r| r.cents)).count().run(),
         Err(EvalError::InvalidValue(_))
     ));
 
     let projected = || rows.select(q!(|r| r.cents));
-    assert!(matches!(projected().count(), Err(EvalError::InvalidValue(_))));
-    assert!(matches!(projected().exists(), Err(EvalError::InvalidValue(_))));
-    assert_eq!(rows.take(0).select(q!(|r| r.cents)).count(), Ok(0));
+    assert!(matches!(projected().count().run(), Err(EvalError::InvalidValue(_))));
+    assert!(matches!(projected().exists().run(), Err(EvalError::InvalidValue(_))));
+    assert_eq!(rows.take(0).select(q!(|r| r.cents)).count().run(), Ok(0));
     let pairs = vec![(Money(Rc::new(i64::MIN)), 1i64)];
     assert!(matches!(
-        pairs.query(q!(|r| r.0 >= dollars)).exists(),
+        pairs.query(q!(|r| r.0 >= dollars)).exists().run(),
         Err(EvalError::InvalidValue(_))
     ));
 }
@@ -173,7 +189,7 @@ fn projection_materialization_propagates_decode_errors() {
         Item { cents: Money(Rc::new(-1)), code: 2 },
     ];
     let projection = Item::plan().select(q!(|r| r.cents));
-    assert_eq!(*rows.apply(&projection).first().unwrap().unwrap().0, 25);
-    assert!(matches!(rows.apply(&projection).to_vec(), Err(EvalError::Decode(_))));
-    assert!(matches!(rows.apply(&projection).watch().run(), Err(EvalError::Decode(_))));
+    assert_eq!(*rows.apply(&projection).one().run().unwrap().unwrap().0, 25);
+    assert!(matches!(rows.apply(&projection).all().run(), Err(EvalError::Decode(_))));
+    assert!(matches!(rows.apply(&projection).rows().try_for_each_sync(|_| Ok::<_, EvalError>(())), Err(EvalError::Decode(_))));
 }

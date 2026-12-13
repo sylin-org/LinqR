@@ -1,7 +1,11 @@
 use linqr::entity::ColumnDef;
+use linqr::guard::{
+    guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardSourceExt, GuardedError,
+    Mask, Permit, Redact,
+};
+use linqr::policy::{Policy, RuleSeverity};
 use linqr::prelude::*;
-use linqr_guard::{guard, AccessDecision, ColumnUsage, Guard, GuardContributor, Mask, Redact};
-use linqr_rules::{Policy, RuleSeverity};
+use linqr_sqlite::Sqlite;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[guard]
@@ -106,15 +110,21 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn guarded_flow_allows_unreferenced_scalar_aggregates_and_enforces_row_access() -> anyhow::Result<()> {
-    use linqr_guard::{GuardSourceExt, GuardedCollectionQuery, GuardedError};
-    use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
-    use std::sync::Arc;
-
+async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_enforce_row_access(
+) -> anyhow::Result<()> {
     let rows = vec![
-        Record { id: 1, phone: "5550001111".into() },
-        Record { id: 2, phone: "5550002222".into() },
-        Record { id: 3, phone: "5550003333".into() },
+        Record {
+            id: 1,
+            phone: "5550001111".into(),
+        },
+        Record {
+            id: 2,
+            phone: "5550002222".into(),
+        },
+        Record {
+            id: 3,
+            phone: "5550003333".into(),
+        },
     ];
     let guard = Guard::new().with(Access);
     let low_privilege = Context {
@@ -122,35 +132,35 @@ async fn guarded_flow_allows_unreferenced_scalar_aggregates_and_enforces_row_acc
         audited: AtomicUsize::new(0),
     };
 
-    // 1. In-memory guarded source: `.count()` and `.exists()` over `id` succeed without
-    //    clearance because `phone` is never projected in a scalar aggregate!
+    // 1. In-memory guarded source:
     assert_eq!(
         rows.guarded(&guard, &low_privilege)
             .query(|r| r.id >= 2)
             .count()
+            .run()
             .unwrap(),
         2
     );
-    assert!(
-        rows.guarded(&guard, &low_privilege)
-            .query(|r| r.id == 3)
-            .exists()
-            .unwrap()
-    );
-    // Projecting only `id` also succeeds without clearance:
+    assert!(rows
+        .guarded(&guard, &low_privilege)
+        .query(|r| r.id == 3)
+        .exists()
+        .run()
+        .unwrap());
     assert_eq!(
         rows.guarded(&guard, &low_privilege)
             .query(|r| r.id >= 2)
             .select(|r| r.id)
-            .to_vec()
+            .all()
+            .run()
             .unwrap(),
         vec![2, 3]
     );
-    // Whole-row fetch (which projects `phone`) is denied with `ColumnUsage::Project`:
     let err = rows
         .guarded(&guard, &low_privilege)
         .query(|r| r.id >= 2)
-        .to_vec()
+        .all()
+        .run()
         .err()
         .unwrap();
     assert!(matches!(
@@ -158,20 +168,33 @@ async fn guarded_flow_allows_unreferenced_scalar_aggregates_and_enforces_row_acc
         GuardedError::Denied(ref d) if d.field == "phone" && d.usage == ColumnUsage::Project
     ));
 
-    // 2. Async SQLite guarded source with injected mandatory row scope:
-    let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&rows)?));
-    let scoped = db.scoped(|r| r.id <= 2);
-    let scoped_guarded = (&scoped).guarded(&guard, &low_privilege);
-    assert_eq!(scoped_guarded.clone().query(|r| r.id >= 1).count().await.unwrap(), 2);
-    let ids: Vec<i64> = scoped_guarded
+    // 2. Async SQLite `Permit` unifying sealed row scope and column guard:
+    let sqlite = Sqlite::in_memory()?;
+    let table = sqlite.create_table::<Record>()?;
+    sqlite.insert(&rows)?;
+
+    let permit = Permit::new(
+        Record::filter(|r| r.id <= 2),
+        Guard::new().with(Access),
+        Context {
+            clearance: false,
+            audited: AtomicUsize::new(0),
+        },
+    );
+    assert_eq!(
+        table.permit(&permit).query(|r| r.id >= 1).count().await.unwrap(),
+        2
+    );
+    let ids: Vec<i64> = table
+        .permit(&permit)
         .order_by(|r| r.id)
         .select(|r| r.id)
         .all()
         .await
         .unwrap();
     assert_eq!(ids, vec![1, 2]);
-    let whole_err: Result<Vec<Record>, _> = (&db)
-        .guarded(&guard, &low_privilege)
+    let whole_err: Result<Vec<Record>, _> = table
+        .permit(&permit)
         .query(|r| r.id == 1)
         .all()
         .await;

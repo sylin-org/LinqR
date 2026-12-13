@@ -1,33 +1,35 @@
 use super::{Change, ChangeKind, Entries, EntryKind, FileEntry};
-use linqr::ir::LogicalPlan;
-use linqr::streaming::StreamingStages;
+use futures_core::Stream;
+use linqr::ir::{Delta, Plan};
+use linqr::Filter;
 use linqr_stream::{FeedError, RowStream};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::mpsc::{channel, Receiver as Rows, Sender};
 
-fn error(kind: ErrorKind, msg: impl ToString) -> FeedError {
+pub(crate) fn error(kind: ErrorKind, msg: impl ToString) -> FeedError {
     FeedError::Input(kind, msg.to_string())
 }
-fn io_error(path: &Path, e: io::Error) -> FeedError {
+
+pub(crate) fn io_error(path: &Path, e: io::Error) -> FeedError {
     error(e.kind(), format!("{}: {e}", path.display()))
 }
+
 fn text(path: &Path) -> Result<&str, FeedError> {
     path.to_str()
         .ok_or_else(|| error(ErrorKind::InvalidData, format!("non-UTF-8 path {path:?}")))
 }
 
 impl Entries {
-    fn validate_root(&self) -> Result<(), FeedError> {
+    pub(crate) fn validate_root(&self) -> Result<(), FeedError> {
         let meta = self
             .root
             .symlink_metadata()
@@ -41,16 +43,11 @@ impl Entries {
         Ok(())
     }
 
-    /// Walk either the descendants of the root or one invalidated path and
-    /// its subtree. Every node is classified with `symlink_metadata`, so a
-    /// link is emitted as an entry and is never traversed.
-    fn walk<T>(
+    pub(crate) fn initial_stack(
         &self,
         start: &Path,
         include_start: bool,
-        out: &Sender<Message<T>>,
-        mut emit: impl FnMut(FileEntry) -> Result<bool, FeedError>,
-    ) -> Result<(), FeedError> {
+    ) -> Result<Vec<(PathBuf, u32, bool)>, FeedError> {
         let relative_start = start.strip_prefix(&self.root).map_err(|_| {
             error(
                 ErrorKind::InvalidData,
@@ -58,11 +55,17 @@ impl Entries {
             )
         })?;
         let start_depth = relative_start.components().count() as u32;
-        let mut stack = vec![(start.to_owned(), start_depth, include_start)];
+        Ok(vec![(start.to_owned(), start_depth, include_start)])
+    }
+
+    /// Advance one matching [`FileEntry`] from a depth-first directory traversal stack.
+    /// Every node is classified with `symlink_metadata`, so a link is emitted as an entry and
+    /// is never traversed.
+    pub(crate) fn step_walk(
+        &self,
+        stack: &mut Vec<(PathBuf, u32, bool)>,
+    ) -> Result<Option<FileEntry>, FeedError> {
         while let Some((path, depth, emit_self)) = stack.pop() {
-            if out.is_closed() {
-                break;
-            }
             let meta = match path.symlink_metadata() {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 res => res.map_err(|e| io_error(&path, e))?,
@@ -117,7 +120,7 @@ impl Entries {
                 })
                 .transpose()?;
             let size = if meta.is_file() { meta.len() } else { 0 };
-            if !emit(FileEntry {
+            return Ok(Some(FileEntry {
                 path: path_text,
                 name,
                 extension,
@@ -126,8 +129,23 @@ impl Entries {
                 size,
                 modified_ns,
                 readonly: meta.permissions().readonly(),
-            })? {
-                return Ok(());
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Synchronously walk either the descendants of the root or one invalidated path and
+    /// its subtree, stopping early if `emit` returns `Ok(false)`.
+    pub(crate) fn walk_sync(
+        &self,
+        start: &Path,
+        include_start: bool,
+        mut emit: impl FnMut(FileEntry) -> Result<bool, FeedError>,
+    ) -> Result<(), FeedError> {
+        let mut stack = self.initial_stack(start, include_start)?;
+        while let Some(entry) = self.step_walk(&mut stack)? {
+            if !emit(entry)? {
+                break;
             }
         }
         Ok(())
@@ -140,9 +158,9 @@ enum Message<T> {
     Error(FeedError),
     End,
 }
+
 type Start<T> = Box<
-    dyn FnOnce(Sender<Message<T>>, SyncSender<()>, Receiver<()>) -> Result<(), FeedError>
-        + Send,
+    dyn FnOnce(Sender<Message<T>>, SyncSender<()>, Receiver<()>) -> Result<(), FeedError> + Send,
 >;
 
 /// A lazy, bounded producer. The consumer dropping its receiver interrupts
@@ -174,6 +192,7 @@ impl<T: Send + 'static> Input<T> {
             opened: false,
         }
     }
+
     fn receive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Message<T>, FeedError>> {
         if let Some(start) = self.launch.take() {
             let (tx, rx) = channel(32);
@@ -205,6 +224,7 @@ impl<T: Send + 'static> Input<T> {
             })
     }
 }
+
 impl<T: Send + 'static> RowStream for Input<T> {
     type Item = T;
     fn poll_open(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), FeedError>> {
@@ -216,6 +236,7 @@ impl<T: Send + 'static> RowStream for Input<T> {
         }
         Poll::Ready(Ok(()))
     }
+
     fn poll_row(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -231,17 +252,48 @@ impl<T: Send + 'static> RowStream for Input<T> {
     }
 }
 
-impl Input<FileEntry> {
-    pub(super) fn scan(entries: Entries) -> Self {
-        Self::new(Box::new(move |tx, _, _| {
-            entries.validate_root()?;
-            if tx.blocking_send(Message::Ready).is_err() {
-                return Ok(());
+/// Asynchronous stream of [`Delta<FileEntry>`] transitions backed by `notify` OS events.
+pub struct DeltaStream {
+    input: Pin<Box<Input<Delta<FileEntry>>>>,
+    remaining: Option<usize>,
+}
+
+impl DeltaStream {
+    pub(crate) fn new(input: Input<Delta<FileEntry>>) -> Self {
+        Self {
+            input: Box::pin(input),
+            remaining: None,
+        }
+    }
+
+    /// Limits the stream to at most `n` transitions. `take(0)` never opens the watcher.
+    pub fn take(mut self, n: usize) -> Self {
+        self.remaining = Some(self.remaining.map_or(n, |old| old.min(n)));
+        self
+    }
+}
+
+impl Stream for DeltaStream {
+    type Item = Result<Delta<FileEntry>, FeedError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.remaining == Some(0) {
+            return Poll::Ready(None);
+        }
+        match self.input.as_mut().poll_row(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Some(delta))) => {
+                if let Some(left) = &mut self.remaining {
+                    *left -= 1;
+                }
+                Poll::Ready(Some(Ok(delta)))
             }
-            entries.walk(&entries.root, false, &tx, |f| {
-                Ok(tx.blocking_send(Message::Row(f)).is_ok())
-            })
-        }))
+            Poll::Ready(Ok(None)) => Poll::Ready(None),
+            Poll::Ready(Err(err)) => {
+                self.remaining = Some(0);
+                Poll::Ready(Some(Err(err)))
+            }
+        }
     }
 }
 
@@ -306,12 +358,15 @@ fn selected_inventory(
     entries: &Entries,
     start: &Path,
     include_start: bool,
-    tx: &Sender<Message<Change>>,
-    selection: &mut StreamingStages<FileEntry>,
+    is_closed: &dyn Fn() -> bool,
+    filter: &Filter<FileEntry>,
 ) -> Result<Inventory, FeedError> {
     let mut inventory = Inventory::new();
-    entries.walk(start, include_start, tx, |file| {
-        if selection.accept(&file)? {
+    entries.walk_sync(start, include_start, |file| {
+        if is_closed() {
+            return Ok(false);
+        }
+        if filter.matches(&file)? {
             inventory.insert(file.path.clone(), file);
         }
         Ok(true)
@@ -320,43 +375,44 @@ fn selected_inventory(
 }
 
 fn merge_delta(
+    filter: &Filter<FileEntry>,
     remaining: &mut Inventory,
     mut old: Inventory,
     current: Inventory,
-) -> (Inventory, BTreeMap<String, (ChangeKind, FileEntry)>) {
-    let mut removed = Inventory::new();
+) -> Result<(Vec<Delta<FileEntry>>, Vec<Delta<FileEntry>>), FeedError> {
     let mut upserts = BTreeMap::new();
     for (key, file) in current {
-        if let Some(kind) = linqr_stream::transition(old.remove(&key).as_ref(), Some(&file)) {
-            upserts.insert(key.clone(), (kind, file.clone()));
+        let prev = old.remove(&key);
+        if let Some(delta) = filter.transition(prev, Some(file.clone()))? {
+            upserts.insert(key.clone(), delta);
         }
         remaining.insert(key, file);
     }
-    removed.extend(old);
-    (removed, upserts)
+    let mut removed = Vec::with_capacity(old.len());
+    for (_, prev) in old {
+        if let Some(delta) = filter.transition(Some(prev), None)? {
+            removed.push(delta);
+        }
+    }
+    Ok((removed, upserts.into_values().collect()))
 }
 
 fn reconcile(
     entries: &Entries,
-    tx: &Sender<Message<Change>>,
-    selection: &mut StreamingStages<FileEntry>,
+    is_closed: &dyn Fn() -> bool,
+    filter: &Filter<FileEntry>,
     previous: &mut Inventory,
     affected: Vec<PathBuf>,
     full_rescan: bool,
-    send: &impl Fn(ChangeKind, &FileEntry) -> bool,
+    send: &impl Fn(Delta<FileEntry>) -> bool,
 ) -> Result<(), FeedError> {
     entries.validate_root()?;
     if full_rescan {
-        let current = selected_inventory(entries, &entries.root, false, tx, selection)?;
+        let current = selected_inventory(entries, &entries.root, false, is_closed, filter)?;
         let old = std::mem::take(previous);
-        let (removed, upserts) = merge_delta(previous, old, current);
-        for old in removed.values() {
-            if !send(ChangeKind::Removed, old) {
-                return Ok(());
-            }
-        }
-        for (kind, file) in upserts.values() {
-            if !send(*kind, file) {
+        let (removed, upserts) = merge_delta(filter, previous, old, current)?;
+        for delta in removed.into_iter().chain(upserts) {
+            if !send(delta) {
                 return Ok(());
             }
         }
@@ -369,38 +425,30 @@ fn reconcile(
     let mut roots: Vec<PathBuf> = Vec::new();
     for path in paths {
         if !path.starts_with(&entries.root) {
-            return reconcile(entries, tx, selection, previous, Vec::new(), true, send);
+            return reconcile(entries, is_closed, filter, previous, Vec::new(), true, send);
         }
         let path = safe_invalidation_path(entries, &path)?;
         if path == entries.root {
-            return reconcile(entries, tx, selection, previous, Vec::new(), true, send);
+            return reconcile(entries, is_closed, filter, previous, Vec::new(), true, send);
         }
-        // The event count is bounded; this prunes nested duplicate paths while
-        // keeping filesystem and inventory work proportional to affected roots.
         if !roots.iter().any(|root| path.starts_with(root)) {
             roots.push(path);
         }
     }
 
-    let mut removed = Inventory::new();
-    let mut upserts = BTreeMap::new();
+    let mut removed = Vec::new();
+    let mut upserts = Vec::new();
     for path in roots {
         let exact = path_key(entries, &path)?;
         let old = take_affected(previous, &exact);
-        let current = selected_inventory(entries, &path, true, tx, selection)?;
-        let (mut old_removed, mut new_rows) = merge_delta(previous, old, current);
+        let current = selected_inventory(entries, &path, true, is_closed, filter)?;
+        let (mut old_removed, mut new_rows) = merge_delta(filter, previous, old, current)?;
         removed.append(&mut old_removed);
         upserts.append(&mut new_rows);
     }
 
-    // BTreeMaps keep deterministic path order without sorting a second time.
-    for old in removed.values() {
-        if !send(ChangeKind::Removed, old) {
-            return Ok(());
-        }
-    }
-    for (kind, file) in upserts.values() {
-        if !send(*kind, file) {
+    for delta in removed.into_iter().chain(upserts) {
+        if !send(delta) {
             return Ok(());
         }
     }
@@ -408,7 +456,6 @@ fn reconcile(
 }
 
 const INVALIDATION_CAPACITY: usize = 64;
-const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct Invalidation {
@@ -423,12 +470,20 @@ struct RootHub {
     _watcher: notify::RecommendedWatcher,
 }
 
+enum SignalTarget {
+    Thread {
+        invalidations: SyncSender<Invalidation>,
+        overflow: Arc<AtomicBool>,
+        wake: SyncSender<()>,
+    },
+    Async(Sender<()>),
+}
+
 struct Subscriber {
     id: usize,
-    invalidations: SyncSender<Invalidation>,
-    overflow: Arc<AtomicBool>,
-    wake: SyncSender<()>,
+    target: SignalTarget,
 }
+
 type Subscribers = Arc<Mutex<Vec<Subscriber>>>;
 
 static ROOT_HUBS: OnceLock<Mutex<BTreeMap<PathBuf, Weak<RootHub>>>> = OnceLock::new();
@@ -456,6 +511,7 @@ struct RootSubscription {
     hub: Arc<RootHub>,
     id: usize,
 }
+
 impl Drop for RootSubscription {
     fn drop(&mut self) {
         self.hub
@@ -466,18 +522,7 @@ impl Drop for RootSubscription {
     }
 }
 
-fn root_hub(
-    root: &Path,
-    wake: SyncSender<()>,
-) -> Result<
-    (
-        RootSubscription,
-        Receiver<Invalidation>,
-        Arc<AtomicBool>,
-        PathBuf,
-    ),
-    FeedError,
-> {
+fn ensure_hub(root: &Path) -> Result<(Arc<RootHub>, PathBuf), FeedError> {
     let canonical = std::fs::canonicalize(root).map_err(|e| io_error(root, e))?;
     let registry = ROOT_HUBS.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -490,27 +535,38 @@ fn root_hub(
         let callback = move |event: notify::Result<notify::Event>| {
             let mut targets = targets.lock().unwrap_or_else(|e| e.into_inner());
             targets.retain(|subscriber| {
-                let paths = match &event {
-                    Ok(event)
-                        if matches!(event.kind, EventKind::Access(_)) && !event.need_rescan() =>
-                    {
-                        return true
+                if let Ok(event) = &event {
+                    if matches!(event.kind, EventKind::Access(_)) && !event.need_rescan() {
+                        return true;
                     }
-                    Ok(event) if !event.need_rescan() => event
-                        .paths
-                        .iter()
-                        .take(INVALIDATION_CAPACITY + 1)
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    _ => {
-                        subscriber.overflow.store(true, Ordering::Release);
-                        Vec::new()
+                }
+                match &subscriber.target {
+                    SignalTarget::Thread {
+                        invalidations,
+                        overflow,
+                        wake,
+                    } => {
+                        let paths = match &event {
+                            Ok(event) if !event.need_rescan() => event
+                                .paths
+                                .iter()
+                                .take(INVALIDATION_CAPACITY + 1)
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                            _ => {
+                                overflow.store(true, Ordering::Release);
+                                Vec::new()
+                            }
+                        };
+                        let alive = enqueue_invalidation(invalidations, overflow, paths);
+                        let _ = wake.try_send(());
+                        alive
                     }
-                };
-                let alive =
-                    enqueue_invalidation(&subscriber.invalidations, &subscriber.overflow, paths);
-                let _ = subscriber.wake.try_send(());
-                alive
+                    SignalTarget::Async(tx) => match tx.try_send(()) {
+                        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(())) => true,
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => false,
+                    },
+                }
             });
         };
         let config = notify::Config::default().with_follow_symlinks(false);
@@ -527,6 +583,22 @@ fn root_hub(
         registry.insert(canonical.clone(), Arc::downgrade(&hub));
         hub
     };
+    Ok((hub, canonical))
+}
+
+fn root_hub(
+    root: &Path,
+    wake: SyncSender<()>,
+) -> Result<
+    (
+        RootSubscription,
+        Receiver<Invalidation>,
+        Arc<AtomicBool>,
+        PathBuf,
+    ),
+    FeedError,
+> {
+    let (hub, canonical) = ensure_hub(root)?;
     let (tx, rx) = sync_channel(INVALIDATION_CAPACITY);
     let overflow = Arc::new(AtomicBool::new(false));
     let id = hub.next_subscriber.fetch_add(1, Ordering::Relaxed);
@@ -535,95 +607,152 @@ fn root_hub(
         .unwrap_or_else(|e| e.into_inner())
         .push(Subscriber {
             id,
-            invalidations: tx,
-            overflow: Arc::clone(&overflow),
-            wake,
+            target: SignalTarget::Thread {
+                invalidations: tx,
+                overflow: Arc::clone(&overflow),
+                wake,
+            },
         });
     Ok((RootSubscription { hub, id }, rx, overflow, canonical))
 }
 
-impl Input<Change> {
-    pub(super) fn changes(entries: Entries, plan: LogicalPlan<FileEntry>) -> Self {
-        Self::new(Box::new(move |tx, wake, signals| {
-            plan.validate()
-                .map_err(|error| FeedError::Evaluation(error))?;
-            if !plan.is_filter_only() {
-                return Err(error(
-                    ErrorKind::InvalidInput,
-                    "changes requires a filter-only selection; put event windows after changes()",
-                ));
-            }
-            let mut selection = StreamingStages::new(plan).expect("filters are streaming");
-            entries.validate_root()?;
-            // Register before the baseline. Events racing with the walk stay
-            // queued and are applied after the initial set has been delivered.
-            let (_subscription, invalidations, overflow, canonical) =
-                root_hub(&entries.root, wake)?;
-            let entries = Entries {
-                root: canonical,
-                kind: entries.kind,
-            };
-            let initial =
-                selected_inventory(&entries, &entries.root, false, &tx, &mut selection)?;
-            if tx.blocking_send(Message::Ready).is_err() {
+/// Live `notify`-backed filesystem invalidation signal stream with no background polling timer.
+pub struct FsSignals {
+    _subscription: RootSubscription,
+    rx: Rows<()>,
+}
+
+impl Stream for FsSignals {
+    type Item = ();
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+pub(crate) fn subscribe_signals(root: &Path) -> Result<FsSignals, FeedError> {
+    let (hub, _) = ensure_hub(root)?;
+    let (tx, rx) = channel(1);
+    let id = hub.next_subscriber.fetch_add(1, Ordering::Relaxed);
+    hub.subscribers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Subscriber {
+            id,
+            target: SignalTarget::Async(tx),
+        });
+    Ok(FsSignals {
+        _subscription: RootSubscription { hub, id },
+        rx,
+    })
+}
+
+fn delta_to_change(delta: Delta<FileEntry>) -> Change {
+    match delta {
+        Delta::Entered(file) => Change {
+            kind: ChangeKind::Added,
+            file,
+        },
+        Delta::Modified { after, .. } => Change {
+            kind: ChangeKind::Updated,
+            file: after,
+        },
+        Delta::Exited(file) => Change {
+            kind: ChangeKind::Removed,
+            file,
+        },
+    }
+}
+
+fn watch_deltas<T: Send + 'static, M: linqr::ir::WholeRowMode + Send + 'static>(
+    entries: Entries,
+    plan: Plan<FileEntry, FileEntry, M>,
+    map_delta: fn(Delta<FileEntry>) -> T,
+) -> Input<T> {
+    Input::new(Box::new(move |tx, wake, signals| {
+        plan.validate().map_err(FeedError::Evaluation)?;
+        let filter = Filter::try_from_plan(plan).map_err(|_| {
+            error(
+                ErrorKind::InvalidInput,
+                "changes requires a filter-only selection; put event windows after changes()",
+            )
+        })?;
+        entries.validate_root()?;
+        // Register before the baseline. Events racing with the walk stay
+        // queued and are applied after the initial set has been delivered.
+        let (_subscription, invalidations, overflow, canonical) = root_hub(&entries.root, wake)?;
+        let entries = Entries {
+            root: canonical,
+            kind: entries.kind,
+        };
+        let is_closed = || tx.is_closed();
+        let initial = selected_inventory(&entries, &entries.root, false, &is_closed, &filter)?;
+        if tx.blocking_send(Message::Ready).is_err() {
+            return Ok(());
+        }
+        let send = |delta: Delta<FileEntry>| tx.blocking_send(Message::Row(map_delta(delta))).is_ok();
+        let mut previous = Inventory::new();
+        let (_, added) = merge_delta(&filter, &mut previous, Inventory::new(), initial)?;
+        for delta in added {
+            if !send(delta) {
                 return Ok(());
             }
-            let send = |kind, file: &FileEntry| {
-                tx.blocking_send(Message::Row(Change {
-                    kind,
-                    file: file.clone(),
-                }))
-                .is_ok()
-            };
-            let mut previous = Inventory::new();
-            let (_, added) = merge_delta(&mut previous, Inventory::new(), initial);
-            for (kind, file) in added.into_values() {
-                if !send(kind, &file) {
-                    return Ok(());
-                }
+        }
+        while !tx.is_closed() {
+            if signals.recv().is_err() || tx.is_closed() {
+                break;
             }
-            let mut last_recovery = std::time::Instant::now();
-            while !tx.is_closed() {
-                let signaled = signals.recv_timeout(RECOVERY_INTERVAL).is_ok();
+            let mut affected = Vec::new();
+            let mut full_rescan = overflow.swap(false, Ordering::AcqRel);
+            let mut received = false;
+            while let Ok(event) = invalidations.try_recv() {
+                received = true;
+                affected.extend(event.paths);
+            }
+            if !received && !full_rescan {
+                continue;
+            }
+            // Coalesce an OS notification burst before reading metadata.
+            // Waiting on `signals` lets `Drop` wake the worker immediately.
+            if received {
+                let _ = signals.recv_timeout(Duration::from_millis(20));
                 if tx.is_closed() {
                     break;
                 }
-                let message = invalidations.try_recv();
-                let mut affected = Vec::new();
-                let mut full_rescan = overflow.swap(false, Ordering::AcqRel)
-                    || last_recovery.elapsed() >= RECOVERY_INTERVAL;
-                let received = message.is_ok();
-                if let Ok(event) = message {
+                while let Ok(event) = invalidations.try_recv() {
                     affected.extend(event.paths);
                 }
-                if !received && !full_rescan && !signaled {
-                    continue;
-                }
-                // Coalesce an OS notification burst before reading metadata.
-                // This avoids reporting an intermediate truncate/write state
-                // as a removal followed by an addition.
-                if received {
-                    std::thread::sleep(Duration::from_millis(20));
-                    while let Ok(event) = invalidations.try_recv() {
-                        affected.extend(event.paths);
-                    }
-                    full_rescan |= overflow.swap(false, Ordering::AcqRel);
-                }
-                if full_rescan {
-                    last_recovery = std::time::Instant::now();
-                }
-                reconcile(
-                    &entries,
-                    &tx,
-                    &mut selection,
-                    &mut previous,
-                    affected,
-                    full_rescan,
-                    &send,
-                )?;
+                full_rescan |= overflow.swap(false, Ordering::AcqRel);
             }
-            Ok(())
-        }))
+            reconcile(
+                &entries,
+                &is_closed,
+                &filter,
+                &mut previous,
+                affected,
+                full_rescan,
+                &send,
+            )?;
+        }
+        Ok(())
+    }))
+}
+
+impl Input<Change> {
+    pub(super) fn changes<M: linqr::ir::WholeRowMode + Send + 'static>(
+        entries: Entries,
+        plan: Plan<FileEntry, FileEntry, M>,
+    ) -> Self {
+        watch_deltas(entries, plan, delta_to_change)
+    }
+}
+
+impl Input<Delta<FileEntry>> {
+    pub(super) fn deltas<M: linqr::ir::WholeRowMode + Send + 'static>(
+        entries: Entries,
+        plan: Plan<FileEntry, FileEntry, M>,
+    ) -> Self {
+        watch_deltas(entries, plan, std::convert::identity)
     }
 }
 
@@ -672,10 +801,9 @@ mod tests {
             root: dir.path().to_owned(),
             kind: None,
         };
-        let (tx, _rx) = channel::<Message<FileEntry>>(8);
         let mut visited = Vec::new();
         entries
-            .walk(&dir.path().join("changed"), true, &tx, |entry| {
+            .walk_sync(&dir.path().join("changed"), true, |entry| {
                 visited.push(entry.path);
                 Ok(true)
             })
@@ -707,10 +835,9 @@ mod tests {
         let invalidated =
             safe_invalidation_path(&entries, &root.path().join("branch/deep/secret.txt")).unwrap();
         assert_eq!(invalidated, root.path().join("branch"));
-        let (tx, _rx) = channel::<Message<FileEntry>>(8);
         let mut visited = Vec::new();
         entries
-            .walk(&invalidated, true, &tx, |entry| {
+            .walk_sync(&invalidated, true, |entry| {
                 visited.push((entry.path, entry.kind));
                 Ok(true)
             })

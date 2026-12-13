@@ -2,11 +2,10 @@
 //! Run: cargo bench -p linqr-integration --bench frontends
 use linqr::prelude::*;
 use linqr_conformance::fixture::*;
-use linqr_jsondoc::*;
-use linqr_sqlite::*;
+use linqr_jsondoc::JsonDoc;
+use linqr_sqlite::Sqlite;
 use std::cell::Cell;
 use std::hint::black_box;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CAPTURE_ITERS: u32 = 100_000;
@@ -138,7 +137,7 @@ fn main() -> anyhow::Result<()> {
     {
         let t = Instant::now();
         for _ in 0..CAPTURE_ITERS {
-            let q: Query<_, _, (), _> = db_less().select(|p| {
+            let q = db_less().select(|p| {
                 (p.id, if p.tier == Tier::Clearance { p.price / 2 } else if p.tier == Tier::Vip && p.featured { p.price - 50 } else { p.price })
             });
             black_box(q.plan().stages().len());
@@ -146,7 +145,7 @@ fn main() -> anyhow::Result<()> {
         let concolic = t.elapsed();
         let t = Instant::now();
         for _ in 0..CAPTURE_ITERS {
-            let q: Query<_, _, (), _> = db_less().select(q!(|p| {
+            let q = db_less().select(q!(|p| {
                 (p.id, match p.tier { Tier::Clearance => p.price / 2, Tier::Vip if p.featured => p.price - 50, _ => p.price })
             }));
             black_box(q.plan().stages().len());
@@ -160,7 +159,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     let seed = seed();
-    let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&seed)?));
+    let sqlite_db = Sqlite::in_memory()?;
+    let table_owned = sqlite_db.create_table::<Product>()?;
+    sqlite_db.insert(&seed)?;
+    let db = &table_owned;
     let rt = tokio::runtime::Builder::new_current_thread().build()?;
     println!("\nEnd to end: capture + lower + cached SQL + execute on in-memory SQLite (200 rows), {E2E_ITERS} iterations\n");
     println!("| predicate | concolic | q! | ratio |");
@@ -192,7 +194,10 @@ fn main() -> anyhow::Result<()> {
     })?;
 
     // The same query on the document-tree provider (200 nested JSON documents).
-    let docs = JsonDocStore::new(&seed)?;
+    let jsondoc_db = JsonDoc::new();
+    jsondoc_db.replace(&seed)?;
+    let docs_owned = jsondoc_db.collection::<Product>();
+    let docs = &docs_owned;
     println!("\nEnd to end: capture + lower + cached pipeline + execute on the document provider (200 documents), {E2E_ITERS} iterations\n");
     println!("| predicate | concolic | q! | ratio |");
     println!("| --- | --- | --- | --- |");
@@ -200,13 +205,13 @@ fn main() -> anyhow::Result<()> {
     let t = Instant::now();
     for i in 0..E2E_ITERS {
         let min = black_box(i as i64 % 1000);
-        check += docs.query(|p| p.available && !p.featured && p.price >= min && p.category == cat).count()?;
+        check += docs.query(|p| p.available && !p.featured && p.price >= min && p.category == cat).count().run()?;
     }
     let concolic = t.elapsed();
     let t = Instant::now();
     for i in 0..E2E_ITERS {
         let min = black_box(i as i64 % 1000);
-        check_q += docs.query(q!(|p| p.available && !p.featured && p.price >= min && p.category == cat)).count()?;
+        check_q += docs.query(q!(|p| p.available && !p.featured && p.price >= min && p.category == cat)).count().run()?;
     }
     let explicit = t.elapsed();
     assert_eq!(check, check_q, "both frontends must count the same documents");

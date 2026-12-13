@@ -71,7 +71,7 @@ fn checked_predicates_preserve_short_circuit_order() {
     let guard_first = Line::plan().query(|l| l.exempt || l.price / l.units > 0);
     let explicit_guard_first = Line::plan().query(q!(|l| l.exempt || l.price / l.units > 0));
     for plan in [guard_first, explicit_guard_first] {
-        assert_eq!(rows.apply(&plan).count(), Ok(1));
+        assert_eq!(rows.apply(&plan).count().run(), Ok(1));
         assert_eq!(eval_unfused_rows(None, &plan, &rows).unwrap().len(), 1);
     }
 
@@ -90,12 +90,12 @@ fn checked_predicates_preserve_short_circuit_order() {
         division_first, explicit_division_first, inline_true, explicit_true,
         inline_false, explicit_false,
     ] {
-        assert_eq!(rows.apply(&plan).count(), Err(EvalError::DivisionByZero));
+        assert_eq!(rows.apply(&plan).count().run(), Err(EvalError::DivisionByZero));
         assert_eq!(eval_unfused_rows(None, &plan, &rows).err(), Some(EvalError::DivisionByZero));
     }
 
-    assert_eq!(rows.query(q!(|l| true || l.price / l.units > 0)).count(), Ok(1));
-    assert_eq!(rows.query(q!(|l| false && l.price / l.units > 0)).count(), Ok(0));
+    assert_eq!(rows.query(q!(|l| true || l.price / l.units > 0)).count().run(), Ok(1));
+    assert_eq!(rows.query(q!(|l| false && l.price / l.units > 0)).count().run(), Ok(0));
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn branch_selects_order_of_checked_conditions() {
             (false, EvalError::ArithmeticOverflow),
         ] {
             let rows = [Line { exempt, price: i64::MAX, units: 0, owner: None }];
-            assert_eq!(rows.apply(&plan).count(), Err(error));
+            assert_eq!(rows.apply(&plan).count().run(), Err(error));
         }
     }
 }
@@ -135,8 +135,8 @@ fn checked_projection_condition_runs_even_when_both_branches_return_the_same_val
     });
     let explicit = Line::plan().select(q!(|l| if l.price / l.units > 0 { l.price } else { l.price }));
     for plan in [inline, explicit] {
-        assert_eq!(rows.apply(&plan).to_vec(), Err(EvalError::DivisionByZero));
-        assert_eq!(safe_rows.apply(&plan).to_vec().unwrap(), [120]);
+        assert_eq!(rows.apply(&plan).all().run(), Err(EvalError::DivisionByZero));
+        assert_eq!(safe_rows.apply(&plan).all().run().unwrap(), [120]);
     }
 }
 
@@ -149,25 +149,25 @@ fn rebound_membership_matches_null_after_projection_distinct_and_grouping() {
     let nulls = owners.clone().query(|o| o.is_in([None]));
     let explicit_nulls = owners.clone().query(q!(|o| (*o).is_in([None])));
     for plan in [nulls, explicit_nulls] {
-        assert_eq!(rows.apply(&plan).to_vec().unwrap(), [None]);
+        assert_eq!(rows.apply(&plan).all().run().unwrap(), [None]);
     }
     let mixed = owners.clone().query(|o| o.is_in([None, Some(7)])).order_by(|o| *o);
-    assert_eq!(rows.apply(&mixed).to_vec().unwrap(), [None, Some(7)]);
+    assert_eq!(rows.apply(&mixed).all().run().unwrap(), [None, Some(7)]);
     let negated = owners.query(q!(|o| !(*o).is_in([None, Some(7)])));
-    assert_eq!(rows.apply(&negated).to_vec().unwrap(), [Some(9)]);
+    assert_eq!(rows.apply(&negated).all().run().unwrap(), [Some(9)]);
 
     let projected = Line::plan().select(|l| if l.owner == Some(9) { None.into() } else { l.owner });
     let inline = projected.clone().query(|o| o.is_in([None, Some(7)]));
     let explicit = projected.query(q!(|o| (*o).is_in([None, Some(7)])));
     for plan in [inline, explicit] {
-        assert_eq!(rows.apply(&plan).to_vec().unwrap(), [None, Some(7), None, Some(7), None]);
+        assert_eq!(rows.apply(&plan).all().run().unwrap(), [None, Some(7), None, Some(7), None]);
     }
 
     let grouped = Line::plan().group_by(|l| l.owner).select(|g| (g.key, g.count()));
     let nulls = grouped.clone().query(|g| g.0.is_in([None]));
     let explicit_nulls = grouped.query(q!(|g| g.0.is_in([None])));
     for plan in [nulls, explicit_nulls] {
-        assert_eq!(rows.apply(&plan).to_vec().unwrap(), [(None, 2)]);
+        assert_eq!(rows.apply(&plan).all().run().unwrap(), [(None, 2)]);
     }
 }
 
@@ -209,7 +209,7 @@ fn fresh_capture_after_interrupted_replay_uses_current_parameters() {
             .map(|p| p.id).collect();
         let actual: Vec<u64> = rows.query(|p| {
             if p.available { p.price < limit || p.price == 400 } else { p.price >= limit }
-        }).select(|p| p.id).collect_into().unwrap();
+        }).select(|p| p.id).collect().run().unwrap();
         assert_eq!(actual, expected);
     }
 }
@@ -268,15 +268,15 @@ fn dynamic_capture_refusal_survives_staging_and_an_empty_source() {
     // 8 independent binary decisions visit 256 leaves, exactly 2,048 reads.
     for terms in [&keywords[..7], &keywords[..8]] {
         let plan = Ticket::try_filter(|t| terms.iter().filter(|kw| t.title.contains(kw)).count() >= 2).unwrap();
-        assert_eq!(rows.apply(&plan).count(), Ok(3));
+        assert_eq!(rows.apply(&plan).count().run(), Ok(3));
     }
     assert!(matches!(Ticket::try_filter(wanted), Err(CaptureError::TotalDecisions)));
-    assert_eq!(rows.query(wanted).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
+    assert_eq!(rows.query(wanted).count().run(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
     let plan = Ticket::filter(wanted);
-    assert_eq!(rows[..0].apply(&plan).take(0).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
-    assert_eq!(rows.query(|t| t.open).apply(&plan).exists(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
-    assert_eq!(rows.query(wanted).select(|t| t.id).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
-    assert_eq!(rows.query(|t| t.open).count(), Ok(3));
+    assert_eq!(rows[..0].apply(&plan).take(0).count().run(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
+    assert_eq!(rows.query(|t| t.open).apply(&plan).exists().run(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
+    assert_eq!(rows.query(wanted).select(|t| t.id).count().run(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
+    assert_eq!(rows.query(|t| t.open).count().run(), Ok(3));
 }
 
 #[test]
@@ -317,8 +317,8 @@ fn threshold_keyword_search_agrees_with_rust_for_both_frontends() {
     for terms in [&keywords[..], &keywords[..0]] {
         for minimum in [0, 1, 2, 3, 4, terms.len() + 1, usize::MAX] {
             let expected = rows.iter().filter(|t| terms.iter().filter(|term| t.title.contains(*term)).count() >= minimum).count();
-            assert_eq!(rows.query(|t| t.title.contains_at_least(terms, minimum)).count(), Ok(expected));
-            assert_eq!(rows.query(q!(|t| t.title.contains_at_least(terms, minimum))).count(), Ok(expected));
+            assert_eq!(rows.query(|t| t.title.contains_at_least(terms, minimum)).count().run(), Ok(expected));
+            assert_eq!(rows.query(q!(|t| t.title.contains_at_least(terms, minimum))).count().run(), Ok(expected));
         }
     }
 }
@@ -330,10 +330,10 @@ fn named_predicate_reuses_its_plan_and_original_bound_values() {
     let urgent = Ticket::filter(|t| t.points >= minimum);
     minimum = 16;
     let newer = Ticket::filter(|t| t.points >= minimum);
-    assert_eq!(rows.apply(&urgent).count(), Ok(3));
-    assert_eq!(rows.apply(&newer).count(), Ok(1));
-    assert_eq!(rows.query(|t| t.open).apply(&urgent).count(), Ok(2));
-    assert_eq!(rows.take(2).apply(&urgent).count(), Ok(0));
+    assert_eq!(rows.apply(&urgent).count().run(), Ok(3));
+    assert_eq!(rows.apply(&newer).count().run(), Ok(1));
+    assert_eq!(rows.query(|t| t.open).apply(&urgent).count().run(), Ok(2));
+    assert_eq!(rows.take(2).apply(&urgent).count().run(), Ok(0));
 }
 
 #[test]
@@ -343,7 +343,7 @@ fn nested_unadorned_capture_preserves_outer_driver_state() {
         .query(|p| {
             let min_vip_count = rows
                 .query(|inner| inner.available && inner.tier == Tier::Vip && inner.price >= 300)
-                .count().unwrap() as i64;
+                .count().run().unwrap() as i64;
             let _caught = std::panic::catch_unwind(|| {
                 let _ = Product::plan().query(|bad| {
                     if bad.price >= 100 {
@@ -359,7 +359,7 @@ fn nested_unadorned_capture_preserves_outer_driver_state() {
             p.id
         })
         .select(|p| p.id)
-        .to_vec().unwrap();
+        .all().run().unwrap();
 
     // `min_vip_count` is 2 (ids 1 and 2), so `price >= 400 && available && discount.is_some()` yields [1, 2].
     assert_eq!(matched, vec![1, 2]);
@@ -393,12 +393,10 @@ struct WideEntity {
     note: Option<String>,
 }
 
-#[linqr::queries]
 fn filter_wide_entities(rows: &[WideEntity], min_amount: i64) -> Result<Vec<&WideEntity>, EvalError> {
-    let out: Result<Vec<_>, _> = rows
-        .query(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || matches!(r.s1, Stage::Review | Stage::Approved)))
-        .and(|r| r.amount >= min_amount && r.note.is_none());
-    out
+    rows.query(q!(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || matches!(r.s1, Stage::Review | Stage::Approved))))
+        .and(q!(|r| r.amount >= min_amount && r.note.is_none()))
+        .collect().run()
 }
 
 #[test]
@@ -422,17 +420,17 @@ fn wide_entity_executes_with_all_capture_spellings() {
     let via_plain = rows
         .query(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || r.s1 == Stage::Review || r.s1 == Stage::Approved))
         .and(|r| r.amount >= 400 && r.note.is_none())
-        .select(|r| r.id).to_vec().unwrap();
+        .select(|r| r.id).all().run().unwrap();
     assert_eq!(via_plain, [1, 3]);
-    let via_attr = filter_wide_entities(&rows, 400).unwrap();
+    let via_helper = filter_wide_entities(&rows, 400).unwrap();
     let via_q: Vec<&WideEntity> = rows
         .query(q!(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || matches!(r.s1, Stage::Review | Stage::Approved))))
         .and(q!(|r| r.amount >= 400 && r.note.is_none()))
-        .collect_into().unwrap();
+        .collect().run().unwrap();
 
-    let attr_ids: Vec<u64> = via_attr.iter().map(|r| r.id).collect();
+    let helper_ids: Vec<u64> = via_helper.iter().map(|r| r.id).collect();
     let q_ids: Vec<u64> = via_q.iter().map(|r| r.id).collect();
-    assert_eq!(attr_ids, vec![1, 3]);
+    assert_eq!(helper_ids, vec![1, 3]);
     assert_eq!(q_ids, vec![1, 3]);
 }
 
@@ -455,10 +453,10 @@ fn optional_comparisons_have_one_meaning_in_both_frontends() {
             assert_eq!(plain.describe(), explicit.describe());
             assert_eq!(plain.params_unredacted(), explicit.params_unredacted());
             for plan in [plain, explicit] {
-                assert_eq!(rows.apply(&plan).select(|p| (p.have, p.want)).to_vec().unwrap(), expected);
+                assert_eq!(rows.apply(&plan).select(|p| (p.have, p.want)).all().run().unwrap(), expected);
             }
-            assert_eq!(rows.query(|$r| $expr).count(), Ok(expected.len()));
-            assert_eq!(rows.query(q!(|$r| $expr)).count(), Ok(expected.len()));
+            assert_eq!(rows.query(|$r| $expr).count().run(), Ok(expected.len()));
+            assert_eq!(rows.query(q!(|$r| $expr)).count().run(), Ok(expected.len()));
         }};
     }
     compare!(r, r.have == r.want);
@@ -478,13 +476,12 @@ fn computed_membership_uses_the_same_operand_in_both_frontends() {
         Product::filter(|p| p.name.trim().is_in(["GPU".to_owned()])),
         Product::filter(q!(|p| p.name.trim().is_in(["GPU".to_owned()]))),
     ] {
-        assert_eq!(rows.apply(&plan).count(), Ok(expected));
+        assert_eq!(rows.apply(&plan).count().run(), Ok(expected));
     }
 }
 
-#[queries]
 fn attributed_pair_count(rows: &Vec<Pair>) -> Result<usize, EvalError> {
-    rows.query(|r| r.have == r.want).count()
+    rows.query(q!(|r| r.have == r.want)).count().run()
 }
 
 #[test]
@@ -509,19 +506,19 @@ fn integer_normalization_and_expression_order_are_shared() {
         Line::plan().select(|l| (l.price / l.units) + (l.price + 1)),
         Line::plan().select(q!(|l| (l.price / l.units) + (l.price + 1))),
     ] {
-        assert_eq!(rows.apply(&plan).to_vec(), Err(EvalError::DivisionByZero));
+        assert_eq!(rows.apply(&plan).all().run(), Err(EvalError::DivisionByZero));
     }
 }
 
 #[test]
 fn optional_text_accepts_an_untyped_none_and_a_borrowed_literal() {
     let rows = sample_rows();
-    assert_eq!(rows.query(|p| p.tag == None).count(), Ok(2));
-    assert_eq!(rows.query(q!(|p| p.tag == None)).count(), Ok(2));
-    assert_eq!(rows.query(|p| p.tag == Some("INTERNAL")).count(), Ok(1));
-    assert_eq!(rows.query(q!(|p| None != p.tag && p.tag == Some("INTERNAL"))).count(), Ok(1));
+    assert_eq!(rows.query(|p| p.tag == None).count().run(), Ok(2));
+    assert_eq!(rows.query(q!(|p| p.tag == None)).count().run(), Ok(2));
+    assert_eq!(rows.query(|p| p.tag == Some("INTERNAL")).count().run(), Ok(1));
+    assert_eq!(rows.query(q!(|p| None != p.tag && p.tag == Some("INTERNAL"))).count().run(), Ok(1));
     let tag = Some("INTERNAL".to_owned());
-    assert_eq!(rows.query(q!(|p| p.tag == tag)).count(), Ok(1));
+    assert_eq!(rows.query(q!(|p| p.tag == tag)).count().run(), Ok(1));
 }
 
 #[test]
@@ -575,12 +572,12 @@ fn wide_projections_and_self_join_bind_each_flag_to_its_own_row() {
     ];
     let q = Bits::plan().query(|p| p.h && !p.a);
     assert_eq!(q.describe(), Bits::plan().query(q!(|p| p.h && !p.a)).describe());
-    assert_eq!(rows.apply(&q).count(), Ok(1));
-    assert_eq!(rows.order_by(|p| p.h).select(|p| (p.a, p.h)).to_vec().unwrap(),
+    assert_eq!(rows.apply(&q).count().run(), Ok(1));
+    assert_eq!(rows.order_by(|p| p.h).select(|p| (p.a, p.h)).all().run().unwrap(),
         [(true, false), (false, true)]);
     assert_eq!(rows.join(rows.on(|l, r| l.e == r.e))
         .query(|l, r| l.a && !r.a && r.h)
-        .select(|l, r| (r.h, l.h)).to_vec().unwrap(), [(true, false)]);
+        .select(|l, r| (r.h, l.h)).all().run().unwrap(), [(true, false)]);
 }
 
 #[test]
@@ -602,8 +599,8 @@ fn direct_comparisons_keep_their_binding_order_when_the_tree_grows() {
     let late = by_threshold(949);
     for (filter, value) in [(&early, 299), (&late, 949), (&early, 299)] {
         let expected = rows.iter().filter(|p| p.price > value).count();
-        assert_eq!(rows.apply(filter).count(), Ok(expected));
-        assert_eq!(rows.apply(filter).query(|p| p.available).count(),
+        assert_eq!(rows.apply(filter).count().run(), Ok(expected));
+        assert_eq!(rows.apply(filter).query(|p| p.available).count().run(),
             Ok(rows.iter().filter(|p| p.price > value && p.available).count()));
     }
 }
@@ -617,9 +614,9 @@ fn compact_predicates_retain_both_replay_outcomes() {
         t.points > 7 && t.points >= 8
     });
     assert_eq!(calls.get(), 2);
-    assert_eq!(rows.apply(&direct).count(), Ok(3));
-    assert_eq!(rows.query(|t| !(t.points > 7)).count(), Ok(2));
-    assert_eq!(rows.query(|t| if t.points > 7 { t.open } else { !t.open }).count(),
+    assert_eq!(rows.apply(&direct).count().run(), Ok(3));
+    assert_eq!(rows.query(|t| !(t.points > 7)).count().run(), Ok(2));
+    assert_eq!(rows.query(|t| if t.points > 7 { t.open } else { !t.open }).count().run(),
         Ok(rows.iter().filter(|t| (t.points > 7) == t.open).count()));
     let drift = Cell::new(4);
     assert!(matches!(Ticket::try_filter(|t| t.points >= drift.replace(8)), Err(CaptureError::ReplayDrift)));
@@ -633,14 +630,14 @@ fn single_measure_and_checked_fallback_observe_the_same_rows() {
     let sum = rows.apply(&open).sum(|t| {
         calls.set(calls.get() + 1);
         t.points
-    });
+    }).run();
     assert_eq!(calls.get(), 1);
-    assert_eq!(sum, rows.apply(&open).sum(q!(|t| t.points)));
-    assert_eq!(rows.apply(&open).sum(|t| 9 / t.points), Err(EvalError::DivisionByZero));
-    assert_eq!(rows.apply(&open).sum(q!(|t| 9 / t.points)), Err(EvalError::DivisionByZero));
-    let guarded = rows.apply(&open).sum(|t| if t.points > 0 { 9 / t.points } else { t.points });
+    assert_eq!(sum, rows.apply(&open).sum(q!(|t| t.points)).run());
+    assert_eq!(rows.apply(&open).sum(|t| 9 / t.points).run(), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.apply(&open).sum(q!(|t| 9 / t.points)).run(), Err(EvalError::DivisionByZero));
+    let guarded = rows.apply(&open).sum(|t| if t.points > 0 { 9 / t.points } else { t.points }).run();
     assert_eq!(guarded, Ok(1));
-    assert_eq!(guarded, rows.apply(&open).sum(q!(|t| if t.points > 0 { 9 / t.points } else { t.points })));
+    assert_eq!(guarded, rows.apply(&open).sum(q!(|t| if t.points > 0 { 9 / t.points } else { t.points })).run());
 }
 
 #[test]
@@ -661,10 +658,10 @@ fn proxy_fields_are_local_to_their_capture() {
         assert_eq!(Key::try_filter(|_| o.open).err(), Some(rejected));
         assert_eq!(Key::plan().select(|_| o.points).capture_error(), Some(rejected));
         assert_eq!(Key::plan().order_by(|_| o.points).capture_error(), Some(rejected));
-        o.open && keys.query(|k| k.id == 2).exists().unwrap()
+        o.open && keys.query(|k| k.id == 2).exists().run().unwrap()
     }).unwrap();
-    assert_eq!(rows.apply(&outer).count(), Ok(3));
-    assert_eq!(rows.with(keys.on(|a, b| a.id == b.id)).select(|r| r.id).to_vec(), Ok(vec![2]));
+    assert_eq!(rows.apply(&outer).count().run(), Ok(3));
+    assert_eq!(rows.with(keys.on(|a, b| a.id == b.id)).select(|r| r.id).all().run(), Ok(vec![2]));
 }
 
 #[test]

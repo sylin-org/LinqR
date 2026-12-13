@@ -14,10 +14,12 @@
 
 use crate::collections::prepared::NativeRead;
 use crate::ir::{ExprId, ExprNode, FieldId, PlanArena, Scalar};
-use std::cell::{Cell, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, RefCell, RefMut};
+use std::rc::Rc;
 
 /// The kind of value a column holds. Several Rust types share one where they compare alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ColType {
     U64,
     I64,
@@ -536,6 +538,9 @@ pub trait Field: Sized + 'static {
     type Fields: Copy;
     /// `q!` column handle, or `NotAColumn` for nested rows.
     type Leaf;
+    type NullableProxy;
+    type NullableFields: Copy;
+    type NullableLeaf;
     const LEAVES: usize;
     #[doc(hidden)]
     fn direct_field(_path: &[&str]) -> Option<FieldId> { None }
@@ -547,9 +552,14 @@ pub trait Field: Sized + 'static {
     fn inert_proxy() -> Self::Proxy;
     fn fields_at(base: u16) -> Self::Fields;
     fn leaf_at(arena: &mut PlanArena, base: u16) -> Self::Leaf;
+    fn make_nullable_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field_base: u16) -> Self::NullableProxy;
+    fn inert_nullable_proxy() -> Self::NullableProxy;
+    fn nullable_fields_at(base: u16) -> Self::NullableFields;
+    fn nullable_leaf_at(arena: &mut PlanArena, base: u16) -> Self::NullableLeaf;
     /// The value of this field's `i`-th leaf.
     fn scalar_at(&self, i: usize) -> Scalar;
     fn duplicate(&self) -> Self;
+    fn try_field_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError>;
     #[doc(hidden)]
     fn scan_leaf<Root: Queryable, const BASE: u16>(
         _offset: usize,
@@ -572,6 +582,9 @@ impl Field for bool {
     type Proxy = bool;
     type Fields = NotNested;
     type Leaf = crate::explicit::Ex<bool>;
+    type NullableProxy = crate::capture::Val<Option<Self>>;
+    type NullableFields = NotNested;
+    type NullableLeaf = crate::explicit::Ex<Option<Self>>;
     const LEAVES: usize = 1;
     fn direct_field(path: &[&str]) -> Option<FieldId> {
         path.is_empty().then_some(FieldId(0))
@@ -591,11 +604,30 @@ impl Field for bool {
     fn leaf_at(a: &mut PlanArena, base: u16) -> crate::explicit::Ex<bool> {
         crate::explicit::Ex::new(a.intern(ExprNode::Field(FieldId(base))))
     }
+    fn make_nullable_proxy_at(
+        _: &mut PlanArena,
+        _: crate::capture::Probe,
+        field_base: u16,
+    ) -> Self::NullableProxy {
+        crate::capture::Val::field(FieldId(field_base))
+    }
+    fn inert_nullable_proxy() -> Self::NullableProxy {
+        crate::capture::Val::new(INERT_EXPR)
+    }
+    fn nullable_fields_at(_: u16) -> Self::NullableFields {
+        NotNested
+    }
+    fn nullable_leaf_at(a: &mut PlanArena, base: u16) -> Self::NullableLeaf {
+        crate::explicit::Ex::new(a.intern(ExprNode::Field(FieldId(base))))
+    }
     fn scalar_at(&self, _: usize) -> Scalar {
         self.to_scalar()
     }
     fn duplicate(&self) -> Self {
         *self
+    }
+    fn try_field_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
+        <Self as FromRow>::try_from_row(it)
     }
     fn scan_leaf<Root: Queryable, const BASE: u16>(
         offset: usize,
@@ -626,6 +658,9 @@ macro_rules! val_column_field {
             type Proxy = crate::capture::Val<$t>;
             type Fields = NotNested;
             type Leaf = crate::explicit::Ex<$t>;
+            type NullableProxy = crate::capture::Val<Option<Self>>;
+            type NullableFields = NotNested;
+            type NullableLeaf = crate::explicit::Ex<Option<Self>>;
             const LEAVES: usize = 1;
             fn direct_field(path: &[&str]) -> Option<FieldId> {
                 path.is_empty().then_some(FieldId(0))
@@ -648,12 +683,31 @@ macro_rules! val_column_field {
             fn leaf_at(a: &mut PlanArena, base: u16) -> crate::explicit::Ex<$t> {
                 crate::explicit::Ex::new(a.intern(ExprNode::Field(FieldId(base))))
             }
+            fn make_nullable_proxy_at(
+                _: &mut PlanArena,
+                _: crate::capture::Probe,
+                field_base: u16,
+            ) -> Self::NullableProxy {
+                crate::capture::Val::field(FieldId(field_base))
+            }
+            fn inert_nullable_proxy() -> Self::NullableProxy {
+                crate::capture::Val::new(INERT_EXPR)
+            }
+            fn nullable_fields_at(_: u16) -> Self::NullableFields {
+                NotNested
+            }
+            fn nullable_leaf_at(a: &mut PlanArena, base: u16) -> Self::NullableLeaf {
+                crate::explicit::Ex::new(a.intern(ExprNode::Field(FieldId(base))))
+            }
             #[inline]
             fn scalar_at(&self, _: usize) -> Scalar {
                 self.to_scalar()
             }
             fn duplicate(&self) -> Self {
                 self.dup()
+            }
+            fn try_field_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
+                <Self as FromRow>::try_from_row(it)
             }
             #[inline]
             fn scan_leaf<Root: Queryable, const BASE: u16>(
@@ -682,43 +736,187 @@ macro_rules! val_column_field {
 val_column_field!(u64, usize, i64, i8, i16, i32, u8, u16, u32, f64, f32, char, String, Vec<u8>);
 val_column_field!(@body [<E: QueryableEnum + ColumnType>] E);
 
-impl<T: ColumnType> Field for Option<T> {
-    type Proxy = crate::capture::Val<Option<T>>;
-    type Fields = NotNested;
-    type Leaf = crate::explicit::Ex<Option<T>>;
-    const LEAVES: usize = 1;
+/// A field type that can be wrapped in `Option<Self>`: both leaf column types and
+/// `#[derive(Queryable)]` structs.
+pub trait OptionalField: Sized + 'static {
+    type OptProxy;
+    type OptFields: Copy;
+    type OptLeaf;
+    const LEAVES: usize;
+    fn opt_direct_field(_path: &[&str]) -> Option<FieldId> { None }
+    fn push_opt_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
+    fn make_opt_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field_base: u16) -> Self::OptProxy;
+    fn inert_opt_proxy() -> Self::OptProxy;
+    #[doc(hidden)]
+    fn inert_opt_proxy_shared(
+        _arena: Rc<RefCell<PlanArena>>,
+        _field_base: u16,
+    ) -> Self::OptProxy {
+        Self::inert_opt_proxy()
+    }
+    fn opt_fields_at(base: u16) -> Self::OptFields;
+    fn opt_leaf_at(arena: &mut PlanArena, base: u16) -> Self::OptLeaf;
+    fn opt_scalar_at(val: &Option<Self>, i: usize) -> Scalar;
+    fn opt_duplicate(val: &Option<Self>) -> Option<Self>;
+    fn opt_try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Option<Self>, DecodeError>;
+    #[doc(hidden)]
+    fn opt_scan_leaf<Root: Queryable, const BASE: u16>(
+        _offset: usize,
+    ) -> Option<crate::collections::prepared::Field<Root>> {
+        None
+    }
+    #[doc(hidden)]
+    fn opt_visit_leaf<Root: Queryable, V: crate::collections::prepared::ColumnVisitor<Root>>(
+        offset: usize,
+        base: u16,
+        visitor: V,
+        _read: impl Fn(&Root) -> &Option<Self>,
+    ) -> V::Out {
+        visitor.indirect(FieldId(base + offset as u16))
+    }
+}
+
+macro_rules! leaf_optional_field {
+    ($($t:ty),+ $(,)?) => { $(crate::entity::leaf_optional_field!(@body [] $t);)+ };
+    (@body [$($generics:tt)*] $t:ty) => {
+        impl $($generics)* crate::entity::OptionalField for $t {
+            type OptProxy = crate::capture::Val<Option<Self>>;
+            type OptFields = crate::entity::NotNested;
+            type OptLeaf = crate::explicit::Ex<Option<Self>>;
+            const LEAVES: usize = 1;
+            fn opt_direct_field(path: &[&str]) -> Option<crate::ir::FieldId> {
+                path.is_empty().then_some(crate::ir::FieldId(0))
+            }
+            fn push_opt_columns(
+                prefix: &[&'static str],
+                name: &'static str,
+                out: &mut Vec<crate::entity::ColumnDef>,
+            ) {
+                out.push(crate::entity::leaf_column::<Option<Self>>(prefix, name));
+            }
+            fn make_opt_proxy_at(
+                _: &mut crate::ir::PlanArena,
+                _: crate::capture::Probe,
+                field_base: u16,
+            ) -> Self::OptProxy {
+                crate::capture::Val::field(crate::ir::FieldId(field_base))
+            }
+            fn inert_opt_proxy() -> Self::OptProxy {
+                crate::capture::Val::new(crate::entity::INERT_EXPR)
+            }
+            fn opt_fields_at(_: u16) -> Self::OptFields {
+                crate::entity::NotNested
+            }
+            fn opt_leaf_at(a: &mut crate::ir::PlanArena, base: u16) -> Self::OptLeaf {
+                crate::explicit::Ex::new(
+                    a.intern(crate::ir::ExprNode::Field(crate::ir::FieldId(base))),
+                )
+            }
+            #[inline]
+            fn opt_scalar_at(val: &Option<Self>, _: usize) -> crate::ir::Scalar {
+                crate::entity::ColumnType::to_scalar(val)
+            }
+            fn opt_duplicate(val: &Option<Self>) -> Option<Self> {
+                crate::entity::ColumnType::dup(val)
+            }
+            fn opt_try_from_row(
+                it: &mut dyn Iterator<Item = crate::ir::Scalar>,
+            ) -> Result<Option<Self>, crate::entity::DecodeError> {
+                <Option<Self> as crate::entity::FromRow>::try_from_row(it)
+            }
+            #[inline]
+            fn opt_scan_leaf<Root: crate::entity::Queryable, const BASE: u16>(
+                offset: usize,
+            ) -> Option<crate::collections::prepared::Field<Root>> {
+                (offset == 0)
+                    .then(|| crate::collections::prepared::scalar_field::<Root, Option<Self>, BASE>())
+                    .flatten()
+            }
+            #[inline]
+            fn opt_visit_leaf<
+                Root: crate::entity::Queryable,
+                V: crate::collections::prepared::ColumnVisitor<Root>,
+            >(
+                offset: usize,
+                base: u16,
+                visitor: V,
+                read: impl Fn(&Root) -> &Option<Self>,
+            ) -> V::Out {
+                if offset == 0 {
+                    visitor.column(read)
+                } else {
+                    visitor.indirect(crate::ir::FieldId(base + offset as u16))
+                }
+            }
+        }
+    };
+}
+pub(crate) use leaf_optional_field;
+
+leaf_optional_field!(bool, u64, usize, i64, i8, i16, i32, u8, u16, u32, f64, f32, char, String, Vec<u8>);
+leaf_optional_field!(@body [<E: QueryableEnum + ColumnType>] E);
+
+impl<T: OptionalField> Field for Option<T> {
+    type Proxy = T::OptProxy;
+    type Fields = T::OptFields;
+    type Leaf = T::OptLeaf;
+    type NullableProxy = T::OptProxy;
+    type NullableFields = T::OptFields;
+    type NullableLeaf = T::OptLeaf;
+    const LEAVES: usize = T::LEAVES;
     fn direct_field(path: &[&str]) -> Option<FieldId> {
-        path.is_empty().then_some(FieldId(0))
+        T::opt_direct_field(path)
     }
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
-        out.push(leaf_column::<Self>(prefix, name));
+        T::push_opt_columns(prefix, name, out);
     }
-    fn make_proxy_at(_: &mut PlanArena, _: crate::capture::Probe, field_base: u16) -> crate::capture::Val<Option<T>> {
-        crate::capture::Val::field(FieldId(field_base))
+    fn make_proxy_at(
+        arena: &mut PlanArena,
+        probe: crate::capture::Probe,
+        field_base: u16,
+    ) -> Self::Proxy {
+        T::make_opt_proxy_at(arena, probe, field_base)
     }
-    fn inert_proxy() -> crate::capture::Val<Option<T>> {
-        crate::capture::Val::new(INERT_EXPR)
+    fn inert_proxy() -> Self::Proxy {
+        T::inert_opt_proxy()
     }
-    fn fields_at(_: u16) -> NotNested {
-        NotNested
+    fn fields_at(base: u16) -> Self::Fields {
+        T::opt_fields_at(base)
     }
-    fn leaf_at(a: &mut PlanArena, base: u16) -> crate::explicit::Ex<Option<T>> {
-        crate::explicit::Ex::new(a.intern(ExprNode::Field(FieldId(base))))
+    fn leaf_at(arena: &mut PlanArena, base: u16) -> Self::Leaf {
+        T::opt_leaf_at(arena, base)
+    }
+    fn make_nullable_proxy_at(
+        arena: &mut PlanArena,
+        probe: crate::capture::Probe,
+        field_base: u16,
+    ) -> Self::NullableProxy {
+        T::make_opt_proxy_at(arena, probe, field_base)
+    }
+    fn inert_nullable_proxy() -> Self::NullableProxy {
+        T::inert_opt_proxy()
+    }
+    fn nullable_fields_at(base: u16) -> Self::NullableFields {
+        T::opt_fields_at(base)
+    }
+    fn nullable_leaf_at(arena: &mut PlanArena, base: u16) -> Self::NullableLeaf {
+        T::opt_leaf_at(arena, base)
     }
     #[inline]
-    fn scalar_at(&self, _: usize) -> Scalar {
-        self.to_scalar()
+    fn scalar_at(&self, i: usize) -> Scalar {
+        T::opt_scalar_at(self, i)
     }
     fn duplicate(&self) -> Self {
-        self.dup()
+        T::opt_duplicate(self)
+    }
+    fn try_field_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
+        T::opt_try_from_row(it)
     }
     #[inline]
     fn scan_leaf<Root: Queryable, const BASE: u16>(
         offset: usize,
     ) -> Option<crate::collections::prepared::Field<Root>> {
-        (offset == 0)
-            .then(|| crate::collections::prepared::scalar_field::<Root, Self, BASE>())
-            .flatten()
+        T::opt_scan_leaf::<Root, BASE>(offset)
     }
     #[inline]
     fn visit_leaf<Root: Queryable, V: crate::collections::prepared::ColumnVisitor<Root>>(
@@ -727,11 +925,7 @@ impl<T: ColumnType> Field for Option<T> {
         visitor: V,
         read: impl Fn(&Root) -> &Self,
     ) -> V::Out {
-        if offset == 0 {
-            visitor.column(read)
-        } else {
-            visitor.indirect(FieldId(base + offset as u16))
-        }
+        T::opt_visit_leaf(offset, base, visitor, read)
     }
 }
 
@@ -774,7 +968,7 @@ tuple_from_row!(A, B, C, D, E, F);
 /// the explicit frontend lends the plan's arena through it for the single call of a `q!` closure.
 pub struct ProxyCtx {
     pub(crate) owner: crate::capture::Owner,
-    arena: RefCell<PlanArena>,
+    arena: OnceCell<Rc<RefCell<PlanArena>>>,
     // An initial explicit capture can describe a single operation before it needs an arena.
     initial: Cell<Option<&'static Schema>>,
     pending: Cell<Option<crate::ir::KnownExpr>>,
@@ -785,7 +979,7 @@ impl Default for ProxyCtx {
     fn default() -> Self {
         Self {
             owner: crate::capture::Owner::current(),
-            arena: RefCell::new(PlanArena::default()),
+            arena: OnceCell::new(),
             initial: Cell::new(None),
             pending: Cell::new(None),
             field_base: 0,
@@ -795,10 +989,13 @@ impl Default for ProxyCtx {
 
 impl ProxyCtx {
     pub fn new(arena: PlanArena) -> Self {
-        Self { arena: RefCell::new(arena), ..Self::default() }
+        Self { arena: OnceCell::from(Rc::new(RefCell::new(arena))), ..Self::default() }
     }
     pub fn with_field_base(field_base: u16) -> Self {
         Self { field_base, ..Self::default() }
+    }
+    pub fn shared(arena: Rc<RefCell<PlanArena>>, field_base: u16) -> Self {
+        Self { arena: OnceCell::from(arena), field_base, ..Self::default() }
     }
     pub fn field_base(&self) -> u16 {
         self.field_base
@@ -806,7 +1003,6 @@ impl ProxyCtx {
     pub(crate) fn begin(&self, schema: &'static Schema) {
         self.initial.set(Some(schema));
     }
-    pub(crate) fn initial_schema(&self) -> Option<&'static Schema> { self.initial.get() }
     pub(crate) fn defer(&self, expr: crate::ir::KnownExpr) -> bool {
         if self.initial.get().is_none() || self.pending.get().is_some() { return false; }
         self.pending.set(Some(expr));
@@ -814,7 +1010,10 @@ impl ProxyCtx {
     }
     pub(crate) fn pending(&self) -> Option<crate::ir::KnownExpr> { self.pending.get() }
     pub fn arena(&self) -> RefMut<'_, PlanArena> {
-        let mut arena = self.arena.borrow_mut();
+        let mut arena = self
+            .arena
+            .get_or_init(|| Rc::new(RefCell::new(PlanArena::default())))
+            .borrow_mut();
         if let Some(schema) = self.initial.take() {
             *arena = PlanArena::for_schema(schema);
             if let Some(expr) = self.pending.take() {
@@ -868,6 +1067,14 @@ pub trait Queryable: FromRow + 'static {
     }
     /// A proxy that only carries `arena`, for the explicit frontend. Its column handles are never read.
     fn inert_proxy(arena: PlanArena) -> Self::Proxy;
+    #[doc(hidden)]
+    fn inert_proxy_shared(
+        arena: Rc<RefCell<PlanArena>>,
+        _field_base: u16,
+    ) -> Self::Proxy {
+        let taken = std::mem::take(&mut *arena.borrow_mut());
+        Self::inert_proxy(taken)
+    }
     fn field_scalar(&self, f: FieldId) -> Scalar;
     /// Optional native selection primitive for this column.
     #[doc(hidden)]
@@ -912,6 +1119,16 @@ pub trait Queryable: FromRow + 'static {
             .map(|i| self.try_field_scalar(FieldId(i as u16)))
             .collect()
     }
+}
+
+/// An entity with a declared primary key (`id` or `#[linqr(key)]`), enabling `.find(key)`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not declare a primary key for `.find(key)`",
+    note = "name a column `id` or annotate the key field with `#[linqr(key)]`"
+)]
+pub trait HasKey: Queryable {
+    type Key: ColumnType;
+    const KEY_FIELD: FieldId;
 }
 
 /// Helpers the derive output calls.

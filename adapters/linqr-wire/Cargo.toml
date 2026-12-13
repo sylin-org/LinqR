@@ -1,0 +1,16 @@
+[package]
+name = "linqr-wire"
+description = "MCP, agent, and REST dynamic JSON wire queries and Permit-filtered JSON Schemas for LinqR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+readme.workspace = true
+exclude.workspace = true
+license.workspace = true
+
+[dependencies]
+linqr = { workspace = true, features = ["guard", "policy"] }
+serde.workspace = true
+serde_json.workspace = true

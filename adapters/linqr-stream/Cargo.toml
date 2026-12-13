@@ -1,6 +1,6 @@
 [package]
 name = "linqr-stream"
-description = "Query asynchronous streams and follow changing answers to LinqR questions."
+description = "Query asynchronous streams and follow rolling and signal-driven answers to LinqR questions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,11 +10,7 @@ readme.workspace = true
 exclude.workspace = true
 license.workspace = true
 
-[features]
-polling = ["dep:tokio"]
-
 [dependencies]
-tokio = { version = "1.40", optional = true, features = ["time"] }
 futures-util = { version = "0.3", default-features = false, features = ["async-await"] }
 futures-core = "0.3"
 linqr.workspace = true
@@ -22,3 +18,4 @@ linqr.workspace = true
 [dev-dependencies]
 futures-channel = "0.3"
 futures-util = "0.3"
+tokio.workspace = true

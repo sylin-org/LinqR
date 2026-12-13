@@ -1,13 +1,13 @@
 use futures_channel::mpsc;
-use futures_util::{stream, task::noop_waker_ref, FutureExt};
-use linqr::{prelude::*, watch::RunFacts};
-use linqr_stream::{Feed, FeedError};
+use futures_util::{stream, task::noop_waker_ref, FutureExt, StreamExt, TryStreamExt};
+use linqr::prelude::*;
+use linqr_stream::{watch_on, Feed, FeedError, WatchOnExt};
 use std::future::{Future, IntoFuture};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
-#[derive(Queryable)]
+#[derive(Queryable, Clone, Debug, PartialEq, Eq)]
 struct Event {
     id: u64,
     visible: bool,
@@ -17,22 +17,78 @@ struct Event {
 fn capture_refusal_never_opens_or_polls_a_feed() {
     let never_poll = || stream::poll_fn(|_| -> Poll<Option<Event>> { panic!("unexpected poll") });
     let predicate = |event: &EventProxy| {
-        (0..=linqr::ir::MAX_DECISIONS_PER_PROBE).filter(|_| event.id >= 1).count() > 2
+        (0..=linqr::ir::MAX_DECISIONS_PER_PROBE)
+            .filter(|_| event.id >= 1)
+            .count()
+            > 2
     };
     let plan = Event::filter(predicate);
     let refused = FeedError::Evaluation(EvalError::Capture(CaptureError::DecisionsPerProbe));
-    assert_eq!(Feed::new(never_poll()).apply(&plan).take(0).count().now_or_never().unwrap(), Err(refused.clone()));
-    assert_eq!(Feed::new(never_poll()).apply(&plan).at_least(0).now_or_never().unwrap(), Err(refused.clone()));
-    assert_eq!(Feed::new(never_poll()).scoped_filter(&plan).count().now_or_never().unwrap(), Err(refused.clone()));
-    assert_eq!(Feed::new(stream::empty()).apply(&plan).exists().now_or_never().unwrap(), Err(refused.clone()));
-    assert_eq!(Feed::new(never_poll()).apply(&plan).sum(|event| event.id).now_or_never().unwrap(), Err(refused.clone()));
+    assert_eq!(
+        Feed::new(never_poll())
+            .apply(&plan)
+            .take(0)
+            .count()
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(refused.clone())
+    );
+    assert_eq!(
+        Feed::new(never_poll())
+            .apply(&plan)
+            .at_least(0)
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(refused.clone())
+    );
+    assert_eq!(
+        Feed::new(never_poll())
+            .scoped_filter(&plan)
+            .count()
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(refused.clone())
+    );
+    assert_eq!(
+        Feed::new(stream::empty())
+            .apply(&plan)
+            .exists()
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(refused.clone())
+    );
+    assert_eq!(
+        Feed::new(never_poll())
+            .apply(&plan)
+            .sum(|event| event.id)
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(refused.clone())
+    );
 
-    let watched = Feed::new(never_poll()).apply(&plan)
-        .on_start(|_| panic!("a refused query never starts"))
-        .into_future().now_or_never().unwrap();
-    assert!(matches!(watched, Err(error) if error == refused));
-    let mut pager = Feed::new(never_poll()).apply(&plan).select(|event| event.id).paging();
-    assert!(matches!(pager.pull(1).now_or_never().unwrap(), Err(linqr::paging::PageError::Source(error)) if error == refused));
+    let errored = std::sync::atomic::AtomicBool::new(false);
+    let mon = Monitor::new()
+        .on_item(|_: &Event, _| panic!("a refused query never yields items"))
+        .on_finish(|_| panic!("a refused query never finishes"))
+        .on_error(|_, _| errored.store(true, std::sync::atomic::Ordering::Relaxed));
+    let mut rows = Feed::new(never_poll()).apply(&plan).rows().monitor(mon);
+    assert_eq!(rows.next().now_or_never().unwrap(), Err(refused.clone()));
+    assert!(errored.load(std::sync::atomic::Ordering::Relaxed));
+
+    let mut pages = Feed::new(never_poll())
+        .apply(&plan)
+        .select(|event| event.id)
+        .rows()
+        .pages(1);
+    assert!(matches!(
+        pages.next().now_or_never().unwrap(),
+        Err(PageError::Source(error)) if error == refused
+    ));
 }
 
 #[test]
@@ -45,15 +101,21 @@ fn channel_delivers_while_open_and_detaches_on_a_limit_before_a_filter() {
     let items = Mutex::new(Vec::new());
     let percents = Mutex::new(Vec::new());
     let starts = Mutex::new(Vec::new());
-    let watch = Feed::new(rx)
+    let rows = Feed::new(rx)
         .take(3)
         .query(|event| event.visible)
         .select(q!(|event| event.id))
-        .on_start(|facts| starts.lock().unwrap().push(facts))
-        .on_each(|id| items.lock().unwrap().push(id))
-        .on_percent(|percent| percents.lock().unwrap().push(percent));
+        .rows()
+        .monitor(
+            Monitor::new()
+                .on_start(|facts| starts.lock().unwrap().push(facts))
+                .on_item(|id, _| items.lock().unwrap().push(*id))
+                .on_percent(|percent| percents.lock().unwrap().push(percent)),
+        );
 
-    let mut run = Box::pin(assert_send(watch.into_future()));
+    let mut run = Box::pin(assert_send(
+        rows.try_for_each(async |_| Ok::<_, FeedError>(())),
+    ));
     let mut cx = Context::from_waker(noop_waker_ref());
     assert!(starts.lock().unwrap().is_empty());
     assert!(run.as_mut().poll(&mut cx).is_pending());
@@ -79,29 +141,36 @@ fn channel_delivers_while_open_and_detaches_on_a_limit_before_a_filter() {
         visible: false,
     })
     .unwrap();
-    let Poll::Ready(Ok(progress)) = run.as_mut().poll(&mut cx) else {
+    let Poll::Ready(Ok(report)) = run.as_mut().poll(&mut cx) else {
         panic!("the feed should finish after three arrivals");
     };
     assert!(tx.is_closed());
     assert_eq!(*items.lock().unwrap(), [17, 4]);
     assert_eq!(*starts.lock().unwrap(), [RunFacts::stream()]);
-    assert_eq!(progress.facts, RunFacts::stream());
-    assert_eq!(progress.seen, Some(3));
-    assert_eq!(progress.yielded, 2);
-    assert_eq!(progress.percent(), None);
+    assert_eq!(report.progress.facts, RunFacts::stream());
+    assert_eq!(report.progress.seen, Some(3));
+    assert_eq!(report.progress.yielded, 2);
+    assert_eq!(report.progress.percent(), None);
     assert!(percents.lock().unwrap().is_empty());
 }
 
 #[test]
-fn dropping_a_pending_watch_disconnects_a_live_sender() {
+fn dropping_a_pending_cursor_disconnects_a_live_sender_and_cancels_monitor() {
     let (tx, rx) = mpsc::channel::<Event>(1);
-    let mut run = Box::pin(Feed::new(rx).take(1).on_each(|_| {}).into_future());
-    assert!(run
-        .as_mut()
-        .poll(&mut Context::from_waker(noop_waker_ref()))
-        .is_pending());
-    assert!(!tx.is_closed());
-    drop(run);
+    let mut canceled = false;
+    {
+        let mut rows = Feed::new(rx)
+            .take(1)
+            .rows()
+            .monitor(Monitor::new().on_cancel(|_| canceled = true));
+        let mut run = Box::pin(rows.next());
+        assert!(run
+            .as_mut()
+            .poll(&mut Context::from_waker(noop_waker_ref()))
+            .is_pending());
+        assert!(!tx.is_closed());
+    }
+    assert!(canceled);
     assert!(tx.is_closed());
 }
 
@@ -117,8 +186,10 @@ fn natural_close_completes_after_delivering_queued_events() {
     let mut ids = Vec::new();
     let run = Feed::new(rx)
         .query(q!(|event| event.visible))
-        .on_each(|event| ids.push(event.id));
-    assert!(run.into_future().now_or_never().unwrap().is_ok());
+        .rows()
+        .monitor(Monitor::new().on_item(|event: &Event, _| ids.push(event.id)))
+        .try_for_each(async |_| Ok::<_, FeedError>(()));
+    assert!(run.now_or_never().unwrap().is_ok());
     assert_eq!(ids, [12]);
 }
 
@@ -132,15 +203,17 @@ fn zero_limit_and_sort_do_not_poll_upstream() {
     let zero = Feed::new(never_poll())
         .query(q!(|event| event.visible))
         .take(0)
-        .on_each(|_| {});
-    assert!(zero.into_future().now_or_never().unwrap().is_ok());
+        .rows()
+        .try_for_each(async |_| Ok::<_, FeedError>(()));
+    assert!(zero.now_or_never().unwrap().is_ok());
 
     let sorted = Feed::new(never_poll())
         .take(2)
         .order_by(|event| event.id)
-        .on_each(|_| {});
+        .all()
+        .into_future();
     assert!(matches!(
-        sorted.into_future().now_or_never(),
+        sorted.now_or_never(),
         Some(Err(FeedError::UnsupportedSort))
     ));
 }
@@ -154,23 +227,21 @@ fn evaluation_error_disconnects_a_live_sender() {
 
     let (mut tx, rx) = mpsc::channel::<Measurement>(1);
     tx.try_send(Measurement { value: f64::NAN }).unwrap();
-    let mut run = Box::pin(
-        Feed::new(rx)
-            .select(q!(|reading| reading.value))
-            .on_each(|_| panic!("invalid data reached the callback"))
-            .into_future(),
-    );
+    let mut rows = Feed::new(rx)
+        .select(q!(|reading| reading.value))
+        .rows()
+        .monitor(Monitor::new().on_item(|_, _| panic!("invalid data reached the callback")));
     assert!(matches!(
-        run.as_mut()
-            .poll(&mut Context::from_waker(noop_waker_ref())),
-        Poll::Ready(Err(FeedError::Evaluation(EvalError::NonFiniteFloat)))
+        rows.next().now_or_never(),
+        Some(Err(FeedError::Evaluation(EvalError::NonFiniteFloat)))
     ));
+    drop(rows);
     assert!(tx.is_closed());
 }
 
 #[test]
 fn named_plan_matches_the_collection_oracle_through_both_frontends() {
-    let rows = [
+    let rows = vec![
         Event {
             id: 7,
             visible: false,
@@ -206,15 +277,18 @@ fn named_plan_matches_the_collection_oracle_through_both_frontends() {
         .skip(1)
         .take(2)
         .select(q!(|event| event.id));
-    let expected = rows.as_slice().apply(&inline).to_vec().unwrap();
+    let expected = rows.apply(&inline).all().run().unwrap();
     assert_eq!(expected, [3, 2]);
+    assert_eq!(rows.apply(&inline).count().run().unwrap(), 2);
 
     for plan in [inline, explicit] {
-        let mut results = Vec::new();
-        let run = Feed::new(stream::iter(rows.iter().map(|row| row.duplicate())))
+        let results = Feed::new(stream::iter(rows.iter().map(|row| row.duplicate())))
             .apply(&plan)
-            .on_each(|id| results.push(id));
-        assert!(run.into_future().now_or_never().unwrap().is_ok());
+            .all()
+            .into_future()
+            .now_or_never()
+            .unwrap()
+            .unwrap();
         assert_eq!(results, expected);
     }
 }
@@ -248,7 +322,7 @@ fn continuously_ready_local_stream_yields_and_wakes_the_runner() {
     let mut run = Box::pin(
         Feed::new(source)
             .query(|event| event.visible)
-            .on_each(|_| panic!())
+            .all()
             .into_future(),
     );
     let wake = Arc::new(WakeCount::default());
@@ -271,11 +345,31 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
     }
 
     let events = vec![
-        OrderEvent { id: 1, tenant: 99, amount: 500 },
-        OrderEvent { id: 2, tenant: 42, amount: 10 },
-        OrderEvent { id: 3, tenant: 42, amount: 25 },
-        OrderEvent { id: 4, tenant: 99, amount: 900 },
-        OrderEvent { id: 5, tenant: 42, amount: 40 },
+        OrderEvent {
+            id: 1,
+            tenant: 99,
+            amount: 500,
+        },
+        OrderEvent {
+            id: 2,
+            tenant: 42,
+            amount: 10,
+        },
+        OrderEvent {
+            id: 3,
+            tenant: 42,
+            amount: 25,
+        },
+        OrderEvent {
+            id: 4,
+            tenant: 99,
+            amount: 900,
+        },
+        OrderEvent {
+            id: 5,
+            tenant: 42,
+            amount: 40,
+        },
     ];
     let make_stream = || {
         stream::iter(events.iter().map(|e| OrderEvent {
@@ -303,6 +397,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
         .scoped(|e| e.tenant == 42)
         .query(|e| e.amount >= 25)
         .count()
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -311,6 +406,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
     let sum = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .sum(|e| e.amount)
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -319,6 +415,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
     let summary = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .summarize(|g| (g.count(), g.sum(|e| e.amount)))
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -348,44 +445,49 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
         Feed::new(infinite_exists)
             .query(|e| e.id == 5)
             .exists()
+            .into_future()
             .now_or_never()
             .unwrap()
             .unwrap()
     );
 
-    // 3. Live stream micro-batch `.paging()`:
-    let mut pager = Feed::new(make_stream())
+    // 3. Live stream micro-batch `.rows().pages(2)`:
+    let mut pages = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .select(|e| (e.id, e.amount))
-        .paging();
+        .rows()
+        .pages(2);
     assert_eq!(
-        pager.pull(2).now_or_never().unwrap().unwrap(),
+        pages.next().now_or_never().unwrap().unwrap(),
         Some(vec![(2, 10), (3, 25)])
     );
-    assert_eq!(pager.position(), 2);
+    assert_eq!(pages.position(), 2);
     assert_eq!(
-        pager.pull(2).now_or_never().unwrap().unwrap(),
+        pages.next().now_or_never().unwrap().unwrap(),
         Some(vec![(5, 40)])
     );
-    assert_eq!(pager.position(), 3);
-    assert_eq!(pager.pull(2).now_or_never().unwrap().unwrap(), None);
+    assert_eq!(pages.position(), 3);
+    assert_eq!(pages.next().now_or_never().unwrap().unwrap(), None);
 
     // 4. Unified whole-stream aggregates (`min`, `max`, `avg`, 5-measure `summarize`) and zero-poll `UnsupportedGroup` refusal:
     let min_amt = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .min(|e| e.amount)
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
     let max_amt = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .max(|e| e.amount)
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
     let avg_amt = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .avg(|e| e.amount)
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -395,13 +497,16 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
 
     let five = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
-        .summarize(|g| (
-            g.count(),
-            g.sum(|e| e.amount),
-            g.min(|e| e.amount),
-            g.max(|e| e.amount),
-            g.avg(|e| e.amount),
-        ))
+        .summarize(|g| {
+            (
+                g.count(),
+                g.sum(|e| e.amount),
+                g.min(|e| e.amount),
+                g.max(|e| e.amount),
+                g.avg(|e| e.amount),
+            )
+        })
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -430,8 +535,6 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
 
 #[test]
 fn distinct_and_joins_refuse_without_polling_upstream() {
-    use linqr::paging::PageError;
-
     #[derive(Queryable, Debug, PartialEq)]
     struct LeftRow {
         id: u64,
@@ -476,6 +579,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
             .scoped(|r| r.amount > 0)
             .distinct()
             .count()
+            .into_future()
             .now_or_never()
             .unwrap(),
         Err(FeedError::UnsupportedDistinct)
@@ -484,18 +588,20 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
         Feed::new(counted_left())
             .select(|r| r.id)
             .distinct()
-            .on_each(|_| panic!("distinct must refuse before polling"))
-            .into_future()
+            .rows()
+            .monitor(Monitor::new().on_item(|_, _| panic!("distinct must refuse before polling")))
+            .try_for_each(async |_| Ok::<_, FeedError>(()))
             .now_or_never()
             .unwrap(),
         Err(FeedError::UnsupportedDistinct)
     );
-    let mut distinct_pager = Feed::new(counted_left())
+    let mut distinct_pages = Feed::new(counted_left())
         .select(|r| r.id)
         .distinct()
-        .paging();
+        .rows()
+        .pages(4);
     assert_eq!(
-        distinct_pager.pull(4).now_or_never().unwrap(),
+        distinct_pages.next().now_or_never().unwrap(),
         Err(PageError::Source(FeedError::UnsupportedDistinct))
     );
     assert!(FeedError::UnsupportedDistinct
@@ -511,13 +617,18 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
     let sum = joined.sum(|l, _| l.amount);
     assert!(tx_l.is_closed(), "sum must release the left stream at dispatch");
     assert!(tx_r.is_closed(), "sum must release the right stream at dispatch");
-    assert_eq!(sum.now_or_never(), Some(Err(FeedError::UnsupportedJoin)));
+    assert_eq!(
+        sum.into_future().now_or_never(),
+        Some(Err(FeedError::UnsupportedJoin))
+    );
 
     let refused = async {
-        Ok(Feed::new(counted_left())
-            .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
-            .sum(|l, _| l.amount)
-            .await?)
+        Ok::<_, FeedError>(
+            Feed::new(counted_left())
+                .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
+                .sum(|l, _| l.amount)
+                .await?,
+        )
     };
     assert_eq!(
         refused.now_or_never(),
@@ -527,6 +638,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
         Feed::new(counted_left())
             .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
             .count()
+            .into_future()
             .now_or_never()
             .unwrap(),
         Err(FeedError::UnsupportedJoin)
@@ -535,12 +647,13 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
         Feed::new(counted_left())
             .join(Feed::new(counted_right()).on(|l, r| l.id == r.left_id))
             .exists()
+            .into_future()
             .now_or_never()
             .unwrap(),
         Err(FeedError::UnsupportedJoin)
     );
 
-    // Projected `JoinedSource<FeedJoin, Pair<..>>` across all 6 terminal families:
+    // Projected `FeedJoined<Pair<..>>` across all terminal families:
     let make_joined = || {
         Feed::new(counted_left())
             .scoped(|l| l.amount > 0)
@@ -556,43 +669,61 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
         Err(FeedError::UnsupportedJoin)
     );
     assert_eq!(
-        make_joined().count().now_or_never().unwrap(),
-        Err(FeedError::UnsupportedJoin)
-    );
-    assert_eq!(
-        make_joined().exists().now_or_never().unwrap(),
-        Err(FeedError::UnsupportedJoin)
-    );
-    assert_eq!(
-        make_joined().at_least(1).now_or_never().unwrap(),
-        Err(FeedError::UnsupportedJoin)
-    );
-    assert_eq!(
-        make_joined().is_unique().now_or_never().unwrap(),
-        Err(FeedError::UnsupportedJoin)
-    );
-    assert_eq!(
-        make_joined().sum(|row| row.1).now_or_never().unwrap(),
+        make_joined().count().into_future().now_or_never().unwrap(),
         Err(FeedError::UnsupportedJoin)
     );
     assert_eq!(
         make_joined()
-            .summarize(|g| (g.count(), g.sum(|row| row.1)))
-            .now_or_never()
-            .unwrap(),
-        Err(FeedError::UnsupportedJoin)
-    );
-    assert_eq!(
-        make_joined()
-            .on_each(|_| panic!("join must refuse before polling"))
+            .exists()
             .into_future()
             .now_or_never()
             .unwrap(),
         Err(FeedError::UnsupportedJoin)
     );
-    let mut joined_pager = make_joined().paging();
     assert_eq!(
-        joined_pager.pull(4).now_or_never().unwrap(),
+        make_joined()
+            .at_least(1)
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined()
+            .is_unique()
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined()
+            .sum(|row| row.1)
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined()
+            .summarize(|g| (g.count(), g.sum(|row| row.1)))
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_joined()
+            .rows()
+            .monitor(Monitor::new().on_item(|_, _| panic!("join must refuse before polling")))
+            .try_for_each(async |_| Ok::<_, FeedError>(()))
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    let mut joined_pages = make_joined().rows().pages(4);
+    assert_eq!(
+        joined_pages.next().now_or_never().unwrap(),
         Err(PageError::Source(FeedError::UnsupportedJoin))
     );
 
@@ -603,8 +734,14 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
     assert!(!tx_wl.is_closed());
     assert!(!tx_wr.is_closed());
     let rows = rel.all().into_future();
-    assert!(tx_wl.is_closed(), "collection must release the left stream at dispatch");
-    assert!(tx_wr.is_closed(), "collection must release the right stream at dispatch");
+    assert!(
+        tx_wl.is_closed(),
+        "collection must release the left stream at dispatch"
+    );
+    assert!(
+        tx_wr.is_closed(),
+        "collection must release the right stream at dispatch"
+    );
     assert_eq!(
         rows.now_or_never().unwrap(),
         Err(FeedError::UnsupportedJoin)
@@ -620,32 +757,45 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
             )
     };
     assert_eq!(
-        make_without().count().now_or_never().unwrap(),
-        Err(FeedError::UnsupportedJoin)
-    );
-    assert_eq!(
-        make_without().exists().now_or_never().unwrap(),
-        Err(FeedError::UnsupportedJoin)
-    );
-    assert_eq!(
-        make_without().at_least(1).now_or_never().unwrap(),
-        Err(FeedError::UnsupportedJoin)
-    );
-    assert_eq!(
-        make_without().sum(|l| l.amount).now_or_never().unwrap(),
+        make_without().count().into_future().now_or_never().unwrap(),
         Err(FeedError::UnsupportedJoin)
     );
     assert_eq!(
         make_without()
-            .on_each(|_| panic!("without must refuse before polling"))
+            .exists()
             .into_future()
             .now_or_never()
             .unwrap(),
         Err(FeedError::UnsupportedJoin)
     );
-    let mut rel_pager = make_without().paging();
     assert_eq!(
-        rel_pager.pull(4).now_or_never().unwrap(),
+        make_without()
+            .at_least(1)
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_without()
+            .sum(|l| l.amount)
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    assert_eq!(
+        make_without()
+            .rows()
+            .monitor(Monitor::new().on_item(|_, _| panic!("without must refuse before polling")))
+            .try_for_each(async |_| Ok::<_, FeedError>(()))
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::UnsupportedJoin)
+    );
+    let mut rel_pages = make_without().rows().pages(4);
+    assert_eq!(
+        rel_pages.next().now_or_never().unwrap(),
         Err(PageError::Source(FeedError::UnsupportedJoin))
     );
 
@@ -717,6 +867,7 @@ fn feed_supports_decimal_aggregates_overflow_and_string_contains() {
     // Single-pass O(1)-memory Decimal aggregates: sum, min, max, avg, summarize
     let total = Feed::new(make_stream())
         .sum(|e| e.amount)
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -724,17 +875,20 @@ fn feed_supports_decimal_aggregates_overflow_and_string_contains() {
 
     let min_val = Feed::new(make_stream())
         .min(q!(|e| e.amount))
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
     let max_val = Feed::new(make_stream())
         .max(|e| e.amount)
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
     let avg_val = Feed::new(make_stream())
         .query(|e| e.memo.contains("RUSH"))
         .avg(|e| e.amount)
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -744,13 +898,16 @@ fn feed_supports_decimal_aggregates_overflow_and_string_contains() {
 
     let summary = Feed::new(make_stream())
         .scoped(|e| e.memo.contains("RUSH"))
-        .summarize(|g| (
-            g.count(),
-            g.sum(|e| e.amount),
-            g.min(|e| e.amount),
-            g.max(|e| e.amount),
-            g.avg(|e| e.amount),
-        ))
+        .summarize(|g| {
+            (
+                g.count(),
+                g.sum(|e| e.amount),
+                g.min(|e| e.amount),
+                g.max(|e| e.amount),
+                g.avg(|e| e.amount),
+            )
+        })
+        .into_future()
         .now_or_never()
         .unwrap()
         .unwrap();
@@ -784,6 +941,7 @@ fn feed_supports_decimal_aggregates_overflow_and_string_contains() {
     .unwrap();
     let overflow = Feed::new(rx)
         .sum(|e| e.amount)
+        .into_future()
         .now_or_never()
         .unwrap();
     assert_eq!(
@@ -791,4 +949,140 @@ fn feed_supports_decimal_aggregates_overflow_and_string_contains() {
         Err(FeedError::Evaluation(EvalError::ArithmeticOverflow))
     );
     assert!(tx.is_closed());
+}
+
+#[test]
+fn signed_and_unsigned_associative_sum_finalization_checks_range() {
+    #[derive(Queryable, Clone)]
+    struct Balance {
+        signed: i64,
+        unsigned: u64,
+    }
+
+    // Canceling `i64::MAX + i64::MAX + (-i64::MAX)` fits in `i64` via `i128` accumulation,
+    // whereas `i64::MAX + 1` overflows on `AggregateAcc::finish()`.
+    let canceling = vec![
+        Balance {
+            signed: i64::MAX,
+            unsigned: 1,
+        },
+        Balance {
+            signed: i64::MAX,
+            unsigned: 2,
+        },
+        Balance {
+            signed: -i64::MAX,
+            unsigned: 3,
+        },
+    ];
+    let signed_total = Feed::new(stream::iter(canceling.clone()))
+        .sum(|b| b.signed)
+        .into_future()
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(signed_total, i64::MAX);
+    assert_eq!(
+        canceling.sum(|b| b.signed).run().unwrap(),
+        signed_total
+    );
+
+    let signed_overflow = vec![
+        Balance {
+            signed: i64::MAX,
+            unsigned: 0,
+        },
+        Balance {
+            signed: 1,
+            unsigned: 0,
+        },
+    ];
+    assert_eq!(
+        Feed::new(stream::iter(signed_overflow))
+            .sum(|b| b.signed)
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::Evaluation(EvalError::ArithmeticOverflow))
+    );
+
+    let unsigned_overflow = vec![
+        Balance {
+            signed: 0,
+            unsigned: u64::MAX,
+        },
+        Balance {
+            signed: 0,
+            unsigned: 1,
+        },
+    ];
+    assert_eq!(
+        Feed::new(stream::iter(unsigned_overflow))
+            .sum(|b| b.unsigned)
+            .into_future()
+            .now_or_never()
+            .unwrap(),
+        Err(FeedError::Evaluation(EvalError::ArithmeticOverflow))
+    );
+}
+
+#[tokio::test]
+async fn rolling_changes_and_signal_driven_watch_on_deliver_distinct_answers() {
+    let items = vec![
+        Event {
+            id: 1,
+            visible: true,
+        },
+        Event {
+            id: 2,
+            visible: false,
+        },
+        Event {
+            id: 3,
+            visible: true,
+        },
+    ];
+    let count_q = Event::plan().query(|e| e.visible).count();
+    assert_eq!(items.exec(&count_q).run().unwrap(), 2);
+
+    // 1. Rolling answers from a single pass through a Feed:
+    let rolling: Vec<usize> = Feed::new(stream::iter(items.clone()))
+        .changes(&count_q)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(rolling, vec![1, 2]);
+
+    // 2. Signal-driven `watch_on` only re-evaluates on initial subscription + explicit signal:
+    let (mut sig_tx, sig_rx) = mpsc::channel::<()>(4);
+    let mut watched = watch_on(&items, &count_q, sig_rx);
+    assert_eq!(watched.next().await, Some(Ok(2)));
+    // Still pending until an explicit invalidation signal arrives:
+    assert!(watched.next().now_or_never().is_none());
+    // Send a signal; answer is still `2`, so `Changes` suppresses the duplicate and waits again:
+    sig_tx.try_send(()).unwrap();
+    assert!(watched.next().now_or_never().is_none());
+    drop(sig_tx);
+    assert_eq!(watched.next().await, None);
+
+    // 3. `WatchOnExt::watch_on` on a cloneable sync source with pre-queued signals:
+    let all_q = Event::plan().query(|e| e.visible).all();
+    let answers: Vec<Vec<&Event>> = (&items)
+        .watch_on(&all_q, stream::iter([(), ()]))
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        answers,
+        vec![vec![
+            &Event {
+                id: 1,
+                visible: true
+            },
+            &Event {
+                id: 3,
+                visible: true
+            },
+        ]]
+    );
 }

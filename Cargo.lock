@@ -1758,7 +1758,7 @@ version = "0.1.0-rc.1"
 dependencies = [
  "linqr",
  "linqr-fixture",
- "linqr-storage",
+ "linqr-store",
  "proptest",
 ]
 
@@ -1771,28 +1771,16 @@ dependencies = [
  "linqr",
  "linqr-cedar",
  "linqr-fs",
- "linqr-guard",
  "linqr-jsondoc",
  "linqr-mongodb",
- "linqr-relational",
- "linqr-rules",
  "linqr-sqlite",
  "linqr-sqlx",
- "linqr-storage",
+ "linqr-store",
  "linqr-stream",
- "linqr-verify",
  "mongodb",
  "sqlx",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "linqr-document"
-version = "0.1.0-rc.1"
-dependencies = [
- "linqr",
- "linqr-storage",
 ]
 
 [[package]]
@@ -1806,8 +1794,10 @@ dependencies = [
 name = "linqr-fs"
 version = "0.1.0-rc.1"
 dependencies = [
+ "futures-core",
+ "futures-util",
  "linqr",
- "linqr-storage",
+ "linqr-store",
  "linqr-stream",
  "notify",
  "tempfile",
@@ -1820,24 +1810,6 @@ version = "0.1.0-rc.1"
 dependencies = [
  "garde",
  "linqr",
- "linqr-rules",
-]
-
-[[package]]
-name = "linqr-guard"
-version = "0.1.0-rc.1"
-dependencies = [
- "linqr",
- "linqr-guard-macros",
-]
-
-[[package]]
-name = "linqr-guard-macros"
-version = "0.1.0-rc.1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -1849,19 +1821,14 @@ dependencies = [
  "linqr",
  "linqr-cedar",
  "linqr-conformance",
- "linqr-document",
  "linqr-fs",
  "linqr-garde",
- "linqr-guard",
  "linqr-jsondoc",
  "linqr-mongodb",
- "linqr-relational",
- "linqr-rules",
  "linqr-sqlite",
  "linqr-sqlx",
- "linqr-storage",
+ "linqr-store",
  "linqr-stream",
- "linqr-verify",
  "mongodb",
  "proptest",
  "rusqlite",
@@ -1876,8 +1843,7 @@ version = "0.1.0-rc.1"
 dependencies = [
  "linqr",
  "linqr-conformance",
- "linqr-document",
- "linqr-storage",
+ "linqr-store",
  "serde_json",
 ]
 
@@ -1897,48 +1863,10 @@ dependencies = [
  "anyhow",
  "linqr",
  "linqr-conformance",
- "linqr-document",
  "linqr-fixture",
- "linqr-storage",
+ "linqr-store",
  "mongodb",
  "tokio",
-]
-
-[[package]]
-name = "linqr-relational"
-version = "0.1.0-rc.1"
-dependencies = [
- "linqr",
- "linqr-relational-macros",
- "linqr-storage",
- "serde_json",
- "trybuild",
-]
-
-[[package]]
-name = "linqr-relational-macros"
-version = "0.1.0-rc.1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "linqr-rules"
-version = "0.1.0-rc.1"
-dependencies = [
- "linqr",
- "linqr-rules-macros",
-]
-
-[[package]]
-name = "linqr-rules-macros"
-version = "0.1.0-rc.1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -1948,12 +1876,10 @@ dependencies = [
  "anyhow",
  "linqr",
  "linqr-conformance",
- "linqr-relational",
- "linqr-storage",
+ "linqr-store",
  "rusqlite",
- "serde_json",
+ "tempfile",
  "tokio",
- "trybuild",
 ]
 
 [[package]]
@@ -1965,19 +1891,28 @@ dependencies = [
  "linqr",
  "linqr-conformance",
  "linqr-fixture",
- "linqr-relational",
- "linqr-rules",
- "linqr-storage",
+ "linqr-store",
  "sqlx",
  "tokio",
 ]
 
 [[package]]
-name = "linqr-storage"
+name = "linqr-store"
 version = "0.1.0-rc.1"
 dependencies = [
  "linqr",
  "linqr-fixture",
+ "linqr-store-macros",
+ "trybuild",
+]
+
+[[package]]
+name = "linqr-store-macros"
+version = "0.1.0-rc.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1992,10 +1927,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "linqr-verify"
+name = "linqr-wire"
 version = "0.1.0-rc.1"
 dependencies = [
  "linqr",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

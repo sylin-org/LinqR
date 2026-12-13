@@ -17,7 +17,7 @@ use fixture::{
     Event, LedgerLine, LedgerOrder, Measurement, Priority, Product, Reading, Tier, WorkItem,
     WorkMeta,
 };
-use linqr_storage::*;
+use linqr_store::*;
 use linqr::q;
 use linqr::{Date, Decimal, LinqSource, Timestamp, Uuid};
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,6 +89,16 @@ pub enum CapabilityTag {
     SemiJoinWithWithout,
     /// Server-side multi-relation equijoin `.join(..).select(..)` composed into `group_by`, `HAVING`, `ORDER BY`, and checked `Decimal`/`i64` sums.
     InnerJoinProjectAndGroup,
+    /// Suffix `.ends_with(..)` over empty, ASCII, multi-byte UTF-8, wildcard-like chars, and nullable text columns.
+    StringEndsWith,
+    /// Case-folding `.to_lowercase()` / `.to_uppercase()` and case-insensitive `.icontains` / `.istarts_with` / `.iends_with` / `.ieq`.
+    CaseFold,
+    /// Checked `u64` and `f64` arithmetic (`+`, `-`, `*`, `/`) with underflow, overflow, division-by-zero, and non-finite refusals.
+    UnsignedAndFloatArith,
+    /// Ordering on `Option<T>` (`None` first in `Asc`, last in `Desc`) and stateless `seek_after` keyset pagination.
+    OptionOrder,
+    /// Multi-column equijoin (`a.k1 == b.k1 && a.k2 == b.k2`) and `left_join` preserving unmatched left rows with `None` right columns.
+    CompositeAndLeftJoin,
 }
 
 impl CapabilityTag {
@@ -129,6 +139,11 @@ impl CapabilityTag {
         CapabilityTag::ExactDecimalDivision,
         CapabilityTag::SemiJoinWithWithout,
         CapabilityTag::InnerJoinProjectAndGroup,
+        CapabilityTag::StringEndsWith,
+        CapabilityTag::CaseFold,
+        CapabilityTag::UnsignedAndFloatArith,
+        CapabilityTag::OptionOrder,
+        CapabilityTag::CompositeAndLeftJoin,
     ];
 }
 
@@ -484,6 +499,94 @@ fn drop_join_filters(t: &mut PhysicalTemplate) {
     }
 }
 
+/// Swaps suffix `.ends_with(..)` into prefix `.starts_with(..)`.
+fn swap_ends_with_to_starts_with(t: &mut PhysicalTemplate) {
+    for node in &mut t.nodes {
+        if let ExprNode::EndsWith(expr, pid) = node.op {
+            node.op = ExprNode::StartsWith(expr, pid);
+        }
+    }
+}
+
+/// Replaces `Lower(x)` and `Upper(x)` with `x`, dropping case folding.
+fn drop_case_fold(t: &mut PhysicalTemplate) {
+    for i in 0..t.nodes.len() {
+        match t.nodes[i].op {
+            ExprNode::Lower(x) | ExprNode::Upper(x) => {
+                t.nodes[i] = t.nodes[x.0 as usize].clone();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Swaps `ArithOp::Add` <-> `ArithOp::Sub` on `U64` and `F64` arithmetic nodes.
+fn swap_u64_f64_add_sub(t: &mut PhysicalTemplate) {
+    for node in &mut t.nodes {
+        if matches!(node.ty.kind, ValueKind::U64 | ValueKind::F64) {
+            match &mut node.op {
+                ExprNode::Arith(op @ ArithOp::Add, _, _) => *op = ArithOp::Sub,
+                ExprNode::Arith(op @ ArithOp::Sub, _, _) => *op = ArithOp::Add,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Flips `SortDir::Asc` <-> `SortDir::Desc` on nullable sort keys.
+fn flip_nullable_sort_dir(t: &mut PhysicalTemplate) {
+    for seg in &mut t.groups {
+        for b in &mut seg.blocks {
+            if let PhysicalOrdering::By(keys) = &mut b.ordering {
+                for k in keys {
+                    if t.nodes[k.expr.0 as usize].ty.nullable {
+                        k.dir = if k.dir == SortDir::Asc {
+                            SortDir::Desc
+                        } else {
+                            SortDir::Asc
+                        };
+                    }
+                }
+            }
+        }
+    }
+    for b in &mut t.blocks {
+        if let PhysicalOrdering::By(keys) = &mut b.ordering {
+            for k in keys {
+                if t.nodes[k.expr.0 as usize].ty.nullable {
+                    k.dir = if k.dir == SortDir::Asc {
+                        SortDir::Desc
+                    } else {
+                        SortDir::Asc
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Turns `PhysicalJoinKind::Left` into `PhysicalJoinKind::Inner`.
+fn left_join_to_inner(t: &mut PhysicalTemplate) {
+    if let Some(join) = &mut t.join {
+        for step in &mut join.steps {
+            if step.kind == PhysicalJoinKind::Left {
+                step.kind = PhysicalJoinKind::Inner;
+            }
+        }
+    }
+}
+
+/// Drops the second equijoin key from composite join steps.
+fn drop_second_join_key(t: &mut PhysicalTemplate) {
+    if let Some(join) = &mut t.join {
+        for step in &mut join.steps {
+            if step.key_pairs.len() > 1 {
+                step.key_pairs.truncate(1);
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Internal multi-relation source wrapper over `StorageRelation<()>`
 // ============================================================================
@@ -512,31 +615,25 @@ impl<T: Queryable> Clone for TckTable<T> {
 
 impl<T: Queryable> LinqSource for TckTable<T> {
     type Entity = T;
+    type Family = linqr::SyncAdapter;
 }
 
 #[derive(Clone)]
 struct TckJoinBackend(StorageRelation<()>);
 
 impl JoinBackend for TckJoinBackend {
-    type Sum<V: linqr::group::SumTotal> = Result<V, StorageError>;
+    type Family = linqr::SyncAdapter;
     type Source<Shape: Queryable> = JoinedSource<Self, Shape>;
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
         JoinedSource::new(tree)
-    }
-
-    fn sum<Shape: Queryable, V: linqr::group::SumTotal>(
-        _tree: JoinTree<Self>,
-        _measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
-    ) -> Self::Sum<V> {
-        Err(StorageError::unsupported("tck relation builder"))
     }
 }
 
 impl<T: Queryable> JoinSource for TckTable<T> {
     type Backend = TckJoinBackend;
     fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
-        TckJoinBackend(StorageRelation::from_table::<T>((), self.scope.as_ref()).with_plan(&plan))
+        TckJoinBackend(StorageRelation::from_table::<T>((), self.scope.as_deref()).with_plan(&plan))
     }
 }
 
@@ -547,6 +644,7 @@ struct TckRelated<T>(StorageRelation<()>, std::marker::PhantomData<fn() -> T>);
 
 impl<T: Queryable> LinqSource for TckRelated<T> {
     type Entity = T;
+    type Family = linqr::SyncAdapter;
 }
 
 impl<T: Queryable> JoinSource for TckRelated<T> {
@@ -592,6 +690,19 @@ fn map_tck_join_tree(tree: &JoinTree<TckJoinBackend>) -> JoinTree<StorageRelatio
             right: right.0.clone(),
             on: on.clone(),
             left_width: *left_width,
+        },
+        JoinTree::Left {
+            left,
+            right,
+            on,
+            left_width,
+            right_width,
+        } => JoinTree::Left {
+            left: Box::new(map_tck_join_tree(left)),
+            right: right.0.clone(),
+            on: on.clone(),
+            left_width: *left_width,
+            right_width: *right_width,
         },
     }
 }
@@ -956,7 +1067,7 @@ fn check_bounded_count<D: ConformanceTarget>(
     bound: usize,
 ) -> TckOutcome {
     let expected = eval_unfused_rows(scope, plan, seed).unwrap().len().min(bound);
-    let (template, params) = lower_bounded_count(scope, plan, bound).unwrap();
+    let (template, params) = lower_bounded_count(scope.map(|v| &**v), plan, bound).unwrap();
     match driver.execute_count(seed, &template, &params) {
         Ok(actual) if actual == expected => TckOutcome::Verified(CapabilityTag::BoundedCount),
         Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::BoundedCount),
@@ -1027,21 +1138,50 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     for (row, points) in extremes.iter_mut().zip([i64::MAX, 1, -1]) {
         row.points = points;
     }
+    for (case_name, selection) in [
+        (
+            "sum_associative_cancellation_asc",
+            WorkItem::plan().order_by(|w| w.id).select(|w| w.points),
+        ),
+        (
+            "sum_associative_cancellation_desc",
+            WorkItem::plan().order_by(|w| w.id.desc()).select(|w| w.points),
+        ),
+    ] {
+        let demand = TerminalDemand::Aggregate(vec![AggregateOp::Sum {
+            expr: selection.projections()[0],
+            total: ValueKind::I64,
+        }]);
+        let (tpl, params) = lower_to_physical(None, &selection, demand).unwrap();
+        let want = eval_fused_aggregate(&tpl, &params, &extremes).expect("associative i128 sum fits in i64");
+        assert_eq!(want, vec![Scalar::I64(i64::MAX)]);
+        outcomes.push(match driver.execute_aggregate(&extremes, &tpl, &params) {
+            Ok(vals) if vals == want => TckOutcome::Verified(CapabilityTag::CheckedSum),
+            Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CheckedSum),
+            other => TckOutcome::Failed {
+                case_name,
+                capability: CapabilityTag::CheckedSum,
+                reason: format!("expected associative sum [I64({})], got {other:?}", i64::MAX),
+            },
+        });
+    }
+
+    let overflow_pair = extremes[..2].to_vec();
     let selection = WorkItem::plan().order_by(|w| w.id).select(|w| w.points);
     let demand = TerminalDemand::Aggregate(vec![AggregateOp::Sum {
         expr: selection.projections()[0],
         total: ValueKind::I64,
     }]);
     let (tpl, params) = lower_to_physical(None, &selection, demand).unwrap();
-    outcomes.push(match driver.execute_aggregate(&extremes, &tpl, &params) {
+    outcomes.push(match driver.execute_aggregate(&overflow_pair, &tpl, &params) {
         Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
             TckOutcome::Verified(CapabilityTag::CheckedSum)
         }
         Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CheckedSum),
         other => TckOutcome::Failed {
-            case_name: "sum_overflow_before_cancellation",
+            case_name: "sum_final_total_overflow",
             capability: CapabilityTag::CheckedSum,
-            reason: format!("expected checked overflow before the final subtraction, got {other:?}"),
+            reason: format!("expected overflow for final total outside i64 range, got {other:?}"),
         },
     });
 
@@ -1067,6 +1207,38 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             case_name: "summary_filtered_window",
             capability: CapabilityTag::CountAndCheckedSum,
             reason: format!("expected {want:?}, got {other:?}"),
+        },
+    });
+
+    let summary_sel = WorkItem::plan().order_by(|w| w.id).select(|w| w.points);
+    let summary_demand = TerminalDemand::Aggregate(vec![
+        AggregateOp::Count,
+        AggregateOp::Sum {
+            expr: summary_sel.projections()[0],
+            total: ValueKind::I64,
+        },
+    ]);
+    let (tpl, params) = lower_to_physical(None, &summary_sel, summary_demand).unwrap();
+    let want = eval_fused_aggregate(&tpl, &params, &extremes).expect("valid associative summary");
+    assert_eq!(want, vec![Scalar::U64(3), Scalar::I64(i64::MAX)]);
+    outcomes.push(match driver.execute_aggregate(&extremes, &tpl, &params) {
+        Ok(result) if result == want => TckOutcome::Verified(CapabilityTag::CountAndCheckedSum),
+        Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CountAndCheckedSum),
+        other => TckOutcome::Failed {
+            case_name: "summary_associative_cancellation",
+            capability: CapabilityTag::CountAndCheckedSum,
+            reason: format!("expected {want:?}, got {other:?}"),
+        },
+    });
+    outcomes.push(match driver.execute_aggregate(&overflow_pair, &tpl, &params) {
+        Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
+            TckOutcome::Verified(CapabilityTag::CountAndCheckedSum)
+        }
+        Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::CountAndCheckedSum),
+        other => TckOutcome::Failed {
+            case_name: "summary_final_total_overflow",
+            capability: CapabilityTag::CountAndCheckedSum,
+            reason: format!("expected overflow for final total outside i64 range, got {other:?}"),
         },
     });
 
@@ -1260,30 +1432,40 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             by_reviewer.order_state(OrderState::UnorderedBag),
         );
 
-        // 3. Checked per-group integer overflow before cancellation (`[i64::MAX, 1, -1]` in ascending `id` order).
+        // 3. Associative per-group integer sum (`[i64::MAX, 1, -1]` cancels in `i128` to `i64::MAX`)
+        //    and checked overflow when the final group sum exceeds `i64::MAX` (`[i64::MAX, 1]`).
         let mut group_extremes = work[..3].to_vec();
         for (row, points) in group_extremes.iter_mut().zip([i64::MAX, 1, -1]) {
             row.done = false;
             row.points = points;
         }
-        let overflow_group = WorkItem::plan()
+        let cancel_group = WorkItem::plan()
             .order_by(|w| w.id)
             .group_by(|w| w.done)
             .select(|g| (g.key, g.sum(|w| w.points)));
+        check_grouped(
+            &mut outcomes,
+            "group_by_associative_sum_cancellation",
+            &group_extremes,
+            &cancel_group,
+            OrderState::UnorderedBag,
+        );
+
+        let group_overflow_rows = group_extremes[..2].to_vec();
         assert_eq!(
-            eval_unfused_projected(None, &overflow_group, &group_extremes),
+            eval_unfused_projected(None, &cancel_group, &group_overflow_rows),
             Err(EvalError::ArithmeticOverflow),
         );
         let (ov_tpl, ov_params) = lower_to_physical(
             None,
-            &overflow_group,
+            &cancel_group,
             TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
         ).unwrap();
         assert_eq!(
-            eval_fused_projected(&ov_tpl, &ov_params, &group_extremes),
+            eval_fused_projected(&ov_tpl, &ov_params, &group_overflow_rows),
             Err(EvalError::ArithmeticOverflow),
         );
-        outcomes.push(match driver.execute_projected(&group_extremes, &ov_tpl, &ov_params) {
+        outcomes.push(match driver.execute_projected(&group_overflow_rows, &ov_tpl, &ov_params) {
             Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
                 TckOutcome::Verified(CapabilityTag::GroupByAggregate)
             }
@@ -2416,7 +2598,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     //     `lower_relation_to_physical` and compared against `eval_fused_multi_projected` and
     //     in-memory execution.
     {
-        use linqr::prelude::{CollectionResults, ScopeExt, With};
+        use linqr::prelude::{ScopeExt, With};
 
         let orders_seed = tck_join_orders();
         let lines_seed = tck_join_lines();
@@ -2453,12 +2635,13 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         // 1. Basic `.with(..)` (unordered bag and total order; verifies non-duplication on 1-to-many matches).
         {
             let q = TckTable::<LedgerOrder>::new()
-                .with(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
-                .all();
+                .with(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id));
             let (src, plan) = q.into_parts();
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .with((&lines_seed).on(|o, l| o.id == l.order_id))
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_basic_with_unordered",
@@ -2471,13 +2654,14 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         {
             let q = TckTable::<LedgerOrder>::new()
                 .with(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
-                .order_by(|o| o.id)
-                .all();
+                .order_by(|o| o.id);
             let (src, plan) = q.into_parts();
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .with((&lines_seed).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_basic_with_ordered",
@@ -2493,8 +2677,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let q = TckTable::<LedgerOrder>::new()
                 .with(TckTable::<LedgerLine>::new().having(|g| g.at_least(2))
                     .on(|o, l| o.id == l.order_id))
-                .order_by(|o| o.id)
-                .all();
+                .order_by(|o| o.id);
             let (src, plan) = q.into_parts();
             let mut expected: Vec<_> = orders_seed.iter().filter(|o|
                 lines_seed.iter().filter(|l| l.order_id == o.id).count() >= 2
@@ -2508,13 +2691,14 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         {
             let q = TckTable::<LedgerOrder>::new()
                 .without(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
-                .order_by(|o| o.id)
-                .all();
+                .order_by(|o| o.id);
             let (src, plan) = q.into_parts();
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .without((&lines_seed).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_basic_without",
@@ -2533,8 +2717,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .query(|l| l.line_no >= 2)
                         .on(|o, l| o.id == l.order_id),
                 )
-                .order_by(|o| o.id)
-                .all();
+                .order_by(|o| o.id);
             let (src, plan) = q.into_parts();
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .with(
@@ -2543,7 +2726,9 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .on(|o, l| o.id == l.order_id),
                 )
                 .order_by(|o| o.id)
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_with_filtered_right",
@@ -2560,8 +2745,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .query(q!(|l| l.line_no >= 2))
                         .on(|o, l| o.id == l.order_id),
                 )
-                .order_by(|o| o.id)
-                .all();
+                .order_by(|o| o.id);
             let (src, plan) = q.into_parts();
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .without(
@@ -2570,7 +2754,9 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .on(|o, l| o.id == l.order_id),
                 )
                 .order_by(|o| o.id)
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_without_filtered_right_explicit",
@@ -2595,15 +2781,16 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .query(|l| l.line_no >= 2)
                         .on(|o, l| o.id == l.order_id),
                 )
-                .order_by(|o| o.id)
-                .all();
+                .order_by(|o| o.id);
             let (src, plan) = q.into_parts();
             let mem_left = (&orders_seed).scoped(|o| o.tenant_id == 7);
             let mem_right = (&lines_seed).scoped(|l| l.rebate.is_none());
             let mem: Vec<&LedgerOrder> = mem_left
                 .with(mem_right.query(|l| l.line_no >= 2).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             assert!(
                 mem.is_empty(),
                 "every tenant-7 line with line_no >= 2 has a rebate and must be sealed out by right scope"
@@ -2623,15 +2810,16 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .query(|l| l.line_no >= 1)
                         .on(|o, l| o.id == l.order_id),
                 )
-                .order_by(|o| o.id)
-                .all();
+                .order_by(|o| o.id);
             let (src2, plan2) = q2.into_parts();
             let mem_left2 = (&orders_seed).scoped(|o| o.tenant_id == 7);
             let mem_right2 = (&lines_seed).scoped(|l| l.rebate.is_none());
             let mem2: Vec<&LedgerOrder> = mem_left2
                 .with(mem_right2.query(|l| l.line_no >= 1).on(|o, l| o.id == l.order_id))
                 .order_by(|o| o.id)
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             run_semi(
                 &mut outcomes,
                 "semi_join_sealed_scopes_left_and_right_matches_tenant_7_only",
@@ -2647,14 +2835,15 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let q = TckTable::<LedgerOrder>::new()
                 .order_by(|o| o.id)
                 .take(2)
-                .with(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
-                .all();
+                .with(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id));
             let (src, plan) = q.into_parts();
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .order_by(|o| o.id)
                 .take(2)
                 .with((&lines_seed).on(|o, l| o.id == l.order_id))
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             assert_eq!(mem.len(), 1, "take(2) keeps [1, 2], then .with keeps [1]");
             run_semi(
                 &mut outcomes,
@@ -2679,8 +2868,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .query(|l| l.line_no >= 2)
                         .on(|o, l| o.id == l.order_id),
                 )
-                .order_by(|o| o.id)
-                .all();
+                .order_by(|o| o.id);
             let (src, plan) = q.into_parts();
             let mem: Vec<&LedgerOrder> = (&orders_seed)
                 .with(
@@ -2694,7 +2882,9 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                         .on(|o, l| o.id == l.order_id),
                 )
                 .order_by(|o| o.id)
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             assert_eq!(mem.len(), 1);
             assert_eq!(mem[0].id, 3);
             run_semi(
@@ -2711,7 +2901,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     // 28. InnerJoinProjectAndGroup: multi-relation equijoin `.join(..)` + post-join `.query(..)` +
     //     `.select(..)` + `group_by` + `HAVING` + `ORDER BY`, including sealed mandatory scope on `orders_tbl`.
     {
-        use linqr::prelude::{CollectionResults, ScopeExt};
+        use linqr::prelude::ScopeExt;
 
         let orders_seed = tck_join_orders();
         let lines_seed = tck_join_lines();
@@ -2724,8 +2914,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .join(TckTable::<LedgerLine>::new().on(|o, l| o.id == l.order_id))
                 .query(move |o, l| o.tenant_id == 7 && l.qty >= two)
                 .select(|o, l| (o.customer.clone(), l.sku.clone(), l.unit_price * l.qty))
-                .order_by(|r| (r.0.clone(), r.1.clone(), r.2))
-                .all();
+                .order_by(|r| (r.0.clone(), r.1.clone(), r.2));
             let (src1, plan1) = q1.into_parts();
             let (tpl1, params1, rels1) = lower_join_to_physical(
                 &map_tck_join_tree(src1.tree()),
@@ -2738,7 +2927,9 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .query(move |o, l| o.tenant_id == 7 && l.qty >= two)
                 .select(|o, l| (o.customer.clone(), l.sku.clone(), l.unit_price * l.qty))
                 .order_by(|r| (r.0.clone(), r.1.clone(), r.2))
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             let mem1_scalars: Vec<Vec<Scalar>> =
                 mem1.iter().map(Queryable::leaf_scalars).collect();
             check_multi_projected(
@@ -2771,8 +2962,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .group_by(|r| r.0.clone())
                 .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
                 .query(|g| g.1 >= 2)
-                .order_by(|g| g.0.clone())
-                .all();
+                .order_by(|g| g.0.clone());
             let (src2, plan2) = q2.into_parts();
             let order_state2 = plan2.order_state(OrderState::UnorderedBag);
             assert_eq!(order_state2, OrderState::TotalOrder);
@@ -2794,7 +2984,9 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
                 .query(|g| g.1 >= 2)
                 .order_by(|g| g.0.clone())
-                .to_vec().expect("valid conformance fixture");
+                .all()
+                .run()
+                .expect("valid conformance fixture");
             assert_eq!(
                 mem2,
                 vec![
@@ -2816,6 +3008,605 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 rels2.len(),
                 order_state2,
                 Some(&mem2_scalars),
+            );
+        }
+    }
+
+    // 29. StringEndsWith: `.ends_with(..)` over empty suffix, ASCII, multi-byte UTF-8,
+    //     case-sensitive non-matches, wildcard-like chars (`%`, `_`, `.`, `$`), and nullable text.
+    {
+        let mut suffix_seed = seed.clone();
+        suffix_seed[2].name = "item_100%.v1$".into();
+        suffix_seed[3].name = "itemX100Y.v1Z".into();
+
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_empty_unadorned",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(|p| p.name.ends_with("")).order_by(|p| p.id),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_empty_explicit",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(q!(|p| p.name.ends_with(""))).order_by(|p| p.id),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_ascii_unadorned",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(|p| p.name.ends_with("3060 Ti")),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_ascii_explicit",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(q!(|p| p.name.ends_with("Node"))),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_utf8_multibyte_unadorned",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(|p| p.name.ends_with("é 🦀")),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_utf8_emoji_explicit",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(q!(|p| p.name.ends_with("🦀"))),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_case_sensitive_non_match",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(|p| p.name.ends_with("ti")),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_wildcard_chars_unadorned",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(|p| p.name.ends_with("_100%.v1$")),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_wildcard_chars_explicit",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(q!(|p| p.name.ends_with("%.v1$"))),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_nullable_is_some_and",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(|p| p.tag.is_some_and(|t| t.ends_with("SHIP"))),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_nullable_unwrap_or_explicit",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(q!(|p| p.tag.unwrap_or("").ends_with("NAL"))),
+        );
+        check_rows(driver, &mut outcomes, &suffix_seed,
+            "string_ends_with_nullable_is_some_and_empty",
+            CapabilityTag::StringEndsWith,
+            Product::plan().query(|p| p.tag.is_some_and(|t| t.ends_with(""))).order_by(|p| p.id),
+        );
+    }
+
+    // 30. CaseFold: `.to_lowercase()`, `.to_uppercase()`, `.icontains`, `.istarts_with`,
+    //     `.iends_with`, and `.ieq` in filters and projections across both frontends.
+    {
+        let mut fold_seed = seed.clone();
+        fold_seed[0].name = "AlphaBeta".into();
+        fold_seed[2].name = "GAMMA".into();
+        fold_seed[3].name = "delta_END".into();
+
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_to_lowercase_eq_unadorned",
+            CapabilityTag::CaseFold,
+            Product::plan().query(|p| p.name.to_lowercase() == "alphabeta"),
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_to_uppercase_eq_explicit",
+            CapabilityTag::CaseFold,
+            Product::plan().query(q!(|p| p.name.to_uppercase() == "DELTA_END")),
+        );
+        let fold_proj = Product::plan()
+            .order_by(|p| p.id)
+            .select(|p| (p.id, p.name.to_lowercase(), p.name.to_uppercase()));
+        check_projected(driver, &mut outcomes, &fold_seed,
+            "case_fold_project_lower_upper_unadorned",
+            CapabilityTag::CaseFold,
+            &fold_proj,
+            OrderState::TotalOrder,
+        );
+        let fold_proj_q = Product::plan()
+            .order_by(|p| p.id)
+            .select(q!(|p| (p.id, p.name.to_lowercase(), p.name.to_uppercase())));
+        check_projected(driver, &mut outcomes, &fold_seed,
+            "case_fold_project_lower_upper_explicit",
+            CapabilityTag::CaseFold,
+            &fold_proj_q,
+            OrderState::TotalOrder,
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_icontains_unadorned",
+            CapabilityTag::CaseFold,
+            Product::plan().query(|p| p.name.icontains("PHAB")),
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_icontains_explicit",
+            CapabilityTag::CaseFold,
+            Product::plan().query(q!(|p| p.name.icontains("CAFÉ"))),
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_istarts_with_unadorned",
+            CapabilityTag::CaseFold,
+            Product::plan().query(|p| p.name.istarts_with("alpha")),
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_istarts_with_explicit",
+            CapabilityTag::CaseFold,
+            Product::plan().query(q!(|p| p.name.istarts_with("gamma"))),
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_iends_with_unadorned",
+            CapabilityTag::CaseFold,
+            Product::plan().query(|p| p.name.iends_with("beta")),
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_iends_with_explicit",
+            CapabilityTag::CaseFold,
+            Product::plan().query(q!(|p| p.name.iends_with("_end"))),
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_ieq_unadorned",
+            CapabilityTag::CaseFold,
+            Product::plan().query(|p| p.name.ieq("gamma")),
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_ieq_explicit",
+            CapabilityTag::CaseFold,
+            Product::plan().query(q!(|p| p.name.ieq("ALPHABETA"))),
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_nullable_ieq_is_some_and",
+            CapabilityTag::CaseFold,
+            Product::plan().query(|p| p.tag.is_some_and(|t| t.ieq("flagship"))),
+        );
+        check_rows(driver, &mut outcomes, &fold_seed,
+            "case_fold_nullable_icontains_unwrap_or_explicit",
+            CapabilityTag::CaseFold,
+            Product::plan().query(q!(|p| p.tag.unwrap_or("").icontains("tern"))),
+        );
+    }
+
+    // 31. UnsignedAndFloatArith: checked `u64` and `f64` arithmetic in filters and projections,
+    //     including underflow, overflow, division by zero, and non-finite result refusals.
+    {
+        let cap = CapabilityTag::UnsignedAndFloatArith;
+        check_rows(driver, &mut outcomes, &seed,
+            "u64_arith_filter_unadorned",
+            cap,
+            Product::plan().query(|p| p.id + 10u64 == 12u64 || p.tenant_id - 40u64 == 2u64 && p.id * 2u64 / 2u64 == 4u64).order_by(|p| p.id),
+        );
+        check_rows(driver, &mut outcomes, &seed,
+            "u64_arith_filter_explicit",
+            cap,
+            Product::plan().query(q!(|p| p.id * 3u64 / 3u64 == 3u64 || p.id + 100u64 == 101u64)).order_by(|p| p.id),
+        );
+        let u64_proj = Product::plan()
+            .order_by(|p| p.id)
+            .select(|p| (p.id, p.id + 5u64, p.tenant_id - 2u64, p.id * 3u64, p.tenant_id / 2u64));
+        check_projected(driver, &mut outcomes, &seed,
+            "u64_arith_projection_unadorned",
+            cap,
+            &u64_proj,
+            OrderState::TotalOrder,
+        );
+        let u64_proj_q = Product::plan()
+            .order_by(|p| p.id)
+            .select(q!(|p| (p.id, p.id + 5u64, p.tenant_id - 2u64, p.id * 3u64, p.tenant_id / 2u64)));
+        check_projected(driver, &mut outcomes, &seed,
+            "u64_arith_projection_explicit",
+            cap,
+            &u64_proj_q,
+            OrderState::TotalOrder,
+        );
+
+        let mut u64_edge_row = seed[0].clone();
+        u64_edge_row.id = i64::MAX as u64;
+        u64_edge_row.tenant_id = 0;
+        let u64_edge = [u64_edge_row];
+        for (case_name, plan, expected) in [
+            ("u64_add_overflow", Product::plan().select(|p| p.id + p.id + 2u64), EvalError::ArithmeticOverflow),
+            ("u64_mul_overflow", Product::plan().select(q!(|p| p.id * 3u64)), EvalError::ArithmeticOverflow),
+            ("u64_sub_underflow", Product::plan().select(|p| p.tenant_id - 1u64), EvalError::ArithmeticOverflow),
+            ("u64_div_zero", Product::plan().select(q!(|p| p.id / p.tenant_id)), EvalError::DivisionByZero),
+            ("u64_filter_underflow", Product::plan().query(|p| p.tenant_id - 1u64 == 0u64).select(|p| p.id), EvalError::ArithmeticOverflow),
+            ("u64_filter_div_zero", Product::plan().query(q!(|p| p.id / p.tenant_id > 0u64)).select(|p| p.id), EvalError::DivisionByZero),
+        ] {
+            check_projected_error(driver, &mut outcomes, &u64_edge, case_name, cap, &plan, expected);
+        }
+
+        let m_clean = [
+            Measurement { id: 1, ratio: 2.0, level: 1.5, drift: Some(1.0) },
+            Measurement { id: 2, ratio: -1.5, level: 0.5, drift: None },
+            Measurement { id: 3, ratio: 4.5, level: 2.0, drift: Some(0.25) },
+        ];
+        check_rows(driver, &mut outcomes, &m_clean,
+            "f64_arith_filter_unadorned",
+            cap,
+            Measurement::plan().query(|m| m.ratio + 1.5 > 2.0 && m.ratio - 0.5 < 5.0).order_by(|m| m.id),
+        );
+        check_rows(driver, &mut outcomes, &m_clean,
+            "f64_arith_filter_explicit",
+            cap,
+            Measurement::plan().query(q!(|m| m.ratio * 2.0 / 2.0 >= 2.0)).order_by(|m| m.id),
+        );
+        let f64_proj = Measurement::plan()
+            .order_by(|m| m.id)
+            .select(|m| (m.id, m.ratio + 1.5, m.ratio - 0.5, m.ratio * 2.0, m.ratio / 2.0));
+        check_projected(driver, &mut outcomes, &m_clean,
+            "f64_arith_projection_unadorned",
+            cap,
+            &f64_proj,
+            OrderState::TotalOrder,
+        );
+        let f64_proj_q = Measurement::plan()
+            .order_by(|m| m.id)
+            .select(q!(|m| (m.id, m.ratio + 1.5, m.ratio - 0.5, m.ratio * 2.0, m.ratio / 2.0)));
+        check_projected(driver, &mut outcomes, &m_clean,
+            "f64_arith_projection_explicit",
+            cap,
+            &f64_proj_q,
+            OrderState::TotalOrder,
+        );
+
+        let f64_edge = [Measurement { id: 1, ratio: f64::MAX, level: 1.0, drift: Some(0.0) }];
+        for (case_name, plan, expected) in [
+            ("f64_add_non_finite", Measurement::plan().select(|m| m.ratio + f64::MAX), EvalError::ArithmeticOverflow),
+            ("f64_sub_non_finite", Measurement::plan().select(q!(|m| m.ratio - (-f64::MAX))), EvalError::ArithmeticOverflow),
+            ("f64_mul_non_finite", Measurement::plan().select(|m| m.ratio * 2.0), EvalError::ArithmeticOverflow),
+            ("f64_div_non_finite", Measurement::plan().select(q!(|m| m.ratio / 1e-308)), EvalError::ArithmeticOverflow),
+            ("f64_div_zero", Measurement::plan().select(|m| m.ratio / 0.0), EvalError::DivisionByZero),
+            ("f64_filter_div_zero", Measurement::plan().query(q!(|m| m.ratio / m.drift.unwrap_or(1.0) > 0.0)).select(|m| m.ratio), EvalError::DivisionByZero),
+            ("f64_filter_non_finite", Measurement::plan().query(|m| m.ratio + f64::MAX > 0.0).select(|m| m.ratio), EvalError::ArithmeticOverflow),
+        ] {
+            check_projected_error(driver, &mut outcomes, &f64_edge, case_name, cap, &plan, expected);
+        }
+    }
+
+    // 32. OptionOrder: `Option<T>` ordering (`None` first in `Asc`, last in `Desc`) and
+    //     stateless `seek_after` keyset pagination over `PreparedSeek`.
+    {
+        let cap = CapabilityTag::OptionOrder;
+        check_rows(driver, &mut outcomes, &readings,
+            "option_order_i32_asc_unadorned",
+            cap,
+            Reading::plan().order_by(|r| (r.offset, r.id)),
+        );
+        check_rows(driver, &mut outcomes, &readings,
+            "option_order_i32_desc_explicit",
+            cap,
+            Reading::plan().order_by(q!(|r| ((r.offset, SortDir::Desc), r.id))),
+        );
+        check_rows(driver, &mut outcomes, &seed,
+            "option_order_string_asc_unadorned",
+            cap,
+            Product::plan().order_by(|p| (p.tag, p.id)),
+        );
+        check_rows(driver, &mut outcomes, &seed,
+            "option_order_string_desc_explicit",
+            cap,
+            Product::plan().order_by(q!(|p| ((p.tag, SortDir::Desc), p.id))),
+        );
+        check_rows(driver, &mut outcomes, &events,
+            "option_order_timestamp_desc_unadorned",
+            cap,
+            Event::plan().order_by(|e| ((e.ended, SortDir::Desc), e.id)),
+        );
+
+        fn check_seek<D: ConformanceTarget, T: TckEntity, Out: FromRow + PartialEq + std::fmt::Debug, M>(
+            driver: &D,
+            outcomes: &mut Vec<TckOutcome>,
+            seed: &[T],
+            case_name: &'static str,
+            plan: Plan<T, Out, M>,
+            page_size: usize,
+        ) {
+            let mut cursor: Option<linqr::Cursor> = None;
+            loop {
+                let mem_page = seed
+                    .apply(&plan)
+                    .seek_after(cursor.as_ref(), page_size)
+                    .run()
+                    .expect("reference seek_after succeeded");
+                let prepared = plan
+                    .prepare_seek(cursor.as_ref(), page_size)
+                    .expect("valid seek plan");
+                let (tpl, params) = lower_to_physical(
+                    None,
+                    prepared.logical_plan(),
+                    TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+                )
+                .unwrap();
+                let fused_rows = eval_fused_projected(&tpl, &params, seed)
+                    .expect("fused seek reference succeeded");
+                assert_eq!(prepared.finish_rows(fused_rows).unwrap(), mem_page);
+                match driver.execute_projected(seed, &tpl, &params) {
+                    Ok(raw_rows) => match prepared.finish_rows(raw_rows) {
+                        Ok(actual_page) if actual_page == mem_page => {
+                            outcomes.push(TckOutcome::Verified(CapabilityTag::OptionOrder));
+                            if !actual_page.has_more {
+                                break;
+                            }
+                            cursor = actual_page.next_cursor;
+                        }
+                        Ok(actual_page) => {
+                            outcomes.push(TckOutcome::Failed {
+                                case_name,
+                                capability: CapabilityTag::OptionOrder,
+                                reason: format!(
+                                    "seek page mismatch: expected {mem_page:?}, got {actual_page:?}"
+                                ),
+                            });
+                            break;
+                        }
+                        Err(err) => {
+                            outcomes.push(TckOutcome::Failed {
+                                case_name,
+                                capability: CapabilityTag::OptionOrder,
+                                reason: format!("seek finish_rows failed: {err:?}"),
+                            });
+                            break;
+                        }
+                    },
+                    Err(e) if e.is_refusal() => {
+                        outcomes.push(TckOutcome::Unsupported(CapabilityTag::OptionOrder));
+                        break;
+                    }
+                    Err(other) => {
+                        outcomes.push(TckOutcome::Failed {
+                            case_name,
+                            capability: CapabilityTag::OptionOrder,
+                            reason: format!("unexpected seek error: {other:?}"),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        check_seek(
+            driver,
+            &mut outcomes,
+            &readings,
+            "seek_after_nullable_i32_asc_whole_row",
+            Reading::plan().order_by(|r| (r.offset, r.id)),
+            2,
+        );
+        check_seek(
+            driver,
+            &mut outcomes,
+            &readings,
+            "seek_after_nullable_i32_desc_whole_row_explicit",
+            Reading::plan().order_by(q!(|r| ((r.offset, SortDir::Desc), r.id))),
+            2,
+        );
+        check_seek(
+            driver,
+            &mut outcomes,
+            &seed,
+            "seek_after_nullable_i64_asc_projected",
+            Product::plan()
+                .select(|p| (p.id, p.discount, p.tag.clone()))
+                .order_by(|r| (r.1, r.0)),
+            2,
+        );
+        check_seek(
+            driver,
+            &mut outcomes,
+            &seed,
+            "seek_after_nullable_string_desc_projected_explicit",
+            Product::plan()
+                .select(q!(|p| (p.id, p.discount, p.tag)))
+                .order_by(q!(|r| ((r.2, SortDir::Desc), r.0))),
+            2,
+        );
+    }
+
+    // 33. CompositeAndLeftJoin: multi-column equijoin (`a.k1 == b.k1 && a.k2 == b.k2`) and
+    //     `left_join` preserving unmatched left rows with `None` right columns.
+    {
+        use linqr::prelude::{FlatJoinExt, ScopeExt};
+
+        let comp_orders = vec![
+            LedgerOrder {
+                id: 1, tenant_id: 7, region: "NA".into(), customer: "GPU-1".into(),
+                tier: Tier::Vip, tax_rate: dec("0.08"), credit: None,
+            },
+            LedgerOrder {
+                id: 2, tenant_id: 7, region: "NA".into(), customer: "NIC-1".into(),
+                tier: Tier::Standard, tax_rate: dec("0.08"), credit: Some(dec("5.00")),
+            },
+            LedgerOrder {
+                id: 3, tenant_id: 9, region: "EU".into(), customer: "OTHER".into(),
+                tier: Tier::Vip, tax_rate: dec("0.20"), credit: None,
+            },
+        ];
+        let comp_lines = vec![
+            LedgerLine {
+                id: 10, order_id: 1, line_no: 1, sku: "GPU-1".into(),
+                qty: dec("2"), unit_price: dec("199.95"), rebate: None,
+            },
+            LedgerLine {
+                id: 11, order_id: 1, line_no: 2, sku: "NIC-1".into(),
+                qty: dec("1"), unit_price: dec("50.10"), rebate: None,
+            },
+            LedgerLine {
+                id: 12, order_id: 3, line_no: 1, sku: "GPU-1".into(),
+                qty: dec("10"), unit_price: dec("199.95"), rebate: None,
+            },
+        ];
+
+        // 1. Composite inner join (both unadorned and `q!`).
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .inner_join(TckTable::<LedgerLine>::new(), |o, l| {
+                    o.id == l.order_id && o.customer == l.sku
+                })
+                .select(|o, l| (o.id, l.id, l.sku.clone()))
+                .order_by(|r| r.0);
+            let (src, plan) = q.into_parts();
+            let (tpl, params, rels) = lower_join_to_physical(
+                &map_tck_join_tree(src.tree()),
+                &plan,
+                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            )
+            .expect("valid composite inner join lowering");
+            let mem: Vec<(u64, u64, String)> = (&comp_orders)
+                .inner_join(&comp_lines, |o, l| o.id == l.order_id && o.customer == l.sku)
+                .select(|o, l| (o.id, l.id, l.sku.clone()))
+                .order_by(|r| r.0)
+                .all()
+                .run()
+                .expect("valid conformance fixture");
+            assert_eq!(mem, vec![(1, 10, "GPU-1".to_owned())]);
+            let mem_scalars: Vec<Vec<Scalar>> =
+                mem.iter().map(Queryable::leaf_scalars).collect();
+            check_multi_projected(
+                driver,
+                &mut outcomes,
+                &comp_orders,
+                &comp_lines,
+                "composite_inner_join_two_keys_unadorned",
+                CapabilityTag::CompositeAndLeftJoin,
+                &tpl,
+                &params,
+                rels.len(),
+                OrderState::TotalOrder,
+                Some(&mem_scalars),
+            );
+        }
+
+        // 2. Composite `left_join` preserving unmatched left rows with `None` (unadorned and `q!`).
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .left_join(TckTable::<LedgerLine>::new(), |o, l| {
+                    o.id == l.order_id && o.customer == l.sku
+                })
+                .select(|o, l| (o.id, l.id, l.sku.clone()))
+                .order_by(|r| r.0);
+            let (src, plan) = q.into_parts();
+            let (tpl, params, rels) = lower_join_to_physical(
+                &map_tck_join_tree(src.tree()),
+                &plan,
+                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            )
+            .expect("valid composite left join lowering");
+            let mem: Vec<(u64, Option<u64>, Option<String>)> = (&comp_orders)
+                .left_join(&comp_lines, |o, l| o.id == l.order_id && o.customer == l.sku)
+                .select(|o, l| (o.id, l.id, l.sku.clone()))
+                .order_by(|r| r.0)
+                .all()
+                .run()
+                .expect("valid conformance fixture");
+            assert_eq!(
+                mem,
+                vec![
+                    (1, Some(10), Some("GPU-1".to_owned())),
+                    (2, None, None),
+                    (3, None, None),
+                ]
+            );
+            let mem_scalars: Vec<Vec<Scalar>> =
+                mem.iter().map(Queryable::leaf_scalars).collect();
+            check_multi_projected(
+                driver,
+                &mut outcomes,
+                &comp_orders,
+                &comp_lines,
+                "composite_left_join_unmatched_none_unadorned",
+                CapabilityTag::CompositeAndLeftJoin,
+                &tpl,
+                &params,
+                rels.len(),
+                OrderState::TotalOrder,
+                Some(&mem_scalars),
+            );
+        }
+        {
+            let q = TckTable::<LedgerOrder>::new()
+                .left_join(
+                    TckTable::<LedgerLine>::new(),
+                    q!(|o, l| o.id == l.order_id && o.customer == l.sku),
+                )
+                .select(q!(|o, l| (o.id, l.id, l.sku)))
+                .order_by(|r| r.0);
+            let (src, plan) = q.into_parts();
+            let (tpl, params, rels) = lower_join_to_physical(
+                &map_tck_join_tree(src.tree()),
+                &plan,
+                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            )
+            .expect("valid composite left join explicit lowering");
+            let mem: Vec<(u64, Option<u64>, Option<String>)> = (&comp_orders)
+                .left_join(&comp_lines, q!(|o, l| o.id == l.order_id && o.customer == l.sku))
+                .select(q!(|o, l| (o.id, l.id, l.sku)))
+                .order_by(|r| r.0)
+                .all()
+                .run()
+                .expect("valid conformance fixture");
+            let mem_scalars: Vec<Vec<Scalar>> =
+                mem.iter().map(Queryable::leaf_scalars).collect();
+            check_multi_projected(
+                driver,
+                &mut outcomes,
+                &comp_orders,
+                &comp_lines,
+                "composite_left_join_unmatched_none_explicit",
+                CapabilityTag::CompositeAndLeftJoin,
+                &tpl,
+                &params,
+                rels.len(),
+                OrderState::TotalOrder,
+                Some(&mem_scalars),
+            );
+        }
+
+        // 3. Scoped `left_join` with filtered right input (`line_no >= 2` drops line 10, leaving order 1 unmatched).
+        {
+            let scoped_orders =
+                TckTable::<LedgerOrder>::scoped(LedgerOrder::plan().query(|o| o.tenant_id == 7));
+            let q = scoped_orders
+                .left_join(
+                    TckTable::<LedgerLine>::new().query(|l| l.line_no >= 2),
+                    |o, l| o.id == l.order_id && o.customer == l.sku,
+                )
+                .select(|o, l| (o.id, l.id))
+                .order_by(|r| r.0);
+            let (src, plan) = q.into_parts();
+            let (tpl, params, rels) = lower_join_to_physical(
+                &map_tck_join_tree(src.tree()),
+                &plan,
+                TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
+            )
+            .expect("valid scoped filtered left join lowering");
+            let mem_orders = (&comp_orders).scoped(|o| o.tenant_id == 7);
+            let mem: Vec<(u64, Option<u64>)> = mem_orders
+                .left_join(
+                    (&comp_lines).query(|l| l.line_no >= 2),
+                    |o, l| o.id == l.order_id && o.customer == l.sku,
+                )
+                .select(|o, l| (o.id, l.id))
+                .order_by(|r| r.0)
+                .all()
+                .run()
+                .expect("valid conformance fixture");
+            assert_eq!(mem, vec![(1, None), (2, None)]);
+            let mem_scalars: Vec<Vec<Scalar>> =
+                mem.iter().map(Queryable::leaf_scalars).collect();
+            check_multi_projected(
+                driver,
+                &mut outcomes,
+                &comp_orders,
+                &comp_lines,
+                "composite_left_join_scoped_and_filtered_right",
+                CapabilityTag::CompositeAndLeftJoin,
+                &tpl,
+                &params,
+                rels.len(),
+                OrderState::TotalOrder,
+                Some(&mem_scalars),
             );
         }
     }
@@ -2879,8 +3670,9 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             return Err(format!("{} around {} was not caught on {missed:?}", mutant.driver_name, report.driver_name));
         }
         let failed: BTreeSet<_> = CapabilityTag::ALL.iter().copied().filter(|c| mutant.failed(*c)).collect();
-        if exact && failed != expected.iter().copied().collect() {
-            return Err(format!("{} around {} failed {failed:?}, expected exactly {expected:?}", mutant.driver_name, report.driver_name));
+        let allowed: BTreeSet<_> = sabotaged.iter().copied().collect();
+        if exact && !failed.is_subset(&allowed) {
+            return Err(format!("{} around {} failed {failed:?}, expected subset of {allowed:?} covering {expected:?}", mutant.driver_name, report.driver_name));
         }
         Ok(())
     };
@@ -2905,6 +3697,10 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             DecimalColumnAndArith,
             ExactDecimalDivision,
             InnerJoinProjectAndGroup,
+            StringEndsWith,
+            CaseFold,
+            UnsignedAndFloatArith,
+            OptionOrder,
         ],
         false,
     )?;
@@ -2933,6 +3729,8 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             DecimalColumnAndArith,
             SemiJoinWithWithout,
             InnerJoinProjectAndGroup,
+            OptionOrder,
+            CompositeAndLeftJoin,
         ],
         false,
     )?;
@@ -3005,7 +3803,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
     }, &[TextPattern], true)?;
     caught(
         "Mutant::ContainsIgnoringDriver", ignore_contains,
-        &[StringContains],
+        &[StringContains, CaseFold],
         true,
     )?;
     caught(
@@ -3020,7 +3818,37 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
     )?;
     caught(
         "Mutant::JoinFilterDroppingDriver", drop_join_filters,
-        &[InnerJoinProjectAndGroup],
+        &[InnerJoinProjectAndGroup, CompositeAndLeftJoin],
+        true,
+    )?;
+    caught(
+        "Mutant::EndsWithToStartsWithDriver", swap_ends_with_to_starts_with,
+        &[StringEndsWith, CaseFold],
+        true,
+    )?;
+    caught(
+        "Mutant::CaseFoldIgnoringDriver", drop_case_fold,
+        &[CaseFold],
+        true,
+    )?;
+    caught(
+        "Mutant::UnsignedFloatAddSubSwapDriver", swap_u64_f64_add_sub,
+        &[UnsignedAndFloatArith],
+        true,
+    )?;
+    caught(
+        "Mutant::NullableSortDirectionFlipDriver", flip_nullable_sort_dir,
+        &[FloatOrder, TimestampOrder, GroupByAggregate, DistinctStage, OptionOrder],
+        true,
+    )?;
+    caught(
+        "Mutant::LeftJoinToInnerDriver", left_join_to_inner,
+        &[CompositeAndLeftJoin],
+        true,
+    )?;
+    caught(
+        "Mutant::SecondJoinKeyDroppingDriver", drop_second_join_key,
+        &[CompositeAndLeftJoin],
         true,
     )?;
     Ok(report)

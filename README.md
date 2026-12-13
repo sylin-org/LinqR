@@ -9,7 +9,7 @@ databases and live streams through a single, composable API.
 
 <!-- example: unassigned -->
 ```rust
-let count = tickets.query(|t| t.open && t.assignee.is_none()).count()?;
+let count = tickets.query(|t| t.open && t.assignee.is_none()).count().await?;
 ```
 
 **How many points are those tickets worth?** Save the question and ask a `Vec` or SQLite.
@@ -20,13 +20,15 @@ let workload = Ticket::plan()
     .query(|t| t.open && t.assignee.is_none())
     .sum(|t| t.points);
 
-let local = tickets.run(&workload)?;
-let stored = table.run(&workload).await?;
+let local = tickets.exec(&workload).run()?;
+let stored = (&table).exec(&workload).await?;
 ```
 
-The vector filters and sums in one pass. SQLite computes the sum and returns just the total.
-Both check for overflow. A source that can’t preserve the query’s meaning must
-[return an error](docs/PROVIDERS.md#errors).
+Every terminal returns a lazy `Exec` handle: `.await` works uniformly across collections,
+databases and live streams (with zero Tokio dependency in core), while `.run()` executes
+synchronously on collections and synchronous stores. The vector filters and sums in one pass;
+SQLite computes the sum inside the database and returns just the total. Both check for overflow.
+A source that can’t preserve the query’s meaning must [return an error](docs/PROVIDERS.md#errors).
 
 **Keep the dashboard up to date as tickets arrive.**
 
@@ -60,7 +62,7 @@ Matching tickets worth `0, 8, 0, 3` points produce **0, 8, 11**.
    }
    ```
 
-3. Run the first query on a `Vec<Ticket>` in a function returning `Result`.
+3. Run the first query on a `Vec<Ticket>` with `.run()?` (or `.await?` inside `async fn`).
    Keep query closures pure. LinqR may call them more than once.
 
 [Run a complete example](docs/COMPATIBILITY.md#try-it-locally) · [Connect SQLite, PostgreSQL, MongoDB or a feed](docs/PROVIDERS.md)

@@ -1,0 +1,883 @@
+//! Sub-linear standing-query event and CDC router (`Router<T>`).
+//!
+//! Register thousands of [`Filter<T>`] subscriptions once with [`Router::subscribe`], then match
+//! incoming domain events in sub-linear time via [`Router::route`] / [`Router::route_into`], or
+//! classify `(before, after)` change-data-capture pairs into per-subscription [`Delta`] transitions
+//! via [`Router::route_cdc`].
+//!
+//! Indexing is 100% sound with respect to LinqR's two-valued null and checked-arithmetic semantics:
+//! selective equality, `InSet`, nullness, range (`<`, `<=`, `>`, `>=`), and string prefix
+//! (`starts_with`) guards narrow candidates before exact [`Filter::matches`] /
+//! [`Filter::transition`] verification, while unindexable or fallible predicates fall back cleanly
+//! to the candidate baseline.
+
+use crate::ir::{CmpOp, Delta, EvalError, ExprId, ExprNode, FieldId, Filter, KnownExpr, LogicalStage, PlanArena, Scalar};
+use crate::Queryable;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+const MAX_DNF_BRANCHES: usize = 16;
+const MAX_INSET_KEYS: usize = 32;
+
+/// Opaque, monotonically increasing subscription identifier returned by [`Router::subscribe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubId(pub u64);
+
+impl fmt::Display for SubId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sub#{}", self.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TriggerAtom {
+    Eq(FieldId, Scalar),
+    InSet(FieldId, Vec<Scalar>),
+    StartsWith(FieldId, String),
+    IsNull(FieldId),
+    Range(FieldId, CmpOp, Scalar),
+    IsNotNull(FieldId),
+}
+
+impl TriggerAtom {
+    fn priority(&self) -> u8 {
+        match self {
+            Self::Eq(_, _) => 0,
+            Self::InSet(_, _) => 1,
+            Self::StartsWith(_, s) if !s.is_empty() => 2,
+            Self::IsNull(_) => 3,
+            Self::Range(_, _, _) => 4,
+            Self::StartsWith(_, _) => 5,
+            Self::IsNotNull(_) => 6,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PostingReceipt {
+    Always,
+    Eq(u16, Scalar),
+    StartsWith(u16, String),
+    IsNull(u16),
+    IsNotNull(u16),
+    Lt(u16, Scalar),
+    Le(u16, Scalar),
+    Gt(u16, Scalar),
+    Ge(u16, Scalar),
+}
+
+struct SubEntry<T: Queryable> {
+    filter: Filter<T>,
+    receipts: Vec<PostingReceipt>,
+}
+
+impl<T: Queryable> Clone for SubEntry<T> {
+    fn clone(&self) -> Self {
+        Self {
+            filter: self.filter.clone(),
+            receipts: self.receipts.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+struct BytePrefixNode {
+    subs: Vec<SubId>,
+    children: BTreeMap<u8, BytePrefixNode>,
+}
+
+impl BytePrefixNode {
+    fn insert(&mut self, bytes: &[u8], id: SubId) {
+        let mut cur = self;
+        for &b in bytes {
+            cur = cur.children.entry(b).or_default();
+        }
+        if !cur.subs.contains(&id) {
+            cur.subs.push(id);
+        }
+    }
+
+    fn remove(&mut self, bytes: &[u8], id: SubId) {
+        if let Some((&first, rest)) = bytes.split_first() {
+            if let Some(child) = self.children.get_mut(&first) {
+                child.remove(rest, id);
+                if child.subs.is_empty() && child.children.is_empty() {
+                    self.children.remove(&first);
+                }
+            }
+        } else {
+            self.subs.retain(|&s| s != id);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.subs.is_empty() && self.children.is_empty()
+    }
+
+    fn collect_prefixes(&self, bytes: &[u8], candidates: &mut BTreeSet<SubId>) {
+        let mut cur = self;
+        for &s in &cur.subs {
+            candidates.insert(s);
+        }
+        for &b in bytes {
+            let Some(next) = cur.children.get(&b) else {
+                break;
+            };
+            cur = next;
+            for &s in &cur.subs {
+                candidates.insert(s);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+struct FieldIndex {
+    eq: BTreeMap<Scalar, Vec<SubId>>,
+    is_null: Vec<SubId>,
+    is_not_null: Vec<SubId>,
+    prefix_trie: BytePrefixNode,
+    lt: Vec<(Scalar, SubId)>,
+    le: Vec<(Scalar, SubId)>,
+    gt: Vec<(Scalar, SubId)>,
+    ge: Vec<(Scalar, SubId)>,
+}
+
+impl FieldIndex {
+    fn is_active(&self) -> bool {
+        !self.eq.is_empty()
+            || !self.is_null.is_empty()
+            || !self.is_not_null.is_empty()
+            || !self.prefix_trie.is_empty()
+            || !self.lt.is_empty()
+            || !self.le.is_empty()
+            || !self.gt.is_empty()
+            || !self.ge.is_empty()
+    }
+
+    fn insert_bound(vec: &mut Vec<(Scalar, SubId)>, bound: Scalar, id: SubId) {
+        let item = (bound, id);
+        if let Err(pos) = vec.binary_search(&item) {
+            vec.insert(pos, item);
+        }
+    }
+
+    fn remove_bound(vec: &mut Vec<(Scalar, SubId)>, bound: &Scalar, id: SubId) {
+        let start = vec.partition_point(|(b, _)| b < bound);
+        if let Some(rel) = vec[start..].iter().take_while(|(b, _)| b == bound).position(|(_, s)| *s == id) {
+            vec.remove(start + rel);
+        }
+    }
+
+    fn probe(&self, val: &Scalar, candidates: &mut BTreeSet<SubId>) {
+        if matches!(val, Scalar::Null) {
+            for &id in &self.is_null {
+                candidates.insert(id);
+            }
+            return;
+        }
+
+        for &id in &self.is_not_null {
+            candidates.insert(id);
+        }
+
+        if let Some(ids) = self.eq.get(val) {
+            for &id in ids {
+                candidates.insert(id);
+            }
+        }
+
+        if let Scalar::Str(s) = val {
+            if !self.prefix_trie.is_empty() {
+                self.prefix_trie.collect_prefixes(s.as_bytes(), candidates);
+            }
+        }
+
+        if !self.lt.is_empty() {
+            let start = self.lt.partition_point(|(b, _)| b <= val);
+            for &(_, id) in &self.lt[start..] {
+                candidates.insert(id);
+            }
+        }
+        if !self.le.is_empty() {
+            let start = self.le.partition_point(|(b, _)| b < val);
+            for &(_, id) in &self.le[start..] {
+                candidates.insert(id);
+            }
+        }
+        if !self.gt.is_empty() {
+            let end = self.gt.partition_point(|(b, _)| b < val);
+            for &(_, id) in &self.gt[..end] {
+                candidates.insert(id);
+            }
+        }
+        if !self.ge.is_empty() {
+            let end = self.ge.partition_point(|(b, _)| b <= val);
+            for &(_, id) in &self.ge[..end] {
+                candidates.insert(id);
+            }
+        }
+    }
+}
+
+/// Inverted standing-query predicate index over entity `T`.
+pub struct Router<T: Queryable> {
+    next_id: u64,
+    subs: BTreeMap<SubId, SubEntry<T>>,
+    fields: Vec<FieldIndex>,
+    active_fields: Vec<u16>,
+    always_candidates: Vec<SubId>,
+    impossible_count: usize,
+}
+
+impl<T: Queryable> Clone for Router<T> {
+    fn clone(&self) -> Self {
+        Self {
+            next_id: self.next_id,
+            subs: self.subs.clone(),
+            fields: self.fields.clone(),
+            active_fields: self.active_fields.clone(),
+            always_candidates: self.always_candidates.clone(),
+            impossible_count: self.impossible_count,
+        }
+    }
+}
+
+impl<T: Queryable> Default for Router<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Queryable> fmt::Debug for Router<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Router")
+            .field("entity", &T::NAME)
+            .field("subscriptions", &self.subs.len())
+            .field("active_fields", &self.active_fields.len())
+            .field("always_candidates", &self.always_candidates.len())
+            .finish()
+    }
+}
+
+impl<T: Queryable> Router<T> {
+    /// Creates an empty standing-query router for entity `T`.
+    pub fn new() -> Self {
+        let num_cols = T::schema().columns.len();
+        Self {
+            next_id: 1,
+            subs: BTreeMap::new(),
+            fields: vec![FieldIndex::default(); num_cols],
+            active_fields: Vec::new(),
+            always_candidates: Vec::new(),
+            impossible_count: 0,
+        }
+    }
+
+    /// Number of active subscriptions registered in this router.
+    pub fn len(&self) -> usize {
+        self.subs.len()
+    }
+
+    /// Returns `true` when no subscriptions are registered.
+    pub fn is_empty(&self) -> bool {
+        self.subs.is_empty()
+    }
+
+    /// Returns `true` if `id` is currently registered.
+    pub fn contains(&self, id: SubId) -> bool {
+        self.subs.contains_key(&id)
+    }
+
+    /// Validates and indexes `filter`, returning its assigned [`SubId`].
+    pub fn subscribe(&mut self, filter: Filter<T>) -> Result<SubId, EvalError> {
+        filter.validate()?;
+        let id = SubId(self.next_id);
+        self.next_id += 1;
+
+        let plan_result = analyze_subscription(&filter);
+        let mut receipts = Vec::new();
+        match plan_result {
+            IndexPlan::Impossible => {
+                // Static `ConstBool(false)`: never triggers on any event.
+                self.impossible_count += 1;
+            }
+            IndexPlan::Always => {
+                self.always_candidates.push(id);
+                receipts.push(PostingReceipt::Always);
+            }
+            IndexPlan::Triggers(atoms) => {
+                for atom in atoms {
+                    self.install_trigger(id, atom, &mut receipts);
+                }
+            }
+        }
+
+        self.refresh_active_fields();
+        self.subs.insert(id, SubEntry { filter, receipts });
+        Ok(id)
+    }
+
+    /// Removes the subscription `id` and all of its inverted index postings.
+    pub fn unsubscribe(&mut self, id: SubId) -> bool {
+        let Some(entry) = self.subs.remove(&id) else {
+            return false;
+        };
+        if entry.receipts.is_empty() {
+            self.impossible_count = self.impossible_count.saturating_sub(1);
+        }
+        for receipt in entry.receipts {
+            match receipt {
+                PostingReceipt::Always => {
+                    self.always_candidates.retain(|&s| s != id);
+                }
+                PostingReceipt::Eq(f, val) => {
+                    let fi = &mut self.fields[f as usize];
+                    if let Some(list) = fi.eq.get_mut(&val) {
+                        list.retain(|&s| s != id);
+                        if list.is_empty() {
+                            fi.eq.remove(&val);
+                        }
+                    }
+                }
+                PostingReceipt::StartsWith(f, prefix) => {
+                    self.fields[f as usize]
+                        .prefix_trie
+                        .remove(prefix.as_bytes(), id);
+                }
+                PostingReceipt::IsNull(f) => {
+                    self.fields[f as usize].is_null.retain(|&s| s != id);
+                }
+                PostingReceipt::IsNotNull(f) => {
+                    self.fields[f as usize].is_not_null.retain(|&s| s != id);
+                }
+                PostingReceipt::Lt(f, b) => {
+                    FieldIndex::remove_bound(&mut self.fields[f as usize].lt, &b, id);
+                }
+                PostingReceipt::Le(f, b) => {
+                    FieldIndex::remove_bound(&mut self.fields[f as usize].le, &b, id);
+                }
+                PostingReceipt::Gt(f, b) => {
+                    FieldIndex::remove_bound(&mut self.fields[f as usize].gt, &b, id);
+                }
+                PostingReceipt::Ge(f, b) => {
+                    FieldIndex::remove_bound(&mut self.fields[f as usize].ge, &b, id);
+                }
+            }
+        }
+        self.refresh_active_fields();
+        true
+    }
+
+    /// Routes `event` against all active subscriptions, returning matching [`SubId`]s in
+    /// subscription order.
+    pub fn route(&self, event: &T) -> Result<Vec<SubId>, EvalError> {
+        let mut out = Vec::new();
+        self.route_into(event, &mut out)?;
+        Ok(out)
+    }
+
+    /// Routes `event` into a caller-owned buffer `out` (cleared before populating), returning
+    /// matching [`SubId`]s in subscription order.
+    pub fn route_into(&self, event: &T, out: &mut Vec<SubId>) -> Result<(), EvalError> {
+        out.clear();
+        if self.subs.is_empty() {
+            return Ok(());
+        }
+        let scalars = event.try_leaf_scalars()?;
+        let mut candidates = BTreeSet::new();
+        self.collect_candidates(&scalars, &mut candidates);
+
+        for id in candidates {
+            if let Some(sub) = self.subs.get(&id) {
+                if sub.filter.matches(event)? {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Routes a `(before, after)` CDC pair across all active subscriptions, returning
+    /// `(SubId, Delta<&'a T>)` transitions (`Entered`, `Modified`, `Exited`) in subscription order.
+    pub fn route_cdc<'a>(
+        &self,
+        before: Option<&'a T>,
+        after: Option<&'a T>,
+    ) -> Result<Vec<(SubId, Delta<&'a T>)>, EvalError> {
+        if self.subs.is_empty() || (before.is_none() && after.is_none()) {
+            return Ok(Vec::new());
+        }
+
+        let mut candidates = BTreeSet::new();
+        if let Some(b) = before {
+            let scalars = b.try_leaf_scalars()?;
+            self.collect_candidates(&scalars, &mut candidates);
+        }
+        if let Some(a) = after {
+            let scalars = a.try_leaf_scalars()?;
+            self.collect_candidates(&scalars, &mut candidates);
+        }
+
+        let mut out = Vec::new();
+        for id in candidates {
+            if let Some(sub) = self.subs.get(&id) {
+                if let Some(delta) = sub.filter.transition(before, after)? {
+                    out.push((id, delta));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn collect_candidates(&self, scalars: &[Scalar], candidates: &mut BTreeSet<SubId>) {
+        for &id in &self.always_candidates {
+            candidates.insert(id);
+        }
+        for &f in &self.active_fields {
+            let val = &scalars[f as usize];
+            self.fields[f as usize].probe(val, candidates);
+        }
+    }
+
+    fn refresh_active_fields(&mut self) {
+        self.active_fields.clear();
+        for (idx, fi) in self.fields.iter().enumerate() {
+            if fi.is_active() {
+                self.active_fields.push(idx as u16);
+            }
+        }
+    }
+
+    fn install_trigger(
+        &mut self,
+        id: SubId,
+        atom: TriggerAtom,
+        receipts: &mut Vec<PostingReceipt>,
+    ) {
+        match atom {
+            TriggerAtom::Eq(fid, val) => {
+                if matches!(val, Scalar::Null) {
+                    let list = &mut self.fields[fid.0 as usize].is_null;
+                    if !list.contains(&id) {
+                        list.push(id);
+                        receipts.push(PostingReceipt::IsNull(fid.0));
+                    }
+                } else {
+                    let list = self.fields[fid.0 as usize].eq.entry(val.clone()).or_default();
+                    if !list.contains(&id) {
+                        list.push(id);
+                        receipts.push(PostingReceipt::Eq(fid.0, val));
+                    }
+                }
+            }
+            TriggerAtom::InSet(fid, vals) => {
+                for val in vals {
+                    if matches!(val, Scalar::Null) {
+                        continue;
+                    }
+                    let list = self.fields[fid.0 as usize].eq.entry(val.clone()).or_default();
+                    if !list.contains(&id) {
+                        list.push(id);
+                        receipts.push(PostingReceipt::Eq(fid.0, val));
+                    }
+                }
+            }
+            TriggerAtom::StartsWith(fid, prefix) => {
+                self.fields[fid.0 as usize]
+                    .prefix_trie
+                    .insert(prefix.as_bytes(), id);
+                receipts.push(PostingReceipt::StartsWith(fid.0, prefix));
+            }
+            TriggerAtom::IsNull(fid) => {
+                let list = &mut self.fields[fid.0 as usize].is_null;
+                if !list.contains(&id) {
+                    list.push(id);
+                    receipts.push(PostingReceipt::IsNull(fid.0));
+                }
+            }
+            TriggerAtom::IsNotNull(fid) => {
+                let list = &mut self.fields[fid.0 as usize].is_not_null;
+                if !list.contains(&id) {
+                    list.push(id);
+                    receipts.push(PostingReceipt::IsNotNull(fid.0));
+                }
+            }
+            TriggerAtom::Range(fid, op, bound) => {
+                let fi = &mut self.fields[fid.0 as usize];
+                match op {
+                    CmpOp::Lt => {
+                        FieldIndex::insert_bound(&mut fi.lt, bound.clone(), id);
+                        receipts.push(PostingReceipt::Lt(fid.0, bound));
+                    }
+                    CmpOp::Le => {
+                        FieldIndex::insert_bound(&mut fi.le, bound.clone(), id);
+                        receipts.push(PostingReceipt::Le(fid.0, bound));
+                    }
+                    CmpOp::Gt => {
+                        FieldIndex::insert_bound(&mut fi.gt, bound.clone(), id);
+                        receipts.push(PostingReceipt::Gt(fid.0, bound));
+                    }
+                    CmpOp::Ge => {
+                        FieldIndex::insert_bound(&mut fi.ge, bound.clone(), id);
+                        receipts.push(PostingReceipt::Ge(fid.0, bound));
+                    }
+                    CmpOp::Eq | CmpOp::Ne => unreachable!("Range uses ordered CmpOp only"),
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Subscription DNF & Trigger Atom Extraction
+// ============================================================================
+
+enum IndexPlan {
+    Impossible,
+    Always,
+    Triggers(Vec<TriggerAtom>),
+}
+
+fn flip_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Eq,
+        CmpOp::Ne => CmpOp::Ne,
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+    }
+}
+
+fn analyze_subscription<T: Queryable>(filter: &Filter<T>) -> IndexPlan {
+    if let Some(known) = filter.known_filter() {
+        return match known {
+            KnownExpr::Field(fid) => IndexPlan::Triggers(vec![TriggerAtom::Eq(fid, Scalar::Bool(true))]),
+            KnownExpr::Signed(fid, CmpOp::Eq, n) => {
+                IndexPlan::Triggers(vec![TriggerAtom::Eq(fid, Scalar::I64(n))])
+            }
+            KnownExpr::Unsigned(fid, CmpOp::Eq, n) => {
+                IndexPlan::Triggers(vec![TriggerAtom::Eq(fid, Scalar::U64(n))])
+            }
+            KnownExpr::Signed(_, CmpOp::Ne, _) | KnownExpr::Unsigned(_, CmpOp::Ne, _) => {
+                IndexPlan::Always
+            }
+            KnownExpr::Signed(fid, op, n) => {
+                IndexPlan::Triggers(vec![TriggerAtom::Range(fid, op, Scalar::I64(n))])
+            }
+            KnownExpr::Unsigned(fid, op, n) => {
+                IndexPlan::Triggers(vec![TriggerAtom::Range(fid, op, Scalar::U64(n))])
+            }
+        };
+    }
+
+    if filter.is_empty_plan() {
+        return IndexPlan::Always;
+    }
+
+    let arena = filter.arena();
+    let mut stage_exprs = Vec::new();
+    for stage in filter.stages() {
+        let LogicalStage::Filter(e) = stage else {
+            return IndexPlan::Always;
+        };
+        if arena.can_error(*e) {
+            return IndexPlan::Always;
+        }
+        stage_exprs.push(*e);
+    }
+    if stage_exprs.is_empty() {
+        return IndexPlan::Always;
+    }
+
+    let mut branches: Vec<Vec<TriggerAtom>> = vec![Vec::new()];
+    for e in stage_exprs {
+        match extract_dnf_triggers(arena, e) {
+            BranchSet::Impossible => return IndexPlan::Impossible,
+            BranchSet::Unindexed => {}
+            BranchSet::Branches(next) => {
+                if branches.len().saturating_mul(next.len()) > MAX_DNF_BRANCHES {
+                    // Keep existing conjunctive guards rather than blowing up DNF.
+                    continue;
+                }
+                let mut combined = Vec::with_capacity(branches.len() * next.len());
+                for b1 in &branches {
+                    for b2 in &next {
+                        let mut merged = Vec::with_capacity(b1.len() + b2.len());
+                        merged.extend(b1.iter().cloned());
+                        merged.extend(b2.iter().cloned());
+                        combined.push(merged);
+                    }
+                }
+                branches = combined;
+            }
+        }
+    }
+
+    let mut chosen = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let Some(best) = branch.into_iter().min_by_key(TriggerAtom::priority) else {
+            return IndexPlan::Always;
+        };
+        chosen.push(best);
+    }
+    if chosen.is_empty() {
+        IndexPlan::Impossible
+    } else {
+        IndexPlan::Triggers(chosen)
+    }
+}
+
+enum BranchSet {
+    Impossible,
+    Unindexed,
+    Branches(Vec<Vec<TriggerAtom>>),
+}
+
+fn extract_dnf_triggers(arena: &PlanArena, id: ExprId) -> BranchSet {
+    match arena.node(id) {
+        ExprNode::ConstBool(false) => BranchSet::Impossible,
+        ExprNode::ConstBool(true) => BranchSet::Unindexed,
+        ExprNode::Field(fid) => BranchSet::Branches(vec![vec![TriggerAtom::Eq(*fid, Scalar::Bool(true))]]),
+        ExprNode::Not(inner) => {
+            if let ExprNode::Field(fid) = arena.node(*inner) {
+                BranchSet::Branches(vec![vec![TriggerAtom::Eq(*fid, Scalar::Bool(false))]])
+            } else {
+                BranchSet::Unindexed
+            }
+        }
+        ExprNode::IsNull(inner) => match arena.node(*inner) {
+            ExprNode::Field(fid) => BranchSet::Branches(vec![vec![TriggerAtom::IsNull(*fid)]]),
+            _ => BranchSet::Unindexed,
+        },
+        ExprNode::IsNotNull(inner) => match arena.node(*inner) {
+            ExprNode::Field(fid) => BranchSet::Branches(vec![vec![TriggerAtom::IsNotNull(*fid)]]),
+            _ => BranchSet::Unindexed,
+        },
+        ExprNode::EqNullable(x, y) => match (arena.node(*x), arena.node(*y)) {
+            (ExprNode::Field(fid), ExprNode::Param(pid))
+            | (ExprNode::Param(pid), ExprNode::Field(fid)) => {
+                let val = arena.params[pid.0 as usize].clone();
+                if matches!(val, Scalar::Invalid(_)) {
+                    BranchSet::Unindexed
+                } else {
+                    BranchSet::Branches(vec![vec![TriggerAtom::Eq(*fid, val)]])
+                }
+            }
+            _ => BranchSet::Unindexed,
+        },
+        ExprNode::Cmp(op, x, y) => {
+            let (fid, norm_op, pid) = match (arena.node(*x), arena.node(*y)) {
+                (ExprNode::Field(fid), ExprNode::Param(pid)) => (*fid, *op, *pid),
+                (ExprNode::Param(pid), ExprNode::Field(fid)) => (*fid, flip_cmp(*op), *pid),
+                _ => return BranchSet::Unindexed,
+            };
+            let val = arena.params[pid.0 as usize].clone();
+            if matches!(val, Scalar::Null | Scalar::Invalid(_)) {
+                // Any two-valued comparison with `Null` evaluates to `false`!
+                return if matches!(val, Scalar::Null) {
+                    BranchSet::Impossible
+                } else {
+                    BranchSet::Unindexed
+                };
+            }
+            match norm_op {
+                CmpOp::Eq => BranchSet::Branches(vec![vec![TriggerAtom::Eq(fid, val)]]),
+                CmpOp::Ne => BranchSet::Unindexed,
+                ordered => BranchSet::Branches(vec![vec![TriggerAtom::Range(fid, ordered, val)]]),
+            }
+        }
+        ExprNode::InSet(x, pid) => {
+            let ExprNode::Field(fid) = arena.node(*x) else {
+                return BranchSet::Unindexed;
+            };
+            let Scalar::List(list) = &arena.params[pid.0 as usize] else {
+                return BranchSet::Unindexed;
+            };
+            if list.is_empty() {
+                return BranchSet::Impossible;
+            }
+            let mut vals = Vec::new();
+            for elem in list {
+                if matches!(elem, Scalar::Invalid(_)) {
+                    return BranchSet::Unindexed;
+                }
+                if !matches!(elem, Scalar::Null) {
+                    vals.push(elem.clone());
+                }
+            }
+            if vals.is_empty() {
+                BranchSet::Impossible
+            } else if vals.len() <= MAX_INSET_KEYS {
+                BranchSet::Branches(vec![vec![TriggerAtom::InSet(*fid, vals)]])
+            } else {
+                BranchSet::Unindexed
+            }
+        }
+        ExprNode::StartsWith(x, pid) => match arena.node(*x) {
+            ExprNode::Field(fid) => match &arena.params[pid.0 as usize] {
+                Scalar::Str(s) => {
+                    BranchSet::Branches(vec![vec![TriggerAtom::StartsWith(*fid, s.clone())]])
+                }
+                Scalar::Null => BranchSet::Impossible,
+                _ => BranchSet::Unindexed,
+            },
+            _ => BranchSet::Unindexed,
+        },
+        ExprNode::And(arms) => {
+            let mut acc: Vec<Vec<TriggerAtom>> = vec![Vec::new()];
+            for arm in arms {
+                match extract_dnf_triggers(arena, *arm) {
+                    BranchSet::Impossible => return BranchSet::Impossible,
+                    BranchSet::Unindexed => {}
+                    BranchSet::Branches(next) => {
+                        if acc.len().saturating_mul(next.len()) > MAX_DNF_BRANCHES {
+                            continue;
+                        }
+                        let mut combined = Vec::with_capacity(acc.len() * next.len());
+                        for b1 in &acc {
+                            for b2 in &next {
+                                let mut m = Vec::with_capacity(b1.len() + b2.len());
+                                m.extend(b1.iter().cloned());
+                                m.extend(b2.iter().cloned());
+                                combined.push(m);
+                            }
+                        }
+                        acc = combined;
+                    }
+                }
+            }
+            if acc.iter().all(Vec::is_empty) {
+                BranchSet::Unindexed
+            } else {
+                BranchSet::Branches(acc)
+            }
+        }
+        ExprNode::Or(arms) => {
+            let mut union = Vec::new();
+            for arm in arms {
+                match extract_dnf_triggers(arena, *arm) {
+                    BranchSet::Impossible => {}
+                    BranchSet::Unindexed => return BranchSet::Unindexed,
+                    BranchSet::Branches(b) => {
+                        if union.len() + b.len() > MAX_DNF_BRANCHES {
+                            return BranchSet::Unindexed;
+                        }
+                        union.extend(b);
+                    }
+                }
+            }
+            if union.is_empty() {
+                BranchSet::Impossible
+            } else {
+                BranchSet::Branches(union)
+            }
+        }
+        _ => BranchSet::Unindexed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Queryable)]
+    struct TradeEvent {
+        id: u64,
+        tenant_id: u64,
+        symbol: String,
+        price: i64,
+        urgent: bool,
+        tag: Option<String>,
+    }
+
+    #[test]
+    fn sublinear_routing_matches_10k_subscriptions_and_supports_unsubscribe() {
+        let mut router = Router::<TradeEvent>::new();
+        let mut tenant_subs = Vec::with_capacity(10_000);
+        for tid in 0..10_000u64 {
+            let sub = router
+                .subscribe(TradeEvent::filter(move |e| {
+                    e.tenant_id == tid && e.symbol.starts_with("BTC-") && e.price >= 50_000
+                }))
+                .unwrap();
+            tenant_subs.push(sub);
+        }
+
+        let prefix_sub = router
+            .subscribe(TradeEvent::filter(|e| {
+                e.symbol.starts_with("BTC-USD") && (e.tag.is_none() || e.urgent)
+            }))
+            .unwrap();
+
+        let ev = TradeEvent {
+            id: 1,
+            tenant_id: 4_242,
+            symbol: "BTC-USD-PERP".into(),
+            price: 62_500,
+            urgent: false,
+            tag: None,
+        };
+
+        let matched = router.route(&ev).unwrap();
+        assert_eq!(matched, vec![tenant_subs[4_242], prefix_sub]);
+
+        assert!(router.unsubscribe(tenant_subs[4_242]));
+        assert_eq!(router.route(&ev).unwrap(), vec![prefix_sub]);
+    }
+
+    #[test]
+    fn route_cdc_emits_entered_modified_and_exited_deltas_across_subscriptions() {
+        let mut router = Router::<TradeEvent>::new();
+        let whale_sub = router
+            .subscribe(TradeEvent::filter(|e| e.tenant_id == 7 && e.price >= 1_000))
+            .unwrap();
+        let small_sub = router
+            .subscribe(TradeEvent::filter(|e| e.tenant_id == 7 && e.price < 1_000))
+            .unwrap();
+
+        let before = TradeEvent {
+            id: 9,
+            tenant_id: 7,
+            symbol: "ETH-USD".into(),
+            price: 800,
+            urgent: false,
+            tag: None,
+        };
+        let after = TradeEvent {
+            id: 9,
+            tenant_id: 7,
+            symbol: "ETH-USD".into(),
+            price: 1_500,
+            urgent: true,
+            tag: None,
+        };
+
+        // `before` (800) -> `after` (1500): enters `whale_sub`, exits `small_sub`!
+        let deltas = router.route_cdc(Some(&before), Some(&after)).unwrap();
+        assert_eq!(
+            deltas,
+            vec![
+                (whale_sub, Delta::Entered(&after)),
+                (small_sub, Delta::Exited(&before)),
+            ]
+        );
+
+        // `after` (1500) -> `after2` (1800): modified inside `whale_sub`!
+        let mut after2 = after.clone();
+        after2.price = 1_800;
+        let deltas_mod = router.route_cdc(Some(&after), Some(&after2)).unwrap();
+        assert_eq!(
+            deltas_mod,
+            vec![(
+                whale_sub,
+                Delta::Modified {
+                    before: &after,
+                    after: &after2
+                }
+            )]
+        );
+    }
+}

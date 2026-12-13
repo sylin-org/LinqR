@@ -31,6 +31,7 @@ see the [provider guide](PROVIDERS.md).
 | [19](#epic-19--capture-the-fields-a-closure-reads) | Ordered flag reads and shared replay |
 | [20](#epic-20--single-expression-capture) | Inline fields and comparisons for both frontends |
 | [21](#epic-21--ownership-and-required-work) | Capture identity, observable work, result ownership and release qualification |
+| [22](#epic-22--minimalist-ddd-topology-unified-execution-and-verifiable-query-plane) | Bounded-context crate consolidation, unified `Exec`/`Rows`/`Monitor`, multi-relation DAG, DX and strategic wedges |
 
 ## Core
 
@@ -86,7 +87,7 @@ An ordered query over a finite source can be pulled in pages. [Paging decision](
 
 <!-- example: draw -->
 ```rust
-let mut pages = ranked.paging();
+let mut pages = ranked.rows();
 while let Some(page) = pages.pull(20).await? {
     render(page);
 }
@@ -555,7 +556,7 @@ let rust = fs.files(root).matching("**/*.rs");
 
 let bytes = by_path.sum(|f| f.size).await?;
 let count = by_file.count().await?;
-let mut changes = rust.changes().paging();
+let mut changes = rust.changes().rows();
 let next = changes.pull(1).await?;
 ```
 
@@ -932,6 +933,20 @@ change the result and must remain observable.
 | 21.5 Delivery | Watcher | Choose one consuming callback or collector. Any number of borrowing observers can participate. |
 | 21.6 Verification | CI | Run the complete algebra target with both databases required, and exercise optional columns with all core features. |
 | 21.7 Adoption | Examples and distribution | A standalone application runs one saved question against Vec and SQLite and checks the answer against Rust. Pin the candidate by crate version and describe the stability boundary. |
+
+## Epic 22 — Minimalist DDD topology, unified execution and verifiable query plane
+
+**Status:** implemented. [ADR 0043](adr/0043-minimalist-ddd-topology-and-unified-execution.md) defines the bounded-context consolidation, unified execution and observation loci, hyper-terse DX, and strategic wedges.
+
+| ID | Area | Deliverable and acceptance |
+| --- | --- | --- |
+| A1 · DDD crates | Workspace, `linqr`, `linqr-store` | Fold `rules`, `guard`, and `verify` into zero-dep `linqr` (`#[rules]` default; `policy`, `guard`, `verify`, `router`, `full` features) with one `linqr-macros` crate. Fuse `linqr-storage`, `linqr-relational`, and `linqr-document` into zero-dep `linqr-store` (`sql` and `doc` features) with universal `Db<D>` and `Dataset<D, T>` handles replacing 27+ per-adapter structs. |
+| A2–A3 · Frontends & proxy | `linqr`, `linqr-macros` | Remove `#[linqr::queries]`. Bypass `Deref` hops for known non-bool fields so >128-column entities compile with default recursion limits. Validate capture eagerly on `Policy` and `try_filter`; mark public IR enums `#[non_exhaustive]`. |
+| A4 · Associative `.sum()` | `linqr`, `linqr-store`, adapters | Accumulate integer `.sum()` in exact `i128` range-checked at completion. Preserve strict value, two-valued `NULL`, enum-rank, finite-float, and stage-order semantics while pruning unobserved dead work without SQL window barriers or MongoDB `$toLong` crash-tag scraping. |
+| A5 · Relational DAG | `linqr`, `linqr-store` | Unify single- and multi-relation plans into `Plan<Inputs, Out, Mode>` and `Question<Inputs, K>` over one relational DAG supporting composite join predicates, `left_join`, multi-binding `q!`, dynamic `ScalarRow` projection, and backward column pruning. |
+| A6–A8 · `Exec`, `Rows`, `Monitor` | `linqr`, `linqr-store`, adapters | Return lazy `Exec<S, K>` from all terminals (`.await?` via `IntoFuture` across all sources including `Vec`/slices; `.run()?` on `SyncSource`). Replace push-based `WatchSource` and scattered `on_*` methods with one pull-based `Rows` cursor (`.rows()`, `.pages(n)`, `AsyncFnMut` `.try_for_each`), standalone `Monitor` / `Observe` objects (`on_start`, `on_item`, `on_progress`, `on_finish`, `on_error`/`on_cancel`), `.report()`, and explicit `Filter::transition`, `rolling`, and `watch_on`. |
+| DX1–DX8 · Hyper-terse APIs | `linqr`, `linqr-sqlx`, adapters | `&`, `\|`, `!` on `Filter<T>` + `q!(T => \|x\| ..) -> Filter<T>`; `#[must]` / `#[warn]` doc-comment harvesting in `#[rules]`; flat `join` / `has` / `lacks` + declared `Rel<A, B>`; `.find(key)`, `.every`, `.none`, `.top`/`bottom`, `.pluck`; unified `.apply` & 1-word store constructors (`Sqlite::in_memory`, `Sqlite::open`, `Postgres::pool`, `Postgres::tx(&mut tx)`, `Mongo::db`); narrow-int & `f64` arithmetic, `Option<T>` ordering, `Option<Nested>` paths, `.ends_with` / `.icontains` / `.ieq` / `.to_lowercase` / `.to_uppercase`; clean `Projection` struct names without `*Proj` leak. |
+| S1–S7 · Strategic wedges | `linqr`, `linqr-store`, `linqr-wire` | Stateless keyset `.seek_after(cursor, n)` pagination (`S1`); `linqr-wire` `Guard`-filtered JSON Schema / MCP descriptor + safe dynamic `ScalarRow` query plane (`S2`); unified row+column `Permit<T>` (`S3`); `Router<T>` sub-linear standing-query & CDC delta index (`S4`); `verify` v2 over enums/`InSet`/`Decimal`/prefixes/field comparisons with concrete `T` counterexample structs & `Policy` dead-rule audit (`S5`); `sql::advise_indexes` DDL advisor (`S6`); columnar-ready `PhysicalTemplate` seam (`S7`). |
 
 ## Adapters
 

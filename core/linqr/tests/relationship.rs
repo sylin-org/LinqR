@@ -22,20 +22,25 @@ fn relationship_filters_preserve_left_order_occurrences_and_identity() {
     ];
     let present = repeated
         .with(invoices.on(|o, i| o.id == i.order_id))
-        .to_vec().unwrap();
+        .all()
+        .run()
+        .unwrap();
     assert_eq!(present.len(), 3);
     for (row, original) in present.into_iter().zip(&repeated) {
         assert!(std::ptr::eq(row, *original));
     }
     let absent = repeated
         .without(invoices.on(|o, i| o.id == i.order_id))
-        .to_vec().unwrap();
+        .all()
+        .run()
+        .unwrap();
     assert_eq!(absent.len(), 1);
     assert!(std::ptr::eq(absent[0], &orders[2]));
 
     let pairs = orders
         .join(invoices.on(|o, i| o.id == i.order_id))
         .sum(|_, _| Val::lit(1_i64))
+        .run()
         .unwrap();
     assert_eq!(pairs, 4);
 }
@@ -50,18 +55,24 @@ fn both_input_windows_precede_the_relationship_and_later_stages_follow_it() {
         .with(invoices.take(1).on(|o, i| o.id == i.order_id))
         .take(1)
         .select(q!(|o| o.id))
-        .to_vec().unwrap();
+        .all()
+        .run()
+        .unwrap();
     assert_eq!(selected, [1]);
     assert!(orders
         .take(1)
         .with(invoices.take(1).on(|o, i| o.id == i.order_id))
-        .to_vec().unwrap()
+        .all()
+        .run()
+        .unwrap()
         .is_empty());
 
     let selected = orders
         .without(orders.skip(1).take(1).on(|o, other| o.id == other.id))
         .select(|o| o.id)
-        .to_vec().unwrap();
+        .all()
+        .run()
+        .unwrap();
     assert_eq!(selected, [2, 3]);
 }
 
@@ -81,6 +92,7 @@ fn indexed_input_reuses_each_key_and_keeps_windows_separate() {
 
     impl LinqSource for Counted<'_> {
         type Entity = Keys;
+        type Family = linqr::InMemory;
     }
 
     impl<'a> MemSource for Counted<'a> {
@@ -107,23 +119,23 @@ fn indexed_input_reuses_each_key_and_keeps_windows_separate() {
     let index = Counted(&rows, &scans).indexed();
     let mut orders = vec![Order { id: 1 }, Order { id: 2 }, Order { id: 3 }];
     assert_eq!(scans.get(), 0);
-    assert_eq!(orders.with(index.on(|o, k| o.id == k.active)).count().unwrap(), 2);
+    assert_eq!(orders.with(index.on(|o, k| o.id == k.active)).count().run().unwrap(), 2);
     assert_eq!(scans.get(), 1);
-    assert_eq!(orders.without(index.on(|o, k| o.id == k.active)).count().unwrap(), 1);
+    assert_eq!(orders.without(index.on(|o, k| o.id == k.active)).count().run().unwrap(), 1);
     assert_eq!(scans.get(), 1);
 
     orders.push(Order { id: 1 });
-    assert_eq!(orders.with(index.on(|o, k| o.id == k.active)).count().unwrap(), 3);
-    assert_eq!(orders.with(index.on(|o, k| o.id == k.archived)).count().unwrap(), 1);
+    assert_eq!(orders.with(index.on(|o, k| o.id == k.active)).count().run().unwrap(), 3);
+    assert_eq!(orders.with(index.on(|o, k| o.id == k.archived)).count().run().unwrap(), 1);
     assert_eq!(scans.get(), 2);
     assert_eq!(
         orders
             .with(index.take(1).on(|o, k| o.id == k.active))
-            .count().unwrap(),
+            .count().run().unwrap(),
         2
     );
     assert_eq!(scans.get(), 3);
-    assert_eq!(orders.with(index.on(|o, k| o.id == k.active)).count().unwrap(), 3);
+    assert_eq!(orders.with(index.on(|o, k| o.id == k.active)).count().run().unwrap(), 3);
     assert_eq!(scans.get(), 3);
 }
 
@@ -144,11 +156,11 @@ fn joins_and_relationship_filters_fail_on_invalid_key_encodings() {
         at: chrono::DateTime::from_timestamp(0, 1).unwrap(),
     }];
     assert!(matches!(
-        left.with(right.on(|l, r| l.at == r.at)).exists(),
+        left.with(right.on(|l, r| l.at == r.at)).exists().run(),
         Err(EvalError::InvalidValue(_))
     ));
     assert!(matches!(
-        left.join(right.on(|l, r| l.at == r.at)).pairs(),
+        left.join(right.on(|l, r| l.at == r.at)).pairs().run(),
         Err(EvalError::InvalidValue(_))
     ));
 }

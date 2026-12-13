@@ -1,31 +1,33 @@
 //! Evaluate LinqR queries over JSON documents in the current process.
 //!
-//! `JsonDocCompiler` shares [`linqr_document::DocumentCompiler`] and its cache
-//! with the MongoDB adapter. An independent interpreter executes the compiled
-//! [`DocPipeline`] on collections of `serde_json::Value` trees.
+//! [`JsonDoc::new`] opens an in-memory [`JsonDocDb`] (`Db<'static, JsonDocDriver>`)
+//! backed by [`linqr_store`]'s universal query, join, permit, cursor, and monitor shell.
+//! [`JsonDocCompiler`] shares [`linqr_store::doc::DocumentCompiler`] and its cache with
+//! the MongoDB adapter, while [`eval`] executes the compiled [`DocPipeline`] over
+//! collections of `serde_json::Value` trees.
 //!
 //! Nested structs become nested objects. An enum uses its variant name.
 //! Bytes use `{"$bytes": "<hex>"}` and decimals use `{"$decimal": "<norm>"}`.
 
 mod eval;
 
-pub use linqr_document::{DocPipeline, DocShapeRefusal, DocVal, DocumentCompiler, DocumentResult};
+pub use linqr_store::doc::{
+    collection_name, compile_cached_document, document_cache_stats as jsondoc_cache_stats,
+    DocPipeline, DocShapeRefusal, DocVal, DocumentCompiler, DocumentResult,
+};
+pub use linqr_store::{
+    Collection, Db, DriverBase, ExecutionPlan, PhysicalRequest, PlanStep, StepKind,
+    StorageError, SyncDriver,
+};
 
-use linqr::cardinality::{Cardinality, CardinalitySource};
-use linqr::group::SumTotal;
-use linqr::query::IntoFilter;
-use linqr::{Decimal, LinqSource, Plan, Queryable};
-use linqr_storage::*;
-
-pub use linqr_document::document_cache_stats as jsondoc_cache_stats;
+use linqr::{Decimal, Queryable, RunFacts, SyncCursor};
+use linqr_store::{enum_value, PhysicalTemplate, PlanCompiler, Real, Scalar, Schema, ValueKind, ValueType};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::future::{ready, Ready};
-use std::marker::PhantomData;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-/// Why this adapter declines a query or a value. One travels inside a [`StorageError`] as its
+/// Why this adapter declines a query or a value. Travels inside a [`StorageError`] as its
 /// source: `error.reason::<JsonDocRefusal>()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsonDocRefusal {
@@ -33,10 +35,8 @@ pub enum JsonDocRefusal {
     NonFiniteFloat,
     /// The shared document pipeline compiler declined the template shape.
     Shape(DocShapeRefusal),
-    /// Attempted to join or semi-join collections from different `JsonDocDatabase` instances.
+    /// Attempted to join or semi-join collections from different `JsonDoc` instances.
     DifferentDatabase,
-    /// The requested collection name does not exist in this `JsonDocDatabase`.
-    UnknownCollection(String),
 }
 
 impl std::fmt::Display for JsonDocRefusal {
@@ -46,9 +46,6 @@ impl std::fmt::Display for JsonDocRefusal {
             JsonDocRefusal::Shape(e) => write!(f, "{e}"),
             JsonDocRefusal::DifferentDatabase => {
                 f.write_str("joining JsonDoc handles from different database instances")
-            }
-            JsonDocRefusal::UnknownCollection(name) => {
-                write!(f, "collection `{name}` does not exist in this JsonDocDatabase")
             }
         }
     }
@@ -61,7 +58,7 @@ impl From<DocShapeRefusal> for JsonDocRefusal {
     }
 }
 
-/// Value-free compiled JSON document pipeline artifact (backed by [`linqr_document::DocPipeline`]).
+/// Value-free compiled JSON document pipeline artifact (backed by [`DocPipeline`]).
 pub type JsonDocArtifact = DocPipeline;
 
 /// Renders a value-free [`DocPipeline`] as inspection JSON (`{"$param": n}`, `{"$relation": slot}`).
@@ -90,7 +87,7 @@ impl PlanCompiler for JsonDocCompiler {
 pub fn compile_cached_jsondoc(
     tpl: &PhysicalTemplate,
 ) -> Result<(Arc<DocPipeline>, bool), JsonDocRefusal> {
-    linqr_document::compile_cached_document(tpl).map_err(JsonDocRefusal::Shape)
+    compile_cached_document(tpl).map_err(JsonDocRefusal::Shape)
 }
 
 // ============================================================================
@@ -276,19 +273,9 @@ pub fn run_pipeline_multi(
     })
 }
 
-// ============================================================================
-// Entity encoding, store, and multi-collection database
-// ============================================================================
-
-/// Every `Queryable` entity is a document entity: the document shape comes from the schema.
-pub trait DocEntity: Queryable {}
-impl<T: Queryable> DocEntity for T {}
-
-/// The entity as a document tree: one value per column at its schema path, so a nested struct is
-/// a nested object and an enum is its variant name.
-pub fn to_document<T: Queryable>(row: &T) -> Value {
+fn document_from_scalars(schema: &Schema, scalars: impl IntoIterator<Item = Scalar>) -> Value {
     let mut doc = Value::Object(Default::default());
-    for (col, value) in T::schema().columns.iter().zip(row.leaf_scalars()) {
+    for (col, value) in schema.columns.iter().zip(scalars) {
         let (last, parents) = col.path.split_last().expect("a column has a path");
         let mut cur = &mut doc;
         for seg in parents {
@@ -305,15 +292,21 @@ pub fn to_document<T: Queryable>(row: &T) -> Value {
     doc
 }
 
+/// The entity as a document tree: one value per column at its schema path, so a nested struct is
+/// a nested object and an enum is its variant name.
+pub fn to_document<T: Queryable>(row: &T) -> Value {
+    document_from_scalars(T::schema(), row.leaf_scalars())
+}
+
 /// The entity read back from a document, column by column. A missing field reads as null.
 pub fn from_document<T: Queryable>(doc: &Value) -> Result<T, StorageError> {
-    let values = document_values::<T>(doc)?;
+    let values = document_values_for_schema(T::schema(), doc)?;
     T::try_from_row(&mut values.into_iter()).map_err(StorageError::engine)
 }
 
-fn document_values<T: Queryable>(doc: &Value) -> Result<Vec<Scalar>, StorageError> {
-    let mut values = Vec::with_capacity(T::LEAVES);
-    for col in &T::schema().columns {
+fn document_values_for_schema(schema: &Schema, doc: &Value) -> Result<Vec<Scalar>, StorageError> {
+    let mut values = Vec::with_capacity(schema.columns.len());
+    for col in &schema.columns {
         let v = col
             .path
             .iter()
@@ -324,742 +317,257 @@ fn document_values<T: Queryable>(doc: &Value) -> Result<Vec<Scalar>, StorageErro
     Ok(values)
 }
 
-fn encode_seed<T: DocEntity>(seed: &[T]) -> Result<Vec<Value>, StorageError> {
+fn encode_seed<T: Queryable>(seed: &[T]) -> Result<Vec<Value>, StorageError> {
+    let mut out = Vec::with_capacity(seed.len());
     for row in seed {
         let leaves = row.try_leaf_scalars().map_err(StorageError::value)?;
         if leaves.iter().any(Scalar::non_finite) {
             return Err(StorageError::value(JsonDocRefusal::NonFiniteFloat));
         }
+        out.push(document_from_scalars(T::schema(), leaves));
     }
-    Ok(seed.iter().map(to_document).collect())
+    Ok(out)
 }
 
-/// Multi-collection in-memory JSON document database for native `.with`/`.without` and `.join`.
+// ============================================================================
+// Entrypoint, `JsonDocDriver`, and `SyncDriver` implementation
+// ============================================================================
+
+/// Universal [`Db`] handle backed by an in-memory JSON document store.
+pub type JsonDocDb = Db<'static, JsonDocDriver>;
+
+/// Entrypoint for in-memory JSON document databases.
+pub struct JsonDoc;
+
+impl JsonDoc {
+    /// Creates an empty in-memory JSON document database.
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new() -> Db<'static, JsonDocDriver> {
+        Db::new(JsonDocDriver::new())
+    }
+}
+
+/// Synchronous [`linqr_store`] driver storing named collections of `serde_json::Value` documents.
 #[derive(Clone, Default)]
-pub struct JsonDocDatabase {
-    join_group: Arc<()>,
+pub struct JsonDocDriver {
     collections: Arc<Mutex<HashMap<String, Arc<Vec<Value>>>>>,
 }
 
-impl JsonDocDatabase {
+impl std::fmt::Debug for JsonDocDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.collections.lock().unwrap().len();
+        f.debug_struct("JsonDocDriver")
+            .field("collections", &count)
+            .finish()
+    }
+}
+
+impl JsonDocDriver {
+    /// Creates an empty JSON document driver.
     pub fn new() -> Self {
-        Self {
-            join_group: Arc::new(()),
-            collections: Arc::new(Mutex::new(HashMap::new())),
-        }
+        Self::default()
     }
 
-    /// Inserts `seed` as a named collection and returns a typed handle bound to this database.
-    pub fn insert<T: DocEntity>(
-        &self,
-        name: &str,
-        seed: &[T],
-    ) -> Result<JsonDocStore<T>, StorageError> {
-        let docs = Arc::new(encode_seed(seed)?);
+    /// Appends `rows` into `T`'s default collection ([`collection_name`]).
+    pub fn insert<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
+        self.insert_named(&collection_name(T::schema()), rows)
+    }
+
+    /// Appends `rows` into the named collection `name`.
+    pub fn insert_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
+        let docs = encode_seed(rows)?;
+        let mut map = self.collections.lock().unwrap();
+        let entry = map
+            .entry(name.to_owned())
+            .or_insert_with(|| Arc::new(Vec::new()));
+        Arc::make_mut(entry).extend(docs);
+        Ok(())
+    }
+
+    /// Replaces `T`'s default collection with `rows`.
+    pub fn replace<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
+        self.replace_named(&collection_name(T::schema()), rows)
+    }
+
+    /// Replaces the named collection `name` with `rows`.
+    pub fn replace_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
+        let docs = Arc::new(encode_seed(rows)?);
+        self.collections.lock().unwrap().insert(name.to_owned(), docs);
+        Ok(())
+    }
+
+    /// Removes all documents from `T`'s default collection.
+    pub fn clear<T: Queryable>(&self) {
+        self.clear_named(&collection_name(T::schema()));
+    }
+
+    /// Removes all documents from the named collection `name`.
+    pub fn clear_named(&self, name: &str) {
         self.collections
             .lock()
             .unwrap()
-            .insert(name.to_owned(), docs.clone());
-        Ok(JsonDocStore {
-            docs,
-            join_group: Some(self.join_group.clone()),
-            _entity: PhantomData,
-        })
+            .insert(name.to_owned(), Arc::new(Vec::new()));
     }
 
-    /// Opens a previously inserted named collection from this database.
-    pub fn collection<T: DocEntity>(&self, name: &str) -> Result<JsonDocStore<T>, StorageError> {
-        let docs = self
-            .collections
+    /// Returns a snapshot of the raw JSON documents stored in `name`.
+    pub fn docs(&self, name: &str) -> Vec<Value> {
+        self.collections
             .lock()
             .unwrap()
             .get(name)
-            .cloned()
-            .ok_or_else(|| {
-                StorageError::unsupported(JsonDocRefusal::UnknownCollection(name.to_owned()))
-            })?;
-        Ok(JsonDocStore {
-            docs,
-            join_group: Some(self.join_group.clone()),
-            _entity: PhantomData,
+            .map(|docs| (**docs).clone())
+            .unwrap_or_default()
+    }
+
+    fn snapshot_relations(&self, names: &[String]) -> Vec<Arc<Vec<Value>>> {
+        let map = self.collections.lock().unwrap();
+        let empty = Arc::new(Vec::new());
+        names
+            .iter()
+            .map(|name| map.get(name).cloned().unwrap_or_else(|| Arc::clone(&empty)))
+            .collect()
+    }
+}
+
+/// Pull cursor yielding decoded [`Scalar`] rows from a compiled [`DocPipeline`].
+pub struct JsonDocCursor {
+    rows: std::vec::IntoIter<Vec<Scalar>>,
+    total: Option<u64>,
+}
+
+impl SyncCursor for JsonDocCursor {
+    type Item = Vec<Scalar>;
+    type Error = StorageError;
+
+    fn output_total(&self) -> Option<u64> {
+        self.total
+    }
+
+    fn next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
+        Ok(self.rows.next())
+    }
+}
+
+impl DriverBase for JsonDocDriver {
+    type Family = linqr::SyncAdapter;
+    type Explanation = Result<ExecutionPlan, StorageError>;
+
+    fn default_relation_name(&self, schema: &'static Schema) -> String {
+        collection_name(schema)
+    }
+
+    fn same_database(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.collections, &other.collections)
+    }
+
+    fn cross_database_error() -> StorageError {
+        StorageError::unsupported(JsonDocRefusal::DifferentDatabase)
+    }
+
+    fn explain_request(&self, req: PhysicalRequest<'_>, description: String) -> Self::Explanation {
+        let (art, cache_hit) =
+            compile_cached_jsondoc(&req.template).map_err(StorageError::unsupported)?;
+        let steps = art
+            .stages
+            .iter()
+            .map(|stage| {
+                let kind = match stage {
+                    DocVal::Doc(pairs) if pairs.len() == 1 && pairs[0].0 == "$sort" => {
+                        StepKind::Sort
+                    }
+                    _ => StepKind::Other,
+                };
+                PlanStep::new(eval::doc_val_to_json(stage).to_string(), kind)
+            })
+            .collect();
+        Ok(ExecutionPlan {
+            engine: "jsondoc",
+            logical: description,
+            cache_hit,
+            steps,
         })
     }
-}
 
-/// A collection of JSON documents for one entity type.
-pub struct JsonDocStore<T> {
-    docs: Arc<Vec<Value>>,
-    join_group: Option<Arc<()>>,
-    _entity: PhantomData<fn() -> T>,
-}
-
-impl<T> Clone for JsonDocStore<T> {
-    fn clone(&self) -> Self {
-        Self {
-            docs: self.docs.clone(),
-            join_group: self.join_group.clone(),
-            _entity: PhantomData,
-        }
+    fn explain_error(error: StorageError) -> Self::Explanation {
+        Err(error)
     }
 }
 
-impl<T: DocEntity> JsonDocStore<T> {
-    /// One document per row, shaped by the entity's schema.
-    pub fn new(seed: &[T]) -> Result<Self, StorageError> {
-        Ok(Self {
-            docs: Arc::new(encode_seed(seed)?),
-            join_group: None,
-            _entity: PhantomData,
-        })
-    }
+impl SyncDriver for JsonDocDriver {
+    type Cursor<'a> = JsonDocCursor;
 
-    pub fn docs(&self) -> &[Value] {
-        &self.docs
-    }
-
-    /// A synchronous handle that can only see documents matching `f`.
-    pub fn scoped<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(&self, f: F) -> ScopedJsonDocStore<T> {
-        ScopedJsonDocStore {
-            store: self.clone(),
-            mandatory_scope: Plan::new().query(f),
+    fn query_rows_sync(&self, req: PhysicalRequest<'_>) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let (art, _) = compile_cached_jsondoc(&req.template).map_err(StorageError::unsupported)?;
+        let owned = self.snapshot_relations(req.relations);
+        let slices: Vec<&[Value]> = owned.iter().map(|v| v.as_slice()).collect();
+        match run_pipeline_multi(&art, &slices, &req.params)? {
+            DocOutput::Docs(docs) => docs
+                .iter()
+                .map(|d| document_values_for_schema(req.template.schema, d))
+                .collect(),
+            DocOutput::Rows(rows) => rows
+                .into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .zip(&art.outputs)
+                        .map(|(v, ty)| decode(*ty, v))
+                        .collect()
+                })
+                .collect(),
+            DocOutput::Aggregate(vals) => {
+                let row: Vec<Scalar> = vals
+                    .into_iter()
+                    .zip(&art.outputs)
+                    .map(|(v, ty)| decode(*ty, v))
+                    .collect::<Result<_, _>>()?;
+                Ok(vec![row])
+            }
+            DocOutput::Count(_) | DocOutput::Exists(_) => Err(StorageError::engine(
+                "expected a row-returning or aggregate pipeline",
+            )),
         }
     }
 
-    /// Seals a typed [`linqr::Filter`] ahead of all caller-supplied query stages.
-    pub fn scoped_filter(&self, filter: &linqr::Filter<T>) -> ScopedJsonDocStore<T> {
-        ScopedJsonDocStore {
-            store: self.clone(),
-            mandatory_scope: filter.clone().into_plan(),
-        }
-    }
-
-    pub fn exec_rows(&self, art: &DocPipeline, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
-        match run_pipeline(art, &self.docs, params)? {
-            DocOutput::Docs(docs) => docs.iter().map(from_document).collect(),
-            _ => Err(StorageError::engine("expected a document-returning pipeline")),
-        }
-    }
-
-    pub fn exec_out<Out: FromRow>(
-        &self,
-        art: &DocPipeline,
-        params: &[Scalar],
-    ) -> Result<Vec<Out>, StorageError> {
-        decode_output_rows::<T, Out>(art, run_pipeline(art, &self.docs, params)?)
-    }
-
-    pub fn exec_count(&self, art: &DocPipeline, params: &[Scalar]) -> Result<usize, StorageError> {
-        match run_pipeline(art, &self.docs, params)? {
+    fn query_count_sync(&self, req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
+        let (art, _) = compile_cached_jsondoc(&req.template).map_err(StorageError::unsupported)?;
+        let owned = self.snapshot_relations(req.relations);
+        let slices: Vec<&[Value]> = owned.iter().map(|v| v.as_slice()).collect();
+        match run_pipeline_multi(&art, &slices, &req.params)? {
             DocOutput::Count(n) => Ok(n),
             _ => Err(StorageError::engine("expected a count pipeline")),
         }
     }
 
-    pub fn exec_exists(&self, art: &DocPipeline, params: &[Scalar]) -> Result<bool, StorageError> {
-        match run_pipeline(art, &self.docs, params)? {
+    fn query_exists_sync(&self, req: PhysicalRequest<'_>) -> Result<bool, StorageError> {
+        let (art, _) = compile_cached_jsondoc(&req.template).map_err(StorageError::unsupported)?;
+        let owned = self.snapshot_relations(req.relations);
+        let slices: Vec<&[Value]> = owned.iter().map(|v| v.as_slice()).collect();
+        match run_pipeline_multi(&art, &slices, &req.params)? {
             DocOutput::Exists(b) => Ok(b),
             _ => Err(StorageError::engine("expected an exists pipeline")),
         }
     }
 
-    pub fn exec_projected(
-        &self,
-        art: &DocPipeline,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        exec_multi_projected::<T>(art, &[self.docs.as_slice()], params)
-    }
-
-    pub fn exec_aggregate(
-        &self,
-        art: &DocPipeline,
-        params: &[Scalar],
-    ) -> Result<Vec<Scalar>, StorageError> {
-        exec_multi_aggregate(art, &[self.docs.as_slice()], params)
-    }
-
-    fn rows<Out: FromRow>(
-        &self,
-        scope: Option<&Plan<T>>,
-        plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
-    ) -> Result<Vec<Out>, StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, demand)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        self.exec_out(&art, &params)
-    }
-
-    fn counted(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Count)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        self.exec_count(&art, &params)
-    }
-
-    fn any(&self, scope: Option<&Plan<T>>, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Exists)?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        self.exec_exists(&art, &params)
-    }
-
-    fn cardinality(
-        &self,
-        scope: Option<&Plan<T>>,
-        plan: &LogicalPlan<T>,
-        question: Cardinality,
-    ) -> Result<bool, StorageError> {
-        let bound = question.bound();
-        let selected = if i64::try_from(bound).is_ok() {
-            let (tpl, params) = lower_bounded_count(scope, plan, bound)?;
-            if let Some(answer) = question.decisive(0) {
-                return Ok(answer);
-            }
-            let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-            self.exec_count(&art, &params)?
-        } else {
-            self.counted(scope, plan)?
-        };
-        Ok(question.finish(selected))
-    }
-
-    fn aggregated<Out: FromRow>(
-        &self,
-        scope: Option<&Plan<T>>,
-        plan: &LogicalPlan<T>,
-        ops: Vec<AggregateOp>,
-    ) -> Result<Out, StorageError> {
-        let (tpl, params) = lower_to_physical(scope, plan, TerminalDemand::Aggregate(ops))?;
-        let (art, _) = compile_cached_jsondoc(&tpl).map_err(StorageError::unsupported)?;
-        let scalars = self.exec_aggregate(&art, &params)?;
-        Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
-    }
-}
-
-/// Executes a multi-relation [`DocPipeline`] over `relations` and decodes scalar rows (for TCK and multi-relation tests).
-pub fn exec_multi_projected<T: Queryable>(
-    art: &DocPipeline,
-    relations: &[&[Value]],
-    params: &[Scalar],
-) -> Result<Vec<Vec<Scalar>>, StorageError> {
-    match run_pipeline_multi(art, relations, params)? {
-        DocOutput::Rows(rows) => rows
-            .into_iter()
-            .map(|r| {
-                r.into_iter()
-                    .zip(&art.outputs)
-                    .map(|(v, ty)| decode(*ty, v))
-                    .collect()
-            })
-            .collect(),
-        DocOutput::Docs(docs) => docs.iter().map(document_values::<T>).collect(),
-        _ => Err(StorageError::engine("expected a row-returning pipeline")),
-    }
-}
-
-fn exec_multi_aggregate(
-    art: &DocPipeline,
-    relations: &[&[Value]],
-    params: &[Scalar],
-) -> Result<Vec<Scalar>, StorageError> {
-    decode_aggregate_output(art, run_pipeline_multi(art, relations, params)?)
-}
-
-fn decode_aggregate_output(
-    art: &DocPipeline,
-    output: DocOutput,
-) -> Result<Vec<Scalar>, StorageError> {
-    match output {
-        DocOutput::Aggregate(vals) => vals
-            .into_iter()
-            .zip(&art.outputs)
-            .map(|(v, ty)| decode(*ty, v))
-            .collect(),
-        _ => Err(StorageError::engine("expected an aggregate pipeline")),
-    }
-}
-
-fn decode_output_rows<T: Queryable, Out: FromRow>(
-    art: &DocPipeline,
-    output: DocOutput,
-) -> Result<Vec<Out>, StorageError> {
-    match output {
-        DocOutput::Rows(rows) => rows
-            .into_iter()
-            .map(|r| {
-                let row: Vec<Scalar> = r
-                    .into_iter()
-                    .zip(&art.outputs)
-                    .map(|(v, ty)| decode(*ty, v))
-                    .collect::<Result<_, _>>()?;
-                Out::try_from_row(&mut row.into_iter()).map_err(StorageError::engine)
-            })
-            .collect(),
-        DocOutput::Docs(docs) => docs
-            .iter()
-            .map(|d| {
-                if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Out>() {
-                    Out::try_from_row(&mut document_values::<T>(d)?.into_iter())
-                        .map_err(StorageError::engine)
-                } else {
-                    let row: T = from_document(d)?;
-                    Out::from_entity(&row)
-                        .ok_or_else(|| StorageError::engine("the requested type cannot read this entity"))
-                }
-            })
-            .collect(),
-        _ => Err(StorageError::engine("expected a row-returning pipeline")),
-    }
-}
-
-/// Synchronous document-scoped capability handle. `mandatory_scope` is private.
-pub struct ScopedJsonDocStore<T: Queryable> {
-    store: JsonDocStore<T>,
-    mandatory_scope: Plan<T>,
-}
-
-impl<T: Queryable> Clone for ScopedJsonDocStore<T> {
-    fn clone(&self) -> Self {
-        Self {
-            store: self.store.clone(),
-            mandatory_scope: self.mandatory_scope.clone(),
-        }
-    }
-}
-
-// ============================================================================
-// Multi-relation joins & semi-joins (via Ring 1 `StorageRelation`)
-// ============================================================================
-
-#[derive(Clone)]
-struct JsonDocRelMeta {
-    docs: Arc<Vec<Value>>,
-    join_group: Option<Arc<()>>,
-}
-
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct JsonDocJoin(StorageRelation<JsonDocRelMeta>);
-
-fn same_group(first: &JsonDocRelMeta, other: &JsonDocRelMeta) -> bool {
-    match (&first.join_group, &other.join_group) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-fn different_database() -> StorageError {
-    StorageError::unsupported(JsonDocRefusal::DifferentDatabase)
-}
-
-impl<T: DocEntity> JoinSource for &JsonDocStore<T> {
-    type Backend = JsonDocJoin;
-    fn join_leaf(self, plan: LogicalPlan<T>) -> JsonDocJoin {
-        let meta = JsonDocRelMeta {
-            docs: self.docs.clone(),
-            join_group: self.join_group.clone(),
-        };
-        JsonDocJoin(StorageRelation::from_table::<T>(meta, None).with_plan(&plan))
-    }
-}
-
-impl<T: DocEntity> JoinSource for &ScopedJsonDocStore<T> {
-    type Backend = JsonDocJoin;
-    fn join_leaf(self, plan: LogicalPlan<T>) -> JsonDocJoin {
-        let meta = JsonDocRelMeta {
-            docs: self.store.docs.clone(),
-            join_group: self.store.join_group.clone(),
-        };
-        JsonDocJoin(
-            StorageRelation::from_table::<T>(meta, Some(&self.mandatory_scope)).with_plan(&plan),
-        )
-    }
-}
-
-impl<T: DocEntity> JoinStart for &JsonDocStore<T> {}
-impl<T: DocEntity> JoinStart for &ScopedJsonDocStore<T> {}
-
-/// An executable input with a typed row shape.
-#[doc(hidden)]
-pub struct JsonDocSource<T, I> {
-    input: I,
-    entity: PhantomData<fn() -> T>,
-}
-
-impl<T, I: Clone> Clone for JsonDocSource<T, I> {
-    fn clone(&self) -> Self {
-        Self {
-            input: self.input.clone(),
-            entity: PhantomData,
-        }
-    }
-}
-
-impl<T: Queryable, I> LinqSource for JsonDocSource<T, I> {
-    type Entity = T;
-}
-
-#[doc(hidden)]
-pub type JsonDocRelated<T> = JsonDocSource<T, JsonDocJoin>;
-
-/// Joined multi-collection query source over a [`JsonDocDatabase`].
-pub type JsonDocJoined<T> = JsonDocSource<T, JoinTree<JsonDocJoin>>;
-
-impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for JsonDocJoin {
-    type Filtered = JsonDocRelated<S::Entity>;
-
-    fn related(
-        left: S,
-        plan: LogicalPlan<S::Entity>,
-        right: Self,
-        on: Result<JoinExpression, EvalError>,
-        presence: bool,
-    ) -> Self::Filtered {
-        let left_rel = left.join_leaf(plan).0;
-        JsonDocRelated {
-            input: JsonDocJoin(left_rel.with_semi_join(right.0, on, presence)),
-            entity: PhantomData,
-        }
-    }
-}
-
-impl<T: DocEntity> JoinSource for JsonDocRelated<T> {
-    type Backend = JsonDocJoin;
-    fn join_leaf(self, plan: LogicalPlan<T>) -> JsonDocJoin {
-        JsonDocJoin(self.input.0.with_plan(&plan))
-    }
-}
-
-impl<T: DocEntity> JoinStart for JsonDocRelated<T> {}
-
-impl<T: Queryable> JsonDocJoined<T> {
-    pub fn new(tree: JoinTree<JsonDocJoin>) -> Self {
-        Self {
-            input: tree,
-            entity: PhantomData,
-        }
-    }
-}
-
-impl<Shape: Queryable> linqr::join::JoinedTreeSource for JsonDocJoined<Shape> {
-    type Backend = JsonDocJoin;
-
-    fn join_tree(&self) -> Option<&JoinTree<Self::Backend>> {
-        Some(&self.input)
-    }
-}
-
-impl JoinBackend for JsonDocJoin {
-    type Sum<V: SumTotal> = Result<V, StorageError>;
-    type Source<Shape: Queryable> = JsonDocJoined<Shape>;
-
-    fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
-        JsonDocJoined::new(tree)
-    }
-
-    fn sum<Shape: Queryable, V: SumTotal>(
-        tree: JoinTree<Self>,
-        measure: Result<(LogicalPlan<Shape>, ExprId), EvalError>,
-    ) -> Self::Sum<V> {
-        let (plan, expr) = measure?;
-        Self::into_source(tree).run_expr_sum(plan, expr)
-    }
-}
-
-type DocumentQuery = (PhysicalTemplate, Vec<Scalar>, Vec<JsonDocRelMeta>);
-
-trait DocumentInput {
-    fn lower<T: Queryable>(
-        &self,
-        plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
-    ) -> Result<DocumentQuery, StorageError>;
-}
-
-impl DocumentInput for JsonDocJoin {
-    fn lower<T: Queryable>(
-        &self,
-        plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
-    ) -> Result<DocumentQuery, StorageError> {
-        Ok(lower_relation_to_physical(&self.0, plan, demand)?)
-    }
-}
-
-impl DocumentInput for JoinTree<JsonDocJoin> {
-    fn lower<T: Queryable>(
-        &self,
-        plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
-    ) -> Result<DocumentQuery, StorageError> {
-        let (_, template, params, relations) = lower_bound_join(
-            self,
-            plan,
-            demand,
-            |leaf| &leaf.0,
-            |a, b| same_group(a.0.meta(), b.0.meta()),
-            different_database,
-        )?;
-        Ok((template, params, relations))
-    }
-}
-
-// Every terminal observes the same relation order, including nested semi-joins.
-fn run_documents(
-    (template, params, rels): DocumentQuery,
-) -> Result<(Arc<DocPipeline>, DocOutput), StorageError> {
-    if let Some((first, rest)) = rels.split_first() {
-        if !rest.iter().all(|other| same_group(first, other)) {
-            return Err(different_database());
-        }
-    }
-    let (art, _) = compile_cached_jsondoc(&template).map_err(StorageError::unsupported)?;
-    let slices: Vec<_> = rels.iter().map(|r| r.docs.as_slice()).collect();
-    let output = run_pipeline_multi(&art, &slices, &params)?;
-    Ok((art, output))
-}
-
-fn count_documents(query: DocumentQuery) -> Result<usize, StorageError> {
-    match run_documents(query)?.1 {
-        DocOutput::Count(n) => Ok(n),
-        _ => Err(StorageError::engine("expected a count pipeline")),
-    }
-}
-
-impl<T: Queryable, I: DocumentInput> Executor for JsonDocSource<T, I> {
-    type Error = StorageError;
-
-    fn fetch<Out: FromRow>(
-        &self,
-        plan: &LogicalPlan<T>,
-        fetch: Fetch,
-    ) -> Result<Vec<Out>, StorageError> {
-        let (art, output) = run_documents(self.input.lower(plan, fetch.into())?)?;
-        decode_output_rows::<T, Out>(&art, output)
-    }
-    fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
-        count_documents(self.input.lower(plan, TerminalDemand::Count)?)
-    }
-    fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
-        match run_documents(self.input.lower(plan, TerminalDemand::Exists)?)?.1 {
-            DocOutput::Exists(b) => Ok(b),
-            _ => Err(StorageError::engine("expected an exists pipeline")),
-        }
-    }
-}
-
-impl<T: Queryable, I: DocumentInput> Terminals for JsonDocSource<T, I> {
-    type Count = Result<usize, StorageError>;
-    type Exists = Result<bool, StorageError>;
-
-    fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
-        Executor::count(&self, &plan)
-    }
-    fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
-        Executor::exists(&self, &plan)
-    }
-}
-
-impl<T: Queryable, I: DocumentInput> CardinalitySource for JsonDocSource<T, I> {
-    type Decision = Result<bool, StorageError>;
-    fn run_cardinality(self, plan: LogicalPlan<T>, question: Cardinality) -> Self::Decision {
-        let mut query = self.input.lower(&plan, TerminalDemand::Count)?;
-        if let Some(answer) = question.decisive(0) {
-            return Ok(answer);
-        }
-        if i64::try_from(question.bound()).is_ok() {
-            bound_template_window(&mut query.0, &mut query.1, question.bound())?;
-        }
-        Ok(question.finish(count_documents(query)?))
-    }
-}
-
-impl<T: Queryable, I: DocumentInput> AggregateSource for JsonDocSource<T, I> {
-    type AggregateResult<Out: FromRow> = Result<Out, StorageError>;
-    fn run_aggregate<Out: FromRow>(
+    fn open_cursor_sync<'a>(
         self,
-        plan: LogicalPlan<T>,
-        ops: Vec<AggregateOp>,
-    ) -> Self::AggregateResult<Out> {
-        let (art, output) =
-            run_documents(self.input.lower(&plan, TerminalDemand::Aggregate(ops))?)?;
-        let scalars = decode_aggregate_output(&art, output)?;
-        Out::try_from_row(&mut scalars.into_iter()).map_err(StorageError::engine)
+        req: PhysicalRequest<'_>,
+    ) -> Result<(RunFacts, Self::Cursor<'a>), StorageError>
+    where
+        Self: 'a,
+    {
+        let exact = req.exact_output_total;
+        let rows = self.query_rows_sync(req)?;
+        let total = exact.then_some(rows.len() as u64);
+        let facts = match total {
+            Some(n) => RunFacts::unknown().with_output_total(n),
+            None => RunFacts::unknown(),
+        };
+        Ok((
+            facts,
+            JsonDocCursor {
+                rows: rows.into_iter(),
+                total,
+            },
+        ))
     }
 }
-
-// ============================================================================
-// Sync & Async handle trait implementations
-// ============================================================================
-
-/// An async handle to a document collection: `db.query(|p| ..).await?`.
-pub struct AsyncJsonDocDb<T> {
-    store: Arc<JsonDocStore<T>>,
-}
-impl<T> Clone for AsyncJsonDocDb<T> {
-    fn clone(&self) -> Self {
-        Self {
-            store: self.store.clone(),
-        }
-    }
-}
-
-impl<T: DocEntity> AsyncJsonDocDb<T> {
-    pub fn new(store: Arc<JsonDocStore<T>>) -> Self {
-        Self { store }
-    }
-
-    pub fn scoped<R: IntoFilter<T>, F: Fn(&T::Proxy) -> R>(&self, f: F) -> ScopedJsonDocDb<T> {
-        ScopedJsonDocDb {
-            store: self.store.clone(),
-            mandatory_scope: Plan::new().query(f),
-        }
-    }
-
-    pub fn scoped_filter(&self, filter: &linqr::Filter<T>) -> ScopedJsonDocDb<T> {
-        ScopedJsonDocDb {
-            store: self.store.clone(),
-            mandatory_scope: filter.clone().into_plan(),
-        }
-    }
-}
-
-/// Async document-scoped capability handle. `mandatory_scope` is private.
-pub struct ScopedJsonDocDb<T: Queryable> {
-    store: Arc<JsonDocStore<T>>,
-    mandatory_scope: Plan<T>,
-}
-impl<T: Queryable> Clone for ScopedJsonDocDb<T> {
-    fn clone(&self) -> Self {
-        Self {
-            store: self.store.clone(),
-            mandatory_scope: self.mandatory_scope.clone(),
-        }
-    }
-}
-
-macro_rules! sync_doc_source {
-    ($handle:ident, |$this:ident| $store:expr, $scope:expr) => {
-        impl<T: DocEntity> LinqSource for &$handle<T> {
-            type Entity = T;
-        }
-        impl<T: DocEntity> Executor for &$handle<T> {
-            type Error = StorageError;
-            fn fetch<Out: FromRow>(
-                &self,
-                plan: &LogicalPlan<T>,
-                fetch: Fetch,
-            ) -> Result<Vec<Out>, StorageError> {
-                let $this = *self;
-                $store.rows($scope, plan, fetch.into())
-            }
-            fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
-                let $this = *self;
-                $store.counted($scope, plan)
-            }
-            fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
-                let $this = *self;
-                $store.any($scope, plan)
-            }
-        }
-        impl<T: DocEntity> Terminals for &$handle<T> {
-            type Count = Result<usize, StorageError>;
-            type Exists = Result<bool, StorageError>;
-            fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
-                Executor::count(&self, &plan)
-            }
-            fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
-                Executor::exists(&self, &plan)
-            }
-        }
-        impl<T: DocEntity> CardinalitySource for &$handle<T> {
-            type Decision = Result<bool, StorageError>;
-            fn run_cardinality(self, plan: LogicalPlan<T>, question: Cardinality) -> Self::Decision {
-                let $this = self;
-                $store.cardinality($scope, &plan, question)
-            }
-        }
-        impl<T: DocEntity> AggregateSource for &$handle<T> {
-            type AggregateResult<Out: FromRow> = Result<Out, StorageError>;
-            fn run_aggregate<Out: FromRow>(
-                self,
-                plan: LogicalPlan<T>,
-                ops: Vec<AggregateOp>,
-            ) -> Self::AggregateResult<Out> {
-                let $this = self;
-                $store.aggregated($scope, &plan, ops)
-            }
-        }
-    };
-}
-
-sync_doc_source!(JsonDocStore, |s| s, None);
-sync_doc_source!(ScopedJsonDocStore, |s| s.store, Some(&s.mandatory_scope));
-
-macro_rules! async_doc_source {
-    ($handle:ident, |$this:ident| $scope:expr) => {
-        impl<T: DocEntity> LinqSource for &$handle<T> {
-            type Entity = T;
-        }
-        impl<T: DocEntity> Executor for &$handle<T> {
-            type Error = StorageError;
-            fn fetch<Out: FromRow>(
-                &self,
-                plan: &LogicalPlan<T>,
-                fetch: Fetch,
-            ) -> Result<Vec<Out>, StorageError> {
-                let $this = *self;
-                $this.store.rows($scope, plan, fetch.into())
-            }
-            fn count(&self, plan: &LogicalPlan<T>) -> Result<usize, StorageError> {
-                let $this = *self;
-                $this.store.counted($scope, plan)
-            }
-            fn exists(&self, plan: &LogicalPlan<T>) -> Result<bool, StorageError> {
-                let $this = *self;
-                $this.store.any($scope, plan)
-            }
-        }
-        impl<T: DocEntity> AsyncExecutor for &$handle<T> {
-            type Error = StorageError;
-            type FetchFuture<Out: FromRow> = SyncFetchFuture<Self, Out>;
-            fn fetch_async<Out: FromRow>(
-                self,
-                plan: LogicalPlan<T>,
-                fetch: Fetch,
-            ) -> Self::FetchFuture<Out> {
-                SyncFetchFuture::new(self, plan, fetch)
-            }
-        }
-        impl<T: DocEntity> Terminals for &$handle<T> {
-            type Count = Ready<Result<usize, StorageError>>;
-            type Exists = Ready<Result<bool, StorageError>>;
-            fn run_count(self, plan: LogicalPlan<T>) -> Self::Count {
-                ready(Executor::count(&self, &plan))
-            }
-            fn run_exists(self, plan: LogicalPlan<T>) -> Self::Exists {
-                ready(Executor::exists(&self, &plan))
-            }
-        }
-        impl<T: DocEntity> CardinalitySource for &$handle<T> {
-            type Decision = Ready<Result<bool, StorageError>>;
-            fn run_cardinality(self, plan: LogicalPlan<T>, question: Cardinality) -> Self::Decision {
-                let $this = self;
-                ready($this.store.cardinality($scope, &plan, question))
-            }
-        }
-        impl<T: DocEntity> AggregateSource for &$handle<T> {
-            type AggregateResult<Out: FromRow> = Ready<Result<Out, StorageError>>;
-            fn run_aggregate<Out: FromRow>(
-                self,
-                plan: LogicalPlan<T>,
-                ops: Vec<AggregateOp>,
-            ) -> Self::AggregateResult<Out> {
-                let $this = self;
-                ready($this.store.aggregated($scope, &plan, ops))
-            }
-        }
-    };
-}
-
-async_doc_source!(AsyncJsonDocDb, |_db| None);
-async_doc_source!(ScopedJsonDocDb, |db| Some(&db.mandatory_scope));

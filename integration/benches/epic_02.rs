@@ -1,6 +1,6 @@
 use linqr::prelude::*;
-use linqr_mongodb::{live, AsyncMongoCollection};
-use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
+use linqr_mongodb::{live, Mongo};
+use linqr_sqlite::Sqlite;
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -72,13 +72,13 @@ fn local() {
         black_box(&rows).iter().filter(|t| t.open).nth(1).is_some()
     });
     measure("LinqR at_least(2), early", true, || {
-        black_box(&rows).apply(&open).at_least(2).unwrap()
+        black_box(&rows).apply(&open).at_least(2).run().unwrap()
     });
     measure("LinqR is_unique, early duplicate", false, || {
-        black_box(&rows).apply(&open).is_unique().unwrap()
+        black_box(&rows).apply(&open).is_unique().run().unwrap()
     });
     measure("LinqR exists, early", true, || {
-        black_box(&rows).apply(&open).exists().unwrap()
+        black_box(&rows).apply(&open).exists().run().unwrap()
     });
     measure("Rust at least two, miss", false, || {
         let limit = black_box(0);
@@ -89,10 +89,10 @@ fn local() {
             .is_some()
     });
     measure("LinqR at_least(2), miss", false, || {
-        black_box(&rows).apply(&none).at_least(2).unwrap()
+        black_box(&rows).apply(&none).at_least(2).run().unwrap()
     });
     measure("LinqR exists, miss", false, || {
-        black_box(&rows).apply(&none).exists().unwrap()
+        black_box(&rows).apply(&none).exists().run().unwrap()
     });
     measure("Rust fused checked summary", (count, total), || {
         black_box(&rows)
@@ -105,14 +105,15 @@ fn local() {
     measure("LinqR separate count and sum", (count, total), || {
         let rows = black_box(&rows);
         (
-            rows.apply(&open).count().unwrap() as u64,
-            rows.apply(&open).sum(|t| t.points).unwrap(),
+            rows.apply(&open).count().run().unwrap() as u64,
+            rows.apply(&open).sum(|t| t.points).run().unwrap(),
         )
     });
     measure("LinqR summarize", (count, total), || {
         black_box(&rows)
             .apply(&open)
             .summarize(|g| (g.count(), g.sum(|t| t.points)))
+            .run()
             .unwrap()
     });
     let rate = black_box(3);
@@ -127,12 +128,13 @@ fn local() {
             })
     });
     measure("LinqR named scalar checked sum", total * rate, || {
-        black_box(&rows).apply(&open).sum(&scaled).unwrap()
+        black_box(&rows).apply(&open).sum(&scaled).run().unwrap()
     });
     measure("LinqR inline scalar checked sum", total * rate, || {
         black_box(&rows)
             .apply(&open)
             .sum(|t| t.points * rate)
+            .run()
             .unwrap()
     });
 
@@ -147,13 +149,13 @@ fn local() {
             .collect()
     });
     measure("LinqR first 20 via take", expected[..20].to_vec(), || {
-        black_box(&rows).apply(&ids).take(20).to_vec().unwrap()
+        black_box(&rows).apply(&ids).take(20).all().run().unwrap()
     });
     measure("LinqR first pull of 20", expected[..20].to_vec(), || {
         black_box(&rows)
             .apply(&ids)
-            .paging()
-            .pull(20)
+            .rows()
+            .pull_sync(20)
             .unwrap()
             .unwrap()
     });
@@ -169,19 +171,22 @@ fn local() {
             sum += page.iter().sum::<i64>();
         }
     });
-    measure("LinqR watch full traversal", expected_sum, || {
+    measure("LinqR rows full traversal", expected_sum, || {
         let mut sum = 0;
         black_box(&rows)
             .apply(&ids)
-            .on_each(|id| sum += id)
-            .run()
+            .rows()
+            .try_for_each_sync::<EvalError, _>(|id| {
+                sum += id;
+                Ok(())
+            })
             .unwrap();
         sum
     });
     measure("LinqR full traversal in pages of 256", expected_sum, || {
-        let mut pages = black_box(&rows).apply(&ids).paging();
+        let mut pages = black_box(&rows).apply(&ids).rows().pages(256);
         let mut sum = 0;
-        while let Some(page) = pages.pull(256).unwrap() {
+        while let Some(page) = pages.next_sync().unwrap() {
             sum += page.iter().sum::<i64>();
         }
         sum
@@ -207,14 +212,18 @@ fn relationships(rows: &Vec<Ticket>) {
         black_box(rows)
             .apply(&open)
             .without(black_box(&invoices).on(|t, i| t.id == i.ticket_id))
-            .count().unwrap()
+            .count()
+            .run()
+            .unwrap()
     });
     measure("LinqR indexed without, first", 25_000usize, || {
         let right = black_box(&invoices).indexed();
         black_box(rows)
             .apply(&open)
             .without(right.on(|t, i| t.id == i.ticket_id))
-            .count().unwrap()
+            .count()
+            .run()
+            .unwrap()
     });
     measure("Rust with via fresh HashSet", 25_000usize, || {
         let keys: HashSet<_> = black_box(&invoices).iter().map(|i| i.ticket_id).collect();
@@ -228,7 +237,9 @@ fn relationships(rows: &Vec<Ticket>) {
         black_box(rows)
             .apply(&open)
             .with(right.on(|t, i| t.id == i.ticket_id))
-            .count().unwrap()
+            .count()
+            .run()
+            .unwrap()
     });
 
     let rust_index: HashSet<_> = invoices.iter().map(|i| i.ticket_id).collect();
@@ -236,7 +247,9 @@ fn relationships(rows: &Vec<Ticket>) {
     assert_eq!(
         rows.apply(&open)
             .with(indexed.on(|t, i| t.id == i.ticket_id))
-            .count().unwrap(),
+            .count()
+            .run()
+            .unwrap(),
         25_000
     );
     for (name, present) in [("without", false), ("with", true)] {
@@ -250,11 +263,17 @@ fn relationships(rows: &Vec<Ticket>) {
         measure(&format!("LinqR {name}, reused index"), 25_000usize, || {
             let query = black_box(rows).apply(&open);
             if present {
-                query.with(indexed.on(|t, i| t.id == i.ticket_id)).count().unwrap()
+                query
+                    .with(indexed.on(|t, i| t.id == i.ticket_id))
+                    .count()
+                    .run()
+                    .unwrap()
             } else {
                 query
                     .without(indexed.on(|t, i| t.id == i.ticket_id))
-                    .count().unwrap()
+                    .count()
+                    .run()
+                    .unwrap()
             }
         });
     }
@@ -276,11 +295,17 @@ fn relationships(rows: &Vec<Ticket>) {
             .map(|repeat| {
                 let query = black_box(rows).apply(&open);
                 if repeat % 2 == 0 {
-                    query.with(indexed.on(|t, i| t.id == i.ticket_id)).count().unwrap()
+                    query
+                        .with(indexed.on(|t, i| t.id == i.ticket_id))
+                        .count()
+                        .run()
+                        .unwrap()
                 } else {
                     query
                         .without(indexed.on(|t, i| t.id == i.ticket_id))
-                        .count().unwrap()
+                        .count()
+                        .run()
+                        .unwrap()
                 }
             })
             .sum()
@@ -288,35 +313,31 @@ fn relationships(rows: &Vec<Ticket>) {
 }
 
 macro_rules! database_pages {
-    ($name:literal, $db:expr, $runtime:expr, $ids:expr, $sum:expr) => {{
-        let database = $db;
-        let exact = database.clone().with_exact_output_total();
-        for (mode, source) in [("default", &database), ("exact", &exact)] {
-            measure(&format!("{} first 20 ({mode})", $name), 20, || {
-                $runtime.block_on(async {
-                    let mut pages = source.apply(&$ids).paging();
-                    pages.pull(20).await.unwrap().unwrap().len()
-                })
-            });
-            measure(
-                &format!("{} all pages of 256 ({mode})", $name),
-                $sum,
-                || {
-                    $runtime.block_on(async {
-                        let mut pages = source.apply(&$ids).paging();
-                        let mut sum = 0;
-                        while let Some(rows) = pages.pull(256).await.unwrap() {
-                            sum += rows.iter().sum::<i64>();
-                        }
-                        sum
-                    })
-                },
-            );
-        }
-        measure(concat!($name, " watch all (default)"), $sum, || {
+    ($name:literal, $dataset:expr, $runtime:expr, $ids:expr, $sum:expr) => {{
+        let source = &$dataset;
+        measure(&format!("{} first 20", $name), 20, || {
+            $runtime.block_on(async {
+                let mut pages = source.apply(&$ids).rows().pages(20);
+                pages.next().await.unwrap().unwrap().len()
+            })
+        });
+        measure(&format!("{} all pages of 256", $name), $sum, || {
+            $runtime.block_on(async {
+                let mut pages = source.apply(&$ids).rows().pages(256);
+                let mut sum = 0;
+                while let Some(rows) = pages.next().await.unwrap() {
+                    sum += rows.iter().sum::<i64>();
+                }
+                sum
+            })
+        });
+        measure(concat!($name, " rows all"), $sum, || {
             $runtime.block_on(async {
                 let mut sum = 0;
-                database.apply(&$ids).on_each(|id| sum += id).await.unwrap();
+                let mut cursor = source.apply(&$ids).rows();
+                while let Some(id) = cursor.next().await.unwrap() {
+                    sum += id;
+                }
                 sum
             })
         });
@@ -331,62 +352,76 @@ fn databases() -> anyhow::Result<()> {
         .select(|t| t.id);
     let sum = rows.iter().filter(|t| t.open).map(|t| t.id).sum::<i64>();
     let runtime = tokio::runtime::Runtime::new()?;
-    let sql = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&rows)?));
+    let sqlite_db = Sqlite::in_memory()?;
+    let sql = sqlite_db.create_table::<Ticket>()?;
+    sqlite_db.insert(&rows)?;
     println!("Databases: 10,000 tickets, 5,000 open, sorted by ID");
     database_pages!("SQLite", sql, runtime, ids, sum);
     let (Some(db), Some(uri)) = (live::database(), live::discover_uri()) else {
         anyhow::bail!("a live MongoDB server is required for the database benchmark");
     };
     let scratch = live::Scratch::seeded(db, &rows)?;
-    let mongo = runtime.block_on(AsyncMongoCollection::<Ticket>::connect(
-        &uri,
-        db.name(),
-        scratch.0.collection().name(),
-    ))?;
+    let mongo_db = runtime.block_on(Mongo::connect(&uri, db.name()))?;
+    let mongo = mongo_db.collection_named::<Ticket>(scratch.0.name());
     database_pages!("MongoDB", mongo, runtime, ids, sum);
 
     let collection = &scratch.0;
     let open = Ticket::plan().query(|t| t.open);
     let points: i64 = rows.iter().filter(|t| t.open).map(|t| t.points).sum();
     measure("MongoDB separate count and sum", (5_000, points), || {
-        let count = collection.apply(&open).count().unwrap() as u64;
-        let sum = collection.apply(&open).sum(|t| t.points).unwrap();
+        let count = collection.apply(&open).count().run().unwrap() as u64;
+        let sum = collection.apply(&open).sum(|t| t.points).run().unwrap();
         (count, sum)
     });
     measure("MongoDB summarize", (5_000, points), || {
         collection
             .apply(&open)
             .summarize(|g| (g.count(), g.sum(|t| t.points)))
+            .run()
             .unwrap()
     });
     measure("MongoDB bounded at_least(2)", true, || {
-        collection.apply(&open).at_least(2).unwrap()
+        collection.apply(&open).at_least(2).run().unwrap()
     });
     measure("MongoDB exact count >= 2", true, || {
-        collection.apply(&open).count().unwrap() >= 2
+        collection.apply(&open).count().run().unwrap() >= 2
     });
     Ok(())
 }
 
 fn portable_summary() -> anyhow::Result<()> {
-    use mongodb::bson::{doc, Bson};
+    use mongodb::bson::{doc, Bson, Document};
     use std::sync::Mutex;
 
     let rows = tickets(10_000);
     let backlog = Ticket::plan().query(|t| t.open);
     let native = || {
-        black_box(&rows).iter().filter(|t| t.open)
-            .fold((0, 0i64), |(n, sum), t| (n + 1, sum.checked_add(t.points).unwrap()))
+        black_box(&rows)
+            .iter()
+            .filter(|t| t.open)
+            .fold((0, 0i64), |(n, sum), t| {
+                (n + 1, sum.checked_add(t.points).unwrap())
+            })
     };
     let expected = native();
     println!("Portable summary: 10,000 tickets, 5,000 open, median microseconds per call");
     measure("Vec handwritten checked fold", expected, native);
     measure("Vec LinqR", expected, || {
-        black_box(&rows).apply(&backlog).summarize(|g| (g.count(), g.sum(|t| t.points))).unwrap()
+        black_box(&rows)
+            .apply(&backlog)
+            .summarize(|g| (g.count(), g.sum(|t| t.points)))
+            .run()
+            .unwrap()
     });
 
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let sqlite = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&rows)?));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let sqlite_db = Sqlite::in_memory()?;
+    let sqlite_owned = sqlite_db.create_table::<Ticket>()?;
+    sqlite_db.insert(&rows)?;
+    let sqlite = &sqlite_owned;
+
     let mut conn = rusqlite::Connection::open_in_memory()?;
     conn.execute_batch("CREATE TABLE tickets(id INTEGER, open INTEGER, points INTEGER)")?;
     let tx = conn.transaction()?;
@@ -402,51 +437,73 @@ fn portable_summary() -> anyhow::Result<()> {
         let direct = Arc::clone(&direct);
         runtime.block_on(async {
             tokio::task::spawn_blocking(move || {
-                direct.lock().unwrap().query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(points ORDER BY rowid), 0) FROM tickets WHERE open",
-                    [],
-                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)?)),
-                ).unwrap()
-            }).await.unwrap()
+                direct
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(*), COALESCE(SUM(points ORDER BY rowid), 0) FROM tickets WHERE open",
+                        [],
+                        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .unwrap()
+            })
+            .await
+            .unwrap()
         })
     });
     measure("SQLite LinqR async", expected, || {
-        runtime.block_on(sqlite.apply(&backlog).summarize(|g| (g.count(), g.sum(|t| t.points)))).unwrap()
+        runtime
+            .block_on(async {
+                sqlite
+                    .apply(&backlog)
+                    .summarize(|g| (g.count(), g.sum(|t| t.points)))
+                    .await
+            })
+            .unwrap()
     });
 
     let (Some(db), Some(uri)) = (live::database(), live::discover_uri()) else {
         anyhow::bail!("a live MongoDB server is required for the database benchmark");
     };
     let scratch = live::Scratch::seeded(db, &rows)?;
-    let mongo = runtime.block_on(AsyncMongoCollection::<Ticket>::connect(
-        &uri, db.name(), scratch.0.collection().name(),
-    ))?;
-    // A checked aggregation over the seeded integral input. Keep the same prefix check as
-    // LinqR so this measures query overhead as well as the cost of the same server work.
-    let manual_pipeline = || vec![
-        doc! { "$match": { "open": true } },
-        doc! { "$project": { "v": { "$toDecimal": "$points" } } },
-        doc! { "$setWindowFields": { "sortBy": { "_id": 1 },
-            "output": { "prefix": { "$sum": "$v",
-                "window": { "documents": [Bson::from("unbounded"), Bson::from("current")] } } } } },
-        doc! { "$group": { "_id": Bson::Null, "count": { "$sum": 1i64 },
-            "n": { "$sum": "$v" }, "lo": { "$min": "$prefix" }, "hi": { "$max": "$prefix" } } },
-        doc! { "$project": { "_id": 0, "count": 1, "n": { "$cond": [
-            doc! { "$and": [doc! { "$gte": ["$lo", i64::MIN] }, doc! { "$lte": ["$hi", i64::MAX] }] },
-            doc! { "$toLong": "$n" },
-            doc! { "$toLong": { "$concat": ["sum overflow: ", { "$type": "$_id" }] } },
-        ] } } },
-    ];
+    let mongo_db = runtime.block_on(Mongo::connect(&uri, db.name()))?;
+    let mongo_owned = mongo_db.collection_named::<Ticket>(scratch.0.name());
+    let mongo = &mongo_owned;
+    let raw_async_coll = mongo_db.database().collection::<Document>(scratch.0.name());
+
+    let manual_pipeline = || {
+        vec![
+            doc! { "$match": { "open": true } },
+            doc! { "$project": { "v": { "$toDecimal": "$points" } } },
+            doc! { "$setWindowFields": { "sortBy": { "_id": 1 },
+                "output": { "prefix": { "$sum": "$v",
+                    "window": { "documents": [Bson::from("unbounded"), Bson::from("current")] } } } } },
+            doc! { "$group": { "_id": Bson::Null, "count": { "$sum": 1i64 },
+                "n": { "$sum": "$v" }, "lo": { "$min": "$prefix" }, "hi": { "$max": "$prefix" } } },
+            doc! { "$project": { "_id": 0, "count": 1, "n": { "$cond": [
+                doc! { "$and": [doc! { "$gte": ["$lo", i64::MIN] }, doc! { "$lte": ["$hi", i64::MAX] }] },
+                doc! { "$toLong": "$n" },
+                doc! { "$toLong": { "$concat": ["sum overflow: ", { "$type": "$_id" }] } },
+            ] } } },
+        ]
+    };
     measure("MongoDB handwritten aggregation", expected, || {
         runtime.block_on(async {
-            let mut cursor = mongo.collection().aggregate(manual_pipeline()).await.unwrap();
+            let mut cursor = raw_async_coll.aggregate(manual_pipeline()).await.unwrap();
             assert!(cursor.advance().await.unwrap());
             let row = cursor.deserialize_current().unwrap();
             (row.get_i64("count").unwrap() as u64, row.get_i64("n").unwrap())
         })
     });
     measure("MongoDB LinqR async", expected, || {
-        runtime.block_on(mongo.apply(&backlog).summarize(|g| (g.count(), g.sum(|t| t.points)))).unwrap()
+        runtime
+            .block_on(async {
+                mongo
+                    .apply(&backlog)
+                    .summarize(|g| (g.count(), g.sum(|t| t.points)))
+                    .await
+            })
+            .unwrap()
     });
     Ok(())
 }

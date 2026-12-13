@@ -1,7 +1,7 @@
 //! Disposable test data, independent expectations and the SQL comparison.
 //! This module is test instrumentation. Production only needs the policy and its consumers.
 use super::{backfill, Invoice};
-use linqr_rules::Triage;
+use linqr::policy::Triage;
 use linqr_sqlx::PostgresStatement;
 use sqlx::PgConnection;
 use std::time::{Duration, Instant};
