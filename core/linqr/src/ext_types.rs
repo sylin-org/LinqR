@@ -18,8 +18,6 @@ macro_rules! external_value_type {
             type Fields = crate::entity::NotNested;
             type Leaf = crate::explicit::Ex<$t>;
             const LEAVES: usize = 1;
-            const DIMS: usize = 0;
-            const STATES: usize = 1;
             fn push_columns(
                 prefix: &[&'static str],
                 name: &'static str,
@@ -27,16 +25,12 @@ macro_rules! external_value_type {
             ) {
                 out.push(crate::entity::leaf_column::<Self>(prefix, name));
             }
-            fn push_static_dims(_: u16, _: &mut Vec<crate::entity::StaticDim>) {}
             fn make_proxy_at(
-                arena: &mut crate::ir::PlanArena,
-                _: &[usize],
+                _: &mut crate::ir::PlanArena,
+                _: crate::capture::Probe,
                 field_base: u16,
-                _: usize,
             ) -> crate::capture::Val<$t> {
-                crate::capture::Val::new(
-                    arena.intern(crate::ir::ExprNode::Field(crate::ir::FieldId(field_base))),
-                )
+                crate::capture::Val::field(crate::ir::FieldId(field_base))
             }
             fn inert_proxy() -> crate::capture::Val<$t> {
                 crate::capture::Val::new(crate::entity::INERT_EXPR)
@@ -81,10 +75,6 @@ macro_rules! external_value_type {
                 }
             }
         }
-        impl crate::capture::LinqField for $t {
-            type Proxy = crate::capture::Val<$t>;
-            const BRANCH_STATES: usize = 1;
-        }
         impl crate::capture::RuleOutput for $t {
             type Proxy = crate::capture::Val<$t>;
             fn from_expr(id: crate::ir::ExprId) -> crate::capture::Val<$t> {
@@ -123,6 +113,7 @@ mod uuid_support {
 
     #[diagnostic::do_not_recommend]
     impl ColumnType for uuid::Uuid {
+        const VALIDATES: bool = false;
         const COL: ColType = ColType::Uuid;
         fn to_scalar(&self) -> Scalar {
             Scalar::Uuid(self.as_u128())
@@ -361,6 +352,7 @@ mod rust_decimal_support {
 
     #[diagnostic::do_not_recommend]
     impl ColumnType for ExtDecimal {
+        const VALIDATES: bool = false;
         const COL: ColType = ColType::Decimal;
         fn to_scalar(&self) -> Scalar {
             Scalar::Decimal(LinqrDecimal::from(*self))

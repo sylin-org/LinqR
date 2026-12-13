@@ -38,8 +38,17 @@ quotient. Do not round a value to make it fit.
 | Integer width | Where physical columns can be narrower, multiply two 32-bit fields of 50,000 in an `i64` projection and sum. Expect 2,500,000,000. Repeat with a bound operand and verify true `i64` overflow separately. |
 | Numeric behavior | Exercise both a direct selector and an equivalent computed one. For ordered `[2^54, 1, -2^54]`, `avg(x)` and `avg(x + 0)` both give one third. Accumulate integers before converting to floating point. Test finite real means whose intermediate sum overflows. |
 | Text | Compare `trim`, byte length and scalar count with Rust on tabs, nonbreaking spaces and multibyte strings. Use `TRIM_WHITESPACE` if the native operator accepts an alphabet. |
+| Required input | Honor `QueryBlock::requires_input`. Follow a checked sort with `take(0)`, a false filter and contradictory filters. Each must report the original error. Put the false filter first and expect an empty result. |
+| Membership | Read the `InSet` operand as an expression. Preserve its checks even for an empty list. Use a native field predicate when the operand is a field. |
 | Composition | Move a filter across a checked fold in separate queries. Check a failing distinct key followed by a window. Verify rows, count, existence and bounded cardinality against each query's own expected result. |
+| Scoped demand | A scope that fails on the second row must agree with the identical initial predicate. Compare existence with and without a sort and with a limit before the sort. A refused capture must survive zero demand. |
+| Column encoding | Custom Rust columns default to `ColumnType::VALIDATES = true`. Set it to `false` only for total encoders. Test invalid values at the first and second positions under count, existence and sorting. |
+| Group inputs | Use `GroupSpec::aggregates()` for member computations. Check that a failing measure remains observable when the consumer counts groups or selects only keys. |
+| Checked sorts | Order by `x / y`, then a unique indexed ID. A zero divisor must fail fetch, count and existence. Replace the ID sort with an overflowing addition and reverse the two stages. The first error must follow the written stage order. |
 | Checked output | Order `[i64::MAX, -1]` ascending with a unique tie-breaker, take one, then project `n + 1`. Expect `[0]` from fetch, watch and paging, count one and existence true. Select both rows and require overflow on full fetch and count. Existence still succeeds. Repeat with the failing row in a skipped prefix. |
+| Exact totals | Order by ID, filter on a checked division, and take one. Use a matching first row and a zero divisor on the second. Both watch and paging must return the first row with totals enabled or disabled. The exact total is one. Count after the final window and pass the selected total straight to `RunFacts::output`. |
+| Compound predicates | Evaluate `(a or b) == c` and `c == (a and b)` on all eight Boolean triples, using both capture forms. Compare the selected IDs with Rust. |
+| Group measures | Sort unsigned group totals 2 and 10, then filter on equality and range. Keep numeric semantics wherever the next operator consumes a measure. |
 | Cancellation | Hold the only connection, start a watch or page, then drop the pending future. Release the connection and verify zero delayed executions. Repeat with and without exact totals. Own any background worker before the first await. |
 | Native optimization | Run those queries on the deployed database with actual binding and decoding. Confirm a scalar terminal returns a scalar and earlier failures stay observable when the optimizer can discard output columns. |
 | Integration | Resolve a separate consumer that already declares the driver. Exercise the caller's connection or transaction where supported. Keep tested versions in lockfiles and only constrain the manifest where required. |
@@ -94,9 +103,14 @@ A terminal can skip an unused output only if evaluating it cannot fail. Lowering
 these obligations in `PhysicalTemplate::projection_checks`. Evaluate them after the final
 window on all rows counted, the first selected row for existence, or the bounded prefix for
 a threshold decision. Use the same expressions, bindings and error mapping as a row query.
-An earlier checked sort or filter still consumes its stage input. An index, a pushed filter
-or an early limit must preserve that behavior. Guard checked Boolean operands in source
-order if the database can reorder native connectives.
+A block's `order_checks` lists the sort expressions that must run on its stage
+input in the given order. The effective ordering also includes inherited tie
+breakers. Preserve block boundaries when a later expression can fail.
+A sort consumes its stage input. Adjacent filters test one member in source order
+before advancing to the next. A successful existence probe ends on the first match,
+even when a later member would fail. Reverse the input order and verify that the same
+error before the match reaches the caller. Guard checked Boolean operands when the
+database can reorder native connectives.
 
 Honor `GroupSegment::must_evaluate` before applying any post-group predicate, window
 or terminal, even with an empty `projection_checks` list. A reference to a group slot
@@ -177,6 +191,10 @@ and cursor lifetime. The core owns callback dispatch and the arithmetic for perc
    metadata is available, before delivering the first item. Use `RunFacts::unknown()` when the
    cursor exposes no cardinality. Supply `RunFacts::output(n)` only for an exact result total
    valid for this execution. A configured fetch size goes in `.with_batch_size(n)`.
+   If the cursor learns the selected total while reading, expose it through
+   `AsyncRows::output_total`. Paging and watched delivery share this accessor. A
+   source driving its own observer can call `report_output_total(n)`. It returns
+   false for a conflicting total or a total below the current position.
 2. Decode the requested row shape and call `observer.emit(item)` once per delivered row in
    result order. A source that actually observes its input can use `advance_input(n)` with the
    **increment** in rows examined. Cursor deliveries alone reveal only the output count.

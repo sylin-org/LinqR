@@ -146,8 +146,8 @@ fn a_foreign_source_can_request_an_actual_linqr_proxy() {
     impl Report {
         fn query(self, check: impl FnOnce(&ProxyOf<Ticket>) -> bool) -> String {
             let mut arena = linqr::ir::PlanArena::for_schema(Ticket::schema());
-            let proxy = Ticket::make_proxy(&mut arena, &[1, 0]);
-            assert!(check(&proxy));
+            let proxy = Ticket::make_proxy(&mut arena, Default::default());
+            assert!(!check(&proxy));
             self.0
         }
     }
@@ -396,15 +396,15 @@ fn optional_filters_aggregates_and_directions() {
     assert!(!tickets.query(|t| t.points < 0).exists().unwrap());
     assert_eq!(vec![f64::NAN].sum(|n| *n), Err(EvalError::NonFiniteFloat));
     let divisors = vec![1i64, 0];
-    // A later evaluation error is observable even when an earlier row matches.
-    assert_eq!(divisors.query(q!(|n| 1 / *n >= 0)).exists(), Err(EvalError::DivisionByZero));
+    // Existence is decisive on the first row.
+    assert_eq!(divisors.query(q!(|n| 1 / *n >= 0)).exists(), Ok(true));
     let large = vec![i64::MAX, 1];
     assert_eq!(large.sum(|n| *n), Err(EvalError::ArithmeticOverflow));
-    // The filter on the last row fails even though earlier matches would overflow the sum.
+    // The sum fails before the last row reaches the filter.
     let mixed = vec![i64::MAX, 1, 0];
     assert_eq!(
         mixed.query(q!(|n| 1 / *n >= 0)).sum(|n| *n),
-        Err(EvalError::DivisionByZero)
+        Err(EvalError::ArithmeticOverflow)
     );
     let grouped = large
         .group_by(|_| true)
@@ -509,13 +509,13 @@ fn fused_reduction_preserves_error_order_and_only_reads_selected_measures() {
     rows[64].divisor = 0;
     assert_eq!(rows.query(|r| r.open).take(63).sum(q!(|r| 1 / r.divisor)), Ok(63));
     assert_eq!(rows.query(|r| r.open).sum(q!(|r| 1 / r.divisor)), Err(EvalError::DivisionByZero));
-    assert_eq!(rows.query(q!(|r| 1 / r.divisor > 0)).sum(|r| r.cost), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.query(q!(|r| 1 / r.divisor > 0)).sum(|r| r.cost), Err(EvalError::NonFiniteFloat));
     rows[64].divisor = i64::MAX;
     assert_eq!(rows.query(|r| r.open).sum(|r| r.divisor), Err(EvalError::ArithmeticOverflow));
 }
 
 #[test]
-fn an_earlier_filter_owns_the_first_error_even_on_a_later_block() {
+fn checked_work_follows_the_demanded_rows_across_block_boundaries() {
     #[derive(Queryable)]
     struct Row { divisor: i64, increment: i64 }
     let mut rows: Vec<_> = (0..131).map(|_| Row { divisor: 1, increment: 0 }).collect();
@@ -524,12 +524,12 @@ fn an_earlier_filter_owns_the_first_error_even_on_a_later_block() {
 
     let prior = Row::plan().query(q!(|r| 1 / r.divisor > 0));
     let both = prior.clone().query(q!(|r| r.increment + 1 > 0));
-    assert_eq!(rows.apply(&both).sum(|r| r.divisor), Err(EvalError::DivisionByZero));
-    assert_eq!(rows.apply(&prior).take(0).sum(|r| r.increment), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.apply(&both).sum(|r| r.divisor), Err(EvalError::ArithmeticOverflow));
+    assert_eq!(rows.apply(&prior).take(0).sum(|r| r.increment), Ok(0));
     assert_eq!(rows.take(0).apply(&prior).sum(|r| r.increment), Ok(0));
-    assert_eq!(rows.apply(&prior).take(1).sum(q!(|r| r.increment + 1)), Err(EvalError::DivisionByZero));
-    assert_eq!(rows.apply(&prior).exists(), Err(EvalError::DivisionByZero));
-    assert_eq!(rows.apply(&both).order_by(|r| r.divisor).sum(|r| r.increment), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.apply(&prior).take(1).sum(q!(|r| r.increment + 1)), Err(EvalError::ArithmeticOverflow));
+    assert_eq!(rows.apply(&prior).exists(), Ok(true));
+    assert_eq!(rows.apply(&both).order_by(|r| r.divisor).sum(|r| r.increment), Err(EvalError::ArithmeticOverflow));
     rows[130].divisor = 1;
     assert_eq!(rows.apply(&both).sum(|r| r.divisor), Err(EvalError::ArithmeticOverflow));
 }
@@ -591,8 +591,8 @@ fn sparse_prefixes_preserve_matches_windows_and_checked_filters() {
     }).collect();
     rows[390].divisor = 0;
     let checked = Row::plan().query(|r| r.open).query(q!(|r| 1 / r.divisor > 0));
-    assert_eq!(rows.apply(&checked).exists(), Err(EvalError::DivisionByZero));
-    assert_eq!(rows.apply(&checked).take(1).sum(|r| r.points), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.apply(&checked).exists(), Ok(true));
+    assert_eq!(rows.apply(&checked).take(1).sum(|r| r.points), Ok(1));
 }
 
 #[queries]
@@ -612,21 +612,21 @@ fn row_terminals_report_checked_filters() {
     let rows = vec![1i64, 0];
     let plan = i64::plan().query(q!(|n| 1 / *n > 0));
     assert_eq!(rows.apply(&plan).count(), Err(EvalError::DivisionByZero));
-    assert_eq!(rows.as_slice().apply(&plan).first(), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.as_slice().apply(&plan).first(), Ok(Some(&1)));
     assert_eq!(rows.apply(&plan).is_unique(), Err(EvalError::DivisionByZero));
     assert_eq!(rows.apply(&plan).to_vec(), Err(EvalError::DivisionByZero));
 
 }
 
 #[test]
-fn a_sealed_scope_reports_errors_to_each_in_memory_terminal() {
+fn a_sealed_scope_observes_the_same_prefix_as_the_query() {
     let rows = vec![1i64, 0];
     let scoped = rows.scoped(q!(|n| 1 / *n > 0));
     let plan = i64::plan();
     assert_eq!((&scoped).apply(&plan).count(), Err(EvalError::DivisionByZero));
-    assert_eq!((&scoped).apply(&plan).exists(), Err(EvalError::DivisionByZero));
-    assert_eq!((&scoped).apply(&plan).first(), Err(EvalError::DivisionByZero));
-    assert_eq!((&scoped).apply(&plan).at_least(1), Err(EvalError::DivisionByZero));
+    assert_eq!((&scoped).apply(&plan).exists(), Ok(true));
+    assert_eq!((&scoped).apply(&plan).first(), Ok(Some(&1)));
+    assert_eq!((&scoped).apply(&plan).at_least(1), Ok(true));
     assert_eq!((&scoped).apply(&plan).to_vec(), Err(EvalError::DivisionByZero));
     assert_eq!((&scoped).apply(&plan).watch().to_vec(), Err(EvalError::DivisionByZero));
 }

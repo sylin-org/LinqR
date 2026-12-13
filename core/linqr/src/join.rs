@@ -6,11 +6,11 @@ use crate::entity::NotAColumn;
 use crate::group::{SumTotal, Summable};
 use crate::ir::*;
 use crate::query::{LinqSource, Query, SelectShape, Terminals};
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 mod plan;
 mod qualify;
@@ -236,8 +236,8 @@ pub struct Joined<B, T, const N: usize, Ps, H> {
     backend: PhantomData<fn() -> B>,
 }
 
-// A synthetic scope row gives the existing capture frontends separate field IDs
-// and native-state offsets for both occurrences. Executors read the input rows directly.
+// Each occurrence gets its own field range in a synthetic scope row.
+// Executors read the input rows directly.
 #[doc(hidden)]
 pub struct Pair<L, R>(L, R);
 impl<L: Queryable, R: Queryable> FromRow for Pair<L, R> {
@@ -268,8 +268,6 @@ impl<L: Queryable, R: Queryable> Queryable for Pair<L, R> {
     type Proxy = PairProxy<L, R>;
     const NAME: &'static str = "Join";
     const LEAVES: usize = L::LEAVES + R::LEAVES;
-    const DIMS: usize = L::DIMS + R::DIMS;
-    const STATIC_STATES: usize = L::STATIC_STATES.saturating_mul(R::STATIC_STATES);
     const KEY: Option<FieldId> = None;
 
     fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>) {
@@ -279,34 +277,13 @@ impl<L: Queryable, R: Queryable> Queryable for Pair<L, R> {
         *path.last_mut().unwrap() = "right";
         R::push_columns(&path, out);
     }
-    fn push_static_dims(base: u16, out: &mut Vec<StaticDim>) {
-        L::push_static_dims(base, out);
-        R::push_static_dims(base + L::LEAVES as u16, out);
-    }
     fn schema() -> &'static Schema {
         crate::flat::schema::<Self>()
     }
-    fn static_dims() -> &'static [StaticDim] {
-        static DIMS: OnceLock<Mutex<HashMap<TypeId, &'static [StaticDim]>>> = OnceLock::new();
-        DIMS.get_or_init(Default::default)
-            .lock()
-            .unwrap()
-            .entry(TypeId::of::<Self>())
-            .or_insert_with(|| {
-                let mut dims = Vec::new();
-                Self::push_static_dims(0, &mut dims);
-                Box::leak(dims.into_boxed_slice())
-            })
-    }
-    fn make_proxy_at(
-        arena: &mut PlanArena,
-        picks: &[usize],
-        field: u16,
-        dim: usize,
-    ) -> Self::Proxy {
+    fn make_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field: u16) -> Self::Proxy {
         PairProxy(
-            L::make_proxy_at(arena, picks, field, dim),
-            R::make_proxy_at(arena, picks, field + L::LEAVES as u16, dim + L::DIMS),
+            L::make_proxy_at(arena, probe, field),
+            R::make_proxy_at(arena, probe, field + L::LEAVES as u16),
             ProxyCtx::default(),
         )
     }
@@ -329,19 +306,7 @@ impl<L: Queryable, R: Queryable> Queryable for Pair<L, R> {
     }
 }
 
-fn check_scope<T: Queryable>() -> Result<(), EvalError> {
-    // With up to four bindings, ordinary capture can otherwise revisit millions
-    // of combinations of native bool and enum fields before seeing a comparison.
-    if T::STATIC_STATES > 256 {
-        return Err(EvalError::UnsupportedJoin(
-            "joined closures support at most 256 native bool/enum states; use #[linqr(val)] on fields that do not need native branching",
-        ));
-    }
-    Ok(())
-}
-
 fn predicate<T: Queryable>(f: impl Fn(&T::Proxy) -> bool) -> Result<JoinExpression, EvalError> {
-    check_scope::<T>()?;
     let schema = T::schema();
     let mut arena = PlanArena::for_schema(schema);
     let root = capture_predicate::<T, _>(&mut arena, f);
@@ -531,7 +496,6 @@ where
     T: Queryable,
     V: ColumnType,
 {
-    check_scope::<T>()?;
     let mut plan = T::plan().logical;
     let ids = capture_values::<T, Val<V>, _, _>(&mut plan.data_mut().arena, 1, f, |v, sink| {
         sink(v.term())
@@ -554,25 +518,13 @@ macro_rules! joined_scope {
             /// ordinary [`Query`] stream supporting `.query(..)`, `.group_by(..)`, `.summarize(..)`,
             /// `.order_by(..)`, `.skip(..)`, `.take(..)`, `.distinct()`, `.watch()`, and `.paging()`.
             pub fn select<P, NextDest, F>(
-                mut self,
+                self,
                 f: F,
             ) -> Query<Backend::Source<$shape>, P::Out, NextDest, Projected, Bound<JoinPlan<$shape,$arity,Ps>,H>>
             where
                 P: SelectShape,
                 F: Fn($(&$ty::Proxy),+) -> P,
             {
-                if let Err(err) = check_scope::<$shape>() {
-                    let mut dummy = <$shape>::plan();
-                    let data = dummy.logical.data_mut();
-                    data.projections = (0..P::Out::WIDTH)
-                        .map(|_| data.arena.intern(ExprNode::ConstBool(false)))
-                        .collect();
-                    self.plan.tree = JoinTree::Invalid(err);
-                    return Query::from_input(
-                        Bound { spec: self.plan, handles: self.handles },
-                        Plan::from_logical(dummy.logical),
-                    );
-                }
                 let mut plan = <$shape>::plan();
                 {
                     let data = plan.logical.data_mut();

@@ -137,17 +137,17 @@ fn an_entity_needs_no_trait_but_queryable() {
 
     // Borrowed output, a `match` on the bare enum, and a path through the nested struct.
     let urgent: Vec<&Parcel> = data
-        .query(|p| match p.origin.level {
+        .query(q!(|p| match p.origin.level {
             Level::High => !p.fragile || p.origin.region == "south",
             Level::Low => false,
-        })
+        }))
         .order_by(q!(|p| (p.origin.level, p.id)))
         .collect_into().unwrap();
     assert_eq!(urgent.iter().map(|p| p.id).collect::<Vec<_>>(), [2, 3]);
 
-    // `q!` compares the enum without `PartialEq`; the closure form uses `matches!`.
+    // Both frontends compare a bare enum without `PartialEq`.
     let by_macro: Vec<&Parcel> = data.query(q!(|p| p.origin.level == Level::High && p.fragile)).collect_into().unwrap();
-    let by_closure: Vec<&Parcel> = data.query(|p| matches!(p.origin.level, Level::High) && p.fragile).collect_into().unwrap();
+    let by_closure: Vec<&Parcel> = data.query(|p| p.origin.level == Level::High && p.fragile).collect_into().unwrap();
     assert_eq!(by_macro.len(), 1);
     assert!(std::ptr::eq(by_macro[0], by_closure[0]));
 

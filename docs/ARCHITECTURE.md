@@ -47,7 +47,7 @@ depends directly on core for plan evaluation and watcher dispatch. Core depends 
 | `rules/linqr-rules` | rules | single-pass `#[rules]` (in `linqr-rules-macros`), shared-arena `Policy<T>` (`merge`), `PolicyExt`, `Validate<T>`, `triage`, `audit_slice` / `audit_async`, `explain` / `explain_with`, `compliant_filter` / `violating_filter` |
 | `guard/linqr-guard` | guard | `#[guard(..)]` (in `linqr-guard-macros`), `Guard<Ctx, T>` (including `Guard::for_entity` and multi-relation `Guard::join`), `GuardDemand`, `Guarded<S, Ctx, T>` (including in-flow `AggregateSource`), `GuardContributor<Ctx>`, plan access checks, value veiling `ScalarPresenter` |
 | `storage/linqr-storage` | storage | `lower_to_physical`, `lower_relation_to_physical`, `lower_join_to_physical`, `StorageRelation<Meta>`, `PhysicalTemplate` (`GroupSegment`, `PhysicalSemiJoin`, `PhysicalJoinSpec`), `PlanCompiler`, `ArtifactCache`, `StorageError`, `eval_fused_rows` / `eval_fused_multi_projected` / `eval_fused_multi_aggregate` |
-| `storage/linqr-conformance` | storage | 36 capability cases, comparison by order state, 14 mutant adapters, `certify`, schema-driven row generation |
+| `storage/linqr-conformance` | storage | 36 capability cases, comparison by order state, 15 mutant adapters, `certify`, schema-driven row generation |
 | `storage/linqr-relational` | storage (relational ring) | `table_name`, `column_name`, `#[relational(..)]`, dialect-aware `SqlChunk` compilation (`SqliteHeadless`, `SqliteChecked`, `Postgres`) including `INNER JOIN`, `EXISTS` / `NOT EXISTS`, `SELECT DISTINCT`, `GROUP BY`, `Decimal`, and `BindRecipe` parameter binding |
 | `storage/linqr-document` | storage (document ring) | shared `DocumentCompiler`, `CountedDocumentCompiler`, value-free `DocPipeline` / `DocVal` with parameter and relation slots, `$lookup` joins & semi-joins, `$group`, distinct `$group`, checked `Decimal` / `i64` / `u64` / `f64` folds, and shared `ArtifactCache<DocPipeline>` |
 | `adapters/linqr-sqlite` | adapter | `SqliteCompiler` (checked `i64` and `Decimal` UDFs, `GROUP BY`, joins, semi-joins, `distinct`), headless SQL / `WHERE` compilation, `SqliteDatabase`, `SqliteStore`, `AsyncSqliteDb`, `ScopedSqliteDb`, `SqliteRefusal` |
@@ -56,8 +56,8 @@ depends directly on core for plan evaluation and watcher dispatch. Core depends 
 | `adapters/linqr-stream` | stream source | `Feed<S>` uses `futures-core` and `futures-util`, with optional Tokio polling. It drives a caller-supplied asynchronous stream in arrival order across container, count/exists/cardinality, single-pass $O(1)$ `AggregateSource` (including `Decimal`), watched, and micro-batch `paging` terminals |
 | `adapters/linqr-fs` | filesystem source | `Entries` traverses a literal root using Tokio and `notify`. `.changes()` turns a filter plan into a `Feed` of typed membership changes. |
 | `adapters/linqr-jsondoc` | adapter | `JsonDocCompiler` (built on `linqr-document`), independent JSON pipeline interpreter, `JsonDocDatabase`, `JsonDocStore`, `AsyncJsonDocDb`, `ScopedJsonDocDb` |
-| `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` adapter mapping structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde` field paths (Rust 1.87+) |
-| `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and inbound `Filter<T>` lifting across booleans, signed/unsigned ints, strings (including `.contains(..)`), unit enums, `InSet`, and `has`-guarded `Option<T>` (Rust 1.89+) |
+| `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` adapter mapping structural `&ColumnDef` clause metadata (including `Decimal` and `.contains(..)`) onto `garde` field paths |
+| `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and inbound `Filter<T>` lifting across booleans, signed/unsigned ints, strings (including `.contains(..)`), unit enums, `InSet`, and `has`-guarded `Option<T>` |
 | `integration` | all | cross-adapter tests, property tests and benchmarks |
 | `docs/tests` | test | `linqr-doc-tests` executes the published Rust examples with [shared fixtures](VERIFICATION.md#documentation-tests) |
 
@@ -76,7 +76,7 @@ to collection and provider callers.
 
 | Module | Contents |
 | --- | --- |
-| `entity` | `Queryable`, `ConcolicEntity`, `QueryableEnum`, `Field`, `ColumnType`, `FromRow`, `DecodeError`, `Schema`, `ColumnDef`, `ProxyOf` |
+| `entity` | `Queryable`, `QueryableEnum`, `Field`, `ColumnType`, `FromRow`, `DecodeError`, `Schema`, `ColumnDef`, `ProxyOf` |
 | `capture` | the unadorned-closure frontend: `Val<T>`, the probe driver, the decision diagram and its reducer |
 | `explicit` | `Q<_>`, `Pred`, typed accessors, capture for `q!` and dispatch for `#[queries]` |
 | `expression` | shared `Ex<T>` handles, typed operands, operator functions and comparison construction on `PlanArena` |
@@ -120,21 +120,17 @@ default rule; `linqr-sqlite` names everything through them.
 A `FieldId` is a leaf index. `#[derive(Queryable)]` emits uniform `<FieldType as Field>::...`
 projections for every struct field rather than matching Rust type names as strings in the macro
 ([ADR 0023](adr/0023-unified-column-protocol-and-single-pass-rule-lowering.md)). The trait system
-decides whether a field is a primitive column, an `Option<T>`, a unit enum (one column, one native
-proxy value), a nested `#[derive(Queryable)]` struct (its leaves inlined, its proxy nested), a
+decides whether a field is a primitive column, an `Option<T>`, a unit enum (one symbolic column), a nested `#[derive(Queryable)]` struct (its leaves inlined, its proxy nested), a
 type alias, a user-defined `ColumnType`, or an optional feature-gated ecosystem type (`uuid`,
-`chrono`, `time`). `ConcolicBudgetCheck` computes the static branch product as an associated `const`
-so `ConcolicEntity` is a single blanket impl checked only at concolic probe entry. A `ColumnDef`
+`chrono`, `time`). A `ColumnDef`
 carries a path such as `["meta", "priority"]`. A relational adapter flattens it to `meta_priority`,
 and a document adapter addresses the nested field. Expressions refer to the column by `FieldId`
 and use the same tree on every executor.
 
-On a unit enum, `#[derive(Queryable)]` implements `QueryableEnum`: a variant table in
-declaration order, with conversion to and from a variant index. A value is a
-`Scalar::Sym { ord, variants }` and compares by `ord`. In an unadorned closure the proxy field is
-the enum itself, so Rust's own rules apply to it there: `match` and `matches!` work on any enum,
-`==` needs `PartialEq`, and using the field by value as a sort key or projection needs `Copy`.
-`q!` goes through typed accessors and needs none of them.
+A unit enum defines a variant table in declaration order. Its scalar carries a rank
+and the variant table. A closure receives a `Val<E>` and `q!` receives a typed
+expression. Both compare the column's rank. Query comparisons never invoke a
+user's Rust ordering implementation. Use `q!` for patterns or `matches!` in a supported `#[queries]` predicate.
 
 ### Column types
 
@@ -195,40 +191,45 @@ tree, it binds the current literal through the same threshold normalization as a
 The [capture tests](../core/linqr/tests/capture.rs) compare results with Rust independently
 of plan equality. See [ADR 0033](adr/0033-thin-adapters.md).
 
-### Unadorned closures: probing
+### How ordinary closures record decisions
 
-In the proxy, `bool` and enum fields are native Rust values; every other field is a `Val<T>`
-handle that records operations into the plan arena.
+A closure sees native flags and symbolic columns, including unit enums. Its
+[generated proxy](../core/linqr-macros/src/derive.rs) exposes fields through
+inline views. Rust follows `Deref` until it reaches the named field. Consecutive
+flag views refine one lookup. Reaching a symbolic field cancels the candidate.
+Only the destination can record a read. `Field::NATIVE_FLAG` lets Rust resolve
+aliases. Nested values and joined inputs use their ordinary leaf offsets.
 
-1. The closure is run once for every combination of the entity's native fields (the static
-   states). Plain capture requires at most 64 combinations. Larger entities still derive
-   `Queryable`. Use `q!` or a supported `#[queries]` predicate or direct measure. The
-   `#[linqr(val)]` attribute keeps a cold flag out of the product.
-2. A comparison on `Val`s yields a real `bool`. Each such result is a dynamic decision: the driver
-   records it and re-runs the closure with the other outcome until every reachable path is seen.
-3. The outcomes form a multi-valued decision diagram: `Binary` nodes for comparisons, `Multi`
-   nodes for enum fields. The reducer turns it into one canonical expression. For sort keys and
-   projections each slot is reduced separately, and a computed value becomes a `CaseWhen`.
-4. Sort keys and projections take a shortcut when they do not branch. The closure is still run
-   for every static state, because a branch on a native `bool` leaves no trace in the result
-   (`|p| if p.featured { p.price } else { p.id }` returns a column handle either way). If every
-   run makes no comparison and returns the same column expressions, those are the answer and no
-   decision diagram is built. A run costs a proxy build and a call: column handles come from a
-   per-arena table indexed by field, and each run's result is compared in place.
+The [capture driver](../core/linqr/src/capture.rs) finishes a lookup at the next
+independent read, symbolic decision or return. A field handle names a column
+until an operation needs its expression node. A flag and an integer comparison
+can enter the ordered path directly. Other operations enter as expression IDs.
+The driver reuses the answer to a repeated test, including equivalent integer
+thresholds such as `> 7` and `>= 8`. A nested capture saves and restores this state.
+A thread-local identity distinguishes each capture. Field IDs, expression handles
+and native flag lookups must belong to the active capture. The identity expires
+when capture returns or unwinds. Saved plans contain only bound expressions.
 
-A checked comparison remains observable even when both paths return the same value.
-Capture preserves the order of reachable checked decisions and uses `CaseWhen` for
-branch-dependent results. A native flag can guard division in `exempt || price / units > 0`.
-With the operands reversed, zero units still cause `DivisionByZero`. Rebinding set membership
-to a computed value or group key translates the null member into an explicit null test.
+Each invocation follows a known prefix and answers new tests with false. The
+driver keeps that entire path, flips the last unexplored decision to true, and
+replays from the start. A branch-free selector runs once. A chain of `n` flags
+joined by `&&` visits `n + 1` paths. Independent decisions can require `2^n`.
 
-During replay, the driver keeps the forced decisions in one thread-local stack and checks
-each decision against the current closure. A probe remembers the first decision past that
-stack so the next replay can explore its other outcome. A predicate returns one diagram
-root by value. Sorts and projections return a root per output slot. Diagrams of up to eight
-nodes find duplicate nodes by scanning their existing vector. Larger diagrams build a hash
-index over the same node IDs. A diagram with at most one decision level already has a
-canonical variable order. Each new query captures its own parameter values.
+One decision diagram reduces a predicate or measure to a single result and
+a sort or projection to one result per slot. The replay path and diagram each
+keep their first entry inline. The two Boolean constants need no entries.
+A decision whose false and true branches return false and true respectively
+can pass through unchanged. Independent slots stay independent. A decision that
+changes no output still runs once because a subsequent projection binding
+can turn it into a checked operation. Opposite answers to the same second
+test recover Boolean equality or inequality through `PlanArena::compare`.
+The diagram shares nodes by scanning up to eight entries, then indexes them
+by hash. The resulting plan stores only expressions and bound parameters.
+
+For example, `valid && high` reads `valid` first even when `high` is declared
+first. If a projection defines `high` using division, the order determines
+whether zero causes an error. Both capture paths supply that order to the
+same logical operators. See [ADR 0040](adr/0040-ordered-flag-reads.md).
 
 A probe can make 64 decisions. The total budget is 2,048 decisions, and the arena
 allows 1,024 nodes and 1,024 parameters. Replay drift and exhausted budgets become
@@ -249,11 +250,10 @@ nodes. The closure runs once. Type errors are ordinary trait errors on the user'
 (`OrdSem` for ordered comparison, `ExShape` for projections). `q!(Entity => |p| ..)` writes the
 parameter type, so the result can be bound to a `let` and reused.
 
-For a direct field or a comparison of an integer field with a bound value, the capture
-can produce a field ID and an operand without allocating an arena. More complex expressions
-lower to the usual tree. The `#[linqr::queries]` attribute can also select this path inside
-ordinary closure syntax when it can establish the receiver, row and operation. An opaque
-receiver keeps its original method and closure. Field implementations with custom proxy
+The `#[linqr::queries]` attribute can use syntax to capture an ordinary closure
+when it can establish the receiver, row and operation. An opaque
+receiver keeps its original method and closure. An immutable local initialized from a
+recognized chain carries its source witness through the binding. Field implementations with custom proxy
 semantics control whether they support direct access.
 
 ## 3. `Plan<T>` and `Filter<T>`
@@ -272,18 +272,26 @@ uses the same substitution and rebinds captured parameters. A projected field ca
 a later filter, sort or projection on any executor.
 
 A saved plan owns a snapshot of its bound values. Applying the same plan to another source
-shares its expression tree. Adding an operator to one copy detaches it on mutation. A
-syntax-visible field predicate can instead carry just its field ID, comparison and current
-value. The collection executor can read that representation directly. When a provider or a
-later operator needs the expression tree, the plan builds it using the same typed nodes as
-the general frontend. A captured threshold belongs to that query invocation. Two calls at
-the same source location can bind different values or produce different expressions.
+shares its expression tree. Adding an operator to one copy detaches it on mutation.
 
-- `PlanArena` interns `ExprNode`s (hash-consed, `u16` ids) and stores each as a `TypedNode`
-  whose `ValueType` (kind and nullability; for an enum, its variant table) is computed once, when
-  the node is interned, from the schema, the parameter kinds and the operand types. `And` / `Or` operands are flattened,
-  deduplicated and sorted by structural comparison of interned nodes, without allocating keys.
-  Commuted conjunctions, De Morgan forms and mirrored comparisons intern to the same node.
+Both capture paths can supply a `KnownExpr` for a direct field or a non-null integer
+comparison. A fresh predicate can keep it inline. The collection executor can read that
+representation directly. A direct aggregate selector names its source field or resolves
+to the projected expression at that position. When composition, inspection or a provider
+requires a tree, the engine builds the ordinary typed nodes in parameter order.
+Thresholds belong to the invocation that captured them. Two calls at the same source
+location can bind different values or produce different expressions.
+See [ADR 0041](adr/0041-single-expression-capture.md).
+
+- `PlanArena` interns each expression as a `TypedNode` with a `u16` ID. It derives
+  the value type, nullability, checked operations and validation requirements from
+  the bound operands. Field discovery and effect propagation traverse the same
+  child edges. `InSet` takes a value expression and one list parameter, so a field,
+  a calculation and a group key use the same membership operation.
+- A composable predicate preserves short-circuit order. During execution lowering,
+  the arena canonicalizes safe `And` and `Or` operands before assigning parameter
+  slots. Equivalent infallible predicates can share a compiled artifact. A guard
+  ahead of a checked operand keeps its place. See [ADR 0037](adr/0037-semantic-ownership.md).
 - Values never appear in nodes. A captured value becomes `ExprNode::Param(ParamId)`; equal values
   share one parameter.
 - `LogicalStage` is `Filter`, `Sort`, `Skip`, `Take`, `Distinct` or `Group(GroupSpec)`, kept in call order.
@@ -322,13 +330,12 @@ events to caller-owned contributors. Both crates depend on the core independentl
 1. The mandatory scope's filters are placed first, ahead of every user stage.
 2. User stages follow in call order. `TerminalDemand::First` appends `Take(1)`.
 3. Stages are fused into `QueryBlock { filter, ordering, window }` values, innermost first:
-   - a `Filter` opens a new block after a window or checked sort. A checked filter also
-     opens a new block after a checked filter or semi-join. This preserves which stage
-     observes an error first.
-   - a `Sort` after a window opens a new block; otherwise its keys are placed before the block's
-     existing keys, which is what makes the latest `order_by` primary;
-   - `Skip` and `Take` compose arithmetically inside one block; `skip(0)` is dropped.
-4. Sort keys are normalized: a repeated key and anything after the unique key are dropped.
+   - Adjacent filters compose in row order. Windows preserve membership. A sort
+     consumes the input offered by earlier stages. Checked work observes the
+     order established by preceding sorts and the membership set by semi-joins.
+   - Within a block, the latest `order_by` supplies the primary keys.
+   - `Skip` and `Take` compose arithmetically inside one block. `skip(0)` is dropped.
+4. Sort normalization drops redundant keys while preserving checked evaluations.
 5. Demand-driven pruning strips work the terminal cannot observe ([ADR 0024](adr/0024-typed-predicates-demand-pruning-and-flow-execution.md)):
    `Count`, `Exists`, and `BoundedCount` drop non-fallible projections and prune any unwindowed
    infallible `Sort` stage (`!arena.can_error(key)`). Any windowed block, fallible sort block, or
@@ -340,6 +347,11 @@ events to caller-owned contributors. Both crates depend on the core independentl
 (`blocks` before each `GroupSpec` barrier), the trailing `blocks`, and the demand
 (`Rows`, `First`, `Count`, `Exists`, `Aggregate(Vec<AggregateOp>)`). Post-group sort normalization
 recognizes when all projected group keys of the active `GroupSpec` are covered (`UniqueDomain::Group`).
+Storage records `requires_input` on each block following observable work.
+A downstream predicate can be false for every row, even when that fact only
+becomes known at execution. The relational compiler keeps that predicate
+dependent on its input through a window expression. A database can still use
+its ordinary filter path where there is no such dependency.
 Each `GroupSegment` carries `must_evaluate` when its inputs, keys or folds can fail.
 This includes `distinct`. The compiler consumes that stage in full before a later
 filter or terminal can discard a group. A group slot reads the value produced there.
@@ -398,8 +410,15 @@ collections, `UnorderedBag` for hash-based ones. `to_vec()?` yields the source's
 `Vec<&T>` can be queried while preserving the underlying lifetimes. In a `#[linqr::queries]`
 function, a `Result<Vec<_>, _>` binding requests execution at that statement.
 
-Every data-dependent failure reaches the terminal through `Result`. A checked filter or
-sort runs over its stage input. A final projection runs on the rows the terminal consumes
+[Preparation](adr/0036-single-source-query-semantics.md) borrows the immutable
+plan after checking capture. Collection scans and selection masks share the same
+prepared recipe. The last window or checked stage determines which earlier sorts
+must be preserved, including for a count. A sort can change the first observable
+error even when the caller never sees the ordered rows.
+
+A failure on a demanded row reaches the terminal through `Result`. Each member passes
+through its predicates and windows before the next member is needed. A sort consumes
+its stage input. A final projection runs on the rows the terminal consumes
 after the windows. `count` consumes all selected rows, `exists` at most one and `is_unique`
 at most two. An overflow on the second projected row fails the count and uniqueness checks
 while existence succeeds after the first valid row. `at_least(0)` needs no rows.
@@ -439,11 +458,11 @@ Group builders and materializers consume the original items so owned rows move a
 rows keep their lifetime. A vector or slice lends its storage directly to scalar terminals.
 Other collections can supply bounded batches. Both frontends enter through the logical plan.
 
-A filter without a native mask evaluates its expression in row order on the active rows.
-When a terminal stops or fails, earlier potentially failing filters continue to run. An error
-in an earlier stage takes precedence even if the row occurs in a later block. A window may
-stop reading once its last row is known and its preceding filters are infallible. Database
-adapters continue to translate the same logical plan into operations on their database.
+[Row demand](adr/0038-demand-and-completion.md) determines completion. The shared
+selection recipe keeps window counters on each run. Fallible tests advance one member
+at a time, including inside a private scope. An infallible native mask can inspect
+a block at once. Neither the batch width nor the availability of a total determines
+when a terminal may stop. Feeds resume the same selection for each arrival.
 
 #### Related execution designs
 
@@ -533,6 +552,8 @@ filter IR and asks the core evaluator for truth at representative values.
 `WatchSource` supplies output items and startup metadata to a common `RunObserver`. The
 observer belongs to one execution and invokes the registered callbacks inline. Logical plans
 retain their existing value semantics. Both the callbacks and the counters live outside them.
+`Observation` changes type when `on_each` takes ownership of the items. Synchronous and
+asynchronous collectors use the same transition. Taps borrow the item before delivery.
 
 Vec reads its length before the prepared scan and counts original input rows once across sort
 barriers. A native MongoDB watch consumes the pushed-down cursor asynchronously. SQLite steps
@@ -614,16 +635,17 @@ counts or existence. JSON and BSON use the same ordered column names. JsonDoc in
 the stages locally. MongoDB binds the pipeline to BSON and manages its cursor.
 
 Checked Boolean operands compile to ordered conditional expressions. Where an optimizer
-could move a filter or stop before a checked stage finishes, the relational compiler uses
+could move a filter ahead of a required sort or group, the relational compiler uses
 a full-frame window and the document compiler reuses the exact-total window. Scalar
 terminals consume checked projections on the server. No row fetch is required to verify
 a count. See [ADR 0031](adr/0031-observable-query-semantics.md).
 
 For a checked final projection over an ordered or windowed input, `linqr-relational`
 renders the input block first. The outer query evaluates the projection on the selected
-rows. A counted cursor carries the pre-window total through that boundary. Count checks
-every selected row. Existence checks the first selected row. Earlier checked stages still
-consume their own inputs. An infallible projection needs no extra boundary.
+rows. A counted cursor computes `COUNT(*) OVER ()` on the selected rows, outside
+the final offset and limit. The adapter reads that number directly. An unbounded
+selection with an infallible projection needs no extra boundary. Count checks every
+selected row. Existence checks the first selected row.
 
 PostgreSQL widens narrower operands before logical `i64` arithmetic. The SQLx reader
 owns its worker while waiting for startup facts, so dropping a pending page or watch
@@ -654,6 +676,9 @@ dependency on `linqr-storage` or on each other:
 - `Guard<Ctx>` checks column usages against `GuardDemand` (`Rows` vs `ScalarAggregate` so scalar
   counts over whole-row plans do not trip projection restrictions), wraps any source in a
   flow-integrated `Guarded<S, Ctx>`, and supplies a `ScalarPresenter` for veiled diagnostics.
+  Source scopes are sealed before wrapping. The guard and group fold use
+  `GroupSpec::aggregates` to identify every member computation. A count can skip
+  pure output fields while still demanding the inputs of each grouped measure.
 
 ### Interop with caller-owned execution
 
@@ -701,7 +726,7 @@ The target implements rows, count and existence, and overrides `execute_aggregat
 `execute_projected`, and `execute_multi_projected` to certify `CheckedSum`, `CountAndCheckedSum`,
 `WholeQueryExtremesAndAvg`, `GroupByAggregate`, `DistinctStage`, `DecimalColumnAndArith`,
 `ExactDecimalDivision`, `SemiJoinWithWithout`, and `InnerJoinProjectAndGroup`. The kit checks results, expected errors, and
-14 sabotage mutants across all 36 capabilities.
+15 sabotage mutants across all 36 capabilities.
 
 - Outcomes are `Verified`, `Unsupported` or `Failed`. A driver may refuse an optional capability;
   it may not refuse a mandatory one.

@@ -93,9 +93,12 @@ impl<S: MemSource, Out: FromRow> WatchSource<Out, Projected> for S {
     {
         if plan.has_group() {
             let mut observer = watcher.begin(facts(&self, &plan));
-            let rows = super::try_eval_grouped_observed(self, &plan, |n| {
-                observer.advance_input(n as u64);
-            })?;
+            let (generation, groups) = super::grouped_population(self, &plan, usize::MAX,
+                Some(&mut |n| observer.advance_input(n as u64)))?;
+            let arena = plan.arena();
+            let rows = crate::ir::project_group_rows(
+                &arena.nodes, &arena.params, generation, groups, plan.projections(),
+            )?;
             for row in rows {
                 observer.emit(Out::try_from_row(&mut row.into_iter())?);
             }

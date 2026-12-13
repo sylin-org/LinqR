@@ -127,14 +127,14 @@ dependencies = [
 
 [[package]]
 name = "linqr"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "linqr-macros",
 ]
 
 [[package]]
 name = "linqr-macros"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-relational"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "linqr",
  "linqr-relational-macros",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-relational-macros"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-sqlite"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "linqr",
  "linqr-relational",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-storage"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "linqr",
 ]

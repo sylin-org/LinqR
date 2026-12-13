@@ -15,6 +15,14 @@ where
     S::Item: 'a,
 {
     let facts = watch::facts(&source, &plan);
+    let rows = source.page_rows(plan.clone());
+    let reader = rows.map(move |row| project(row?, &plan));
+    Pager::new(facts, Box::new(reader))
+}
+
+pub(super) fn page_rows<'a, S: MemSource + 'a>(
+    source: S, plan: LogicalPlan<S::Entity>,
+) -> Rows<'a, S::Item> where S::Item: 'a {
     let mut source = Some(source);
     let mut scan = None;
     let mut block = Vec::new();
@@ -36,7 +44,7 @@ where
         let (rows, position) = scan.as_mut()?;
         loop {
             if let Some(item) = selected.pop_front() {
-                return Some(project(item, &plan));
+                return Some(Ok(item));
             }
             let mask = match position.next_block(&plan, rows.as_mut(), &mut block) {
                 Ok(Some(mask)) => mask,
@@ -51,7 +59,7 @@ where
             );
         }
     });
-    Pager::new(facts, Box::new(reader))
+    Box::new(reader)
 }
 
 impl<S: MemSource, M: WholeRowMode> PagingSource<S::Entity, M> for S {

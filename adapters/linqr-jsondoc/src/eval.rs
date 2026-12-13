@@ -432,6 +432,7 @@ fn eval_agg(expr: &DocVal, doc: &JVal, env: &mut Env<'_>) -> Result<JVal, Storag
         }
         DocVal::Str(s) => {
             if let Some(var_path) = s.strip_prefix("$$") {
+                if matches!(var_path, "KEEP" | "PRUNE") { return Ok(JVal::Str(s.clone())); }
                 if var_path == "ROOT" {
                     return Ok(doc.clone());
                 }
@@ -1237,26 +1238,45 @@ fn sum_add(acc: &mut Option<JVal>, val: JVal) -> Result<(), StorageError> {
     Ok(())
 }
 
+// Preserve the native document expression evaluator while sharing row demand.
 fn run_stages(
-    stages: &[DocVal],
+    mut stages: &[DocVal],
     mut cur: Vec<JVal>,
     env: &mut Env<'_>,
 ) -> Result<Vec<JVal>, StorageError> {
-    for stage in stages {
-        let pairs = as_doc(stage)?;
-        if pairs.len() != 1 {
+    while let Some(stage) = stages.first() {
+        let [(op, spec)] = as_doc(stage)? else {
             return Err(StorageError::engine("pipeline stage must have one operator"));
-        }
-        let (op, spec) = &pairs[0];
+        };
+        stages = &stages[1..];
         match op.as_str() {
-            "$match" => {
-                let mut next = Vec::with_capacity(cur.len());
-                for doc in cur {
-                    if eval_match(spec, &doc, env)? {
-                        next.push(doc);
+            "$match" | "$redact" | "$skip" | "$limit" => {
+                let mut selection = linqr::collections::prepared::RowSelection::default();
+                let mut current = (op, spec);
+                loop {
+                    let (name, value) = current;
+                    if name == "$match" || name == "$redact" {
+                        selection.filter((name.as_str(), value));
+                    } else {
+                        let n = eval_literal(value, env)?.as_i128()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| StorageError::engine(format!("{name} expects a row count")))?;
+                        if name == "$limit" { selection.take(n); } else { selection.skip(n); }
                     }
+                    let Some(stage) = stages.first() else { break; };
+                    let [(name, value)] = as_doc(stage)? else { break; };
+                    if !matches!(name.as_str(), "$match" | "$redact" | "$skip" | "$limit") { break; }
+                    stages = &stages[1..];
+                    current = (name, value);
                 }
-                cur = next;
+                cur = selection.apply(cur, |&(kind, spec), doc| {
+                    if kind == "$match" { return eval_match(spec, doc, env); }
+                    match eval_agg(spec, doc, env)? {
+                        JVal::Str(action) if action == "$$KEEP" => Ok(true),
+                        JVal::Str(action) if action == "$$PRUNE" => Ok(false),
+                        _ => Err(StorageError::engine("expected a whole-document decision")),
+                    }
+                })?;
             }
             "$addFields" | "$set" => {
                 let fields = as_doc(spec)?;
@@ -1283,17 +1303,6 @@ fn run_stages(
             "$sort" => {
                 let spec_doc = as_doc(spec)?;
                 sort_docs(&mut cur, spec_doc)?;
-            }
-            "$skip" | "$limit" => {
-                let n = eval_literal(spec, env)?
-                    .as_i128()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| StorageError::engine(format!("{op} expects a row count")))?;
-                if op == "$skip" {
-                    cur = cur.into_iter().skip(n).collect();
-                } else {
-                    cur.truncate(n);
-                }
             }
             "$replaceWith" => {
                 let mut next = Vec::with_capacity(cur.len());

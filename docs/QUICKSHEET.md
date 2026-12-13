@@ -91,11 +91,12 @@ standalone `#[tokio::main]` example, enable Tokio's `macros` and `rt-multi-threa
 | --- | --- | --- |
 | `on_finish` | Receive counters and elapsed times once after success. First delivery is optional. | `open.on_finish(\|r\| println!("{:?}", r.elapsed)).run()?` |
 | `on_start` | Read the source's startup facts once for this execution. | `open.on_start(\|f\| println!("{:?}", f.input_total)).run()?` |
-| `on_each` | Receive each materialized result. Multiple taps compose, and `.all().await?`, `.one().await?` and `.to_vec()?` can materialize directly through the taps. | `open.select(\|t\| t.id).on_each(\|id\| ids.push(id)).run()?` |
+| `on_each` | Give each result to one consumer. Finish with `.run()?` or `.await?`. | `open.select(\|t\| t.id).on_each(\|id\| ids.push(id)).run()?` |
+| `on_tap` | Borrow each result before delivery or collection. Taps run in registration order. | `open.select(\|t\| t.id).on_tap(\|id\| println!("{id}")).to_vec()?` |
 | `on_percent` | Report changes against an exact input or output total. Unknown totals produce no events. | `open.on_percent(\|p\| println!("{p}%")).run()?` |
 | `watch` | Run for its counters alone. Vec uses `.run()?`. SQLite, MongoDB and live feeds use `.await?`. | `let progress = feed.query(\|t\| t.open).watch().await?;` |
 | `with_batch_size` | Request a MongoDB cursor batch size and expose it in the startup facts. | `let source = db.with_batch_size(NonZeroU32::new(100).unwrap());` |
-| `with_exact_output_total` | Ask a SQLite or MongoDB async handle to count this watch's result before delivering rows. | `let counted = db.with_exact_output_total();` |
+| `with_exact_output_total` | Request the exact selected total on a SQLite, PostgreSQL or MongoDB async watch or pager. | `let counted = db.with_exact_output_total();` |
 
 ## Query files and follow changes
 
@@ -205,7 +206,7 @@ For the lookup examples, collect the groups with `let groups: Groups<u64, &Ticke
 | `&&` / `\|\|` / `!` | Combine or negate predicates. | `t.open && (t.points >= 5 \|\| !t.flagged)` |
 | `is_true` / `is_false` | Read a symbolic Boolean field marked `#[linqr(val)]` in an ordinary closure. | `t.reviewed.is_true()` |
 | `+` / `-` / `*` / `/` | Compute checked `i64` or `Decimal` expressions. Decimal division must be exact. Both frontends accept field divisors. | `lines.select(\|l\| l.total / l.quantity).to_vec()?` |
-| `is_in` | Match any member of a supplied slice or array on a direct column. An empty list matches nothing. | `tickets.query(\|t\| t.id.is_in(&ids))` |
+| `is_in` | Test a field or expression against a slice or array. An empty list matches nothing and still evaluates the operand. | `tickets.query(\|t\| t.id.is_in(&ids))` |
 | `between` | Test an inclusive range. | `tickets.query(\|t\| t.points.between(2, 8))` |
 | `starts_with` / `contains` | Test a text prefix or exact UTF-8 substring. | `t.title.starts_with("fix") && t.title.contains("auth")` |
 | `matches_pattern` | Match the entire text. `?` matches one Unicode scalar and `*` matches zero or more. With a separator, only a whole `**` spans components. | `t.title.matches_pattern("fix *", None)` |

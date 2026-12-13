@@ -346,8 +346,8 @@ impl Cx<'_> {
                 }
             }
             ExprNode::InSet(f, p) => {
-                let field = self.field(*f);
-                let field = if self.schema.col(*f).value_type().nullable {
+                let field = self.agg(*f);
+                let field = if self.nullable(*f) {
                     d([("$ifNull", arr([field, null()]))])
                 } else {
                     field
@@ -479,7 +479,10 @@ impl Cx<'_> {
                     _ => d([("$expr", self.agg(id))]),
                 }
             }
-            ExprNode::InSet(f, p) => on(self.path(*f), "$in", DocVal::Param(*p)),
+            ExprNode::InSet(x, p) => match field(*x) {
+                Some(path) => on(path, "$in", DocVal::Param(*p)),
+                None => d([("$expr", self.agg(id))]),
+            },
             ExprNode::StartsWith(x, p) => match field(*x) {
                 Some(path) => on(path, "$regex", DocVal::PrefixRegex(*p)),
                 None => d([("$expr", self.agg(id))]),
@@ -598,7 +601,7 @@ impl Cx<'_> {
 
     fn compile_groups(&self, groups: &[GroupSegment], out: &mut Vec<DocVal>) -> Result<(), DocShapeRefusal> {
         for seg in groups {
-            let order = self.compile_block_slice(&seg.blocks, false, out)?;
+            let order = self.compile_block_slice(&seg.blocks, out)?;
             self.compile_group_stage(&seg.group, &order, out)?;
             if seg.must_evaluate {
                 self.consume_stage(&[], false, out);
@@ -619,15 +622,29 @@ impl Cx<'_> {
     fn compile_block_slice(
         &self,
         blocks: &[QueryBlock],
-        early_terminal: bool,
         out: &mut Vec<DocVal>,
     ) -> Result<Vec<SortSpec>, DocShapeRefusal> {
         let mut established: Vec<SortSpec> = Vec::new();
         let mut in_id_order = false;
 
         for (index, block) in blocks.iter().enumerate() {
-            if let Some(f) = block.filter {
-                out.push(d([("$match", self.matcher(f))]));
+            // Establish the input order before a fallible predicate. Sorting its
+            // output to implement a limit would force all later predicates.
+            let checked = block.checked_filter(self.nodes);
+            if checked && block.window != PhysicalWindow::Unbounded && established.is_empty() && !in_id_order {
+                out.push(d([("$sort", d([("_id", lit_i32(1))]))]));
+                in_id_order = true;
+            }
+            if let Some(f) = block.filter.filter(|_| !checked || block.window != PhysicalWindow::Empty) {
+                if checked && block.window != PhysicalWindow::Unbounded {
+                    // A match can migrate into the source cursor and evaluate
+                    // the rest of its batch. Keep this decision on the current
+                    // document, downstream of the established order.
+                    let keep = d([("$cond", arr([self.agg(f), lit_str("$$KEEP"), lit_str("$$PRUNE")]))]);
+                    out.push(d([("$redact", keep)]));
+                } else {
+                    out.push(d([("$match", self.matcher(f))]));
+                }
             }
             for sj in &block.semi_joins {
                 self.compile_semi_join(sj, out)?;
@@ -636,24 +653,19 @@ impl Cx<'_> {
                 if keys.iter().any(|k| self.ty(k.expr).kind == ValueKind::Bytes) {
                     self.record_bytes_order("order by a byte string");
                 }
-                let mut all = keys.clone();
-                all.extend(
-                    established
-                        .iter()
-                        .filter(|e| !keys.iter().any(|k| k.expr == e.expr))
-                        .cloned(),
-                );
-                established = all;
+                // The block already includes the effective stable tie breakers.
+                established.clone_from(keys);
             }
-            // A limit can stop a checked filter before it consumes its input.
             // A computed sort already reads every key, even for a top-k window.
             // Protect it only where a later match can move ahead of that sort.
             let later_stage = index + 1 < blocks.len();
             let windowed = block.window != PhysicalWindow::Unbounded;
-            let drain_filter = (early_terminal || later_stage || windowed)
-                && block.checked_filter(self.nodes);
-            let protect_sort = (block.window == PhysicalWindow::Empty || (later_stage && !windowed))
-                && block.checked_order(self.nodes);
+            let drain_filter = checked && later_stage && !windowed;
+            let next_checks_input = blocks.get(index + 1)
+                .is_some_and(|next| next.checked_filter(self.nodes) || next.checked_order());
+            let protect_sort = (block.checked_order() && (block.window == PhysicalWindow::Empty
+                || (later_stage && !windowed)))
+                || (next_checks_input && !established.is_empty() && !windowed);
             if drain_filter || protect_sort {
                 let empty = block.window == PhysicalWindow::Empty;
                 self.consume_stage(&established, empty, out);
@@ -724,7 +736,7 @@ fn compile_subquery(
         bytes_order_op,
     };
     cx.compile_groups(&sub.groups, out)?;
-    let _ = cx.compile_block_slice(&sub.blocks, true, out)?;
+    let _ = cx.compile_block_slice(&sub.blocks, out)?;
     Ok(())
 }
 
@@ -890,9 +902,11 @@ impl DocumentCompiler {
             bytes_order_op: &bytes_order_op,
         };
         cx.compile_groups(&tpl.groups, &mut out)?;
-        let established = cx.compile_block_slice(
-            &tpl.blocks, matches!(tpl.demand, TerminalDemand::Exists), &mut out,
-        )?;
+        let established = if matches!(tpl.demand, TerminalDemand::Aggregate(_)) {
+            Vec::new()
+        } else {
+            cx.compile_block_slice(&tpl.blocks, &mut out)?
+        };
 
         // 3. Terminal demand stage.
         let last_group: Option<&GroupSegment> = tpl.groups.last();
@@ -940,7 +954,7 @@ impl DocumentCompiler {
                 }
             }
             TerminalDemand::Aggregate(ops) => {
-                cx.compile_aggregate_demand(ops, &established, &mut out)?;
+                cx.compile_aggregate_demand(ops, &tpl.blocks, &mut out)?;
                 DocumentResult::Aggregate(ops.iter().map(|op| op.empty_scalar()).collect())
             }
             TerminalDemand::Count => {

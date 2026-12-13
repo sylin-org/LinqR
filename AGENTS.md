@@ -128,7 +128,8 @@ source can use core directly. The core is what the project is measured by.
 
 ```sh
 cargo test --workspace
-PROPTEST_CASES=20000 cargo test -p linqr-integration --test algebra proptest
+cargo test --locked -p linqr --all-features --tests
+LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --release --locked -p linqr-integration --test algebra
 cargo build --workspace --all-targets      # zero warnings
 cargo test -p linqr-mongodb --test live -- --include-ignored   # fails without a MongoDB server
 ```

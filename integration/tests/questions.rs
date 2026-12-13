@@ -485,3 +485,44 @@ fn direct_pairs_match_rust_across_integer_extremes_and_borrowed_blocks() -> anyh
     compare!(a, >=, b);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_cursor_can_learn_its_total_during_a_run() {
+    use linqr::paging::{AsyncPager, AsyncRows};
+    use linqr::watch::Watcher;
+    struct Cursor(u64);
+    impl AsyncRows for Cursor {
+        type Row = u64;
+        type Error = std::convert::Infallible;
+        fn output_total(&self) -> Option<u64> { (self.0 >= 2).then_some(4) }
+        async fn next(&mut self) -> Result<Option<u64>, Self::Error> {
+            self.0 += 1;
+            Ok((self.0 <= 4).then_some(self.0))
+        }
+    }
+    let mut pages = AsyncPager::new(async { Ok((RunFacts::unknown(), Cursor(0))) });
+    assert_eq!(pages.pull(1).await.unwrap(), Some(vec![1]));
+    assert_eq!(pages.percent(), None);
+    assert_eq!(pages.pull(1).await.unwrap(), Some(vec![2]));
+    assert_eq!((pages.position(), pages.total(), pages.percent()), (2, Some(4), Some(50)));
+    assert_eq!(pages.pull(3).await.unwrap(), Some(vec![3, 4]));
+    assert_eq!(pages.percent(), Some(100));
+    let report = Watcher::default().deliver_async(RunFacts::unknown(), Cursor(0)).await.unwrap();
+    assert_eq!((report.yielded, report.facts.output_total), (4, Some(4)));
+}
+
+#[tokio::test]
+async fn the_same_question_stops_at_its_first_answer_on_a_snapshot_and_an_open_feed() {
+    use futures_util::FutureExt;
+    let input = || vec![
+        Ticket { id: 1, open: true, points: 2 },
+        Ticket { id: 2, open: true, points: 0 },
+    ];
+    let accepted = Ticket::plan().query(|t| t.open).query(|t| 10 / t.points > 0);
+    let decision = accepted.clone().exists();
+    assert_eq!(input().run(&decision), Ok(true));
+    let arrivals = stream::iter(input()).chain(stream::pending());
+    assert_eq!(Feed::new(arrivals).run(&decision).now_or_never(), Some(Ok(true)));
+    assert!(Feed::new(stream::iter(input())).run(&accepted.count()).await.is_err());
+    assert_eq!(input().run(&Ticket::plan().query(|t| 10 / t.points > 0).count()), Err(EvalError::DivisionByZero));
+}

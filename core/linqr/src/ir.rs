@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-pub const MAX_STATIC_BRANCH_STATES: usize = 64;
 pub const MAX_ARENA_NODES: usize = 1_024;
 pub const MAX_DECISIONS_PER_PROBE: usize = 64;
 pub const MAX_TOTAL_DECISIONS: usize = 2_048;
@@ -19,12 +18,12 @@ pub const MAX_TOTAL_DECISIONS: usize = 2_048;
 pub enum CaptureError {
     ArenaNodes,
     ArenaParameters,
-    StaticStates,
     DecisionsPerProbe,
     TotalDecisions,
     ReplayDrift,
+    ForeignCapture,
     DecisionDiagram,
-    MembershipReceiver,
+    RowDependentDirection,
 }
 
 impl fmt::Display for CaptureError {
@@ -32,11 +31,11 @@ impl fmt::Display for CaptureError {
         match self {
             Self::ArenaNodes => write!(f, "expression capture exceeded {MAX_ARENA_NODES} nodes"),
             Self::ArenaParameters => write!(f, "expression capture exceeded {MAX_ARENA_NODES} parameters"),
-            Self::StaticStates => write!(f, "closure capture exceeded {MAX_STATIC_BRANCH_STATES} native states, use q!"),
             Self::DecisionsPerProbe => write!(f, "closure capture exceeded {MAX_DECISIONS_PER_PROBE} decisions in one probe"),
             Self::TotalDecisions => write!(f, "closure capture exceeded {MAX_TOTAL_DECISIONS} decisions in total"),
+            Self::ForeignCapture => f.write_str("the expression belongs to a different query capture. Use .with(source.on(...)) or .join(source.on(...)) to compare rows"),
             Self::ReplayDrift => f.write_str("the closure's decisions changed during capture replay"),
-            Self::MembershipReceiver => write!(f, "is_in requires a column receiver"),
+            Self::RowDependentDirection => f.write_str("a sort direction must not depend on the row"),
             Self::DecisionDiagram => f.write_str("closure capture exceeded the decision diagram reduction budget"),
         }
     }
@@ -290,18 +289,48 @@ impl Scalar {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
 
-/// A bound, single-field predicate. Its field and operator are fixed by syntax.
+/// A direct field or bound integer comparison. Expand only when a tree is required.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub enum KnownFilter {
-    Flag(FieldId),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KnownExpr {
+    Field(FieldId),
     Signed(FieldId, CmpOp, i64),
     Unsigned(FieldId, CmpOp, u64),
 }
-impl KnownFilter {
+// Both replay identity and literal binding use the same integer threshold.
+// At the maximum value the original comparison must survive.
+pub(crate) fn integer_successor(op: CmpOp, value: &Scalar) -> Option<(CmpOp, Scalar)> {
+    let op = match op {
+        CmpOp::Gt => CmpOp::Ge,
+        CmpOp::Le => CmpOp::Lt,
+        _ => return None,
+    };
+    Some((op, match value {
+        Scalar::I64(n) => Scalar::I64(n.checked_add(1)?),
+        Scalar::U64(n) => Scalar::U64(n.checked_add(1)?),
+        _ => return None,
+    }))
+}
+
+impl KnownExpr {
+    pub(crate) fn integer(field: FieldId, op: CmpOp, value: &Scalar) -> Option<Self> {
+        let next = integer_successor(op, value);
+        let (op, value) = next.as_ref().map_or((op, value), |(op, n)| (*op, n));
+        match value {
+            Scalar::I64(n) => Some(Self::Signed(field, op, *n)),
+            Scalar::U64(n) => Some(Self::Unsigned(field, op, *n)),
+            _ => None,
+        }
+    }
+
+    // A deferred explicit handle is the first expression in an empty arena.
+    pub(crate) fn root(self) -> ExprId {
+        match self { Self::Field(_) => ExprId(0), _ => ExprId(2) }
+    }
+
     pub(crate) fn lower(self, arena: &mut PlanArena) -> ExprId {
         let (field, op, value) = match self {
-            Self::Flag(field) => return arena.intern(ExprNode::Field(field)),
+            Self::Field(field) => return arena.intern(ExprNode::Field(field)),
             Self::Signed(field, op, n) => (field, op, Scalar::I64(n)),
             Self::Unsigned(field, op, n) => (field, op, Scalar::U64(n)),
         };
@@ -363,7 +392,7 @@ pub enum ExprNode {
     StartsWith(ExprId, ParamId),
     Contains(ExprId, ParamId),
     Matches(ExprId, ParamId, Option<char>),
-    InSet(FieldId, ParamId), // Single `ParamId` holding `Scalar::List`
+    InSet(ExprId, ParamId), // Single `ParamId` holding `Scalar::List`
     CaseWhen {
         arms: Vec<(ExprId, ExprId)>,
         else_expr: ExprId,
@@ -389,8 +418,12 @@ pub enum AggregateOp {
 impl AggregateOp {
     /// A checked total can fail even when its selector is a plain field.
     pub fn can_error(self, arena: &PlanArena) -> bool {
+        self.checks_accumulator() || self.expr().is_some_and(|x| arena.can_error(x))
+    }
+
+    /// Whether measure state can fail independently of reading a valid operand.
+    pub fn checks_accumulator(self) -> bool {
         matches!(self, Self::Sum { .. } | Self::Avg { .. })
-            || self.expr().is_some_and(|x| arena.can_error(x))
     }
 
     #[inline]
@@ -491,11 +524,20 @@ pub struct GroupSpec {
 }
 
 impl GroupSpec {
+    /// Member operations the group evaluates before it can deliver any output.
+    /// Consumers of group rows can discard slots only after this fold.
+    pub fn aggregates(&self) -> impl Iterator<Item = AggregateOp> + '_ {
+        self.slots.iter().filter_map(|slot| match slot {
+            GroupSlot::Key(_) => None,
+            GroupSlot::Aggregate(op) => Some(*op),
+        })
+    }
+
     /// Partitioning and folding consume the entire stage, even for a single output.
     /// This also covers distinct, which partitions by its projected keys.
     pub fn can_error(&self, arena: &PlanArena) -> bool {
         self.keys.iter().any(|&k| arena.can_error(k))
-            || self.slots.iter().any(|s| matches!(s, GroupSlot::Aggregate(op) if op.can_error(arena)))
+            || self.aggregates().any(|op| op.can_error(arena))
     }
 
     pub fn import_mapped(
@@ -595,6 +637,46 @@ impl ValueType {
 pub struct TypedNode {
     pub ty: ValueType,
     pub op: ExprNode,
+    pub effects: Effects,
+}
+
+/// Static properties only. A cached template never depends on the current parameter values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Effects {
+    checked: bool,
+    validates: bool,
+}
+
+impl ExprNode {
+    /// The single definition of operand edges, shared by binding and field discovery.
+    pub fn visit_children(&self, mut visit: impl FnMut(ExprId)) {
+        use ExprNode::*;
+        match self {
+            Not(x) | IsNull(x) | IsNotNull(x) | Trim(x) | ByteLen(x) | CharCount(x)
+            | StartsWith(x, _) | Contains(x, _) | Matches(x, _, _) | InSet(x, _) => visit(*x),
+            And(items) | Or(items) => items.iter().copied().for_each(visit),
+            Cmp(_, a, b) | Arith(_, a, b) | EqNullable(a, b) | NeNullable(a, b)
+            | Coalesce(a, b) => { visit(*a); visit(*b); }
+            CaseWhen { arms, else_expr } => {
+                for &(cond, value) in arms { visit(cond); visit(value); }
+                visit(*else_expr);
+            }
+            ConstBool(_) | Field(_) | Param(_) | GroupSlot { .. } => {}
+        }
+    }
+
+    fn effects(&self, ty: ValueType, nodes: &[TypedNode]) -> Effects {
+        let mut effects = Effects {
+            checked: matches!(self, Self::Arith(..)),
+            validates: ty.kind == ValueKind::F64,
+        };
+        self.visit_children(|id| {
+            let child = nodes[id.0 as usize].effects;
+            effects.checked |= child.checked;
+            effects.validates |= child.validates;
+        });
+        effects
+    }
 }
 
 #[derive(Clone, Default)]
@@ -602,56 +684,32 @@ pub struct PlanArena {
     // Dynamic arguments form a prefix. Equal initial values must never intern
     // two independent variables together or alias a captured constant.
     arguments: usize,
+    // Only a destination receiving fully bound expressions may reorder them.
+    bound: bool,
     pub nodes: Vec<TypedNode>,
     pub params: Vec<Scalar>,
     capture_error: Option<CaptureError>,
     dedup: HashMap<ExprNode, ExprId>,
     /// The entity's schema: the source of column types. `None` only for a placeholder arena.
     schema: Option<&'static Schema>,
-    /// `Field(i)` -> its node, so that building a proxy interns column handles without hashing.
+    /// Allocated on the first field read. Subsequent references reuse its node without hashing.
     field_ids: Vec<Option<ExprId>>,
 }
 
 /// Checked operations must keep their evaluation order even over validated inputs.
 pub fn expression_is_fallible(nodes: &[TypedNode], id: ExprId) -> bool {
-    may_fail(nodes, id, false)
-}
-
-// Input validation also matters when deciding whether an expression can be skipped.
-// Group slots read values already produced by their own stage.
-fn may_fail(nodes: &[TypedNode], id: ExprId, validate: bool) -> bool {
-    let node = &nodes[id.0 as usize];
-    if validate && node.ty.kind == ValueKind::F64 {
-        return true;
-    }
-    let child = |x| may_fail(nodes, x, validate);
-    match &node.op {
-        ExprNode::Arith(_, _, _) => true,
-        ExprNode::Not(x)
-        | ExprNode::IsNull(x)
-        | ExprNode::IsNotNull(x)
-        | ExprNode::Trim(x)
-        | ExprNode::ByteLen(x)
-        | ExprNode::CharCount(x)
-        | ExprNode::StartsWith(x, _)
-        | ExprNode::Contains(x, _) | ExprNode::Matches(x, _, _) => child(*x),
-        ExprNode::And(v) | ExprNode::Or(v) => v.iter().any(|&c| child(c)),
-        ExprNode::Cmp(_, l, r)
-        | ExprNode::EqNullable(l, r)
-        | ExprNode::NeNullable(l, r)
-        | ExprNode::Coalesce(l, r) => child(*l) || child(*r),
-        ExprNode::CaseWhen { arms, else_expr } => {
-            arms.iter().any(|&(c, v)| child(c) || child(v))
-                || child(*else_expr)
-        }
-        ExprNode::ConstBool(_) | ExprNode::Field(_) | ExprNode::Param(_)
-        | ExprNode::InSet(..) | ExprNode::GroupSlot { .. } => false,
-    }
+    nodes[id.0 as usize].effects.checked
 }
 
 impl PlanArena {
     pub fn for_schema(schema: &'static Schema) -> Self {
-        Self { schema: Some(schema), field_ids: vec![None; schema.columns.len()], ..Self::default() }
+        Self { schema: Some(schema), ..Self::default() }
+    }
+
+    /// Destination for execution, after all substitutions are known. Composition
+    /// always uses `for_schema` and retains the caller's short-circuit order.
+    pub fn for_execution(schema: &'static Schema) -> Self {
+        Self { bound: true, ..Self::for_schema(schema) }
     }
 
     pub fn ty(&self, id: ExprId) -> ValueType {
@@ -724,11 +782,13 @@ impl PlanArena {
         }
     }
 
+    fn existing_field(&self, field: FieldId) -> Option<ExprId> {
+        self.field_ids.get(field.0 as usize).copied().flatten()
+    }
+
     pub fn intern(&mut self, node: ExprNode) -> ExprId {
         if let ExprNode::Field(f) = node {
-            if let Some(Some(id)) = self.field_ids.get(f.0 as usize) {
-                return *id;
-            }
+            if let Some(id) = self.existing_field(f) { return id; }
         } else if let Some(&id) = self.dedup.get(&node) {
             return id;
         }
@@ -737,13 +797,18 @@ impl PlanArena {
         }
         let id = ExprId(self.nodes.len() as u16);
         let ty = self.type_of(&node);
+        let mut effects = node.effects(ty, &self.nodes);
         if let ExprNode::Field(f) = node {
+            effects.validates |= self.schema.expect("field schema").col(f).validates;
             // Column references are found through `field_ids`; they stay out of the hash map.
+            if self.field_ids.is_empty() {
+                self.field_ids.resize(self.schema.expect("field schema").columns.len(), None);
+            }
             self.field_ids[f.0 as usize] = Some(id);
-            self.nodes.push(TypedNode { ty, op: node });
+            self.nodes.push(TypedNode { ty, effects, op: node });
             return id;
         }
-        self.nodes.push(TypedNode { ty, op: node.clone() });
+        self.nodes.push(TypedNode { ty, effects, op: node.clone() });
         self.dedup.insert(node, id);
         id
     }
@@ -796,36 +861,9 @@ impl PlanArena {
 
     /// Visits the field references in an expression, including membership keys.
     pub fn visit_fields(&self, id: ExprId, visit: &mut impl FnMut(FieldId)) {
-        match self.node(id) {
-            ExprNode::Field(fid) | ExprNode::InSet(fid, _) => visit(*fid),
-            ExprNode::Not(x)
-            | ExprNode::IsNull(x)
-            | ExprNode::IsNotNull(x)
-            | ExprNode::Trim(x)
-            | ExprNode::ByteLen(x)
-            | ExprNode::CharCount(x)
-            | ExprNode::StartsWith(x, _)
-            | ExprNode::Contains(x, _) | ExprNode::Matches(x, _, _) => self.visit_fields(*x, visit),
-            ExprNode::And(v) | ExprNode::Or(v) => {
-                for &c in v { self.visit_fields(c, visit); }
-            }
-            ExprNode::Cmp(_, l, r)
-            | ExprNode::Arith(_, l, r)
-            | ExprNode::EqNullable(l, r)
-            | ExprNode::NeNullable(l, r)
-            | ExprNode::Coalesce(l, r) => {
-                self.visit_fields(*l, visit);
-                self.visit_fields(*r, visit);
-            }
-            ExprNode::CaseWhen { arms, else_expr } => {
-                for &(c, v) in arms {
-                    self.visit_fields(c, visit);
-                    self.visit_fields(v, visit);
-                }
-                self.visit_fields(*else_expr, visit);
-            }
-            ExprNode::ConstBool(_) | ExprNode::Param(_) | ExprNode::GroupSlot { .. } => {}
-        }
+        let node = self.node(id);
+        if let ExprNode::Field(fid) = node { visit(*fid); }
+        node.visit_children(|child| self.visit_fields(child, visit));
     }
 
     pub fn is_fallible(&self, id: ExprId) -> bool {
@@ -838,7 +876,8 @@ impl PlanArena {
         if self.params.iter().any(|p| p.validate().is_err()) {
             return true;
         }
-        may_fail(&self.nodes, id, true)
+        let effects = self.nodes[id.0 as usize].effects;
+        effects.checked || effects.validates
     }
 
     pub fn primary_field(&self, id: ExprId) -> u16 {
@@ -953,7 +992,7 @@ impl PlanArena {
             (N::Matches(x, p, a), N::Matches(y, q, b)) => a.cmp(b)
                 .then_with(|| self.cmp_structural(*x, *y))
                 .then_with(|| self.param(*p).cmp(self.param(*q))),
-            (N::InSet(f, p), N::InSet(g, q)) => f.cmp(g).then_with(|| self.param(*p).cmp(self.param(*q))),
+            (N::InSet(f, p), N::InSet(g, q)) => self.cmp_structural(*f, *g).then_with(|| self.param(*p).cmp(self.param(*q))),
             (N::CaseWhen { arms: a1, else_expr: e1 }, N::CaseWhen { arms: a2, else_expr: e2 }) => {
                 for (&(c1, v1), &(c2, v2)) in a1.iter().zip(a2) {
                     let o = self.cmp_structural(c1, c2).then_with(|| self.cmp_structural(v1, v2));
@@ -973,7 +1012,7 @@ impl PlanArena {
 
     /// Sorts a conjunct/disjunct list into canonical order (unless a member is fallible) and dedups it.
     pub fn canonicalize_operands(&self, flat: &mut Vec<ExprId>) {
-        if !flat.iter().any(|&e| self.is_fallible(e)) {
+        if !flat.iter().any(|&e| self.can_error(e)) {
             flat.sort_by(|&x, &y| self.cmp_canonical(x, y));
         }
         flat.dedup();
@@ -1053,7 +1092,7 @@ impl PlanArena {
         }) {
             // A constant can short-circuit what follows it, but checked expressions before it
             // still run even when their result cannot affect the final Boolean value.
-            if !flat[..index].iter().any(|&x| self.is_fallible(x)) {
+            if index == 0 || (self.bound && !flat[..index].iter().any(|&x| self.can_error(x))) {
                 return flat[index];
             }
             flat.truncate(index + 1);
@@ -1061,7 +1100,7 @@ impl PlanArena {
         if flat.is_empty() {
             return self.intern(ExprNode::ConstBool(and));
         }
-        self.canonicalize_operands(&mut flat);
+        if self.bound { self.canonicalize_operands(&mut flat); } else { flat.dedup(); }
         if flat.len() == 1 {
             flat[0]
         } else if and {
@@ -1091,26 +1130,30 @@ impl PlanArena {
         }
         match other.node(id).clone() {
             ExprNode::ConstBool(b) => self.intern(ExprNode::ConstBool(b)),
-            ExprNode::Field(fid) if fields.is_empty() => self.intern(ExprNode::Field(fid)),
-            ExprNode::Field(fid) => fields[fid.0 as usize],
+            ExprNode::Field(fid) => {
+                if fields.is_empty() {
+                    self.intern(ExprNode::Field(fid))
+                } else {
+                    fields[fid.0 as usize]
+                }
+            }
             ExprNode::Param(pid) => self.bind_param(other.param(pid).clone()),
             ExprNode::Not(x) => {
                 let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
                 self.intern(ExprNode::Not(nx))
             }
-            ExprNode::And(list) => {
-                let nl = list
-                    .into_iter()
-                    .map(|c| self.import_mapped_shifted(other, c, fields, gen_offset))
-                    .collect();
-                self.intern(ExprNode::And(nl))
-            }
-            ExprNode::Or(list) => {
-                let nl = list
-                    .into_iter()
-                    .map(|c| self.import_mapped_shifted(other, c, fields, gen_offset))
-                    .collect();
-                self.intern(ExprNode::Or(nl))
+            ExprNode::And(mut list) | ExprNode::Or(mut list) => {
+                // Order before interning to give equivalent bound expressions the
+                // same parameter numbering as well as the same operand order.
+                if self.bound && fields.is_empty() { other.canonicalize_operands(&mut list); }
+                for item in &mut list {
+                    *item = self.import_mapped_shifted(other, *item, fields, gen_offset);
+                }
+                self.intern(if matches!(other.node(id), ExprNode::And(_)) {
+                    ExprNode::And(list)
+                } else {
+                    ExprNode::Or(list)
+                })
             }
             ExprNode::Cmp(op, l, r) => {
                 let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
@@ -1172,27 +1215,10 @@ impl PlanArena {
                 let npid = self.alloc_param_id(other.param(pid).clone());
                 self.intern(ExprNode::Contains(nt, npid))
             }
-            ExprNode::InSet(fid, pid) => {
-                let field = if fields.is_empty() {
-                    fid
-                } else {
-                    let expr = fields[fid.0 as usize];
-                    match self.node(expr) {
-                        ExprNode::Field(f) => *f,
-                        _ => {
-                            let Scalar::List(values) = other.param(pid) else { unreachable!() };
-                            let mut any = self.intern(ExprNode::ConstBool(false));
-                            for value in values {
-                                let rhs = self.bind_param(value.clone());
-                                let equal = self.compare(CmpOp::Eq, expr, rhs);
-                                any = self.mk_or(any, equal);
-                            }
-                            return any;
-                        }
-                    }
-                };
-                let npid = self.alloc_param_id(other.param(pid).clone());
-                self.intern(ExprNode::InSet(field, npid))
+            ExprNode::InSet(value, pid) => {
+                let value = self.import_mapped_shifted(other, value, fields, gen_offset);
+                let param = self.alloc_param_id(other.param(pid).clone());
+                self.intern(ExprNode::InSet(value, param))
             }
             ExprNode::CaseWhen { arms, else_expr } => {
                 let narms = arms
@@ -1235,6 +1261,42 @@ pub enum LogicalStage {
     Skip(usize),
     Take(usize),
     Group(GroupSpec),
+}
+
+impl LogicalStage {
+    /// A failing expression observes its input order through the first error.
+    pub fn checked(&self, arena: &PlanArena) -> bool {
+        match self {
+            Self::Filter(id) => arena.can_error(*id),
+            Self::Sort(keys) => keys.iter().any(|k| arena.can_error(k.expr)),
+            Self::Group(group) => group.can_error(arena),
+            Self::Skip(_) | Self::Take(_) => false,
+        }
+    }
+
+    /// Prefix whose stable sorts are observable even when the terminal ignores order.
+    /// Stage indices are retained across intervening operations such as joins.
+    pub fn ordered_prefix<'a>(
+        arena: &PlanArena,
+        stages: impl Iterator<Item = (usize, &'a Self)>,
+    ) -> usize {
+        let mut through = 0;
+        let mut pending_check = false;
+        for (i, stage) in stages {
+            // A sort after a checked filter is a real materialization boundary,
+            // even when the terminal does not otherwise observe its order.
+            if stage.checked(arena) || matches!(stage, Self::Skip(1..) | Self::Take(_))
+                || (pending_check && matches!(stage, Self::Sort(_))) {
+                through = i + 1;
+            }
+            match stage {
+                Self::Filter(_) => pending_check |= stage.checked(arena),
+                Self::Sort(_) | Self::Group(_) => pending_check = false,
+                _ => {}
+            }
+        }
+        through
+    }
 }
 
 /// First-class semantic ordering state of a pipeline.
@@ -1321,7 +1383,7 @@ pub struct LogicalPlan<T: Queryable> {
 enum Snapshot<T: Queryable> {
     Built(Arc<PlanData<T>>),
     Inline {
-        filter: Option<KnownFilter>,
+        filter: Option<KnownExpr>,
         // Build the tree when an inspector or another handle needs it.
         tree: OnceLock<Arc<PlanData<T>>>,
     },
@@ -1379,6 +1441,32 @@ impl<T: Queryable> fmt::Debug for LogicalPlan<T> {
     }
 }
 
+/// Borrowed evidence that capture succeeded. Only a valid snapshot can bind a recipe.
+pub struct PreparedPlan<'a, T: Queryable>(&'a LogicalPlan<T>);
+
+impl<'a, T: Queryable> PreparedPlan<'a, T> {
+    pub fn plan(&self) -> &'a LogicalPlan<T> { self.0 }
+
+    /// A fresh destination for the fully composed expressions of this snapshot.
+    /// Normalization happens during import, without copying an intermediate plan.
+    pub fn execution_arena(&self) -> PlanArena {
+        PlanArena::for_execution(self.0.schema())
+    }
+
+    /// Earlier sorts observed by windows or checked work in this plan.
+    pub(crate) fn ordered_prefix(&self) -> usize {
+        LogicalStage::ordered_prefix(self.0.arena(), self.0.stages().iter().enumerate())
+    }
+
+    pub(crate) fn recipe(&self) -> &'a crate::collections::prepared::Recipe<T> {
+        self.0.data().local.get_or_init(|| Box::new(crate::collections::prepared::Recipe::bind(self)))
+    }
+}
+
+impl From<CaptureError> for EvalError {
+    fn from(error: CaptureError) -> Self { Self::Capture(error) }
+}
+
 impl<T: Queryable> LogicalPlan<T> {
     pub fn schema(&self) -> &'static Schema {
         T::schema()
@@ -1392,9 +1480,17 @@ impl<T: Queryable> LogicalPlan<T> {
         }
     }
 
-    /// Checks that capture finished before an executor reads or opens its input.
+    /// Check capture before touching the source, including for an empty input.
+    pub fn prepare(&self) -> Result<PreparedPlan<'_, T>, CaptureError> {
+        match self.capture_error() {
+            Some(error) => Err(error),
+            None => Ok(PreparedPlan(self)),
+        }
+    }
+
+    /// For sources which only need to check capture before opening their input.
     pub fn validate(&self) -> Result<(), EvalError> {
-        self.capture_error().map_or(Ok(()), |error| Err(EvalError::Capture(error)))
+        self.prepare().map(drop).map_err(EvalError::from)
     }
 
     /// The expression arena the stages and projections refer to.
@@ -1444,11 +1540,11 @@ impl<T: Queryable> LogicalPlan<T> {
             .any(|stage| matches!(stage, LogicalStage::Group(_)))
     }
 
-    pub(crate) fn from_known_filter(filter: KnownFilter) -> Self {
+    pub(crate) fn from_known_filter(filter: KnownExpr) -> Self {
         Self { snapshot: Snapshot::Inline { filter: Some(filter), tree: OnceLock::new() } }
     }
 
-    pub(crate) fn known_filter(&self) -> Option<KnownFilter> {
+    pub(crate) fn known_filter(&self) -> Option<KnownExpr> {
         match &self.snapshot { Snapshot::Inline { filter, .. } => *filter, Snapshot::Built(_) => None }
     }
 
@@ -1482,16 +1578,12 @@ impl<T: Queryable> LogicalPlan<T> {
     }
 
     pub(crate) fn field_expr(&mut self, field: FieldId) -> ExprId {
-        if let Some(Some(id)) = self.arena().field_ids.get(field.0 as usize) { return *id; }
+        if let Some(id) = self.arena().existing_field(field) { return id; }
         self.data_mut().arena.intern(ExprNode::Field(field))
     }
 
     pub(crate) fn projection_start(&self) -> usize {
         match &self.snapshot { Snapshot::Inline { .. } => 0, Snapshot::Built(data) => data.projection_start }
-    }
-
-    pub(crate) fn recipe(&self) -> &crate::collections::prepared::Recipe<T> {
-        self.data().local.get_or_init(|| Box::new(crate::collections::prepared::Recipe::bind(self)))
     }
 
     /// Computes semantic `OrderState` starting from `initial` (`UnorderedBag` for a source with no row order, `TotalOrder` for a slice).
@@ -1603,7 +1695,7 @@ impl<T: Queryable> PlanData<T> {
             projection_start: 0, mask: 0, mask_hi: Vec::new(), local: OnceLock::new() }
     }
 
-    fn from_filter(filter: Option<KnownFilter>) -> Self {
+    fn from_filter(filter: Option<KnownExpr>) -> Self {
         let mut data = Self::new();
         if let Some(filter) = filter {
             let id = filter.lower(&mut data.arena);
@@ -1796,8 +1888,8 @@ pub(crate) fn eval_row(
                 _ => Scalar::Bool(false),
             }
         }
-        ExprNode::InSet(fid, pid) => {
-            let actual = row(*fid).checked()?;
+        ExprNode::InSet(value, pid) => {
+            let actual = rec(*value)?;
             let list = &params[pid.0 as usize];
             list.validate()?;
             let Scalar::List(items) = list else { unreachable!() };
@@ -1982,14 +2074,7 @@ pub struct GroupFold<'a> {
 
 impl<'a> GroupFold<'a> {
     pub fn new(nodes: &'a [TypedNode], params: &'a [Scalar], spec: &'a GroupSpec) -> Self {
-        let agg_ops = spec
-            .slots
-            .iter()
-            .filter_map(|slot| match slot {
-                GroupSlot::Key(_) => None,
-                GroupSlot::Aggregate(op) => Some(*op),
-            })
-            .collect();
+        let agg_ops = spec.aggregates().collect();
         Self {
             nodes,
             params,
@@ -2152,38 +2237,33 @@ pub fn eval_post_group_stages(
     stages: &[LogicalStage],
     mut generation: u16,
     mut rows: Vec<Vec<Scalar>>,
+    limit: usize,
 ) -> Result<(u16, Vec<Vec<Scalar>>), EvalError> {
+    let mut selection = crate::collections::prepared::RowSelection::default();
+    let check = |generation| move |id: &ExprId, row: &Vec<Scalar>| {
+        eval_group_row(nodes, params, *id, generation, row).map(|v| v == Scalar::Bool(true))
+    };
     for stage in stages {
         match stage {
-            LogicalStage::Filter(fid) => {
-                let mut next = Vec::with_capacity(rows.len());
-                for r in rows {
-                    if eval_group_row(nodes, params, *fid, generation, &r)? == Scalar::Bool(true) {
-                        next.push(r);
-                    }
-                }
-                rows = next;
-            }
+            LogicalStage::Filter(id) => selection.filter(*id),
+            LogicalStage::Skip(n) => selection.skip(*n),
+            LogicalStage::Take(n) => selection.take(*n),
             LogicalStage::Sort(keys) => {
+                rows = std::mem::take(&mut selection).apply(rows, check(generation))?;
                 sort_scalar_rows_by_keys(&mut rows, nodes, params, generation, keys)?;
-            }
-            LogicalStage::Skip(n) => {
-                rows.drain(..(*n).min(rows.len()));
-            }
-            LogicalStage::Take(n) => {
-                rows.truncate(*n);
             }
             LogicalStage::Group(spec) => {
                 let mut fold = GroupFold::new(nodes, params, spec);
-                for r in &rows {
-                    fold.observe_group_row(generation, r)?;
+                for row in std::mem::take(&mut selection).apply(rows, check(generation))? {
+                    fold.observe_group_row(generation, &row)?;
                 }
                 rows = fold.finish();
                 generation = spec.generation;
             }
         }
     }
-    Ok((generation, rows))
+    if limit != usize::MAX { selection.take(limit); }
+    Ok((generation, selection.apply(rows, check(generation))?))
 }
 
 pub fn project_group_rows(
@@ -2322,26 +2402,23 @@ pub fn eval_unfused_projected<T: Queryable>(
             &plan.stages()[group_pos + 1..],
             spec.generation,
             fold.finish(),
+            usize::MAX,
         )?;
         project_group_rows(&arena.nodes, &arena.params, gen, grouped, plan.projections())
     } else {
-        let items = eval_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>())?;
-        items
-            .into_iter()
-            .map(|row| {
-                if plan.projections().is_empty() {
-                    row.leaf_scalars()
-                        .into_iter()
-                        .map(Scalar::checked)
-                        .collect()
-                } else {
-                    plan.projections()
-                        .iter()
-                        .map(|&p| eval_expr(&arena.nodes, &arena.params, p, row))
-                        .collect()
-                }
-            })
-            .collect()
+        let mut rows = Vec::new();
+        visit_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>(), |row| {
+            let values = if plan.projections().is_empty() {
+                row.leaf_scalars().into_iter().map(Scalar::checked).collect::<Result<_, _>>()?
+            } else {
+                plan.projections().iter()
+                    .map(|&p| eval_expr(&arena.nodes, &arena.params, p, row))
+                    .collect::<Result<_, _>>()?
+            };
+            rows.push(values);
+            Ok(())
+        })?;
+        Ok(rows)
     }
 }
 
@@ -2380,6 +2457,7 @@ pub fn eval_unfused_aggregate<T: Queryable>(
             &plan.stages()[group_pos + 1..],
             spec.generation,
             fold.finish(),
+            usize::MAX,
         )?;
         for row in &grouped {
             for (acc, &op) in accs.iter_mut().zip(ops) {
@@ -2392,15 +2470,15 @@ pub fn eval_unfused_aggregate<T: Queryable>(
             }
         }
     } else {
-        let items = eval_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>())?;
-        for row in items {
+        visit_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>(), |row| {
             for (acc, &op) in accs.iter_mut().zip(ops) {
                 match op.expr() {
                     None => acc.step_scalar(Scalar::Null)?,
                     Some(expr) => acc.step_scalar(eval_expr(&arena.nodes, &arena.params, expr, row)?)?,
                 }
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(accs.into_iter().map(AggregateAcc::finish).collect())
 }
@@ -2412,43 +2490,121 @@ pub fn eval_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
     plan: &LogicalPlan<T>,
     items: Vec<I>,
 ) -> Result<Vec<I>, EvalError> {
-    plan.validate()?;
-    let mut rows = items;
-    let keep = |arena: &PlanArena, fid: ExprId, rows: Vec<I>| -> Result<Vec<I>, EvalError> {
-        let mut next = Vec::with_capacity(rows.len());
-        for r in rows {
-            if eval_expr(&arena.nodes, &arena.params, fid, r.borrow())? == Scalar::Bool(true) {
-                next.push(r);
-            }
-        }
-        Ok(next)
-    };
-
-    if let Some(scope) = mandatory_scope {
-        scope.validate()?;
-        for st in scope.stages() {
-            if let LogicalStage::Filter(fid) = st {
-                rows = keep(scope.arena(), *fid, rows)?;
-            }
-        }
-    }
-
-    for stage in plan.stages() {
-        match stage {
-            LogicalStage::Filter(fid) => rows = keep(plan.arena(), *fid, rows)?,
-            LogicalStage::Sort(keys) => {
-                sort_rows_by_keys(&mut rows, &plan.arena().nodes, &plan.arena().params, keys)?;
-            }
-            LogicalStage::Skip(n) => {
-                rows.drain(..(*n).min(rows.len()));
-            }
-            LogicalStage::Take(n) => rows.truncate(*n),
-            LogicalStage::Group(_) => {
-                panic!("eval_unfused_items yields ungrouped entity items; use eval_unfused_projected for grouped plans");
-            }
-        }
-    }
-
-    Ok(rows)
+    let mut out = Vec::new();
+    visit_unfused_items(mandatory_scope, plan, items, |row| { out.push(row); Ok(()) })?;
+    Ok(out)
 }
 
+/// Reference evaluation with a fallible consumer. Only a sort buffers a
+/// segment. A consumer failure ends the run before the next row is examined.
+#[doc(hidden)]
+pub fn visit_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
+    mandatory_scope: Option<&Plan<T>>,
+    plan: &LogicalPlan<T>,
+    items: Vec<I>,
+    mut visit: impl FnMut(I) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    plan.validate()?;
+    if let Some(scope) = mandatory_scope { scope.validate()?; }
+    let mut rows = items;
+    // Reference interpreter. Pull through the written stages one row at a time.
+    // A sort ends a segment and consumes all rows offered by its predecessor.
+    let mut stages = plan.stages();
+    let mut scope = mandatory_scope;
+    loop {
+        let end = stages.iter().position(|s| matches!(s, LogicalStage::Sort(_))).unwrap_or(stages.len());
+        let mut segment = stages[..end].to_vec();
+        let mut kept = Vec::new();
+        'input: for row in rows {
+            if segment.iter().any(|s| matches!(s, LogicalStage::Take(0))) { break; }
+            if let Some(scope) = scope {
+                for stage in scope.stages() {
+                    if let LogicalStage::Filter(id) = stage {
+                        if eval_expr(&scope.arena().nodes, &scope.arena().params, *id, row.borrow())? != Scalar::Bool(true) {
+                            continue 'input;
+                        }
+                    }
+                }
+            }
+            for stage in &mut segment {
+                match stage {
+                    LogicalStage::Filter(id) => {
+                        if eval_expr(&plan.arena().nodes, &plan.arena().params, *id, row.borrow())? != Scalar::Bool(true) {
+                            continue 'input;
+                        }
+                    }
+                    LogicalStage::Skip(n) if *n > 0 => { *n -= 1; continue 'input; }
+                    LogicalStage::Skip(_) => {}
+                    LogicalStage::Take(n) => *n -= 1,
+                    _ => unreachable!("expected ungrouped row stages"),
+                }
+            }
+            if end == stages.len() { visit(row)?; } else { kept.push(row); }
+        }
+        rows = kept;
+        let Some(LogicalStage::Sort(keys)) = stages.get(end) else { break; };
+        sort_rows_by_keys(&mut rows, &plan.arena().nodes, &plan.arena().params, keys)?;
+        stages = &stages[end + 1..];
+        scope = None;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod compact_capture {
+    use super::{CmpOp, FieldId, KnownExpr, LogicalPlan, Snapshot};
+    use crate::prelude::*;
+    use crate::query::MeasureExpr;
+
+    #[derive(Queryable)]
+    struct Ticket {
+        id: u64,
+        open: bool,
+        points: i64,
+        #[linqr(val)]
+        escalated: bool,
+    }
+
+    fn compact(plan: &LogicalPlan<Ticket>) -> KnownExpr {
+        let Snapshot::Inline { filter: Some(expr), tree } = &plan.snapshot else {
+            panic!("expected a single inline predicate");
+        };
+        assert!(tree.get().is_none());
+        *expr
+    }
+
+    #[test]
+    fn both_inputs_share_the_inline_representation() {
+        use CmpOp::*;
+        use KnownExpr::*;
+        let lo = 7i64;
+        let max = u64::MAX;
+        macro_rules! check {
+            (|$t:ident| $body:expr, $expected:expr) => {{
+                let plain = Ticket::filter(|$t| $body);
+                let explicit = Ticket::filter(q!(|$t| $body));
+                assert_eq!(compact(&plain), $expected);
+                assert_eq!(compact(&explicit), $expected);
+                assert_eq!(plain.describe(), explicit.describe());
+                assert_eq!(plain.params_unredacted(), explicit.params_unredacted());
+            }};
+        }
+        check!(|t| t.open, Field(FieldId(1)));
+        check!(|t| t.escalated, Field(FieldId(3)));
+        check!(|t| t.points > lo, Signed(FieldId(2), Ge, 8));
+        check!(|t| t.points != lo, Signed(FieldId(2), Ne, lo));
+        check!(|t| t.id <= max, Unsigned(FieldId(0), Le, max));
+        assert_eq!(compact(&Ticket::filter(|t| lo < t.points)), Signed(FieldId(2), Ge, 8));
+    }
+
+    #[test]
+    fn source_measures_leave_the_predicate_unexpanded() {
+        let mut plan = Ticket::plan().query(|t| t.open);
+        assert!(matches!(plan.measure(|t| t.points), MeasureExpr::SourceField(FieldId(2))));
+        assert!(matches!(plan.measure(q!(|t| t.points)), MeasureExpr::SourceField(FieldId(2))));
+        assert_eq!(compact(&plan), KnownExpr::Field(FieldId(1)));
+        let composed = plan.query(|t| t.points > 7);
+        assert!(composed.known_filter().is_none());
+        assert_eq!(composed.stages().len(), 2);
+    }
+}

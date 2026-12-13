@@ -1,4 +1,4 @@
-//! Observe a single execution. Sources supply exact cardinalities when opening a run.
+//! Observe a single execution. Sources report exact cardinalities when they learn them.
 //! Callbacks and counters belong to that run and never enter its logical plan.
 
 use crate::ir::Plan;
@@ -100,7 +100,7 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// Percentage of selected rows delivered, when their exact total was supplied at startup.
+    /// Percentage of selected rows delivered, when the run knows their exact total.
     pub fn output_percent(&self) -> Option<u8> {
         Some(self.percent_of(self.yielded, self.facts.output_total?))
     }
@@ -165,7 +165,7 @@ impl<'a, Item> Watcher<'a, Item> {
     pub async fn deliver_async<C>(self, facts: RunFacts, mut rows: C) -> Result<Progress, C::Error>
     where C: crate::paging::AsyncRows<Row = Item> {
         let mut observer = self.begin(facts);
-        while let Some(row) = rows.next().await? { observer.emit(row); }
+        while let Some(row) = observer.read(&mut rows).await? { observer.emit(row); }
         Ok(observer.finish())
     }
 
@@ -202,6 +202,30 @@ pub struct RunObserver<'a, Item> {
 impl<Item> RunObserver<'_, Item> {
     pub(crate) fn progress(&self) -> Progress {
         self.progress
+    }
+
+    /// Publish an exact selected total learned during this run, without
+    /// restarting it. An estimate, the cursor batch size and the number
+    /// delivered so far are not evidence of a total.
+    pub fn report_output_total(&mut self, total: u64) -> bool {
+        if let Some(known) = self.progress.facts.output_total {
+            return total == known;
+        }
+        if total < self.progress.yielded { return false; }
+        self.progress.facts.output_total = Some(total);
+        self.notify_percent();
+        true
+    }
+
+    pub(crate) async fn read<C: crate::paging::AsyncRows>(&mut self, rows: &mut C)
+        -> Result<Option<C::Row>, C::Error> {
+        let row = rows.next().await?;
+        if self.progress.facts.output_total.is_none() {
+            if let Some(n) = rows.output_total() {
+                self.report_output_total(n);
+            }
+        }
+        Ok(row)
     }
 
     /// Records newly examined input when the source announced an observable input at startup.
@@ -303,13 +327,17 @@ pub trait Delivery<'a, Item> {
     fn deliver(self, callbacks: Watcher<'a, Item>) -> Self::Run;
 }
 
-pub struct Observation<'a, D, Item> {
+/// The sole owner of each delivered item has been selected.
+pub enum Consuming {}
+
+pub struct Observation<'a, D, Item, State = ()> {
     query: D,
     callbacks: Watcher<'a, Item>,
+    state: std::marker::PhantomData<State>,
 }
 
-pub type Watched<'a, S, O, M> =
-    Observation<'a, Query<S, O, (), M>, <S as WatchSource<O, M>>::Item>;
+pub type Watched<'a, S, O, M, State = ()> =
+    Observation<'a, Query<S, O, (), M>, <S as WatchSource<O, M>>::Item, State>;
 
 impl<'a, S, O: 'a, M: 'a> Delivery<'a, S::Item> for Query<S, O, (), M>
 where
@@ -343,7 +371,7 @@ impl<S: WatchSource<O, M>, O, M, I: crate::join::QueryInput<S>> Query<S, O, (), 
         self.watch().on_tap(f)
     }
 
-    pub fn on_each<'a>(self, f: impl FnMut(S::Item) + Send + 'a) -> Watched<'a, S, O, M> {
+    pub fn on_each<'a>(self, f: impl FnMut(S::Item) + Send + 'a) -> Watched<'a, S, O, M, Consuming> {
         self.watch().on_each(f)
     }
 
@@ -384,7 +412,7 @@ pub trait WatchExt<E: crate::entity::Queryable>:
     fn on_each<'a>(
         self,
         f: impl FnMut(Self::Item) + Send + 'a,
-    ) -> Watched<'a, Self, E, crate::ir::WholeRow> {
+    ) -> Watched<'a, Self, E, crate::ir::WholeRow, Consuming> {
         Query::start(self, Plan::new()).on_each(f)
     }
 
@@ -405,8 +433,17 @@ const MAX_PREALLOC_CAPACITY: u64 = 65_536;
 
 impl<'a, D, Item> Observation<'a, D, Item> {
     pub fn new(query: D) -> Self {
-        Self { query, callbacks: Watcher::default() }
+        Self { query, callbacks: Watcher::default(), state: std::marker::PhantomData }
     }
+
+    /// Transfer each result to one consumer. Use `on_tap` to observe while collecting.
+    pub fn on_each(mut self, f: impl FnMut(Item) + Send + 'a) -> Observation<'a, D, Item, Consuming> {
+        self.callbacks.each = Some(Box::new(f));
+        Observation { query: self.query, callbacks: self.callbacks, state: std::marker::PhantomData }
+    }
+}
+
+impl<'a, D, Item, State> Observation<'a, D, Item, State> {
 
     pub fn on_finish(mut self, f: impl FnOnce(RunReport) + Send + 'a) -> Self {
         self.callbacks.finishes.push(Box::new(f));
@@ -421,11 +458,6 @@ impl<'a, D, Item> Observation<'a, D, Item> {
     /// Borrows each selected row without consuming it. Multiple `on_tap` observers run in order.
     pub fn on_tap(mut self, f: impl FnMut(&Item) + Send + 'a) -> Self {
         self.callbacks.taps.push(Box::new(f));
-        self
-    }
-
-    pub fn on_each(mut self, f: impl FnMut(Item) + Send + 'a) -> Self {
-        self.callbacks.each = Some(Box::new(f));
         self
     }
 
@@ -466,8 +498,21 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
         WatchedOne { watched: self }
     }
 
+    fn collecting(self) -> (S::Run<'a>, std::sync::Arc<std::sync::Mutex<Vec<S::Item>>>)
+    where S: 'a, S::Item: Send + 'a, O: 'a, M: 'a {
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = out.clone();
+        let each = out.clone();
+        let run = self.on_start(move |facts| {
+            if let Some(total) = facts.output_total {
+                start.lock().unwrap().reserve(total.min(MAX_PREALLOC_CAPACITY) as usize);
+            }
+        }).on_each(move |item| each.lock().unwrap().push(item)).run();
+        (run, out)
+    }
+
     /// Synchronous vector materialization for in-memory watched queries.
-    pub fn to_vec(mut self) -> Result<Vec<S::Item>, S::Error>
+    pub fn to_vec(self) -> Result<Vec<S::Item>, S::Error>
     where
         S: 'a,
         S::Item: Send + 'a,
@@ -475,24 +520,8 @@ impl<'a, S: WatchSource<O, M>, O, M> Watched<'a, S, O, M> {
         M: 'a,
         S::Run<'a>: Into<Result<Progress, S::Error>>,
     {
-        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::<S::Item>::new()));
-        let out_start = std::sync::Arc::clone(&out);
-        let out_each = std::sync::Arc::clone(&out);
-        self.callbacks.starts.insert(
-            0,
-            Box::new(move |facts| {
-                if let Some(total) = facts.output_total {
-                    out_start
-                        .lock()
-                        .unwrap()
-                        .reserve(total.min(MAX_PREALLOC_CAPACITY) as usize);
-                }
-            }),
-        );
-        self.callbacks.each = Some(Box::new(move |item| {
-            out_each.lock().unwrap().push(item);
-        }));
-        let _: Progress = self.run().into()?;
+        let (run, out) = self.collecting();
+        let _: Progress = run.into()?;
         let mutex = std::sync::Arc::try_unwrap(out)
             .ok()
             .expect("watch run released its callbacks");
@@ -574,25 +603,8 @@ where
     type Output = Result<Vec<S::Item>, S::Error>;
     type IntoFuture = WatchedAllFuture<S::Run<'a>, S::Item>;
 
-    fn into_future(mut self) -> Self::IntoFuture {
-        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::<S::Item>::new()));
-        let out_start = std::sync::Arc::clone(&out);
-        let out_each = std::sync::Arc::clone(&out);
-        self.watched.callbacks.starts.insert(
-            0,
-            Box::new(move |facts| {
-                if let Some(total) = facts.output_total {
-                    out_start
-                        .lock()
-                        .unwrap()
-                        .reserve(total.min(MAX_PREALLOC_CAPACITY) as usize);
-                }
-            }),
-        );
-        self.watched.callbacks.each = Some(Box::new(move |item| {
-            out_each.lock().unwrap().push(item);
-        }));
-        let run = self.watched.run();
+    fn into_future(self) -> Self::IntoFuture {
+        let (run, out) = self.watched.collecting();
         WatchedAllFuture {
             run,
             out: Some(out),
@@ -614,7 +626,7 @@ where
     }
 }
 
-impl<'a, D: Delivery<'a, Item>, Item> IntoFuture for Observation<'a, D, Item>
+impl<'a, D: Delivery<'a, Item>, Item, State> IntoFuture for Observation<'a, D, Item, State>
 where D::Run: Future {
     type Output = <D::Run as Future>::Output;
     type IntoFuture = D::Run;
@@ -624,6 +636,25 @@ where D::Run: Future {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_total_uses_the_existing_position_and_belongs_to_one_run() {
+        let mut percentages = Vec::new();
+        let mut watcher = Watcher::default();
+        watcher.percents.push(Box::new(|p| percentages.push(p)));
+        let mut run = watcher.begin(RunFacts::unknown());
+        run.emit(());
+        assert_eq!(run.progress().percent(), None);
+        assert!(!run.report_output_total(0));
+        assert!(run.report_output_total(2));
+        assert!(run.report_output_total(2));
+        assert!(!run.report_output_total(3));
+        run.emit(());
+        assert_eq!(run.finish().output_percent(), Some(100));
+        assert_eq!(percentages, [50, 100]);
+        let another = Watcher::<()>::default().begin(RunFacts::unknown());
+        assert_eq!(another.finish().output_percent(), None);
+    }
 
     #[test]
     fn a_large_source_retains_integer_precision() {

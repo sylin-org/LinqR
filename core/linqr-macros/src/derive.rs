@@ -97,8 +97,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     let mut accessors = Vec::new();
     let mut field_consts = Vec::new();
     let mut columns = Vec::new();
-    let mut dims = Vec::new();
-    let mut dim_states = Vec::new();
+    let mut views = Vec::new();
     let mut make_proxy = Vec::new();
     let mut inert_proxy = Vec::new();
     let mut to_scalar = Vec::new();
@@ -109,25 +108,19 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     let mut from_row = Vec::new();
     let mut duplicate = Vec::new();
 
-    // Leaf-column and native-dimension offsets of the current field, as constant expressions:
-    // a nested struct contributes `<Nested as Queryable>::LEAVES` / `::DIMS`, known only to rustc.
+    // Nested structs contribute a leaf count known only to rustc.
     let mut leaf_off = quote! { 0usize };
-    let mut dim_off = quote! { 0usize };
     let mut nested_visit_leaves = Vec::new();
 
     // Projection fields are columns by contract, including custom `ColumnType`-only types.
-    // A wide boolean DTO can always use explicit expressions without a combinatorial probe.
-    let wide_bool_projection = projection && named.iter()
-        .filter(|f| last_ident(&f.ty).as_deref() == Some("bool")).count() > 6;
     for f in named.iter() {
         let fname = f.ident.as_ref().unwrap();
         let fty = &f.ty;
         let fvis = &f.vis;
         let attrs = field_attrs(&f.attrs)?;
         let col = fname.to_string();
-        let (lo, d) = (leaf_off.clone(), dim_off.clone());
-        let force_val = attrs.val
-            || (projection && (wide_bool_projection || last_ident(fty).as_deref() != Some("bool")));
+        let lo = leaf_off.clone();
+        let force_val = attrs.val || (projection && last_ident(fty).as_deref() != Some("bool"));
         let fld = quote! { <#fty as #root::entity::Field> };
 
         if attrs.key {
@@ -156,7 +149,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 [stringify!(#fname), rest @ ..] => #fld::direct_integer_field(rest)
                     .map(|id| #root::ir::FieldId((#lo) as u16 + id.0)),
             });
-            proxy_fields.push(quote! { #fvis #fname: #fld::Proxy, });
+            views.push((fname, fvis, fld.clone(), lo.clone()));
             accessors.push(quote! {
                 pub fn #fname(self, a: &mut #root::ir::PlanArena) -> #fld::Leaf {
                     #fld::leaf_at(a, self.__base + (#lo) as u16)
@@ -174,12 +167,6 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                     out.last_mut().unwrap().notes = &[#(#field_notes),*];
                 });
             }
-            dims.push(quote! { #fld::push_static_dims(field_base + (#lo) as u16, out); });
-            dim_states.push(quote! { #fld::STATES });
-            make_proxy.push(quote! {
-                #fname: #fld::make_proxy_at(arena, picks, field_base + (#lo) as u16, dim_base + (#d)),
-            });
-            inert_proxy.push(quote! { #fname: #fld::inert_proxy(), });
             to_scalar.push(quote! {
                 if #leaves.contains(&__i) {
                     return #root::entity::Field::scalar_at(&self.#fname, __i - (#lo));
@@ -212,7 +199,6 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             });
             duplicate.push(quote! { #fname: #root::entity::Field::duplicate(&self.#fname), });
             leaf_off = quote! { #lo + #n };
-            dim_off = quote! { #d + #fld::DIMS };
             continue;
         }
 
@@ -252,7 +238,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         });
         proxy_fields.push(quote! { #fvis #fname: #root::capture::Val<#fty>, });
         make_proxy.push(quote! {
-            #fname: #root::capture::Val::new(arena.intern(#root::ir::ExprNode::Field(#fid))),
+            #fname: #root::capture::Val::field(#fid),
         });
         inert_proxy.push(quote! { #fname: #root::capture::Val::new(#root::entity::INERT_EXPR), });
         leaf_off = quote! { #lo + 1usize };
@@ -263,13 +249,50 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         Some(off) => quote! { ::core::option::Option::Some(#root::ir::FieldId((#off) as u16)) },
         None => quote! { ::core::option::Option::None },
     };
-    let concolic_impl = quote! {
-        impl #root::entity::ConcolicBudgetCheck for #name {
-            type Tag = #root::entity::WithinBudget<
-                { <#name as #q>::STATIC_STATES <= #root::ir::MAX_STATIC_BRANCH_STATES },
-            >;
-        }
-    };
+    // Rust resolves `row.flag` by walking Deref to the first view containing that
+    // field. A run of native flags is one lookup, refined at each step. A final
+    // non-flag cancels the candidate. Rust resolves NATIVE_FLAG even for aliases.
+    let mut layers = Vec::new();
+    let mut tail = quote! {};
+    let mut live = quote! {};
+    let mut inert = quote! {};
+    for (i, (field, visibility, ty, offset)) in views.iter().enumerate().rev() {
+        let view = format_ident!("__{name}Field{i}");
+        let (parent, previous) = if i == 0 {
+            (proxy.clone(), quote! { false })
+        } else {
+            let prev = &views[i-1].2;
+            (format_ident!("__{name}Field{}", i-1), quote! { #prev::NATIVE_FLAG })
+        };
+        layers.push(quote! {
+            #[doc(hidden)]
+            #vis struct #view {
+                #visibility #field: #ty::Proxy,
+                __flag: ::core::option::Option<#root::capture::Flag>,
+                #tail
+            }
+            impl ::core::ops::Deref for #parent {
+                type Target = #view;
+                #[inline]
+                fn deref(&self) -> &Self::Target {
+                    if #previous || #ty::NATIVE_FLAG {
+                        #root::capture::lookup_flag(#previous, self.__next.__flag);
+                    }
+                    &self.__next
+                }
+            }
+        });
+        tail = quote! { __next: #view, };
+        live = quote! { __next: #view {
+            #field: #ty::make_proxy_at(arena, probe, field_base + (#offset) as u16),
+            __flag: if #ty::NATIVE_FLAG { probe.flag(field_base + (#offset) as u16) } else { None },
+            #live
+        }, };
+        inert = quote! { __next: #view { #field: #ty::inert_proxy(), __flag: None, #inert }, };
+    }
+    proxy_fields.push(tail);
+    make_proxy.push(live);
+    inert_proxy.push(inert);
 
     let prepare_fields = (!scan_fields.is_empty()).then(|| quote! {
         fn scan_field(field: #root::ir::FieldId) -> ::core::option::Option<#root::collections::prepared::Field<Self>> {
@@ -345,16 +368,10 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             type Proxy = #proxy;
             const NAME: &'static str = #entity;
             const LEAVES: usize = #leaf_off;
-            const DIMS: usize = #dim_off;
-            const STATIC_STATES: usize = 1usize #(.saturating_mul(#dim_states))*;
             const KEY: ::core::option::Option<#root::ir::FieldId> = #key;
 
             fn push_columns(prefix: &[&'static str], out: &mut ::std::vec::Vec<#root::entity::ColumnDef>) {
                 #(#columns)*
-            }
-            #[allow(unused_variables)]
-            fn push_static_dims(field_base: u16, out: &mut ::std::vec::Vec<#root::entity::StaticDim>) {
-                #(#dims)*
             }
             fn schema() -> &'static #root::entity::Schema {
                 static S: ::std::sync::OnceLock<#root::entity::Schema> = ::std::sync::OnceLock::new();
@@ -364,21 +381,11 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                     #root::entity::Schema { entity: #entity, notes: &[#(#notes),*], columns, key: <#name as #q>::KEY }
                 })
             }
-            fn static_dims() -> &'static [#root::entity::StaticDim] {
-                static D: ::std::sync::OnceLock<::std::vec::Vec<#root::entity::StaticDim>> = ::std::sync::OnceLock::new();
-                D.get_or_init(|| {
-                    let mut dims = ::std::vec::Vec::new();
-                    <#name as #q>::push_static_dims(0, &mut dims);
-                    dims
-                })
-            }
-
             #[allow(unused_variables)]
             fn make_proxy_at(
                 arena: &mut #root::ir::PlanArena,
-                picks: &[usize],
+                probe: #root::capture::Probe,
                 field_base: u16,
-                dim_base: usize,
             ) -> #proxy {
                 #proxy { #(#make_proxy)* __linqr: #root::entity::ProxyCtx::with_field_base(field_base) }
             }
@@ -414,18 +421,13 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 <#proxy as #root::entity::QProxy>::direct_integer_field(path)
             }
             const LEAVES: usize = <#name as #q>::LEAVES;
-            const DIMS: usize = <#name as #q>::DIMS;
-            const STATES: usize = <#name as #q>::STATIC_STATES;
             fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut ::std::vec::Vec<#root::entity::ColumnDef>) {
                 let mut __p = prefix.to_vec();
                 __p.push(name);
                 <#name as #q>::push_columns(&__p, out);
             }
-            fn push_static_dims(field_base: u16, out: &mut ::std::vec::Vec<#root::entity::StaticDim>) {
-                <#name as #q>::push_static_dims(field_base, out);
-            }
-            fn make_proxy_at(arena: &mut #root::ir::PlanArena, picks: &[usize], field_base: u16, dim_base: usize) -> #proxy {
-                <#name as #q>::make_proxy_at(arena, picks, field_base, dim_base)
+            fn make_proxy_at(arena: &mut #root::ir::PlanArena, probe: #root::capture::Probe, field_base: u16) -> #proxy {
+                <#name as #q>::make_proxy_at(arena, probe, field_base)
             }
             fn inert_proxy() -> #proxy {
                 <#name as #q>::inert_proxy(#root::ir::PlanArena::default())
@@ -450,7 +452,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 visitor.indirect(#root::ir::FieldId(base + offset as u16))
             }
         }
-        #concolic_impl
+        #(#layers)*
     })
 }
 
@@ -552,7 +554,6 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
     let idents: Vec<_> = data.variants.iter().map(|v| &v.ident).collect();
     let names: Vec<String> = idents.iter().map(|i| i.to_string()).collect();
     let indexes: Vec<usize> = (0..idents.len()).collect();
-    let count = idents.len();
 
     Ok(quote! {
         impl #root::collections::VecElement for #name {
@@ -573,65 +574,6 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
                     _ => panic!("enum variant index {i} is out of range"),
                 }
             }
-        }
-
-        // What a struct that holds this enum as a field needs: one column, one native dimension.
-        impl #root::entity::Field for #name {
-            type Proxy = Self;
-            fn direct_field(path: &[&str]) -> Option<#root::ir::FieldId> {
-                path.is_empty().then_some(#root::ir::FieldId(0))
-            }
-            type Fields = #root::entity::NotNested;
-            type Leaf = #root::explicit::Ex<Self>;
-            const LEAVES: usize = 1;
-            const DIMS: usize = 1;
-            const STATES: usize = #count;
-            fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut ::std::vec::Vec<#root::entity::ColumnDef>) {
-                out.push(#root::entity::leaf_column::<Self>(prefix, name));
-            }
-            fn push_static_dims(field_base: u16, out: &mut ::std::vec::Vec<#root::entity::StaticDim>) {
-                out.push(#root::entity::StaticDim::Enum(
-                    #root::ir::FieldId(field_base),
-                    <Self as #root::entity::QueryableEnum>::VARIANTS,
-                ));
-            }
-            fn make_proxy_at(_: &mut #root::ir::PlanArena, picks: &[usize], _: u16, dim_base: usize) -> Self {
-                <Self as #root::entity::QueryableEnum>::from_index(picks[dim_base])
-            }
-            fn inert_proxy() -> Self { <Self as #root::entity::QueryableEnum>::from_index(0) }
-            fn fields_at(_: u16) -> #root::entity::NotNested { #root::entity::NotNested }
-            fn leaf_at(a: &mut #root::ir::PlanArena, base: u16) -> #root::explicit::Ex<Self> {
-                #root::explicit::Ex::new(a.intern(#root::ir::ExprNode::Field(#root::ir::FieldId(base))))
-            }
-            fn scalar_at(&self, _: usize) -> #root::ir::Scalar { #root::entity::ColumnType::to_scalar(self) }
-            fn duplicate(&self) -> Self { #root::entity::ColumnType::dup(self) }
-            fn scan_leaf<Root: #root::entity::Queryable, const BASE: u16>(
-                offset: usize,
-            ) -> ::core::option::Option<#root::collections::prepared::Field<Root>> {
-                (offset == 0)
-                    .then(|| #root::collections::prepared::scalar_field::<Root, Self, BASE>())
-                    .flatten()
-            }
-            fn visit_leaf<
-                Root: #root::entity::Queryable,
-                V: #root::collections::prepared::ColumnVisitor<Root>,
-            >(
-                offset: usize,
-                base: u16,
-                visitor: V,
-                read: impl ::core::ops::Fn(&Root) -> &Self,
-            ) -> V::Out {
-                if offset == 0 {
-                    visitor.column(read)
-                } else {
-                    visitor.indirect(#root::ir::FieldId(base + offset as u16))
-                }
-            }
-        }
-
-        impl #root::capture::LinqField for #name {
-            type Proxy = Self;
-            const BRANCH_STATES: usize = #count;
         }
 
         impl #root::capture::RuleOutput for #name {
@@ -664,6 +606,7 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
         }
 
         impl #root::entity::ColumnType for #name {
+            const VALIDATES: bool = false;
             const COL: #root::entity::ColType = #root::entity::ColType::Sym;
             const VARIANTS: ::core::option::Option<&'static [&'static str]> =
                 ::core::option::Option::Some(<Self as #root::entity::QueryableEnum>::VARIANTS);
@@ -699,7 +642,7 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
             }
         }
 
-        // `p.priority >= Priority::High` inside `q!`: declaration order, as the enum's `Ord`.
+        // Enum comparisons use column declaration order.
         impl #root::expression::OrdSem for #name {}
     })
 }

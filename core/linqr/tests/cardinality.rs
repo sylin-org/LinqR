@@ -61,7 +61,7 @@ fn cardinality_checks_only_the_projected_rows_it_consumes() {
 }
 
 #[test]
-fn an_upstream_checked_filter_can_still_fail_after_the_probe_is_full() {
+fn a_completed_probe_never_reads_a_later_failure() {
     let mut rows: Vec<_> = (0..130)
         .map(|id| Reading {
             id,
@@ -70,5 +70,7 @@ fn an_upstream_checked_filter_can_still_fail_after_the_probe_is_full() {
         })
         .collect();
     rows.last_mut().unwrap().value = f64::NAN;
-    assert_eq!(rows.query(q!(|r| r.value > 0.0)).at_least(2), Err(EvalError::NonFiniteFloat));
+    assert_eq!(rows.query(q!(|r| r.value > 0.0)).at_least(2), Ok(true));
+    assert_eq!(rows.query(|r| r.value > 0.0).is_unique(), Ok(false));
+    assert_eq!(rows.query(|r| r.value > 0.0).at_least(130), Err(EvalError::NonFiniteFloat));
 }

@@ -1,6 +1,6 @@
 //! Custom proxy comparisons accept dollars while the column stores cents.
 use linqr::capture::Val;
-use linqr::entity::{self, ColType, ColumnDef, ColumnType, Field, NotNested, StaticDim};
+use linqr::entity::{self, ColType, ColumnDef, ColumnType, Field, NotNested};
 use linqr::expression::{Cap, Ex, Operand, OrdSem};
 use linqr::ir::{ExprId, ExprNode, FieldId, LogicalPlan, PlanArena};
 use linqr::prelude::*;
@@ -51,13 +51,10 @@ impl Field for Money {
     type Fields = NotNested;
     type Leaf = Ex<Money>;
     const LEAVES: usize = 1;
-    const DIMS: usize = 0;
-    const STATES: usize = 1;
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
         out.push(entity::leaf_column::<Self>(prefix, name));
     }
-    fn push_static_dims(_: u16, _: &mut Vec<StaticDim>) {}
-    fn make_proxy_at(a: &mut PlanArena, _: &[usize], f: u16, _: usize) -> Self::Proxy {
+    fn make_proxy_at(a: &mut PlanArena, _: linqr::capture::Probe, f: u16) -> Self::Proxy {
         MoneyProxy(Val::new(a.intern(ExprNode::Field(FieldId(f)))))
     }
     fn inert_proxy() -> Self::Proxy {
@@ -158,6 +155,10 @@ fn a_custom_scalar_column_reports_encoding_failures_in_predicates_and_sorts() {
         Err(EvalError::InvalidValue(_))
     ));
 
+    let projected = || rows.select(q!(|r| r.cents));
+    assert!(matches!(projected().count(), Err(EvalError::InvalidValue(_))));
+    assert!(matches!(projected().exists(), Err(EvalError::InvalidValue(_))));
+    assert_eq!(rows.take(0).select(q!(|r| r.cents)).count(), Ok(0));
     let pairs = vec![(Money(Rc::new(i64::MIN)), 1i64)];
     assert!(matches!(
         pairs.query(q!(|r| r.0 >= dollars)).exists(),

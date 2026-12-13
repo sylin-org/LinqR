@@ -7,7 +7,7 @@
 use crate::collections::{try_run, MemSource};
 use crate::entity::Queryable;
 use crate::ir::{
-    eval_expr, EvalError, Filter, LogicalPlan, LogicalStage, OrderState, Plan, PlanArena, Scalar,
+    EvalError, Filter, LogicalPlan, LogicalStage, OrderState, Plan, PlanArena,
 };
 use crate::query::{IntoFilter, LinqSource, PlanAlgebraError};
 use std::borrow::Borrow;
@@ -88,18 +88,6 @@ pub trait ScopeExt: MemSource {
 
 impl<S: MemSource> ScopeExt for S {}
 
-fn scope_matches<T: Queryable>(scope: &Filter<T>, row: &T) -> Result<bool, EvalError> {
-    let arena = scope.arena();
-    for stage in scope.stages() {
-        if let LogicalStage::Filter(expr) = stage {
-            if eval_expr(&arena.nodes, &arena.params, *expr, row)? != Scalar::Bool(true) {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
 impl<S: MemSource> LinqSource for Scoped<S> {
     type Entity = S::Entity;
 }
@@ -107,6 +95,17 @@ impl<S: MemSource> LinqSource for Scoped<S> {
 impl<S: MemSource> MemSource for Scoped<S> {
     type Item = S::Item;
     const ORDER: OrderState = S::ORDER;
+
+    fn validate_input(&self) -> Result<(), EvalError> {
+        self.source.validate_input()?;
+        self.mandatory_scope.validate()
+    }
+
+    fn page_rows<'a>(self, plan: LogicalPlan<Self::Entity>)
+        -> Box<dyn Iterator<Item = Result<Self::Item, EvalError>> + 'a>
+    where Self: 'a, Self::Item: 'a {
+        self.source.page_rows(prepend_scope_logical(&self.mandatory_scope, &plan))
+    }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
         try_run(self.source, &self.mandatory_scope)
@@ -116,10 +115,9 @@ impl<S: MemSource> MemSource for Scoped<S> {
         self,
         mut visit: impl FnMut(Self::Item) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
-        let scope = self.mandatory_scope;
-        scope.validate()?;
+        let mut keep = crate::collections::keeper(self.mandatory_scope.prepare()?);
         self.source.try_visit_until(|item| {
-            if scope_matches(&scope, item.borrow())? {
+            if keep(item.borrow())? {
                 visit(item)
             } else {
                 Ok(true)
@@ -131,15 +129,7 @@ impl<S: MemSource> MemSource for Scoped<S> {
         self,
         mut visit: impl FnMut(Self::Item) -> Result<(), EvalError>,
     ) -> Result<(), EvalError> {
-        let scope = self.mandatory_scope;
-        scope.validate()?;
-        self.source.try_for_each_item(|item| {
-            if scope_matches(&scope, item.borrow())? {
-                visit(item)
-            } else {
-                Ok(())
-            }
-        })
+        self.try_visit_until(|item| visit(item).map(|()| true))
     }
 }
 
@@ -150,6 +140,17 @@ impl<S: MemSource + Clone> LinqSource for &Scoped<S> {
 impl<S: MemSource + Clone> MemSource for &Scoped<S> {
     type Item = S::Item;
     const ORDER: OrderState = S::ORDER;
+
+    fn validate_input(&self) -> Result<(), EvalError> {
+        self.source.validate_input()?;
+        self.mandatory_scope.validate()
+    }
+
+    fn page_rows<'a>(self, plan: LogicalPlan<Self::Entity>)
+        -> Box<dyn Iterator<Item = Result<Self::Item, EvalError>> + 'a>
+    where Self: 'a, Self::Item: 'a {
+        Scoped::clone(self).page_rows(plan)
+    }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
         Scoped::clone(self).try_into_items()
@@ -171,7 +172,7 @@ impl<S: MemSource + Clone> MemSource for &Scoped<S> {
 }
 
 /// Prepends `scope`'s filter stages ahead of stage 0 of `user_plan`, shifting `projection_start`
-/// so downstream stages and projections remain aligned. Used by stream and guard contributors.
+/// so downstream stages and projections remain aligned. Used by scoped sources.
 #[doc(hidden)]
 pub fn prepend_scope_logical<T: Queryable>(
     scope: &Filter<T>,

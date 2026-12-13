@@ -42,7 +42,7 @@ fn captures_compound_rust_predicates_and_std_mirrors() {
         is_public_active(p)
             && (300..=1000).contains(&p.price)
             && p.discount.is_some_and(|d| d >= 20)
-            && matches!(p.tier, Tier::Clearance | Tier::Vip)
+            && (p.tier == Tier::Clearance || p.tier == Tier::Vip)
             && p.name.trim().len() >= 11
     });
 
@@ -174,7 +174,7 @@ fn rebound_membership_matches_null_after_projection_distinct_and_grouping() {
 #[test]
 fn traps_inline_nondeterministic_value_drift_across_replay() {
     // Simulates calling `Utc::now()` or `Uuid::new_v4()` inline inside a multi-decision closure:
-    // probe 0 binds `tick = 1` for atom 0, and when `step_dynamic` replays prefix `[true]` to
+    // probe 0 binds `tick = 1` for atom 0, and when the tracer replays prefix `[true]` to
     // explore atom 1 (`p.discount.is_some()`), atom 0 produces `tick = 2` != `prefix_atoms[0]`.
     let clock = Cell::new(0i64);
     let plan = Product::plan().try_query(|p| {
@@ -229,8 +229,7 @@ fn bounds_intra_probe_arena_amplification() {
 
 #[test]
 fn bounds_exponential_pure_dynamic_cnf_amplification() {
-    // A pure closure with no static booleans (`STATIC_BRANCH_STATES` unaffected),
-    // chaining `(p.price == 1 || p.price == 2) && ...` across 14 clauses (2^14 > 2048).
+    // Each additional disjunction doubles the number of paths that reach the next clause.
     let plan = Product::plan().try_query(|p| {
         (p.price == 1 || p.price == 2)
             && (p.price == 3 || p.price == 4)
@@ -263,9 +262,14 @@ fn tickets() -> Vec<Ticket> {
 
 #[test]
 fn dynamic_capture_refusal_survives_staging_and_an_empty_source() {
-    let keywords = ["triage", "api", "client", "UI", "data", "tests", "build"];
+    let keywords = ["triage", "api", "client", "UI", "data", "tests", "build", "qa", "docs"];
     let wanted = |t: &TicketProxy| keywords.iter().filter(|kw| t.title.contains(kw)).count() >= 2;
     let rows = tickets();
+    // 8 independent binary decisions visit 256 leaves, exactly 2,048 reads.
+    for terms in [&keywords[..7], &keywords[..8]] {
+        let plan = Ticket::try_filter(|t| terms.iter().filter(|kw| t.title.contains(kw)).count() >= 2).unwrap();
+        assert_eq!(rows.apply(&plan).count(), Ok(3));
+    }
     assert!(matches!(Ticket::try_filter(wanted), Err(CaptureError::TotalDecisions)));
     assert_eq!(rows.query(wanted).count(), Err(EvalError::Capture(CaptureError::TotalDecisions)));
     let plan = Ticket::filter(wanted);
@@ -398,8 +402,7 @@ fn filter_wide_entities(rows: &[WideEntity], min_amount: i64) -> Result<Vec<&Wid
 }
 
 #[test]
-fn wide_entity_exceeding_64_states_executes_via_q_and_queries_attribute() {
-    assert_eq!(WideEntity::STATIC_STATES, (1 << 10) * 4 * 4 * 4);
+fn wide_entity_executes_with_all_capture_spellings() {
     let make = |id, b0, b9, s0, s1, amount, note: Option<&str>| WideEntity {
         id,
         b0, b1: false, b2: true, b3: false, b4: false,
@@ -416,6 +419,11 @@ fn wide_entity_exceeding_64_states_executes_via_q_and_queries_attribute() {
         make(5, true, false, Stage::Draft, Stage::Review, 200, None),
     ];
 
+    let via_plain = rows
+        .query(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || r.s1 == Stage::Review || r.s1 == Stage::Approved))
+        .and(|r| r.amount >= 400 && r.note.is_none())
+        .select(|r| r.id).to_vec().unwrap();
+    assert_eq!(via_plain, [1, 3]);
     let via_attr = filter_wide_entities(&rows, 400).unwrap();
     let via_q: Vec<&WideEntity> = rows
         .query(q!(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || matches!(r.s1, Stage::Review | Stage::Approved))))
@@ -463,12 +471,14 @@ fn optional_comparisons_have_one_meaning_in_both_frontends() {
 }
 
 #[test]
-fn computed_membership_refuses_capture_without_panicking() {
-    for failure in [
-        Product::try_filter(|p| p.name.trim().is_in(["GPU".to_owned()])).err(),
-        Product::try_filter(q!(|p| p.name.trim().is_in(["GPU".to_owned()]))).err(),
+fn computed_membership_uses_the_same_operand_in_both_frontends() {
+    let rows = sample_rows();
+    let expected = rows.iter().filter(|p| p.name.trim() == "GPU").count();
+    for plan in [
+        Product::filter(|p| p.name.trim().is_in(["GPU".to_owned()])),
+        Product::filter(q!(|p| p.name.trim().is_in(["GPU".to_owned()]))),
     ] {
-        assert_eq!(failure, Some(CaptureError::MembershipReceiver));
+        assert_eq!(rows.apply(&plan).count(), Ok(expected));
     }
 }
 
@@ -512,4 +522,155 @@ fn optional_text_accepts_an_untyped_none_and_a_borrowed_literal() {
     assert_eq!(rows.query(q!(|p| None != p.tag && p.tag == Some("INTERNAL"))).count(), Ok(1));
     let tag = Some("INTERNAL".to_owned());
     assert_eq!(rows.query(q!(|p| p.tag == tag)).count(), Ok(1));
+}
+
+#[test]
+fn capture_visits_reachable_paths_and_reuses_answers() {
+    let calls = Cell::new(0);
+    let probe = |test: fn(&WideEntityProxy) -> bool| {
+        calls.set(0);
+        WideEntity::plan().try_query(|p| {
+            calls.set(calls.get() + 1);
+            test(p)
+        }).unwrap();
+        calls.get()
+    };
+    assert_eq!(probe(|_| true), 1);
+    assert_eq!(probe(|p| p.amount > 3), 2);
+    assert_eq!(probe(|p| p.b9), 2);
+    assert_eq!(probe(|p| p.b9 && p.b0 && p.b9), 3);
+    assert_eq!(probe(|p| p.b0 || p.b1 || p.b2 || p.b3 || p.b4 ||
+                         p.b5 || p.b6 || p.b7 || p.b8 || p.b9), 11);
+    assert_eq!(probe(|p| p.b9 && (p.amount > 3 || p.b0)), 4);
+    assert_eq!(probe(|p| p.amount > 3 && p.amount > 3), 2);
+    calls.set(0);
+    let _ = WideEntity::plan().select(|p| {
+        calls.set(calls.get() + 1);
+        (p.amount, p.id)
+    });
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn replay_checks_native_identity_and_restores_pending_reads() {
+    let first = Cell::new(true);
+    let drift = WideEntity::try_filter(|p| if first.replace(false) { p.b0 } else { p.b9 });
+    assert!(matches!(drift, Err(CaptureError::ReplayDrift)));
+    let nested = WideEntity::plan().query(|p| {
+        let left = p.b9;
+        let _ = Ticket::plan().query(|t| t.open);
+        left && p.b0
+    });
+    assert_eq!(nested.describe(), WideEntity::plan().query(q!(|p| p.b9 && p.b0)).describe());
+}
+
+#[derive(Projection, Debug, PartialEq)]
+struct Bits { a: bool, b: bool, c: bool, d: bool, e: bool, f: bool, g: bool, h: bool }
+
+#[test]
+fn wide_projections_and_self_join_bind_each_flag_to_its_own_row() {
+    let rows = vec![
+        Bits { a: true, b: false, c: false, d: false, e: true, f: false, g: true, h: false },
+        Bits { a: false, b: true, c: true, d: true, e: true, f: false, g: true, h: true },
+    ];
+    let q = Bits::plan().query(|p| p.h && !p.a);
+    assert_eq!(q.describe(), Bits::plan().query(q!(|p| p.h && !p.a)).describe());
+    assert_eq!(rows.apply(&q).count(), Ok(1));
+    assert_eq!(rows.order_by(|p| p.h).select(|p| (p.a, p.h)).to_vec().unwrap(),
+        [(true, false), (false, true)]);
+    assert_eq!(rows.join(rows.on(|l, r| l.e == r.e))
+        .query(|l, r| l.a && !r.a && r.h)
+        .select(|l, r| (r.h, l.h)).to_vec().unwrap(), [(true, false)]);
+}
+
+#[test]
+fn direct_comparisons_keep_their_binding_order_when_the_tree_grows() {
+    let min = 300;
+    let plain = Product::plan().query(|p| p.price >= min && p.category == "GPU");
+    let explicit = Product::plan().query(q!(|p| p.price >= min && p.category == "GPU"));
+    assert_eq!(plain.params_unredacted(), explicit.params_unredacted());
+    assert_eq!(plain.describe(), explicit.describe());
+
+    let rows = sample_rows();
+    let ceiling = 950;
+    let range = Product::plan().query(|p| p.price >= min && p.price < ceiling && p.category == "GPU");
+    let exact = Product::plan().query(q!(|p| p.price >= min && p.price < ceiling && p.category == "GPU"));
+    assert_eq!(range.params_unredacted(), exact.params_unredacted());
+    assert_eq!(range.describe(), exact.describe());
+    let by_threshold = |min| Product::filter(|p| p.price > min);
+    let early = by_threshold(299);
+    let late = by_threshold(949);
+    for (filter, value) in [(&early, 299), (&late, 949), (&early, 299)] {
+        let expected = rows.iter().filter(|p| p.price > value).count();
+        assert_eq!(rows.apply(filter).count(), Ok(expected));
+        assert_eq!(rows.apply(filter).query(|p| p.available).count(),
+            Ok(rows.iter().filter(|p| p.price > value && p.available).count()));
+    }
+}
+
+#[test]
+fn compact_predicates_retain_both_replay_outcomes() {
+    let rows = tickets();
+    let calls = Cell::new(0);
+    let direct = Ticket::filter(|t| {
+        calls.set(calls.get() + 1);
+        t.points > 7 && t.points >= 8
+    });
+    assert_eq!(calls.get(), 2);
+    assert_eq!(rows.apply(&direct).count(), Ok(3));
+    assert_eq!(rows.query(|t| !(t.points > 7)).count(), Ok(2));
+    assert_eq!(rows.query(|t| if t.points > 7 { t.open } else { !t.open }).count(),
+        Ok(rows.iter().filter(|t| (t.points > 7) == t.open).count()));
+    let drift = Cell::new(4);
+    assert!(matches!(Ticket::try_filter(|t| t.points >= drift.replace(8)), Err(CaptureError::ReplayDrift)));
+}
+
+#[test]
+fn single_measure_and_checked_fallback_observe_the_same_rows() {
+    let rows = tickets();
+    let open = Ticket::filter(|t| t.open);
+    let calls = Cell::new(0);
+    let sum = rows.apply(&open).sum(|t| {
+        calls.set(calls.get() + 1);
+        t.points
+    });
+    assert_eq!(calls.get(), 1);
+    assert_eq!(sum, rows.apply(&open).sum(q!(|t| t.points)));
+    assert_eq!(rows.apply(&open).sum(|t| 9 / t.points), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.apply(&open).sum(q!(|t| 9 / t.points)), Err(EvalError::DivisionByZero));
+    let guarded = rows.apply(&open).sum(|t| if t.points > 0 { 9 / t.points } else { t.points });
+    assert_eq!(guarded, Ok(1));
+    assert_eq!(guarded, rows.apply(&open).sum(q!(|t| if t.points > 0 { 9 / t.points } else { t.points })));
+}
+
+#[test]
+fn proxy_fields_are_local_to_their_capture() {
+    #[derive(Queryable)]
+    struct Key { id: i64 }
+
+    let rows = tickets();
+    let keys = vec![Key { id: 2 }];
+    let rejected = CaptureError::ForeignCapture;
+    let outer = Ticket::try_filter(|o| {
+        // Same field number, a different field number, an expression and a native flag.
+        assert_eq!(Key::try_filter(|i| i.id == o.id).err(), Some(rejected));
+        assert_eq!(Key::try_filter(|i| o.points == i.id).err(), Some(rejected));
+        assert_eq!(Key::try_filter(|_| o.id >= 1).err(), Some(rejected));
+        let next = o.points + 1;
+        assert_eq!(Key::try_filter(|i| i.id == next).err(), Some(rejected));
+        assert_eq!(Key::try_filter(|_| o.open).err(), Some(rejected));
+        assert_eq!(Key::plan().select(|_| o.points).capture_error(), Some(rejected));
+        assert_eq!(Key::plan().order_by(|_| o.points).capture_error(), Some(rejected));
+        o.open && keys.query(|k| k.id == 2).exists().unwrap()
+    }).unwrap();
+    assert_eq!(rows.apply(&outer).count(), Ok(3));
+    assert_eq!(rows.with(keys.on(|a, b| a.id == b.id)).select(|r| r.id).to_vec(), Ok(vec![2]));
+}
+
+#[test]
+fn a_proxy_cannot_survive_capture_or_alias_a_later_run() {
+    let saved = Cell::new(None);
+    let _ = Ticket::filter(|t| { saved.set(Some(t.points)); true });
+    assert_eq!(Ticket::try_filter(|t| t.points == saved.get().unwrap()).err(),
+        Some(CaptureError::ForeignCapture));
 }

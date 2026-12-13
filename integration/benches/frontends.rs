@@ -17,24 +17,35 @@ fn per_iter(total: Duration, iters: u32) -> String {
     if ns >= 1000.0 { format!("{:>8.2} us", ns / 1000.0) } else { format!("{:>8.0} ns", ns) }
 }
 
+#[derive(Queryable)]
+struct Flags {
+    b0: bool, b1: bool, b2: bool, b3: bool, b4: bool, b5: bool,
+    b6: bool, b7: bool, b8: bool, b9: bool, b10: bool, b11: bool,
+    price: i64,
+}
+
 macro_rules! capture_bench {
-    ($label:expr, |$p:ident| $body:expr, $min:ident) => {{
+    ($label:expr, |$p:ident| $body:expr, $min:ident) => {
+        capture_bench!(Product, $label, |$p| $body, $min)
+    };
+    ($row:ty, $label:expr, |$p:ident| $body:expr, $min:ident) => {{
         // closure invocations for one concolic capture
         let runs = Cell::new(0u32);
         let $min = 350i64;
-        let _ = Product::plan().query(|$p| { runs.set(runs.get() + 1); $body });
+        <$row>::plan().try_query(|$p| { runs.set(runs.get() + 1); $body }).unwrap();
+        <$row>::plan().try_query(q!(|$p| $body)).unwrap();
 
         let t = Instant::now();
         for i in 0..CAPTURE_ITERS {
             let $min = black_box(i as i64 % 1000);
-            black_box(Product::plan().query(|$p| $body));
+            black_box(<$row>::plan().query(|$p| $body));
         }
         let concolic = t.elapsed();
 
         let t = Instant::now();
         for i in 0..CAPTURE_ITERS {
             let $min = black_box(i as i64 % 1000);
-            black_box(Product::plan().query(q!(|$p| $body)));
+            black_box(<$row>::plan().query(q!(|$p| $body)));
         }
         let explicit = t.elapsed();
 
@@ -60,9 +71,10 @@ fn seed() -> Vec<Product> {
 fn main() -> anyhow::Result<()> {
     let cat = "GPU";
     let d = 20i64;
-    println!("\nCapture only: build a plan from a predicate, {CAPTURE_ITERS} iterations, `min` changes every call\n");
+    println!("\nCapture only: build a plan from a predicate, {CAPTURE_ITERS} iterations, varying `min` for comparisons\n");
     println!("| predicate                    | closure runs per concolic capture | concolic | q! | ratio |");
     println!("| --- | --- | --- | --- | --- |");
+    capture_bench!("1 native flag", |p| p.available, _min);
     capture_bench!("1 comparison", |p| p.price >= min, min);
     capture_bench!("2 bools + 1 comparison", |p| p.available && !p.featured && p.price >= min, min);
     capture_bench!(
@@ -71,9 +83,15 @@ fn main() -> anyhow::Result<()> {
         min
     );
     capture_bench!(
-        "2 bools + enum + 3 comparisons",
+        "enum alternatives with OR",
         |p| p.available && !p.featured && p.price >= min && p.category == cat && p.discount != Some(d)
-            && matches!(p.tier, Tier::Vip | Tier::Standard),
+            && (p.tier == Tier::Vip || p.tier == Tier::Standard),
+        min
+    );
+    capture_bench!(
+        "enum alternatives with is_in",
+        |p| p.available && !p.featured && p.price >= min && p.category == cat && p.discount != Some(d)
+            && p.tier.is_in(&[Tier::Vip, Tier::Standard]),
         min
     );
     capture_bench!(
@@ -81,6 +99,15 @@ fn main() -> anyhow::Result<()> {
         |p| (p.price >= min || p.category == cat) && (p.discount != Some(d) || p.price < 900) && p.available,
         min
     );
+
+    capture_bench!(Flags, "12 flags, first only", |p| p.b0, _min);
+    capture_bench!(Flags, "12 flags, last only", |p| p.b11, _min);
+    capture_bench!(Flags, "12 flags, none read", |p| p.price >= min, min);
+    capture_bench!(Flags, "12 flags, last read", |p| p.b11 && p.price >= min, min);
+    capture_bench!(Flags, "12 flags, reverse pair", |p| p.b11 && !p.b0 && p.price >= min, min);
+    capture_bench!(Flags, "12 flags, all AND", |p|
+        p.b11 && p.b10 && p.b9 && p.b8 && p.b7 && p.b6 && p.b5 && p.b4
+            && p.b3 && p.b2 && p.b1 && p.b0 && p.price >= min, min);
 
     // Sort keys and a projection with a `match`.
     macro_rules! stage_bench {
@@ -102,16 +129,17 @@ fn main() -> anyhow::Result<()> {
             );
         }};
     }
+    stage_bench!("sum, one field", sum, |p| p.price);
     static EMPTY: Vec<Product> = Vec::new();
     fn db_less() -> &'static Vec<Product> { &EMPTY }
     stage_bench!("order_by, 3 keys", order_by, |p| (p.category, (p.price, SortDir::Desc), p.id));
-    // Native enum / bool fields as sort keys (the unadorned closure is probed).
+    // An enum column and a native flag as sort keys.
     stage_bench!("order_by, enum + bool + id", order_by, |p| ((p.tier, SortDir::Desc), p.featured, p.id));
     {
         let t = Instant::now();
         for _ in 0..CAPTURE_ITERS {
             let q: Query<_, _, (), _> = db_less().select(|p| {
-                (p.id, match p.tier { Tier::Clearance => p.price / 2, Tier::Vip if p.featured => p.price - 50, _ => p.price })
+                (p.id, if p.tier == Tier::Clearance { p.price / 2 } else if p.tier == Tier::Vip && p.featured { p.price - 50 } else { p.price })
             });
             black_box(q.plan().stages().len());
         }
@@ -126,7 +154,7 @@ fn main() -> anyhow::Result<()> {
         let explicit = t.elapsed();
         println!(
             "| {:<28} | {:>6} | {} | {} | {:>6.1}x |",
-            "select, match with guard", "", per_iter(concolic, CAPTURE_ITERS), per_iter(explicit, CAPTURE_ITERS),
+            "select, conditional price", "", per_iter(concolic, CAPTURE_ITERS), per_iter(explicit, CAPTURE_ITERS),
             concolic.as_secs_f64() / explicit.as_secs_f64()
         );
     }

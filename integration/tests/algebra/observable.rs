@@ -8,9 +8,14 @@ use linqr_storage::StorageError;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
 
+#[derive(Clone, Copy, Debug, Queryable, PartialEq, PartialOrd)]
+#[repr(i32)]
+enum Priority { Low = 20, High = 10 }
+
 #[derive(Clone, Debug, Queryable)]
 struct Line {
     id: i64,
+    priority: Priority,
     exempt: bool,
     price: i64,
     units: i64,
@@ -32,6 +37,7 @@ fn sample() -> Vec<Line> {
     .enumerate()
     .map(|(i, (exempt, price, units, owner))| Line {
         id: i as i64 + 1,
+        priority: if i < 2 { Priority::High } else { Priority::Low },
         exempt,
         price,
         units,
@@ -41,7 +47,7 @@ fn sample() -> Vec<Line> {
     .collect()
 }
 
-fn evaluated<T>(result: Result<T, StorageError>) -> Result<T, EvalError> {
+pub(super) fn evaluated<T>(result: Result<T, StorageError>) -> Result<T, EvalError> {
     result.map_err(|error| match error {
         StorageError::Eval(e) => e,
         other => panic!("unexpected provider error {other:?}"),
@@ -128,6 +134,83 @@ fn proptest_observable_compositions_match_rust() {
         }
     }
 
+    // The two declaration ranks are intentionally opposite their Rust discriminants.
+    both!(Line::filter(|l| l.priority > Priority::Low),
+          Line::filter(q!(|l| l.priority > Priority::Low)), count, Ok(2));
+
+    // One saved question per case. An indexed primary key can make an ORDER BY
+    // redundant but it cannot discard the computation of a checked key.
+    let overflow = EvalError::ArithmeticOverflow;
+    let zero = EvalError::DivisionByZero;
+    // Rust short-circuits the guard regardless of the layout of the projected tuple.
+    let guarded = lines.iter().filter(|l| l.units != 0 && l.price / l.units > 0).count();
+    let first = Line::plan().select(|l| (l.price / l.units, l.units));
+    let second = Line::plan().select(|l| (l.units, l.price / l.units));
+    both!(first.clone().query(|p| p.1 != 0 && p.0 > 0),
+          second.clone().query(q!(|p| p.0 != 0 && p.1 > 0)), count, Ok(guarded));
+    both!(first.query(q!(|p| p.0 > 0 && p.1 != 0)),
+          second.query(|p| p.1 > 0 && p.0 != 0), count, Err(zero.clone()));
+    // An ordered prefix is enough for a decision. The second matching ticket
+    // would overflow. A full reduction and a two-row question still have to see it.
+    for suffix in [
+        Line::plan().query(|l| l.price + 1 > 0),
+        Line::plan().query(q!(|l| l.price + 1 > 0)),
+    ] {
+        let query = Line::plan().order_by(|l| l.id).then(&suffix);
+        check!(query.clone(), exists, Ok(true));
+        check!(query.clone().take(1), count, Ok(1));
+        check!(query.clone().take(0), count, Ok(0));
+        // The projection has its own check. It must not force an extra input
+        // row, including when another filter follows a bounded window.
+        check!(query.clone().select(|l| l.price + 2), exists, Ok(true));
+        check!(query.clone().take(2).query(|l| l.id > 0).select(|l| l.price + 2), exists, Ok(true));
+        check!(suffix.clone().take(2).query(|l| l.id > 0).select(|l| l.price + 2), exists, Ok(true));
+        check!(query.clone().take(2).query(|l| l.id > 1).select(|l| l.price + 2), exists, Err(overflow.clone()));
+        check!(query.clone(), is_unique, Err(overflow.clone()));
+        check!(query.clone().skip(1), exists, Err(overflow.clone()));
+        check!(query, count, Err(overflow.clone()));
+    }
+    // The second predicate fails on row one, the first predicate on row two.
+    // Combining the two tests must preserve the first failure in source order.
+    let filter = Line::plan().query(|l| l.price + 1 > 0).query(|l| l.price / l.units > 0);
+    for suffix in [filter.clone(), filter.not().not()] {
+        let query = Line::plan().order_by(|l| l.id).then(&suffix);
+        check!(query.clone(), exists, Err(zero.clone()));
+        check!(query, count, Err(zero.clone()));
+    }
+    let members = lines.iter().filter(|l| [2, 5].contains(&(l.id + 1))).count();
+    both!(Line::filter(|l| (l.id + 1).is_in([2, 5])),
+          Line::filter(q!(|l| (l.id + 1).is_in([2, 5]))), count, Ok(members));
+    check!(Line::filter(|l| (l.price / l.units).is_in(&[])), count, Err(zero.clone()));
+    let checked = Line::plan().order_by(|l| l.price / l.units);
+    let include = false;
+    check!(Line::plan().query(|_| false).order_by(|l| l.price / l.units), count, Ok(0));
+    for (plan, error) in [
+        (checked.clone().take(0), zero.clone()),
+        (checked.clone().query(|_| false), zero.clone()),
+        (checked.clone().query(|l| include && l.id > 0), zero.clone()),
+        (checked.clone().query(|l| l.id > 1).query(|l| l.id == 0), zero.clone()),
+        (checked.query(q!(|l| l.id > 1 && l.id == 0)), zero.clone()),
+        (Line::plan().query(|l| l.price / l.units > 0).take(1).query(|_| false), zero.clone()),
+        (Line::plan().order_by(|l| l.price / l.units).order_by(|l| l.id), zero.clone()),
+        (Line::plan().order_by(q!(|l| (l.id, l.price / l.units))), zero.clone()),
+        (Line::plan().order_by(|l| l.price / l.units).order_by(|l| l.price + 1), zero.clone()),
+        (Line::plan().order_by(|l| l.price + 1).order_by(|l| l.price / l.units), overflow.clone()),
+        (Line::plan().query(|l| l.id <= 3).order_by(|l| l.id.desc())
+            .order_by(|l| (l.price + 1) / l.units), overflow.clone()),
+    ] {
+        let ids = plan.select(|l| l.id);
+        check!(ids.clone(), to_vec, all, Err(error.clone()));
+        check!(ids.clone(), count, Err(error.clone()));
+        check!(ids, exists, Err(error));
+    }
+
+    let descending = Line::plan().query(|l| l.id <= 3).order_by(|l| l.id.desc())
+        .query(|l| (l.price + 1) / l.units > 0).select(|l| l.id);
+    check!(descending.clone(), exists, Ok(true));
+    check!(descending.clone(), count, Err(overflow.clone()));
+    check!(descending, to_vec, all, Err(overflow.clone()));
+
     // Checked output belongs to the selected rows. Put MAX before, after and inside the window.
     let mut sorted: Vec<_> = lines.iter().collect();
     sorted.sort_by_key(|l| (l.price, l.id));
@@ -160,13 +243,13 @@ fn proptest_observable_compositions_match_rust() {
     );
     check!(ranked.take(0), count, Err(EvalError::ArithmeticOverflow));
     let checked = Line::plan().query(|l| l.price + 1 > 0);
-    check!(checked.clone(), exists, Err(EvalError::ArithmeticOverflow));
+    check!(checked.clone(), exists, Ok(true));
     check!(
         checked.clone().take(1),
         count,
-        Err(EvalError::ArithmeticOverflow)
+        Ok(1)
     );
-    check!(checked.take(0), count, Err(EvalError::ArithmeticOverflow));
+    check!(checked.take(0), count, Ok(0));
     check!(
         Line::plan().take(0).query(|l| l.price + 1 > 0),
         count,
@@ -235,10 +318,10 @@ fn proptest_observable_compositions_match_rust() {
         Ok(0)
     );
 
-    // A stage consumes its input before the next checked filter starts.
+    // Both checks on row one run before the first check on row two.
     check!(Line::plan().order_by(|l| l.id)
         .query(|l| l.price + 1 > 0)
-        .query(|l| l.price / l.units > 0), count, Err(EvalError::ArithmeticOverflow));
+        .query(|l| l.price / l.units > 0), count, Err(EvalError::DivisionByZero));
     let totals = Line::plan().order_by(|l| l.id).group_by(|l| l.owner)
         .select(|g| (g.key, g.sum(|l| l.price)));
     check!(totals.clone(), count, Err(EvalError::ArithmeticOverflow));
@@ -256,7 +339,7 @@ fn proptest_observable_compositions_match_rust() {
     proptest!(algebra_config(), |(
         lo in 0i64..=7, hi in 1i64..=8, delta in -2i64..=4,
         owner in prop_oneof![Just(None), Just(Some(7_i64)), (-2_i64..=10).prop_map(Some)],
-        shape in 0_u8..16,
+        shape in 0_u8..18,
         steps in prop::collection::vec((0_u8..4, 0_usize..8), 0..5),
         offset in 0_usize..4, take in 0_usize..5, shift in 0_i64..3,
         terminal in 0_u8..4,
@@ -265,6 +348,35 @@ fn proptest_observable_compositions_match_rust() {
         let plain = Line::plan().query(|l| l.id >= lo && l.id <= hi);
         let explicit = Line::plan().query(q!(|l| l.id >= lo && l.id <= hi));
         match shape {
+            16 | 17 => {
+                // Evaluate the complete first key before touching the next stage.
+                // The last sort fixes the result order independently of either key.
+                let rows: Vec<_> = population.collect();
+                let divide = || rows.iter().try_for_each(|l| l.price.checked_div(l.units)
+                    .map(drop).ok_or(EvalError::DivisionByZero));
+                let add = || rows.iter().try_for_each(|l| l.price.checked_add(delta)
+                    .map(drop).ok_or(EvalError::ArithmeticOverflow));
+                let (a, b, result) = if shape == 16 {
+                    (plain.order_by(|l| l.price / l.units).order_by(|l| l.price + delta),
+                     explicit.order_by(q!(|l| l.price / l.units)).order_by(q!(|l| l.price + delta)),
+                     divide().and_then(|_| add()))
+                } else {
+                    (plain.order_by(|l| l.price + delta).order_by(|l| l.price / l.units),
+                     explicit.order_by(q!(|l| l.price + delta)).order_by(q!(|l| l.price / l.units)),
+                     add().and_then(|_| divide()))
+                };
+                let a = a.order_by(|l| l.id).select(|l| l.id);
+                let b = b.order_by(q!(|l| l.id)).select(q!(|l| l.id));
+                match terminal {
+                    0 => both!(a, b, count, result.map(|_| rows.len())),
+                    1 => both!(a, b, exists, result.map(|_| !rows.is_empty())),
+                    _ => {
+                        let ids = result.map(|_| rows.iter().map(|l| l.id).collect::<Vec<_>>());
+                        check!(a, to_vec, all, ids.clone());
+                        check!(b, to_vec, all, ids);
+                    }
+                }
+            }
             12 => {
                 let q = range(lo, hi).sum(|l| l.units);
                 let expected = population.map(|l| l.units).sum::<i64>();

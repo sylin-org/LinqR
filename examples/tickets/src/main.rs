@@ -37,12 +37,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .query(|t| t.open && t.title.contains_at_least(["Fix", "login"], 2))
         .order_by(|t| (t.points.desc(), t.id))
         .take(20);
-    let total = tickets.apply(&search).sum(|t| t.points)?;
+    let workload = search.clone().sum(|t| t.points);
+    let total = tickets.run(&workload)?;
+    let expected: i64 = tickets.iter()
+        .filter(|t| t.open && t.title.contains("Fix") && t.title.contains("login"))
+        .map(|t| t.points)
+        .sum();
+    assert_eq!(total, expected);
     assert_eq!(total, 8);
     println!("Open ticket points = {total}");
 
     #[cfg(feature = "sqlite")]
-    inspect(&tickets, &search, total)?;
+    inspect(&tickets, &search, &workload, total)?;
     Ok(())
 }
 
@@ -51,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn inspect(
     tickets: &[Ticket],
     search: &Plan<Ticket>,
+    workload: &linqr::question::Question<Ticket, linqr::question::Measures<i64>>,
     expected: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use linqr_sqlite::{AsyncSqliteDb, SqliteStore};
@@ -58,13 +65,16 @@ async fn inspect(
     let db = AsyncSqliteDb::new(SqliteStore::open_in_memory(tickets)?.into());
     let ranked = db.apply(search);
     println!("{}", ranked.explain().await?);
-    assert_eq!(ranked.sum(|t| t.points).await?, expected);
+    assert_eq!(db.run(workload).await?, expected);
+    let mut delivered = Vec::new();
     let ids = db
         .apply(search)
         .select(|t| t.id)
+        .on_tap(|id| delivered.push(*id))
         .on_finish(|r| println!("Rows delivered = {} in {:?}", r.progress.yielded, r.elapsed))
         .all()
         .await?;
     assert_eq!(ids, [1]);
+    assert_eq!(ids, delivered);
     Ok(())
 }

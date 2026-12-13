@@ -104,6 +104,26 @@ fn hit_positions() {
         });
         if let Some(i) = hit { tickets[i].points = 1; }
     }
+
+    // Put an observable failure beyond the first answer. Scaling the suffix
+    // must not force extra work even when the second predicate can fail.
+    tickets[0].open = true;
+    tickets[1] = Ticket { open: true, points: 0 };
+    let accepted = Ticket::plan().query(|t| t.open).query(|t| 10 / t.points > 0);
+    for size in [2, n] {
+        let rows = &tickets[..size];
+        assert_eq!(rows.apply(&accepted).count(), Err(EvalError::DivisionByZero));
+        println!("Checked first match, {size} tickets");
+        measure("Rust any", 10_000, 1, || {
+            i64::from(black_box(rows).iter().any(|t| t.open && 10 / t.points > 0))
+        });
+        measure("LinqR query and exists", 10_000, 1, || {
+            i64::from(black_box(rows).query(|t| t.open).query(|t| 10 / t.points > 0).exists().unwrap())
+        });
+        measure("LinqR saved filter and exists", 10_000, 1, || {
+            i64::from(black_box(rows).apply(&accepted).exists().unwrap())
+        });
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -116,16 +136,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if std::env::args().any(|arg| arg == "--query-setup") {
-        // Build and drop a detached plan without opening a source or executing a terminal.
+        // Build and drop a detached plan without forcing the tree by inspecting its stages.
         let threshold = black_box(0i64);
         measure("Capture boolean field", 10_000, 1, || {
-            black_box(Ticket::plan().query(|t| t.open)).stages().len() as i64
+            i64::from(black_box(Ticket::plan().query(|t| t.open)).capture_error().is_none())
         });
         measure("Capture integer comparison", 10_000, 1, || {
-            black_box(Ticket::plan().query(|t| t.points < threshold)).stages().len() as i64
+            i64::from(black_box(Ticket::plan().query(|t| t.points < threshold)).capture_error().is_none())
         });
         measure("Capture compound predicate", 10_000, 1, || {
-            black_box(Ticket::plan().query(|t| t.open && t.points < threshold)).stages().len() as i64
+            i64::from(black_box(Ticket::plan().query(|t| t.open && t.points < threshold)).capture_error().is_none())
         });
         return Ok(());
     }

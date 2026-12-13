@@ -2,7 +2,7 @@
 use super::block::{MatchRows, Prefix};
 use super::Rows;
 use crate::entity::{ColumnType, Queryable};
-use crate::ir::{CmpOp, ExprId, ExprNode, FieldId, KnownFilter, PlanArena, Scalar};
+use crate::ir::{CmpOp, ExprId, ExprNode, FieldId, KnownExpr, PlanArena, Scalar};
 
 /// Value-free predicate primitives returned by the derive. Every consumer uses the same masks.
 pub enum Field<T> {
@@ -250,17 +250,17 @@ pub(super) enum Predicate<T> {
 
 impl<T: Queryable> Predicate<T> {
     /// Resolve the field once using the same readers as an arena-backed predicate.
-    pub(super) fn from_known(filter: KnownFilter) -> Option<Self> {
+    pub(super) fn from_known(filter: KnownExpr) -> Option<Self> {
         Some(match filter {
-            KnownFilter::Flag(id) => match T::scan_field(id)? {
+            KnownExpr::Field(id) => match T::scan_field(id)? {
                 Field::Flag(mask) => Self::Flag(id, mask),
                 _ => return None,
             },
-            KnownFilter::Signed(id, op, n) => match T::scan_field(id)? {
+            KnownExpr::Signed(id, op, n) => match T::scan_field(id)? {
                 Field::Signed(mask) => Self::Signed(id, mask, op, n),
                 _ => return None,
             },
-            KnownFilter::Unsigned(id, op, n) => match T::scan_field(id)? {
+            KnownExpr::Unsigned(id, op, n) => match T::scan_field(id)? {
                 Field::Unsigned(mask) => Self::Unsigned(id, mask, op, n),
                 _ => return None,
             },
@@ -275,7 +275,7 @@ impl<T: Queryable> Predicate<T> {
         };
         Some(match arena.node(id) {
             ExprNode::ConstBool(v) => Self::Const(*v),
-            ExprNode::Field(id) => return Self::from_known(KnownFilter::Flag(*id)),
+            ExprNode::Field(id) => return Self::from_known(KnownExpr::Field(*id)),
             ExprNode::Not(e) => Self::Not(Box::new(Self::bind(arena, *e)?)),
             ExprNode::And(es) => Self::And(children(es)?),
             ExprNode::Or(es) => Self::Or(children(es)?),
@@ -335,11 +335,7 @@ impl<T: Queryable> Predicate<T> {
                     (ExprNode::Param(slot), ExprNode::Field(id)) => (*id, *slot, reverse(*op)),
                     _ => return None,
                 };
-                return Self::from_known(match &arena.params[slot.0 as usize] {
-                    Scalar::I64(n) => KnownFilter::Signed(id, op, *n),
-                    Scalar::U64(n) => KnownFilter::Unsigned(id, op, *n),
-                    _ => return None,
-                });
+                return Self::from_known(KnownExpr::integer(id, op, arena.param(slot))?);
             }
             _ => return None,
         })

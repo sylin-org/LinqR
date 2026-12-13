@@ -59,6 +59,8 @@ pub struct ColumnDef {
     pub path: Vec<&'static str>,
     pub ty: ColType,
     pub nullable: bool,
+    /// Reading a value from its Rust representation can fail validation.
+    pub validates: bool,
     /// For an enum column: its variants in declaration order.
     pub variants: Option<&'static [&'static str]>,
     /// Notes for adapters. See [`Note`].
@@ -119,23 +121,6 @@ impl Eq for Schema {}
 impl std::hash::Hash for Schema {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         (self as *const Schema as usize).hash(state)
-    }
-}
-
-/// A field the concolic proxy exposes as a native Rust value (`bool`, unit enum). The tracer
-/// enumerates every combination of these, which is why their product is capped at compile time.
-#[derive(Clone, Copy, Debug)]
-pub enum StaticDim {
-    Bool(FieldId),
-    Enum(FieldId, &'static [&'static str]),
-}
-
-impl StaticDim {
-    pub fn states(&self) -> usize {
-        match self {
-            StaticDim::Bool(_) => 2,
-            StaticDim::Enum(_, v) => v.len(),
-        }
     }
 }
 
@@ -210,6 +195,9 @@ pub trait ColumnType: Sized + 'static {
     /// Optional register-level numeric reader bypassing `Scalar` construction in `sum` / `summarize`.
     #[doc(hidden)]
     const SUM_READ: Option<SumRead<Self>> = None;
+    /// True unless every Rust value encodes as a valid scalar. Custom columns
+    /// are conservative by default, including when their storage kind is numeric.
+    const VALIDATES: bool = true;
     const COL: ColType;
     const NULLABLE: bool = false;
     const VARIANTS: Option<&'static [&'static str]> = None;
@@ -251,6 +239,7 @@ impl ColumnType for u64 {
         Some(NativeRead::Unsigned(|v| *v));
     const SUM_READ: Option<SumRead<Self>> =
         Some(SumRead::Unsigned(|v| Some(*v)));
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::U64;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::U64(*self) }
@@ -266,6 +255,7 @@ impl ColumnType for u64 {
     }
 }
 impl ColumnType for usize {
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::U64;
     fn to_scalar(&self) -> Scalar { Scalar::U64(*self as u64) }
     fn dup(&self) -> Self { *self }
@@ -282,6 +272,7 @@ impl ColumnType for i64 {
         Some(NativeRead::Signed(|v| *v));
     const SUM_READ: Option<SumRead<Self>> =
         Some(SumRead::Signed(|v| Some(*v)));
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::I64;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::I64(*self) }
@@ -305,6 +296,7 @@ macro_rules! narrow_int_column {
                 Some(NativeRead::Signed(|v| i64::from(*v)));
             const SUM_READ: Option<SumRead<Self>> =
                 Some(SumRead::Signed(|v| Some(i64::from(*v))));
+            const VALIDATES: bool = false;
             const COL: ColType = ColType::I64;
             #[inline]
             fn to_scalar(&self) -> Scalar { Scalar::I64(*self as i64) }
@@ -365,6 +357,7 @@ impl ColumnType for f32 {
 
 /// One Unicode scalar value, stored as a one-character string.
 impl ColumnType for char {
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::Text;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Str(self.to_string()) }
@@ -386,6 +379,7 @@ impl ColumnType for char {
     }
 }
 impl ColumnType for Vec<u8> {
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::Bytes;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Bytes(self.clone()) }
@@ -403,6 +397,7 @@ impl ColumnType for Vec<u8> {
 impl ColumnType for bool {
     const SCAN_READ: Option<NativeRead<Self>> =
         Some(NativeRead::Flag(|v| *v));
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::Bool;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Bool(*self) }
@@ -419,6 +414,7 @@ impl ColumnType for bool {
 }
 impl ColumnType for String {
     const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Text(String::as_str));
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::Text;
     #[inline]
     fn to_scalar(&self) -> Scalar { Scalar::Str(self.clone()) }
@@ -463,6 +459,7 @@ impl<T: ColumnType> ColumnType for Option<T> {
         Some(SumRead::Float(_)) => Some(SumRead::Float(opt_sum_float::<T>)),
         None => None,
     };
+    const VALIDATES: bool = T::VALIDATES;
     const COL: ColType = T::COL;
     const NULLABLE: bool = true;
     const VARIANTS: Option<&'static [&'static str]> = T::VARIANTS;
@@ -486,8 +483,6 @@ impl<T: ColumnType> ColumnType for Option<T> {
 
 /// A unit-only enum usable as a column. Implemented by `#[derive(Queryable)]` on an enum.
 /// Nothing else is required of the type: not `Copy`, not `Eq`.
-// An unadorned closure's sort key or projection slot may be any `QueryableEnum` (a native enum
-// proxy field), so this is the trait rustc names when a slot has some other type.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a query value",
     label = "expected a proxy field, a column expression, or a `#[derive(Queryable)]` enum",
@@ -530,27 +525,25 @@ pub struct NotNested;
 /// What `Field::Leaf` is for a nested struct: it has columns, but is not one.
 pub struct NotAColumn;
 
-/// A field whose type the derive cannot classify by name: a unit enum (one column) or a nested
-/// `1:1` value struct (its leaves inline). Both derive `Queryable`, which implements this, so the
-/// struct that contains the field needs no attribute to say which one it is.
+/// A field contributes one column or the inlined leaves of a nested row.
+/// The Rust type determines its proxy and how each frontend addresses its leaves.
 pub trait Field: Sized + 'static {
-    /// The field in an unadorned closure's proxy: the enum itself, or the nested struct's proxy.
+    /// Native Boolean reads are decisions even when the field uses a type alias.
+    #[doc(hidden)]
+    const NATIVE_FLAG: bool = false;
     type Proxy;
     /// `q!` navigation into a nested struct.
     type Fields: Copy;
-    /// `q!` column handle of an enum.
+    /// `q!` column handle, or `NotAColumn` for nested rows.
     type Leaf;
     const LEAVES: usize;
-    const DIMS: usize;
-    const STATES: usize;
     #[doc(hidden)]
     fn direct_field(_path: &[&str]) -> Option<FieldId> { None }
     /// An integer comparison on this proxy has the ordinary Rust primitive's meaning.
     #[doc(hidden)]
     fn direct_integer_field(_path: &[&str]) -> Option<FieldId> { None }
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
-    fn push_static_dims(field_base: u16, out: &mut Vec<StaticDim>);
-    fn make_proxy_at(arena: &mut PlanArena, picks: &[usize], field_base: u16, dim_base: usize) -> Self::Proxy;
+    fn make_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field_base: u16) -> Self::Proxy;
     fn inert_proxy() -> Self::Proxy;
     fn fields_at(base: u16) -> Self::Fields;
     fn leaf_at(arena: &mut PlanArena, base: u16) -> Self::Leaf;
@@ -575,23 +568,19 @@ pub trait Field: Sized + 'static {
 }
 
 impl Field for bool {
+    const NATIVE_FLAG: bool = true;
     type Proxy = bool;
     type Fields = NotNested;
     type Leaf = crate::explicit::Ex<bool>;
     const LEAVES: usize = 1;
-    const DIMS: usize = 1;
-    const STATES: usize = 2;
     fn direct_field(path: &[&str]) -> Option<FieldId> {
         path.is_empty().then_some(FieldId(0))
     }
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
         out.push(leaf_column::<bool>(prefix, name));
     }
-    fn push_static_dims(field_base: u16, out: &mut Vec<StaticDim>) {
-        out.push(StaticDim::Bool(FieldId(field_base)));
-    }
-    fn make_proxy_at(_: &mut PlanArena, picks: &[usize], _: u16, dim_base: usize) -> bool {
-        picks[dim_base] != 0
+    fn make_proxy_at(_: &mut PlanArena, probe: crate::capture::Probe, field: u16) -> bool {
+        probe.value(FieldId(field))
     }
     fn inert_proxy() -> bool {
         false
@@ -631,14 +620,13 @@ impl Field for bool {
 }
 
 macro_rules! val_column_field {
-    ($($t:ty),+) => {$(
-        impl Field for $t {
+    ($($t:ty),+) => { $(val_column_field!(@body [] $t);)+ };
+    (@body [$($generics:tt)*] $t:ty) => {
+        impl $($generics)* Field for $t {
             type Proxy = crate::capture::Val<$t>;
             type Fields = NotNested;
             type Leaf = crate::explicit::Ex<$t>;
             const LEAVES: usize = 1;
-            const DIMS: usize = 0;
-            const STATES: usize = 1;
             fn direct_field(path: &[&str]) -> Option<FieldId> {
                 path.is_empty().then_some(FieldId(0))
             }
@@ -648,9 +636,8 @@ macro_rules! val_column_field {
             fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
                 out.push(leaf_column::<Self>(prefix, name));
             }
-            fn push_static_dims(_: u16, _: &mut Vec<StaticDim>) {}
-            fn make_proxy_at(arena: &mut PlanArena, _: &[usize], field_base: u16, _: usize) -> crate::capture::Val<$t> {
-                crate::capture::Val::new(arena.intern(ExprNode::Field(FieldId(field_base))))
+            fn make_proxy_at(_: &mut PlanArena, _: crate::capture::Probe, field_base: u16) -> crate::capture::Val<$t> {
+                crate::capture::Val::field(FieldId(field_base))
             }
             fn inert_proxy() -> crate::capture::Val<$t> {
                 crate::capture::Val::new(INERT_EXPR)
@@ -690,26 +677,24 @@ macro_rules! val_column_field {
                 }
             }
         }
-    )+};
+    };
 }
 val_column_field!(u64, usize, i64, i8, i16, i32, u8, u16, u32, f64, f32, char, String, Vec<u8>);
+val_column_field!(@body [<E: QueryableEnum + ColumnType>] E);
 
 impl<T: ColumnType> Field for Option<T> {
     type Proxy = crate::capture::Val<Option<T>>;
     type Fields = NotNested;
     type Leaf = crate::explicit::Ex<Option<T>>;
     const LEAVES: usize = 1;
-    const DIMS: usize = 0;
-    const STATES: usize = 1;
     fn direct_field(path: &[&str]) -> Option<FieldId> {
         path.is_empty().then_some(FieldId(0))
     }
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
         out.push(leaf_column::<Self>(prefix, name));
     }
-    fn push_static_dims(_: u16, _: &mut Vec<StaticDim>) {}
-    fn make_proxy_at(arena: &mut PlanArena, _: &[usize], field_base: u16, _: usize) -> crate::capture::Val<Option<T>> {
-        crate::capture::Val::new(arena.intern(ExprNode::Field(FieldId(field_base))))
+    fn make_proxy_at(_: &mut PlanArena, _: crate::capture::Probe, field_base: u16) -> crate::capture::Val<Option<T>> {
+        crate::capture::Val::field(FieldId(field_base))
     }
     fn inert_proxy() -> crate::capture::Val<Option<T>> {
         crate::capture::Val::new(INERT_EXPR)
@@ -750,25 +735,6 @@ impl<T: ColumnType> Field for Option<T> {
     }
 }
 
-#[doc(hidden)]
-pub struct WithinBudget<const OK: bool>;
-#[doc(hidden)]
-pub trait ConcolicBudgetCheck {
-    type Tag;
-}
-
-/// Implemented when static native boolean/enum combinations fit within the single-source unadorned
-/// concolic budget (at most 64 states). Entities exceeding this still derive `Queryable` and
-/// execute through `q!` and `#[linqr::queries]`.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` has too many native boolean fields for unadorned closure capture (capped at 64 states)",
-    note = "wrap the closure in `q!(|p| ..)`, annotate the enclosing function with `#[linqr::queries]`, or mark cold flags `#[linqr(val)]`"
-)]
-pub trait ConcolicEntity: Queryable {}
-
-#[diagnostic::do_not_recommend]
-impl<T: Queryable + ConcolicBudgetCheck<Tag = WithinBudget<true>>> ConcolicEntity for T {}
-
 /// A value a query can yield per row: an entity, one column value, a tuple of up to six column
 /// values, or a `#[derive(Projection)]` struct. Decoded from the row's scalars, left to right.
 pub trait FromRow: Sized + 'static {
@@ -807,16 +773,18 @@ tuple_from_row!(A, B, C, D, E, F);
 /// Carried by every proxy. The concolic frontend leaves it empty (its arena lives in the tracer);
 /// the explicit frontend lends the plan's arena through it for the single call of a `q!` closure.
 pub struct ProxyCtx {
+    pub(crate) owner: crate::capture::Owner,
     arena: RefCell<PlanArena>,
     // An initial explicit capture can describe a single operation before it needs an arena.
     initial: Cell<Option<&'static Schema>>,
-    pending: Cell<Option<crate::explicit::KnownExpr>>,
+    pending: Cell<Option<crate::ir::KnownExpr>>,
     field_base: u16,
 }
 
 impl Default for ProxyCtx {
     fn default() -> Self {
         Self {
+            owner: crate::capture::Owner::current(),
             arena: RefCell::new(PlanArena::default()),
             initial: Cell::new(None),
             pending: Cell::new(None),
@@ -839,12 +807,12 @@ impl ProxyCtx {
         self.initial.set(Some(schema));
     }
     pub(crate) fn initial_schema(&self) -> Option<&'static Schema> { self.initial.get() }
-    pub(crate) fn defer(&self, expr: crate::explicit::KnownExpr) -> bool {
+    pub(crate) fn defer(&self, expr: crate::ir::KnownExpr) -> bool {
         if self.initial.get().is_none() || self.pending.get().is_some() { return false; }
         self.pending.set(Some(expr));
         true
     }
-    pub(crate) fn pending(&self) -> Option<crate::explicit::KnownExpr> { self.pending.get() }
+    pub(crate) fn pending(&self) -> Option<crate::ir::KnownExpr> { self.pending.get() }
     pub fn arena(&self) -> RefMut<'_, PlanArena> {
         let mut arena = self.arena.borrow_mut();
         if let Some(schema) = self.initial.take() {
@@ -888,22 +856,15 @@ pub trait Queryable: FromRow + 'static {
     const NAME: &'static str;
     /// Leaf columns, nested structs included.
     const LEAVES: usize;
-    /// Native (`bool` / enum) leaves, nested structs included.
-    const DIMS: usize;
-    /// Product of the native leaves' state counts, saturated if the product overflows.
-    const STATIC_STATES: usize;
     const KEY: Option<FieldId>;
 
     fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>);
-    fn push_static_dims(field_base: u16, out: &mut Vec<StaticDim>);
     fn schema() -> &'static Schema;
-    fn static_dims() -> &'static [StaticDim];
 
-    /// A proxy for one concolic probe: `picks[dim_base + i]` selects the state of the i-th native
-    /// leaf; column handles are `Field(field_base + i)`.
-    fn make_proxy_at(arena: &mut PlanArena, picks: &[usize], field_base: u16, dim_base: usize) -> Self::Proxy;
-    fn make_proxy(arena: &mut PlanArena, picks: &[usize]) -> Self::Proxy {
-        Self::make_proxy_at(arena, picks, 0, 0)
+    /// Build the proxy for one path through an ordinary closure.
+    fn make_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field_base: u16) -> Self::Proxy;
+    fn make_proxy(arena: &mut PlanArena, probe: crate::capture::Probe) -> Self::Proxy {
+        Self::make_proxy_at(arena, probe, 0)
     }
     /// A proxy that only carries `arena`, for the explicit frontend. Its column handles are never read.
     fn inert_proxy(arena: PlanArena) -> Self::Proxy;
@@ -957,7 +918,7 @@ pub trait Queryable: FromRow + 'static {
 pub fn leaf_column<C: ColumnType>(prefix: &[&'static str], name: &'static str) -> ColumnDef {
     let mut path = prefix.to_vec();
     path.push(name);
-    ColumnDef { path, ty: C::COL, nullable: C::NULLABLE, variants: C::VARIANTS, notes: &[] }
+    ColumnDef { path, ty: C::COL, nullable: C::NULLABLE, validates: C::VALIDATES, variants: C::VARIANTS, notes: &[] }
 }
 
 /// Placeholder id for the column handles of an inert proxy.

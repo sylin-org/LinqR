@@ -1,8 +1,8 @@
 //! Concolic capture of unadorned closures: the `Val<T>` proxy values that mirror `std`
 //! operators and methods, the path tracer that replays a closure over every decision, and the
-//! multi-valued decision diagram (MDD) that reduces the recorded outcomes to one expression.
+//! binary decision diagram that reduces the recorded outcomes to one expression.
 
-use crate::expression::{self, ops, Cap, Ex, NumSem, OrdSem};
+use crate::expression::{self, ops, Cap, Ex, NumSem, Operand, OrdSem};
 use crate::ir::*;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -10,38 +10,35 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::{Add, Div, Mul, Sub};
 
-pub trait LinqField {
-    type Proxy;
-    const BRANCH_STATES: usize;
+// A proxy is a thread-local capability. IDs in two live (or successive)
+// captures can be identical. Only the owning capture may interpret them.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Owner(u64, PhantomData<*const ()>);
+
+impl Owner {
+    pub(crate) fn current() -> Self { ACTIVE.get() }
+
+    fn enter() -> Self {
+        let id = NEXT.get().checked_add(1).expect("capture identity exhausted");
+        NEXT.set(id);
+        ACTIVE.replace(Self(id, PhantomData))
+    }
+
+    fn check(self) -> Result<(), CaptureError> {
+        if self == Self::current() { Ok(()) } else { Err(CaptureError::ForeignCapture) }
+    }
 }
 
-impl LinqField for bool {
-    type Proxy = bool;
-    const BRANCH_STATES: usize = 2;
-}
-impl LinqField for i64 {
-    type Proxy = Val<i64>;
-    const BRANCH_STATES: usize = 1;
-}
-impl LinqField for u64 {
-    type Proxy = Val<u64>;
-    const BRANCH_STATES: usize = 1;
-}
-impl LinqField for usize {
-    type Proxy = Val<usize>;
-    const BRANCH_STATES: usize = 1;
-}
-impl LinqField for String {
-    type Proxy = Val<String>;
-    const BRANCH_STATES: usize = 1;
-}
-impl<T> LinqField for Option<T> {
-    type Proxy = Val<Option<T>>;
-    const BRANCH_STATES: usize = 1;
+/// A proxy field only needs a column number until an operation builds a tree.
+#[derive(Clone, Copy)]
+enum Handle {
+    Field(FieldId),
+    Expr(ExprId),
 }
 
 pub struct Val<T> {
-    pub id: ExprId,
+    handle: Handle,
+    owner: Owner,
     _ty: PhantomData<fn() -> T>,
 }
 
@@ -51,15 +48,41 @@ impl<T> Clone for Val<T> {
 }
 impl<T> Val<T> {
     pub fn new(id: ExprId) -> Self {
-        Self { id, _ty: PhantomData }
+        Self { owner: Owner::current(), handle: Handle::Expr(id), _ty: PhantomData }
     }
 
-    fn expr(self) -> Ex<T> { Ex::new(self.id) }
+    #[doc(hidden)]
+    pub fn field(field: FieldId) -> Self {
+        Self { owner: Owner::current(), handle: Handle::Field(field), _ty: PhantomData }
+    }
+
+    fn handle(self) -> Handle {
+        match self.owner.check() {
+            Ok(()) => self.handle,
+            Err(error) => Handle::Expr(DRIVER.with_borrow_mut(|ctx| ctx.arena.refuse(error))),
+        }
+    }
+
+    fn expr(self, a: &mut PlanArena) -> Ex<T> {
+        if let Err(error) = self.owner.check() { return Ex::new(a.refuse(error)); }
+        Ex::new(match self.handle {
+            Handle::Field(f) => a.intern(ExprNode::Field(f)),
+            Handle::Expr(id) => id,
+        })
+    }
+
+    pub(crate) fn id(self) -> ExprId {
+        DRIVER.with_borrow_mut(|ctx| self.expr(ctx.arena()).id)
+    }
+}
+
+impl<T> Operand<T> for Val<T> {
+    fn into_ex(self, a: &mut PlanArena) -> Ex<T> { self.expr(a) }
 }
 
 impl<T: OrdSem> Val<T> {
     pub fn between(self, lo: T, hi: T) -> bool {
-        probe(|a| self.expr().between(a, lo, hi))
+        probe(|a| self.expr(a).between(a, lo, hi))
     }
 }
 
@@ -67,30 +90,101 @@ impl<T: ColumnType> Val<T> {
     /// Match a member of a supplied list on a direct column.
     pub fn is_in(self, values: impl AsRef<[T]>) -> bool {
         let values = values.as_ref().iter().map(T::to_scalar).collect();
-        probe(|a| Ex::new(expression::in_set(a, self.id, values)))
+        probe(|a| { let id = self.expr(a).id; Ex::new(expression::in_set(a, id, values)) })
     }
 }
 
 /// Mirror for `p.name.chars().count()`, distinct from `p.name.len()` (UTF-8 octets).
 #[derive(Clone, Copy)]
 pub struct CharsVal {
-    pub str_id: ExprId,
+    text: Val<String>,
 }
 
 impl CharsVal {
     pub fn count(self) -> Val<usize> {
-        build(|a| Ex::<String>::new(self.str_id).chars(a).count(a))
+        build(|a| self.text.expr(a).chars(a).count(a))
+    }
+}
+
+/// A branch may still be compact, or already belong to the destination arena.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Atom {
+    Known(KnownExpr),
+    Built(ExprId),
+}
+
+impl Atom {
+    fn lower(self, arena: &mut PlanArena) -> ExprId {
+        match self {
+            Self::Known(expr) => expr.lower(arena),
+            Self::Built(id) => id,
+        }
+    }
+}
+
+// Both the replay path and the diagram often hold exactly one decision.
+// Spill once on the second entry. Backtracking reuses the same allocation.
+enum Entries<T> {
+    First([T; 1]),
+    Many(Vec<T>),
+}
+
+impl<T> Default for Entries<T> {
+    fn default() -> Self { Self::Many(Vec::new()) }
+}
+impl<T> std::ops::Deref for Entries<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self { Self::First(one) => one, Self::Many(items) => items }
+    }
+}
+impl<T: Copy> Entries<T> {
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Many(items) if items.capacity() == 0 => *self = Self::First([value]),
+            Self::Many(items) => items.push(value),
+            Self::First([first]) => *self = Self::Many(vec![*first, value]),
+        }
+    }
+    fn pop(&mut self) {
+        match self {
+            Self::First(_) => *self = Self::default(),
+            Self::Many(items) => { items.pop(); }
+        }
+    }
+    fn last_mut(&mut self) -> Option<&mut T> {
+        match self { Self::First([first]) => Some(first), Self::Many(items) => items.last_mut() }
+    }
+}
+
+/// Decisions already made on this path. Only a previously read flag can be true.
+#[derive(Clone, Copy, Default)]
+#[doc(hidden)]
+pub struct Probe<'a>(Option<&'a [(Atom, bool)]>);
+
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct Flag(Owner, FieldId);
+
+impl Probe<'_> {
+    #[doc(hidden)]
+    #[inline]
+    pub fn flag(self, field: u16) -> Option<Flag> { self.0.map(|_| Flag(Owner::current(), FieldId(field))) }
+
+    pub(crate) fn value(self, field: FieldId) -> bool {
+        self.0.is_some_and(|path| path.contains(&(Atom::Known(KnownExpr::Field(field)), true)))
     }
 }
 
 #[derive(Default)]
 struct DriverCtx {
     arena: PlanArena,
-    /// Decisions forced by the current replay path, checked as the closure reaches them.
-    prefix: Vec<(ExprId, bool)>,
+    // Replay the prefix, then keep the entire new false suffix for backtracking.
+    path: Entries<(Atom, bool)>,
     cursor: usize,
-    /// The next fork to explore. Later decisions in this probe take their default false path.
-    next_atom: Option<ExprId>,
+    lowered: usize,
+    pending_flag: Option<Flag>,
+    decisions: usize,
     total_decisions: usize,
 }
 
@@ -99,73 +193,117 @@ struct DriverCtx {
 struct DriverScope<'a> {
     arena: &'a mut PlanArena,
     saved: DriverCtx,
+    parent: Owner,
 }
 
 impl<'a> DriverScope<'a> {
     fn enter(arena: &'a mut PlanArena) -> Self {
-        let fresh = DriverCtx {
-            arena: std::mem::take(arena),
-            ..DriverCtx::default()
-        };
-        let saved = DRIVER.with_borrow_mut(|ctx| std::mem::replace(ctx, fresh));
-        Self { arena, saved }
+        let mut scope = Self { arena, saved: DriverCtx::default(), parent: Owner::enter() };
+        std::mem::swap(&mut scope.saved.arena, scope.arena);
+        DRIVER.with_borrow_mut(|ctx| std::mem::swap(ctx, &mut scope.saved));
+        scope
     }
 }
 
 impl Drop for DriverScope<'_> {
     fn drop(&mut self) {
-        let finished = DRIVER.with_borrow_mut(|ctx| {
-            std::mem::replace(ctx, std::mem::take(&mut self.saved))
-        });
-        *self.arena = finished.arena;
+        ACTIVE.set(self.parent);
+        DRIVER.with_borrow_mut(|ctx| std::mem::swap(ctx, &mut self.saved));
+        std::mem::swap(&mut self.saved.arena, self.arena);
     }
 }
 
 thread_local! {
+    static ACTIVE: Cell<Owner> = const { Cell::new(Owner(0, PhantomData)) };
+    static NEXT: Cell<u64> = const { Cell::new(0) };
     static DRIVER: RefCell<DriverCtx> = RefCell::new(DriverCtx::default());
 }
 
-pub(crate) fn driver_intern(node: ExprNode) -> ExprId {
-    DRIVER.with(|d| d.borrow_mut().arena.intern(node))
-}
-
 pub(crate) fn driver_bind_param(val: Scalar) -> ExprId {
-    DRIVER.with(|d| d.borrow_mut().arena.bind_param(val))
+    DRIVER.with_borrow_mut(|ctx| ctx.arena().bind_param(val))
 }
 
 fn build<T>(make: impl FnOnce(&mut PlanArena) -> Ex<T>) -> Val<T> {
-    Val::new(DRIVER.with_borrow_mut(|ctx| make(&mut ctx.arena).id))
+    Val::new(DRIVER.with_borrow_mut(|ctx| make(ctx.arena()).id))
 }
 
 fn probe(make: impl FnOnce(&mut PlanArena) -> Ex<bool>) -> bool {
     build(make).is_true()
 }
 
-pub(crate) fn driver_decide(atom: ExprId) -> bool {
-    DRIVER.with_borrow_mut(|ctx| {
-        let idx = ctx.cursor;
-        ctx.cursor = ctx.cursor.saturating_add(1);
-        ctx.total_decisions = ctx.total_decisions.saturating_add(1);
-        // A probe must return normally in every panic profile. Even after a refusal, keep
-        // its scheduled choices and the usual false default for all unscheduled decisions.
-        if ctx.total_decisions > MAX_TOTAL_DECISIONS {
-            ctx.arena.refuse(CaptureError::TotalDecisions);
-        } else if idx >= MAX_DECISIONS_PER_PROBE {
-            ctx.arena.refuse(CaptureError::DecisionsPerProbe);
+impl DriverCtx {
+    // A later operation needs a real node. Lower the preceding decisions in
+    // encounter order so their parameters come before the new operation's.
+    fn arena(&mut self) -> &mut PlanArena {
+        for &(atom, _) in &self.path[self.lowered..] {
+            atom.lower(&mut self.arena);
         }
-        if let Some(&(expected, choice)) = ctx.prefix.get(idx) {
-            if expected != atom { ctx.arena.refuse(CaptureError::ReplayDrift); }
+        self.lowered = self.path.len();
+        &mut self.arena
+    }
+
+    fn backtrack(&mut self) {
+        self.path.pop();
+        self.lowered = self.lowered.min(self.path.len());
+    }
+
+    fn decide(&mut self, atom: Atom) -> bool {
+        self.decisions = self.decisions.saturating_add(1);
+        self.total_decisions = self.total_decisions.saturating_add(1);
+        if self.total_decisions > MAX_TOTAL_DECISIONS {
+            self.arena.refuse(CaptureError::TotalDecisions);
+        } else if self.decisions > MAX_DECISIONS_PER_PROBE {
+            self.arena.refuse(CaptureError::DecisionsPerProbe);
+        }
+        // A repeated test has one answer in a pure closure. It cannot fork again.
+        if let Some(&(_, answer)) = self.path[..self.cursor].iter().find(|&&(id, _)| id == atom) {
+            return answer;
+        }
+        if let Some(&(expected, choice)) = self.path.get(self.cursor) {
+            if expected != atom { self.arena.refuse(CaptureError::ReplayDrift); }
+            self.cursor += 1;
             choice
         } else {
-            if idx == ctx.prefix.len() { ctx.next_atom = Some(atom); }
+            if self.arena.capture_error().is_none() {
+                self.path.push((atom, false));
+                self.cursor += 1;
+            }
             false
         }
+    }
+
+    // Deref can walk past earlier flags. Only its destination is a read.
+    fn finish_lookup(&mut self) {
+        if let Some(Flag(owner, field)) = self.pending_flag.take() {
+            if let Err(error) = owner.check() { self.arena.refuse(error); return; }
+            self.decide(Atom::Known(KnownExpr::Field(field)));
+        }
+    }
+}
+
+/// A step of Rust's automatic field lookup in a derived proxy.
+#[doc(hidden)]
+#[inline]
+pub fn lookup_flag(continuation: bool, candidate: Option<Flag>) {
+    DRIVER.with_borrow_mut(|ctx| {
+        if !continuation { ctx.finish_lookup(); }
+        ctx.pending_flag = candidate;
+    });
+}
+
+fn decide(atom: Atom) -> bool {
+    DRIVER.with_borrow_mut(|ctx| {
+        ctx.finish_lookup();
+        ctx.decide(atom)
     })
 }
 
 impl Val<bool> {
     pub fn is_true(self) -> bool {
-        driver_decide(self.id)
+        decide(match self.handle() {
+            Handle::Field(field) => Atom::Known(KnownExpr::Field(field)),
+            Handle::Expr(id) => Atom::Built(id),
+        })
     }
     pub fn is_false(self) -> bool {
         !self.is_true()
@@ -184,13 +322,13 @@ macro_rules! arithmetic {
         impl<T: NumSem> $trait for Val<T> {
             type Output = Self;
             fn $op(self, rhs: Self) -> Self {
-                build(|a| ops::$op(a, self.expr(), rhs.expr()))
+                build(|a| ops::$op(a, self, rhs))
             }
         }
         impl<T: NumSem> $trait<T> for Val<T> {
             type Output = Self;
             fn $op(self, rhs: T) -> Self {
-                build(|a| ops::$op(a, self.expr(), Cap(&rhs)))
+                build(|a| ops::$op(a, self, Cap(&rhs)))
             }
         }
     };
@@ -206,7 +344,7 @@ macro_rules! literal_arithmetic {
         impl $trait<Val<$t>> for $t {
             type Output = Val<$t>;
             fn $op(self, rhs: Val<$t>) -> Self::Output {
-                build(|a| ops::$op(a, Cap(&self), rhs.expr()))
+                build(|a| ops::$op(a, Cap(&self), rhs))
             }
         }
     )+};
@@ -216,11 +354,25 @@ literal_arithmetic!(crate::value::Decimal, Add add, Sub sub, Mul mul, Div div);
 #[cfg(feature = "rust_decimal")]
 literal_arithmetic!(rust_decimal::Decimal, Add add, Sub sub, Mul mul);
 
+impl<T: ColumnType> Val<T> {
+    fn compare(self, op: CmpOp, rhs: impl Operand<T>) -> bool {
+        if let Handle::Field(field) = self.handle() {
+            if let Some(expr) = rhs.integer_filter(field, op) {
+                return decide(Atom::Known(expr));
+            }
+        }
+        probe(|a| ops::compare(a, op, self, rhs))
+    }
+}
+
 macro_rules! proxy_comparison {
     ($bound:ident, $rhs:ty, $other:ident, $operand:expr) => {
         impl<T: $bound> PartialEq<$rhs> for Val<T> {
             fn eq(&self, $other: &$rhs) -> bool {
-                probe(|a| ops::eq(a, self.expr(), $operand))
+                self.compare(CmpOp::Eq, $operand)
+            }
+            fn ne(&self, $other: &$rhs) -> bool {
+                self.compare(CmpOp::Ne, $operand)
             }
         }
         impl<T: OrdSem> PartialOrd<$rhs> for Val<T> {
@@ -229,20 +381,21 @@ macro_rules! proxy_comparison {
                 else if self.eq(other) { Some(Ordering::Equal) }
                 else { Some(Ordering::Greater) }
             }
-            fn lt(&self, $other: &$rhs) -> bool { probe(|a| ops::lt(a, self.expr(), $operand)) }
-            fn le(&self, $other: &$rhs) -> bool { probe(|a| ops::le(a, self.expr(), $operand)) }
-            fn gt(&self, $other: &$rhs) -> bool { probe(|a| ops::gt(a, self.expr(), $operand)) }
-            fn ge(&self, $other: &$rhs) -> bool { probe(|a| ops::ge(a, self.expr(), $operand)) }
+            fn lt(&self, $other: &$rhs) -> bool { self.compare(CmpOp::Lt, $operand) }
+            fn le(&self, $other: &$rhs) -> bool { self.compare(CmpOp::Le, $operand) }
+            fn gt(&self, $other: &$rhs) -> bool { self.compare(CmpOp::Gt, $operand) }
+            fn ge(&self, $other: &$rhs) -> bool { self.compare(CmpOp::Ge, $operand) }
         }
     };
 }
 proxy_comparison!(OrdSem, T, other, Cap(other));
-proxy_comparison!(ColumnType, Val<T>, other, other.expr());
+proxy_comparison!(ColumnType, Val<T>, other, *other);
 
 macro_rules! reversed_comparison {
     ($($t:ty),+) => {$(
         impl PartialEq<crate::capture::Val<$t>> for $t {
             fn eq(&self, other: &crate::capture::Val<$t>) -> bool { other.eq(self) }
+            fn ne(&self, other: &crate::capture::Val<$t>) -> bool { other.ne(self) }
         }
         impl PartialOrd<crate::capture::Val<$t>> for $t {
             fn partial_cmp(&self, other: &crate::capture::Val<$t>) -> Option<std::cmp::Ordering> {
@@ -260,10 +413,6 @@ reversed_comparison!(i64, i8, i16, i32, u8, u16, u32, f32, f64);
 
 macro_rules! scalar_proxy {
     ($($t:ty),+) => {$(
-        impl LinqField for $t {
-            type Proxy = Val<$t>;
-            const BRANCH_STATES: usize = 1;
-        }
         impl IntoScalar for $t {
             fn into_scalar(self) -> Scalar { self.to_scalar() }
         }
@@ -275,13 +424,13 @@ scalar_proxy!(i8, i16, i32, u8, u16, u32, f32, f64, char, Vec<u8>);
 // Text literals are borrowed, including Some("text").
 impl<T: OrdSem> PartialEq<Option<T>> for Val<Option<T>> {
     fn eq(&self, other: &Option<T>) -> bool {
-        probe(|a| ops::eq(a, self.expr(), Cap(other)))
+        probe(|a| ops::eq(a, *self, Cap(other)))
     }
 }
 macro_rules! literal_equality {
     ($($col:ty => $rhs:ty),+ $(,)?) => {$(
         impl PartialEq<$rhs> for Val<$col> {
-            fn eq(&self, other: &$rhs) -> bool { probe(|a| ops::eq(a, self.expr(), Cap(other))) }
+            fn eq(&self, other: &$rhs) -> bool { probe(|a| ops::eq(a, *self, Cap(other))) }
         }
     )+};
 }
@@ -292,20 +441,20 @@ literal_equality!(
     Vec<u8> => &[u8], Vec<u8> => Vec<u8>, Option<Vec<u8>> => Option<Vec<u8>>,
 );
 impl<const N: usize> PartialEq<&[u8; N]> for Val<Vec<u8>> {
-    fn eq(&self, other: &&[u8; N]) -> bool { probe(|a| ops::eq(a, self.expr(), Cap(other))) }
+    fn eq(&self, other: &&[u8; N]) -> bool { probe(|a| ops::eq(a, *self, Cap(other))) }
 }
 
 impl Val<String> {
     /// Whole-text, case-sensitive wildcard match. A separator confines * and ? to
     /// one component, and a complete ** component spans zero or more components.
     pub fn matches_pattern(self, pattern: &str, separator: Option<char>) -> bool {
-        probe(|a| self.expr().matches_pattern(a, pattern, separator))
+        probe(|a| self.expr(a).matches_pattern(a, pattern, separator))
     }
     pub fn starts_with(self, prefix: &str) -> bool {
-        probe(|a| self.expr().starts_with(a, prefix))
+        probe(|a| self.expr(a).starts_with(a, prefix))
     }
     pub fn contains(self, needle: &str) -> bool {
-        probe(|a| self.expr().contains(a, needle))
+        probe(|a| self.expr(a).contains(a, needle))
     }
     /// Tests whether at least `minimum` entries in `needles` occur in this text.
     /// Like `str::contains`, this is case sensitive and an empty needle always matches.
@@ -316,21 +465,24 @@ impl Val<String> {
         minimum: usize,
     ) -> bool {
         let terms = expression::capture_needles(needles);
-        probe(|a| Ex::new(expression::contains_at_least(a, self.id, terms, minimum)))
+        probe(|a| {
+            let id = self.expr(a).id;
+            Ex::new(expression::contains_at_least(a, id, terms, minimum))
+        })
     }
     pub fn trim(self) -> Val<String> {
-        build(|a| self.expr().trim(a))
+        build(|a| self.expr(a).trim(a))
     }
     /// Rust `str::len()` semantics: UTF-8 byte length (`"é".len() == 2`).
     pub fn len(self) -> Val<usize> {
-        build(|a| self.expr().len(a))
+        build(|a| self.expr(a).len(a))
     }
     pub fn is_empty(self) -> bool {
-        probe(|a| self.expr().is_empty(a))
+        probe(|a| self.expr(a).is_empty(a))
     }
     /// Rust `str::chars()` iterator proxy (`p.name.chars().count()`).
     pub fn chars(self) -> CharsVal {
-        CharsVal { str_id: self.id }
+        CharsVal { text: self }
     }
     pub fn as_str(self) -> Val<String> {
         self
@@ -345,60 +497,51 @@ impl Val<String> {
 
 impl<T> Val<Option<T>> {
     pub fn is_none(self) -> bool {
-        probe(|a| self.expr().is_none(a))
+        probe(|a| self.expr(a).is_none(a))
     }
     pub fn is_some(self) -> bool {
         !self.is_none()
     }
     pub fn is_some_and<F: Fn(Val<T>) -> bool>(self, f: F) -> bool {
-        self.is_some() && f(Val::new(self.id))
+        self.is_some() && f(Val::new(self.id()))
     }
 }
 impl<T: ColumnType> Val<Option<T>> {
     pub fn unwrap_or(self, fallback: T) -> Val<T> {
-        build(|a| self.expr().unwrap_or(a, fallback))
+        build(|a| self.expr(a).unwrap_or(a, fallback))
     }
 }
 
 // ============================================================================
-// Multi-valued decision diagram (MDD) and canonicalizer
-// ============================================================================
-//
-// The tracer is generic over the entity: the static dimensions come from
-// `Queryable::STATIC_DIMS`, and an enum node has one branch per variant of its enum.
-// The `<= 64` static-state cap is asserted at compile time by `#[derive(Queryable)]`.
+// Binary decision diagram in evaluation order
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct MddId(u32);
+struct BddId(u32);
+impl BddId {
+    // The first two IDs are fixed Boolean terminals.
+    fn entry(index: usize) -> Self { Self(index as u32 + 2) }
+}
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-enum MddNode {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum BddNode {
     BoolTerm(bool),
-    ExprTerm(ExprId),
-    Binary { cond: ExprId, low: MddId, high: MddId },
-    Multi { field: FieldId, variants: &'static [&'static str], branches: Vec<MddId> },
+    ExprTerm(Atom),
+    Binary { cond: Atom, low: BddId, high: BddId },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum CanonicalVar {
-    Binary(ExprId),
-    Multi(FieldId, &'static [&'static str]),
-}
 
-struct MddTable {
-    nodes: Vec<MddNode>,
-    dedup: HashMap<MddNode, MddId>,
+struct BddTable {
+    nodes: Entries<BddNode>,
+    dedup: HashMap<BddNode, BddId>,
     work_left: Cell<usize>,
-    has_fallible_conditions: bool,
 }
 
-impl MddTable {
+impl BddTable {
     fn new() -> Self {
         Self {
-            nodes: vec![MddNode::BoolTerm(false), MddNode::BoolTerm(true)],
+            nodes: Entries::default(),
             dedup: HashMap::new(),
             work_left: Cell::new(MAX_TOTAL_DECISIONS * MAX_DECISIONS_PER_PROBE),
-            has_fallible_conditions: false,
         }
     }
     fn exhausted(&self) -> bool { self.work_left.get() == 0 }
@@ -407,408 +550,115 @@ impl MddTable {
         self.work_left.set(remaining.saturating_sub(1));
         remaining != 0
     }
-    fn false_id(&self) -> MddId { MddId(0) }
-    fn true_id(&self) -> MddId { MddId(1) }
+    // The two terminals occupy no entries in the diagram.
+    fn false_id(&self) -> BddId { BddId(0) }
+    fn true_id(&self) -> BddId { BddId(1) }
+    fn node(&self, id: BddId) -> &BddNode {
+        match id.0 {
+            0 => &BddNode::BoolTerm(false),
+            1 => &BddNode::BoolTerm(true),
+            n => &self.nodes[n as usize - 2],
+        }
+    }
 
-    fn intern(&mut self, node: MddNode) -> MddId {
+    fn leaf(&mut self, term: LeafTerm) -> BddId {
+        let value = match term {
+            LeafTerm::Bool(b) => return if b { self.true_id() } else { self.false_id() },
+            LeafTerm::Field(id) => Atom::Known(KnownExpr::Field(id)),
+            LeafTerm::Expr(id) => Atom::Built(id),
+        };
+        self.intern(BddNode::ExprTerm(value))
+    }
+
+    fn intern(&mut self, node: BddNode) -> BddId {
         // Small diagrams already have all their keys in the node vector. Only build the
         // second index when the diagram grows, preserving IDs across the transition.
         const LINEAR_LIMIT: usize = 8;
         if self.dedup.is_empty() {
-            if let Some(i) = self.nodes.iter().position(|n| n == &node) { return MddId(i as u32); }
+            if let Some(i) = self.nodes.iter().position(|n| n == &node) { return BddId::entry(i); }
             if self.nodes.len() < LINEAR_LIMIT {
-                let id = MddId(self.nodes.len() as u32);
+                let id = BddId::entry(self.nodes.len());
                 self.nodes.push(node);
                 return id;
             }
-            self.dedup.extend(self.nodes.iter().cloned().enumerate().map(|(i, n)| (n, MddId(i as u32))));
+            self.dedup.extend(self.nodes.iter().copied().enumerate().map(|(i, n)| (n, BddId::entry(i))));
         }
         if let Some(&id) = self.dedup.get(&node) { return id; }
-        let id = MddId(self.nodes.len() as u32);
-        self.nodes.push(node.clone());
+        let id = BddId::entry(self.nodes.len());
+        self.nodes.push(node);
         self.dedup.insert(node, id);
         id
     }
 
-    fn mk_binary(&mut self, cond: ExprId, low: MddId, high: MddId) -> MddId {
-        if low == high { return low; }
-        self.intern(MddNode::Binary { cond, low, high })
+    fn lower(&self, id: BddId, arena: &mut PlanArena) -> ExprId {
+        self.root(id, arena).lower(arena)
     }
 
-    // Native flags are probed outside symbolic decisions. If both traces start with
-    // the same decision, that test is unconditional. Emit it once before the flag.
-    fn join_traces(&mut self, flag: ExprId, low: MddId, high: MddId) -> MddId {
-        if self.has_fallible_conditions && low != high {
-            if let (
-                MddNode::Binary { cond, low: ll, high: lh },
-                MddNode::Binary { cond: other, low: hl, high: hh },
-            ) = (&self.nodes[low.0 as usize], &self.nodes[high.0 as usize]) {
-                if cond == other {
-                    let (cond, ll, lh, hl, hh) = (*cond, *ll, *lh, *hl, *hh);
-                    let low = self.mk_binary(flag, ll, hl);
-                    let high = self.mk_binary(flag, lh, hh);
-                    return self.intern(MddNode::Binary { cond, low, high });
-                }
-            }
-        }
-        self.mk_binary(flag, low, high)
-    }
-
-    fn mk_multi(&mut self, field: FieldId, variants: &'static [&'static str], branches: Vec<MddId>) -> MddId {
-        if branches.iter().all(|b| *b == branches[0]) { return branches[0]; }
-        self.intern(MddNode::Multi { field, variants, branches })
-    }
-
-    fn collect_vars(&self, id: MddId, out: &mut Vec<CanonicalVar>) {
-        if !self.step() { return; }
-        match &self.nodes[id.0 as usize] {
-            MddNode::BoolTerm(_) | MddNode::ExprTerm(_) => {}
-            MddNode::Binary { cond, low, high } => {
-                let v = CanonicalVar::Binary(*cond);
-                if !out.contains(&v) { out.push(v); }
-                self.collect_vars(*low, out);
-                self.collect_vars(*high, out);
-            }
-            MddNode::Multi { field, variants, branches } => {
-                let v = CanonicalVar::Multi(*field, variants);
-                if !out.contains(&v) { out.push(v); }
-                for &b in branches { self.collect_vars(b, out); }
-            }
-        }
-    }
-
-    fn cofactor_binary(&mut self, id: MddId, target: ExprId, val: bool) -> MddId {
-        if !self.step() { return self.false_id(); }
-        match self.nodes[id.0 as usize].clone() {
-            MddNode::BoolTerm(_) | MddNode::ExprTerm(_) => id,
-            MddNode::Binary { cond, low, high } => {
-                if cond == target {
-                    if val { high } else { low }
-                } else {
-                    let l = self.cofactor_binary(low, target, val);
-                    let h = self.cofactor_binary(high, target, val);
-                    self.mk_binary(cond, l, h)
-                }
-            }
-            MddNode::Multi { field, variants, branches } => {
-                let bs = branches.into_iter().map(|b| self.cofactor_binary(b, target, val)).collect();
-                self.mk_multi(field, variants, bs)
-            }
-        }
-    }
-
-    fn cofactor_multi(&mut self, id: MddId, target: FieldId, idx: usize) -> MddId {
-        if !self.step() { return self.false_id(); }
-        match self.nodes[id.0 as usize].clone() {
-            MddNode::BoolTerm(_) | MddNode::ExprTerm(_) => id,
-            MddNode::Binary { cond, low, high } => {
-                let l = self.cofactor_multi(low, target, idx);
-                let h = self.cofactor_multi(high, target, idx);
-                self.mk_binary(cond, l, h)
-            }
-            MddNode::Multi { field, variants, branches } => {
-                if field == target {
-                    branches[idx]
-                } else {
-                    let bs = branches.into_iter().map(|b| self.cofactor_multi(b, target, idx)).collect();
-                    self.mk_multi(field, variants, bs)
-                }
-            }
-        }
-    }
-
-    fn canonicalize_order(&mut self, root: MddId, arena: &PlanArena) -> MddId {
-        // Rebuilding by cofactors can move a guard or a checked condition ahead of the
-        // branch that originally reached it, even when variables are in discovery order.
-        if self.has_fallible_conditions { return root; }
-        let terminal = |id: MddId| matches!(self.nodes[id.0 as usize], MddNode::BoolTerm(_) | MddNode::ExprTerm(_));
-        let already_ordered = match &self.nodes[root.0 as usize] {
-            MddNode::Binary { low, high, .. } => terminal(*low) && terminal(*high),
-            MddNode::Multi { branches, .. } => branches.iter().copied().all(terminal),
-            _ => true,
-        };
-        if already_ordered { return root; }
-        let mut vars = Vec::new();
-        self.collect_vars(root, &mut vars);
-        // Allocation-free canonical variable order.
-        let prefix = |v: &CanonicalVar| match *v {
-            CanonicalVar::Binary(eid) => arena.canonical_prefix(eid),
-            CanonicalVar::Multi(fid, _) => (fid.0, 2u8, 1u64.checked_shl(u32::from(fid.0)).unwrap_or(0)),
-        };
-        vars.sort_by(|x, y| {
-            prefix(x).cmp(&prefix(y)).then_with(|| match (x, y) {
-                (CanonicalVar::Binary(a), CanonicalVar::Binary(b)) => arena.cmp_structural(*a, *b),
-                (CanonicalVar::Multi(..), CanonicalVar::Binary(_)) => Ordering::Less,
-                (CanonicalVar::Binary(_), CanonicalVar::Multi(..)) => Ordering::Greater,
-                (CanonicalVar::Multi(a, _), CanonicalVar::Multi(b, _)) => a.cmp(b),
-            })
-        });
-
-        fn rebuild(
-            idx: usize,
-            cur: MddId,
-            vars: &[CanonicalVar],
-            tbl: &mut MddTable,
-            memo: &mut HashMap<(usize, MddId), MddId>,
-        ) -> MddId {
-            if !tbl.step() { return tbl.false_id(); }
-            if idx == vars.len()
-                || matches!(tbl.nodes[cur.0 as usize], MddNode::BoolTerm(_) | MddNode::ExprTerm(_))
-            {
-                return cur;
-            }
-            if let Some(&c) = memo.get(&(idx, cur)) {
-                return c;
-            }
-            let res = match vars[idx] {
-                CanonicalVar::Binary(cond) => {
-                    let l_sub = tbl.cofactor_binary(cur, cond, false);
-                    let h_sub = tbl.cofactor_binary(cur, cond, true);
-                    let l = rebuild(idx + 1, l_sub, vars, tbl, memo);
-                    let h = rebuild(idx + 1, h_sub, vars, tbl, memo);
-                    tbl.mk_binary(cond, l, h)
-                }
-                CanonicalVar::Multi(fid, variants) => {
-                    let mut bs = Vec::with_capacity(variants.len());
-                    for i in 0..variants.len() {
-                        let sub = tbl.cofactor_multi(cur, fid, i);
-                        bs.push(rebuild(idx + 1, sub, vars, tbl, memo));
-                    }
-                    tbl.mk_multi(fid, variants, bs)
-                }
-            };
-            memo.insert((idx, cur), res);
-            res
-        }
-
-        let mut memo = HashMap::new();
-        rebuild(0, root, &vars, self, &mut memo)
-    }
-
-    fn to_bool_expr(&self, id: MddId, arena: &mut PlanArena) -> ExprId {
-        if let Some(error) = arena.capture_error() { return arena.refuse(error); }
-        if !self.step() { return arena.refuse(CaptureError::DecisionDiagram); }
-        match &self.nodes[id.0 as usize] {
-            MddNode::BoolTerm(b) => arena.intern(ExprNode::ConstBool(*b)),
-            MddNode::ExprTerm(e) => *e,
-            MddNode::Binary { cond, low, high } => {
+    // All output slots use the same reducer. Only Boolean terminals enable
+    // logical rewrites. Value branches retain their ordered CASE expression.
+    fn root(&self, id: BddId, arena: &mut PlanArena) -> Atom {
+        if let Some(error) = arena.capture_error() { return Atom::Built(arena.refuse(error)); }
+        if !self.step() { return Atom::Built(arena.refuse(CaptureError::DecisionDiagram)); }
+        Atom::Built(match self.node(id) {
+            BddNode::BoolTerm(b) => arena.intern(ExprNode::ConstBool(*b)),
+            BddNode::ExprTerm(e) => return *e,
+            BddNode::Binary { cond, low, high } => {
                 let f = self.false_id();
                 let t = self.true_id();
-                if *low == f && *high == t {
-                    *cond
-                } else if *low == t && *high == f {
-                    arena.mk_negated(*cond)
+                // Only identity can pass the decision through. Equal outcomes
+                // must still evaluate a potentially checked condition.
+                if *low == f && *high == t { return *cond; }
+                let cond = cond.lower(arena);
+                if *low == t && *high == f {
+                    arena.mk_negated(cond)
                 } else if low == high {
-                    let value = self.to_bool_expr(*low, arena);
-                    arena.intern(ExprNode::CaseWhen { arms: vec![(*cond, value)], else_expr: value })
+                    let value = self.lower(*low, arena);
+                    arena.intern(ExprNode::CaseWhen { arms: vec![(cond, value)], else_expr: value })
                 } else if *low == f {
-                    let h = self.to_bool_expr(*high, arena);
-                    arena.mk_and(*cond, h)
+                    let h = self.lower(*high, arena);
+                    arena.mk_and(cond, h)
                 } else if *high == f {
-                    let nc = arena.mk_negated(*cond);
-                    let l = self.to_bool_expr(*low, arena);
+                    let nc = arena.mk_negated(cond);
+                    let l = self.lower(*low, arena);
                     arena.mk_and(nc, l)
                 } else if *low == t {
-                    let nc = arena.mk_negated(*cond);
-                    let h = self.to_bool_expr(*high, arena);
+                    let nc = arena.mk_negated(cond);
+                    let h = self.lower(*high, arena);
                     arena.mk_or(nc, h)
                 } else if *high == t {
-                    let l = self.to_bool_expr(*low, arena);
-                    arena.mk_or(*cond, l)
-                } else if self.has_fallible_conditions {
-                    let h = self.to_bool_expr(*high, arena);
-                    let l = self.to_bool_expr(*low, arena);
-                    arena.intern(ExprNode::CaseWhen { arms: vec![(*cond, h)], else_expr: l })
+                    let l = self.lower(*low, arena);
+                    arena.mk_or(cond, l)
                 } else {
-                    let h = self.to_bool_expr(*high, arena);
-                    let pos = arena.mk_and(*cond, h);
-                    let nc = arena.mk_negated(*cond);
-                    let l = self.to_bool_expr(*low, arena);
-                    let neg = arena.mk_and(nc, l);
-                    arena.mk_or(pos, neg)
-                }
-            }
-            MddNode::Multi { field, variants, branches } => {
-                // Group variants (kept in declaration order) by the sub-diagram they lead to.
-                let sym = |i: usize| Scalar::Sym(SymVal { ord: i as u16, variants });
-                let mut groups: Vec<(MddId, Vec<usize>)> = Vec::new();
-                for (i, &child) in branches.iter().enumerate() {
-                    if child == self.false_id() { continue; }
-                    if let Some(g) = groups.iter_mut().find(|(c, _)| *c == child) {
-                        g.1.push(i);
-                    } else {
-                        groups.push((child, vec![i]));
+                    // Both arms read the same second test, with opposite polarity.
+                    // Recover the same comparison that an explicit expression emits.
+                    if let (BddNode::Binary { cond: a, low: ll, high: lh },
+                            BddNode::Binary { cond: b, low: hl, high: hh }) =
+                        (self.node(*low), self.node(*high))
+                    {
+                        if a == b && ll == hh && lh == hl {
+                            let op = match (*hl, *hh) {
+                                pair if pair == (f, t) => Some(CmpOp::Eq),
+                                pair if pair == (t, f) => Some(CmpOp::Ne),
+                                _ => None,
+                            };
+                            if let Some(op) = op {
+                                let right = a.lower(arena);
+                                return Atom::Built(arena.compare(op, cond, right));
+                            }
+                        }
                     }
-                }
-                if groups.is_empty() {
-                    return arena.intern(ExprNode::ConstBool(false));
-                }
-                let mut disjuncts = Vec::new();
-                for (child, names) in groups {
-                    let lhs = arena.intern(ExprNode::Field(*field));
-                    let enum_cond = if names.len() == 1 {
-                        let rhs = arena.bind_param(sym(names[0]));
-                        arena.compare(CmpOp::Eq, lhs, rhs)
-                    } else {
-                        expression::in_set(arena, lhs, names.into_iter().map(sym).collect())
-                    };
-                    if child == self.true_id() {
-                        disjuncts.push(enum_cond);
-                    } else {
-                        let sub = self.to_bool_expr(child, arena);
-                        disjuncts.push(arena.mk_and(enum_cond, sub));
-                    }
-                }
-                if disjuncts.len() == 1 { disjuncts[0] } else { arena.intern(ExprNode::Or(disjuncts)) }
-            }
-        }
-    }
-
-    fn to_value_expr(&mut self, id: MddId, arena: &mut PlanArena) -> ExprId {
-        let canon = self.canonicalize_order(id, arena);
-        if let MddNode::ExprTerm(e) = self.nodes[canon.0 as usize] {
-            return e;
-        }
-        // A slot whose every outcome is a native `bool` is a
-        // predicate, so `|p| p.available` reduces to the column and `|p| p.price > 10` to the
-        // comparison, not to `CASE WHEN .. THEN TRUE ELSE FALSE`.
-        if !self.has_expr_term(canon) {
-            return self.to_bool_expr(canon, arena);
-        }
-        if self.has_fallible_conditions {
-            return self.to_ordered_value_expr(canon, arena);
-        }
-        // A native enum field returned as is: every branch of its node yields that branch's own
-        // variant, which is the column itself.
-        if let MddNode::Multi { field, variants, branches } = &self.nodes[canon.0 as usize] {
-            let identity = branches.iter().enumerate().all(|(i, b)| match self.nodes[b.0 as usize] {
-                MddNode::ExprTerm(e) => matches!(
-                    arena.node(e),
-                    ExprNode::Param(p) if *arena.param(*p) == Scalar::Sym(SymVal { ord: i as u16, variants })
-                ),
-                _ => false,
-            });
-            if identity {
-                return arena.intern(ExprNode::Field(*field));
-            }
-        }
-        // Mixed constant-bool and expression outcomes (a `Val<bool>` column in one branch only).
-        let canon = self.bool_terms_to_exprs(canon, arena);
-        let mut counts: Vec<(ExprId, usize)> = Vec::new();
-        self.count_terminals(canon, &mut counts);
-        if self.exhausted() { return arena.refuse(CaptureError::DecisionDiagram); }
-        counts.sort_by(|a, b| b.1.cmp(&a.1));
-        let else_expr = counts[0].0;
-
-        let mut arms = Vec::new();
-        for &(target_expr, _) in &counts[1..] {
-            let cond_mdd = self.project_target_to_bool(canon, target_expr);
-            let canon_cond = self.canonicalize_order(cond_mdd, arena);
-            let cond_ast = self.to_bool_expr(canon_cond, arena);
-            arms.push((cond_ast, target_expr));
-        }
-        arms.reverse();
-        arena.intern(ExprNode::CaseWhen { arms, else_expr })
-    }
-
-    fn to_ordered_value_expr(&self, id: MddId, arena: &mut PlanArena) -> ExprId {
-        if let Some(error) = arena.capture_error() { return arena.refuse(error); }
-        if !self.step() { return arena.refuse(CaptureError::DecisionDiagram); }
-        match &self.nodes[id.0 as usize] {
-            MddNode::ExprTerm(e) => *e,
-            MddNode::BoolTerm(b) => arena.intern(ExprNode::ConstBool(*b)),
-            MddNode::Binary { cond, low, high } => {
-                let value = self.to_ordered_value_expr(*high, arena);
-                let else_expr = if low == high { value } else { self.to_ordered_value_expr(*low, arena) };
-                arena.intern(ExprNode::CaseWhen { arms: vec![(*cond, value)], else_expr })
-            }
-            MddNode::Multi { field, variants, branches } => {
-                let lhs = arena.intern(ExprNode::Field(*field));
-                let (last, others) = branches.split_last().expect("a queryable enum has at least one variant");
-                let arms = others.iter().enumerate().map(|(i, &child)| {
-                    let rhs = arena.bind_param(Scalar::Sym(SymVal { ord: i as u16, variants }));
-                    let cond = arena.compare(CmpOp::Eq, lhs, rhs);
-                    (cond, self.to_ordered_value_expr(child, arena))
-                }).collect();
-                let else_expr = self.to_ordered_value_expr(*last, arena);
-                arena.intern(ExprNode::CaseWhen { arms, else_expr })
-            }
-        }
-    }
-
-    fn has_expr_term(&self, id: MddId) -> bool {
-        if !self.step() { return false; }
-        match &self.nodes[id.0 as usize] {
-            MddNode::ExprTerm(_) => true,
-            MddNode::BoolTerm(_) => false,
-            MddNode::Binary { low, high, .. } => self.has_expr_term(*low) || self.has_expr_term(*high),
-            MddNode::Multi { branches, .. } => branches.iter().any(|b| self.has_expr_term(*b)),
-        }
-    }
-
-    fn bool_terms_to_exprs(&mut self, id: MddId, arena: &mut PlanArena) -> MddId {
-        if !self.step() { return self.false_id(); }
-        match self.nodes[id.0 as usize].clone() {
-            MddNode::ExprTerm(_) => id,
-            MddNode::BoolTerm(b) => {
-                let e = arena.intern(ExprNode::ConstBool(b));
-                self.intern(MddNode::ExprTerm(e))
-            }
-            MddNode::Binary { cond, low, high } => {
-                let (l, h) = (self.bool_terms_to_exprs(low, arena), self.bool_terms_to_exprs(high, arena));
-                self.mk_binary(cond, l, h)
-            }
-            MddNode::Multi { field, variants, branches } => {
-                let bs = branches.into_iter().map(|b| self.bool_terms_to_exprs(b, arena)).collect();
-                self.mk_multi(field, variants, bs)
-            }
-        }
-    }
-
-    fn count_terminals(&self, id: MddId, out: &mut Vec<(ExprId, usize)>) {
-        if !self.step() { return; }
-        match &self.nodes[id.0 as usize] {
-            MddNode::ExprTerm(e) => {
-                if let Some(entry) = out.iter_mut().find(|(x, _)| *x == *e) {
-                    entry.1 += 1;
-                } else {
-                    out.push((*e, 1));
+                    let h = self.lower(*high, arena);
+                    let l = self.lower(*low, arena);
+                    arena.intern(ExprNode::CaseWhen { arms: vec![(cond, h)], else_expr: l })
                 }
             }
-            MddNode::Binary { low, high, .. } => {
-                self.count_terminals(*low, out);
-                self.count_terminals(*high, out);
-            }
-            MddNode::Multi { branches, .. } => {
-                for &b in branches { self.count_terminals(b, out); }
-            }
-            MddNode::BoolTerm(_) => {}
-        }
-    }
-
-    fn project_target_to_bool(&mut self, id: MddId, target: ExprId) -> MddId {
-        if !self.step() { return self.false_id(); }
-        match self.nodes[id.0 as usize].clone() {
-            MddNode::ExprTerm(e) => if e == target { self.true_id() } else { self.false_id() },
-            MddNode::BoolTerm(b) => if b { self.true_id() } else { self.false_id() },
-            MddNode::Binary { cond, low, high } => {
-                let l = self.project_target_to_bool(low, target);
-                let h = self.project_target_to_bool(high, target);
-                self.mk_binary(cond, l, h)
-            }
-            MddNode::Multi { field, variants, branches } => {
-                let bs = branches.into_iter().map(|b| self.project_target_to_bool(b, target)).collect();
-                self.mk_multi(field, variants, bs)
-            }
-        }
+        })
     }
 }
 
 struct Trace<'t, T: Queryable, F, MapOut> {
     f: &'t F,
     map_out: &'t MapOut,
-    /// `Field` expression per static dimension (used as the MDD variable of a native bool).
-    dim_exprs: Vec<ExprId>,
     _entity: PhantomData<fn() -> T>,
 }
 
@@ -816,130 +666,93 @@ impl<T, Out, F, MapOut, Roots> Trace<'_, T, F, MapOut>
 where
     T: Queryable,
     F: Fn(&T::Proxy) -> Out,
-    MapOut: Fn(&Out, &mut MddTable) -> Roots,
-    Roots: AsRef<[MddId]> + AsMut<[MddId]>,
+    MapOut: Fn(&Out, &mut BddTable) -> Roots,
+    Roots: AsRef<[BddId]> + AsMut<[BddId]>,
 {
     // A predicate has one root on the stack. A projection carries one per output slot.
-    fn join_binary(mdd: &mut MddTable, cond: ExprId, mut low: Roots, high: Roots, fallible: bool) -> Roots {
-        mdd.has_fallible_conditions |= fallible;
-        for (low, &high) in low.as_mut().iter_mut().zip(high.as_ref()) {
-            *low = if fallible {
-                // Equal outcomes still depend on this decision completing successfully.
-                mdd.intern(MddNode::Binary { cond, low: *low, high })
-            } else {
-                mdd.join_traces(cond, *low, high)
-            };
+    fn join_binary(bdd: &mut BddTable, cond: Atom, mut low: Roots, high: Roots) -> Roots {
+        // A branch that contributes to one output must not wrap independent
+        // siblings. If it changes no result, retain its check once.
+        let observable = low.as_ref() != high.as_ref();
+        for (slot, (low, &high)) in low.as_mut().iter_mut().zip(high.as_ref()).enumerate() {
+            if *low == high && (observable || slot != 0) { continue; }
+            *low = bdd.intern(BddNode::Binary { cond, low: *low, high });
         }
         low
     }
 
-    /// Enumerates every combination of the native (`bool` / enum) fields.
-    fn step_static(&self, idx: usize, picks: &mut [usize], mdd: &mut MddTable) -> Result<Roots, CaptureError> {
-        let dims = T::static_dims();
-        let Some(&dim) = dims.get(idx) else {
-            let proxy = DRIVER.with(|d| T::make_proxy(&mut d.borrow_mut().arena, picks));
-            return self.step_dynamic(&proxy, mdd);
-        };
-        match dim {
-            StaticDim::Bool(_) => {
-                picks[idx] = 0;
-                let low = self.step_static(idx + 1, picks, mdd)?;
-                picks[idx] = 1;
-                let high = self.step_static(idx + 1, picks, mdd)?;
-                picks[idx] = 0;
-                Ok(Self::join_binary(mdd, self.dim_exprs[idx], low, high, false))
-            }
-            StaticDim::Enum(field, variants) => {
-                let mut per_state = (0..variants.len()).map(|state| {
-                    picks[idx] = state;
-                    self.step_static(idx + 1, picks, mdd)
-                }).collect::<Result<Vec<_>, _>>()?;
-                picks[idx] = 0;
-                let mut roots = per_state.pop().expect("a queryable enum has at least one variant");
-                for (slot, last) in roots.as_mut().iter_mut().enumerate() {
-                    let branches = per_state.iter().map(|r| r.as_ref()[slot]).chain(std::iter::once(*last));
-                    *last = mdd.mk_multi(field, variants, branches.collect());
-                }
-                Ok(roots)
-            }
-        }
-    }
-
-    /// Replays the closure, forcing each prefix until every path is explored.
-    fn step_dynamic(&self, proxy: &T::Proxy, mdd: &mut MddTable) -> Result<Roots, CaptureError> {
-        DRIVER.with_borrow_mut(|ctx| ctx.arena.capture_error().map_or(Ok(()), Err))?;
-        DRIVER.with_borrow_mut(|ctx| {
+    // Each call visits one new leaf. The path already contains the false answers
+    // we just observed, so only the true siblings require another invocation.
+    fn walk(&self, bdd: &mut BddTable) -> Result<Roots, CaptureError> {
+        let (depth, proxy) = DRIVER.with_borrow_mut(|ctx| {
             ctx.cursor = 0;
-            ctx.next_atom = None;
-        });
-        let out = (self.f)(proxy);
-        let (next, longer_path) = DRIVER.with_borrow(|ctx| {
-            if let Some(error) = ctx.arena.capture_error() { return Err(error); }
-            if ctx.cursor < ctx.prefix.len() { return Err(CaptureError::ReplayDrift); }
-            let next = ctx.next_atom.map(|atom| (atom, ctx.arena.is_fallible(atom)));
-            Ok((next, ctx.cursor > ctx.prefix.len() + 1))
+            ctx.decisions = 0;
+            let proxy = T::make_proxy(&mut ctx.arena, Probe(Some(&ctx.path)));
+            ctx.arena.capture_error().map_or(Ok((ctx.path.len(), proxy)), Err)
         })?;
-        let Some((atom, fallible)) = next else { return Ok((self.map_out)(&out, mdd)); };
-
-        let low = if longer_path {
-            DRIVER.with_borrow_mut(|ctx| ctx.prefix.push((atom, false)));
-            let low = self.step_dynamic(proxy, mdd)?;
-            DRIVER.with_borrow_mut(|ctx| ctx.prefix.pop());
-            low
-        } else {
-            (self.map_out)(&out, mdd)
-        };
-        DRIVER.with_borrow_mut(|ctx| ctx.prefix.push((atom, true)));
-        let high = self.step_dynamic(proxy, mdd)?;
-        DRIVER.with_borrow_mut(|ctx| ctx.prefix.pop());
-        Ok(Self::join_binary(mdd, atom, low, high, fallible))
+        let out = (self.f)(&proxy);
+        DRIVER.with_borrow_mut(|ctx| {
+            ctx.finish_lookup();
+            if let Some(error) = ctx.arena.capture_error() { return Err(error); }
+            if ctx.cursor < depth { return Err(CaptureError::ReplayDrift); }
+            Ok(())
+        })?;
+        let mut roots = (self.map_out)(&out, bdd);
+        while let Some(atom) = DRIVER.with_borrow_mut(|ctx| {
+            if ctx.path.len() == depth { return None; }
+            let (atom, choice) = ctx.path.last_mut().unwrap();
+            *choice = true;
+            Some(*atom)
+        }) {
+            let high = self.walk(bdd)?;
+            DRIVER.with_borrow_mut(|ctx| ctx.backtrack());
+            roots = Self::join_binary(bdd, atom, roots, high);
+        }
+        Ok(roots)
     }
 }
 
-fn trace_mdds<T, Out, F, MapOut, Roots>(
+fn trace_bdds<T, Out, F, MapOut, Roots>(
     arena: &mut PlanArena,
-    mdd: &mut MddTable,
+    bdd: &mut BddTable,
     f: &F,
     map_out: &MapOut,
 ) -> Result<Roots, CaptureError>
 where
     T: Queryable,
     F: Fn(&T::Proxy) -> Out,
-    MapOut: Fn(&Out, &mut MddTable) -> Roots,
-    Roots: AsRef<[MddId]> + AsMut<[MddId]>,
+    MapOut: Fn(&Out, &mut BddTable) -> Roots,
+    Roots: AsRef<[BddId]> + AsMut<[BddId]>,
 {
     let _scope = DriverScope::enter(arena);
 
-    let dim_exprs = T::static_dims()
-        .iter()
-        .map(|d| match *d {
-            StaticDim::Bool(f) | StaticDim::Enum(f, _) => driver_intern(ExprNode::Field(f)),
-        })
-        .collect();
-    let trace = Trace::<T, F, MapOut> { f, map_out, dim_exprs, _entity: PhantomData };
-    let mut picks = vec![0usize; T::static_dims().len()];
-    trace.step_static(0, &mut picks, mdd)
+    let trace = Trace::<T, F, MapOut> { f, map_out, _entity: PhantomData };
+    trace.walk(bdd)
 }
 
 pub fn capture_predicate<T: Queryable, F: Fn(&T::Proxy) -> bool>(arena: &mut PlanArena, f: F) -> ExprId {
-    let mut mdd = MddTable::new();
-    let roots = trace_mdds::<T, _, _, _, _>(arena, &mut mdd, &f, &|&b, tbl: &mut MddTable| {
-        [if b { tbl.true_id() } else { tbl.false_id() }]
+    capture_atom::<T>(arena, |p| LeafTerm::Bool(f(p))).lower(arena)
+}
+
+pub(crate) fn capture_atom<T: Queryable>(arena: &mut PlanArena, f: impl Fn(&T::Proxy) -> LeafTerm) -> Atom {
+    let mut bdd = BddTable::new();
+    let roots = trace_bdds::<T, _, _, _, _>(arena, &mut bdd, &f, &|&term, tbl: &mut BddTable| {
+        [tbl.leaf(term)]
     });
     let roots = match roots {
         Ok(roots) => roots,
-        Err(error) => return arena.refuse(error),
+        Err(error) => return Atom::Built(arena.refuse(error)),
     };
-    let canon = mdd.canonicalize_order(roots[0], arena);
-    let expr = mdd.to_bool_expr(canon, arena);
-    if mdd.exhausted() { arena.refuse(CaptureError::DecisionDiagram) } else { expr }
+    let atom = bdd.root(roots[0], arena);
+    if bdd.exhausted() { Atom::Built(arena.refuse(CaptureError::DecisionDiagram)) } else { atom }
 }
 
 /// What one output slot of an unadorned closure is on one
-/// probe. A `Val` is an expression; a native `bool` / enum field is a concrete value for that
-/// probe, and the MDD reducer turns the per-probe values back into one expression.
+/// probe. A `Val` is an expression; a native `bool` field is a concrete value for that
+/// probe, and the BDD reducer turns the per-probe values back into one expression.
 #[derive(Clone, Copy)]
 pub enum LeafTerm {
+    Field(FieldId),
     Bool(bool),
     Expr(ExprId),
 }
@@ -951,7 +764,12 @@ pub trait Leaf {
 }
 impl<T> Leaf for Val<T> {
     type Out = T;
-    fn term(&self) -> LeafTerm { LeafTerm::Expr(self.id) }
+    fn term(&self) -> LeafTerm {
+        match self.handle() {
+            Handle::Field(field) => LeafTerm::Field(field),
+            Handle::Expr(id) => LeafTerm::Expr(id),
+        }
+    }
 }
 impl Leaf for bool {
     type Out = bool;
@@ -962,68 +780,6 @@ impl<E: QueryableEnum> Leaf for E {
     fn term(&self) -> LeafTerm { LeafTerm::Expr(driver_bind_param(Scalar::Sym(self.to_sym()))) }
 }
 
-/// Fast path for sort keys and projections that do not branch: `|p| (p.category, p.id)`.
-///
-/// The closure is still run once per combination of the entity's native fields, because a closure
-/// can branch on a native `bool` without leaving any trace in its result type
-/// (`|p| if p.featured { p.price } else { p.id }`), so one run cannot prove independence. Each run
-/// is only a proxy build and a call, though: when every run returns the same column expressions
-/// and makes no comparison, those expressions are the answer and no decision diagram is built.
-/// Returns `None` as soon as a run yields a native value, a comparison, or a different result.
-fn capture_uniform<T, Out, F, Extract>(arena: &mut PlanArena, arity: usize, f: &F, extract: &Extract) -> Option<Vec<ExprId>>
-where
-    T: Queryable,
-    F: Fn(&T::Proxy) -> Out,
-    Extract: Fn(&Out, &mut dyn FnMut(LeafTerm)),
-{
-    let dims = T::static_dims();
-    let _scope = DriverScope::enter(arena);
-    let mut picks = vec![0usize; dims.len()];
-    let mut first: Vec<ExprId> = Vec::with_capacity(arity);
-    let mut seeded = false;
-    let uniform = 'probe: loop {
-        let proxy = DRIVER.with(|d| {
-            let mut ctx = d.borrow_mut();
-            ctx.cursor = 0;
-            ctx.next_atom = None;
-            T::make_proxy(&mut ctx.arena, &picks)
-        });
-        if DRIVER.with_borrow(|ctx| ctx.arena.capture_error().is_some()) { return None; }
-        let out = f(&proxy);
-        if DRIVER.with_borrow(|ctx| ctx.cursor != 0 || ctx.arena.capture_error().is_some()) {
-            break false;
-        }
-        // The first run fills `first`; later runs are compared against it in place.
-        let (mut same, mut at) = (true, 0);
-        extract(&out, &mut |term| {
-            match term {
-                LeafTerm::Expr(e) if !seeded => first.push(e),
-                LeafTerm::Expr(e) => same &= first.get(at) == Some(&e),
-                LeafTerm::Bool(_) => same = false,
-            }
-            at += 1;
-        });
-        if !same {
-            break false;
-        }
-        seeded = true;
-        // Next combination, odometer style.
-        let mut i = dims.len();
-        loop {
-            if i == 0 {
-                break 'probe true;
-            }
-            i -= 1;
-            picks[i] += 1;
-            if picks[i] < dims[i].states() {
-                break;
-            }
-            picks[i] = 0;
-        }
-    };
-    if uniform { Some(first) } else { None }
-}
-
 /// Probes `f` over every path and reduces each of its `arity` output slots to one expression.
 pub fn capture_values<T, Out, F, Extract>(arena: &mut PlanArena, arity: usize, f: F, extract: Extract) -> Vec<ExprId>
 where
@@ -1031,18 +787,10 @@ where
     F: Fn(&T::Proxy) -> Out,
     Extract: Fn(&Out, &mut dyn FnMut(LeafTerm)),
 {
-    if let Some(uniform) = capture_uniform::<T, _, _, _>(arena, arity, &f, &extract) {
-        return uniform;
-    }
-    let mut mdd = MddTable::new();
-    let roots = trace_mdds::<T, _, _, _, _>(arena, &mut mdd, &f, &|out: &Out, tbl: &mut MddTable| {
+    let mut bdd = BddTable::new();
+    let roots = trace_bdds::<T, _, _, _, _>(arena, &mut bdd, &f, &|out: &Out, tbl: &mut BddTable| {
         let mut ids = Vec::with_capacity(arity);
-        extract(out, &mut |t| {
-            ids.push(match t {
-                LeafTerm::Bool(b) => if b { tbl.true_id() } else { tbl.false_id() },
-                LeafTerm::Expr(e) => tbl.intern(MddNode::ExprTerm(e)),
-            })
-        });
+        extract(out, &mut |term| ids.push(tbl.leaf(term)));
         assert_eq!(ids.len(), arity, "a captured result must supply its declared number of slots");
         ids
     });
@@ -1050,8 +798,8 @@ where
         Ok(roots) => roots,
         Err(error) => return vec![arena.refuse(error); arity],
     };
-    let exprs = roots.into_iter().map(|r| mdd.to_value_expr(r, arena)).collect();
-    if mdd.exhausted() { vec![arena.refuse(CaptureError::DecisionDiagram); arity] } else { exprs }
+    let exprs = roots.into_iter().map(|r| bdd.lower(r, arena)).collect();
+    if bdd.exhausted() { vec![arena.refuse(CaptureError::DecisionDiagram); arity] } else { exprs }
 }
 
 /// A literal as a `Val`, for a branch that has to have the same type as a column:
@@ -1083,7 +831,7 @@ pub trait RuleOutput: Sized {
 impl RuleOutput for bool {
     type Proxy = bool;
     fn from_expr(id: ExprId) -> bool {
-        driver_decide(id)
+        decide(Atom::Built(id))
     }
 }
 
@@ -1121,17 +869,21 @@ where
     F: FnOnce(&T::Proxy) -> crate::explicit::Q<crate::explicit::Ex<Col>>,
 {
     use crate::entity::QProxy;
-    let base = caller_proxy.with_ctx(|ctx| ctx.field_base());
+    let (owner, base) = caller_proxy.with_ctx(|ctx| (ctx.owner, ctx.field_base()));
+    if let Err(error) = owner.check() {
+        return Col::from_expr(DRIVER.with_borrow_mut(|ctx| ctx.arena.refuse(error)));
+    }
     let mut tmp = PlanArena::for_schema(T::schema());
     let ex = crate::explicit::run_explicit::<T, _>(&mut tmp, f);
     let id = DRIVER.with_borrow_mut(|ctx| {
+        let arena = ctx.arena();
         if base == 0 {
-            ctx.arena.import_expr(&tmp, ex.id)
+            arena.import_expr(&tmp, ex.id)
         } else {
             let fields: Vec<ExprId> = (0..T::LEAVES)
-                .map(|i| ctx.arena.intern(ExprNode::Field(FieldId(base + i as u16))))
+                .map(|i| arena.intern(ExprNode::Field(FieldId(base + i as u16))))
                 .collect();
-            ctx.arena.import_mapped(&tmp, ex.id, &fields)
+            arena.import_mapped(&tmp, ex.id, &fields)
         }
     });
     Col::from_expr(id)

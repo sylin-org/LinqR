@@ -106,9 +106,14 @@ read and write through the schema without `serde`. Document field renaming is un
 
 ### Storage types
 
-SQLite uses `INTEGER`, `REAL`, `TEXT` (including canonical normalized
-text for `Decimal` paired with checked decimal UDFs), and `BLOB` (a timestamp is microseconds, a
-date is days, a UUID is 16 bytes). PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT`,
+SQLite uses `INTEGER`, `REAL`, `TEXT` and `BLOB`. A timestamp is microseconds, a date is days,
+and a UUID is 16 bytes. Store `Decimal` as a **24-byte BLOB** using `Decimal::to_ordered_bytes()`.
+Decode it with `Decimal::from_ordered_bytes`. This encoding preserves numeric order and equality.
+Text and SQLite numeric affinity are incompatible with these bindings. For an existing schema,
+[exercise the binding contract](../adapters/linqr-sqlx/tests/transaction.rs) before using a fragment.
+The managed store registers the functions for checked decimal arithmetic.
+
+PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT`,
 `DOUBLE PRECISION`, `NUMERIC` (for `Decimal`), `TEXT COLLATE "C"` and `BYTEA` (for byte strings).
 Map `Uuid` to `UUID`, `Date` to `DATE` and `Timestamp` to `TIMESTAMPTZ`. These types apply to
 fixture tables and SQLx binds. PostgreSQL reads also accept `SMALLINT` and `INTEGER`
@@ -178,7 +183,11 @@ inputs total zero. Signed integer sums check each running total in query order. 
 only increase the total, so one decimal accumulator and a final range check suffice. `Decimal`
 values bind as native BSON `Decimal128` with 96-bit scale-28 range checks. Floating-point sums and
 selectors with checked arithmetic use an ordered server-side fold to preserve rounding and the first
-arithmetic error.
+arithmetic error. When a checked filter can fail before or after a measure, the
+same server-side fold advances predicates, windows and measures in row order.
+The fold buffers the referenced fields of candidate rows and is subject to
+MongoDB aggregation memory limits. Unsigned group totals remain numeric through
+subsequent comparisons and sorts.
 
 ## Progress and counts
 
@@ -189,6 +198,10 @@ arithmetic error.
 | `linqr_sqlite::AsyncSqliteDb<T>` / `SqliteTable<T>` | `.await?` | An ordinary watch reports an unknown total. `.with_exact_output_total()` obtains the total from the same SQL statement. SQLite steps through the cursor on a Tokio blocking worker. |
 | `linqr_sqlx::AsyncPgTable<T>` | `.await?` | Streams rows from a live `sqlx::PgPool` cursor. `.with_exact_output_total()` attaches `COUNT(*) OVER ()` in the same SQL statement. |
 | `linqr_stream::Feed::new(stream)` | `.await?` | An open stream counts arrivals and yielded rows. Its total stays unknown, including after a `take`. |
+
+An exact total describes the result after all filters, offsets and limits. A page
+size controls delivery only. Requesting a total can delay the first page of an
+unbounded query. It cannot expand a bounded query past its limit.
 
 MongoDB needs version 5.0 or later for exact totals. The server finishes counting
 before the first result reaches the caller. A pager reads the same run facts as
@@ -257,7 +270,7 @@ Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`,
 `certify` runs the suite against each provider and checks it detects deliberately
 broken implementations. It distinguishes verified behavior, explicit refusal and
 failure by error kind. Of the 36 cases, SQLite and JsonDoc each verify 35,
-PostgreSQL verifies 34 and MongoDB verifies 32. The suite includes 14 deliberately
+PostgreSQL verifies 34 and MongoDB verifies 32. The suite includes 15 deliberately
 broken drivers. The [verification guide](VERIFICATION.md) lists the tested
 server versions and commands. The [adapter guide](ADAPTERS.md) defines the requirements.
 

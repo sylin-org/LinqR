@@ -1,71 +1,30 @@
 //! Incremental evaluation of a plan over an ordered sequence of arriving rows.
 
 use crate::entity::{FromRow, Queryable};
-use crate::ir::{eval_expr, EvalError, ExprId, LogicalPlan, LogicalStage, Plan, Scalar};
+use crate::ir::{eval_expr, EvalError, LogicalPlan, LogicalStage, Plan, Scalar};
 
-enum StreamStage {
-    Filter(ExprId),
-    Skip(usize),
-    Take(usize),
-}
+use crate::collections::prepared::ScanPosition;
 
-/// Filters arrivals in stage order and keeps the counters for this execution's windows.
+/// An arriving row resumes the same selection used by in-memory queries and pagers.
 pub struct StreamingStages<T: Queryable> {
     plan: LogicalPlan<T>,
-    stages: Vec<StreamStage>,
-    done: bool,
+    position: Result<ScanPosition, EvalError>,
 }
 
 impl<T: Queryable> StreamingStages<T> {
-    /// A sort requires access to the whole input and is refused at opening.
     pub fn new(plan: LogicalPlan<T>) -> Option<Self> {
-        let mut stages = Vec::with_capacity(plan.stages().len());
-        let mut done = false;
-        for stage in plan.stages() {
-            stages.push(match *stage {
-                LogicalStage::Filter(id) => StreamStage::Filter(id),
-                LogicalStage::Skip(n) => StreamStage::Skip(n),
-                LogicalStage::Take(n) => {
-                    done |= n == 0;
-                    StreamStage::Take(n)
-                }
-                LogicalStage::Sort(_) | LogicalStage::Group(_) => return None,
-            });
+        if plan.stages().iter().any(|s| matches!(s, LogicalStage::Sort(_) | LogicalStage::Group(_))) {
+            return None;
         }
-        Some(Self { plan, stages, done })
+        Some(Self { position: ScanPosition::for_stream(&plan), plan })
     }
 
     pub fn is_done(&self) -> bool {
-        self.done
+        self.position.as_ref().is_ok_and(|p| p.done)
     }
 
-    /// Whether an arrival qualifies. The final projection is evaluated only by callers
-    /// that return the row's value.
     pub fn accept(&mut self, row: &T) -> Result<bool, EvalError> {
-        self.plan.validate()?;
-        if self.done {
-            return Ok(false);
-        }
-        let arena = self.plan.arena();
-        for stage in &mut self.stages {
-            match stage {
-                StreamStage::Filter(id) => {
-                    if eval_expr(&arena.nodes, &arena.params, *id, row)? != Scalar::Bool(true) {
-                        return Ok(false);
-                    }
-                }
-                StreamStage::Skip(n) if *n > 0 => {
-                    *n -= 1;
-                    return Ok(false);
-                }
-                StreamStage::Skip(_) => {}
-                StreamStage::Take(n) => {
-                    *n -= 1;
-                    self.done |= *n == 0;
-                }
-            }
-        }
-        Ok(true)
+        self.position.as_mut().map_err(|e| e.clone())?.accept(&self.plan, row)
     }
 
     /// Accept one arrival for a cardinality decision without decoding its output.

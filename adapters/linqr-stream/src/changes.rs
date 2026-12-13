@@ -56,7 +56,7 @@ where
     pub fn watch<'a>(self) -> Observation<'a, Self, T> {
         Observation::new(self)
     }
-    pub fn on_each<'a>(self, f: impl FnMut(T) + Send + 'a) -> Observation<'a, Self, T> {
+    pub fn on_each<'a>(self, f: impl FnMut(T) + Send + 'a) -> Observation<'a, Self, T, linqr::watch::Consuming> {
         self.watch().on_each(f)
     }
     pub fn on_start<'a>(self, f: impl FnOnce(RunFacts) + Send + 'a) -> Observation<'a, Self, T> {

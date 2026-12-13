@@ -66,13 +66,22 @@ Cargo features on `linqr` implements the column protocol directly for `rust_deci
 newtypes that implement `ColumnType` and `Field` work in `#[derive(Queryable)]` without macro
 changes. `usize`, `isize`, `i128` and `u128` are not column types.
 
-Use `#[linqr(val)]` on a rarely queried `bool` or enum field to give it a symbolic handle.
+Use `#[linqr(val)]` on a `bool` when you want a symbolic handle such as `p.open.is_true()`.
+Enum fields are symbolic by default. Declaration position determines query order
+even when explicit discriminants or a custom Rust comparison use a different order.
 
 ## Capture a predicate
 
-Use a plain closure for ordinary Rust expressions. Use `q!` for single-pass capture,
-for example on a type with many native flags. Both build the same logical expressions.
+Use a plain closure for ordinary Rust expressions. For a predicate with many
+independent branches, `q!` can build the expression in a single pass.
+Both spellings use the same expression operations.
 Keep closures pure and terminating. Captured values become bound parameters.
+
+Each closure owns its proxy fields. An independent query can run inside a closure.
+Passing an outer field to an inner capture returns `CaptureError::ForeignCapture`.
+For a relationship, write `orders.with(items.on(|o, i| o.id == i.order_id))` to
+keep matching orders, or `orders.join(items.on(|o, i| o.id == i.order_id))`
+to work with each pair. Both inputs then belong to one capture.
 
 <!-- example: predicate -->
 ```rust
@@ -92,17 +101,36 @@ Both filters return tickets 1, 2 and 5. The named priority predicate selects tic
 
 | | Unadorned closure | `q!` |
 | --- | --- | --- |
-| How it is captured | run once per branch combination of the entity's `bool`/enum fields, plus replays for data-dependent branches. Sort keys and projections that turn out not to branch skip the decision diagram | rewritten at compile time, run once |
+| How it is captured | Replays the decisions reached by the closure. Unused flags add no paths. | Rewritten at compile time and called once |
 | Control flow | pure Rust over the supported proxy operations | `&&` `||` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals, `let`, calls to helper functions |
 | Multiplying two `i64` or `Decimal` columns | `\|r\| r.unit_price * r.quantity` | `q!(\|r\| r.unit_price * r.quantity)` |
 | Literal in one branch of a computed value | needs `.into()` in direct closures (both branches must have one Rust type). works as written inside `#[rules]` methods | as written |
 | Closure body side effects | may run repeatedly. Detected drift returns `CaptureError::ReplayDrift` | observed once. captured expressions are evaluated eagerly |
-| Enum values | `match` and `matches!` as written. `==` needs `PartialEq` on the enum. `.asc()` and `.desc()` borrow the enum, using it by value needs `Copy` | as written, no trait needed |
+| Enum values | Compare fields or variants directly, or use `.is_in(&variants)`. No `Copy` or `PartialEq` required | also supports `match` and `matches!` on variants |
 | Joined bindings | Flat closures for `.join`, `.query`, `.select`, and `.sum` | Single-source closures, including pre-join input stages and post-join stages after `.select(\|a, b\| ..)` |
-| Entity size limit | plain capture supports at most 64 combinations of native `bool` and enum fields. `#[linqr::queries]` lowers supported predicates and direct measure selectors in one pass | no concolic state budget |
+| Capture limits | 64 decisions per call and 2,048 across replays | No replay budget. Both paths share the expression arena limits. |
 | Rebinding values | capture a closure with the current values | `q!(Ticket => \|t, min: i64\| t.points >= min)` captures once and returns a callable filter factory |
-| Membership | `p.price.is_in(&values)` on a symbolic column | same, including native Boolean and enum columns |
+| Membership | `p.price.is_in(&values)` or `(p.price + 1).is_in(&values)` | same, including native Boolean columns |
 | String lengths | `p.name.len()` in UTF-8 bytes, `p.name.chars().count()` in Unicode scalar values | same |
+
+Suppose `high` divides by a quantity and `valid` tests that the quantity is
+nonzero. Both `|f| f.valid && f.high` and `q!(|f| f.valid && f.high)` check
+`valid` first, including in a saved plan applied to a projection. Reversing the
+operands can raise `DivisionByZero`. The declaration order of the fields is irrelevant.
+
+A row can have dozens of flags. Reading only the last one takes two calls to the
+closure. Combining twelve with `&&` takes thirteen. Reading many independent
+flags unconditionally can still require exponentially many paths. Use `q!`
+for those expressions or `try_query` to handle a capture error up front.
+
+Very wide structs can reach Rust's recursion limit during field lookup. On
+Rust 1.98.1 a 128-flag struct compiled with defaults. A 129-flag struct compiled
+with `#![recursion_limit = "256"]` at the crate root. This applies to the derive,
+even if you use `q!`.
+
+In a function marked `#[linqr::queries]`, a supported predicate on a typed
+source can also use `matches!(r.priority, Priority::High | Priority::Critical)`.
+Use `q!` for a full `match` with arms and guards.
 
 Use `tickets.query(&is_urgent)` for a named callable such as
 `let is_urgent = q!(Ticket => |t| t.points >= 8);`. For a saved predicate,
@@ -116,11 +144,13 @@ and terminating. For dynamic keyword searches use
 It counts each input substring once if present. Empty strings match, and repeated inputs
 contribute separately. The [capture budgets](ARCHITECTURE.md#2-capture) still apply.
 
-Inside a `#[linqr::queries]` function, a source with an explicit type such as
-`tickets: &Vec<Ticket>` can use a direct field reader for `tickets.query(|t| t.open)`,
-`tickets.query(|t| t.points < limit)` and `.sum(|t| t.points)`. Each invocation binds
-the current `limit`. An opaque source or expression keeps the ordinary closure behavior.
-`q!` also recognizes these shapes when the source type is inferred.
+Ordinary closures and `q!` both recognize direct fields and integer comparisons.
+For example, `tickets.query(|t| t.points < limit)` captures the current `limit`
+each time you build the query. The Vec reader can use the field directly, as it
+can for `tickets.query(|t| t.open)` and `.sum(|t| t.points)`. A plain closure for either
+single predicate runs twice during capture to establish both outcomes. With `q!`, or
+when `#[linqr::queries]` recognizes the expression, the syntax supplies that
+information in one pass.
 
 A predicate can compare fields on the same row. For example, two `i64` or `Decimal` fields support
 `lines.query(|l| l.shipped >= l.ordered)`. A selector such as
@@ -234,8 +264,7 @@ let large: Vec<Ticket> = working.into_source().query(|t| t.points >= 8).to_vec()
 
 A projection can return a scalar, a tuple of up to six columns or a named
 `Projection`. Subsequent stages use `|n| *n >= 30` on numbers, `|r| r.1.desc()`
-on pairs or field names on named rows. Named fields are column handles. Up to
-six directly declared boolean fields can also use native conditionals.
+on pairs or field names on named rows. Named rows expose fields directly. Use a declared `bool` in a normal Rust conditional.
 
 <!-- example: projection -->
 ```rust
@@ -261,7 +290,7 @@ plan supplies an explicit order, so a vector and a map yield IDs 2, 5, 4.
 <!-- example: map -->
 ```rust
 let by_id: HashMap<u64, Ticket> = seed().into_iter().map(|t| (t.id, t)).collect();
-let critical = by_id.query(|t| matches!(t.meta.priority, Priority::Critical))
+let critical = by_id.query(|t| t.meta.priority == Priority::Critical)
     .order_by(|t| t.id).to_vec()?;
 let backlog = Ticket::plan().query(|t| t.open)
     .order_by(|t| (t.meta.priority.desc(), t.id)).take(3);
@@ -396,7 +425,9 @@ and [binding another pair of sources](SCENARIOS.md#10-find-paid-orders-waiting-f
 
 ## Observe a run
 
-`.on_each()` receives each result in query order, after filtering, windows and projection.
+`.on_each()` takes ownership of each result in query order. Finish with `.run()?`
+or `.await?`. To inspect results and keep them, use `.on_tap()` followed by a
+collection terminal. A second owner is a compile-time error.
 `.on_start()` receives the facts for this execution. `.on_percent()` receives integer
 percentages only when the source has an exact total for the quantity being measured. Multiple
 tap callbacks compose in registration order, and a tapped query can either finish for its
@@ -432,7 +463,9 @@ query can finish having examined only part of its input. Completion and percenta
 
 Callbacks run inline and can borrow local state for the duration of the watch.
 
-The [startup facts](PROVIDERS.md#progress-and-counts) depend on the source.
+The [startup facts](PROVIDERS.md#progress-and-counts) describe what the source knows
+when the run opens. If a cursor learns an exact total later, progress uses the rows
+already delivered. A batch size alone never supplies a percentage.
 For a stream of changing answers, see [live totals](SCENARIOS.md#19-render-a-total-and-follow-updates).
 
 ## Domain rules and guarded plans
@@ -449,6 +482,9 @@ structural `&ColumnDef` paths, and audits in-memory or async database/stream sou
 projection column usages against the terminal's `GuardDemand` (`Rows` vs `ScalarAggregate`),
 wraps any source in a flow-enforced `Guarded<S, Ctx>` (`source.guarded(&guard, &ctx)`), and
 supplies a contributor-driven `ScalarPresenter` for logs and rule explanations.
+Apply any trusted row scope to the source before attaching the guard. Every measure
+computed inside a group requires project access to its inputs, including when a
+later stage keeps only the key or counts the groups.
 
 See [validation and audits](SCENARIOS.md#12-validate-a-batch-and-audit-stored-rows),
 [guarding a plan](SCENARIOS.md#13-check-a-plan-before-sending-it-to-a-provider)
@@ -458,6 +494,12 @@ and [external integrations](PROVIDERS.md#use-an-existing-connection).
 
 Collection terminals such as `.count()`, `.first()` and `.exists()` return `Result`.
 Use `?` for synchronous execution and `.await?` on an async provider.
+Filters run in order for each row the question needs. If the first ticket matches,
+`exists()` succeeds even if a later ticket would fail a calculation. `count()` needs
+every match and reaches that error. `is_unique()` stops at the second match.
+A sort or group consumes its input before delivering its results. Put a window before
+that operation to limit its input.
+
 A collection query reports evaluation errors through `EvalError`, including integer
 overflow, division by zero, a non-finite float, or an unsupported join predicate.
 

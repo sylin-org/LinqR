@@ -82,7 +82,7 @@ fn whole_query_summary_scans_once_and_counts_nulls() {
         .summarize(|g| (g.count(), g.sum(|p| p.score)));
     assert_eq!(result, Ok((2, -2)));
     assert_eq!(passes.get(), 1);
-    assert_eq!(visits.get(), posts.len());
+    assert_eq!(visits.get(), 3);
     assert_eq!(Vec::<Post>::new().summarize(|g| (g.count(), g.sum(|p| p.score))), Ok((0, 0)));
     assert_eq!(posts.query(|p| p.id == 2).summarize(|g| (g.count(), g.sum(|p| p.score))), Ok((1, 0)));
 
@@ -248,7 +248,7 @@ fn a_projection_folds_each_group_into_one_row() {
 
     // A filter before the grouping decides which rows are grouped at all.
     let live: Vec<(u64, u64)> =
-        posts.query(|p| matches!(p.stage, Stage::Live)).group_by(|p| p.author).select(|g| (g.key, g.count())).collect_into().unwrap();
+        posts.query(|p| p.stage == Stage::Live).group_by(|p| p.author).select(|g| (g.key, g.count())).collect_into().unwrap();
     assert_eq!(live, [(7, 1), (9, 1), (3, 1)]);
 
     let mut widest = 0;
@@ -335,7 +335,7 @@ fn whole_query_extremes_avg_and_multi_measure_summarize_across_vec_and_slices() 
     assert_eq!(slice.min(|p| p.score), Ok(Some(-2)));
     assert_eq!(slice.max(|p| p.score), Ok(Some(9)));
     assert_eq!(slice.avg(|p| p.score), Ok(Some(3.0)));
-    assert!(matches!(slice.min(|p| p.stage.dup()), Ok(Some(Stage::Draft))));
+    assert!(matches!(slice.min(|p| p.stage), Ok(Some(Stage::Draft))));
     assert!(matches!(slice.max(q!(|p| p.stage)), Ok(Some(Stage::Live))));
 
     // Empty population and all-null measure population:

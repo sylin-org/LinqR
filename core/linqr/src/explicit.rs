@@ -179,20 +179,7 @@ pub fn run_explicit<T: Queryable, V>(arena: &mut PlanArena, f: impl FnOnce(&T::P
     })
 }
 
-#[doc(hidden)]
-pub use crate::ir::KnownFilter;
-
-#[derive(Clone, Copy)]
-pub(crate) enum KnownExpr { Field(FieldId), Compare(KnownFilter) }
-impl KnownExpr {
-    pub(crate) fn root(self) -> ExprId {
-        // The first expression in an empty arena has either one field node or field, parameter, comparison.
-        match self { Self::Field(_) => ExprId(0), Self::Compare(_) => ExprId(2) }
-    }
-    pub(crate) fn lower(self, a: &mut PlanArena) -> ExprId {
-        match self { Self::Field(f) => a.intern(ExprNode::Field(f)), Self::Compare(p) => p.lower(a) }
-    }
-}
+pub(crate) use crate::ir::KnownExpr;
 
 #[doc(hidden)]
 pub fn direct_field<P: QProxy, C>(p: &P, path: &[&str], lower: impl FnOnce(&mut PlanArena) -> Ex<C>) -> Q<Ex<C>> {
@@ -211,7 +198,7 @@ pub fn direct_compare<P: QProxy, C, V: Operand<C>>(
     lower: impl FnOnce(&mut PlanArena, Ex<C>, V) -> Ex<bool>,
 ) -> Q<Ex<bool>> {
     p.with_ctx(|ctx| {
-        if let Some(expr) = P::direct_field(path).and_then(|f| value.integer_filter(f, op)).map(KnownExpr::Compare) {
+        if let Some(expr) = P::direct_field(path).and_then(|f| value.integer_filter(f, op)) {
             if ctx.defer(expr) { return Q(Ex::new(expr.root())); }
         }
         let mut a = ctx.arena();

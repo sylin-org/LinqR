@@ -204,7 +204,8 @@ fn format_expression(
         ExprNode::Param(id) => out.push_str(&parameter(*id)),
         ExprNode::ConstBool(value) => write!(out, "{value}").unwrap(),
         ExprNode::InSet(id, param) => {
-            write!(out, "{} in {}", field(*id), parameter(*param)).unwrap()
+            write_expr(out, *id);
+            write!(out, " in {}", parameter(*param)).unwrap()
         }
         ExprNode::StartsWith(id, param) => {
             out.push_str("starts_with(");
@@ -248,6 +249,8 @@ fn format_expression(
                 " || "
             };
             out.push('(');
+            let mut items = items.clone();
+            arena.canonicalize_operands(&mut items);
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
                     out.push_str(separator);

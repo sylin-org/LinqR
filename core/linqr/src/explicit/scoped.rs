@@ -1,12 +1,12 @@
 //! Method dispatch for direct and compound expressions under `#[queries]`. A type witness
 //! identifies the source while leaving foreign receivers and custom fields intact.
-use super::{initial, KnownExpr, KnownFilter, Q};
+use super::{initial, KnownExpr, Q};
 use crate::capture::Val;
 use crate::expression::Ex;
 use crate::collections::VecElement;
 use crate::entity::{ColType, ColumnType, QProxy, Queryable, Schema};
 use crate::ir::{CmpOp, ExprId, ExprNode, Plan, PlanArena, Scalar};
-use crate::query::{InitialFilter, IntoFilter, IntoSelect, LinqSource, Query, SelectorCapture};
+use crate::query::{Initial, IntoFilter, IntoSelect, LinqSource, Query};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::marker::PhantomData;
@@ -66,11 +66,19 @@ sources! {
 }
 
 pub struct Operand<T>(pub T);
-pub trait OtherOperand {
+pub trait OtherOperand<T> {
     fn integer(&self) -> Option<i128> { None }
     fn scalar(&self) -> Option<Scalar> { None }
+    fn test_pattern(&self, cases: &[T], native: impl FnOnce(&T) -> bool) -> bool;
 }
-impl<T> OtherOperand for Operand<T> {}
+impl<T> OtherOperand<T> for Operand<&T> {
+    fn test_pattern(&self, _: &[T], native: impl FnOnce(&T) -> bool) -> bool { native(self.0) }
+}
+impl<T: ColumnType> Operand<&Val<T>> {
+    pub fn test_pattern(&self, cases: &[T], _: impl FnOnce(&T) -> bool) -> bool {
+        self.0.is_in(cases)
+    }
+}
 
 pub trait Integer { fn as_i128(&self) -> i128; }
 macro_rules! integers { ($($ty:ty),+) => {$(
@@ -230,12 +238,12 @@ impl<P: QProxy> Row<&&P> {
         self.capture(|schema| {
             let id = P::direct_integer_field(path)?;
             let column = schema.col(id);
-            let filter = match (column.nullable, column.ty, rhs?) {
-                (false, ColType::I64, n) => KnownFilter::Signed(id, op, n.try_into().ok()?),
-                (false, ColType::U64, n) => KnownFilter::Unsigned(id, op, n.try_into().ok()?),
+            let value = match (column.nullable, column.ty, rhs?) {
+                (false, ColType::I64, n) => Scalar::I64(n.try_into().ok()?),
+                (false, ColType::U64, n) => Scalar::U64(n.try_into().ok()?),
                 _ => return None,
             };
-            Some(ScopedShape::Known(KnownExpr::Compare(filter)))
+            KnownExpr::integer(id, op, &value).map(ScopedShape::Known)
         })
     }
     pub fn predicate(self, node: ScopedNode<'_>) -> Probe {
@@ -252,20 +260,14 @@ impl<T: Queryable> IntoFilter<T> for Value<bool> {
         match initial::<T, _, _>(|p| Q(f(p).shape), |s, _| s) {
             Some(ScopedShape::Known(expr)) => expr.lower(arena),
             Some(ScopedShape::Built(built, root)) => arena.import_expr(&built, root),
-            None => {
-                if T::STATIC_STATES > crate::ir::MAX_STATIC_BRANCH_STATES {
-                    return arena.refuse(crate::CaptureError::StaticStates);
-                }
-                crate::capture::capture_predicate::<T, _>(arena, |p| f(p).original())
-            }
+            None => crate::capture::capture_predicate::<T, _>(arena, |p| f(p).original()),
         }
     }
-    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> InitialFilter<F> {
+    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
         match initial::<T, _, _>(|p| Q(f(p).shape), |s, _| s) {
-            Some(ScopedShape::Known(KnownExpr::Field(id))) => InitialFilter::Known(KnownFilter::Flag(id)),
-            Some(ScopedShape::Known(KnownExpr::Compare(filter))) => InitialFilter::Known(filter),
-            Some(ScopedShape::Built(arena, root)) => InitialFilter::Built(arena, root),
-            None => InitialFilter::Original(f),
+            Some(ScopedShape::Known(filter)) => Initial::Known(filter),
+            Some(ScopedShape::Built(arena, root)) => Initial::Built(arena, root),
+            None => Initial::Original(f),
         }
     }
 }
@@ -284,15 +286,15 @@ where
         }
         <Val<C> as IntoFilter<T>>::lower(arena, |p| f(p).original())
     }
-    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> InitialFilter<F> {
+    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
         if <Val<C> as IntoFilter<T>>::DIRECT_FLAG {
             if let Some(ScopedShape::Known(KnownExpr::Field(id))) =
                 initial::<T, _, _>(|p| Q(f(p).shape), |s, _| s)
             {
-                return InitialFilter::Known(KnownFilter::Flag(id));
+                return Initial::Known(KnownExpr::Field(id));
             }
         }
-        InitialFilter::Original(f)
+        Initial::Original(f)
     }
 }
 
@@ -300,20 +302,15 @@ impl<T: Queryable, V: crate::query::SelectShape> IntoSelect<T> for Value<V> {
     type Out = V::Out;
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<ExprId> {
         match <Self as IntoSelect<T>>::capture_selector(f) {
-            SelectorCapture::Field(id) => vec![arena.intern(ExprNode::Field(id))],
-            SelectorCapture::Original(f) => {
-                if T::STATIC_STATES > crate::ir::MAX_STATIC_BRANCH_STATES {
-                    return vec![arena.refuse(crate::CaptureError::StaticStates)];
-                }
-                crate::query::lower_selector::<T,V>(arena, |p| f(p).original())
-            }
-            SelectorCapture::Built(..) => unreachable!("scoped selector is a direct field"),
+            Initial::Known(expr) => vec![expr.lower(arena)],
+            Initial::Original(f) => crate::query::lower_selector::<T,V>(arena, |p| f(p).original()),
+            Initial::Built(..) => unreachable!("scoped selector is a direct field"),
         }
     }
-    fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> SelectorCapture<F> {
+    fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
         match initial::<T, _, _>(|p| Q(f(p).shape), |s, _| s) {
-            Some(ScopedShape::Known(KnownExpr::Field(id))) => SelectorCapture::Field(id),
-            _ => SelectorCapture::Original(f),
+            Some(ScopedShape::Known(KnownExpr::Field(id))) => Initial::Known(KnownExpr::Field(id)),
+            _ => Initial::Original(f),
         }
     }
 }

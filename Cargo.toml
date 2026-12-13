@@ -27,35 +27,35 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2021"
-rust-version = "1.78"
+rust-version = "1.89"
 repository = "https://github.com/sylin-org/LinqR"
 publish = false
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-linqr = { path = "core/linqr", version = "0.1.0" }
-linqr-macros = { path = "core/linqr-macros", version = "0.1.0" }
-linqr-fixture = { path = "core/linqr-fixture", version = "0.1.0" }
-linqr-storage = { path = "storage/linqr-storage", version = "0.1.0" }
-linqr-conformance = { path = "storage/linqr-conformance", version = "0.1.0" }
-linqr-relational = { path = "storage/linqr-relational", version = "0.1.0" }
-linqr-relational-macros = { path = "storage/linqr-relational-macros", version = "0.1.0" }
-linqr-document = { path = "storage/linqr-document", version = "0.1.0" }
-linqr-sqlite = { path = "adapters/linqr-sqlite", version = "0.1.0" }
-linqr-sqlx = { path = "adapters/linqr-sqlx", version = "0.1.0" }
-linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "0.1.0" }
-linqr-mongodb = { path = "adapters/linqr-mongodb", version = "0.1.0" }
-linqr-fs = { path = "adapters/linqr-fs", version = "0.1.0" }
-linqr-stream = { path = "adapters/linqr-stream", version = "0.1.0" }
-linqr-verify = { path = "rules/linqr-verify", version = "0.1.0" }
-linqr-rules = { path = "rules/linqr-rules", version = "0.1.0" }
-linqr-rules-macros = { path = "rules/linqr-rules-macros", version = "0.1.0" }
-linqr-guard = { path = "guard/linqr-guard", version = "0.1.0" }
-linqr-guard-macros = { path = "guard/linqr-guard-macros", version = "0.1.0" }
-linqr-cedar = { path = "adapters/linqr-cedar", version = "0.1.0" }
-linqr-garde = { path = "adapters/linqr-garde", version = "0.1.0" }
+linqr = { path = "core/linqr", version = "0.1.0-rc.1" }
+linqr-macros = { path = "core/linqr-macros", version = "0.1.0-rc.1" }
+linqr-fixture = { path = "core/linqr-fixture", version = "0.1.0-rc.1" }
+linqr-storage = { path = "storage/linqr-storage", version = "0.1.0-rc.1" }
+linqr-conformance = { path = "storage/linqr-conformance", version = "0.1.0-rc.1" }
+linqr-relational = { path = "storage/linqr-relational", version = "0.1.0-rc.1" }
+linqr-relational-macros = { path = "storage/linqr-relational-macros", version = "0.1.0-rc.1" }
+linqr-document = { path = "storage/linqr-document", version = "0.1.0-rc.1" }
+linqr-sqlite = { path = "adapters/linqr-sqlite", version = "0.1.0-rc.1" }
+linqr-sqlx = { path = "adapters/linqr-sqlx", version = "0.1.0-rc.1" }
+linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "0.1.0-rc.1" }
+linqr-mongodb = { path = "adapters/linqr-mongodb", version = "0.1.0-rc.1" }
+linqr-fs = { path = "adapters/linqr-fs", version = "0.1.0-rc.1" }
+linqr-stream = { path = "adapters/linqr-stream", version = "0.1.0-rc.1" }
+linqr-verify = { path = "rules/linqr-verify", version = "0.1.0-rc.1" }
+linqr-rules = { path = "rules/linqr-rules", version = "0.1.0-rc.1" }
+linqr-rules-macros = { path = "rules/linqr-rules-macros", version = "0.1.0-rc.1" }
+linqr-guard = { path = "guard/linqr-guard", version = "0.1.0-rc.1" }
+linqr-guard-macros = { path = "guard/linqr-guard-macros", version = "0.1.0-rc.1" }
+linqr-cedar = { path = "adapters/linqr-cedar", version = "0.1.0-rc.1" }
+linqr-garde = { path = "adapters/linqr-garde", version = "0.1.0-rc.1" }
 mongodb = { version = "3.10.2", features = ["sync"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -180,7 +180,7 @@ fn expressions_wrap_parameters_in_literal_and_rank_enums() {
 
 #[test]
 fn a_set_of_enum_values_is_one_list_parameter() {
-    let got = pipeline(&Product::plan().query(|p| matches!(p.tier, Tier::Clearance | Tier::Vip) && p.price > 0));
+    let got = pipeline(&Product::plan().query(|p| p.tier.is_in(&[Tier::Clearance, Tier::Vip]) && p.price > 0));
     let text = format!("{:?}", got[0]);
     assert!(got[0].get_document("$match").is_ok() && text.contains("$in") && text.contains("Clearance") && text.contains("Vip"), "{text}");
 }

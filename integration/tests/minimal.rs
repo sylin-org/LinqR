@@ -195,7 +195,7 @@ async fn bare_entities_run_on_every_provider() -> Result<(), Box<dyn std::error:
 
     // One detached plan: both frontends, an enum ordered by declaration, a nested nullable path.
     let plan = NewsArticle::plan()
-        .query(|a| !matches!(a.stage, Stage::Draft) && (a.pinned || a.byline.editor.is_some()))
+        .query(|a| a.stage != Stage::Draft && (a.pinned || a.byline.editor.is_some()))
         .query(q!(|a| a.stage >= Stage::Review && a.words > 500))
         .order_by(q!(|a| ((a.stage, SortDir::Desc), a.id)));
 

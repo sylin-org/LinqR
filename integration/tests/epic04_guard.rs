@@ -160,9 +160,8 @@ async fn guarded_flow_allows_unreferenced_scalar_aggregates_and_enforces_row_acc
 
     // 2. Async SQLite guarded source with injected mandatory row scope:
     let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&rows)?));
-    let scoped_guarded = (&db)
-        .guarded(&guard, &low_privilege)
-        .with_row_scope(Record::filter(|r| r.id <= 2));
+    let scoped = db.scoped(|r| r.id <= 2);
+    let scoped_guarded = (&scoped).guarded(&guard, &low_privilege);
     assert_eq!(scoped_guarded.clone().query(|r| r.id >= 1).count().await.unwrap(), 2);
     let ids: Vec<i64> = scoped_guarded
         .order_by(|r| r.id)

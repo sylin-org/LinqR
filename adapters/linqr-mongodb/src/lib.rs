@@ -471,7 +471,9 @@ pub(crate) fn decode(ty: ValueType, v: Option<&Bson>) -> Result<Scalar, StorageE
         (ValueKind::Bool, Scalar::Bool(v)) => Scalar::Bool(v),
         (ValueKind::I64, Scalar::I64(v)) => Scalar::I64(v),
         (ValueKind::U64, Scalar::I64(v)) if v >= 0 => Scalar::U64(v as u64),
-        (ValueKind::U64, Scalar::Str(s)) => s.parse::<u64>().map(Scalar::U64).map_err(engine)?,
+        (ValueKind::U64, Scalar::Decimal(d)) if d.scale() == 0 => {
+            Scalar::U64(u64::try_from(d.mantissa()).map_err(StorageError::engine)?)
+        }
         (ValueKind::Str, Scalar::Str(v)) => Scalar::Str(v),
         (ValueKind::Bytes, Scalar::Bytes(v)) => Scalar::Bytes(v),
         (ValueKind::F64, Scalar::F64(v)) => Scalar::F64(v),

@@ -11,9 +11,9 @@
 //! All four have equality, `<` and a sort order in both frontends; [`Decimal`] also supports
 //! checked `+`, `-`, `*`, `/`, `sum`, `min`, `max`, and `avg`.
 
-use crate::capture::{IntoScalar, LinqField, Val};
+use crate::capture::{IntoScalar, Val};
 use crate::entity::{
-    leaf_column, ColType, ColumnDef, ColumnType, DecodeError, Field, NotNested, StaticDim,
+    leaf_column, ColType, ColumnDef, ColumnType, DecodeError, Field, NotNested,
     INERT_EXPR,
 };
 use crate::expression::{Ex, NumSem, OrdSem};
@@ -194,6 +194,7 @@ impl fmt::Display for Uuid {
 }
 
 impl ColumnType for Timestamp {
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::Timestamp;
     fn to_scalar(&self) -> Scalar { Scalar::Timestamp(self.0) }
     fn dup(&self) -> Self { *self }
@@ -208,6 +209,7 @@ impl ColumnType for Timestamp {
     }
 }
 impl ColumnType for Date {
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::Date;
     fn to_scalar(&self) -> Scalar { Scalar::Date(self.0) }
     fn dup(&self) -> Self { *self }
@@ -222,6 +224,7 @@ impl ColumnType for Date {
     }
 }
 impl ColumnType for Uuid {
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::Uuid;
     fn to_scalar(&self) -> Scalar { Scalar::Uuid(self.0) }
     fn dup(&self) -> Self { *self }
@@ -699,6 +702,7 @@ impl FromStr for Decimal {
 }
 
 impl ColumnType for Decimal {
+    const VALIDATES: bool = false;
     const COL: ColType = ColType::Decimal;
     fn to_scalar(&self) -> Scalar {
         Scalar::Decimal(*self)
@@ -730,14 +734,11 @@ macro_rules! value_type {
             type Fields = NotNested;
             type Leaf = Ex<$t>;
             const LEAVES: usize = 1;
-            const DIMS: usize = 0;
-            const STATES: usize = 1;
             fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
                 out.push(leaf_column::<Self>(prefix, name));
             }
-            fn push_static_dims(_: u16, _: &mut Vec<StaticDim>) {}
-            fn make_proxy_at(arena: &mut PlanArena, _: &[usize], field_base: u16, _: usize) -> Val<$t> {
-                Val::new(arena.intern(ExprNode::Field(FieldId(field_base))))
+            fn make_proxy_at(_: &mut PlanArena, _: crate::capture::Probe, field_base: u16) -> Val<$t> {
+                Val::field(FieldId(field_base))
             }
             fn inert_proxy() -> Val<$t> { Val::new(INERT_EXPR) }
             fn fields_at(_: u16) -> NotNested { NotNested }
@@ -768,10 +769,6 @@ macro_rules! value_type {
                     visitor.indirect(FieldId(base + offset as u16))
                 }
             }
-        }
-        impl LinqField for $t {
-            type Proxy = Val<$t>;
-            const BRANCH_STATES: usize = 1;
         }
         impl crate::capture::RuleOutput for $t {
             type Proxy = Val<$t>;

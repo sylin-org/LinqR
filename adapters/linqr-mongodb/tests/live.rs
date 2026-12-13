@@ -172,7 +172,7 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
     // can hold one, so these two are built node by node.
     let compare = |right: ExprNode, params: &[Scalar]| {
         let schema = Product::schema();
-        let typed = |op: ExprNode, ty: ValueType| TypedNode { ty, op };
+        let typed = |op: ExprNode, ty: ValueType| TypedNode { ty, op, effects: Default::default() };
         let right_ty = match right {
             ExprNode::Field(f) => schema.col(f).value_type(),
             _ => ValueType::of(ValueKind::I64, false),
@@ -188,7 +188,7 @@ fn nulls_parameters_and_text_behave_as_rust_values_on_the_server() {
             join: None,
             groups: Vec::new(),
             projection_checks: Vec::new(),
-            blocks: vec![QueryBlock { filter: Some(ExprId(2)), semi_joins: Vec::new(), ordering: PhysicalOrdering::Unordered, window: PhysicalWindow::Unbounded }],
+            blocks: vec![QueryBlock { requires_input: false, filter: Some(ExprId(2)), order_checks: Vec::new(), semi_joins: Vec::new(), ordering: PhysicalOrdering::Unordered, window: PhysicalWindow::Unbounded }],
             demand: TerminalDemand::Rows(ProjectionShape::AllEntityColumns),
         };
         let mut got = ids(c.exec_rows(&MongoCompiler::compile(&tpl).unwrap(), params));
@@ -426,13 +426,23 @@ fn checked_sums_match_vec_including_intermediate_errors() -> Result<(), StorageE
 
     // The expression and the accumulator fail in input order. A later zero divisor
     // cannot mask an earlier overflowing sum. A short-circuited divisor is never read.
-    let mixed = Scratch::seeded(db, &[i64::MAX, 1, 0])?;
+    let inputs = vec![i64::MAX, 1, 0];
+    let mixed = Scratch::seeded(db, &inputs)?;
     assert!(matches!(mixed.0.sum(q!(|n| if *n == 0 { 1 / *n } else { *n })),
         Err(StorageError::Eval(EvalError::ArithmeticOverflow))));
     assert_eq!(mixed.0.query(q!(|n| *n == 0 || 1 / *n >= 0))
         .sum(q!(|n| if *n == 0 { 0i64 } else { 1i64 }))?, 2);
-    assert!(matches!(mixed.0.query(q!(|n| 1 / *n >= 0)).sum(|n| *n),
-        Err(StorageError::Eval(EvalError::DivisionByZero))));
+    // MAX + 1 fails on the second match. Reversing the order puts division
+    // by zero first. The server and the borrowed collection must agree.
+    for (plan, expected) in [
+        (i64::plan().order_by(|n| n.desc()), EvalError::ArithmeticOverflow),
+        (i64::plan().order_by(|n| *n), EvalError::DivisionByZero),
+    ] {
+        let sum = plan.query(q!(|n| 1 / *n >= 0)).sum(|n| *n);
+        assert_eq!(inputs.run(&sum), Err(expected.clone()));
+        let actual = mixed.0.run(&sum);
+        assert!(matches!(&actual, Err(StorageError::Eval(error)) if *error == expected), "{actual:?}");
+    }
 
     let unsigned = Scratch::seeded(db, &[i64::MAX as u64, i64::MAX as u64, 1, 1])?;
     assert_eq!(unsigned.0.take(3).sum(|v| *v)?, u64::MAX);

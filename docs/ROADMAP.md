@@ -24,6 +24,13 @@ see the [provider guide](PROVIDERS.md).
 | [12](#epic-12--semantic-authority-and-provider-adherence) | Query composition and provider behavior |
 | [13](#epic-13--thin-adapters-and-shared-semantics) | Shared expression semantics across both frontends |
 | [14](#epic-14--complete-questions-and-live-answers) | Saved questions, reusable filters and live answers |
+| [15](#epic-15--single-source-query-semantics) | Stage order, capture and provider evaluation |
+| [16](#epic-16--semantic-ownership) | Safe composition, expression effects and required evaluation |
+| [17](#epic-17--row-demand-and-completion) | Decisive answers, shared selection and per-run facts |
+| [18](#epic-18--composition-and-observation) | Guard order, demand and progress |
+| [19](#epic-19--capture-the-fields-a-closure-reads) | Ordered flag reads and shared replay |
+| [20](#epic-20--single-expression-capture) | Inline fields and comparisons for both frontends |
+| [21](#epic-21--ownership-and-required-work) | Capture identity, observable work, result ownership and release qualification |
 
 ## Core
 
@@ -122,13 +129,12 @@ snapshot traversal. A continuation token for a later request is a separate desig
   null operand makes it false); only hand-built templates reach it today.
 - Quantifiers over nested collections: `.any(..)` and `.all(..)`.
 
-### 5. Cheaper capture for unadorned predicates
+### 5. Capture and execution costs
 
-A filter closure costs 6 to 40 µs to capture, against 0.3 to 2.6 µs for `q!`, because every
-static state builds a decision diagram. Sort keys and projections that do not branch already skip
-the diagram. States that record identical comparison sequences could share one sub-diagram.
-
-Done when: the `filter` rows of the benchmark improve and the property tests pass.
+[Capture measurements](VERIFICATION.md#measured-cost-of-capture) separate
+the cost of finding decisions from execution. [Epic 20](#epic-20--single-expression-capture)
+covers single fields and integer comparisons. For compound predicates, measure
+how often replay needs a second entry and the cost of allocating it.
 
 The [open-tickets benchmark](VERIFICATION.md#the-open-tickets-benchmark) exercises shared
 field preparation, filter composition and several terminal consumers. The remaining experiments
@@ -339,7 +345,7 @@ and plug incrementally into existing `sqlx`, `mongodb`, `garde`, and `cedar-poli
 
 | Deliverable | First proof | Cross-source / ecosystem proof |
 | --- | --- | --- |
-| Core rule seams & DX quick wins (re-entrant `DRIVER`, deferred 64-state cap, `#[queries]` lowering, `Plan::not`, `.is_in`, `.between`, `q!` parity, optional stages, `describe`, >64-leaf `mentions`, schema `proptest` generator) | Wide entity (>64 native bool/enum states and >64 columns) derives `Queryable` cleanly; `.is_in(&ids)` caches one template across slice lengths; `describe()` renders redacted stages | `Plan::not`, `.is_in`, and `.between` agree across Vec, SQLite, JSON documents, and MongoDB in property tests using schema-generated rows |
+| Core rule seams & DX quick wins (re-entrant `DRIVER`, ordered flag reads, `#[queries]` lowering, `Plan::not`, `.is_in`, `.between`, `q!` parity, optional stages, `describe`, >64-leaf `mentions`, schema `proptest` generator) | Wide entity (>64 columns, including many Boolean fields) derives `Queryable` cleanly; `.is_in(&ids)` caches one template across slice lengths; `describe()` renders redacted stages | `Plan::not`, `.is_in`, and `.between` agree across Vec, SQLite, JSON documents, and MongoDB in property tests using schema-generated rows |
 | Shared domain vocabulary (`#[linqr_rules::rules]`) | `impl Product` methods callable on `&Product`, in unadorned closures (`\|p\| p.purchasable()`), and in `q!` | Same domain method filters and sums identically across Vec, SQLite, and live MongoDB |
 | `Policy<T>`, `Validate<T>`, `triage`, and `explain` (`linqr-rules`) | Pass-through `orders.validate(&billing)?.validate(&compliance)?` preserves caller type and returns `Rejected<Self>` on failure; `triage` uses 64-row masks and explains failing rows | `policy.compliant_plan()` and `policy.violating_plan()` execute unchanged on SQLite, MongoDB, and `linqr-stream`; DB anomaly audit matches local `triage` |
 | Contributor-driven restricted-data governance (`linqr-guard`) | `#[guard("pii.phone")]` + `GuardContributor<Ctx>` blocks unauthorized filter/sort side-channel probes, veils values in `explain` and `describe`, and emits access audit events | Swapping contributors switches between API redaction, support-desk partial masking (`***-6789`), and auditor cleartext + telemetry with zero changes to entities or policies |
@@ -357,7 +363,7 @@ execution paths rather than pre-write memory gates ([ADR 0019](adr/0019-composab
 | ID | Depends on | Owner and deliverable | Acceptance evidence |
 | --- | --- | --- | --- |
 | C1 | Ready | Core worker, [`capture.rs`](../core/linqr/src/capture.rs). Guard thread-local `DriverCtx` with save-and-restore on scope exit across `trace_mdds` and `capture_uniform`, including panic unwinding. | An unadorned filter closure whose body computes a bound parameter via an inner unadorned `.query(..).count()` produces the expected outer and inner plans without clobbering `arena`, `prefix`, or decision counts. |
-| C2 | Ready | Macros & core worker, [`derive.rs`](../core/linqr-macros/src/derive.rs) and [`lib.rs`](../core/linqr-macros/src/lib.rs). Move the 64-state check from derive compile time to concolic probe entry; teach `#[linqr::queries]` to rewrite compatible unadorned closures onto the single-run `q!` path; route `p.method(args)` on the row binding in `q!`. | A struct with 10 booleans and 3 four-variant enums derives `Queryable` without `#[linqr(val)]` and executes through `q!` and `#[linqr::queries]`. Calling unadorned concolic capture directly on that struct fails cleanly at the budget check. UI stderr diffs reviewed. |
+| C2 | Ready | Macros & core worker, [`derive.rs`](../core/linqr-macros/src/derive.rs) and [`lib.rs`](../core/linqr-macros/src/lib.rs). Teach `#[linqr::queries]` to rewrite compatible unadorned closures onto the single-run `q!` path; route `p.method(args)` on the row binding in `q!`. | A struct with 10 booleans and 3 four-variant enums derives `Queryable` without `#[linqr(val)]` and executes through ordinary closures, `q!` and `#[linqr::queries]`. UI stderr diffs reviewed. |
 | C3 | Ready | Core worker, [`ir.rs`](../core/linqr/src/ir.rs) and [`query.rs`](../core/linqr/src/query.rs). Expose `Plan::not(self)` over filter-only plans using `PlanArena::mk_negated`, replace runtime stage-barrier panics on `.or` / `.or_plan` / `.not` with a typestate bound or typed error, widen `LogicalPlan::mentions` past 64 leaves, and add value-redacted `Display` / `describe` plus `.take_opt` / `.skip_opt`. | `plan.not()` satisfies De Morgan laws across all six algebra oracles. `mentions(FieldId(70))` succeeds without shift overflow. `plan.to_string()` prints schema paths and redacted parameter slots. |
 | C4 | Ready | Expressions & conformance worker, [`capture.rs`](../core/linqr/src/capture.rs), [`explicit.rs`](../core/linqr/src/explicit.rs), and [`linqr-conformance`](../storage/linqr-conformance/src/lib.rs). Expose `.is_in(values)` over `ExprNode::InSet`, `.between(lo, hi)`, `q!` string `len()` / `chars().count()` / `is_empty()`, and a schema-driven `proptest` row generator for any `T: Queryable`. | `.is_in` produces one cached `PhysicalTemplate` for 0, 3, and 200 items and passes mutant-backed conformance on SQLite, JSON documents, and MongoDB. Bare `#[derive(Queryable)]` structs generate arbitrary rows in property tests. |
 
@@ -412,7 +418,7 @@ two-pass item-flow pipeline.
 
 | ID | Area | Deliverable | Acceptance evidence |
 | --- | --- | --- | --- |
-| F1 | Column protocol (`core/`) | Trait-driven `Field` dispatch for all column types (deleting string classification in `#[derive(Queryable)]`), const-gated `ConcolicEntity`, fallible `try_to_scalar`, `Not` on `Val<bool>`, and optional `uuid` / `chrono` / `time` features. | Type aliases, custom `ColumnType`s, and feature-gated `uuid` / `chrono` / `time` fields derive `Queryable` directly; sub-microsecond timestamps fail cleanly via `try_to_scalar`; `cargo tree -p linqr` stays `linqr-macros` only. |
+| F1 | Column protocol (`core/`) | Trait-driven `Field` dispatch for all column types (deleting string classification in `#[derive(Queryable)]`), fallible `try_to_scalar`, `Not` on `Val<bool>`, and optional `uuid` / `chrono` / `time` features. | Type aliases, custom `ColumnType`s, and feature-gated `uuid` / `chrono` / `time` fields derive `Queryable` directly; sub-microsecond timestamps fail cleanly via `try_to_scalar`; `cargo tree -p linqr` stays `linqr-macros` only. |
 | F2 | Typed predicates & pruning (`core/`, `storage/`) | First-class `Filter<T> = Plan<T, T, Predicate>` mode widening to `WholeRow` / `Projected`, and demand-driven pruning of dead projections and trailing unwindowed infallible `Sort` stages on `Count` / `Exists` / `Cardinality`. | `Filter<T>::not` and `or_plan` are infallible at compile time; `lower_to_physical` strips dead projections and trailing unwindowed infallible sorts while passing 20,000 six-oracle property cases. |
 | F3 | Flow contributors & async execution (`core/`, `linqr-stream`, `linqr-sqlite`, `linqr-mongodb`) | Universal `Scoped<S>` in `core`, composable `on_start` / `on_each` / `on_percent` tap contributors on container/paged/discard materializers, `RunFacts`-driven capacity pre-allocation, and real `core::future::Future` terminal parity on `AsyncMongoCollection`, `AsyncSqliteDb`, and `Feed`. | `AsyncMongoCollection`, `AsyncSqliteDb`, and `Feed` execute `.all().await`, `.one().await`, `.count().await`, `.exists().await`, `.sum(..).await`, `.paging()`, and tapped collection flows without blocking runtime worker threads. |
 | F4 | Shared-arena rules & flow guard (`rules/`, `guard/`, `linqr-garde`) | Single-pass AST lowering in `#[rules]` (deleting `IntoRuleProxy`), shared-arena `Policy<T>` with `Policy::merge`, full-conjunct structured `&ColumnDef` clause tracing, human scalar formatting, streaming `audit(&policy)`, demand-aware `Guard::check_for`, and `Guarded<S, Ctx>`. | Multi-branch `if`/`match` value rules compile across `&T`, unadorned closures, and `q!`; `validate_garde` reports all broken fields in one pass; `Guarded` permits `.count()` over entities with restricted columns while enforcing `Filter`/`Sort`/`Project` policies; benchmarks record shared-arena throughput. |
@@ -606,7 +612,7 @@ all three index layouts returned the same top 20 as SQL tailored to each index.
 Each avoided a sort and a full scan. The [offset sweep](../adapters/linqr-sqlite/tests/provider.rs)
 reused one compiled artifact for 999 of the 1,000 lookups.
 
-- The original seven-term expression returns `CaptureError::TotalDecisions`. The
+- An exhaustive nine-term search returns `CaptureError::TotalDecisions`. The
   [threshold tests](../core/linqr/tests/capture.rs) compare both frontends with Rust.
   [Live PostgreSQL](../adapters/linqr-sqlx/tests/live_pg.rs) and
   [live MongoDB](../adapters/linqr-mongodb/tests/live.rs) cover scoped threshold
@@ -713,7 +719,7 @@ let explicit = rows.query(q!(|r| r.have == r.want));
 | --- | --- |
 | Finding operands and control flow | Plain closures probe the proxy. `q!` parses syntax. `#[queries]` resolves direct fields where possible. |
 | Scalar encoding and operators | `ColumnType` supplies the encoding. [Typed operations](../core/linqr/src/expression.rs) and `PlanArena` own null handling, comparison, Boolean composition, arithmetic, text and membership. Compact integer predicates use the same constructors when expanded. |
-| Checked output | Storage preserves logical evaluation requirements. [Relational compilation](../storage/linqr-relational/src/chunks.rs) places the final projection after selection and keeps counted cursors on the same input block. |
+| Checked output | Storage preserves logical evaluation requirements. [Relational compilation](../storage/linqr-relational/src/chunks.rs) places the final projection after selection and counts the selected rows outside the final window. |
 | Engine behavior | Adapters own driver resources and physical bindings. A managed connection can support an operation that a caller-owned connection must refuse. |
 
 ### Work and acceptance
@@ -794,7 +800,7 @@ and [reusable predicates](adr/0035-reusable-predicates.md).
 | Live execution | A feed folds arrivals once. A snapshot handle accepts explicit invalidations or optional timed refresh. The SQLite example renders once and forwards updates. |
 | Templates and relationships | Bound arguments remain independent. Qualified memberships lower to a grouped right branch. Count, every and sum have independent Rust oracles across all five providers. |
 | Verification | `linqr-verify` returns witnesses or an explicit unknown. Exhaustive `i8` thresholds check narrow-column bounds. |
-| Local scans | Direct integer pairs, nullable equality and borrowed text searches share the prepared scan. Direct attributed measures work above the 64-state exploration budget. |
+| Local scans | Direct integer pairs, nullable equality and borrowed text searches share the prepared scan. Direct attributed measures work on wide entities. |
 
 ### Verification
 
@@ -835,6 +841,97 @@ experiment, so these numbers describe this host under load.
 Binding a threshold and asking for a first hit took 402 ns in the latter build.
 The native checked-sum control in `--plan-reuse` varied from 37.72 to 67.27 µs
 between builds. Small differences in full scans provide weak evidence of a regression.
+
+## Epic 15 — Single-source query semantics
+
+[ADR 0036](adr/0036-single-source-query-semantics.md) defines ownership. A saved
+question, a fresh closure and a macro expression must preserve the same values
+and observable failures. An optimizer may discard work only when it cannot
+change either.
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| 15.1 Symbolic enums | Core fields and derive | Compare reversed discriminants, two fields and literals in either operand position. Enum cardinality adds no paths. |
+| 15.2 Preparation | Core logical plan | A refused capture cannot bind a scan or produce a selection mask, even for empty input. |
+| 15.3 Observable order | Core stages | Preserve input order through checked operations and windows. Discard unobserved trailing sorts on cardinality queries. |
+| 15.4 Fusion | Storage | Keep checked stages in sequence. Carry local evaluation requirements separately from inherited ordering. |
+| 15.5 Topologies | Relational and document compilers | An index, an early stop or a movable predicate cannot suppress a required key. Certification catches a driver dropping it. |
+| 15.6 Adoption | SQLx and CI | Exercise decimal binds in a caller-owned SQLite table and check libraries on the declared minimum Rust version. |
+| 15.7 Equivalence | Integration | Compare both capture paths with Rust across five providers, run 20,000 cases per property with live databases and measure `open_tickets` in release mode. |
+
+## Epic 16 — Semantic ownership
+
+[ADR 0037](adr/0037-semantic-ownership.md) defines when an expression can be
+reordered. Swapping the layout of a projected row must preserve the result of
+the same question. Changing the order of a guard and a checked operation can
+change the result and must remain observable.
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| 16.1 Capture refusal | Core composition | Preserve the first error through further construction, including sorting and predicate algebra. Refuse a row-dependent sort direction through `Result`. |
+| 16.2 Expression operands | Core expressions | Derive checked arithmetic and input validation from the same operand edges as field discovery. Preserve computed membership across binding and every terminal. |
+| 16.3 Binding | Core preparation | Keep guards in evaluation order through projections and saved plans. Equivalent infallible filters share a physical template. |
+| 16.4 Required evaluation | Storage and topology rings | Preserve checks on demanded input through subsequent operations. Verify empty windows, constant predicates, contradictory predicates and empty membership lists. |
+| 16.5 Evidence | Integration | Exercise 6,174 short sequences across Vec, SQLite and JsonDoc. Compare against independent Rust expectations across five providers, run 20,000 cases per property and benchmark capture and execution. |
+
+## Epic 17 — Row demand and completion
+
+[ADR 0038](adr/0038-demand-and-completion.md) defines row demand for finite and incremental runs.
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| 17.1 Selection | Core | Use one selection mechanism for masks, scoped rows, feeds and grouped results. Check both sides of block boundaries. |
+| 17.2 Pushdown | Storage and topology rings | Stop at the requested prefix. Preserve ordered guards and the input required by sorting and grouping. |
+| 17.3 Facts | Execution | A cursor can supply a total after delivery begins. Watchers and pagers retain their positions. |
+| 17.4 Evidence | Conformance and integration | Reverse the first match and the first error. Compare bounded answers separately from full results. |
+
+## Epic 18 — Composition and observation
+
+[ADR 0039](adr/0039-composition-and-observation.md) defines what a transformation must preserve.
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| 18.1 Capture | Core and macros | Naming a query preserves its guard. Replay records the order of native reads. Independent projection slots retain evaluation order. |
+| 18.2 Values | Topology rings | Both Boolean truth tables and grouped unsigned comparisons agree with Rust. A group total is usable by another aggregate. |
+| 18.3 Demand | Core and storage | Scope, join, skip and zero take obey the same materialization boundaries. A checked measure and predicate observe input in row order. |
+| 18.4 Observation | Relational and adapters | Paging and watching preserve the selected rows and errors with totals enabled or disabled. Supply the exact selected count directly. |
+| 18.5 Evidence | Integration | Run the [composition checks](../integration/tests/algebra/composed.rs) across Vec, SQLite, JsonDoc, PostgreSQL and MongoDB. |
+
+## Epic 19 — Capture the fields a closure reads
+
+[ADR 0040](adr/0040-ordered-flag-reads.md) defines the evidence both capture paths supply.
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| 19.1 Field access | Derive and core | Aliases, nested rows, projections and joined bindings preserve the field identity and order of ordinary Boolean reads. |
+| 19.2 Replay | Core | Unused flags add no paths. Repeated tests reuse the same answer. Ten flags joined by `\|\|` take eleven calls. Bound actual work and preserve replay drift errors. |
+| 19.3 Composition | Integration | A saved guard and its reverse agree with `q!` on the result or arithmetic error across all five providers. |
+| 19.4 Cost | Benchmarks | [Measure capture](VERIFICATION.md#measured-cost-of-capture) separately from execution for sparse and dense reads on the same 12-flag entity. |
+
+## Epic 20 — Single-expression capture
+
+[ADR 0041](adr/0041-single-expression-capture.md) defines when an expression can stay inline.
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| 20.1 Direct operands | Core and derive | A field handle requires no arena node. Both frontends agree on direct fields and on comparisons with signed and unsigned integers. |
+| 20.2 Replay | Core | Preserve both outcomes, including equal results that still demand a checked test. Repeated equivalent thresholds share one answer. |
+| 20.3 Composition | Core | Preserve bound values and guard order as an expression grows. Map a direct measure through any existing projection. |
+| 20.4 Evidence | Integration | [Report timing, calls and allocations](VERIFICATION.md#measured-cost-of-capture) separately. Compare simple and compound plans, direct measures and provider execution. |
+
+## Epic 21 — Ownership and required work
+
+[ADR 0042](adr/0042-ownership-and-required-work.md) describes which facts travel with a query and its input.
+
+| Task | Owner | Acceptance |
+| --- | --- | --- |
+| 21.1 Capture identity | Core and derive | Reject foreign fields, native flags and computed handles. Independent nested captures and explicit joins work. |
+| 21.2 Input demand | Collections | A checked scope and the equivalent first predicate agree before a sort. Capture errors survive zero demand. |
+| 21.3 Column effects | Core | Custom encoding and optional timestamp precision failures surface on each demanded row. |
+| 21.4 Group access | Core and guard | One list of member computations drives folding and column access. A trusted scope belongs to the underlying source. |
+| 21.5 Delivery | Watcher | Choose one consuming callback or collector. Any number of borrowing observers can participate. |
+| 21.6 Verification | CI | Run the complete algebra target with both databases required, and exercise optional columns with all core features. |
+| 21.7 Adoption | Examples and distribution | A standalone application runs one saved question against Vec and SQLite and checks the answer against Rust. Pin the candidate by Git tag and describe the stability boundary. |
 
 ## Adapters
 

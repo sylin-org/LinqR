@@ -333,3 +333,29 @@ fn headless_sqlite_requires_an_exact_float_set_decoder() {
     }
     assert!(compile_postgres(&plan).is_ok());
 }
+
+#[tokio::test]
+async fn sqlite_decimal_predicates_bind_the_ordered_blob_in_an_existing_table() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Bill { amount: Decimal }
+
+    let mut db = SqliteConnection::connect("sqlite::memory:").await?;
+    sqlx::query("CREATE TABLE bills (amount BLOB NOT NULL CHECK (typeof(amount) = 'blob' AND length(amount) = 24))")
+        .execute(&mut db).await?;
+    for n in ["-100", "2", "10.50", "100"] {
+        sqlx::query("INSERT INTO bills VALUES (?)")
+            .bind(n.parse::<Decimal>()?.to_ordered_bytes().to_vec())
+            .execute(&mut db).await?;
+    }
+    let amount: Decimal = "10.5".parse()?;
+    for (query, expected) in [
+        (Bill::filter(|b| b.amount == amount), 1_i64),
+        (Bill::filter(|b| b.amount < amount), 2),
+    ] {
+        let predicate = compile_sqlite_where(&query)?;
+        let mut sql = QueryBuilder::new("SELECT COUNT(*) FROM bills WHERE ");
+        push_sqlite(&mut sql, &predicate);
+        assert_eq!(sql.build_query_scalar::<i64>().fetch_one(&mut db).await?, expected);
+    }
+    Ok(())
+}

@@ -357,7 +357,8 @@ impl Lift<'_> {
         }
         self.allocate(|arena| {
             let pid = arena.alloc_param_id(Scalar::List(scalars));
-            arena.intern(ExprNode::InSet(fid, pid))
+            let value = arena.intern(ExprNode::Field(fid));
+            arena.intern(ExprNode::InSet(value, pid))
         })
     }
 

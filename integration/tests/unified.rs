@@ -187,9 +187,7 @@ async fn both_frontends_in_every_position_without_annotations() -> anyhow::Resul
     Ok(())
 }
 
-/// One `select` body, written once as an unadorned closure and once,
-/// token for token, inside `q!`. `let`, `match` with a guard and `_`, and arithmetic all lower to
-/// the same plan nodes; the `match` becomes `ExprNode::CaseWhen`.
+/// Equivalent conditionals through the closure and macro frontends.
 #[tokio::test]
 async fn q_lowers_let_match_and_if_to_case_when() -> anyhow::Result<()> {
     let data = products();
@@ -213,11 +211,9 @@ async fn q_lowers_let_match_and_if_to_case_when() -> anyhow::Result<()> {
         .query(|p| p.available)
         .select(|p| {
             let base = p.price - p.discount.unwrap_or(0);
-            let final_price = match p.tier {
-                Tier::Clearance => p.price / 2,
-                Tier::Vip if p.featured => base - 50,
-                _ => base,
-            };
+            let final_price = if p.tier == Tier::Clearance { p.price / 2 }
+                else if p.tier == Tier::Vip && p.featured { base - 50 }
+                else { base };
             (p.id, final_price)
         })
         .await?;
@@ -359,7 +355,7 @@ async fn second_entity_through_both_frontends() -> anyhow::Result<()> {
     ticket_case!(db, data, |t| t.escalated && t.points >= min);
     ticket_case!(db, data, |t| t.status == Status::Open || t.priority == Priority::High);
     ticket_case!(db, data, |t| t.status != Status::Closed && !t.escalated);
-    ticket_case!(db, data, |t| matches!(t.status, Status::Open | Status::Pending) && t.points < 6);
+    ticket_case!(db, data, |t| (t.status == Status::Open || t.status == Status::Pending) && t.points < 6);
     ticket_case!(db, data, |t| t.due_in_days == Some(due) || t.assignee.is_none());
     ticket_case!(db, data, |t| t.due_in_days != Some(3) && t.title.starts_with("Login"));
     ticket_case!(db, data, |t| t.priority == Priority::Low && t.points - t.due_in_days.unwrap_or(0) > 0);
@@ -374,7 +370,7 @@ async fn second_entity_through_both_frontends() -> anyhow::Result<()> {
     let ordered = three_oracles(&data, &plan);
     // Enum columns order by declaration (Open, Pending, Closed), not by the stored name.
     assert_eq!(ordered.iter().map(|t| t.number).collect::<Vec<_>>(), vec![101, 107, 102, 105, 103, 104, 106]);
-    // The unadorned closure sorts by the native enum field too, and agrees.
+    // The unadorned closure sorts by the enum column too, and agrees.
     let plan = Ticket::plan().order_by(|t| (t.status, (t.points, SortDir::Desc), t.number));
     assert_eq!(three_oracles(&data, &plan), ordered);
 
@@ -411,14 +407,12 @@ async fn second_entity_through_both_frontends() -> anyhow::Result<()> {
         .await?;
     assert_eq!(via_q, native);
 
-    // The unadorned closure reaches the same result with native `match` / `if` on the proxy.
+    // The unadorned closure uses symbolic comparisons.
     let via_closure: HashMap<u64, i64> = db
         .select(|t| {
-            let weight = match t.status {
-                Status::Open | Status::Pending if t.escalated => t.points * 3,
-                Status::Closed => t.points - t.points,
-                _ => t.points,
-            };
+            let weight = if (t.status == Status::Open || t.status == Status::Pending) && t.escalated {
+                t.points * 3
+            } else if t.status == Status::Closed { t.points - t.points } else { t.points };
             (t.number, if t.priority == Priority::High { weight + 10 } else { weight })
         })
         .await?;
@@ -432,7 +426,7 @@ async fn second_entity_through_both_frontends() -> anyhow::Result<()> {
 }
 
 #[test]
-fn derive_emits_schema_and_caps_static_states() {
+fn derive_emits_schema_and_field_metadata() {
     let schema = Ticket::schema();
     assert_eq!(schema.entity, "Ticket");
     assert_eq!(schema.columns.iter().map(|c| c.path.join(".")).collect::<Vec<_>>(), vec![
@@ -440,8 +434,5 @@ fn derive_emits_schema_and_caps_static_states() {
     ]);
     assert_eq!(schema.key, Some(Ticket::F_NUMBER));
     assert!(schema.columns[6].nullable && !schema.columns[0].nullable);
-    // status (3) x priority (2) x escalated (2) native states; the derive asserts <= 64 at compile time.
-    assert_eq!(Ticket::static_dims().iter().map(|d| d.states()).product::<usize>(), 12);
     assert_eq!(linqr_sqlite::table_name(Product::schema()), "products");
-    assert_eq!(Product::static_dims().len(), 3, "adult_only is #[linqr(val)]");
 }

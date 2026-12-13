@@ -68,7 +68,7 @@ macro_rules! accessors {
                 .map_or(0, |run| run.progress().yielded)
         }
 
-        /// Exact output total supplied at startup, if available.
+        /// Exact output total reported by this execution so far.
         pub fn total(&self) -> Option<u64> {
             self.delivery.run.as_ref()?.progress().facts.output_total
         }
@@ -127,6 +127,9 @@ impl<I> Pager<I> {
 pub trait AsyncRows: Send {
     type Row;
     type Error;
+    /// The selected count, if the cursor learns it while stepping a result.
+    /// This accessor performs no additional I/O.
+    fn output_total(&self) -> Option<u64> { None }
     fn next(&mut self) -> impl Future<Output = Result<Option<Self::Row>, Self::Error>> + Send;
 }
 
@@ -172,8 +175,9 @@ where
             AsyncReader::Reading(reader) => reader,
         };
         let mut page = Vec::new();
+        let run = self.delivery.run.as_mut().expect("the cursor is open");
         while page.len() < size {
-            match reader.next().await.map_err(PageError::Source)? {
+            match run.read(&mut reader).await.map_err(PageError::Source)? {
                 Some(row) => page.push(row),
                 None => return Ok(self.delivery.deliver(page, true)),
             }

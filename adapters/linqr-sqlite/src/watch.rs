@@ -3,7 +3,7 @@ use super::{
     validate_and_bind_params, ArtifactCache, AsyncSqliteDb, FromRow, LogicalPlan, PhysicalTemplate,
     Plan, PlanCompiler, ProjectionShape, Queryable, Scalar, ScopedSqliteDb,
     SqlValue, SqliteArtifact, SqliteCompiler, SqliteRefusal, SqliteStore, StorageError,
-    TerminalDemand, WindowBounds,
+    TerminalDemand,
 };
 use linqr::paging::{AsyncPager, AsyncRows, OpenRows, PagingSource};
 use linqr::watch::{Progress, RunFacts, WatchSource, Watcher};
@@ -37,7 +37,7 @@ pub(crate) struct Statement {
     pub(crate) sql: String,
     pub(crate) artifact: Arc<SqliteArtifact>,
     pub(crate) values: Vec<SqlValue>,
-    pub(crate) counted_window: Option<WindowBounds>,
+    pub(crate) exact_output_total: bool,
 }
 
 pub(crate) struct CountedCompiler;
@@ -73,14 +73,12 @@ impl Statement {
             None => artifact.sql.clone(),
         };
         let values = validate_and_bind_params(&artifact.binds, params)?;
-        let counted_window = exact_output_total
-            .then(|| template.blocks.last().unwrap().window.resolve(params));
         Ok(Self {
             cache_hit,
             sql,
             artifact,
             values,
-            counted_window,
+            exact_output_total,
         })
     }
 
@@ -159,14 +157,14 @@ fn read_uri(
     let mut statement = conn.prepare(&selection.sql).map_err(engine)?;
     let mut cursor = statement.query(selection.bind()).map_err(engine)?;
     let width = selection.artifact.outputs.len();
-    if let Some(window) = selection.counted_window {
+    if selection.exact_output_total {
         let Some(first) = cursor.next().map_err(engine)? else {
             let _ = started.send(RunFacts::output(0));
             return Ok(());
         };
         let total: i64 = first.get(width).map_err(engine)?;
         if started
-            .send(RunFacts::output(window.count(total as u64)))
+            .send(RunFacts::output(total as u64))
             .is_err()
             || output
                 .blocking_send(read_scalars(first, width).map_err(engine)?)

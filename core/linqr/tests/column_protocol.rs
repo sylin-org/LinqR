@@ -70,6 +70,10 @@ fn type_aliases_nested_native_scanners_and_val_bool_not_work_seamlessly() {
         .collect_into().unwrap();
     assert_eq!(unadorned, vec![1]);
     assert_eq!(explicit, vec![1]);
+    let nested = AliasedRow::plan().query(|r| r.meta.active && r.enabled && !r.cold_flag);
+    let explicit = AliasedRow::plan().query(q!(|r| r.meta.active && r.enabled && !r.cold_flag));
+    assert_eq!(nested.describe(), explicit.describe());
+    assert_eq!(rows.apply(&nested).select(|r| r.id).to_vec().unwrap(), [1]);
 }
 
 #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +84,7 @@ enum Quad {
     D,
 }
 
-// 4 * 4 * 4 * 2 = 128 static states (> 64): derives `Queryable` cleanly and runs through `q!` and `#[queries]`.
+// Enum cardinalities do not multiply the number of capture probes.
 #[derive(Queryable, Debug)]
 struct EnumHeavy {
     id: u64,
@@ -96,12 +100,13 @@ fn count_enum_heavy(rows: &Vec<EnumHeavy>) -> usize {
 }
 
 #[test]
-fn enum_heavy_entity_beyond_64_states_executes_via_q_and_queries_attr() {
+fn symbolic_enums_and_native_flags_share_one_predicate() {
     let rows = vec![
         EnumHeavy { id: 1, q1: Quad::B, q2: Quad::A, q3: Quad::C, flag: true },
         EnumHeavy { id: 2, q1: Quad::B, q2: Quad::A, q3: Quad::D, flag: true },
     ];
     assert_eq!(rows.query(q!(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D)).count().unwrap(), 1);
+    assert_eq!(rows.query(|r| r.flag && r.q1 == Quad::B && r.q3 != Quad::D).count().unwrap(), 1);
     assert_eq!(count_enum_heavy(&rows), 1);
 }
 
@@ -174,6 +179,13 @@ fn ecosystem_value_types_round_trip_and_refuse_unrepresentable_precision() {
         linqr::ir::eval_unfused_rows(None, &plan, &events),
         Err(EvalError::InvalidValue(_))
     ));
+
+    let mut invalid = events;
+    invalid[1].chrono_at = sub_micro_chrono;
+    assert_eq!(invalid.select(|e| e.chrono_at).exists(), Ok(true));
+    assert!(matches!(invalid.select(|e| e.chrono_at).count(), Err(EvalError::InvalidValue(_))));
+    assert!(matches!(invalid.select(q!(|e| e.chrono_at)).count(), Err(EvalError::InvalidValue(_))));
+    let events = invalid;
 
     let non_utc_time = t_at.to_offset(UtcOffset::from_hms(2, 0, 0).unwrap());
     assert!(non_utc_time.try_to_scalar().is_err());

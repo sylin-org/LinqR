@@ -36,17 +36,14 @@ use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
 
 impl<T> Val<T> {
-    pub fn asc(self) -> SortSpec { SortSpec { expr: self.id, dir: SortDir::Asc } }
-    pub fn desc(self) -> SortSpec { SortSpec { expr: self.id, dir: SortDir::Desc } }
+    pub fn asc(self) -> SortSpec { SortSpec { expr: self.id(), dir: SortDir::Asc } }
+    pub fn desc(self) -> SortSpec { SortSpec { expr: self.id(), dir: SortDir::Desc } }
 }
 
-// A sort key or projection slot of an unadorned closure is any
-// `Leaf`: a `Val` column expression, or a native `bool` / enum proxy field. Native fields are
-// concrete values on each probe, so these closures are probed over every path like a predicate
-// and each slot is reduced by the MDD value reducer (`capture_values`). That is also what makes a
-// computed key work: `|p| if p.featured { 0.into() } else { p.price }`.
+// A slot can be a symbolic expression, a native flag, or a captured enum literal.
+// The decision diagram reduces each slot separately, including conditional keys.
 
-/// Direction for native enum and boolean fields, including non-Copy enums.
+/// Direction for a sort key, including fields of non-Copy enums.
 pub trait SortDirection: Leaf {
     fn desc(&self) -> DirectedKey { DirectedKey(self.term(), SortDir::Desc) }
     fn asc(&self) -> DirectedKey { DirectedKey(self.term(), SortDir::Asc) }
@@ -161,52 +158,57 @@ pub trait IntoFilter<T: Queryable>: Sized {
     #[doc(hidden)]
     const DIRECT_FLAG: bool = false;
     #[doc(hidden)]
-    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> InitialFilter<F> {
-        InitialFilter::Original(f)
+    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
+        Initial::Original(f)
     }
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> ExprId;
 }
 #[doc(hidden)]
-pub enum InitialFilter<F> {
-    Known(crate::explicit::KnownFilter),
+pub enum Initial<F> {
+    Known(KnownExpr),
     Original(F),
     Built(PlanArena, ExprId),
 }
-struct ConcolicBudget<T: Queryable>(PhantomData<T>);
-impl<T: Queryable> ConcolicBudget<T> {
-    const CHECK: () = assert!(
-        T::STATIC_STATES <= MAX_STATIC_BRANCH_STATES,
-        "entity has too many native bool/enum combinations for unadorned closure capture (capped at 64); use `q!(|p| ..)`, `#[linqr::queries]`, or mark cold fields `#[linqr(val)]`"
-    );
+impl<F> Initial<F> {
+    fn explicit(ctx: &ProxyCtx, id: ExprId) -> Self {
+        match ctx.pending() {
+            Some(expr) if expr.root() == id => Self::Known(expr),
+            _ => Self::Built(ctx.take_arena(), id),
+        }
+    }
 }
 
-impl<T: ConcolicEntity> IntoFilter<T> for bool {
+// A predicate and a scalar measure each have one output. Both keep it inline
+// until a consumer actually needs the tree. Capture runs exactly once.
+fn initial_scalar<T: Queryable, P: SelectShape, F: Fn(&T::Proxy) -> P>(f: F) -> Initial<F> {
+    let mut arena = PlanArena::for_schema(T::schema());
+    let root = capture_atom::<T>(&mut arena, |p| {
+        let mut term = None;
+        f(p).visit(&mut |value| term = Some(value));
+        term.expect("a scalar selector supplies one value")
+    });
+    match root {
+        Atom::Known(expr) => Initial::Known(expr),
+        Atom::Built(id) => Initial::Built(arena, id),
+    }
+}
+impl<T: Queryable> IntoFilter<T> for bool {
     const DIRECT_FLAG: bool = true;
+    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> { initial_scalar::<T, _, _>(f) }
     fn lower<F: Fn(&T::Proxy) -> bool>(arena: &mut PlanArena, f: F) -> ExprId {
-        let () = ConcolicBudget::<T>::CHECK;
         capture_predicate::<T, F>(arena, f)
     }
 }
-impl<T: ConcolicEntity> IntoFilter<T> for Val<bool> {
+impl<T: Queryable> IntoFilter<T> for Val<bool> {
     const DIRECT_FLAG: bool = true;
+    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> { initial_scalar::<T, _, _>(f) }
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> ExprId {
         <Self as IntoSelect<T>>::lower(arena, f)[0]
     }
 }
 impl<T: Queryable> IntoFilter<T> for Q<Ex<bool>> {
-    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> InitialFilter<F> {
-        use crate::explicit::{initial, KnownExpr, KnownFilter};
-        initial::<T, _, _>(f, |out, ctx| {
-            if let Some(expr) = ctx.pending().filter(|e| e.root() == out.id) {
-                let filter = match expr {
-                    KnownExpr::Field(f) => KnownFilter::Flag(f),
-                    KnownExpr::Compare(filter) => filter,
-                };
-                InitialFilter::Known(filter)
-            } else {
-                InitialFilter::Built(ctx.take_arena(), out.id)
-            }
-        })
+    fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
+        crate::explicit::initial::<T, _, _>(f, |out, ctx| Initial::explicit(ctx, out.id))
     }
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> ExprId {
         run_explicit::<T, _>(arena, f).id
@@ -221,28 +223,26 @@ impl<T: Queryable> IntoFilter<T> for Q<Ex<bool>> {
 pub trait IntoOrder<T: Queryable>: Sized {
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<SortSpec>;
 }
-impl<T: ConcolicEntity, K: IntoSortKeys> IntoOrder<T> for K {
+impl<T: Queryable, K: IntoSortKeys> IntoOrder<T> for K {
     fn lower<F: Fn(&T::Proxy) -> K>(arena: &mut PlanArena, f: F) -> Vec<SortSpec> {
-        let () = ConcolicBudget::<T>::CHECK;
         // Directions are plain Rust values in the key; they must be the same on every path.
         let dirs = std::cell::RefCell::new(Vec::<SortDir>::with_capacity(K::ARITY));
-        let seeded = std::cell::Cell::new(false);
+        let inconsistent = std::cell::Cell::new(false);
         let exprs = capture_values::<T, K, F, _>(arena, K::ARITY, f, |k, sink| {
             let mut dirs = dirs.borrow_mut();
-            let (first, mut i) = (!seeded.get(), 0);
+            let (first, mut i) = (dirs.is_empty(), 0);
             k.visit(&mut |term, dir| {
                 if first {
                     dirs.push(dir);
-                } else {
-                    assert!(dirs[i] == dir, "a sort direction must not depend on the row");
+                } else if dirs.get(i) != Some(&dir) {
+                    inconsistent.set(true);
                 }
                 i += 1;
                 sink(term);
             });
-            seeded.set(true);
         });
+        if inconsistent.get() { arena.refuse(CaptureError::RowDependentDirection); }
         let dirs = dirs.into_inner();
-        assert!(seeded.get(), "the ordering closure ran at least once");
         exprs.into_iter().zip(dirs).map(|(expr, dir)| SortSpec { expr, dir }).collect()
     }
 }
@@ -258,27 +258,22 @@ impl<T: Queryable, K: ExSortKeys> IntoOrder<T> for Q<K> {
 )]
 pub trait IntoSelect<T: Queryable>: Sized {
     #[doc(hidden)]
-    fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> SelectorCapture<F> {
-        SelectorCapture::Original(f)
+    fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
+        Initial::Original(f)
     }
     type Out: FromRow;
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<ExprId>;
 }
-#[doc(hidden)]
-pub enum SelectorCapture<F> {
-    Field(FieldId),
-    Original(F),
-    Built(PlanArena, Vec<ExprId>),
-}
-
 pub(crate) enum MeasureExpr {
     SourceField(FieldId),
     Expression(ExprId),
 }
-impl<T: ConcolicEntity, P: SelectShape> IntoSelect<T> for P {
+impl<T: Queryable, P: SelectShape> IntoSelect<T> for P {
     type Out = P::Out;
+    fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
+        if P::ARITY == 1 { initial_scalar::<T, _, _>(f) } else { Initial::Original(f) }
+    }
     fn lower<F: Fn(&T::Proxy) -> P>(arena: &mut PlanArena, f: F) -> Vec<ExprId> {
-        let () = ConcolicBudget::<T>::CHECK;
         lower_selector::<T,P>(arena, f)
     }
 }
@@ -288,13 +283,10 @@ pub(crate) fn lower_selector<T: Queryable, P: SelectShape>(
     capture_values::<T, P, _, _>(arena, P::ARITY, f, |p, sink| p.visit(sink))
 }
 impl<T: Queryable, V: ExShape> IntoSelect<T> for Q<V> {
-    fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> SelectorCapture<F> {
-        use crate::explicit::{initial, KnownExpr};
-        initial::<T, _, _>(f, |out, ctx| {
-            if let Some(KnownExpr::Field(field)) = ctx.pending() {
-                if out.single_id() == Some(ExprId(0)) { return SelectorCapture::Field(field); }
-            }
-            SelectorCapture::Built(ctx.take_arena(), out.ids())
+    fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
+        crate::explicit::initial::<T, _, _>(f, |out, ctx| {
+            let id = out.single_id().unwrap_or_else(|| out.ids()[0]);
+            Initial::explicit(ctx, id)
         })
     }
     type Out = V::Out;
@@ -391,39 +383,64 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         Plan::from_logical(self.logical)
     }
 
-    fn capture<V>(&mut self, build: impl FnOnce(&mut PlanArena) -> V, map: impl FnOnce(V, &mut dyn FnMut(ExprId) -> ExprId) -> V) -> V {
+    // The arena retains the first refusal for the terminal. A later operation
+    // cannot probe its closure or install a stage built from a refused value.
+    fn capture<V>(&mut self, build: impl FnOnce(&mut PlanArena) -> V,
+        map: impl FnOnce(V, &mut dyn FnMut(ExprId) -> ExprId) -> V,
+    ) -> Result<V, CaptureError> {
+        self.logical.prepare()?;
         let plan = self.logical.data_mut();
-        if plan.projections.is_empty() { return build(&mut plan.arena); }
-        let mut output = PlanArena::for_schema(Out::schema());
-        let result = build(&mut output);
-        map(result, &mut |id| plan.arena.import_mapped(&output, id, &plan.projections))
+        let result = if plan.projections.is_empty() {
+            build(&mut plan.arena)
+        } else {
+            let mut output = PlanArena::for_schema(Out::schema());
+            let value = build(&mut output);
+            if let Some(error) = output.capture_error() {
+                plan.arena.refuse(error);
+                return Err(error);
+            }
+            map(value, &mut |id| plan.arena.import_mapped(&output, id, &plan.projections))
+        };
+        self.logical.prepare()?;
+        Ok(result)
     }
 
-    fn predicate<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(&mut self, f: F) -> ExprId {
+    fn predicate<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(&mut self, f: F) -> Result<ExprId, CaptureError> {
         self.capture(|a| R::lower(a, f), |id, map| map(id))
     }
-    pub(crate) fn selection<P: IntoSelect<Out>, F: Fn(&Out::Proxy) -> P>(&mut self, f: F) -> Vec<ExprId> {
+    fn selection<P: IntoSelect<Out>, F: Fn(&Out::Proxy) -> P>(&mut self, f: F) -> Result<Vec<ExprId>, CaptureError> {
         self.capture(|a| P::lower(a, f), |ids, map| ids.into_iter().map(map).collect())
     }
 
     /// A saved filter often already names the measured column. Capture the selector separately
     /// so a read-only aggregate can keep sharing the filter's arena and bound operations.
     pub(crate) fn measure<P: IntoSelect<Out>, F: Fn(&Out::Proxy) -> P>(&mut self, f: F) -> MeasureExpr {
+        if let Some(error) = self.capture_error() {
+            return MeasureExpr::Expression(self.logical.data_mut().arena.refuse(error));
+        }
         let map_field = |plan: &Self, field: FieldId| {
             if plan.projections().is_empty() { MeasureExpr::SourceField(field) }
             else { MeasureExpr::Expression(plan.projections()[field.0 as usize]) }
         };
         let (selector, id) = match P::capture_selector(f) {
-            SelectorCapture::Field(field) => return map_field(self, field),
-            SelectorCapture::Original(f) if !self.logical.is_shared() && self.logical.known_filter().is_none() => {
-                return MeasureExpr::Expression(self.selection(f)[0]);
+            Initial::Known(KnownExpr::Field(field)) => return map_field(self, field),
+            Initial::Known(expr) => {
+                let mut arena = PlanArena::for_schema(Out::schema());
+                let id = expr.lower(&mut arena);
+                (arena, id)
             }
-            SelectorCapture::Original(f) => {
+            Initial::Original(f) if !self.logical.is_shared() && self.logical.known_filter().is_none() => {
+                return MeasureExpr::Expression(match self.selection(f) {
+                    Ok(ids) => ids[0],
+                    Err(error) => self.logical.data_mut().arena.refuse(error),
+                });
+            }
+            Initial::Original(f) => {
                 let mut selector = PlanArena::for_schema(Out::schema());
                 let id = P::lower(&mut selector, f)[0];
                 (selector, id)
             }
-            SelectorCapture::Built(selector, ids) => (selector, ids[0]),
+            Initial::Built(selector, id) => (selector, id),
         };
         if let Some(error) = selector.capture_error() {
             return MeasureExpr::Expression(self.logical.data_mut().arena.refuse(error));
@@ -435,7 +452,7 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         MeasureExpr::Expression(data.arena.import_mapped(&selector, id, &data.projections))
     }
     pub fn select<P: IntoSelect<Out>, F: Fn(&Out::Proxy) -> P>(mut self, f: F) -> Plan<T, P::Out, Projected> {
-        let projections = self.selection(f);
+        let Ok(projections) = self.selection(f) else { return Plan::from_logical(self.logical) };
         let plan = self.logical.data_mut();
         plan.projections = projections;
         plan.projection_start = plan.stages.len();
@@ -445,18 +462,19 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
     pub fn query<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(mut self, f: F) -> Self {
         let e = if self.logical.is_empty_plan() && std::any::TypeId::of::<T>() == std::any::TypeId::of::<Out>() {
             match R::initial(f) {
-                InitialFilter::Known(filter) => {
+                Initial::Known(filter) => {
                     return Plan::from_logical(LogicalPlan::from_known_filter(filter));
                 }
-                InitialFilter::Original(f) => self.predicate(f),
-                InitialFilter::Built(arena, e) => {
+                Initial::Original(f) => self.predicate(f),
+                Initial::Built(arena, e) => {
                     self.logical.data_mut().arena = arena;
-                    e
+                    self.logical.prepare().map(|_| e)
                 }
             }
         } else {
             self.predicate(f)
         };
+        let Ok(e) = e else { return self };
         let plan = self.logical.data_mut();
         plan.stages.push(LogicalStage::Filter(e));
         plan.refresh_mask();
@@ -475,6 +493,7 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
             for key in &mut keys { key.expr = map(key.expr); }
             keys
         });
+        let Ok(keys) = keys else { return Plan::from_logical(self.logical) };
         let plan = self.logical.data_mut();
         plan.stages.push(LogicalStage::Sort(keys));
         plan.refresh_mask();
@@ -494,7 +513,10 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     /// Appends a specification written against the current output type.
     pub fn then<N, Next: ComposeMode<M>>(mut self, other: &Plan<O, N, Next>) -> Plan<T, N, Next::Output> {
         let plan = self.logical.data_mut();
-        if let Some(error) = other.capture_error() { plan.arena.refuse(error); }
+        if let Some(error) = plan.arena.capture_error().or_else(|| other.capture_error()) {
+            plan.arena.refuse(error);
+            return Plan::from_logical(self.logical);
+        }
         let start = plan.stages.len();
         let gen_offset = plan
             .stages
@@ -612,30 +634,10 @@ impl<T: Queryable> Plan<T> {
         Ok(result)
     }
 
-    fn import_predicate(&self, arena: &mut PlanArena) -> ExprId {
-        let mut result = None;
-        for stage in self.stages() {
-            if let LogicalStage::Filter(expr) = stage {
-                let expr = arena.import_expr(self.arena(), *expr);
-                result = Some(match result {
-                    Some(before) => arena.mk_and(before, expr),
-                    None => expr,
-                });
-            }
-        }
-        result.unwrap_or_else(|| arena.intern(ExprNode::ConstBool(true)))
-    }
-
     /// Complements the selected population of a filter-only plan.
     pub fn try_not(&self) -> Result<Self, PlanAlgebraError> {
         if !self.is_filter_only() { return Err(PlanAlgebraError::ExpectedFilterOnly); }
-        let mut result = Self::new();
-        let plan = result.logical.data_mut();
-        let predicate = self.import_predicate(&mut plan.arena);
-        let negated = plan.arena.mk_negated(predicate);
-        plan.stages.push(LogicalStage::Filter(negated));
-        plan.refresh_mask();
-        Ok(result)
+        Ok(self.combine_filters(None))
     }
 
     /// Complements a known filter-only plan. Use `try_not` for composed input.
@@ -648,14 +650,7 @@ impl<T: Queryable> Plan<T> {
         if !self.is_filter_only() || !other.is_filter_only() {
             return Err(PlanAlgebraError::ExpectedFilterOnly);
         }
-        let mut result = Self::new();
-        let plan = result.logical.data_mut();
-        let lhs = self.import_predicate(&mut plan.arena);
-        let rhs = other.import_predicate(&mut plan.arena);
-        let disjunction = plan.arena.mk_or(lhs, rhs);
-        plan.stages.push(LogicalStage::Filter(disjunction));
-        plan.refresh_mask();
-        Ok(result)
+        Ok(self.combine_filters(Some(other)))
     }
 
     /// Disjoins two known filter-only populations.
@@ -682,11 +677,46 @@ impl<T: Queryable> Filter<T> {
         Plan::<T>::try_filter_expr(build).map(|p| Plan::from_logical(p.logical))
     }
 
-    fn import_filter_expr(&self, arena: &mut PlanArena) -> ExprId {
+    /// Infallibly complements a typed `Filter<T>`.
+    pub fn not(self) -> Self { self.combine_filters(None) }
+
+    /// Infallibly disjoins two typed `Filter<T>` predicates.
+    pub fn or_plan(self, other: &Self) -> Self { self.combine_filters(Some(other)) }
+}
+
+impl<T: Queryable, M> Plan<T, T, M> {
+    // The two public modes differ only in how they establish filter-only input.
+    fn combine_filters(&self, alternative: Option<&Self>) -> Self {
+        let mut result = Plan::<T>::new();
+        let data = result.logical.data_mut();
+        let mut build = || -> Result<ExprId, CaptureError> {
+            let lhs = self.prepare()?.import_predicate(&mut data.arena);
+            Ok(match alternative {
+                Some(other) => {
+                    let rhs = other.prepare()?.import_predicate(&mut data.arena);
+                    data.arena.mk_or(lhs, rhs)
+                }
+                None => data.arena.mk_negated(lhs),
+            })
+        };
+        match build() {
+            Ok(id) => data.stages.push(LogicalStage::Filter(id)),
+            Err(error) => { data.arena.refuse(error); }
+        }
+        data.refresh_mask();
+        Self::from_logical(result.logical)
+    }
+}
+
+// `PreparedPlan` guarantees that even a refusal with no stages cannot be
+// mistaken for a successful, empty predicate.
+impl<T: Queryable> PreparedPlan<'_, T> {
+    fn import_predicate(&self, arena: &mut PlanArena) -> ExprId {
+        let plan = self.plan();
         let mut result = None;
-        for stage in self.stages() {
+        for stage in plan.stages() {
             if let LogicalStage::Filter(expr) = stage {
-                let expr = arena.import_expr(self.arena(), *expr);
+                let expr = arena.import_expr(plan.arena(), *expr);
                 result = Some(match result {
                     Some(before) => arena.mk_and(before, expr),
                     None => expr,
@@ -694,29 +724,6 @@ impl<T: Queryable> Filter<T> {
             }
         }
         result.unwrap_or_else(|| arena.intern(ExprNode::ConstBool(true)))
-    }
-
-    /// Infallibly complements a typed `Filter<T>` (no sort, window, or projection can exist).
-    pub fn not(self) -> Self {
-        let mut result = Self::empty();
-        let plan = result.logical.data_mut();
-        let predicate = self.import_filter_expr(&mut plan.arena);
-        let negated = plan.arena.mk_negated(predicate);
-        plan.stages.push(LogicalStage::Filter(negated));
-        plan.refresh_mask();
-        result
-    }
-
-    /// Infallibly disjoins two typed `Filter<T>` predicates.
-    pub fn or_plan(self, other: &Self) -> Self {
-        let mut result = Self::empty();
-        let plan = result.logical.data_mut();
-        let lhs = self.import_filter_expr(&mut plan.arena);
-        let rhs = other.import_filter_expr(&mut plan.arena);
-        let disjunction = plan.arena.mk_or(lhs, rhs);
-        plan.stages.push(LogicalStage::Filter(disjunction));
-        plan.refresh_mask();
-        result
     }
 }
 
@@ -914,11 +921,12 @@ impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
+        if self.plan.capture_error().is_some() { return Ok(self); }
         let start = self.plan.projection_start();
         if self.plan.stages()[start..].last().is_some_and(|stage| !matches!(stage, LogicalStage::Filter(_))) {
             return Err(PlanAlgebraError::TrailingStageBarrier);
         }
-        let rhs = self.plan.predicate(f);
+        let Ok(rhs) = self.plan.predicate(f) else { return Ok(self) };
         let plan = self.plan.logical.data_mut();
         let start = plan.projection_start;
         match plan.stages[start..].last_mut() {
@@ -940,7 +948,7 @@ impl<S: LinqSource, O: Queryable, Dest, M, I: QueryInput<S>> Query<S, O, Dest, M
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
-        let e = self.plan.predicate(f);
+        let Ok(e) = self.plan.predicate(f) else { return self };
         let plan = self.plan.logical.data_mut();
         let neg = plan.arena.mk_negated(e);
         plan.stages.push(LogicalStage::Filter(neg));

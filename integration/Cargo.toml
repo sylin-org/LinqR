@@ -45,3 +45,7 @@ harness = false
 [[bench]]
 name = "epic_02"
 harness = false
+
+[[bench]]
+name = "capture_allocations"
+harness = false

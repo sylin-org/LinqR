@@ -40,16 +40,10 @@ macro_rules! flat_metadata {
     ($name:expr, $width:expr) => {
         const NAME: &'static str = $name;
         const LEAVES: usize = $width;
-        const DIMS: usize = 0;
-        const STATIC_STATES: usize = 1;
         const KEY: Option<FieldId> = None;
         fn schema() -> &'static Schema {
             schema::<Self>()
         }
-        fn static_dims() -> &'static [StaticDim] {
-            &[]
-        }
-        fn push_static_dims(_: u16, _: &mut Vec<StaticDim>) {}
     };
 }
 macro_rules! flat_context {
@@ -71,17 +65,14 @@ impl<C: ColumnType> QProxy for Val<C> {
     }
     flat_context!();
 }
-impl<C: ColumnType> ConcolicBudgetCheck for C {
-    type Tag = WithinBudget<true>;
-}
 impl<C: ColumnType> Queryable for C {
     type Proxy = Val<C>;
     flat_metadata!("Value", 1);
     fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>) {
         out.push(leaf_column::<C>(prefix, "value"));
     }
-    fn make_proxy_at(a: &mut PlanArena, _: &[usize], base: u16, _: usize) -> Self::Proxy {
-        Val::new(a.intern(ExprNode::Field(FieldId(base))))
+    fn make_proxy_at(_: &mut PlanArena, _: crate::capture::Probe, base: u16) -> Self::Proxy {
+        Val::field(FieldId(base))
     }
     fn inert_proxy(_: PlanArena) -> Self::Proxy {
         Val::new(INERT_EXPR)
@@ -131,8 +122,8 @@ impl<C: ColumnType> FlatRow for C {
         debug_assert_eq!(offset, 0);
         (C::COL, C::NULLABLE)
     }
-    fn make_proxy_at(a: &mut PlanArena, base: u16) -> Self::Proxy {
-        Val::new(a.intern(ExprNode::Field(FieldId(base))))
+    fn make_proxy_at(_: &mut PlanArena, base: u16) -> Self::Proxy {
+        Val::field(FieldId(base))
     }
     fn inert_proxy() -> Self::Proxy {
         Val::new(INERT_EXPR)
@@ -298,16 +289,13 @@ macro_rules! tuple_row {
                 Some(crate::collections::prepared::Rows::Values(items))
             }
         }
-        impl<$($t: FlatRow),+> ConcolicBudgetCheck for ($($t,)+) {
-            type Tag = WithinBudget<true>;
-        }
         impl<$($t: FlatRow),+> Queryable for ($($t,)+) {
             type Proxy = ($($t::Proxy,)+);
             flat_metadata!("Tuple", <Self as FromRow>::WIDTH);
             fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>) {
                 <Self as FlatRow>::push_columns_at(prefix, None, out);
             }
-            fn make_proxy_at(a: &mut PlanArena, _: &[usize], base: u16, _: usize) -> Self::Proxy {
+            fn make_proxy_at(a: &mut PlanArena, _: crate::capture::Probe, base: u16) -> Self::Proxy {
                 <Self as FlatRow>::make_proxy_at(a, base)
             }
             fn inert_proxy(_: PlanArena) -> Self::Proxy {

@@ -19,8 +19,8 @@ use crate::entity::{ColumnType, FromRow, Queryable};
 use crate::join::QueryInput;
 use crate::question::{Question, Measures};
 use crate::ir::{
-    eval_expr, eval_group_row, eval_post_group_stages, AggregateAcc, AggregateOp, EvalError,
-    ExprId, ExprNode, FieldId, GroupFold, GroupSlot, GroupSpec, LogicalPlan, LogicalStage,
+    eval_expr, eval_group_row, AggregateAcc, AggregateOp, EvalError,
+    ExprId, ExprNode, FieldId, GroupSlot, GroupSpec, LogicalPlan, LogicalStage,
     Mean, OrderState, Plan, PlanArena, Projected, Real, Scalar, ValueKind, WholeRow, WholeRowMode,
 };
 use crate::query::{Collect, IntoSelect, LinqSource, MeasureExpr, Query};
@@ -1214,6 +1214,10 @@ where
 {
     type Item = Sh::Out;
     const ORDER: OrderState = S::ORDER;
+    fn validate_input(&self) -> Result<(), EvalError> {
+        self.source.validate_input()?;
+        self.plan.validate()
+    }
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
         self.to_vec()
     }
@@ -1610,30 +1614,8 @@ fn eval_mem_grouped_aggregate<S: MemSource, Out: FromRow>(
     plan: &LogicalPlan<S::Entity>,
     ops: &[AggregateOp],
 ) -> Result<Out, EvalError> {
-    plan.validate()?;
-    let group_pos = plan
-        .stages()
-        .iter()
-        .position(|s| matches!(s, LogicalStage::Group(_)))
-        .expect("grouped plan");
-    let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
-        unreachable!()
-    };
+    let (gen, grouped) = crate::collections::grouped_population(source, plan, usize::MAX, None)?;
     let arena = plan.arena();
-    let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
-    if group_pos == 0 {
-        source.try_for_each_item(|item| fold.observe_entity(item.borrow()))?;
-    } else {
-        let prefix = crate::collections::prefix_before_group(plan, group_pos);
-        visit_selected(source, &prefix, |item| fold.observe_entity(item.borrow()))?;
-    }
-    let (gen, grouped) = eval_post_group_stages(
-        &arena.nodes,
-        &arena.params,
-        &plan.stages()[group_pos + 1..],
-        spec.generation,
-        fold.finish(),
-    )?;
     let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
     for row in &grouped {
         for (acc, &op) in accs.iter_mut().zip(ops) {

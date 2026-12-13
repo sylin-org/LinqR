@@ -57,7 +57,7 @@ pub fn q(input: TokenStream) -> TokenStream {
 /// derives `Queryable`: an enum is one column, a struct is a nested `1:1` value whose columns are
 /// inlined. No other trait is required of the type.
 ///
-/// Optional overrides: `#[linqr(key)]` (default: the field `id`), and `#[linqr(val)]`, which keeps a `bool` or enum
+/// Optional overrides: `#[linqr(key)]` (default: the field `id`), and `#[linqr(val)]`, which keeps a `bool`
 /// field out of the combinations an unadorned closure is probed over. `#[linqr(note(..))]` is
 /// written by adapters' own attributes, not by hand.
 #[proc_macro_derive(Queryable, attributes(linqr))]
@@ -541,12 +541,7 @@ impl Cx {
             }
 
             Expr::Macro(m) if m.mac.path.is_ident("matches") => {
-                let (scrutinee, pat) = m.mac.parse_body_with(|input: syn::parse::ParseStream| {
-                    let e: Expr = input.parse()?;
-                    input.parse::<Token![,]>()?;
-                    let p = Pat::parse_multi_with_leading_vert(input)?;
-                    Ok((e, p))
-                })?;
+                let (scrutinee, pat) = match_operands(m)?;
                 let s = self.tr(&scrutinee)?;
                 let (h, o) = (self.hoist(&s, "__s"), self.operand_named(&s, "__s"));
                 match self.pat_cond(&o, &pat)? {
@@ -774,6 +769,7 @@ pub fn queries(args: TokenStream, item: TokenStream) -> TokenStream {
 struct ScopedCalls {
     bindings: std::collections::HashMap<Ident, usize>,
     types: std::collections::HashMap<Ident, syn::Type>,
+    inferred: std::collections::HashMap<Ident, Ts>,
 }
 impl<'a> syn::visit::Visit<'a> for ScopedCalls {
     fn visit_item(&mut self, _: &'a syn::Item) {}
@@ -801,6 +797,7 @@ impl ScopedCalls {
             Expr::Path(p) => {
                 let name = p.path.get_ident()?;
                 if self.bindings.get(name) != Some(&1) { return None; }
+                if let Some(mode) = self.inferred.get(name) { return Some(mode.clone()); }
                 let ty = self.types.get(name)?;
                 Some(quote! { ::linqr::explicit::scoped::witness::<#ty>() })
             }
@@ -811,10 +808,18 @@ impl ScopedCalls {
             Expr::Paren(p) => self.source(&p.expr),
             Expr::MethodCall(c) if matches!(c.method.to_string().as_str(),
                 "query" | "and" | "or" | "unless" | "when" | "when_some" | "apply" |
-                "skip" | "take" | "skip_opt" | "take_opt" | "order_by") => self.source(&c.receiver),
+                "skip" | "take" | "skip_opt" | "take_opt" | "order_by" | "select") => self.source(&c.receiver),
             _ => None,
         }
     }
+}
+
+fn match_operands(m: &syn::ExprMacro) -> Result<(Expr, Pat)> {
+    m.mac.parse_body_with(|input: syn::parse::ParseStream| {
+        let value = input.parse()?;
+        input.parse::<Token![,]>()?;
+        Ok((value, Pat::parse_multi_with_leading_vert(input)?))
+    })
 }
 
 fn scoped_predicate(row: &Ident, body: &Expr, mode: &Ts, f: &ExprClosure) -> Option<Ts> {
@@ -984,13 +989,8 @@ fn scoped_predicate(row: &Ident, body: &Expr, mode: &Ts, f: &ExprClosure) -> Opt
                 }
             }
             Expr::Macro(m) if m.mac.path.is_ident("matches") => {
-                let (scrutinee, pat) = m.mac.parse_body_with(|input: syn::parse::ParseStream| {
-                    let ex: Expr = input.parse()?;
-                    input.parse::<Token![,]>()?;
-                    let p = Pat::parse_multi_with_leading_vert(input)?;
-                    Ok((ex, p))
-                }).ok()?;
-                let path = extract_path(row, &scrutinee)?;
+                let (scrutinee, pat) = match_operands(m).ok()?;
+                extract_path(row, &scrutinee)?;
                 let cases: Vec<&Pat> = match &pat {
                     Pat::Or(o) => o.cases.iter().collect(),
                     other => vec![other],
@@ -998,33 +998,15 @@ fn scoped_predicate(row: &Ident, body: &Expr, mode: &Ts, f: &ExprClosure) -> Opt
                 if cases.is_empty() || cases.iter().any(|c| !matches!(c, Pat::Path(_) | Pat::Lit(_))) {
                     return None;
                 }
-                let mut acc: Option<Ts> = None;
-                for c in cases {
-                    if mentions(row, c.to_token_stream()) {
-                        return None;
-                    }
-                    let idx = bindings.len();
-                    let slot = Ident::new(&format!("__linqr_op_{idx}"), Span::mixed_site());
-                    bindings.push(quote! { let #slot = &(#c); });
-                    let eq = quote! {
-                        ::linqr::explicit::scoped::ScopedNode::CmpScalar {
-                            path: #path,
-                            op: ::linqr::ir::CmpOp::Eq,
-                            int_rhs: ::linqr::explicit::scoped::Operand(#slot).integer(),
-                            rhs: ::linqr::explicit::scoped::Operand(#slot).scalar(),
-                        }
-                    };
-                    acc = Some(match acc {
-                        None => eq,
-                        Some(prev) => quote! {
-                            ::linqr::explicit::scoped::ScopedNode::Or(
-                                ::std::boxed::Box::new(#prev),
-                                ::std::boxed::Box::new(#eq),
-                            )
-                        },
-                    });
-                }
-                Some((acc?, e.to_token_stream()))
+                // Reuse comparison lowering and leave non-query receivers on native patterns.
+                let alternatives = cases.iter().map(|c| quote!(#scrutinee == #c))
+                    .reduce(|a, b| quote!(#a || #b))?;
+                let (node, _) = build(row, &syn::parse2(alternatives).ok()?, bindings)?;
+                let fallback = quote! {
+                    ::linqr::explicit::scoped::Operand(&#scrutinee)
+                        .test_pattern(&[#(#cases),*], |value| matches!(value, #pat))
+                };
+                Some((node, fallback))
             }
             _ => None,
         }
@@ -1048,6 +1030,18 @@ fn scoped_predicate(row: &Ident, body: &Expr, mode: &Ts, f: &ExprClosure) -> Opt
 }
 
 impl syn::visit_mut::VisitMut for ScopedCalls {
+    // Naming a chain must preserve its source witness. Carry only type evidence,
+    // never the initializer itself (it can consume the receiver or have effects).
+    fn visit_local_mut(&mut self, local: &mut syn::Local) {
+        if let (Pat::Ident(p), Some(init)) = (&local.pat, &local.init) {
+            if p.mutability.is_none() && p.by_ref.is_none() && p.subpat.is_none() {
+                if let Some(mode) = self.source(&init.expr) {
+                    self.inferred.insert(p.ident.clone(), mode);
+                }
+            }
+        }
+        syn::visit_mut::visit_local_mut(self, local);
+    }
     fn visit_item_mut(&mut self, _: &mut syn::Item) {}
     fn visit_expr_method_call_mut(&mut self, call: &mut syn::ExprMethodCall) {
         let make = || {

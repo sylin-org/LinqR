@@ -42,7 +42,7 @@ pub enum CapabilityTag {
     Utf8ByteLen,
     UnicodeCharCount,
     NulInText,
-    /// Sorting by an enum follows its declaration order (Rust `Ord`), not its stored name.
+    /// Sorting by an enum follows its declaration order, independent of discriminants and stored names.
     EnumDeclarationOrderSort,
     /// `<` / `>=` on an enum follows its declaration order.
     EnumOrderedComparison,
@@ -341,11 +341,10 @@ fn drop_having(t: &mut PhysicalTemplate) {
 
 /// Ignores membership predicates over ordinary columns.
 fn ignore_membership(t: &mut PhysicalTemplate) {
-    for node in &mut t.nodes {
-        if let ExprNode::InSet(field, _) = node.op {
-            // Keep the concolic enum subset tests used by other capabilities intact.
-            if t.schema.col(field).variants.is_none() {
-                node.op = ExprNode::ConstBool(true);
+    for i in 0..t.nodes.len() {
+        if let ExprNode::InSet(operand, _) = t.nodes[i].op {
+            if !matches!(t.nodes[operand.0 as usize].ty.kind, linqr::ir::ValueKind::Enum(_)) {
+                t.nodes[i].op = ExprNode::ConstBool(true);
             }
         }
     }
@@ -1333,14 +1332,36 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
 
     // A terminal may suppress the row, never an error produced by the group or key.
     let mut pair = work[..2].to_vec();
+    pair.sort_by_key(|r| r.id);
     pair[0].points = 2;
     pair[1].points = 0;
+    // A cursor may return the answer before it encounters a later invalid row.
+    // Reverse the established order to put the same failure inside the prefix.
+    let capability = CapabilityTag::MultiBlockStageBarrier;
+    for (name, plan, expected) in [
+        ("decisive_prefix", WorkItem::plan().order_by(|w| w.id), Ok(true)),
+        ("failure_in_prefix", WorkItem::plan().order_by(|w| w.id.desc()), Err(EvalError::DivisionByZero)),
+    ] {
+        let plan = plan.query(|w| 10 / w.points > 0);
+        let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Exists).unwrap();
+        outcomes.push(match driver.execute_exists(&pair, &tpl, &params) {
+            Ok(v) if expected == Ok(v) => TckOutcome::Verified(capability),
+            Err(StorageError::Eval(e)) if expected.as_ref().err() == Some(&e) => TckOutcome::Verified(capability),
+            Err(e) if e.is_refusal() => TckOutcome::Unsupported(capability),
+            other => TckOutcome::Failed {
+                case_name: name, capability, reason: format!("expected {expected:?}, got {other:?}"),
+            },
+        });
+    }
     let grouped = WorkItem::plan().group_by(|w| w.id)
         .select(|g| (g.key, g.sum(|w| (w.points + 10) / w.points)))
         .order_by(|g| g.0.desc()).take(1);
     let distinct = WorkItem::plan().order_by(|w| w.id)
         .select(|w| (w.points + 10) / w.points).distinct().take(1);
+    let ranked = WorkItem::plan().order_by(|w| (w.points + 10) / w.points)
+        .order_by(|w| w.id).select(|w| w.id);
     for (capability, plan) in [
+        (CapabilityTag::MultiBlockStageBarrier, &*ranked),
         (CapabilityTag::GroupByAggregate, &*grouped),
         (CapabilityTag::DistinctStage, &*distinct),
     ] {
@@ -2942,6 +2963,15 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             }
         }
     }, &[WindowTakeOffset], false)?;
+    // A unique key can make an earlier sort redundant for ordering alone.
+    caught("Mutant::DroppedCheckedSort", |t| {
+        for block in &mut t.blocks {
+            if block.checked_order() {
+                block.order_checks.clear();
+                block.ordering = PhysicalOrdering::Unordered;
+            }
+        }
+    }, &[MultiBlockStageBarrier], false)?;
     // Simulate an optimizer that prunes a checked division when no row escapes.
     caught("Mutant::UncheckedGroupCardinality", |t| {
         if matches!(t.demand, TerminalDemand::Count | TerminalDemand::Exists)

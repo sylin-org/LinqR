@@ -545,8 +545,6 @@ impl PgDatabase {
         .map_err(StorageError::unsupported)?;
         let bound = PgBindings::new(&art, params)?;
 
-        let counted_window = exact_output_total
-            .then(|| tpl.blocks.last().unwrap().window.resolve(params));
 
         let pool = self.pool.clone();
         let (start_tx, start_rx) = oneshot::channel::<RunFacts>();
@@ -558,7 +556,7 @@ impl PgDatabase {
             let mut stream = query.fetch(&pool);
             let width = art.outputs.len();
 
-            if let Some(window) = counted_window {
+            if exact_output_total {
                 match poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
                     None => {
                         let _ = start_tx.send(RunFacts::output(0));
@@ -569,7 +567,7 @@ impl PgDatabase {
                         let total: i64 = first.try_get(width).map_err(map_sqlx_error)?;
                         let decoded = decode_pg_row(&first, &art.outputs)?;
                         if start_tx
-                            .send(RunFacts::output(window.count(total as u64)))
+                            .send(RunFacts::output(total as u64))
                             .is_err()
                             || row_tx.send(decoded).await.is_err()
                         {

@@ -78,6 +78,19 @@ pub trait MemSource: LinqSource {
     const ORDER: OrderState;
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError>;
 
+    /// Validate any upstream capture before demand can discard all rows.
+    /// This must never pull input or evaluate a row.
+    fn validate_input(&self) -> Result<(), EvalError> { Ok(()) }
+
+    /// Open a resumable selection. A source with its own predicate prepends
+    /// that predicate before the scan opens, so one cursor owns all demand.
+    #[doc(hidden)]
+    fn page_rows<'a>(self, plan: LogicalPlan<Self::Entity>)
+        -> Box<dyn Iterator<Item = Result<Self::Item, EvalError>> + 'a>
+    where Self: Sized + 'a, Self::Item: 'a {
+        paging::page_rows(self, plan)
+    }
+
     #[doc(hidden)]
     fn page_items<'a>(self) -> Result<Box<dyn Iterator<Item = Self::Item> + 'a>, EvalError>
     where Self: 'a, Self::Item: 'a {
@@ -194,17 +207,17 @@ impl<'a, E: VecElement> MemSource for &'a Vec<E> {
     type Item = E::Borrowed<'a>;
     const ORDER: OrderState = OrderState::TotalOrder;
     fn exact_len(&self) -> Option<usize> { Some(self.len()) }
-    fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> { Ok(self.iter().map(E::row).collect()) }
+    fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> { Ok(self.iter().map(|item| item.row()).collect()) }
     fn page_items<'p>(self) -> Result<Box<dyn Iterator<Item = Self::Item> + 'p>, EvalError>
     where Self: 'p, Self::Item: 'p {
-        Ok(Box::new(self.iter().map(E::row)))
+        Ok(Box::new(self.iter().map(|item| item.row())))
     }
     fn as_rows(&self) -> Option<prepared::Rows<'_, Self::Entity>> { E::as_rows(self) }
     fn try_visit_until(self, visit: impl FnMut(Self::Item) -> Result<bool, EvalError>) -> Result<(), EvalError> {
-        visit_until(self.iter().map(E::row), visit)
+        visit_until(self.iter().map(|item| item.row()), visit)
     }
     fn try_for_each_item(self, visit: impl FnMut(Self::Item) -> Result<(), EvalError>) -> Result<(), EvalError> {
-        self.iter().map(E::row).try_for_each(visit)
+        self.iter().map(|item| item.row()).try_for_each(visit)
     }
 }
 
@@ -276,69 +289,38 @@ pub(crate) fn prefix_before_group<T: Queryable>(
     prefix.logical
 }
 
-pub(crate) fn try_eval_grouped_observed<S: MemSource>(
+pub(crate) fn grouped_population<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
-    mut on_scanned: impl FnMut(usize),
-) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    plan.validate()?;
-    use crate::ir::{eval_post_group_stages, project_group_rows, GroupFold, LogicalStage};
-    let group_pos = plan
-        .stages()
-        .iter()
-        .position(|s| matches!(s, LogicalStage::Group(_)))
-        .expect("grouped plan");
-    let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
-        unreachable!()
-    };
-    let arena = plan.arena();
-    let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
-    let prefix = prefix_before_group(plan, group_pos);
-    prepared::observe(source, &prefix, |event| {
-        match event {
-            prepared::ScanEvent::Scanned(n) => on_scanned(n),
-            prepared::ScanEvent::Selected(item) => fold.observe_entity(item.borrow())?,
-        }
-        Ok(())
-    })?;
-    let (gen, grouped) = eval_post_group_stages(
-        &arena.nodes,
-        &arena.params,
-        &plan.stages()[group_pos + 1..],
-        spec.generation,
-        fold.finish(),
-    )?;
-    project_group_rows(&arena.nodes, &arena.params, gen, grouped, plan.projections())
-}
-
-fn grouped_population<S: MemSource>(
-    source: S,
-    plan: &LogicalPlan<S::Entity>,
+    limit: usize,
+    on_scanned: Option<&mut dyn FnMut(usize)>,
 ) -> Result<(u16, Vec<Vec<Scalar>>), EvalError> {
+    source.validate_input()?;
     plan.validate()?;
     use crate::ir::{eval_post_group_stages, GroupFold, LogicalStage};
-    let group_pos = plan
-        .stages()
-        .iter()
-        .position(|s| matches!(s, LogicalStage::Group(_)))
+    let group_pos = plan.stages().iter().position(|s| matches!(s, LogicalStage::Group(_)))
         .expect("grouped plan");
-    let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
-        unreachable!()
-    };
+    let LogicalStage::Group(spec) = &plan.stages()[group_pos] else { unreachable!() };
     let arena = plan.arena();
     let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
-    if group_pos == 0 {
+    if let Some(observe) = on_scanned {
+        let prefix = prefix_before_group(plan, group_pos);
+        prepared::observe(source, &prefix, |event| {
+            match event {
+                prepared::ScanEvent::Scanned(n) => observe(n),
+                prepared::ScanEvent::Selected(item) => fold.observe_entity(item.borrow())?,
+            }
+            Ok(())
+        })?;
+    } else if group_pos == 0 {
         source.try_for_each_item(|item| fold.observe_entity(item.borrow()))?;
     } else {
         let prefix = prefix_before_group(plan, group_pos);
         visit_selected(source, &prefix, |item| fold.observe_entity(item.borrow()))?;
     }
     eval_post_group_stages(
-        &arena.nodes,
-        &arena.params,
-        &plan.stages()[group_pos + 1..],
-        spec.generation,
-        fold.finish(),
+        &arena.nodes, &arena.params, &plan.stages()[group_pos + 1..],
+        spec.generation, fold.finish(), limit,
     )
 }
 
@@ -346,7 +328,7 @@ pub(crate) fn try_eval_grouped_scalars<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    let (generation, rows) = grouped_population(source, plan)?;
+    let (generation, rows) = grouped_population(source, plan, usize::MAX, None)?;
     let arena = plan.arena();
     crate::ir::project_group_rows(&arena.nodes, &arena.params, generation, rows, plan.projections())
 }
@@ -360,7 +342,7 @@ fn selected_count<S: MemSource>(
 ) -> Result<usize, EvalError> {
     let checks: Vec<_> = plan.projection_checks().collect();
     if plan.has_group() {
-        let (generation, rows) = grouped_population(source, plan)?;
+        let (generation, rows) = grouped_population(source, plan, limit, None)?;
         let arena = plan.arena();
         if !checks.is_empty() {
             for row in rows.iter().take(limit) {
@@ -421,6 +403,7 @@ impl<S: MemSource> CardinalitySource for S {
     ) -> Self::Decision {
         let cap = question.bound();
         if cap == 0 {
+            self.validate_input()?;
             plan.validate()?;
             return Ok(true);
         }
@@ -522,6 +505,10 @@ impl<S: MemSource, O: Queryable> LinqSource for Query<S, O, (), Projected> {
 impl<S: MemSource, O: Queryable> MemSource for Query<S, O, (), Projected> {
     type Item = O;
     const ORDER: OrderState = S::ORDER;
+    fn validate_input(&self) -> Result<(), EvalError> {
+        self.source.validate_input()?;
+        self.plan.validate()
+    }
     fn try_into_items(self) -> Result<Vec<O>, EvalError> {
         self.to_vec()
     }
@@ -590,15 +577,11 @@ pub trait RetainQuery<T: Queryable> {
     ) -> Result<usize, EvalError>;
 }
 
-fn keeper<T: Queryable>(
-    plan: &crate::ir::Plan<T>,
+pub(crate) fn keeper<T: Queryable>(
+    plan: crate::ir::PreparedPlan<'_, T>,
 ) -> impl FnMut(&T) -> Result<bool, EvalError> + '_ {
     let mut scan = prepared::filters(plan);
-    move |row: &T| {
-        let keep = scan.mask(prepared::Rows::Values(std::slice::from_ref(row))) != 0;
-        scan.finish()?;
-        Ok(keep)
-    }
+    move |row: &T| Ok(scan.mask(prepared::Rows::Values(std::slice::from_ref(row)))? != 0)
 }
 
 macro_rules! retain_sequence {
@@ -609,8 +592,7 @@ macro_rules! retain_sequence {
                 f: F,
             ) -> Result<usize, EvalError> {
                 let plan = crate::ir::Plan::<T>::new().query(f);
-                plan.validate()?;
-                let decisions: Vec<bool> = self.iter().map(keeper(&plan)).collect::<Result<_, _>>()?;
+                let decisions: Vec<bool> = self.iter().map(keeper(plan.prepare()?)).collect::<Result<_, _>>()?;
                 let before = self.len();
                 let mut decisions = decisions.into_iter();
                 self.retain(|_| decisions.next().expect("one decision per original row"));
@@ -627,8 +609,7 @@ impl<T: Queryable + Eq + Hash, H: BuildHasher> RetainQuery<T> for HashSet<T, H> 
         f: F,
     ) -> Result<usize, EvalError> {
         let plan = crate::ir::Plan::<T>::new().query(f);
-        plan.validate()?;
-        let mut keep = keeper(&plan);
+        let mut keep = keeper(plan.prepare()?);
         let mut removed = Vec::new();
         for row in &*self {
             if !keep(row)? {

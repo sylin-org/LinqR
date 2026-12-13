@@ -1,0 +1,31 @@
+error[E0599]: no method named `to_vec` found for struct `Observation<'_, Query<&Vec<Ticket>, i64, (), Projected>, i64, Consuming>` in the current scope
+ --> tests/ui/watcher_has_one_consumer.rs:8:49
+  |
+8 |     let _ = rows.select(|t| t.id).on_each(drop).to_vec();
+  |                                                 ^^^^^^ method not found in `Observation<'_, Query<&Vec<Ticket>, i64, (), Projected>, i64, Consuming>`
+  |
+  = note: the method was found for `Observation<'a, Query<S, O, (), M>, <S as WatchSource<O, M>>::Item>`
+
+error[E0599]: no method named `on_each` found for struct `Observation<'_, Query<&Vec<Ticket>, i64, (), Projected>, i64, Consuming>` in the current scope
+ --> tests/ui/watcher_has_one_consumer.rs:9:49
+  |
+9 |     let _ = rows.select(|t| t.id).on_each(drop).on_each(drop);
+  |                                                 ^^^^^^^ method not found in `Observation<'_, Query<&Vec<Ticket>, i64, (), Projected>, i64, Consuming>`
+  |
+  = note: the method was found for `Observation<'a, D, Item>`
+
+error[E0599]: no method named `all` found for struct `Observation<'_, Query<&Vec<Ticket>, i64, (), Projected>, i64, Consuming>` in the current scope
+  --> tests/ui/watcher_has_one_consumer.rs:10:49
+   |
+10 |     let _ = rows.select(|t| t.id).on_each(drop).all();
+   |                                                 ^^^ method not found in `Observation<'_, Query<&Vec<Ticket>, i64, (), Projected>, i64, Consuming>`
+   |
+   = note: the method was found for `Observation<'a, Query<S, O, (), M>, <S as WatchSource<O, M>>::Item>`
+
+error[E0599]: no method named `one` found for struct `Observation<'_, Query<&Vec<Ticket>, i64, (), Projected>, i64, Consuming>` in the current scope
+  --> tests/ui/watcher_has_one_consumer.rs:11:49
+   |
+11 |     let _ = rows.select(|t| t.id).on_each(drop).one();
+   |                                                 ^^^ method not found in `Observation<'_, Query<&Vec<Ticket>, i64, (), Projected>, i64, Consuming>`
+   |
+   = note: the method was found for `Observation<'a, Query<S, O, (), M>, <S as WatchSource<O, M>>::Item>`

@@ -247,6 +247,17 @@ impl rusqlite::functions::Aggregate<i64, i64> for CheckedSumI64 {
     }
 }
 
+// Values past SQLite's signed range use a fixed-width digit string. SQLite
+// orders all integers first, then sorts these equal-width strings numerically.
+// Decode at the next numeric operation as well as at the driver boundary.
+fn wide_unsigned(bytes: &[u8]) -> rusqlite::Result<u64> {
+    std::str::from_utf8(bytes).ok()
+        .filter(|text| text.len() == 20 && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|&n| n > i64::MAX as u64)
+        .ok_or_else(|| rusqlite::Error::UserFunctionError("invalid unsigned total".into()))
+}
+
 struct CheckedSumU64;
 impl rusqlite::functions::Aggregate<u64, SqlValue> for CheckedSumU64 {
     fn init(&self, _: &mut rusqlite::functions::Context<'_>) -> rusqlite::Result<u64> {
@@ -259,21 +270,17 @@ impl rusqlite::functions::Aggregate<u64, SqlValue> for CheckedSumU64 {
         acc: &mut u64,
     ) -> rusqlite::Result<()> {
         use rusqlite::types::ValueRef;
-        match ctx.get_raw(0) {
-            ValueRef::Null => Ok(()),
-            ValueRef::Integer(n) => {
-                let u = u64::try_from(n).map_err(|_| {
-                    rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
-                })?;
-                *acc = acc.checked_add(u).ok_or_else(|| {
-                    rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into())
-                })?;
-                Ok(())
-            }
-            other => Err(rusqlite::Error::UserFunctionError(
+        let overflow = || rusqlite::Error::UserFunctionError(SQLITE_OVERFLOW_MARKER.into());
+        let value = match ctx.get_raw(0) {
+            ValueRef::Null => return Ok(()),
+            ValueRef::Integer(n) => u64::try_from(n).map_err(|_| overflow())?,
+            ValueRef::Text(bytes) => wide_unsigned(bytes)?,
+            other => return Err(rusqlite::Error::UserFunctionError(
                 format!("expected unsigned integer in _linqr_sum_u64, got {other:?}").into(),
             )),
-        }
+        };
+        *acc = acc.checked_add(value).ok_or_else(overflow)?;
+        Ok(())
     }
 
     fn finalize(
@@ -285,7 +292,7 @@ impl rusqlite::functions::Aggregate<u64, SqlValue> for CheckedSumU64 {
         if let Ok(signed) = i64::try_from(total) {
             Ok(SqlValue::Integer(signed))
         } else {
-            Ok(SqlValue::Text(total.to_string()))
+            Ok(SqlValue::Text(format!("{total:020}")))
         }
     }
 }
@@ -305,6 +312,7 @@ impl rusqlite::functions::Aggregate<AggregateAcc, SqlValue> for CheckedAvg {
         let scalar = match ctx.get_raw(0) {
             ValueRef::Null => Scalar::Null,
             ValueRef::Integer(n) => Scalar::I64(n),
+            ValueRef::Text(bytes) => Scalar::U64(wide_unsigned(bytes)?),
             ValueRef::Real(v) => {
                 if !v.is_finite() {
                     return Err(rusqlite::Error::UserFunctionError(

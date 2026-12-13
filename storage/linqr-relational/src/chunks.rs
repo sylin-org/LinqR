@@ -425,7 +425,6 @@ fn compile_subquery_as(
     current_from.push_raw(&format!(" AS {inner_alias}"));
     let mut current_alias = inner_alias;
     let mut current_cols = entity_cols.clone();
-    let mut checked_prefix = false;
 
     for seg in &sub.groups {
         compile_group_segment(
@@ -435,12 +434,12 @@ fn compile_subquery_as(
             &mut current_from,
             &mut current_alias,
             &mut current_cols,
-            &mut checked_prefix,
             alias_seq,
             binds,
         )?;
     }
 
+    let ctx = ExprCtx { base_cols: &current_cols, ..ctx };
     let cols_sql = current_cols.join(", ");
     let total_blocks = sub.blocks.len();
     for block in &sub.blocks[..total_blocks - 1] {
@@ -452,7 +451,6 @@ fn compile_subquery_as(
             &current_alias,
             ChunkList::from_raw(&cols_sql),
             BlockPlacement::BeforeStage,
-            &mut checked_prefix,
             alias_seq,
             binds,
         )?;
@@ -473,8 +471,7 @@ fn compile_subquery_as(
         current_from,
         &current_alias,
         ChunkList::from_raw(&cols_sql),
-        BlockPlacement::MayStopEarly,
-        &mut checked_prefix,
+        BlockPlacement::Terminal,
         alias_seq,
         binds,
     )?;
@@ -613,7 +610,6 @@ pub fn compile_relational(
         }
     };
     let mut current_cols = base_cols.clone();
-    let mut checked_prefix = false;
     let ctx = ExprCtx {
         schema: tpl.schema,
         nodes: &tpl.nodes,
@@ -628,12 +624,12 @@ pub fn compile_relational(
             &mut current_from,
             &mut current_alias,
             &mut current_cols,
-            &mut checked_prefix,
             &mut alias_seq,
             &mut binds,
         )?;
     }
 
+    let ctx = ExprCtx { base_cols: &current_cols, ..ctx };
     let current_cols_sql = current_cols.join(", ");
     let total_blocks = tpl.blocks.len();
     for block in &tpl.blocks[..total_blocks - 1] {
@@ -645,7 +641,6 @@ pub fn compile_relational(
             &current_alias,
             ChunkList::from_raw(&current_cols_sql),
             BlockPlacement::BeforeStage,
-            &mut checked_prefix,
             &mut alias_seq,
             &mut binds,
         )?;
@@ -660,9 +655,8 @@ pub fn compile_relational(
 
     let outputs = tpl.output_types();
     let last_block = &tpl.blocks[total_blocks - 1];
-    // Select the rows before computing fallible outputs. A sort or LIMIT can evaluate
-    // SELECT expressions on discarded candidates. Keep the exact count on the input
-    // side of the window, where the pager's window adjustment expects it.
+    // Exact totals belong to the selected rows. Counting the input to a LIMIT
+    // would force the predicate to run on rows the query never demands.
     let checked_output = match &tpl.demand {
         TerminalDemand::Rows(ProjectionShape::Exprs(ids))
         | TerminalDemand::First(ProjectionShape::Exprs(ids)) =>
@@ -672,17 +666,12 @@ pub fn compile_relational(
                     || last_block.checked_filter(ctx.nodes)),
         _ => !tpl.projection_checks.is_empty(),
     };
-    let mut total_column = None;
-    if checked_output {
-        let mut input = ChunkList::from_raw(&current_cols_sql);
-        if count_output {
-            let name = window_column(&ctx, &mut alias_seq);
-            input.push_raw(&format!(", COUNT(*) OVER () AS {name}"));
-            total_column = Some(name);
-        }
+    let select_first = checked_output || (count_output && last_block.window != PhysicalWindow::Unbounded);
+    if select_first {
+        let input = ChunkList::from_raw(&current_cols_sql);
         let selected = render_block_subquery(
             &ctx, dialect, last_block, current_from, &current_alias, input,
-            BlockPlacement::BeforeStage, &mut checked_prefix, &mut alias_seq, &mut binds,
+            BlockPlacement::BeforeProjection, &mut alias_seq, &mut binds,
         )?;
         current_alias = "_selected".to_owned();
         current_from = ChunkList::from_raw("(");
@@ -727,33 +716,34 @@ pub fn compile_relational(
                     ChunkList::join(cols, ", ")
                 }
             };
-            if let Some(name) = total_column {
-                select_cols.push_raw(&format!(", {current_alias}.{name}"));
-            } else if count_output {
+            if count_output {
                 select_cols.push_raw(", COUNT(*) OVER ()");
             }
-            if checked_output {
+            if select_first {
                 let mut sql = ChunkList::from_raw("SELECT ");
                 sql.append(select_cols);
                 sql.push_raw(" FROM ");
                 sql.append(current_from);
+                // The window determines membership. The outer query also
+                // declares delivery order across the count/projection boundary.
+                let order = render_order(&ctx, dialect, &last_block.ordering, &current_alias, None, &mut binds)?;
+                if !order.is_empty() {
+                    sql.push_raw(" ORDER BY ");
+                    sql.append(order);
+                }
                 sql
             } else {
                 render_block_subquery(
                     &ctx, dialect, last_block, current_from, &current_alias, select_cols,
-                    if last_block.window == PhysicalWindow::Unbounded {
-                        BlockPlacement::Consumed
-                    } else {
-                        BlockPlacement::MayStopEarly
-                    },
-                    &mut checked_prefix, &mut alias_seq, &mut binds,
+                    BlockPlacement::Terminal,
+                    &mut alias_seq, &mut binds,
                 )?
             }
         }
         TerminalDemand::Aggregate(ops) => {
             let (mut agg_from, mut agg_alias, mut inline_where) =
                 if last_block.window != PhysicalWindow::Unbounded
-                    || last_block.checked_order(ctx.nodes)
+                    || last_block.requires_input || last_block.checked_order()
                 {
                     let sub = render_block_subquery(
                         &ctx,
@@ -762,8 +752,7 @@ pub fn compile_relational(
                         current_from,
                         &current_alias,
                         ChunkList::from_raw(&current_cols_sql),
-                        BlockPlacement::MayStopEarly,
-                        &mut checked_prefix,
+                        BlockPlacement::Terminal,
                         &mut alias_seq,
                         &mut binds,
                     )?;
@@ -825,7 +814,7 @@ pub fn compile_relational(
         }
         TerminalDemand::Count | TerminalDemand::Exists => {
             let exists = matches!(tpl.demand, TerminalDemand::Exists);
-            let checked_order = last_block.checked_order(ctx.nodes);
+            let checked_order = last_block.checked_order();
             if checked_output {
                 let marker = render_evaluation_marker(
                     &ctx, dialect, tpl.projection_checks.iter().copied(), &current_alias, &mut binds,
@@ -847,7 +836,7 @@ pub fn compile_relational(
                     s
                 }
             } else if !exists
-                && !checked_order
+                && !checked_order && !last_block.requires_input
                 && last_block.window == PhysicalWindow::Unbounded
                 && total_blocks == 1
                 && tpl.groups.is_empty()
@@ -867,8 +856,7 @@ pub fn compile_relational(
                 }
                 s
             } else {
-                let checked_input =
-                    checked_order || last_block.checked_filter(ctx.nodes);
+                let checked_input = checked_order || last_block.requires_input;
                 let sub = render_block_subquery(
                     &ctx,
                     dialect,
@@ -876,12 +864,7 @@ pub fn compile_relational(
                     current_from,
                     &current_alias,
                     ChunkList::from_raw("1"),
-                    if exists || checked_order || last_block.window != PhysicalWindow::Unbounded {
-                        BlockPlacement::MayStopEarly
-                    } else {
-                        BlockPlacement::Consumed
-                    },
-                    &mut checked_prefix,
+                    BlockPlacement::Terminal,
                     &mut alias_seq,
                     &mut binds,
                 )?;
@@ -1211,10 +1194,10 @@ fn compile_group_segment(
     current_from: &mut ChunkList,
     current_alias: &mut String,
     current_cols: &mut Vec<String>,
-    checked_prefix: &mut bool,
     alias_seq: &mut usize,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<(), RelationalShapeRefusal> {
+    let ctx = &ExprCtx { base_cols: current_cols, ..*ctx };
     let cols_sql = current_cols.join(", ");
     let seg_len = seg.blocks.len();
     for block in &seg.blocks[..seg_len - 1] {
@@ -1226,7 +1209,6 @@ fn compile_group_segment(
             current_alias,
             ChunkList::from_raw(&cols_sql),
             BlockPlacement::BeforeStage,
-            checked_prefix,
             alias_seq,
             binds,
         )?;
@@ -1241,7 +1223,7 @@ fn compile_group_segment(
 
     let last_block = &seg.blocks[seg_len - 1];
     let mut inline_where = if last_block.window != PhysicalWindow::Unbounded
-        || last_block.checked_order(ctx.nodes)
+        || last_block.requires_input || last_block.checked_order()
     {
         let sub = render_block_subquery(
             ctx,
@@ -1250,8 +1232,7 @@ fn compile_group_segment(
             std::mem::take(current_from),
             current_alias,
             ChunkList::from_raw(&cols_sql),
-            BlockPlacement::MayStopEarly,
-            checked_prefix,
+            BlockPlacement::Terminal,
             alias_seq,
             binds,
         )?;
@@ -1264,7 +1245,6 @@ fn compile_group_segment(
         *current_alias = next_alias;
         None
     } else {
-        *checked_prefix |= last_block.checked_filter(ctx.nodes);
         render_block_where(ctx, dialect, last_block, current_alias, alias_seq, binds)?
     };
 
@@ -1273,7 +1253,6 @@ fn compile_group_segment(
     // A window over the whole result prevents a later predicate, LIMIT or scalar
     // terminal from skipping a checked group. A non-null marker consumes each
     // output (including nullable folds) without changing the returned columns.
-    *checked_prefix |= seg.must_evaluate;
     let group_source = |sql: ChunkList, cols: &[String], alias: &str| {
         let mut source = ChunkList::from_raw("(");
         if seg.must_evaluate {
@@ -1714,9 +1693,9 @@ fn render_expr(
             c
         }
         ExprNode::Not(x) => {
-            let mut c = ChunkList::from_raw("NOT (");
+            let mut c = ChunkList::from_raw("(NOT (");
             c.append(render_expr(ctx, dialect, *x, col_prefix, binds)?);
-            c.push_raw(")");
+            c.push_raw("))");
             c
         }
         ExprNode::And(items) | ExprNode::Or(items) => {
@@ -1746,7 +1725,10 @@ fn render_expr(
                     p.push_raw(")");
                     parts.push(p);
                 }
-                ChunkList::join(parts, if is_and { " AND " } else { " OR " })
+                let mut group = ChunkList::from_raw("(");
+                group.append(ChunkList::join(parts, if is_and { " AND " } else { " OR " }));
+                group.push_raw(")");
+                group
             }
         }
         ExprNode::Cmp(op, l, r) => {
@@ -2001,18 +1983,13 @@ fn render_expr(
                 core
             }
         }
-        ExprNode::InSet(fid, pid) => {
-            let column = ctx.schema.col(*fid);
-            let col = ctx.col_name(*fid);
-            let qualified = if col_prefix.is_empty() {
-                col.to_owned()
-            } else {
-                format!("{col_prefix}.{col}")
-            };
-            if dialect == RelationalDialect::SqliteHeadless && column.ty == ColType::F64 {
+        ExprNode::InSet(value, pid) => {
+            let ty = ctx.ty(*value);
+            if dialect == RelationalDialect::SqliteHeadless && ty.kind == ValueKind::F64 {
                 return Err(RelationalShapeRefusal::FloatMembership);
             }
-            render_in_set(dialect, column.ty, column.nullable, &qualified, *pid, binds)
+            let operand = render_expr(ctx, dialect, *value, col_prefix, binds)?;
+            render_in_set(dialect, ty, operand, ctx.is_fallible(*value), *pid, binds)
         }
         ExprNode::CaseWhen { arms, else_expr } => {
             let mut c = ChunkList::from_raw("CASE");
@@ -2042,98 +2019,89 @@ fn render_expr(
 
 fn render_in_set(
     dialect: RelationalDialect,
-    ty: ColType,
-    nullable: bool,
-    qualified: &str,
+    ty: ValueType,
+    operand: ChunkList,
+    checked: bool,
     pid: ParamId,
     binds: &mut Vec<BindRecipe>,
 ) -> ChunkList {
     let slot = binds.len();
-    let is_pg = dialect == RelationalDialect::Postgres;
-    if is_pg && matches!(ty, ColType::Uuid | ColType::Date | ColType::Timestamp) {
-        binds.push(BindRecipe::Array(pid, ty));
-        // ARRAY_POSITION compares using IS NOT DISTINCT FROM, including null members.
-        let mut c = ChunkList::from_raw("(array_position(");
-        c.push_bind(slot);
-        c.push_raw(&format!(", {qualified}) IS NOT NULL)"));
-        return c;
+    let pg = dialect == RelationalDialect::Postgres;
+    if pg {
+        let array = match ty.kind {
+            ValueKind::Uuid => Some(ColType::Uuid),
+            ValueKind::Date => Some(ColType::Date),
+            ValueKind::Timestamp => Some(ColType::Timestamp),
+            _ => None,
+        };
+        if let Some(column) = array {
+            binds.push(BindRecipe::Array(pid, column));
+            let mut sql = ChunkList::from_raw("(array_position(");
+            sql.push_bind(slot);
+            sql.push_raw(", ");
+            sql.append(operand);
+            sql.push_raw(") IS NOT NULL)");
+            return sql;
+        }
     }
     binds.push(BindRecipe::JsonArray(pid));
-    if is_pg {
-        let value_check = if ty == ColType::Decimal {
-            let mut c = ChunkList::from_raw(format!(
-                "COALESCE({qualified} IN (SELECT (_e)::numeric FROM jsonb_array_elements_text("
-            ));
-            c.push_bind(slot);
-            c.push_raw("::jsonb) AS _e WHERE _e IS NOT NULL), FALSE)");
-            c
+    let mut sql = ChunkList::new();
+    if ty.nullable {
+        sql.push_raw("(CASE WHEN ");
+        sql.append(operand.clone());
+        sql.push_raw(if pg {
+            " IS NULL THEN EXISTS (SELECT 1 FROM jsonb_array_elements("
         } else {
-            let (lhs, elem_expr, elem_type) = match ty {
-                ColType::Bytes => (
-                    format!("UPPER(ENCODE({qualified}, 'hex'))"),
-                    "_e #>> '{}'",
-                    "string",
-                ),
-                ColType::Text | ColType::Sym => (
-                    format!("({qualified} COLLATE \"C\")"),
-                    "_e #>> '{}'",
-                    "string",
-                ),
-                ColType::Bool => (qualified.to_owned(), "(_e)::boolean", "boolean"),
-                ColType::F64 => (qualified.to_owned(), "(_e)::double precision", "number"),
-                ColType::I64 | ColType::U64 => (qualified.to_owned(), "(_e)::bigint", "number"),
-                ColType::Decimal | ColType::Uuid | ColType::Date | ColType::Timestamp => {
-                    unreachable!("handled above")
-                }
-            };
-            let mut c = ChunkList::from_raw(format!(
-                "COALESCE({lhs} IN (SELECT {elem_expr} FROM jsonb_array_elements("
-            ));
-            c.push_bind(slot);
-            c.push_raw(&format!(
-                "::jsonb) AS _e WHERE jsonb_typeof(_e) = '{elem_type}'), FALSE)"
-            ));
-            c
-        };
-        if nullable {
-            let mut c = ChunkList::from_raw(format!(
-                "(CASE WHEN {qualified} IS NULL THEN EXISTS (SELECT 1 FROM jsonb_array_elements("
-            ));
-            c.push_bind(slot);
-            c.push_raw("::jsonb) AS _e WHERE jsonb_typeof(_e) = 'null') ELSE ");
-            c.append(value_check);
-            c.push_raw(" END)");
-            c
+            " IS NULL THEN EXISTS (SELECT 1 FROM json_each("
+        });
+        sql.push_bind(slot);
+        sql.push_raw(if pg {
+            "::jsonb) AS _e WHERE jsonb_typeof(_e) = 'null') ELSE "
         } else {
-            value_check
-        }
-    } else {
-        let item = if ty == ColType::F64 { "_linqr_f64(value)" } else { "value" };
-        let value = match ty {
-            ColType::Bytes | ColType::Uuid | ColType::Decimal => format!("HEX({qualified})"),
-            ColType::Text | ColType::Sym => format!("{qualified} COLLATE BINARY"),
-            _ => qualified.to_owned(),
-        };
-        if nullable {
-            let mut c = ChunkList::from_raw(format!(
-                "(CASE WHEN {qualified} IS NULL THEN EXISTS (SELECT 1 FROM json_each("
-            ));
-            c.push_bind(slot);
-            c.push_raw(&format!(
-                ") WHERE type = 'null') ELSE COALESCE({value} IN (SELECT {item} FROM json_each("
-            ));
-            c.push_bind(slot);
-            c.push_raw(")), 0) END)");
-            c
-        } else {
-            let mut c = ChunkList::from_raw(format!(
-                "COALESCE({value} IN (SELECT {item} FROM json_each("
-            ));
-            c.push_bind(slot);
-            c.push_raw(")), 0)");
-            c
-        }
+            ") WHERE type = 'null') ELSE "
+        });
     }
+    sql.push_raw("COALESCE(");
+    if pg {
+        let (prefix, suffix, item, kind) = match ty.kind {
+            ValueKind::Bytes => ("UPPER(ENCODE(", ", 'hex'))", "_e #>> '{}'", "string"),
+            ValueKind::Str | ValueKind::Enum(_) => ("(", " COLLATE \"C\")", "_e #>> '{}'", "string"),
+            ValueKind::Bool => ("", "", "(_e)::boolean", "boolean"),
+            ValueKind::F64 => ("", "", "(_e)::double precision", "number"),
+            ValueKind::I64 | ValueKind::U64 => ("", "", "(_e)::bigint", "number"),
+            ValueKind::Decimal => ("", "", "(_e)::numeric", ""),
+            _ => unreachable!("membership requires a scalar operand"),
+        };
+        sql.push_raw(prefix);
+        sql.append(operand);
+        sql.push_raw(suffix);
+        // An empty IN subquery can suppress evaluation of its left expression.
+        // A scalar array comparison evaluates both operands, even for an empty array.
+        sql.push_raw(if checked { " = ANY(ARRAY(" } else { " IN (" });
+        if ty.kind == ValueKind::Decimal {
+            sql.push_raw("SELECT (_e)::numeric FROM jsonb_array_elements_text(");
+            sql.push_bind(slot);
+            sql.push_raw("::jsonb) AS _e WHERE _e IS NOT NULL");
+        } else {
+            sql.push_raw(&format!("SELECT {item} FROM jsonb_array_elements("));
+            sql.push_bind(slot);
+            sql.push_raw(&format!("::jsonb) AS _e WHERE jsonb_typeof(_e) = '{kind}'"));
+        }
+        if checked { sql.push_raw(")"); }
+        sql.push_raw("), FALSE)");
+    } else {
+        let hex = matches!(ty.kind, ValueKind::Bytes | ValueKind::Uuid | ValueKind::Decimal);
+        if hex { sql.push_raw("HEX("); }
+        sql.append(operand);
+        if hex { sql.push_raw(")"); }
+        if matches!(ty.kind, ValueKind::Str | ValueKind::Enum(_)) { sql.push_raw(" COLLATE BINARY"); }
+        let item = if ty.kind == ValueKind::F64 { "_linqr_f64(value)" } else { "value" };
+        sql.push_raw(&format!(" IN (SELECT {item} FROM json_each("));
+        sql.push_bind(slot);
+        sql.push_raw(")), 0)");
+    }
+    if ty.nullable { sql.push_raw(" END)"); }
+    sql
 }
 
 fn render_binary(
@@ -2242,8 +2210,8 @@ fn window_column(ctx: &ExprCtx<'_>, alias_seq: &mut usize) -> String {
 
 #[derive(PartialEq, Eq)]
 enum BlockPlacement {
-    Consumed,
-    MayStopEarly,
+    Terminal,
+    BeforeProjection,
     BeforeStage,
 }
 
@@ -2256,21 +2224,49 @@ fn render_block_subquery(
     alias: &str,
     select_cols: ChunkList,
     placement: BlockPlacement,
-    checked_prefix: &mut bool,
     alias_seq: &mut usize,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<ChunkList, RelationalShapeRefusal> {
-    let checked_order = block.checked_order(ctx.nodes);
+    let checked_order = block.checked_order();
     let checked_filter = block.checked_filter(ctx.nodes);
-    let checked_block = checked_order || checked_filter;
     let empty = block.window == PhysicalWindow::Empty;
-    let drain_prefix = empty && *checked_prefix;
-    let require_input = (placement != BlockPlacement::Consumed && checked_block) || drain_prefix;
-    *checked_prefix |= checked_block;
+    let drain_prefix = empty && block.requires_input;
+    // A covering index can satisfy ORDER BY without evaluating a later key,
+    // even when the caller reads every row.
+    let require_input = checked_order
+        || (block.requires_input && matches!(block.ordering, PhysicalOrdering::By(_)))
+        || (placement == BlockPlacement::BeforeStage && checked_filter && block.window == PhysicalWindow::Unbounded)
+        || drain_prefix;
 
     let mut where_clause = render_block_where(ctx, dialect, block, alias, alias_seq, binds)?;
     let mut input = ChunkList::from_raw(" FROM ");
-    input.append(from_source);
+    let needs_guard = block.requires_input && !checked_filter && where_clause.is_some() && !empty;
+    if needs_guard && !checked_order && dialect != RelationalDialect::Postgres && !ctx.base_cols.is_empty() {
+        // SQLite's ROW_NUMBER implementation reads the next row. typeof has a
+        // non-null result even for SQL NULL and depends only on the current row.
+        input.append(from_source);
+        let col = ctx.col_name(FieldId(0));
+        let mut guarded = ChunkList::from_raw(&format!("(typeof({alias}.{col}) IS NULL OR ("));
+        guarded.append(where_clause.take().unwrap());
+        guarded.push_raw("))");
+        where_clause = Some(guarded);
+    } else if (block.requires_input && checked_order) || needs_guard {
+        // Finish the bounded input before a checked sort. A row-dependent
+        // guard also prevents a constant WHERE from erasing a preceding sort.
+        let row = window_column(ctx, alias_seq);
+        let marker = if checked_order { "COUNT(*)" } else { "ROW_NUMBER()" };
+        input.push_raw(&format!("(SELECT {alias}.*, {marker} OVER () AS {row} FROM "));
+        input.append(from_source);
+        input.push_raw(&format!(") AS {alias}"));
+        if let Some(predicate) = where_clause.take() {
+            let mut guarded = ChunkList::from_raw(&format!("({alias}.{row} IS NULL OR ("));
+            guarded.append(predicate);
+            guarded.push_raw("))");
+            where_clause = Some(guarded);
+        }
+    } else {
+        input.append(from_source);
+    }
     if !(require_input && empty) {
         if let Some(predicate) = where_clause.take() {
             input.push_raw(" WHERE ");
@@ -2288,17 +2284,12 @@ fn render_block_subquery(
             checked_count.append(predicate);
             checked_count.push_raw(" THEN ");
         }
-        match &block.ordering {
-            PhysicalOrdering::By(keys) if checked_order => {
-                checked_count.append(render_evaluation_marker(
-                    ctx,
-                    dialect,
-                    keys.iter().map(|k| k.expr).filter(|&e| ctx.is_fallible(e)),
-                    alias,
-                    binds,
-                )?);
-            }
-            _ => checked_count.push_raw(if has_predicate { "1" } else { "*" }),
+        if checked_order {
+            checked_count.append(render_evaluation_marker(
+                ctx, dialect, block.order_checks.iter().copied(), alias, binds,
+            )?);
+        } else {
+            checked_count.push_raw(if has_predicate { "1" } else { "*" });
         }
         if has_predicate {
             checked_count.push_raw(" ELSE 0 END");
@@ -2341,7 +2332,7 @@ fn render_block_subquery(
         binds.push(BindRecipe::Direct(parameter));
     };
     match block.window {
-        PhysicalWindow::Unbounded if require_input || placement == BlockPlacement::BeforeStage => {
+        PhysicalWindow::Unbounded if require_input || placement != BlockPlacement::Terminal => {
             // An unwindowed block boundary separates checked work from another stage. Fence
             // both sides of that sequence even when the checked stage is the outer one.
             sql.push_raw(if dialect == RelationalDialect::Postgres {
@@ -2354,7 +2345,7 @@ fn render_block_subquery(
         PhysicalWindow::Empty => sql.push_raw(" LIMIT 0"),
         PhysicalWindow::Take(take) => {
             push_window_bind(&mut sql, " LIMIT ", take);
-            if placement == BlockPlacement::BeforeStage && dialect != RelationalDialect::Postgres {
+            if placement != BlockPlacement::Terminal && dialect != RelationalDialect::Postgres {
                 sql.push_raw(" OFFSET 0");
             }
         }

@@ -1,7 +1,7 @@
 //! Portability across provider families (relational and document), and frontend parity:
 //!
 //! * enum ordering is the Rust declaration order on every engine, not the stored text;
-//! * unadorned closures sort by and project native `bool` / enum proxy fields;
+//! * unadorned closures sort by and project native flags and symbolic enum columns;
 //! * `.select(..)` takes one value, a tuple of up to six, or a `#[derive(Projection)]` struct;
 //! * `q!(Entity => |p| ..)` for detached specs, so `..Proxy` names never appear;
 //! * a nested `1:1` value struct: flattened columns in SQLite, a nested object in documents;
@@ -128,7 +128,7 @@ fn enum_order_is_rust_declaration_order_on_every_engine() {
     lexical.sort_by_key(|i| (i.meta.severity.as_str(), i.id));
     assert_ne!(ids(&native), ids(&lexical), "the fixture must tell the two orders apart");
 
-    // Unadorned closure (native enum proxy field as a sort key) and `q!`.
+    // Unadorned closure (enum column as a sort key) and `q!`.
     let by_closure = Incident::plan().order_by(|i| (i.meta.severity, i.id));
     let by_q = Incident::plan().order_by(q!(|i| (i.meta.severity, i.id)));
     assert_eq!(ids(&four_engines(&data, &by_closure)), ids(&native));
@@ -156,8 +156,7 @@ fn enum_order_is_rust_declaration_order_on_every_engine() {
     top.sort_by_key(|i| (i.open, i.id));
     assert_eq!(ids(&four_engines(&data, &plan)), ids(&top));
 
-    // Ordered comparison on the enum: native `>=` in the closure (the proxy field is the enum
-    // itself), an `OrdSem` comparison node in `q!`.
+    // Both spellings use the same declaration-rank comparison.
     let min = Severity::High;
     let want: Vec<u64> = data.iter().filter(|i| i.meta.severity >= min).map(|i| i.id).collect();
     let c = Incident::plan().query(|i| i.meta.severity >= min).order_by(|i| i.id);
@@ -175,11 +174,11 @@ fn enum_order_is_rust_declaration_order_on_every_engine() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Unadorned closures: native bool / enum fields as sort keys and projection slots
+// Unadorned closures: flags and symbolic enum fields as sort keys and projection slots
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn closures_sort_and_project_native_bool_and_enum_fields() -> anyhow::Result<()> {
+async fn closures_sort_and_project_flags_and_enum_columns() -> anyhow::Result<()> {
     let data = incidents();
     let db = AsyncSqliteDb::new(Arc::new(SqliteStore::open_in_memory(&data)?));
     let docs = JsonDocStore::new(&data)?;
@@ -227,7 +226,7 @@ async fn closures_sort_and_project_native_bool_and_enum_fields() -> anyhow::Resu
         data.iter().map(|i| (i.id, i.open && i.score > 50, if i.open { i.meta.severity } else { Severity::Low })).collect();
     let sql: Vec<(u64, bool, Severity)> = db
         .order_by(|i| i.id)
-        .select(|i| (i.id, i.open && i.score > 50, if i.open { i.meta.severity } else { Severity::Low }))
+        .select(|i| (i.id, i.open && i.score > 50, if i.open { i.meta.severity } else { Severity::Low.into() }))
         .await?;
     let doc: Vec<(u64, bool, Severity)> = docs
         .order_by(|i| i.id)
@@ -417,8 +416,6 @@ fn nested_struct_is_flat_in_sqlite_and_nested_in_documents() {
     assert_eq!(schema.columns[5].path, ["meta", "severity"]);
     assert_eq!(schema.key, Some(Incident::F_ID));
     assert_eq!(Audit::schema().key, None, "a value struct has no key");
-    // `open` (2) x nested `severity` (4): the nested struct's native fields count toward the cap.
-    assert_eq!(Incident::static_dims().iter().map(|d| d.states()).product::<usize>(), 8);
 
     let docs = JsonDocStore::new(&data).unwrap();
     assert_eq!(
@@ -495,7 +492,7 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
     assert_eq!(
         s1.sql,
         "SELECT id, title, open, score, meta_updated_at, meta_severity, meta_owner FROM incidents AS _q0 \
-         WHERE ((_q0.score >= ?1)) AND ((_q0.meta_severity COLLATE BINARY = ?2)) ORDER BY _q0.id ASC NULLS FIRST LIMIT -1 OFFSET ?3"
+         WHERE (((_q0.score >= ?1)) AND ((_q0.meta_severity COLLATE BINARY = ?2))) ORDER BY _q0.id ASC NULLS FIRST LIMIT -1 OFFSET ?3"
     );
 
     // Different bound values through the one cached artifact give different rows.

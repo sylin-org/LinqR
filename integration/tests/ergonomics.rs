@@ -94,7 +94,7 @@ async fn destination_inference_into_iterator_and_tokio_spawn_send() -> anyhow::R
     // Native Rust `match` inside `.select()` -> SQLite `CASE WHEN` -> `HashMap<_, _>` with partial `_` hints.
     let repriced: HashMap<_, _> = db
         .query(|p| p.available)
-        .select(|p| {
+        .select(q!(|p| {
             let base = p.price - p.discount.unwrap_or(0);
             let final_price = match p.tier {
                 Tier::Clearance => p.price / 2,
@@ -102,7 +102,7 @@ async fn destination_inference_into_iterator_and_tokio_spawn_send() -> anyhow::R
                 _ => base,
             };
             (p.id, final_price)
-        })
+        }))
         .await?;
     assert_eq!(repriced[&1], 500);
     assert_eq!(repriced[&2], 800); // 900 - 50 - 50

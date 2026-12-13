@@ -55,12 +55,6 @@ fn rebind_rows_to_template_enums(
 
 fn rebind_params_to_template_enums(params: &[Scalar], nodes: &[TypedNode]) -> Vec<Scalar> {
     let mut out = params.to_vec();
-    let field_enum = |fid: FieldId| -> Option<EnumMeta> {
-        nodes.iter().find_map(|n| match (&n.op, n.ty.kind) {
-            (ExprNode::Field(f), ValueKind::Enum(m)) if *f == fid => Some(m),
-            _ => None,
-        })
-    };
     for node in nodes {
         match (&node.op, node.ty.kind) {
             (ExprNode::Param(pid), ValueKind::Enum(meta)) => {
@@ -72,7 +66,7 @@ fn rebind_params_to_template_enums(params: &[Scalar], nodes: &[TypedNode]) -> Ve
                 }
             }
             (ExprNode::InSet(fid, pid), _) => {
-                if let Some(meta) = field_enum(*fid) {
+                if let ValueKind::Enum(meta) = nodes[fid.0 as usize].ty.kind {
                     let idx = pid.0 as usize;
                     if let Some(Scalar::List(items)) = out.get_mut(idx) {
                         for item in items {

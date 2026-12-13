@@ -69,7 +69,7 @@ async fn one_predicate_body_five_agreeing_evaluations() -> anyhow::Result<()> {
     case!(db, seed, |p| p.available && (p.featured || p.price < cheap * 40));
     case!(db, seed, |p| p.category == "GPU" && p.price - p.discount.unwrap_or(0) >= min);
     case!(db, seed, |p| p.category == cat.as_str() && p.name.starts_with("RTX"));
-    case!(db, seed, |p| matches!(p.tier, Tier::Clearance | Tier::Vip) && p.available);
+    case!(db, seed, |p| (p.tier == Tier::Clearance || p.tier == Tier::Vip) && p.available);
     case!(db, seed, |p| p.tier == Tier::Standard || p.id == 1);
     case!(db, seed, |p| p.discount == Some(20) || p.discount.is_none());
     case!(db, seed, |p| p.discount != Some(20));

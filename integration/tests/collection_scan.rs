@@ -41,14 +41,16 @@ proptest! {
             };
         }
         let reference = linqr::ir::eval_unfused_items(None, &plan, rows.iter().collect());
-        if let Ok(selected) = &reference {
-            prop_assert_eq!(rows.apply(&plan).count().unwrap(), selected.len());
-            prop_assert_eq!(rows.apply(&plan).exists().unwrap(), !selected.is_empty());
-            let ids: Vec<u64> = rows.apply(&plan).select(|r| r.id).to_vec().unwrap();
-            prop_assert_eq!(ids, selected.iter().map(|r| r.id).collect::<Vec<_>>());
-        }
-        let expected = reference.and_then(|selected| selected.into_iter()
-            .try_fold(0i64, |n, r| n.checked_add(r.points).ok_or(EvalError::ArithmeticOverflow)));
+        prop_assert_eq!(rows.apply(&plan).count(), reference.as_ref().map(Vec::len).map_err(Clone::clone));
+        let prefix = linqr::ir::eval_unfused_items(None, &plan.clone().take(1), rows.iter().collect());
+        prop_assert_eq!(rows.apply(&plan).exists(), prefix.map(|v| !v.is_empty()));
+        let ids = rows.apply(&plan).select(|r| r.id).to_vec();
+        prop_assert_eq!(ids, reference.map(|v| v.iter().map(|r| r.id).collect::<Vec<_>>()));
+        let mut sum = 0i64;
+        let expected = linqr::ir::visit_unfused_items(None, &plan, rows.iter().collect(), |r| {
+            sum = sum.checked_add(r.points).ok_or(EvalError::ArithmeticOverflow)?;
+            Ok(())
+        }).map(|()| sum);
         prop_assert_eq!(rows.apply(&plan).sum(|r| r.points), expected);
     }
 }

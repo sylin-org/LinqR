@@ -69,7 +69,7 @@ pub mod watch;
 
 /// Import the row derives, query operators and result types with `use linqr::prelude::*;`.
 pub mod prelude {
-    pub use crate::capture::{CharsVal, Leaf, LinqField, Val};
+    pub use crate::capture::{CharsVal, Leaf, Val};
     pub use crate::entity::{ColumnType, DecodeError, EncodeError, FromRow, ProxyOf, Queryable, QueryableEnum};
     pub use crate::explicit::{Ex, Pred, Q};
     pub use crate::ir::{CaptureError, EvalError, Filter, OrderState, Plan, Predicate, Projected, Scalar, SortDir, WholeRow};

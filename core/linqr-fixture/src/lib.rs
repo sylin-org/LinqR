@@ -23,7 +23,7 @@ pub struct Product {
     pub category: String,
     pub available: bool,
     pub featured: bool,
-    #[linqr(val)] // cold flag: a `Val<bool>` in the concolic proxy, so it is not enumerated
+    #[linqr(val)] // Exercise a symbolic Boolean alongside two native flags.
     pub adult_only: bool,
     pub tier: Tier,
     pub price: i64,

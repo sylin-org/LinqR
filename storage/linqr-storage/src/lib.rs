@@ -215,14 +215,6 @@ pub struct WindowBounds {
     pub take: Option<u64>,
 }
 
-impl WindowBounds {
-    /// Apply the window to a count taken before its offset and limit.
-    pub fn count(self, before_window: u64) -> u64 {
-        let after_skip = before_window.saturating_sub(self.skip);
-        self.take.map_or(after_skip, |take| after_skip.min(take))
-    }
-}
-
 fn window_param(params: &[Scalar], id: ParamId) -> u64 {
     let Scalar::U64(n) = params[id.0 as usize] else {
         unreachable!("a window parameter is an unsigned row count");
@@ -308,8 +300,13 @@ pub struct PhysicalJoinSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct QueryBlock {
+    /// A preceding stage must finish even when this block produces no rows.
+    pub requires_input: bool,
     pub filter: Option<ExprId>,
     pub semi_joins: Vec<PhysicalSemiJoin>,
+    /// Expressions this stage must evaluate in order, even if the ordering is redundant.
+    /// Inherited tie breakers belong to their original stage.
+    pub order_checks: Vec<ExprId>,
     pub ordering: PhysicalOrdering,
     pub window: PhysicalWindow,
 }
@@ -372,13 +369,12 @@ impl QueryBlock {
         self.filter.is_some_and(|id| expression_is_fallible(nodes, id))
     }
 
-    pub fn checked_order(&self, nodes: &[TypedNode]) -> bool {
-        matches!(&self.ordering, PhysicalOrdering::By(keys)
-            if keys.iter().any(|k| expression_is_fallible(nodes, k.expr)))
+    pub fn checked_order(&self) -> bool {
+        !self.order_checks.is_empty()
     }
 
     fn can_error(&self, nodes: &[TypedNode]) -> bool {
-        self.checked_filter(nodes) || self.checked_order(nodes)
+        self.checked_filter(nodes) || self.checked_order()
             || self.semi_joins.iter().any(|sj| subquery_can_error(&sj.right))
     }
 }
@@ -478,6 +474,7 @@ struct BlockBuilder {
     filter: Option<ExprId>,
     semi_joins: Vec<PhysicalSemiJoin>,
     sorts: Vec<SortSpec>,
+    order_checks: Vec<ExprId>,
     skip: usize,
     take: Option<usize>,
 }
@@ -512,8 +509,10 @@ impl BlockBuilder {
         };
 
         Ok(QueryBlock {
+            requires_input: false,
             filter: self.filter,
             semi_joins: self.semi_joins,
+            order_checks: self.order_checks,
             ordering,
             window,
         })
@@ -581,41 +580,60 @@ fn fuse_stage_slice(
     let mut blocks: Vec<QueryBlock> = Vec::new();
     let mut cur = BlockBuilder::default();
 
-    for stage in stages {
+    // Only a materialization boundary can demand input before an explicit
+    // zero take. Physical blocks (for example a filter after a limit) cannot.
+    let mut stages = stages;
+    if let Some(zero) = stages.iter().rposition(|s| matches!(s, LoweredStage::Logical(LogicalStage::Take(0)))) {
+        let start = stages[..zero].iter().rposition(|s| matches!(s, LoweredStage::Logical(LogicalStage::Sort(_))))
+            .map_or(0, |sort| sort + 1);
+        stages.drain(start..zero);
+    }
+    let ordered_prefix = if order_sensitive {
+        stages.len()
+    } else {
+        LogicalStage::ordered_prefix(arena, stages.iter().enumerate().filter_map(|(i, stage)| {
+            match stage {
+                LoweredStage::Logical(stage) => Some((i, stage)),
+                LoweredStage::SemiJoin(_) => None,
+            }
+        }))
+    };
+    for (index, stage) in stages.into_iter().enumerate() {
+        // Adjacent filters make one ordered decision per row. Sorts and windows
+        // fix which rows the next checked operation can observe.
+        let boundary = match &stage {
+            // Skipping the entire bounded result still pulls that prefix. A
+            // literal take(0), in contrast, never requests the first row.
+            LoweredStage::Logical(LogicalStage::Skip(n)) => cur.take.is_some_and(|k| k > 0 && *n >= k)
+                && cur.filter.is_some_and(|id| arena.can_error(id)),
+            LoweredStage::Logical(LogicalStage::Take(_)) => false,
+            LoweredStage::Logical(stage) => {
+                cur.has_window() || !cur.order_checks.is_empty()
+                    || (matches!(stage, LogicalStage::Sort(_)) && cur.filter.is_some_and(|id| arena.can_error(id)))
+                    || (stage.checked(arena) && (!cur.sorts.is_empty() || !cur.semi_joins.is_empty()))
+            }
+            LoweredStage::SemiJoin(sj) => {
+                cur.has_window() || !cur.order_checks.is_empty()
+                    || cur.filter.is_some_and(|f| arena.can_error(f))
+                    || (subquery_can_error(&sj.right) && !cur.is_noop())
+            }
+        };
+        if boundary {
+            blocks.push(std::mem::take(&mut cur).build(&mut arena.params)?);
+        }
         match stage {
             LoweredStage::Logical(LogicalStage::Filter(f)) => {
-                let sort_is_fallible = cur.sorts.iter().any(|s| arena.is_fallible(s.expr));
-                // Fusing two checked filters would interleave their errors row by row.
-                let checked_after_stage = arena.is_fallible(f)
-                    && (!cur.semi_joins.is_empty() || cur.filter.is_some_and(|id| arena.is_fallible(id)));
-                if cur.has_window() || sort_is_fallible || checked_after_stage {
-                    blocks.push(cur.build(&mut arena.params)?);
-                    cur = BlockBuilder::default();
-                }
                 cur.filter = Some(match cur.filter {
                     Some(prev) => arena.mk_and(prev, f),
                     None => f,
                 });
             }
-            LoweredStage::SemiJoin(sj) => {
-                let sort_is_fallible = cur.sorts.iter().any(|s| arena.is_fallible(s.expr));
-                let prev_filter_fallible = cur.filter.is_some_and(|f| arena.is_fallible(f));
-                let sj_fallible =
-                    subquery_can_error(&sj.right) && (cur.filter.is_some() || !cur.semi_joins.is_empty());
-                if cur.has_window() || sort_is_fallible || prev_filter_fallible || sj_fallible {
-                    blocks.push(cur.build(&mut arena.params)?);
-                    cur = BlockBuilder::default();
-                }
-                cur.semi_joins.push(sj);
-            }
+            LoweredStage::SemiJoin(sj) => cur.semi_joins.push(sj),
             LoweredStage::Logical(LogicalStage::Sort(new_keys)) => {
-                if new_keys.is_empty() {
+                if new_keys.is_empty() || index >= ordered_prefix {
                     continue;
                 }
-                if cur.has_window() {
-                    blocks.push(cur.build(&mut arena.params)?);
-                    cur = BlockBuilder::default();
-                }
+                cur.order_checks.extend(new_keys.iter().map(|k| k.expr).filter(|&id| arena.is_fallible(id)));
                 let mut merged = new_keys;
                 merged.extend(cur.sorts.drain(..));
                 cur.sorts = normalize_sort_keys(arena, merged, &domain);
@@ -655,11 +673,9 @@ fn fuse_stage_slice(
     // Make inherited order explicit across inner-to-outer blocks within this segment.
     let mut inherited: Vec<SortSpec> = Vec::new();
     let last = blocks.len() - 1;
+    let mut streaming_check = false;
     for (i, b) in blocks.iter_mut().enumerate() {
-        let own_can_error = match &b.ordering {
-            PhysicalOrdering::By(keys) => keys.iter().any(|k| arena.can_error(k.expr)),
-            PhysicalOrdering::Unordered => false,
-        };
+        let establishes_order = matches!(b.ordering, PhysicalOrdering::By(_));
         let mut effective: Vec<SortSpec> = match &b.ordering {
             PhysicalOrdering::By(keys) => keys.clone(),
             PhysicalOrdering::Unordered => Vec::new(),
@@ -667,9 +683,12 @@ fn fuse_stage_slice(
         effective.extend(inherited.iter().copied());
         let effective = normalize_sort_keys(arena, effective, &domain);
         let needs_order = b.window != PhysicalWindow::Unbounded
-            || own_can_error
+            || establishes_order
             || (i == last && order_sensitive);
-        if !effective.is_empty() && needs_order {
+        // A checked filter already consumes ordered input. Sorting again after
+        // filtering would inspect rows beyond a downstream limit.
+        streaming_check = !establishes_order && (streaming_check || b.checked_filter(&arena.nodes));
+        if !effective.is_empty() && needs_order && !streaming_check {
             b.ordering = PhysicalOrdering::By(effective.clone());
         } else {
             b.ordering = PhysicalOrdering::Unordered;
@@ -743,9 +762,10 @@ fn import_logical_stage(dst: &mut PlanArena, src: &PlanArena, st: &LogicalStage)
 
 fn map_demand<T: Queryable>(
     arena: &mut PlanArena,
-    user_plan: &LogicalPlan<T>,
+    prepared: PreparedPlan<'_, T>,
     demand: TerminalDemand,
 ) -> (TerminalDemand, Vec<ExprId>) {
+    let user_plan = prepared.plan();
     let checks = if matches!(demand, TerminalDemand::Count | TerminalDemand::Exists) {
         user_plan.projection_checks().map(|id| arena.import_expr(user_plan.arena(), id)).collect()
     } else {
@@ -810,15 +830,24 @@ fn partition_and_fuse_stages(
     let fuse = |arena: &mut PlanArena, stages, groups: &[GroupSegment], ordered| {
         let domain = groups.last().map_or(UniqueDomain::Entity(unique_key),
             |prev| UniqueDomain::Group(&prev.group));
-        fuse_stage_slice(arena, stages, domain, ordered)
+        let mut blocks = fuse_stage_slice(arena, stages, domain, ordered)?;
+        // A later filter may reject everything, including when its predicate is
+        // constant only after parameters are bound. Carry the obligation across
+        // every block and group, independent of the provider's execution strategy.
+        let mut required = groups.last().is_some_and(|g| g.must_evaluate);
+        for block in &mut blocks {
+            block.requires_input = required;
+            required |= block.can_error(&arena.nodes);
+        }
+        Ok::<_, EvalError>((blocks, required))
     };
     let mut groups = Vec::new();
     let mut pending = Vec::new();
     for stage in ordered_stages {
         if let LoweredStage::Logical(LogicalStage::Group(spec)) = stage {
             let checked = spec.can_error(arena);
-            let seg_blocks = fuse(arena, std::mem::take(&mut pending), &groups, checked)?;
-            let must_evaluate = checked || seg_blocks.iter().any(|b| b.can_error(&arena.nodes));
+            let (seg_blocks, required) = fuse(arena, std::mem::take(&mut pending), &groups, checked)?;
+            let must_evaluate = checked || required;
             groups.push(GroupSegment {
                 must_evaluate,
                 blocks: seg_blocks,
@@ -829,7 +858,7 @@ fn partition_and_fuse_stages(
         }
     }
 
-    let blocks = fuse(arena, pending, &groups, final_order_sens)?;
+    let (blocks, _) = fuse(arena, pending, &groups, final_order_sens)?;
     if let Some(error) = arena.capture_error() {
         return Err(EvalError::Capture(error));
     }
@@ -845,8 +874,8 @@ pub fn lower_to_physical<T: Queryable>(
     if let Some(scope) = mandatory_scope {
         scope.validate()?;
     }
-    user_plan.validate()?;
-    let mut arena = PlanArena::for_schema(T::schema());
+    let prepared = user_plan.prepare()?;
+    let mut arena = prepared.execution_arena();
     let mut ordered_stages: Vec<LoweredStage> = Vec::new();
     let unique_key = T::KEY;
 
@@ -869,7 +898,7 @@ pub fn lower_to_physical<T: Queryable>(
         )));
     }
 
-    let (mapped_demand, projection_checks) = map_demand(&mut arena, user_plan, demand);
+    let (mapped_demand, projection_checks) = map_demand(&mut arena, prepared, demand);
 
     // If `First`, append a monotonic `Take(1)` stage at the very end of the pipeline.
     if matches!(mapped_demand, TerminalDemand::First(_)) {
@@ -1072,7 +1101,7 @@ fn lower_subquery_relation<Meta: Clone>(
     if let Some(error) = rel.capture_error {
         return Err(EvalError::Capture(error));
     }
-    let mut arena = PlanArena::for_schema(rel.schema);
+    let mut arena = PlanArena::for_execution(rel.schema);
     let mut ordered_stages: Vec<LoweredStage> = Vec::new();
 
     // 1. Sealed mandatory scope always runs ahead of stage 0.
@@ -1140,11 +1169,11 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
     if let Some(error) = relation.capture_error {
         return Err(EvalError::Capture(error));
     }
-    trailing_plan.validate()?;
+    let prepared = trailing_plan.prepare()?;
     let mut shared_params: Vec<Scalar> = Vec::new();
     let mut relations: Vec<Meta> = vec![relation.meta.clone()];
 
-    let mut arena = PlanArena::for_schema(T::schema());
+    let mut arena = prepared.execution_arena();
     let mut ordered_stages: Vec<LoweredStage> = Vec::new();
 
     for (scope_arena, fid) in &relation.mandatory_scope {
@@ -1192,7 +1221,7 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
         )));
     }
 
-    let (mapped_demand, projection_checks) = map_demand(&mut arena, trailing_plan, demand);
+    let (mapped_demand, projection_checks) = map_demand(&mut arena, prepared, demand);
     if matches!(mapped_demand, TerminalDemand::First(_)) {
         ordered_stages.push(LoweredStage::Logical(LogicalStage::Take(1)));
     }
@@ -1333,10 +1362,10 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
 ) -> Result<(&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<Meta>), E> {
     let mut shared_params: Vec<Scalar> = Vec::new();
     let mut relations: Vec<Meta> = Vec::new();
-    post_plan.validate()?;
-    let mut root_arena = PlanArena::for_schema(Shape::schema());
+    let prepared = post_plan.prepare().map_err(EvalError::from)?;
+    let mut root_arena = PlanArena::for_execution(Shape::schema());
 
-    let (first, base, steps) = lower_join_tree(
+    let (first, base, mut steps) = lower_join_tree(
         tree,
         &relation,
         &check,
@@ -1350,7 +1379,11 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
         ).into());
     }
 
-    let mut ordered_stages: Vec<LoweredStage> = Vec::new();
+    // After the last match the pair is an ordinary row. Its predicates
+    // share short-circuiting, window demand and checked evaluation with
+    // all subsequent stages. Earlier steps stay on their own join inputs.
+    let mut ordered_stages: Vec<_> = steps.last_mut().unwrap().filters.drain(..)
+        .map(|f| LoweredStage::Logical(LogicalStage::Filter(f))).collect();
     for st in post_plan.stages() {
         ordered_stages.push(LoweredStage::Logical(import_logical_stage(
             &mut root_arena,
@@ -1359,7 +1392,7 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
         )));
     }
 
-    let (mapped_demand, projection_checks) = map_demand(&mut root_arena, post_plan, demand);
+    let (mapped_demand, projection_checks) = map_demand(&mut root_arena, prepared, demand);
     if matches!(mapped_demand, TerminalDemand::First(_)) {
         ordered_stages.push(LoweredStage::Logical(LogicalStage::Take(1)));
     }
@@ -1410,16 +1443,29 @@ pub fn relation_rows<T: Queryable>(dataset: &[T]) -> Vec<Vec<Scalar>> {
     dataset.iter().map(Queryable::leaf_scalars).collect()
 }
 
-fn apply_window<R>(rows: Vec<R>, window: PhysicalWindow, params: &[Scalar]) -> Vec<R> {
-    if window == PhysicalWindow::Unbounded {
-        return rows;
+/// Select in row order until a block needs its whole input. Only an outer
+/// existence request bounds the final segment. A subquery keeps its own demand.
+fn eval_blocks<R>(
+    blocks: &[QueryBlock],
+    params: &[Scalar],
+    mut rows: Vec<R>,
+    exists: bool,
+    mut predicate: impl FnMut(ExprId, &R) -> Result<Scalar, EvalError>,
+    mut materialize: impl FnMut(&QueryBlock, Vec<R>) -> Result<Vec<R>, EvalError>,
+) -> Result<Vec<R>, EvalError> {
+    let mut selection = linqr::collections::prepared::RowSelection::default();
+    let mut test = |id: &ExprId, row: &R| predicate(*id, row).map(|v| v == Scalar::Bool(true));
+    for block in blocks {
+        if let Some(id) = block.filter { selection.filter(id); }
+        if !block.semi_joins.is_empty() || matches!(block.ordering, PhysicalOrdering::By(_)) {
+            rows = materialize(block, std::mem::take(&mut selection).apply(rows, &mut test)?)?;
+        }
+        let WindowBounds { skip, take } = block.window.resolve(params);
+        if skip > 0 { selection.skip(skip as usize); }
+        if let Some(n) = take { selection.take(n as usize); }
     }
-    let WindowBounds { skip, take } = window.resolve(params);
-    let rows = rows.into_iter().skip(skip as usize);
-    match take {
-        Some(take) => rows.take(take as usize).collect(),
-        None => rows.collect(),
-    }
+    if exists { selection.take(1); }
+    selection.apply(rows, test)
 }
 
 fn eval_field_blocks_multi(
@@ -1427,45 +1473,36 @@ fn eval_field_blocks_multi(
     params: &[Scalar],
     blocks: &[QueryBlock],
     relations: &[Vec<Vec<Scalar>>],
-    mut rows: Vec<Vec<Scalar>>,
+    rows: Vec<Vec<Scalar>>,
+    exists: bool,
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    for block in blocks {
-        if let Some(fid) = block.filter {
-            let mut next = Vec::with_capacity(rows.len());
-            for r in rows {
-                if eval_fields(nodes, params, fid, &|f| r[f.0 as usize].clone())?
-                    == Scalar::Bool(true)
-                {
-                    next.push(r);
+    eval_blocks(blocks, params, rows, exists,
+        |id, row| eval_fields(nodes, params, id, &|f| row[f.0 as usize].clone()),
+        |block, mut rows| {
+            for sj in &block.semi_joins {
+                let right_rows = eval_subquery_rows(&sj.right, sj.relation_slot, params, relations)?;
+                let mut right_keys: HashSet<Scalar> = HashSet::with_capacity(right_rows.len());
+                for rr in &right_rows {
+                    let k = rr[sj.key_slot()].clone().checked()?;
+                    if k != Scalar::Null {
+                        right_keys.insert(k);
+                    }
                 }
-            }
-            rows = next;
-        }
-        for sj in &block.semi_joins {
-            let right_rows = eval_subquery_rows(&sj.right, sj.relation_slot, params, relations)?;
-            let mut right_keys: HashSet<Scalar> = HashSet::with_capacity(right_rows.len());
-            for rr in &right_rows {
-                let k = rr[sj.key_slot()].clone().checked()?;
-                if k != Scalar::Null {
-                    right_keys.insert(k);
+                let mut next = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let lk = r[sj.left_key.0 as usize].clone().checked()?;
+                    let matched = lk != Scalar::Null && right_keys.contains(&lk);
+                    if matched == sj.presence {
+                        next.push(r);
+                    }
                 }
+                rows = next;
             }
-            let mut next = Vec::with_capacity(rows.len());
-            for r in rows {
-                let lk = r[sj.left_key.0 as usize].clone().checked()?;
-                let matched = lk != Scalar::Null && right_keys.contains(&lk);
-                if matched == sj.presence {
-                    next.push(r);
-                }
+            if let PhysicalOrdering::By(keys) = &block.ordering {
+                sort_field_rows_by_keys(&mut rows, nodes, params, keys)?;
             }
-            rows = next;
-        }
-        if let PhysicalOrdering::By(keys) = &block.ordering {
-            sort_field_rows_by_keys(&mut rows, nodes, params, keys)?;
-        }
-        rows = apply_window(rows, block.window, params);
-    }
-    Ok(rows)
+            Ok(rows)
+        })
 }
 
 fn eval_group_blocks(
@@ -1473,28 +1510,18 @@ fn eval_group_blocks(
     params: &[Scalar],
     generation: u16,
     blocks: &[QueryBlock],
-    mut rows: Vec<Vec<Scalar>>,
+    rows: Vec<Vec<Scalar>>,
+    exists: bool,
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    assert!(
-        blocks.iter().all(|b| b.semi_joins.is_empty()),
-        "semi-joins occur only on whole-entity blocks prior to grouping"
-    );
-    for block in blocks {
-        if let Some(fid) = block.filter {
-            let mut next = Vec::new();
-            for r in rows {
-                if eval_group_row(nodes, params, fid, generation, &r)? == Scalar::Bool(true) {
-                    next.push(r);
-                }
+    eval_blocks(blocks, params, rows, exists,
+        |id, row| eval_group_row(nodes, params, id, generation, row),
+        |block, mut rows| {
+            assert!(block.semi_joins.is_empty(), "semi-join after grouping");
+            if let PhysicalOrdering::By(keys) = &block.ordering {
+                sort_scalar_rows_by_keys(&mut rows, nodes, params, generation, keys)?;
             }
-            rows = next;
-        }
-        if let PhysicalOrdering::By(keys) = &block.ordering {
-            sort_scalar_rows_by_keys(&mut rows, nodes, params, generation, keys)?;
-        }
-        rows = apply_window(rows, block.window, params);
-    }
-    Ok(rows)
+            Ok(rows)
+        })
 }
 
 fn eval_subquery_rows(
@@ -1505,11 +1532,11 @@ fn eval_subquery_rows(
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
     let base_rows = relations[slot.0 as usize].clone();
     if sub.groups.is_empty() {
-        eval_field_blocks_multi(&sub.nodes, params, &sub.blocks, relations, base_rows)
+        eval_field_blocks_multi(&sub.nodes, params, &sub.blocks, relations, base_rows, false)
     } else {
         let first_seg = sub.groups.first().expect("at least one group");
         let entities =
-            eval_field_blocks_multi(&sub.nodes, params, &first_seg.blocks, relations, base_rows)?;
+            eval_field_blocks_multi(&sub.nodes, params, &first_seg.blocks, relations, base_rows, false)?;
         let mut fold = GroupFold::new(&sub.nodes, params, &first_seg.group);
         for row in &entities {
             fold.observe_field_row(row)?;
@@ -1517,7 +1544,7 @@ fn eval_subquery_rows(
         let mut cur_rows = fold.finish();
         let mut cur_gen = first_seg.group.generation;
         for seg in &sub.groups[1..] {
-            cur_rows = eval_group_blocks(&sub.nodes, params, cur_gen, &seg.blocks, cur_rows)?;
+            cur_rows = eval_group_blocks(&sub.nodes, params, cur_gen, &seg.blocks, cur_rows, false)?;
             let mut next_fold = GroupFold::new(&sub.nodes, params, &seg.group);
             for row in &cur_rows {
                 next_fold.observe_group_row(cur_gen, row)?;
@@ -1525,7 +1552,7 @@ fn eval_subquery_rows(
             cur_rows = next_fold.finish();
             cur_gen = seg.group.generation;
         }
-        eval_group_blocks(&sub.nodes, params, cur_gen, &sub.blocks, cur_rows)
+        eval_group_blocks(&sub.nodes, params, cur_gen, &sub.blocks, cur_rows, false)
     }
 }
 
@@ -1596,6 +1623,7 @@ fn eval_grouped_population_multi(
         &first_seg.blocks,
         relations,
         base_rows,
+        false,
     )?;
     let mut fold = GroupFold::new(&template.nodes, params, &first_seg.group);
     for row in &entities {
@@ -1604,7 +1632,7 @@ fn eval_grouped_population_multi(
     let mut cur_rows = fold.finish();
     let mut cur_gen = first_seg.group.generation;
     for seg in &template.groups[1..] {
-        cur_rows = eval_group_blocks(&template.nodes, params, cur_gen, &seg.blocks, cur_rows)?;
+        cur_rows = eval_group_blocks(&template.nodes, params, cur_gen, &seg.blocks, cur_rows, false)?;
         let mut next_fold = GroupFold::new(&template.nodes, params, &seg.group);
         for row in &cur_rows {
             next_fold.observe_group_row(cur_gen, row)?;
@@ -1612,7 +1640,7 @@ fn eval_grouped_population_multi(
         cur_rows = next_fold.finish();
         cur_gen = seg.group.generation;
     }
-    cur_rows = eval_group_blocks(&template.nodes, params, cur_gen, &template.blocks, cur_rows)?;
+    cur_rows = eval_group_blocks(&template.nodes, params, cur_gen, &template.blocks, cur_rows, template.demand == TerminalDemand::Exists)?;
     Ok((cur_gen, cur_rows))
 }
 
@@ -1630,7 +1658,7 @@ pub fn eval_fused_multi_projected(
     if template.groups.is_empty() {
         let base_rows = eval_base_population_multi(template, params, relations)?;
         let rows =
-            eval_field_blocks_multi(&template.nodes, params, &template.blocks, relations, base_rows)?;
+            eval_field_blocks_multi(&template.nodes, params, &template.blocks, relations, base_rows, template.demand == TerminalDemand::Exists)?;
         rows.into_iter()
             .map(|row| match shape {
                 ProjectionShape::AllEntityColumns => {
@@ -1665,7 +1693,7 @@ pub fn eval_fused_multi_count(
 ) -> Result<usize, EvalError> {
     let (generation, rows) = if template.groups.is_empty() {
         let base_rows = eval_base_population_multi(template, params, relations)?;
-        (None, eval_field_blocks_multi(&template.nodes, params, &template.blocks, relations, base_rows)?)
+        (None, eval_field_blocks_multi(&template.nodes, params, &template.blocks, relations, base_rows, template.demand == TerminalDemand::Exists)?)
     } else {
         let (generation, rows) = eval_grouped_population_multi(template, params, relations)?;
         (Some(generation), rows)
@@ -1706,7 +1734,7 @@ pub fn eval_fused_multi_aggregate(
     if template.groups.is_empty() {
         let base_rows = eval_base_population_multi(template, params, relations)?;
         let rows =
-            eval_field_blocks_multi(&template.nodes, params, &template.blocks, relations, base_rows)?;
+            eval_field_blocks_multi(&template.nodes, params, &template.blocks, relations, base_rows, template.demand == TerminalDemand::Exists)?;
         for row in &rows {
             for (acc, &op) in accs.iter_mut().zip(ops) {
                 match op.expr() {
@@ -1736,35 +1764,6 @@ pub fn eval_fused_multi_aggregate(
     Ok(accs.into_iter().map(AggregateAcc::finish).collect())
 }
 
-fn eval_entity_blocks<T: Queryable>(
-    nodes: &[TypedNode],
-    params: &[Scalar],
-    blocks: &[QueryBlock],
-    dataset: &[T],
-) -> Result<Vec<T>, EvalError> {
-    assert!(
-        blocks.iter().all(|b| b.semi_joins.is_empty()),
-        "templates with semi-joins require eval_fused_multi_projected"
-    );
-    let mut rows: Vec<T> = dataset.iter().map(T::duplicate).collect();
-    for block in blocks {
-        if let Some(fid) = block.filter {
-            let mut next = Vec::new();
-            for r in rows {
-                if eval_expr(nodes, params, fid, &r)? == Scalar::Bool(true) {
-                    next.push(r);
-                }
-            }
-            rows = next;
-        }
-        if let PhysicalOrdering::By(keys) = &block.ordering {
-            sort_rows_by_keys(&mut rows, nodes, params, keys)?;
-        }
-        rows = apply_window(rows, block.window, params);
-    }
-    Ok(rows)
-}
-
 /// Oracle B (whole-entity): evaluates an ungrouped single-relation `PhysicalTemplate` + `&[Scalar]` block by block.
 pub fn eval_fused_rows<T: Queryable>(
     template: &PhysicalTemplate,
@@ -1775,7 +1774,16 @@ pub fn eval_fused_rows<T: Queryable>(
         template.groups.is_empty() && template.join.is_none(),
         "grouped or joined templates yield projected scalar rows; call eval_fused_projected or eval_fused_multi_projected"
     );
-    eval_entity_blocks(&template.nodes, params, &template.blocks, dataset)
+    eval_blocks(&template.blocks, params, dataset.iter().map(T::duplicate).collect(),
+        template.demand == TerminalDemand::Exists,
+        |id, row| eval_expr(&template.nodes, params, id, row),
+        |block, mut rows| {
+            assert!(block.semi_joins.is_empty(), "semi-joins require eval_fused_multi_projected");
+            if let PhysicalOrdering::By(keys) = &block.ordering {
+                sort_rows_by_keys(&mut rows, &template.nodes, params, keys)?;
+            }
+            Ok(rows)
+        })
 }
 
 /// Oracle B (count): counts surviving rows of a single-relation `template` across ungrouped and grouped pipelines.

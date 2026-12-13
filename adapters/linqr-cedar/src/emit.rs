@@ -323,7 +323,10 @@ impl Emit<'_> {
                     None => like,
                 }
             }
-            ExprNode::InSet(fid, pid) => {
+            ExprNode::InSet(operand, pid) => {
+                let ExprNode::Field(fid) = self.arena.node(*operand) else {
+                    return Err(CedarEmitRefusal::UnsupportedExpression);
+                };
                 let col = self.schema.col(*fid);
                 if !supports_kind(col.value_type().kind) {
                     return Err(CedarEmitRefusal::UnsupportedAttribute(col.path.join(".")));

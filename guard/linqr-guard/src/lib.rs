@@ -9,12 +9,11 @@ use linqr::collections::{CollectionResults, MemSource};
 use linqr::entity::{ColumnDef, FromRow, Schema};
 use linqr::group::AggregateSource;
 use linqr::ir::{
-    AggregateOp, EvalError, ExprId, ExprNode, FieldId, Filter, GroupSlot, GroupSpec, LogicalPlan,
+    AggregateOp, EvalError, ExprId, ExprNode, FieldId, GroupSlot, GroupSpec, LogicalPlan,
     LogicalStage, PlanArena, Scalar,
 };
 use linqr::join::{JoinExpression, JoinTree, JoinedTreeSource, Pair, QueryInput};
 use linqr::query::{AsyncExecutor, Executor, Fetch, LinqSource, Query, Terminals};
-use linqr::scoped::{prepend_scope_logical, prepend_scope_logical_ops, prepend_scope_plan};
 use linqr::Queryable;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -438,7 +437,7 @@ fn visit_resolved(
     touches: &mut BTreeSet<(u16, ColumnUsage)>,
 ) {
     match arena.node(id) {
-        ExprNode::Field(fid) | ExprNode::InSet(fid, _) => {
+        ExprNode::Field(fid) => {
             touches.insert((fid.0, usage));
         }
         ExprNode::GroupSlot {
@@ -459,36 +458,7 @@ fn visit_resolved(
                 }
             }
         }
-        ExprNode::Not(x)
-        | ExprNode::IsNull(x)
-        | ExprNode::IsNotNull(x)
-        | ExprNode::Trim(x)
-        | ExprNode::ByteLen(x)
-        | ExprNode::CharCount(x)
-        | ExprNode::StartsWith(x, _)
-        | ExprNode::Matches(x, _, _)
-        | ExprNode::Contains(x, _) => visit_resolved(arena, groups, *x, usage, touches),
-        ExprNode::And(items) | ExprNode::Or(items) => {
-            for &c in items {
-                visit_resolved(arena, groups, c, usage, touches);
-            }
-        }
-        ExprNode::Cmp(_, l, r)
-        | ExprNode::Arith(_, l, r)
-        | ExprNode::EqNullable(l, r)
-        | ExprNode::NeNullable(l, r)
-        | ExprNode::Coalesce(l, r) => {
-            visit_resolved(arena, groups, *l, usage, touches);
-            visit_resolved(arena, groups, *r, usage, touches);
-        }
-        ExprNode::CaseWhen { arms, else_expr } => {
-            for &(c, v) in arms {
-                visit_resolved(arena, groups, c, usage, touches);
-                visit_resolved(arena, groups, v, usage, touches);
-            }
-            visit_resolved(arena, groups, *else_expr, usage, touches);
-        }
-        ExprNode::ConstBool(_) | ExprNode::Param(_) => {}
+        node => node.visit_children(|child| visit_resolved(arena, groups, child, usage, touches)),
     }
 }
 
@@ -599,6 +569,11 @@ impl<Ctx, T> Guard<Ctx, T> {
                     for &key in &spec.keys {
                         visit_resolved(arena, &group_specs, key, ColumnUsage::Sort, &mut touches);
                     }
+                    if !matches!(projection, ProjectionAccess::StagesOnly) {
+                        for expr in spec.aggregates().filter_map(AggregateOp::expr) {
+                            visit_resolved(arena, &group_specs, expr, ColumnUsage::Project, &mut touches);
+                        }
+                    }
                 }
                 LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
             }
@@ -701,12 +676,11 @@ impl<Ctx> GuardContributor<Ctx> for Mask {
 // ============================================================================
 
 /// Wraps any [`LinqSource`] so every query checks [`Guard::check_demand`] and fires `on_access`
-/// audit hooks before execution, optionally prepending a sealed row scope ahead of stage 0.
+/// audit hooks before execution. Apply a trusted scope to the source before wrapping it.
 pub struct Guarded<'g, S: LinqSource, Ctx, T = AnyEntity> {
     source: S,
     guard: &'g Guard<Ctx, T>,
     context: &'g Ctx,
-    mandatory_scope: Option<Filter<S::Entity>>,
     extra_touches: Vec<(u16, ColumnUsage)>,
 }
 
@@ -716,7 +690,6 @@ impl<'g, S: LinqSource + Clone, Ctx, T> Clone for Guarded<'g, S, Ctx, T> {
             source: self.source.clone(),
             guard: self.guard,
             context: self.context,
-            mandatory_scope: self.mandatory_scope.clone(),
             extra_touches: self.extra_touches.clone(),
         }
     }
@@ -734,32 +707,6 @@ impl<'g, S: LinqSource, Ctx, T> Guarded<'g, S, Ctx, T> {
         self.guard.check_access(plan, projection, &self.extra_touches, self.context)
     }
 
-    /// Attaches a sealed mandatory row scope ahead of stage 0 without charging caller column checks
-    /// against the security scope itself.
-    pub fn with_row_scope(mut self, scope: Filter<S::Entity>) -> Self {
-        self.mandatory_scope = Some(match self.mandatory_scope.take() {
-            Some(prev) => prev.then(&scope),
-            None => scope,
-        });
-        self
-    }
-
-    fn effective_plan(&self, user_plan: &LogicalPlan<S::Entity>) -> LogicalPlan<S::Entity> {
-        match &self.mandatory_scope {
-            Some(scope) => prepend_scope_logical(scope, user_plan),
-            None => user_plan.clone(),
-        }
-    }
-
-    fn effective_typed_plan<Out, M>(
-        &self,
-        user_plan: &linqr::Plan<S::Entity, Out, M>,
-    ) -> linqr::Plan<S::Entity, Out, M> {
-        match &self.mandatory_scope {
-            Some(scope) => prepend_scope_plan(scope, user_plan),
-            None => user_plan.clone(),
-        }
-    }
 }
 
 /// Extension attaching a [`Guard`] and caller context to any [`LinqSource`] or projected joined
@@ -795,7 +742,6 @@ impl<S: LinqSource, Ctx> GuardSourceExt<Guard<Ctx, AnyEntity>, Ctx> for S {
             source: self,
             guard,
             context,
-            mandatory_scope: None,
             extra_touches: Vec::new(),
         }
     }
@@ -820,7 +766,6 @@ impl<S: LinqSource, Ctx> GuardSourceExt<Guard<Ctx, Entity<S::Entity>>, Ctx> for 
             source: self,
             guard,
             context,
-            mandatory_scope: None,
             extra_touches: Vec::new(),
         }
     }
@@ -849,7 +794,6 @@ impl<B, L: Queryable, R: Queryable, Ctx> GuardSourceExt<Guard<Ctx, Pair<L, R>>, 
             source: self,
             guard,
             context,
-            mandatory_scope: None,
             extra_touches: touches.into_iter().collect(),
         }
     }
@@ -904,7 +848,6 @@ where
             source,
             guard,
             context,
-            mandatory_scope: None,
             extra_touches: touches.into_iter().collect(),
         };
         Query::from_input(GuardedJoinedInput(guarded), plan)
@@ -924,22 +867,19 @@ impl<S: Executor, Ctx, T: GuardScope<S::Entity>> Executor for Guarded<'_, S, Ctx
         fetch: Fetch,
     ) -> Result<Vec<Out>, Self::Error> {
         self.authorize(plan, ProjectionAccess::Rows)?;
-        let effective = self.effective_plan(plan);
         self.source
-            .fetch(&effective, fetch)
+            .fetch(plan, fetch)
             .map_err(GuardedError::Source)
     }
 
     fn count(&self, plan: &LogicalPlan<S::Entity>) -> Result<usize, Self::Error> {
         self.authorize(plan, ProjectionAccess::Cardinality)?;
-        let effective = self.effective_plan(plan);
-        self.source.count(&effective).map_err(GuardedError::Source)
+        self.source.count(plan).map_err(GuardedError::Source)
     }
 
     fn exists(&self, plan: &LogicalPlan<S::Entity>) -> Result<bool, Self::Error> {
         self.authorize(plan, ProjectionAccess::Cardinality)?;
-        let effective = self.effective_plan(plan);
-        self.source.exists(&effective).map_err(GuardedError::Source)
+        self.source.exists(plan).map_err(GuardedError::Source)
     }
 }
 
@@ -1027,12 +967,8 @@ impl<'g, S: AggregateSource, Ctx, T: GuardScope<S::Entity>> AggregateSource
         if let Err(denied) = self.authorize(&plan, ProjectionAccess::Measures(&ops)) {
             return GuardedFuture::Denied(Some(denied));
         }
-        let (effective, effective_ops) = match &self.mandatory_scope {
-            Some(scope) => prepend_scope_logical_ops(scope, &plan, &ops),
-            None => (plan, ops),
-        };
         GuardedFuture::Running(
-            self.source.run_aggregate(effective, effective_ops),
+            self.source.run_aggregate(plan, ops),
             PhantomData,
         )
     }
@@ -1052,9 +988,8 @@ impl<'g, S: AsyncExecutor, Ctx: Sync, T: GuardScope<S::Entity>> AsyncExecutor
         if let Err(denied) = self.authorize(&plan, ProjectionAccess::Rows) {
             return GuardedFuture::Denied(Some(denied));
         }
-        let effective = self.effective_plan(&plan);
         GuardedFuture::Running(
-            self.source.fetch_async::<Out>(effective, fetch),
+            self.source.fetch_async::<Out>(plan, fetch),
             PhantomData,
         )
     }
@@ -1073,16 +1008,14 @@ where
         if let Err(denied) = self.authorize(&plan, ProjectionAccess::Cardinality) {
             return GuardedFuture::Denied(Some(denied));
         }
-        let effective = self.effective_plan(&plan);
-        GuardedFuture::Running(self.source.run_count(effective), PhantomData)
+        GuardedFuture::Running(self.source.run_count(plan), PhantomData)
     }
 
     fn run_exists(self, plan: LogicalPlan<S::Entity>) -> Self::Exists {
         if let Err(denied) = self.authorize(&plan, ProjectionAccess::Cardinality) {
             return GuardedFuture::Denied(Some(denied));
         }
-        let effective = self.effective_plan(&plan);
-        GuardedFuture::Running(self.source.run_exists(effective), PhantomData)
+        GuardedFuture::Running(self.source.run_exists(plan), PhantomData)
     }
 }
 
@@ -1106,9 +1039,8 @@ where
         if let Err(denied) = self.authorize(&plan, projection) {
             return GuardedFuture::Denied(Some(denied));
         }
-        let effective = self.effective_plan(&plan);
         GuardedFuture::Running(
-            self.source.run_cardinality(effective, question),
+            self.source.run_cardinality(plan, question),
             PhantomData,
         )
     }
@@ -1136,10 +1068,9 @@ where
     fn to_vec(self) -> Result<Vec<Self::Item>, GuardedError<EvalError>> {
         let (guarded, plan) = self.into_parts();
         guarded.authorize(&plan, ProjectionAccess::Rows)?;
-        let effective = guarded.effective_typed_plan(&plan);
         guarded
             .source
-            .apply::<(), _, _>(&effective)
+            .apply::<(), _, _>(&plan)
             .to_vec()
             .map_err(GuardedError::Source)
     }
@@ -1147,20 +1078,20 @@ where
     fn count(self) -> Result<usize, GuardedError<EvalError>> {
         let (guarded, plan) = self.into_parts();
         guarded.authorize(&plan, ProjectionAccess::Cardinality)?;
-        let effective = guarded.effective_plan(&plan);
         guarded
             .source
-            .run_count(effective)
+            .apply::<(), _, _>(&plan)
+            .count()
             .map_err(GuardedError::Source)
     }
 
     fn exists(self) -> Result<bool, GuardedError<EvalError>> {
         let (guarded, plan) = self.into_parts();
         guarded.authorize(&plan, ProjectionAccess::Cardinality)?;
-        let effective = guarded.effective_plan(&plan);
         guarded
             .source
-            .run_exists(effective)
+            .apply::<(), _, _>(&plan)
+            .exists()
             .map_err(GuardedError::Source)
     }
 }
@@ -1432,8 +1363,8 @@ mod tests {
         // Sync MemSource: permitted with finance clearance + sealed row scope:
         let summary = orders
             .clone()
+            .scoped(|o| o.region == "NA")
             .guarded(&guard, &finance)
-            .with_row_scope(Order::filter(|o| o.region == "NA"))
             .summarize(|g| (
                 g.count(),
                 g.sum(|o| o.budget),
@@ -1522,6 +1453,26 @@ mod tests {
                 .to_vec(),
             Err(GuardedError::Source(EvalError::DivisionByZero))
         ));
+    }
+
+    #[test]
+    fn group_members_are_authorized_even_when_only_keys_or_counts_survive() {
+        let orders = sample_orders();
+        let guard = Guard::new().with(OrderPolicy);
+        let low = Ctx::default();
+        let finance = Ctx { allow_budget: true, ..Ctx::default() };
+        let grouped = Order::plan().group_by(|o| o.region)
+            .select(|g| (g.key, g.sum(|o| o.budget / Decimal::ZERO)));
+        let keys = grouped.clone().select(|r| r.0);
+        let denied = || (&orders).guarded(&guard, &low);
+        assert!(matches!(denied().apply(&grouped).count(),
+            Err(GuardedError::Denied(d)) if d.field == "budget" && d.usage == ColumnUsage::Project));
+        assert!(matches!(denied().apply(&keys).to_vec(),
+            Err(GuardedError::Denied(d)) if d.field == "budget"));
+        assert_eq!(low.order_audits.load(Ordering::SeqCst), 0);
+        assert!(matches!((&orders).guarded(&guard, &finance).apply(&keys).count(),
+            Err(GuardedError::Source(EvalError::DivisionByZero))));
+        assert_eq!(finance.order_audits.load(Ordering::SeqCst), 1);
     }
 
     #[test]

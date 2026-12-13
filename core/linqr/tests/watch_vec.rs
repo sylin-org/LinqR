@@ -156,7 +156,7 @@ fn a_window_without_filters_has_an_exact_output_total() {
 }
 
 #[test]
-fn an_earlier_filter_error_takes_precedence_over_a_projection_error() {
+fn a_watched_window_stops_before_a_later_filter_error() {
     #[derive(Queryable)]
     struct Row {
         divisor: i64,
@@ -179,12 +179,9 @@ fn an_earlier_filter_error_takes_precedence_over_a_projection_error() {
         .select(q!(|r| r.increment + 1))
         .on_each(|n| yielded.push(n))
         .run();
-    assert!(matches!(result, Err(EvalError::DivisionByZero)));
+    assert!(matches!(result, Err(EvalError::ArithmeticOverflow)));
     assert!(yielded.is_empty());
-    assert!(matches!(
-        rows.apply(&plan).take(0).watch().run(),
-        Err(EvalError::DivisionByZero)
-    ));
+    assert!(rows.apply(&plan).take(0).watch().run().is_ok());
 }
 
 #[test]

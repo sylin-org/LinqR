@@ -103,18 +103,13 @@ async fn checked_work_survives_indexed_filters_windows_and_terminals() -> Result
             .await?,
         1
     );
+    assert!(table.apply(&checked_filter).exists().await?);
+    assert_eq!(table.apply(&checked_filter.clone().take(1)).count().await?, 1);
     assert!(matches!(
-        table.apply(&checked_filter).exists().await,
+        table.apply(&checked_filter).count().await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
-    assert!(matches!(
-        table.apply(&checked_filter.clone().take(1)).count().await,
-        Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
-    ));
-    assert!(matches!(
-        table.apply(&checked_filter.take(0)).exists().await,
-        Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
-    ));
+    assert!(!table.apply(&checked_filter.take(0)).exists().await?);
     assert!(
         !table
             .take(0)
@@ -223,5 +218,23 @@ async fn projection_only_observes_visible_rows_in_counted_and_uncounted_reads() 
         source.apply(&selected).on_each(|n| watched.push(n)).run().await?;
         assert_eq!(watched, [0]);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn wide_grouped_sums_keep_numeric_order() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Line { id: i64, units: u64 }
+    let max = i64::MAX as u64;
+    let rows: Vec<_> = [max, 1, max, max].into_iter().enumerate()
+        .map(|(i, units)| Line { id: i as i64, units }).collect();
+    let db = SqliteDatabase::open_in_memory()?;
+    let table = db.create_table(&rows)?;
+    let p = Line::plan().group_by(|r| r.id < 2)
+        .select(|g| (g.key, g.sum(|r| r.units))).order_by(|r| r.1);
+    assert_eq!(table.apply(&p).all().await?, [(true, max + 1), (false, max * 2)]);
+    assert_eq!(table.apply(&p).take(1).sum(|r| r.1).await?, max + 1);
+    assert_eq!(table.apply(&p).avg(|r| r.1).await?, rows.apply(&p).avg(|r| r.1)?);
+    assert!(matches!(table.apply(&p).sum(|r| r.1).await, Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))));
     Ok(())
 }

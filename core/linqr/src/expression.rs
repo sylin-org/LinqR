@@ -55,7 +55,7 @@ pub trait Operand<T> {
         a.compare(op, left.id, right.id)
     }
     #[doc(hidden)]
-    fn integer_filter(&self, _field: FieldId, _op: CmpOp) -> Option<KnownFilter> { None }
+    fn integer_filter(&self, _field: FieldId, _op: CmpOp) -> Option<KnownExpr> { None }
 }
 impl<T> Operand<T> for Ex<T> {
     fn into_ex(self, _: &mut PlanArena) -> Ex<T> { self }
@@ -74,13 +74,9 @@ impl<T: ColumnType> Operand<T> for Cap<'_, T> {
     fn compare_to(self, a: &mut PlanArena, left: Ex<T>, op: CmpOp) -> ExprId {
         a.compare_literal(op, left.id, self.0.to_scalar())
     }
-    fn integer_filter(&self, field: FieldId, op: CmpOp) -> Option<KnownFilter> {
+    fn integer_filter(&self, field: FieldId, op: CmpOp) -> Option<KnownExpr> {
         if T::NULLABLE || !matches!(T::COL, ColType::I64 | ColType::U64) { return None; }
-        match self.0.to_scalar() {
-            Scalar::I64(n) => Some(KnownFilter::Signed(field, op, n)),
-            Scalar::U64(n) => Some(KnownFilter::Unsigned(field, op, n)),
-            _ => None,
-        }
+        KnownExpr::integer(field, op, &self.0.to_scalar())
     }
 }
 impl Operand<String> for Cap<'_, &str> {
@@ -105,18 +101,8 @@ impl PlanArena {
     // in which case the original comparison (and any checked operand) must remain.
     pub(crate) fn compare_literal(&mut self, op: CmpOp, left: ExprId, value: Scalar) -> ExprId {
         if let Some(error) = self.capture_error() { return self.refuse(error); }
-        let (op, value) = if matches!(op, CmpOp::Gt | CmpOp::Le)
-            && matches!(self.node(left), ExprNode::Field(_))
-        {
-            let next = match &value {
-                Scalar::I64(n) => n.checked_add(1).map(Scalar::I64),
-                Scalar::U64(n) => n.checked_add(1).map(Scalar::U64),
-                _ => None,
-            };
-            match next {
-                Some(n) => (if op == CmpOp::Gt { CmpOp::Ge } else { CmpOp::Lt }, n),
-                None => (op, value),
-            }
+        let (op, value) = if matches!(self.node(left), ExprNode::Field(_)) {
+            crate::ir::integer_successor(op, &value).unwrap_or((op, value))
         } else { (op, value) };
         let right = match value {
             Scalar::Bool(b) if !self.ty(left).nullable => self.intern(ExprNode::ConstBool(b)),
@@ -169,11 +155,8 @@ impl NumSem for i64 {}
 
 pub(crate) fn in_set(arena: &mut PlanArena, id: ExprId, values: Vec<Scalar>) -> ExprId {
     if let Some(error) = arena.capture_error() { return arena.refuse(error); }
-    let &ExprNode::Field(field) = arena.node(id) else {
-        return arena.refuse(CaptureError::MembershipReceiver);
-    };
     let param = arena.alloc_param_id(Scalar::List(values));
-    arena.intern(ExprNode::InSet(field, param))
+    arena.intern(ExprNode::InSet(id, param))
 }
 
 pub(crate) fn capture_needles<N: AsRef<str>>(needles: impl IntoIterator<Item = N>) -> Vec<String> {
@@ -231,7 +214,7 @@ pub mod ops {
         let x = x.into_ex(a);
         Ex::new(a.mk_negated(x.id))
     }
-    fn compare<T: ColumnType>(a: &mut PlanArena, op: CmpOp, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> {
+    pub(crate) fn compare<T: ColumnType>(a: &mut PlanArena, op: CmpOp, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> {
         let left = l.into_ex(a);
         Ex::new(r.compare_to(a, left, op))
     }
@@ -360,12 +343,7 @@ pub fn bind_arguments<T: Queryable, const N: usize>(template: &Filter<T>, args: 
         if let ExprNode::Cmp(op, l, r) = a.node(*id) {
             if let (ExprNode::Field(field), ExprNode::Param(slot)) = (a.node(*l), a.node(*r)) {
                 if let Some(value) = args.get(usize::from(slot.0)) {
-                    let known = match value {
-                        Scalar::I64(v) => Some(KnownFilter::Signed(*field, *op, *v)),
-                        Scalar::U64(v) => Some(KnownFilter::Unsigned(*field, *op, *v)),
-                        _ => None,
-                    };
-                    if let Some(known) = known {
+                    if let Some(known) = KnownExpr::integer(*field, *op, value) {
                         return Plan::from_logical(LogicalPlan::from_known_filter(known));
                     }
                 }

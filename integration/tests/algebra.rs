@@ -7,6 +7,8 @@
 
 #[path = "algebra/observable.rs"]
 mod observable;
+#[path = "algebra/stage_sequences.rs"]
+mod stage_sequences;
 
 use linqr_storage::*;
 use linqr::prelude::*;
@@ -309,7 +311,7 @@ fn proptest_three_oracle_equivalence() {
                 OpStep::FilterMinPrice(m) => plan.query(move |p| p.price - p.discount.unwrap_or(0) >= m),
                 OpStep::FilterTagNotInternal => plan.query(|p| p.tag != Some("INTERNAL")),
                 OpStep::FilterTierVipOrClearance => {
-                    plan.query(|p| matches!(p.tier, Tier::Clearance | Tier::Vip))
+                    plan.query(|p| p.tier == Tier::Clearance || p.tier == Tier::Vip)
                 }
                 OpStep::SortPriceDesc => {
                     if has_window {
@@ -576,7 +578,7 @@ fn proptest_six_way_equivalence_on_nested_entity() {
                     (plan.query(move |w| w.meta.priority >= min), plan_q.query(q!(|w| w.meta.priority >= min)))
                 }
                 WorkStep::FilterUrgentOrLow => (
-                    plan.query(|w| matches!(w.meta.priority, Priority::Critical | Priority::Low) || w.title.len() == 10usize),
+                    plan.query(|w| (w.meta.priority == Priority::Critical || w.meta.priority == Priority::Low) || w.title.len() == 10usize),
                     plan_q.query(q!(|w| matches!(w.meta.priority, Priority::Critical | Priority::Low) || w.title == "Café 🦀")),
                 ),
                 WorkStep::SortPriority(desc) => {
@@ -1468,3 +1470,6 @@ fn proptest_wildcards_agree_across_paths_plans_and_streams() {
         prop_assert_eq!(rt.block_on(feed.apply(&saved).exists()).unwrap(), expected);
     });
 }
+
+#[path = "algebra/composed.rs"]
+mod composed;
