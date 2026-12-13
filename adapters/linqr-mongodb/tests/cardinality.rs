@@ -61,7 +61,7 @@ async fn live_bounded_count_applies_to_the_final_scoped_selection() -> Result<()
         Reading { id: 5, tenant: 1, active: true },
     ];
     let scratch = Scratch::seeded(sync_db, &rows)?;
-    let sync_tenant_owned = scratch.0.scoped(|r| r.tenant == 1u64);
+    let sync_tenant_owned = (&scratch.0).scoped(|r| r.tenant == 1u64);
     let sync_tenant = &sync_tenant_owned;
 
     let plan = selected();

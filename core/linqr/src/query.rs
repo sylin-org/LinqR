@@ -1010,22 +1010,6 @@ pub trait LinqSource: Sized {
     #[doc(hidden)]
     fn prior_touches(&self, _out: &mut Vec<crate::ir::RecordedTouch>) {}
 
-    /// Forward a mandatory restriction to the last checked binding. A leaf
-    /// returns it for application immediately before its own execution.
-    #[cfg(feature = "guard")]
-    #[doc(hidden)]
-    fn __bind_scope(
-        &mut self,
-        scope: crate::guard::SealedScope<Self::Entity>,
-    ) -> Option<crate::guard::SealedScope<Self::Entity>> {
-        Some(scope)
-    }
-
-    /// Collect presentation constraints without exposing source predicates.
-    #[cfg(feature = "guard")]
-    #[doc(hidden)]
-    fn __presentation(&self, _out: &mut crate::guard::PermitSet<Self::Entity>) {}
-
     /// Bind a saved [`Question`] to this source, returning a lazy [`Exec`] handle.
     fn exec<K>(
         self,

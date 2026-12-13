@@ -6,8 +6,7 @@ use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit}
 use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_wire::{
-    entity_json_schema, mcp_query_tool_descriptor, rows_to_json, scalar_row_to_nested_json,
-    WireError, WireExecError, WireLimits, WireQuery,
+    entity_json_schema, mcp_query_tool_descriptor, WireError, WireExecError, WireLimits, WireQuery,
 };
 use serde_json::json;
 use std::future::Future;
@@ -160,7 +159,9 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
     }))
     .unwrap();
 
-    let (cols, plan) = query.compile_scalar_plan::<Ticket>(Some(&permit), limits).unwrap();
+    let plan = query
+        .compile_scalar_plan::<Ticket>(Some(&permit), limits)
+        .unwrap();
     // All string literals travel as bound parameters in `PlanArena`, never interpolated.
     assert!(plan.plan().arena().params.len() >= 3);
 
@@ -195,7 +196,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
 
     // Even against a raw `(&seed)` source (without manually calling `.permit(&permit)`),
     // `compile_scalar_plan` binds `permit`'s mandatory row scope ahead of stage 0!
-    let raw_rows = plan.bind(&seed).all().run().unwrap();
+    let raw_rows = plan.bind(&seed).unwrap().1.run().unwrap();
     assert_eq!(raw_rows.len(), 1);
 
     // Atomic `execute_sync` / `execute_nested_sync` / `execute_async` enforce row scope,
@@ -247,10 +248,11 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         Err(WireExecError::Wire(WireError::AccessDenied(_)))
     ));
 
-    let rows = plan.bind(seed.permit(&permit)).all().run().unwrap();
+    let (view, exec) = plan.bind(seed.permit(&permit)).unwrap();
+    let rows = exec.run().unwrap();
     assert_eq!(rows.len(), 1);
 
-    let flat_json = rows_to_json(&cols, &rows, Some(&permit));
+    let flat_json = view.rows_to_json(&rows);
     assert_eq!(
         flat_json,
         vec![json!({
@@ -261,7 +263,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         })]
     );
 
-    let nested_json = scalar_row_to_nested_json(&cols, &rows[0], Some(&permit));
+    let nested_json = view.nested_rows_to_json(&rows)[0].clone();
     assert_eq!(
         nested_json,
         json!({
@@ -295,15 +297,15 @@ fn wire_query_compiles_seek_plan_and_rejects_skip_with_cursor() {
         "take": 2
     }))
     .unwrap();
-    let (cols, question) = seek_q
+    let question = seek_q
         .compile_seek_plan::<Ticket>(Some(&permit), limits)
         .unwrap();
-    assert_eq!(cols.len(), 2);
+
     assert!(matches!(
         question.plan().stages().last(),
         Some(linqr::ir::LogicalStage::Take(3))
     ));
-    assert_eq!(question.plan().projections().len(), cols.len() + 1);
+    assert_eq!(question.plan().projections().len(), 2 + 1);
 }
 
 #[derive(Queryable)]
@@ -412,12 +414,10 @@ fn authorized_wire_seek_reuses_the_window_and_omits_keys_from_items() {
     assert_eq!(first.items, [json!({"label":"r2"}), json!({"label":"r3"})]);
     assert!(first.has_more);
     wire.cursor = Some(first.next_cursor.unwrap());
-    let (columns, next) = wire.compile_seek_plan(Some(&permit), limits).unwrap();
-    let rows = next.bind(&items).run().unwrap();
-    assert_eq!(
-        rows_to_json(&columns, &rows.items, Some(&permit)),
-        [json!({"label":"r4"})]
-    );
+    let next = wire.compile_seek_plan(Some(&permit), limits).unwrap();
+    let (view, exec) = next.bind(&items).unwrap();
+    let rows = exec.run().unwrap();
+    assert_eq!(view.rows_to_json(&rows.items), [json!({"label":"r4"})]);
     let mut fut = Box::pin(wire.execute_seek_async(&items, Some(&permit), limits));
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let std::task::Poll::Ready(Ok(last)) = fut.as_mut().poll(&mut cx) else {
@@ -438,8 +438,9 @@ fn authorized_wire_seek_reuses_the_window_and_omits_keys_from_items() {
 
 #[test]
 fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     use std::future::IntoFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[derive(Queryable, Debug)]
     struct Row {
@@ -484,9 +485,9 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
     .unwrap();
     let limits = WireLimits::default();
     let expected = vec![json!({"name":"***"})];
-    let (_, compiled) = wire.compile_scalar_plan(Some(&permit), limits).unwrap();
+    let compiled = wire.compile_scalar_plan(Some(&permit), limits).unwrap();
     assert!(!compiled.plan().describe().contains("hidden"));
-    drop(compiled.bind(source()).all().into_future());
+    drop(compiled.bind(source()).unwrap().1.into_future());
     let never = Monitor::lifecycle().on_start(|_| panic!("unpolled denial started"));
     drop(source().all().monitor(never).into_future());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -505,10 +506,10 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
         .unwrap();
     assert_eq!(page.items, expected);
     assert!(page.has_more);
-    let (_, saved) = wire.compile_seek_plan(Some(&permit), limits).unwrap();
+    let saved = wire.compile_seek_plan(Some(&permit), limits).unwrap();
     assert_eq!(
-        saved.bind(&seed).run().unwrap().items,
-        saved.bind(source()).run().unwrap().items
+        saved.bind(&seed).unwrap().1.run().unwrap().items,
+        saved.bind(source()).unwrap().1.run().unwrap().items
     );
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let mut work = Box::pin(wire.execute_seek_async(source(), Some(&permit), limits));
@@ -529,14 +530,73 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
         implicit.execute_sync(source(), None, limits).unwrap(),
         [json!({"id":2,"name":"***"})]
     );
+    let guard = Guard::new().with(Private(calls.clone()));
+    let ctx = ();
+    let borrowed = (&seed).guarded(&guard, &ctx);
+    let restricted = borrowed.permit(&permit);
+    let first = vec![json!({"id":2,"name":"***"})];
+    assert_eq!(
+        implicit.execute_sync(&restricted, None, limits).unwrap(),
+        first
+    );
+    let selection = implicit.compile_scalar_plan::<Row>(None, limits).unwrap();
+    let page = implicit.compile_seek_plan::<Row>(None, limits).unwrap();
+    for binding in [source(), restricted.clone()] {
+        let (view, exec) = selection.bind(&binding).unwrap();
+        assert_eq!(view.rows_to_json(&exec.run().unwrap()), first);
+        let (view, exec) = page.bind(&binding).unwrap();
+        assert_eq!(
+            view.page_to_json(exec.run().unwrap()),
+            implicit.execute_seek_sync(&binding, None, limits).unwrap()
+        );
+    }
+    assert_eq!((&restricted).count().run().unwrap(), 2);
+    assert_eq!(
+        (&restricted).select(|r| r.id).rows().next_sync().unwrap(),
+        Some(2)
+    );
+    let mut count = Box::pin((&restricted).count().into_future());
+    assert!(matches!(
+        count.as_mut().poll(&mut cx),
+        std::task::Poll::Ready(Ok(2))
+    ));
+
+    let narrowed = permit.and_filter(&Row::filter(|r| r.id > 2));
+    calls.store(0, Ordering::SeqCst);
+    let names = WireQuery::from_json_value(json!({"select":["name"]})).unwrap();
+    assert_eq!(
+        names
+            .execute_sync(source(), Some(&narrowed), limits)
+            .unwrap(),
+        expected
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2); // one projection and one egress
+    let filter = WireQuery::from_json_value(json!({
+        "filter":{"field":"id","op":"gt","value":1}
+    }))
+    .unwrap()
+    .compile_filter(Some(&narrowed))
+    .unwrap();
+    for row in &seed {
+        let result = filter.matches(row).unwrap();
+        assert_eq!(result, row.id == 3);
+        assert_eq!(
+            result,
+            filter
+                .bind(std::slice::from_ref(row))
+                .exists()
+                .run()
+                .unwrap()
+        );
+    }
     let second = Permit::from_filter(Row::filter(|r| r.hidden));
     assert!(wire
         .execute_sync(source(), Some(&second), limits)
         .unwrap()
         .is_empty());
-    let wrapped = linqr::guard::Permitted::new(source(), permit.clone());
+    let wrapped = source().permit(&permit);
     assert_eq!(wrapped.sum(|r| r.id).run().unwrap(), 5);
-    let narrow = linqr::guard::Permitted::new(source(), second);
+    let narrow = source().permit(&second);
     assert!(narrow
         .select(|r| r.id)
         .rows()
@@ -548,4 +608,86 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
     }))
     .unwrap();
     assert!(forbidden.execute_sync(source(), None, limits).is_err());
+}
+
+#[test]
+fn borrowed_guard_masks_equal_and_unequal_numbers_on_every_wire_path() {
+    #[derive(Queryable)]
+    struct Account {
+        #[linqr(key)]
+        id: i64,
+        amount: i64,
+        hidden: bool,
+    }
+    struct Mask;
+    impl GuardContributor<String> for Mask {
+        fn check_column(&self, col: &ColumnDef, _: ColumnUsage, _: &String) -> AccessDecision {
+            if col.path == ["hidden"] {
+                AccessDecision::Deny("hidden".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+        fn veil_scalar(&self, col: &ColumnDef, _: &Scalar, ctx: &String) -> Option<String> {
+            (col.path == ["amount"]).then(|| ctx.clone())
+        }
+    }
+    let rows = vec![
+        Account {
+            id: 1,
+            amount: 0,
+            hidden: true,
+        },
+        Account {
+            id: 2,
+            amount: 50,
+            hidden: false,
+        },
+    ];
+    let guard = Guard::new().with(Mask);
+    let ctx = String::from("0");
+    let source = (&rows).guarded(&guard, &ctx);
+    let query =
+        WireQuery::from_json_value(json!({"order_by":[{"field":"id","dir":"asc"}]})).unwrap();
+    let limits = WireLimits::default();
+    let expected = vec![json!({"id":1,"amount":"0"}), json!({"id":2,"amount":"0"})];
+    assert_eq!(query.execute_sync(&source, None, limits).unwrap(), expected);
+    assert_eq!(
+        query.execute_nested_sync(&source, None, limits).unwrap(),
+        expected
+    );
+    assert_eq!(
+        query
+            .execute_seek_sync(&source, None, limits)
+            .unwrap()
+            .items,
+        expected
+    );
+    let saved = query.compile_scalar_plan::<Account>(None, limits).unwrap();
+    let (view, exec) = saved.bind(&source).unwrap();
+    assert_eq!(view.rows_to_json(&exec.run().unwrap()), expected);
+    let (view, exec) = saved.bind(&rows).unwrap();
+    assert_eq!(
+        view.rows_to_json(&exec.run().unwrap())[0],
+        json!({"id":1,"amount":0,"hidden":true})
+    );
+    let permit = Permit::from_guard(guard.clone(), String::from("0"));
+    assert_eq!(
+        query.execute_sync(&rows, Some(&permit), limits).unwrap(),
+        expected
+    );
+    let conflicting = Permit::from_guard(guard.clone(), String::from("***"));
+    let masked = query
+        .execute_sync(&source, Some(&conflicting), limits)
+        .unwrap();
+    assert_eq!(masked[0]["amount"], "[REDACTED]");
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut pending = std::pin::pin!(query.execute_async(&source, None, limits));
+    assert!(
+        matches!(pending.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(rows)) if rows == expected)
+    );
+    let mut pending = std::pin::pin!(query.execute_seek_async(&source, None, limits));
+    assert!(
+        matches!(pending.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(page)) if page.items == expected)
+    );
 }

@@ -115,13 +115,16 @@ share the exact struct name without leaking `*Proj` wrapper types.
   A saved question stays borrowed through synchronous execution and first-poll
   execution. An asynchronous driver takes ownership when it needs the plan.
   [ADR 0045](adr/0045-suspended-sqlite-readers.md) covers SQLite's shared cursor.
-- **Restrictions.** `ScopeExt` captures and validates a row restriction once. Each source
-  supplies its sealed handle. A dataset retains filters on individual relation leaves,
-  so each join input is scoped before its first stage. Checked bindings retain the
-  source's guards and check the same terminal access in both delivery modes.
+- **Restrictions.** A row-only scope preserves the source's error type. One
+  `Restricted<'g, S>` binding collects borrowed guards, owned permits and prior
+  column uses. It authorizes caller operations once per distinct grant. A dataset
+  seals its initial filter on the relation when the permit is attached. Further
+  grants retain the identities of inherited predicates and add only new ones.
+  Wire projection and serialization use the same bound column policies.
 - **Traversal.** `Rows` owns one opening operation, cursor and partial page. `next()`,
   `pull(n)` and `pages(n)` share the [same delivery rules](QUERY.md#reading-rows-and-pages).
-  Dropping the traversal cancels outstanding work.
+  Dropping the traversal cancels outstanding work. `ActiveRun` owns the monitor
+  from the first pull through exactly one finish, error or cancellation event.
 - **Standalone observation (`Monitor`):** Observation lives outside `Plan` and attaches at the
   execution leaf via `.monitor(mon)` or `.report()`, keeping logical plans pure and reusable.
 

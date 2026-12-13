@@ -62,6 +62,8 @@ independently. `RowSource::OpenFuture` must be `Unpin`. A provider can use
 and retains partially collected pages. The cursor owns a pending refill or worker
 result. Drop one pending `next_item()` wait and verify the next wait returns the
 same row or error exactly once. Check that dropping the cursor releases the reader.
+A successful open supplies startup facts. If a pending open fails or is cancelled,
+the observer receives its initial facts before the corresponding terminal event.
 
 The store shell implements `linqr::guard::PermittedJoinSource` for tables and relationship
 queries. A custom join source opts into this capability only when it can preserve the
@@ -82,14 +84,26 @@ decodes those columns in order.
 
 A keyset page arrives as an ordinary bounded projection. Return the projected cells
 in order, including the trailing cursor keys and up to one lookahead row. The core
-decodes the page. A boundary such as `linqr-wire` can call `compile_seek_plan` to
-obtain the visible columns and a sealed operation. Call `compiled.bind(source)`
-to obtain the execution. A compiled scalar or whole-row plan binds to a query.
-Use the wire execution methods for JSON output so the bound permits also control
-presentation. A second, independent permit narrows the result further. Cursor tokens encode the actual ordering values. Choose ordering
-keys the caller may see, including the implicit tie-breaker. Check these keys as
-projected columns even if the endpoint discards them. Validate access before
-reporting a malformed cursor or a zero limit.
+decodes the page. Cursor tokens encode the actual ordering values. Check key
+columns as projected columns, including the implicit tie-breaker. Validate
+access before reporting a malformed cursor or zero limit.
+
+### Binding a wire query
+
+Use the `execute_*` methods for one-off JSON responses. For a reusable selection,
+call `compile_scalar_plan` or `compile_seek_plan`. Bind the compiled operation with
+`let (view, exec) = compiled.bind(source)?`. Run `exec` once and pass its result
+to `view.rows_to_json(&rows)`, `view.nested_rows_to_json(&rows)` or
+`view.page_to_json(page)`. Each binding supplies its own field list and presenter.
+Using a presenter from a different binding can expose values.
+
+Implicit selection includes only columns that every guard permits. An explicit
+request for a denied column fails. A formatter returns `Some(text)` for a
+replacement, even when the original number has the same spelling. `None` preserves
+the source value's JSON type. Conflicting replacements redact the value.
+
+`compile_whole_plan` and `compile_filter` bind to ordinary queries. A compiled
+filter also supports `.matches(row)` with its mandatory scope and column checks.
 
 ## Lowering and caching
 

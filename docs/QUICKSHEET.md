@@ -38,7 +38,8 @@ The examples assume `tickets: Vec<Ticket>` and a function returning `Result`.
 | `select_fields` | Project a runtime-chosen list of column paths into `ScalarRow`s. | `Ticket::plan().select_fields(&["id", "title"])?` |
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
 | `scoped` / `scoped_filter` | Seal a mandatory row filter ahead of caller stages on any source. | `table.scoped(\|t\| t.tenant_id == tenant)` |
-| `permit` | Enforce a unified row-scope + column-usage `Permit<T>` on any source. | `table.permit(&permit)` |
+| `permit` | Add a sealed row filter and column rules. | `table.permit(&permit)` |
+| `guarded` | Apply a guard with borrowed context. | `(&tickets).guarded(&guard, &ctx)` |
 
 ## Execute a terminal (`Exec`)
 
@@ -60,7 +61,7 @@ async databases, streams) or `.run()?` on synchronous sources (`Vec`, slices, `S
 | `sum` / `avg` / `min` / `max` | Checked single-measure reductions (associative `i128`/`u128` for integer `sum`). | `open.sum(\|t\| t.points).await?` |
 | `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points))).await?` |
 | `seek_after(cursor, n)` | Stateless keyset pagination returning `SeekPage<Out>` with an opaque next `Cursor`. | `ranked.seek_after(cursor.as_ref(), 20).await?` |
-| `audit(&policy)` | Push `policy.violating_filter()` down to the source and explain only violating rows. | `(&table).audit(&policy).await?` |
+| `audit(&policy)` | Explain violating rows or save the audit as a question. | `Ticket::plan().audit(&policy)` |
 | `exec(&question)` | Execute a saved detached `Question` against any source. | `(&table).exec(&workload).await?` |
 | `into_source` / `retain_query` | Move owned rows from `Vec`/`VecDeque` or filter collections in place. | `tickets.retain_query(\|t\| t.open)?` |
 

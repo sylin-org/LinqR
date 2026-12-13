@@ -43,7 +43,8 @@ impl<E: std::error::Error + 'static> std::error::Error for PageError<E> {
 }
 
 impl<E> PageError<E> {
-    fn map_source<F: From<E>>(self) -> PageError<F> {
+    /// Convert a source failure without losing the traversal state errors.
+    pub fn map_source<F: From<E>>(self) -> PageError<F> {
         match self {
             Self::ZeroSize => PageError::ZeroSize,
             Self::Opening => PageError::Opening,
@@ -242,9 +243,7 @@ where
     },
     Opening {
         pending: S::OpenFuture<'a>,
-        monitor: Mon,
-        facts: RunFacts,
-        start: Instant,
+        run: ActiveRun<S::Item, Mon>,
     },
     Active {
         cursor: S::Cursor<'a>,
@@ -349,8 +348,8 @@ where
     /// Returns the current progress snapshot, with `yielded` reflecting items delivered to the caller.
     pub fn progress(&self) -> Progress {
         let mut progress = match &self.state {
-            State::Unopened { facts, .. } | State::Opening { facts, .. } => Progress::initial(*facts),
-            State::Active { run, .. } => run.progress(),
+            State::Unopened { facts, .. } => Progress::initial(*facts),
+            State::Opening { run, .. } | State::Active { run, .. } => run.progress(),
             State::Exhausted { report } => report.progress,
             State::Closed { progress } => *progress,
         };
@@ -393,21 +392,17 @@ where
 
     fn opened(
         &mut self,
-        monitor: Mon,
-        start: Instant,
-        facts: RunFacts,
+        mut run: ActiveRun<S::Item, Mon>,
         result: Result<(RunFacts, S::Cursor<'a>), S::Error>,
     ) -> Result<(), PageError<S::Error>> {
         match result {
             Ok((facts, cursor)) => {
-                self.state = State::Active {
-                    cursor,
-                    run: ActiveRun::begin(monitor, start, facts),
-                };
+                run.opened(facts);
+                self.state = State::Active { cursor, run };
                 Ok(())
             }
             Err(err) => {
-                ActiveRun::begin(monitor, start, facts).fail(&err);
+                run.fail(&err);
                 Err(PageError::Source(err))
             }
         }
@@ -427,24 +422,16 @@ where
                 unreachable!()
             };
             self.state = State::Opening {
-                start: Instant::now(),
+                run: ActiveRun::opening(monitor, Instant::now(), facts),
                 pending: source.open_rows_with_options(plan, self.exact_output_total),
-                monitor,
-                facts,
             };
         }
         if let State::Opening { pending, .. } = &mut self.state {
             let result = pending.await;
-            let State::Opening {
-                monitor,
-                start,
-                facts,
-                ..
-            } = self.take_state()
-            else {
+            let State::Opening { run, .. } = self.take_state() else {
                 unreachable!()
             };
-            self.opened(monitor, start, facts, result)?;
+            self.opened(run, result)?;
         }
         match &mut self.state {
             State::Active { cursor, .. } => {
@@ -471,9 +458,9 @@ where
             else {
                 unreachable!()
             };
-            let start = Instant::now();
+            let run = ActiveRun::opening(monitor, Instant::now(), facts);
             let result = source.open_rows_sync_with_options(plan, self.exact_output_total);
-            self.opened(monitor, start, facts, result)?;
+            self.opened(run, result)?;
         }
         match &mut self.state {
             State::Active { cursor, .. } => {
@@ -549,6 +536,17 @@ where
         Ok(self.deliver(item))
     }
 
+    fn prepare_batch(&mut self, size: usize) -> Result<(), PageError<S::Error>> {
+        if size == 0 {
+            return Err(PageError::ZeroSize);
+        }
+        if !matches!(self.state, State::Closed { .. } | State::Exhausted { .. }) {
+            self.buffer
+                .reserve(size.saturating_sub(self.buffer.len()).min(1024));
+        }
+        Ok(())
+    }
+
     // A caller may retry an interrupted pull with a different page size, or
     // switch to single reads. Only commit the rows actually handed over.
     fn commit_batch(&mut self, size: usize) -> Option<Vec<S::Item>> {
@@ -566,9 +564,7 @@ where
 
     /// Pulls up to `size` rows. The traversal retains a partially filled batch across waits.
     pub async fn pull(&mut self, size: usize) -> Result<Option<Vec<S::Item>>, PageError<S::Error>> {
-        if size == 0 {
-            return Err(PageError::ZeroSize);
-        }
+        self.prepare_batch(size)?;
         while self.buffer.len() < size {
             let Some(item) = self.read().await? else { break };
             self.buffer.push_back(item);
@@ -581,9 +577,7 @@ where
     where
         S: SyncRowSource<Out, Mode>,
     {
-        if size == 0 {
-            return Err(PageError::ZeroSize);
-        }
+        self.prepare_batch(size)?;
         while self.buffer.len() < size {
             let Some(item) = self.read_sync()? else { break };
             self.buffer.push_back(item);
@@ -618,21 +612,6 @@ where
         Ok(self
             .report()
             .expect("exhausted rows cursor must produce a RunReport"))
-    }
-}
-
-impl<'a, S, Out, Mode, Mon> Drop for Rows<'a, S, Out, Mode, Mon>
-where
-    S: RowSource<Out, Mode> + 'a,
-    Out: 'a,
-    Mode: 'a,
-    Mon: Observe<S::Item>,
-{
-    fn drop(&mut self) {
-        // An opening that never returned facts has no ActiveRun to cancel.
-        if let State::Opening { monitor, facts, .. } = &mut self.state {
-            monitor.on_cancel(Progress::initial(*facts));
-        }
     }
 }
 

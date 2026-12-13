@@ -1032,19 +1032,21 @@ mod tests {
         assert_eq!(rows.pull(64).await?.unwrap().len(), 30);
         assert_eq!(rows.report().unwrap().progress.yielded, 64);
 
-        let mut cancelled = false;
+        let events = Mutex::new(Vec::new());
         {
             let _busy = driver.lock_conn()?;
-            let mut opening = (&table)
-                .rows()
-                .monitor(Monitor::new().on_cancel(|_| cancelled = true));
+            let mut opening = (&table).rows().monitor(
+                Monitor::new()
+                    .on_start(|_| events.lock().unwrap().push("start"))
+                    .on_cancel(|_| events.lock().unwrap().push("cancel")),
+            );
             let mut wait = std::pin::pin!(opening.next());
             assert!(wait
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending());
         }
-        assert!(cancelled);
+        assert_eq!(*events.lock().unwrap(), ["start", "cancel"]);
         Ok(())
     }
 

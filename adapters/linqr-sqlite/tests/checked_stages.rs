@@ -328,7 +328,7 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     let denied = Permit::new(Entry::filter(|r| r.active), Guard::new().with(HideId), ());
     // Both capabilities restrict rows, including a field denied to caller filters.
     let restrict_ids = Permit::from_filter(Entry::filter(|r| r.id < 4));
-    let layered = || linqr::guard::Permitted::new(table.permit(&denied), restrict_ids.clone());
+    let layered = || table.permit(&denied).permit(&restrict_ids);
     assert_eq!(layered().sum(|r| r.score).run()?, 6);
     assert_eq!(layered().sum(|r| r.score).await?, 6);
     assert_eq!(
@@ -391,7 +391,8 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
     let table = db.create_table::<Issue>()?;
     db.insert(&[Issue { id: 1 }, Issue { id: 2 }])?;
     let policy = Policy::new().must_filter("valid", "id != 2", &Issue::filter(|r| r.id != 2))?;
-    let audit = (&table).audit(&policy);
+    let saved = Issue::plan().audit(&policy);
+    let audit = (&table).exec(&saved);
     let expected = (&table).apply(&policy.violating_filter()).all().explain()?;
     let actual = audit.explain()?;
     assert_eq!(actual.steps, expected.steps);

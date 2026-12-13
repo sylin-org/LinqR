@@ -115,7 +115,7 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let products_tbl = db.create_table::<Product>()?;
     db.insert(&seed)?;
     let products = &products_tbl;
-    let tenant_42_tbl = products_tbl.scoped(|p| p.tenant_id == 42);
+    let tenant_42_tbl = (&products_tbl).scoped(|p| p.tenant_id == 42);
     let tenant_42 = &tenant_42_tbl;
 
     // 1. Sync `.run()` and offloaded async `.await` return identical results.
@@ -387,6 +387,29 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
         .all()
         .run()?;
     assert_eq!(pairs, vec![("Ada".to_owned(), "Bo".to_owned())]);
+
+    // Both contributions are necessary to select Bo. Rebinding the same base
+    // for a self-join must leave the other leaf independent.
+    let paris = Permit::from_filter(Person::filter(|p| p.home.city == "Paris"));
+    let bo = paris.and_filter(&Person::filter(|p| p.id > 1));
+    let city = people.permit(&paris);
+    let selected = city.clone().permit(&bo);
+    assert_eq!((&selected).count().run().unwrap(), 1);
+    let pairs = (&selected)
+        .inner_join(&city, |a, b| a.home.city == b.home.city)
+        .select(|a, b| (a.id, b.id))
+        .order_by(|p| p.1)
+        .all()
+        .await?;
+    assert_eq!(pairs, [(2, 1), (2, 2)]);
+    assert_eq!(
+        people
+            .has(&selected, |p, q| p.id == q.id)
+            .select(|p| p.id)
+            .all()
+            .run()?,
+        [2]
+    );
 
     let orders_tbl = db.create_table::<LedgerOrder>()?;
     db.insert(&[

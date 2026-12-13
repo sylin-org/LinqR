@@ -20,7 +20,7 @@ async fn a_detached_scope_gates_reads_sync_and_async() -> anyhow::Result<()> {
     let table = db.create_table::<Record>()?;
     db.insert(&seed)?;
 
-    let scoped_tbl = table.try_scoped_plan(&visible_to)?;
+    let scoped_tbl = (&table).try_scoped_plan(&visible_to)?;
     let scoped = &scoped_tbl;
 
     let initial: Vec<Record> = scoped.order_by(|row| row.id).take(1).all().run()?;

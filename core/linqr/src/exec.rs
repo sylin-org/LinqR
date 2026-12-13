@@ -53,7 +53,7 @@ impl Ready for InMemory {}
 #[doc(hidden)]
 pub struct AsyncAdapter;
 
-/// Execution family wrapper for [`Guarded`](crate::guard::Guarded) and [`Permitted`](crate::guard::Permitted) sources.
+/// Execution family wrapper for [`Restricted`](crate::guard::Restricted) and [`Permitted`](crate::guard::Permitted) sources.
 #[doc(hidden)]
 pub struct GuardedFamily<F>(PhantomData<fn() -> F>);
 
@@ -860,7 +860,7 @@ impl<T: Queryable> Clone for AuditOp<T> {
 
 #[cfg(feature = "policy")]
 impl<T: Queryable> AuditOp<T> {
-    pub fn new(policy: crate::policy::Policy<T>) -> Self {
+    pub(crate) fn new(policy: crate::policy::Policy<T>) -> Self {
         Self { policy }
     }
 
@@ -1904,6 +1904,16 @@ fn append_top_order<T: Queryable, O: Queryable, M: StagedMode, K: IntoOrder<O>, 
 }
 
 impl<T: Queryable, Out, M> Plan<T, Out, M> {
+    /// A saved audit selects the rows that violate the policy.
+    #[cfg(feature = "policy")]
+    pub fn audit(self, policy: &crate::policy::Policy<T>) -> Question<T, AuditOp<T>>
+    where
+        M: WholeRowMode,
+    {
+        let violations = Plan::<T>::from_logical(self.logical).then(&policy.violating_filter());
+        Question::new(violations.logical, AuditOp::new(policy.clone()))
+    }
+
     /// Detached question fetching all selected rows.
     pub fn all(self) -> Question<T, AllOp<Out, M>> {
         Question::new(self.logical, AllOp::new())
@@ -2199,12 +2209,7 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S, O, 
         M: WholeRowMode,
     {
         let (source, plan) = self.into_parts();
-        let violations =
-            Plan::<S::Entity>::from_logical(plan.logical).then(&policy.violating_filter());
-        Exec::new(
-            source,
-            Question::new(violations.logical, AuditOp::new(policy.clone())),
-        )
+        Exec::new(source, plan.audit(policy))
     }
 }
 

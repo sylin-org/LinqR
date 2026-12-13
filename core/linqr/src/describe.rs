@@ -7,8 +7,13 @@ pub trait ScalarPresenter {
     fn field(&self, column: &ColumnDef) -> String {
         column.path.join(".")
     }
-    fn scalar(&self, _column: Option<&ColumnDef>, _value: &Scalar) -> String {
-        "[REDACTED]".into()
+    /// A replacement is explicit even when its text matches the original value.
+    fn replacement(&self, _column: Option<&ColumnDef>, _value: &Scalar) -> Option<String> {
+        Some("[REDACTED]".into())
+    }
+    fn scalar(&self, column: Option<&ColumnDef>, value: &Scalar) -> String {
+        self.replacement(column, value)
+            .unwrap_or_else(|| value.display_human())
     }
 }
 

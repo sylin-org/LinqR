@@ -472,6 +472,7 @@ impl<T: ?Sized> Observe<T> for LifecycleMonitor<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RunState {
+    Opening,
     Active,
     Completed,
     Failed,
@@ -490,19 +491,36 @@ pub struct ActiveRun<Item: ?Sized, M: Observe<Item> = ()> {
 
 impl<Item: ?Sized, M: Observe<Item>> ActiveRun<Item, M> {
     /// Opens a run and dispatches initial `on_start` and `on_progress` notifications.
-    pub fn begin(mut monitor: M, dispatch_start: Instant, facts: RunFacts) -> Self {
-        let opened_after = dispatch_start.elapsed();
-        let progress = Progress::initial(facts);
-        monitor.on_start(facts);
-        monitor.on_progress(progress);
+    pub fn begin(monitor: M, dispatch_start: Instant, facts: RunFacts) -> Self {
+        let mut run = Self::opening(monitor, dispatch_start, facts);
+        run.opened(facts);
+        run
+    }
+
+    /// The open owns the run. Wait for startup facts before notifying observers.
+    pub(crate) fn opening(monitor: M, dispatch_start: Instant, facts: RunFacts) -> Self {
         Self {
             monitor,
             dispatch_start,
-            opened_after,
+            opened_after: Duration::ZERO,
             first_row_after: None,
-            progress,
-            state: RunState::Active,
+            progress: Progress::initial(facts),
+            state: RunState::Opening,
             _item: PhantomData,
+        }
+    }
+
+    pub(crate) fn opened(&mut self, facts: RunFacts) {
+        self.state = RunState::Active;
+        self.opened_after = self.dispatch_start.elapsed();
+        self.progress = Progress::initial(facts);
+        self.monitor.on_start(facts);
+        self.monitor.on_progress(self.progress);
+    }
+
+    fn ensure_started(&mut self) {
+        if self.state == RunState::Opening {
+            self.opened(self.progress.facts);
         }
     }
 
@@ -572,6 +590,7 @@ impl<Item: ?Sized, M: Observe<Item>> ActiveRun<Item, M> {
 
     /// Marks the run as failed and notifies error hooks without triggering cancellation on drop.
     pub fn fail(mut self, err: &dyn Display) {
+        self.ensure_started();
         self.state = RunState::Failed;
         self.monitor.on_error(err, self.progress);
     }
@@ -595,9 +614,9 @@ pub fn unmonitored_report(facts: RunFacts, yielded: u64) -> RunReport {
 
 impl<Item: ?Sized, M: Observe<Item>> Drop for ActiveRun<Item, M> {
     fn drop(&mut self) {
-        match self.state {
-            RunState::Active => self.monitor.on_cancel(self.progress),
-            RunState::Completed | RunState::Failed => {}
+        self.ensure_started();
+        if self.state == RunState::Active {
+            self.monitor.on_cancel(self.progress);
         }
     }
 }

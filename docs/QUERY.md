@@ -129,14 +129,18 @@ A timeout can drop a pending wait. Keep the traversal and retry to resume the sa
 read, even if the first page was only partially filled. You can change the batch size
 or take one buffered item. A monitor observes each materialized item once. Position
 and percentage on the traversal count only items handed to the caller.
-Dropping the traversal cancels it.
+Dropping the traversal cancels it. A pending open retains the monitor. If you
+drop the traversal before startup completes, `on_start` receives the facts known
+so far and `on_cancel` follows. Dropping an unopened traversal emits no events.
 
 Only successful exhaustion returns `Ok(None)`. A source failure returns
 `PageError::Source` and subsequent reads return `PageError::Closed`. A zero-sized
 request returns `PageError::ZeroSize` without advancing. If an asynchronous open is
 pending, a synchronous read returns `PageError::Opening`. Resume with an async read.
 `try_for_each` consumes the traversal and also reports callback errors through
-`PageError::Source`.
+`PageError::Source`. Return `Result<_, PageError<E>>` to propagate traversal
+errors with `?`. Use `.map_err(PageError::map_source)` to widen the source error
+while preserving `Opening`, `Closed` and `ZeroSize`.
 
 ## Bind and compare filters
 
@@ -266,7 +270,9 @@ let from_sqlite: Vec<Ticket> = sqlite.apply(&filtered).all().await?;
 let from_docs: Vec<Ticket> = docs.apply(&filtered).all().await?;
 ```
 
-`.scoped(..)` and `.permit(&permit)` seal a mandatory filter ahead of stage 0 across all terminals:
+A mandatory filter runs before the first caller stage. `.scoped(..)` consumes
+an owned dataset or filesystem handle. Use `(&table).scoped(..)` to keep the
+original handle available. `table.permit(&permit)` borrows the table.
 
 <!-- example: scope -->
 ```rust
@@ -389,7 +395,15 @@ and harvests `#[must]` / `#[should]` doc-comments into `Entity::rules_policy()`.
 validates batches, explains failed clauses, audits sources (`.audit(&policy)`), and checks for
 redundant or contradictory rules (`policy.audit_rules()`).
 
-`Guard<Ctx>` and `Permit<T>` combine column-usage enforcement (`Filter`, `Sort`, `Project`) with
-sealed row-level security and veiled `ScalarPresenter` diagnostics. With `feature = "router"`,
+Save an audit with `Ticket::plan().audit(&policy)` and run it on multiple sources
+with `source.exec(&audit)`. Its plan contains the violation predicate.
+
+`.guarded(&guard, &context)` borrows a `Sync` context. `.permit(&permit)`
+attaches owned rules and an optional row filter. Combining them checks all
+applicable rules in one binding. Use `(&checked).count().run()?` to reuse a
+cloneable handle. A grant produced by `permit.and_filter(&extra)` shares its
+original checks. Wire output honors every bound guard, including borrowed ones.
+
+With `feature = "router"`,
 `Router<T>` indexes thousands of `Filter<T>` standing queries for sub-linear event and CDC delta
 routing (`route`, `route_cdc`).

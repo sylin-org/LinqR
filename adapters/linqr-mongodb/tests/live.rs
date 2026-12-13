@@ -258,7 +258,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let scratch = Scratch::seeded(raw_sync_db, &products_seed)?;
     let sync_products = &scratch.0;
     let async_products_owned = async_db.collection_named::<Product>(scratch.0.name());
-    let tenant_owned = async_products_owned.scoped(|p| p.tenant_id == 7);
+    let tenant_owned = (&async_products_owned).scoped(|p| p.tenant_id == 7);
     let tenant = &tenant_owned;
 
     assert_eq!(tenant.sum(|p| p.price).await?, i64::MAX);

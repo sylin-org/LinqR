@@ -126,27 +126,46 @@ pub struct ScopedEntries {
     mandatory_scope: Filter<FileEntry>,
 }
 
-impl ScopeExt for &Entries {
+impl ScopeExt for Entries {
     type Scoped = ScopedEntries;
-
     fn scoped_filter(self, filter: &Filter<FileEntry>) -> ScopedEntries {
         ScopedEntries {
-            entries: self.clone(),
+            entries: self,
             mandatory_scope: filter.clone(),
         }
     }
 }
 
-impl ScopeExt for &ScopedEntries {
+impl ScopeExt for ScopedEntries {
     type Scoped = ScopedEntries;
-
     fn scoped_filter(self, filter: &Filter<FileEntry>) -> ScopedEntries {
         ScopedEntries {
-            entries: self.entries.clone(),
-            mandatory_scope: self.mandatory_scope.clone().then(filter),
+            entries: self.entries,
+            mandatory_scope: self.mandatory_scope.then(filter),
         }
     }
 }
+
+macro_rules! scope_entries {
+    ($ty:ty) => {
+        impl ScopeExt for &$ty {
+            type Scoped = ScopedEntries;
+            fn scoped_filter(self, filter: &Filter<FileEntry>) -> ScopedEntries {
+                self.clone().scoped_filter(filter)
+            }
+        }
+        impl $ty {
+            pub fn scoped<R: linqr::query::IntoFilter<FileEntry>>(
+                self,
+                f: impl Fn(&<FileEntry as Queryable>::Proxy) -> R,
+            ) -> ScopedEntries {
+                ScopeExt::scoped(self, f)
+            }
+        }
+    };
+}
+scope_entries!(Entries);
+scope_entries!(ScopedEntries);
 
 impl ScopedEntries {
     /// Subscribes to `notify`-backed filesystem invalidation signals for the underlying root.

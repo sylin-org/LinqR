@@ -527,7 +527,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
         let db = SqlxSqlite::tx(&mut tx);
         let orders = db.table::<TxOrder>();
         let lines = db.table::<TxLine>();
-        let scoped = orders.scoped(|o| o.tenant == 10);
+        let scoped = (&orders).scoped(|o| o.tenant == 10);
 
         let ids = (&scoped).order_by(|o| o.id).pluck(|o| o.id).await?;
         assert_eq!(ids, vec![1, 2]);
@@ -667,7 +667,7 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         let db = Postgres::tx(&mut tx);
         let orders = db.table::<TxPgOrder>();
         let lines = db.table::<TxPgLine>();
-        let scoped = orders.scoped(|o| o.tenant == 10);
+        let scoped = (&orders).scoped(|o| o.tenant == 10);
 
         let ids = (&scoped).order_by(|o| o.id).pluck(|o| o.id).await?;
         assert_eq!(ids, vec![1, 2]);

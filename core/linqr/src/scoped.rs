@@ -12,88 +12,35 @@ use crate::ir::{
 use crate::query::{IntoFilter, LinqSource, PlanAlgebraError};
 use std::borrow::Borrow;
 
-/// A source with a private capability. Narrowing never exposes the underlying source.
-pub struct Restricted<S: LinqSource, Cap> {
-    pub(crate) source: S,
-    pub(crate) auth: Cap,
-    #[cfg(feature = "guard")]
-    pub(crate) sealed: Option<crate::guard::SealedScope<S::Entity>>,
+/// A source carrying a private mandatory row filter ahead of stage 0.
+pub struct Scoped<S: LinqSource> {
+    source: S,
+    filter: Filter<S::Entity>,
 }
 
-impl<S: LinqSource + Clone, Cap: Clone> Clone for Restricted<S, Cap> {
+impl<S: LinqSource + Clone> Clone for Scoped<S> {
     fn clone(&self) -> Self {
-        Self {
-            source: self.source.clone(),
-            auth: self.auth.clone(),
-            #[cfg(feature = "guard")]
-            sealed: self.sealed.clone(),
-        }
+        Self::new(self.source.clone(), self.filter.clone())
     }
 }
 
-/// Row-only scopes keep the source error type. Checked capabilities wrap it.
-#[doc(hidden)]
-pub trait Capability<T: Queryable> {
-    const CHECKED: bool = true;
-    #[cfg(feature = "guard")]
-    fn presentation(&self, _out: &mut crate::guard::PermitSet<T>) {}
-    type Family<F>;
-}
-
-impl<T: Queryable> Capability<T> for Filter<T> {
-    const CHECKED: bool = false;
-    type Family<F> = F;
-}
-
-impl<S: LinqSource, Cap: Capability<S::Entity>> LinqSource for Restricted<S, Cap> {
+impl<S: LinqSource> LinqSource for Scoped<S> {
     type Entity = S::Entity;
-    type Family = Cap::Family<S::Family>;
-
-    #[cfg(feature = "guard")]
-    fn __bind_scope(
-        &mut self,
-        scope: crate::guard::SealedScope<S::Entity>,
-    ) -> Option<crate::guard::SealedScope<S::Entity>> {
-        if !Cap::CHECKED {
-            return Some(scope);
-        }
-        if let Some(scope) = self.source.__bind_scope(scope) {
-            match &mut self.sealed {
-                Some(existing) => existing.append(scope),
-                None => self.sealed = Some(scope),
-            }
-        }
-        None
-    }
+    type Family = S::Family;
 
     fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
         self.source.prior_touches(out);
     }
-
-    #[cfg(feature = "guard")]
-    fn __presentation(&self, out: &mut crate::guard::PermitSet<S::Entity>) {
-        self.source.__presentation(out);
-        self.auth.presentation(out);
-    }
 }
 
-impl<S: LinqSource + Clone, Cap: Capability<S::Entity> + Clone> LinqSource for &Restricted<S, Cap> {
+impl<S: LinqSource + Clone> LinqSource for &Scoped<S> {
     type Entity = S::Entity;
-    type Family = Cap::Family<S::Family>;
+    type Family = S::Family;
 
     fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
         self.source.prior_touches(out);
     }
-
-    #[cfg(feature = "guard")]
-    fn __presentation(&self, out: &mut crate::guard::PermitSet<S::Entity>) {
-        self.source.__presentation(out);
-        self.auth.presentation(out);
-    }
 }
-
-/// A source carrying a mandatory row filter ahead of stage 0.
-pub type Scoped<S> = Restricted<S, Filter<<S as LinqSource>::Entity>>;
 
 impl<S: LinqSource + Clone> Scoped<S> {
     /// Narrows this scoped source further by conjoining an additional mandatory predicate.
@@ -104,9 +51,7 @@ impl<S: LinqSource + Clone> Scoped<S> {
     {
         Self {
             source: self.source.clone(),
-            #[cfg(feature = "guard")]
-            sealed: None,
-            auth: self.auth.clone().query(f),
+            filter: self.filter.clone().query(f),
         }
     }
 
@@ -114,9 +59,7 @@ impl<S: LinqSource + Clone> Scoped<S> {
     pub fn scoped_filter(&self, filter: &Filter<S::Entity>) -> Self {
         Self {
             source: self.source.clone(),
-            #[cfg(feature = "guard")]
-            sealed: None,
-            auth: self.auth.clone().then(filter),
+            filter: self.filter.clone().then(filter),
         }
     }
 }
@@ -125,14 +68,12 @@ impl<S: LinqSource> Scoped<S> {
     pub(crate) fn new(source: S, mandatory_scope: Filter<S::Entity>) -> Self {
         Self {
             source,
-            #[cfg(feature = "guard")]
-            sealed: None,
-            auth: mandatory_scope,
+            filter: mandatory_scope,
         }
     }
 
     pub(crate) fn into_scoped_parts(self) -> (S, Filter<S::Entity>) {
-        (self.source, self.auth)
+        (self.source, self.filter)
     }
 }
 
@@ -171,7 +112,7 @@ impl<S: MemSource> MemSource for Scoped<S> {
 
     fn validate_input(&self) -> Result<(), EvalError> {
         self.source.validate_input()?;
-        self.auth.validate()
+        self.filter.validate()
     }
 
     fn authorize_mem_plan(
@@ -200,19 +141,19 @@ impl<S: MemSource> MemSource for Scoped<S> {
         Self::Item: 'a,
     {
         self.validate_input()?;
-        let merged = prepend_scope_logical(&self.auth, &plan);
+        let merged = prepend_scope_logical(&self.filter, &plan);
         self.source.open_mem_cursor(merged, facts, map)
     }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
-        try_run(self.source, &self.auth)
+        try_run(self.source, &self.filter)
     }
 
     fn try_visit_until(
         self,
         mut visit: impl FnMut(Self::Item) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
-        let mut keep = crate::collections::keeper(self.auth.prepare()?);
+        let mut keep = crate::collections::keeper(self.filter.prepare()?);
         self.source.try_visit_until(|item| {
             if keep(item.borrow())? {
                 visit(item)
@@ -342,13 +283,23 @@ pub fn prepend_scope_logical_ops<T: Queryable>(
     user_plan: &LogicalPlan<T>,
     ops: &[crate::ir::AggregateOp],
 ) -> (LogicalPlan<T>, Vec<crate::ir::AggregateOp>) {
-    let mut merged = prepend_scope_plan(scope, &Plan::<T>::from_logical(user_plan.clone()));
-    let mapped = ops
-        .iter()
-        .map(|op| op.import_into(&mut merged.logical.data_mut().arena, user_plan.arena()))
-        .collect();
-    merged.logical.data_mut().refresh_mask();
-    (merged.logical, mapped)
+    let (merged, measures) = scoped_measures::<T, ()>(scope, user_plan, ops);
+    (merged, measures.into_ops())
+}
+
+pub(crate) fn scoped_measures<T: Queryable, Out>(
+    scope: &Filter<T>,
+    plan: &LogicalPlan<T>,
+    ops: &[crate::ir::AggregateOp],
+) -> (LogicalPlan<T>, crate::question::Measures<Out>) {
+    let mut merged = prepend_scope_logical(scope, plan);
+    let measures = crate::question::Measures::build(|emit| {
+        for op in ops {
+            emit(op.import_into(&mut merged.data_mut().arena, plan.arena()));
+        }
+    });
+    merged.data_mut().refresh_mask();
+    (merged, measures)
 }
 
 /// Typed [`Plan`] form of [`prepend_scope_logical`].

@@ -161,8 +161,8 @@ impl ScalarPresenter for FieldLabels {
             .map(str::to_owned)
             .unwrap_or_else(|| column.path.join("."))
     }
-    fn scalar(&self, _column: Option<&ColumnDef>, value: &Scalar) -> String {
-        value.display_human()
+    fn replacement(&self, _column: Option<&ColumnDef>, _value: &Scalar) -> Option<String> {
+        None
     }
 }
 

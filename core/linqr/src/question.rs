@@ -96,14 +96,6 @@ pub struct Measures<O> {
 }
 
 impl<O> Measures<O> {
-    #[cfg(feature = "guard")]
-    pub(crate) fn new(ops: Vec<AggregateOp>) -> Self {
-        Self {
-            ops: Ops::Many(ops),
-            output: PhantomData,
-        }
-    }
-
     pub(crate) fn build(emit: impl FnOnce(&mut dyn FnMut(AggregateOp))) -> Self {
         let mut ops = Ops::Inline {
             values: [AggregateOp::Count; 2],

@@ -51,7 +51,7 @@ pub struct PhysicalRequest<'a> {
 /// Base contract implemented by every storage driver plugged into [`Db`].
 pub trait DriverBase: Clone {
     /// Execution family marker (`SyncAdapter` or `AsyncAdapter`).
-    type Family;
+    type Family: linqr::guard::PlainFamily;
     /// Native explanation returned by [`ExplainSource`].
     type Explanation;
 
@@ -613,30 +613,44 @@ impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
     }
 }
 
-impl<'a, D: DriverBase + Clone, T: Queryable, Access> ScopeExt for &Dataset<'a, D, T, Access> {
-    type Scoped = Dataset<'a, D, T, Sealed>;
-
-    fn scoped_filter(self, filter: &Filter<T>) -> Self::Scoped {
-        let mut leaf = self.input.clone();
-        Arc::make_mut(&mut leaf.relation).push_mandatory_scope(filter);
-        Dataset::bind(leaf)
+impl<'a, D: DriverBase, T: Queryable, A> ScopeExt for Dataset<'a, D, T, A> {
+    type Scoped = ScopedDataset<'a, D, T>;
+    fn scoped_filter(mut self, filter: &Filter<T>) -> Self::Scoped {
+        Arc::make_mut(&mut self.input.relation).push_mandatory_scope(filter);
+        Dataset::bind(self.input)
     }
 }
 
-impl<'a, D: DriverBase + Clone, T: Queryable, Access> Dataset<'a, D, T, Access> {
-    /// Seals `permit`'s row scope onto this handle while returning a [`ScopedDataset`] usable in joins.
-    pub fn scoped_permit(&self, permit: &Permit<T>) -> Dataset<'a, D, T, Sealed> {
+impl<'a, D: DriverBase, T: Queryable, A> ScopeExt for &Dataset<'a, D, T, A> {
+    type Scoped = ScopedDataset<'a, D, T>;
+    fn scoped_filter(self, filter: &Filter<T>) -> Self::Scoped {
+        self.clone().scoped_filter(filter)
+    }
+}
+
+impl<'a, D: DriverBase, T: Queryable, A> Dataset<'a, D, T, A> {
+    /// Restrict this dataset before user stages.
+    pub fn scoped<R: linqr::query::IntoFilter<T>>(
+        self,
+        f: impl Fn(&T::Proxy) -> R,
+    ) -> ScopedDataset<'a, D, T> {
+        ScopeExt::scoped(self, f)
+    }
+
+    pub fn scoped_permit(&self, permit: &Permit<T>) -> ScopedDataset<'a, D, T> {
         self.scoped_filter(permit.__sealed_row_scope())
     }
+
+    /// Seal the mandatory predicates on the relation once, before any questions.
+    pub fn permit(&self, permit: &Permit<T>) -> Permitted<ScopedDataset<'a, D, T>> {
+        Permitted::scoped(self, permit)
+    }
 }
 
-impl<'a, D: DriverBase, T: Queryable, A, I: Clone> Dataset<'a, D, T, A, I>
-where
-    Dataset<'a, D, T, Sealed, I>: LinqSource<Entity = T>,
-{
-    /// Apply row and column restrictions without exposing the original input.
-    pub fn permit(&self, permit: &Permit<T>) -> Permitted<Dataset<'a, D, T, Sealed, I>> {
-        Permitted::new(Dataset::bind(self.input.clone()), permit.clone())
+impl<'a, D: DriverBase, T: Queryable> StoreJoinedSource<'a, D, T> {
+    /// A filter on a joined row belongs to the combined shape.
+    pub fn permit(&self, permit: &Permit<T>) -> Permitted<Self> {
+        Permitted::new(self.clone(), permit.clone())
     }
 }
 
@@ -1761,7 +1775,7 @@ mod tests {
         assert_eq!(got_async, got);
 
         // `.scoped(..)` pushes mandatory filter ahead of stage 0 even with `.take(1)`
-        let scoped = orders.scoped(|o| o.tenant == 7);
+        let scoped = (&orders).scoped(|o| o.tenant == 7);
         let scoped_got = scoped.take(1).all().run().unwrap();
         assert_eq!(scoped_got.len(), 2);
         let last = driver.calls().pop().unwrap();
@@ -1993,7 +2007,8 @@ mod tests {
         ));
 
         // 3. System `.scoped(..)` mandatory predicates NEVER trip user column guards!
-        let scoped_orders: ScopedTable<'_, _, Order> = orders.scoped(|o| o.secret == "system_tag");
+        let scoped_orders: ScopedTable<'_, _, Order> =
+            (&orders).scoped(|o| o.secret == "system_tag");
         let scoped_ok = (&scoped_orders)
             .inner_join(&lines, |o, l| o.id == l.order_id)
             .select(|o, l| (o.id, l.sku))
@@ -2037,7 +2052,8 @@ mod tests {
             vec![vec![Scalar::I64(10), Scalar::Str("sku-1".into())]],
         );
         let db2 = Db::new(driver2.clone());
-        let p_orders2 = db2.table::<Order>().permit(&order_permit);
+        let narrowed = order_permit.and_filter(&Order::filter(|o| o.id >= 5));
+        let p_orders2 = db2.table::<Order>().permit(&order_permit).permit(&narrowed);
         let p_lines2 = db2.table::<CostLine>().permit(&line_permit);
         let p_ok = (&p_orders2)
             .inner_join(&p_lines2, |o, l| o.id == l.order_id)
@@ -2048,6 +2064,13 @@ mod tests {
         assert_eq!(p_ok, vec![(10, "sku-1".to_owned())]);
         let call = driver2.calls().pop().unwrap();
         assert!(call.has_join);
-        assert!(call.params.contains(&Scalar::I64(42)));
+        assert_eq!(
+            call.params
+                .iter()
+                .filter(|p| **p == Scalar::I64(42))
+                .count(),
+            1
+        );
+        assert!(call.params.contains(&Scalar::I64(5)));
     }
 }

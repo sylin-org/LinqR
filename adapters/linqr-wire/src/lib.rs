@@ -21,7 +21,7 @@
 use linqr::entity::{ColType, ColumnDef, FromRow, Queryable, ScalarDomain, Schema, SymVal};
 use linqr::exec::{AllOp, ExecAsync, ExecSync, SeekOp};
 use linqr::explicit::{with_arena, Ex, Q};
-use linqr::guard::{ColumnUsage, Denied, Permit, PermitSet, Permitted};
+use linqr::guard::{ColumnUsage, Denied, Permit, Columns, IntoRestricted, Restricted};
 use linqr::ir::{
     CmpOp, ExprId, ExprNode, FieldId, Filter, Plan, PlanArena, Projected, Real, Scalar, ScalarRow,
     SortDir,
@@ -1571,7 +1571,7 @@ fn compile_user_filter<T: Queryable>(
 fn resolve_projection<T: Queryable>(
     select: Option<&[String]>,
     permit: Option<&Permit<T>>,
-    bound: Option<&PermitSet<T>>,
+    bound: Option<&Columns<'_, T>>,
 ) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>), WireError> {
     let schema = T::schema();
     match select {
@@ -1595,7 +1595,7 @@ fn resolve_projection<T: Queryable>(
             for (idx, col) in schema.columns.iter().enumerate() {
                 if bound.map_or_else(
                     || permit.is_none_or(|p| p.is_column_allowed(col, ColumnUsage::Project)),
-                    |grants| grants.can_project(col),
+                    |grants| grants.allows(col, ColumnUsage::Project),
                 ) {
                     ids.push(FieldId(idx as u16));
                     cols.push(col);
@@ -1609,11 +1609,37 @@ fn resolve_projection<T: Queryable>(
     }
 }
 
-type Request<S, Op> = (
-    Vec<&'static ColumnDef>,
-    PermitSet<<S as LinqSource>::Entity>,
-    linqr::Exec<Permitted<S>, Question<<S as LinqSource>::Entity, Op>>,
+type Checked<'g, S> = Restricted<'g, <S as IntoRestricted>::Base>;
+type Request<'g, S, Op> = (
+    Projection<'g, <S as LinqSource>::Entity>,
+    linqr::Exec<Checked<'g, S>, Question<<S as LinqSource>::Entity, Op>>,
 );
+
+/// The visible columns and combined presentation rules for one execution.
+pub struct Projection<'g, T: Queryable> {
+    pub columns: Vec<&'static ColumnDef>,
+    pub presenter: Columns<'g, T>,
+}
+
+impl<T: Queryable> Projection<'_, T> {
+    pub fn rows_to_json(&self, rows: &[ScalarRow]) -> Vec<Value> {
+        rows_to_json(&self.columns, rows, Some(&self.presenter))
+    }
+
+    pub fn nested_rows_to_json(&self, rows: &[ScalarRow]) -> Vec<Value> {
+        rows.iter()
+            .map(|row| scalar_row_to_nested_json(&self.columns, row, Some(&self.presenter)))
+            .collect()
+    }
+
+    pub fn page_to_json(&self, page: SeekPage<ScalarRow>) -> WireSeekPage {
+        WireSeekPage {
+            items: self.rows_to_json(&page.items),
+            next_cursor: page.next_cursor.map(Cursor::into_string),
+            has_more: page.has_more,
+        }
+    }
+}
 
 /// A compiled caller operation together with its sealed source restriction.
 /// Binding always rechecks the actual source, including any join inputs.
@@ -1631,52 +1657,152 @@ impl<T: Queryable, Op> Compiled<T, Op> {
     }
 }
 
-fn restrict<S: LinqSource>(source: S, permit: Option<&Permit<S::Entity>>) -> Permitted<S> {
-    Permitted::new(source, permit.cloned().unwrap_or_else(Permit::unrestricted))
+fn restrict<'g, S: IntoRestricted + 'g>(
+    source: S,
+    permit: Option<&Permit<S::Entity>>,
+) -> Checked<'g, S> {
+    let checked = source.into_restricted();
+    match permit {
+        Some(p) => checked.permit(p),
+        None => checked,
+    }
 }
 
 impl<T: Queryable, Out, M> Compiled<T, Plan<T, Out, M>> {
-    pub fn bind<S: LinqSource<Entity = T>>(&self, source: S) -> linqr::Query<Permitted<S>, Out, M> {
+    pub fn bind<'g, S: IntoRestricted<Entity = T> + 'g>(
+        &self,
+        source: S,
+    ) -> linqr::Query<Checked<'g, S>, Out, M> {
         restrict(source, self.permit.as_ref()).apply(&self.operation)
     }
 
-    /// Inspect only the caller's expression and parameters.
     pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
         &self.operation
     }
 }
 
 impl<T: Queryable> Compiled<T, Filter<T>> {
-    /// Test a single row under the same restrictions as a collection.
     pub fn matches(&self, row: &T) -> Result<bool, linqr::guard::GuardedError<linqr::EvalError>> {
-        self.bind(std::slice::from_ref(row)).exists().run()
+        match &self.permit {
+            Some(p) => p.matches(&self.operation, row),
+            None => self
+                .operation
+                .matches(row)
+                .map_err(linqr::guard::GuardedError::Source),
+        }
     }
 }
 
-impl<T: Queryable, K> Compiled<T, Question<T, K>> {
-    pub fn bind<S: LinqSource<Entity = T>>(
+struct PageRequest {
+    after: Option<Cursor>,
+    limit: usize,
+}
+
+impl PageRequest {
+    // Authorize the complete key demand before reporting a malformed cursor.
+    fn prepare<T: Queryable, Out: FromRow, M>(
+        &self,
+        plan: Plan<T, Out, M>,
+        permit: Option<&Permit<T>>,
+    ) -> Result<PreparedSeek<T, Out>, WireError> {
+        let page = plan.seek_after(self.after.as_ref(), self.limit);
+        if let Some(p) = permit {
+            p.validate_rows(page.plan())?;
+        }
+        page.into_prepared_seek().map_err(map_seek_error)
+    }
+}
+
+/// Reuse the compiled question unless a source narrows an implicit projection.
+pub struct Selection<T: Queryable, K> {
+    question: Question<T, K>,
+    columns: Vec<&'static ColumnDef>,
+    implicit: Option<(Plan<T>, Option<PageRequest>)>,
+    permit: Option<Permit<T>>,
+}
+
+type RowOp = AllOp<ScalarRow, Projected>;
+
+fn project<T: Queryable>(
+    plan: Plan<T>,
+    ids: &[FieldId],
+) -> Result<Plan<T, ScalarRow, Projected>, WireError> {
+    plan.select_fields(ids)
+        .map_err(|_| WireError::EmptyProjection)
+}
+
+fn rows_question<T: Queryable>(
+    plan: Plan<T, ScalarRow, Projected>,
+    page: Option<&PageRequest>,
+    permit: Option<&Permit<T>>,
+) -> Result<Question<T, RowOp>, WireError> {
+    if let Some(page) = page {
+        return Ok(page.prepare(plan, permit)?.into_projected_window().all());
+    }
+    if let Some(p) = permit {
+        p.validate_rows(&plan)?;
+    }
+    Ok(plan.all())
+}
+
+impl<T: Queryable, K: Clone> Selection<T, K> {
+    /// The question before a particular source narrows an implicit selection.
+    pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
+        self.question.plan()
+    }
+
+    fn request<'g, S: IntoRestricted<Entity = T> + 'g>(
         &self,
         source: S,
-    ) -> linqr::Exec<Permitted<S>, &Question<T, K>> {
-        restrict(source, self.permit.as_ref()).exec(&self.operation)
-    }
-
-    pub fn plan(&self) -> &linqr::ir::LogicalPlan<T> {
-        self.operation.plan()
+        finish: impl FnOnce(
+            Plan<T, ScalarRow, Projected>,
+            Option<&PageRequest>,
+        ) -> Result<Question<T, K>, WireError>,
+    ) -> Result<Request<'g, S, K>, WireError> {
+        let source = restrict(source, self.permit.as_ref());
+        let presenter = source.columns().clone();
+        let (columns, question) = match &self.implicit {
+            Some((plan, page))
+                if self
+                    .columns
+                    .iter()
+                    .any(|c| !presenter.allows(c, ColumnUsage::Project)) =>
+            {
+                let (ids, columns) = resolve_projection::<T>(None, None, Some(&presenter))?;
+                (
+                    columns,
+                    finish(project(plan.clone(), &ids)?, page.as_ref())?,
+                )
+            }
+            _ => (self.columns.clone(), self.question.clone()),
+        };
+        Ok((
+            Projection { columns, presenter },
+            linqr::Exec::new(source, question),
+        ))
     }
 }
 
-impl WireSeekPage {
-    fn encode(
-        page: SeekPage<ScalarRow>,
-        cols: &[&ColumnDef],
-        permit: Option<&dyn linqr::ScalarPresenter>,
-    ) -> Self {
-        Self {
-            items: rows_to_json(cols, &page.items, permit),
-            next_cursor: page.next_cursor.map(Cursor::into_string),
-            has_more: page.has_more,
-        }
+impl<T: Queryable> Selection<T, RowOp> {
+    /// Bind the source and use the returned view to encode the result.
+    pub fn bind<'g, S: IntoRestricted<Entity = T> + 'g>(
+        &self,
+        source: S,
+    ) -> Result<Request<'g, S, RowOp>, WireError> {
+        self.request(source, |plan, page| rows_question(plan, page, None))
+    }
+}
+
+impl<T: Queryable> Selection<T, SeekOp<ScalarRow>> {
+    /// Bind the source and use the returned view to encode the page.
+    pub fn bind<'g, S: IntoRestricted<Entity = T> + 'g>(
+        &self,
+        source: S,
+    ) -> Result<Request<'g, S, SeekOp<ScalarRow>>, WireError> {
+        self.request(source, |plan, page| {
+            let page = page.expect("seek selection has a page");
+            Ok(page.prepare(plan, None)?.into_question())
+        })
     }
 }
 
@@ -1687,12 +1813,7 @@ impl WireQuery {
         Ok(apply_sort_specs(filter.into_plan(), &order))
     }
 
-    fn prepare_page<T: Queryable, Out: FromRow, M>(
-        &self,
-        plan: Plan<T, Out, M>,
-        permit: Option<&Permit<T>>,
-        limits: WireLimits,
-    ) -> Result<PreparedSeek<T, Out>, WireError> {
+    fn page(&self, limits: WireLimits) -> Result<PageRequest, WireError> {
         if self.skip.is_some() {
             return Err(WireError::InvalidCursor(
                 "skip cannot be combined with cursor pagination".into(),
@@ -1703,11 +1824,10 @@ impl WireQuery {
             .cursor
             .as_deref()
             .map(|raw| Cursor::from_str(raw).expect("Cursor::from_str is infallible"));
-        let page = plan.seek_after(cursor.as_ref(), limit);
-        if let Some(p) = permit {
-            p.validate_rows(page.plan())?;
-        }
-        page.into_prepared_seek().map_err(map_seek_error)
+        Ok(PageRequest {
+            after: cursor,
+            limit,
+        })
     }
 
     fn window<T: Queryable>(
@@ -1718,19 +1838,6 @@ impl WireQuery {
         Ok(plan
             .skip_opt(self.skip)
             .take_opt(resolve_take(self.take, limits)?))
-    }
-
-    fn project<T: Queryable>(
-        &self,
-        plan: Plan<T>,
-        permit: Option<&Permit<T>>,
-        bound: Option<&PermitSet<T>>,
-    ) -> Result<(Vec<&'static ColumnDef>, Plan<T, ScalarRow, Projected>), WireError> {
-        let (ids, cols) = resolve_projection(self.select.as_deref(), permit, bound)?;
-        let projected = plan
-            .select_fields(&ids)
-            .map_err(|_| WireError::EmptyProjection)?;
-        Ok((cols, projected))
     }
 
     /// Compile a predicate with its mandatory restriction sealed outside the predicate.
@@ -1749,7 +1856,8 @@ impl WireQuery {
     ) -> Result<Compiled<T, Plan<T>>, WireError> {
         let plan = self.ordered(permit)?;
         let plan = if self.cursor.is_some() {
-            self.prepare_page(plan, permit, limits)?
+            self.page(limits)?
+                .prepare(plan, permit)?
                 .into_windowed_plan()
         } else {
             let plan = self.window(plan, limits)?;
@@ -1761,95 +1869,52 @@ impl WireQuery {
         Ok(Compiled::new(plan, permit))
     }
 
-    /// Select visible columns and bind the result to its permit.
+    /// Compile the caller's selection. Binding determines the final visible columns.
     pub fn compile_scalar_plan<T: Queryable>(
         &self,
         permit: Option<&Permit<T>>,
         limits: WireLimits,
-    ) -> Result<
-        (
-            Vec<&'static ColumnDef>,
-            Compiled<T, Plan<T, ScalarRow, Projected>>,
-        ),
-        WireError,
-    > {
-        let (cols, plan) = self.projected_rows(permit, limits, None)?;
-        Ok((cols, Compiled::new(plan, permit)))
-    }
-
-    fn projected_rows<T: Queryable>(
-        &self,
-        permit: Option<&Permit<T>>,
-        limits: WireLimits,
-        bound: Option<&PermitSet<T>>,
-    ) -> Result<(Vec<&'static ColumnDef>, Plan<T, ScalarRow, Projected>), WireError> {
-        let (cols, plan) = if self.cursor.is_some() {
-            let (cols, page) = self.projected_page(permit, limits, bound)?;
-            (cols, page.into_projected_window())
+    ) -> Result<Selection<T, RowOp>, WireError> {
+        let plan = self.ordered(permit)?;
+        let (base, page) = if self.cursor.is_some() {
+            (plan, Some(self.page(limits)?))
         } else {
-            let (cols, plan) =
-                self.project(self.window(self.ordered(permit)?, limits)?, permit, bound)?;
-            if let Some(p) = permit {
-                p.validate_rows(&plan)?;
-            }
-            (cols, plan)
+            (self.window(plan, limits)?, None)
         };
-        Ok((cols, plan))
+        let (ids, columns) = resolve_projection(self.select.as_deref(), permit, None)?;
+        let projected = project(base.clone(), &ids)?;
+        let question = rows_question(projected, page.as_ref(), permit)?;
+        Ok(Selection {
+            question,
+            columns,
+            implicit: self.select.is_none().then_some((base, page)),
+            permit: permit.cloned(),
+        })
     }
 
-    /// Keep the prepared page and its permit together when rebinding.
+    /// Prepare a keyset page, keeping the implicit key demand through binding.
     pub fn compile_seek_plan<T: Queryable>(
         &self,
         permit: Option<&Permit<T>>,
         limits: WireLimits,
-    ) -> Result<
-        (
-            Vec<&'static ColumnDef>,
-            Compiled<T, Question<T, SeekOp<ScalarRow>>>,
-        ),
-        WireError,
-    > {
-        let (cols, page) = self.projected_page(permit, limits, None)?;
-        Ok((cols, Compiled::new(page.into_question(), permit)))
-    }
-
-    fn projected_page<T: Queryable>(
-        &self,
-        permit: Option<&Permit<T>>,
-        limits: WireLimits,
-        bound: Option<&PermitSet<T>>,
-    ) -> Result<(Vec<&'static ColumnDef>, PreparedSeek<T, ScalarRow>), WireError> {
-        let (cols, projected) = self.project(self.ordered(permit)?, permit, bound)?;
-        Ok((cols, self.prepare_page(projected, permit, limits)?))
-    }
-
-    fn rows_request<S: LinqSource>(
-        &self,
-        source: S,
-        permit: Option<&Permit<S::Entity>>,
-        limits: WireLimits,
-    ) -> Result<Request<S, AllOp<ScalarRow, Projected>>, WireError> {
-        let source = restrict(source, permit);
-        let view = PermitSet::for_source(&source);
-        let (cols, plan) = self.projected_rows(permit, limits, Some(&view))?;
-        Ok((cols, view, linqr::Exec::new(source, plan.all())))
-    }
-
-    fn seek_request<S: LinqSource>(
-        &self,
-        source: S,
-        permit: Option<&Permit<S::Entity>>,
-        limits: WireLimits,
-    ) -> Result<Request<S, SeekOp<ScalarRow>>, WireError> {
-        let source = restrict(source, permit);
-        let view = PermitSet::for_source(&source);
-        let (cols, page) = self.projected_page(permit, limits, Some(&view))?;
-        Ok((cols, view, linqr::Exec::new(source, page.into_question())))
+    ) -> Result<Selection<T, SeekOp<ScalarRow>>, WireError> {
+        let base = self.ordered(permit)?;
+        let (ids, columns) = resolve_projection(self.select.as_deref(), permit, None)?;
+        let page = self.page(limits)?;
+        let question = page
+            .prepare(project(base.clone(), &ids)?, permit)?
+            .into_question();
+        Ok(Selection {
+            question,
+            columns,
+            implicit: self.select.is_none().then_some((base, Some(page))),
+            permit: permit.cloned(),
+        })
     }
 
     /// Atomically compiles, authorizes (both [`Permit`] column usages and mandatory row scope),
     /// executes synchronously against `source`, and serializes veiled flat JSON row objects.
-    pub fn execute_sync<S>(
+    pub fn execute_sync<'g, S>(
         &self,
         source: S,
         permit: Option<&Permit<S::Entity>>,
@@ -1857,22 +1922,22 @@ impl WireQuery {
     ) -> Result<
         Vec<Value>,
         WireExecError<
-            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecSync<Permitted<S>>>::Error,
+            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecSync<Checked<'g, S>>>::Error,
         >,
     >
     where
-        S: LinqSource,
+        S: IntoRestricted + 'g,
         Question<S::Entity, AllOp<ScalarRow, Projected>>:
-            ExecSync<Permitted<S>, Output = Vec<ScalarRow>>,
+            ExecSync<Checked<'g, S>, Output = Vec<ScalarRow>>,
     {
-        let (cols, view, exec) = self.rows_request(source, permit, limits)?;
+        let (view, exec) = self.compile_scalar_plan(permit, limits)?.bind(source)?;
         let rows = exec.run().map_err(WireExecError::Source)?;
-        Ok(rows_to_json(&cols, &rows, view.presenter()))
+        Ok(view.rows_to_json(&rows))
     }
 
     /// Atomically compiles, authorizes (both [`Permit`] column usages and mandatory row scope),
     /// executes asynchronously against `source`, and serializes veiled flat JSON row objects.
-    pub async fn execute_async<S>(
+    pub async fn execute_async<'g, S>(
         &self,
         source: S,
         permit: Option<&Permit<S::Entity>>,
@@ -1880,22 +1945,22 @@ impl WireQuery {
     ) -> Result<
         Vec<Value>,
         WireExecError<
-            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecAsync<Permitted<S>>>::Error,
+            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecAsync<Checked<'g, S>>>::Error,
         >,
     >
     where
-        S: LinqSource,
+        S: IntoRestricted + 'g,
         Question<S::Entity, AllOp<ScalarRow, Projected>>:
-            ExecAsync<Permitted<S>, Output = Vec<ScalarRow>>,
+            ExecAsync<Checked<'g, S>, Output = Vec<ScalarRow>>,
     {
-        let (cols, view, exec) = self.rows_request(source, permit, limits)?;
+        let (view, exec) = self.compile_scalar_plan(permit, limits)?.bind(source)?;
         let rows = exec.await.map_err(WireExecError::Source)?;
-        Ok(rows_to_json(&cols, &rows, view.presenter()))
+        Ok(view.rows_to_json(&rows))
     }
 
     /// Atomically compiles, authorizes, executes synchronously against `source`, and serializes
     /// veiled nested JSON row objects following each column's structural `path`.
-    pub fn execute_nested_sync<S>(
+    pub fn execute_nested_sync<'g, S>(
         &self,
         source: S,
         permit: Option<&Permit<S::Entity>>,
@@ -1903,25 +1968,22 @@ impl WireQuery {
     ) -> Result<
         Vec<Value>,
         WireExecError<
-            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecSync<Permitted<S>>>::Error,
+            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecSync<Checked<'g, S>>>::Error,
         >,
     >
     where
-        S: LinqSource,
+        S: IntoRestricted + 'g,
         Question<S::Entity, AllOp<ScalarRow, Projected>>:
-            ExecSync<Permitted<S>, Output = Vec<ScalarRow>>,
+            ExecSync<Checked<'g, S>, Output = Vec<ScalarRow>>,
     {
-        let (cols, view, exec) = self.rows_request(source, permit, limits)?;
+        let (view, exec) = self.compile_scalar_plan(permit, limits)?.bind(source)?;
         let rows = exec.run().map_err(WireExecError::Source)?;
-        Ok(rows
-            .iter()
-            .map(|r| scalar_row_to_nested_json(&cols, r, view.presenter()))
-            .collect())
+        Ok(view.nested_rows_to_json(&rows))
     }
 
     /// Atomically compiles, authorizes, executes asynchronously against `source`, and serializes
     /// veiled nested JSON row objects following each column's structural `path`.
-    pub async fn execute_nested_async<S>(
+    pub async fn execute_nested_async<'g, S>(
         &self,
         source: S,
         permit: Option<&Permit<S::Entity>>,
@@ -1929,62 +1991,59 @@ impl WireQuery {
     ) -> Result<
         Vec<Value>,
         WireExecError<
-            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecAsync<Permitted<S>>>::Error,
+            <Question<S::Entity, AllOp<ScalarRow, Projected>> as ExecAsync<Checked<'g, S>>>::Error,
         >,
     >
     where
-        S: LinqSource,
+        S: IntoRestricted + 'g,
         Question<S::Entity, AllOp<ScalarRow, Projected>>:
-            ExecAsync<Permitted<S>, Output = Vec<ScalarRow>>,
+            ExecAsync<Checked<'g, S>, Output = Vec<ScalarRow>>,
     {
-        let (cols, view, exec) = self.rows_request(source, permit, limits)?;
+        let (view, exec) = self.compile_scalar_plan(permit, limits)?.bind(source)?;
         let rows = exec.await.map_err(WireExecError::Source)?;
-        Ok(rows
-            .iter()
-            .map(|r| scalar_row_to_nested_json(&cols, r, view.presenter()))
-            .collect())
+        Ok(view.nested_rows_to_json(&rows))
     }
 
     /// Atomically compiles, authorizes, executes stateless keyset pagination synchronously against
     /// `source`, and returns a veiled [`WireSeekPage`].
-    pub fn execute_seek_sync<S>(
+    pub fn execute_seek_sync<'g, S>(
         &self,
         source: S,
         permit: Option<&Permit<S::Entity>>,
         limits: WireLimits,
     ) -> Result<
         WireSeekPage,
-        WireExecError<<Question<S::Entity, SeekOp<ScalarRow>> as ExecSync<Permitted<S>>>::Error>,
+        WireExecError<<Question<S::Entity, SeekOp<ScalarRow>> as ExecSync<Checked<'g, S>>>::Error>,
     >
     where
-        S: LinqSource,
+        S: IntoRestricted + 'g,
         Question<S::Entity, SeekOp<ScalarRow>>:
-            ExecSync<Permitted<S>, Output = SeekPage<ScalarRow>>,
+            ExecSync<Checked<'g, S>, Output = SeekPage<ScalarRow>>,
     {
-        let (cols, view, exec) = self.seek_request(source, permit, limits)?;
+        let (view, exec) = self.compile_seek_plan(permit, limits)?.bind(source)?;
         let page = exec.run().map_err(WireExecError::Source)?;
-        Ok(WireSeekPage::encode(page, &cols, view.presenter()))
+        Ok(view.page_to_json(page))
     }
 
     /// Atomically compiles, authorizes, executes stateless keyset pagination asynchronously against
     /// `source`, and returns a veiled [`WireSeekPage`].
-    pub async fn execute_seek_async<S>(
+    pub async fn execute_seek_async<'g, S>(
         &self,
         source: S,
         permit: Option<&Permit<S::Entity>>,
         limits: WireLimits,
     ) -> Result<
         WireSeekPage,
-        WireExecError<<Question<S::Entity, SeekOp<ScalarRow>> as ExecAsync<Permitted<S>>>::Error>,
+        WireExecError<<Question<S::Entity, SeekOp<ScalarRow>> as ExecAsync<Checked<'g, S>>>::Error>,
     >
     where
-        S: LinqSource,
+        S: IntoRestricted + 'g,
         Question<S::Entity, SeekOp<ScalarRow>>:
-            ExecAsync<Permitted<S>, Output = SeekPage<ScalarRow>>,
+            ExecAsync<Checked<'g, S>, Output = SeekPage<ScalarRow>>,
     {
-        let (cols, view, exec) = self.seek_request(source, permit, limits)?;
+        let (view, exec) = self.compile_seek_plan(permit, limits)?.bind(source)?;
         let page = exec.await.map_err(WireExecError::Source)?;
-        Ok(WireSeekPage::encode(page, &cols, view.presenter()))
+        Ok(view.page_to_json(page))
     }
 }
 
@@ -2028,13 +2087,10 @@ fn present_scalar_to_json(
     scalar: &Scalar,
     permit: Option<&dyn linqr::ScalarPresenter>,
 ) -> Value {
-    if let Some(p) = permit {
-        let presented = p.scalar(Some(col), scalar);
-        if presented != scalar.display_human() {
-            return Value::String(presented);
-        }
+    match permit.and_then(|p| p.replacement(Some(col), scalar)) {
+        Some(text) => Value::String(text),
+        None => scalar_to_json(scalar),
     }
-    scalar_to_json(scalar)
 }
 
 /// Serializes a single projected [`ScalarRow`] into a JSON object keyed by
