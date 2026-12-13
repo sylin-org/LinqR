@@ -567,7 +567,7 @@ impl<Ctx, T> Guard<Ctx, T> {
             GuardDemand::Rows => ProjectionAccess::Rows,
             GuardDemand::ScalarAggregate => ProjectionAccess::Cardinality,
         };
-        self.check_access(plan, projection, &[], context)
+        self.check_access(plan, projection, &[], context, true)
     }
 
     /// Checks a whole-query aggregate request (`sum`, `min`, `max`, `avg`, `summarize`), charging
@@ -582,7 +582,7 @@ impl<Ctx, T> Guard<Ctx, T> {
     where
         T: GuardScope<E>,
     {
-        self.check_access(plan, ProjectionAccess::Measures(ops), &[], context)
+        self.check_access(plan, ProjectionAccess::Measures(ops), &[], context, true)
     }
 
     fn check_access<E: Queryable>(
@@ -591,6 +591,7 @@ impl<Ctx, T> Guard<Ctx, T> {
         projection: ProjectionAccess<'_>,
         extra_touches: &[RecordedTouch],
         context: &Ctx,
+        notify: bool,
     ) -> Result<(), Denied>
     where
         T: GuardScope<E>,
@@ -611,8 +612,10 @@ impl<Ctx, T> Guard<Ctx, T> {
         for &touch in &touches {
             self.policy.allowed_touch(plan_schema, touch, context)?;
         }
-        for touch in touches {
-            self.policy.access_touch(plan_schema, touch, context);
+        if notify {
+            for touch in touches {
+                self.policy.access_touch(plan_schema, touch, context);
+            }
         }
         Ok(())
     }
@@ -709,6 +712,7 @@ trait ErasedEntityGuard<T: Queryable>: Send + Sync {
         plan: &LogicalPlan<T>,
         projection: ProjectionAccess<'_>,
         extra_touches: &[RecordedTouch],
+        notify: bool,
     ) -> Result<(), Denied>;
     fn check_single_field(
         &self,
@@ -736,9 +740,10 @@ where
         plan: &LogicalPlan<T>,
         projection: ProjectionAccess<'_>,
         extra_touches: &[RecordedTouch],
+        notify: bool,
     ) -> Result<(), Denied> {
         self.guard
-            .check_access(plan, projection, extra_touches, &self.context)
+            .check_access(plan, projection, extra_touches, &self.context, notify)
     }
 
     fn check_single_field(
@@ -765,7 +770,7 @@ where
 /// Unified zero-trust capability combining a sealed mandatory row scope and an optional erased
 /// column [`Guard`] + context over entity `T`.
 pub struct Permit<T: Queryable> {
-    row_scope: Filter<T>,
+    row_scope: Arc<Filter<T>>,
     column_guard: Option<Arc<dyn ErasedEntityGuard<T>>>,
 }
 
@@ -778,14 +783,9 @@ impl<T: Queryable> Clone for Permit<T> {
     }
 }
 
-struct PermitPresentation<'a, T: Queryable>(&'a Permit<T>);
-
-impl<T: Queryable> ScalarPresenter for PermitPresentation<'_, T> {
+impl<T: Queryable> ScalarPresenter for Permit<T> {
     fn scalar(&self, column: Option<&ColumnDef>, value: &Scalar) -> String {
-        column.map_or_else(
-            || "[REDACTED]".into(),
-            |column| self.0.present(column, value),
-        )
+        column.map_or_else(|| "[REDACTED]".into(), |column| self.present(column, value))
     }
 }
 
@@ -793,7 +793,7 @@ impl<T: Queryable> Permit<T> {
     /// Creates an unrestricted capability with no row filter and no column restrictions.
     pub fn unrestricted() -> Self {
         Self {
-            row_scope: Filter::empty(),
+            row_scope: Arc::new(Filter::empty()),
             column_guard: None,
         }
     }
@@ -801,7 +801,7 @@ impl<T: Queryable> Permit<T> {
     /// Creates a capability enforcing `filter` on rows with no column restrictions.
     pub fn from_filter(filter: Filter<T>) -> Self {
         Self {
-            row_scope: filter,
+            row_scope: Arc::new(filter),
             column_guard: None,
         }
     }
@@ -813,7 +813,7 @@ impl<T: Queryable> Permit<T> {
         Scope: GuardScope<T> + Send + Sync + 'static,
     {
         Self {
-            row_scope: filter,
+            row_scope: Arc::new(filter),
             column_guard: Some(Arc::new(StoredGuard { guard, context })),
         }
     }
@@ -831,7 +831,7 @@ impl<T: Queryable> Permit<T> {
     /// any column guard. Can only narrow, never widen.
     pub fn and_filter(&self, extra: &Filter<T>) -> Self {
         Self {
-            row_scope: self.row_scope.clone().then(extra),
+            row_scope: Arc::new((*self.row_scope).clone().then(extra)),
             column_guard: self.column_guard.clone(),
         }
     }
@@ -847,7 +847,12 @@ impl<T: Queryable> Permit<T> {
             GuardDemand::Rows => ProjectionAccess::Rows,
             GuardDemand::ScalarAggregate => ProjectionAccess::Cardinality,
         };
-        self.check_access(plan, projection, &[])
+        self.check_access(plan, projection, &[], true)
+    }
+
+    /// Check a detached row question without recording an execution.
+    pub fn validate_rows(&self, plan: &LogicalPlan<T>) -> Result<(), Denied> {
+        self.check_access(plan, ProjectionAccess::Rows, &[], false)
     }
 
     /// Checks a whole-query aggregate request under this capability's guard.
@@ -856,7 +861,7 @@ impl<T: Queryable> Permit<T> {
         plan: &LogicalPlan<T>,
         ops: &[AggregateOp],
     ) -> Result<(), Denied> {
-        self.check_access(plan, ProjectionAccess::Measures(ops), &[])
+        self.check_access(plan, ProjectionAccess::Measures(ops), &[], true)
     }
 
     fn check_access(
@@ -864,9 +869,10 @@ impl<T: Queryable> Permit<T> {
         plan: &LogicalPlan<T>,
         projection: ProjectionAccess<'_>,
         extra_touches: &[RecordedTouch],
+        notify: bool,
     ) -> Result<(), Denied> {
         match &self.column_guard {
-            Some(guard) => guard.check_access(plan, projection, extra_touches),
+            Some(guard) => guard.check_access(plan, projection, extra_touches, notify),
             None => Ok(()),
         }
     }
@@ -888,35 +894,14 @@ impl<T: Queryable> Permit<T> {
         }
     }
 
-    pub fn presenter(&self) -> impl ScalarPresenter + '_ {
-        PermitPresentation(self)
+    pub fn presenter(&self) -> &impl ScalarPresenter {
+        self
     }
 
     /// Sealed row scope for adapters and storage lowering ahead of stage 0.
     #[doc(hidden)]
     pub fn __sealed_row_scope(&self) -> &Filter<T> {
         &self.row_scope
-    }
-
-    /// Prepends this permit's sealed mandatory row scope ahead of stage 0 of `plan`.
-    #[doc(hidden)]
-    pub fn __scope_plan<Out, M>(&self, plan: &Plan<T, Out, M>) -> Plan<T, Out, M> {
-        Plan::from_logical(crate::scoped::prepend_scope_logical(&self.row_scope, plan))
-    }
-
-    /// Authorize the complete user projection (including implicit cursor keys)
-    /// before prepending mandatory scope for a boundary adapter.
-    #[doc(hidden)]
-    pub fn __permit_seek<Out>(
-        &self,
-        question: crate::Question<T, SeekOp<Out>>,
-    ) -> Result<crate::Question<T, SeekOp<Out>>, Denied> {
-        let (plan, op) = question.into_parts();
-        self.check(&plan)?;
-        Ok(crate::Question::new(
-            crate::scoped::prepend_scope_logical(&self.row_scope, &plan),
-            op,
-        ))
     }
 
     /// Returns an erased per-column checker for multi-relation join/semi-join execution.
@@ -931,41 +916,81 @@ impl<T: Queryable> Permit<T> {
     }
 }
 
-/// Internal capability contract unifying [`Guarded`] (borrowed column guard) and [`Permitted`]
-/// (owned [`Permit`] with sealed mandatory row scope) onto one [`Restricted`] execution engine.
+/// A capability may be forwarded or narrowed, never recovered as a user predicate.
 #[doc(hidden)]
-pub trait CheckedCapability: Capability {}
+pub struct SealedScope<T: Queryable>(Arc<Filter<T>>);
+
+impl<T: Queryable> Clone for SealedScope<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: Queryable> SealedScope<T> {
+    pub(crate) fn append(&mut self, other: Self) {
+        self.0 = Arc::new((*self.0).clone().then(&other.0));
+    }
+}
+
+/// Output constraints retained across source bindings. Conflicting views redact.
+pub struct PermitSet<T: Queryable>(pub(crate) Vec<Permit<T>>);
+
+impl<T: Queryable> ScalarPresenter for PermitSet<T> {
+    fn scalar(&self, column: Option<&ColumnDef>, value: &Scalar) -> String {
+        column.map_or_else(|| "[REDACTED]".into(), |column| self.present(column, value))
+    }
+}
+
+impl<T: Queryable> PermitSet<T> {
+    pub fn can_project(&self, column: &ColumnDef) -> bool {
+        self.0
+            .iter()
+            .all(|p| p.is_column_allowed(column, ColumnUsage::Project))
+    }
+
+    pub fn presenter(&self) -> Option<&dyn ScalarPresenter> {
+        self.0
+            .iter()
+            .any(|p| p.column_guard.is_some())
+            .then_some(self)
+    }
+
+    pub fn for_source(source: &impl LinqSource<Entity = T>) -> Self {
+        let mut out = Self(Vec::new());
+        source.__presentation(&mut out);
+        out
+    }
+
+    pub fn present(&self, column: &ColumnDef, value: &Scalar) -> String {
+        let plain = value.display_human();
+        let mut view = None;
+        for guard in self.0.iter().filter_map(|p| p.column_guard.as_ref()) {
+            let text = guard.present(column, value);
+            if text != plain {
+                if view.as_ref().is_some_and(|prior| *prior != text) {
+                    return "[REDACTED]".into();
+                }
+                view = Some(text);
+            }
+        }
+        view.unwrap_or(plain)
+    }
+}
+
+// This non-generic bound keeps checked rows disjoint from the blanket
+// MemSource implementation for row-only filters, even for downstream entities.
+#[doc(hidden)]
+pub trait CheckedCapability {}
 impl<E: Queryable> CheckedCapability for PermitAuth<E> {}
 impl<Ctx, T> CheckedCapability for BorrowedGuard<'_, Ctx, T> {}
 
 #[doc(hidden)]
-pub trait GuardAuth<E: Queryable>: CheckedCapability {
+pub trait GuardAuth<E: Queryable>: Capability<E> + CheckedCapability {
     fn authorize(
         &self,
         plan: &LogicalPlan<E>,
         projection: ProjectionAccess<'_>,
     ) -> Result<(), Denied>;
-
-    fn restrict(
-        &self,
-        plan: &LogicalPlan<E>,
-        access: ProjectionAccess<'_>,
-    ) -> Result<LogicalPlan<E>, Denied> {
-        self.authorize(plan, access)?;
-        Ok(self.scope_plan(plan))
-    }
-
-    fn scope_plan(&self, plan: &LogicalPlan<E>) -> LogicalPlan<E> {
-        plan.clone()
-    }
-
-    fn scope_plan_ops(
-        &self,
-        plan: &LogicalPlan<E>,
-        ops: &[AggregateOp],
-    ) -> (LogicalPlan<E>, Vec<AggregateOp>) {
-        (plan.clone(), ops.to_vec())
-    }
 }
 
 #[doc(hidden)]
@@ -990,19 +1015,7 @@ impl<E: Queryable> GuardAuth<E> for PermitAuth<E> {
         projection: ProjectionAccess<'_>,
     ) -> Result<(), Denied> {
         self.permit
-            .check_access(plan, projection, &self.extra_touches)
-    }
-
-    fn scope_plan(&self, plan: &LogicalPlan<E>) -> LogicalPlan<E> {
-        crate::scoped::prepend_scope_logical(self.permit.__sealed_row_scope(), plan)
-    }
-
-    fn scope_plan_ops(
-        &self,
-        plan: &LogicalPlan<E>,
-        ops: &[AggregateOp],
-    ) -> (LogicalPlan<E>, Vec<AggregateOp>) {
-        crate::scoped::prepend_scope_logical_ops(self.permit.__sealed_row_scope(), plan, ops)
+            .check_access(plan, projection, &self.extra_touches, true)
     }
 }
 
@@ -1030,15 +1043,18 @@ impl<E: Queryable, Ctx, T: GuardScope<E>> GuardAuth<E> for BorrowedGuard<'_, Ctx
         projection: ProjectionAccess<'_>,
     ) -> Result<(), Denied> {
         self.guard
-            .check_access(plan, projection, &self.extra_touches, self.context)
+            .check_access(plan, projection, &self.extra_touches, self.context, true)
     }
 }
 
-impl<E: Queryable> Capability for PermitAuth<E> {
+impl<E: Queryable> Capability<E> for PermitAuth<E> {
+    fn presentation(&self, out: &mut PermitSet<E>) {
+        out.0.push(self.permit.clone());
+    }
     type Family<F> = GuardedFamily<F>;
 }
 
-impl<Ctx, T> Capability for BorrowedGuard<'_, Ctx, T> {
+impl<E: Queryable, Ctx, T> Capability<E> for BorrowedGuard<'_, Ctx, T> {
     type Family<F> = GuardedFamily<F>;
 }
 
@@ -1051,26 +1067,28 @@ pub type Permitted<S> = Restricted<S, PermitAuth<<S as LinqSource>::Entity>>;
 pub type Guarded<'g, S, Ctx, T = AnyEntity> = Restricted<S, BorrowedGuard<'g, Ctx, T>>;
 
 impl<S: LinqSource> Permitted<S> {
-    pub fn new(source: S, permit: Permit<S::Entity>) -> Self {
+    pub fn new(mut source: S, permit: Permit<S::Entity>) -> Self {
+        // Identity follows clones of one grant, never coincidental predicate equality.
+        let duplicate = PermitSet::for_source(&source)
+            .0
+            .iter()
+            .any(|bound| Arc::ptr_eq(&bound.row_scope, &permit.row_scope));
+        let permit = if duplicate { Permit::unrestricted() } else { permit };
+        let sealed = if permit.row_scope.stages().is_empty() && permit.row_scope.capture_error().is_none() {
+            None
+        } else {
+            source.__bind_scope(SealedScope(permit.row_scope.clone()))
+        };
         let mut extra_touches = Vec::new();
         source.prior_touches(&mut extra_touches);
         Self {
             source,
+            sealed,
             auth: PermitAuth {
                 permit,
                 extra_touches,
             },
         }
-    }
-
-    #[doc(hidden)]
-    pub fn __into_permitted_parts(self) -> (S, Permit<S::Entity>, Vec<RecordedTouch>) {
-        (self.source, self.auth.permit, self.auth.extra_touches)
-    }
-
-    #[doc(hidden)]
-    pub fn __permitted_refs(&self) -> (&S, &Permit<S::Entity>, &[RecordedTouch]) {
-        (&self.source, &self.auth.permit, &self.auth.extra_touches)
     }
 }
 
@@ -1121,8 +1139,8 @@ impl<S: PermittedJoinSource> JoinSource for Permitted<S> {
     type Backend = S::Backend;
 
     fn join_leaf(self, user_plan: LogicalPlan<Self::Entity>) -> Self::Backend {
-        let (inner, permit, touches) = self.__into_permitted_parts();
-        inner.permitted_join_leaf(&permit, touches, user_plan)
+        self.source
+            .permitted_join_leaf(&self.auth.permit, self.auth.extra_touches, user_plan)
     }
 }
 
@@ -1170,6 +1188,7 @@ where
         self.prior_touches(&mut extra_touches);
         Restricted {
             source: self,
+            sealed: None,
             auth: BorrowedGuard {
                 guard,
                 context,
@@ -1217,6 +1236,7 @@ where
         source.prior_touches(&mut extra_touches);
         let guarded = Restricted {
             source,
+            sealed: None,
             auth: BorrowedGuard {
                 guard,
                 context,
@@ -1257,6 +1277,7 @@ where
         source.prior_touches(&mut extra_touches);
         let guarded = Restricted {
             source,
+            sealed: None,
             auth: BorrowedGuard {
                 guard,
                 context,
@@ -1292,6 +1313,7 @@ where
         source.prior_touches(&mut extra_touches);
         Restricted {
             source,
+            sealed: None,
             auth: BorrowedGuard {
                 guard,
                 context,
@@ -1312,23 +1334,25 @@ fn fail_monitor<Item: ?Sized, Mon: Observe<Item>, Err: Display>(monitor: Mon, er
     }
 }
 
-// A terminal declares its access once, for both delivery modes. Only
-// aggregate expressions need their IDs remapped when a scope is prepended.
-trait Authorize<T: Queryable>: Sized {
-    fn authorize(
-        &self,
-        auth: &impl GuardAuth<T>,
-        plan: &LogicalPlan<T>,
-    ) -> Result<(LogicalPlan<T>, Self), Denied>;
+// Check only the user's question. The last checked binding materializes the
+// accumulated restrictions once, remapping aggregate expression IDs there.
+trait Authorize<T: Queryable>: Clone {
+    fn projection(&self) -> ProjectionAccess<'_>;
+
+    fn scoped(&self, scope: &Filter<T>, plan: &LogicalPlan<T>) -> (LogicalPlan<T>, Self) {
+        (
+            crate::scoped::prepend_scope_logical(scope, plan),
+            self.clone(),
+        )
+    }
 }
 
 macro_rules! access {
     ($(impl[$($g:tt)*] $op:ty => |$this:ident| $projection:expr;)+) => {$(
         impl<T: Queryable, $($g)*> Authorize<T> for $op {
-            fn authorize(&self, auth: &impl GuardAuth<T>, plan: &LogicalPlan<T>)
-                -> Result<(LogicalPlan<T>, Self), Denied> {
+            fn projection(&self) -> ProjectionAccess<'_> {
                 let $this = self;
-                Ok((auth.restrict(plan, $projection)?, self.clone()))
+                $projection
             }
         }
     )+};
@@ -1349,29 +1373,39 @@ access! {
     };
 }
 
+#[cfg(feature = "policy")]
+access! { impl[] AuditOp<T> => |_op| ProjectionAccess::Rows; }
+
 impl<T: Queryable, Out> Authorize<T> for Measures<Out> {
-    fn authorize(
-        &self,
-        auth: &impl GuardAuth<T>,
-        plan: &LogicalPlan<T>,
-    ) -> Result<(LogicalPlan<T>, Self), Denied> {
-        auth.authorize(plan, ProjectionAccess::Measures(self.ops()))?;
-        let (scoped, ops) = auth.scope_plan_ops(plan, self.ops());
-        Ok((scoped, Measures::new(ops)))
+    fn projection(&self) -> ProjectionAccess<'_> {
+        ProjectionAccess::Measures(self.ops())
+    }
+
+    fn scoped(&self, scope: &Filter<T>, plan: &LogicalPlan<T>) -> (LogicalPlan<T>, Self) {
+        let (plan, ops) = crate::scoped::prepend_scope_logical_ops(scope, plan, self.ops());
+        (plan, Measures::new(ops))
     }
 }
 
-#[cfg(feature = "policy")]
-impl<T: Queryable> Authorize<T> for AuditOp<T> {
-    fn authorize(
+impl<S: LinqSource, Auth: GuardAuth<S::Entity>> Restricted<S, Auth> {
+    fn prepare<Op: Authorize<S::Entity>>(
         &self,
-        auth: &impl GuardAuth<T>,
-        plan: &LogicalPlan<T>,
-    ) -> Result<(LogicalPlan<T>, Self), Denied> {
-        let combined =
-            Plan::<T>::from_logical(plan.clone()).then(&self.policy().violating_filter());
-        auth.authorize(&combined.logical, ProjectionAccess::Rows)?;
-        Ok((auth.scope_plan(plan), self.clone()))
+        plan: &LogicalPlan<S::Entity>,
+        op: &Op,
+    ) -> Result<(LogicalPlan<S::Entity>, Op), Denied> {
+        self.auth.authorize(plan, op.projection())?;
+        Ok(match &self.sealed {
+            Some(scope) => op.scoped(&scope.0, plan),
+            None => (plan.clone(), op.clone()),
+        })
+    }
+
+    fn prepare_rows<Out, Mode>(
+        &self,
+        plan: Plan<S::Entity, Out, Mode>,
+    ) -> Result<Plan<S::Entity, Out, Mode>, Denied> {
+        let (plan, _) = self.prepare(&plan, &AllOp::<Out, Mode>::new())?;
+        Ok(Plan::from_logical(plan))
     }
 }
 
@@ -1394,7 +1428,7 @@ where
     where
         Mon: Observe<Self::Item>,
     {
-        match self.authorize(&source.auth, plan) {
+        match source.prepare(plan, self) {
             Ok((plan, op)) => op
                 .answer_sync(source.source, &plan, monitor)
                 .map_err(GuardedError::Source),
@@ -1449,7 +1483,7 @@ where
         Mon: Observe<Self::Item>,
     {
         let q = binding.question();
-        match q.terminal().authorize(&source.auth, q.plan()) {
+        match source.prepare(q.plan(), q.terminal()) {
             Ok((plan, op)) => {
                 GuardedExecFuture::Running(<Op as QuestionAsync<
                     S,
@@ -1515,17 +1549,17 @@ pub enum GuardedOpenFuture<Fut> {
 
 impl<Fut, C, Err> Future for GuardedOpenFuture<Fut>
 where
-    Fut: Future<Output = Result<(RunFacts, C), Err>>,
+    Fut: Future<Output = Result<(RunFacts, C), Err>> + Unpin,
 {
     type Output = Result<(RunFacts, GuardedCursor<C>), GuardedError<Err>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
         match this {
             Self::Denied(slot) => Poll::Ready(Err(GuardedError::Denied(
                 slot.take().expect("GuardedOpenFuture polled after completion"),
             ))),
-            Self::Opening(fut) => unsafe { Pin::new_unchecked(fut) }.poll(cx).map(|res| {
+            Self::Opening(fut) => Pin::new(fut).poll(cx).map(|res| {
                 res.map(|(facts, cursor)| (facts, GuardedCursor(cursor)))
                     .map_err(GuardedError::Source)
             }),
@@ -1554,7 +1588,13 @@ where
         Mode: 'a;
 
     fn initial_facts(&self, plan: &LogicalPlan<Self::Entity>) -> RunFacts {
-        self.source.initial_facts(&self.auth.scope_plan(plan))
+        // Estimating facts must not trigger access callbacks before the first pull.
+        match &self.sealed {
+            Some(scope) => self
+                .source
+                .initial_facts(&crate::scoped::prepend_scope_logical(&scope.0, plan)),
+            None => self.source.initial_facts(plan),
+        }
     }
 
     fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'a>
@@ -1576,10 +1616,10 @@ where
         Out: 'a,
         Mode: 'a,
     {
-        if let Err(denied) = self.auth.authorize(&plan, ProjectionAccess::Rows) {
-            return GuardedOpenFuture::Denied(Some(denied));
-        }
-        let scoped = Plan::from_logical(self.auth.scope_plan(&plan));
+        let scoped = match self.prepare_rows(plan) {
+            Ok(plan) => plan,
+            Err(denied) => return GuardedOpenFuture::Denied(Some(denied)),
+        };
         GuardedOpenFuture::Opening(
             self.source
                 .open_rows_with_options(scoped, exact_output_total),
@@ -1614,8 +1654,7 @@ where
         Out: 'a,
         Mode: 'a,
     {
-        self.auth.authorize(&plan, ProjectionAccess::Rows)?;
-        let scoped = Plan::from_logical(self.auth.scope_plan(&plan));
+        let scoped = self.prepare_rows(plan)?;
         let (facts, cursor) = self
             .source
             .open_rows_sync_with_options(scoped, exact_output_total)

@@ -13,10 +13,11 @@ use std::mem;
 use std::ops::AsyncFnMut;
 use std::time::Instant;
 
-/// A failed page pull. An interrupted or failed read closes the cursor.
+/// A failed row or page request. Only source errors close the traversal.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PageError<E> {
     ZeroSize,
+    Opening,
     Closed,
     Source(E),
 }
@@ -25,7 +26,8 @@ impl<E: fmt::Display> fmt::Display for PageError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ZeroSize => f.write_str("a page size must be positive"),
-            Self::Closed => f.write_str("the cursor was closed by an interrupted or failed pull"),
+            Self::Opening => f.write_str("resume the pending open with an asynchronous read"),
+            Self::Closed => f.write_str("the cursor was closed by a failed read"),
             Self::Source(error) => error.fmt(f),
         }
     }
@@ -35,7 +37,18 @@ impl<E: std::error::Error + 'static> std::error::Error for PageError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Source(error) => Some(error),
-            Self::ZeroSize | Self::Closed => None,
+            Self::ZeroSize | Self::Opening | Self::Closed => None,
+        }
+    }
+}
+
+impl<E> PageError<E> {
+    fn map_source<F: From<E>>(self) -> PageError<F> {
+        match self {
+            Self::ZeroSize => PageError::ZeroSize,
+            Self::Opening => PageError::Opening,
+            Self::Closed => PageError::Closed,
+            Self::Source(e) => PageError::Source(e.into()),
         }
     }
 }
@@ -78,6 +91,8 @@ pub trait AsyncCursor {
     }
 
     /// Returns a future resolving to the next item, or `Ok(None)` when exhausted.
+    /// Pending work belongs to the cursor. Dropping a pending future must
+    /// preserve the next result, including any error, for a subsequent wait.
     fn next_item(&mut self) -> Self::NextFuture<'_>;
 }
 
@@ -131,7 +146,9 @@ pub trait RowSource<Out, Mode>: LinqSource {
         Self: 'a,
         Out: 'a,
         Mode: 'a;
-    type OpenFuture<'a>: Future<Output = Result<(RunFacts, Self::Cursor<'a>), Self::Error>>
+    /// Stored by the traversal so the caller can move it between waits.
+    /// A self-referential provider future can use `Pin<Box<...>>` here.
+    type OpenFuture<'a>: Future<Output = Result<(RunFacts, Self::Cursor<'a>), Self::Error>> + Unpin
     where
         Self: 'a,
         Out: 'a,
@@ -223,6 +240,12 @@ where
         monitor: Mon,
         facts: RunFacts,
     },
+    Opening {
+        pending: S::OpenFuture<'a>,
+        monitor: Mon,
+        facts: RunFacts,
+        start: Instant,
+    },
     Active {
         cursor: S::Cursor<'a>,
         run: ActiveRun<S::Item, Mon>,
@@ -235,31 +258,6 @@ where
     },
 }
 
-enum StepState<'a, S, Out, Mode, Mon>
-where
-    S: RowSource<Out, Mode> + 'a,
-    Out: 'a,
-    Mode: 'a,
-    Mon: Observe<S::Item>,
-{
-    Unopened {
-        source: S,
-        plan: Plan<S::Entity, Out, Mode>,
-        monitor: Mon,
-        facts: RunFacts,
-    },
-    Active {
-        cursor: S::Cursor<'a>,
-        run: ActiveRun<S::Item, Mon>,
-    },
-    Exhausted,
-    Closed,
-}
-
-fn initial_progress(facts: RunFacts) -> Progress {
-    ActiveRun::<(), ()>::begin((), Instant::now(), facts).progress()
-}
-
 /// Pull-first execution handle yielding individual rows or batches from a [`RowSource`].
 pub struct Rows<'a, S, Out = <S as LinqSource>::Entity, Mode = WholeRow, Mon = ()>
 where
@@ -269,6 +267,7 @@ where
     Mon: Observe<S::Item>,
 {
     state: State<'a, S, Out, Mode, Mon>,
+    buffer: std::collections::VecDeque<S::Item>,
     delivered_to_caller: u64,
     exact_output_total: bool,
 }
@@ -289,6 +288,7 @@ where
                 monitor: (),
                 facts,
             },
+            buffer: Default::default(),
             delivered_to_caller: 0,
             exact_output_total: true,
         }
@@ -305,13 +305,13 @@ where
     /// Attaches an execution monitor before the cursor is opened.
     ///
     /// Panics if called after pulling has already started or completed.
-    pub fn monitor<M: Observe<S::Item>>(self, monitor: M) -> Rows<'a, S, Out, Mode, M> {
+    pub fn monitor<M: Observe<S::Item>>(mut self, monitor: M) -> Rows<'a, S, Out, Mode, M> {
         let State::Unopened {
             source,
             plan,
             facts,
             ..
-        } = self.state
+        } = self.take_state()
         else {
             panic!("monitor must be attached before pulling from Rows");
         };
@@ -322,6 +322,7 @@ where
                 monitor,
                 facts,
             },
+            buffer: Default::default(),
             delivered_to_caller: self.delivered_to_caller,
             exact_output_total: self.exact_output_total,
         }
@@ -348,7 +349,7 @@ where
     /// Returns the current progress snapshot, with `yielded` reflecting items delivered to the caller.
     pub fn progress(&self) -> Progress {
         let mut progress = match &self.state {
-            State::Unopened { facts, .. } => initial_progress(*facts),
+            State::Unopened { facts, .. } | State::Opening { facts, .. } => Progress::initial(*facts),
             State::Active { run, .. } => run.progress(),
             State::Exhausted { report } => report.progress,
             State::Closed { progress } => *progress,
@@ -380,231 +381,224 @@ where
         }
     }
 
-    /// Returns `true` if the cursor was closed by an error or interrupted pull.
+    /// Returns `true` if the cursor was closed by a source error.
     pub fn is_closed(&self) -> bool {
         matches!(self.state, State::Closed { .. })
     }
 
-    fn take_step_state(&mut self) -> StepState<'a, S, Out, Mode, Mon> {
-        let placeholder = match &self.state {
-            State::Unopened { facts, .. } => initial_progress(*facts),
-            State::Active { run, .. } => run.progress(),
-            State::Exhausted { .. } => return StepState::Exhausted,
-            State::Closed { .. } => return StepState::Closed,
-        };
-        match mem::replace(&mut self.state, State::Closed { progress: placeholder }) {
-            State::Unopened {
-                source,
-                plan,
-                monitor,
-                facts,
-            } => StepState::Unopened {
-                source,
-                plan,
-                monitor,
-                facts,
-            },
-            State::Active { cursor, run } => StepState::Active { cursor, run },
-            State::Exhausted { .. } | State::Closed { .. } => {
-                unreachable!("exhausted and closed returned before state replacement")
+    fn take_state(&mut self) -> State<'a, S, Out, Mode, Mon> {
+        let progress = self.progress();
+        mem::replace(&mut self.state, State::Closed { progress })
+    }
+
+    fn opened(
+        &mut self,
+        monitor: Mon,
+        start: Instant,
+        facts: RunFacts,
+        result: Result<(RunFacts, S::Cursor<'a>), S::Error>,
+    ) -> Result<(), PageError<S::Error>> {
+        match result {
+            Ok((facts, cursor)) => {
+                self.state = State::Active {
+                    cursor,
+                    run: ActiveRun::begin(monitor, start, facts),
+                };
+                Ok(())
+            }
+            Err(err) => {
+                ActiveRun::begin(monitor, start, facts).fail(&err);
+                Err(PageError::Source(err))
             }
         }
     }
 
-    fn begin_run(
-        &mut self,
-        monitor: Mon,
-        dispatch_start: Instant,
-        facts: RunFacts,
-        opened: Result<(RunFacts, S::Cursor<'a>), S::Error>,
-    ) -> Result<(S::Cursor<'a>, ActiveRun<S::Item, Mon>), PageError<S::Error>> {
-        match opened {
-            Ok((opened_facts, cursor)) => {
-                let run = ActiveRun::begin(monitor, dispatch_start, opened_facts);
-                self.state = State::Closed {
-                    progress: run.progress(),
-                };
-                Ok((cursor, run))
+    // Keep the opening future in the traversal. It owns the source and cannot
+    // be recreated after an interrupted first wait (in particular on feeds).
+    async fn read(&mut self) -> Result<Option<S::Item>, PageError<S::Error>> {
+        if matches!(self.state, State::Unopened { .. }) {
+            let State::Unopened {
+                source,
+                plan,
+                monitor,
+                facts,
+            } = self.take_state()
+            else {
+                unreachable!()
+            };
+            self.state = State::Opening {
+                start: Instant::now(),
+                pending: source.open_rows_with_options(plan, self.exact_output_total),
+                monitor,
+                facts,
+            };
+        }
+        if let State::Opening { pending, .. } = &mut self.state {
+            let result = pending.await;
+            let State::Opening {
+                monitor,
+                start,
+                facts,
+                ..
+            } = self.take_state()
+            else {
+                unreachable!()
+            };
+            self.opened(monitor, start, facts, result)?;
+        }
+        match &mut self.state {
+            State::Active { cursor, .. } => {
+                let step = cursor.next_item().await;
+                self.finish_step(step)
             }
-            Err(err) => {
-                ActiveRun::begin(monitor, dispatch_start, facts).fail(&err);
-                Err(PageError::Source(err))
+            State::Exhausted { .. } => Ok(None),
+            State::Closed { .. } => Err(PageError::Closed),
+            _ => unreachable!(),
+        }
+    }
+
+    fn read_sync(&mut self) -> Result<Option<S::Item>, PageError<S::Error>>
+    where
+        S: SyncRowSource<Out, Mode>,
+    {
+        if matches!(self.state, State::Unopened { .. }) {
+            let State::Unopened {
+                source,
+                plan,
+                monitor,
+                facts,
+            } = self.take_state()
+            else {
+                unreachable!()
+            };
+            let start = Instant::now();
+            let result = source.open_rows_sync_with_options(plan, self.exact_output_total);
+            self.opened(monitor, start, facts, result)?;
+        }
+        match &mut self.state {
+            State::Active { cursor, .. } => {
+                let step = S::next_row_sync(cursor);
+                self.finish_step(step)
             }
+            State::Exhausted { .. } => Ok(None),
+            State::Closed { .. } => Err(PageError::Closed),
+            State::Opening { .. } => Err(PageError::Opening),
+            State::Unopened { .. } => unreachable!(),
         }
     }
 
     fn finish_step(
         &mut self,
-        mut cursor: S::Cursor<'a>,
-        mut run: ActiveRun<S::Item, Mon>,
         step: Result<Option<S::Item>, S::Error>,
     ) -> Result<Option<S::Item>, PageError<S::Error>> {
+        let State::Active { cursor, run } = &mut self.state else {
+            unreachable!()
+        };
         let seen = cursor.take_seen_input();
         if seen > 0 {
             run.advance_input(seen);
         }
-        match step {
-            Ok(Some(item)) => {
-                if let Some(total) = cursor.output_total() {
-                    run.report_output_total(total);
-                }
-                run.observe_item(&item);
-                self.state = State::Active { cursor, run };
-                Ok(Some(item))
-            }
-            Ok(None) => {
-                if let Some(total) = cursor.output_total() {
-                    run.report_output_total(total);
-                }
-                let report = run.complete();
-                self.state = State::Exhausted { report };
-                Ok(None)
-            }
-            Err(err) => {
-                let progress = run.progress();
-                run.fail(&err);
-                self.state = State::Closed { progress };
-                Err(PageError::Source(err))
+        if step.is_ok() {
+            if let Some(total) = cursor.output_total() {
+                run.report_output_total(total);
             }
         }
-    }
-
-    async fn next_checked(&mut self) -> Result<Option<S::Item>, PageError<S::Error>> {
-        let (mut cursor, run) = match self.take_step_state() {
-            StepState::Unopened {
-                source,
-                plan,
-                monitor,
-                facts,
-            } => {
-                let dispatch_start = Instant::now();
-                let opened = source
-                    .open_rows_with_options(plan, self.exact_output_total)
-                    .await;
-                self.begin_run(monitor, dispatch_start, facts, opened)?
-            }
-            StepState::Active { cursor, run } => (cursor, run),
-            StepState::Exhausted => return Ok(None),
-            StepState::Closed => return Err(PageError::Closed),
+        if let Ok(Some(item)) = step {
+            run.observe_item(&item);
+            return Ok(Some(item));
+        }
+        let State::Active { run, .. } = self.take_state() else {
+            unreachable!()
         };
-        let step = cursor.next_item().await;
-        self.finish_step(cursor, run, step)
+        if let Err(err) = step {
+            self.buffer.clear();
+            run.fail(&err);
+            return Err(PageError::Source(err));
+        }
+        self.state = State::Exhausted {
+            report: run.complete(),
+        };
+        Ok(None)
     }
 
-    fn next_checked_sync(&mut self) -> Result<Option<S::Item>, PageError<S::Error>>
+    fn deliver(&mut self, item: Option<S::Item>) -> Option<S::Item> {
+        self.delivered_to_caller = self
+            .delivered_to_caller
+            .saturating_add(u64::from(item.is_some()));
+        item
+    }
+
+    /// Waits for one row. Dropping the wait leaves the traversal resumable.
+    pub async fn next(&mut self) -> Result<Option<S::Item>, PageError<S::Error>> {
+        let item = match self.buffer.pop_front() {
+            Some(item) => Some(item),
+            None => self.read().await?,
+        };
+        Ok(self.deliver(item))
+    }
+
+    /// Pulls one row. An interrupted asynchronous open must first resume asynchronously.
+    pub fn next_sync(&mut self) -> Result<Option<S::Item>, PageError<S::Error>>
     where
         S: SyncRowSource<Out, Mode>,
     {
-        let (mut cursor, run) = match self.take_step_state() {
-            StepState::Unopened {
-                source,
-                plan,
-                monitor,
-                facts,
-            } => {
-                let dispatch_start = Instant::now();
-                let opened =
-                    S::open_rows_sync_with_options(source, plan, self.exact_output_total);
-                self.begin_run(monitor, dispatch_start, facts, opened)?
-            }
-            StepState::Active { cursor, run } => (cursor, run),
-            StepState::Exhausted => return Ok(None),
-            StepState::Closed => return Err(PageError::Closed),
+        let item = match self.buffer.pop_front() {
+            Some(item) => Some(item),
+            None => self.read_sync()?,
         };
-        let step = S::next_row_sync(&mut cursor);
-        self.finish_step(cursor, run, step)
+        Ok(self.deliver(item))
     }
 
-    fn prepare_pull(&self, size: usize) -> Result<Option<Vec<S::Item>>, PageError<S::Error>> {
-        if size == 0 {
-            return Err(PageError::ZeroSize);
-        }
-        if matches!(self.state, State::Exhausted { .. }) {
-            return Ok(None);
-        }
-        if matches!(self.state, State::Closed { .. }) {
-            return Err(PageError::Closed);
-        }
-        Ok(Some(Vec::with_capacity(size.min(1024))))
-    }
-
-    fn commit_batch(&mut self, batch: Vec<S::Item>) -> Option<Vec<S::Item>> {
-        if batch.is_empty() {
+    // A caller may retry an interrupted pull with a different page size, or
+    // switch to single reads. Only commit the rows actually handed over.
+    fn commit_batch(&mut self, size: usize) -> Option<Vec<S::Item>> {
+        if self.buffer.is_empty() {
             return None;
         }
+        let batch: Vec<_> = if self.buffer.len() <= size {
+            mem::take(&mut self.buffer).into()
+        } else {
+            self.buffer.drain(..size).collect()
+        };
         self.delivered_to_caller = self.delivered_to_caller.saturating_add(batch.len() as u64);
         Some(batch)
     }
 
-    /// Pulls the next row asynchronously. Returns `Ok(None)` when exhausted or closed.
-    pub async fn next(&mut self) -> Result<Option<S::Item>, S::Error> {
-        match self.next_checked().await {
-            Ok(Some(item)) => {
-                self.delivered_to_caller = self.delivered_to_caller.saturating_add(1);
-                Ok(Some(item))
-            }
-            Ok(None) | Err(PageError::Closed) => Ok(None),
-            Err(PageError::Source(err)) => Err(err),
-            Err(PageError::ZeroSize) => unreachable!("next_checked never returns ZeroSize"),
-        }
-    }
-
-    /// Pulls the next row synchronously. Returns `Ok(None)` when exhausted or closed.
-    pub fn next_sync(&mut self) -> Result<Option<S::Item>, S::Error>
-    where
-        S: SyncRowSource<Out, Mode>,
-    {
-        match self.next_checked_sync() {
-            Ok(Some(item)) => {
-                self.delivered_to_caller = self.delivered_to_caller.saturating_add(1);
-                Ok(Some(item))
-            }
-            Ok(None) | Err(PageError::Closed) => Ok(None),
-            Err(PageError::Source(err)) => Err(err),
-            Err(PageError::ZeroSize) => unreachable!("next_checked_sync never returns ZeroSize"),
-        }
-    }
-
-    /// Pulls up to `size` rows asynchronously as a single batch.
+    /// Pulls up to `size` rows. The traversal retains a partially filled batch across waits.
     pub async fn pull(&mut self, size: usize) -> Result<Option<Vec<S::Item>>, PageError<S::Error>> {
-        let Some(mut batch) = self.prepare_pull(size)? else {
-            return Ok(None);
-        };
-        while batch.len() < size {
-            match self.next_checked().await? {
-                Some(item) => batch.push(item),
-                None => break,
-            }
+        if size == 0 {
+            return Err(PageError::ZeroSize);
         }
-        Ok(self.commit_batch(batch))
+        while self.buffer.len() < size {
+            let Some(item) = self.read().await? else { break };
+            self.buffer.push_back(item);
+        }
+        Ok(self.commit_batch(size))
     }
 
-    /// Pulls up to `size` rows synchronously as a single batch.
+    /// Pulls a batch synchronously, including rows buffered by an interrupted wait.
     pub fn pull_sync(&mut self, size: usize) -> Result<Option<Vec<S::Item>>, PageError<S::Error>>
     where
         S: SyncRowSource<Out, Mode>,
     {
-        let Some(mut batch) = self.prepare_pull(size)? else {
-            return Ok(None);
-        };
-        while batch.len() < size {
-            match self.next_checked_sync()? {
-                Some(item) => batch.push(item),
-                None => break,
-            }
+        if size == 0 {
+            return Err(PageError::ZeroSize);
         }
-        Ok(self.commit_batch(batch))
+        while self.buffer.len() < size {
+            let Some(item) = self.read_sync()? else { break };
+            self.buffer.push_back(item);
+        }
+        Ok(self.commit_batch(size))
     }
 
     /// Consumes all remaining rows asynchronously, returning the [`RunReport`] on completion.
-    pub async fn try_for_each<E, F>(mut self, mut f: F) -> Result<RunReport, E>
+    pub async fn try_for_each<E, F>(mut self, mut f: F) -> Result<RunReport, PageError<E>>
     where
         E: From<S::Error>,
         F: AsyncFnMut(S::Item) -> Result<(), E>,
     {
-        assert!(!self.is_closed(), "cannot consume a closed Rows cursor");
-        while let Some(item) = self.next().await? {
-            f(item).await?;
+        while let Some(item) = self.next().await.map_err(PageError::map_source)? {
+            f(item).await.map_err(PageError::Source)?;
         }
         Ok(self
             .report()
@@ -612,19 +606,33 @@ where
     }
 
     /// Consumes all remaining rows synchronously, returning the [`RunReport`] on completion.
-    pub fn try_for_each_sync<E, F>(mut self, mut f: F) -> Result<RunReport, E>
+    pub fn try_for_each_sync<E, F>(mut self, mut f: F) -> Result<RunReport, PageError<E>>
     where
         S: SyncRowSource<Out, Mode>,
         E: From<S::Error>,
         F: FnMut(S::Item) -> Result<(), E>,
     {
-        assert!(!self.is_closed(), "cannot consume a closed Rows cursor");
-        while let Some(item) = self.next_sync()? {
-            f(item)?;
+        while let Some(item) = self.next_sync().map_err(PageError::map_source)? {
+            f(item).map_err(PageError::Source)?;
         }
         Ok(self
             .report()
             .expect("exhausted rows cursor must produce a RunReport"))
+    }
+}
+
+impl<'a, S, Out, Mode, Mon> Drop for Rows<'a, S, Out, Mode, Mon>
+where
+    S: RowSource<Out, Mode> + 'a,
+    Out: 'a,
+    Mode: 'a,
+    Mon: Observe<S::Item>,
+{
+    fn drop(&mut self) {
+        // An opening that never returned facts has no ActiveRun to cancel.
+        if let State::Opening { monitor, facts, .. } = &mut self.state {
+            monitor.on_cancel(Progress::initial(*facts));
+        }
     }
 }
 
@@ -688,7 +696,7 @@ where
         self.rows.report()
     }
 
-    /// Returns `true` if the underlying cursor was closed by an error or interrupted pull.
+    /// Returns `true` if the underlying cursor was closed by a source error.
     pub fn is_closed(&self) -> bool {
         self.rows.is_closed()
     }
@@ -950,6 +958,12 @@ mod tests {
         assert_eq!(failing_rows.position(), 0);
         assert_eq!(failing_rows.percent(), Some(0));
         assert_eq!(failing_rows.pull_sync(1), Err(PageError::Closed));
+        assert_eq!(failing_rows.next_sync(), Err(PageError::Closed));
+        assert_eq!(block_on_ready(failing_rows.next()), Err(PageError::Closed));
+        assert!(matches!(
+            failing_rows.try_for_each_sync(|_| Ok::<_, MockError>(())),
+            Err(PageError::Closed)
+        ));
 
         // Exact empty run moves from 0% to 100% upon exhaustion.
         let empty = MockSource::sync(RunFacts::output(0), RunFacts::output(0), vec![]);
@@ -1024,14 +1038,17 @@ mod tests {
         );
         let mut err_rows = Rows::new(err_source, Plan::new()).monitor(make_monitor(events.clone()));
         assert_eq!(err_rows.next_sync(), Ok(Some(ItemRow { id: 7 })));
-        assert_eq!(err_rows.next_sync(), Err(MockError("disk")));
+        assert_eq!(
+            err_rows.next_sync(),
+            Err(PageError::Source(MockError("disk")))
+        );
         assert!(err_rows.is_closed());
         assert_eq!(
             *events.lock().unwrap(),
             vec!["start:None", "item:7:1", "error:disk:1"]
         );
 
-        // 3. Dropping an in-flight pull future closes Rows and fires on_cancel.
+        // 3. A pending page owns its buffered rows until delivery or traversal drop.
         events.lock().unwrap().clear();
         let cancel_source = MockSource::sync(
             RunFacts::output(2),
@@ -1048,15 +1065,18 @@ mod tests {
             let mut pinned = Box::pin(fut);
             assert!(matches!(poll_once(pinned.as_mut()), Poll::Pending));
         }
-        assert!(cancel_rows.is_closed());
+        assert!(!cancel_rows.is_closed());
         assert_eq!(cancel_rows.position(), 0);
+        assert_eq!(cancel_rows.next_sync(), Ok(Some(ItemRow { id: 11 })));
         assert_eq!(
-            block_on_ready(cancel_rows.pull(1)),
-            Err(PageError::Closed)
+            block_on_ready(cancel_rows.next()),
+            Ok(Some(ItemRow { id: 12 }))
         );
+        assert_eq!(cancel_rows.position(), 2);
+        drop(cancel_rows);
         assert_eq!(
             *events.lock().unwrap(),
-            vec!["start:Some(2)", "item:11:1", "cancel:1"]
+            vec!["start:Some(2)", "item:11:1", "item:12:2", "cancel:2"]
         );
     }
 

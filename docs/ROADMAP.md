@@ -194,8 +194,8 @@ Workers start from the coordinator's current integration revision, including thi
 
 **Execution decisions.** A zero-sized pull returns `PageError::ZeroSize` before opening or
 advancing the source. An asynchronous pager reports unknown total and percentage before its
-first successful open. Failure or interruption during a pull closes that traversal and
-keeps the delivered position. For repeatable ranking, specify a total order. An unordered
+first successful open. A source failure closes the traversal. An interrupted wait
+preserves the open reader, buffered items and delivered position. For repeatable ranking, specify a total order. An unordered
 source can still be read through a single traversal in its execution order. Vec cardinality
 decisions preserve the existing checked-filter error order. Live feeds stop when an answer
 becomes decisive. The named scalar work uses the existing closure bound and `ProxyOf`.

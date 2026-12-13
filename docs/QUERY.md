@@ -116,7 +116,27 @@ assert_eq!(seen.into_inner().unwrap(), [(4, 29)]);
 
 The lazy handle returned by `exec(&summary)` borrows `summary`. Keep the
 question in scope until the handle runs. For a one-off call, chain the terminal
-directly on the query.
+directly on the query. An execution starts at `.run()` or the first poll of its
+future. Creating a future and dropping it unpolled produces no access or monitor events.
+
+## Reading rows and pages
+
+`.rows()` gives you a traversal. Use `rows.next().await?` for one result,
+`rows.pull(n).await?` for up to `n`, or `rows.pages(n)` for fixed-size batches.
+Synchronous sources also support `next_sync()` and `pull_sync(n)`.
+
+A timeout can drop a pending wait. Keep the traversal and retry to resume the same
+read, even if the first page was only partially filled. You can change the batch size
+or take one buffered item. A monitor observes each materialized item once. Position
+and percentage on the traversal count only items handed to the caller.
+Dropping the traversal cancels it.
+
+Only successful exhaustion returns `Ok(None)`. A source failure returns
+`PageError::Source` and subsequent reads return `PageError::Closed`. A zero-sized
+request returns `PageError::ZeroSize` without advancing. If an asynchronous open is
+pending, a synchronous read returns `PageError::Opening`. Resume with an async read.
+`try_for_each` consumes the traversal and also reports callback errors through
+`PageError::Source`.
 
 ## Bind and compare filters
 
@@ -171,8 +191,10 @@ including keys omitted from the output, and applies its own row scope. Build a n
 question for the next cursor. Treat the cursor as opaque in application code.
 It encodes the ordering values, so only share it with callers allowed to read those keys.
 
-A malformed page request fails when run, before any source read. An access
-denial takes precedence over a malformed token or a zero limit. A guarded
+A malformed page request fails during inspection or execution before a source read.
+A guard checks explicit fields even when the page size or window is invalid. It
+checks implicit keys once the order has been prepared, including when binding a
+cursor fails. A denial takes precedence over the page error. A guarded
 execution reports access failures as `GuardedError::Denied` and page errors as
 `GuardedError::Source(SeekError::…)`.
 

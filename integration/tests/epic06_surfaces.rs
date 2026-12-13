@@ -609,7 +609,10 @@ async fn server_group_pushdown_and_feed_refusal_work_across_all_five_surfaces() 
             1 => feed.apply(&by_stage).one().await.unwrap_err(),
             2 => feed.apply(&by_stage).count().await.unwrap_err(),
             3 => feed.apply(&by_stage).exists().await.unwrap_err(),
-            4 => feed.apply(&by_stage).rows().next().await.unwrap_err(),
+            4 => match feed.apply(&by_stage).rows().next().await {
+                Err(PageError::Source(e)) => e,
+                _ => panic!("expected a source refusal"),
+            },
             _ => match feed
                 .scoped(|d| d.tenant_id == 1)
                 .apply(&by_stage)

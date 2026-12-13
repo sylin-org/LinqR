@@ -53,8 +53,16 @@ impl<T: Queryable, K> Question<T, K> {
     }
 }
 
+/// A terminal's typed preparation failure, erased only at the inspection boundary.
+pub type PreparationError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Metadata contract for a terminal inside a [`Question`].
 pub trait Terminal: Clone {
+    /// An invalid question has no execution plan to inspect.
+    fn preparation_error(&self) -> Option<PreparationError> {
+        None
+    }
+
     fn describe<T: Queryable>(&self, plan: &LogicalPlan<T>) -> String;
 }
 

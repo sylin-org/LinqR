@@ -21,11 +21,11 @@ use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
     RelationshipBackend,
 };
-use linqr::query::IntoFilter;
+use linqr::ScopeExt;
 use linqr::{
-    AsyncAdapter, AsyncCursor, AsyncExecutor, BoxFuture, Cardinality, Executor, Fetch,
-    FromRow, LinqSource, PlanAlgebraError, Queryable, ReadyCursor, RowSource, RunFacts,
-    SyncAdapter, SyncCursor, SyncRowSource,
+    AsyncAdapter, AsyncCursor, AsyncExecutor, BoxFuture, Cardinality, Executor, Fetch, FromRow,
+    LinqSource, Queryable, ReadyCursor, RowSource, RunFacts, SyncAdapter, SyncCursor,
+    SyncRowSource,
 };
 use std::fmt;
 use std::future::{ready, Future, Ready};
@@ -142,6 +142,7 @@ pub trait FamilyRowDriver<'d, F>: DriverBase {
     where
         Self: 'c;
     type OpenRowFuture<'c>: Future<Output = Result<(RunFacts, Self::RowCursor<'c>), StorageError>>
+        + Unpin
     where
         Self: 'c;
 
@@ -364,17 +365,17 @@ pub enum OpenDecodedFuture<Fut, Out> {
 
 impl<Fut, C, Out> Future for OpenDecodedFuture<Fut, Out>
 where
-    Fut: Future<Output = Result<(RunFacts, C), StorageError>>,
+    Fut: Future<Output = Result<(RunFacts, C), StorageError>> + Unpin,
 {
     type Output = Result<(RunFacts, DecodedCursor<C, Out>), StorageError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
         match this {
             Self::Failed(slot) => Poll::Ready(Err(slot
                 .take()
                 .expect("OpenDecodedFuture polled after completion"))),
-            Self::Opening { fut, .. } => unsafe { Pin::new_unchecked(fut) }.poll(cx).map(|res| {
+            Self::Opening { fut, .. } => Pin::new(fut).poll(cx).map(|res| {
                 res.map(|(facts, cursor)| {
                     (
                         facts,
@@ -610,45 +611,21 @@ impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
     pub fn name(&self) -> &str {
         self.input.relation.meta()
     }
+}
 
-    /// Seals a mandatory predicate ahead of stage 0 and transitions to [`Sealed`], hiding
-    /// `.driver()` and `.with_name(..)`. Subsequent `.scoped(..)` calls narrow by conjunction.
-    pub fn scoped<R, F>(&self, f: F) -> Dataset<'a, D, T, Sealed>
-    where
-        D: Clone,
-        T: Queryable,
-        R: IntoFilter<T>,
-        F: Fn(&T::Proxy) -> R,
-    {
-        self.scoped_filter(&T::filter(f))
-    }
+impl<'a, D: DriverBase + Clone, T: Queryable, Access> ScopeExt for &Dataset<'a, D, T, Access> {
+    type Scoped = Dataset<'a, D, T, Sealed>;
 
-    /// Seals a reusable typed [`Filter`] ahead of stage 0, conjoining onto any existing scope.
-    pub fn scoped_filter(&self, filter: &Filter<T>) -> Dataset<'a, D, T, Sealed>
-    where
-        D: Clone,
-    {
+    fn scoped_filter(self, filter: &Filter<T>) -> Self::Scoped {
         let mut leaf = self.input.clone();
         Arc::make_mut(&mut leaf.relation).push_mandatory_scope(filter);
         Dataset::bind(leaf)
     }
+}
 
-    /// Validates and seals a filter-only [`Plan`] ahead of stage 0.
-    pub fn try_scoped_plan(&self, plan: &Plan<T>) -> Result<Dataset<'a, D, T, Sealed>, PlanAlgebraError>
-    where
-        D: Clone,
-        T: Queryable,
-    {
-        let filter = Filter::try_from(plan.clone())?;
-        Ok(self.scoped_filter(&filter))
-    }
-
+impl<'a, D: DriverBase + Clone, T: Queryable, Access> Dataset<'a, D, T, Access> {
     /// Seals `permit`'s row scope onto this handle while returning a [`ScopedDataset`] usable in joins.
-    pub fn scoped_permit(&self, permit: &Permit<T>) -> Dataset<'a, D, T, Sealed>
-    where
-        D: Clone,
-        T: Queryable,
-    {
+    pub fn scoped_permit(&self, permit: &Permit<T>) -> Dataset<'a, D, T, Sealed> {
         self.scoped_filter(permit.__sealed_row_scope())
     }
 }
@@ -1383,6 +1360,10 @@ macro_rules! dataset_readers {
         impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> ExplainSource for $($borrow)* Dataset<'_, D, T, A, I> {
             type Explanation = D::Explanation;
             type Demand = Inspection;
+
+            fn explain_error(error: linqr::question::PreparationError) -> Self::Explanation {
+                D::explain_error(StorageError::unsupported(error))
+            }
 
             fn explain_plan(
                 self,

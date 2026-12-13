@@ -323,11 +323,11 @@ where
     Mon: Observe<K::Item>,
 {
     type Output = Result<K::Output, K::Error>;
-    type IntoFuture = StripReportFuture<K::Fut>;
+    type IntoFuture = StripReportFuture<Dispatch<S, K, Mon>>;
 
     fn into_future(self) -> Self::IntoFuture {
         StripReportFuture {
-            fut: self.op.exec_async(self.source, self.monitor),
+            fut: Dispatch::Waiting(Some(self)),
         }
     }
 }
@@ -379,16 +379,47 @@ where
     Mon: Observe<K::Item>,
 {
     type Output = Result<(K::Output, RunReport), K::Error>;
-    type IntoFuture = K::Fut;
+    type IntoFuture = Dispatch<S, K, Reporting<Mon>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        self.0.op.exec_async(self.0.source, self.0.monitor)
+        Dispatch::Waiting(Some(self.0))
     }
 }
 
 // ============================================================================
 // Zero-allocation futures & lifecycle helpers
 // ============================================================================
+
+/// The only asynchronous start boundary for both plain and reporting executions.
+/// Only Running is structurally pinned. Waiting holds an unstarted binding.
+#[doc(hidden)]
+pub enum Dispatch<S, K: ExecAsync<S, Mon>, Mon> {
+    Waiting(Option<Exec<S, K, Mon>>),
+    Running(K::Fut),
+}
+
+impl<S, K: ExecAsync<S, Mon>, Mon: Observe<K::Item>> Future for Dispatch<S, K, Mon> {
+    type Output = Result<(K::Output, RunReport), K::Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: only the unpinned binding moves. The running future is
+        // installed in place once and remains pinned until drop.
+        unsafe {
+            if let Self::Waiting(slot) = self.as_mut().get_unchecked_mut() {
+                let Exec {
+                    op,
+                    source,
+                    monitor,
+                } = slot.take().expect("dispatch re-entered");
+                self.set(Self::Running(op.exec_async(source, monitor)));
+            }
+            let Self::Running(fut) = self.get_unchecked_mut() else {
+                unreachable!()
+            };
+            Pin::new_unchecked(fut).poll(cx)
+        }
+    }
+}
 
 /// Strips [`RunReport`] from an `ExecAsync` future without heap allocation.
 pub struct StripReportFuture<Fut> {
@@ -404,24 +435,6 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let inner = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
         inner.poll(cx).map(|res| res.map(|(out, _)| out))
-    }
-}
-
-/// Deferred zero-allocation future executing a synchronous `QuestionSync` on first poll.
-pub struct ReadyQuestionFuture<S, Mon, Q>(Option<(Q, S, Mon)>);
-
-impl<S, Mon, Q> Unpin for ReadyQuestionFuture<S, Mon, Q> {}
-
-impl<S, Mon, Q> Future for ReadyQuestionFuture<S, Mon, Q>
-where
-    Q: ExecSync<S, Mon>,
-    Mon: Observe<Q::Item>,
-{
-    type Output = Result<(Q::Output, RunReport), Q::Error>;
-
-    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let (q, source, monitor) = self.0.take().expect("polled after completion");
-        Poll::Ready(q.exec_sync(source, monitor))
     }
 }
 
@@ -627,32 +640,6 @@ pub(crate) fn run_sync_rows<Out, Dest, Err: Display, Mon: Observe<Out>>(
 // Closure-backed synchronous `FnExec` (for `Joined::pairs` & in-memory `Grouped`)
 // ============================================================================
 
-/// Zero-box closure future for `MemClosureOp`.
-pub struct FnVecFuture<S, F, Map, Mon, Item, Dest> {
-    state: Option<(S, F, Map, Mon)>,
-    _marker: PhantomData<fn() -> (Item, Dest)>,
-}
-
-impl<S, F, Map, Mon, Item, Dest> Unpin for FnVecFuture<S, F, Map, Mon, Item, Dest> {}
-
-impl<S, F, Map, Mon, Item, Dest, Err> Future for FnVecFuture<S, F, Map, Mon, Item, Dest>
-where
-    Err: Display,
-    F: FnOnce(S) -> Result<Vec<Item>, Err>,
-    Map: FnOnce(Vec<Item>) -> Dest,
-    Mon: Observe<Item>,
-{
-    type Output = Result<(Dest, RunReport), Err>;
-
-    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let (source, run_vec, map, monitor) = self
-            .state
-            .take()
-            .expect("FnVecFuture polled after completion");
-        Poll::Ready(run_sync_rows(monitor, || run_vec(source), |rows| Ok(map(rows))))
-    }
-}
-
 /// Zero-allocation in-memory closure operation (used by `Joined::pairs` / `tuples` and `Grouped`).
 pub struct MemClosureOp<Item, Dest, F, Map> {
     run_vec: F,
@@ -699,16 +686,13 @@ where
     type Item = Item;
     type Output = Dest;
     type Error = Err;
-    type Fut = FnVecFuture<S, F, Map, Mon, Item, Dest>;
+    type Fut = std::future::Ready<Result<(Dest, RunReport), Err>>;
 
     fn exec_async(self, source: S, monitor: Mon) -> Self::Fut
     where
         Mon: Observe<Item>,
     {
-        FnVecFuture {
-            state: Some((source, self.run_vec, self.map, monitor)),
-            _marker: PhantomData,
-        }
+        std::future::ready(self.exec_sync(source, monitor))
     }
 }
 
@@ -842,6 +826,10 @@ impl<Out> Clone for SeekOp<Out> {
 }
 
 impl<Out> Terminal for SeekOp<Out> {
+    fn preparation_error(&self) -> Option<crate::question::PreparationError> {
+        self.layout.as_ref().err().map(|e| Box::new(e.clone()) as _)
+    }
+
     fn describe<T: Queryable>(&self, _plan: &LogicalPlan<T>) -> String {
         match &self.layout {
             Ok(layout) => format!("seek_after(limit={})", layout.limit),
@@ -1176,16 +1164,11 @@ where
         Mon: Observe<Self::Item>,
     {
         let policy = &self.policy;
-        let combined =
-            Plan::<S::Entity>::from_logical(plan.clone()).then(&policy.violating_filter());
         run_sync_rows(
             monitor,
             || {
-                let (rows, _) = collections::exec_mem_projected_all::<S, S::Entity, ()>(
-                    source,
-                    &combined.logical,
-                    (),
-                )?;
+                let (rows, _) =
+                    collections::exec_mem_projected_all::<S, S::Entity, ()>(source, plan, ())?;
                 Ok(rows
                     .into_iter()
                     .map(|row| {
@@ -1441,12 +1424,10 @@ macro_rules! impl_executor_sync {
                 Mon: Observe<Self::Item>,
             {
                 let policy = &self.policy;
-                let combined =
-                    Plan::<S::Entity>::from_logical(plan.clone()).then(&policy.violating_filter());
                 run_sync_rows(
                     monitor,
                     || {
-                        let rows: Vec<S::Entity> = source.exec_fetch(&combined.logical, Fetch::All)?;
+                        let rows: Vec<S::Entity> = source.exec_fetch(plan, Fetch::All)?;
                         Ok(rows
                             .into_iter()
                             .map(|row| {
@@ -1475,10 +1456,10 @@ where
     type Item = Op::Item;
     type Output = Op::Output;
     type Error = Op::Error;
-    type Fut = ReadyQuestionFuture<S, Mon, Q>;
+    type Fut = std::future::Ready<Result<(Op::Output, RunReport), Op::Error>>;
 
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
-        ReadyQuestionFuture(Some((binding, source, monitor)))
+        std::future::ready(binding.exec_sync(source, monitor))
     }
 }
 
@@ -1851,9 +1832,8 @@ where
         let (plan, _op) = binding.detach().into_parts();
         let start = Instant::now();
         let policy = _op.policy;
-        let combined = Plan::<S::Entity>::from_logical(plan).then(&policy.violating_filter());
         let fut = ExplainAuditFuture {
-            fut: source.fetch_async::<S::Entity>(combined.logical, Fetch::All),
+            fut: source.fetch_async::<S::Entity>(plan, Fetch::All),
             policy: Some(policy),
         };
         ObserveRowsFuture::new(fut, monitor, start, RunFacts::unknown(), Ok)
@@ -2219,7 +2199,12 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S, O, 
         M: WholeRowMode,
     {
         let (source, plan) = self.into_parts();
-        Exec::new(source, Question::new(plan.logical, AuditOp::new(policy.clone())))
+        let violations =
+            Plan::<S::Entity>::from_logical(plan.logical).then(&policy.violating_filter());
+        Exec::new(
+            source,
+            Question::new(violations.logical, AuditOp::new(policy.clone())),
+        )
     }
 }
 

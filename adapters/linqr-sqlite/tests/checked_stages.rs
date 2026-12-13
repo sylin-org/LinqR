@@ -326,6 +326,17 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         (),
     );
     let denied = Permit::new(Entry::filter(|r| r.active), Guard::new().with(HideId), ());
+    // Both capabilities restrict rows, including a field denied to caller filters.
+    let restrict_ids = Permit::from_filter(Entry::filter(|r| r.id < 4));
+    let layered = || linqr::guard::Permitted::new(table.permit(&denied), restrict_ids.clone());
+    assert_eq!(layered().sum(|r| r.score).run()?, 6);
+    assert_eq!(layered().sum(|r| r.score).await?, 6);
+    assert_eq!(
+        layered().select(|r| r.score).rows().pull(3).await?.unwrap(),
+        [3, 3]
+    );
+    assert!(layered().query(|r| r.id > 0).count().run().is_err());
+
     let ordered = Entry::plan()
         .order_by(|r| r.score)
         .select(|r| r.label.clone());
@@ -366,5 +377,101 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         table.permit(&denied).exec(&invalid).await,
         Err(GuardedError::Source(SeekError::ZeroLimit))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Issue {
+        #[linqr(key)]
+        id: i64,
+    }
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Issue>()?;
+    db.insert(&[Issue { id: 1 }, Issue { id: 2 }])?;
+    let policy = Policy::new().must_filter("valid", "id != 2", &Issue::filter(|r| r.id != 2))?;
+    let audit = (&table).audit(&policy);
+    let expected = (&table).apply(&policy.violating_filter()).all().explain()?;
+    let actual = audit.explain()?;
+    assert_eq!(actual.steps, expected.steps);
+    assert_ne!(actual.steps, (&table).all().explain()?.steps);
+    assert_eq!(audit.question().plan().stages().len(), 1);
+    assert_eq!(audit.run()?[0].0.id, 2);
+    assert_eq!((&table).audit(&policy).await?[0].0.id, 2);
+
+    let bad = "invalid".parse().unwrap();
+    let ordered = Issue::plan().order_by(|r| r.id);
+    for question in [
+        Issue::plan().seek_after(None, 0),
+        ordered.clone().take(1).seek_after(None, 2),
+        ordered.seek_after(Some(&bad), 2),
+    ] {
+        let inspection = (&table).exec(&question).explain().unwrap_err();
+        let refusal = inspection.reason::<SeekError>().unwrap().to_string();
+        assert_eq!(
+            refusal,
+            (&table).exec(&question).run().err().unwrap().to_string()
+        );
+        assert_eq!(
+            refusal,
+            (&table).exec(&question).await.err().unwrap().to_string()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refill_errors_are_delivered_once_in_both_modes() -> anyhow::Result<()> {
+    use linqr::{AsyncCursor, RowSource, SyncRowSource};
+    use linqr_sqlite::{SqliteDriver, Table};
+    type Source = Table<'static, SqliteDriver, Reading>;
+
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Reading>()?;
+    let plan = Reading::plan()
+        .order_by(|r| r.id)
+        .select(|r| r.numerator / r.denominator);
+    for bad in [1, 2, 3, 34, 35] {
+        db.replace_rows(
+            &(1..=64)
+                .map(|id| Reading {
+                    id,
+                    numerator: 10,
+                    denominator: i64::from(id != bad),
+                })
+                .collect::<Vec<_>>(),
+        )?;
+        for asynchronous in [false, true] {
+            let opened = if asynchronous {
+                (&table).open_rows_with_options(plan.clone(), false).await
+            } else {
+                (&table).open_rows_sync_with_options(plan.clone(), false)
+            };
+            if bad == 1 {
+                assert!(matches!(
+                    opened,
+                    Err(StorageError::Eval(linqr::EvalError::DivisionByZero))
+                ));
+                continue;
+            }
+            let (_, mut cursor) = opened?;
+            for id in 1..=bad + 2 {
+                let step = if asynchronous {
+                    cursor.next_item().await
+                } else {
+                    <&Source as SyncRowSource<i64, Projected>>::next_row_sync(&mut cursor)
+                };
+                if id == bad {
+                    assert!(matches!(
+                        step,
+                        Err(StorageError::Eval(linqr::EvalError::DivisionByZero))
+                    ));
+                } else {
+                    assert_eq!(step?, (id < bad).then_some(10));
+                }
+            }
+        }
+    }
     Ok(())
 }

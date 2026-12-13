@@ -87,6 +87,15 @@ pub struct Progress {
 }
 
 impl Progress {
+    pub(crate) fn initial(facts: RunFacts) -> Self {
+        Self {
+            facts,
+            seen: facts.observes_input().then_some(0),
+            yielded: 0,
+            finished: false,
+        }
+    }
+
     /// Returns `true` once the run has completed cleanly.
     pub fn is_finished(&self) -> bool {
         self.finished
@@ -483,12 +492,7 @@ impl<Item: ?Sized, M: Observe<Item>> ActiveRun<Item, M> {
     /// Opens a run and dispatches initial `on_start` and `on_progress` notifications.
     pub fn begin(mut monitor: M, dispatch_start: Instant, facts: RunFacts) -> Self {
         let opened_after = dispatch_start.elapsed();
-        let progress = Progress {
-            facts,
-            seen: facts.observes_input().then_some(0),
-            yielded: 0,
-            finished: false,
-        };
+        let progress = Progress::initial(facts);
         monitor.on_start(facts);
         monitor.on_progress(progress);
         Self {

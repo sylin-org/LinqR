@@ -217,7 +217,8 @@ impl GuardContributor<bool> for DenySecret {
 }
 
 #[test]
-fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek() -> Result<(), StorageError> {
+fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek(
+) -> Result<(), Box<dyn std::error::Error>> {
     let items = vec![
         Item {
             id: 1,

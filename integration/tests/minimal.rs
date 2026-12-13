@@ -203,7 +203,7 @@ async fn one_ordered_plan_pulls_the_same_pages_from_vec_and_databases() -> anyho
 }
 
 #[tokio::test]
-async fn cancelling_a_partial_pull_closes_the_cursor_without_delivering_rows() {
+async fn interrupted_pull_preserves_buffer_and_drop_releases_the_cursor() {
     struct HangingCursor {
         first: Option<u64>,
         dropped: Arc<AtomicBool>,
@@ -271,12 +271,15 @@ async fn cancelling_a_partial_pull_closes_the_cursor_without_delivering_rows() {
     let mut pull = Box::pin(rows.pull(2));
     assert_eq!(futures_util::poll!(&mut pull), Poll::Pending);
     drop(pull);
-    assert!(dropped.load(Ordering::Relaxed));
+    assert!(!dropped.load(Ordering::Relaxed));
     assert_eq!(
         (rows.position(), rows.total(), rows.percent()),
         (0, Some(2), Some(0))
     );
-    assert_eq!(rows.pull(1).await, Err(PageError::Closed));
+    assert_eq!(rows.pull(1).await, Ok(Some(vec![1])));
+    assert_eq!(rows.position(), 1);
+    drop(rows);
+    assert!(dropped.load(Ordering::Relaxed));
 }
 
 #[tokio::test]

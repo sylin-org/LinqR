@@ -190,6 +190,14 @@ fn projection_materialization_propagates_decode_errors() {
     ];
     let projection = Item::plan().select(q!(|r| r.cents));
     assert_eq!(*rows.apply(&projection).one().run().unwrap().unwrap().0, 25);
-    assert!(matches!(rows.apply(&projection).all().run(), Err(EvalError::Decode(_))));
-    assert!(matches!(rows.apply(&projection).rows().try_for_each_sync(|_| Ok::<_, EvalError>(())), Err(EvalError::Decode(_))));
+    assert!(matches!(
+        rows.apply(&projection).all().run(),
+        Err(EvalError::Decode(_))
+    ));
+    assert!(matches!(
+        rows.apply(&projection)
+            .rows()
+            .try_for_each_sync(|_| Ok::<_, EvalError>(())),
+        Err(linqr::PageError::Source(EvalError::Decode(_)))
+    ));
 }

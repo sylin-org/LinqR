@@ -34,7 +34,7 @@ A small implementation can certify with [six capabilities](#mandatory-certificat
 | Required input | Honor `QueryBlock::requires_input`. Follow a checked sort with `take(0)`, a false filter and contradictory filters. Each must report the original error. |
 | Membership | Read the `InSet` operand as an expression. Preserve its checks even for an empty list. |
 | Composition & joins | Support composite non-null equijoin keys, `left_join` (`NullableRow`), `.with` / `.without` / `.has` / `.lacks` semi-joins, and post-group `HAVING` filters, sorts and windows. |
-| Exact totals & cancellation | Count after the final window and pass the selected total straight to `RunFacts::output`. Dropping a pending `Rows` pull or `Exec` future cancels queued work cleanly. |
+| Exact totals & cancellation | Count after the final window and pass the selected total straight to `RunFacts::output`. Keep pending work on the cursor across waits. Dropping the traversal or a running `Exec` future cancels its work. |
 
 An optional capability can be refused. A successful result must satisfy the whole contract.
 Report unsupported shapes before execution when the limitation is known during compilation.
@@ -56,9 +56,12 @@ type in both implementations. The next pull can switch from sync to async.
 
 Keep cursor state independent of the worker handling a particular request.
 Test a reader paused at a batch boundary while a second query runs on the
-same connection. Exercise both sides of that boundary, cancellation during
-refill, and two readers advancing independently. Keep the statement and its
-snapshot alive for the reader's lifetime.
+same connection. Exercise both sides of that boundary and two readers advancing
+independently. `RowSource::OpenFuture` must be `Unpin`. A provider can use
+`Pin<Box<...>>` for a self-referential future. `Rows` owns the opening future
+and retains partially collected pages. The cursor owns a pending refill or worker
+result. Drop one pending `next_item()` wait and verify the next wait returns the
+same row or error exactly once. Check that dropping the cursor releases the reader.
 
 The store shell implements `linqr::guard::PermittedJoinSource` for tables and relationship
 queries. A custom join source opts into this capability only when it can preserve the
@@ -80,9 +83,10 @@ decodes those columns in order.
 A keyset page arrives as an ordinary bounded projection. Return the projected cells
 in order, including the trailing cursor keys and up to one lookahead row. The core
 decodes the page. A boundary such as `linqr-wire` can call `compile_seek_plan` to
-obtain the visible columns and a prepared question. Compile against the permit for
-this request and execute that question directly. Never reuse a scoped question for
-another permit. Cursor tokens encode the actual ordering values. Choose ordering
+obtain the visible columns and a sealed operation. Call `compiled.bind(source)`
+to obtain the execution. A compiled scalar or whole-row plan binds to a query.
+Use the wire execution methods for JSON output so the bound permits also control
+presentation. A second, independent permit narrows the result further. Cursor tokens encode the actual ordering values. Choose ordering
 keys the caller may see, including the implicit tie-breaker. Check these keys as
 projected columns even if the endpoint discards them. Validate access before
 reporting a malformed cursor or a zero limit.

@@ -305,7 +305,7 @@ fn pull_first_rows_pages_and_async_try_for_each_work_and_cancel_on_user_error() 
             ids.push(item.id);
         }
         assert!(rows.report().is_some());
-        Ok::<_, EvalError>(ids)
+        Ok::<_, PageError<EvalError>>(ids)
     })
     .unwrap();
     assert_eq!(seen_next, vec![10, 20, 30, 42, 50]);
@@ -369,7 +369,7 @@ fn pull_first_rows_pages_and_async_try_for_each_work_and_cancel_on_user_error() 
             }),
     )
     .unwrap_err();
-    assert_eq!(loop_err, EvalError::DivisionByZero);
+    assert_eq!(loop_err, PageError::Source(EvalError::DivisionByZero));
     assert_eq!(partial, vec![10, 20]);
     assert_eq!(canceled_at, Some(2));
     assert!(!finished);

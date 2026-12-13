@@ -77,7 +77,10 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
         .on_finish(|_| panic!("a refused query never finishes"))
         .on_error(|_, _| errored.store(true, std::sync::atomic::Ordering::Relaxed));
     let mut rows = Feed::new(never_poll()).apply(&plan).rows().monitor(mon);
-    assert_eq!(rows.next().now_or_never().unwrap(), Err(refused.clone()));
+    assert_eq!(
+        rows.next().now_or_never().unwrap(),
+        Err(linqr::PageError::Source(refused.clone()))
+    );
     assert!(errored.load(std::sync::atomic::Ordering::Relaxed));
 
     let mut pages = Feed::new(never_poll())
@@ -233,7 +236,9 @@ fn evaluation_error_disconnects_a_live_sender() {
         .monitor(Monitor::new().on_item(|_, _| panic!("invalid data reached the callback")));
     assert!(matches!(
         rows.next().now_or_never(),
-        Some(Err(FeedError::Evaluation(EvalError::NonFiniteFloat)))
+        Some(Err(linqr::PageError::Source(FeedError::Evaluation(
+            EvalError::NonFiniteFloat
+        ))))
     ));
     drop(rows);
     assert!(tx.is_closed());
@@ -593,7 +598,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
             .try_for_each(async |_| Ok::<_, FeedError>(()))
             .now_or_never()
             .unwrap(),
-        Err(FeedError::UnsupportedDistinct)
+        Err(linqr::PageError::Source(FeedError::UnsupportedDistinct))
     );
     let mut distinct_pages = Feed::new(counted_left())
         .select(|r| r.id)
@@ -719,7 +724,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
             .try_for_each(async |_| Ok::<_, FeedError>(()))
             .now_or_never()
             .unwrap(),
-        Err(FeedError::UnsupportedJoin)
+        Err(linqr::PageError::Source(FeedError::UnsupportedJoin))
     );
     let mut joined_pages = make_joined().rows().pages(4);
     assert_eq!(
@@ -791,7 +796,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
             .try_for_each(async |_| Ok::<_, FeedError>(()))
             .now_or_never()
             .unwrap(),
-        Err(FeedError::UnsupportedJoin)
+        Err(linqr::PageError::Source(FeedError::UnsupportedJoin))
     );
     let mut rel_pages = make_without().rows().pages(4);
     assert_eq!(
@@ -1085,4 +1090,33 @@ async fn rolling_changes_and_signal_driven_watch_on_deliver_distinct_answers() {
             },
         ]]
     );
+}
+
+#[test]
+fn dropping_waits_preserves_filtered_input_and_partial_pages() {
+    let input = stream::iter((1..=65).map(|id| Event {
+        id,
+        visible: id == 65,
+    }));
+    let mut rows = Feed::new(input)
+        .query(|e| e.visible)
+        .select(|e| e.id)
+        .rows();
+    assert!(rows.next().now_or_never().is_none());
+    assert_eq!(rows.next().now_or_never(), Some(Ok(Some(65))));
+    assert_eq!(rows.next().now_or_never(), Some(Ok(None)));
+    assert_eq!(rows.report().unwrap().progress.seen, Some(65));
+
+    let (mut tx, rx) = mpsc::channel::<Event>(4);
+    let mut rows = Feed::new(rx).select(|e| e.id).rows();
+    for id in 1..=3 {
+        tx.try_send(Event { id, visible: true }).unwrap();
+    }
+    assert!(rows.pull(4).now_or_never().is_none());
+    assert_eq!(rows.position(), 0);
+    assert_eq!(rows.pull(2).now_or_never(), Some(Ok(Some(vec![1, 2]))));
+    assert_eq!(rows.next().now_or_never(), Some(Ok(Some(3))));
+    assert_eq!(rows.position(), 3);
+    drop(rows);
+    assert!(tx.is_closed());
 }

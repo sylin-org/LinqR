@@ -220,7 +220,10 @@ async fn errors_are_not_exhaustion_and_unsupported_views_fail_before_open() {
             .monitor(Monitor::new().on_item(|_, _| opened = true))
             .try_for_each(async |_| Ok::<_, FeedError>(()))
             .await,
-        Err(FeedError::Input(std::io::ErrorKind::NotFound, _))
+        Err(linqr::PageError::Source(FeedError::Input(
+            std::io::ErrorKind::NotFound,
+            _
+        )))
     ));
     assert!(!opened);
     assert!(fs.files(&missing).rows().pull_sync(1).is_err());

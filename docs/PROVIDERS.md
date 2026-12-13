@@ -74,8 +74,13 @@ Sync reads run on the calling thread. Async reads share a worker that starts on
 demand. A reader can alternate between `pull_sync` and `pull`. Dropping a reader
 cancels pending work and releases its statement at the next opportunity.
 `with_connection` requires exclusive mutable access. Close suspended statements
-first or the call returns an error. SQLite's own transaction and locking rules
-still apply.
+first or the call returns an error.
+
+Counted reads may materialize results to determine the output total. `.uncounted()`
+allows an earlier first row. Neither mode promises snapshot isolation from writes
+on the same connection. [SQLite leaves visibility of such writes undefined](https://www.sqlite.org/isolation.html)
+during an active read. Finish the traversal before changing its input on the same
+handle, or use separate connections with appropriate transaction isolation.
 
 **Use PostgreSQL fixture helpers only on disposable data.** `create_table`
 and `create_table_named` drop and recreate the target table.

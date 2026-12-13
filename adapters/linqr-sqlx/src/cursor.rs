@@ -65,10 +65,11 @@ impl SqlxCursor {
 
     pub(crate) async fn finish_worker(&mut self) -> Result<(), StorageError> {
         if let CursorInner::Stream { worker, .. } = &mut self.inner {
-            if let Some(handle) = worker.take() {
-                return handle
-                    .await
-                    .map_err(|err| StorageError::engine(err.to_string()))?;
+            if let Some(handle) = worker.as_mut() {
+                // A cancelled wait must leave the worker and any final error on the cursor.
+                let result = handle.await;
+                *worker = None;
+                return result.map_err(|err| StorageError::engine(err.to_string()))?;
             }
         }
         Ok(())
@@ -97,5 +98,38 @@ impl AsyncCursor for SqlxCursor {
                 CursorInner::Buffered { rows } => Ok(rows.pop_front()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Waker};
+
+    #[tokio::test]
+    async fn cancelled_wait_for_worker_preserves_its_failure() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let mut cursor = SqlxCursor::stream(
+            rx,
+            tokio::spawn(async move {
+                blocked.await.unwrap();
+                Err(StorageError::engine("late failure"))
+            }),
+        );
+        {
+            let mut next = cursor.next_item();
+            assert!(next
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+        }
+        release.send(()).unwrap();
+        assert!(matches!(
+            cursor.next_item().await,
+            Err(StorageError::Engine(_))
+        ));
+        assert!(cursor.next_item().await.unwrap().is_none());
     }
 }

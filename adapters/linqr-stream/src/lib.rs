@@ -17,7 +17,7 @@
 //! #[derive(Queryable)]
 //! struct Event { id: u64, visible: bool }
 //!
-//! async fn print_visible(stream: impl Stream<Item = Event>) -> Result<(), FeedError> {
+//! async fn print_visible(stream: impl Stream<Item = Event>) -> Result<(), PageError<FeedError>> {
 //!     let mut rows = Feed::new(stream)
 //!         .query(|event| event.visible)
 //!         .take(10)
@@ -44,11 +44,11 @@ use linqr::join::{
     RelationshipBackend,
 };
 use linqr::monitor::RunFacts;
-use linqr::query::{AsyncExecutor, Fetch, IntoFilter};
+use linqr::query::{AsyncExecutor, Fetch};
 use linqr::rows::{AsyncCursor, RowSource};
 use linqr::scoped::{prepend_scope_logical, prepend_scope_logical_ops, prepend_scope_plan};
 use linqr::streaming::{eval_projected_scalars, StreamingSelection, StreamingStages};
-use linqr::{EvalError, FromRow, LinqSource, Plan, PlanAlgebraError, Queryable, Question};
+use linqr::{EvalError, FromRow, LinqSource, Plan, Queryable, Question, ScopeExt};
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -100,35 +100,17 @@ impl<S: RowStream> Feed<S> {
     }
 }
 
-impl<S: RowStream> Feed<S>
+impl<S: RowStream> ScopeExt for Feed<S>
 where
     S::Item: Queryable,
 {
-    /// Returns a sealed stream handle that only observes arrivals matching `f`.
-    /// The mandatory scope runs ahead of stage 0 and cannot be widened by `.or(..)` or `.take(..)`.
-    pub fn scoped<R, F>(self, f: F) -> ScopedFeed<S>
-    where
-        R: IntoFilter<S::Item>,
-        F: Fn(&<S::Item as Queryable>::Proxy) -> R,
-    {
-        ScopedFeed {
-            stream: self.stream,
-            mandatory_scope: S::Item::filter(f),
-        }
-    }
+    type Scoped = ScopedFeed<S>;
 
-    /// Seals a typed [`Filter`] ahead of all caller-supplied query stages.
-    pub fn scoped_filter(self, filter: &Filter<S::Item>) -> ScopedFeed<S> {
+    fn scoped_filter(self, filter: &Filter<S::Item>) -> Self::Scoped {
         ScopedFeed {
             stream: self.stream,
             mandatory_scope: filter.clone(),
         }
-    }
-
-    /// Validates and seals a filter-only [`Plan`] ahead of all caller-supplied query stages.
-    pub fn try_scoped_plan(self, plan: &Plan<S::Item>) -> Result<ScopedFeed<S>, PlanAlgebraError> {
-        let filter = Filter::try_from(plan.clone())?;
-        Ok(self.scoped_filter(&filter))
     }
 }
 
@@ -141,34 +123,17 @@ where
     mandatory_scope: Filter<S::Item>,
 }
 
-impl<S: RowStream> ScopedFeed<S>
+impl<S: RowStream> ScopeExt for ScopedFeed<S>
 where
     S::Item: Queryable,
 {
-    /// Narrows this scoped feed further by conjoining another mandatory filter.
-    pub fn scoped<R, F>(self, f: F) -> Self
-    where
-        R: IntoFilter<S::Item>,
-        F: Fn(&<S::Item as Queryable>::Proxy) -> R,
-    {
-        Self {
-            stream: self.stream,
-            mandatory_scope: self.mandatory_scope.query(f),
-        }
-    }
+    type Scoped = Self;
 
-    /// Narrows this scoped feed further by conjoining another typed [`Filter`].
-    pub fn scoped_filter(self, filter: &Filter<S::Item>) -> Self {
+    fn scoped_filter(self, filter: &Filter<S::Item>) -> Self {
         Self {
             stream: self.stream,
             mandatory_scope: self.mandatory_scope.then(filter),
         }
-    }
-
-    /// Validates and narrows this scoped feed further with a filter-only [`Plan`].
-    pub fn try_scoped_plan(self, plan: &Plan<S::Item>) -> Result<Self, PlanAlgebraError> {
-        let filter = Filter::try_from(plan.clone())?;
-        Ok(self.scoped_filter(&filter))
     }
 }
 
@@ -452,6 +417,9 @@ where
     selection: Option<Result<StreamingSelection<S::Item, Out, M>, FeedError>>,
 }
 
+// The stream is pinned independently. The selection moves into the cursor.
+impl<S: RowStream, Out, M> Unpin for OpenFeedFuture<S, Out, M> where S::Item: Queryable {}
+
 impl<S: RowStream, Out: FromRow, M> Future for OpenFeedFuture<S, Out, M>
 where
     S::Item: Queryable,
@@ -459,7 +427,7 @@ where
     type Output = Result<(RunFacts, FeedCursor<S, Out, M>), FeedError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
         let selection = match this
             .selection
             .take()

@@ -24,7 +24,7 @@ mod source;
 use linqr::ir::{PlanArena, WholeRowMode};
 use linqr::prelude::*;
 use linqr::scoped::prepend_scope_plan;
-use linqr::{PlanAlgebraError, SyncAdapter};
+use linqr::SyncAdapter;
 use linqr_stream::Feed;
 use std::path::{Path, PathBuf};
 
@@ -111,33 +111,6 @@ impl Entries {
         }
     }
 
-    /// Returns a sealed handle that only observes entries matching `f`.
-    /// The mandatory scope runs ahead of stage 0 and cannot be widened by `.or(..)` or `.take(..)`.
-    pub fn scoped<R, F>(&self, f: F) -> ScopedEntries
-    where
-        R: linqr::query::IntoFilter<FileEntry>,
-        F: Fn(&FileEntryProxy) -> R,
-    {
-        self.scoped_filter(&FileEntry::filter(f))
-    }
-
-    /// Seals a typed [`Filter`] ahead of all caller-supplied query stages.
-    pub fn scoped_filter(&self, filter: &Filter<FileEntry>) -> ScopedEntries {
-        ScopedEntries {
-            entries: self.clone(),
-            mandatory_scope: filter.clone(),
-        }
-    }
-
-    /// Validates and seals a filter-only [`Plan`] ahead of all caller-supplied query stages.
-    pub fn try_scoped_plan(
-        &self,
-        plan: &Plan<FileEntry>,
-    ) -> Result<ScopedEntries, PlanAlgebraError> {
-        let filter = Filter::try_from(plan.clone())?;
-        Ok(self.scoped_filter(&filter))
-    }
-
     /// Subscribes to `notify`-backed filesystem invalidation signals for this root directory
     /// with no background polling loop.
     pub fn signals(&self) -> Result<FsSignals, FeedError> {
@@ -153,30 +126,29 @@ pub struct ScopedEntries {
     mandatory_scope: Filter<FileEntry>,
 }
 
-impl ScopedEntries {
-    /// Narrows this scoped handle further by conjoining another mandatory filter.
-    pub fn scoped<R, F>(&self, f: F) -> Self
-    where
-        R: linqr::query::IntoFilter<FileEntry>,
-        F: Fn(&FileEntryProxy) -> R,
-    {
-        self.scoped_filter(&FileEntry::filter(f))
-    }
+impl ScopeExt for &Entries {
+    type Scoped = ScopedEntries;
 
-    /// Narrows this scoped handle further by conjoining another typed [`Filter`].
-    pub fn scoped_filter(&self, filter: &Filter<FileEntry>) -> Self {
-        Self {
+    fn scoped_filter(self, filter: &Filter<FileEntry>) -> ScopedEntries {
+        ScopedEntries {
+            entries: self.clone(),
+            mandatory_scope: filter.clone(),
+        }
+    }
+}
+
+impl ScopeExt for &ScopedEntries {
+    type Scoped = ScopedEntries;
+
+    fn scoped_filter(self, filter: &Filter<FileEntry>) -> ScopedEntries {
+        ScopedEntries {
             entries: self.entries.clone(),
             mandatory_scope: self.mandatory_scope.clone().then(filter),
         }
     }
+}
 
-    /// Validates and narrows this scoped handle with a filter-only [`Plan`].
-    pub fn try_scoped_plan(&self, plan: &Plan<FileEntry>) -> Result<Self, PlanAlgebraError> {
-        let filter = Filter::try_from(plan.clone())?;
-        Ok(self.scoped_filter(&filter))
-    }
-
+impl ScopedEntries {
     /// Subscribes to `notify`-backed filesystem invalidation signals for the underlying root.
     pub fn signals(&self) -> Result<FsSignals, FeedError> {
         self.entries.signals()

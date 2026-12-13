@@ -16,12 +16,17 @@ pub trait ExplainSource: LinqSource {
         K: Terminal,
         Self::Demand: From<K>,
     {
+        if let Some(error) = question.terminal().preparation_error() {
+            return Self::explain_error(error);
+        }
         self.explain_plan(
             question.plan().clone(),
             question.terminal().clone().into(),
             question.describe(),
         )
     }
+
+    fn explain_error(error: crate::question::PreparationError) -> Self::Explanation;
 
     fn explain_plan(
         self,

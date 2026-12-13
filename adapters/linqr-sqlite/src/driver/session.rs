@@ -101,7 +101,11 @@ impl Session {
                 batch,
             },
         );
-        let batch = self.step(&key)?;
+        let mut batch = self.step(&key)?;
+        // Opening must report a failed first row before publishing startup facts.
+        if matches!(batch.rows.front(), Some(Err(_))) {
+            batch.next()?;
+        }
         Ok((batch.total, batch))
     }
 
@@ -121,9 +125,6 @@ impl Session {
             batch.done = true;
             if let Err(error) = result {
                 // Preserve the order of successful rows and a later failure.
-                if batch.rows.is_empty() {
-                    return Err(error);
-                }
                 batch.rows.push_back(Err(error));
             }
         }

@@ -68,8 +68,8 @@ async databases, streams) or `.run()?` on synchronous sources (`Vec`, slices, `S
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `rows()` | Open a single pull-based `Rows` cursor over any source. | `let mut cursor = (&table).apply(&plan).rows();` |
-| `next` / `pull` / `pull_sync` | Pull one item or a batch of up to `n` items (`None` at exhaustion). | `while let Some(page) = cursor.pull(20).await? { .. }` |
+| `rows()` | Create a lazy `Rows` cursor over any source. | `let mut cursor = (&table).apply(&plan).rows();` |
+| `next` / `pull` / `pull_sync` | Read one item or up to `n`. [Resume after a timeout](QUERY.md#reading-rows-and-pages). | `while let Some(page) = cursor.pull(20).await? { .. }` |
 | `pages(n)` | Adapt a `Rows` cursor into fixed-size `Pages` batches. | `let mut pages = (&table).apply(&plan).pages(20);` |
 | `try_for_each` | Drain a `Rows` cursor through an async closure and return `RunReport`. | `cursor.try_for_each::<StorageError, _>(async \|row\| Ok(())).await?` |
 | `position` / `total` / `percent` | Read delivered count, exact output total (when known), and whole percentage synchronously. | `(cursor.position(), cursor.total(), cursor.percent())` |

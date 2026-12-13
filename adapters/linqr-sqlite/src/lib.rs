@@ -297,7 +297,9 @@ mod tests {
         assert!(err.reason::<linqr::DecodeError>().is_some(), "{err:?}");
 
         let mut rows = sensors.query(|s| s.id == 1).rows();
-        let row_err = rows.next_sync().unwrap_err();
+        let linqr::PageError::Source(row_err) = rows.next_sync().unwrap_err() else {
+            panic!("expected a source error")
+        };
         assert!(matches!(row_err, StorageError::Engine(_)), "{row_err:?}");
         assert!(row_err.reason::<linqr::DecodeError>().is_some(), "{row_err:?}");
 

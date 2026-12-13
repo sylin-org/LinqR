@@ -99,30 +99,29 @@ share the exact struct name without leaking `*Proj` wrapper types.
 
 ## 2. Unified execution (`Exec`), cursors (`Rows`), and observation (`Monitor`)
 
-[ADR 0044](adr/0044-query-execution-ownership.md) explains how LinqR separates
-reusable intent from the state of each invocation.
+[ADR 0046](adr/0046-question-binding-run.md) defines three ownership rules.
 
 | Owner | Lifetime | Responsibility |
 | --- | --- | --- |
-| `Plan` and `Question` | Reusable across sources | The ordered operations, captured values and terminal. A seek question holds the rewritten plan and the layout for decoding a page. |
-| `Exec` | One source binding | Pair a question with its source and optional observer. Building the handle performs no I/O. |
-| Run or open cursor | One execution | Check access against the current source, apply its mandatory scope, obtain rows or a scalar, and track progress, errors and cancellation. Totals can become known after the first pull. |
+| Question | Reusable | Prepare the complete logical query, including policy predicates, cursor keys, lookahead and any preparation failure. Inspection and execution use that same question. |
+| Binding | One source and question | Check the caller's operations against the source capabilities. Keep mandatory predicates separate until every layer has checked the user operations. Retain output masking through serialization. |
+| Run | One execution | Own dispatch, pending work, observed facts, partial pages and completion. A borrowed wait can be interrupted and resumed. |
 
 - **Execution.** Use `.await` on any supported source and `.run()` on synchronous sources.
-  For `InMemory` and `SyncAdapter` a single future calls `QuestionSync` on first poll.
+  Converting an execution into a future is inert. First poll starts authorization,
+  monitoring and dispatch. `InMemory` and `SyncAdapter` call `QuestionSync` at that point.
   A synchronous terminal needs no separate async implementation in those families.
   `AsyncAdapter` uses the driver's own future and can independently support `.run()`.
   A saved question stays borrowed through synchronous execution and first-poll
   execution. An asynchronous driver takes ownership when it needs the plan.
   [ADR 0045](adr/0045-suspended-sqlite-readers.md) covers SQLite's shared cursor.
-- **Restrictions.** `Restricted<S, Cap>` carries a row filter, a borrowed guard or
-  a permit. Row-only scopes preserve the source error type. Each checked terminal
-  declares its access once for both delivery modes. Storage keeps mandatory row
-  filters on relation leaves so each join input is scoped before its first stage.
-- **Single pull cursor (`Rows`):** `.rows()` opens a pull-based cursor supporting `.next()`,
-  `.pull(n)` (`pull_sync(n)`), `.pages(n)`, `.try_for_each`, and synchronous `position()`,
-  `total()`, and `percent()` readers. Dropping `Rows` or cancelling an in-flight `pull` drops the
-  underlying cursor immediately and fires `on_cancel`.
+- **Restrictions.** `ScopeExt` captures and validates a row restriction once. Each source
+  supplies its sealed handle. A dataset retains filters on individual relation leaves,
+  so each join input is scoped before its first stage. Checked bindings retain the
+  source's guards and check the same terminal access in both delivery modes.
+- **Traversal.** `Rows` owns one opening operation, cursor and partial page. `next()`,
+  `pull(n)` and `pages(n)` share the [same delivery rules](QUERY.md#reading-rows-and-pages).
+  Dropping the traversal cancels outstanding work.
 - **Standalone observation (`Monitor`):** Observation lives outside `Plan` and attaches at the
   execution leaf via `.monitor(mon)` or `.report()`, keeping logical plans pure and reusable.
 

@@ -13,37 +13,82 @@ use crate::query::{IntoFilter, LinqSource, PlanAlgebraError};
 use std::borrow::Borrow;
 
 /// A source with a private capability. Narrowing never exposes the underlying source.
-#[derive(Clone)]
 pub struct Restricted<S: LinqSource, Cap> {
     pub(crate) source: S,
     pub(crate) auth: Cap,
+    #[cfg(feature = "guard")]
+    pub(crate) sealed: Option<crate::guard::SealedScope<S::Entity>>,
+}
+
+impl<S: LinqSource + Clone, Cap: Clone> Clone for Restricted<S, Cap> {
+    fn clone(&self) -> Self {
+        Self {
+            source: self.source.clone(),
+            auth: self.auth.clone(),
+            #[cfg(feature = "guard")]
+            sealed: self.sealed.clone(),
+        }
+    }
 }
 
 /// Row-only scopes keep the source error type. Checked capabilities wrap it.
 #[doc(hidden)]
-pub trait Capability {
+pub trait Capability<T: Queryable> {
+    const CHECKED: bool = true;
+    #[cfg(feature = "guard")]
+    fn presentation(&self, _out: &mut crate::guard::PermitSet<T>) {}
     type Family<F>;
 }
 
-impl<T: Queryable> Capability for Filter<T> {
+impl<T: Queryable> Capability<T> for Filter<T> {
+    const CHECKED: bool = false;
     type Family<F> = F;
 }
 
-impl<S: LinqSource, Cap: Capability> LinqSource for Restricted<S, Cap> {
+impl<S: LinqSource, Cap: Capability<S::Entity>> LinqSource for Restricted<S, Cap> {
+    type Entity = S::Entity;
+    type Family = Cap::Family<S::Family>;
+
+    #[cfg(feature = "guard")]
+    fn __bind_scope(
+        &mut self,
+        scope: crate::guard::SealedScope<S::Entity>,
+    ) -> Option<crate::guard::SealedScope<S::Entity>> {
+        if !Cap::CHECKED {
+            return Some(scope);
+        }
+        if let Some(scope) = self.source.__bind_scope(scope) {
+            match &mut self.sealed {
+                Some(existing) => existing.append(scope),
+                None => self.sealed = Some(scope),
+            }
+        }
+        None
+    }
+
+    fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
+        self.source.prior_touches(out);
+    }
+
+    #[cfg(feature = "guard")]
+    fn __presentation(&self, out: &mut crate::guard::PermitSet<S::Entity>) {
+        self.source.__presentation(out);
+        self.auth.presentation(out);
+    }
+}
+
+impl<S: LinqSource + Clone, Cap: Capability<S::Entity> + Clone> LinqSource for &Restricted<S, Cap> {
     type Entity = S::Entity;
     type Family = Cap::Family<S::Family>;
 
     fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
         self.source.prior_touches(out);
     }
-}
 
-impl<S: LinqSource + Clone, Cap: Capability + Clone> LinqSource for &Restricted<S, Cap> {
-    type Entity = S::Entity;
-    type Family = Cap::Family<S::Family>;
-
-    fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
-        self.source.prior_touches(out);
+    #[cfg(feature = "guard")]
+    fn __presentation(&self, out: &mut crate::guard::PermitSet<S::Entity>) {
+        self.source.__presentation(out);
+        self.auth.presentation(out);
     }
 }
 
@@ -59,6 +104,8 @@ impl<S: LinqSource + Clone> Scoped<S> {
     {
         Self {
             source: self.source.clone(),
+            #[cfg(feature = "guard")]
+            sealed: None,
             auth: self.auth.clone().query(f),
         }
     }
@@ -67,6 +114,8 @@ impl<S: LinqSource + Clone> Scoped<S> {
     pub fn scoped_filter(&self, filter: &Filter<S::Entity>) -> Self {
         Self {
             source: self.source.clone(),
+            #[cfg(feature = "guard")]
+            sealed: None,
             auth: self.auth.clone().then(filter),
         }
     }
@@ -76,6 +125,8 @@ impl<S: LinqSource> Scoped<S> {
     pub(crate) fn new(source: S, mandatory_scope: Filter<S::Entity>) -> Self {
         Self {
             source,
+            #[cfg(feature = "guard")]
+            sealed: None,
             auth: mandatory_scope,
         }
     }
@@ -85,31 +136,34 @@ impl<S: LinqSource> Scoped<S> {
     }
 }
 
-/// Extension methods attaching a sealed mandatory row scope to any in-memory collection source.
-pub trait ScopeExt: MemSource {
-    /// Returns a source that can only observe rows matching `f`.
-    /// The scope is sealed ahead of stage 0: `.or(..)` and `.take(..)` cannot escape or leak across it.
-    fn scoped<R, F>(self, f: F) -> Scoped<Self>
+/// Shared capture and validation for a sealed source. Each provider
+/// determines where its private filter belongs (for example, on a join input).
+pub trait ScopeExt: LinqSource {
+    type Scoped: LinqSource<Entity = Self::Entity>;
+
+    fn scoped<R, F>(self, f: F) -> Self::Scoped
     where
         R: IntoFilter<Self::Entity>,
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> R,
     {
-        Scoped::new(self, Self::Entity::filter(f))
+        self.scoped_filter(&Self::Entity::filter(f))
     }
 
-    /// Seals a reusable [`Filter`] ahead of all caller-supplied query stages.
-    fn scoped_filter(self, filter: &Filter<Self::Entity>) -> Scoped<Self> {
-        Scoped::new(self, filter.clone())
-    }
+    /// Apply this restriction before the first user stage. Existing restrictions remain.
+    fn scoped_filter(self, filter: &Filter<Self::Entity>) -> Self::Scoped;
 
-    /// Seals a filter-only [`Plan`] ahead of all caller-supplied query stages.
-    fn try_scoped_plan(self, plan: &Plan<Self::Entity>) -> Result<Scoped<Self>, PlanAlgebraError> {
-        let filter = Filter::try_from(plan.clone())?;
-        Ok(Scoped::new(self, filter))
+    fn try_scoped_plan(self, plan: &Plan<Self::Entity>) -> Result<Self::Scoped, PlanAlgebraError> {
+        Ok(self.scoped_filter(&Filter::try_from(plan.clone())?))
     }
 }
 
-impl<S: MemSource> ScopeExt for S {}
+impl<S: MemSource> ScopeExt for S {
+    type Scoped = Scoped<S>;
+
+    fn scoped_filter(self, filter: &Filter<S::Entity>) -> Self::Scoped {
+        Scoped::new(self, filter.clone())
+    }
+}
 
 impl<S: MemSource> MemSource for Scoped<S> {
     type Item = S::Item;

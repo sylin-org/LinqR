@@ -988,6 +988,118 @@ mod tests {
         id: i64,
     }
 
+    #[tokio::test]
+    async fn public_rows_resume_a_pending_open_and_refill() -> anyhow::Result<()> {
+        use linqr::prelude::*;
+        use std::future::IntoFuture;
+
+        let driver = SqliteDriver::from_connection(Connection::open_in_memory()?)?;
+        let table = driver.create_table::<Sample>()?;
+        driver.insert(&(1..=64).map(|id| Sample { id }).collect::<Vec<_>>())?;
+        let monitor = || Monitor::lifecycle().on_start(|_| panic!("unpolled execution started"));
+        drop((&table).count().monitor(monitor()).into_future());
+        drop((&table).count().report().monitor(monitor()).into_future());
+        drop(
+            (&table)
+                .seek_after(None, 0)
+                .monitor(monitor())
+                .into_future(),
+        );
+        assert!(driver.inner.worker.lock().unwrap().is_none());
+
+        let mut rows = (&table).order_by(|r| r.id).rows().uncounted();
+        for expected in [1, 34] {
+            {
+                let _busy = driver.lock_conn()?;
+                let mut waiting = std::pin::pin!(rows.next());
+                assert!(waiting
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending());
+            }
+            assert!(!rows.is_closed());
+            assert_eq!(rows.position(), expected - 1);
+            if expected == 1 {
+                assert!(matches!(rows.next_sync(), Err(PageError::Opening)));
+                assert_eq!(rows.next().await?.unwrap().id, 1);
+                for id in 2..=33 {
+                    assert_eq!(rows.next_sync()?.unwrap().id, id);
+                }
+            } else {
+                assert_eq!(rows.next_sync()?.unwrap().id, 34);
+            }
+        }
+        assert_eq!(rows.pull(64).await?.unwrap().len(), 30);
+        assert_eq!(rows.report().unwrap().progress.yielded, 64);
+
+        let mut cancelled = false;
+        {
+            let _busy = driver.lock_conn()?;
+            let mut opening = (&table)
+                .rows()
+                .monitor(Monitor::new().on_cancel(|_| cancelled = true));
+            let mut wait = std::pin::pin!(opening.next());
+            assert!(wait
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+        }
+        assert!(cancelled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_page_preserves_rows_and_the_next_refill_error() -> anyhow::Result<()> {
+        use linqr::prelude::*;
+
+        let driver = SqliteDriver::from_connection(Connection::open_in_memory()?)?;
+        let table = driver.create_table::<Sample>()?;
+        let bad = CURSOR_BUFFER_CAP as i64 + 2;
+        driver.insert(&(1..=bad).map(|id| Sample { id }).collect::<Vec<_>>())?;
+        let mut seen = Vec::new();
+        let mut failures = 0;
+        let mut rows = (&table)
+            .order_by(|r| r.id)
+            .select(|r| r.id * (r.id - bad) / (r.id - bad))
+            .rows()
+            .uncounted()
+            .monitor(
+                Monitor::new()
+                    .on_item(|item: &i64, _| seen.push(*item))
+                    .on_error(|_, _| failures += 1)
+                    .on_cancel(|_| panic!("only the wait was dropped"))
+                    .on_finish(|_| panic!("the query must fail")),
+            );
+        assert_eq!(rows.next_sync()?, Some(1));
+        assert_eq!(rows.next_sync()?, Some(2));
+        {
+            // The remaining buffered rows can be read, but the next refill must wait.
+            let _busy = driver.lock_conn()?;
+            let mut page = std::pin::pin!(rows.pull(CURSOR_BUFFER_CAP));
+            assert!(page
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+        }
+        assert_eq!(rows.position(), 2);
+        assert_eq!(rows.next().await?, Some(3));
+        assert_eq!(
+            rows.pull_sync(CURSOR_BUFFER_CAP - 2)?,
+            Some((4..bad).collect())
+        );
+        assert!(matches!(
+            rows.next().await,
+            Err(PageError::Source(StorageError::Eval(linqr::EvalError::DivisionByZero)))
+        ));
+        assert!(matches!(rows.next_sync(), Err(PageError::Closed)));
+        assert!(rows.report().is_none());
+        drop(rows);
+        assert_eq!(seen, (1..bad).collect::<Vec<_>>());
+        assert_eq!(failures, 1);
+        driver.with_connection(|_| ())?;
+        Ok(())
+    }
+
     #[test]
     fn an_idle_reader_bounds_decoded_rows_and_keeps_one_worker() {
         use linqr_store::{lower_to_physical, TerminalDemand};
