@@ -15,14 +15,18 @@ relational or document databases, and live streams.
 
 ## Manifest and crate layout
 
-Pin `linqr` and every `linqr-*` adapter crate in your workspace to the same
-version or Git revision. Replace `<revision>` with the commit you build against.
+Give `linqr` and every `linqr-*` adapter crate in your workspace the same
+version. An API can change between releases before `1.0.0`, so pin the exact
+version and commit the lockfile.
 
 ```toml
 [dependencies]
-linqr = { git = "https://github.com/sylin-org/LinqR", rev = "<revision>" }
-linqr-sqlite = { git = "https://github.com/sylin-org/LinqR", rev = "<revision>" }
+linqr = "=0.2.0-rc.1"
+linqr-sqlite = "=0.2.0-rc.1"
 ```
+
+To build from the repository instead, give every LinqR crate the same `git`
+URL and `rev`.
 
 - Keep domain crates on `linqr` alone. It pulls in no database driver, no async
   runtime, and no `serde`.
