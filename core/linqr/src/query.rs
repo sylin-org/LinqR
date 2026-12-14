@@ -524,12 +524,15 @@ impl<M> ComposeMode<M> for Projected { type Output = Projected; }
 
 impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     /// Appends a specification written against the current output type.
-    pub fn then<N, Next: ComposeMode<M>>(mut self, other: &Plan<O, N, Next>) -> Plan<T, N, Next::Output> {
-        let plan = self.logical.data_mut();
-        if let Some(error) = plan.arena.capture_error().or_else(|| other.capture_error()) {
-            plan.arena.refuse(error);
-            return Plan::from_logical(self.logical);
+    pub fn then<N, Next: ComposeMode<M>>(self, other: &Plan<O, N, Next>) -> Plan<T, N, Next::Output> {
+        Plan::from_logical(self.append_logical(other))
+    }
+
+    pub(crate) fn append_logical(mut self, other: &LogicalPlan<O>) -> LogicalPlan<T> {
+        if self.capture_error().is_some() {
+            return self.logical;
         }
+        let plan = self.logical.data_mut();
         let start = plan.stages.len();
         let gen_offset = plan
             .stages
@@ -590,8 +593,12 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
             plan.projections = other.projections().iter().copied().map(import).collect();
             plan.projection_start = start + other.projection_start();
         }
+        // Column checks must see the same completed stages as a directly bound plan.
+        if let Some(error) = other.capture_error() {
+            plan.arena.refuse(error);
+        }
         plan.refresh_mask();
-        Plan::from_logical(self.logical)
+        self.logical
     }
 
     /// Composes another specification onto this plan. Alias for [`Plan::then`].
@@ -723,7 +730,16 @@ impl<T: Queryable> Filter<T> {
 
     /// Evaluates this filter against a single in-memory row.
     pub fn matches(&self, row: &T) -> Result<bool, EvalError> {
+        self.matcher()?(row)
+    }
+
+    /// Capture is validated before any row-dependent short circuit.
+    pub(crate) fn matcher(&self) -> Result<impl Fn(&T) -> Result<bool, EvalError> + '_, EvalError> {
         self.validate()?;
+        Ok(move |row: &T| self.matches_validated(row))
+    }
+
+    fn matches_validated(&self, row: &T) -> Result<bool, EvalError> {
         if let Some(known) = self.known_filter() {
             return eval_known(known, row);
         }
@@ -743,9 +759,9 @@ impl<T: Queryable> Filter<T> {
 
     /// Classifies how a row's membership in this filter changed between `before` and `after`.
     pub fn classify(&self, before: Option<&T>, after: Option<&T>) -> Result<Transition, EvalError> {
-        self.validate()?;
-        let was = before.map(|r| self.matches(r)).transpose()?.unwrap_or(false);
-        let now = after.map(|r| self.matches(r)).transpose()?.unwrap_or(false);
+        let matches = self.matcher()?;
+        let was = before.map(&matches).transpose()?.unwrap_or(false);
+        let now = after.map(matches).transpose()?.unwrap_or(false);
         Ok(match (was, now) {
             (false, false) => Transition::Unmatched,
             (false, true) => Transition::Entered,

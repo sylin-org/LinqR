@@ -19,7 +19,7 @@ use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
     RelationshipBackend,
 };
-use linqr::ScopeExt;
+use linqr::scoped::{NarrowScope, ScopeExt};
 use linqr::{
     AsyncAdapter, AsyncCursor, AsyncExecutor, BoxFuture, Cardinality, Executor, Fetch, FromRow,
     LinqSource, Queryable, ReadyCursor, RowSource, RunFacts, SyncAdapter, SyncCursor,
@@ -625,9 +625,14 @@ impl<'a, D: DriverBase, T: Queryable, A: ScopableAccess> ScopeExt for &Dataset<'
     type Scoped = ScopedDataset<'a, D, T>;
 
     fn scoped_filter(self, filter: &Filter<T>) -> Self::Scoped {
-        let mut input = self.input.clone();
-        Arc::make_mut(&mut input.relation).push_mandatory_scope(filter);
-        Dataset::bind(input)
+        ScopedDataset::bind(self.input.clone()).narrow(filter)
+    }
+}
+
+impl<D: DriverBase, T: Queryable> NarrowScope for ScopedDataset<'_, D, T> {
+    fn narrow(mut self, filter: &Filter<T>) -> Self {
+        Arc::make_mut(&mut self.input.relation).push_mandatory_scope(filter);
+        self
     }
 }
 

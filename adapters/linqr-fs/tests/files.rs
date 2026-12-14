@@ -36,8 +36,17 @@ fn narrowing_a_source_preserves_each_handle() {
     let rust = entries.scoped(|f| f.matching("**/*.rs"));
     let nested = rust.scoped(|f| f.matching("nested/**"));
     assert_eq!(entries.count().run().unwrap(), 5);
-    assert_eq!(rust.count().run().unwrap(), 3);
     assert_eq!(nested.count().run().unwrap(), 2);
+
+    let filter = Permit::from_filter(FileEntry::filter(|f| f.matching("nested/**")));
+    let restricted = rust.permit(&Permit::unrestricted()).permit(&filter);
+    assert_eq!((&restricted).sum(|f| f.size).run().unwrap(), 6);
+    let summary = restricted
+        .summarize(|g| (g.count(), g.sum(|f| f.size + 4), g.sum(|f| f.depth)))
+        .run()
+        .unwrap();
+    assert_eq!(summary, (2, 14, 5));
+    assert_eq!(rust.count().run().unwrap(), 3);
 }
 
 #[tokio::test]

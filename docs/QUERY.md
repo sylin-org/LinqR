@@ -405,7 +405,12 @@ At a base single-entity source boundary, `.guarded(&guard, &context)` borrows a 
 context and `.permit(&permit)` attaches owned column rules and a sealed row filter.
 Combining them checks all applicable rules in one flat binding. Use `(&checked).count().run()?`
 to reuse a cloneable handle. A grant produced by `permit.and_filter(&extra)` shares its
-original checks. For multi-relation joins and semi-joins, attach row visibility per input
+original checks. A column guard preserves the known length of a collection.
+Adding a row filter makes its input total unknown in either attachment order.
+`permit.matches(&filter, &row)` validates capture before checking membership.
+It skips the caller's row expression when the scope excludes that row.
+
+For multi-relation joins and semi-joins, attach row visibility per input
 occurrence with `.scoped(..)` or `.scoped_permit(&permit)`. The latter applies only
 the row predicate. Use it for trusted joins. Two inputs of the same Rust type keep
 independent row scopes.

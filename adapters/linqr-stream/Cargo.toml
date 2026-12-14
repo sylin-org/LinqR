@@ -13,9 +13,10 @@ license.workspace = true
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["async-await"] }
 futures-core = "0.3"
-linqr = { workspace = true, features = ["default"] }
+linqr.workspace = true
 
 [dev-dependencies]
+linqr = { workspace = true, features = ["guard"] }
 futures-channel = "0.3"
 futures-util = "0.3"
 tokio.workspace = true

@@ -6,9 +6,7 @@
 
 use crate::collections::{try_run, MemSource, Owned};
 use crate::entity::Queryable;
-use crate::ir::{
-    EvalError, Filter, LogicalPlan, LogicalStage, OrderState, Plan, PlanArena,
-};
+use crate::ir::{EvalError, Filter, LogicalPlan, OrderState, Plan};
 use crate::query::{IntoFilter, LinqSource, PlanAlgebraError};
 use std::borrow::Borrow;
 
@@ -42,10 +40,6 @@ impl<S: LinqSource> Scoped<S> {
         }
     }
 
-    fn narrow(self, filter: &Filter<S::Entity>) -> Self {
-        Self::new(self.source, self.filter.then(filter))
-    }
-
     pub(crate) fn into_scoped_parts(self) -> (S, Filter<S::Entity>) {
         (self.source, self.filter)
     }
@@ -57,10 +51,22 @@ impl<S: LinqSource> Scoped<S> {
 #[doc(hidden)]
 pub trait BaseMemSource: MemSource {}
 
+/// An already scoped handle can only narrow its input. This consumes the handle
+/// so one-shot sources can add predicates without cloning their rows.
+pub trait NarrowScope: LinqSource {
+    fn narrow(self, filter: &Filter<Self::Entity>) -> Self;
+}
+
+impl<S: LinqSource> NarrowScope for Scoped<S> {
+    fn narrow(self, filter: &Filter<Self::Entity>) -> Self {
+        Self::new(self.source, self.filter.then(filter))
+    }
+}
+
 /// Shared capture and validation for a sealed source. Each provider
 /// determines where its private filter belongs (for example, on a join input).
 pub trait ScopeExt: LinqSource {
-    type Scoped: LinqSource<Entity = Self::Entity>;
+    type Scoped: NarrowScope<Entity = Self::Entity>;
 
     fn scoped<R, F>(self, f: F) -> Self::Scoped
     where
@@ -226,48 +232,7 @@ pub fn prepend_scope_logical<T: Queryable>(
     scope: &Filter<T>,
     user_plan: &LogicalPlan<T>,
 ) -> LogicalPlan<T> {
-    let mut out = Plan::<T>::new();
-    let data = out.logical.data_mut();
-    data.arena = PlanArena::for_schema(T::schema());
-    if let Some(error) = scope.capture_error().or(user_plan.capture_error()) { data.arena.refuse(error); }
-    let mut prepended = 0usize;
-    for stage in scope.stages() {
-        if let LogicalStage::Filter(id) = stage {
-            let imported = data.arena.import_expr(scope.arena(), *id);
-            data.stages.push(LogicalStage::Filter(imported));
-            prepended += 1;
-        }
-    }
-    for stage in user_plan.stages() {
-        data.stages.push(match stage {
-            LogicalStage::Filter(id) => {
-                LogicalStage::Filter(data.arena.import_expr(user_plan.arena(), *id))
-            }
-            LogicalStage::Sort(keys) => LogicalStage::Sort(
-                keys.iter()
-                    .map(|k| crate::ir::SortSpec {
-                        expr: data.arena.import_expr(user_plan.arena(), k.expr),
-                        dir: k.dir,
-                    })
-                    .collect(),
-            ),
-            LogicalStage::Skip(n) => LogicalStage::Skip(*n),
-            LogicalStage::Take(n) => LogicalStage::Take(*n),
-            LogicalStage::Group(spec) => LogicalStage::Group(spec.import_into(&mut data.arena, user_plan.arena())),
-        });
-    }
-    data.cursor_keys.extend(user_plan.cursor_keys().iter()
-        .map(|&id| data.arena.import_expr(user_plan.arena(), id)));
-    if !user_plan.projections().is_empty() {
-        data.projections = user_plan
-            .projections()
-            .iter()
-            .map(|&id| data.arena.import_expr(user_plan.arena(), id))
-            .collect();
-        data.projection_start = prepended + user_plan.projection_start();
-    }
-    data.refresh_mask();
-    out.logical
+    scope.clone().append_logical(user_plan)
 }
 
 /// Prepends `scope` onto `user_plan` and remaps a list of [`crate::ir::AggregateOp`] expressions
@@ -278,23 +243,10 @@ pub fn prepend_scope_logical_ops<T: Queryable>(
     user_plan: &LogicalPlan<T>,
     ops: &[crate::ir::AggregateOp],
 ) -> (LogicalPlan<T>, Vec<crate::ir::AggregateOp>) {
-    let (merged, measures) = scoped_measures::<T, ()>(scope, user_plan, ops);
-    (merged, measures.into_ops())
-}
-
-pub(crate) fn scoped_measures<T: Queryable, Out>(
-    scope: &Filter<T>,
-    plan: &LogicalPlan<T>,
-    ops: &[crate::ir::AggregateOp],
-) -> (LogicalPlan<T>, crate::question::Measures<Out>) {
-    let mut merged = prepend_scope_logical(scope, plan);
-    let measures = crate::question::Measures::build(|emit| {
-        for op in ops {
-            emit(op.import_into(&mut merged.data_mut().arena, plan.arena()));
-        }
-    });
-    merged.data_mut().refresh_mask();
-    (merged, measures)
+    let mut merged = prepend_scope_logical(scope, user_plan);
+    let arena = &mut merged.data_mut().arena;
+    let ops = ops.iter().map(|op| op.import_into(arena, user_plan.arena())).collect();
+    (merged, ops)
 }
 
 /// Typed [`Plan`] form of [`prepend_scope_logical`].

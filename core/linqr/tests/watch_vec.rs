@@ -59,6 +59,26 @@ fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
 
 #[cfg(feature = "guard")]
 #[test]
+fn detached_matches_validates_capture_but_skips_excluded_row_arithmetic() {
+    use linqr::guard::GuardedError;
+    let rows = tickets(1);
+    let excluded = Permit::from_filter(Ticket::filter(|t| t.id > 0));
+    let refused = Ticket::filter(|t| {
+        (0..=linqr::ir::MAX_DECISIONS_PER_PROBE).filter(|_| t.id >= 0).count() > 2
+    });
+    let expected = refused.validate().unwrap_err();
+    for result in [
+        excluded.matches(&refused, &rows[0]),
+        rows.permit(&excluded).apply(&refused).exists().run(),
+    ] {
+        assert!(matches!(result, Err(GuardedError::Source(e)) if e == expected));
+    }
+    let division = Ticket::filter(|t| 10 / t.id > 0);
+    assert!(!excluded.matches(&division, &rows[0]).unwrap());
+}
+
+#[cfg(feature = "guard")]
+#[test]
 fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes() {
     let rows = tickets(6);
     let mut facts = None;
@@ -69,6 +89,26 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
         .run().unwrap();
     assert_eq!(selected.len(), 6);
     assert_eq!(facts, Some(RunFacts::collection(6, Some(6))));
+    let visible = Permit::from_filter(Ticket::filter(|t| t.id < 2));
+    let columns = Permit::from_guard(Guard::new(), ());
+    let first = rows.permit(&visible).permit(&columns);
+    let (ids, report) = (&first).select(|t| t.id).all().report().run().unwrap();
+    assert_eq!(ids, [0, 1]);
+    assert_eq!(report.progress.facts.input_total, None);
+    assert_eq!(report.progress.seen, Some(2));
+    for source in [
+        rows.permit(&columns).permit(&visible),
+        rows.permit(&visible).guarded(&guard, &()),
+        checked.permit(&visible),
+    ] {
+        let (other, run) = (&source).select(|t| t.id).all().report().run().unwrap();
+        assert_eq!(other, ids);
+        assert_eq!(run.progress, report.progress);
+        let mut cursor = source.select(|t| t.id).rows();
+        assert_eq!(cursor.progress().facts.input_total, None);
+        assert_eq!(cursor.pull_sync(6).unwrap().unwrap(), ids);
+    }
+
     let hidden = Ticket::filter(|t| t.id < 0);
     assert_eq!(rows.permit(&Permit::from_filter(hidden)).count().run().unwrap(), 0);
 }

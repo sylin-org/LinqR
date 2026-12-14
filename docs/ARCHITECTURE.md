@@ -118,7 +118,9 @@ share the exact struct name without leaking `*Proj` wrapper types.
 - **Restrictions.** `ScopeExt::scoped_filter` seals a mandatory predicate on a
   base source. Each input of a join or semi-join owns its row scope. The
   `guard` feature adds column checks to single-entity sources through
-  `Restricted<'g, S>`. One binding collects borrowed guards and owned permits.
+  `Restricted<'g, S>`. Each distinct predicate narrows the scoped handle at
+  binding through `NarrowScope`. This keeps input totals and observed rows
+  consistent across column guard and row filter attachment orders.
   Every grant checks the question's distinct field uses before any grant
   receives an `on_access` notification. Cursor keys remain part of a saved
   window even when its final output changes. A bound wire selection owns both

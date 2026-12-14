@@ -1,6 +1,6 @@
 //! Live PostgreSQL execution over [`sqlx::PgPool`] and caller-owned [`sqlx::Transaction`]s,
 //! sharing value-free [`CompiledRelational`] templates via [`ArtifactCache`](linqr_store::ArtifactCache)
-//! across [`Db`], [`Table`], joins, semi-joins, sealed scopes, [`Permit`](linqr::guard::Permit)s,
+//! across [`Db`], [`Table`], joins, semi-joins, sealed scopes,
 //! [`Rows`](linqr::Rows) cursors, and [`Monitor`](linqr::Monitor)s.
 
 use crate::cursor::SqlxCursor;

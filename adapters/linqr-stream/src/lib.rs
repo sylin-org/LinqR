@@ -46,7 +46,7 @@ use linqr::join::{
 use linqr::monitor::RunFacts;
 use linqr::query::{AsyncExecutor, Fetch};
 use linqr::rows::{AsyncCursor, RowSource};
-use linqr::scoped::{prepend_scope_logical, prepend_scope_logical_ops, prepend_scope_plan};
+use linqr::scoped::{prepend_scope_logical, prepend_scope_logical_ops, prepend_scope_plan, NarrowScope};
 use linqr::streaming::{eval_projected_scalars, StreamingSelection, StreamingStages};
 use linqr::{EvalError, FromRow, LinqSource, Plan, Queryable, Question, ScopeExt};
 use std::fmt;
@@ -130,10 +130,17 @@ where
     type Scoped = Self;
 
     fn scoped_filter(self, filter: &Filter<S::Item>) -> Self {
-        Self {
-            stream: self.stream,
-            mandatory_scope: self.mandatory_scope.then(filter),
-        }
+        self.narrow(filter)
+    }
+}
+
+impl<S: RowStream> NarrowScope for ScopedFeed<S>
+where
+    S::Item: Queryable,
+{
+    fn narrow(mut self, filter: &Filter<S::Item>) -> Self {
+        self.mandatory_scope = self.mandatory_scope.then(filter);
+        self
     }
 }
 

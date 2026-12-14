@@ -216,15 +216,15 @@ impl Entries {
             return Out::try_from_row(&mut row.into_iter())
                 .map_err(|e| FeedError::Evaluation(EvalError::from(e)));
         }
-        let effective = effective_plan(scope, plan);
-        let mut stages =
-            StreamingStages::new(effective.clone()).expect("unbuffered plan is streaming");
+        let mut stages = StreamingStages::new(effective_plan(scope, plan))
+            .expect("unbuffered plan is streaming");
         self.validate_root()?;
         let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
         if !stages.is_done() {
             self.walk_sync(&self.root, false, |entry| {
                 if stages.accept(&entry)? {
-                    let arena = effective.arena();
+                    // Only the stages were remapped. The measures still index the caller's arena.
+                    let arena = plan.arena();
                     for (acc, &op) in accs.iter_mut().zip(ops) {
                         let val = match op.expr() {
                             None => Scalar::Null,

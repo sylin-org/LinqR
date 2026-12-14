@@ -12,12 +12,13 @@ license.workspace = true
 
 [dependencies]
 futures-core = "0.3"
-linqr = { workspace = true, features = ["default"] }
+linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["sql"] }
 sqlx = { version = "0.8.3", default-features = false, features = ["sqlite", "postgres", "json", "runtime-tokio", "uuid"] }
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+linqr = { workspace = true, features = ["guard", "policy"] }
 anyhow.workspace = true
 linqr-conformance.workspace = true
 linqr-fixture.workspace = true

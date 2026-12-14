@@ -11,11 +11,12 @@ exclude.workspace = true
 license.workspace = true
 
 [dependencies]
-linqr = { workspace = true, features = ["default"] }
+linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["sql"] }
 rusqlite = { workspace = true, features = ["hooks", "functions"] }
 
 [dev-dependencies]
+linqr = { workspace = true, features = ["guard", "policy"] }
 linqr-conformance.workspace = true
 anyhow.workspace = true
 tempfile = "3"

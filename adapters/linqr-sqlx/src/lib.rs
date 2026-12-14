@@ -4,8 +4,9 @@
 //! Use [`Postgres::pool`], [`Postgres::from_pool`], [`Postgres::connect`], or [`Postgres::tx`]
 //! for PostgreSQL, and [`SqlxSqlite::pool`], [`SqlxSqlite::from_pool`], [`SqlxSqlite::connect`],
 //! or [`SqlxSqlite::tx`] for headless SQLite. Each returns a [`Db`] handle backed by
-//! [`linqr_store`] with full query, join, semi-join, sealed scope, [`Permit`](linqr::guard::Permit),
+//! [`linqr_store`] with full query, join, semi-join, sealed scope,
 //! [`Rows`](linqr::Rows) cursor, and [`Monitor`](linqr::Monitor) support.
+//! Enable LinqR's `guard` feature to use `Permit` on these handles.
 //!
 //! For a caller-owned statement, compile a full query or a filter and use
 //! [`push_postgres`], [`push_postgres_with_tables`], [`push_sqlite`], or

@@ -13,7 +13,8 @@ usage rules and scalar veiling are external boundary concerns.
 ## Decision
 
 1. `ScopeExt` identifies a base source. Each implementation supplies one way
-   to seal a row predicate, `scoped_filter`. A failed capture remains a failed
+   to seal a row predicate, `scoped_filter`. Its scoped handle implements
+   `NarrowScope` for additional predicates. A failed capture remains a failed
    filter, even if no stage was emitted. Joins and semi-joins compose these
    scoped sources independently. Only the base source can create a checked
    binding. Execution family alone cannot establish that a source is a base.
@@ -23,7 +24,10 @@ usage rules and scalar veiling are external boundary concerns.
    All applicable grants validate distinct column uses before any `on_access`
    callback fires. A denial takes precedence over a cursor decoding error.
 3. A logical cursor window retains its effective ordering expressions as
-   required keys. Saving or composing the window preserves those expressions.
+   required keys. The field mask includes them independently of sort stages.
+   Composition imports completed stages, cursor keys and projections before
+   transferring a later capture error. This preserves column checks on the
+   captured prefix without allowing execution of a refused plan.
    The terminal supplies the final projection, so a count checks cursor keys
    without requiring every field of the entity.
 4. `BoundSelection` owns execution through `.run()` and `.await` and applies

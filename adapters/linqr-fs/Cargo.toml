@@ -12,13 +12,14 @@ license.workspace = true
 
 [dependencies]
 futures-core = "0.3"
-linqr = { workspace = true, features = ["default"] }
+linqr.workspace = true
 linqr-stream.workspace = true
 linqr-store = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["sync"] }
 notify = "8.2"
 
 [dev-dependencies]
+linqr = { workspace = true, features = ["guard"] }
 futures-util = "0.3"
 tempfile = "3"
 tokio = { workspace = true, features = ["time"] }

@@ -1,7 +1,7 @@
 //! Boundary column-usage governance, value veiling, and sealed capabilities (`Guard`, `Permit`).
 //!
 //! [`Guard`] evaluates application column policies (`Filter`, `Sort`, `Project`, `Explain`) and
-//! scalar transformations (`veil_scalar`) against a finished [`LogicalPlan`] or [`Question`].
+//! scalar transformations (`veil_scalar`) against a finished [`LogicalPlan`] or [`Question`](crate::Question).
 //! [`Permit`] pairs a flat column policy set with a sealed mandatory row [`Filter`] at a source
 //! or wire boundary, keeping the core query algebra and physical storage tier completely
 //! governance-agnostic.
@@ -23,9 +23,9 @@ use crate::monitor::{ActiveRun, Observe, RunFacts, RunReport};
 #[cfg(test)]
 use crate::query::{AsyncExecutor, Fetch};
 use crate::query::LinqSource;
-use crate::question::{Exists, Measures, NotExists, Question, RowCount};
+use crate::question::{Exists, Measures, NotExists, RowCount};
 use crate::rows::{AsyncCursor, RowSource, SyncRowSource};
-use crate::scoped::ScopeExt;
+use crate::scoped::{NarrowScope, ScopeExt};
 use crate::Queryable;
 use std::collections::BTreeSet;
 use std::fmt::Display;
@@ -513,6 +513,32 @@ impl<T: Queryable> Clone for Columns<'_, T> {
 }
 
 impl<T: Queryable> Columns<'_, T> {
+    fn check_access(
+        &self,
+        plan: &LogicalPlan<T>,
+        projection: ProjectionAccess<'_>,
+        notify: bool,
+    ) -> Result<(), Denied> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let touches = collect_plan_touches(plan, projection);
+        let schema = T::schema();
+        for rule in &self.0 {
+            for &(fid, usage) in &touches {
+                rule.check(schema.col(FieldId(fid)), usage)?;
+            }
+        }
+        if notify {
+            for rule in &self.0 {
+                for &(fid, usage) in &touches {
+                    rule.publish(schema.col(FieldId(fid)), usage);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn allows(&self, column: &ColumnDef, usage: ColumnUsage) -> bool {
         self.0.iter().all(|g| g.allows(column, usage))
     }
@@ -554,18 +580,15 @@ impl<T: Queryable> ScalarPresenter for ProjectedColumns<'_, '_, T> {
     }
 }
 
-/// An owned grant of row and column access.
-pub type Permit<T> = Access<'static, T>;
-
-/// Ordered predicate contributions retain their identity across narrowing.
-/// The combined filter is prepared once per binding, independent of its questions.
-pub struct Access<'g, T: Queryable> {
+/// An owned grant of row and column access. The combined predicate serves
+/// detached checks and initial binding. Its parts retain identity across narrowing.
+pub struct Permit<T: Queryable> {
     parts: Vec<Arc<Filter<T>>>,
     scope: Filter<T>,
-    columns: Columns<'g, T>,
+    columns: Columns<'static, T>,
 }
 
-impl<T: Queryable> Clone for Access<'_, T> {
+impl<T: Queryable> Clone for Permit<T> {
     fn clone(&self) -> Self {
         Self {
             parts: self.parts.clone(),
@@ -575,13 +598,13 @@ impl<T: Queryable> Clone for Access<'_, T> {
     }
 }
 
-impl<T: Queryable> ScalarPresenter for Access<'_, T> {
+impl<T: Queryable> ScalarPresenter for Permit<T> {
     fn replacement(&self, column: Option<&ColumnDef>, value: &Scalar) -> Option<String> {
         self.columns.replacement(column, value)
     }
 }
 
-impl<'g, T: Queryable> Access<'g, T> {
+impl<T: Queryable> Permit<T> {
     pub fn unrestricted() -> Self {
         Self {
             parts: Vec::new(),
@@ -591,14 +614,17 @@ impl<'g, T: Queryable> Access<'g, T> {
     }
 
     pub fn from_filter(filter: Filter<T>) -> Self {
-        let mut access = Self::unrestricted();
-        access.include(Arc::new(filter));
-        access
+        let mut permit = Self::unrestricted();
+        if !filter.is_identity() {
+            permit.parts.push(Arc::new(filter.clone()));
+            permit.scope = filter;
+        }
+        permit
     }
 
     pub fn new<Ctx>(filter: Filter<T>, guard: Guard<Ctx>, context: Ctx) -> Self
     where
-        Ctx: Send + Sync + 'g,
+        Ctx: Send + Sync + 'static,
     {
         let mut access = Self::from_filter(filter);
         access
@@ -610,44 +636,18 @@ impl<'g, T: Queryable> Access<'g, T> {
 
     pub fn from_guard<Ctx>(guard: Guard<Ctx>, context: Ctx) -> Self
     where
-        Ctx: Send + Sync + 'g,
+        Ctx: Send + Sync + 'static,
     {
         Self::new(Filter::empty(), guard, context)
-    }
-
-    fn pending_scope(&self) -> Option<&Filter<T>> {
-        (!self.scope.is_identity()).then_some(&self.scope)
-    }
-
-    fn include(&mut self, filter: Arc<Filter<T>>) {
-        if filter.is_identity()
-            || self.parts.iter().any(|f| Arc::ptr_eq(f, &filter))
-        {
-            return;
-        }
-        self.scope = if self.pending_scope().is_none() {
-            (*filter).clone()
-        } else {
-            self.scope.clone().then(&filter)
-        };
-        self.parts.push(filter);
-    }
-
-    fn merge(&mut self, permit: &Permit<T>) {
-        for part in &permit.parts {
-            self.include(part.clone());
-        }
-        for guard in &permit.columns.0 {
-            if !self.columns.0.iter().any(|g| Arc::ptr_eq(g, guard)) {
-                self.columns.0.push(guard.clone());
-            }
-        }
     }
 
     /// Narrow a grant without changing the identity of its existing checks.
     pub fn and_filter(&self, extra: &Filter<T>) -> Self {
         let mut narrowed = self.clone();
-        narrowed.include(Arc::new(extra.clone()));
+        if !extra.is_identity() {
+            narrowed.scope = narrowed.scope.then(extra);
+            narrowed.parts.push(Arc::new(extra.clone()));
+        }
         narrowed
     }
 
@@ -662,12 +662,12 @@ impl<'g, T: Queryable> Access<'g, T> {
             GuardDemand::Rows => ProjectionAccess::Rows,
             GuardDemand::ScalarAggregate => ProjectionAccess::Cardinality,
         };
-        self.check_access(plan, projection, true)
+        self.columns.check_access(plan, projection, true)
     }
 
     /// Check a detached row question without recording an execution.
     pub fn validate_rows(&self, plan: &LogicalPlan<T>) -> Result<(), Denied> {
-        self.check_access(plan, ProjectionAccess::Rows, false)
+        self.columns.check_access(plan, ProjectionAccess::Rows, false)
     }
 
     /// Checks a whole-query aggregate request under this capability's guard.
@@ -676,33 +676,7 @@ impl<'g, T: Queryable> Access<'g, T> {
         plan: &LogicalPlan<T>,
         ops: &[AggregateOp],
     ) -> Result<(), Denied> {
-        self.check_access(plan, ProjectionAccess::Measures(ops), true)
-    }
-
-    fn check_access(
-        &self,
-        plan: &LogicalPlan<T>,
-        projection: ProjectionAccess<'_>,
-        notify: bool,
-    ) -> Result<(), Denied> {
-        if self.columns.0.is_empty() {
-            return Ok(());
-        }
-        let touches = collect_plan_touches(plan, projection);
-        let schema = T::schema();
-        for rule in &self.columns.0 {
-            for &(fid, usage) in &touches {
-                rule.check(schema.col(FieldId(fid)), usage)?;
-            }
-        }
-        if notify {
-            for rule in &self.columns.0 {
-                for &(fid, usage) in &touches {
-                    rule.publish(schema.col(FieldId(fid)), usage);
-                }
-            }
-        }
-        Ok(())
+        self.columns.check_access(plan, ProjectionAccess::Measures(ops), true)
     }
 
     pub fn is_column_allowed(&self, column: &ColumnDef, usage: ColumnUsage) -> bool {
@@ -713,7 +687,7 @@ impl<'g, T: Queryable> Access<'g, T> {
         self.scalar(Some(column), value)
     }
 
-    pub fn presenter(&self) -> &Columns<'g, T> {
+    pub fn presenter(&self) -> &Columns<'static, T> {
         &self.columns
     }
 
@@ -724,8 +698,9 @@ impl<'g, T: Queryable> Access<'g, T> {
         row: &T,
     ) -> Result<bool, GuardedError<crate::EvalError>> {
         self.check_demand(filter, GuardDemand::ScalarAggregate)?;
-        let check = |predicate: &Filter<T>| predicate.matches(row).map_err(GuardedError::Source);
-        Ok(check(&self.scope)? && check(filter)?)
+        let scope = self.scope.matcher().map_err(GuardedError::Source)?;
+        let matches = filter.matcher().map_err(GuardedError::Source)?;
+        Ok(scope(row).map_err(GuardedError::Source)? && matches(row).map_err(GuardedError::Source)?)
     }
 }
 
@@ -736,7 +711,8 @@ pub struct GuardedFamily<F>(PhantomData<fn() -> F>);
 /// A single-entity base source bound to flat row and column restrictions at the boundary.
 pub struct Restricted<'g, S: LinqSource> {
     source: S,
-    access: Access<'g, S::Entity>,
+    parts: Vec<Arc<Filter<S::Entity>>>,
+    columns: Columns<'g, S::Entity>,
 }
 
 pub type Permitted<S> = Restricted<'static, S>;
@@ -745,7 +721,8 @@ impl<S: LinqSource + Clone> Clone for Restricted<'_, S> {
     fn clone(&self) -> Self {
         Self {
             source: self.source.clone(),
-            access: self.access.clone(),
+            parts: self.parts.clone(),
+            columns: self.columns.clone(),
         }
     }
 }
@@ -763,7 +740,7 @@ impl<S: LinqSource + Clone> LinqSource for &Restricted<'_, S> {
 /// Convert a base or already-restricted single-entity source into one flat boundary binding.
 #[doc(hidden)]
 pub trait IntoRestricted: LinqSource {
-    type Base: LinqSource<Entity = Self::Entity>;
+    type Base: NarrowScope<Entity = Self::Entity>;
     fn into_restricted<'g>(self) -> Restricted<'g, Self::Base>
     where
         Self: 'g;
@@ -780,7 +757,7 @@ impl<R: ScopeExt> IntoRestricted for R {
     }
 }
 
-impl<S: LinqSource> IntoRestricted for Restricted<'_, S> {
+impl<S: NarrowScope> IntoRestricted for Restricted<'_, S> {
     type Base = S;
     fn into_restricted<'g>(self) -> Restricted<'g, S>
     where
@@ -790,7 +767,7 @@ impl<S: LinqSource> IntoRestricted for Restricted<'_, S> {
     }
 }
 
-impl<S: LinqSource + Clone> IntoRestricted for &Restricted<'_, S> {
+impl<S: NarrowScope + Clone> IntoRestricted for &Restricted<'_, S> {
     type Base = S;
     fn into_restricted<'g>(self) -> Restricted<'g, S>
     where
@@ -802,19 +779,32 @@ impl<S: LinqSource + Clone> IntoRestricted for &Restricted<'_, S> {
 
 impl<'g, S: LinqSource> Restricted<'g, S> {
     /// Add independent restrictions without nesting sources or error types.
-    pub fn permit(mut self, permit: &Permit<S::Entity>) -> Self {
-        self.access.merge(permit);
+    pub fn permit(mut self, permit: &Permit<S::Entity>) -> Self
+    where
+        S: NarrowScope,
+    {
+        for part in &permit.parts {
+            if !self.parts.iter().any(|p| Arc::ptr_eq(p, part)) {
+                self.source = self.source.narrow(part);
+                self.parts.push(part.clone());
+            }
+        }
+        for guard in &permit.columns.0 {
+            if !self.columns.0.iter().any(|g| Arc::ptr_eq(g, guard)) {
+                self.columns.0.push(guard.clone());
+            }
+        }
         self
     }
 
     /// Access to column decisions and presentation, never to mandatory predicates.
     pub fn columns(&self) -> &Columns<'g, S::Entity> {
-        &self.access.columns
+        &self.columns
     }
 
     /// Validate a refused row question before reporting its preparation error.
     pub fn validate_rows(&self, plan: &LogicalPlan<S::Entity>) -> Result<(), Denied> {
-        self.access.validate_rows(plan)
+        self.columns.check_access(plan, ProjectionAccess::Rows, false)
     }
 
     fn with_guard<Ctx: Sync + 'g>(
@@ -822,7 +812,7 @@ impl<'g, S: LinqSource> Restricted<'g, S> {
         guard: &'g Guard<Ctx>,
         context: &'g Ctx,
     ) -> Self {
-        self.access.columns.0.push(Arc::new(StoredGuard {
+        self.columns.0.push(Arc::new(StoredGuard {
             guard: guard.clone(),
             context,
         }));
@@ -851,11 +841,8 @@ pub trait PermitSourceExt: ScopeExt {
     fn permit(self, permit: &Permit<Self::Entity>) -> Permitted<Self::Scoped> {
         Restricted {
             source: self.scoped_permit(permit),
-            access: Access {
-                scope: Filter::empty(),
-                parts: permit.parts.clone(),
-                columns: permit.columns.clone(),
-            },
+            parts: permit.parts.clone(),
+            columns: permit.columns.clone(),
         }
     }
 }
@@ -896,22 +883,14 @@ fn fail_monitor<Item: ?Sized, Mon: Observe<Item>, Err: Display>(monitor: Mon, er
     }
 }
 
-// Authorize only the caller's question. Merge pending filters once, remapping
-// aggregate expression IDs into the same arena as the rest of the plan.
-trait Authorize<T: Queryable>: Clone {
+// The source already owns every mandatory predicate. Check only the caller's question.
+trait Authorize {
     fn projection(&self) -> ProjectionAccess<'_>;
-
-    fn scoped(&self, scope: &Filter<T>, plan: &LogicalPlan<T>) -> (LogicalPlan<T>, Self) {
-        (
-            crate::scoped::prepend_scope_logical(scope, plan),
-            self.clone(),
-        )
-    }
 }
 
 macro_rules! access {
     ($(impl[$($g:tt)*] $op:ty => |$this:ident| $projection:expr;)+) => {$(
-        impl<T: Queryable, $($g)*> Authorize<T> for $op {
+        impl<$($g)*> Authorize for $op {
             fn projection(&self) -> ProjectionAccess<'_> {
                 let $this = self;
                 $projection
@@ -925,6 +904,7 @@ access! {
     impl[Out, Mode] OneOp<Out, Mode> => |_op| ProjectionAccess::Rows;
     impl[Out, Dest, Mode] CollectOp<Out, Dest, Mode> => |_op| ProjectionAccess::Rows;
     impl[Out] SeekOp<Out> => |_op| ProjectionAccess::Rows;
+    impl[Out] Measures<Out> => |op| ProjectionAccess::Measures(op.ops());
     impl[] RowCount => |_op| ProjectionAccess::Cardinality;
     impl[] Exists => |_op| ProjectionAccess::Cardinality;
     impl[] NotExists => |_op| ProjectionAccess::Cardinality;
@@ -936,46 +916,14 @@ access! {
 }
 
 #[cfg(feature = "policy")]
-access! { impl[] AuditOp<T> => |_op| ProjectionAccess::Rows; }
-
-impl<T: Queryable, Out> Authorize<T> for Measures<Out> {
-    fn projection(&self) -> ProjectionAccess<'_> {
-        ProjectionAccess::Measures(self.ops())
-    }
-
-    fn scoped(&self, scope: &Filter<T>, plan: &LogicalPlan<T>) -> (LogicalPlan<T>, Self) {
-        crate::scoped::scoped_measures(scope, plan, self.ops())
-    }
-}
-
-impl<S: LinqSource> Restricted<'_, S> {
-    fn prepare<Op: Authorize<S::Entity>>(
-        &self,
-        plan: &LogicalPlan<S::Entity>,
-        op: &Op,
-    ) -> Result<(LogicalPlan<S::Entity>, Op), Denied> {
-        self.access.check_access(plan, op.projection(), true)?;
-        Ok(match self.access.pending_scope() {
-            Some(scope) => op.scoped(scope, plan),
-            None => (plan.clone(), op.clone()),
-        })
-    }
-
-    fn prepare_rows<Out, Mode>(
-        &self,
-        plan: Plan<S::Entity, Out, Mode>,
-    ) -> Result<Plan<S::Entity, Out, Mode>, Denied> {
-        let (plan, _) = self.prepare(&plan, &AllOp::<Out, Mode>::new())?;
-        Ok(Plan::from_logical(plan))
-    }
-}
+access! { impl[T: Queryable] AuditOp<T> => |_op| ProjectionAccess::Rows; }
 
 impl<R, S, Mon, F, Op> QuestionSync<R, Mon, GuardedFamily<F>> for Op
 where
     R: LinqSource<Entity = S::Entity, Family = GuardedFamily<F>>
         + IntoRestricted<Entity = S::Entity, Base = S>,
     S: LinqSource<Family = F>,
-    Op: Authorize<S::Entity> + QuestionSync<S, Mon, F>,
+    Op: Authorize + QuestionSync<S, Mon, F>,
 {
     type Item = Op::Item;
     type Output = Op::Output;
@@ -991,9 +939,9 @@ where
         Mon: Observe<Self::Item>,
     {
         let source = source.into_restricted();
-        match source.prepare(plan, self) {
-            Ok((plan, op)) => op
-                .answer_sync(source.source, &plan, monitor)
+        match source.columns.check_access(plan, self.projection(), true) {
+            Ok(()) => self
+                .answer_sync(source.source, plan, monitor)
                 .map_err(GuardedError::Source),
             Err(denied) => {
                 let err = GuardedError::Denied(denied);
@@ -1035,7 +983,7 @@ where
         + IntoRestricted<Entity = S::Entity, Base = S>,
     S: LinqSource<Family = F>,
     Q: Binding<Entity = S::Entity, Op = Op>,
-    Op: Authorize<S::Entity> + QuestionAsync<S, Mon, F, Question<S::Entity, Op>>,
+    Op: Authorize + QuestionAsync<S, Mon, F, Q>,
 {
     type Item = Op::Item;
     type Output = Op::Output;
@@ -1048,17 +996,8 @@ where
     {
         let q = binding.question();
         let source = source.into_restricted();
-        match source.prepare(q.plan(), q.terminal()) {
-            Ok((plan, op)) => GuardedExecFuture::Running(<Op as QuestionAsync<
-                S,
-                Mon,
-                F,
-                Question<S::Entity, Op>,
-            >>::answer_async(
-                Question::new(plan, op),
-                source.source,
-                monitor,
-            )),
+        match source.columns.check_access(q.plan(), q.terminal().projection(), true) {
+            Ok(()) => GuardedExecFuture::Running(Op::answer_async(binding, source.source, monitor)),
             Err(denied) => {
                 fail_monitor::<Self::Item, _, _>(monitor, &denied);
                 GuardedExecFuture::Denied(Some(denied))
@@ -1136,7 +1075,7 @@ macro_rules! checked_rows {
     ($receiver:ty $(, $extra:ident)?) => {
         impl<'g, S, Out, Mode> RowSource<Out, Mode> for $receiver
         where
-            S: RowSource<Out, Mode> $(+ $extra)?,
+            S: RowSource<Out, Mode> + NarrowScope $(+ $extra)?,
         {
             type Item = S::Item;
             type Error = GuardedError<S::Error>;
@@ -1154,11 +1093,7 @@ macro_rules! checked_rows {
                 Mode: 'a;
 
             fn initial_facts(&self, plan: &LogicalPlan<Self::Entity>) -> RunFacts {
-                // Estimating facts must not trigger access callbacks before the first pull.
-                match self.access.pending_scope() {
-                    None => self.source.initial_facts(plan),
-                    Some(scope) => self.source.initial_facts(&crate::scoped::prepend_scope_logical(scope, plan)),
-                }
+                self.source.initial_facts(plan)
             }
 
             fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Mode>) -> Self::OpenFuture<'a>
@@ -1181,20 +1116,19 @@ macro_rules! checked_rows {
                 Mode: 'a,
             {
                 let source = self.into_restricted();
-                let scoped = match source.prepare_rows(plan) {
-                    Ok(plan) => plan,
-                    Err(denied) => return GuardedOpenFuture::Denied(Some(denied)),
-                };
+                if let Err(denied) = source.columns.check_access(&plan, ProjectionAccess::Rows, true) {
+                    return GuardedOpenFuture::Denied(Some(denied));
+                }
                 GuardedOpenFuture::Opening(
                     source.source
-                        .open_rows_with_options(scoped, exact_output_total),
+                        .open_rows_with_options(plan, exact_output_total),
                 )
             }
         }
 
         impl<'g, S, Out, Mode> SyncRowSource<Out, Mode> for $receiver
         where
-            S: SyncRowSource<Out, Mode> $(+ $extra)?,
+            S: SyncRowSource<Out, Mode> + NarrowScope $(+ $extra)?,
         {
             fn open_rows_sync<'a>(
                 self,
@@ -1219,10 +1153,10 @@ macro_rules! checked_rows {
                 Mode: 'a,
             {
                 let source = self.into_restricted();
-                let scoped = source.prepare_rows(plan)?;
+                source.columns.check_access(&plan, ProjectionAccess::Rows, true)?;
                 let (facts, cursor) = source
                     .source
-                    .open_rows_sync_with_options(scoped, exact_output_total)
+                    .open_rows_sync_with_options(plan, exact_output_total)
                     .map_err(GuardedError::Source)?;
                 Ok((facts, GuardedCursor(cursor)))
             }
@@ -1348,7 +1282,13 @@ mod tests {
     impl<T: Queryable> ScopeExt for AsyncMockSource<T> {
         type Scoped = Self;
 
-        fn scoped_filter(mut self, filter: &Filter<T>) -> Self {
+        fn scoped_filter(self, filter: &Filter<T>) -> Self {
+            self.narrow(filter)
+        }
+    }
+
+    impl<T: Queryable> NarrowScope for AsyncMockSource<T> {
+        fn narrow(mut self, filter: &Filter<T>) -> Self {
             self.scope = self.scope.then(filter);
             self
         }
@@ -1485,12 +1425,8 @@ mod tests {
             ops: Vec<AggregateOp>,
         ) -> Self::AggregateFuture<Out> {
             self.invocations.fetch_add(1, Ordering::SeqCst);
-            let (plan, measures) =
-                crate::scoped::scoped_measures::<_, Out>(&self.scope, &plan, &ops);
-            MockAggregateFuture(
-                Some((self.rows, plan, measures.ops().to_vec())),
-                PhantomData,
-            )
+            let (plan, ops) = crate::scoped::prepend_scope_logical_ops(&self.scope, &plan, &ops);
+            MockAggregateFuture(Some((self.rows, plan, ops)), PhantomData)
         }
     }
 

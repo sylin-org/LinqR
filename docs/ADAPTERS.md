@@ -22,6 +22,11 @@ A small implementation can certify with [six capabilities](#mandatory-certificat
 | Document queries | `linqr_store::doc` (`features = ["doc"]`). Read `DocPipeline::result`, `columns()` and `empty_defaults()`. Never infer the result from the spelling of the last stage. |
 | Driver behavior | The adapter owns connection identity, scheduling, wire encoding, cursor behavior and execution errors. |
 
+Depend on `linqr` with `default-features = false`. Enable only the features
+used by the adapter itself. Put features used solely by tests in
+`[dev-dependencies]`. Check the normal dependency graph with
+`cargo tree -p <adapter> -e normal,features`.
+
 ## Acceptance conditions for a capability
 
 | Responsibility | Required evidence |
@@ -67,10 +72,14 @@ the observer receives its initial facts before the corresponding terminal event.
 
 Implement `ScopeExt` only for base sources. For a reusable handle, implement it on
 `&Handle`. For an owned stream, consume the handle. The implementation supplies
-`type Scoped` and `scoped_filter`. Apply the filter ahead of every caller stage
-and preserve any capture error, even when the filter has no stages. Use
-`Filter::then` to narrow an existing filter. A database driver inherits this
-contract from `Dataset`.
+`type Scoped` and `scoped_filter`. Implement `linqr::scoped::NarrowScope`
+on that scoped handle. Its `narrow(self, filter)` method must retain every
+earlier restriction. Use `Filter::then` for a stored filter. Apply all scopes
+ahead of every caller stage and preserve capture errors even for a filter with
+no stages. A database driver inherits this contract from `Dataset`.
+
+Report input facts for the scoped source. Check that reversing the order of
+a column guard and a row permit leaves both results and progress unchanged.
 
 The `guard` feature supplies `.permit(&permit)` and `.guarded(&guard, &ctx)`
 at the base source. Those handles check columns for single-entity queries.

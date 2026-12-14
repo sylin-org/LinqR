@@ -23,7 +23,7 @@ mod source;
 
 use linqr::ir::{PlanArena, WholeRowMode};
 use linqr::prelude::*;
-use linqr::scoped::prepend_scope_plan;
+use linqr::scoped::{prepend_scope_plan, NarrowScope};
 use linqr::SyncAdapter;
 use linqr_stream::Feed;
 use std::path::{Path, PathBuf};
@@ -141,10 +141,14 @@ impl ScopeExt for &ScopedEntries {
     type Scoped = ScopedEntries;
 
     fn scoped_filter(self, filter: &Filter<FileEntry>) -> ScopedEntries {
-        ScopedEntries {
-            entries: self.entries.clone(),
-            mandatory_scope: self.mandatory_scope.clone().then(filter),
-        }
+        self.clone().narrow(filter)
+    }
+}
+
+impl NarrowScope for ScopedEntries {
+    fn narrow(mut self, filter: &Filter<FileEntry>) -> Self {
+        self.mandatory_scope = self.mandatory_scope.then(filter);
+        self
     }
 }
 

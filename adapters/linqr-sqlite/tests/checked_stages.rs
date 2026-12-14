@@ -351,6 +351,17 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     let deny = |name| Permit::from_guard(Guard::new().with(HideProjection(name)), ());
     let window = Entry::plan().order_by(|e| e.score)
         .prepare_seek(None, 2)?.into_windowed_plan();
+    let refused = window.clone()
+        .order_by(|e| (e.id, if e.id > 0 { SortDir::Asc } else { SortDir::Desc }));
+    let prefixed = Entry::plan().query(|e| e.active).apply(&refused);
+    for plan in [&refused, &prefixed] {
+        let rule = deny("id");
+        let count = plan.clone().count();
+        assert!(matches!(rows.permit(&rule).exec(&count).run(),
+            Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
+        assert!(matches!(table.permit(&rule).exec(&count).await,
+            Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
+    }
     let composed = Entry::plan().query(|e| e.active).then(&window);
     for plan in [&window, &composed] {
         let count = plan.clone().count();
@@ -546,10 +557,27 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
     let permit = Permit::new(Task::filter(|t| t.id == 2), rule(true), log.clone());
     let allow = Permit::from_guard(rule(false), log.clone());
     let one_id_project = vec![("id".to_owned(), ColumnUsage::Project)];
+    let refused = Task::plan().query(|t| t.points > 0)
+        .order_by(|t| (t.id, if t.id > 0 { SortDir::Asc } else { SortDir::Desc }));
+    let composed = Task::plan().apply(&refused);
+    assert!(refused.capture_error().is_some());
+    assert_eq!(composed.capture_error(), refused.capture_error());
 
     macro_rules! check {
         ($source:expr) => {{
             let rows = $source;
+            // A late capture error cannot hide an earlier denied field or publish partial access.
+            let checked = rows.permit(&permit);
+            for result in [
+                (&checked).apply(&refused).count().run(),
+                (&checked).apply(&composed).count().run(),
+                (&checked).query(|t| t.id > 0).apply(&refused).count().run(),
+            ] {
+                assert!(matches!(result, Err(linqr::guard::GuardedError::Denied(d))
+                    if d.field == "points" && d.usage == ColumnUsage::Filter));
+            }
+            assert!(log.take().is_empty());
+
             let right = rows.scoped_permit(&permit);
             let left = rows.scoped(|t| t.id == 1);
             let narrower = left.scoped(|t| t.points > 0);

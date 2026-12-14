@@ -57,6 +57,19 @@ fn refused_queries_stay_refused_without_probing_subsequent_steps() {
 }
 
 #[test]
+fn a_late_refusal_preserves_completed_projection_expressions() {
+    let refused = Ticket::plan().select(q!(|t| Ratio { score: 9 / t.points, points: t.points }))
+        .order_by(|r| (r.score, if r.points > 0 { SortDir::Asc } else { SortDir::Desc }));
+    let prefixed = Ticket::plan().query(|t| t.cost > 0.0).apply(&refused);
+    for plan in [&refused, &prefixed] {
+        assert_eq!(plan.projections().len(), 2);
+        assert_eq!(plan.projection_checks().count(), 1);
+        assert_eq!(tickets().apply(plan).count().run(),
+            Err(EvalError::Capture(CaptureError::RowDependentDirection)));
+    }
+}
+
+#[test]
 fn row_dependent_direction_is_refused() {
     assert!(matches!(tickets().order_by(|t| if t.points == 0 { t.points.asc() } else { t.points.desc() }).count().run(),
         Err(EvalError::Capture(_))));

@@ -11,9 +11,10 @@ exclude.workspace = true
 license.workspace = true
 
 [dependencies]
-linqr = { workspace = true, features = ["default"] }
+linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["doc"] }
 serde_json.workspace = true
 
 [dev-dependencies]
+linqr = { workspace = true, features = ["guard"] }
 linqr-conformance.workspace = true

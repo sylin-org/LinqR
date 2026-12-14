@@ -1159,9 +1159,14 @@ impl PlanArena {
     }
 
     pub(crate) fn import_mapped(&mut self, other: &PlanArena, id: ExprId, fields: &[ExprId]) -> ExprId {
+        if let Some(error) = other.capture_error {
+            return self.refuse(error);
+        }
         self.import_mapped_shifted(other, id, fields, 0)
     }
 
+    // Composition copies completed expressions even when a later stage failed.
+    // The caller transfers the plan's refusal after importing that prefix.
     pub(crate) fn import_mapped_shifted(
         &mut self,
         other: &PlanArena,
@@ -1169,7 +1174,7 @@ impl PlanArena {
         fields: &[ExprId],
         gen_offset: u16,
     ) -> ExprId {
-        if let Some(error) = self.capture_error.or(other.capture_error) {
+        if let Some(error) = self.capture_error {
             return self.refuse(error);
         }
         match other.node(id).clone() {
@@ -1976,7 +1981,7 @@ impl<T: Queryable> PlanData<T> {
                 }
             }
         }
-        for &expr in &self.projections {
+        for &expr in self.projections.iter().chain(&self.cursor_keys) {
             self.arena.visit_fields(expr, &mut visit);
         }
     }
@@ -2827,6 +2832,16 @@ mod compact_capture {
         };
         assert!(tree.get().is_none());
         *expr
+    }
+
+    #[test]
+    fn cursor_keys_contribute_to_the_field_mask_without_a_sort() {
+        let mut plan = Ticket::plan();
+        let key = plan.logical.field_expr(FieldId(2));
+        let data = plan.logical.data_mut();
+        data.cursor_keys.push(key);
+        data.refresh_mask();
+        assert_eq!(data.mask, 1 << 2);
     }
 
     #[test]
