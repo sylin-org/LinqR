@@ -6,7 +6,8 @@ use std::marker::PhantomData;
 
 /// Typed handle to an expression node. `T` is the Rust type the expression evaluates to.
 pub struct Ex<T> {
-    pub id: ExprId,
+    id: ExprId,
+    owner: crate::capture::Owner,
     _m: PhantomData<fn() -> T>,
 }
 impl<T> Clone for Ex<T> {
@@ -14,16 +15,30 @@ impl<T> Clone for Ex<T> {
 }
 impl<T> Copy for Ex<T> {}
 impl<T> Ex<T> {
-    pub fn new(id: ExprId) -> Self { Self { id, _m: PhantomData } }
+    #[doc(hidden)]
+    pub fn new(id: ExprId) -> Self { Self { id, owner: crate::capture::Owner::current(), _m: PhantomData } }
     pub fn desc(self, _: &mut PlanArena) -> (Self, SortDir) { (self, SortDir::Desc) }
     pub fn asc(self, _: &mut PlanArena) -> (Self, SortDir) { (self, SortDir::Asc) }
 }
 impl<T: ColumnType> Ex<T> {
+    #[doc(hidden)]
+    pub fn resolve(self, a: &mut PlanArena) -> ExprId {
+        match self.owner.check() {
+            Ok(()) => a.resolve::<T>(self.id),
+            Err(error) => a.refuse(error),
+        }
+    }
+
+    pub(crate) fn pending(self, ctx: &ProxyCtx) -> Option<KnownExpr> {
+        ctx.pending::<T>().filter(|expr| self.owner.check().is_ok() && self.id == expr.root())
+    }
+
     /// Tests whether this column equals any supplied value, including `None` for null columns.
     /// An empty list matches no rows. The receiver must be a column.
     pub fn is_in(self, a: &mut PlanArena, values: impl AsRef<[T]>) -> Ex<bool> {
         let values = values.as_ref().iter().map(T::to_scalar).collect();
-        Ex::new(in_set(a, self.id, values))
+        let id = self.resolve(a);
+        Ex::new(in_set(a, id, values))
     }
 }
 impl<T: OrdSem> Ex<T> {
@@ -50,9 +65,10 @@ pub struct Cap<'a, V: ?Sized>(pub &'a V);
 pub trait Operand<T> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<T>;
     #[doc(hidden)]
-    fn compare_to(self, a: &mut PlanArena, left: Ex<T>, op: CmpOp) -> ExprId where Self: Sized {
+    fn compare_to(self, a: &mut PlanArena, left: Ex<T>, op: CmpOp) -> ExprId where Self: Sized, T: ColumnType {
         let right = self.into_ex(a);
-        a.compare(op, left.id, right.id)
+        let (l, r) = (left.resolve(a), right.resolve(a));
+        a.compare(op, l, r)
     }
     #[doc(hidden)]
     fn integer_filter(&self, _field: FieldId, _op: CmpOp) -> Option<KnownExpr> { None }
@@ -72,7 +88,8 @@ impl<T: ColumnType> Operand<T> for Cap<'_, T> {
         })
     }
     fn compare_to(self, a: &mut PlanArena, left: Ex<T>, op: CmpOp) -> ExprId {
-        a.compare_literal(op, left.id, self.0.to_scalar())
+        let id = left.resolve(a);
+        a.compare_literal(op, id, self.0.to_scalar())
     }
     fn integer_filter(&self, field: FieldId, op: CmpOp) -> Option<KnownExpr> {
         if T::NULLABLE || !matches!(T::COL, ColType::I64 | ColType::U64) { return None; }
@@ -207,16 +224,16 @@ pub mod ops {
         Ex::new(a.bind_param(Scalar::Null))
     }
     pub fn and(a: &mut PlanArena, l: impl Operand<bool>, r: impl Operand<bool>) -> Ex<bool> {
-        let (l, r) = (l.into_ex(a), r.into_ex(a));
-        Ex::new(a.mk_and(l.id, r.id))
+        let (l, r) = (l.into_ex(a).resolve(a), r.into_ex(a).resolve(a));
+        Ex::new(a.mk_and(l, r))
     }
     pub fn or(a: &mut PlanArena, l: impl Operand<bool>, r: impl Operand<bool>) -> Ex<bool> {
-        let (l, r) = (l.into_ex(a), r.into_ex(a));
-        Ex::new(a.mk_or(l.id, r.id))
+        let (l, r) = (l.into_ex(a).resolve(a), r.into_ex(a).resolve(a));
+        Ex::new(a.mk_or(l, r))
     }
     pub fn not(a: &mut PlanArena, x: impl Operand<bool>) -> Ex<bool> {
-        let x = x.into_ex(a);
-        Ex::new(a.mk_negated(x.id))
+        let x = x.into_ex(a).resolve(a);
+        Ex::new(a.mk_negated(x))
     }
     pub(crate) fn compare<T: ColumnType>(a: &mut PlanArena, op: CmpOp, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> {
         let left = l.into_ex(a);
@@ -230,8 +247,8 @@ pub mod ops {
     pub fn ge<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ge, l, r) }
 
     fn arith<T: NumSem>(a: &mut PlanArena, op: ArithOp, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
-        let (l, r) = (l.into_ex(a), r.into_ex(a));
-        Ex::new(a.intern(ExprNode::Arith(op, l.id, r.id)))
+        let (l, r) = (l.into_ex(a).resolve(a), r.into_ex(a).resolve(a));
+        Ex::new(a.intern(ExprNode::Arith(op, l, r)))
     }
     pub fn add<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Add, l, r) }
     pub fn sub<T: NumSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> { arith(a, ArithOp::Sub, l, r) }
@@ -244,13 +261,14 @@ pub mod ops {
     /// `if c { t } else { e }` and one `match` arm. Lowered to `ExprNode::CaseWhen`; when `e` is
     /// already a CASE (an `else if`, or the remaining arms of a `match`) its arms are appended, so
     /// a chain becomes one `CASE WHEN .. WHEN .. ELSE .. END` evaluated top to bottom.
-    pub fn case<V>(a: &mut PlanArena, c: impl Operand<bool>, t: impl Operand<V>, e: impl Operand<V>) -> Ex<V> {
+    pub fn case<V: ColumnType>(a: &mut PlanArena, c: impl Operand<bool>, t: impl Operand<V>, e: impl Operand<V>) -> Ex<V> {
         let (c, t, e) = (c.into_ex(a), t.into_ex(a), e.into_ex(a));
-        let (mut arms, else_expr) = match a.node(e.id) {
+        let (c, t, e) = (c.resolve(a), t.resolve(a), e.resolve(a));
+        let (mut arms, else_expr) = match a.node(e) {
             ExprNode::CaseWhen { arms, else_expr } => (arms.clone(), *else_expr),
-            _ => (Vec::new(), e.id),
+            _ => (Vec::new(), e),
         };
-        arms.insert(0, (c.id, t.id));
+        arms.insert(0, (c, t));
         Ex::new(a.intern(ExprNode::CaseWhen { arms, else_expr }))
     }
 }
@@ -259,19 +277,23 @@ pub mod ops {
 impl Ex<String> {
     pub fn matches_pattern(self, a: &mut PlanArena, pattern: &str, separator: Option<char>) -> Ex<bool> {
         let pid = a.alloc_param_id(Scalar::Str(pattern.to_owned()));
-        Ex::new(a.intern(ExprNode::Matches(self.id, pid, separator)))
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::Matches(id, pid, separator)))
     }
     pub fn starts_with(self, a: &mut PlanArena, prefix: &str) -> Ex<bool> {
         let pid = a.alloc_param_id(Scalar::Str(prefix.to_owned()));
-        Ex::new(a.intern(ExprNode::StartsWith(self.id, pid)))
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::StartsWith(id, pid)))
     }
     pub fn ends_with(self, a: &mut PlanArena, suffix: &str) -> Ex<bool> {
         let pid = a.alloc_param_id(Scalar::Str(suffix.to_owned()));
-        Ex::new(a.intern(ExprNode::EndsWith(self.id, pid)))
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::EndsWith(id, pid)))
     }
     pub fn contains(self, a: &mut PlanArena, needle: &str) -> Ex<bool> {
         let pid = a.alloc_param_id(Scalar::Str(needle.to_owned()));
-        Ex::new(a.intern(ExprNode::Contains(self.id, pid)))
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::Contains(id, pid)))
     }
     /// Tests whether at least `minimum` entries in `needles` occur in this text.
     pub fn contains_at_least<N: AsRef<str>>(
@@ -281,16 +303,20 @@ impl Ex<String> {
         minimum: usize,
     ) -> Ex<bool> {
         let needles = capture_needles(needles);
-        Ex::new(contains_at_least(a, self.id, needles, minimum))
+        let id = self.resolve(a);
+        Ex::new(contains_at_least(a, id, needles, minimum))
     }
     pub fn trim(self, a: &mut PlanArena) -> Ex<String> {
-        Ex::new(a.intern(ExprNode::Trim(self.id)))
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::Trim(id)))
     }
     pub fn to_lowercase(self, a: &mut PlanArena) -> Ex<String> {
-        Ex::new(a.intern(ExprNode::Lower(self.id)))
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::Lower(id)))
     }
     pub fn to_uppercase(self, a: &mut PlanArena) -> Ex<String> {
-        Ex::new(a.intern(ExprNode::Upper(self.id)))
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::Upper(id)))
     }
     pub fn icontains(self, a: &mut PlanArena, needle: &str) -> Ex<bool> {
         self.to_lowercase(a).contains(a, &needle.to_lowercase())
@@ -311,7 +337,8 @@ impl Ex<String> {
     }
     /// Returns the UTF-8 byte length.
     pub fn len(self, a: &mut PlanArena) -> Ex<usize> {
-        Ex::new(a.intern(ExprNode::ByteLen(self.id)))
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::ByteLen(id)))
     }
     pub fn is_empty(self, a: &mut PlanArena) -> Ex<bool> {
         let len = self.len(a);
@@ -319,7 +346,7 @@ impl Ex<String> {
     }
     /// Exposes `chars().count()` as a count of Unicode scalar values.
     pub fn chars(self, _: &mut PlanArena) -> ExChars {
-        ExChars(self.id)
+        ExChars(self)
     }
     pub fn as_str(self, _: &mut PlanArena) -> Ex<String> {
         self
@@ -333,27 +360,31 @@ impl Ex<String> {
 }
 
 #[doc(hidden)]
-pub struct ExChars(ExprId);
+pub struct ExChars(Ex<String>);
 
 impl ExChars {
     pub fn count(self, a: &mut PlanArena) -> Ex<usize> {
-        Ex::new(a.intern(ExprNode::CharCount(self.0)))
+        let id = self.0.resolve(a);
+        Ex::new(a.intern(ExprNode::CharCount(id)))
     }
 }
-impl<T> Ex<Option<T>> {
+impl<T: ColumnType> Ex<Option<T>> {
     pub fn is_none(self, a: &mut PlanArena) -> Ex<bool> {
-        Ex::new(a.intern(ExprNode::IsNull(self.id)))
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::IsNull(id)))
     }
     pub fn is_some(self, a: &mut PlanArena) -> Ex<bool> {
-        Ex::new(a.intern(ExprNode::IsNotNull(self.id)))
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::IsNotNull(id)))
     }
     pub fn unwrap_or<'v, V>(self, a: &mut PlanArena, fallback: V) -> Ex<T>
     where
         V: 'v,
         for<'c> Cap<'c, V>: Operand<T>,
     {
-        let fb = Cap(&fallback).into_ex(a);
-        Ex::new(a.intern(ExprNode::Coalesce(self.id, fb.id)))
+        let fb = Cap(&fallback).into_ex(a).resolve(a);
+        let id = self.resolve(a);
+        Ex::new(a.intern(ExprNode::Coalesce(id, fb)))
     }
 }
 

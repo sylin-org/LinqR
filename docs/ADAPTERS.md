@@ -103,6 +103,11 @@ into a final `take`. Storage lowers that window before stage fusion and can
 select a native existence probe for a one-row bound. Validate source capabilities
 and preserve earlier sorts and groups even when the bound is zero.
 
+For every selected row consumed by a count or summary, evaluate
+`projection_checks()` in order before the measure operands. Keep these checks
+after the final window. They can fail even when the caller only needs a count.
+A direct field reader may bypass the general fold when the check list is empty.
+
 For dynamic filters, `Filter::try_build` lends a `PredicateBuilder`.
 Expression and parameter handles stay inside its closure. For physical lowering,
 read `PlanArena::nodes()` and `params()` or take ownership with `into_parts()`.
@@ -121,15 +126,16 @@ index in a new plan can silently read a different column of the same type.
   before a later input error or a pending read.
 - A streaming adapter can feed selected source rows to `MeasureFold::push_row`.
   Use `snapshot()` for a running answer and `finish()` for a final answer.
-  Keep the original question in the fold even when a scope changes selection.
+  `MeasureFold::new(&question)` borrows its plan. Use `MeasureFold::owned(question)`
+  when the fold outlives the binding. A scope changes which rows reach the fold.
 - For a complete in-memory inventory, delegate to the slice executor. Use the
   collection's scoped handle when a mandatory predicate applies to an aggregate.
   Grouped outputs require evaluation against the group's slots.
 
-For direct lowering, request `TerminalDemand::ROWS` or `TerminalDemand::FIRST`.
-The plan owns the projection. Lowering imports the selected expressions into
-the physical arena. A driver receives `TerminalDemand<ProjectionShape>` and
-decodes those columns in order.
+For direct lowering, pass the finished `question.plan()` and a row fetch mode
+to `lower_to_physical`. Use `Fetch::First` for a single row and `Fetch::All`
+otherwise. The logical plan determines any reduction. Lowering maps each
+expression into the physical arena and produces the driver's `TerminalDemand`.
 
 A keyset page arrives as an ordinary bounded projection. Return the projected cells
 in order, including the trailing cursor keys and up to one lookahead row. The core
@@ -173,15 +179,15 @@ The following helper is usable with any adapter compiler. The returned parameter
 use linqr::Queryable;
 use linqr_store::{
     lower_to_physical, LogicalPlan, Plan, PlanCompiler,
-    Scalar, StorageError, TerminalDemand,
+    Scalar, StorageError, Fetch,
 };
 
 fn prepare<T: Queryable, C: PlanCompiler>(
     scope: Option<&Plan<T>>,
     plan: &LogicalPlan<T>,
-    demand: TerminalDemand,
+    fetch: Fetch,
 ) -> Result<(C::Artifact, Vec<Scalar>), StorageError> {
-    let (template, params) = lower_to_physical(scope.map(|s| &**s), plan, demand)?;
+    let (template, params) = lower_to_physical(scope.map(|s| &**s), plan, fetch)?;
     let artifact = C::compile(&template).map_err(StorageError::unsupported)?;
     Ok((artifact, params))
 }

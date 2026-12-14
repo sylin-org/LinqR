@@ -63,7 +63,7 @@ async fn distinguishes_take_then_filter_from_filter_then_take_across_all_three_o
     let (tpl_a, params_a) = lower_to_physical(
         None,
         &plan_take_first,
-        TerminalDemand::ROWS,
+        Fetch::All,
     )
     .unwrap();
     assert_eq!(
@@ -95,7 +95,7 @@ async fn distinguishes_take_then_filter_from_filter_then_take_across_all_three_o
     let (tpl_b, params_b) = lower_to_physical(
         None,
         &plan_filter_first,
-        TerminalDemand::ROWS,
+        Fetch::All,
     )
     .unwrap();
     assert_eq!(
@@ -133,7 +133,7 @@ async fn fuses_take_then_skip_and_preserves_take_zero_cardinality() {
     let (tpl, params) = lower_to_physical(
         None,
         &plan,
-        TerminalDemand::ROWS,
+        Fetch::All,
     )
     .unwrap();
     assert_eq!(tpl.blocks.len(), 1);
@@ -171,7 +171,7 @@ fn checked_arithmetic_does_not_reorder_fallible_expression_ahead_of_guard() {
     let (tpl, params) = lower_to_physical(
         None,
         &plan,
-        TerminalDemand::ROWS,
+        Fetch::All,
     )
     .unwrap();
     let fused = eval_fused_rows(&tpl, &params, &data).unwrap();
@@ -329,6 +329,9 @@ fn run_raw_count<D: SyncDriver>(
     tpl: &PhysicalTemplate,
     params: &[Scalar],
 ) -> usize {
+    if tpl.demand == TerminalDemand::Exists {
+        return usize::from(run_raw_exists(driver, rel, tpl, params));
+    }
     let rels = [rel.to_owned()];
     driver
         .query_count_sync(PhysicalRequest {
@@ -393,12 +396,8 @@ fn proptest_three_oracle_equivalence() {
         prop_assert_eq!(dataset.query(q!(|p| p.available && p.price < threshold)).skip(1).take(5)
             .summarize(|g| (g.count(), g.sum(q!(|p| p.discount)))).run(), Ok(expected_summary));
 
-        let selection = bound.clone().select(|p| p.discount);
-        let demand = TerminalDemand::Aggregate(vec![
-            linqr::ir::AggregateOp::Count,
-            linqr::ir::AggregateOp::Sum { expr: selection.projections()[0], total: ValueKind::I64 },
-        ]);
-        let (template, params) = lower_to_physical(None, &selection, demand).unwrap();
+        let summary = bound.clone().summarize(|g| (g.count(), g.sum(|p| p.discount)));
+        let (template, params) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
         let expected_agg = vec![Scalar::U64(expected_summary.0), Scalar::I64(expected_summary.1)];
         prop_assert_eq!(eval_fused_aggregate(&template, &params, &dataset).unwrap(), expected_agg.clone());
         prop_assert_eq!(run_raw_projected(sqlite_db.driver(), &sql_rel, &template, &params), vec![expected_agg.clone()]);
@@ -509,7 +508,7 @@ fn proptest_three_oracle_equivalence() {
         let (tpl_rows, params_rows) = lower_to_physical(
             None,
             &plan,
-            TerminalDemand::ROWS,
+            Fetch::All,
         ).unwrap();
         let oracle_b = eval_fused_rows(&tpl_rows, &params_rows, &dataset).unwrap();
         let art_rows = SqliteCompiler::compile(&tpl_rows).unwrap();
@@ -530,7 +529,7 @@ fn proptest_three_oracle_equivalence() {
         let (tpl_q, params_q) = lower_to_physical(
             None,
             &plan_q,
-            TerminalDemand::ROWS,
+            Fetch::All,
         ).unwrap();
         let q_sql: Vec<Product> = run_raw_rows(sqlite_db.driver(), &sql_rel, &tpl_q, &params_q);
         prop_assert!(
@@ -555,11 +554,11 @@ fn proptest_three_oracle_equivalence() {
             "closure plan != q! plan (documents) for steps={steps:?}"
         );
 
-        let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count).unwrap();
+        let (tpl_cnt, p_cnt) = lower_to_physical(None, plan.clone().count().plan(), Fetch::All).unwrap();
         let sql_cnt = run_raw_count(sqlite_db.driver(), &sql_rel, &tpl_cnt, &p_cnt);
         prop_assert_eq!(sql_cnt, oracle_a.len());
 
-        let (tpl_ex, p_ex) = lower_to_physical(None, &plan, TerminalDemand::Exists).unwrap();
+        let (tpl_ex, p_ex) = lower_to_physical(None, plan.clone().exists().plan(), Fetch::All).unwrap();
         let sql_ex = run_raw_exists(sqlite_db.driver(), &sql_rel, &tpl_ex, &p_ex);
         prop_assert_eq!(sql_ex, !oracle_a.is_empty());
         prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &tpl_cnt, &p_cnt), oracle_a.len());
@@ -571,7 +570,7 @@ fn proptest_three_oracle_equivalence() {
         prop_assert_eq!(dataset.apply(&plan_q).at_least(bound).run().unwrap(), expected >= bound);
         prop_assert_eq!(dataset.apply(&plan).is_unique().run().unwrap(), expected == 1);
         prop_assert_eq!(dataset.apply(&plan_q).is_unique().run().unwrap(), expected == 1);
-        let (bounded, args) = lower_bounded_count(None, &plan, bound).unwrap();
+        let (bounded, args) = lower_to_physical(None, plan.clone().at_least(bound).plan(), Fetch::All).unwrap();
         prop_assert_eq!(eval_fused_rows(&bounded, &args, &dataset).unwrap().len(), expected.min(bound));
         prop_assert_eq!(run_raw_count(sqlite_db.driver(), &sql_rel, &bounded, &args), expected.min(bound));
         prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &bounded, &args), expected.min(bound));
@@ -741,7 +740,7 @@ fn proptest_six_way_equivalence_on_nested_entity() {
             };
         }
 
-        let demand = || TerminalDemand::ROWS;
+        let demand = || Fetch::All;
         let order_state = plan.order_state(OrderState::UnorderedBag);
         let same = |a: &[WorkItem], b: &[WorkItem]| rows_match_by_order_state(a, b, order_state);
 
@@ -772,32 +771,18 @@ fn proptest_six_way_equivalence_on_nested_entity() {
         prop_assert!(same(&reference, &doc), "reference != documents for {steps:?}, pipeline={}", pipeline.to_json());
         prop_assert!(same(&reference, &doc_q), "reference != documents (q!) for {steps:?}");
 
-        let (tpl_cnt, p_cnt) = lower_to_physical(None, &plan, TerminalDemand::Count).unwrap();
-        let (tpl_ex, p_ex) = lower_to_physical(None, &plan_q, TerminalDemand::Exists).unwrap();
+        let (tpl_cnt, p_cnt) = lower_to_physical(None, plan.clone().count().plan(), Fetch::All).unwrap();
+        let (tpl_ex, p_ex) = lower_to_physical(None, plan_q.clone().exists().plan(), Fetch::All).unwrap();
         prop_assert_eq!(run_raw_count(sqlite_db.driver(), &sql_rel, &tpl_cnt, &p_cnt), reference.len());
         prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &tpl_cnt, &p_cnt), reference.len());
         prop_assert_eq!(run_raw_exists(sqlite_db.driver(), &sql_rel, &tpl_ex, &p_ex), !reference.is_empty());
         prop_assert_eq!(run_raw_exists(json_db.driver(), &json_rel, &tpl_ex, &p_ex), !reference.is_empty());
 
         let expected_sum = reference.iter().map(|row| row.points).sum::<i64>();
-        let points_sel = plan.clone().select(|w| w.points);
-        let points_sel_q = plan_q.clone().select(q!(|w| w.points));
-        let (tpl_sum, p_sum) = lower_to_physical(
-            None,
-            &points_sel,
-            TerminalDemand::Aggregate(vec![linqr::ir::AggregateOp::Sum {
-                expr: points_sel.projections()[0],
-                total: ValueKind::I64,
-            }]),
-        ).unwrap();
-        let (tpl_sum_q, p_sum_q) = lower_to_physical(
-            None,
-            &points_sel_q,
-            TerminalDemand::Aggregate(vec![linqr::ir::AggregateOp::Sum {
-                expr: points_sel_q.projections()[0],
-                total: ValueKind::I64,
-            }]),
-        ).unwrap();
+        let sum = plan.clone().sum(|w| w.points);
+        let sum_q = plan_q.clone().sum(q!(|w| w.points));
+        let (tpl_sum, p_sum) = lower_to_physical(None, sum.plan(), Fetch::All).unwrap();
+        let (tpl_sum_q, p_sum_q) = lower_to_physical(None, sum_q.plan(), Fetch::All).unwrap();
         let expected_sum_row = vec![vec![Scalar::I64(expected_sum)]];
         prop_assert_eq!(
             run_raw_projected(sqlite_db.driver(), &sql_rel, &tpl_sum, &p_sum),
@@ -1079,7 +1064,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         let (tpl_g, params_g) = lower_to_physical(
             None,
             &grouped,
-            TerminalDemand::ROWS,
+            Fetch::All,
         ).unwrap();
         let fused_scalars = eval_fused_projected(&tpl_g, &params_g, &dataset).unwrap();
         let sql_scalars = run_raw_projected(sqlite_db.driver(), &sqlite_rel, &tpl_g, &params_g);
@@ -1398,7 +1383,7 @@ proptest! {
         let (tpl, params, slots) = lower_join_to_physical(
             &map_slot_tree(&slot_src.0),
             &post_plan,
-            TerminalDemand::ROWS,
+            Fetch::All,
         )
         .unwrap();
         prop_assert_eq!(slots, vec![0usize, 1usize]);
@@ -1922,7 +1907,7 @@ fn proptest_wildcards_agree_across_paths_plans_and_streams() {
         prop_assert_eq!(data.apply(&saved).exists().run().unwrap(), expected);
         prop_assert_eq!(data.apply(&explicit).exists().run().unwrap(), expected);
         prop_assert_eq!(data.query(|f| f.path.matches(&pattern)).exists().run().unwrap(), expected);
-        let (tpl, params) = lower_to_physical(None, &saved, TerminalDemand::ROWS).unwrap();
+        let (tpl, params) = lower_to_physical(None, &saved, Fetch::All).unwrap();
         prop_assert_eq!(eval_fused_rows(&tpl, &params, &data).unwrap().len(), usize::from(expected));
         let feed = linqr_stream::Feed::new(futures_util::stream::iter(data));
         prop_assert_eq!(rt.block_on(async { feed.apply(&saved).exists().await }).unwrap(), expected);

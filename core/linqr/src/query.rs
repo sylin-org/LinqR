@@ -39,7 +39,7 @@ use std::future::Future;
 use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
 
-impl<T> Val<T> {
+impl<T: ColumnType> Val<T> {
     pub fn asc(self) -> SortSpec { SortSpec { expr: self.id(), dir: SortDir::Asc } }
     pub fn desc(self) -> SortSpec { SortSpec { expr: self.id(), dir: SortDir::Desc } }
 }
@@ -174,11 +174,11 @@ pub enum Initial<F> {
     Built(PlanArena, ExprId),
 }
 impl<F> Initial<F> {
-    fn explicit(ctx: &ProxyCtx, id: ExprId) -> Self {
-        match ctx.pending() {
-            Some(expr) if expr.root() == id => Self::Known(expr),
-            _ => Self::Built(ctx.take_arena(), id),
-        }
+    fn explicit<V: ExShape>(out: V, ctx: &ProxyCtx) -> Self {
+        if let Some(expr) = out.pending(ctx) { return Self::Known(expr); }
+        let mut arena = ctx.take_arena();
+        let id = out.first(&mut arena);
+        Self::Built(arena, id)
     }
 }
 
@@ -212,10 +212,10 @@ impl<T: Queryable> IntoFilter<T> for Val<bool> {
 }
 impl<T: Queryable> IntoFilter<T> for Q<Ex<bool>> {
     fn initial<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
-        crate::explicit::initial::<T, _, _>(f, |out, ctx| Initial::explicit(ctx, out.id))
+        crate::explicit::initial::<T, _, _>(f, Initial::explicit)
     }
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> ExprId {
-        run_explicit::<T, _>(arena, f).id
+        run_explicit::<T, _, _>(arena, f, Ex::resolve)
     }
 }
 
@@ -252,7 +252,7 @@ impl<T: Queryable, K: IntoSortKeys> IntoOrder<T> for K {
 }
 impl<T: Queryable, K: ExSortKeys> IntoOrder<T> for Q<K> {
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<SortSpec> {
-        run_explicit::<T, _>(arena, f).specs()
+        run_explicit::<T, _, _>(arena, f, ExSortKeys::specs)
     }
 }
 
@@ -288,14 +288,11 @@ pub(crate) fn lower_selector<T: Queryable, P: SelectShape>(
 }
 impl<T: Queryable, V: ExShape> IntoSelect<T> for Q<V> {
     fn capture_selector<F: Fn(&T::Proxy) -> Self>(f: F) -> Initial<F> {
-        crate::explicit::initial::<T, _, _>(f, |out, ctx| {
-            let id = out.single_id().unwrap_or_else(|| out.ids()[0]);
-            Initial::explicit(ctx, id)
-        })
+        crate::explicit::initial::<T, _, _>(f, Initial::explicit)
     }
     type Out = V::Out;
     fn lower<F: Fn(&T::Proxy) -> Self>(arena: &mut PlanArena, f: F) -> Vec<ExprId> {
-        run_explicit::<T, _>(arena, f).ids()
+        run_explicit::<T, _, _>(arena, f, |out, a| out.ids(a))
     }
 }
 

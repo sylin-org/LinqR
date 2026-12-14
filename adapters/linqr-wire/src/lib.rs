@@ -20,7 +20,7 @@
 
 use linqr::entity::{ColType, ColumnDef, FromRow, Queryable, ScalarDomain, Schema, SymVal};
 use linqr::exec::{AllOp, ExecAsync, ExecSync, SeekOp};
-use linqr::explicit::{with_arena, Ex, Q};
+use linqr::explicit::Q;
 use linqr::guard::{ColumnUsage, Denied, Permit, Columns, GuardedError, IntoRestricted, Restricted};
 use linqr::ir::{
     CmpOp, ExprNode, FieldId, Filter, Plan, PredicateBuilder, PredicateExpr, Projected, Real, Scalar, ScalarRow,
@@ -1456,43 +1456,6 @@ fn resolve_sort_specs<T: Queryable>(
     Ok(specs)
 }
 
-fn apply_sort_specs<T: Queryable>(mut plan: Plan<T>, specs: &[(FieldId, SortDir)]) -> Plan<T> {
-    // Apply chunks of up to 3 keys from back to front so earlier keys remain primary
-    // under LinqR's stable chained `order_by` semantics.
-    for chunk in specs.chunks(3).rev() {
-        plan = match chunk {
-            [(f0, d0)] => plan.order_by(|p| {
-                let e0 = with_arena(p, |a| a.intern(ExprNode::Field(*f0)));
-                Q((Ex::<()>::new(e0), *d0))
-            }),
-            [(f0, d0), (f1, d1)] => plan.order_by(|p| {
-                let (e0, e1) = with_arena(p, |a| {
-                    (
-                        a.intern(ExprNode::Field(*f0)),
-                        a.intern(ExprNode::Field(*f1)),
-                    )
-                });
-                Q(((Ex::<()>::new(e0), *d0), (Ex::<()>::new(e1), *d1)))
-            }),
-            [(f0, d0), (f1, d1), (f2, d2)] => plan.order_by(|p| {
-                let (e0, e1, e2) = with_arena(p, |a| {
-                    (
-                        a.intern(ExprNode::Field(*f0)),
-                        a.intern(ExprNode::Field(*f1)),
-                        a.intern(ExprNode::Field(*f2)),
-                    )
-                });
-                Q((
-                    (Ex::<()>::new(e0), *d0),
-                    (Ex::<()>::new(e1), *d1),
-                    (Ex::<()>::new(e2), *d2),
-                ))
-            }),
-            _ => unreachable!(),
-        };
-    }
-    plan
-}
 
 fn map_seek_error<E: fmt::Display>(err: SeekError<E>) -> WireError {
     match err {
@@ -1894,7 +1857,8 @@ impl WireQuery {
     fn ordered<T: Queryable>(&self) -> Result<Plan<T>, WireError> {
         let filter = compile_user_filter::<T>(self)?;
         let order = resolve_sort_specs::<T>(&self.order_by)?;
-        Ok(apply_sort_specs(filter.into_plan(), &order))
+        let plan = filter.into_plan();
+        Ok(if order.is_empty() { plan } else { plan.order_by(|_| Q(order.as_slice())) })
     }
 
     fn page(&self, limits: WireLimits) -> Result<PageRequest, WireError> {

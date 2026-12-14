@@ -827,7 +827,16 @@ pub fn compile_relational(
             }
         }
         TerminalDemand::Aggregate(ops) => {
-            let (mut agg_from, mut agg_alias, mut inline_where) = if last_block.window
+            let (mut agg_from, mut agg_alias, mut inline_where) = if checked_output {
+                // The selected input above already owns the last block's ordering
+                // and window. Consume checks once, before stepping any accumulator.
+                let mut predicate = ChunkList::from_raw("(");
+                predicate.append(render_evaluation_marker(
+                    &ctx, dialect, tpl.projection_checks.iter().copied(), &current_alias, &mut binds,
+                )?);
+                predicate.push_raw(") >= 0");
+                (current_from, current_alias, Some(predicate))
+            } else if last_block.window
                 != PhysicalWindow::Unbounded
                 || last_block.requires_input
                 || last_block.checked_order()

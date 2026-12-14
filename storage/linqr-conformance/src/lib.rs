@@ -926,7 +926,7 @@ fn check_projected<D: ConformanceTarget, T: TckEntity>(
     let (tpl, params) = lower_to_physical(
         None,
         plan,
-        TerminalDemand::ROWS,
+        Fetch::All,
     ).unwrap();
     assert_eq!(
         eval_fused_projected(&tpl, &params, seed).expect("fused projected query succeeded"),
@@ -959,7 +959,7 @@ fn check_projected_error<D: ConformanceTarget, T: TckEntity>(
     let (tpl, params) = lower_to_physical(
         None,
         plan,
-        TerminalDemand::ROWS,
+        Fetch::All,
     ).unwrap();
     assert_eq!(eval_unfused_projected(None, plan, seed), Err(expected.clone()));
     assert_eq!(eval_fused_projected(&tpl, &params, seed), Err(expected.clone()));
@@ -1037,7 +1037,7 @@ fn check_rows<D: ConformanceTarget, T: TckEntity>(
 ) {
     let expected = eval_unfused_rows(None, &plan, seed).expect("reference oracle succeeded");
     let order_state = plan.order_state(OrderState::UnorderedBag);
-    let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::ROWS).unwrap();
+    let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
     outcomes.push(match driver.execute_rows(seed, &tpl, &params) {
         Ok(actual) if rows_match_by_order_state(&column_values(&expected), &column_values(&actual), order_state) => TckOutcome::Verified(cap),
         Ok(actual) => TckOutcome::Failed {
@@ -1067,7 +1067,8 @@ fn check_bounded_count<D: ConformanceTarget>(
     bound: usize,
 ) -> TckOutcome {
     let expected = eval_unfused_rows(scope, plan, seed).unwrap().len().min(bound);
-    let (template, params) = lower_bounded_count(scope.map(|v| &**v), plan, bound).unwrap();
+    let question = plan.clone().at_least(bound);
+    let (template, params) = lower_to_physical(scope.map(|v| &**v), question.plan(), Fetch::All).unwrap();
     match driver.execute_count(seed, &template, &params) {
         Ok(actual) if actual == expected => TckOutcome::Verified(CapabilityTag::BoundedCount),
         Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::BoundedCount),
@@ -1114,15 +1115,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     let work = tck_work_items();
     let mut outcomes: Vec<TckOutcome> = Vec::new();
 
-    let selection = WorkItem::plan().query(|w| !w.done).order_by(|w| w.id).skip(1).select(|w| w.points);
-    let (tpl, params) = lower_to_physical(
-        None,
-        &selection,
-        TerminalDemand::Aggregate(vec![AggregateOp::Sum {
-            expr: selection.projections()[0],
-            total: ValueKind::I64,
-        }]),
-    ).unwrap();
+    let sum = WorkItem::plan().query(|w| !w.done).order_by(|w| w.id).skip(1).sum(|w| w.points);
+    let (tpl, params) = lower_to_physical(None, sum.plan(), Fetch::All).unwrap();
     let want: i64 = work.iter().filter(|w| !w.done).skip(1).map(|w| w.points).sum();
     outcomes.push(match driver.execute_aggregate(&work, &tpl, &params) {
         Ok(vals) if vals == [Scalar::I64(want)] => TckOutcome::Verified(CapabilityTag::CheckedSum),
@@ -1148,11 +1142,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             WorkItem::plan().order_by(|w| w.id.desc()).select(|w| w.points),
         ),
     ] {
-        let demand = TerminalDemand::Aggregate(vec![AggregateOp::Sum {
-            expr: selection.projections()[0],
-            total: ValueKind::I64,
-        }]);
-        let (tpl, params) = lower_to_physical(None, &selection, demand).unwrap();
+        let sum = selection.sum(|points| *points);
+        let (tpl, params) = lower_to_physical(None, sum.plan(), Fetch::All).unwrap();
         let want = eval_fused_aggregate(&tpl, &params, &extremes).expect("associative i128 sum fits in i64");
         assert_eq!(want, vec![Scalar::I64(i64::MAX)]);
         outcomes.push(match driver.execute_aggregate(&extremes, &tpl, &params) {
@@ -1168,11 +1159,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
 
     let overflow_pair = extremes[..2].to_vec();
     let selection = WorkItem::plan().order_by(|w| w.id).select(|w| w.points);
-    let demand = TerminalDemand::Aggregate(vec![AggregateOp::Sum {
-        expr: selection.projections()[0],
-        total: ValueKind::I64,
-    }]);
-    let (tpl, params) = lower_to_physical(None, &selection, demand).unwrap();
+    let sum = selection.sum(|points| *points);
+    let (tpl, params) = lower_to_physical(None, sum.plan(), Fetch::All).unwrap();
     outcomes.push(match driver.execute_aggregate(&overflow_pair, &tpl, &params) {
         Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
             TckOutcome::Verified(CapabilityTag::CheckedSum)
@@ -1191,14 +1179,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         .skip(1)
         .take(2)
         .select(|w| w.points);
-    let demand = TerminalDemand::Aggregate(vec![
-        AggregateOp::Count,
-        AggregateOp::Sum {
-            expr: selection.projections()[0],
-            total: ValueKind::I64,
-        },
-    ]);
-    let (tpl, params) = lower_to_physical(None, &selection, demand).unwrap();
+    let summary = selection.summarize(|g| (g.count(), g.sum(|points| *points)));
+    let (tpl, params) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
     let want = eval_fused_aggregate(&tpl, &params, &work).expect("valid summary fixture");
     outcomes.push(match driver.execute_aggregate(&work, &tpl, &params) {
         Ok(result) if result == want => TckOutcome::Verified(CapabilityTag::CountAndCheckedSum),
@@ -1211,14 +1193,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     });
 
     let summary_sel = WorkItem::plan().order_by(|w| w.id).select(|w| w.points);
-    let summary_demand = TerminalDemand::Aggregate(vec![
-        AggregateOp::Count,
-        AggregateOp::Sum {
-            expr: summary_sel.projections()[0],
-            total: ValueKind::I64,
-        },
-    ]);
-    let (tpl, params) = lower_to_physical(None, &summary_sel, summary_demand).unwrap();
+    let summary = summary_sel.summarize(|g| (g.count(), g.sum(|points| *points)));
+    let (tpl, params) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
     let want = eval_fused_aggregate(&tpl, &params, &extremes).expect("valid associative summary");
     assert_eq!(want, vec![Scalar::U64(3), Scalar::I64(i64::MAX)]);
     outcomes.push(match driver.execute_aggregate(&extremes, &tpl, &params) {
@@ -1248,11 +1224,10 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         let check_agg = |outcomes: &mut Vec<TckOutcome>,
                          case_name: &'static str,
                          data: &[WorkItem],
-                         plan: &LogicalPlan<WorkItem>,
-                         ops: Vec<AggregateOp>| {
+                         plan: &LogicalPlan<WorkItem>| {
             let expected =
-                eval_unfused_aggregate(None, plan, &ops, data).expect("reference aggregate succeeded");
-            let (tpl, params) = lower_to_physical(None, plan, TerminalDemand::Aggregate(ops)).unwrap();
+                eval_unfused_aggregate(None, plan, data).expect("reference aggregate succeeded");
+            let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
             assert_eq!(
                 eval_fused_aggregate(&tpl, &params, data).expect("fused aggregate succeeded"),
                 expected,
@@ -1277,16 +1252,16 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             item.points = points;
         }
         let pair = WorkItem::plan().order_by(|w| w.id).select(|w| (w.points, w.points + 0));
-        let means = pair.projections().iter().map(|&expr| AggregateOp::Avg { expr }).collect();
-        check_agg(&mut outcomes, "equivalent_integer_means", &cancellation, &pair, means);
+        let means = pair.summarize(|g| (g.avg(|w| w.0), g.avg(|w| w.1)));
+        check_agg(&mut outcomes, "equivalent_integer_means", &cancellation, means.plan());
 
         // A mean is finite even when neither the naive total nor the raw
         // difference in a running update is representable.
         let values = [(1, f64::MAX), (2, f64::MAX), (3, -f64::MAX)]
             .map(|(id, ratio)| Measurement { id, ratio, level: 0.0, drift: None });
         let plan = Measurement::plan().order_by(|m| m.id).select(|m| m.ratio);
-        let op = AggregateOp::Avg { expr: plan.projections()[0] };
-        let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Aggregate(vec![op])).unwrap();
+        let mean = plan.summarize(|g| g.avg(|v| *v));
+        let (tpl, params) = lower_to_physical(None, mean.plan(), Fetch::All).unwrap();
         let target = f64::MAX / 3.0;
         let capability = CapabilityTag::WholeQueryExtremesAndAvg;
         outcomes.push(match driver.execute_aggregate(&values, &tpl, &params) {
@@ -1304,59 +1279,25 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         let open_proj = WorkItem::plan()
             .query(|w| !w.done)
             .select(|w| (w.points, w.meta.priority, w.meta.reviewer));
-        let p_pts = open_proj.projections()[0];
-        let p_pri = open_proj.projections()[1];
-        let p_rev = open_proj.projections()[2];
-        check_agg(
-            &mut outcomes,
-            "whole_query_open_extremes_enum_and_avg",
-            &work,
-            &open_proj,
-            vec![
-                AggregateOp::Count,
-                AggregateOp::Min { expr: p_pts },
-                AggregateOp::Max { expr: p_pts },
-                AggregateOp::Avg { expr: p_pts },
-                AggregateOp::Min { expr: p_pri },
-                AggregateOp::Max { expr: p_pri },
-                AggregateOp::Min { expr: p_rev },
-                AggregateOp::Max { expr: p_rev },
-            ],
-        );
+        let open = open_proj.summarize(|g| (
+            g.count(), (g.min(|w| w.0), g.max(|w| w.0), g.avg(|w| w.0)),
+            (g.min(|w| w.1), g.max(|w| w.1)), (g.min(|w| w.2), g.max(|w| w.2)),
+        ));
+        check_agg(&mut outcomes, "whole_query_open_extremes_enum_and_avg", &work, open.plan());
 
         // 2. Empty population (`count = 0`, `min/max/avg = Null`).
         let empty_proj = WorkItem::plan()
             .query(|w| w.id > 9_999)
             .select(|w| (w.points, w.meta.priority));
-        check_agg(
-            &mut outcomes,
-            "whole_query_empty_extremes_and_avg",
-            &work,
-            &empty_proj,
-            vec![
-                AggregateOp::Count,
-                AggregateOp::Min { expr: empty_proj.projections()[0] },
-                AggregateOp::Max { expr: empty_proj.projections()[0] },
-                AggregateOp::Avg { expr: empty_proj.projections()[0] },
-                AggregateOp::Min { expr: empty_proj.projections()[1] },
-            ],
-        );
+        let empty = empty_proj.summarize(|g| (
+            g.count(), g.min(|w| w.0), g.max(|w| w.0), g.avg(|w| w.0), g.min(|w| w.1),
+        ));
+        check_agg(&mut outcomes, "whole_query_empty_extremes_and_avg", &work, empty.plan());
 
         // 3. Non-empty population where the nullable measure is all-null (`count = 3`, `min/max = Null`).
-        let all_null_rev = WorkItem::plan()
-            .query(|w| w.meta.reviewer.is_none())
-            .select(|w| w.meta.reviewer);
-        check_agg(
-            &mut outcomes,
-            "whole_query_all_null_measure_extremes",
-            &work,
-            &all_null_rev,
-            vec![
-                AggregateOp::Count,
-                AggregateOp::Min { expr: all_null_rev.projections()[0] },
-                AggregateOp::Max { expr: all_null_rev.projections()[0] },
-            ],
-        );
+        let all_null_rev = WorkItem::plan().query(|w| w.meta.reviewer.is_none())
+            .summarize(|g| (g.count(), g.min(|w| w.meta.reviewer), g.max(|w| w.meta.reviewer)));
+        check_agg(&mut outcomes, "whole_query_all_null_measure_extremes", &work, all_null_rev.plan());
     }
 
     // GroupByAggregate: single, nullable, enum, and composite keys + measures + post-group HAVING, ORDER BY, windows, Count & Exists.
@@ -1371,7 +1312,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params) = lower_to_physical(
                 None,
                 plan,
-                TerminalDemand::ROWS,
+                Fetch::All,
             ).unwrap();
             assert_eq!(
                 eval_fused_projected(&tpl, &params, data).expect("fused grouped query succeeded"),
@@ -1459,7 +1400,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         let (ov_tpl, ov_params) = lower_to_physical(
             None,
             &cancel_group,
-            TerminalDemand::ROWS,
+            Fetch::All,
         ).unwrap();
         assert_eq!(
             eval_fused_projected(&ov_tpl, &ov_params, &group_overflow_rows),
@@ -1490,7 +1431,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             by_composite.order_state(OrderState::UnorderedBag),
         );
         let expected_group_cnt = eval_unfused_projected(None, &by_composite, &work).unwrap().len();
-        let (cnt_tpl, cnt_params) = lower_to_physical(None, &by_composite, TerminalDemand::Count).unwrap();
+        let (cnt_tpl, cnt_params) = lower_to_physical(None, by_composite.clone().count().plan(), Fetch::All).unwrap();
         outcomes.push(match driver.execute_count(&work, &cnt_tpl, &cnt_params) {
             Ok(c) if c == expected_group_cnt => TckOutcome::Verified(CapabilityTag::GroupByAggregate),
             Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::GroupByAggregate),
@@ -1525,7 +1466,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         ("failure_in_prefix", WorkItem::plan().order_by(|w| w.id.desc()), Err(EvalError::DivisionByZero)),
     ] {
         let plan = plan.query(|w| 10 / w.points > 0);
-        let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Exists).unwrap();
+        let (tpl, params) = lower_to_physical(None, plan.clone().exists().plan(), Fetch::All).unwrap();
         outcomes.push(match driver.execute_exists(&pair, &tpl, &params) {
             Ok(v) if expected == Ok(v) => TckOutcome::Verified(capability),
             Err(StorageError::Eval(e)) if expected.as_ref().err() == Some(&e) => TckOutcome::Verified(capability),
@@ -1549,8 +1490,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     ] {
         check_projected_error(driver, &mut outcomes, &pair, "checked_stage_rows",
             capability, plan, EvalError::DivisionByZero);
-        for demand in [TerminalDemand::Count, TerminalDemand::Exists] {
-            let (tpl, params) = lower_to_physical(None, plan, demand).unwrap();
+        for limit in [None, Some(1)] {
+            let (tpl, params) = lower_to_physical(None, &plan.clone().counting(limit), Fetch::All).unwrap();
             let (case_name, result) = if tpl.demand == TerminalDemand::Exists {
                 ("checked_stage_exists", driver.execute_exists(&pair, &tpl, &params).map(usize::from))
             } else {
@@ -1630,7 +1571,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     {
         let plan = Product::plan().query(|p| p.available).order_by(|p| p.id).skip(3).take(2);
         let expected_cnt = eval_unfused_rows(None, &plan, &seed).unwrap().len();
-        let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Count).unwrap();
+        let (tpl, params) = lower_to_physical(None, plan.clone().count().plan(), Fetch::All).unwrap();
         match driver.execute_count(&seed, &tpl, &params) {
             Ok(actual_cnt) if actual_cnt == expected_cnt => {
                 outcomes.push(TckOutcome::Verified(CapabilityTag::WindowedCount));
@@ -1655,7 +1596,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     {
         let plan = Product::plan().query(|p| p.available).order_by(|p| p.id).skip(10);
         let expected_exists = !eval_unfused_rows(None, &plan, &seed).unwrap().is_empty();
-        let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::Exists).unwrap();
+        let (tpl, params) = lower_to_physical(None, plan.clone().exists().plan(), Fetch::All).unwrap();
         match driver.execute_exists(&seed, &tpl, &params) {
             Ok(actual) if actual == expected_exists => {
                 outcomes.push(TckOutcome::Verified(CapabilityTag::WindowedExists));
@@ -1720,7 +1661,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         let (tpl, params) = lower_to_physical(
             None,
             &plan,
-            TerminalDemand::ROWS,
+            Fetch::All,
         ).unwrap();
         match driver.execute_rows(&nul_seed, &tpl, &params) {
             Ok(actual) => {
@@ -1858,7 +1799,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     {
         let refused = |case_name: &'static str, seed: &[Measurement], plan: Plan<Measurement>| {
             assert_eq!(eval_unfused_rows(None, &plan, seed).err(), Some(EvalError::NonFiniteFloat), "the reference refuses {case_name}");
-            let (tpl, params) = lower_to_physical(None, &plan, TerminalDemand::ROWS).unwrap();
+            let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
             match driver.execute_rows(seed, &tpl, &params) {
                 Err(StorageError::Value(_)) => TckOutcome::Verified(CapabilityTag::NonFiniteFloatGuard),
                 Err(e) if e.is_refusal() => TckOutcome::Unsupported(CapabilityTag::NonFiniteFloatGuard),
@@ -2151,7 +2092,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             ("distinct_count_nullable_column", &*tag_distinct),
         ] {
             let expected_cnt = eval_unfused_projected(None, dist_plan, &seed).unwrap().len();
-            let (cnt_tpl, cnt_params) = lower_to_physical(None, dist_plan, TerminalDemand::Count).unwrap();
+            let (cnt_tpl, cnt_params) = lower_to_physical(None, &dist_plan.clone().counting(None), Fetch::All).unwrap();
             assert_eq!(eval_fused_count(&cnt_tpl, &cnt_params, &seed).unwrap(), expected_cnt);
             outcomes.push(match driver.execute_count(&seed, &cnt_tpl, &cnt_params) {
                 Ok(c) if c == expected_cnt => TckOutcome::Verified(CapabilityTag::DistinctStage),
@@ -2403,16 +2344,13 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         let sum_ovf_plan = LedgerLine::plan()
             .order_by(|l| l.id)
             .select(|l| l.unit_price);
-        let sum_ovf_ops = vec![AggregateOp::Sum {
-            expr: sum_ovf_plan.projections()[0],
-            total: ValueKind::Decimal,
-        }];
+        let sum = sum_ovf_plan.sum(|price| *price);
         assert_eq!(
-            eval_unfused_aggregate(None, &sum_ovf_plan, &sum_ovf_ops, &sum_ovf_lines),
+            eval_unfused_aggregate(None, sum.plan(), &sum_ovf_lines),
             Err(EvalError::ArithmeticOverflow),
         );
         let (sum_ovf_tpl, sum_ovf_params) =
-            lower_to_physical(None, &sum_ovf_plan, TerminalDemand::Aggregate(sum_ovf_ops)).unwrap();
+            lower_to_physical(None, sum.plan(), Fetch::All).unwrap();
         outcomes.push(
             match driver.execute_aggregate(&sum_ovf_lines, &sum_ovf_tpl, &sum_ovf_params) {
                 Err(StorageError::Eval(EvalError::ArithmeticOverflow)) => {
@@ -2436,25 +2374,14 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             .query(|l| l.id == 2 || l.id == 4 || l.id == 7 || l.id == 9)
             .order_by(|l| l.id)
             .select(|l| (l.unit_price, l.rebate));
-        let p_price = dyadic_sel.projections()[0];
-        let p_rebate = dyadic_sel.projections()[1];
-        let dec_agg_ops = vec![
-            AggregateOp::Count,
-            AggregateOp::Sum {
-                expr: p_price,
-                total: ValueKind::Decimal,
-            },
-            AggregateOp::Min { expr: p_price },
-            AggregateOp::Max { expr: p_price },
-            AggregateOp::Avg { expr: p_price },
-            AggregateOp::Min { expr: p_rebate },
-            AggregateOp::Max { expr: p_rebate },
-        ];
-        let expected_dec_agg =
-            eval_unfused_aggregate(None, &dyadic_sel, &dec_agg_ops, &dec_lines)
-                .expect("reference Decimal aggregate succeeded");
+        let summary = dyadic_sel.summarize(|g| (
+            g.count(), g.sum(|v| v.0), (g.min(|v| v.0), g.max(|v| v.0), g.avg(|v| v.0)),
+            (g.min(|v| v.1), g.max(|v| v.1)),
+        ));
+        let expected_dec_agg = eval_unfused_aggregate(None, summary.plan(), &dec_lines)
+            .expect("reference Decimal aggregate succeeded");
         let (dec_agg_tpl, dec_agg_params) =
-            lower_to_physical(None, &dyadic_sel, TerminalDemand::Aggregate(dec_agg_ops)).unwrap();
+            lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
         assert_eq!(
             eval_fused_aggregate(&dec_agg_tpl, &dec_agg_params, &dec_lines).unwrap(),
             expected_dec_agg,
@@ -2478,26 +2405,12 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         let empty_dec_sel = LedgerLine::plan()
             .query(|l| l.id > 9_999)
             .select(|l| l.unit_price);
-        let empty_dec_ops = vec![
-            AggregateOp::Count,
-            AggregateOp::Sum {
-                expr: empty_dec_sel.projections()[0],
-                total: ValueKind::Decimal,
-            },
-            AggregateOp::Min {
-                expr: empty_dec_sel.projections()[0],
-            },
-            AggregateOp::Max {
-                expr: empty_dec_sel.projections()[0],
-            },
-            AggregateOp::Avg {
-                expr: empty_dec_sel.projections()[0],
-            },
-        ];
-        let expected_empty_dec =
-            eval_unfused_aggregate(None, &empty_dec_sel, &empty_dec_ops, &dec_lines).unwrap();
+        let empty = empty_dec_sel.summarize(|g| (
+            g.count(), g.sum(|v| *v), g.min(|v| *v), g.max(|v| *v), g.avg(|v| *v),
+        ));
+        let expected_empty_dec = eval_unfused_aggregate(None, empty.plan(), &dec_lines).unwrap();
         let (empty_dec_tpl, empty_dec_params) =
-            lower_to_physical(None, &empty_dec_sel, TerminalDemand::Aggregate(empty_dec_ops)).unwrap();
+            lower_to_physical(None, empty.plan(), Fetch::All).unwrap();
         outcomes.push(
             match driver.execute_aggregate(&dec_lines, &empty_dec_tpl, &empty_dec_params) {
                 Ok(actual) if actual == expected_empty_dec => {
@@ -2612,7 +2525,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_relation_to_physical(
                 &rel_src.0,
                 &trailing_plan,
-                TerminalDemand::ROWS,
+                Fetch::All,
             )
             .expect("valid semi-join lowering");
             let mem_scalars: Vec<Vec<Scalar>> =
@@ -2919,7 +2832,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl1, params1, rels1) = lower_join_to_physical(
                 &map_tck_join_tree(src1.tree()),
                 &plan1,
-                TerminalDemand::ROWS,
+                Fetch::All,
             )
             .expect("valid inner join projection lowering");
             let mem1: Vec<(String, String, Decimal)> = (&orders_seed)
@@ -2969,7 +2882,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl2, params2, rels2) = lower_join_to_physical(
                 &map_tck_join_tree(src2.tree()),
                 &plan2,
-                TerminalDemand::ROWS,
+                Fetch::All,
             )
             .expect("valid joined rollup lowering");
             let mem_orders = (&orders_seed).scoped(|o| o.tenant_id == 7);
@@ -3316,7 +3229,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 let (tpl, params) = lower_to_physical(
                     None,
                     prepared.logical_plan(),
-                    TerminalDemand::ROWS,
+                    Fetch::All,
                 )
                 .unwrap();
                 let fused_rows = eval_fused_projected(&tpl, &params, seed)
@@ -3450,7 +3363,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_join_to_physical(
                 &map_tck_join_tree(src.tree()),
                 &plan,
-                TerminalDemand::ROWS,
+                Fetch::All,
             )
             .expect("valid composite inner join lowering");
             let mem: Vec<(u64, u64, String)> = (&comp_orders)
@@ -3490,7 +3403,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_join_to_physical(
                 &map_tck_join_tree(src.tree()),
                 &plan,
-                TerminalDemand::ROWS,
+                Fetch::All,
             )
             .expect("valid composite left join lowering");
             let mem: Vec<(u64, Option<u64>, Option<String>)> = (&comp_orders)
@@ -3536,7 +3449,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_join_to_physical(
                 &map_tck_join_tree(src.tree()),
                 &plan,
-                TerminalDemand::ROWS,
+                Fetch::All,
             )
             .expect("valid composite left join explicit lowering");
             let mem: Vec<(u64, Option<u64>, Option<String>)> = (&comp_orders)
@@ -3578,7 +3491,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (tpl, params, rels) = lower_join_to_physical(
                 &map_tck_join_tree(src.tree()),
                 &plan,
-                TerminalDemand::ROWS,
+                Fetch::All,
             )
             .expect("valid scoped filtered left join lowering");
             let mem_orders = (&comp_orders).scoped(|o| o.tenant_id == 7);

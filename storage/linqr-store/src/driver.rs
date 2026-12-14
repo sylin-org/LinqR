@@ -884,23 +884,16 @@ trait Input<D: DriverBase, T: Queryable>: Clone {
     fn lower(
         &self,
         plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
+        fetch: Fetch,
     ) -> Result<(D, PhysicalTemplate, Vec<Scalar>, Vec<String>), StorageError>;
 
     fn prepare_request(
         &self,
         plan: &LogicalPlan<T>,
-        rows: impl Into<TerminalDemand>,
+        fetch: Fetch,
         exact_output_total: bool,
     ) -> Result<PreparedRequest<D>, StorageError> {
-        use linqr::question::Reduction;
-        let demand = match plan.reduction() {
-            Reduction::Rows => rows.into(),
-            Reduction::Count(Some(1)) => TerminalDemand::Exists,
-            Reduction::Count(_) => TerminalDemand::Count,
-            Reduction::Measures(ops) => TerminalDemand::Aggregate(ops.as_slice().to_vec()),
-        };
-        let (driver, template, params, relations) = self.lower(plan, demand)?;
+        let (driver, template, params, relations) = self.lower(plan, fetch)?;
         Ok(PreparedRequest {
             driver,
             template,
@@ -915,12 +908,12 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for StoreJoin<'_, D> {
     fn lower(
         &self,
         plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
+        fetch: Fetch,
     ) -> Result<(D, PhysicalTemplate, Vec<Scalar>, Vec<String>), StorageError> {
         if self.cross_database {
             return Err(D::cross_database_error());
         }
-        let (template, params, names) = lower_relation_to_physical(&self.relation, plan, demand)?;
+        let (template, params, names) = lower_relation_to_physical(&self.relation, plan, fetch)?;
         Ok((self.driver.clone(), template, params, names))
     }
 }
@@ -929,12 +922,12 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for JoinTree<StoreJoin<'_, D>> {
     fn lower(
         &self,
         plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
+        fetch: Fetch,
     ) -> Result<(D, PhysicalTemplate, Vec<Scalar>, Vec<String>), StorageError> {
         let (first, template, params, names) = lower_bound_join(
             self,
             plan,
-            demand,
+            fetch,
             |leaf| &leaf.relation,
             |a, b| !a.cross_database && !b.cross_database && a.driver.same_database(&b.driver),
             D::cross_database_error,
@@ -992,7 +985,7 @@ impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for Dataset<'_, D,
 
     fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error> {
         self.input
-            .prepare_request(plan, TerminalDemand::Count, false)?
+            .prepare_request(plan, Fetch::All, false)?
             .count_sync()
     }
 
@@ -1080,7 +1073,7 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
     fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture {
         PreparedRequest::count_async(self.input.prepare_request(
             &plan,
-            TerminalDemand::Count,
+            Fetch::All,
             false,
         ))
     }

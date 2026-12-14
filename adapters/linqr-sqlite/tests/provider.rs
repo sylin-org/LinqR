@@ -10,7 +10,7 @@ use linqr_conformance::*;
 use linqr_sqlite::*;
 use linqr_store::{
     decode_rows, lower_to_physical, PhysicalRequest, PhysicalTemplate, PlanCompiler,
-    Scalar, StorageError, SyncDriver, TerminalDemand,
+    Scalar, StorageError, SyncDriver, Fetch,
 };
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -371,7 +371,7 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
 
     let plan = Person::plan().query(|p| p.name == "Bo");
     let (tpl, _) =
-        lower_to_physical(None, &plan, TerminalDemand::ROWS)
+        lower_to_physical(None, &plan, Fetch::All)
             .unwrap();
     let sql = SqliteCompiler::compile(&tpl).expect("supported").sql;
     assert!(

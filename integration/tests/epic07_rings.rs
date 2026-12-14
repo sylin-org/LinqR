@@ -21,7 +21,7 @@ use linqr_jsondoc::{compile_cached_jsondoc, JsonDoc};
 use linqr_mongodb::{compile_cached_mongo, live as mongo_live, Mongo, MongoSync};
 use linqr_sqlite::Sqlite;
 use linqr_sqlx::{live as pg_live, Postgres};
-use linqr_store::{lower_to_physical, Scalar, StorageError, TerminalDemand};
+use linqr_store::{lower_to_physical, Scalar, StorageError, Fetch};
 use linqr_stream::{Feed, FeedError};
 use std::pin::Pin;
 use std::str::FromStr;
@@ -256,13 +256,13 @@ fn document_compiler_shares_cached_doc_pipeline_across_jsondoc_and_mongodb() {
     let (tpl_a, _) = lower_to_physical(
         None,
         &build("Acme.", dec("0.05")),
-        TerminalDemand::ROWS,
+        Fetch::All,
     )
     .unwrap();
     let (tpl_b, _) = lower_to_physical(
         None,
         &build("Globex*", dec("0.15")),
-        TerminalDemand::ROWS,
+        Fetch::All,
     )
     .unwrap();
     assert_eq!(tpl_a, tpl_b);

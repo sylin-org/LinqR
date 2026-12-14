@@ -534,3 +534,200 @@ fn a_saved_seek_observes_an_earlier_window() {
         Err(SeekError::WindowBeforeSeek)
     ));
 }
+
+#[test]
+fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()> {
+    #[derive(Projection, Debug)]
+    struct View {
+        title: String,
+        id: i64,
+    }
+    impl linqr::HasKey for View {
+        type Key = i64;
+        const KEY_FIELD: FieldId = FieldId(1);
+    }
+    let mut rows = tickets();
+    rows[1].points = 10;
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Ticket>()?;
+    db.insert(&rows)?;
+    let view = Ticket::plan().select(q!(|t| View {
+        title: t.title,
+        id: 0
+    }));
+    let order = Ticket::plan().order_by(|t| t.id.desc());
+    let page = Ticket::plan().order_by(|t| t.points).seek_after(None, 1);
+    let inherit = Ticket::plan().seek_after(None, 1);
+    // Prime both standalone layouts. Neither can supply the order of the prefix.
+    assert_eq!(rows.exec(&page).run()?.items[0].id, 2);
+    assert!(matches!(
+        rows.exec(&inherit).run(),
+        Err(linqr::seek::SeekError::RequiresOrderBy)
+    ));
+    macro_rules! check {
+        ($source:expr) => {{
+            let mut cursor = None;
+            for expected in ["item 2", "item 5", "item 9"] {
+                let direct = ($source)
+                    .apply(&view)
+                    .order_by(|v| v.id)
+                    .seek_after(cursor.as_ref(), 1)
+                    .run()?;
+                let saved = View::plan()
+                    .order_by(|v| v.id)
+                    .seek_after(cursor.as_ref(), 1);
+                let _ = saved.plan();
+                let actual = ($source).apply(&view).exec(&saved).run()?;
+                assert_eq!(actual.items.len(), 1);
+                assert_eq!(actual.items[0].title, expected);
+                assert_eq!(actual.next_cursor, direct.next_cursor);
+                cursor = actual.next_cursor;
+            }
+            assert!(cursor.is_none());
+            assert_eq!(($source).apply(&order).exec(&page).run()?.items[0].id, 5);
+            assert_eq!(($source).apply(&order).exec(&inherit).run()?.items[0].id, 9);
+        }};
+    }
+    check!(&rows);
+    check!(&table);
+    let docs = JsonDoc::new();
+    docs.replace(&rows)?;
+    check!(&docs.collection::<Ticket>());
+    assert_eq!(rows.exec(&page).run()?.items[0].id, 2);
+    Ok(())
+}
+
+#[test]
+fn composed_refusal_preserves_terminal_demand() {
+    use linqr::guard::{
+        AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit,
+    };
+    struct HideTitle;
+    impl GuardContributor<()> for HideTitle {
+        fn check_column(
+            &self,
+            c: &linqr::entity::ColumnDef,
+            usage: ColumnUsage,
+            _: &(),
+        ) -> AccessDecision {
+            if usage == ColumnUsage::Project && c.path == ["title"] {
+                AccessDecision::Deny("title".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+    let permit = Permit::from_guard(Guard::new().with(HideTitle), ());
+    let rows = tickets();
+    let bad = || {
+        rows.permit(&permit).order_by(|t| {
+            (
+                t.id,
+                if t.points > 0 {
+                    SortDir::Asc
+                } else {
+                    SortDir::Desc
+                },
+            )
+        })
+    };
+    let expected = || GuardedError::Source(EvalError::Capture(CaptureError::RowDependentDirection));
+    assert_eq!(bad().count().run(), Err(expected()));
+    assert_eq!(bad().exec(&Ticket::plan().count()).run(), Err(expected()));
+    assert_eq!(
+        bad().exec(&Ticket::plan().at_least(0)).run(),
+        Err(expected())
+    );
+    assert_eq!(
+        bad().exec(&Ticket::plan().sum(|t| t.points)).run(),
+        Err(expected())
+    );
+}
+
+#[tokio::test]
+async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result<()> {
+    let rows = tickets();
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Ticket>()?;
+    db.insert(&rows)?;
+    let docs = JsonDoc::new();
+    docs.replace(&rows)?;
+    let json = docs.collection::<Ticket>();
+    let feed = || Feed::new(stream::iter(rows.clone()));
+    let projected = Ticket::plan().select(|t| (t.points, 12 / (t.id - 5)));
+    let count = projected.clone().count();
+    let summary = projected.clone().summarize(|g| g.count());
+    let pair = projected.clone().summarize(|g| (g.count(), g.sum(|x| x.0)));
+    let sum = projected.clone().sum(|x| x.0);
+    macro_rules! check {
+        ($q:expr) => {{
+            let q = &$q;
+            assert!(q.plan().mentions(FieldId(2)));
+            let mut projected_id = false;
+            q.plan().visit_columns(true, |field, usage| {
+                projected_id |= field == FieldId(2) && usage == linqr::guard::ColumnUsage::Project;
+            });
+            assert!(projected_id);
+            assert_eq!(rows.exec(q).run(), Err(EvalError::DivisionByZero));
+            assert!(matches!(
+                (&table).exec(q).await,
+                Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
+            ));
+            assert!(matches!(
+                (&json).exec(q).run(),
+                Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
+            ));
+            assert_eq!(
+                feed().exec(q).await,
+                Err(linqr_stream::FeedError::Evaluation(
+                    EvalError::DivisionByZero
+                ))
+            );
+        }};
+    }
+    check!(count);
+    check!(summary);
+    check!(pair);
+    check!(sum);
+    check!(projected.clone().summarize(|g| g.min(|x| x.0)));
+    let grouped = Ticket::plan()
+        .group_by(|t| t.id)
+        .select(|g| g.key)
+        .select(|id| 12 / (*id - 5))
+        .summarize(|g| g.count());
+    assert_eq!(rows.exec(&grouped).run(), Err(EvalError::DivisionByZero));
+    assert!(matches!(
+        (&table).exec(&grouped).await,
+        Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
+    ));
+    assert!(matches!(
+        (&json).exec(&grouped).run(),
+        Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
+    ));
+    check!(Ticket::plan()
+        .select(|t| (12 / (t.id - 2), t.id + i64::MAX))
+        .summarize(|g| g.count()));
+    let last = projected
+        .clone()
+        .skip(2)
+        .summarize(|g| (g.count(), g.sum(|x| x.0)));
+    assert_eq!(rows.exec(&last).run()?, (1, 30));
+    assert_eq!((&table).exec(&last).await?, (1, 30));
+    assert_eq!((&json).exec(&last).run()?, (1, 30));
+    assert_eq!(feed().exec(&last).await?, (1, 30));
+    assert_eq!(
+        rows.apply(&projected)
+            .take(1)
+            .summarize(|g| g.count())
+            .run()?,
+        1
+    );
+    assert_eq!(
+        rows.apply(&projected)
+            .select(|v| v.0)
+            .summarize(|g| g.count())
+            .run()?,
+        3
+    );
+    Ok(())
+}

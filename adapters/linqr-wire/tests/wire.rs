@@ -808,3 +808,28 @@ fn cursor_windows_only_require_keys_and_the_final_projection() {
             Err(GuardedError::Denied(d)) if d.field == "internal"));
     }
 }
+
+#[test]
+fn runtime_keys_form_one_order_in_caller_order() {
+    use linqr::ir::{ExprNode, FieldId, LogicalStage};
+    let query = WireQuery::from_json_value(json!({
+        "order_by": [
+            {"field":"priority","dir":"desc"}, {"field":"title","dir":"asc"},
+            {"field":"state","dir":"asc"}, {"field":"id","dir":"desc"}
+        ],
+        "select":["id"]
+    })).unwrap();
+    let selection = query.compile_scalar_plan::<Ticket>(None, WireLimits::default()).unwrap();
+    let plan = selection.plan();
+    let sorts: Vec<_> = plan.stages().iter().filter_map(|stage| match stage {
+        LogicalStage::Sort(keys) => Some(keys),
+        _ => None,
+    }).collect();
+    assert_eq!(sorts.len(), 1);
+    let expected = [(3, SortDir::Desc), (2, SortDir::Asc), (4, SortDir::Asc), (0, SortDir::Desc)];
+    assert_eq!(sorts[0].len(), expected.len());
+    for (key, (field, dir)) in sorts[0].iter().zip(expected) {
+        assert_eq!(plan.arena().node(key.expr), &ExprNode::Field(FieldId(field)));
+        assert_eq!(key.dir, dir);
+    }
+}

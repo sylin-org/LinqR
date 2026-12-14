@@ -477,10 +477,10 @@ impl<T: Queryable, Out> fmt::Debug for PreparedSeek<T, Out> {
 impl<T: Queryable, Out> crate::Question<T, crate::exec::SeekOp<Out>> {
     /// Inspect deferred errors after the full set of requested columns has been checked.
     pub fn into_prepared_seek(self) -> Result<PreparedSeek<T, Out>, SeekError> {
-        let (exec_plan, op) = self.into_parts();
+        let layout = self.layout()?;
         Ok(PreparedSeek {
-            exec_plan,
-            layout: op.layout?,
+            exec_plan: self.into_parts().0,
+            layout,
             _out: PhantomData,
         })
     }
@@ -554,14 +554,6 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
 
     pub fn limit(&self) -> usize {
         self.layout.limit
-    }
-
-    /// Detach this prepared question for execution on any compatible source.
-    pub fn into_question(self) -> crate::Question<T, crate::exec::SeekOp<Out>> {
-        crate::Question::new(
-            self.exec_plan,
-            crate::exec::SeekOp::from_layout(Ok(self.layout)),
-        )
     }
 
     /// Consumes the `limit + 1` projected scalar rows returned by executing [`Self::logical_plan`],
@@ -716,12 +708,27 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
         cursor: Option<&Cursor>,
         limit: usize,
     ) -> Result<PreparedSeek<T, Out>, SeekError> {
-        let mut prepared = self.seek_shape(limit)?;
-        prepared.bind_cursor(cursor)?;
-        Ok(prepared)
+        let (exec_plan, layout) = self.prepare_page(cursor, limit);
+        Ok(PreparedSeek { exec_plan, layout: layout?, _out: PhantomData })
+    }
+}
+
+impl<T: Queryable> LogicalPlan<T> {
+    pub(crate) fn prepare_page(
+        &self,
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> (Self, Result<SeekLayout, SeekError>) {
+        match self.seek_shape(limit) {
+            Ok(mut page) => {
+                let layout = page.bind_cursor(cursor).map(|_| page.layout);
+                (page.exec_plan, layout)
+            }
+            Err(err) => (self.clone(), Err(err)),
+        }
     }
 
-    pub(crate) fn seek_shape(&self, limit: usize) -> Result<PreparedSeek<T, Out>, SeekError> {
+    fn seek_shape(&self, limit: usize) -> Result<PreparedSeek<T, T>, SeekError> {
         if limit == 0 {
             return Err(SeekError::ZeroLimit);
         }

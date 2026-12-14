@@ -18,15 +18,20 @@ pub(crate) struct Owner(u64, PhantomData<*const ()>);
 impl Owner {
     pub(crate) fn current() -> Self { ACTIVE.get() }
 
-    fn enter() -> Self {
+    pub(crate) fn enter() -> CaptureScope {
         let id = NEXT.get().checked_add(1).expect("capture identity exhausted");
         NEXT.set(id);
-        ACTIVE.replace(Self(id, PhantomData))
+        CaptureScope(ACTIVE.replace(Self(id, PhantomData)))
     }
 
-    fn check(self) -> Result<(), CaptureError> {
+    pub(crate) fn check(self) -> Result<(), CaptureError> {
         if self == Self::current() { Ok(()) } else { Err(CaptureError::ForeignCapture) }
     }
+}
+
+pub(crate) struct CaptureScope(Owner);
+impl Drop for CaptureScope {
+    fn drop(&mut self) { ACTIVE.set(self.0); }
 }
 
 /// A proxy field only needs a column number until an operation builds a tree.
@@ -47,6 +52,7 @@ impl<T> Clone for Val<T> {
     fn clone(&self) -> Self { *self }
 }
 impl<T> Val<T> {
+    #[doc(hidden)]
     pub fn new(id: ExprId) -> Self {
         Self { owner: Owner::current(), handle: Handle::Expr(id), _ty: PhantomData }
     }
@@ -55,17 +61,21 @@ impl<T> Val<T> {
     pub fn field(field: FieldId) -> Self {
         Self { owner: Owner::current(), handle: Handle::Field(field), _ty: PhantomData }
     }
+}
+
+impl<T: ColumnType> Val<T> {
+    pub(crate) fn is_current(&self) -> bool { self.owner.check().is_ok() }
 
     fn handle(self) -> Handle {
-        match self.owner.check() {
-            Ok(()) => {
-                if Owner::current().0 != 0 {
-                    DRIVER.with_borrow_mut(|ctx| ctx.finish_lookup());
-                }
-                self.handle
+        DRIVER.with_borrow_mut(|ctx| {
+            if let Err(error) = self.owner.check() { return Handle::Expr(ctx.arena.refuse(error)); }
+            ctx.finish_lookup();
+            match self.handle {
+                Handle::Field(f) if ctx.arena.accepts_field::<T>(f) => Handle::Field(f),
+                Handle::Field(_) => Handle::Expr(ctx.arena.refuse(CaptureError::InvalidReference)),
+                Handle::Expr(id) => Handle::Expr(ctx.arena.resolve::<T>(id)),
             }
-            Err(error) => Handle::Expr(DRIVER.with_borrow_mut(|ctx| ctx.arena.refuse(error))),
-        }
+        })
     }
 
     fn expr(self, a: &mut PlanArena) -> Ex<T> {
@@ -77,11 +87,11 @@ impl<T> Val<T> {
     }
 
     pub(crate) fn id(self) -> ExprId {
-        DRIVER.with_borrow_mut(|ctx| self.expr(ctx.arena()).id)
+        DRIVER.with_borrow_mut(|ctx| { let a = ctx.arena(); self.expr(a).resolve(a) })
     }
 }
 
-impl<T> Operand<T> for Val<T> {
+impl<T: ColumnType> Operand<T> for Val<T> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<T> { self.expr(a) }
 }
 
@@ -98,7 +108,7 @@ impl<T: ColumnType> Val<T> {
     /// Match a member of a supplied list on a direct column.
     pub fn is_in(self, values: impl AsRef<[T]>) -> bool {
         let values = values.as_ref().iter().map(T::to_scalar).collect();
-        probe(|a| { let id = self.expr(a).id; Ex::new(expression::in_set(a, id, values)) })
+        probe(|a| { let id = self.expr(a).resolve(a); Ex::new(expression::in_set(a, id, values)) })
     }
 }
 
@@ -201,12 +211,12 @@ struct DriverCtx {
 struct DriverScope<'a> {
     arena: &'a mut PlanArena,
     saved: DriverCtx,
-    parent: Owner,
+    _scope: CaptureScope,
 }
 
 impl<'a> DriverScope<'a> {
     fn enter(arena: &'a mut PlanArena) -> Self {
-        let mut scope = Self { arena, saved: DriverCtx::default(), parent: Owner::enter() };
+        let mut scope = Self { arena, saved: DriverCtx::default(), _scope: Owner::enter() };
         std::mem::swap(&mut scope.saved.arena, scope.arena);
         DRIVER.with_borrow_mut(|ctx| std::mem::swap(ctx, &mut scope.saved));
         scope
@@ -215,7 +225,6 @@ impl<'a> DriverScope<'a> {
 
 impl Drop for DriverScope<'_> {
     fn drop(&mut self) {
-        ACTIVE.set(self.parent);
         DRIVER.with_borrow_mut(|ctx| std::mem::swap(ctx, &mut self.saved));
         std::mem::swap(&mut self.saved.arena, self.arena);
     }
@@ -231,8 +240,8 @@ pub(crate) fn driver_bind_param(val: Scalar) -> ExprId {
     DRIVER.with_borrow_mut(|ctx| ctx.arena().bind_param(val))
 }
 
-fn build<T>(make: impl FnOnce(&mut PlanArena) -> Ex<T>) -> Val<T> {
-    Val::new(DRIVER.with_borrow_mut(|ctx| make(ctx.arena()).id))
+fn build<T: ColumnType>(make: impl FnOnce(&mut PlanArena) -> Ex<T>) -> Val<T> {
+    Val::new(DRIVER.with_borrow_mut(|ctx| { let a = ctx.arena(); make(a).resolve(a) }))
 }
 
 fn probe(make: impl FnOnce(&mut PlanArena) -> Ex<bool>) -> bool {
@@ -508,7 +517,7 @@ impl Val<String> {
     ) -> bool {
         let terms = expression::capture_needles(needles);
         probe(|a| {
-            let id = self.expr(a).id;
+            let id = self.expr(a).resolve(a);
             Ex::new(expression::contains_at_least(a, id, terms, minimum))
         })
     }
@@ -558,7 +567,7 @@ impl Val<String> {
     }
 }
 
-impl<T> Val<Option<T>> {
+impl<T: ColumnType> Val<Option<T>> {
     pub fn is_none(self) -> bool {
         probe(|a| self.expr(a).is_none(a))
     }
@@ -830,7 +839,7 @@ pub trait Leaf {
     type Out;
     fn term(&self) -> LeafTerm;
 }
-impl<T> Leaf for Val<T> {
+impl<T: ColumnType> Leaf for Val<T> {
     type Out = T;
     fn term(&self) -> LeafTerm {
         match self.handle() {
@@ -933,7 +942,7 @@ impl<T> RuleOutput for Option<T> {
 pub fn eval_explicit_rule<T, Col, F>(caller_proxy: &T::Proxy, f: F) -> Col::Proxy
 where
     T: crate::entity::Queryable,
-    Col: RuleOutput,
+    Col: RuleOutput + ColumnType,
     F: FnOnce(&T::Proxy) -> crate::explicit::Q<crate::explicit::Ex<Col>>,
 {
     use crate::entity::QProxy;
@@ -942,16 +951,17 @@ where
         return Col::from_expr(DRIVER.with_borrow_mut(|ctx| ctx.arena.refuse(error)));
     }
     let mut tmp = PlanArena::for_schema(T::schema());
-    let ex = crate::explicit::run_explicit::<T, _>(&mut tmp, f);
+    let ex = crate::explicit::run_explicit::<T, _, _>(&mut tmp, f, Ex::resolve);
     let id = DRIVER.with_borrow_mut(|ctx| {
         let arena = ctx.arena();
+        if let Some(error) = tmp.capture_error() { return arena.refuse(error); }
         if base == 0 {
-            arena.import_expr(&tmp, ex.id)
+            arena.import_expr(&tmp, ex)
         } else {
             let fields: Vec<ExprId> = (0..T::LEAVES)
                 .map(|i| arena.intern(ExprNode::Field(FieldId(base + i as u16))))
                 .collect();
-            arena.import_mapped(&tmp, ex.id, &fields)
+            arena.import_mapped(&tmp, ex, &fields)
         }
     });
     Col::from_expr(id)

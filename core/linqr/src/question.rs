@@ -6,50 +6,111 @@
 
 use crate::cardinality::Cardinality;
 use crate::ir::{AggregateOp, LogicalPlan, Plan};
+use crate::seek::{Cursor, SeekError, SeekLayout};
 use crate::{Queryable, ScalarPresenter};
 use std::marker::PhantomData;
+use std::sync::{Arc, OnceLock};
 
 /// A logical plan over `T` paired with a terminal `K`, independent of any particular source.
 pub struct Question<T: Queryable, K> {
-    plan: LogicalPlan<T>,
+    input: Input<T>,
     terminal: K,
+}
+
+// Only a page needs preparation. A composed page gets a new cache because
+// its effective order, uniqueness evidence and cursor shape can all change.
+enum Input<T: Queryable> {
+    Direct(LogicalPlan<T>),
+    Page(Arc<Page<T>>),
+}
+
+struct Page<T: Queryable> {
+    input: LogicalPlan<T>,
+    cursor: Option<Cursor>,
+    limit: usize,
+    prepared: OnceLock<(LogicalPlan<T>, Result<SeekLayout, SeekError>)>,
+}
+
+impl<T: Queryable> Page<T> {
+    fn prepare(&self) -> &(LogicalPlan<T>, Result<SeekLayout, SeekError>) {
+        self.prepared.get_or_init(|| self.input.prepare_page(self.cursor.as_ref(), self.limit))
+    }
 }
 
 impl<T: Queryable, K: Clone> Clone for Question<T, K> {
     fn clone(&self) -> Self {
-        Self {
-            plan: self.plan.clone(),
-            terminal: self.terminal.clone(),
-        }
+        let input = match &self.input {
+            Input::Direct(plan) => Input::Direct(plan.clone()),
+            Input::Page(page) => Input::Page(page.clone()),
+        };
+        Self { input, terminal: self.terminal.clone() }
     }
 }
 
 impl<T: Queryable, K> Question<T, K> {
     pub(crate) fn new(plan: LogicalPlan<T>, terminal: K) -> Self {
-        Self { plan, terminal }
+        Self { input: Input::Direct(plan), terminal }
+    }
+
+    pub(crate) fn page(input: LogicalPlan<T>, cursor: Option<Cursor>, limit: usize, terminal: K) -> Self {
+        let page = Page { input, cursor, limit, prepared: OnceLock::new() };
+        Self { input: Input::Page(Arc::new(page)), terminal }
+    }
+
+    pub(crate) fn prepend<S: Queryable, M>(&self, prefix: Plan<S, T, M>) -> Question<S, K::Decoder>
+    where
+        K: crate::exec::After<M>,
+    {
+        let decoder = self.terminal.after();
+        match &self.input {
+            Input::Direct(plan) => Question::new(prefix.append_logical(plan), decoder),
+            Input::Page(page) => Question::page(
+                prefix.append_logical(&page.input), page.cursor.clone(), page.limit, decoder,
+            ),
+        }
     }
 
     pub fn plan(&self) -> &LogicalPlan<T> {
-        &self.plan
+        match &self.input {
+            Input::Direct(plan) => plan,
+            Input::Page(page) => &page.prepare().0,
+        }
     }
 
-    pub fn terminal(&self) -> &K {
-        &self.terminal
-    }
+    pub fn terminal(&self) -> &K { &self.terminal }
 
     pub fn into_parts(self) -> (LogicalPlan<T>, K) {
-        (self.plan, self.terminal)
+        let plan = match self.input {
+            Input::Direct(plan) => plan,
+            Input::Page(page) => page.prepare().0.clone(),
+        };
+        (plan, self.terminal)
     }
 
-    pub fn describe(&self) -> String
-    where
-        K: Terminal,
-    {
-        format!(
-            "{} | {}",
-            self.plan.describe(),
-            self.terminal.describe(&self.plan)
-        )
+    pub(crate) fn preparation_error(&self) -> Option<PreparationError> {
+        match &self.input {
+            Input::Direct(_) => None,
+            Input::Page(page) => page.prepare().1.as_ref().err().map(|e| Box::new(e.clone()) as _),
+        }
+    }
+
+    pub fn describe(&self) -> String where K: Terminal {
+        let plan = self.plan();
+        let mut terminal = self.terminal.describe(plan);
+        if let Input::Page(page) = &self.input {
+            terminal = match &page.prepare().1 {
+                Ok(layout) => format!("{terminal}(limit={})", layout.limit),
+                Err(_) => format!("{terminal}(invalid)"),
+            };
+        }
+        format!("{} | {}", plan.describe(), terminal)
+    }
+}
+
+impl<T: Queryable, O> Question<T, crate::exec::SeekOp<O>> {
+    pub(crate) fn layout(&self) -> Result<SeekLayout, SeekError> {
+        let Input::Page(page) = &self.input else { unreachable!("seek question has a page") };
+        page.prepare().1.clone()
     }
 }
 
@@ -61,11 +122,6 @@ pub trait Terminal: Clone {
     /// The shape of a row fetch. Scalar reductions are part of the logical plan.
     fn fetch(&self) -> crate::query::Fetch {
         crate::query::Fetch::All
-    }
-
-    /// An invalid question has no execution plan to inspect.
-    fn preparation_error(&self) -> Option<PreparationError> {
-        None
     }
 
     fn describe<T: Queryable>(&self, plan: &LogicalPlan<T>) -> String;

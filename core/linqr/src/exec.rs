@@ -433,25 +433,25 @@ where
     }
 }
 
-/// Immediately resolved failure future (used when upfront guard/seek checks fail before I/O).
-pub enum PrecheckedFuture<Fut, Err> {
+/// A refused request has no inner future. Adapters may wrap the running error.
+#[doc(hidden)]
+pub enum PrecheckedFuture<Fut, Err, Source = Err> {
     Failed(Option<Err>),
-    Running(Fut),
+    Running(Fut, fn(Source) -> Err),
 }
 
-impl<Fut, Out, Err> Future for PrecheckedFuture<Fut, Err>
+impl<Fut, Out, Err, Source> Future for PrecheckedFuture<Fut, Err, Source>
 where
-    Fut: Future<Output = Result<(Out, RunReport), Err>>,
+    Fut: Future<Output = Result<Out, Source>>,
 {
-    type Output = Result<(Out, RunReport), Err>;
+    type Output = Result<Out, Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        match this {
-            Self::Failed(slot) => Poll::Ready(Err(
-                slot.take().expect("PrecheckedFuture polled after completion"),
-            )),
-            Self::Running(fut) => unsafe { Pin::new_unchecked(fut) }.poll(cx),
+        // SAFETY: only the running future is pinned. It is never moved or replaced.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Failed(slot) => Poll::Ready(Err(slot.take().expect("polled after completion"))),
+            Self::Running(fut, wrap) => unsafe { Pin::new_unchecked(fut) }
+                .poll(cx).map(|answer| answer.map_err(*wrap)),
         }
     }
 }
@@ -788,39 +788,14 @@ impl<Out, Dest: Collect<Out>, Mode> Terminal for CollectOp<Out, Dest, Mode> {
 }
 
 /// Terminal executing stateless keyset pagination (`.seek_after(cursor, limit)`).
-pub struct SeekOp<Out> {
-    // Invalid requests remain lazy errors, delivered through the normal
-    // execution/monitor path before touching a source.
-    pub(crate) layout: Result<SeekLayout, SeekError>,
-    _out: PhantomData<fn() -> Out>,
-}
-
-impl<Out> SeekOp<Out> {
-    pub(crate) fn from_layout(layout: Result<SeekLayout, SeekError>) -> Self {
-        Self {
-            layout,
-            _out: PhantomData,
-        }
-    }
-}
+pub struct SeekOp<Out>(PhantomData<fn() -> Out>);
 
 impl<Out> Clone for SeekOp<Out> {
-    fn clone(&self) -> Self {
-        Self::from_layout(self.layout.clone())
-    }
+    fn clone(&self) -> Self { Self(PhantomData) }
 }
 
 impl<Out> Terminal for SeekOp<Out> {
-    fn preparation_error(&self) -> Option<crate::question::PreparationError> {
-        self.layout.as_ref().err().map(|e| Box::new(e.clone()) as _)
-    }
-
-    fn describe<T: Queryable>(&self, _plan: &LogicalPlan<T>) -> String {
-        match &self.layout {
-            Ok(layout) => format!("seek_after(limit={})", layout.limit),
-            Err(_) => "seek_after(invalid)".into(),
-        }
-    }
+    fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String { "seek_after".into() }
 }
 
 #[cfg(feature = "policy")]
@@ -1031,7 +1006,7 @@ where
         Mon: Observe<SeekPage<Out>>,
     {
         run_sync_scalar(monitor, || {
-            let layout = question.terminal().layout.clone()?;
+            let layout = question.layout()?;
             let (rows, _) =
                 collections::exec_mem_projected_all::<S, ScalarRow, ()>(source, question.plan(), ())
                     .map_err(SeekError::Source)?;
@@ -1221,9 +1196,7 @@ macro_rules! impl_executor_sync {
                 Mon: Observe<SeekPage<Out>>,
             {
                 run_sync_scalar(monitor, || {
-                    let layout = question.terminal()
-                        .layout
-                        .clone()
+                    let layout = question.layout()
                         .map_err(|e| e.map_source(S::Error::from))?;
                     let rows: Vec<ScalarRow> = source
                         .exec_fetch(question.plan(), Fetch::All)
@@ -1545,9 +1518,8 @@ where
     >;
 
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
-        let (plan, _op) = binding.detach().into_parts();
         let start = Instant::now();
-        let layout = match _op.layout.map_err(|e| e.map_source(S::Error::from)) {
+        let layout = match binding.question().layout().map_err(|e| e.map_source(S::Error::from)) {
             Ok(layout) => layout,
             Err(err) => {
                 if Mon::ACTIVE {
@@ -1556,17 +1528,16 @@ where
                 return PrecheckedFuture::Failed(Some(err));
             }
         };
+        let (plan, _) = binding.detach().into_parts();
         let inner = FinishSeekFuture {
             fut: source.fetch_async::<ScalarRow>(plan, Fetch::All),
             layout,
             _types: PhantomData,
         };
-        PrecheckedFuture::Running(ObserveScalarFuture::new(
-            inner,
-            monitor,
-            start,
-            RunFacts::output(1),
-        ))
+        PrecheckedFuture::Running(
+            ObserveScalarFuture::new(inner, monitor, start, RunFacts::output(1)),
+            std::convert::identity,
+        )
     }
 }
 
@@ -1683,15 +1654,7 @@ impl<T: Queryable, Out, M> Plan<T, Out, M> {
     where
         Out: FromRow,
     {
-        match self.seek_shape(limit) {
-            Ok(mut prepared) => match prepared.bind_cursor(cursor) {
-                Ok(()) => prepared.into_question(),
-                Err(err) => {
-                    Question::new(prepared.into_logical_plan(), SeekOp::from_layout(Err(err)))
-                }
-            },
-            Err(err) => Question::new(self.logical, SeekOp::from_layout(Err(err))),
-        }
+        Question::page(self.logical, cursor.cloned(), limit, SeekOp(PhantomData))
     }
 }
 
@@ -1753,55 +1716,50 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
 }
 
 /// A saved row decoder inherits ownership from the prefix just like `Plan::then`.
-/// Scalar decoders and prepared page layouts are independent of row ownership.
+/// Scalar and page decoders are independent of row ownership.
 #[doc(hidden)]
 pub trait After<M> {
     type Decoder;
-    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self::Decoder;
+    fn after(&self) -> Self::Decoder;
 }
 impl<M, Out, N: crate::query::ComposeMode<M>> After<M> for AllOp<Out, N> {
     type Decoder = AllOp<Out, N::Output>;
-    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self::Decoder {
+    fn after(&self) -> Self::Decoder {
         AllOp::new()
     }
 }
 impl<M, Out, N: crate::query::ComposeMode<M>> After<M> for OneOp<Out, N> {
     type Decoder = OneOp<Out, N::Output>;
-    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self::Decoder {
+    fn after(&self) -> Self::Decoder {
         OneOp::new()
     }
 }
 impl<M, Out, Dest, N: crate::query::ComposeMode<M>> After<M> for CollectOp<Out, Dest, N> {
     type Decoder = CollectOp<Out, Dest, N::Output>;
-    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self::Decoder {
+    fn after(&self) -> Self::Decoder {
         CollectOp::new()
     }
 }
 impl<M, C: CountAnswer> After<M> for C {
     type Decoder = Self;
-    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self {
+    fn after(&self) -> Self {
         *self
     }
 }
 impl<M, O> After<M> for Measures<O> {
     type Decoder = Self;
-    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self {
+    fn after(&self) -> Self {
         self.clone()
     }
 }
 impl<M, O> After<M> for SeekOp<O> {
     type Decoder = Self;
-    fn after(&self, prefix: &LogicalPlan<impl Queryable>) -> Self {
-        if self.layout.is_ok() && prefix.has_window() {
-            return Self::from_layout(Err(SeekError::WindowBeforeSeek));
-        }
-        self.clone()
-    }
+    fn after(&self) -> Self { self.clone() }
 }
 #[cfg(feature = "policy")]
 impl<M: WholeRowMode, T: Queryable> After<M> for AuditOp<T> {
     type Decoder = Self;
-    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self {
+    fn after(&self) -> Self {
         self.clone()
     }
 }
@@ -1813,11 +1771,7 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S, O, 
         suffix: &Question<O, K>,
     ) -> Exec<S, Question<S::Entity, K::Decoder>> {
         let (source, prefix) = self.into_parts();
-        let decoder = suffix.terminal().after(&prefix);
-        Exec::new(
-            source,
-            Question::new(prefix.append_logical(suffix.plan()), decoder),
-        )
+        Exec::new(source, suffix.prepend(prefix))
     }
 }
 

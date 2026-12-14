@@ -671,3 +671,66 @@ fn a_proxy_cannot_survive_capture_or_alias_a_later_run() {
     assert_eq!(Ticket::try_filter(|t| t.points == saved.get().unwrap()).err(),
         Some(CaptureError::ForeignCapture));
 }
+
+#[test]
+fn composed_explicit_predicates_cannot_exchange_same_typed_slots() {
+    use linqr::explicit::{Pred, Q};
+    let _outer = Ticket::filter(|outer| {
+        let foreign: Pred = (q!(|t: &TicketProxy| t.points == 12))(outer);
+        let inner = Ticket::filter(|inner| {
+            let _local = (q!(|t: &TicketProxy| t.id == 1))(inner);
+            Q(foreign.0)
+        });
+        let rejected = Some(CaptureError::ForeignCapture);
+        assert_eq!(inner.capture_error(), rejected);
+        assert_eq!(Ticket::plan().select(|_| Q(foreign.0)).capture_error(), rejected);
+        assert_eq!(Ticket::plan().order_by(|_| Q(foreign.0)).capture_error(), rejected);
+        let nested = Ticket::filter(|inner| {
+            linqr::explicit::with_arena(inner, |a| {
+                Q(linqr::expression::ops::not(a, foreign.0))
+            })
+        });
+        assert_eq!(nested.capture_error(), rejected);
+        let borrowed = Ticket::filter(|inner| {
+            let _local = (q!(|t: &TicketProxy| t.id == 1))(inner);
+            (q!(|t: &TicketProxy| t.points == 12))(outer)
+        });
+        assert_eq!(borrowed.capture_error(), rejected);
+        foreign
+    });
+}
+
+#[test]
+fn composed_raw_roots_refuse_invalid_slots() {
+    use linqr::explicit::{Ex, Q};
+    use linqr::ir::ExprId;
+    let forged = Ticket::filter(|_| Q(Ex::<bool>::new(ExprId(99))));
+    assert_eq!(forged.capture_error(), Some(CaptureError::InvalidReference));
+    let forged = Ticket::filter(|_| linqr::capture::Val::<bool>::new(ExprId(99)));
+    assert_eq!(forged.capture_error(), Some(CaptureError::InvalidReference));
+    let missing = Ticket::filter(|_| linqr::capture::Val::<bool>::field(linqr::ir::FieldId(99)));
+    assert_eq!(missing.capture_error(), Some(CaptureError::InvalidReference));
+    let wrong_kind = |p: &TicketProxy| {
+        let _integer = (q!(|t: &TicketProxy| t.points))(p);
+        Q(Ex::<bool>::new(ExprId(0)))
+    };
+    let rejected = Some(CaptureError::InvalidReference);
+    assert_eq!(Ticket::filter(wrong_kind).capture_error(), rejected);
+    assert_eq!(tickets().query(wrong_kind).count().run(), Err(EvalError::Capture(rejected.unwrap())));
+    let wrong_kind = Ticket::filter(|t| {
+        let _integer = t.id + 1;
+        linqr::capture::Val::<bool>::new(ExprId(0))
+    });
+    assert_eq!(wrong_kind.capture_error(), rejected);
+}
+
+#[test]
+fn a_flat_helper_cannot_lend_a_proxy_to_an_inner_capture() {
+    use linqr::capture::Val;
+    let outer = i64::filter(|x| {
+        let inner = i64::filter(|_| (q!(|n: &Val<i64>| *n == 7))(x));
+        assert_eq!(inner.capture_error(), Some(CaptureError::ForeignCapture));
+        (q!(|n: &Val<i64>| *n == 3))(x)
+    });
+    assert_eq!(outer.capture_error(), None);
+}

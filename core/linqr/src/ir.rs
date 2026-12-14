@@ -805,6 +805,19 @@ impl PlanArena {
         self.nodes[id.0 as usize].ty
     }
 
+    pub(crate) fn accepts_field<T: ColumnType>(&self, field: FieldId) -> bool {
+        self.schema.and_then(|s| s.columns.get(field.0 as usize))
+            .is_some_and(|column| column.value_type().kind == T::COL.kind(T::VARIANTS))
+    }
+
+    pub(crate) fn resolve<T: ColumnType>(&mut self, id: ExprId) -> ExprId {
+        match self.nodes.get(id.0 as usize) {
+            Some(node) if node.ty.kind == T::COL.kind(T::VARIANTS)
+                || (node.ty.kind == ValueKind::Null && T::NULLABLE) => id,
+            _ => self.refuse(CaptureError::InvalidReference),
+        }
+    }
+
     /// Returns the first capture refusal in this arena, if any.
     pub fn capture_error(&self) -> Option<CaptureError> { self.capture_error }
 
@@ -1499,37 +1512,40 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     /// Import the completed prefix under the current projection. Group slots
     /// and the stages that produce them move by the same generation offset.
     pub(crate) fn append_logical(mut self, other: &LogicalPlan<O>) -> LogicalPlan<T> {
-        if self.capture_error().is_some() {
-            return self.logical;
-        }
-        let plan = self.logical.data_mut();
-        let start = plan.stages.len();
-        let gen_offset = plan
-            .stages
-            .iter()
-            .filter_map(|s| match s {
-                LogicalStage::Group(spec) => Some(spec.generation + 1),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let mut import =
-            |id| plan.arena.import_mapped_shifted(other.arena(), id, &plan.projections, gen_offset);
-        for stage in other.stages() {
-            plan.stages.push(stage.remap(gen_offset, &mut import));
-        }
-        plan.cursor_keys.extend(other.cursor_keys().iter().copied().map(&mut import));
+        // The terminal belongs to the whole question even when the prefix
+        // refused capture. Only completed expressions can cross that boundary.
         let mut reduction = other.reduction.clone();
-        if let crate::question::Reduction::Measures(ops) = &mut reduction {
-            ops.remap(&mut import);
-        }
-        if !other.projections().is_empty() {
-            plan.projections = other.projections().iter().copied().map(import).collect();
-            plan.projection_start = start + other.projection_start();
-        }
-        // Column checks must see the same completed stages as a directly bound plan.
-        if let Some(error) = other.capture_error() {
-            plan.arena.refuse(error);
+        if self.capture_error().is_none() {
+            let plan = self.logical.data_mut();
+            let start = plan.stages.len();
+            let gen_offset = plan
+                .stages
+                .iter()
+                .filter_map(|s| match s {
+                    LogicalStage::Group(spec) => Some(spec.generation + 1),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let mut import =
+                |id| plan.arena.import_mapped_shifted(other.arena(), id, &plan.projections, gen_offset);
+            for stage in other.stages() {
+                plan.stages.push(stage.remap(gen_offset, &mut import));
+            }
+            plan.cursor_keys.extend(other.cursor_keys().iter().copied().map(&mut import));
+            if let crate::question::Reduction::Measures(ops) = &mut reduction {
+                ops.remap(&mut import);
+            }
+            if !other.projections().is_empty() {
+                plan.projections = other.projections().iter().copied().map(import).collect();
+                plan.projection_start = start + other.projection_start();
+            }
+            // Column checks must see the same completed stages as a directly bound plan.
+            if let Some(error) = other.capture_error() {
+                plan.arena.refuse(error);
+            }
+        } else if let crate::question::Reduction::Measures(ops) = &mut reduction {
+            *ops = crate::question::Operations::build(|_| {});
         }
         self.logical.reduction = reduction;
         self.logical
@@ -1770,24 +1786,23 @@ impl<T: Queryable> LogicalPlan<T> {
         self
     }
 
-    /// Output expressions a cardinality decision must still evaluate, in output order.
+    /// Output expressions a reduction must still evaluate, in output order.
     /// The projection of an unconsumed row is never required.
     pub fn projection_checks(&self) -> impl Iterator<Item = ExprId> + '_ {
-        self.projections().iter().copied().filter(|&id| self.count_checks(id))
+        self.projections().iter().copied().filter(|&id| self.checks_output(id))
     }
 
-    fn count_checks(&self, id: ExprId) -> bool {
+    fn checks_output(&self, id: ExprId) -> bool {
         self.count_limit() != Some(0) && self.arena().can_error(id)
     }
 
-    /// Expressions actually consumed at the output. A count checks only
-    /// fallible projections, and a global reduction reads its own operands.
+    /// A reduction consumes checked outputs before its operands. A row
+    /// terminal consumes the whole projection.
     pub fn output_expressions(&self) -> impl Iterator<Item = ExprId> + '_ {
         use crate::question::Reduction;
         self.projections().iter().copied().filter(|&id| match self.reduction {
             Reduction::Rows => true,
-            Reduction::Measures(_) => false,
-            Reduction::Count(_) => self.count_checks(id),
+            Reduction::Measures(_) | Reduction::Count(_) => self.checks_output(id),
         }).chain(self.measures().iter().filter_map(|op| op.expr()))
     }
 
@@ -2334,6 +2349,19 @@ pub enum AggregateAcc {
 }
 
 impl AggregateAcc {
+    /// Consume a single selected row in output order, then step the measures.
+    #[doc(hidden)]
+    pub fn step_row(
+        accs: &mut [Self], ops: &[AggregateOp], checks: impl Iterator<Item = ExprId>,
+        read: impl Fn(ExprId) -> Result<Scalar, EvalError>,
+    ) -> Result<(), EvalError> {
+        for id in checks { read(id)?; }
+        for (acc, op) in accs.iter_mut().zip(ops) {
+            acc.step_scalar(match op.expr() { Some(id) => read(id)?, None => Scalar::Null })?;
+        }
+        Ok(())
+    }
+
     pub fn from_op(op: AggregateOp) -> Self {
         match op {
             AggregateOp::Count => Self::Count(0),
@@ -2787,14 +2815,14 @@ pub fn eval_unfused_projected<T: Queryable>(
     }
 }
 
-/// The reference meaning of a whole-query aggregate tuple (`ops`) over `plan` (including after a `Group` stage).
+/// The reference meaning of the global measures on `plan` (including after a `Group` stage).
 pub fn eval_unfused_aggregate<T: Queryable>(
     mandatory_scope: Option<&Plan<T>>,
     plan: &LogicalPlan<T>,
-    ops: &[AggregateOp],
     dataset: &[T],
 ) -> Result<Vec<Scalar>, EvalError> {
     let arena = plan.arena();
+    let ops = plan.measures();
     let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
     if let Some(group_pos) = plan
         .stages()
@@ -2824,24 +2852,15 @@ pub fn eval_unfused_aggregate<T: Queryable>(
             usize::MAX,
         )?;
         for row in &grouped {
-            for (acc, &op) in accs.iter_mut().zip(ops) {
-                match op.expr() {
-                    None => acc.step_scalar(Scalar::Null)?,
-                    Some(expr) => {
-                        acc.step_scalar(eval_group_row(&arena.nodes, &arena.params, expr, gen, row)?)?
-                    }
-                }
-            }
+            AggregateAcc::step_row(&mut accs, ops, plan.projection_checks(), |id| {
+                eval_group_row(&arena.nodes, &arena.params, id, gen, row)
+            })?;
         }
     } else {
         visit_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>(), |row| {
-            for (acc, &op) in accs.iter_mut().zip(ops) {
-                match op.expr() {
-                    None => acc.step_scalar(Scalar::Null)?,
-                    Some(expr) => acc.step_scalar(eval_expr(&arena.nodes, &arena.params, expr, row)?)?,
-                }
-            }
-            Ok(())
+            AggregateAcc::step_row(&mut accs, ops, plan.projection_checks(), |id| {
+                eval_expr(&arena.nodes, &arena.params, id, row)
+            })
         })?;
     }
     accs.into_iter().map(AggregateAcc::finish).collect()

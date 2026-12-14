@@ -1027,7 +1027,7 @@ impl DocumentCompiler {
                 }
             }
             TerminalDemand::Aggregate(ops) => {
-                cx.compile_aggregate_demand(ops, &tpl.blocks, &mut out)?;
+                cx.compile_aggregate_demand(ops, &tpl.projection_checks, &tpl.blocks, &mut out)?;
                 DocumentResult::Aggregate(ops.iter().map(|op| op.empty_scalar()).collect())
             }
             TerminalDemand::Count => {

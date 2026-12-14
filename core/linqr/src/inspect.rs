@@ -14,7 +14,7 @@ pub trait ExplainSource: LinqSource {
     where
         K: Terminal,
     {
-        if let Some(error) = question.terminal().preparation_error() {
+        if let Some(error) = question.preparation_error() {
             return Self::explain_error(error);
         }
         self.explain_plan(

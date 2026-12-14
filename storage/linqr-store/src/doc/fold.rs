@@ -579,9 +579,19 @@ impl Cx<'_> {
         d([("$push", DocVal::Doc(items))])
     }
 
+    // Every BSON type has a nonempty name, including null and missing. The
+    // nested conditions force output evaluation in order without filtering rows.
+    fn check_outputs(&self, checks: &[ExprId], keep: DocVal) -> DocVal {
+        checks.iter().fold(keep, |keep, &id| {
+            let ty = d([("$type", self.agg(id))]);
+            cond(keep, op("$ne", ty, lit_str("")), lit_bool(false))
+        })
+    }
+
     pub(crate) fn compile_aggregate_demand(
         &self,
         ops: &[AggregateOp],
+        checks: &[ExprId],
         blocks: &[QueryBlock],
         out: &mut Vec<DocVal>,
     ) -> Result<(), DocShapeRefusal> {
@@ -590,7 +600,7 @@ impl Cx<'_> {
         let start = blocks.iter().rposition(|b| !b.semi_joins.is_empty()
             || b.checked_order() || matches!(b.ordering, PhysicalOrdering::By(_)))
             .map_or(0, |i| i + 1);
-        let checked = ops.iter().any(|op| op.checks_accumulator()
+        let checked = !checks.is_empty() || ops.iter().any(|op| op.checks_accumulator()
             || op.expr().is_some_and(|e| expression_is_fallible(self.nodes, e)));
         if checked {
             if let Some(i) = blocks[start..].iter().position(|b| b.checked_filter(self.nodes)) {
@@ -599,10 +609,13 @@ impl Cx<'_> {
                 if order.is_empty() {
                     out.push(d([("$sort", d([("_id", lit_i32(1))]))]));
                 }
-                return self.compile_ordered_fold(ops, tail, out);
+                return self.compile_ordered_fold(ops, checks, tail, out);
             }
         }
         let order = self.compile_block_slice(blocks, out)?;
+        if !checks.is_empty() {
+            out.push(d([("$match", d([("$expr", self.check_outputs(checks, lit_bool(true)))]))]));
+        }
         let slots: Vec<GroupSlot> = ops.iter().copied().map(GroupSlot::Aggregate).collect();
         let out_names: Vec<String> = (0..ops.len()).map(|i| format!("c{i}")).collect();
         self.compile_fold_pipeline(&[], &slots, &out_names, false, &order, out)
@@ -611,7 +624,7 @@ impl Cx<'_> {
     // Preserve row order when a predicate and a measure can both fail.
     // A counter advances only for rows that reached that window. Once any
     // limit is full, no later row can enter even the first predicate.
-    fn compile_ordered_fold(&self, ops: &[AggregateOp], blocks: &[QueryBlock], out: &mut Vec<DocVal>)
+    fn compile_ordered_fold(&self, ops: &[AggregateOp], checks: &[ExprId], blocks: &[QueryBlock], out: &mut Vec<DocVal>)
         -> Result<(), DocShapeRefusal> {
         let captures = RefCell::new(FoldCaptures::default());
         let row = Cx { fold: Some(&captures), ..*self };
@@ -648,7 +661,7 @@ impl Cx<'_> {
                 full.push(op("$gte", consumed, DocVal::Param(n)));
             }
         }
-        guards.push(("keep".to_owned(), keep));
+        guards.push(("keep".to_owned(), row.check_outputs(checks, keep)));
         for (i, &measure) in ops.iter().enumerate() {
             let name = format!("c{i}");
             let old = lit_str(format!("$$value.{name}"));

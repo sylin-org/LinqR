@@ -16,7 +16,7 @@ use crate::collections::{
     visit_selected, MemSource, ProjectedMembers,
 };
 use crate::entity::{ColumnType, FromRow, Queryable};
-use crate::exec::{Binding, Exec, MemClosureOp};
+use crate::exec::{Exec, MemClosureOp};
 use crate::join::QueryInput;
 use crate::question::{Question, Measures};
 use crate::ir::{
@@ -25,7 +25,7 @@ use crate::ir::{
     Mean, OrderState, Plan, PlanArena, Projected, Scalar, ValueKind, WholeRow, WholeRowMode,
 };
 use crate::query::{Collect, IntoSelect, LinqSource, MeasureExpr, Query};
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -1393,35 +1393,34 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
 // In-memory aggregate evaluation
 // ============================================================================
 
-/// State for a single aggregate question. A streaming adapter supplies selected
-/// rows. The question supplies both the expressions and their owning arena.
+/// A synchronous fold borrows its plan. A running feed owns it.
 #[doc(hidden)]
-pub struct MeasureFold<Q> {
-    binding: Q,
+pub struct MeasureFold<'a, T: Queryable, Out> {
+    plan: Cow<'a, LogicalPlan<T>>,
     accs: Vec<AggregateAcc>,
+    output: PhantomData<fn() -> Out>,
 }
 
-impl<Out: FromRow, Q: Binding<Op = Measures<Out>>> MeasureFold<Q> {
-    pub fn new(binding: Q) -> Self {
-        let ops = binding.question().plan().measures();
-        let accs = ops.iter().copied().map(AggregateAcc::from_op).collect();
-        Self { binding, accs }
+impl<'a, T: Queryable, Out: FromRow> MeasureFold<'a, T, Out> {
+    pub fn new(question: &'a Question<T, Measures<Out>>) -> Self {
+        Self::start(Cow::Borrowed(question.plan()))
+    }
+
+    pub fn owned(question: Question<T, Measures<Out>>) -> Self {
+        Self::start(Cow::Owned(question.into_parts().0))
+    }
+
+    fn start(plan: Cow<'a, LogicalPlan<T>>) -> Self {
+        let accs = plan.measures().iter().copied().map(AggregateAcc::from_op).collect();
+        Self { plan, accs, output: PhantomData }
     }
 
     fn step(&mut self, read: impl Fn(&PlanArena, ExprId) -> Result<Scalar, EvalError>) -> Result<(), EvalError> {
-        let question = self.binding.question();
-        let arena = question.plan().arena();
-        for (acc, op) in self.accs.iter_mut().zip(question.plan().measures()) {
-            let value = match op.expr() {
-                Some(id) => read(arena, id)?,
-                None => Scalar::Null,
-            };
-            acc.step_scalar(value)?;
-        }
-        Ok(())
+        let plan = &self.plan;
+        AggregateAcc::step_row(&mut self.accs, plan.measures(), plan.projection_checks(), |id| read(plan.arena(), id))
     }
 
-    pub fn push_row(&mut self, row: &Q::Entity) -> Result<(), EvalError> {
+    pub fn push_row(&mut self, row: &T) -> Result<(), EvalError> {
         self.step(|arena, id| value(arena, id, row))
     }
 
@@ -1444,7 +1443,6 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
     question: &Question<S::Entity, Measures<Out>>,
 ) -> Result<Out, EvalError> {
     let plan = question.plan();
-    let ops = question.plan().measures();
     if plan.has_group() {
         let (generation, rows) = crate::collections::grouped_population(source, plan, usize::MAX, None)?;
         let mut fold = MeasureFold::new(question);
@@ -1453,6 +1451,9 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
         }
         return fold.finish();
     }
+    // A direct reader can skip the general fold only when there are no
+    // preceding output checks to interleave with the measure.
+    let ops = if plan.projection_checks().next().is_none() { plan.measures() } else { &[] };
     // A saved sum and a count/sum pair share the immediate checked fold.
     let single = match ops {
         [AggregateOp::Sum { expr, total }] => Some((*expr, *total, false)),

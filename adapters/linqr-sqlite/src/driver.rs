@@ -1104,13 +1104,13 @@ mod tests {
 
     #[test]
     fn an_idle_reader_bounds_decoded_rows_and_keeps_one_worker() {
-        use linqr_store::{lower_to_physical, TerminalDemand};
+        use linqr_store::{lower_to_physical, Fetch};
         let driver = SqliteDriver::from_connection(Connection::open_in_memory().unwrap()).unwrap();
         driver.create_table_named::<Sample>("samples").unwrap();
         let (template, params) = lower_to_physical(
             None,
             &linqr::Plan::<Sample>::new(),
-            TerminalDemand::ROWS,
+            Fetch::All,
         )
         .unwrap();
         let worker_id = || {

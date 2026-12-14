@@ -50,7 +50,7 @@ macro_rules! flat_context {
     () => {
         const FLAT: bool = true;
         fn with_ctx<R>(&self, f: impl FnOnce(&ProxyCtx) -> R) -> R {
-            crate::explicit::flat_ctx(f)
+            if self.is_current() { crate::explicit::flat_ctx(f) } else { crate::explicit::foreign_context(f) }
         }
     };
 }
@@ -93,9 +93,11 @@ impl<C: ColumnType> Queryable for C {
 }
 pub trait FlatProxy: QProxy {
     const WIDTH: u16;
+    fn is_current(&self) -> bool;
 }
 impl<C: ColumnType> FlatProxy for Val<C> {
     const WIDTH: u16 = 1;
+    fn is_current(&self) -> bool { Val::is_current(self) }
 }
 
 pub trait FlatRow: FromRow {
@@ -209,6 +211,7 @@ macro_rules! tuple_row {
             flat_context!();
         }
         impl<$($t: FlatProxy),+> FlatProxy for ($($t,)+) {
+            fn is_current(&self) -> bool { $(self.$i.is_current())&&+ }
             const WIDTH: u16 = 0 $(+ $t::WIDTH)+;
         }
         impl<$($t: FlatRow),+> FlatRow for ($($t,)+) {

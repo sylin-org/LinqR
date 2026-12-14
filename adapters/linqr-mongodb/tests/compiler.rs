@@ -1,13 +1,13 @@
 //! `MongoCompiler` checked without a server: emitted BSON pipelines, value-free caching,
 //! `$expr` validators, PCRE prefix/suffix escaping, and wire-format refusals.
 
-use linqr::ir::{AggregateOp, CaptureError, EvalError, TRIM_WHITESPACE};
+use linqr::ir::{CaptureError, EvalError, TRIM_WHITESPACE};
 use linqr::prelude::*;
 use linqr::Decimal;
 use linqr_conformance::fixture::*;
 use linqr_mongodb::*;
 use linqr_store::{
-    lower_to_physical, PlanCompiler, Scalar, StorageError, TerminalDemand,
+    lower_to_physical, PlanCompiler, Scalar, StorageError, Fetch,
     ValueKind, ValueType,
 };
 use mongodb::bson::{doc, Document};
@@ -18,15 +18,13 @@ fn refused(error: &StorageError) -> Option<&MongoRefusal> {
         .flatten()
 }
 
-const ROWS: TerminalDemand = TerminalDemand::ROWS;
-
-fn lower<T: Queryable>(plan: &Plan<T>, demand: TerminalDemand) -> (MongoArtifact, Vec<Scalar>) {
-    let (tpl, params) = lower_to_physical(None, plan, demand).unwrap();
+fn lower<T: Queryable>(plan: &Plan<T>) -> (MongoArtifact, Vec<Scalar>) {
+    let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
     (MongoCompiler::compile(&tpl).unwrap(), params)
 }
 
 fn pipeline<T: Queryable>(plan: &Plan<T>) -> Vec<Document> {
-    let (art, params) = lower(plan, ROWS);
+    let (art, params) = lower(plan);
     art.bind(&params).unwrap()
 }
 
@@ -76,7 +74,7 @@ fn validator_does_not_emit_a_filter_from_a_refused_capture() {
 #[test]
 fn compiler_and_validator_refuse_exact_decimal_division_and_ascii_only_case_fold() {
     let plan = LedgerLine::plan().query(|l| l.unit_price / l.qty > Decimal::ZERO);
-    let (template, _) = lower_to_physical(None, &plan, ROWS).unwrap();
+    let (template, _) = lower_to_physical(None, &plan, Fetch::All).unwrap();
     assert!(matches!(
         MongoCompiler::compile(&template),
         Err(MongoRefusal::Operator("exact Decimal division")),
@@ -87,7 +85,7 @@ fn compiler_and_validator_refuse_exact_decimal_division_and_ascii_only_case_fold
     ));
 
     let fold = Product::plan().query(|p| p.name.ieq("alpha"));
-    let (fold_tpl, _) = lower_to_physical(None, &fold, ROWS).unwrap();
+    let (fold_tpl, _) = lower_to_physical(None, &fold, Fetch::All).unwrap();
     assert!(matches!(
         MongoCompiler::compile(&fold_tpl),
         Err(MongoRefusal::Operator(_)),
@@ -100,7 +98,7 @@ fn compiler_and_validator_refuse_exact_decimal_division_and_ascii_only_case_fold
 
 #[test]
 fn binding_a_missing_parameter_or_relation_returns_a_value_error() {
-    let (artifact, _) = lower(&Product::plan().query(|p| p.name.starts_with("A")), ROWS);
+    let (artifact, _) = lower(&Product::plan().query(|p| p.name.starts_with("A")));
     assert_eq!(
         refused(&artifact.bind(&[]).unwrap_err()),
         Some(&MongoRefusal::MissingParameter { param_index: 0 }),
@@ -157,9 +155,9 @@ fn the_artifact_holds_no_value_and_is_cached_by_shape() {
             .take(2)
     };
     let (tpl_a, params_a) =
-        lower_to_physical(None, &build(111_111, "secret.rs"), ROWS).unwrap();
+        lower_to_physical(None, &build(111_111, "secret.rs"), Fetch::All).unwrap();
     let (tpl_b, params_b) =
-        lower_to_physical(None, &build(222_222, "other.txt"), ROWS).unwrap();
+        lower_to_physical(None, &build(222_222, "other.txt"), Fetch::All).unwrap();
     let (first, _) = compile_cached_mongo(&tpl_a).unwrap();
     let (second, hit) = compile_cached_mongo(&tpl_b).unwrap();
     assert!(hit);
@@ -177,7 +175,7 @@ fn the_artifact_holds_no_value_and_is_cached_by_shape() {
 #[test]
 fn values_the_wire_format_cannot_carry_are_refused_at_bind() {
     let bind = |plan: Plan<Product>| {
-        let (art, params) = lower(&plan, ROWS);
+        let (art, params) = lower(&plan);
         art.bind(&params)
     };
     assert_eq!(
@@ -199,23 +197,13 @@ fn values_the_wire_format_cannot_carry_are_refused_at_bind() {
         .order_by(|p| p.price)
         .take(2)
         .query(|p| p.tenant_id == 9u64);
-    let (tpl, params) = lower_to_physical(Some(&scope), &user, ROWS).unwrap();
+    let (tpl, params) = lower_to_physical(Some(&scope), &user, Fetch::All).unwrap();
     let got = MongoCompiler::compile(&tpl).unwrap().bind(&params).unwrap();
     assert_eq!(got[0], doc! { "$match": { "tenant_id": { "$eq": 7i64 } } });
 
-    let selected = Product::plan().query(|p| p.price >= 10).select(|p| p.price);
-    let (agg_tpl, _) = lower_to_physical(
-        None,
-        &selected,
-        TerminalDemand::Aggregate(vec![
-            AggregateOp::Count,
-            AggregateOp::Sum {
-                expr: selected.projections()[0],
-                total: ValueKind::I64,
-            },
-        ]),
-    )
-    .unwrap();
+    let selected = Product::plan().query(|p| p.price >= 10)
+        .summarize(|g| (g.count(), g.sum(|p| p.price)));
+    let (agg_tpl, _) = lower_to_physical(None, selected.plan(), Fetch::All).unwrap();
     assert_eq!(
         agg_tpl.output_types(),
         [
@@ -223,4 +211,25 @@ fn values_the_wire_format_cannot_carry_are_refused_at_bind() {
             ValueType::of(ValueKind::I64, false),
         ]
     );
+}
+
+#[test]
+fn checked_output_survives_the_window_and_the_ordered_fold() {
+    let selected = Product::plan().skip(1).select(|p| 12 / p.price).summarize(|g| g.count());
+    let folded = Product::plan().query(|p| 12 / p.price > 0)
+        .select(|p| 42 / (p.price - 1)).summarize(|g| g.count());
+    let compile = |plan: &linqr::ir::LogicalPlan<Product>| {
+        let (tpl, params) = lower_to_physical(None, plan, Fetch::All).unwrap();
+        assert_eq!(tpl.projection_checks.len(), 1);
+        MongoCompiler::compile(&tpl).unwrap().bind(&params).unwrap()
+    };
+    let stages = compile(selected.plan());
+    let skip = stages.iter().position(|s| s.contains_key("$skip")).unwrap();
+    let check = stages.iter().position(|s| s.contains_key("$match")).unwrap();
+    let group = stages.iter().position(|s| s.contains_key("$group")).unwrap();
+    assert!(skip < check && check < group);
+    assert!(stages[check].to_string().contains("$price"));
+    let pipeline = compile(folded.plan());
+    let fold = pipeline.iter().find(|s| s.to_string().contains("$reduce")).unwrap();
+    assert!(fold.to_string().contains("42"));
 }

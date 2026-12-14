@@ -11,7 +11,7 @@
 
 use crate::plan::{
     lower_bound_join, lower_relation_to_physical, lower_to_physical,
-    PhysicalTemplate, StorageError, StorageRelation, TerminalDemand,
+    PhysicalTemplate, StorageError, StorageRelation, Fetch,
 };
 use linqr::entity::{ColumnDef, Schema};
 use linqr::ir::{LogicalPlan, Scalar};
@@ -89,10 +89,10 @@ impl<'a, Db> RelationalQuery<'a, Db, [String; 1]> {
         name: &str,
         mandatory_scope: Option<&LogicalPlan<T>>,
         plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
+        fetch: Fetch,
         exact_output_total: bool,
     ) -> Result<Self, StorageError> {
-        let (template, params) = lower_to_physical(mandatory_scope, plan, demand)?;
+        let (template, params) = lower_to_physical(mandatory_scope, plan, fetch)?;
         Ok(Self {
             db,
             template,
@@ -108,10 +108,10 @@ impl<'a, Db: RelationalDatabase> RelationalQuery<'a, Db> {
         db: &'a Db,
         relation: &StorageRelation<String>,
         plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
+        fetch: Fetch,
         exact_output_total: bool,
     ) -> Result<Self, StorageError> {
-        let (template, params, tables) = lower_relation_to_physical(relation, plan, demand)?;
+        let (template, params, tables) = lower_relation_to_physical(relation, plan, fetch)?;
         Ok(Self {
             db,
             template,
@@ -124,13 +124,13 @@ impl<'a, Db: RelationalDatabase> RelationalQuery<'a, Db> {
     pub fn joined<T: Queryable, Leaf>(
         tree: &'a JoinTree<Leaf>,
         plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
+        fetch: Fetch,
         binding: impl Fn(&'a Leaf) -> (&'a Db, &'a StorageRelation<String>),
     ) -> Result<Self, StorageError> {
         let (first, template, params, tables) = lower_bound_join(
             tree,
             plan,
-            demand,
+            fetch,
             |leaf| binding(leaf).1,
             |left, right| binding(left).0.same_database(binding(right).0),
             Db::cross_database_join,

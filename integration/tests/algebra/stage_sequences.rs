@@ -66,7 +66,23 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
     let docs = &docs_owned;
 
     let feed = || Feed::new(futures_util::stream::iter(rows.clone()));
-    let permit = Permit::unrestricted();
+    use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor};
+    struct NoOperandOutput;
+    impl GuardContributor<()> for NoOperandOutput {
+        fn check_column(
+            &self,
+            c: &linqr::entity::ColumnDef,
+            usage: ColumnUsage,
+            _: &(),
+        ) -> AccessDecision {
+            if usage == ColumnUsage::Project && c.path != ["id"] {
+                AccessDecision::Deny("operands are only used for filtering and ordering".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+    let permit = Permit::from_guard(Guard::new().with(NoOperandOutput), ());
     let mut prefixes = vec![Row::plan()];
     let mut cases = 0;
     for depth in 1..=3 {

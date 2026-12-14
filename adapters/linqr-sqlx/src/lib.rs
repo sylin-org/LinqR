@@ -21,7 +21,7 @@ use linqr_store::sql::{
 };
 use linqr_store::{
     lower_to_physical, ArtifactCache, ArtifactCacheStats, EvalError, PlanCompiler,
-    TerminalDemand, ValueType,
+    Fetch, ValueType,
 };
 use sqlx::{Postgres as SqlxPostgres, QueryBuilder, Sqlite as SqlxSqliteBackend};
 
@@ -271,8 +271,7 @@ define_statement!(PostgresStatement, PlaceholderStyle::DollarNumbered);
 pub fn compile_sqlite<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<SqliteStatement, StorageError> {
-    let demand = TerminalDemand::ROWS;
-    let (template, params) = lower_to_physical(None, plan, demand)?;
+    let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
     let (artifact, _) = SQLITE_CACHE
         .get_or_compile::<SqliteChunkCompiler>(&template)
         .map_err(StorageError::unsupported)?;
@@ -294,7 +293,7 @@ pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
     if !plan.is_filter_only() {
         return Err(StorageError::unsupported(SqlxRefusal::WherePlanShape));
     }
-    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count)?;
+    let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
     if let Some(expr) = template.blocks[0].filter {
         if expression_is_fallible(&template.nodes, expr) {
             return Err(StorageError::unsupported(
@@ -318,8 +317,7 @@ pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
 pub fn compile_postgres<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<PostgresStatement, StorageError> {
-    let demand = TerminalDemand::ROWS;
-    let (template, params) = lower_to_physical(None, plan, demand)?;
+    let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
     let (artifact, _) = POSTGRES_CACHE
         .get_or_compile::<PostgresChunkCompiler>(&template)
         .map_err(StorageError::unsupported)?;
@@ -341,7 +339,7 @@ pub fn compile_postgres_where<T: Queryable, Out, Mode>(
     if !plan.is_filter_only() {
         return Err(StorageError::unsupported(SqlxRefusal::WherePlanShape));
     }
-    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count)?;
+    let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
     let (chunks, binds) = compile_relational_where(&template, RelationalDialect::Postgres)
         .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
     let values = bind_postgres_params(&binds, &params)?;

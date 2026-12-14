@@ -57,7 +57,7 @@ Run `cargo test --locked -p linqr-integration --test algebra stage_sequences::`
 for the local terminal matrix. It enumerates 6,174 short pipelines over rows
 that distinguish division by zero from overflow. The unfused evaluator supplies
 the expected prefix or first error. Checks cover fetch, cursor delivery, count,
-existence, bounds 0, 1, 2 and 4, restricted sources and saved suffixes. Feed
+existence, bounds 0, 1, 2 and 4, restricted sources with a column rule and saved suffixes. Feed
 cases require an explicit refusal for unsupported sorting. Use
 `cargo test --locked -p linqr-fs --test files` for the filesystem cases.
 
@@ -69,6 +69,8 @@ external services. These tests vary one aspect of the same question at a time.
 | Key lookup, closure and `q!` after projection, grouping or a window | The first matching output row, including computed keys and misses |
 | Empty prefix, empty suffix and grouping of saved plans | The first capture error and the fields used by completed stages |
 | Filter subsets, ordering, skip, take and page delivery | The ordered IDs and counts computed independently in Rust |
+| Inline and saved pages over projected or sorted rows | Every item, cursor and inherited tie-breaker |
+| Counts, count summaries, sums and multi-measure summaries | The checked output columns and the first error on the consumed rows |
 | Scope, attachment order, final and rolling summaries | The selected rows, totals and arithmetic errors |
 | Feed collection, first result and cursor reads | The same selected prefix and first demanded error |
 | Dropping a pending pull before, during or after selection | Each selected row arrives once and progress counts delivered rows |

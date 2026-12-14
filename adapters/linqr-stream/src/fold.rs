@@ -4,7 +4,7 @@ use linqr::group::MeasureFold;
 use linqr::question::{CountAnswer, RowCount};
 
 pub type FeedCount<S> = FeedFold<S, Tally<RowCount>>;
-pub type FeedAggregate<S, O> = FeedFold<S, MeasureFold<Question<<S as RowStream>::Item, Measures<O>>>>;
+pub type FeedAggregate<S, O> = FeedFold<S, MeasureFold<'static, <S as RowStream>::Item, O>>;
 
 pub trait Reduction<T: Queryable> {
     type Value;
@@ -38,7 +38,7 @@ impl<T: Queryable, Q: CountAnswer> Reduction<T> for Tally<Q> {
     }
 }
 
-impl<T: Queryable, O: FromRow> Reduction<T> for MeasureFold<Question<T, Measures<O>>> {
+impl<T: Queryable, O: FromRow> Reduction<T> for MeasureFold<'_, T, O> {
     type Value = O;
 
     fn push(&mut self, stages: &mut StreamingStages<T>, row: &T) -> Result<bool, EvalError> {
@@ -208,8 +208,8 @@ rolling_count!(
 
 impl<T: Queryable, Out: FromRow> RollingQuestion<T> for Measures<Out> {
     type Value = Out;
-    type Reducer = MeasureFold<Question<T, Self>>;
+    type Reducer = MeasureFold<'static, T, Out>;
     fn reducer(question: Question<T, Self>) -> Self::Reducer {
-        MeasureFold::new(question)
+        MeasureFold::owned(question)
     }
 }

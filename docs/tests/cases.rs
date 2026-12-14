@@ -582,7 +582,7 @@ async fn compiler_and_scope() -> anyhow::Result<()> {
         });
     let plan = Row::plan().query(|r| r.tenant_id == 7);
     let (_, params) =
-        prepare::<Row, linqr_sqlite::SqliteCompiler>(None, &plan, TerminalDemand::Count)?;
+        prepare::<Row, linqr_sqlite::SqliteCompiler>(None, plan.clone().count().plan(), Fetch::All)?;
     assert!(!params.is_empty());
     let sqlite = linqr_sqlite::Sqlite::in_memory()?;
     let db = sqlite.create_table::<Row>()?;

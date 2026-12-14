@@ -147,16 +147,6 @@ pub fn enum_value(meta: EnumMeta, name: &str) -> Option<Scalar> {
     })
 }
 
-/// What a query is asked to return, in the terms of a template.
-impl From<Fetch> for TerminalDemand {
-    fn from(fetch: Fetch) -> Self {
-        match fetch {
-            Fetch::All => TerminalDemand::ROWS,
-            Fetch::First => TerminalDemand::FIRST,
-        }
-    }
-}
-
 // ============================================================================
 // Physical template (holds no parameter or relation values) and stage fuser
 // ============================================================================
@@ -314,19 +304,12 @@ pub enum ProjectionShape {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum TerminalDemand<P = ()> {
-    Rows(P),
-    First(P),
+pub enum TerminalDemand {
+    Rows(ProjectionShape),
+    First(ProjectionShape),
     Aggregate(Vec<AggregateOp>),
     Count,
     Exists,
-}
-
-// A logical request cannot supply a second projection. Only lowering
-// binds the plan's expressions to the physical arena.
-impl TerminalDemand {
-    pub const ROWS: Self = Self::Rows(());
-    pub const FIRST: Self = Self::First(());
 }
 
 impl QueryBlock {
@@ -369,9 +352,9 @@ pub struct PhysicalTemplate {
     pub groups: Vec<GroupSegment>,
     /// Post-group (or ungrouped) pipeline blocks (len >= 1).
     pub blocks: Vec<QueryBlock>,
-    /// Fallible outputs consumed by count or existence after all windows.
+    /// Fallible outputs consumed by a reduction after all windows.
     pub projection_checks: Vec<ExprId>,
-    pub demand: TerminalDemand<ProjectionShape>,
+    pub demand: TerminalDemand,
 }
 
 impl PhysicalTemplate {
@@ -642,7 +625,7 @@ fn fuse_stage_slice(
     Ok(blocks)
 }
 
-fn demand_is_order_sensitive(arena: &PlanArena, demand: &TerminalDemand<ProjectionShape>) -> bool {
+fn demand_is_order_sensitive(arena: &PlanArena, demand: &TerminalDemand) -> bool {
     match demand {
         TerminalDemand::Count | TerminalDemand::Exists => false,
         TerminalDemand::Rows(_) | TerminalDemand::First(_) => true,
@@ -689,36 +672,33 @@ fn shift_local_params(
 
 fn map_demand<T: Queryable>(
     arena: &mut PlanArena,
-    prepared: PreparedPlan<'_, T>,
-    demand: TerminalDemand,
-) -> (TerminalDemand<ProjectionShape>, Vec<ExprId>) {
-    let user_plan = prepared.plan();
-    let checks = if matches!(demand, TerminalDemand::Count | TerminalDemand::Exists) {
-        user_plan
-            .projection_checks()
-            .map(|id| arena.import_expr(user_plan.arena(), id))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let projection = |arena: &mut PlanArena| match user_plan.projections() {
-        [] => ProjectionShape::AllEntityColumns,
-        exprs => ProjectionShape::Exprs(
-            exprs.iter().map(|&id| arena.import_expr(user_plan.arena(), id)).collect(),
+    plan: &LogicalPlan<T>,
+    fetch: Fetch,
+) -> (TerminalDemand, Vec<ExprId>) {
+    use linqr::question::Reduction;
+    let demand = match plan.reduction() {
+        Reduction::Rows => {
+            let shape = match plan.projections() {
+                [] => ProjectionShape::AllEntityColumns,
+                exprs => ProjectionShape::Exprs(
+                    exprs.iter().map(|&id| arena.import_expr(plan.arena(), id)).collect(),
+                ),
+            };
+            return (match fetch {
+                Fetch::All => TerminalDemand::Rows(shape),
+                Fetch::First => TerminalDemand::First(shape),
+            }, Vec::new());
+        }
+        Reduction::Count(Some(1)) => TerminalDemand::Exists,
+        Reduction::Count(_) => TerminalDemand::Count,
+        Reduction::Measures(ops) => TerminalDemand::Aggregate(
+            ops.as_slice().iter().map(|op| op.import_into(arena, plan.arena())).collect(),
         ),
     };
-    let mapped = match demand {
-        TerminalDemand::Aggregate(ops) => TerminalDemand::Aggregate(
-            ops.into_iter()
-                .map(|op| op.import_into(arena, user_plan.arena()))
-                .collect(),
-        ),
-        TerminalDemand::Rows(()) => TerminalDemand::Rows(projection(arena)),
-        TerminalDemand::First(()) => TerminalDemand::First(projection(arena)),
-        TerminalDemand::Count => TerminalDemand::Count,
-        TerminalDemand::Exists => TerminalDemand::Exists,
-    };
-    (mapped, checks)
+    let checks = plan.projection_checks()
+        .map(|id| arena.import_expr(plan.arena(), id))
+        .collect();
+    (demand, checks)
 }
 
 fn partition_and_fuse_stages(
@@ -768,31 +748,18 @@ fn partition_and_fuse_stages(
     Ok((groups, blocks))
 }
 
-/// Lowers `(optional mandatory row scope + ordered user LogicalPlan + Demand)` into `(PhysicalTemplate, Vec<Scalar>)`.
+/// Lowers `(optional mandatory row scope + ordered user LogicalPlan + Fetch)` into `(PhysicalTemplate, Vec<Scalar>)`.
 pub fn lower_to_physical<T: Queryable>(
     mandatory_scope: Option<&LogicalPlan<T>>,
     user_plan: &LogicalPlan<T>,
-    demand: TerminalDemand,
+    fetch: Fetch,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>), EvalError> {
     if let Some(scope) = mandatory_scope {
         scope.validate()?;
     }
     let relation = StorageRelation::from_table::<T>((), mandatory_scope);
-    let (template, values, _) = lower_relation_to_physical(&relation, user_plan, demand)?;
+    let (template, values, _) = lower_relation_to_physical(&relation, user_plan, fetch)?;
     Ok((template, values))
-}
-
-/// Counts up to `bound` rows after the scope and every user stage.
-pub fn lower_bounded_count<T: Queryable>(
-    scope: Option<&LogicalPlan<T>>,
-    plan: &LogicalPlan<T>,
-    bound: usize,
-) -> Result<(PhysicalTemplate, Vec<Scalar>), EvalError> {
-    lower_to_physical(
-        scope,
-        &plan.clone().counting(Some(bound)),
-        TerminalDemand::Count,
-    )
 }
 
 // ============================================================================
@@ -1004,7 +971,7 @@ fn lower_subquery_relation<Meta: Clone>(
 pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
     relation: &StorageRelation<Meta>,
     trailing_plan: &LogicalPlan<T>,
-    demand: TerminalDemand,
+    fetch: Fetch,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
     debug_assert_eq!(relation.schema, T::schema());
     if let Some(error) = relation.capture_error {
@@ -1053,15 +1020,15 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
     }
 
     let (template, params) =
-        finish_relation(prepared, demand, arena, ordered_stages, shared_params, None)?;
+        finish_relation(prepared, fetch, arena, ordered_stages, shared_params, None)?;
     Ok((template, params, relations))
 }
 
 // Every input topology becomes a stream of rows before applying the
-// caller's stages. Keep demand, grouping, ordering and parameter offsets here.
+// caller's stages. Keep fetch, grouping, ordering and parameter offsets here.
 fn finish_relation<T: Queryable>(
     prepared: PreparedPlan<'_, T>,
-    demand: TerminalDemand,
+    fetch: Fetch,
     mut arena: PlanArena,
     mut ordered_stages: Vec<LoweredStage>,
     mut shared_params: Vec<Scalar>,
@@ -1071,6 +1038,7 @@ fn finish_relation<T: Queryable>(
         ordered_stages.push(LoweredStage::Logical(st.import_into(&mut arena, prepared.plan().arena())));
     }
 
+    let (demand, projection_checks) = map_demand(&mut arena, prepared.plan(), fetch);
     // A bound is a logical take. Fusion needs it before splitting the pipeline
     // into blocks so a zero take can cancel streaming work up to the last barrier.
     let bound = match demand {
@@ -1081,10 +1049,9 @@ fn finish_relation<T: Queryable>(
     if let Some(n) = bound.filter(|&n| i64::try_from(n).is_ok()) {
         ordered_stages.push(LoweredStage::Logical(LogicalStage::Take(n)));
     }
-    let (mapped_demand, projection_checks) = map_demand(&mut arena, prepared, demand);
 
     let final_order_sens =
-        !projection_checks.is_empty() || demand_is_order_sensitive(&arena, &mapped_demand);
+        !projection_checks.is_empty() || demand_is_order_sensitive(&arena, &demand);
     let (mut groups, mut blocks) =
         partition_and_fuse_stages(&mut arena, ordered_stages, T::KEY, final_order_sens)?;
     let (mut nodes, params) = arena.into_parts();
@@ -1102,7 +1069,7 @@ fn finish_relation<T: Queryable>(
             groups,
             blocks,
             projection_checks,
-            demand: mapped_demand,
+            demand,
         },
         shared_params,
     ))
@@ -1199,12 +1166,12 @@ fn lower_join_tree<'a, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
 pub fn lower_join_to_physical<Shape: Queryable, Meta: Clone>(
     tree: &JoinTree<StorageRelation<Meta>>,
     post_plan: &LogicalPlan<Shape>,
-    demand: TerminalDemand,
+    fetch: Fetch,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>, Vec<Meta>), EvalError> {
     let (_, template, params, slots) = lower_join(
         tree,
         post_plan,
-        demand,
+        fetch,
         |relation| relation,
         |_, _| Ok::<_, EvalError>(()),
     )?;
@@ -1217,12 +1184,12 @@ pub fn lower_join_to_physical<Shape: Queryable, Meta: Clone>(
 pub fn lower_bound_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a>(
     tree: &'a JoinTree<Leaf>,
     post_plan: &LogicalPlan<Shape>,
-    demand: TerminalDemand,
+    fetch: Fetch,
     relation: impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
     compatible: impl Fn(&'a Leaf, &'a Leaf) -> bool,
     refusal: impl Fn() -> StorageError,
 ) -> Result<(&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<Meta>), StorageError> {
-    lower_join(tree, post_plan, demand, relation, |first, next| {
+    lower_join(tree, post_plan, fetch, relation, |first, next| {
         compatible(first, next).then_some(()).ok_or_else(&refusal)
     })
 }
@@ -1230,7 +1197,7 @@ pub fn lower_bound_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a>(
 fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
     tree: &'a JoinTree<Leaf>,
     post_plan: &LogicalPlan<Shape>,
-    demand: TerminalDemand,
+    fetch: Fetch,
     relation: impl Fn(&'a Leaf) -> &'a StorageRelation<Meta>,
     check: impl Fn(&'a Leaf, &'a Leaf) -> Result<(), E>,
 ) -> Result<(&'a Leaf, PhysicalTemplate, Vec<Scalar>, Vec<Meta>), E> {
@@ -1263,7 +1230,7 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
         .collect();
     let (template, params) = finish_relation(
         prepared,
-        demand,
+        fetch,
         root_arena,
         ordered_stages,
         shared_params,
@@ -1679,31 +1646,19 @@ pub fn eval_fused_multi_aggregate(
             &template.blocks,
             relations,
             base_rows,
-            template.demand == TerminalDemand::Exists,
+            false,
         )?;
         for row in &rows {
-            for (acc, &op) in accs.iter_mut().zip(ops) {
-                match op.expr() {
-                    None => acc.step_scalar(Scalar::Null)?,
-                    Some(expr) => acc.step_scalar(eval_fields(
-                        &template.nodes,
-                        params,
-                        expr,
-                        &|fid| row[fid.0 as usize].clone(),
-                    )?)?,
-                }
-            }
+            AggregateAcc::step_row(&mut accs, ops, template.projection_checks.iter().copied(), |id| {
+                eval_fields(&template.nodes, params, id, &|fid| row[fid.0 as usize].clone())
+            })?;
         }
     } else {
         let (gen, rows) = eval_grouped_population_multi(template, params, relations)?;
         for row in &rows {
-            for (acc, &op) in accs.iter_mut().zip(ops) {
-                match op.expr() {
-                    None => acc.step_scalar(Scalar::Null)?,
-                    Some(expr) => acc
-                        .step_scalar(eval_group_row(&template.nodes, params, expr, gen, row)?)?,
-                }
-            }
+            AggregateAcc::step_row(&mut accs, ops, template.projection_checks.iter().copied(), |id| {
+                eval_group_row(&template.nodes, params, id, gen, row)
+            })?;
         }
     }
     Ok(accs
@@ -1797,8 +1752,8 @@ mod tests {
             .query(|p| p.available)
             .order_by(|p| (p.price, p.name));
 
-        for demand in [TerminalDemand::Count, TerminalDemand::Exists] {
-            let (tpl, _) = lower_to_physical::<Product>(None, &sorted, demand).unwrap();
+        for limit in [None, Some(1)] {
+            let (tpl, _) = lower_to_physical::<Product>(None, &(*sorted).clone().counting(limit), Fetch::All).unwrap();
             assert_eq!(tpl.blocks.len(), 1);
             assert_eq!(tpl.blocks[0].ordering, PhysicalOrdering::Unordered);
         }
@@ -1807,7 +1762,7 @@ mod tests {
         let (rows_tpl, _) = lower_to_physical::<Product>(
             None,
             &sorted,
-            TerminalDemand::ROWS,
+            Fetch::All,
         )
         .unwrap();
         assert!(matches!(rows_tpl.blocks[0].ordering, PhysicalOrdering::By(_)));
@@ -1819,7 +1774,7 @@ mod tests {
             .take(2)
             .query(|p| p.available);
         let (win_tpl, _) =
-            lower_to_physical::<Product>(None, &windowed, TerminalDemand::Count).unwrap();
+            lower_to_physical::<Product>(None, windowed.clone().count().plan(), Fetch::All).unwrap();
         assert_eq!(win_tpl.blocks.len(), 2);
         assert!(matches!(win_tpl.blocks[0].ordering, PhysicalOrdering::By(_)));
         assert_eq!(win_tpl.blocks[1].ordering, PhysicalOrdering::Unordered);
@@ -1829,7 +1784,7 @@ mod tests {
             .order_by(q!(|p| 10 / p.price))
             .query(q!(|p| p.price != 0));
         let (err_tpl, _) =
-            lower_to_physical::<Product>(None, &fallible_sort, TerminalDemand::Count).unwrap();
+            lower_to_physical::<Product>(None, fallible_sort.clone().count().plan(), Fetch::All).unwrap();
         assert!(err_tpl
             .blocks
             .iter()
@@ -1891,7 +1846,7 @@ mod tests {
         let (tpl, params) = lower_to_physical(
             Some(&scope),
             &grouped,
-            TerminalDemand::ROWS,
+            Fetch::All,
         )
         .unwrap();
         assert_eq!(tpl.groups.len(), 1);
@@ -2057,7 +2012,7 @@ mod tests {
                 .select(|o, l| (o.id, l.id))
                 .take(final_take);
             let (src, plan) = selection.into_parts();
-            lower_join_to_physical(&map_tree(src.tree()), &plan, TerminalDemand::Count).unwrap()
+            lower_join_to_physical(&map_tree(src.tree()), plan.clone().count().plan(), Fetch::All).unwrap()
         };
         let (template, first_params, _) = lower(2, 2, 2);
         let (rebound, second_params, _) = lower(3, 4, 5);
@@ -2161,7 +2116,7 @@ mod tests {
                 lower_join_to_physical(
                     &map_tree(src.tree()),
                     &plan,
-                    TerminalDemand::ROWS,
+                    Fetch::All,
                 )
                 .unwrap()
             };
@@ -2224,7 +2179,7 @@ mod tests {
         let (semi_tpl, semi_params, semi_rels) = lower_relation_to_physical(
             &rel_src.0,
             &rel_plan,
-            TerminalDemand::ROWS,
+            Fetch::All,
         )
         .unwrap();
         assert_eq!(semi_rels, vec!["orders", "lines"]);
@@ -2315,7 +2270,7 @@ mod tests {
         let (tpl, params, rels) = lower_join_to_physical(
             &map_tree(src.tree()),
             &plan,
-            TerminalDemand::ROWS,
+            Fetch::All,
         )
         .unwrap();
         assert_eq!(rels, vec!["orders", "lines"]);

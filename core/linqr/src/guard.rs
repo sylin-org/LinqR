@@ -9,7 +9,7 @@
 #[cfg(test)]
 use crate::entity::FromRow;
 use crate::entity::{ColumnDef, Schema};
-use crate::exec::{Binding, QuestionAsync, QuestionSync};
+use crate::exec::{Binding, PrecheckedFuture, QuestionAsync, QuestionSync};
 use crate::ir::{FieldId, Filter, LogicalPlan, Plan, Scalar};
 #[cfg(test)]
 use crate::ir::LogicalStage;
@@ -713,31 +713,6 @@ where
     }
 }
 
-#[doc(hidden)]
-pub enum GuardedExecFuture<Fut> {
-    Denied(Option<Denied>),
-    Running(Fut),
-}
-
-impl<Fut, Out, E> Future for GuardedExecFuture<Fut>
-where
-    Fut: Future<Output = Result<Out, E>>,
-{
-    type Output = Result<Out, GuardedError<E>>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: the running future is never moved or replaced.
-        match unsafe { self.get_unchecked_mut() } {
-            Self::Denied(slot) => Poll::Ready(Err(GuardedError::Denied(
-                slot.take().expect("polled after completion"),
-            ))),
-            Self::Running(fut) => unsafe { Pin::new_unchecked(fut) }
-                .poll(cx)
-                .map(|res| res.map_err(GuardedError::Source)),
-        }
-    }
-}
-
 impl<R, S, Mon, F, Op, Q> QuestionAsync<R, Mon, GuardedFamily<F>, Q> for Op
 where
     R: LinqSource<Entity = S::Entity, Family = GuardedFamily<F>>
@@ -749,7 +724,7 @@ where
     type Item = Op::Item;
     type Output = Op::Output;
     type Error = GuardedError<Op::Error>;
-    type Fut = GuardedExecFuture<Op::Fut>;
+    type Fut = PrecheckedFuture<Op::Fut, Self::Error, Op::Error>;
 
     fn answer_async(binding: Q, source: R, monitor: Mon) -> Self::Fut
     where
@@ -758,10 +733,10 @@ where
         let q = binding.question();
         let source = source.into_restricted();
         match source.columns.check_access(q.plan(), true) {
-            Ok(()) => GuardedExecFuture::Running(Op::answer_async(binding, source.source, monitor)),
+            Ok(()) => PrecheckedFuture::Running(Op::answer_async(binding, source.source, monitor), GuardedError::Source),
             Err(denied) => {
                 fail_monitor::<Self::Item, _, _>(monitor, &denied);
-                GuardedExecFuture::Denied(Some(denied))
+                PrecheckedFuture::Failed(Some(GuardedError::Denied(denied)))
             }
         }
     }

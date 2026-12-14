@@ -1,6 +1,6 @@
 use linqr::prelude::*;
 use linqr_sqlite::{compile_relational, RelationalDialect, Sqlite};
-use linqr_store::{lower_to_physical, StorageError, TerminalDemand};
+use linqr_store::{lower_to_physical, StorageError, Fetch};
 
 #[derive(Queryable)]
 struct Reading {
@@ -26,22 +26,38 @@ fn infallible_count_and_exists_keep_direct_indexable_predicates() {
         } else {
             "?1"
         };
-        for (demand, expected) in [
+        for (limit, expected) in [
             (
-                TerminalDemand::Count,
+                None,
                 format!("SELECT COUNT(*) FROM readings AS _q0 WHERE (_q0.id = {placeholder})"),
             ),
             (
-                TerminalDemand::Exists,
+                Some(1),
                 format!(
                     "SELECT EXISTS(SELECT 1 FROM readings AS _q0 WHERE (_q0.id = {placeholder}))"
                 ),
             ),
         ] {
-            let (template, _) = lower_to_physical(None, &filter, demand).unwrap();
+            let (template, _) = lower_to_physical(None, &(*filter).clone().counting(limit), Fetch::All).unwrap();
             let compiled = compile_relational(&template, dialect, false).unwrap();
             assert_eq!(compiled.render_sql(dialect.placeholder_style()), expected);
         }
+    }
+}
+
+#[test]
+fn summary_checks_the_selected_rows_after_one_window() {
+    let summary = Reading::plan().order_by(|r| r.id).take(2)
+        .select(|r| r.numerator / r.denominator)
+        .summarize(|g| g.count());
+    let (template, _) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
+    assert_eq!(template.projection_checks.len(), 1);
+    for dialect in [RelationalDialect::SqliteChecked, RelationalDialect::Postgres] {
+        let sql = compile_relational(&template, dialect, false)
+            .unwrap().render_sql(dialect.placeholder_style());
+        assert_eq!(sql.matches(" LIMIT ").count(), 1, "{sql}");
+        let (_, check) = sql.split_once(" LIMIT ").unwrap();
+        assert!(check.contains("denominator"), "{sql}");
     }
 }
 

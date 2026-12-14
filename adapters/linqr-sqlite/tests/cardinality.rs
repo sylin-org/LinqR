@@ -2,7 +2,7 @@ use linqr::prelude::*;
 use linqr_sqlite::{
     bind_relational_params, RelationalDialect, RelationalValue, Sqlite, SqliteCompiler,
 };
-use linqr_store::{lower_bounded_count, PlanCompiler, StorageError};
+use linqr_store::{lower_to_physical, Fetch, PlanCompiler, StorageError};
 
 #[derive(Queryable)]
 struct Reading {
@@ -42,7 +42,7 @@ async fn bounded_count_applies_to_the_final_scoped_selection() -> Result<(), Sto
     assert!(!tenant.apply(&plan).at_least(usize::MAX).await?);
 
     let scope = Reading::plan().query(|r| r.tenant == 1u64);
-    let (template, params) = lower_bounded_count(Some(&scope), &plan, 2).unwrap();
+    let (template, params) = lower_to_physical(Some(&scope), plan.at_least(2).plan(), Fetch::All).unwrap();
     let artifact = SqliteCompiler::compile(&template).unwrap();
     let values =
         bind_relational_params(&artifact.binds, &params, RelationalDialect::SqliteChecked).unwrap();

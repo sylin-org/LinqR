@@ -3,7 +3,7 @@ use linqr_mongodb::{
     live::{database, discover_uri, Scratch},
     Mongo, MongoCompiler,
 };
-use linqr_store::{lower_bounded_count, PlanCompiler, StorageError};
+use linqr_store::{lower_to_physical, Fetch, PlanCompiler, StorageError};
 
 #[derive(Queryable)]
 struct Reading {
@@ -22,7 +22,7 @@ fn selected() -> Plan<Reading> {
 #[test]
 fn pipeline_limits_final_qualified_rows_before_counting() -> Result<(), StorageError> {
     let scope = Reading::plan().query(|r| r.tenant == 1u64);
-    let (template, params) = lower_bounded_count(Some(&scope), &selected(), 2).unwrap();
+    let (template, params) = lower_to_physical(Some(&scope), selected().at_least(2).plan(), Fetch::All).unwrap();
     let pipeline = MongoCompiler::compile(&template).unwrap().bind(&params)?;
     assert_eq!(pipeline.first().unwrap().keys().next().unwrap(), "$match");
     let original_window = pipeline

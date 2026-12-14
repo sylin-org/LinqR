@@ -5,7 +5,7 @@ use linqr_jsondoc::JsonDoc;
 use linqr_mongodb::live;
 use linqr_sqlite::Sqlite;
 use linqr_store::{
-    eval_fused_rows, eval_unfused_rows, lower_to_physical, TerminalDemand,
+    eval_fused_rows, eval_unfused_rows, lower_to_physical, Fetch,
 };
 use mongodb::sync::Database;
 use proptest::prelude::*;
@@ -157,7 +157,7 @@ fn check_case(case: Case, mongo: Option<&Database>) -> Result<(), TestCaseError>
         let (tpl, params) = lower_to_physical(
             None,
             &plan,
-            TerminalDemand::ROWS,
+            Fetch::All,
         )
         .unwrap();
         let vec_rows: Vec<Entry> = rows

@@ -102,7 +102,7 @@ fn reused_filter_snapshots_its_binding_and_observes_each_source() {
 fn four_engines<T: TckEntity + PartialEq>(data: &[T], plan: &Plan<T>) -> Vec<T> {
     let unfused = eval_unfused_rows(None, plan, data).unwrap();
     let (tpl, params) =
-        lower_to_physical(None, plan, TerminalDemand::ROWS)
+        lower_to_physical(None, plan, Fetch::All)
             .unwrap();
     let fused = eval_fused_rows(&tpl, &params, data).unwrap();
     let sql = SqliteCompiler::compile(&tpl).unwrap();
@@ -125,7 +125,7 @@ fn four_engines<T: TckEntity + PartialEq>(data: &[T], plan: &Plan<T>) -> Vec<T> 
 
 fn sql_of<T: Queryable>(plan: &Plan<T>) -> String {
     let (tpl, _) =
-        lower_to_physical(None, plan, TerminalDemand::ROWS)
+        lower_to_physical(None, plan, Fetch::All)
             .unwrap();
     SqliteCompiler::compile(&tpl).unwrap().sql
 }
@@ -690,7 +690,7 @@ fn nested_struct_is_flat_in_sqlite_and_nested_in_documents() {
     assert_eq!(ids(&four_engines(&data, &plan_q)), vec![4]);
 
     let (tpl, params) =
-        lower_to_physical(None, &plan, TerminalDemand::ROWS)
+        lower_to_physical(None, &plan, Fetch::All)
             .unwrap();
     let sql = SqliteCompiler::compile(&tpl).unwrap().sql;
     assert!(
@@ -726,7 +726,7 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
         lower_to_physical(
             None,
             &plan,
-            TerminalDemand::ROWS,
+            Fetch::All,
         )
         .unwrap()
     };

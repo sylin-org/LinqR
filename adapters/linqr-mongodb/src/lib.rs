@@ -26,7 +26,7 @@ use linqr_store::doc::{
 use linqr_store::{
     enum_value, expression_is_fallible, lower_to_physical, ArtifactCache, ArtifactCacheStats,
     EvalError, LogicalPlan, ParamId, PhysicalTemplate, PlanCompiler, Real, Scalar,
-    Schema, TerminalDemand, ValueKind, ValueType,
+    Schema, Fetch, ValueKind, ValueType,
 };
 use mongodb::bson::{self, Bson, Document};
 use mongodb::error::ErrorKind;
@@ -366,8 +366,7 @@ impl MongoArtifact {
         if !plan.is_filter_only() {
             return Err(StorageError::unsupported(MongoRefusal::FilterPlanRequired));
         }
-        let demand = TerminalDemand::ROWS;
-        let (template, params) = lower_to_physical(None, plan, demand)?;
+        let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
         let Some(filter) = template.blocks[0].filter else {
             return Ok(Document::new());
         };

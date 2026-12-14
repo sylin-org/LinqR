@@ -6,7 +6,7 @@ use linqr::ir::expression_is_fallible;
 use linqr::{Plan, Queryable};
 use linqr_store::{
     lower_to_physical, ArtifactCache, ArtifactCacheStats, PhysicalTemplate, PlanCompiler,
-    StorageError, TerminalDemand, ValueType,
+    StorageError, Fetch, ValueType,
 };
 use rusqlite::types::Value;
 
@@ -71,8 +71,7 @@ impl std::fmt::Debug for SqliteStatement {
 pub fn compile_sqlite<T: Queryable, Out, Mode>(
     plan: &Plan<T, Out, Mode>,
 ) -> Result<SqliteStatement, StorageError> {
-    let demand = TerminalDemand::ROWS;
-    let (template, params) = lower_to_physical(None, plan, demand)?;
+    let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
     let (artifact, _) = HEADLESS_CACHE
         .get_or_compile::<HeadlessSqliteCompiler>(&template)
         .map_err(StorageError::unsupported)?;
@@ -93,7 +92,7 @@ pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
     if !plan.is_filter_only() {
         return Err(StorageError::unsupported(SqliteRefusal::WherePlanShape));
     }
-    let (template, params) = lower_to_physical(None, plan, TerminalDemand::Count)?;
+    let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
     if let Some(expr) = template.blocks[0].filter {
         if expression_is_fallible(&template.nodes, expr) {
             return Err(StorageError::unsupported(SqliteRefusal::CheckedPredicate));

@@ -74,20 +74,23 @@ pub trait ProjectionLiteral { type Shape; }
 
 pub trait ExShape {
     #[doc(hidden)]
-    fn single_id(&self) -> Option<ExprId> { None }
+    fn first(&self, a: &mut PlanArena) -> ExprId { self.ids(a)[0] }
+    #[doc(hidden)]
+    fn pending(&self, _ctx: &ProxyCtx) -> Option<KnownExpr> { None }
     type Out: FromRow;
-    fn ids(&self) -> Vec<ExprId>;
+    fn ids(&self, a: &mut PlanArena) -> Vec<ExprId>;
 }
 impl<A: ColumnType> ExShape for Ex<A> {
-    fn single_id(&self) -> Option<ExprId> { Some(self.id) }
+    fn first(&self, a: &mut PlanArena) -> ExprId { self.resolve(a) }
+    fn pending(&self, ctx: &ProxyCtx) -> Option<KnownExpr> { (*self).pending(ctx) }
     type Out = A;
-    fn ids(&self) -> Vec<ExprId> { vec![self.id] }
+    fn ids(&self, a: &mut PlanArena) -> Vec<ExprId> { vec![self.resolve(a)] }
 }
 macro_rules! tuple_ex_shape {
     ($($t:ident . $i:tt),+) => {
         impl<$($t: ColumnType),+> ExShape for ($(Ex<$t>,)+) {
             type Out = ($($t,)+);
-            fn ids(&self) -> Vec<ExprId> { vec![$(self.$i.id),+] }
+            fn ids(&self, a: &mut PlanArena) -> Vec<ExprId> { vec![$(self.$i.resolve(a)),+] }
         }
     };
 }
@@ -99,28 +102,34 @@ tuple_ex_shape!(A.0, B.1, C.2, D.3, E.4, F.5);
 
 /// Sort keys built by `q!`: `p.id`, `(p.price, SortDir::Desc)`, or a tuple of two or three of those.
 pub trait ExSortKey {
-    fn spec(self) -> SortSpec;
+    fn spec(self, a: &mut PlanArena) -> SortSpec;
 }
-impl<T> ExSortKey for Ex<T> {
-    fn spec(self) -> SortSpec { SortSpec { expr: self.id, dir: SortDir::Asc } }
+impl<T: ColumnType> ExSortKey for Ex<T> {
+    fn spec(self, a: &mut PlanArena) -> SortSpec { SortSpec { expr: self.resolve(a), dir: SortDir::Asc } }
 }
-impl<T> ExSortKey for (Ex<T>, SortDir) {
-    fn spec(self) -> SortSpec { SortSpec { expr: self.0.id, dir: self.1 } }
+impl<T: ColumnType> ExSortKey for (Ex<T>, SortDir) {
+    fn spec(self, a: &mut PlanArena) -> SortSpec { SortSpec { expr: self.0.resolve(a), dir: self.1 } }
 }
 pub trait ExSortKeys {
-    fn specs(self) -> Vec<SortSpec>;
+    fn specs(self, a: &mut PlanArena) -> Vec<SortSpec>;
 }
-impl<T> ExSortKeys for Ex<T> {
-    fn specs(self) -> Vec<SortSpec> { vec![self.spec()] }
+// A runtime list of schema keys is one sort, just like a tuple of typed expressions.
+impl ExSortKeys for &[(FieldId, SortDir)] {
+    fn specs(self, a: &mut PlanArena) -> Vec<SortSpec> {
+        self.iter().map(|&(field, dir)| SortSpec { expr: a.intern(ExprNode::Field(field)), dir }).collect()
+    }
 }
-impl<T> ExSortKeys for (Ex<T>, SortDir) {
-    fn specs(self) -> Vec<SortSpec> { vec![self.spec()] }
+impl<T: ColumnType> ExSortKeys for Ex<T> {
+    fn specs(self, a: &mut PlanArena) -> Vec<SortSpec> { vec![self.spec(a)] }
+}
+impl<T: ColumnType> ExSortKeys for (Ex<T>, SortDir) {
+    fn specs(self, a: &mut PlanArena) -> Vec<SortSpec> { vec![self.spec(a)] }
 }
 impl<K1: ExSortKey, K2: ExSortKey> ExSortKeys for (K1, K2) {
-    fn specs(self) -> Vec<SortSpec> { vec![self.0.spec(), self.1.spec()] }
+    fn specs(self, a: &mut PlanArena) -> Vec<SortSpec> { vec![self.0.spec(a), self.1.spec(a)] }
 }
 impl<K1: ExSortKey, K2: ExSortKey, K3: ExSortKey> ExSortKeys for (K1, K2, K3) {
-    fn specs(self) -> Vec<SortSpec> { vec![self.0.spec(), self.1.spec(), self.2.spec()] }
+    fn specs(self, a: &mut PlanArena) -> Vec<SortSpec> { vec![self.0.spec(a), self.1.spec(a), self.2.spec(a)] }
 }
 
 /// The typed column accessors for the proxy a `q!` closure received.
@@ -131,9 +140,22 @@ pub fn fields_of<P: QProxy>(p: &P) -> P::Fields {
         p.with_ctx(|ctx| P::fields_at(ctx.field_base()))
     }
 }
+// A helper may receive an enclosing proxy instead of its own. Do not
+// borrow or modify that proxy's arena. Its output must be foreign too.
+fn with_context<P: QProxy, R>(p: &P, f: impl FnOnce(&ProxyCtx) -> R) -> R {
+    p.with_ctx(|ctx| {
+        if ctx.owner.check().is_ok() { f(ctx) } else { foreign_context(f) }
+    })
+}
+
+pub(crate) fn foreign_context<R>(f: impl FnOnce(&ProxyCtx) -> R) -> R {
+    let _scope = crate::capture::Owner::enter();
+    f(&ProxyCtx::default())
+}
+
 /// The arena lent to a `q!` closure for the duration of its single call.
 pub fn with_arena<P: QProxy, R>(p: &P, f: impl FnOnce(&mut PlanArena) -> R) -> R {
-    p.with_ctx(|ctx| f(&mut ctx.arena()))
+    with_context(p, |ctx| f(&mut ctx.arena()))
 }
 
 // Flat proxies have no slot for a context. Scope one to the synchronous capture call,
@@ -148,6 +170,7 @@ pub(crate) fn flat_ctx<R>(f: impl FnOnce(&ProxyCtx) -> R) -> R {
 
 /// Flat proxies use a scoped context. Derived proxies own the context for this call.
 fn with_proxy<T: Queryable, R>(arena: PlanArena, f: impl FnOnce(&T::Proxy, &ProxyCtx) -> R) -> R {
+    let _scope = crate::capture::Owner::enter();
     if T::Proxy::FLAT {
         struct Restore(Option<std::rc::Rc<ProxyCtx>>);
         impl Drop for Restore {
@@ -162,11 +185,13 @@ fn with_proxy<T: Queryable, R>(arena: PlanArena, f: impl FnOnce(&T::Proxy, &Prox
 }
 
 /// Runs a macro closure once against the destination arena.
-pub fn run_explicit<T: Queryable, V>(arena: &mut PlanArena, f: impl FnOnce(&T::Proxy) -> Q<V>) -> V {
+pub(crate) fn run_explicit<T: Queryable, V, R>(
+    arena: &mut PlanArena, f: impl FnOnce(&T::Proxy) -> Q<V>, finish: impl FnOnce(V, &mut PlanArena) -> R,
+) -> R {
     with_proxy::<T, _>(std::mem::take(arena), |p, ctx| {
         let out = f(p).0;
         *arena = ctx.take_arena();
-        out
+        finish(out, arena)
     })
 }
 
@@ -174,7 +199,7 @@ pub(crate) use crate::ir::KnownExpr;
 
 #[doc(hidden)]
 pub fn direct_field<P: QProxy, C>(p: &P, path: &[&str], lower: impl FnOnce(&mut PlanArena) -> Ex<C>) -> Q<Ex<C>> {
-    p.with_ctx(|ctx| {
+    with_context(p, |ctx| {
         if let Some(field) = P::direct_field(path) {
             let expr = KnownExpr::Field(field);
             if ctx.defer(expr) { return Q(Ex::new(expr.root())); }
@@ -188,7 +213,7 @@ pub fn direct_compare<P: QProxy, C, V: Operand<C>>(
     p: &P, path: &[&str], op: CmpOp, value: V, field_expr: impl FnOnce(&mut PlanArena) -> Ex<C>,
     lower: impl FnOnce(&mut PlanArena, Ex<C>, V) -> Ex<bool>,
 ) -> Q<Ex<bool>> {
-    p.with_ctx(|ctx| {
+    with_context(p, |ctx| {
         if let Some(expr) = P::direct_field(path).and_then(|f| value.integer_filter(f, op)) {
             if ctx.defer(expr) { return Q(Ex::new(expr.root())); }
         }

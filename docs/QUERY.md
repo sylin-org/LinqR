@@ -130,6 +130,12 @@ a row. An earlier sort or group can still require the entire input, and a feed
 still reports an unsupported stage. A known output size describes progress.
 It cannot prove that a query will succeed.
 
+A count and a summary both evaluate the final projection's fallible expressions
+on the rows they consume. For example, after `.select(|t| 12 / t.points)`,
+both `.count()` and `.summarize(|g| g.count())` report division by zero if a
+selected ticket has zero points. A later projection can discard an unused
+expression. A window can exclude the row that would have failed.
+
 ## Reading rows and pages
 
 `.rows()` gives you a traversal. Use `rows.next().await?` for one result,
@@ -200,7 +206,10 @@ let cheap_then_open = tickets.order_by(|t| t.points).take(2).query(|t| t.open).a
 For stateless keyset pagination over a totally ordered query, call `.seek_after(cursor.as_ref(), limit)`
 to obtain a `SeekPage<Out>` with `items` and `next_cursor: Option<Cursor>`.
 On a detached plan this creates a reusable question for one page. LinqR prepares
-the cursor comparison, any implicit tie-breaker and the extra lookahead row once.
+the cursor comparison, any implicit tie-breaker and the extra lookahead row once
+per complete query. With `query.exec(&page)` the page inherits the query's order.
+LinqR determines the unique key after combining the stages, even when a projection
+has hidden the source key.
 Pass the question to `source.exec(&page)`. Each permitted source checks every key,
 including keys omitted from the output, and applies its own row scope. Build a new
 question for the next cursor. Treat the cursor as opaque in application code.

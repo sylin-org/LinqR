@@ -880,8 +880,8 @@ pub fn projection(input: &DeriveInput) -> Result<Ts> {
         // `q!`: each field is a typed expression handle.
         impl #root::explicit::ExShape for #proj<#(#root::explicit::Ex<#tys>),*> {
             type Out = #name;
-            fn ids(&self) -> ::std::vec::Vec<#root::ir::ExprId> {
-                ::std::vec![#(self.#names.id),*]
+            fn ids(&self, arena: &mut #root::ir::PlanArena) -> ::std::vec::Vec<#root::ir::ExprId> {
+                ::std::vec![#(self.#names.resolve(arena)),*]
             }
         }
         impl<#(#params),*> #root::explicit::QRoot for #proj<#(#params),*> {

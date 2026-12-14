@@ -141,21 +141,26 @@ impl ColumnDef {
     }
     /// The column's static type, as expression nodes carry it.
     pub fn value_type(&self) -> crate::ir::ValueType {
-        use crate::ir::{EnumMeta, ValueKind, ValueType};
-        let kind = match self.ty {
+        crate::ir::ValueType::of(self.ty.kind(self.variants), self.nullable)
+    }
+}
+
+impl ColType {
+    pub(crate) fn kind(self, variants: Option<&'static [&'static str]>) -> crate::ir::ValueKind {
+        use crate::ir::{EnumMeta, ValueKind};
+        match self {
             ColType::U64 => ValueKind::U64,
             ColType::I64 => ValueKind::I64,
             ColType::Bool => ValueKind::Bool,
             ColType::Text => ValueKind::Str,
-            ColType::Sym => ValueKind::Enum(EnumMeta { variants: self.variants.unwrap_or(&[]) }),
+            ColType::Sym => ValueKind::Enum(EnumMeta { variants: variants.unwrap_or(&[]) }),
             ColType::Bytes => ValueKind::Bytes,
             ColType::F64 => ValueKind::F64,
             ColType::Timestamp => ValueKind::Timestamp,
             ColType::Date => ValueKind::Date,
             ColType::Uuid => ValueKind::Uuid,
             ColType::Decimal => ValueKind::Decimal,
-        };
-        ValueType::of(kind, self.nullable)
+        }
     }
 }
 
@@ -1091,7 +1096,15 @@ impl ProxyCtx {
         self.pending.set(Some(expr));
         true
     }
-    pub(crate) fn pending(&self) -> Option<crate::ir::KnownExpr> { self.pending.get() }
+    pub(crate) fn pending<T: ColumnType>(&self) -> Option<crate::ir::KnownExpr> {
+        use crate::ir::{KnownExpr, ValueKind};
+        let expr = self.pending.get()?;
+        let kind = match expr {
+            KnownExpr::Field(f) => self.initial.get()?.columns.get(f.0 as usize)?.value_type().kind,
+            _ => ValueKind::Bool,
+        };
+        (T::COL.kind(T::VARIANTS) == kind).then_some(expr)
+    }
     pub fn arena(&self) -> RefMut<'_, PlanArena> {
         let mut arena = self
             .arena

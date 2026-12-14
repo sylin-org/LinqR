@@ -596,7 +596,7 @@ impl<Shape: Queryable> IntoJoinFilter<Shape> for crate::explicit::Q<crate::expli
     fn lower_pred(f: impl Fn(&Shape::Proxy) -> Self) -> Result<JoinExpression, EvalError> {
         let schema = Shape::schema();
         let mut arena = PlanArena::for_schema(schema);
-        let root = crate::explicit::run_explicit::<Shape, _>(&mut arena, f).id;
+        let root = crate::explicit::run_explicit::<Shape, _, _>(&mut arena, f, crate::explicit::Ex::resolve);
         if let Some(error) = arena.capture_error() {
             return Err(EvalError::Capture(error));
         }
@@ -625,7 +625,7 @@ impl<Shape: Queryable, V: crate::explicit::ExShape> IntoJoinSelect<Shape>
 {
     type Out = V::Out;
     fn lower_select(arena: &mut PlanArena, f: impl Fn(&Shape::Proxy) -> Self) -> Vec<ExprId> {
-        crate::explicit::run_explicit::<Shape, _>(arena, f).ids()
+        crate::explicit::run_explicit::<Shape, _, _>(arena, f, |out, a| out.ids(a))
     }
 }
 
@@ -654,7 +654,7 @@ where
     type Value = V::Base;
     fn lower_measure(f: impl Fn(&Shape::Proxy) -> Self) -> (LogicalPlan<Shape>, ExprId) {
         let mut plan = Shape::plan().logical;
-        let id = crate::explicit::run_explicit::<Shape, _>(&mut plan.data_mut().arena, f).id;
+        let id = crate::explicit::run_explicit::<Shape, _, _>(&mut plan.data_mut().arena, f, crate::explicit::Ex::resolve);
         (plan, id)
     }
 }

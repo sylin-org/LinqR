@@ -101,11 +101,12 @@ share the exact struct name without leaking `*Proj` wrapper types.
 
 [ADR 0046](adr/0046-question-binding-run.md) and
 [ADR 0050](adr/0050-terminal-demand.md) define the ownership boundaries.
+[ADR 0051](adr/0051-composing-questions.md) covers saved questions and checked outputs.
 
 | Owner | Lifetime | Responsibility |
 | --- | --- | --- |
-| Expression builder | One capture | Resolve fields and parameters against one arena. Dynamic predicates use scoped handles. |
-| Logical plan and question | Reusable | Own stages, projection, count bound, measure operands, cursor keys and policy predicates. The typed terminal supplies the Rust result and any preparation failure. |
+| Expression builder | One capture | Resolve closure and `q!` handles in their capture. Dynamic predicate handles carry a scoped lifetime. |
+| Logical plan and question | Reusable | Own stages, projection, count bound, measure operands, cursor keys and policy predicates. The typed terminal supplies the Rust result type. A page caches its preparation result for its complete input. |
 | Binding | One source and question | Check the caller's operations against the source capabilities. Keep mandatory predicates separate until every layer has checked the user operations. Retain output masking through serialization. |
 | Run | One execution | Own dispatch, pending work, observed facts, partial pages and completion. A borrowed wait can be interrupted and resumed. |
 
@@ -121,11 +122,15 @@ share the exact struct name without leaking `*Proj` wrapper types.
   on the current output. A projection can turn a field into a computed expression
   or a group slot. Composition, seek windows and storage lowering share
   `LogicalStage`'s expression mapping. A failed capture retains the field uses
-  of every completed stage. See [ADR 0049](adr/0049-expression-ownership.md).
+  of every completed stage and the requested reduction. A saved page keeps its
+  input stages, cursor and limit. Composition creates a fresh page over the
+  combined stages before deriving its order or binding the cursor. See [ADR 0049](adr/0049-expression-ownership.md).
 - **Aggregation.** A `Question<T, Measures<Out>>` stores the operations in
   `LogicalPlan::reduction()`. `Measures<Out>` specifies the result type. A scoped source can change which rows it
   offers to `MeasureFold` while the fold reads from that original plan.
   Collections use the same fold for general summaries and grouped results.
+  Counts and summaries consume the final projection's checked expressions
+  in order. Column discovery and physical lowering use this same list.
   The filesystem streams entries directly when possible. A sort or group runs
   on the inventory through the collection executor.
 - **Restrictions.** `ScopeExt::scoped_filter` seals a mandatory predicate on a

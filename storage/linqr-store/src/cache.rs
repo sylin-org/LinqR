@@ -146,7 +146,7 @@ impl<A> Default for ArtifactCache<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{lower_to_physical, ProjectionShape, TerminalDemand};
+    use crate::plan::{lower_to_physical, Fetch, LogicalPlan, TerminalDemand};
     use linqr::Queryable;
     use linqr_fixture::Product;
     use std::io;
@@ -154,7 +154,7 @@ mod tests {
     struct Compiler;
 
     impl PlanCompiler for Compiler {
-        type Artifact = TerminalDemand<ProjectionShape>;
+        type Artifact = TerminalDemand;
         type Refusal = io::Error;
 
         fn compile(template: &PhysicalTemplate) -> Result<Self::Artifact, Self::Refusal> {
@@ -165,17 +165,17 @@ mod tests {
         }
     }
 
-    fn template(demand: TerminalDemand) -> PhysicalTemplate {
-        lower_to_physical(None, &Product::plan(), demand).unwrap().0
+    fn template(plan: &LogicalPlan<Product>, fetch: Fetch) -> PhysicalTemplate {
+        lower_to_physical(None, plan, fetch).unwrap().0
     }
 
     #[test]
     fn retention_and_metrics_track_hits_evictions_and_compile_failures() {
         let cache = ArtifactCache::with_capacity(2);
-        let rows = template(TerminalDemand::ROWS);
-        let count = template(TerminalDemand::Count);
-        let first = template(TerminalDemand::FIRST);
-        let exists = template(TerminalDemand::Exists);
+        let rows = template(&Product::plan(), Fetch::All);
+        let count = template(Product::plan().count().plan(), Fetch::All);
+        let first = template(&Product::plan(), Fetch::First);
+        let exists = template(Product::plan().exists().plan(), Fetch::All);
 
         let (retained_rows, hit) = cache.get_or_compile::<Compiler>(&rows).unwrap();
         assert!(!hit);
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn zero_capacity_records_every_lookup_without_retaining_artifacts() {
         let cache = ArtifactCache::with_capacity(0);
-        let tpl = template(TerminalDemand::Count);
+        let tpl = template(Product::plan().count().plan(), Fetch::All);
         for _ in 0..2 {
             assert!(!cache.get_or_compile::<Compiler>(&tpl).unwrap().1);
         }
