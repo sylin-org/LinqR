@@ -638,6 +638,8 @@ impl<T: Queryable> Filter<T> {
     }
 
     /// A fallible adapter can return its own translation errors directly.
+    /// If the arena refused an operation, that refusal takes precedence over
+    /// any later error the adapter reports while handling a placeholder.
     pub fn try_build<E: From<PlanAlgebraError>>(
         build: impl for<'id> FnOnce(&mut PredicateBuilder<'id>) -> Result<PredicateExpr<'id>, E>,
     ) -> Result<Self, E> {
@@ -649,10 +651,11 @@ impl<T: Queryable> Filter<T> {
     ) -> Result<Self, E> {
         let mut result = Self::empty();
         let data = result.logical.data_mut();
-        let expr = build(&mut data.arena)?;
+        let built = build(&mut data.arena);
         if let Some(error) = data.arena.capture_error() {
             return Err(PlanAlgebraError::Capture(error).into());
         }
+        let expr = built?;
         if data.arena.ty(expr) != ValueType::BOOL {
             return Err(PlanAlgebraError::ExpectedBooleanExpression.into());
         }

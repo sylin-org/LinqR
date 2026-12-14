@@ -193,6 +193,30 @@ fn dynamic_predicates_refuse_invalid_references_before_type_inference() {
 }
 
 #[test]
+fn fallible_predicates_preserve_the_first_capture_refusal() {
+    use linqr::ir::{CaptureError, MAX_ARENA_NODES};
+
+    // A translator can reject the expression after the arena has already refused a node.
+    let translate = |parameters: usize| {
+        Filter::<Row>::try_build(|b| {
+            b.intern(ExprNode::ConstBool(false));
+            for i in 0..parameters {
+                b.bind_param(Scalar::I64(i as i64));
+            }
+            Err(PlanAlgebraError::ExpectedBooleanExpression)
+        })
+    };
+    assert!(matches!(
+        translate(MAX_ARENA_NODES - 1),
+        Err(PlanAlgebraError::ExpectedBooleanExpression)
+    ));
+    assert!(matches!(
+        translate(MAX_ARENA_NODES),
+        Err(PlanAlgebraError::Capture(CaptureError::ArenaNodes))
+    ));
+}
+
+#[test]
 fn a_reduction_is_never_an_embeddable_filter() {
     let count = Row::plan().query(|t| t.open).count();
     assert!(matches!(
