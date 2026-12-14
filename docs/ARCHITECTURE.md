@@ -164,6 +164,12 @@ share the exact struct name without leaking `*Proj` wrapper types.
   cursor keys and consumed output expressions. Inspection, routing and column
   checks use that traversal. Row-producing operations, including audits, share
   `Fetch`. Storage compiles against core with all optional features disabled.
+- **Async execution.** Each source owns pinning for its computations. Core and
+  storage poll movable future handles, including ready results and pinned boxes.
+  A watch combines an initial evaluation with one refresh per signal. `Changes`
+  pins the subscription and suppresses consecutive equal answers.
+  [ADR 0054](adr/0054-movable-future-handles.md) describes the compiler checks
+  and SQLite's separate threading contract.
 - **Traversal.** `Rows` owns one opening operation, cursor and partial page. `next()`,
   `pull(n)` and `pages(n)` share the [same delivery rules](QUERY.md#reading-rows-and-pages).
   On a feed, `.all()` and `.one()` drive the same cursor with a shared input

@@ -12,6 +12,9 @@ categories = ["authentication", "database"]
 exclude.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 linqr = { workspace = true, features = ["guard"] }
 cedar-policy = { version = "=4.15.0", default-features = false, features = ["partial-eval"] }

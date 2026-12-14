@@ -12,6 +12,9 @@ categories = ["database", "asynchronous"]
 exclude.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["doc"] }

@@ -201,6 +201,9 @@ fn density() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().any(|arg| arg == "--polling") {
+        return polling();
+    }
     if std::env::args().any(|arg| arg == "--density") {
         density();
         return Ok(());
@@ -569,6 +572,82 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     });
     measure("Saved complete question", 50, expected, || {
         black_box(&rows).ask(&total).run().unwrap()
+    });
+    Ok(())
+}
+
+// Include dispatch, completion, and drop. Keep database setup and runtime creation out of timing.
+fn polling() -> Result<(), Box<dyn std::error::Error>> {
+    use futures_util::{stream, FutureExt};
+    use linqr_sqlite::Sqlite;
+    use linqr_stream::watch_on;
+    use std::future::IntoFuture;
+
+    let data = tickets(100_000);
+    let search = Ticket::plan().query(|t| t.open).exists();
+    let sum = Ticket::plan().query(|t| t.open).sum(|t| t.points);
+    let expected = data.iter().filter(|t| t.open).map(|t| t.points).sum();
+    let tiny = tickets(1);
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table_named::<Ticket>("polling")?;
+    let batch = &data[..65];
+    db.insert_named("polling", batch)?;
+    let batch_sum = batch.iter().filter(|t| t.open).map(|t| t.points).sum();
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+
+    println!(
+        "Future bytes (Vec exists / Vec sum / SQLite sum): {} / {} / {}",
+        size_of_val(&tiny.ask(&search).into_future()),
+        size_of_val(&data.ask(&sum).into_future()),
+        size_of_val(&(&table).ask(&sum).into_future())
+    );
+    measure("Vec first hit, first poll", 100_000, 1, || {
+        i64::from(
+            black_box(&tiny)
+                .ask(&search)
+                .into_future()
+                .now_or_never()
+                .unwrap()
+                .unwrap(),
+        )
+    });
+    measure("Vec sum, first poll", 100, expected, || {
+        black_box(&data)
+            .ask(&sum)
+            .into_future()
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+    });
+    measure("Vec sum, run", 100, expected, || {
+        black_box(&data).ask(&sum).run().unwrap()
+    });
+    measure("Watch initial + 32 signals", 2_000, 1, || {
+        let answers = watch_on(black_box(&tiny), &search, stream::iter(0..32))
+            .into_future()
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(answers, [true]);
+        answers.len() as i64
+    });
+    measure("SQLite sum, await", 300, batch_sum, || {
+        rt.block_on((&table).ask(&sum).into_future()).unwrap()
+    });
+    measure("SQLite fetch 65, await", 100, 65, || {
+        rt.block_on((&table).all().into_future()).unwrap().len() as i64
+    });
+    measure("SQLite cursor 65, await", 100, batch_sum, || {
+        rt.block_on(async {
+            let mut rows = (&table).rows().uncounted();
+            let mut total = 0;
+            while let Some(row) = rows.next().await.unwrap() {
+                if row.open {
+                    total += row.points;
+                }
+            }
+            total
+        })
     });
     Ok(())
 }

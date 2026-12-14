@@ -64,3 +64,4 @@ a record and the code disagree, the code and the architecture document are right
 | [0051](0051-composing-questions.md) | Composing questions before preparation | Refines 0050. |
 | [0052](0052-capture-inputs-and-measures.md) | Capture inputs and aggregate slots | Refines 0051. |
 | [0053](0053-expression-and-result-boundaries.md) | Expression types, cursor keys and provider capabilities | Refines 0048 and 0050. |
+| [0054](0054-movable-future-handles.md) | Sources own pinning | Refines 0045. |

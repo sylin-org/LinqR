@@ -772,15 +772,14 @@ pub struct GuardedNextFuture<Fut>(Fut);
 
 impl<Fut, Item, Err> Future for GuardedNextFuture<Fut>
 where
-    Fut: Future<Output = Result<Option<Item>, Err>>,
+    Fut: Future<Output = Result<Option<Item>, Err>> + Unpin,
 {
     type Output = Result<Option<Item>, GuardedError<Err>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
-        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
-        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
-        inner.poll(cx).map(|res| res.map_err(GuardedError::Source))
+        Pin::new(&mut self.get_mut().0)
+            .poll(cx)
+            .map_err(GuardedError::Source)
     }
 }
 
@@ -948,20 +947,10 @@ mod tests {
     use std::future::IntoFuture;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-
-    fn noop_waker() -> Waker {
-        fn clone(_: *const ()) -> RawWaker {
-            RawWaker::new(std::ptr::null(), &VTABLE)
-        }
-        fn noop(_: *const ()) {}
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
-    }
+    use std::task::{Context, Poll, Waker};
 
     fn block_on_ready<F: Future>(fut: F) -> F::Output {
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         let mut pinned = Box::pin(fut);
         match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(out) => out,

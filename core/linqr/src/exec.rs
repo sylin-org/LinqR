@@ -77,7 +77,7 @@ pub trait ExecAsync<S, Mon = ()> {
     type Item: ?Sized;
     type Output;
     type Error: Display;
-    type Fut: Future<Output = Result<(Self::Output, RunReport), Self::Error>>;
+    type Fut: Future<Output = Result<(Self::Output, RunReport), Self::Error>> + Unpin;
 
     fn exec_async(self, source: S, monitor: Mon) -> Self::Fut
     where
@@ -148,7 +148,7 @@ pub trait QuestionAsync<S: LinqSource, Mon, Family, Q> {
     type Item: ?Sized;
     type Output;
     type Error: Display;
-    type Fut: Future<Output = Result<(Self::Output, RunReport), Self::Error>>;
+    type Fut: Future<Output = Result<(Self::Output, RunReport), Self::Error>> + Unpin;
 
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut
     where
@@ -384,7 +384,7 @@ where
 // ============================================================================
 
 /// The only asynchronous start boundary for both plain and reporting executions.
-/// Only Running is structurally pinned. Waiting holds an unstarted binding.
+/// The binding stays dormant until the first poll. Only the running handle is polled.
 /// Spell out Fut so auto traits depend on the stored values without having to
 /// resolve an associated type for every lifetime of a borrowed source.
 #[doc(hidden)]
@@ -393,26 +393,27 @@ pub enum Dispatch<S, K, Mon, Fut> {
     Running(Fut),
 }
 
+// Only the future handle needs to support polling after a move. Bindings,
+// observers and completed values are ordinary data, never pinned fields.
+impl<S, K, Mon, Fut: Unpin> Unpin for Dispatch<S, K, Mon, Fut> {}
+
 impl<S, K: ExecAsync<S, Mon>, Mon: Observe<K::Item>> Future for Dispatch<S, K, Mon, K::Fut> {
     type Output = Result<(K::Output, RunReport), K::Error>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: only the unpinned binding moves. The running future is
-        // installed in place once and remains pinned until drop.
-        unsafe {
-            if let Self::Waiting(slot) = self.as_mut().get_unchecked_mut() {
-                let Exec {
-                    op,
-                    source,
-                    monitor,
-                } = slot.take().expect("dispatch re-entered");
-                self.set(Self::Running(op.exec_async(source, monitor)));
-            }
-            let Self::Running(fut) = self.get_unchecked_mut() else {
-                unreachable!()
-            };
-            Pin::new_unchecked(fut).poll(cx)
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Self::Waiting(slot) = this {
+            let Exec {
+                op,
+                source,
+                monitor,
+            } = slot.take().expect("dispatch re-entered");
+            *this = Self::Running(op.exec_async(source, monitor));
         }
+        let Self::Running(fut) = this else {
+            unreachable!()
+        };
+        Pin::new(fut).poll(cx)
     }
 }
 
@@ -423,15 +424,14 @@ pub struct StripReportFuture<Fut> {
 
 impl<Fut, Out, Err> Future for StripReportFuture<Fut>
 where
-    Fut: Future<Output = Result<(Out, RunReport), Err>>,
+    Fut: Future<Output = Result<(Out, RunReport), Err>> + Unpin,
 {
     type Output = Result<Out, Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
-        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
-        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
-        inner.poll(cx).map(|res| res.map(|(out, _)| out))
+        Pin::new(&mut self.get_mut().fut)
+            .poll(cx)
+            .map_ok(|(out, _)| out)
     }
 }
 
@@ -442,18 +442,18 @@ pub enum PrecheckedFuture<Fut, Err, Source = Err> {
     Running(Fut, fn(Source) -> Err),
 }
 
+impl<Fut: Unpin, Err, Source> Unpin for PrecheckedFuture<Fut, Err, Source> {}
+
 impl<Fut, Out, Err, Source> Future for PrecheckedFuture<Fut, Err, Source>
 where
-    Fut: Future<Output = Result<Out, Source>>,
+    Fut: Future<Output = Result<Out, Source>> + Unpin,
 {
     type Output = Result<Out, Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: only the running future is pinned. It is never moved or replaced.
-        match unsafe { self.get_unchecked_mut() } {
+        match self.get_mut() {
             Self::Failed(slot) => Poll::Ready(Err(slot.take().expect("polled after completion"))),
-            Self::Running(fut, wrap) => unsafe { Pin::new_unchecked(fut) }
-                .poll(cx).map(|answer| answer.map_err(*wrap)),
+            Self::Running(fut, wrap) => Pin::new(fut).poll(cx).map_err(*wrap),
         }
     }
 }
@@ -472,19 +472,19 @@ impl<Fut, Out, Mon: Observe<Out>> ObserveScalarFuture<Fut, Out, Mon> {
     }
 }
 
+impl<Fut: Unpin, Out, Mon: Observe<Out>> Unpin for ObserveScalarFuture<Fut, Out, Mon> {}
+
 impl<Fut, Out, Err, Mon> Future for ObserveScalarFuture<Fut, Out, Mon>
 where
-    Fut: Future<Output = Result<Out, Err>>,
+    Fut: Future<Output = Result<Out, Err>> + Unpin,
     Err: Display,
     Mon: Observe<Out>,
 {
     type Output = Result<(Out, RunReport), Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
-        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
-        let this = unsafe { self.get_unchecked_mut() };
-        match unsafe { Pin::new_unchecked(&mut this.fut) }.poll(cx) {
+        let this = self.get_mut();
+        match Pin::new(&mut this.fut).poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(val)) => {
                 let report = match this.run.take() {
@@ -526,9 +526,14 @@ impl<Fut, Out, Dest, Mon: Observe<Out>, Map> ObserveRowsFuture<Fut, Out, Dest, M
     }
 }
 
+impl<Fut: Unpin, Out, Dest, Mon: Observe<Out>, Map> Unpin
+    for ObserveRowsFuture<Fut, Out, Dest, Mon, Map>
+{
+}
+
 impl<Fut, Out, Dest, Err, Mon, Map> Future for ObserveRowsFuture<Fut, Out, Dest, Mon, Map>
 where
-    Fut: Future<Output = Result<Vec<Out>, Err>>,
+    Fut: Future<Output = Result<Vec<Out>, Err>> + Unpin,
     Err: Display,
     Mon: Observe<Out>,
     Map: FnOnce(Vec<Out>) -> Result<Dest, Err>,
@@ -536,10 +541,8 @@ where
     type Output = Result<(Dest, RunReport), Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
-        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
-        let this = unsafe { self.get_unchecked_mut() };
-        match unsafe { Pin::new_unchecked(&mut this.fut) }.poll(cx) {
+        let this = self.get_mut();
+        match Pin::new(&mut this.fut).poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(rows)) => {
                 let map = this.map.take().expect("ObserveRowsFuture polled after completion");
@@ -1279,17 +1282,16 @@ where
 /// Decode a bounded count without another provider-specific future.
 pub struct FinishCount<F, C>(F, C);
 
+impl<F: Unpin, C> Unpin for FinishCount<F, C> {}
+
 impl<F, C: CountAnswer, E> Future for FinishCount<F, C>
 where
-    F: Future<Output = Result<usize, E>>,
+    F: Future<Output = Result<usize, E>> + Unpin,
 {
     type Output = Result<C::Value, E>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let answer = self.1;
-        // SAFETY: the count future is structurally pinned and never moved out.
-        unsafe { self.map_unchecked_mut(|s| &mut s.0) }
-            .poll(cx)
-            .map(|res| res.map(|n| answer.finish(n)))
+        let Self(fut, answer) = self.get_mut();
+        Pin::new(fut).poll(cx).map_ok(|n| answer.finish(n))
     }
 }
 
@@ -1304,15 +1306,13 @@ impl<Fut, Out, Err> Future for FinishSeekFuture<Fut, Out, Err>
 where
     Out: FromRow,
     Err: From<EvalError>,
-    Fut: Future<Output = Result<Vec<ScalarRow>, Err>>,
+    Fut: Future<Output = Result<Vec<ScalarRow>, Err>> + Unpin,
 {
     type Output = Result<SeekPage<Out>, SeekError<Err>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let layout = self.layout;
-        // SAFETY: fut stays pinned throughout the lifetime of this wrapper.
-        let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
-        fut.poll(cx).map(|result| {
+        let Self { fut, layout, .. } = self.get_mut();
+        Pin::new(fut).poll(cx).map(|result| {
             let rows = result.map_err(SeekError::Source)?;
             layout
                 .finish(rows.into_iter().map(ScalarRow::into_vec))
@@ -1331,15 +1331,13 @@ pub struct ExplainAuditFuture<Fut, T: Queryable> {
 impl<Fut, T, Err> Future for ExplainAuditFuture<Fut, T>
 where
     T: Queryable,
-    Fut: Future<Output = Result<Vec<T>, Err>>,
+    Fut: Future<Output = Result<Vec<T>, Err>> + Unpin,
 {
     type Output = Result<Vec<(T, Vec<crate::policy::Violation>)>, Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
-        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
-        let this = unsafe { self.get_unchecked_mut() };
-        match unsafe { Pin::new_unchecked(&mut this.fut) }.poll(cx) {
+        let this = self.get_mut();
+        match Pin::new(&mut this.fut).poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => {
                 this.policy = None;

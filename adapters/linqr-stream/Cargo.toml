@@ -12,6 +12,9 @@ categories = ["asynchronous", "data-structures"]
 exclude.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["async-await"] }
 futures-core = "0.3"

@@ -12,6 +12,9 @@ categories = ["database"]
 exclude.workspace = true
 license.workspace = true
 
+[lints.rust]
+unsafe_code = "deny"
+
 [dependencies]
 linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["sql"] }

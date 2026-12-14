@@ -85,4 +85,24 @@ fn main() {
     });
     println!("Allocations per 1,000 warm Vec calls: bind {bind}, apply + exists {saved}, saved exists {hit}, saved sum {sum}, first poll {ready}");
     assert_eq!([bind, saved, hit, sum, ready], [0; 5]);
+
+    use futures_util::{stream, FutureExt};
+    use std::future::IntoFuture;
+    let subscriptions = |signals| {
+        count(|_| {
+            let answers = linqr_stream::watch_on(&tickets, &search, stream::iter(0..signals))
+                .into_future()
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!(answers, [true]);
+        })
+    };
+    let initial = subscriptions(0);
+    let refreshed = subscriptions(32);
+    println!("Allocations per 1,000 watches: initial {initial}, with 32 signals {refreshed}");
+    assert_eq!(
+        initial, refreshed,
+        "refreshes must not allocate for a saved Vec search"
+    );
 }

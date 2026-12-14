@@ -12,6 +12,9 @@ categories = ["rust-patterns"]
 exclude.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 garde = "0.23"
 linqr = { workspace = true, features = ["policy"] }

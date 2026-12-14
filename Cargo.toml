@@ -31,6 +31,9 @@ publish = false
 exclude = ["/tests"]
 license = "MIT OR Apache-2.0"
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.dependencies]
 linqr-live = { path = "integration/live" }
 linqr = { path = "core/linqr", version = "=0.2.0-rc.1", default-features = false }

@@ -1382,11 +1382,15 @@ pub trait Executor: LinqSource {
 }
 
 /// Asynchronous execution contract for sources that resolve plans without blocking the caller's executor.
+///
+/// Return movable future handles. If a computation needs a stable address,
+/// pin it at the source (for example with `Pin<Box<F>>`). A ready answer
+/// can use [`std::future::Ready`] inline, even for a `!Unpin` output.
 pub trait AsyncExecutor: LinqSource {
     type Error: Display;
-    type FetchFuture<Out: FromRow>: Future<Output = Result<Vec<Out>, Self::Error>>;
-    type CountFuture: Future<Output = Result<usize, Self::Error>>;
-    type AggregateFuture<Out: FromRow>: Future<Output = Result<Out, Self::Error>>;
+    type FetchFuture<Out: FromRow>: Future<Output = Result<Vec<Out>, Self::Error>> + Unpin;
+    type CountFuture: Future<Output = Result<usize, Self::Error>> + Unpin;
+    type AggregateFuture<Out: FromRow>: Future<Output = Result<Out, Self::Error>> + Unpin;
 
     fn fetch_async<Out: FromRow>(
         self,

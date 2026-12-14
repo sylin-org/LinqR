@@ -307,16 +307,13 @@ pub struct DecodeNextFuture<Fut, Out> {
 
 impl<Fut, Out> Future for DecodeNextFuture<Fut, Out>
 where
-    Fut: Future<Output = Result<Option<Vec<Scalar>>, StorageError>>,
+    Fut: Future<Output = Result<Option<Vec<Scalar>>, StorageError>> + Unpin,
     Out: FromRow,
 {
     type Output = Result<Option<Out>, StorageError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
-        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
-        let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
-        match fut.poll(cx) {
+        match Pin::new(&mut self.get_mut().fut).poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(Some(row))) => Poll::Ready(decode_row::<Out>(row).map(Some)),
             Poll::Ready(Ok(None)) => Poll::Ready(Ok(None)),
@@ -399,19 +396,15 @@ pub struct DecodeRowsFuture<Fut, Out> {
 
 impl<Fut, Out> Future for DecodeRowsFuture<Fut, Out>
 where
-    Fut: Future<Output = Result<Vec<Vec<Scalar>>, StorageError>>,
+    Fut: Future<Output = Result<Vec<Vec<Scalar>>, StorageError>> + Unpin,
     Out: FromRow,
 {
     type Output = Result<Vec<Out>, StorageError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
-        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
-        let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
-        match fut.poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(res) => Poll::Ready(res.and_then(decode_rows::<Out>)),
-        }
+        Pin::new(&mut self.get_mut().fut)
+            .poll(cx)
+            .map(|result| result.and_then(decode_rows::<Out>))
     }
 }
 
@@ -424,19 +417,15 @@ pub struct DecodeAggregateFuture<Fut, Out> {
 
 impl<Fut, Out> Future for DecodeAggregateFuture<Fut, Out>
 where
-    Fut: Future<Output = Result<Vec<Vec<Scalar>>, StorageError>>,
+    Fut: Future<Output = Result<Vec<Vec<Scalar>>, StorageError>> + Unpin,
     Out: FromRow,
 {
     type Output = Result<Out, StorageError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
-        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
-        let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
-        match fut.poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(res) => Poll::Ready(res.and_then(decode_aggregate_row::<Out>)),
-        }
+        Pin::new(&mut self.get_mut().fut)
+            .poll(cx)
+            .map(|result| result.and_then(decode_aggregate_row::<Out>))
     }
 }
 
@@ -1244,20 +1233,10 @@ mod tests {
     use linqr::prelude::*;
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use std::task::{RawWaker, RawWakerVTable, Waker};
-
-    fn noop_waker() -> Waker {
-        fn clone(_: *const ()) -> RawWaker {
-            RawWaker::new(std::ptr::null(), &VTABLE)
-        }
-        fn noop(_: *const ()) {}
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
-    }
+    use std::task::Waker;
 
     fn block_on_ready<F: std::future::IntoFuture>(fut: F) -> F::Output {
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         let mut pinned = Box::pin(fut.into_future());
         match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(out) => out,

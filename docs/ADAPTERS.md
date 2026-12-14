@@ -59,13 +59,19 @@ synchronous answer on first poll. Use `AsyncAdapter` when the driver provides
 its own futures. If the driver also implements `SyncDriver`, use the same cursor
 type in both implementations. The next pull can switch from sync to async.
 
+Return movable future handles (`Future + Unpin`) from `AsyncExecutor`,
+`RowSource::open_rows` and `AsyncCursor::next_item`. A ready result can use
+`std::future::Ready` inline. If the computation needs a stable address, return
+a pinned handle such as `Pin<Box<F>>`. The driver's existing `BoxFuture`
+already qualifies. A cursor can return a small wait handle borrowing `&mut self`
+so each pull costs no new allocation. Rows, errors and observers can be `!Unpin`.
+
 Keep cursor state independent of the worker handling a particular request.
 Test a reader paused at a batch boundary while a second query runs on the
 same connection. Exercise both sides of that boundary and two readers advancing
-independently. `RowSource::OpenFuture` must be `Unpin`. A provider can use
-`Pin<Box<...>>` for a self-referential future. `Rows` owns the opening future
-and retains partially collected pages. The cursor owns a pending refill or worker
-result. Drop one pending `next_item()` wait and verify the next wait returns the
+independently. `Rows` owns the opening future and retains partially collected
+pages. The cursor owns a pending refill or worker result. Drop one
+pending `next_item()` wait and verify the next wait returns the
 same row or error exactly once. Check that dropping the cursor releases the reader.
 A successful open supplies startup facts. If a pending open fails or is cancelled,
 the observer receives its initial facts before the corresponding terminal event.

@@ -47,12 +47,19 @@ pub(super) struct Session {
     readers: HashMap<usize, Active>,
 }
 
-// SAFETY: The session is a single ownership unit, only ever accessed behind
-// the driver's mutex. No Rc, RefCell, statement, Rows or future escapes this
-// module. The only future stored here is read(), which suspends between rows
-// with no active borrow of the output. Its connection (Send, not Sync) and all
-// local references move together, exclusively, including during destruction.
-// Moving the session never moves the pinned statement or connection.
+// SAFETY: Session owns every Rc to the connection and batch cells. The driver
+// serializes access to this whole graph, including polling and reaping. Only
+// owned batches and weak cancellation tickets cross the reader boundary.
+// Rc::get_mut excludes suspended readers during a raw connection callback.
+//
+// Only open() installs a task, always read(). It suspends between SQLite calls
+// with no RefCell guard held. Its pinned frame keeps Rows and Statement in
+// place, and the frame's Rc keeps the Send connection alive through statement
+// finalization, even on cancellation or unwind. Moving a Session moves only
+// these handles. SQLite permits sequential use of a connection and its
+// statements on different threads in multi-thread and serialized modes.
+// Revisit the frame and this contract together on rusqlite changes (ADR 0054).
+#[expect(unsafe_code, reason = "the private session moves as a unit")]
 unsafe impl Send for Session {}
 
 impl std::ops::Deref for Session {

@@ -170,6 +170,54 @@ fn channel_delivers_while_open_and_detaches_on_a_limit_before_a_filter() {
 }
 
 #[test]
+fn moving_a_pending_handle_preserves_a_non_unpin_observer_and_its_lifecycle() {
+    use std::cell::RefCell;
+    use std::marker::PhantomPinned;
+    use std::pin::Pin;
+
+    struct Log<'a>(&'a RefCell<Vec<&'static str>>, PhantomPinned);
+    impl Observe<usize> for Log<'_> {
+        fn on_start(&mut self, _: RunFacts) {
+            self.0.borrow_mut().push("start");
+        }
+        fn on_finish(&mut self, _: RunReport) {
+            self.0.borrow_mut().push("finish");
+        }
+        fn on_cancel(&mut self, _: Progress) {
+            self.0.borrow_mut().push("cancel");
+        }
+    }
+
+    let events = RefCell::new(Vec::new());
+    let start = || {
+        let (tx, rx) = mpsc::channel::<Event>(1);
+        let run = Feed::new(rx)
+            .count()
+            .monitor(Log(&events, PhantomPinned))
+            .into_future();
+        (tx, run)
+    };
+    drop(start());
+    assert!(events.borrow().is_empty());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let (tx, mut run) = start();
+    assert!(Pin::new(&mut run).poll(&mut cx).is_pending());
+    let mut moved = run;
+    assert!(Pin::new(&mut moved).poll(&mut cx).is_pending());
+    drop(tx);
+    assert_eq!(Pin::new(&mut moved).poll(&mut cx), Poll::Ready(Ok(0)));
+    drop(moved);
+    assert_eq!(*events.borrow(), ["start", "finish"]);
+
+    let (tx, mut run) = start();
+    assert!(Pin::new(&mut run).poll(&mut cx).is_pending());
+    drop(run);
+    assert!(tx.is_closed());
+    assert_eq!(*events.borrow(), ["start", "finish", "start", "cancel"]);
+}
+
+#[test]
 fn dropping_a_pending_cursor_disconnects_a_live_sender_and_cancels_monitor() {
     let (tx, rx) = mpsc::channel::<Event>(1);
     let mut canceled = false;
@@ -1092,6 +1140,33 @@ fn signed_and_unsigned_associative_sum_finalization_checks_range() {
             .unwrap(),
         Err(FeedError::Evaluation(EvalError::ArithmeticOverflow))
     );
+}
+
+#[test]
+fn watch_owns_its_question_and_accepts_a_pinned_signal_stream() {
+    fn assert_send(_: &impl Send) {}
+
+    let items = vec![Event {
+        id: 1,
+        visible: true,
+    }];
+    let polls = AtomicUsize::new(0);
+    let (tx, rx) = futures_channel::oneshot::channel::<()>();
+    let signals = stream::once(async {
+        polls.fetch_add(1, Ordering::Relaxed);
+        rx.await.unwrap()
+    });
+    let mut answers = (&items).watch_on(&Event::plan().count(), signals);
+    assert_send(&answers);
+    assert_eq!(answers.next().now_or_never(), Some(Some(Ok(1))));
+    assert_eq!(polls.load(Ordering::Relaxed), 0);
+    assert!(answers.next().now_or_never().is_none());
+
+    // Moving the subscription between polls leaves the signal future in place.
+    let mut moved = answers;
+    tx.send(()).unwrap();
+    assert_eq!(moved.next().now_or_never(), Some(None));
+    assert_eq!(polls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

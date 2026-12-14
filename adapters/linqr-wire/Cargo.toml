@@ -12,6 +12,9 @@ categories = ["web-programming", "encoding"]
 exclude.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 linqr = { workspace = true, features = ["guard"] }
 serde.workspace = true

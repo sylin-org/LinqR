@@ -12,6 +12,9 @@ categories = ["filesystem", "asynchronous"]
 exclude.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 futures-core = "0.3"
 linqr.workspace = true

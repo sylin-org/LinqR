@@ -1116,6 +1116,41 @@ mod tests {
     }
 
     #[test]
+    fn suspended_readers_can_resume_and_close_on_another_thread() -> anyhow::Result<()> {
+        use linqr::prelude::*;
+
+        let driver = SqliteDriver::from_connection(Connection::open_in_memory()?)?;
+        let table = driver.create_table::<Sample>()?;
+        driver.insert(&(1..=64).map(|id| Sample { id }).collect::<Vec<_>>())?;
+        let reader = || {
+            (&table)
+                .order_by(|r| r.id)
+                .select(|r| r.id)
+                .rows()
+                .uncounted()
+        };
+        let mut first = reader();
+        let mut second = reader();
+        assert_eq!(first.next_sync()?, Some(1));
+        assert_eq!(second.next_sync()?, Some(1));
+        assert!(driver.with_connection(|_| ()).is_err());
+        thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    assert_eq!(first.next_sync().unwrap(), Some(2));
+                    drop(first);
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!(second.next_sync()?, Some(2));
+        drop(second);
+        driver.with_connection(|_| ())?;
+        assert!(driver.inner.worker.lock().unwrap().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn an_idle_reader_bounds_decoded_rows_and_keeps_one_worker() {
         use linqr_store::{lower_to_physical, Fetch};
         let driver = SqliteDriver::from_connection(Connection::open_in_memory().unwrap()).unwrap();

@@ -31,9 +31,7 @@
 //! ```
 
 mod changes;
-pub use changes::{
-    transition, watch_on, AllChanges, ChangeKind, Changes, WatchOn, WatchOnExt,
-};
+pub use changes::{transition, watch_on, AllChanges, ChangeKind, Changes, WatchOnExt};
 use futures_core::Stream;
 use linqr::exec::AsyncAdapter;
 use linqr::ir::{Filter, LogicalPlan};

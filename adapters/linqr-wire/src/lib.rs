@@ -1543,7 +1543,7 @@ pub struct BoundSelectionFuture<'g, T: Queryable, Fut, Raw, Out> {
 impl<'g, T: Queryable, Fut, Raw, Out, E> std::future::Future
     for BoundSelectionFuture<'g, T, Fut, Raw, Out>
 where
-    Fut: std::future::Future<Output = Result<Raw, E>>,
+    Fut: std::future::Future<Output = Result<Raw, E>> + Unpin,
 {
     type Output = Result<Out, E>;
 
@@ -1551,14 +1551,10 @@ where
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        // SAFETY: `fut` is structurally pinned; `columns`, `presenter`, `nested`, and `finish` are never pinned.
-        let this = unsafe { self.get_unchecked_mut() };
-        match unsafe { std::pin::Pin::new_unchecked(&mut this.fut) }.poll(cx) {
-            std::task::Poll::Ready(res) => std::task::Poll::Ready(
-                res.map(|raw| (this.finish)(&this.columns, &this.presenter, this.nested, raw)),
-            ),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.fut)
+            .poll(cx)
+            .map_ok(|raw| (this.finish)(&this.columns, &this.presenter, this.nested, raw))
     }
 }
 

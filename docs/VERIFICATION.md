@@ -173,6 +173,8 @@ for each of five operations — binding a saved question, applying a saved filte
 and testing existence, running a saved existence question, running a saved sum,
 and polling the saved sum to completion. The fixture has one matching row.
 These checks exclude capture, initialization, observers and output collections.
+A separate comparison checks that 32 signal-driven refreshes of the saved Vec
+search allocate no more than the initial watch and its collected answer.
 
 ## The open-tickets benchmark
 
@@ -182,6 +184,13 @@ scans, first-hit prefix seeking, saved plans, and checked server-side aggregatio
 native Rust iterators and handwritten database queries.
 
 ### Local measurements
+
+Use `cargo bench --locked -p linqr-integration --bench open_tickets -- --polling`
+to measure first-poll latency and future sizes, a saved sum over 100,000 rows,
+and a watch over one matching row with 32 signals. The SQLite portion runs
+in memory on 65 rows, enough to cross two 32-row refills after the first row.
+Its timings include worker scheduling. Compare repeated runs on the same CPU
+affinity with other builds stopped.
 
 The fixture has 100,000 tickets. Each mode asserts its results. The open-ticket
 sum is 412,899. SQLite runs in memory.

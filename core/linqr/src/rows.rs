@@ -77,7 +77,8 @@ pub trait SyncCursor {
 pub trait AsyncCursor {
     type Item;
     type Error: fmt::Display;
-    type NextFuture<'c>: Future<Output = Result<Option<Self::Item>, Self::Error>>
+    /// A movable wait handle. The cursor retains any pending work between waits.
+    type NextFuture<'c>: Future<Output = Result<Option<Self::Item>, Self::Error>> + Unpin
     where
         Self: 'c;
 
@@ -715,7 +716,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    use std::task::{Context, Poll, Waker};
 
     #[derive(Queryable, Clone, Debug, PartialEq)]
     struct ItemRow {
@@ -861,18 +862,8 @@ mod tests {
         }
     }
 
-    fn noop_waker() -> Waker {
-        fn clone(_: *const ()) -> RawWaker {
-            RawWaker::new(std::ptr::null(), &VTABLE)
-        }
-        fn noop(_: *const ()) {}
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
-    }
-
     fn poll_once<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
         fut.poll(&mut cx)
     }
 
