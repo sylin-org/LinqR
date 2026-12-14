@@ -1,5 +1,5 @@
 //! Static SQL index advisor (`S6`) synthesizing B-tree, covering, and partial indexes from
-//! LinqR [`Plan`], [`Filter`](linqr::Filter), [`Question`], and [`Permit`](linqr::guard::Permit)
+//! LinqR [`Plan`], [`Filter`](linqr::Filter), and [`Question`](linqr::Question)
 //! specifications using classic **ESR** (**Equality, Sort, Range**) ordering.
 
 use crate::sql::chunks::quote_ident;
@@ -160,11 +160,6 @@ impl IndexAdvisor {
     /// Inspects a reusable [`Filter`](linqr::Filter).
     pub fn observe_filter<T: Queryable>(&mut self, filter: &linqr::Filter<T>) -> &mut Self {
         self.observe_logical(filter)
-    }
-
-    /// Inspects the sealed row-authorization scope inside a [`Permit`](linqr::guard::Permit).
-    pub fn observe_permit<T: Queryable>(&mut self, permit: &linqr::guard::Permit<T>) -> &mut Self {
-        self.observe_filter(permit.__sealed_row_scope())
     }
 
     /// Records a join/foreign-key column on `T`. Non-primary join keys receive an index
@@ -901,14 +896,14 @@ mod tests {
     }
 
     #[test]
-    fn observes_permit_question_filter_and_join_key() {
-        let permit = Permit::from_filter(Order::filter(|o| !o.archived));
+    fn observes_scope_question_filter_and_join_key() {
+        let scope = Order::filter(|o| !o.archived);
         let question = Order::plan().query(|o| o.tenant_id == 9).count();
         let filter = Order::filter(|o| o.tenant_id == 9 && o.status == "paid");
 
         let mut advisor = IndexAdvisor::new(IndexDialect::Postgres);
         advisor
-            .observe_permit(&permit)
+            .observe_filter(&scope)
             .observe_question(&question)
             .observe_filter(&filter)
             .observe_join_key::<Order>(FieldId(4)); // total_cents (not PK, not covered)

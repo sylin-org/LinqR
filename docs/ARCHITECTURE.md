@@ -115,12 +115,17 @@ share the exact struct name without leaking `*Proj` wrapper types.
   A saved question stays borrowed through synchronous execution and first-poll
   execution. An asynchronous driver takes ownership when it needs the plan.
   [ADR 0045](adr/0045-suspended-sqlite-readers.md) covers SQLite's shared cursor.
-- **Restrictions.** A row-only scope preserves the source's error type. One
-  `Restricted<'g, S>` binding collects borrowed guards, owned permits and prior
-  column uses. It authorizes caller operations once per distinct grant. A dataset
-  seals its initial filter on the relation when the permit is attached. Further
-  grants retain the identities of inherited predicates and add only new ones.
-  Wire projection and serialization use the same bound column policies.
+- **Restrictions.** `ScopeExt::scoped_filter` seals a mandatory predicate on a
+  base source. Each input of a join or semi-join owns its row scope. The
+  `guard` feature adds column checks to single-entity sources through
+  `Restricted<'g, S>`. One binding collects borrowed guards and owned permits.
+  Every grant checks the question's distinct field uses before any grant
+  receives an `on_access` notification. Cursor keys remain part of a saved
+  window even when its final output changes. A bound wire selection owns both
+  execution and JSON presentation. See [ADR 0048](adr/0048-binding-demands-and-presentation.md).
+- **Inspection.** A terminal identifies the demand its source inspects.
+  Row-producing operations, including audits, share `Fetch`. The storage
+  library compiles against core with all optional features disabled.
 - **Traversal.** `Rows` owns one opening operation, cursor and partial page. `next()`,
   `pull(n)` and `pages(n)` share the [same delivery rules](QUERY.md#reading-rows-and-pages).
   Dropping the traversal cancels outstanding work. `ActiveRun` owns the monitor

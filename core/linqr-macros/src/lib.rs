@@ -25,7 +25,7 @@ pub fn q(input: TokenStream) -> TokenStream {
     }
 }
 
-/// Builds a detached [`Filter<Entity>`](::linqr::ir::Filter) directly via single-pass `q!` syntax:
+/// Builds a detached `Filter<Entity>` using single-pass `q!` syntax.
 /// `let urgent = filter!(Ticket => |t| t.open && t.points >= 8);`.
 #[proc_macro]
 pub fn filter(input: TokenStream) -> TokenStream {

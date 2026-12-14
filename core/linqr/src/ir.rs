@@ -44,32 +44,6 @@ impl fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ColumnUsage {
-    Filter,
-    Sort,
-    Project,
-    Explain,
-}
-
-/// Output projection demand inspected during column-usage analysis.
-#[derive(Clone, Copy, Debug)]
-pub enum ProjectionAccess<'a> {
-    Rows,
-    Cardinality,
-    Measures(&'a [AggregateOp]),
-    StagesOnly,
-}
-
-/// Authoritative record of a column access collected from a logical plan, join branch, or semi-join.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RecordedTouch {
-    /// Field index in the query's current output/composite schema.
-    Local(u16, ColumnUsage),
-    /// Field index on a specific leaf relation schema (used for semi-joins and pre-join branches).
-    Schema(&'static Schema, u16, ColumnUsage),
-}
-
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
@@ -85,12 +59,6 @@ pub enum EvalError {
     InvalidValue(EncodeError),
     /// A scalar could not be decoded into the query's requested Rust output.
     Decode(DecodeError),
-    /// A column guard or permit denied access to a column in a branch, join, or projection.
-    AccessDenied {
-        field: String,
-        usage: ColumnUsage,
-        reason: String,
-    },
 }
 
 impl fmt::Display for EvalError {
@@ -104,9 +72,6 @@ impl fmt::Display for EvalError {
             EvalError::NonFiniteFloat => f.write_str("a float that is NaN or infinite is not a value"),
             EvalError::InvalidValue(err) => fmt::Display::fmt(err, f),
             EvalError::Decode(err) => fmt::Display::fmt(err, f),
-            EvalError::AccessDenied { field, usage, .. } => {
-                write!(f, "access to {field} as {usage:?} was denied")
-            }
         }
     }
 }
@@ -1561,6 +1526,13 @@ impl<T: Queryable> Filter<T> {
     pub fn empty() -> Self {
         Self::from_logical(LogicalPlan { snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
     }
+    /// A refused predicate can have zero stages and must still fail on execution.
+    pub(crate) fn is_identity(&self) -> bool {
+        match &self.logical.snapshot {
+            Snapshot::Inline { filter, .. } => filter.is_none(),
+            Snapshot::Built(data) => data.stages.is_empty() && data.arena.capture_error().is_none(),
+        }
+    }
     /// Widens this pure predicate into a general stage-capable `Plan<T>`.
     pub fn into_plan(self) -> Plan<T> {
         Plan::from_logical(self.logical)
@@ -1590,6 +1562,8 @@ pub(crate) struct PlanData<T: Queryable> {
     pub(crate) arena: PlanArena,
     pub(crate) stages: Vec<LogicalStage>,
     pub(crate) projections: Vec<ExprId>,
+    // Key expressions consumed by bounded cursor windows, independent of the final output.
+    pub(crate) cursor_keys: Vec<ExprId>,
     // A trailing disjunction may only extend a filter written since the last select.
     pub(crate) projection_start: usize,
     mask: u64,
@@ -1620,6 +1594,7 @@ impl<T: Queryable> Clone for PlanData<T> {
             arena: self.arena.clone(),
             stages: self.stages.clone(),
             projections: self.projections.clone(),
+            cursor_keys: self.cursor_keys.clone(),
             projection_start: self.projection_start,
             mask: self.mask,
             mask_hi: self.mask_hi.clone(),
@@ -1699,6 +1674,14 @@ impl<T: Queryable> LogicalPlan<T> {
     /// Projected expressions; empty for a query that yields its entity.
     pub fn projections(&self) -> &[ExprId] {
         match &self.snapshot { Snapshot::Inline { .. } => &[], Snapshot::Built(data) => &data.projections }
+    }
+
+    /// Keys read by a cursor window even after its output has been reprojected.
+    pub fn cursor_keys(&self) -> &[ExprId] {
+        match &self.snapshot {
+            Snapshot::Inline { .. } => &[],
+            Snapshot::Built(data) => &data.cursor_keys,
+        }
     }
 
     /// Output expressions a cardinality decision must still evaluate, in output order.
@@ -1937,189 +1920,12 @@ impl<T: Queryable> LogicalPlan<T> {
     pub fn has_nondeterministic_window(&self, initial: OrderState) -> bool {
         self.effective_order(initial).has_nondeterministic_window
     }
-
-    /// Collects all `(FieldId, ColumnUsage)` touches across this plan's stages, resolving
-    /// post-group `GroupSlot` references back to their underlying source columns.
-    pub fn collect_local_stage_touches(
-        &self,
-        include_group_aggs: bool,
-        out: &mut Vec<(u16, ColumnUsage)>,
-    ) {
-        let arena = self.arena();
-        let group_specs: Vec<&GroupSpec> = self
-            .stages()
-            .iter()
-            .filter_map(|s| match s {
-                LogicalStage::Group(spec) => Some(spec),
-                _ => None,
-            })
-            .collect();
-        for stage in self.stages() {
-            collect_stage_expr_touches(
-                arena,
-                &group_specs,
-                stage,
-                include_group_aggs,
-                out,
-            );
-        }
-    }
-
-    /// Collects all stage touches of this plan tagged with `T::schema()`.
-    pub fn collect_schema_stage_touches(
-        &self,
-        include_group_aggs: bool,
-        out: &mut Vec<RecordedTouch>,
-    ) {
-        let schema = T::schema();
-        let mut local = Vec::new();
-        self.collect_local_stage_touches(include_group_aggs, &mut local);
-        for (fid, usage) in local {
-            out.push(RecordedTouch::Schema(schema, fid, usage));
-        }
-    }
-
-    /// Authoritative column-usage summary for this plan under `projection` demand, appending
-    /// `RecordedTouch::Local(fid, usage)` for every referenced stage and output column.
-    pub fn collect_plan_touches(
-        &self,
-        projection: ProjectionAccess<'_>,
-        out: &mut Vec<RecordedTouch>,
-    ) {
-        let include_group_aggs = !matches!(projection, ProjectionAccess::StagesOnly);
-        let mut local = Vec::new();
-        self.collect_local_stage_touches(include_group_aggs, &mut local);
-        let arena = self.arena();
-        let group_specs: Vec<&GroupSpec> = self
-            .stages()
-            .iter()
-            .filter_map(|s| match s {
-                LogicalStage::Group(spec) => Some(spec),
-                _ => None,
-            })
-            .collect();
-        let mut project = |expr| {
-            visit_resolved_touches(
-                arena,
-                &group_specs,
-                expr,
-                ColumnUsage::Project,
-                &mut local,
-            );
-        };
-        match projection {
-            ProjectionAccess::Rows if self.projections().is_empty() => {
-                if let Some(last_group) = group_specs.last() {
-                    for gs in &last_group.slots {
-                        match gs {
-                            GroupSlot::Key(k) => {
-                                visit_resolved_touches(
-                                    arena,
-                                    &group_specs,
-                                    last_group.keys[*k],
-                                    ColumnUsage::Project,
-                                    &mut local,
-                                );
-                            }
-                            GroupSlot::Aggregate(op) => {
-                                if let Some(expr) = op.expr() {
-                                    visit_resolved_touches(
-                                        arena,
-                                        &group_specs,
-                                        expr,
-                                        ColumnUsage::Project,
-                                        &mut local,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for id in 0..T::LEAVES {
-                        local.push((id as u16, ColumnUsage::Project));
-                    }
-                }
-            }
-            ProjectionAccess::Rows => self.projections().iter().copied().for_each(&mut project),
-            ProjectionAccess::Cardinality => self.projection_checks().for_each(&mut project),
-            ProjectionAccess::Measures(ops) => {
-                ops.iter().filter_map(|op| op.expr()).for_each(&mut project)
-            }
-            ProjectionAccess::StagesOnly => {}
-        }
-        for (fid, usage) in local {
-            out.push(RecordedTouch::Local(fid, usage));
-        }
-    }
-}
-
-/// Resolves an expression (including post-group `GroupSlot` references) down to base `(field_id, ColumnUsage)` touches.
-pub fn visit_resolved_touches(
-    arena: &PlanArena,
-    groups: &[&GroupSpec],
-    id: ExprId,
-    usage: ColumnUsage,
-    out: &mut Vec<(u16, ColumnUsage)>,
-) {
-    match arena.node(id) {
-        ExprNode::Field(fid) => out.push((fid.0, usage)),
-        ExprNode::GroupSlot {
-            generation, slot, ..
-        } => {
-            if let Some(spec) = groups.iter().find(|g| g.generation == *generation) {
-                if let Some(gs) = spec.slots.get(*slot as usize) {
-                    match gs {
-                        GroupSlot::Key(k) => {
-                            visit_resolved_touches(arena, groups, spec.keys[*k], usage, out);
-                        }
-                        GroupSlot::Aggregate(op) => {
-                            if let Some(expr) = op.expr() {
-                                visit_resolved_touches(arena, groups, expr, usage, out);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        node => node.visit_children(|child| visit_resolved_touches(arena, groups, child, usage, out)),
-    }
-}
-
-/// Collects `(field_id, ColumnUsage)` touches for a single [`LogicalStage`].
-pub fn collect_stage_expr_touches(
-    arena: &PlanArena,
-    groups: &[&GroupSpec],
-    stage: &LogicalStage,
-    include_group_aggs: bool,
-    out: &mut Vec<(u16, ColumnUsage)>,
-) {
-    match stage {
-        LogicalStage::Filter(expr) => {
-            visit_resolved_touches(arena, groups, *expr, ColumnUsage::Filter, out);
-        }
-        LogicalStage::Sort(keys) => {
-            for key in keys {
-                visit_resolved_touches(arena, groups, key.expr, ColumnUsage::Sort, out);
-            }
-        }
-        LogicalStage::Group(spec) => {
-            for &key in &spec.keys {
-                visit_resolved_touches(arena, groups, key, ColumnUsage::Sort, out);
-            }
-            if include_group_aggs {
-                for expr in spec.aggregates().filter_map(AggregateOp::expr) {
-                    visit_resolved_touches(arena, groups, expr, ColumnUsage::Project, out);
-                }
-            }
-        }
-        LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
-    }
 }
 
 impl<T: Queryable> PlanData<T> {
     fn new() -> Self {
         Self { arena: PlanArena::for_schema(T::schema()), stages: Vec::new(), projections: Vec::new(),
-            projection_start: 0, mask: 0, mask_hi: Vec::new(), local: OnceLock::new() }
+            cursor_keys: Vec::new(), projection_start: 0, mask: 0, mask_hi: Vec::new(), local: OnceLock::new() }
     }
 
     fn from_filter(filter: Option<KnownExpr>) -> Self {

@@ -82,23 +82,6 @@ pub trait MemSource: LinqSource {
     /// This must never pull input or evaluate a row.
     fn validate_input(&self) -> Result<(), EvalError> { Ok(()) }
 
-    /// Enforces any embedded leaf [`Permit`](crate::guard::Permit) column guards against `plan`.
-    #[doc(hidden)]
-    fn authorize_mem_plan(
-        &self,
-        _plan: &LogicalPlan<Self::Entity>,
-        _projection: crate::ir::ProjectionAccess<'_>,
-    ) -> Result<(), EvalError> {
-        Ok(())
-    }
-
-    #[doc(hidden)]
-    fn collect_mem_guards(
-        &self,
-        _out: &mut Vec<(&'static crate::entity::Schema, crate::join::LeafPermitChecker)>,
-    ) {
-    }
-
     #[doc(hidden)]
     fn open_mem_cursor<'a, Out: 'a>(
         self,
@@ -153,6 +136,7 @@ macro_rules! borrowed_source {
             type Entity = T;
             type Family = crate::exec::InMemory;
         }
+        impl<'a, T: Queryable, $($g)*> crate::scoped::BaseMemSource for &'a $src {}
         impl<'a, T: Queryable, $($g)*> MemSource for &'a $src {
             type Item = &'a T;
             const ORDER: OrderState = OrderState::$order;
@@ -229,6 +213,7 @@ impl<E: VecElement> LinqSource for &Vec<E> {
     type Entity = E::Row;
     type Family = crate::exec::InMemory;
 }
+impl<E: VecElement> crate::scoped::BaseMemSource for &Vec<E> {}
 impl<'a, E: VecElement> MemSource for &'a Vec<E> {
     type Item = E::Borrowed<'a>;
     const ORDER: OrderState = OrderState::TotalOrder;
@@ -267,6 +252,7 @@ macro_rules! owned_source {
             type Entity = T;
             type Family = crate::exec::InMemory;
         }
+        impl<T: Queryable> crate::scoped::BaseMemSource for Owned<$src<T>> {}
         impl<T: Queryable> MemSource for Owned<$src<T>> {
             type Item = T;
             const ORDER: OrderState = OrderState::TotalOrder;
@@ -368,7 +354,6 @@ fn selected_count<S: MemSource>(
     limit: usize,
 ) -> Result<usize, EvalError> {
     let checks: Vec<_> = plan.projection_checks().collect();
-    source.authorize_mem_plan(plan, crate::ir::ProjectionAccess::Cardinality)?;
     if plan.has_group() {
         let (generation, rows) = grouped_population(source, plan, limit, None)?;
         let arena = plan.arena();
@@ -432,7 +417,6 @@ pub(crate) fn mem_cardinality<S: MemSource>(
     let cap = question.bound();
     if cap == 0 {
         source.validate_input()?;
-        source.authorize_mem_plan(plan, crate::ir::ProjectionAccess::StagesOnly)?;
         plan.validate()?;
         return Ok(true);
     }
@@ -457,7 +441,6 @@ fn collect_projected<S: MemSource, Out: FromRow>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
 ) -> Result<Vec<Out>, EvalError> {
-    source.authorize_mem_plan(plan, crate::ir::ProjectionAccess::Rows)?;
     if plan.has_group() {
         return try_eval_grouped_scalars(source, plan)?
             .into_iter()
@@ -511,12 +494,6 @@ pub(crate) fn exec_mem_whole_all<S: MemSource, Mon: Observe<S::Item>>(
     plan: &LogicalPlan<S::Entity>,
     monitor: Mon,
 ) -> Result<(Vec<S::Item>, RunReport), EvalError> {
-    if let Err(err) = source.authorize_mem_plan(plan, crate::ir::ProjectionAccess::Rows) {
-        if Mon::ACTIVE {
-            ActiveRun::begin(monitor, std::time::Instant::now(), RunFacts::unknown()).fail(&err);
-        }
-        return Err(err);
-    }
     let facts = mem_facts(&source, plan);
     if !Mon::ACTIVE {
         let rows = try_run(source, plan)?;
@@ -550,12 +527,6 @@ pub(crate) fn exec_mem_projected_all<S: MemSource, Out: FromRow, Mon: Observe<Ou
     plan: &LogicalPlan<S::Entity>,
     monitor: Mon,
 ) -> Result<(Vec<Out>, RunReport), EvalError> {
-    if let Err(err) = source.authorize_mem_plan(plan, crate::ir::ProjectionAccess::Rows) {
-        if Mon::ACTIVE {
-            ActiveRun::begin(monitor, std::time::Instant::now(), RunFacts::unknown()).fail(&err);
-        }
-        return Err(err);
-    }
     let facts = mem_facts(&source, plan);
     if !Mon::ACTIVE {
         let rows = collect_projected(source, plan)?;
@@ -633,35 +604,6 @@ pub(crate) fn exec_mem_projected_all<S: MemSource, Out: FromRow, Mon: Observe<Ou
 impl<S: MemSource, O: Queryable> LinqSource for Query<S, O, Projected> {
     type Entity = O;
     type Family = crate::exec::InMemory;
-
-    fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
-        self.source.prior_touches(out);
-        let schema = S::Entity::schema();
-        self.plan.collect_schema_stage_touches(true, out);
-        let arena = self.plan.arena();
-        let groups: Vec<&_> = self
-            .plan
-            .stages()
-            .iter()
-            .filter_map(|s| match s {
-                LogicalStage::Group(spec) => Some(spec),
-                _ => None,
-            })
-            .collect();
-        let mut proj_touches = Vec::new();
-        for &expr in self.plan.projections() {
-            crate::ir::visit_resolved_touches(
-                arena,
-                &groups,
-                expr,
-                crate::ir::ColumnUsage::Project,
-                &mut proj_touches,
-            );
-        }
-        for (fid, usage) in proj_touches {
-            out.push(crate::ir::RecordedTouch::Schema(schema, fid, usage));
-        }
-    }
 }
 impl<S: MemSource, O: Queryable> MemSource for Query<S, O, Projected> {
     type Item = O;
@@ -896,7 +838,6 @@ where
         M: 'a,
     {
         self.validate_input()?;
-        self.authorize_mem_plan(&plan.logical, crate::ir::ProjectionAccess::Rows)?;
         plan.logical.validate()?;
         let facts = mem_facts(&self, &plan.logical);
         if facts.output_total == Some(0) {
@@ -962,7 +903,6 @@ where
         Out: 'a,
     {
         self.validate_input()?;
-        self.authorize_mem_plan(&plan.logical, crate::ir::ProjectionAccess::Rows)?;
         plan.logical.validate()?;
         let facts = mem_facts(&self, &plan.logical);
         if facts.output_total == Some(0) {

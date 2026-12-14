@@ -392,8 +392,10 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
     // for a self-join must leave the other leaf independent.
     let paris = Permit::from_filter(Person::filter(|p| p.home.city == "Paris"));
     let bo = paris.and_filter(&Person::filter(|p| p.id > 1));
-    let city = people.permit(&paris);
-    let selected = city.clone().permit(&bo);
+    let layered_permit = people.permit(&paris).permit(&bo);
+    assert_eq!((&layered_permit).count().run().unwrap(), 1);
+    let city = people.scoped_permit(&paris);
+    let selected = city.scoped_permit(&bo);
     assert_eq!((&selected).count().run().unwrap(), 1);
     let pairs = (&selected)
         .inner_join(&city, |a, b| a.home.city == b.home.city)

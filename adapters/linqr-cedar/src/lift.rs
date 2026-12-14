@@ -5,7 +5,7 @@ use cedar_policy::{
 };
 use cedar_policy_core::est::Clause;
 use linqr::entity::{Schema, SymVal};
-use linqr::guard::{Guard, GuardScope, Permit};
+use linqr::guard::{Guard, Permit};
 use linqr::ir::{
     CmpOp, ExprId, ExprNode, FieldId, PlanArena, Scalar, ValueKind, ValueType, MAX_ARENA_NODES,
 };
@@ -146,15 +146,14 @@ pub fn lift_permit<T: Queryable>(
 
 /// Lifts the allow decision for a Cedar partial-evaluation response and pairs the resulting row
 /// filter with a column [`Guard`] and `context` into a unified [`Permit<T>`].
-pub fn lift_permit_with_guard<T, Ctx, Scope>(
+pub fn lift_permit_with_guard<T, Ctx>(
     response: &PartialResponse,
-    guard: Guard<Ctx, Scope>,
+    guard: Guard<Ctx>,
     context: Ctx,
 ) -> Result<Permit<T>, CedarLiftRefusal>
 where
     T: Queryable,
     Ctx: Send + Sync + 'static,
-    Scope: GuardScope<T> + Send + Sync + 'static,
 {
     Ok(Permit::new(lift_authorization::<T>(response)?, guard, context))
 }

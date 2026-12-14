@@ -24,6 +24,16 @@ fn capture_refusal_never_opens_or_polls_a_feed() {
     };
     let plan = Event::filter(predicate);
     let refused = FeedError::Evaluation(EvalError::Capture(CaptureError::DecisionsPerProbe));
+    // A failed capture can have no stages. Applying it to an existing scope
+    // must refuse the run before asking the stream for even its first row.
+    let permit = Permit::from_filter(plan.clone());
+    let scoped = || Feed::new(never_poll()).scoped(|event| event.visible).permit(&permit);
+    for result in [
+        scoped().count().into_future().now_or_never().unwrap().map(|_| ()),
+        scoped().all().into_future().now_or_never().unwrap().map(|_| ()),
+    ] {
+        assert!(matches!(result, Err(linqr::guard::GuardedError::Source(e)) if e == refused));
+    }
     assert_eq!(
         Feed::new(never_poll())
             .apply(&plan)

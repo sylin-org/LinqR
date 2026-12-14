@@ -382,16 +382,21 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     assert_eq!(report.progress.yielded, 2);
     assert_eq!(watched_ids, vec![1, 2]);
 
+    let events = std::sync::Mutex::new(Vec::new());
     let mut pages = (&tenant_orders)
         .order_by(|o| o.id)
         .select(|o| o.id)
         .rows()
+        .monitor(Monitor::new()
+            .on_start(|_| events.lock().unwrap().push(("start", 0)))
+            .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))))
         .pages(1);
     let p1 = pages.next().await?.unwrap();
     assert_eq!(p1, vec![1]);
     assert_eq!(pages.total(), Some(2));
     assert_eq!(pages.position(), 1);
     drop(pages);
+    assert_eq!(events.into_inner().unwrap(), [("start", 0), ("cancel", 1)]);
 
     // Keyset pagination `.seek_after(..)`:
     let seek1 = (&tenant_orders)
@@ -446,6 +451,19 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
         .pluck(|o| o.id)
         .await?;
     assert_eq!(permitted_ids, vec![1]);
+
+    // Layered boundary permits deduplicate repeated grants; `scoped_permit` lifts
+    // the mandatory row scope into same-entity relationship queries.
+    let layered = protected.permit(&permit).permit(&permit);
+    assert!(matches!((&layered).all().await, Err(GuardedError::Denied(_))));
+    assert_eq!((&layered).pluck(|o| o.id).await?, vec![1]);
+    let eligible = protected.scoped_permit(&permit);
+    let visible = (&protected)
+        .has(&eligible, |o, e| o.id == e.id)
+        .select(|o| o.secret)
+        .all()
+        .await?;
+    assert_eq!(visible, ["t10-secret"]);
 
     // Cross-database join refusal:
     let pool2 = sqlx::PgPool::connect(&uri).await?;
@@ -709,9 +727,13 @@ async fn cancelling_before_startup_releases_the_pool_waiter() -> anyhow::Result<
     let jobs = &jobs_tbl;
     let held = pool.acquire().await?;
     let deadline = Duration::from_millis(20);
-    assert!(timeout(deadline, jobs.query(|_| true).rows().pull(1))
-        .await
-        .is_err());
+    let events = std::sync::Mutex::new(Vec::new());
+    let mut blocked = jobs.query(|_| true).rows().monitor(Monitor::new()
+        .on_start(|_| events.lock().unwrap().push(("start", 0)))
+        .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))));
+    assert!(timeout(deadline, blocked.pull(1)).await.is_err());
+    drop(blocked);
+    assert_eq!(events.into_inner().unwrap(), [("start", 0), ("cancel", 0)]);
     assert!(timeout(
         deadline,
         jobs.query(|_| true)

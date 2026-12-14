@@ -57,6 +57,22 @@ fn whole_row_callbacks_keep_borrowed_and_owned_sources() {
     assert_eq!(seen_ptr, Some(title));
 }
 
+#[cfg(feature = "guard")]
+#[test]
+fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes() {
+    let rows = tickets(6);
+    let mut facts = None;
+    let guard = Guard::new();
+    let checked = rows.guarded(&guard, &());
+    let selected = (&checked).all()
+        .monitor(Monitor::new().on_start(|f| facts = Some(f)))
+        .run().unwrap();
+    assert_eq!(selected.len(), 6);
+    assert_eq!(facts, Some(RunFacts::collection(6, Some(6))));
+    let hidden = Ticket::filter(|t| t.id < 0);
+    assert_eq!(rows.permit(&Permit::from_filter(hidden)).count().run().unwrap(), 0);
+}
+
 #[test]
 fn filtered_runs_measure_input_even_when_every_row_is_rejected() {
     let rows = tickets(200);

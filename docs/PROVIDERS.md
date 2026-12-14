@@ -156,9 +156,9 @@ relationship filters (`with` / `without` / `has` / `lacks`), composite-key inner
 
 To run a multi-relation query on SQLite, PostgreSQL, JsonDoc or MongoDB, obtain the input
 `Dataset` handles (`table` or `collection`) from one `Db` binding (`Sqlite`, `Postgres`,
-`JsonDoc`, `MongoSync`, or `Mongo`). Each side's mandatory `.scoped(..)` or `.permit(..)` filter
-and pre-join stages apply before matching, and cross-database handle combinations are refused
-before sending a command.
+`JsonDoc`, `MongoSync`, or `Mongo`). Each side's mandatory `.scoped(..)` or `.scoped_permit(..)`
+filter and pre-join stages apply before matching, and cross-database handle combinations are
+refused before sending a command.
 
 Member lists (`g.rows()`, `Groups<K, _>`) and borrowed `.pairs()` require in-memory
 collections. `Feed` filters, projects, skips and takes in arrival order. It supports

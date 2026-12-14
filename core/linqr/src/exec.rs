@@ -1,6 +1,6 @@
 //! Unified lazy execution locus (`Exec`) for every query terminal.
 //!
-//! Building a [`Plan`](crate::Plan), [`Query`](crate::Query), or [`Question`](crate::Question)
+//! Building a [`Plan`], [`Query`], or [`Question`]
 //! performs no I/O and scans no rows. Calling a terminal returns an [`Exec`], which can be:
 //! - `.await`ed across all sources (driver futures for native async execution, a deferred
 //!   first poll for in-memory collections and synchronous drivers);
@@ -52,10 +52,6 @@ impl Ready for InMemory {}
 /// Native asynchronous execution. Implementing `Executor` independently enables `.run()`.
 #[doc(hidden)]
 pub struct AsyncAdapter;
-
-/// Execution family wrapper for [`Restricted`](crate::guard::Restricted) and [`Permitted`](crate::guard::Permitted) sources.
-#[doc(hidden)]
-pub struct GuardedFamily<F>(PhantomData<fn() -> F>);
 
 // ============================================================================
 // Core execution contracts
@@ -311,7 +307,8 @@ where
     where
         S: ExplainSource + Clone,
         Op: Terminal,
-        S::Demand: From<Op>,
+        Op::Demand: From<Op>,
+        S::Demand: From<Op::Demand>,
     {
         self.source.clone().explain(self.question())
     }
@@ -323,7 +320,7 @@ where
     Mon: Observe<K::Item>,
 {
     type Output = Result<K::Output, K::Error>;
-    type IntoFuture = StripReportFuture<Dispatch<S, K, Mon>>;
+    type IntoFuture = StripReportFuture<Dispatch<S, K, Mon, K::Fut>>;
 
     fn into_future(self) -> Self::IntoFuture {
         StripReportFuture {
@@ -379,7 +376,7 @@ where
     Mon: Observe<K::Item>,
 {
     type Output = Result<(K::Output, RunReport), K::Error>;
-    type IntoFuture = Dispatch<S, K, Reporting<Mon>>;
+    type IntoFuture = Dispatch<S, K, Reporting<Mon>, K::Fut>;
 
     fn into_future(self) -> Self::IntoFuture {
         Dispatch::Waiting(Some(self.0))
@@ -392,13 +389,15 @@ where
 
 /// The only asynchronous start boundary for both plain and reporting executions.
 /// Only Running is structurally pinned. Waiting holds an unstarted binding.
+/// Spell out Fut so auto traits depend on the stored values without having to
+/// resolve an associated type for every lifetime of a borrowed source.
 #[doc(hidden)]
-pub enum Dispatch<S, K: ExecAsync<S, Mon>, Mon> {
+pub enum Dispatch<S, K, Mon, Fut> {
     Waiting(Option<Exec<S, K, Mon>>),
-    Running(K::Fut),
+    Running(Fut),
 }
 
-impl<S, K: ExecAsync<S, Mon>, Mon: Observe<K::Item>> Future for Dispatch<S, K, Mon> {
+impl<S, K: ExecAsync<S, Mon>, Mon: Observe<K::Item>> Future for Dispatch<S, K, Mon, K::Fut> {
     type Output = Result<(K::Output, RunReport), K::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -723,6 +722,8 @@ impl<Out, Mode> Clone for AllOp<Out, Mode> {
 impl<Out, Mode> Copy for AllOp<Out, Mode> {}
 
 impl<Out, Mode> Terminal for AllOp<Out, Mode> {
+    type Demand = Fetch;
+
     fn describe<T: Queryable>(&self, _plan: &LogicalPlan<T>) -> String {
         "all".into()
     }
@@ -757,6 +758,8 @@ impl<Out, Mode> Clone for OneOp<Out, Mode> {
 impl<Out, Mode> Copy for OneOp<Out, Mode> {}
 
 impl<Out, Mode> Terminal for OneOp<Out, Mode> {
+    type Demand = Fetch;
+
     fn describe<T: Queryable>(&self, _plan: &LogicalPlan<T>) -> String {
         "one".into()
     }
@@ -791,6 +794,8 @@ impl<Out, Dest, Mode> Clone for CollectOp<Out, Dest, Mode> {
 impl<Out, Dest, Mode> Copy for CollectOp<Out, Dest, Mode> {}
 
 impl<Out, Dest, Mode> Terminal for CollectOp<Out, Dest, Mode> {
+    type Demand = Fetch;
+
     fn describe<T: Queryable>(&self, _plan: &LogicalPlan<T>) -> String {
         "collect".into()
     }
@@ -826,6 +831,8 @@ impl<Out> Clone for SeekOp<Out> {
 }
 
 impl<Out> Terminal for SeekOp<Out> {
+    type Demand = Fetch;
+
     fn preparation_error(&self) -> Option<crate::question::PreparationError> {
         self.layout.as_ref().err().map(|e| Box::new(e.clone()) as _)
     }
@@ -871,6 +878,8 @@ impl<T: Queryable> AuditOp<T> {
 
 #[cfg(feature = "policy")]
 impl<T: Queryable> Terminal for AuditOp<T> {
+    type Demand = Fetch;
+
     fn describe<E: Queryable>(&self, _plan: &LogicalPlan<E>) -> String {
         "audit".into()
     }

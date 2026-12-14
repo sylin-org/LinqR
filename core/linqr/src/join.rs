@@ -167,11 +167,16 @@ impl<'a, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a BTreeSet<T> 
 impl<'a, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a HashSet<T> {}
 impl<'a, K, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a BTreeMap<K, T> {}
 impl<'a, K, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a HashMap<K, T> {}
-impl<'a, S: MemSource + JoinSource<Backend = MemoryJoin<'a>> + 'a> JoinStart
-    for crate::scoped::Scoped<S>
+impl<S: MemSource> JoinStart for crate::scoped::Scoped<S>
 where
+    Self: JoinSource,
     S::Entity: Field<Leaf = NotAColumn>,
-    S::Item: 'a,
+{
+}
+impl<S: MemSource> JoinStart for &crate::scoped::Scoped<S>
+where
+    Self: JoinSource,
+    S::Entity: Field<Leaf = NotAColumn>,
 {
 }
 
@@ -218,63 +223,6 @@ fn collect_expr_fields(expr: &JoinExpression, used: &mut BTreeSet<u16>) {
 }
 
 impl<B> JoinTree<B> {
-    /// Collects all `on` and post-join `Filter` expression touches (`RecordedTouch::Local`).
-    pub fn collect_tree_condition_touches(&self, out: &mut Vec<RecordedTouch>) {
-        match self {
-            JoinTree::Source(_) | JoinTree::Invalid(_) => {}
-            JoinTree::Filter(inner, condition) => {
-                inner.collect_tree_condition_touches(out);
-                let mut local = Vec::new();
-                visit_resolved_touches(
-                    &condition.arena,
-                    &[],
-                    condition.root,
-                    ColumnUsage::Filter,
-                    &mut local,
-                );
-                for (fid, usage) in local {
-                    out.push(RecordedTouch::Local(fid, usage));
-                }
-            }
-            JoinTree::Inner { left, on, .. } | JoinTree::Left { left, on, .. } => {
-                left.collect_tree_condition_touches(out);
-                let mut local = Vec::new();
-                visit_resolved_touches(&on.arena, &[], on.root, ColumnUsage::Filter, &mut local);
-                for (fid, usage) in local {
-                    out.push(RecordedTouch::Local(fid, usage));
-                }
-            }
-        }
-    }
-
-    /// Collects all leaf branch/semi-join touches (via [`JoinBackend::leaf_touches`]) alongside
-    /// `on` and post-join `Filter` expression touches.
-    pub fn collect_backend_touches(&self, out: &mut Vec<RecordedTouch>)
-    where
-        B: JoinBackend,
-    {
-        fn walk_leaves<B: JoinBackend>(
-            tree: &JoinTree<B>,
-            offset: &mut usize,
-            out: &mut Vec<RecordedTouch>,
-        ) {
-            match tree {
-                JoinTree::Invalid(_) => {}
-                JoinTree::Source(leaf) => {
-                    *offset += leaf.leaf_touches(*offset, out);
-                }
-                JoinTree::Filter(inner, _) => walk_leaves(inner, offset, out),
-                JoinTree::Inner { left, right, .. } | JoinTree::Left { left, right, .. } => {
-                    walk_leaves(left, offset, out);
-                    *offset += right.leaf_touches(*offset, out);
-                }
-            }
-        }
-        let mut offset = 0usize;
-        walk_leaves(self, &mut offset, out);
-        self.collect_tree_condition_touches(out);
-    }
-
     /// Collects the local `FieldId`s referenced by `on`, `Filter`, or `tail_mentions` for each
     /// branch in encounter order so storage compilers can prune unused columns per branch.
     pub fn needed_branch_fields(
@@ -331,13 +279,6 @@ pub trait JoinBackend: Sized {
     type Source<Shape: Queryable>: JoinedTreeSource<Entity = Shape, Backend = Self>;
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape>;
-
-    /// Appends any user column touches embedded inside this leaf (mapping leaf-local columns onto
-    /// `RecordedTouch::Local(base_offset + fid, usage)` and preserving external semi-join `Schema`
-    /// touches) and returns this leaf's column width.
-    fn leaf_touches(&self, _base_offset: usize, _out: &mut Vec<RecordedTouch>) -> usize {
-        0
-    }
 }
 
 /// Source integration for relationship filters that preserve the left row type.
@@ -390,10 +331,6 @@ impl<B: Clone, Shape> Clone for JoinedSource<B, Shape> {
 impl<B: JoinBackend, Shape: Queryable> LinqSource for JoinedSource<B, Shape> {
     type Entity = Shape;
     type Family = B::Family;
-
-    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
-        self.tree.collect_backend_touches(out);
-    }
 }
 
 impl<B: JoinBackend, Shape: Queryable> JoinedTreeSource for JoinedSource<B, Shape> {
@@ -562,29 +499,6 @@ fn predicate<T: Queryable>(f: impl Fn(&T::Proxy) -> bool) -> Result<JoinExpressi
 impl JoinExpression {
     fn evaluate(&self, row: &dyn Fn(FieldId) -> Scalar) -> Result<Scalar, EvalError> {
         eval_fields(&self.arena.nodes, &self.arena.params, self.root, row)
-    }
-
-    /// Splits a two-input `JoinExpression` into per-relation [`RecordedTouch::Schema`] entries.
-    pub fn collect_pair_touches(
-        &self,
-        left_schema: &'static Schema,
-        left_width: usize,
-        right_schema: &'static Schema,
-        out: &mut Vec<RecordedTouch>,
-    ) {
-        let mut local = Vec::new();
-        visit_resolved_touches(&self.arena, &[], self.root, ColumnUsage::Filter, &mut local);
-        for (fid, usage) in local {
-            if usize::from(fid) < left_width {
-                out.push(RecordedTouch::Schema(left_schema, fid, usage));
-            } else {
-                out.push(RecordedTouch::Schema(
-                    right_schema,
-                    fid - left_width as u16,
-                    usage,
-                ));
-            }
-        }
     }
 
     /// Accepts non-null equijoins (single `a == b` or conjunction of `a == b` predicates) between
@@ -1046,15 +960,6 @@ impl<B, T, const N: usize, Ps, H> Joined<B, T, N, Ps, H> {
         self.plan.into_tree(self.handles)
     }
 
-    #[cfg(feature = "guard")]
-    pub(crate) fn into_joined_source(self) -> B::Source<T>
-    where
-        B: JoinBackend,
-        T: Queryable,
-        Ps: JoinLeaves<H, Backend = B>,
-    {
-        B::into_source::<T>(self.into_tree())
-    }
     fn filter(mut self, condition: Result<JoinExpression, EvalError>) -> Self {
         self.plan.tree = match condition {
             Ok(condition) => JoinTree::Filter(Box::new(self.plan.tree), condition),
@@ -1244,26 +1149,9 @@ struct Rows<'a> {
 }
 
 #[doc(hidden)]
-pub type LeafPermitChecker =
-    Arc<dyn Fn(&'static Schema, u16, ColumnUsage) -> Result<(), EvalError> + Send + Sync>;
-
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct LeafGuardSlot {
-    pub schema: &'static Schema,
-    pub width: usize,
-    pub check: Option<LeafPermitChecker>,
-}
-
-#[doc(hidden)]
 pub struct MemoryJoin<'a> {
     read: Box<dyn FnOnce() -> Result<Rows<'a>, EvalError> + 'a>,
     indexes: Option<&'a RelationshipIndexes>,
-    pub(crate) schema: &'static Schema,
-    pub(crate) width: usize,
-    pub(crate) touches: Vec<RecordedTouch>,
-    pub(crate) leaf_guard: Option<LeafPermitChecker>,
-    pub(crate) extra_guards: Vec<(&'static Schema, LeafPermitChecker)>,
 }
 
 type RelationshipIndex = Arc<HashSet<Scalar>>;
@@ -1385,16 +1273,18 @@ where
 {
     type Backend = MemoryJoin<'a>;
     fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
-        let mut user_touches = Vec::new();
-        plan.collect_schema_stage_touches(true, &mut user_touches);
         let (inner, scope) = self.into_scoped_parts();
-        let mut prior = Vec::new();
-        inner.prior_touches(&mut prior);
-        prior.extend(user_touches);
-        let effective = crate::scoped::prepend_scope_logical(&scope, &plan);
-        let mut leaf = inner.join_leaf(effective);
-        leaf.touches = prior;
-        leaf
+        inner.join_leaf(crate::scoped::prepend_scope_logical(&scope, &plan))
+    }
+}
+impl<'a, S: MemSource + JoinSource<Backend = MemoryJoin<'a>> + Clone + 'a> JoinSource
+    for &crate::scoped::Scoped<S>
+where
+    S::Item: 'a,
+{
+    type Backend = MemoryJoin<'a>;
+    fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
+        self.clone().join_leaf(plan)
     }
 }
 
@@ -1403,10 +1293,6 @@ where
     S::Item: 'a,
 {
     use crate::collections::MemItem;
-    let mut touches = Vec::new();
-    source.prior_touches(&mut touches);
-    plan.collect_schema_stage_touches(true, &mut touches);
-    let extra_guards = source_extra_guards(&source);
     let read = Box::new(move || {
         if plan.has_group() {
             // A qualified right branch projects just the matching group keys.
@@ -1451,18 +1337,7 @@ where
     MemoryJoin {
         read,
         indexes: None,
-        schema: S::Entity::schema(),
-        width: S::Entity::LEAVES,
-        touches,
-        leaf_guard: None,
-        extra_guards,
     }
-}
-
-fn source_extra_guards<S: MemSource>(source: &S) -> Vec<(&'static Schema, LeafPermitChecker)> {
-    let mut guards = Vec::new();
-    source.collect_mem_guards(&mut guards);
-    guards
 }
 
 #[doc(hidden)]
@@ -1472,8 +1347,6 @@ pub struct MemoryRelated<'a, S: MemSource> {
     right: MemoryJoin<'a>,
     on: Result<JoinExpression, EvalError>,
     presence: bool,
-    extra_guards: Vec<(&'static Schema, LeafPermitChecker)>,
-    touches: Vec<RecordedTouch>,
 }
 
 impl<'a, S: JoinSource<Backend = MemoryJoin<'a>> + MemSource> RelationshipBackend<S>
@@ -1488,42 +1361,13 @@ impl<'a, S: JoinSource<Backend = MemoryJoin<'a>> + MemSource> RelationshipBacken
         on: Result<JoinExpression, EvalError>,
         presence: bool,
     ) -> Self::Filtered {
-        let mut touches = Vec::new();
-        left.prior_touches(&mut touches);
-        plan.collect_schema_stage_touches(true, &mut touches);
-        touches.extend(right.touches.iter().copied());
-        if let Ok(ref on_expr) = on {
-            on_expr.collect_pair_touches(
-                S::Entity::schema(),
-                S::Entity::LEAVES,
-                right.schema,
-                &mut touches,
-            );
-        }
-        let mut extra_guards = source_extra_guards(&left);
-        if let Some(ref rg) = right.leaf_guard {
-            extra_guards.push((right.schema, Arc::clone(rg)));
-        }
-        extra_guards.extend(right.extra_guards.iter().cloned());
-        MemoryRelated {
-            left,
-            plan,
-            right,
-            on,
-            presence,
-            extra_guards,
-            touches,
-        }
+        MemoryRelated { left, plan, right, on, presence }
     }
 }
 
 impl<S: MemSource> LinqSource for MemoryRelated<'_, S> {
     type Entity = S::Entity;
     type Family = InMemory;
-
-    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
-        out.extend_from_slice(&self.touches);
-    }
 }
 
 impl<'a, S: MemSource + 'a> JoinSource for MemoryRelated<'a, S>
@@ -1546,42 +1390,6 @@ where
 impl<S: MemSource> MemSource for MemoryRelated<'_, S> {
     type Item = S::Item;
     const ORDER: OrderState = S::ORDER;
-
-    fn collect_mem_guards(&self, out: &mut Vec<(&'static Schema, LeafPermitChecker)>) {
-        out.extend(self.extra_guards.iter().cloned());
-    }
-
-    fn authorize_mem_plan(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        projection: ProjectionAccess<'_>,
-    ) -> Result<(), EvalError> {
-        if self.extra_guards.is_empty() {
-            return Ok(());
-        }
-        let mut touches = self.touches.clone();
-        let mut post = Vec::new();
-        plan.collect_plan_touches(projection, &mut post);
-        let left_schema = S::Entity::schema();
-        for t in post {
-            match t {
-                RecordedTouch::Local(fid, u) => {
-                    touches.push(RecordedTouch::Schema(left_schema, fid, u));
-                }
-                other => touches.push(other),
-            }
-        }
-        for touch in touches {
-            if let RecordedTouch::Schema(s, fid, u) = touch {
-                for (gs, checker) in &self.extra_guards {
-                    if *gs == s {
-                        checker(s, fid, u)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
         let on = self.on?;
@@ -1657,101 +1465,9 @@ impl<S: MemSource> MemSource for MemoryRelated<'_, S> {
     }
 }
 
-fn collect_mem_join_slots<'a>(
-    tree: &JoinTree<MemoryJoin<'a>>,
-    slots: &mut Vec<LeafGuardSlot>,
-    extra: &mut Vec<(&'static Schema, LeafPermitChecker)>,
-) {
-    match tree {
-        JoinTree::Invalid(_) => {}
-        JoinTree::Source(leaf) => {
-            slots.push(LeafGuardSlot {
-                schema: leaf.schema,
-                width: leaf.width,
-                check: leaf.leaf_guard.clone(),
-            });
-            extra.extend(leaf.extra_guards.iter().cloned());
-        }
-        JoinTree::Filter(inner, _) => collect_mem_join_slots(inner, slots, extra),
-        JoinTree::Inner { left, right, .. } | JoinTree::Left { left, right, .. } => {
-            collect_mem_join_slots(left, slots, extra);
-            slots.push(LeafGuardSlot {
-                schema: right.schema,
-                width: right.width,
-                check: right.leaf_guard.clone(),
-            });
-            extra.extend(right.extra_guards.iter().cloned());
-        }
-    }
-}
-
-#[doc(hidden)]
-pub fn authorize_join_slots(
-    slots: &[LeafGuardSlot],
-    extra: &[(&'static Schema, LeafPermitChecker)],
-    touches: &[RecordedTouch],
-) -> Result<(), EvalError> {
-    if slots.iter().all(|s| s.check.is_none()) && extra.is_empty() {
-        return Ok(());
-    }
-    for &touch in touches {
-        match touch {
-            RecordedTouch::Local(fid, usage) => {
-                let mut rem = usize::from(fid);
-                for slot in slots {
-                    if rem < slot.width {
-                        if let Some(ref check) = slot.check {
-                            check(slot.schema, rem as u16, usage)?;
-                        }
-                        for (gs, check) in extra {
-                            if *gs == slot.schema {
-                                check(slot.schema, rem as u16, usage)?;
-                            }
-                        }
-                        break;
-                    }
-                    rem -= slot.width;
-                }
-            }
-            RecordedTouch::Schema(schema, fid, usage) => {
-                for (gs, check) in extra {
-                    if *gs == schema {
-                        check(schema, fid, usage)?;
-                    }
-                }
-                for slot in slots {
-                    if slot.schema == schema {
-                        if let Some(ref check) = slot.check {
-                            check(schema, fid, usage)?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-impl<'a, Shape: Queryable> MemSource for JoinedSource<MemoryJoin<'a>, Shape> {
+impl<Shape: Queryable> MemSource for JoinedSource<MemoryJoin<'_>, Shape> {
     type Item = Shape;
     const ORDER: OrderState = OrderState::TotalOrder;
-
-    fn authorize_mem_plan(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        projection: ProjectionAccess<'_>,
-    ) -> Result<(), EvalError> {
-        let mut slots = Vec::new();
-        let mut extra = Vec::new();
-        collect_mem_join_slots(&self.tree, &mut slots, &mut extra);
-        if slots.iter().all(|s| s.check.is_none()) && extra.is_empty() {
-            return Ok(());
-        }
-        let mut touches = Vec::new();
-        self.tree.collect_backend_touches(&mut touches);
-        plan.collect_plan_touches(projection, &mut touches);
-        authorize_join_slots(&slots, &extra, &touches)
-    }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
         let mut out = Vec::new();
@@ -1787,17 +1503,6 @@ where
 {
     fn eval_pairs(self) -> Result<Vec<(&'a A, &'a B)>, EvalError> {
         let tree = self.into_tree();
-        let mut slots = Vec::new();
-        let mut extra = Vec::new();
-        collect_mem_join_slots(&tree, &mut slots, &mut extra);
-        if slots.iter().any(|s| s.check.is_some()) || !extra.is_empty() {
-            let mut touches = Vec::new();
-            tree.collect_backend_touches(&mut touches);
-            for fid in 0..Pair::<A, B>::LEAVES {
-                touches.push(RecordedTouch::Local(fid as u16, ColumnUsage::Project));
-            }
-            authorize_join_slots(&slots, &extra, &touches)?;
-        }
         let mut out = Vec::new();
         tree.visit_with_refs(&mut |_row, refs| {
             let a = refs
@@ -1853,17 +1558,6 @@ where
 {
     fn eval_pairs(self) -> Result<Vec<(&'a A, Option<&'a B>)>, EvalError> {
         let tree = self.into_tree();
-        let mut slots = Vec::new();
-        let mut extra = Vec::new();
-        collect_mem_join_slots(&tree, &mut slots, &mut extra);
-        if slots.iter().any(|s| s.check.is_some()) || !extra.is_empty() {
-            let mut touches = Vec::new();
-            tree.collect_backend_touches(&mut touches);
-            for fid in 0..(A::LEAVES + <B as Queryable>::LEAVES) {
-                touches.push(RecordedTouch::Local(fid as u16, ColumnUsage::Project));
-            }
-            authorize_join_slots(&slots, &extra, &touches)?;
-        }
         let mut out = Vec::new();
         tree.visit_with_refs(&mut |_row, refs| {
             let a = refs
@@ -1914,17 +1608,6 @@ impl<
 {
     fn eval_tuples(self) -> Result<Vec<(&'a A, &'a B, &'a C)>, EvalError> {
         let tree = self.into_tree();
-        let mut slots = Vec::new();
-        let mut extra = Vec::new();
-        collect_mem_join_slots(&tree, &mut slots, &mut extra);
-        if slots.iter().any(|s| s.check.is_some()) || !extra.is_empty() {
-            let mut touches = Vec::new();
-            tree.collect_backend_touches(&mut touches);
-            for fid in 0..Pair::<Pair<A, B>, C>::LEAVES {
-                touches.push(RecordedTouch::Local(fid as u16, ColumnUsage::Project));
-            }
-            authorize_join_slots(&slots, &extra, &touches)?;
-        }
         let mut out = Vec::new();
         tree.visit_with_refs(&mut |_row, refs| {
             let a = refs
@@ -1972,17 +1655,6 @@ impl<
 {
     fn eval_tuples(self) -> Result<Vec<(&'a A, &'a B, &'a C, &'a D)>, EvalError> {
         let tree = self.into_tree();
-        let mut slots = Vec::new();
-        let mut extra = Vec::new();
-        collect_mem_join_slots(&tree, &mut slots, &mut extra);
-        if slots.iter().any(|s| s.check.is_some()) || !extra.is_empty() {
-            let mut touches = Vec::new();
-            tree.collect_backend_touches(&mut touches);
-            for fid in 0..Pair::<Pair<Pair<A, B>, C>, D>::LEAVES {
-                touches.push(RecordedTouch::Local(fid as u16, ColumnUsage::Project));
-            }
-            authorize_join_slots(&slots, &extra, &touches)?;
-        }
         let mut out = Vec::new();
         tree.visit_with_refs(&mut |_row, refs| {
             let a = refs
@@ -2028,21 +1700,6 @@ impl JoinBackend for MemoryJoin<'_> {
 
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
         JoinedSource::new(tree)
-    }
-
-    fn leaf_touches(&self, base_offset: usize, out: &mut Vec<RecordedTouch>) -> usize {
-        for &touch in &self.touches {
-            match touch {
-                RecordedTouch::Schema(s, fid, u) if s == self.schema => {
-                    out.push(RecordedTouch::Local(base_offset as u16 + fid, u));
-                }
-                RecordedTouch::Local(fid, u) => {
-                    out.push(RecordedTouch::Local(base_offset as u16 + fid, u));
-                }
-                other => out.push(other),
-            }
-        }
-        self.width
     }
 }
 type Visit<'a> = dyn FnMut(&dyn Fn(FieldId) -> Scalar) -> Result<(), EvalError> + 'a;

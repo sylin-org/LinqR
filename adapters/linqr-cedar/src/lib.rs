@@ -320,7 +320,7 @@ mod tests {
         );
 
         let guard = Guard::new().with(DenyNote);
-        let guarded = lift_permit_with_guard::<Item, _, _>(&partial, guard, ()).unwrap();
+        let guarded = lift_permit_with_guard::<Item, _>(&partial, guard, ()).unwrap();
         assert_eq!(
             (&rows)
                 .permit(&guarded)

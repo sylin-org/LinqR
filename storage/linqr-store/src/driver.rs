@@ -3,8 +3,7 @@
 //!
 //! Concrete database adapters implement [`DriverBase`] plus [`SyncDriver`] and/or
 //! [`AsyncDriver`] and automatically inherit the full LinqR query surface, sealed
-//! mandatory row scopes, server-pushed [`Permit`](linqr::guard::Permit) scopes,
-//! multi-relation joins, semi-joins, pull-first [`Rows`](linqr::Rows) cursors,
+//! mandatory row scopes, multi-relation joins, semi-joins, pull-first [`Rows`](linqr::Rows) cursors,
 //! [`ExplainSource`], and [`Monitor`](linqr::Monitor) instrumentation.
 
 use crate::plan::{
@@ -12,10 +11,9 @@ use crate::plan::{
     lower_relation_to_physical, Inspection, PhysicalTemplate,
     StorageError, StorageRelation, TerminalDemand,
 };
-use linqr::guard::{Permit, Permitted, PermittedJoinSource};
 use linqr::inspect::ExplainSource;
 use linqr::ir::{
-    AggregateOp, EvalError, Filter, LogicalPlan, Plan, RecordedTouch, Scalar, Schema,
+    AggregateOp, EvalError, Filter, LogicalPlan, Plan, Scalar, Schema,
 };
 use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
@@ -51,7 +49,7 @@ pub struct PhysicalRequest<'a> {
 /// Base contract implemented by every storage driver plugged into [`Db`].
 pub trait DriverBase: Clone {
     /// Execution family marker (`SyncAdapter` or `AsyncAdapter`).
-    type Family: linqr::guard::PlainFamily;
+    type Family;
     /// Native explanation returned by [`ExplainSource`].
     type Explanation;
 
@@ -534,6 +532,16 @@ pub struct Open;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sealed;
 
+/// Access marker for a relationship-filtered (`has` / `lacks` / `with` / `without`) dataset.
+/// Prevents attaching mandatory row scopes or boundary permits mid-pipeline after user stages.
+#[doc(hidden)]
+pub struct Related;
+
+#[doc(hidden)]
+pub trait ScopableAccess {}
+impl ScopableAccess for Open {}
+impl ScopableAccess for Sealed {}
+
 /// Universal table or collection handle. The input selects how to lower the
 /// relation, while the access marker determines whether it can be retargeted.
 /// Only open tables expose their driver. Scoped predicates precede all user stages.
@@ -613,44 +621,13 @@ impl<'a, D, T: Queryable, Access> Dataset<'a, D, T, Access> {
     }
 }
 
-impl<'a, D: DriverBase, T: Queryable, A> ScopeExt for Dataset<'a, D, T, A> {
+impl<'a, D: DriverBase, T: Queryable, A: ScopableAccess> ScopeExt for &Dataset<'a, D, T, A> {
     type Scoped = ScopedDataset<'a, D, T>;
-    fn scoped_filter(mut self, filter: &Filter<T>) -> Self::Scoped {
-        Arc::make_mut(&mut self.input.relation).push_mandatory_scope(filter);
-        Dataset::bind(self.input)
-    }
-}
 
-impl<'a, D: DriverBase, T: Queryable, A> ScopeExt for &Dataset<'a, D, T, A> {
-    type Scoped = ScopedDataset<'a, D, T>;
     fn scoped_filter(self, filter: &Filter<T>) -> Self::Scoped {
-        self.clone().scoped_filter(filter)
-    }
-}
-
-impl<'a, D: DriverBase, T: Queryable, A> Dataset<'a, D, T, A> {
-    /// Restrict this dataset before user stages.
-    pub fn scoped<R: linqr::query::IntoFilter<T>>(
-        self,
-        f: impl Fn(&T::Proxy) -> R,
-    ) -> ScopedDataset<'a, D, T> {
-        ScopeExt::scoped(self, f)
-    }
-
-    pub fn scoped_permit(&self, permit: &Permit<T>) -> ScopedDataset<'a, D, T> {
-        self.scoped_filter(permit.__sealed_row_scope())
-    }
-
-    /// Seal the mandatory predicates on the relation once, before any questions.
-    pub fn permit(&self, permit: &Permit<T>) -> Permitted<ScopedDataset<'a, D, T>> {
-        Permitted::scoped(self, permit)
-    }
-}
-
-impl<'a, D: DriverBase, T: Queryable> StoreJoinedSource<'a, D, T> {
-    /// A filter on a joined row belongs to the combined shape.
-    pub fn permit(&self, permit: &Permit<T>) -> Permitted<Self> {
-        Permitted::new(self.clone(), permit.clone())
+        let mut input = self.input.clone();
+        Arc::make_mut(&mut input.relation).push_mandatory_scope(filter);
+        Dataset::bind(input)
     }
 }
 
@@ -701,16 +678,11 @@ impl<'a, D: DriverBase> JoinBackend for StoreJoin<'a, D> {
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
         StoreJoinedSource::bind(tree)
     }
-
-    fn leaf_touches(&self, base_offset: usize, out: &mut Vec<RecordedTouch>) -> usize {
-        self.relation.collect_user_touches(Some(base_offset), out);
-        self.relation.leaves()
-    }
 }
 
 /// Semi-joined (`.has(..)` / `.lacks(..)` / `.with(..)` / `.without(..)`) query source preserving
 /// the left entity `T`.
-pub type RelatedDataset<'a, D, T> = Dataset<'a, D, T, Sealed, StoreJoin<'a, D>>;
+pub type RelatedDataset<'a, D, T> = Dataset<'a, D, T, Related, StoreJoin<'a, D>>;
 
 impl<'a, D: DriverBase, S> RelationshipBackend<S> for StoreJoin<'a, D>
 where
@@ -940,8 +912,6 @@ impl<D> PreparedRequest<D> {
 // Input types describe only the part of lowering that depends on topology.
 // A bounded count and a request for progress mean the same thing for every input.
 trait Input<D: DriverBase, T: Queryable>: Clone {
-    fn prior_touches(&self, _out: &mut Vec<RecordedTouch>) {}
-
     fn lower(
         &self,
         plan: &LogicalPlan<T>,
@@ -970,10 +940,6 @@ trait Input<D: DriverBase, T: Queryable>: Clone {
 }
 
 impl<D: DriverBase, T: Queryable> Input<D, T> for StoreJoin<'_, D> {
-    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
-        self.relation.collect_user_touches(Some(0), out);
-    }
-
     fn lower(
         &self,
         plan: &LogicalPlan<T>,
@@ -988,10 +954,6 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for StoreJoin<'_, D> {
 }
 
 impl<D: DriverBase, T: Queryable> Input<D, T> for JoinTree<StoreJoin<'_, D>> {
-    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
-        self.collect_backend_touches(out);
-    }
-
     fn lower(
         &self,
         plan: &LogicalPlan<T>,
@@ -1015,19 +977,11 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for JoinTree<StoreJoin<'_, D>> {
 impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> LinqSource for Dataset<'_, D, T, A, I> {
     type Entity = T;
     type Family = D::Family;
-
-    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
-        self.input.prior_touches(out);
-    }
 }
 
 impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> LinqSource for &Dataset<'_, D, T, A, I> {
     type Entity = T;
     type Family = D::Family;
-
-    fn prior_touches(&self, out: &mut Vec<RecordedTouch>) {
-        self.input.prior_touches(out);
-    }
 }
 
 impl<'a, D: DriverBase, T: Queryable, A> JoinSource for Dataset<'a, D, T, A> {
@@ -1040,42 +994,11 @@ impl<'a, D: DriverBase, T: Queryable, A> JoinSource for Dataset<'a, D, T, A> {
     }
 }
 
-impl<'a, D: DriverBase, T: Queryable, A> PermittedJoinSource for Dataset<'a, D, T, A> {
-    fn permitted_join_leaf(
-        self,
-        permit: &Permit<T>,
-        prior_touches: Vec<RecordedTouch>,
-        user_plan: LogicalPlan<T>,
-    ) -> Self::Backend {
-        let mut leaf = self.input;
-        let mut relation = Arc::unwrap_or_clone(leaf.relation);
-        relation.push_mandatory_scope(permit.__sealed_row_scope());
-        leaf.relation = Arc::new(
-            relation
-                .with_leaf_guard(permit.__leaf_column_checker(), prior_touches)
-                .with_plan(&user_plan),
-        );
-        leaf
-    }
-}
-
 impl<'a, D: DriverBase, T: Queryable, A> JoinSource for &Dataset<'a, D, T, A> {
     type Backend = StoreJoin<'a, D>;
 
     fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
         self.clone().join_leaf(plan)
-    }
-}
-
-impl<'a, D: DriverBase, T: Queryable, A> PermittedJoinSource for &Dataset<'a, D, T, A> {
-    fn permitted_join_leaf(
-        self,
-        permit: &Permit<T>,
-        prior_touches: Vec<RecordedTouch>,
-        user_plan: LogicalPlan<T>,
-    ) -> Self::Backend {
-        self.clone()
-            .permitted_join_leaf(permit, prior_touches, user_plan)
     }
 }
 
@@ -1924,7 +1847,7 @@ mod tests {
     }
 
     #[test]
-    fn guard_and_permitted_datasets_preserve_restrictions_across_joins_and_semi_joins() {
+    fn scoped_and_permitted_datasets_seal_predicates_ahead_of_stages_and_joins() {
         #[guard]
         #[derive(Queryable, Clone, Debug, PartialEq)]
         struct CostLine {
@@ -1960,117 +1883,47 @@ mod tests {
         let lines: Table<'_, _, CostLine> = db.table();
 
         let guard = Guard::new().with(DenyClassified);
-        let joined_guard = Guard::for_entity::<Order>()
-            .with(DenyClassified)
-            .join(&Guard::for_entity::<CostLine>().with(DenyClassified));
 
-        // 1. Pre-join branch filter on `Order.secret` or `CostLine.unit_cost` is denied by `.guarded(..)`
-        let pre_left = (&orders)
-            .query(|o| o.secret == "vip")
-            .inner_join(&lines, |o, l| o.id == l.order_id)
-            .select(|o, l| (o.id, l.sku))
-            .guarded(&joined_guard, &())
-            .all()
-            .run();
+        // 1. Boundary `.guarded(..)` / `.permit(..)` on base datasets refuses classified columns
+        //    before hitting the driver, and seals mandatory predicates once per distinct grant.
+        let denied_line = lines.guarded(&guard, &()).query(|l| l.unit_cost > 0).count().run();
         assert!(matches!(
-            pre_left,
-            Err(GuardedError::Denied(ref d)) if d.field == "secret" && d.usage == ColumnUsage::Filter
-        ));
-
-        let pre_right = (&orders)
-            .left_join(
-                (&lines).query(|l| l.unit_cost > 0),
-                |o, l| o.id == l.order_id,
-            )
-            .select(|o, l| (o.id, l.sku))
-            .guarded(&joined_guard, &())
-            .all()
-            .run();
-        assert!(matches!(
-            pre_right,
+            denied_line,
             Err(GuardedError::Denied(ref d)) if d.field == "unit_cost" && d.usage == ColumnUsage::Filter
         ));
+        assert!(driver.calls().is_empty());
 
-        // 2. Semi-join right-branch filter on `CostLine.unit_cost` is denied by `.guarded(..)`
-        let semi_denied = (&orders)
-            .has(
-                (&lines).query(|l| l.unit_cost > 0),
-                |o, l| o.id == l.order_id,
-            )
-            .select(|o| o.id)
-            .guarded(&guard, &())
-            .all()
-            .run();
-        assert!(matches!(
-            semi_denied,
-            Err(GuardedError::Denied(ref d)) if d.field == "unit_cost" && d.usage == ColumnUsage::Filter
-        ));
-
-        // 3. System `.scoped(..)` mandatory predicates NEVER trip user column guards!
-        let scoped_orders: ScopedTable<'_, _, Order> =
-            (&orders).scoped(|o| o.secret == "system_tag");
-        let scoped_ok = (&scoped_orders)
-            .inner_join(&lines, |o, l| o.id == l.order_id)
-            .select(|o, l| (o.id, l.sku))
-            .guarded(&guard, &())
-            .all()
-            .run()
-            .unwrap();
-        assert_eq!(scoped_ok, vec![(10, "sku-1".to_owned())]);
-
-        // 4. `Permitted<Table>` participates directly in `.inner_join(..)` and `.has(..)`,
-        //    prepending its mandatory row scope AND enforcing column rules!
         let order_permit = Permit::new(Order::filter(|o| o.tenant == 42), guard.clone(), ());
-        let line_permit = Permit::new(CostLine::filter(|l| l.id > 0), guard.clone(), ());
-        let p_orders = orders.permit(&order_permit);
-        let p_lines = lines.permit(&line_permit);
+        let narrowed = order_permit.and_filter(&Order::filter(|o| o.id >= 5));
+        let permitted = orders.permit(&order_permit).permit(&narrowed);
+        let ids: Vec<i64> = (&permitted).select(|o| o.id).all().run().unwrap();
+        assert_eq!(ids, vec![10]);
+        let call = driver.calls().pop().unwrap();
+        assert_eq!(
+            call.params.iter().filter(|p| **p == Scalar::I64(42)).count(),
+            1,
+            "narrowing a permit must not duplicate its inherited mandatory predicate"
+        );
+        assert!(call.params.contains(&Scalar::I64(5)));
 
-        let p_denied = (&p_orders)
-            .inner_join(&p_lines, |o, l| o.id == l.order_id)
-            .select(|o, l| (o.secret, l.sku))
-            .all()
-            .run();
-        assert!(matches!(
-            p_denied,
-            Err(StorageError::Eval(EvalError::AccessDenied { ref field, .. })) if field == "secret"
-        ));
-
-        let p_semi_denied = (&orders)
-            .has(
-                (&p_lines).query(|l| l.unit_cost > 100),
-                |o, l| o.id == l.order_id,
-            )
-            .count()
-            .run();
-        assert!(matches!(
-            p_semi_denied,
-            Err(StorageError::Eval(EvalError::AccessDenied { ref field, .. })) if field == "unit_cost"
-        ));
-
+        // 2. Multi-relation joins and semi-joins compose row-scoped datasets natively (`scoped` / `scoped_permit`).
         let driver2 = MockSyncDriver::new(
             1,
             vec![vec![Scalar::I64(10), Scalar::Str("sku-1".into())]],
         );
         let db2 = Db::new(driver2.clone());
-        let narrowed = order_permit.and_filter(&Order::filter(|o| o.id >= 5));
-        let p_orders2 = db2.table::<Order>().permit(&order_permit).permit(&narrowed);
-        let p_lines2 = db2.table::<CostLine>().permit(&line_permit);
-        let p_ok = (&p_orders2)
-            .inner_join(&p_lines2, |o, l| o.id == l.order_id)
+        let s_orders = db2.table::<Order>().scoped_permit(&narrowed);
+        let s_lines = db2.table::<CostLine>().scoped(|l| l.id > 0);
+        let joined = (&s_orders)
+            .inner_join(&s_lines, |o, l| o.id == l.order_id)
             .select(|o, l| (o.id, l.sku))
             .all()
             .run()
             .unwrap();
-        assert_eq!(p_ok, vec![(10, "sku-1".to_owned())]);
-        let call = driver2.calls().pop().unwrap();
-        assert!(call.has_join);
-        assert_eq!(
-            call.params
-                .iter()
-                .filter(|p| **p == Scalar::I64(42))
-                .count(),
-            1
-        );
-        assert!(call.params.contains(&Scalar::I64(5)));
+        assert_eq!(joined, vec![(10, "sku-1".to_owned())]);
+        let call2 = driver2.calls().pop().unwrap();
+        assert!(call2.has_join);
+        assert!(call2.params.contains(&Scalar::I64(42)));
+        assert!(call2.params.contains(&Scalar::I64(5)));
     }
 }

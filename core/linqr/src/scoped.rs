@@ -4,7 +4,7 @@
 //! leading `.take(..)` / `.skip(..)` windows — can never inspect, widen, or bypass it.
 //! Storage enforces mandatory row filters on each relation before lowering its user stages.
 
-use crate::collections::{try_run, MemSource};
+use crate::collections::{try_run, MemSource, Owned};
 use crate::entity::Queryable;
 use crate::ir::{
     EvalError, Filter, LogicalPlan, LogicalStage, OrderState, Plan, PlanArena,
@@ -27,41 +27,11 @@ impl<S: LinqSource + Clone> Clone for Scoped<S> {
 impl<S: LinqSource> LinqSource for Scoped<S> {
     type Entity = S::Entity;
     type Family = S::Family;
-
-    fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
-        self.source.prior_touches(out);
-    }
 }
 
 impl<S: LinqSource + Clone> LinqSource for &Scoped<S> {
     type Entity = S::Entity;
     type Family = S::Family;
-
-    fn prior_touches(&self, out: &mut Vec<crate::ir::RecordedTouch>) {
-        self.source.prior_touches(out);
-    }
-}
-
-impl<S: LinqSource + Clone> Scoped<S> {
-    /// Narrows this scoped source further by conjoining an additional mandatory predicate.
-    pub fn scoped<R, F>(&self, f: F) -> Self
-    where
-        R: IntoFilter<S::Entity>,
-        F: Fn(&<S::Entity as Queryable>::Proxy) -> R,
-    {
-        Self {
-            source: self.source.clone(),
-            filter: self.filter.clone().query(f),
-        }
-    }
-
-    /// Narrows this scoped source further by conjoining another typed [`Filter`].
-    pub fn scoped_filter(&self, filter: &Filter<S::Entity>) -> Self {
-        Self {
-            source: self.source.clone(),
-            filter: self.filter.clone().then(filter),
-        }
-    }
 }
 
 impl<S: LinqSource> Scoped<S> {
@@ -72,10 +42,20 @@ impl<S: LinqSource> Scoped<S> {
         }
     }
 
+    fn narrow(self, filter: &Filter<S::Entity>) -> Self {
+        Self::new(self.source, self.filter.then(filter))
+    }
+
     pub(crate) fn into_scoped_parts(self) -> (S, Filter<S::Entity>) {
         (self.source, self.filter)
     }
 }
+
+/// Marker for base in-memory collections that accept mandatory row scopes and boundary permits.
+/// Intermediate pipeline nodes (`MemoryRelated`, `JoinedSource`, `Aggregated`, projected `Query`)
+/// intentionally do not implement this trait so scopes cannot attach mid-pipeline after a window.
+#[doc(hidden)]
+pub trait BaseMemSource: MemSource {}
 
 /// Shared capture and validation for a sealed source. Each provider
 /// determines where its private filter belongs (for example, on a join input).
@@ -98,11 +78,31 @@ pub trait ScopeExt: LinqSource {
     }
 }
 
-impl<S: MemSource> ScopeExt for S {
+impl<S: BaseMemSource> ScopeExt for S {
     type Scoped = Scoped<S>;
 
     fn scoped_filter(self, filter: &Filter<S::Entity>) -> Self::Scoped {
         Scoped::new(self, filter.clone())
+    }
+}
+
+impl<S: LinqSource + Clone> ScopeExt for &Scoped<S> {
+    type Scoped = Scoped<S>;
+
+    fn scoped_filter(self, filter: &Filter<S::Entity>) -> Self::Scoped {
+        self.clone().narrow(filter)
+    }
+}
+
+// Owned collections move their rows. Narrowing them never requires a clone.
+impl<C> ScopeExt for Scoped<Owned<C>>
+where
+    Owned<C>: MemSource,
+{
+    type Scoped = Self;
+
+    fn scoped_filter(self, filter: &Filter<Self::Entity>) -> Self {
+        self.narrow(filter)
     }
 }
 
@@ -115,19 +115,12 @@ impl<S: MemSource> MemSource for Scoped<S> {
         self.filter.validate()
     }
 
-    fn authorize_mem_plan(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        projection: crate::ir::ProjectionAccess<'_>,
-    ) -> Result<(), EvalError> {
-        self.source.authorize_mem_plan(plan, projection)
+    fn exact_len(&self) -> Option<usize> {
+        if self.filter.is_identity() { self.source.exact_len() } else { None }
     }
 
-    fn collect_mem_guards(
-        &self,
-        out: &mut Vec<(&'static crate::entity::Schema, crate::join::LeafPermitChecker)>,
-    ) {
-        self.source.collect_mem_guards(out);
+    fn as_rows(&self) -> Option<crate::collections::prepared::Rows<'_, Self::Entity>> {
+        if self.filter.is_identity() { self.source.as_rows() } else { None }
     }
 
     fn open_mem_cursor<'a, Out: 'a>(
@@ -141,7 +134,11 @@ impl<S: MemSource> MemSource for Scoped<S> {
         Self::Item: 'a,
     {
         self.validate_input()?;
-        let merged = prepend_scope_logical(&self.filter, &plan);
+        let merged = if self.filter.is_identity() {
+            plan
+        } else {
+            prepend_scope_logical(&self.filter, &plan)
+        };
         self.source.open_mem_cursor(merged, facts, map)
     }
 
@@ -153,6 +150,9 @@ impl<S: MemSource> MemSource for Scoped<S> {
         self,
         mut visit: impl FnMut(Self::Item) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
+        if self.filter.is_identity() {
+            return self.source.try_visit_until(visit);
+        }
         let mut keep = crate::collections::keeper(self.filter.prepare()?);
         self.source.try_visit_until(|item| {
             if keep(item.borrow())? {
@@ -179,19 +179,12 @@ impl<S: MemSource + Clone> MemSource for &Scoped<S> {
         Scoped::<S>::validate_input(self)
     }
 
-    fn authorize_mem_plan(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        projection: crate::ir::ProjectionAccess<'_>,
-    ) -> Result<(), EvalError> {
-        Scoped::<S>::authorize_mem_plan(self, plan, projection)
+    fn exact_len(&self) -> Option<usize> {
+        Scoped::<S>::exact_len(self)
     }
 
-    fn collect_mem_guards(
-        &self,
-        out: &mut Vec<(&'static crate::entity::Schema, crate::join::LeafPermitChecker)>,
-    ) {
-        Scoped::<S>::collect_mem_guards(self, out);
+    fn as_rows(&self) -> Option<crate::collections::prepared::Rows<'_, Self::Entity>> {
+        Scoped::<S>::as_rows(self)
     }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
@@ -263,6 +256,8 @@ pub fn prepend_scope_logical<T: Queryable>(
             LogicalStage::Group(spec) => LogicalStage::Group(spec.import_into(&mut data.arena, user_plan.arena())),
         });
     }
+    data.cursor_keys.extend(user_plan.cursor_keys().iter()
+        .map(|&id| data.arena.import_expr(user_plan.arena(), id)));
     if !user_plan.projections().is_empty() {
         data.projections = user_plan
             .projections()

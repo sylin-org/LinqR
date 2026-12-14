@@ -32,7 +32,7 @@ exclude = ["/tests"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-linqr = { path = "core/linqr", version = "=0.2.0-rc.1" }
+linqr = { path = "core/linqr", version = "=0.2.0-rc.1", default-features = false }
 linqr-macros = { path = "core/linqr-macros", version = "=0.2.0-rc.1" }
 linqr-fixture = { path = "core/linqr-fixture" }
 linqr-store = { path = "storage/linqr-store", version = "=0.2.0-rc.1", default-features = false }

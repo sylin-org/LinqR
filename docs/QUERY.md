@@ -270,9 +270,12 @@ let from_sqlite: Vec<Ticket> = sqlite.apply(&filtered).all().await?;
 let from_docs: Vec<Ticket> = docs.apply(&filtered).all().await?;
 ```
 
-A mandatory filter runs before the first caller stage. `.scoped(..)` consumes
-an owned dataset or filesystem handle. Use `(&table).scoped(..)` to keep the
-original handle available. `table.permit(&permit)` borrows the table.
+A mandatory filter runs before the first caller stage. Collections, datasets
+and filesystem handles support borrowing for `.scoped(..)`. A reusable scoped
+collection can initiate a join with `(&orders).join((&items).on(|o, i| o.id == i.order_id))`.
+Base single-entity sources also support `.permit(&permit)` and `.guarded(&guard, &ctx)`
+for boundary column and row rules, and `.scoped_permit(&permit)` to lift a permit's
+mandatory row scope into multi-relation joins.
 
 <!-- example: scope -->
 ```rust
@@ -398,11 +401,19 @@ redundant or contradictory rules (`policy.audit_rules()`).
 Save an audit with `Ticket::plan().audit(&policy)` and run it on multiple sources
 with `source.exec(&audit)`. Its plan contains the violation predicate.
 
-`.guarded(&guard, &context)` borrows a `Sync` context. `.permit(&permit)`
-attaches owned rules and an optional row filter. Combining them checks all
-applicable rules in one binding. Use `(&checked).count().run()?` to reuse a
-cloneable handle. A grant produced by `permit.and_filter(&extra)` shares its
-original checks. Wire output honors every bound guard, including borrowed ones.
+At a base single-entity source boundary, `.guarded(&guard, &context)` borrows a `Sync`
+context and `.permit(&permit)` attaches owned column rules and a sealed row filter.
+Combining them checks all applicable rules in one flat binding. Use `(&checked).count().run()?`
+to reuse a cloneable handle. A grant produced by `permit.and_filter(&extra)` shares its
+original checks. For multi-relation joins and semi-joins, attach row visibility per input
+occurrence with `.scoped(..)` or `.scoped_permit(&permit)`. The latter applies only
+the row predicate. Use it for trusted joins. Two inputs of the same Rust type keep
+independent row scopes.
+
+`on_access` observes approved column uses once every grant in the binding approves.
+Repeated references with the same usage count once per grant. `veil_scalar` formats each
+outgoing value, including JSON output, without requesting `ColumnUsage::Explain` (which
+is reserved for diagnostic rendering).
 
 With `feature = "router"`,
 `Router<T>` indexes thousands of `Filter<T>` standing queries for sub-linear event and CDC delta

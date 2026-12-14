@@ -3,7 +3,7 @@
 //! [`JsonDoc::new`] opens an in-memory [`JsonDocDb`] (`Db<'static, JsonDocDriver>`)
 //! backed by [`linqr_store`]'s universal query, join, permit, cursor, and monitor shell.
 //! [`JsonDocCompiler`] shares [`linqr_store::doc::DocumentCompiler`] and its cache with
-//! the MongoDB adapter, while [`eval`] executes the compiled [`DocPipeline`] over
+//! the MongoDB adapter. JsonDoc executes the compiled [`DocPipeline`] over
 //! collections of `serde_json::Value` trees.
 //!
 //! Nested structs become nested objects. An enum uses its variant name.

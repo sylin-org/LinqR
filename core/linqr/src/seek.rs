@@ -501,6 +501,9 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
 
     fn window(mut self, width: usize) -> LogicalPlan<T> {
         let data = self.exec_plan.data_mut();
+        // The window still consumes its ordering keys. Keep only those intrinsic
+        // expressions when a later terminal supplies the actual output projection.
+        data.cursor_keys = data.projections.split_off(self.layout.out_width);
         data.projections.truncate(width);
         if width == 0 {
             data.projection_start = 0;

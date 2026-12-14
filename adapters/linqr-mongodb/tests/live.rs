@@ -302,6 +302,34 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
         .await?;
     assert_eq!(permitted_ids, vec![1, 2, 3]);
 
+    // Layered boundary permits intersect row scopes and preserve column rules;
+    // `scoped_permit` lifts the mandatory row scope into multi-relation queries.
+    let first = Permit::from_filter(Product::filter(|p| p.id == 1));
+    let layered = async_products_owned.permit(&permit).permit(&first);
+    assert!(matches!(
+        (&layered).all().await,
+        Err(GuardedError::Denied(_))
+    ));
+    assert_eq!((&layered).pluck(|p| p.id).await?, vec![1]);
+    let eligible = async_products_owned
+        .scoped_permit(&permit)
+        .scoped_permit(&first);
+    let visible = (&async_products_owned)
+        .has(&eligible, |p, e| p.id == e.id)
+        .select(|p| p.discount)
+        .all()
+        .await?;
+    assert_eq!(visible, vec![Some(10)]);
+
+    let events = std::sync::Mutex::new(Vec::new());
+    let mut partial = tenant.order_by(|p| p.id).select(|p| p.id).rows()
+        .monitor(Monitor::new()
+            .on_start(|_| events.lock().unwrap().push(("start", 0)))
+            .on_cancel(|p| events.lock().unwrap().push(("cancel", p.yielded))));
+    assert_eq!(partial.next().await?, Some(1));
+    drop(partial);
+    assert_eq!(events.into_inner().unwrap(), [("start", 0), ("cancel", 1)]);
+
     let seen = std::sync::Mutex::new(Vec::new());
     let mut pages = tenant
         .order_by(|p| p.id)

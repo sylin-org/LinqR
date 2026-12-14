@@ -4,7 +4,7 @@
 //! `linqr-store` depends only on `linqr` (and optional `linqr-store-macros` for `#[relational]` /
 //! `#[sql]`). Concrete drivers (`linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, `linqr-jsondoc`)
 //! implement [`SyncDriver`] and/or [`AsyncDriver`] and inherit the full LinqR query surface,
-//! multi-relation joins, sealed [`Permit`](linqr::guard::Permit) scopes, stateless keyset
+//! multi-relation joins, mandatory row scopes, stateless keyset
 //! pagination, and [`Monitor`](linqr::Monitor) lifecycle instrumentation automatically.
 
 pub mod cache;

@@ -347,7 +347,7 @@ impl MongoArtifact {
     }
 
     /// Binds a single- or multi-collection aggregation pipeline, substituting `relations[slot]`
-    /// for each `$lookup.from` [`RelationSlot`].
+    /// for each `$lookup.from` [`RelationSlot`](linqr_store::RelationSlot).
     pub fn bind_with_relations<S: AsRef<str>>(
         &self,
         params: &[Scalar],

@@ -14,14 +14,15 @@ pub trait ExplainSource: LinqSource {
     fn explain<K>(self, question: &crate::Question<Self::Entity, K>) -> Self::Explanation
     where
         K: Terminal,
-        Self::Demand: From<K>,
+        K::Demand: From<K>,
+        Self::Demand: From<K::Demand>,
     {
         if let Some(error) = question.terminal().preparation_error() {
             return Self::explain_error(error);
         }
         self.explain_plan(
             question.plan().clone(),
-            question.terminal().clone().into(),
+            K::Demand::from(question.terminal().clone()).into(),
             question.describe(),
         )
     }

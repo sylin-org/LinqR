@@ -1,4 +1,4 @@
-//! Build queries over a [`LinqSource`] and execute them lazily through [`Exec`](crate::Exec) or [`Rows`](crate::Rows).
+//! Build queries over a [`LinqSource`] and execute them lazily through [`Exec`] or [`Rows`](crate::Rows).
 //!
 //! A [`Query`] combines a source with the relational stages the caller has composed.
 //! [`Executor`] and [`AsyncExecutor`] describe how sources execute finished plans.
@@ -585,6 +585,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
                 }
             });
         }
+        plan.cursor_keys.extend(other.cursor_keys().iter().copied().map(&mut import));
         if !other.projections().is_empty() {
             plan.projections = other.projections().iter().copied().map(import).collect();
             plan.projection_start = start + other.projection_start();
@@ -1003,12 +1004,6 @@ pub trait LinqSource: Sized {
     /// Execution family marker used by [`Exec`] for coherence-safe sync/async dispatch.
     #[doc(hidden)]
     type Family;
-
-    /// Collects any column accesses already embedded inside this source (such as pre-projected
-    /// stages, join branches, or semi-joins) so downstream [`Guard`](crate::guard::Guard) and
-    /// [`Permit`](crate::guard::Permit) wrappers inspect the complete query.
-    #[doc(hidden)]
-    fn prior_touches(&self, _out: &mut Vec<crate::ir::RecordedTouch>) {}
 
     /// Bind a saved [`Question`] to this source, returning a lazy [`Exec`] handle.
     fn exec<K>(

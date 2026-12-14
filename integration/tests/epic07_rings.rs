@@ -816,9 +816,8 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     );
     assert!(linqr_cedar::emit_when(&policy.compliant_filter()).is_err());
 
-    let order_guard = Guard::for_entity::<InvoiceOrder>().with(FinanceGuard);
-    let line_guard = Guard::for_entity::<InvoiceLine>().with(FinanceGuard);
-    let joined_guard = order_guard.join(&line_guard);
+    let order_guard = Guard::new().with(FinanceGuard);
+    let line_guard = Guard::new().with(FinanceGuard);
 
     let analyst = Role {
         finance_cleared: false,
@@ -853,11 +852,12 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     let sq_orders = &sq_orders_owned;
     let sq_lines = &sq_lines_owned;
 
-    let public_rows: Vec<(String, Decimal)> = sq_orders
-        .query(|o| o.tenant_id == 1 && o.id == 1)
-        .join(sq_lines.query(|l| l.tenant_id == 1).on(|o, l| o.id == l.order_id))
+    let tenant_orders = sq_orders.scoped(|o| o.tenant_id == 1);
+    let tenant_lines = sq_lines.scoped(|l| l.tenant_id == 1);
+    let public_rows: Vec<(String, Decimal)> = (&tenant_orders)
+        .query(|o| o.id == 1)
+        .join((&tenant_lines).on(|o, l| o.id == l.order_id))
         .select(|o, l| (o.customer, l.qty * l.unit_price))
-        .guarded(&joined_guard, &analyst)
         .order_by(|r| r.1)
         .all()
         .await
@@ -870,10 +870,9 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
         ]
     );
 
-    let denied_res = sq_orders
-        .join(sq_lines.on(|o, l| o.id == l.order_id))
-        .select(|o, l| (o.id, l.secret_cost))
-        .guarded(&joined_guard, &analyst)
+    let denied_res = sq_lines
+        .guarded(&line_guard, &analyst)
+        .select(|l| (l.order_id, l.secret_cost))
         .all()
         .await;
     assert!(matches!(denied_res, Err(GuardedError::Denied(_))));
@@ -896,12 +895,10 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     let json_db = JsonDoc::new();
     json_db.replace_named("orders", &orders).unwrap();
     json_db.replace_named("lines", &lines).unwrap();
-    let jd_orders = json_db.collection_named::<InvoiceOrder>("orders");
     let jd_lines = json_db.collection_named::<InvoiceLine>("lines");
-    let jd_denied = (&jd_orders)
-        .join((&jd_lines).on(|o, l| o.id == l.order_id))
-        .select(|_, l| l.secret_cost)
-        .guarded(&joined_guard, &analyst)
+    let jd_denied = (&jd_lines)
+        .guarded(&line_guard, &analyst)
+        .select(|l| l.secret_cost)
         .all()
         .run();
     assert!(matches!(jd_denied, Err(GuardedError::Denied(_))));

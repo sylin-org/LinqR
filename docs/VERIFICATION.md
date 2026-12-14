@@ -21,7 +21,10 @@ and `LINQR_TEST_MONGODB_URI` at isolated test instances.
 
 ```sh
 cargo tree -p linqr -e normal
-cargo tree -p linqr-store -e normal --all-features
+cargo tree -p linqr-store -e normal,features --all-features
+cargo check --locked -p linqr --no-default-features
+cargo check --locked -p linqr-store --no-default-features
+cargo check --locked -p linqr-store --all-features
 cargo test --locked --workspace
 cargo test --locked -p linqr --all-features --tests
 LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --locked --release -p linqr-integration --test algebra
@@ -55,7 +58,13 @@ in `README.md` and `docs/*.md` via `docs/tests/cases.rs`.
 - `adapters/linqr-sqlite/tests/checked_stages.rs` executes one projected seek
   question on Vec and SQLite with different scopes. It checks both pages, the
   implicit key, denial, inspection and a zero limit. `adapters/linqr-wire/tests/wire.rs`
-  covers JSON projection and paging.
+  covers JSON projection and paging, valid and malformed cursor keys, borrowed
+  and owned grants, diagnostic access and output veiling. The same-type
+  relationship tests in `checked_stages.rs` run on Vec and SQLite and check
+  the returned values, borrowed join inputs and the exact access notifications.
+  Saved windows retain their key requirements across rebinding and composition.
+- `adapters/linqr-stream/tests/feed.rs` checks that a refused mandatory filter on
+  an already scoped feed fails before polling for input.
 - `adapters/linqr-sqlite/src/driver.rs` checks the 32-row batch bound over 128
   and 100,000 rows, worker reuse and prompt cancellation of a queued job.
   `checked_stages.rs` interleaves readers and nested queries at 1, 2, 31, 32,

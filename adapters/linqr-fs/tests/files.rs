@@ -29,6 +29,17 @@ fn assert_same(a: &Plan<FileEntry>, b: &Plan<FileEntry>) {
     assert_eq!(a.describe(), b.describe());
 }
 
+#[test]
+fn narrowing_a_source_preserves_each_handle() {
+    let dir = tree();
+    let entries = fs.files(dir.path());
+    let rust = entries.scoped(|f| f.matching("**/*.rs"));
+    let nested = rust.scoped(|f| f.matching("nested/**"));
+    assert_eq!(entries.count().run().unwrap(), 5);
+    assert_eq!(rust.count().run().unwrap(), 3);
+    assert_eq!(nested.count().run().unwrap(), 2);
+}
+
 #[tokio::test]
 async fn one_predicate_across_every_spelling_and_destination() {
     let dir = tree();

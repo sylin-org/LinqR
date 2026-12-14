@@ -423,7 +423,7 @@ mod scenarios {
         assert_eq!(archived.len(), 1);
         assert_eq!(archived[0].id, 1);
 
-        let guard = Guard::for_entity::<Ticket>();
+        let guard = Guard::new();
         let context = ();
         example!(guard);
         assert!(!summary.to_string().is_empty());

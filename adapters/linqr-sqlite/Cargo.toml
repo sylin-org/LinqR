@@ -11,7 +11,7 @@ exclude.workspace = true
 license.workspace = true
 
 [dependencies]
-linqr.workspace = true
+linqr = { workspace = true, features = ["default"] }
 linqr-store = { workspace = true, default-features = false, features = ["sql"] }
 rusqlite = { workspace = true, features = ["hooks", "functions"] }
 

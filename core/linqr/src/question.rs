@@ -58,6 +58,9 @@ pub type PreparationError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Metadata contract for a terminal inside a [`Question`].
 pub trait Terminal: Clone {
+    /// The operation a source inspects. Row-producing terminals share one fetch demand.
+    type Demand;
+
     /// An invalid question has no execution plan to inspect.
     fn preparation_error(&self) -> Option<PreparationError> {
         None
@@ -140,6 +143,8 @@ impl<O> Clone for Measures<O> {
 }
 
 impl<O> Terminal for Measures<O> {
+    type Demand = Self;
+
     fn describe<T: Queryable>(&self, plan: &LogicalPlan<T>) -> String {
         struct Redacted;
         impl ScalarPresenter for Redacted {}
@@ -162,24 +167,32 @@ impl<O> Terminal for Measures<O> {
 }
 
 impl Terminal for RowCount {
+    type Demand = Self;
+
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
         "count".into()
     }
 }
 
 impl Terminal for Exists {
+    type Demand = Self;
+
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
         "exists".into()
     }
 }
 
 impl Terminal for NotExists {
+    type Demand = Self;
+
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
         "not_exists".into()
     }
 }
 
 impl Terminal for Cardinality {
+    type Demand = Self;
+
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
         match self {
             Self::ExactlyOne => "is_unique".into(),

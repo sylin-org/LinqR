@@ -37,9 +37,9 @@ The examples assume `tickets: Vec<Ticket>` and a function returning `Result`.
 | `select` | Project a field, tuple, computed value, or `#[derive(Projection)]` struct. | `open.select(\|t\| (t.id, t.points))` |
 | `select_fields` | Project a runtime-chosen list of column paths into `ScalarRow`s. | `Ticket::plan().select_fields(&["id", "title"])?` |
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
-| `scoped` / `scoped_filter` | Seal a mandatory row filter ahead of caller stages on any source. | `table.scoped(\|t\| t.tenant_id == tenant)` |
-| `permit` | Add a sealed row filter and column rules. | `table.permit(&permit)` |
-| `guarded` | Apply a guard with borrowed context. | `(&tickets).guarded(&guard, &ctx)` |
+| `scoped` / `scoped_filter` / `scoped_permit` | Seal a mandatory row filter ahead of caller stages on a base source (including join inputs). | `table.scoped(\|t\| t.tenant_id == tenant)` |
+| `permit` | Attach a sealed row filter and column rules at a base single-entity source boundary. | `table.permit(&permit)` |
+| `guarded` | Attach a column guard with borrowed context at a base single-entity source boundary. | `(&tickets).guarded(&guard, &ctx)` |
 
 ## Execute a terminal (`Exec`)
 

@@ -10,23 +10,27 @@ to JSON serialization. A narrowed permit could also repeat inherited checks.
 
 ## Decision
 
-A checked source carries one base handle, prior column uses and one set of grants.
-Binding a checked source extends that set. Each predicate and each column guard
-retains its own identity through permit cloning and narrowing. Independently created
-grants remain independent. A row-only scope keeps the native source error.
+A checked boundary source (`Restricted<'g, S>`) carries one base handle and one
+flat `Access<'g, T>` rule set. Attaching `.permit(&permit)` or `.guarded(&guard, &ctx)`
+is available only on base single-entity sources (`ScopeExt`) and on `Restricted`
+itself. Each predicate and each column guard retains its own identity through permit
+cloning and narrowing. Independently created grants remain independent. A row-only
+scope (`Scoped`) keeps the native source error and composes freely across joins and
+semi-joins.
 
-A dataset seals the first permit's predicates on the relation. Subsequent predicates
-remain pending until the binding prepares a question or supplies a join leaf.
-Joined shapes retain predicates on the shape they describe.
+Attaching a permit to a base source seals its row predicate through
+`ScopeExt::scoped_filter`. The binding keeps the original grant identities.
+Subsequent predicates remain pending inside `Access` until the terminal executes.
 
-A compiled wire selection can narrow its implicit projection at binding. The bound
-view owns both the actual output columns and their presenters. Explicit projections
-are never silently narrowed. A formatter signals replacement explicitly, so a
-numeric zero masked as text stays text.
+A compiled wire selection narrows its implicit projection at binding. The bound
+selection owns both the actual output columns and their presenters, and supports
+ordinary `.await` (`IntoFuture`) alongside `.run()`. Explicit projections are never
+silently narrowed. A formatter signals replacement explicitly, so a numeric zero
+masked as text stays text.
 
 ## Consequences
 
-Borrowed guards require a shareable context. Cloneable checked handles support
-borrowed execution. Layering grants leaves one authorization error boundary.
-Raw scalar rows still carry typed values. JSON callers use the view returned by
-the same binding to apply presentation rules.
+Borrowed guards require a `Sync` context. Cloneable checked handles support
+borrowed execution. Layering grants leaves one authorization error boundary at
+the base single-entity source, while core query combinators and `linqr-store`
+remain free of column-governance hooks.

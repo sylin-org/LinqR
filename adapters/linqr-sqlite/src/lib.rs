@@ -5,7 +5,7 @@
 //! synchronously (`.run()`, `.rows().next_sync()`) or asynchronously (`.await`, `.rows().next().await`)
 //! via LinqR's [`AsyncAdapter`](linqr::AsyncAdapter) execution model.
 //!
-//! [`SqliteCompiler`] lowers a [`PhysicalTemplate`](linqr_store::PhysicalTemplate) into SQL and a
+//! [`SqliteCompiler`] lowers a [`PhysicalTemplate`] into SQL and a
 //! binding recipe. Managed connections register `_linqr_*` scalar and aggregate UDFs for checked
 //! arithmetic and full-Unicode case folding; headless SQL compilation ([`compile_sqlite`],
 //! [`compile_sqlite_where`]) refuses expressions that require those functions.

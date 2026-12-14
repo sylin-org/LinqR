@@ -79,6 +79,13 @@ fn a_decision_does_not_depend_on_the_block_containing_the_next_error() {
 }
 
 #[test]
+fn narrowing_an_owned_collection_moves_non_clone_rows() {
+    let rows = vec![Row { id: 1, x: 0, y: 1 }, Row { id: 2, x: 1, y: 1 }];
+    let selected = rows.into_source().scoped(|r| r.id > 1).scoped(|r| r.x == r.y);
+    assert_eq!(selected.select(|r| r.id).all().run().unwrap(), [2]);
+}
+
+#[test]
 fn scope_and_page_share_one_demand() {
     let rows = vec![Row { id: 1, x: 2, y: 1 }, Row { id: 2, x: 1, y: 0 }];
     let scoped = rows.scoped(|r| r.x / r.y > 0);

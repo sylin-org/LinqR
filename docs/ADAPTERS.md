@@ -65,10 +65,19 @@ same row or error exactly once. Check that dropping the cursor releases the read
 A successful open supplies startup facts. If a pending open fails or is cancelled,
 the observer receives its initial facts before the corresponding terminal event.
 
-The store shell implements `linqr::guard::PermittedJoinSource` for tables and relationship
-queries. A custom join source opts into this capability only when it can preserve the
-mandatory row scope ahead of every user stage and check column access on each input.
-Test a denied column used only inside a join, even when the result omits that column.
+Implement `ScopeExt` only for base sources. For a reusable handle, implement it on
+`&Handle`. For an owned stream, consume the handle. The implementation supplies
+`type Scoped` and `scoped_filter`. Apply the filter ahead of every caller stage
+and preserve any capture error, even when the filter has no stages. Use
+`Filter::then` to narrow an existing filter. A database driver inherits this
+contract from `Dataset`.
+
+The `guard` feature supplies `.permit(&permit)` and `.guarded(&guard, &ctx)`
+at the base source. Those handles check columns for single-entity queries.
+For a trusted join, `.scoped_permit(&permit)` applies **only the row predicate**.
+Scope each input separately, including both occurrences of a self-join.
+Test a filter followed by a window and a semi-join. Verify that a derived
+relation cannot accept a fresh base scope after the window.
 
 ## Preparing an execution
 
@@ -86,24 +95,34 @@ A keyset page arrives as an ordinary bounded projection. Return the projected ce
 in order, including the trailing cursor keys and up to one lookahead row. The core
 decodes the page. Cursor tokens encode the actual ordering values. Check key
 columns as projected columns, including the implicit tie-breaker. Validate
-access before reporting a malformed cursor or zero limit.
+access before reporting a malformed cursor or zero limit. A cursor window keeps
+its effective keys when saved, composed or rebound. A later count requires those
+keys. Only the final projection determines which other fields the caller reads.
 
 ### Binding a wire query
 
-Use the `execute_*` methods for one-off JSON responses. For a reusable selection,
-call `compile_scalar_plan` or `compile_seek_plan`. Bind the compiled operation with
-`let (view, exec) = compiled.bind(source)?`. Run `exec` once and pass its result
-to `view.rows_to_json(&rows)`, `view.nested_rows_to_json(&rows)` or
-`view.page_to_json(page)`. Each binding supplies its own field list and presenter.
-Using a presenter from a different binding can expose values.
+Use the `execute_*` methods for one-off JSON responses. For reusable requests,
+call `compile_scalar_plan` or `compile_seek_plan` once. Run a bound selection with
+`compiled.bind(source)?.run()?` or `compiled.bind(source)?.await?`.
+Add `.nested()` before execution for nested JSON. The binding owns both the
+execution and the presentation rules. Its `.columns()` accessor describes the
+visible fields.
 
-Implicit selection includes only columns that every guard permits. An explicit
-request for a denied column fails. A formatter returns `Some(text)` for a
-replacement, even when the original number has the same spelling. `None` preserves
-the source value's JSON type. Conflicting replacements redact the value.
+Compilation checks names, types and request limits. It retains any supplied
+permit. Binding combines the permit with the source's grants. Implicit selection
+includes only columns that every grant permits. An explicit selection of a denied
+column fails on execution. A page used as a bounded input retains all cursor key
+requirements, even for a later `.count()`. A malformed cursor can fail at binding
+after those requirements have been checked.
 
-`compile_whole_plan` and `compile_filter` bind to ordinary queries. A compiled
-filter also supports `.matches(row)` with its mandatory scope and column checks.
+Use `veil_scalar` to transform an outgoing value. A formatter returns `Some(text)`
+for a replacement, even when the original number has the same spelling. `None`
+preserves the JSON type. Conflicting replacements redact the value. `Explain`
+controls diagnostics. Encoding authorized rows never requests diagnostic access.
+
+`compile_whole_plan` returns a reusable window. Use `compiled.bind(source)?` to
+obtain an ordinary query. A compiled filter supports both `.bind(source)` and
+`.matches(row)` with the same mandatory scope and column checks.
 
 ## Lowering and caching
 

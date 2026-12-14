@@ -322,7 +322,7 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     db.insert(&rows)?;
     let visible = Permit::new(
         Entry::filter(|r| r.active),
-        Guard::for_entity::<Entry>(),
+        Guard::new(),
         (),
     );
     let denied = Permit::new(Entry::filter(|r| r.active), Guard::new().with(HideId), ());
@@ -336,6 +336,35 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         [3, 3]
     );
     assert!(layered().query(|r| r.id > 0).count().run().is_err());
+
+    // A saved window consumes the effective keys even if a caller only counts.
+    struct HideProjection(&'static str);
+    impl GuardContributor<()> for HideProjection {
+        fn check_column(&self, col: &ColumnDef, usage: ColumnUsage, _: &()) -> AccessDecision {
+            if usage == ColumnUsage::Project && col.path == [self.0] {
+                AccessDecision::Deny("private projection".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+    let deny = |name| Permit::from_guard(Guard::new().with(HideProjection(name)), ());
+    let window = Entry::plan().order_by(|e| e.score)
+        .prepare_seek(None, 2)?.into_windowed_plan();
+    let composed = Entry::plan().query(|e| e.active).then(&window);
+    for plan in [&window, &composed] {
+        let count = plan.clone().count();
+        for field in ["score", "id"] {
+            let rule = deny(field);
+            assert!(matches!(rows.permit(&rule).exec(&count).run(),
+                Err(GuardedError::Denied(d)) if d.field == field && d.usage == ColumnUsage::Project));
+            assert!(matches!(table.permit(&rule).exec(&count).await,
+                Err(GuardedError::Denied(d)) if d.field == field && d.usage == ColumnUsage::Project));
+        }
+        let unrelated = deny("label");
+        assert_eq!(table.permit(&unrelated).exec(&count).await?, 2);
+        assert_eq!(rows.permit(&unrelated).exec(&count).run()?, 2);
+    }
 
     let ordered = Entry::plan()
         .order_by(|r| r.score)
@@ -475,4 +504,115 @@ async fn refill_errors_are_delivered_once_in_both_modes() -> anyhow::Result<()> 
         }
     }
     Ok(())
+}
+
+#[test]
+fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomically() {
+    use linqr::guard::{AccessDecision, ColumnUsage, GuardContributor};
+    use linqr::ir::ColumnDef;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Queryable)]
+    struct Task { id: i64, parent: i64, points: i64 }
+    #[derive(Default)]
+    struct Log(Mutex<Vec<(String, ColumnUsage)>>);
+    impl Log {
+        fn take(&self) -> Vec<(String, ColumnUsage)> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+    struct Rule(bool);
+    impl GuardContributor<Arc<Log>> for Rule {
+        fn check_column(&self, c: &ColumnDef, _: ColumnUsage, _: &Arc<Log>) -> AccessDecision {
+            if self.0 && c.path == ["points"] {
+                AccessDecision::Deny("private".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+        fn on_access(&self, c: &ColumnDef, u: ColumnUsage, log: &Arc<Log>) {
+            log.0.lock().unwrap().push((c.path.join("."), u));
+        }
+    }
+    let tasks = vec![
+        Task { id: 1, parent: 2, points: 8 },
+        Task { id: 2, parent: 0, points: 9 },
+    ];
+    let db = Sqlite::in_memory().unwrap();
+    let table = db.create_table::<Task>().unwrap();
+    db.insert(&tasks).unwrap();
+    let log = Arc::new(Log::default());
+    let rule = |deny| Guard::new().with(Rule(deny));
+    let permit = Permit::new(Task::filter(|t| t.id == 2), rule(true), log.clone());
+    let allow = Permit::from_guard(rule(false), log.clone());
+    let one_id_project = vec![("id".to_owned(), ColumnUsage::Project)];
+
+    macro_rules! check {
+        ($source:expr) => {{
+            let rows = $source;
+            let right = rows.scoped_permit(&permit);
+            let left = rows.scoped(|t| t.id == 1);
+            let narrower = left.scoped(|t| t.points > 0);
+            let ids = (&left).join((&right).on(|a, b| a.parent == b.id))
+                .select(|a, _| a.id).all().run().unwrap();
+            assert_eq!(ids, [1]);
+            let ids = (&left).inner_join(&right, |a, b| a.parent == b.id)
+                .inner_join(&narrower, |a, _, c| a.id == c.id)
+                .select(|a, b, c| (a.id, b.id, c.id)).all().run().unwrap();
+            assert_eq!(ids, [(1, 2, 1)]);
+            assert_eq!((&left).count().run().unwrap(), 1);
+            let matched = rows.has(&right, |a, b| a.parent == b.id).all().run().unwrap();
+            assert_eq!(matched.len(), 1);
+            assert_eq!(matched[0].points, 8);
+
+            let left = rows
+                .scoped_permit(&permit)
+                .lacks(rows.query(|b| b.points > 0), |a, b| a.parent == b.id)
+                .select(|t| t.id)
+                .all()
+                .run()
+                .unwrap();
+            assert_eq!(left, [2]);
+
+            let ids = rows
+                .inner_join(&right, |a, b| a.parent == b.id)
+                .query(|_, b| b.id == 2)
+                .select(|a, _| a.id)
+                .all()
+                .run()
+                .unwrap();
+            assert_eq!(ids, [1]);
+
+            assert_eq!(
+                rows.permit(&permit).select(|r| r.id).all().run().unwrap(),
+                [2]
+            );
+            assert_eq!(log.take(), one_id_project);
+
+            // A denial in any layered grant suppresses `on_access` across all grants.
+            assert!(rows
+                .permit(&allow)
+                .permit(&permit)
+                .select(|r| r.points)
+                .all()
+                .run()
+                .is_err());
+            assert!(log.take().is_empty());
+
+            let borrowed_allow = rule(false);
+            assert!(rows
+                .guarded(&borrowed_allow, &log)
+                .permit(&permit)
+                .select(|r| r.points)
+                .all()
+                .run()
+                .is_err());
+            assert!(log.take().is_empty());
+        }};
+    }
+    let scoped = table.scoped(|r| r.id == 2);
+    assert_eq!((&scoped).count().run().unwrap(), 1);
+    assert_eq!((&table).count().run().unwrap(), 2);
+    check!(&tasks);
+    check!(&table);
 }
