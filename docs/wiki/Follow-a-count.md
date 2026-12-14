@@ -9,12 +9,11 @@ before choosing where to run it.
 ## Try three sources
 
 Keep the import, `Ticket` and `backlog()` from [the ticket project](Run-the-example.md).
-Add these entries under `[dependencies]` alongside `linqr`.
+Add the two adapters and a runtime.
 
-```toml
-linqr-sqlite = { git = "https://github.com/sylin-org/LinqR", rev = "feaf8582d76a6eaf255c4fea19c1d9ad5e97d173" }
-linqr-stream = { git = "https://github.com/sylin-org/LinqR", rev = "feaf8582d76a6eaf255c4fea19c1d9ad5e97d173" }
-tokio = { version = "1", features = ["rt", "macros"] }
+```sh
+cargo add linqr-sqlite linqr-stream
+cargo add tokio --features rt,macros
 ```
 
 Replace the original `main` function with this block. The SQLite database

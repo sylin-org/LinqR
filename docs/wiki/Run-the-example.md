@@ -10,13 +10,7 @@ current stable Rust toolchain. No server or async runtime is required.
 ```sh
 cargo new ticket-review
 cd ticket-review
-```
-
-Add this line under `[dependencies]` in `Cargo.toml`. The revision keeps this
-tour reproducible while LinqR:Prelude evolves.
-
-```toml
-linqr = { git = "https://github.com/sylin-org/LinqR", rev = "feaf8582d76a6eaf255c4fea19c1d9ad5e97d173" }
+cargo add linqr
 ```
 
 Replace `src/main.rs` with the following program. Import the prelude and

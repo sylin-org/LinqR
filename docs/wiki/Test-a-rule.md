@@ -10,8 +10,7 @@ two rules. You can do this before connecting a database or writing a fixture.
 
 ## Ask for a counterexample
 
-In the [ticket project](Run-the-example.md), add `features = ["verify"]` inside
-the braces of the `linqr` dependency, after the revision and a comma.
+In the [ticket project](Run-the-example.md), run `cargo add linqr --features verify`.
 Insert this block just after the definitions of `current` and `proposed`.
 
 <!-- example: wiki_proof -->
@@ -23,8 +22,8 @@ if let Some(t) = change.added.materialize()? {
 }
 ```
 
-Run `cargo run`. On the example revision, LinqR found an **open, assigned
-ticket worth 8 points**. The assertion tests the generated ticket against
+Run `cargo run`. LinqR prints a ticket that only the proposed rule admits,
+such as an **open, assigned ticket worth 8 points**. The assertion tests the generated ticket against
 both original filters. Any ticket passing that assertion establishes that
 the two rules can disagree.
 

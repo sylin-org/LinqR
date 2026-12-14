@@ -29,7 +29,7 @@ can report about progress. Unsupported operations return an [error](#errors).
 
 Use the [ticket type, rows and rules](../README.md) in an
 async function that returns `Result`. Add [the adapter dependencies](COMPATIBILITY.md#choose-dependencies)
-at the same revision as `linqr`.
+beside `linqr`.
 
 For a disposable SQLite table, add `linqr-sqlite` and run this before asking the
 database. The table holds a copy of your vector's rows.

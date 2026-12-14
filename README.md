@@ -100,11 +100,11 @@ A database adapter never fetches rows to finish the work in your process.
 
 LinqR is in [Prelude](VISION.md#prelude), and APIs can change between releases.
 
-1. Add `linqr` under `[dependencies]` in `Cargo.toml`. Add `rev = "…"` to pin a
-   revision, and use the same one for [every LinqR crate](docs/COMPATIBILITY.md#choose-dependencies).
+1. Add `linqr` to your project. [Each adapter](docs/COMPATIBILITY.md#choose-dependencies)
+   is a crate you add the same way.
 
-   ```toml
-   linqr = { git = "https://github.com/sylin-org/LinqR" }
+   ```sh
+   cargo add linqr
    ```
 
 2. Import the prelude and derive `Queryable` on your type.

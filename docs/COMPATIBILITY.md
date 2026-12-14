@@ -9,8 +9,9 @@ The workspace requires Rust 1.89 or later. CI checks every workspace target on
 the compiler version declared in the [workspace manifest](../Cargo.toml).
 
 LinqR is available under your choice of [MIT](../LICENSE-MIT) or
-[Apache-2.0](../LICENSE-APACHE). Pin the engine and adapters to the same
-release and commit your application's lockfile.
+[Apache-2.0](../LICENSE-APACHE). Each adapter requires the core release it was
+built with, so Cargo keeps the engine and adapters on one release. Commit your
+application's lockfile.
 
 ## Try it locally
 
@@ -46,8 +47,8 @@ linqr-sqlite = { path = "../LinqR/adapters/linqr-sqlite" }
 
 ## Choose dependencies
 
-Start with the [core dependency](../README.md#quick-start). Use a local path or
-pin the same Git revision for every LinqR crate.
+Start with the [core dependency](../README.md#quick-start) from crates.io. To
+build from a checkout or from Git instead, take every LinqR crate from the same place.
 
 - For collections, policies (`policy` default), guards (`guard` default), static
   filter proofs (`verify`) and standing-query routing (`router`), `linqr`

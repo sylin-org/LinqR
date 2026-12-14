@@ -109,9 +109,8 @@ dependencies, so they cannot catch a missing feature in a reader's manifest.
 
 Render the pages for the GitHub wiki with
 `python -B .github/render_wiki.py --out target/wiki`. Lesson links become wiki
-URLs, repository links point at the example revision and the example markers
-stay behind. The command warns when a page pins another revision or links a
-file the pinned revision lacks, and renders the pages either way. Add
+URLs, repository links point at the main branch and the example markers
+stay behind. The command warns about a link to a file this checkout lacks. Add
 `--check <wiki checkout>` to list the pages that differ from a clone of the wiki. Copy the rendered pages and `_Sidebar.md` into that clone
 and push them together.
 
