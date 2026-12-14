@@ -1,6 +1,6 @@
-use linqr::ir::{AggregateOp, EvalError, LogicalPlan};
+use linqr::ir::{EvalError, LogicalPlan};
 use linqr::prelude::*;
-use linqr::{AsyncAdapter, AsyncExecutor, Cardinality, Fetch};
+use linqr::{question::{Measures, Question}, AsyncAdapter, AsyncExecutor, Cardinality, Fetch};
 use std::future::{ready, Ready};
 
 #[derive(Queryable)]
@@ -45,13 +45,13 @@ impl AsyncExecutor for AsyncTickets {
 
     fn aggregate_async<Out: FromRow>(
         self,
-        _plan: LogicalPlan<Ticket>,
-        _ops: Vec<AggregateOp>,
+        _question: Question<Ticket, Measures<Out>>,
     ) -> Self::AggregateFuture<Out> {
         unreachable!()
     }
 }
 
 fn main() {
+    // All async terminals are implemented, but this source cannot run synchronously.
     let _ = AsyncTickets.query(|t| t.open).all().run();
 }

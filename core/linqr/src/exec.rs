@@ -14,7 +14,7 @@ use crate::entity::{ColumnType, FromRow, HasKey, Queryable};
 use crate::group::Summary;
 use crate::inspect::ExplainSource;
 use crate::ir::{
-    EvalError, ExprNode, LogicalPlan, LogicalStage, Plan, Projected, Scalar, ScalarRow, SortDir,
+    EvalError, LogicalPlan, LogicalStage, Plan, Projected, Scalar, ScalarRow, SortDir,
     WholeRowMode,
 };
 use crate::monitor::{unmonitored_report, ActiveRun, Observe, Reporting, RunFacts, RunReport};
@@ -89,15 +89,14 @@ pub trait ExecAsync<S, Mon = ()> {
     message = "`{S}` is an asynchronous source and cannot run `{Self}` synchronously with `.run()`",
     note = "await this `Exec` inside an `async` context (`.await`) instead"
 )]
-pub trait QuestionSync<S: LinqSource, Mon, Family> {
+pub trait QuestionSync<S: LinqSource, Mon, Family>: Sized {
     type Item: ?Sized;
     type Output;
     type Error: Display;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Self::Output, RunReport), Self::Error>
     where
@@ -170,8 +169,7 @@ where
     where
         Mon: Observe<Self::Item>,
     {
-        let q = self.question();
-        q.terminal().answer_sync(source, q.plan(), monitor)
+        Op::answer_sync(self.question(), source, monitor)
     }
 }
 
@@ -906,15 +904,14 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Vec<S::Item>, RunReport), EvalError>
     where
         Mon: Observe<S::Item>,
     {
-        collections::exec_mem_whole_all(source, plan, monitor)
+        collections::exec_mem_whole_all(source, question.plan(), monitor)
     }
 }
 
@@ -928,15 +925,14 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Vec<Out>, RunReport), EvalError>
     where
         Mon: Observe<Out>,
     {
-        collections::exec_mem_projected_all(source, plan, monitor)
+        collections::exec_mem_projected_all(source, question.plan(), monitor)
     }
 }
 
@@ -950,15 +946,14 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Option<S::Item>, RunReport), EvalError>
     where
         Mon: Observe<S::Item>,
     {
-        let mut plan = plan.clone();
+        let mut plan = question.plan().clone();
         collections::limit_to_first(&mut plan);
         let (rows, report) = collections::exec_mem_whole_all(source, &plan, monitor)?;
         Ok((rows.into_iter().next(), report))
@@ -975,15 +970,14 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Option<Out>, RunReport), EvalError>
     where
         Mon: Observe<Out>,
     {
-        let mut plan = plan.clone();
+        let mut plan = question.plan().clone();
         collections::limit_to_first(&mut plan);
         let (rows, report) = collections::exec_mem_projected_all(source, &plan, monitor)?;
         Ok((rows.into_iter().next(), report))
@@ -1000,15 +994,14 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Dest, RunReport), EvalError>
     where
         Mon: Observe<Dest::Item>,
     {
-        Dest::collect_mem(source, plan.clone(), monitor)
+        Dest::collect_mem(source, question.plan().clone(), monitor)
     }
 }
 
@@ -1021,15 +1014,14 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(usize, RunReport), EvalError>
     where
         Mon: Observe<usize>,
     {
-        run_sync_scalar(monitor, || collections::mem_count(source, plan))
+        run_sync_scalar(monitor, || collections::mem_count(source, question.plan()))
     }
 }
 
@@ -1042,15 +1034,14 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(bool, RunReport), EvalError>
     where
         Mon: Observe<bool>,
     {
-        run_sync_scalar(monitor, || collections::mem_exists(source, plan))
+        run_sync_scalar(monitor, || collections::mem_exists(source, question.plan()))
     }
 }
 
@@ -1063,16 +1054,15 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(bool, RunReport), EvalError>
     where
         Mon: Observe<bool>,
     {
         run_sync_scalar(monitor, || {
-            collections::mem_exists(source, plan).map(|b| !b)
+            collections::mem_exists(source, question.plan()).map(|b| !b)
         })
     }
 }
@@ -1086,16 +1076,15 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(bool, RunReport), EvalError>
     where
         Mon: Observe<bool>,
     {
         run_sync_scalar(monitor, || {
-            collections::mem_cardinality(source, plan, *self)
+            collections::mem_cardinality(source, question.plan(), *question.terminal())
         })
     }
 }
@@ -1110,16 +1099,14 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Out, RunReport), EvalError>
     where
         Mon: Observe<Out>,
     {
-        let ops = self.ops();
-        run_sync_scalar(monitor, || crate::group::eval_mem_aggregate(source, plan, ops))
+        run_sync_scalar(monitor, || crate::group::eval_mem_aggregate(source, question))
     }
 }
 
@@ -1133,18 +1120,17 @@ where
     type Error = SeekError<EvalError>;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(SeekPage<Out>, RunReport), SeekError<EvalError>>
     where
         Mon: Observe<SeekPage<Out>>,
     {
         run_sync_scalar(monitor, || {
-            let layout = self.layout.clone()?;
+            let layout = question.terminal().layout.clone()?;
             let (rows, _) =
-                collections::exec_mem_projected_all::<S, ScalarRow, ()>(source, plan, ())
+                collections::exec_mem_projected_all::<S, ScalarRow, ()>(source, question.plan(), ())
                     .map_err(SeekError::Source)?;
             layout
                 .finish(rows.into_iter().map(ScalarRow::into_vec))
@@ -1164,20 +1150,19 @@ where
     type Error = EvalError;
 
     fn answer_sync(
-        &self,
+        question: &Question<S::Entity, Self>,
         source: S,
-        plan: &LogicalPlan<S::Entity>,
         monitor: Mon,
     ) -> Result<(Self::Output, RunReport), EvalError>
     where
         Mon: Observe<Self::Item>,
     {
-        let policy = &self.policy;
+        let policy = &question.terminal().policy;
         run_sync_rows(
             monitor,
             || {
                 let (rows, _) =
-                    collections::exec_mem_projected_all::<S, S::Entity, ()>(source, plan, ())?;
+                    collections::exec_mem_projected_all::<S, S::Entity, ()>(source, question.plan(), ())?;
                 Ok(rows
                     .into_iter()
                     .map(|row| {
@@ -1207,15 +1192,14 @@ macro_rules! impl_executor_sync {
             type Error = S::Error;
 
             fn answer_sync(
-                &self,
+                question: &Question<S::Entity, Self>,
                 source: S,
-                plan: &LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(Vec<Out>, RunReport), S::Error>
             where
                 Mon: Observe<Out>,
             {
-                run_sync_rows(monitor, || source.exec_fetch(plan, Fetch::All), Ok)
+                run_sync_rows(monitor, || source.exec_fetch(question.plan(), Fetch::All), Ok)
             }
         }
 
@@ -1229,9 +1213,8 @@ macro_rules! impl_executor_sync {
             type Error = S::Error;
 
             fn answer_sync(
-                &self,
+                question: &Question<S::Entity, Self>,
                 source: S,
-                plan: &LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(Option<Out>, RunReport), S::Error>
             where
@@ -1239,7 +1222,7 @@ macro_rules! impl_executor_sync {
             {
                 run_sync_rows(
                     monitor,
-                    || source.exec_fetch(plan, Fetch::First),
+                    || source.exec_fetch(question.plan(), Fetch::First),
                     |rows| Ok(rows.into_iter().next()),
                 )
             }
@@ -1256,9 +1239,8 @@ macro_rules! impl_executor_sync {
             type Error = S::Error;
 
             fn answer_sync(
-                &self,
+                question: &Question<S::Entity, Self>,
                 source: S,
-                plan: &LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(Dest, RunReport), S::Error>
             where
@@ -1266,7 +1248,7 @@ macro_rules! impl_executor_sync {
             {
                 run_sync_rows(
                     monitor,
-                    || source.exec_fetch(plan, Dest::FETCH),
+                    || source.exec_fetch(question.plan(), Dest::FETCH),
                     |rows| Ok(Dest::from_vec(rows)),
                 )
             }
@@ -1281,15 +1263,14 @@ macro_rules! impl_executor_sync {
             type Error = S::Error;
 
             fn answer_sync(
-                &self,
+                question: &Question<S::Entity, Self>,
                 source: S,
-                plan: &LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(usize, RunReport), S::Error>
             where
                 Mon: Observe<usize>,
             {
-                run_sync_scalar(monitor, || source.exec_count(plan))
+                run_sync_scalar(monitor, || source.exec_count(question.plan()))
             }
         }
 
@@ -1302,15 +1283,14 @@ macro_rules! impl_executor_sync {
             type Error = S::Error;
 
             fn answer_sync(
-                &self,
+                question: &Question<S::Entity, Self>,
                 source: S,
-                plan: &LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(bool, RunReport), S::Error>
             where
                 Mon: Observe<bool>,
             {
-                run_sync_scalar(monitor, || source.exec_exists(plan))
+                run_sync_scalar(monitor, || source.exec_exists(question.plan()))
             }
         }
 
@@ -1323,15 +1303,14 @@ macro_rules! impl_executor_sync {
             type Error = S::Error;
 
             fn answer_sync(
-                &self,
+                question: &Question<S::Entity, Self>,
                 source: S,
-                plan: &LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(bool, RunReport), S::Error>
             where
                 Mon: Observe<bool>,
             {
-                run_sync_scalar(monitor, || source.exec_exists(plan).map(|b| !b))
+                run_sync_scalar(monitor, || source.exec_exists(question.plan()).map(|b| !b))
             }
         }
 
@@ -1344,15 +1323,14 @@ macro_rules! impl_executor_sync {
             type Error = S::Error;
 
             fn answer_sync(
-                &self,
+                question: &Question<S::Entity, Self>,
                 source: S,
-                plan: &LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(bool, RunReport), S::Error>
             where
                 Mon: Observe<bool>,
             {
-                run_sync_scalar(monitor, || source.exec_cardinality(plan, *self))
+                run_sync_scalar(monitor, || source.exec_cardinality(question.plan(), *question.terminal()))
             }
         }
 
@@ -1366,16 +1344,14 @@ macro_rules! impl_executor_sync {
             type Error = S::Error;
 
             fn answer_sync(
-                &self,
+                question: &Question<S::Entity, Self>,
                 source: S,
-                plan: &LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(Out, RunReport), S::Error>
             where
                 Mon: Observe<Out>,
             {
-                let ops = self.ops();
-                run_sync_scalar(monitor, || source.exec_aggregate(plan, ops))
+                run_sync_scalar(monitor, || source.exec_aggregate(question))
             }
         }
 
@@ -1390,21 +1366,20 @@ macro_rules! impl_executor_sync {
             type Error = SeekError<S::Error>;
 
             fn answer_sync(
-                &self,
+                question: &Question<S::Entity, Self>,
                 source: S,
-                plan: &LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(SeekPage<Out>, RunReport), SeekError<S::Error>>
             where
                 Mon: Observe<SeekPage<Out>>,
             {
                 run_sync_scalar(monitor, || {
-                    let layout = self
+                    let layout = question.terminal()
                         .layout
                         .clone()
                         .map_err(|e| e.map_source(S::Error::from))?;
                     let rows: Vec<ScalarRow> = source
-                        .exec_fetch(plan, Fetch::All)
+                        .exec_fetch(question.plan(), Fetch::All)
                         .map_err(SeekError::Source)?;
                     layout
                         .finish(rows.into_iter().map(ScalarRow::into_vec))
@@ -1424,19 +1399,18 @@ macro_rules! impl_executor_sync {
             type Error = S::Error;
 
             fn answer_sync(
-                &self,
+                question: &Question<S::Entity, Self>,
                 source: S,
-                plan: &LogicalPlan<S::Entity>,
                 monitor: Mon,
             ) -> Result<(Self::Output, RunReport), S::Error>
             where
                 Mon: Observe<Self::Item>,
             {
-                let policy = &self.policy;
+                let policy = &question.terminal().policy;
                 run_sync_rows(
                     monitor,
                     || {
-                        let rows: Vec<S::Entity> = source.exec_fetch(plan, Fetch::All)?;
+                        let rows: Vec<S::Entity> = source.exec_fetch(question.plan(), Fetch::All)?;
                         Ok(rows
                             .into_iter()
                             .map(|row| {
@@ -1759,10 +1733,10 @@ where
     type Fut = ObserveScalarFuture<S::AggregateFuture<Out>, Out, Mon>;
 
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
-        let (plan, _op) = binding.detach().into_parts();
+        let question = binding.detach();
         let start = Instant::now();
         ObserveScalarFuture::new(
-            source.aggregate_async::<Out>(plan, _op.into_ops()),
+            source.aggregate_async(question),
             monitor,
             start,
             RunFacts::output(1),
@@ -1878,20 +1852,6 @@ impl KeyArg<String> for &str {
     }
 }
 
-fn append_find_key<T: Queryable, O: HasKey, M>(mut plan: Plan<T, O, M>, key_scalar: Scalar) -> Plan<T, O, M> {
-    if plan.capture_error().is_some() {
-        return plan;
-    }
-    let key_expr = plan.logical.field_expr(O::KEY_FIELD);
-    let data = plan.logical.data_mut();
-    let param = data.arena.alloc_param_id(key_scalar);
-    let rhs = data.arena.intern(ExprNode::Param(param));
-    let eq = data.arena.intern(ExprNode::Cmp(crate::ir::CmpOp::Eq, key_expr, rhs));
-    data.stages.push(LogicalStage::Filter(eq));
-    data.refresh_mask();
-    plan
-}
-
 fn append_top_order<T: Queryable, O: Queryable, M: StagedMode, K: IntoOrder<O>, F: Fn(&O::Proxy) -> K>(
     plan: Plan<T, O, M>,
     n: usize,
@@ -1961,8 +1921,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     where
         O: HasKey,
     {
-        let filtered = append_find_key(self, key.into_key_scalar());
-        Question::new(filtered.logical, OneOp::new())
+        self.filter_key(key.into_key_scalar()).one()
     }
 
     /// Detached universal quantifier: `true` iff every surviving row satisfies `f` (vacuously `true` on empty).
@@ -2243,14 +2202,14 @@ mod tests {
         type Error = EvalError;
 
         fn answer_sync(
-            &self,
+            question: &Question<S::Entity, Self>,
             _: S,
-            _: &LogicalPlan<S::Entity>,
             monitor: (),
         ) -> Result<(u32, RunReport), EvalError> {
             run_sync_scalar(monitor, || {
-                self.0.set(self.0.get() + 1);
-                Ok(self.0.get())
+                let calls = question.terminal().0;
+                calls.set(calls.get() + 1);
+                Ok(calls.get())
             })
         }
     }

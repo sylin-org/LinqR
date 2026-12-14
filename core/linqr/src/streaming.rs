@@ -5,6 +5,14 @@ use crate::ir::{eval_expr, EvalError, LogicalPlan, LogicalStage, Plan, Scalar};
 
 use crate::collections::prepared::ScanPosition;
 
+/// The first operation that requires state beyond a single-row scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamBarrier {
+    Sort,
+    Group,
+    Distinct,
+}
+
 /// An arriving row resumes the same selection used by in-memory queries and pagers.
 pub struct StreamingStages<T: Queryable> {
     plan: LogicalPlan<T>,
@@ -12,11 +20,16 @@ pub struct StreamingStages<T: Queryable> {
 }
 
 impl<T: Queryable> StreamingStages<T> {
-    pub fn new(plan: LogicalPlan<T>) -> Option<Self> {
-        if plan.stages().iter().any(|s| matches!(s, LogicalStage::Sort(_) | LogicalStage::Group(_))) {
-            return None;
+    pub fn new(plan: LogicalPlan<T>) -> Result<Self, StreamBarrier> {
+        for stage in plan.stages() {
+            match stage {
+                LogicalStage::Filter(_) | LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
+                LogicalStage::Sort(_) => return Err(StreamBarrier::Sort),
+                LogicalStage::Group(spec) if spec.distinct => return Err(StreamBarrier::Distinct),
+                LogicalStage::Group(_) => return Err(StreamBarrier::Group),
+            }
         }
-        Some(Self { position: ScanPosition::for_stream(&plan), plan })
+        Ok(Self { position: ScanPosition::for_stream(&plan), plan })
     }
 
     pub fn is_done(&self) -> bool {
@@ -48,12 +61,12 @@ pub struct StreamingSelection<T: Queryable, Out, M> {
 }
 
 impl<T: Queryable, Out: FromRow, M> StreamingSelection<T, Out, M> {
-    pub fn new(plan: Plan<T, Out, M>) -> Option<Self> {
+    pub fn new(plan: Plan<T, Out, M>) -> Result<Self, StreamBarrier> {
         Self::from_logical(plan.logical)
     }
 
-    pub fn from_logical(plan: LogicalPlan<T>) -> Option<Self> {
-        Some(Self {
+    pub fn from_logical(plan: LogicalPlan<T>) -> Result<Self, StreamBarrier> {
+        Ok(Self {
             stages: StreamingStages::new(plan)?,
             values: Vec::new(),
             output: std::marker::PhantomData,
@@ -72,21 +85,4 @@ impl<T: Queryable, Out: FromRow, M> StreamingSelection<T, Out, M> {
             Ok(None)
         }
     }
-}
-
-/// Evaluates `plan`'s projection list (or returns `None` when unprojected) for an accepted row.
-#[doc(hidden)]
-pub fn eval_projected_scalars<T: Queryable>(
-    row: &T,
-    plan: &LogicalPlan<T>,
-) -> Result<Option<Vec<Scalar>>, EvalError> {
-    if plan.projections().is_empty() {
-        return Ok(None);
-    }
-    let arena = plan.arena();
-    let mut values = Vec::with_capacity(plan.projections().len());
-    for &id in plan.projections() {
-        values.push(eval_expr(&arena.nodes, &arena.params, id, row)?);
-    }
-    Ok(Some(values))
 }

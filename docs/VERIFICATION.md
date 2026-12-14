@@ -53,6 +53,22 @@ in `README.md` and `docs/*.md` via `docs/tests/cases.rs`.
 
 ## Local checks for reusable questions
 
+Run `cargo test --locked -p linqr-integration --test semantic_laws` without
+external services. These tests vary one aspect of the same question at a time.
+
+| What varies | What must agree |
+| --- | --- |
+| Key lookup, closure and `q!` after projection, grouping or a window | The first matching output row, including computed keys and misses |
+| Empty prefix, empty suffix and grouping of saved plans | The first capture error and the fields used by completed stages |
+| Filter subsets, ordering, skip, take and page delivery | The ordered IDs and counts computed independently in Rust |
+| Scope, attachment order, final and rolling summaries | The selected rows, totals and arithmetic errors |
+| Feed collection, first result and cursor reads | The same selected prefix and first demanded error |
+| Dropping a pending pull before, during or after selection | Each selected row arrives once and progress counts delivered rows |
+
+Vec, in-memory SQLite, JsonDoc and finite feeds exercise the operations they
+support. The [filesystem cases](../adapters/linqr-fs/tests/files.rs) also compare
+streaming selection with buffered execution.
+
 - `core/linqr/src/exec.rs` defines a test terminal with only a synchronous answer.
   Both a collection and a synchronous adapter can await it. Neither runs until polled.
 - `adapters/linqr-sqlite/tests/checked_stages.rs` executes one projected seek

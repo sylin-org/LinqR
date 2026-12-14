@@ -235,20 +235,6 @@ pub fn prepend_scope_logical<T: Queryable>(
     scope.clone().append_logical(user_plan)
 }
 
-/// Prepends `scope` onto `user_plan` and remaps a list of [`crate::ir::AggregateOp`] expressions
-/// from `user_plan.arena()` into the merged plan's arena.
-#[doc(hidden)]
-pub fn prepend_scope_logical_ops<T: Queryable>(
-    scope: &Filter<T>,
-    user_plan: &LogicalPlan<T>,
-    ops: &[crate::ir::AggregateOp],
-) -> (LogicalPlan<T>, Vec<crate::ir::AggregateOp>) {
-    let mut merged = prepend_scope_logical(scope, user_plan);
-    let arena = &mut merged.data_mut().arena;
-    let ops = ops.iter().map(|op| op.import_into(arena, user_plan.arena())).collect();
-    (merged, ops)
-}
-
 /// Typed [`Plan`] form of [`prepend_scope_logical`].
 #[doc(hidden)]
 pub fn prepend_scope_plan<T: Queryable, Out, M>(

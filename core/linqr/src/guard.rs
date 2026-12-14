@@ -1,7 +1,7 @@
 //! Boundary column-usage governance, value veiling, and sealed capabilities (`Guard`, `Permit`).
 //!
 //! [`Guard`] evaluates application column policies (`Filter`, `Sort`, `Project`, `Explain`) and
-//! scalar transformations (`veil_scalar`) against a finished [`LogicalPlan`] or [`Question`](crate::Question).
+//! scalar transformations (`veil_scalar`) against a finished [`LogicalPlan`] or [`Question`].
 //! [`Permit`] pairs a flat column policy set with a sealed mandatory row [`Filter`] at a source
 //! or wire boundary, keeping the core query algebra and physical storage tier completely
 //! governance-agnostic.
@@ -23,7 +23,7 @@ use crate::monitor::{ActiveRun, Observe, RunFacts, RunReport};
 #[cfg(test)]
 use crate::query::{AsyncExecutor, Fetch};
 use crate::query::LinqSource;
-use crate::question::{Exists, Measures, NotExists, RowCount};
+use crate::question::{Exists, Measures, NotExists, Question, RowCount};
 use crate::rows::{AsyncCursor, RowSource, SyncRowSource};
 use crate::scoped::{NarrowScope, ScopeExt};
 use crate::Queryable;
@@ -930,18 +930,16 @@ where
     type Error = GuardedError<Op::Error>;
 
     fn answer_sync(
-        &self,
+        question: &Question<R::Entity, Self>,
         source: R,
-        plan: &LogicalPlan<R::Entity>,
         monitor: Mon,
     ) -> Result<(Self::Output, RunReport), Self::Error>
     where
         Mon: Observe<Self::Item>,
     {
         let source = source.into_restricted();
-        match source.columns.check_access(plan, self.projection(), true) {
-            Ok(()) => self
-                .answer_sync(source.source, plan, monitor)
+        match source.columns.check_access(question.plan(), question.terminal().projection(), true) {
+            Ok(()) => Op::answer_sync(question, source.source, monitor)
                 .map_err(GuardedError::Source),
             Err(denied) => {
                 let err = GuardedError::Denied(denied);
@@ -1361,8 +1359,7 @@ mod tests {
     }
 
     struct MockAggregateFuture<T: Queryable, Out>(
-        Option<(Vec<T>, LogicalPlan<T>, Vec<AggregateOp>)>,
-        PhantomData<fn() -> Out>,
+        Option<(Vec<T>, Filter<T>, Question<T, Measures<Out>>)>,
     );
 
     impl<T: Queryable, Out> Unpin for MockAggregateFuture<T, Out> {}
@@ -1371,12 +1368,8 @@ mod tests {
         type Output = Result<Out, EvalError>;
 
         fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let (rows, plan, ops) = self.0.take().expect("polled after completion");
-            Poll::Ready(crate::group::eval_mem_aggregate(
-                rows.into_source(),
-                &plan,
-                &ops,
-            ))
+            let (rows, scope, question) = self.0.take().expect("polled after completion");
+            Poll::Ready(rows.scoped_filter(&scope).exec(&question).run())
         }
     }
 
@@ -1421,12 +1414,10 @@ mod tests {
 
         fn aggregate_async<Out: FromRow>(
             self,
-            plan: LogicalPlan<Self::Entity>,
-            ops: Vec<AggregateOp>,
+            question: Question<Self::Entity, Measures<Out>>,
         ) -> Self::AggregateFuture<Out> {
             self.invocations.fetch_add(1, Ordering::SeqCst);
-            let (plan, ops) = crate::scoped::prepend_scope_logical_ops(&self.scope, &plan, &ops);
-            MockAggregateFuture(Some((self.rows, plan, ops)), PhantomData)
+            MockAggregateFuture(Some((self.rows, self.scope, question)))
         }
     }
 

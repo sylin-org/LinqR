@@ -1,0 +1,348 @@
+//! Vary how callers express one question. Keep the facts and the expected answer fixed.
+use futures_util::{stream, TryStreamExt};
+use linqr::ir::FieldId;
+use linqr::prelude::*;
+use linqr_jsondoc::JsonDoc;
+use linqr_sqlite::Sqlite;
+use linqr_stream::Feed;
+
+// A key away from slot zero catches accidental references to the first field.
+#[derive(Queryable, Clone, Debug, PartialEq, Eq)]
+struct Ticket {
+    title: String,
+    points: i64,
+    id: i64,
+}
+
+fn tickets() -> Vec<Ticket> {
+    [(2, 10), (5, 20), (9, 30)]
+        .into_iter()
+        .map(|(id, points)| Ticket {
+            title: format!("item {id}"),
+            points,
+            id,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn find_means_filter_then_one_at_the_current_stage() -> anyhow::Result<()> {
+    let rows = tickets();
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Ticket>()?;
+    db.insert(&rows)?;
+    let json = JsonDoc::new();
+    json.replace(&rows)?;
+    let docs = json.collection::<Ticket>();
+
+    // Rebinding after a window, a second grouping and a saved suffix must
+    // resolve the key against the same output as an ordinary predicate.
+    let mut duplicates = rows.clone();
+    duplicates.extend(rows.iter().cloned());
+    let unique = Ticket::plan().distinct();
+    let sorted = unique.clone().order_by(|t| t.id);
+    let suffix = Ticket::plan().query(|t| t.points >= 20).distinct();
+    for (plan, eligible) in [
+        (unique.clone(), vec![2, 5, 9]),
+        (sorted.clone().skip(1).take(1), vec![5]),
+        (sorted.clone().take(0), vec![]),
+        (unique.clone().distinct(), vec![2, 5, 9]),
+        (unique.then(&suffix), vec![5, 9]),
+    ] {
+        for key in [2, 5, 9, 42] {
+            let expected = rows
+                .iter()
+                .find(|t| t.id == key && eligible.contains(&key))
+                .cloned();
+            let lookup = plan.clone().find(key);
+            let plain = plan.clone().query(|t| t.id == key).one();
+            let explicit = plan.clone().query(q!(|t| t.id == key)).one();
+            for predicate in [&plain, &explicit] {
+                assert_eq!(lookup.plan().stages(), predicate.plan().stages());
+                assert_eq!(lookup.plan().projections(), predicate.plan().projections());
+                assert_eq!(lookup.plan().arena().nodes, predicate.plan().arena().nodes);
+                assert_eq!(
+                    lookup.plan().arena().params,
+                    predicate.plan().arena().params
+                );
+            }
+            for question in [&plain, &explicit, &lookup] {
+                assert_eq!(rows.exec(question).run()?, expected);
+                assert_eq!((&table).exec(question).run()?, expected);
+                assert_eq!((&table).exec(question).await?, expected);
+                assert_eq!((&docs).exec(question).run()?, expected);
+            }
+            assert_eq!(duplicates.apply(&plan).find(key).run()?, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn identity_and_association_preserve_captured_work_even_on_refusal() {
+    let rows = tickets();
+    let a = Ticket::plan().query(|t| t.title.len() > 1);
+    let b = Ticket::plan().query(|t| t.points > 0);
+    let bad_order = |t: &TicketProxy| {
+        (
+            t.id,
+            if t.points > 0 {
+                SortDir::Asc
+            } else {
+                SortDir::Desc
+            },
+        )
+    };
+    let c = Ticket::plan().order_by(bad_order);
+    let direct = b.clone().order_by(bad_order);
+    let expected = Err(EvalError::Capture(CaptureError::RowDependentDirection));
+    for (plan, fields) in [
+        (direct.clone(), vec![FieldId(1)]),
+        (Ticket::plan().apply(&direct), vec![FieldId(1)]),
+        (direct.then(&Ticket::plan()), vec![FieldId(1)]),
+        (a.clone().then(&b).then(&c), vec![FieldId(0), FieldId(1)]),
+        (a.then(&b.then(&c)), vec![FieldId(0), FieldId(1)]),
+    ] {
+        assert_eq!(plan.needed_fields(false), fields);
+        for id in 0..Ticket::LEAVES {
+            let field = FieldId(id as u16);
+            assert_eq!(plan.mentions(field), fields.contains(&field));
+        }
+        assert_eq!(rows.apply(&plan).count().run(), expected);
+        assert_eq!(rows[..0].apply(&plan).count().run(), expected);
+    }
+}
+
+#[tokio::test]
+async fn stage_boundaries_preserve_membership_order_and_demand() -> anyhow::Result<()> {
+    let mut rows = tickets();
+    rows.reverse();
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Ticket>()?;
+    db.insert(&rows)?;
+    let json = JsonDoc::new();
+    json.replace(&rows)?;
+    let docs = json.collection::<Ticket>();
+
+    // Enumerate every membership pattern, including an empty input to the window.
+    for mask in 0..(1 << rows.len()) {
+        let mut ids: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, t)| t.id)
+            .collect();
+        ids.sort_unstable();
+        let a = Ticket::plan().query(|t| t.id.is_in(&ids));
+        let b = Ticket::plan().distinct().order_by(|t| t.id);
+        for skip in 0..=rows.len() {
+            let c = Ticket::plan().skip(skip).take(2);
+            let expected: Vec<_> = ids.iter().copied().skip(skip).take(2).collect();
+            let direct = Ticket::plan()
+                .query(q!(|t| t.id.is_in(&ids)))
+                .distinct()
+                .order_by(|t| t.id)
+                .skip(skip)
+                .take(2);
+            for plan in [
+                direct,
+                a.clone().then(&b).then(&c),
+                a.clone().then(&b.clone().then(&c)),
+            ] {
+                let selected = plan.select(|t| t.id);
+                let all = selected.clone().all();
+                let (observed, report) = rows.exec(&all).report().run()?;
+                assert_eq!(observed, expected);
+                assert_eq!(report.progress.yielded as usize, expected.len());
+                assert_eq!(rows.apply(&selected).all().run()?, expected);
+                assert_eq!((&table).exec(&all).await?, expected);
+                assert_eq!((&docs).exec(&all).run()?, expected);
+                let mut pages = (&table).apply(&selected).rows().pages(1);
+                let mut paged = vec![];
+                while let Some(items) = pages.next().await? {
+                    paged.extend(items);
+                }
+                assert_eq!(paged, expected);
+                assert_eq!(rows.apply(&selected).exists().run()?, !expected.is_empty());
+                assert_eq!((&table).apply(&selected).count().run()?, expected.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()> {
+    let rows = tickets();
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Ticket>()?;
+    db.insert(&rows)?;
+    let json = JsonDoc::new();
+    json.replace(&rows)?;
+    let docs = json.collection::<Ticket>();
+
+    // The scope reads a string and the summary reads two different integers.
+    // A stale expression ID could produce a panic or a plausible, wrong total.
+    let base = Ticket::plan().query(|t| t.points < 30);
+    let question = base
+        .clone()
+        .summarize(|g| (g.count(), g.sum(|t| t.points * 3), g.sum(|t| t.id + 7)));
+    let feed = || Feed::new(stream::iter(tickets()));
+    for cutoff in [0, 5, 12] {
+        let scope = Ticket::filter(|t| t.title.starts_with("item") && t.id >= cutoff);
+        let mut prefixes = Vec::new();
+        let mut expected = (0u64, 0i64, 0i64);
+        for row in rows.iter().filter(|t| t.id >= cutoff && t.points < 30) {
+            expected.0 += 1;
+            expected.1 += row.points * 3;
+            expected.2 += row.id + 7;
+            prefixes.push(expected);
+        }
+        if prefixes.is_empty() {
+            prefixes.push(expected);
+        }
+        let visible = Permit::from_filter(scope.clone());
+        let columns = Permit::from_guard(Guard::new(), ());
+        for bound in [
+            rows.permit(&visible).permit(&columns),
+            rows.permit(&columns).permit(&visible),
+        ] {
+            assert_eq!((&bound).exec(&question).run()?, expected);
+            assert_eq!((&bound).exec(&question).await?, expected);
+        }
+        assert_eq!(table.scoped_filter(&scope).exec(&question).await?, expected);
+        assert_eq!(docs.scoped_filter(&scope).exec(&question).run()?, expected);
+        assert_eq!(
+            feed().scoped_filter(&scope).exec(&question).await?,
+            expected
+        );
+        let answers: Vec<_> = feed()
+            .scoped_filter(&scope)
+            .changes(&question)
+            .try_collect()
+            .await?;
+        assert_eq!(answers, prefixes);
+        let grouped = base
+            .clone()
+            .distinct()
+            .summarize(|g| (g.count(), g.sum(|t| t.points * 3), g.sum(|t| t.id + 7)));
+        assert_eq!(rows.scoped_filter(&scope).exec(&grouped).run()?, expected);
+        assert_eq!(table.scoped_filter(&scope).exec(&grouped).await?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn lookup_uses_the_computed_key_over_a_same_typed_column() -> anyhow::Result<()> {
+    #[derive(Projection, Debug, PartialEq)]
+    struct Label {
+        title: String,
+        id: i64,
+    }
+    impl linqr::HasKey for Label {
+        type Key = i64;
+        const KEY_FIELD: FieldId = FieldId(1);
+    }
+
+    let rows = tickets();
+    let sql = Sqlite::in_memory()?;
+    let table = sql.create_table::<Ticket>()?;
+    sql.insert(&rows)?;
+    let projection = Ticket::plan().select(q!(|t| Label {
+        title: t.title,
+        id: t.id + 8
+    }));
+    for plan in [projection.clone(), projection.distinct()] {
+        for key in [10, 13, 17, 20, 30, 40] {
+            let expected = rows.iter().find(|t| t.id + 8 == key).map(|t| Label {
+                title: t.title.clone(),
+                id: key,
+            });
+            let question = plan.clone().find(key);
+            assert_eq!(rows.exec(&question).run()?, expected);
+            assert_eq!((&table).exec(&question).run()?, expected);
+            assert_eq!(
+                rows.apply(&plan).query(|t| t.id == key).one().run()?,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_page_waits_do_not_change_delivery_or_progress() -> anyhow::Result<()> {
+    use futures_util::FutureExt;
+    use std::task::Poll;
+
+    for pause in 0..=3 {
+        let mut source = tickets().into_iter().enumerate().peekable();
+        let mut pending = true;
+        let input = stream::poll_fn(move |cx| {
+            if pending && source.peek().map_or(3, |(i, _)| *i) == pause {
+                pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(source.next().map(|(_, row)| row))
+        });
+        let mut rows = Feed::new(input)
+            .query(|t| t.id != 5)
+            .select(|t| t.id)
+            .rows();
+        assert!(rows.pull(4).now_or_never().is_none());
+        assert_eq!(rows.position(), 0);
+        assert_eq!(rows.next().await?, Some(2));
+        assert_eq!(rows.pull(3).await?, Some(vec![9]));
+        assert_eq!(rows.next().await?, None);
+        let progress = rows.report().unwrap().progress;
+        assert_eq!(progress.seen, Some(3));
+        assert_eq!(progress.yielded, 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_selected_rows_contribute_errors_to_a_scoped_measure() -> anyhow::Result<()> {
+    let rows = tickets();
+    let sql = Sqlite::in_memory()?;
+    let table = sql.create_table::<Ticket>()?;
+    sql.insert(&rows)?;
+    let feed = || Feed::new(stream::iter(tickets()));
+    let scope = Ticket::filter(|t| t.id != 5);
+    let cost = Ticket::plan().sum(|t| 12 / (t.id - 5));
+    let expected = -1;
+    assert_eq!(rows.scoped_filter(&scope).exec(&cost).run()?, expected);
+    assert_eq!(table.scoped_filter(&scope).exec(&cost).await?, expected);
+    assert_eq!(feed().scoped_filter(&scope).exec(&cost).await?, expected);
+    assert_eq!(rows.exec(&cost).run(), Err(EvalError::DivisionByZero));
+    assert!(matches!(
+        (&table).exec(&cost).await,
+        Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
+    ));
+    assert!(matches!(
+        feed().exec(&cost).await,
+        Err(linqr_stream::FeedError::Evaluation(
+            EvalError::DivisionByZero
+        ))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn feed_fetch_and_cursor_share_selection_and_first_error() -> anyhow::Result<()> {
+    let feed = || Feed::new(stream::iter(tickets()));
+    let cost = Ticket::plan().select(|t| 12 / (t.id - 5));
+    let error = linqr_stream::FeedError::Evaluation(EvalError::DivisionByZero);
+    assert_eq!(feed().apply(&cost).one().await?, Some(-4));
+    assert_eq!(feed().apply(&cost).all().await, Err(error.clone()));
+    let mut cursor = feed().apply(&cost).rows();
+    assert_eq!(cursor.next().await?, Some(-4));
+    assert!(matches!(cursor.next().await, Err(PageError::Source(e)) if e == error));
+    let scope = Ticket::filter(|t| t.id != 5);
+    let scoped = || feed().scoped_filter(&scope);
+    let expected = vec![-4, 3];
+    assert_eq!(scoped().apply(&cost).all().await?, expected);
+    assert_eq!(scoped().apply(&cost).rows().pull(3).await?, Some(expected));
+    Ok(())
+}

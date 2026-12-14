@@ -348,12 +348,10 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
     /// Deduplicates surviving rows across all current output columns using two-valued `Scalar`
     /// equality (`None == None`, `-0.0 == 0.0`, normalized `Decimal`).
     pub fn distinct(mut self) -> Plan<T, Out, Projected> {
+        if self.capture_error().is_some() {
+            return Plan::from_logical(self.logical);
+        }
         let data = self.logical.data_mut();
-        let generation = data
-            .stages
-            .iter()
-            .filter(|s| matches!(s, LogicalStage::Group(_)))
-            .count() as u16;
         let keys: Vec<ExprId> = if data.projections.is_empty() {
             (0..T::LEAVES)
                 .map(|i| data.arena.intern(ExprNode::Field(FieldId(i as u16))))
@@ -363,27 +361,7 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         };
         let slots: Vec<crate::ir::GroupSlot> =
             (0..keys.len()).map(crate::ir::GroupSlot::Key).collect();
-        let projections: Vec<ExprId> = slots
-            .iter()
-            .enumerate()
-            .map(|(i, slot)| {
-                let ty = slot.output_type(&data.arena, &keys);
-                data.arena.intern(ExprNode::GroupSlot {
-                    generation,
-                    slot: i as u16,
-                    ty,
-                })
-            })
-            .collect();
-        data.stages.push(LogicalStage::Group(crate::ir::GroupSpec {
-            generation,
-            keys,
-            slots,
-            distinct: true,
-        }));
-        data.projections = projections;
-        data.projection_start = data.stages.len();
-        data.refresh_mask();
+        crate::group::append_slots(&mut self.logical, keys, slots, true);
         Plan::from_logical(self.logical)
     }
 
@@ -410,7 +388,10 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
     }
 
     fn predicate<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(&mut self, f: F) -> Result<ExprId, CaptureError> {
-        self.capture(|a| R::lower(a, f), |id, map| map(id))
+        self.capture_expr(|a| R::lower(a, f))
+    }
+    fn capture_expr(&mut self, build: impl FnOnce(&mut PlanArena) -> ExprId) -> Result<ExprId, CaptureError> {
+        self.capture(build, |id, map| map(id))
     }
     fn selection<P: IntoSelect<Out>, F: Fn(&Out::Proxy) -> P>(&mut self, f: F) -> Result<Vec<ExprId>, CaptureError> {
         self.capture(|a| P::lower(a, f), |ids, map| ids.into_iter().map(map).collect())
@@ -478,9 +459,25 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         } else {
             self.predicate(f)
         };
-        let Ok(e) = e else { return self };
+        self.with_filter(e)
+    }
+
+    // Key equality is an ordinary predicate over the current output schema.
+    pub(crate) fn filter_key(mut self, value: Scalar) -> Self
+    where
+        Out: HasKey,
+    {
+        let key = self.capture_expr(|arena| {
+            let field = arena.intern(ExprNode::Field(Out::KEY_FIELD));
+            arena.compare_literal(CmpOp::Eq, field, value)
+        });
+        self.with_filter(key)
+    }
+
+    fn with_filter(mut self, predicate: Result<ExprId, CaptureError>) -> Self {
+        let Ok(expr) = predicate else { return self };
         let plan = self.logical.data_mut();
-        plan.stages.push(LogicalStage::Filter(e));
+        plan.stages.push(LogicalStage::Filter(expr));
         plan.refresh_mask();
         self
     }
@@ -492,11 +489,8 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
     /// Appends the two-valued negation of `f` as an ordered `Filter` stage.
     pub fn unless<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(mut self, f: F) -> Self {
         let Ok(e) = self.predicate(f) else { return self };
-        let plan = self.logical.data_mut();
-        let neg = plan.arena.mk_negated(e);
-        plan.stages.push(LogicalStage::Filter(neg));
-        plan.refresh_mask();
-        self
+        let neg = self.logical.data_mut().arena.mk_negated(e);
+        self.with_filter(Ok(neg))
     }
     pub fn order_by<K: IntoOrder<Out>, F: Fn(&Out::Proxy) -> K>(mut self, f: F) -> Plan<T, Out, M::Staged>
     where
@@ -526,79 +520,6 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     /// Appends a specification written against the current output type.
     pub fn then<N, Next: ComposeMode<M>>(self, other: &Plan<O, N, Next>) -> Plan<T, N, Next::Output> {
         Plan::from_logical(self.append_logical(other))
-    }
-
-    pub(crate) fn append_logical(mut self, other: &LogicalPlan<O>) -> LogicalPlan<T> {
-        if self.capture_error().is_some() {
-            return self.logical;
-        }
-        let plan = self.logical.data_mut();
-        let start = plan.stages.len();
-        let gen_offset = plan
-            .stages
-            .iter()
-            .filter_map(|s| match s {
-                LogicalStage::Group(spec) => Some(spec.generation + 1),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let mut import =
-            |id| plan.arena.import_mapped_shifted(other.arena(), id, &plan.projections, gen_offset);
-        for stage in other.stages() {
-            plan.stages.push(match stage {
-                LogicalStage::Filter(id) => LogicalStage::Filter(import(*id)),
-                LogicalStage::Sort(keys) => LogicalStage::Sort(keys.iter().map(|k| SortSpec {
-                    expr: import(k.expr), dir: k.dir,
-                }).collect()),
-                LogicalStage::Skip(n) => LogicalStage::Skip(*n),
-                LogicalStage::Take(n) => LogicalStage::Take(*n),
-                LogicalStage::Group(spec) => {
-                    let keys = spec.keys.iter().map(|&k| import(k)).collect();
-                    let slots = spec
-                        .slots
-                        .iter()
-                        .map(|&slot| match slot {
-                            crate::ir::GroupSlot::Key(i) => crate::ir::GroupSlot::Key(i),
-                            crate::ir::GroupSlot::Aggregate(op) => {
-                                crate::ir::GroupSlot::Aggregate(match op {
-                                    crate::ir::AggregateOp::Count => crate::ir::AggregateOp::Count,
-                                    crate::ir::AggregateOp::Sum { expr, total } => {
-                                        crate::ir::AggregateOp::Sum { expr: import(expr), total }
-                                    }
-                                    crate::ir::AggregateOp::Min { expr } => {
-                                        crate::ir::AggregateOp::Min { expr: import(expr) }
-                                    }
-                                    crate::ir::AggregateOp::Max { expr } => {
-                                        crate::ir::AggregateOp::Max { expr: import(expr) }
-                                    }
-                                    crate::ir::AggregateOp::Avg { expr } => {
-                                        crate::ir::AggregateOp::Avg { expr: import(expr) }
-                                    }
-                                })
-                            }
-                        })
-                        .collect();
-                    LogicalStage::Group(crate::ir::GroupSpec {
-                        generation: spec.generation + gen_offset,
-                        keys,
-                        slots,
-                        distinct: spec.distinct,
-                    })
-                }
-            });
-        }
-        plan.cursor_keys.extend(other.cursor_keys().iter().copied().map(&mut import));
-        if !other.projections().is_empty() {
-            plan.projections = other.projections().iter().copied().map(import).collect();
-            plan.projection_start = start + other.projection_start();
-        }
-        // Column checks must see the same completed stages as a directly bound plan.
-        if let Some(error) = other.capture_error() {
-            plan.arena.refuse(error);
-        }
-        plan.refresh_mask();
-        self.logical
     }
 
     /// Composes another specification onto this plan. Alias for [`Plan::then`].
@@ -1348,13 +1269,7 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
-        let Ok(e) = self.plan.predicate(f) else {
-            return self;
-        };
-        let plan = self.plan.logical.data_mut();
-        let neg = plan.arena.mk_negated(e);
-        plan.stages.push(LogicalStage::Filter(neg));
-        plan.refresh_mask();
+        self.plan = self.plan.unless(f);
         self
     }
 
@@ -1466,8 +1381,7 @@ pub trait Executor: LinqSource {
 
     fn exec_aggregate<Out: FromRow>(
         &self,
-        plan: &LogicalPlan<Self::Entity>,
-        ops: &[AggregateOp],
+        question: &Question<Self::Entity, Measures<Out>>,
     ) -> Result<Out, Self::Error>;
 }
 
@@ -1497,8 +1411,7 @@ pub trait AsyncExecutor: LinqSource {
 
     fn aggregate_async<Out: FromRow>(
         self,
-        plan: LogicalPlan<Self::Entity>,
-        ops: Vec<AggregateOp>,
+        question: Question<Self::Entity, Measures<Out>>,
     ) -> Self::AggregateFuture<Out>;
 }
 

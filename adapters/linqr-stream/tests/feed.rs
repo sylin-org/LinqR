@@ -311,6 +311,44 @@ fn named_plan_matches_the_collection_oracle_through_both_frontends() {
 }
 
 #[test]
+fn collection_decodes_each_arrival_before_asking_for_more() {
+    use linqr::{AsyncExecutor, Fetch};
+
+    // A destination can reject a valid scalar. A second poll would hide the
+    // decode error behind an unrelated upstream failure or an infinite wait.
+    struct Reject;
+    impl FromRow for Reject {
+        const WIDTH: usize = 1;
+        fn try_from_row(_: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
+            Err(DecodeError::new("rejected first row"))
+        }
+    }
+    for fetch in [Fetch::All, Fetch::First] {
+        let first = stream::iter([Event { id: 7, visible: true }]);
+        let feed = Feed::new(first.chain(stream::pending()));
+        let plan = Event::plan().select(|e| e.id);
+        let result = feed.fetch_async::<Reject>(plan.into(), fetch).now_or_never();
+        assert!(matches!(result, Some(Err(FeedError::Evaluation(EvalError::Decode(e))))
+            if e == DecodeError::new("rejected first row")));
+    }
+}
+
+#[test]
+fn collecting_selected_rows_yields_and_keeps_the_partial_result() {
+    let input = (0..257).map(|id| Event { id, visible: true });
+    let fetch = Feed::new(stream::iter(input)).select(|e| e.id).all().into_future();
+    fn assert_send(_: &impl Send) {}
+    assert_send(&fetch);
+    let mut pending = std::pin::pin!(fetch);
+    assert!(pending.as_mut().now_or_never().is_none());
+    let rows = (0..=257)
+        .find_map(|_| pending.as_mut().now_or_never())
+        .expect("a ready finite feed must make progress")
+        .unwrap();
+    assert_eq!(rows, (0..257).collect::<Vec<_>>());
+}
+
+#[test]
 fn continuously_ready_local_stream_yields_and_wakes_the_runner() {
     #[derive(Default)]
     struct WakeCount(AtomicUsize);

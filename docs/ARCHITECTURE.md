@@ -115,6 +115,17 @@ share the exact struct name without leaking `*Proj` wrapper types.
   A saved question stays borrowed through synchronous execution and first-poll
   execution. An asynchronous driver takes ownership when it needs the plan.
   [ADR 0045](adr/0045-suspended-sqlite-readers.md) covers SQLite's shared cursor.
+- **Expression ownership.** Each predicate, including `find(key)`, names fields
+  on the current output. A projection can turn a field into a computed expression
+  or a group slot. Composition, seek windows and storage lowering share
+  `LogicalStage`'s expression mapping. A failed capture retains the field uses
+  of every completed stage. See [ADR 0049](adr/0049-expression-ownership.md).
+- **Aggregation.** A `Question<T, Measures<Out>>` pairs the operations with the
+  plan that owns their expressions. A scoped source can change which rows it
+  offers to `MeasureFold` while the fold reads from that original plan.
+  Collections use the same fold for general summaries and grouped results.
+  The filesystem streams entries directly when possible. A sort or group runs
+  on the inventory through the collection executor.
 - **Restrictions.** `ScopeExt::scoped_filter` seals a mandatory predicate on a
   base source. Each input of a join or semi-join owns its row scope. The
   `guard` feature adds column checks to single-entity sources through
@@ -130,7 +141,10 @@ share the exact struct name without leaking `*Proj` wrapper types.
   library compiles against core with all optional features disabled.
 - **Traversal.** `Rows` owns one opening operation, cursor and partial page. `next()`,
   `pull(n)` and `pages(n)` share the [same delivery rules](QUERY.md#reading-rows-and-pages).
-  Dropping the traversal cancels outstanding work. `ActiveRun` owns the monitor
+  On a feed, `.all()` and `.one()` drive the same cursor with a shared input
+  budget per poll. The file walker and feed cursor both use `StreamingSelection`
+  to decode each accepted row. Dropping the traversal cancels outstanding work.
+  `ActiveRun` owns the monitor
   from the first pull through exactly one finish, error or cancellation event.
 - **Standalone observation (`Monitor`):** Observation lives outside `Plan` and attaches at the
   execution leaf via `.monitor(mon)` or `.report()`, keeping logical plans pure and reusable.

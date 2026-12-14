@@ -12,8 +12,9 @@ use crate::plan::{
     StorageError, StorageRelation, TerminalDemand,
 };
 use linqr::inspect::ExplainSource;
+use linqr::question::{Measures, Question};
 use linqr::ir::{
-    AggregateOp, EvalError, Filter, LogicalPlan, Plan, Scalar, Schema,
+    EvalError, Filter, LogicalPlan, Plan, Scalar, Schema,
 };
 use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
@@ -1047,11 +1048,10 @@ impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for Dataset<'_, D,
 
     fn exec_aggregate<Out: FromRow>(
         &self,
-        plan: &LogicalPlan<Self::Entity>,
-        ops: &[AggregateOp],
+        question: &Question<Self::Entity, Measures<Out>>,
     ) -> Result<Out, Self::Error> {
         self.input
-            .prepare_request(plan, TerminalDemand::Aggregate(ops.to_vec()), None, false)?
+            .prepare_request(question.plan(), question.terminal().clone().into(), None, false)?
             .aggregate_sync()
     }
 }
@@ -1085,10 +1085,9 @@ impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for &Dataset<'_, D
 
     fn exec_aggregate<Out: FromRow>(
         &self,
-        plan: &LogicalPlan<Self::Entity>,
-        ops: &[AggregateOp],
+        question: &Question<Self::Entity, Measures<Out>>,
     ) -> Result<Out, Self::Error> {
-        (*self).exec_aggregate(plan, ops)
+        (*self).exec_aggregate(question)
     }
 }
 
@@ -1125,10 +1124,9 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
 
     fn aggregate_async<Out: FromRow>(
         self,
-        plan: LogicalPlan<T>,
-        ops: Vec<AggregateOp>,
+        question: Question<T, Measures<Out>>,
     ) -> Self::AggregateFuture<Out> {
-        (&self).aggregate_async(plan, ops)
+        (&self).aggregate_async(question)
     }
 }
 
@@ -1183,12 +1181,12 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
 
     fn aggregate_async<Out: FromRow>(
         self,
-        plan: LogicalPlan<Self::Entity>,
-        ops: Vec<AggregateOp>,
+        question: Question<Self::Entity, Measures<Out>>,
     ) -> Self::AggregateFuture<Out> {
+        let (plan, measures) = question.into_parts();
         PreparedRequest::aggregate_async(self.input.prepare_request(
             &plan,
-            TerminalDemand::Aggregate(ops),
+            measures.into(),
             None,
             false,
         ))

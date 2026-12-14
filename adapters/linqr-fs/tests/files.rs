@@ -50,6 +50,31 @@ fn narrowing_a_source_preserves_each_handle() {
 }
 
 #[tokio::test]
+async fn buffered_questions_match_the_same_inventory_in_memory() {
+    let dir = tree();
+    let entries = fs.files(dir.path());
+    let rows = (&entries).all().run().unwrap();
+    let scope = FileEntry::filter(|f| f.matching("**/*.rs"));
+    let memory = rows.scoped_filter(&scope);
+    let files = entries.scoped_filter(&scope);
+    let plan = FileEntry::plan().order_by(|f| f.path).skip(1);
+    let summary = plan.clone().summarize(|g| (g.count(), g.sum(|f| f.size), g.sum(|f| f.depth)));
+    assert_eq!((&files).exec(&summary).run().unwrap(), (&memory).exec(&summary).run().unwrap());
+    let selected = plan.select(|f| f.size);
+    let expected = (&memory).apply(&selected).all().run().unwrap();
+    assert_eq!((&files).apply(&selected).all().run().unwrap(), expected);
+    assert_eq!((&files).apply(&selected).one().run().unwrap(), expected.first().copied());
+    assert_eq!((&files).apply(&selected).count().run().unwrap(), expected.len());
+    assert_eq!((&files).apply(&selected).exists().run().unwrap(), !expected.is_empty());
+    assert_eq!((&files).apply(&selected).is_unique().run().unwrap(), expected.len() == 1);
+    assert_eq!((&files).apply(&selected).rows().pull(9).await.unwrap().unwrap(), expected);
+    let grouped = FileEntry::plan().group_by(|f| f.depth)
+        .select(|g| (g.key, g.sum(|f| f.size))).sum(|g| g.1);
+    assert_eq!((&files).exec(&grouped).run().unwrap(), 9);
+    assert_eq!((&entries).exec(&grouped).run().unwrap(), (&rows).exec(&grouped).run().unwrap());
+}
+
+#[tokio::test]
 async fn one_predicate_across_every_spelling_and_destination() {
     let dir = tree();
     let files = || fs.files(dir.path());
@@ -83,12 +108,8 @@ async fn one_predicate_across_every_spelling_and_destination() {
     let explicit = files().query(q!(|f| f.path.matches(pat))).plan();
     assert_same(&explicit, &files().query(q!(|f| f.matches(pat))).plan());
     assert_same(&explicit, &files().query(q!(|f| f.matching(pat))).plan());
-    // Probe capture allocates handles for every field. Explicit capture only
-    // allocates the referenced fields. Lowering discards unused handles.
-    let lower = |p: &Plan<FileEntry>| {
-        linqr_store::lower_to_physical(None, p, linqr_store::TerminalDemand::Exists).unwrap()
-    };
-    assert_eq!(lower(&reference), lower(&explicit));
+    // Import the reachable expressions to ignore unused proxy handles.
+    assert_same(&FileEntry::plan().then(&reference), &FileEntry::plan().then(&explicit));
     assert_eq!(reference.describe(), explicit.describe());
     assert!(!reference.describe().contains(pat));
     let captured: Vec<_> = files().matching(pat).all().run().unwrap();

@@ -1,38 +1,22 @@
 //! One-pass plans use incremental traversal. Only a finite sort or group needs
 //! a buffered population. All terminals and cursors operate on the same walker.
 use super::{Entries, FileEntry, ScopedEntries};
-use linqr::collections::MemItem;
-use linqr::ir::{eval_expr, AggregateAcc, AggregateOp, LogicalPlan, LogicalStage, Scalar};
+use linqr::group::MeasureFold;
+use linqr::ir::LogicalPlan;
+use linqr::question::{Measures, Question};
+use linqr::prelude::{LinqSource, ScopeExt};
 use linqr::scoped::prepend_scope_logical;
-use linqr::streaming::{eval_projected_scalars, StreamingStages};
+use linqr::streaming::{StreamingSelection, StreamingStages};
 use linqr::{
-    Cardinality, EvalError, Executor, Fetch, Filter, FromRow, Plan, ReadyCursor, RowSource,
+    Cardinality, Executor, Fetch, Filter, FromRow, Plan, ReadyCursor, RowSource,
     RunFacts, SyncCursor, SyncRowSource,
-};
-use linqr_store::{
-    eval_fused_aggregate, eval_fused_count, eval_fused_projected, lower_bounded_count,
-    lower_to_physical, StorageError, TerminalDemand,
 };
 use linqr_stream::FeedError;
 use std::future::{ready, Ready};
-use std::marker::PhantomData;
 use std::path::PathBuf;
 
 type Result<T> = std::result::Result<T, FeedError>;
 type Selection = LogicalPlan<FileEntry>;
-
-fn buffered(plan: &Selection) -> bool {
-    plan.stages()
-        .iter()
-        .any(|s| matches!(s, LogicalStage::Sort(_) | LogicalStage::Group(_)))
-}
-
-fn map_storage_err(err: StorageError) -> FeedError {
-    match err {
-        StorageError::Eval(e) => FeedError::Evaluation(e),
-        other => FeedError::Input(std::io::ErrorKind::Other, other.to_string()),
-    }
-}
 
 fn validate_inputs(scope: Option<&Filter<FileEntry>>, plan: &Selection) -> Result<()> {
     if let Some(s) = scope {
@@ -49,22 +33,7 @@ fn effective_plan(scope: Option<&Filter<FileEntry>>, plan: &Selection) -> Select
     }
 }
 
-fn project_entry<Out: FromRow>(entry: FileEntry, plan: &Selection) -> Result<Out> {
-    if plan.projections().is_empty() {
-        return entry.into_out().map_err(FeedError::from);
-    }
-    let vals = eval_projected_scalars(&entry, plan)?.expect("projected plan has projections");
-    Out::try_from_row(&mut vals.into_iter()).map_err(|e| FeedError::Evaluation(EvalError::from(e)))
-}
-
-fn decode_scalar_rows<Out: FromRow>(rows: Vec<Vec<Scalar>>) -> Result<Vec<Out>> {
-    rows.into_iter()
-        .map(|row| {
-            Out::try_from_row(&mut row.into_iter())
-                .map_err(|e| FeedError::Evaluation(EvalError::from(e)))
-        })
-        .collect()
-}
+type EntrySelection<Out> = StreamingSelection<FileEntry, Out, ()>;
 
 impl Entries {
     fn inventory(&self) -> Result<Vec<FileEntry>> {
@@ -84,44 +53,33 @@ impl Entries {
         fetch: Fetch,
     ) -> Result<Vec<Out>> {
         validate_inputs(scope, plan)?;
-        if buffered(plan) {
-            let rows = self.inventory()?;
-            let (template, params) =
-                lower_to_physical(scope.map(|s| &**s), plan, fetch.into())?;
-            let selected = eval_fused_projected(&template, &params, &rows)?;
-            return decode_scalar_rows(selected);
-        }
         let effective = effective_plan(scope, plan);
-        let mut stages =
-            StreamingStages::new(effective.clone()).expect("unbuffered plan is streaming");
+        let Ok(mut selection) = EntrySelection::from_logical(effective.clone()) else {
+            return Ok(self.inventory()?.as_slice().exec_fetch(&effective, fetch)?);
+        };
         self.validate_root()?;
-        if stages.is_done() {
+        if selection.is_done() {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        let first_only = fetch == Fetch::First;
         self.walk_sync(&self.root, false, |entry| {
-            if stages.accept(&entry)? {
-                out.push(project_entry(entry, &effective)?);
-                if first_only || stages.is_done() {
+            if let Some(row) = selection.push(entry)? {
+                out.push(row);
+                if fetch == Fetch::First {
                     return Ok(false);
                 }
             }
-            Ok(!stages.is_done())
+            Ok(!selection.is_done())
         })?;
         Ok(out)
     }
 
     fn exec_count_with(&self, scope: Option<&Filter<FileEntry>>, plan: &Selection) -> Result<usize> {
         validate_inputs(scope, plan)?;
-        if buffered(plan) {
-            let rows = self.inventory()?;
-            let (template, params) =
-                lower_to_physical(scope.map(|s| &**s), plan, TerminalDemand::Count)?;
-            return Ok(eval_fused_count(&template, &params, &rows)?);
-        }
         let effective = effective_plan(scope, plan);
-        let mut stages = StreamingStages::new(effective).expect("unbuffered plan is streaming");
+        let Ok(mut stages) = StreamingStages::new(effective.clone()) else {
+            return Ok(self.inventory()?.as_slice().exec_count(&effective)?);
+        };
         self.validate_root()?;
         if stages.is_done() {
             return Ok(0);
@@ -136,31 +94,6 @@ impl Entries {
         Ok(count)
     }
 
-    fn exec_exists_with(&self, scope: Option<&Filter<FileEntry>>, plan: &Selection) -> Result<bool> {
-        validate_inputs(scope, plan)?;
-        if buffered(plan) {
-            let rows = self.inventory()?;
-            let (template, params) =
-                lower_to_physical(scope.map(|s| &**s), plan, TerminalDemand::Exists)?;
-            return Ok(eval_fused_count(&template, &params, &rows)? > 0);
-        }
-        let effective = effective_plan(scope, plan);
-        let mut stages = StreamingStages::new(effective).expect("unbuffered plan is streaming");
-        self.validate_root()?;
-        if stages.is_done() {
-            return Ok(false);
-        }
-        let mut found = false;
-        self.walk_sync(&self.root, false, |entry| {
-            if stages.accept_for_count(&entry)? {
-                found = true;
-                return Ok(false);
-            }
-            Ok(!stages.is_done())
-        })?;
-        Ok(found)
-    }
-
     fn exec_cardinality_with(
         &self,
         scope: Option<&Filter<FileEntry>>,
@@ -173,14 +106,10 @@ impl Entries {
             self.validate_root()?;
             return Ok(true);
         }
-        if buffered(plan) {
-            let rows = self.inventory()?;
-            let (template, params) = lower_bounded_count(scope.map(|s| &**s), plan, bound)?;
-            let count = eval_fused_count(&template, &params, &rows)?;
-            return Ok(question.finish(count));
-        }
         let effective = effective_plan(scope, plan);
-        let mut stages = StreamingStages::new(effective).expect("unbuffered plan is streaming");
+        let Ok(mut stages) = StreamingStages::new(effective.clone()) else {
+            return Ok(self.inventory()?.as_slice().exec_cardinality(&effective, question)?);
+        };
         self.validate_root()?;
         if stages.is_done() {
             return Ok(question.finish(0));
@@ -201,47 +130,28 @@ impl Entries {
     fn exec_aggregate_with<Out: FromRow>(
         &self,
         scope: Option<&Filter<FileEntry>>,
-        plan: &Selection,
-        ops: &[AggregateOp],
+        question: &Question<FileEntry, Measures<Out>>,
     ) -> Result<Out> {
+        let plan = question.plan();
         validate_inputs(scope, plan)?;
-        if buffered(plan) {
+        let Ok(mut stages) = StreamingStages::new(effective_plan(scope, plan)) else {
             let rows = self.inventory()?;
-            let (template, params) = lower_to_physical(
-                scope.map(|s| &**s),
-                plan,
-                TerminalDemand::Aggregate(ops.to_vec()),
-            )?;
-            let row = eval_fused_aggregate(&template, &params, &rows).map_err(map_storage_err)?;
-            return Out::try_from_row(&mut row.into_iter())
-                .map_err(|e| FeedError::Evaluation(EvalError::from(e)));
-        }
-        let mut stages = StreamingStages::new(effective_plan(scope, plan))
-            .expect("unbuffered plan is streaming");
+            return Ok(match scope {
+                Some(scope) => rows.scoped_filter(scope).exec(question).run()?,
+                None => rows.as_slice().exec_aggregate(question)?,
+            });
+        };
         self.validate_root()?;
-        let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
+        let mut fold = MeasureFold::new(question);
         if !stages.is_done() {
             self.walk_sync(&self.root, false, |entry| {
                 if stages.accept(&entry)? {
-                    // Only the stages were remapped. The measures still index the caller's arena.
-                    let arena = plan.arena();
-                    for (acc, &op) in accs.iter_mut().zip(ops) {
-                        let val = match op.expr() {
-                            None => Scalar::Null,
-                            Some(expr) => eval_expr(&arena.nodes, &arena.params, expr, &entry)?,
-                        };
-                        acc.step_scalar(val)?;
-                    }
+                    fold.push_row(&entry)?;
                 }
                 Ok(!stages.is_done())
             })?;
         }
-        let values = accs
-            .into_iter()
-            .map(AggregateAcc::finish)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Out::try_from_row(&mut values.into_iter())
-            .map_err(|e| FeedError::Evaluation(EvalError::from(e)))
+        Ok(fold.finish()?)
     }
 
     fn open_rows_with<Out: FromRow>(
@@ -250,8 +160,9 @@ impl Entries {
         plan: &Selection,
     ) -> Result<(RunFacts, ReadyCursor<FsCursor<Out>>)> {
         validate_inputs(scope, plan)?;
-        if buffered(plan) {
-            let rows: Vec<Out> = self.exec_fetch_with(scope, plan, Fetch::All)?;
+        let effective = effective_plan(scope, plan);
+        let Ok(selection) = EntrySelection::from_logical(effective.clone()) else {
+            let rows: Vec<Out> = self.inventory()?.as_slice().exec_fetch(&effective, Fetch::All)?;
             let total = rows.len() as u64;
             return Ok((
                 RunFacts::output(total),
@@ -260,12 +171,9 @@ impl Entries {
                     output_total: total,
                 }),
             ));
-        }
-        let effective = effective_plan(scope, plan);
-        let stages =
-            StreamingStages::new(effective.clone()).expect("unbuffered plan is streaming");
+        };
         self.validate_root()?;
-        if stages.is_done() {
+        if selection.is_done() {
             return Ok((
                 RunFacts::output(0),
                 ReadyCursor(FsCursor::Buffered {
@@ -280,10 +188,8 @@ impl Entries {
             ReadyCursor(FsCursor::Streaming {
                 entries: self.clone(),
                 stack,
-                plan: effective,
-                stages,
+                selection,
                 seen_delta: 0,
-                _out: PhantomData,
             }),
         ))
     }
@@ -294,10 +200,8 @@ pub enum FsCursor<Out> {
     Streaming {
         entries: Entries,
         stack: Vec<(PathBuf, u32, bool)>,
-        plan: Selection,
-        stages: StreamingStages<FileEntry>,
+        selection: EntrySelection<Out>,
         seen_delta: u64,
-        _out: PhantomData<fn() -> Out>,
     },
     Buffered {
         iter: std::vec::IntoIter<Out>,
@@ -329,21 +233,19 @@ impl<Out: FromRow> SyncCursor for FsCursor<Out> {
             Self::Streaming {
                 entries,
                 stack,
-                plan,
-                stages,
+                selection,
                 seen_delta,
-                ..
             } => {
-                while !stages.is_done() {
+                while !selection.is_done() {
                     let Some(entry) = entries.step_walk(stack)? else {
                         return Ok(None);
                     };
                     *seen_delta = seen_delta.saturating_add(1);
-                    if stages.accept(&entry)? {
-                        if stages.is_done() {
+                    if let Some(out) = selection.push(entry)? {
+                        if selection.is_done() {
                             stack.clear();
                         }
-                        return project_entry(entry, plan).map(Some);
+                        return Ok(Some(out));
                     }
                 }
                 stack.clear();
@@ -375,9 +277,7 @@ macro_rules! impl_fs_source {
             }
 
             fn exec_exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool> {
-                let $this = self;
-                let (entries, scope) = $parts;
-                entries.exec_exists_with(scope, plan)
+                self.exec_cardinality(plan, Cardinality::AtLeast(1))
             }
 
             fn exec_cardinality(
@@ -392,12 +292,11 @@ macro_rules! impl_fs_source {
 
             fn exec_aggregate<Out: FromRow>(
                 &self,
-                plan: &LogicalPlan<Self::Entity>,
-                ops: &[AggregateOp],
+                question: &Question<Self::Entity, Measures<Out>>,
             ) -> Result<Out> {
                 let $this = self;
                 let (entries, scope) = $parts;
-                entries.exec_aggregate_with(scope, plan, ops)
+                entries.exec_aggregate_with(scope, question)
             }
         }
 

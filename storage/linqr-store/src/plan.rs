@@ -753,23 +753,6 @@ fn shift_local_params(
     }
 }
 
-fn import_logical_stage(dst: &mut PlanArena, src: &PlanArena, st: &LogicalStage) -> LogicalStage {
-    match st {
-        LogicalStage::Filter(e) => LogicalStage::Filter(dst.import_expr(src, *e)),
-        LogicalStage::Sort(keys) => LogicalStage::Sort(
-            keys.iter()
-                .map(|k| SortSpec {
-                    expr: dst.import_expr(src, k.expr),
-                    dir: k.dir,
-                })
-                .collect(),
-        ),
-        LogicalStage::Skip(n) => LogicalStage::Skip(*n),
-        LogicalStage::Take(n) => LogicalStage::Take(*n),
-        LogicalStage::Group(spec) => LogicalStage::Group(spec.import_into(dst, src)),
-    }
-}
-
 fn map_demand<T: Queryable>(
     arena: &mut PlanArena,
     prepared: PreparedPlan<'_, T>,
@@ -1084,9 +1067,7 @@ fn lower_subquery_relation<Meta: Clone>(
                 arena: src_arena,
                 stage,
             } => {
-                ordered_stages.push(LoweredStage::Logical(import_logical_stage(
-                    &mut arena, src_arena, stage,
-                )));
+                ordered_stages.push(LoweredStage::Logical(stage.import_into(&mut arena, src_arena)));
             }
             RelationOp::SemiJoin {
                 presence,
@@ -1153,9 +1134,7 @@ pub fn lower_relation_to_physical<T: Queryable, Meta: Clone>(
                 arena: src_arena,
                 stage,
             } => {
-                ordered_stages.push(LoweredStage::Logical(import_logical_stage(
-                    &mut arena, src_arena, stage,
-                )));
+                ordered_stages.push(LoweredStage::Logical(stage.import_into(&mut arena, src_arena)));
             }
             RelationOp::SemiJoin {
                 presence,
@@ -1195,11 +1174,7 @@ fn finish_relation<T: Queryable>(
     join: Option<PhysicalJoinSpec>,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>), EvalError> {
     for st in prepared.plan().stages() {
-        ordered_stages.push(LoweredStage::Logical(import_logical_stage(
-            &mut arena,
-            prepared.plan().arena(),
-            st,
-        )));
+        ordered_stages.push(LoweredStage::Logical(st.import_into(&mut arena, prepared.plan().arena())));
     }
 
     let (mapped_demand, projection_checks) = map_demand(&mut arena, prepared, demand);

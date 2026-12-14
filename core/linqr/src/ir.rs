@@ -498,32 +498,18 @@ impl AggregateOp {
         }
     }
 
-    pub fn import_mapped(
-        self,
-        dst: &mut PlanArena,
-        src: &PlanArena,
-        fields: &[ExprId],
-    ) -> Self {
+    fn remap(self, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
         match self {
             Self::Count => Self::Count,
-            Self::Sum { expr, total } => Self::Sum {
-                expr: dst.import_mapped(src, expr, fields),
-                total,
-            },
-            Self::Min { expr } => Self::Min {
-                expr: dst.import_mapped(src, expr, fields),
-            },
-            Self::Max { expr } => Self::Max {
-                expr: dst.import_mapped(src, expr, fields),
-            },
-            Self::Avg { expr } => Self::Avg {
-                expr: dst.import_mapped(src, expr, fields),
-            },
+            Self::Sum { expr, total } => Self::Sum { expr: map(expr), total },
+            Self::Min { expr } => Self::Min { expr: map(expr) },
+            Self::Max { expr } => Self::Max { expr: map(expr) },
+            Self::Avg { expr } => Self::Avg { expr: map(expr) },
         }
     }
 
     pub fn import_into(self, dst: &mut PlanArena, src: &PlanArena) -> Self {
-        self.import_mapped(dst, src, &[])
+        self.remap(&mut |id| dst.import_expr(src, id))
     }
 }
 
@@ -574,37 +560,13 @@ impl GroupSpec {
             || self.aggregates().any(|op| op.can_error(arena))
     }
 
-    pub fn import_mapped(
-        &self,
-        dst: &mut PlanArena,
-        src: &PlanArena,
-        fields: &[ExprId],
-    ) -> Self {
-        let keys = self
-            .keys
-            .iter()
-            .map(|&k| dst.import_mapped(src, k, fields))
-            .collect();
-        let slots = self
-            .slots
-            .iter()
-            .map(|&slot| match slot {
-                GroupSlot::Key(i) => GroupSlot::Key(i),
-                GroupSlot::Aggregate(op) => {
-                    GroupSlot::Aggregate(op.import_mapped(dst, src, fields))
-                }
-            })
-            .collect();
-        Self {
-            generation: self.generation,
-            keys,
-            slots,
-            distinct: self.distinct,
-        }
-    }
-
-    pub fn import_into(&self, dst: &mut PlanArena, src: &PlanArena) -> Self {
-        self.import_mapped(dst, src, &[])
+    fn remap(&self, offset: u16, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
+        let keys = self.keys.iter().copied().map(&mut *map).collect();
+        let slots = self.slots.iter().map(|&slot| match slot {
+            GroupSlot::Key(i) => GroupSlot::Key(i),
+            GroupSlot::Aggregate(op) => GroupSlot::Aggregate(op.remap(map)),
+        }).collect();
+        Self { generation: self.generation + offset, keys, slots, distinct: self.distinct }
     }
 }
 
@@ -1167,7 +1129,7 @@ impl PlanArena {
 
     // Composition copies completed expressions even when a later stage failed.
     // The caller transfers the plan's refusal after importing that prefix.
-    pub(crate) fn import_mapped_shifted(
+    fn import_mapped_shifted(
         &mut self,
         other: &PlanArena,
         id: ExprId,
@@ -1326,6 +1288,23 @@ pub enum LogicalStage {
 }
 
 impl LogicalStage {
+    /// Copy this stage and its operands together when lowering a completed plan.
+    pub fn import_into(&self, dst: &mut PlanArena, src: &PlanArena) -> Self {
+        self.remap(0, &mut |id| dst.import_expr(src, id))
+    }
+
+    fn remap(&self, offset: u16, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
+        match self {
+            Self::Filter(expr) => Self::Filter(map(*expr)),
+            Self::Sort(keys) => Self::Sort(keys.iter().map(|key| SortSpec {
+                expr: map(key.expr), dir: key.dir,
+            }).collect()),
+            Self::Skip(n) => Self::Skip(*n),
+            Self::Take(n) => Self::Take(*n),
+            Self::Group(spec) => Self::Group(spec.remap(offset, map)),
+        }
+    }
+
     /// A failing expression observes its input order through the first error.
     pub fn checked(&self, arena: &PlanArena) -> bool {
         match self {
@@ -1471,6 +1450,9 @@ pub struct Plan<T: Queryable, Out = T, Mode = WholeRow> {
 impl<T: Queryable, O, M> Clone for Plan<T, O, M> {
     fn clone(&self) -> Self { Self::from_logical(self.logical.clone()) }
 }
+impl<T: Queryable, O, M> From<Plan<T, O, M>> for LogicalPlan<T> {
+    fn from(plan: Plan<T, O, M>) -> Self { plan.logical }
+}
 impl<T: Queryable, O, M> std::ops::Deref for Plan<T, O, M> {
     type Target = LogicalPlan<T>;
     fn deref(&self) -> &Self::Target { &self.logical }
@@ -1481,6 +1463,42 @@ impl<T: Queryable, O, M> fmt::Debug for Plan<T, O, M> {
 impl<T: Queryable, O, M> Plan<T, O, M> {
     pub(crate) fn from_logical(logical: LogicalPlan<T>) -> Self {
         Self { logical, output: PhantomData }
+    }
+}
+impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
+    /// Import the completed prefix under the current projection. Group slots
+    /// and the stages that produce them move by the same generation offset.
+    pub(crate) fn append_logical(mut self, other: &LogicalPlan<O>) -> LogicalPlan<T> {
+        if self.capture_error().is_some() {
+            return self.logical;
+        }
+        let plan = self.logical.data_mut();
+        let start = plan.stages.len();
+        let gen_offset = plan
+            .stages
+            .iter()
+            .filter_map(|s| match s {
+                LogicalStage::Group(spec) => Some(spec.generation + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let mut import =
+            |id| plan.arena.import_mapped_shifted(other.arena(), id, &plan.projections, gen_offset);
+        for stage in other.stages() {
+            plan.stages.push(stage.remap(gen_offset, &mut import));
+        }
+        plan.cursor_keys.extend(other.cursor_keys().iter().copied().map(&mut import));
+        if !other.projections().is_empty() {
+            plan.projections = other.projections().iter().copied().map(import).collect();
+            plan.projection_start = start + other.projection_start();
+        }
+        // Column checks must see the same completed stages as a directly bound plan.
+        if let Some(error) = other.capture_error() {
+            plan.arena.refuse(error);
+        }
+        plan.refresh_mask();
+        self.logical
     }
 }
 impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
@@ -1946,7 +1964,7 @@ impl<T: Queryable> PlanData<T> {
     pub(crate) fn refresh_mask(&mut self) {
         self.mask = 0;
         self.mask_hi.clear();
-        if self.arena.capture_error().is_some() { return; }
+        // A refusal prevents execution. The captured prefix still describes its field uses.
         let mut visit = |fid: FieldId| {
             let index = usize::from(fid.0);
             let bit = 1u64 << (index % 64);

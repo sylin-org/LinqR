@@ -34,11 +34,9 @@ mod changes;
 pub use changes::{transition, watch_on, ChangeKind, Changes, WatchOn, WatchOnExt};
 use futures_core::Stream;
 use linqr::cardinality::Cardinality;
-use linqr::collections::MemItem;
 use linqr::exec::AsyncAdapter;
-use linqr::ir::{
-    eval_expr, AggregateAcc, AggregateOp, Filter, LogicalPlan, LogicalStage, Scalar,
-};
+use linqr::ir::{Filter, LogicalPlan};
+use linqr::question::Measures;
 use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
     RelationshipBackend,
@@ -46,8 +44,8 @@ use linqr::join::{
 use linqr::monitor::RunFacts;
 use linqr::query::{AsyncExecutor, Fetch};
 use linqr::rows::{AsyncCursor, RowSource};
-use linqr::scoped::{prepend_scope_logical, prepend_scope_logical_ops, prepend_scope_plan, NarrowScope};
-use linqr::streaming::{eval_projected_scalars, StreamingSelection, StreamingStages};
+use linqr::scoped::{prepend_scope_logical, prepend_scope_plan, NarrowScope};
+use linqr::streaming::{StreamBarrier, StreamingSelection, StreamingStages};
 use linqr::{EvalError, FromRow, LinqSource, Plan, Queryable, Question, ScopeExt};
 use std::fmt;
 use std::future::Future;
@@ -172,35 +170,19 @@ pub enum FeedError {
     Evaluation(EvalError),
 }
 
-fn unsupported_barrier<T: Queryable>(plan: &LogicalPlan<T>) -> FeedError {
-    for stage in plan.stages() {
-        match stage {
-            LogicalStage::Group(spec) => {
-                return if spec.distinct {
-                    FeedError::UnsupportedDistinct
-                } else {
-                    FeedError::UnsupportedGroup
-                };
-            }
-            LogicalStage::Sort(_) => return FeedError::UnsupportedSort,
-            _ => {}
+impl From<StreamBarrier> for FeedError {
+    fn from(barrier: StreamBarrier) -> Self {
+        match barrier {
+            StreamBarrier::Sort => Self::UnsupportedSort,
+            StreamBarrier::Group => Self::UnsupportedGroup,
+            StreamBarrier::Distinct => Self::UnsupportedDistinct,
         }
     }
-    FeedError::UnsupportedSort
 }
 
 fn prepare_stages<T: Queryable>(plan: LogicalPlan<T>) -> Result<StreamingStages<T>, FeedError> {
     plan.validate()?;
-    let barrier = unsupported_barrier(&plan);
-    StreamingStages::new(plan).ok_or(barrier)
-}
-
-fn prepare_selection<T: Queryable, Out: FromRow, M>(
-    plan: Plan<T, Out, M>,
-) -> Result<StreamingSelection<T, Out, M>, FeedError> {
-    plan.validate()?;
-    let barrier = unsupported_barrier(&plan);
-    StreamingSelection::new(plan).ok_or(barrier)
+    Ok(StreamingStages::new(plan)?)
 }
 
 impl From<EvalError> for FeedError {
@@ -239,165 +221,29 @@ impl std::error::Error for FeedError {
 
 mod fold;
 pub use fold::{FeedAggregate, FeedCount, FeedDecision, FeedNotExists, RollingQuestion};
-use fold::{FeedFold, Measures, Tally};
+use fold::{FeedFold, Tally};
 
-#[doc(hidden)]
-pub enum CollectedRows<T> {
-    Entities(Vec<T>),
-    Projected(Vec<Vec<Scalar>>),
-}
-
-struct FeedCollect<S: RowStream>
+enum Read<S: RowStream, Out>
 where
     S::Item: Queryable,
 {
-    stream: Option<Pin<Box<S>>>,
-    plan: LogicalPlan<S::Item>,
-    stages: Result<StreamingStages<S::Item>, FeedError>,
-    rows: Option<CollectedRows<S::Item>>,
-    opened: bool,
+    Opening(OpenFeedFuture<S, Out, ()>),
+    Reading(FeedCursor<S, Out, ()>),
 }
 
-impl<S: RowStream> FeedCollect<S>
-where
-    S::Item: Queryable,
-{
-    fn start(stream: S, plan: LogicalPlan<S::Item>) -> Self {
-        let rows = if plan.projections().is_empty() {
-            CollectedRows::Entities(Vec::new())
-        } else {
-            CollectedRows::Projected(Vec::new())
-        };
-        let stages = prepare_stages(plan.clone());
-        Self {
-            stream: Some(Box::pin(stream)),
-            plan,
-            stages,
-            rows: Some(rows),
-            opened: false,
-        }
-    }
-}
-
-#[doc(hidden)]
-pub struct FeedLimitedCollect<S: RowStream>
-where
-    S::Item: Queryable,
-{
-    inner: FeedCollect<S>,
-    limit_one: bool,
-}
-
-impl<S: RowStream> Future for FeedLimitedCollect<S>
-where
-    S::Item: Queryable,
-{
-    type Output = Result<CollectedRows<S::Item>, FeedError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        let stages = match this.inner.stages.as_mut() {
-            Ok(stages) => stages,
-            Err(err) => {
-                let err = err.clone();
-                this.inner.stream = None;
-                return Poll::Ready(Err(err));
-            }
-        };
-        if stages.is_done() {
-            this.inner.stream = None;
-            return Poll::Ready(Ok(this.inner.rows.take().unwrap()));
-        }
-        let stream = this
-            .inner
-            .stream
-            .as_mut()
-            .expect("feed was polled after completion");
-        if !this.inner.opened {
-            match stream.as_mut().poll_open(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => {
-                    this.inner.stream = None;
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Ready(Ok(())) => this.inner.opened = true,
-            }
-        }
-        for _ in 0..ROWS_PER_POLL {
-            if stages.is_done() {
-                this.inner.stream = None;
-                return Poll::Ready(Ok(this.inner.rows.take().unwrap()));
-            }
-            let row = match stream.as_mut().poll_row(cx) {
-                Poll::Ready(Ok(Some(row))) => row,
-                Poll::Ready(Ok(None)) => {
-                    this.inner.stream = None;
-                    return Poll::Ready(Ok(this.inner.rows.take().unwrap()));
-                }
-                Poll::Ready(Err(err)) => {
-                    this.inner.stream = None;
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Pending => return Poll::Pending,
-            };
-            match stages.accept(&row) {
-                Ok(true) => {
-                    match this.inner.rows.as_mut().unwrap() {
-                        CollectedRows::Entities(items) => items.push(row),
-                        CollectedRows::Projected(proj) => {
-                            let vals = eval_projected_scalars(&row, &this.inner.plan)?
-                                .expect("projected plan has projections");
-                            proj.push(vals);
-                        }
-                    }
-                    if this.limit_one {
-                        this.inner.stream = None;
-                        return Poll::Ready(Ok(this.inner.rows.take().unwrap()));
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    this.inner.stream = None;
-                    return Poll::Ready(Err(FeedError::Evaluation(error)));
-                }
-            }
-        }
-        if stages.is_done() {
-            this.inner.stream = None;
-            return Poll::Ready(Ok(this.inner.rows.take().unwrap()));
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-}
-
-fn decode_collected_feed<T: Queryable, Out: FromRow>(
-    collected: CollectedRows<T>,
-) -> Result<Vec<Out>, FeedError> {
-    match collected {
-        CollectedRows::Entities(items) => items
-            .into_iter()
-            .map(|item| item.into_out().map_err(FeedError::from))
-            .collect(),
-        CollectedRows::Projected(rows) => rows
-            .into_iter()
-            .map(|row| {
-                Out::try_from_row(&mut row.into_iter())
-                    .map_err(|error| EvalError::from(error).into())
-            })
-            .collect(),
-    }
-}
-
-/// Future resolving [`AsyncExecutor::fetch_async`] on a [`Feed`] or [`ScopedFeed`].
+/// Collect from the same cursor as `.rows()`, with one input budget per poll.
 #[doc(hidden)]
 pub struct FeedFetchFuture<S: RowStream, Out>
 where
     S::Item: Queryable,
 {
-    inner: FeedLimitedCollect<S>,
-    _out: PhantomData<fn() -> Out>,
+    state: Read<S, Out>,
+    fetch: Fetch,
+    rows: Vec<Out>,
 }
+
+// Only the boxed stream is pinned. Results move out of the vector on completion.
+impl<S: RowStream, Out> Unpin for FeedFetchFuture<S, Out> where S::Item: Queryable {}
 
 impl<S: RowStream, Out: FromRow> Future for FeedFetchFuture<S, Out>
 where
@@ -406,11 +252,21 @@ where
     type Output = Result<Vec<Out>, FeedError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
-        match inner.poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(res) => Poll::Ready(res.and_then(decode_collected_feed::<S::Item, Out>)),
+        let this = self.get_mut();
+        if let Read::Opening(open) = &mut this.state {
+            let (_, cursor) = std::task::ready!(Pin::new(open).poll(cx))?;
+            this.state = Read::Reading(cursor);
         }
+        let Read::Reading(cursor) = &mut this.state else { unreachable!() };
+        let mut budget = ROWS_PER_POLL;
+        while let Some(row) = std::task::ready!(cursor.poll_item(cx, &mut budget))? {
+            this.rows.push(row);
+            if this.fetch == Fetch::First {
+                cursor.stream = None;
+                break;
+            }
+        }
+        Poll::Ready(Ok(std::mem::take(&mut this.rows)))
     }
 }
 
@@ -496,9 +352,64 @@ impl<S: RowStream, Out: FromRow, M> FeedCursor<S, Out, M>
 where
     S::Item: Queryable,
 {
+    fn poll_item(
+        &mut self,
+        cx: &mut Context<'_>,
+        budget: &mut usize,
+    ) -> Poll<Result<Option<Out>, FeedError>> {
+        while *budget > 0 {
+            *budget -= 1;
+            if self.selection.is_done() {
+                self.stream = None;
+                return Poll::Ready(Ok(None));
+            }
+            let polled = match self.stream.as_mut() {
+                Some(stream) => stream.as_mut().poll_row(cx),
+                None => return Poll::Ready(Ok(None)),
+            };
+            let item = match polled {
+                Poll::Ready(Ok(Some(item))) => item,
+                Poll::Ready(Ok(None)) => {
+                    self.stream = None;
+                    return Poll::Ready(Ok(None));
+                }
+                Poll::Ready(Err(err)) => {
+                    self.stream = None;
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending => return Poll::Pending,
+            };
+            self.seen_delta = self.seen_delta.saturating_add(1);
+            match self.selection.push(item) {
+                Ok(Some(out)) => {
+                    if self.selection.is_done() {
+                        self.stream = None;
+                    }
+                    return Poll::Ready(Ok(Some(out)));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.stream = None;
+                    return Poll::Ready(Err(FeedError::Evaluation(err)));
+                }
+            }
+        }
+        if self.selection.is_done() {
+            self.stream = None;
+            return Poll::Ready(Ok(None));
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
     /// Opens a pull cursor directly from a [`RowStream`] and [`Plan`].
     pub fn open(stream: S, plan: Plan<S::Item, Out, M>) -> OpenFeedFuture<S, Out, M> {
-        let selection = prepare_selection(plan);
+        Self::open_logical(stream, plan.into())
+    }
+
+    fn open_logical(stream: S, plan: LogicalPlan<S::Item>) -> OpenFeedFuture<S, Out, M> {
+        let selection = plan.validate().map_err(FeedError::from)
+            .and_then(|_| StreamingSelection::from_logical(plan).map_err(FeedError::from));
         let stream = selection.is_ok().then(|| Box::pin(stream));
         OpenFeedFuture {
             stream,
@@ -519,49 +430,8 @@ where
     type Output = Result<Option<Out>, FeedError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let rows = &mut *self.0;
-        for _ in 0..ROWS_PER_POLL {
-            if rows.selection.is_done() {
-                rows.stream = None;
-                return Poll::Ready(Ok(None));
-            }
-            let polled = match rows.stream.as_mut() {
-                Some(stream) => stream.as_mut().poll_row(cx),
-                None => return Poll::Ready(Ok(None)),
-            };
-            let item = match polled {
-                Poll::Ready(Ok(Some(item))) => item,
-                Poll::Ready(Ok(None)) => {
-                    rows.stream = None;
-                    return Poll::Ready(Ok(None));
-                }
-                Poll::Ready(Err(err)) => {
-                    rows.stream = None;
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Pending => return Poll::Pending,
-            };
-            rows.seen_delta = rows.seen_delta.saturating_add(1);
-            match rows.selection.push(item) {
-                Ok(Some(out)) => {
-                    if rows.selection.is_done() {
-                        rows.stream = None;
-                    }
-                    return Poll::Ready(Ok(Some(out)));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    rows.stream = None;
-                    return Poll::Ready(Err(FeedError::Evaluation(err)));
-                }
-            }
-        }
-        if rows.selection.is_done() {
-            rows.stream = None;
-            return Poll::Ready(Ok(None));
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        let mut budget = ROWS_PER_POLL;
+        self.0.poll_item(cx, &mut budget)
     }
 }
 
@@ -586,7 +456,7 @@ where
 }
 
 macro_rules! impl_feed_sources {
-    ($ty:ident, |$this:ident, $plan:ident| $logical:expr, $typed_plan:expr, |$sthis:ident, $splan:ident, $sops:ident| $agg_logical:expr, $scope_opt:expr) => {
+    ($ty:ident, |$this:ident, $plan:ident| $logical:expr, $typed_plan:expr, $scope_opt:expr) => {
         impl<S: RowStream> AsyncExecutor for $ty<S>
         where
             S::Item: Queryable,
@@ -605,11 +475,9 @@ macro_rules! impl_feed_sources {
                 let $this = self;
                 let effective = $logical;
                 FeedFetchFuture {
-                    inner: FeedLimitedCollect {
-                        inner: FeedCollect::start($this.stream, effective),
-                        limit_one: fetch == Fetch::First,
-                    },
-                    _out: PhantomData,
+                    state: Read::Opening(FeedCursor::open_logical($this.stream, effective)),
+                    fetch,
+                    rows: Vec::new(),
                 }
             }
 
@@ -637,13 +505,10 @@ macro_rules! impl_feed_sources {
 
             fn aggregate_async<Out: FromRow>(
                 self,
-                $splan: LogicalPlan<S::Item>,
-                $sops: Vec<AggregateOp>,
+                question: Question<S::Item, Measures<Out>>,
             ) -> Self::AggregateFuture<Out> {
-                let $sthis = self;
-                let (effective, ops) = $agg_logical;
-                let measures = Measures::new(effective.clone(), ops);
-                FeedFold::start($sthis.stream, effective, measures)
+                let (stream, scope) = ($scope_opt)(self);
+                fold::start_question(stream, scope.as_ref(), question)
             }
         }
 
@@ -690,15 +555,13 @@ macro_rules! impl_feed_sources {
             pub fn changes<K>(
                 self,
                 question: &Question<S::Item, K>,
-            ) -> Changes<K::Rolling<S>, K::Value>
+            ) -> Changes<FeedFold<S, K::Reducer>, K::Value>
             where
                 K: RollingQuestion<S::Item> + Clone,
                 K::Value: PartialEq + Clone,
             {
-                let (plan, op) = question.clone().into_parts();
-                let split_fn = $scope_opt;
-                let (stream, scope) = split_fn(self);
-                Changes::new(op.start_rolling(stream, scope.as_ref(), plan))
+                let (stream, scope) = ($scope_opt)(self);
+                Changes::new(fold::start_question(stream, scope.as_ref(), question.clone()))
             }
         }
     };
@@ -708,14 +571,12 @@ impl_feed_sources!(
     Feed,
     |this, plan| plan,
     plan,
-    |this, plan, ops| (plan, ops),
     |this: Self| -> (S, Option<Filter<S::Item>>) { (this.stream, None) }
 );
 impl_feed_sources!(
     ScopedFeed,
     |this, plan| prepend_scope_logical(&this.mandatory_scope, &plan),
     prepend_scope_plan(&this.mandatory_scope, &plan),
-    |this, plan, ops| prepend_scope_logical_ops(&this.mandatory_scope, &plan, &ops),
     |this: Self| -> (S, Option<Filter<S::Item>>) { (this.stream, Some(this.mandatory_scope)) }
 );
 
@@ -901,8 +762,7 @@ macro_rules! impl_refused_join_source {
 
             fn aggregate_async<Out: FromRow>(
                 self,
-                _plan: LogicalPlan<$entity>,
-                _ops: Vec<AggregateOp>,
+                _question: Question<$entity, Measures<Out>>,
             ) -> Self::AggregateFuture<Out> {
                 FeedErrFuture::new(FeedError::UnsupportedJoin)
             }

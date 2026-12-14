@@ -39,7 +39,7 @@ impl Criterion {
             .map(GroupSlot::Key)
             .collect();
         slots.push(GroupSlot::Aggregate(measure));
-        append_slots(plan, key_exprs, slots);
+        append_slots(plan, key_exprs, slots, false);
         let data = plan.data_mut();
         let output = data.projections.pop().expect("measure slot");
         let condition = data

@@ -762,24 +762,7 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
 
         // 1. Prefix stages before the stripped trailing infallible `Sort`(s).
         for stage in &stages[..sort_start] {
-            let imported = match stage {
-                LogicalStage::Filter(id) => {
-                    LogicalStage::Filter(data.arena.import_expr(src_arena, *id))
-                }
-                LogicalStage::Sort(keys) => LogicalStage::Sort(
-                    keys.iter()
-                        .map(|k| SortSpec {
-                            expr: data.arena.import_expr(src_arena, k.expr),
-                            dir: k.dir,
-                        })
-                        .collect(),
-                ),
-                LogicalStage::Group(spec) => {
-                    LogicalStage::Group(spec.import_into(&mut data.arena, src_arena))
-                }
-                LogicalStage::Skip(_) | LogicalStage::Take(_) => unreachable!(),
-            };
-            data.stages.push(imported);
+            data.stages.push(stage.import_into(&mut data.arena, src_arena));
         }
 
         // 2. Authoritative inherited sort keys from `LogicalPlan::effective_order`.

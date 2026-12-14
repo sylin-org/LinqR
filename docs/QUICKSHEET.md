@@ -52,7 +52,7 @@ async databases, streams) or `.run()?` on synchronous sources (`Vec`, slices, `S
 | `all` | All surviving rows (`Vec<&T>` on borrowed slices, `Vec<T>` on database `Dataset`s and `Feed`). | `open.all().run()?` or `(&table).query(\|t\| t.open).all().await?` |
 | `one` | First surviving row as `Option`, or `None`. | `open.order_by(\|t\| t.id).one().run()?` |
 | `collect::<Dest>()` | Materialize into `Vec<T>`, `VecDeque<T>`, `HashSet`, `BTreeSet`, `HashMap<K, V>`, `BTreeMap<K, V>`, or `Groups`. | `open.collect::<Vec<Ticket>>().run()?` |
-| `find(key)` | Look up a single row by its `#[linqr(key)]` / `id` field. | `(&table).find(42).await?` |
+| `find(key)` | First output row whose key (`#[linqr(key)]` or `id`) matches, or `None`. | `(&table).find(42).await?` |
 | `exists` / `every` / `none` | Existential and universal Boolean quantifiers. | `open.every(\|t\| t.points > 0).run()?` |
 | `at_least(n)` / `is_unique` | Bounded cardinality checks without fetching all rows. | `open.at_least(2).await?` |
 | `count` | Surviving row count after filters and windows. | `open.take(3).count().run()?` |

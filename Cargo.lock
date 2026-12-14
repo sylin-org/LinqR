@@ -1797,7 +1797,6 @@ dependencies = [
  "futures-core",
  "futures-util",
  "linqr",
- "linqr-store",
  "linqr-stream",
  "notify",
  "tempfile",

@@ -18,7 +18,8 @@ use crate::cardinality::Cardinality;
 use crate::entity::{ColumnType, FromRow, Queryable};
 use crate::ir::{eval_expr, EvalError, LogicalPlan, LogicalStage, OrderState, Plan, Projected, Scalar};
 use crate::monitor::{unmonitored_report, ActiveRun, Observe, RunFacts, RunReport};
-use crate::query::{Collect, Fetch, IntoFilter, LinqSource, Query};
+use crate::query::{Collect, Executor, Fetch, IntoFilter, LinqSource, Query};
+use crate::question::{Measures, Question};
 use crate::rows::{ReadyCursor, RowSource, SyncCursor, SyncRowSource};
 use std::any::Any;
 use std::borrow::Borrow;
@@ -454,6 +455,37 @@ fn collect_projected<S: MemSource, Out: FromRow>(
         Ok(())
     })?;
     Ok(results)
+}
+
+/// Adapters that already hold a complete population can run the same terminal
+/// against the slice. The normal collection API keeps its borrowed row types.
+impl<T: Queryable> Executor for &[T] {
+    type Error = EvalError;
+
+    fn exec_fetch<Out: FromRow>(&self, plan: &LogicalPlan<T>, fetch: Fetch) -> Result<Vec<Out>, EvalError> {
+        if fetch == Fetch::First {
+            let mut limited = plan.clone();
+            limit_to_first(&mut limited);
+            return collect_projected(*self, &limited);
+        }
+        collect_projected(*self, plan)
+    }
+
+    fn exec_count(&self, plan: &LogicalPlan<T>) -> Result<usize, EvalError> {
+        mem_count(*self, plan)
+    }
+
+    fn exec_exists(&self, plan: &LogicalPlan<T>) -> Result<bool, EvalError> {
+        mem_exists(*self, plan)
+    }
+
+    fn exec_cardinality(&self, plan: &LogicalPlan<T>, question: Cardinality) -> Result<bool, EvalError> {
+        mem_cardinality(*self, plan, question)
+    }
+
+    fn exec_aggregate<Out: FromRow>(&self, question: &Question<T, Measures<Out>>) -> Result<Out, EvalError> {
+        crate::group::eval_mem_aggregate(*self, question)
+    }
 }
 
 pub(crate) fn limit_to_first<T: Queryable>(plan: &mut LogicalPlan<T>) {

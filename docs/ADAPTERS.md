@@ -95,6 +95,25 @@ for tables, relationships and joins. The driver receives a `PhysicalRequest` wit
 value-free template and this invocation's arguments and relation names. Keep readers,
 queue state and cancellation handles local to the run.
 
+Pass the complete aggregate question through dispatch. `Executor::exec_aggregate`
+borrows a `Question<T, Measures<Out>>`. `AsyncExecutor::aggregate_async` takes
+ownership. An expression ID is an index into its question's arena. Looking up that
+index in a new plan can silently read a different column of the same type.
+
+- A storage driver receives its measures through the lowered request. Let
+  `linqr-store` translate the stages and their expressions together.
+- `StreamingStages::new` and `StreamingSelection::from_logical` report the first
+  `StreamBarrier`. A finite source can buffer for a sort, group or distinct.
+  A live source can return a specific unsupported operation before polling.
+  Collect with the same cursor as `.rows()` so an output decode failure surfaces
+  before a later input error or a pending read.
+- A streaming adapter can feed selected source rows to `MeasureFold::push_row`.
+  Use `snapshot()` for a running answer and `finish()` for a final answer.
+  Keep the original question in the fold even when a scope changes selection.
+- For a complete in-memory inventory, delegate to the slice executor. Use the
+  collection's scoped handle when a mandatory predicate applies to an aggregate.
+  Grouped outputs require evaluation against the group's slots.
+
 For direct lowering, request `TerminalDemand::ROWS` or `TerminalDemand::FIRST`.
 The plan owns the projection. Lowering imports the selected expressions into
 the physical arena. A driver receives `TerminalDemand<ProjectionShape>` and

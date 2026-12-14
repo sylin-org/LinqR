@@ -16,7 +16,7 @@ use crate::collections::{
     visit_selected, MemSource,
 };
 use crate::entity::{ColumnType, FromRow, Queryable};
-use crate::exec::{Exec, MemClosureOp};
+use crate::exec::{Binding, Exec, MemClosureOp};
 use crate::join::QueryInput;
 use crate::question::{Question, Measures};
 use crate::ir::{
@@ -158,13 +158,14 @@ fn append_group_stage<T: Queryable, Out: FromRow>(
         &mut slots,
     );
     debug_assert_eq!(slots.len(), Out::WIDTH);
-    append_slots(&mut plan.logical, keys, slots);
+    append_slots(&mut plan.logical, keys, slots, false);
     Plan::from_logical(plan.logical)
 }
 
 pub(crate) fn append_slots<T: Queryable>(
-    plan: &mut LogicalPlan<T>, keys: Vec<ExprId>, slots: Vec<GroupSlot>,
+    plan: &mut LogicalPlan<T>, keys: Vec<ExprId>, slots: Vec<GroupSlot>, distinct: bool,
 ) {
+    if plan.capture_error().is_some() { return; }
     let data = plan.data_mut();
     let generation = data
         .stages
@@ -187,7 +188,7 @@ pub(crate) fn append_slots<T: Queryable>(
         generation,
         keys,
         slots,
-        distinct: false,
+        distinct,
     }));
     data.projections = projections;
     data.projection_start = data.stages.len();
@@ -1402,13 +1403,65 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
 // In-memory aggregate evaluation
 // ============================================================================
 
+/// State for a single aggregate question. A streaming adapter supplies selected
+/// rows. The question supplies both the expressions and their owning arena.
+#[doc(hidden)]
+pub struct MeasureFold<Q> {
+    binding: Q,
+    accs: Vec<AggregateAcc>,
+}
+
+impl<Out: FromRow, Q: Binding<Op = Measures<Out>>> MeasureFold<Q> {
+    pub fn new(binding: Q) -> Self {
+        let ops = binding.question().terminal().ops();
+        let accs = ops.iter().copied().map(AggregateAcc::from_op).collect();
+        Self { binding, accs }
+    }
+
+    fn step(&mut self, read: impl Fn(&PlanArena, ExprId) -> Result<Scalar, EvalError>) -> Result<(), EvalError> {
+        let question = self.binding.question();
+        let arena = question.plan().arena();
+        for (acc, op) in self.accs.iter_mut().zip(question.terminal().ops()) {
+            let value = match op.expr() {
+                Some(id) => read(arena, id)?,
+                None => Scalar::Null,
+            };
+            acc.step_scalar(value)?;
+        }
+        Ok(())
+    }
+
+    pub fn push_row(&mut self, row: &Q::Entity) -> Result<(), EvalError> {
+        self.step(|arena, id| value(arena, id, row))
+    }
+
+    fn decode(accs: impl Iterator<Item = AggregateAcc>) -> Result<Out, EvalError> {
+        let scalars = accs.map(AggregateAcc::finish).collect::<Result<Vec<_>, _>>()?;
+        Ok(Out::try_from_row(&mut scalars.into_iter())?)
+    }
+
+    pub fn snapshot(&self) -> Result<Out, EvalError> {
+        Self::decode(self.accs.iter().cloned())
+    }
+
+    pub fn finish(self) -> Result<Out, EvalError> {
+        Self::decode(self.accs.into_iter())
+    }
+}
+
 pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
     source: S,
-    plan: &LogicalPlan<S::Entity>,
-    ops: &[AggregateOp],
+    question: &Question<S::Entity, Measures<Out>>,
 ) -> Result<Out, EvalError> {
+    let plan = question.plan();
+    let ops = question.terminal().ops();
     if plan.has_group() {
-        return eval_mem_grouped_aggregate(source, plan, ops);
+        let (generation, rows) = crate::collections::grouped_population(source, plan, usize::MAX, None)?;
+        let mut fold = MeasureFold::new(question);
+        for row in &rows {
+            fold.step(|a, id| eval_group_row(&a.nodes, &a.params, id, generation, row))?;
+        }
+        return fold.finish();
     }
     // A saved sum and a count/sum pair share the immediate checked fold.
     let single = match ops {
@@ -1460,45 +1513,13 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
         }
     }
     // General single-pass multi-measure fold over 64-row selection blocks.
-    let arena = plan.arena();
-    let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
     let (source, mut selection) = prepare(source, plan)?;
+    let mut fold = MeasureFold::new(question);
     selection.blocks(source, |rows, mask| {
-        rows.visit(mask, |row| {
-            for (acc, &op) in accs.iter_mut().zip(ops) {
-                match op.expr() {
-                    None => acc.step_scalar(Scalar::Null)?,
-                    Some(expr) => acc.step_scalar(value(arena, expr, row)?)?,
-                }
-            }
-            Ok(())
-        })?;
+        rows.visit(mask, |row| fold.push_row(row))?;
         Ok(true)
     })?;
-    let scalars: Vec<Scalar> = accs.into_iter().map(AggregateAcc::finish).collect::<Result<_, _>>()?;
-    Ok(Out::try_from_row(&mut scalars.into_iter())?)
-}
-
-fn eval_mem_grouped_aggregate<S: MemSource, Out: FromRow>(
-    source: S,
-    plan: &LogicalPlan<S::Entity>,
-    ops: &[AggregateOp],
-) -> Result<Out, EvalError> {
-    let (gen, grouped) = crate::collections::grouped_population(source, plan, usize::MAX, None)?;
-    let arena = plan.arena();
-    let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
-    for row in &grouped {
-        for (acc, &op) in accs.iter_mut().zip(ops) {
-            match op.expr() {
-                None => acc.step_scalar(Scalar::Null)?,
-                Some(expr) => {
-                    acc.step_scalar(eval_group_row(&arena.nodes, &arena.params, expr, gen, row)?)?
-                }
-            }
-        }
-    }
-    let scalars: Vec<Scalar> = accs.into_iter().map(AggregateAcc::finish).collect::<Result<_, _>>()?;
-    Ok(Out::try_from_row(&mut scalars.into_iter())?)
+    fold.finish()
 }
 
 struct FoldColumn<'a, S: MemSource, F, const COUNT: bool> {
