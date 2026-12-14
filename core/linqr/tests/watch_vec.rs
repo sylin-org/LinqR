@@ -82,7 +82,7 @@ fn detached_matches_validates_capture_but_skips_excluded_row_arithmetic() {
 fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes() {
     let rows = tickets(6);
     let mut facts = None;
-    let guard = Guard::new();
+    let guard = Guard::allow_unclassified();
     let checked = rows.guarded(&guard, &());
     let selected = (&checked).all()
         .monitor(Monitor::new().on_start(|f| facts = Some(f)))
@@ -90,7 +90,7 @@ fn a_column_guard_preserves_known_collection_totals_without_skipping_row_scopes(
     assert_eq!(selected.len(), 6);
     assert_eq!(facts, Some(RunFacts::collection(6, Some(6))));
     let visible = Permit::from_filter(Ticket::filter(|t| t.id < 2));
-    let columns = Permit::from_guard(Guard::new(), ());
+    let columns = Permit::from_guard(Guard::allow_unclassified(), ());
     let first = rows.permit(&visible).permit(&columns);
     let (ids, report) = (&first).select(|t| t.id).all().report().run().unwrap();
     assert_eq!(ids, [0, 1]);

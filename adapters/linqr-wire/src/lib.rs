@@ -440,7 +440,7 @@ pub fn entity_json_schema<T: Queryable>(permit: Option<&Permit<T>>) -> Value {
 
 fn allowed_ops_for_column(col: &ColumnDef) -> Vec<&'static str> {
     let mut ops = match col.ty {
-        ColType::Text if matches!(col.domain, ScalarDomain::Char) => vec!["eq", "ne", "in"],
+        ColType::Text if matches!(col.domain, ScalarDomain::Char) => vec!["eq", "ne", "lt", "le", "gt", "ge", "in"],
         ColType::Text => vec![
             "eq",
             "ne",
@@ -785,15 +785,17 @@ fn parse_hex(field: &str, hex: &str) -> Result<Vec<u8>, WireError> {
             detail: format!("got odd length {}", hex.len()),
         });
     }
-    (0..hex.len() / 2)
-        .map(|i| {
-            u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| WireError::TypeMismatch {
+    hex.as_bytes().chunks_exact(2).enumerate().map(|(i, pair)| {
+        let digit = |b: u8| (b as char).to_digit(16);
+        match (digit(pair[0]), digit(pair[1])) {
+            (Some(hi), Some(lo)) => Ok((hi * 16 + lo) as u8),
+            _ => Err(WireError::TypeMismatch {
                 field: field.to_owned(),
                 expected: "hex byte string".into(),
-                detail: format!("invalid hex byte `{}`", &hex[2 * i..2 * i + 2]),
-            })
-        })
-        .collect()
+                detail: format!("invalid hex pair at byte {}", 2 * i),
+            }),
+        }
+    }).collect()
 }
 
 fn b64_std_val(b: u8) -> Option<u8> {
@@ -1171,59 +1173,6 @@ fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value) -> Result<
 // Filter, Sort, Window & Plan Compilation
 // ============================================================================
 
-fn normalize_int_cmp(op: CmpOp, value: Scalar) -> (CmpOp, Scalar) {
-    let next_op = match op {
-        CmpOp::Gt => CmpOp::Ge,
-        CmpOp::Le => CmpOp::Lt,
-        _ => return (op, value),
-    };
-    match value {
-        Scalar::I64(n) => match n.checked_add(1) {
-            Some(succ) => (next_op, Scalar::I64(succ)),
-            None => (op, Scalar::I64(n)),
-        },
-        Scalar::U64(n) => match n.checked_add(1) {
-            Some(succ) => (next_op, Scalar::U64(succ)),
-            None => (op, Scalar::U64(n)),
-        },
-        other => (op, other),
-    }
-}
-
-fn compile_eq_ne<'id>(
-    arena: &mut PredicateBuilder<'id>,
-    field_expr: PredicateExpr<'id>,
-    col: &ColumnDef,
-    ne: bool,
-    val: Scalar,
-) -> PredicateExpr<'id> {
-    if col.nullable {
-        let param = arena.bind_param(val);
-        let eq = arena.intern(ExprNode::EqNullable(field_expr, param));
-        if ne {
-            arena.mk_negated(eq)
-        } else {
-            eq
-        }
-    } else if col.ty == ColType::Bool {
-        if let Scalar::Bool(b) = val {
-            if b ^ ne {
-                field_expr
-            } else {
-                arena.mk_negated(field_expr)
-            }
-        } else {
-            let param = arena.bind_param(val);
-            let op = if ne { CmpOp::Ne } else { CmpOp::Eq };
-            arena.intern(ExprNode::Cmp(op, field_expr, param))
-        }
-    } else {
-        let param = arena.bind_param(val);
-        let op = if ne { CmpOp::Ne } else { CmpOp::Eq };
-        arena.intern(ExprNode::Cmp(op, field_expr, param))
-    }
-}
-
 fn compile_predicate<'id>(
     arena: &mut PredicateBuilder<'id>,
     schema: &'static Schema,
@@ -1273,10 +1222,10 @@ fn compile_predicate<'id>(
                 }));
             }
             let scalar = parse_non_null_scalar(field, col, v)?;
-            Ok(compile_eq_ne(arena, field_expr, col, op == WireOp::Ne, scalar))
+            Ok(arena.compare_literal(if op == WireOp::Ne { CmpOp::Ne } else { CmpOp::Eq }, field_expr, scalar))
         }
         WireOp::Lt | WireOp::Le | WireOp::Gt | WireOp::Ge => {
-            if col.ty == ColType::Bool || matches!(col.domain, ScalarDomain::Char) {
+            if col.ty == ColType::Bool {
                 return Err(WireError::TypeMismatch {
                     field: field.to_owned(),
                     expected: "ordered column".into(),
@@ -1306,9 +1255,7 @@ fn compile_predicate<'id>(
                 WireOp::Ge => CmpOp::Ge,
                 _ => unreachable!(),
             };
-            let (cmp_op, scalar) = normalize_int_cmp(cmp_op, scalar);
-            let param = arena.bind_param(scalar);
-            Ok(arena.intern(ExprNode::Cmp(cmp_op, field_expr, param)))
+            Ok(arena.compare_literal(cmp_op, field_expr, scalar))
         }
         WireOp::In => {
             let v = value.ok_or_else(|| WireError::TypeMismatch {
@@ -1375,20 +1322,8 @@ fn compile_predicate<'id>(
                     let pid = arena.alloc_param_id(Scalar::Str(text.to_owned()));
                     arena.intern(ExprNode::EndsWith(field_expr, pid))
                 }
-                WireOp::Icontains => {
-                    let lower = arena.intern(ExprNode::Lower(field_expr));
-                    let pid = arena.alloc_param_id(Scalar::Str(text.to_lowercase()));
-                    arena.intern(ExprNode::Contains(lower, pid))
-                }
-                WireOp::Ieq => {
-                    let lower = arena.intern(ExprNode::Lower(field_expr));
-                    let param = arena.bind_param(Scalar::Str(text.to_lowercase()));
-                    if col.nullable {
-                        arena.intern(ExprNode::EqNullable(lower, param))
-                    } else {
-                        arena.intern(ExprNode::Cmp(CmpOp::Eq, lower, param))
-                    }
-                }
+                WireOp::Icontains => arena.icontains(field_expr, text),
+                WireOp::Ieq => arena.ieq(field_expr, text),
                 _ => unreachable!(),
             })
         }

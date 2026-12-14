@@ -17,6 +17,7 @@ members = [
     "adapters/linqr-garde",
     "adapters/linqr-wire",
     "integration",
+    "integration/live",
     "docs/tests",
 ]
 
@@ -32,6 +33,7 @@ exclude = ["/tests"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+linqr-live = { path = "integration/live" }
 linqr = { path = "core/linqr", version = "=0.2.0-rc.1", default-features = false }
 linqr-macros = { path = "core/linqr-macros", version = "=0.2.0-rc.1" }
 linqr-fixture = { path = "core/linqr-fixture" }

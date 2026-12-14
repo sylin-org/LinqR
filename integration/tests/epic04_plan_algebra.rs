@@ -2,7 +2,7 @@ use linqr::ir::{CmpOp, ExprNode, FieldId};
 use linqr::prelude::*;
 use linqr_conformance::{arbitrary_row, GeneratedRow};
 use linqr_jsondoc::JsonDoc;
-use linqr_mongodb::live;
+use linqr_live::mongo as live;
 use linqr_sqlite::Sqlite;
 use linqr_store::{
     eval_fused_rows, eval_unfused_rows, lower_to_physical, Fetch,

@@ -50,10 +50,10 @@ impl PgBindings {
         prefix: &'static str,
         art: &CompiledRelational,
         tables: &[String],
-    ) -> QueryBuilder<'_, sqlx::Postgres> {
+    ) -> Result<QueryBuilder<'_, sqlx::Postgres>, StorageError> {
         let mut builder = QueryBuilder::new(prefix);
-        push_postgres_chunks(&mut builder, &art.chunks, &self.0, Some(tables));
-        builder
+        push_postgres_chunks(&mut builder, &art.chunks, &self.0, Some(tables))?;
+        Ok(builder)
     }
 }
 
@@ -106,6 +106,12 @@ fn decode_pg_cell(row: &PgRow, idx: usize, ty: ValueType) -> Result<Scalar, Stor
             Ok(v.map_or(Scalar::Null, Scalar::Bool))
         }
         ValueKind::I64 => Ok(pg_integer(row, idx)?.map_or(Scalar::Null, Scalar::I64)),
+        ValueKind::U64 if row.column(idx).type_info().name() == "TEXT" => {
+            let raw: Option<&str> = row.try_get(idx).map_err(map_sqlx_error)?;
+            raw.map_or(Ok(Scalar::Null), |s| {
+                s.parse().map(Scalar::U64).map_err(|_| StorageError::engine("invalid unsigned result"))
+            })
+        }
         ValueKind::U64 => {
             let v = pg_integer(row, idx)?;
             match v {
@@ -347,16 +353,16 @@ impl<'a> PostgresDriver<'a> {
     ) -> Result<Vec<PgRow>, StorageError> {
         match &self.target {
             PgTarget::PoolRef(pool) => {
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_all(*pool).await
             }
             PgTarget::PoolOwned(pool) => {
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_all(pool.as_ref()).await
             }
             PgTarget::Tx(tx) => {
                 let mut guard = tx.lock().await;
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_all(&mut **guard).await
             }
         }
@@ -372,16 +378,16 @@ impl<'a> PostgresDriver<'a> {
     ) -> Result<PgRow, StorageError> {
         match &self.target {
             PgTarget::PoolRef(pool) => {
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_one(*pool).await
             }
             PgTarget::PoolOwned(pool) => {
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_one(pool.as_ref()).await
             }
             PgTarget::Tx(tx) => {
                 let mut guard = tx.lock().await;
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_one(&mut **guard).await
             }
         }
@@ -394,7 +400,7 @@ impl<'a> PostgresDriver<'a> {
         self.execute_sql(&sql).await
     }
 
-    /// Creates (replacing if present) and seeds the default table for entity `T`.
+    /// Creates and seeds the default table for entity `T`.
     pub async fn create_table<T: Queryable>(
         &self,
         seed: &[T],
@@ -403,7 +409,7 @@ impl<'a> PostgresDriver<'a> {
         self.create_table_named(name, seed).await
     }
 
-    /// Creates (replacing if present) and seeds an explicitly named table for entity `T`.
+    /// Creates and seeds an explicitly named table for entity `T`.
     ///
     /// Text and enum columns use `TEXT COLLATE "C"`, decimals use `NUMERIC`, byte strings use
     /// `BYTEA`, integers use `BIGINT`, and floats use `DOUBLE PRECISION`. UUIDs, dates and
@@ -416,10 +422,19 @@ impl<'a> PostgresDriver<'a> {
     ) -> Result<Table<'a, Self, T>, StorageError> {
         let name = name.into();
         let rows = Self::encode_seed(seed)?;
-        self.drop_table(&name).await?;
-        self.create_schema::<T>(&name, "UNLOGGED").await?;
+        self.create_schema::<T>(&name, "").await?;
         self.insert_seed::<T>(&name, &rows).await?;
         Ok(Table::named(self.clone(), name))
+    }
+
+    /// Create a session-local table. Use a transaction or a dedicated connection.
+    pub async fn create_temp_table_named<T: Queryable>(&self, name: &str) -> Result<(), StorageError> {
+        self.create_schema::<T>(name, "TEMP ").await
+    }
+
+    /// Append a validated batch to an existing table.
+    pub async fn insert_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
+        self.insert_seed::<T>(name, &Self::encode_seed(rows)?).await
     }
 
     fn encode_seed<T: Queryable>(seed: &[T]) -> Result<Vec<Vec<Scalar>>, StorageError> {
@@ -476,7 +491,7 @@ impl<'a> PostgresDriver<'a> {
         }
 
         let quoted = quote_ident(name);
-        let ddl = format!("CREATE {kind} TABLE {quoted} ({})", col_defs.join(", "));
+        let ddl = format!("CREATE {kind}TABLE {quoted} ({})", col_defs.join(", "));
         self.execute_sql(&ddl).await
     }
 
@@ -733,7 +748,7 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
                 let (row_tx, row_rx) = mpsc::channel::<Vec<Scalar>>(32);
 
                 let worker = tokio::spawn(async move {
-                    let mut builder = bound.query("", &art, &relations);
+                    let mut builder = bound.query("", &art, &relations)?;
                     let query = builder.build();
                     let mut stream = query.fetch(&pool);
                     let width = art.outputs.len();
@@ -807,100 +822,5 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
                 Ok((facts, SqlxCursor::buffered(rows, total)))
             }
         })
-    }
-}
-
-// ============================================================================
-// Live PostgreSQL server discovery helper for test suites
-// ============================================================================
-
-/// Server discovery and session-scoped fixtures for live PostgreSQL suites.
-pub mod live {
-    use super::{map_sqlx_error, quote_ident, Postgres, PostgresDriver};
-    use linqr_store::{Db, Queryable, StorageError, Table};
-    use std::any::TypeId;
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::net::{SocketAddr, TcpStream};
-    use std::time::Duration;
-
-    /// One private session per sequential test suite. PostgreSQL removes its temporary
-    /// tables on disconnect, even when a failing case unwinds. Separate input positions
-    /// keep self-joins independent. Load outside the runtime, before reading each case.
-    pub struct Fixture<'a> {
-        rt: &'a tokio::runtime::Runtime,
-        db: Db<'static, PostgresDriver<'static>>,
-        names: RefCell<HashMap<(TypeId, usize), String>>,
-    }
-
-    impl<'a> Fixture<'a> {
-        pub fn connect(rt: &'a tokio::runtime::Runtime, uri: &str) -> Result<Self, StorageError> {
-            let pool = rt
-                .block_on(async {
-                    sqlx::postgres::PgPoolOptions::new()
-                        .max_connections(1)
-                        .max_lifetime(None)
-                        .idle_timeout(None)
-                        .after_connect(|conn, _| {
-                            Box::pin(async move {
-                                sqlx::query("SET search_path TO pg_temp, pg_catalog")
-                                    .execute(conn)
-                                    .await?;
-                                Ok(())
-                            })
-                        })
-                        .connect(uri)
-                        .await
-                })
-                .map_err(map_sqlx_error)?;
-            Ok(Self {
-                rt,
-                db: Postgres::from_pool(pool),
-                names: RefCell::new(HashMap::new()),
-            })
-        }
-
-        pub fn load<T: Queryable>(
-            &self,
-            slot: usize,
-            rows: &[T],
-        ) -> Result<Table<'static, PostgresDriver<'static>, T>, StorageError> {
-            let encoded = PostgresDriver::encode_seed(rows)?;
-            let mut names = self.names.borrow_mut();
-            let key = (TypeId::of::<T>(), slot);
-            let name = if let Some(name) = names.get(&key) {
-                let sql = format!("DELETE FROM pg_temp.{}", quote_ident(name));
-                self.rt
-                    .block_on(sqlx::query(&sql).execute(self.db.pool().expect("pool fixture")))
-                    .map_err(map_sqlx_error)?;
-                name.clone()
-            } else {
-                let name = format!("linqr_fixture_{}", names.len());
-                self.rt
-                    .block_on(self.db.create_schema::<T>(&name, "TEMP"))?;
-                names.insert(key, name.clone());
-                name
-            };
-            self.rt
-                .block_on(self.db.insert_seed::<T>(&name, &encoded))?;
-            Ok(self.db.table_named(name))
-        }
-    }
-
-    pub const URI_ENV: &str = "LINQR_TEST_POSTGRES_URI";
-    pub const LOCAL_URI: &str = "postgres://linqr:linqr@127.0.0.1:5432/linqr_test";
-
-    /// Returns `LINQR_TEST_POSTGRES_URI` when set, otherwise `LOCAL_URI` if something accepts TCP
-    /// on `127.0.0.1:5432` within 150 ms, otherwise `None`.
-    pub fn discover_uri() -> Option<String> {
-        if let Ok(uri) = std::env::var(URI_ENV) {
-            if !uri.trim().is_empty() {
-                return Some(uri);
-            }
-        }
-        let local = SocketAddr::from(([127, 0, 0, 1], 5432));
-        TcpStream::connect_timeout(&local, Duration::from_millis(150))
-            .ok()
-            .map(|_| LOCAL_URI.to_owned())
     }
 }

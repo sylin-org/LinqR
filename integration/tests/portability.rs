@@ -153,7 +153,7 @@ fn enum_order_is_rust_declaration_order_on_every_engine() {
     assert_eq!(sql_of(&by_closure), sql_of(&by_q));
     assert!(
         sql_of(&by_closure).contains(
-            "CASE _q0.meta_severity COLLATE BINARY WHEN 'Low' THEN 0 WHEN 'Medium' THEN 1 WHEN 'High' THEN 2 WHEN 'Critical' THEN 3 END ASC"
+            "CASE _q0.\"meta_severity\" COLLATE BINARY WHEN 'Low' THEN 0 WHEN 'Medium' THEN 1 WHEN 'High' THEN 2 WHEN 'Critical' THEN 3 END ASC"
         ),
         "{}",
         sql_of(&by_closure)
@@ -370,8 +370,8 @@ fn projected_specs_use_the_same_output_fields_on_every_engine() -> anyhow::Resul
     assert_eq!(data.apply(&spec).all().run()?, expected);
     assert_eq!(sql.apply(&spec).all().run()?, expected);
     assert_eq!(docs.apply(&spec).all().run()?, expected);
-    if let Some(db) = linqr_mongodb::live::database() {
-        let mongo = linqr_mongodb::live::Scratch::seeded(db, &data)?;
+    if let Some(db) = linqr_live::mongo::database() {
+        let mongo = linqr_live::mongo::Scratch::seeded(db, &data)?;
         assert_eq!((&mongo.0).apply(&spec).all().run()?, expected);
     }
     Ok(())
@@ -694,7 +694,7 @@ fn nested_struct_is_flat_in_sqlite_and_nested_in_documents() {
             .unwrap();
     let sql = SqliteCompiler::compile(&tpl).unwrap().sql;
     assert!(
-        sql.contains("_q0.meta_updated_at >= ?") && sql.contains("_q0.meta_owner IS NULL"),
+        sql.contains("_q0.\"meta_updated_at\" >= ?") && sql.contains("_q0.\"meta_owner\" IS NULL"),
         "{sql}"
     );
 
@@ -756,8 +756,8 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
     );
     assert_eq!(
         s1.sql,
-        "SELECT id, title, open, score, meta_updated_at, meta_severity, meta_owner FROM incidents AS _q0 \
-         WHERE (((_q0.score >= ?1)) AND ((_q0.meta_severity COLLATE BINARY = ?2))) ORDER BY _q0.id ASC NULLS FIRST LIMIT -1 OFFSET ?3"
+        "SELECT \"id\", \"title\", \"open\", \"score\", \"meta_updated_at\", \"meta_severity\", \"meta_owner\" FROM \"incidents\" AS _q0 \
+         WHERE (((_q0.\"score\" >= ?1)) AND ((_q0.\"meta_severity\" COLLATE BINARY = ?2))) ORDER BY _q0.\"id\" ASC NULLS FIRST LIMIT -1 OFFSET ?3"
     );
 
     let data = incidents();

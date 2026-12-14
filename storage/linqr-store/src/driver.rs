@@ -1605,7 +1605,7 @@ mod tests {
         assert!(last.params.contains(&Scalar::I64(7)));
 
         // `.permit(&permit)` checks column access before hitting the driver and pushes row scope
-        let guard = Guard::new().with(DenySecret);
+        let guard = Guard::allow_unclassified().with(DenySecret);
         let permit = Permit::new(Order::filter(|o| o.tenant == 9), guard, false);
         let denied = orders.permit(&permit).all().run();
         assert!(matches!(denied, Err(GuardedError::Denied(_))));
@@ -1779,7 +1779,7 @@ mod tests {
         let orders: Table<'_, _, Order> = db.table();
         let lines: Table<'_, _, CostLine> = db.table();
 
-        let guard = Guard::new().with(DenyClassified);
+        let guard = Guard::allow_unclassified().with(DenyClassified);
 
         // 1. Boundary `.guarded(..)` / `.permit(..)` on base datasets refuses classified columns
         //    before hitting the driver, and seals mandatory predicates once per distinct grant.

@@ -319,7 +319,7 @@ mod tests {
             vec![1]
         );
 
-        let guard = Guard::new().with(DenyNote);
+        let guard = Guard::allow_unclassified().with(DenyNote);
         let guarded = lift_permit_with_guard::<Item, _>(&partial, guard, ()).unwrap();
         assert_eq!(
             (&rows)

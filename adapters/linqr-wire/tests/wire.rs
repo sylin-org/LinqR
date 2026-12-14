@@ -49,21 +49,19 @@ impl GuardContributor<()> for SupportGuard {
         }
     }
 
-    fn veil_scalar(&self, col: &ColumnDef, value: &Scalar, _: &()) -> Option<String> {
-        if col.path == ["customer_email"] {
-            if let Scalar::Str(s) = value {
-                let domain = s.split('@').nth(1).unwrap_or("***");
-                return Some(format!("***@{domain}"));
-            }
-        }
-        None
+    fn veil(&self, col: &ColumnDef, _: &()) -> Option<linqr::guard::Veil<()>> {
+        if col.path != ["customer_email"] { return None; }
+        Some(|value, _| match value {
+            Scalar::Str(s) => format!("***@{}", s.split('@').nth(1).unwrap_or("***")),
+            _ => "***".into(),
+        })
     }
 }
 
 fn support_permit() -> Permit<Ticket> {
     Permit::new(
         Ticket::filter(|t| t.tenant_id == 42),
-        Guard::new().with(SupportGuard),
+        Guard::allow_unclassified().with(SupportGuard),
         (),
     )
 }
@@ -204,7 +202,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
     // mandatory row scope references a column (`secret_token`) denied to user filters!
     let strict_permit = Permit::new(
         Ticket::filter(|t| t.tenant_id == 42 && t.secret_token == "tok-1"),
-        Guard::new().with(SupportGuard),
+        Guard::allow_unclassified().with(SupportGuard),
         (),
     );
     let atomic_flat = query
@@ -383,7 +381,7 @@ fn authorized_wire_seek_reuses_the_window_and_omits_keys_from_items() {
             label: format!("r{id}"),
         })
         .collect();
-    let permit = Permit::new(Item::filter(|i| i.id > 1), Guard::new(), ());
+    let permit = Permit::new(Item::filter(|i| i.id > 1), Guard::allow_unclassified(), ());
     let limits = WireLimits::default();
     let mut wire = WireQuery::from_json_value(json!({
         "order_by": [{"field": "weight", "dir": "asc"}], "take": 2, "select": ["label"]
@@ -399,7 +397,7 @@ fn authorized_wire_seek_reuses_the_window_and_omits_keys_from_items() {
             }
         }
     }
-    let denied = Permit::new(Item::filter(|_| true), Guard::new().with(DenyId), ());
+    let denied = Permit::new(Item::filter(|_| true), Guard::allow_unclassified().with(DenyId), ());
     assert!(matches!(
         wire.compile_seek_plan(Some(&denied), limits).unwrap().bind(&items).unwrap().run(),
         Err(GuardedError::Denied(d)) if d.field == "id"
@@ -456,14 +454,15 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
         fn on_access(&self, _: &ColumnDef, _: ColumnUsage, _: &()) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
-        fn veil_scalar(&self, col: &ColumnDef, _: &Scalar, _: &()) -> Option<String> {
-            (col.path == ["name"]).then(|| "***".into())
+        fn veil(&self, col: &ColumnDef, _: &()) -> Option<linqr::guard::Veil<()>> {
+            if col.path != ["name"] { return None; }
+            Some(|_, _| "***".into())
         }
     }
     let calls = Arc::new(AtomicUsize::new(0));
     let permit = Permit::new(
         Row::filter(|r| !r.hidden),
-        Guard::new().with(Private(calls.clone())),
+        Guard::allow_unclassified().with(Private(calls.clone())),
         (),
     );
     let seed: Vec<_> = (1..=3)
@@ -530,7 +529,7 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
         implicit.execute_sync(source(), None, limits).unwrap(),
         [json!({"id":2,"name":"***"})]
     );
-    let guard = Guard::new().with(Private(calls.clone()));
+    let guard = Guard::allow_unclassified().with(Private(calls.clone()));
     let ctx = ();
     let borrowed = (&seed).guarded(&guard, &ctx);
     let restricted = borrowed.permit(&permit);
@@ -626,8 +625,9 @@ fn borrowed_guard_masks_equal_and_unequal_numbers_on_every_wire_path() {
                 AccessDecision::Abstain
             }
         }
-        fn veil_scalar(&self, col: &ColumnDef, _: &Scalar, ctx: &String) -> Option<String> {
-            (col.path == ["amount"]).then(|| ctx.clone())
+        fn veil(&self, col: &ColumnDef, _: &String) -> Option<linqr::guard::Veil<String>> {
+            if col.path != ["amount"] { return None; }
+            Some(|_, ctx| ctx.clone())
         }
     }
     let rows = vec![
@@ -642,7 +642,7 @@ fn borrowed_guard_masks_equal_and_unequal_numbers_on_every_wire_path() {
             hidden: false,
         },
     ];
-    let guard = Guard::new().with(Mask);
+    let guard = Guard::allow_unclassified().with(Mask);
     let ctx = String::from("0");
     let source = (&rows).guarded(&guard, &ctx);
     let query =
@@ -703,7 +703,7 @@ fn every_cursor_consumer_retains_the_implicit_key_until_binding() {
         }
     }
     let rows = vec![Row { id: 1, points: 5 }, Row { id: 2, points: 5 }];
-    let guard = Guard::new().with(HideKey);
+    let guard = Guard::allow_unclassified().with(HideKey);
     let permit = Permit::from_guard(guard.clone(), ());
     let limits = WireLimits::default();
     let mut q = WireQuery::from_json_value(json!({
@@ -764,13 +764,14 @@ fn projected_values_are_veiled_without_diagnostic_access() {
         fn on_access(&self, _: &ColumnDef, usage: ColumnUsage, log: &Log) {
             log.lock().unwrap().push(usage);
         }
-        fn veil_scalar(&self, col: &ColumnDef, _: &Scalar, _: &Log) -> Option<String> {
-            (col.path == ["id"]).then(|| "***".into())
+        fn veil(&self, col: &ColumnDef, _: &Log) -> Option<linqr::guard::Veil<Log>> {
+            if col.path != ["id"] { return None; }
+            Some(|_, _| "***".into())
         }
     }
     let log = Log::default();
     let rows = vec![Row { id: 1, points: 3 }, Row { id: 2, points: 5 }];
-    let permit = Permit::from_guard(Guard::new().with(Rule), log.clone());
+    let permit = Permit::from_guard(Guard::allow_unclassified().with(Rule), log.clone());
     let q = WireQuery::from_json_value(json!({"select":["id","points"]})).unwrap();
     let result = q.execute_sync(&rows, Some(&permit), WireLimits::default()).unwrap();
     assert_eq!(result, [json!({"id":"***","points":3}), json!({"id":"***","points":5})]);
@@ -793,7 +794,7 @@ fn cursor_windows_only_require_keys_and_the_final_projection() {
         }
     }
     let rows = vec![Row { id: 1, points: 5, internal: 7 }, Row { id: 2, points: 6, internal: 8 }];
-    let source = rows.permit(&Permit::from_guard(Guard::new().with(HideInternal), ()));
+    let source = rows.permit(&Permit::from_guard(Guard::allow_unclassified().with(HideInternal), ()));
     let limits = WireLimits::default();
     let mut q = WireQuery::from_json_value(json!({
         "order_by": [{"field": "points", "dir": "asc"}], "take": 1
@@ -831,5 +832,46 @@ fn runtime_keys_form_one_order_in_caller_order() {
     for (key, (field, dir)) in sorts[0].iter().zip(expected) {
         assert_eq!(plan.arena().node(key.expr), &ExprNode::Field(FieldId(field)));
         assert_eq!(key.dir, dir);
+    }
+}
+
+#[test]
+fn binary_literals_decode_complete_ascii_pairs() {
+    #[derive(Queryable)]
+    struct Payload { bytes: Vec<u8> }
+    let query = |value| WireQuery::from_json_value(json!({
+        "filter": {"field": "bytes", "op": "eq", "value": value}
+    })).unwrap().compile_filter::<Payload>(None);
+    let rows = vec![Payload { bytes: vec![0, 255, 171] }];
+    assert!(query("0x00ffAB").unwrap().bind(&rows).exists().run().unwrap());
+    for value in ["0x0", "0xGG", "0xé"] {
+        assert!(matches!(query(value), Err(WireError::TypeMismatch { .. })));
+    }
+}
+
+#[test]
+fn a_cursor_requires_public_keys_including_the_implicit_tie_breaker() {
+    #[derive(Queryable)]
+    struct Item { id: i64, rank: i64 }
+    struct Visible;
+    impl GuardContributor<()> for Visible {
+        fn check_column(&self, _: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+            AccessDecision::Permit
+        }
+        fn veil(&self, col: &ColumnDef, _: &()) -> Option<linqr::guard::Veil<()>> {
+            if col.path == ["id"] { Some(|_, _| "hidden".into()) } else { None }
+        }
+    }
+    let guarded = Guard::new().with(Visible);
+    let ranked = Item::plan().order_by(|r| r.rank).select(|r| r.rank);
+    assert!(Guard::new().check(&ranked, &()).is_err());
+    guarded.check(&ranked, &()).unwrap();
+    for key in ["id", "rank"] {
+        let q = WireQuery::from_json_value(json!({
+            "order_by": [{"field":key, "dir":"asc"}], "select":["rank"], "take":1
+        })).unwrap();
+        let permit = Permit::<Item>::from_guard(guarded.clone(), ());
+        let rows = Vec::<Item>::new();
+        assert!(q.execute_seek_sync(&rows, Some(&permit), WireLimits::default()).is_err());
     }
 }

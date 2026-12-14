@@ -1,5 +1,5 @@
 use linqr::prelude::*;
-use linqr_mongodb::live;
+use linqr_live::mongo as live;
 use linqr_store::StorageError;
 
 #[derive(Queryable)]

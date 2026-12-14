@@ -511,14 +511,14 @@ impl ComposeMode<Projected> for WholeRow { type Output = Projected; }
 impl<M> ComposeMode<M> for Projected { type Output = Projected; }
 
 impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
+    fn invalid_composition(mut self) -> Self {
+        self.logical.data_mut().arena.refuse(CaptureError::InvalidComposition);
+        self
+    }
+
     /// Appends a specification written against the current output type.
     pub fn then<N, Next: ComposeMode<M>>(self, other: &Plan<O, N, Next>) -> Plan<T, N, Next::Output> {
         Plan::from_logical(self.append_logical(other))
-    }
-
-    /// Composes another specification onto this plan. Alias for [`Plan::then`].
-    pub fn apply<N, Next: ComposeMode<M>>(self, other: &Plan<O, N, Next>) -> Plan<T, N, Next::Output> {
-        self.then(other)
     }
 
     pub fn apply_if<Next: ComposeMode<M, Output = M>>(
@@ -553,7 +553,7 @@ impl std::fmt::Display for PlanAlgebraError {
         match self {
             Self::Capture(error) => std::fmt::Display::fmt(error, f),
             Self::ExpectedFilterOnly => f.write_str("set composition requires a filter-only plan"),
-            Self::TrailingStageBarrier => f.write_str("disjunction cannot cross a sort or window"),
+            Self::TrailingStageBarrier => f.write_str("disjunction requires a trailing filter"),
             Self::ExpectedBooleanExpression => f.write_str("a filter requires a Boolean expression in its own arena"),
         }
     }
@@ -576,7 +576,7 @@ impl<T: Queryable> Plan<T> {
 
     /// Complements a known filter-only plan. Use `try_not` for composed input.
     pub fn not(self) -> Self {
-        self.try_not().expect("not requires a filter-only plan")
+        self.try_not().unwrap_or_else(|_| self.invalid_composition())
     }
 
     /// Disjoins two filter-only populations.
@@ -589,7 +589,7 @@ impl<T: Queryable> Plan<T> {
 
     /// Disjoins two known filter-only populations.
     pub fn or_plan(self, other: &Self) -> Self {
-        self.try_or_plan(other).expect("or_plan requires filter-only plans")
+        self.try_or_plan(other).unwrap_or_else(|_| self.invalid_composition())
     }
 }
 
@@ -1236,55 +1236,42 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
         Ok(self)
     }
 
-    pub fn and<R, F>(self, f: F) -> Self
+    /// Disjoins only the trailing filter. A stage barrier records a capture error.
+    pub fn or<R, F>(mut self, f: F) -> Self
     where
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
-        self.query(f)
+        if self.append_or(f).is_err() {
+            self.plan = self.plan.invalid_composition();
+        }
+        self
     }
 
-    /// Disjoins `f` only with the user's own trailing `Filter` stage (panics if called after `Take`/`Skip`,
-    /// and never touches a scoped handle's sealed `mandatory_scope`).
-    pub fn or<R, F>(self, f: F) -> Self
-    where
-        R: IntoFilter<O>,
-        F: Fn(&O::Proxy) -> R,
-    {
-        self.try_or(f).expect("or cannot cross a stage barrier")
-    }
-
+    /// Checks that a trailing filter exists before capturing the alternative.
     pub fn try_or<R, F>(mut self, f: F) -> Result<Self, PlanAlgebraError>
     where
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
-        if self.plan.capture_error().is_some() {
-            return Ok(self);
-        }
-        let start = self.plan.projection_start();
-        if self.plan.stages()[start..]
-            .last()
-            .is_some_and(|stage| !matches!(stage, LogicalStage::Filter(_)))
-        {
-            return Err(PlanAlgebraError::TrailingStageBarrier);
-        }
-        let Ok(rhs) = self.plan.predicate(f) else {
-            return Ok(self);
-        };
-        let plan = self.plan.logical.data_mut();
-        let start = plan.projection_start;
-        match plan.stages[start..].last_mut() {
-            Some(LogicalStage::Filter(prev)) => {
-                let disj = plan.arena.mk_or(*prev, rhs);
-                *prev = disj;
-            }
-            None => {
-                plan.stages.push(LogicalStage::Filter(rhs));
-            }
-            Some(_) => unreachable!("stage checked before capture"),
-        }
+        self.append_or(f)?;
         Ok(self)
+    }
+
+    fn append_or<R, F>(&mut self, f: F) -> Result<(), PlanAlgebraError>
+    where
+        R: IntoFilter<O>,
+        F: Fn(&O::Proxy) -> R,
+    {
+        if self.plan.capture_error().is_some() { return Ok(()); }
+        let Some(&LogicalStage::Filter(prev)) = self.plan.stages()[self.plan.projection_start()..].last() else {
+            return Err(PlanAlgebraError::TrailingStageBarrier);
+        };
+        let Ok(rhs) = self.plan.predicate(f) else { return Ok(()); };
+        let plan = self.plan.logical.data_mut();
+        let disj = plan.arena.mk_or(prev, rhs);
+        if let Some(last) = plan.stages.last_mut() { *last = LogicalStage::Filter(disj); }
+        Ok(())
     }
 
     pub fn unless<R, F>(mut self, f: F) -> Self

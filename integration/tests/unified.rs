@@ -183,7 +183,7 @@ async fn both_frontends_in_every_position_without_annotations() -> anyhow::Resul
 
     let mem: Vec<Product> = data
         .query(|p| p.available)
-        .and(q!(|p| p.price >= min))
+        .query(q!(|p| p.price >= min))
         .unless(|p| p.featured)
         .or(q!(|p| p.id == 1))
         .when(true, q!(|p| p.price < 800))
@@ -193,7 +193,7 @@ async fn both_frontends_in_every_position_without_annotations() -> anyhow::Resul
         .run()?;
     let sql: Vec<Product> = db
         .query(|p| p.available)
-        .and(q!(|p| p.price >= min))
+        .query(q!(|p| p.price >= min))
         .unless(|p| p.featured)
         .or(q!(|p| p.id == 1))
         .when(true, q!(|p| p.price < 800))

@@ -237,7 +237,7 @@ fn filter_matches_and_transition_classify_deltas_without_partial_eq() {
 }
 
 // ============================================================================
-// 4. Declarative #[rules] with #[must] & #[warn] + doc harvesting (DX2)
+// 4. Declarative #[rules] with #[must] & #[should] + doc harvesting (DX2)
 // ============================================================================
 
 #[cfg(feature = "policy")]
@@ -652,7 +652,7 @@ mod guard_tests {
         ];
 
         let tenant_filter = filter!(User => |u| u.tenant_id == 1);
-        let guard = Guard::new().with(EmailGuard);
+        let guard = Guard::allow_unclassified().with(EmailGuard);
         let permit = Permit::new(tenant_filter.clone(), guard.clone(), Role::Viewer);
 
         // Allowed column (id) respects tenant row scope and cannot escape via .or or .take.

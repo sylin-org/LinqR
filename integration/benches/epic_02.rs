@@ -1,5 +1,6 @@
 use linqr::prelude::*;
-use linqr_mongodb::{live, Mongo};
+use linqr_live::mongo as live;
+use linqr_mongodb::{Mongo};
 use linqr_sqlite::Sqlite;
 use std::collections::HashSet;
 use std::hint::black_box;

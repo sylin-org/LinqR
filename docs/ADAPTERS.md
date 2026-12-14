@@ -18,7 +18,7 @@ A small implementation can certify with [six capabilities](#mandatory-certificat
 | --- | --- |
 | Query composition, source slots, checked arithmetic, `Exec`, `Rows`, `Monitor`, `seek_after` | `linqr`. Keep account rules and credentials outside the expression. |
 | Universal `Db<D>` / `Dataset<D, T>` handles, shape lowering, parameter positions, relation order, `ArtifactCache`, scalar decoding | `linqr-store`. Implement `DriverBase` plus `SyncDriver`, `AsyncDriver`, or both. Convert normalized rows through `decode_row` or `decode_rows`. |
-| SQL queries and index DDL advice | `linqr_store::sql` (`features = ["sql"]`). Compile `SqlTemplate` chunks for `Dialect`s and inspect `advise_indexes`. |
+| SQL queries and index DDL advice | `linqr_store::sql` (`features = ["sql"]`). Pass a `RelationalDialect` to `compile_relational`. Use `advise_indexes` with an `IndexDialect` and logical plans. |
 | Document queries | `linqr_store::doc` (`features = ["doc"]`). Read `DocPipeline::result`, `columns()` and `empty_defaults()`. Never infer the result from the spelling of the last stage. |
 | Driver behavior | The adapter owns connection identity, scheduling, wire encoding, cursor behavior and execution errors. |
 
@@ -140,11 +140,27 @@ expression into the physical arena and produces the driver's `TerminalDemand`.
 A keyset page arrives as an ordinary bounded projection. Return the projected cells
 in order, including the trailing cursor keys and up to one lookahead row. The core
 decodes the page. Cursor tokens encode the actual ordering values. Check key
-columns as projected columns, including the implicit tie-breaker. Use the
+columns for both `Project` and `Cursor` use, including the implicit tie-breaker.
+A masked field cannot serve as a cursor key. Use the
 prepared plan for these checks even when the cursor is malformed or the
 limit is zero. Report a denial before the page error. A cursor window keeps
 its effective keys when saved, composed or rebound. A later count requires those
 keys. Only the final projection determines which other fields the caller reads.
+
+### Binding a SQL query
+
+Cache the `CompiledRelational` template. Bind parameters and table names for each
+execution. `render_sql` uses the schema names. `render_sql_with_tables` takes an
+ordered slice with a name for every referenced relation slot. A missing entry
+returns `StorageError::Value`. A query builder can consume the same output through
+`ChunkList::visit`, which checks the mapping before emitting the first fragment.
+Pass raw identifiers. The compiler quotes them, including names such as `index`.
+
+Choose the dialect for the connection that runs the statement. Managed SQLite
+registers checked arithmetic and Unicode functions. A plain SQLx SQLite connection
+uses `SqliteHeadless` and refuses expressions that depend on those functions.
+Run the [mode's own certification suite](#mandatory-certification-baseline) against
+the connection an application will use.
 
 ### Binding a wire query
 
@@ -162,10 +178,18 @@ column fails on execution. A page used as a bounded input retains all cursor key
 requirements, even for a later `.count()`. A malformed cursor can fail at binding
 after those requirements have been checked.
 
-Use `veil_scalar` to transform an outgoing value. A formatter returns `Some(text)`
-for a replacement, even when the original number has the same spelling. `None`
-preserves the JSON type. Conflicting replacements redact the value. `Explain`
-controls diagnostics. Encoding authorized rows never requests diagnostic access.
+Implement `GuardContributor::veil` to return a formatter for a column and context.
+A formatter receives the scalar and context and produces a string. Returning `None`
+from `veil` preserves the JSON type. Conflicting replacements across grants redact
+the value. Filtering or sorting by a veiled column requires an explicit grant.
+`Explain` controls diagnostics separately. `Guard::new()` requires an
+allowlist. Choose `Guard::allow_unclassified()` only when columns without a class
+are public by default. A row-only `Permit::from_filter` adds no column rules.
+
+Build dynamic predicates with `Filter::try_from_expr`. Use the builder's
+`compare_literal`, `ieq` and `icontains` methods for their shared comparison rules.
+The expression arena checks operand types as well as references. Convert a capture
+refusal into a request error before executing the plan.
 
 `compile_whole_plan` returns a reusable window. Use `compiled.bind(source)?` to
 obtain an ordinary query. A compiled filter supports both `.bind(source)` and
@@ -173,7 +197,12 @@ obtain an ordinary query. A compiled filter supports both `.bind(source)` and
 
 ## Lowering and caching
 
-The following helper is usable with any adapter compiler. The returned parameters belong to this invocation.
+Use the effective sort order when advising indexes. For instance, two successive
+sorts on `a` then `b` make `b` the primary key and `a` the tie-breaker. Keep a checked
+arithmetic expression in its original branch and bind its result once. Repeating
+a child in each range check multiplies SQL size at every level of nesting.
+
+This helper works with any adapter compiler. The returned parameters belong to this invocation.
 
 <!-- example: compiler -->
 ```rust
@@ -231,7 +260,12 @@ and `.pages(n)` work automatically with `Monitor` hooks (`on_start`, `on_item`, 
 | `WindowedExists` | Skip beyond the last match. The underlying collection has rows and the result is false. |
 
 Certification requires every baseline tag to verify and every executed case to avoid failure across
-all 41 capabilities and 20 sabotage mutants. [Capability definitions and certification](../storage/linqr-conformance/src/lib.rs)
+all 42 capabilities. The kit also runs 21 deliberately altered drivers to check
+that it detects incorrect results. `WindowTakeOffset` checks pagination.
+`CheckedProjection` also requires the provider to evaluate fallible output only for
+selected rows. Certify each execution mode on its own connection. The
+[SQLx SQLite target](../adapters/linqr-sqlx/tests/headless.rs) uses a reader without
+the managed SQLite functions. See the [capability definitions](../storage/linqr-conformance/src/lib.rs) for the cases behind each result.
 
 ## Choose the error at the boundary
 

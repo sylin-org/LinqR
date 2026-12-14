@@ -41,7 +41,7 @@ impl<T: ColumnType> Ex<T> {
         Ex::new(in_set(a, id, values))
     }
 }
-impl<T: OrdSem> Ex<T> {
+impl<T: Ordered> Ex<T> {
     /// Tests an inclusive range using the column's ordering.
     pub fn between(self, a: &mut PlanArena, lo: T, hi: T) -> Ex<bool>
     where
@@ -114,6 +114,17 @@ impl Operand<Option<String>> for Cap<'_, Option<&str>> {
 }
 
 impl PlanArena {
+    pub(crate) fn ieq(&mut self, text: ExprId, value: &str) -> ExprId {
+        let lower = self.intern(ExprNode::Lower(text));
+        self.compare_literal(CmpOp::Eq, lower, Scalar::Str(value.to_lowercase()))
+    }
+
+    pub(crate) fn icontains(&mut self, text: ExprId, value: &str) -> ExprId {
+        let lower = self.intern(ExprNode::Lower(text));
+        let param = self.alloc_param_id(Scalar::Str(value.to_lowercase()));
+        self.intern(ExprNode::Contains(lower, param))
+    }
+
     // Normalize integer thresholds before binding. The successor may not exist,
     // in which case the original comparison (and any checked operand) must remain.
     pub(crate) fn compare_literal(&mut self, op: CmpOp, left: ExprId, value: Scalar) -> ExprId {
@@ -145,6 +156,9 @@ impl PlanArena {
                 self.intern(ExprNode::EqNullable(left, right))
             }
         } else {
+            if self.ty(left) != ValueType::BOOL || self.ty(right) != ValueType::BOOL {
+                return self.intern(ExprNode::Cmp(op, left, right));
+            }
             match (self.node(left), self.node(right)) {
                 (_, ExprNode::ConstBool(true)) => left,
                 (ExprNode::ConstBool(true), _) => right,
@@ -164,8 +178,14 @@ pub trait OrdSem: ColumnType {}
 macro_rules! ordered {
     ($($t:ty),+) => { $(impl OrdSem for $t {})+ };
 }
-ordered!(i64, u64, usize, i8, i16, i32, u8, u16, u32, f64, f32, Vec<u8>);
+ordered!(i64, u64, usize, i8, i16, i32, u8, u16, u32, f64, f32, Vec<u8>, char);
 impl<T: OrdSem> OrdSem for Option<T> {}
+
+/// Ordering also applies to text, whose optional literals are borrowed.
+pub trait Ordered: ColumnType {}
+impl<T: OrdSem> Ordered for T {}
+impl Ordered for String {}
+impl Ordered for Option<String> {}
 
 /// Types supporting checked addition, subtraction, multiplication, and division in the IR.
 pub trait NumSem: ColumnType {}
@@ -241,10 +261,10 @@ pub mod ops {
     }
     pub fn eq<T: ColumnType>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Eq, l, r) }
     pub fn ne<T: ColumnType>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ne, l, r) }
-    pub fn lt<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Lt, l, r) }
-    pub fn le<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Le, l, r) }
-    pub fn gt<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Gt, l, r) }
-    pub fn ge<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ge, l, r) }
+    pub fn lt<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Lt, l, r) }
+    pub fn le<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Le, l, r) }
+    pub fn gt<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Gt, l, r) }
+    pub fn ge<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ge, l, r) }
 
     fn arith<T: NumSem>(a: &mut PlanArena, op: ArithOp, l: impl Operand<T>, r: impl Operand<T>) -> Ex<T> {
         let (l, r) = (l.into_ex(a).resolve(a), r.into_ex(a).resolve(a));
@@ -319,7 +339,8 @@ impl Ex<String> {
         Ex::new(a.intern(ExprNode::Upper(id)))
     }
     pub fn icontains(self, a: &mut PlanArena, needle: &str) -> Ex<bool> {
-        self.to_lowercase(a).contains(a, &needle.to_lowercase())
+        let text = self.resolve(a);
+        Ex::new(a.icontains(text, needle))
     }
     pub fn istarts_with(self, a: &mut PlanArena, prefix: &str) -> Ex<bool> {
         self.to_lowercase(a).starts_with(a, &prefix.to_lowercase())
@@ -328,12 +349,8 @@ impl Ex<String> {
         self.to_lowercase(a).ends_with(a, &suffix.to_lowercase())
     }
     pub fn ieq(self, a: &mut PlanArena, other: &str) -> Ex<bool> {
-        let lower = self.to_lowercase(a);
-        ops::eq(a, lower, Cap(&other.to_lowercase()))
-    }
-    pub fn eq_ignore_case(self, a: &mut PlanArena, other: &str) -> Ex<bool> {
-        let lower = self.to_lowercase(a);
-        ops::eq(a, lower, Cap(&other.to_lowercase()))
+        let text = self.resolve(a);
+        Ex::new(a.ieq(text, other))
     }
     /// Returns the UTF-8 byte length.
     pub fn len(self, a: &mut PlanArena) -> Ex<usize> {

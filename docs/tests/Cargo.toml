@@ -12,6 +12,7 @@ name = "guides"
 path = "guides.rs"
 
 [dev-dependencies]
+linqr-live = { workspace = true, features = ["mongo"] }
 linqr = { workspace = true, features = ["full"] }
 linqr-cedar.workspace = true
 linqr-store = { workspace = true, features = ["sql", "doc"] }

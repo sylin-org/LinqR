@@ -18,10 +18,12 @@ use linqr::Decimal;
 use linqr_conformance::fixture::Tier;
 use linqr_garde::GardePolicyExt;
 use linqr_jsondoc::{compile_cached_jsondoc, JsonDoc};
-use linqr_mongodb::{compile_cached_mongo, live as mongo_live, Mongo, MongoSync};
+use linqr_live::mongo as mongo_live;
+use linqr_mongodb::{compile_cached_mongo, Mongo, MongoSync};
 use linqr_sqlite::Sqlite;
-use linqr_sqlx::{live as pg_live, Postgres};
-use linqr_store::{lower_to_physical, Scalar, StorageError, Fetch};
+use linqr_live::postgres as pg_live;
+use linqr_sqlx::Postgres;
+use linqr_store::{lower_to_physical, StorageError, Fetch};
 use linqr_stream::{Feed, FeedError};
 use std::pin::Pin;
 use std::str::FromStr;
@@ -757,16 +759,13 @@ impl GuardContributor<Role> for FinanceGuard {
         }
     }
 
-    fn veil_scalar(&self, column: &ColumnDef, value: &Scalar, context: &Role) -> Option<String> {
+    fn veil(&self, column: &ColumnDef, context: &Role) -> Option<linqr::guard::Veil<Role>> {
         let is_finance = column
             .notes
             .iter()
             .any(|n| n.owner == "guard" && n.key == "class" && n.value.starts_with("finance."));
         if is_finance && !context.finance_cleared {
-            match value {
-                Scalar::Decimal(_) => Some("[REDACTED DECIMAL]".into()),
-                _ => None,
-            }
+            Some(|_, _| "[REDACTED DECIMAL]".into())
         } else {
             None
         }
@@ -816,8 +815,8 @@ async fn satellites_rules_garde_cedar_and_multi_relation_guard_join_work_togethe
     );
     assert!(linqr_cedar::emit_when(&policy.compliant_filter()).is_err());
 
-    let order_guard = Guard::new().with(FinanceGuard);
-    let line_guard = Guard::new().with(FinanceGuard);
+    let order_guard = Guard::allow_unclassified().with(FinanceGuard);
+    let line_guard = Guard::allow_unclassified().with(FinanceGuard);
 
     let analyst = Role {
         finance_cleared: false,

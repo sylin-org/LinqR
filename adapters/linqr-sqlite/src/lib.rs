@@ -64,7 +64,6 @@ pub enum SqliteRefusal {
     SummaryShape,
     WherePlanShape,
     ScopePlanShape,
-    CheckedPredicate,
     ScopeViolation,
     /// SQLite's text functions stop at a NUL character.
     EmbeddedNul { param_index: usize },
@@ -97,7 +96,6 @@ impl std::fmt::Display for SqliteRefusal {
             Self::SummaryShape => f.write_str("SQLite summaries require a signed integer total, an accessible rowid, and infallible expressions"),
             Self::WherePlanShape => f.write_str("a SQLite WHERE predicate requires a filter-only plan"),
             Self::ScopePlanShape => f.write_str("a SQLite row scope requires a filter-only plan"),
-            Self::CheckedPredicate => f.write_str("SQLite cannot preserve checked arithmetic in a policy predicate"),
             Self::ScopeViolation => f.write_str("the row does not satisfy the SQLite write scope"),
             Self::EmbeddedNul { param_index } => write!(f, "value {param_index} is text with a NUL character, which SQLite's text functions stop at"),
             Self::NonFiniteFloat => f.write_str("SQLite stores NaN as NULL, and LinqR has no infinite floats"),

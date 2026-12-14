@@ -1,7 +1,7 @@
 //! Boundary column-usage governance, value veiling, and sealed capabilities (`Guard`, `Permit`).
 //!
-//! [`Guard`] evaluates application column policies (`Filter`, `Sort`, `Project`, `Explain`) and
-//! scalar transformations (`veil_scalar`) against a finished [`LogicalPlan`].
+//! [`Guard`] evaluates application column policies (`Filter`, `Sort`, `Project`, `Cursor`, `Explain`) and
+//! scalar transformations (`GuardContributor::veil`) against a finished [`LogicalPlan`].
 //! [`Permit`] pairs a flat column policy set with a sealed mandatory row [`Filter`] at a source
 //! or wire boundary, keeping the core query algebra and physical storage tier completely
 //! governance-agnostic.
@@ -89,6 +89,8 @@ impl<E: std::error::Error + 'static> std::error::Error for GuardedError<E> {
     }
 }
 
+pub type Veil<Ctx> = fn(&Scalar, &Ctx) -> String;
+
 pub trait GuardContributor<Ctx> {
     fn check_column(
         &self,
@@ -98,7 +100,8 @@ pub trait GuardContributor<Ctx> {
     ) -> AccessDecision {
         AccessDecision::Abstain
     }
-    fn veil_scalar(&self, _column: &ColumnDef, _value: &Scalar, _context: &Ctx) -> Option<String> {
+    /// Choose presentation at binding time, independently of a particular cell.
+    fn veil(&self, _column: &ColumnDef, _context: &Ctx) -> Option<Veil<Ctx>> {
         None
     }
     fn on_access(&self, _column: &ColumnDef, _usage: ColumnUsage, _context: &Ctx) {}
@@ -119,12 +122,14 @@ fn collect_plan_touches<T: Queryable>(plan: &LogicalPlan<T>) -> BTreeSet<(u16, C
 // ============================================================================
 
 pub struct Guard<Ctx> {
+    strict: bool,
     contributors: Arc<Vec<Arc<dyn GuardContributor<Ctx> + Send + Sync>>>,
 }
 
 impl<Ctx> Clone for Guard<Ctx> {
     fn clone(&self) -> Self {
         Self {
+            strict: self.strict,
             contributors: Arc::clone(&self.contributors),
         }
     }
@@ -137,10 +142,21 @@ impl<Ctx> Default for Guard<Ctx> {
 }
 
 impl<Ctx> Guard<Ctx> {
+    /// Require explicit grants for every column, including unclassified ones.
     pub fn new() -> Self {
         Self {
+            strict: true,
             contributors: Arc::new(Vec::new()),
         }
+    }
+
+    /// Allow unclassified columns when no contributor denies the requested use.
+    pub fn allow_unclassified() -> Self {
+        Self { strict: false, ..Self::new() }
+    }
+
+    fn veil(&self, column: &ColumnDef, context: &Ctx) -> Option<Veil<Ctx>> {
+        self.contributors.iter().find_map(|c| c.veil(column, context))
     }
 
     /// Attaches a contributor to this guard.
@@ -163,10 +179,18 @@ impl<Ctx> Guard<Ctx> {
                 AccessDecision::Deny(reason) => return Err(deny(reason)),
             }
         }
-        if permit || column.note("guard", "class").is_none() {
+        if self.veil(column, context).is_some() {
+            if usage == ColumnUsage::Cursor {
+                return Err(deny("a cursor requires an unmasked key".into()));
+            }
+            if !permit && matches!(usage, ColumnUsage::Filter | ColumnUsage::Sort) {
+                return Err(deny("querying a masked field requires an explicit permit".into()));
+            }
+        }
+        if permit || (!self.strict && column.note("guard", "class").is_none()) {
             Ok(())
         } else {
-            Err(deny("classified column requires a permit".into()))
+            Err(deny("column requires a permit".into()))
         }
     }
 
@@ -223,9 +247,7 @@ impl<Ctx> Guard<Ctx> {
             }
             self.publish_column(column, ColumnUsage::Explain, context);
         }
-        self.contributors
-            .iter()
-            .find_map(|contributor| contributor.veil_scalar(column, value, context))
+        self.veil(column, context).map(|render| render(value, context))
     }
 }
 
@@ -243,39 +265,38 @@ impl<Ctx> ScalarPresenter for Presentation<'_, Ctx> {
 /// Redacts values of classified columns, even for contexts allowed to inspect them.
 pub struct Redact;
 impl<Ctx> GuardContributor<Ctx> for Redact {
-    fn veil_scalar(&self, column: &ColumnDef, _value: &Scalar, _context: &Ctx) -> Option<String> {
-        column.note("guard", "class").map(|_| "[REDACTED]".into())
+    fn veil(&self, column: &ColumnDef, _: &Ctx) -> Option<Veil<Ctx>> {
+        column.note("guard", "class")?;
+        Some(|_, _| "[REDACTED]".into())
     }
 }
 
-/// Applies the `last4`, `email`, or `zero` mask declared in the column's guard note.
+/// Applies the last4, email, or zero mask declared in the column's guard note.
 pub struct Mask;
 impl<Ctx> GuardContributor<Ctx> for Mask {
-    fn veil_scalar(&self, column: &ColumnDef, value: &Scalar, _context: &Ctx) -> Option<String> {
-        let mode = column.note("guard", "veil")?;
-        if mode == "zero" {
-            return match value {
-                Scalar::Decimal(_) => Some(crate::Decimal::ZERO.to_string()),
-                Scalar::I64(_) | Scalar::U64(_) => Some("0".into()),
-                Scalar::F64(_) => Some("0.0".into()),
-                _ => Some("[REDACTED]".into()),
-            };
-        }
-        let Scalar::Str(value) = value else {
-            return Some("[REDACTED]".into());
-        };
-        match mode {
-            "last4" if value.chars().count() > 4 => {
-                let start = value.char_indices().rev().nth(3).map_or(0, |(i, _)| i);
-                Some(format!("***-{}", &value[start..]))
-            }
-            "email" => value
-                .split_once('@')
-                .filter(|(local, domain)| !local.is_empty() && !domain.is_empty())
-                .map(|(_, domain)| format!("***@{domain}"))
-                .or_else(|| Some("[REDACTED]".into())),
-            _ => Some("[REDACTED]".into()),
-        }
+    fn veil(&self, column: &ColumnDef, _: &Ctx) -> Option<Veil<Ctx>> {
+        Some(match column.note("guard", "veil")? {
+            "zero" => |value, _| match value {
+                Scalar::Decimal(_) => crate::Decimal::ZERO.to_string(),
+                Scalar::I64(_) | Scalar::U64(_) => "0".into(),
+                Scalar::F64(_) => "0.0".into(),
+                _ => "[REDACTED]".into(),
+            },
+            "last4" => |value, _| match value {
+                Scalar::Str(s) if s.chars().count() > 4 => {
+                    let start = s.char_indices().rev().nth(3).map_or(0, |(i, _)| i);
+                    format!("***-{}", &s[start..])
+                }
+                _ => "[REDACTED]".into(),
+            },
+            "email" => |value, _| match value {
+                Scalar::Str(s) => s.split_once('@')
+                    .filter(|(local, domain)| !local.is_empty() && !domain.is_empty())
+                    .map_or_else(|| "[REDACTED]".into(), |(_, domain)| format!("***@{domain}")),
+                _ => "[REDACTED]".into(),
+            },
+            _ => |_, _| "[REDACTED]".into(),
+        })
     }
 }
 
@@ -286,7 +307,6 @@ impl<Ctx> GuardContributor<Ctx> for Mask {
 trait Rule: Send + Sync {
     fn check(&self, column: &ColumnDef, usage: ColumnUsage) -> Result<(), Denied>;
     fn publish(&self, column: &ColumnDef, usage: ColumnUsage);
-    fn allows(&self, column: &ColumnDef, usage: ColumnUsage) -> bool;
     fn replacement(&self, column: &ColumnDef, value: &Scalar, diagnostic: bool) -> Option<String>;
 }
 
@@ -307,11 +327,6 @@ where
         self.guard.publish_column(column, usage, self.context.borrow());
     }
 
-    fn allows(&self, column: &ColumnDef, usage: ColumnUsage) -> bool {
-        self.guard
-            .allowed_column(column, usage, self.context.borrow())
-            .is_ok()
-    }
 
     fn replacement(&self, column: &ColumnDef, value: &Scalar, diagnostic: bool) -> Option<String> {
         self.guard
@@ -355,7 +370,7 @@ impl<T: Queryable> Columns<'_, T> {
     }
 
     pub fn allows(&self, column: &ColumnDef, usage: ColumnUsage) -> bool {
-        self.0.iter().all(|g| g.allows(column, usage))
+        self.0.iter().all(|g| g.check(column, usage).is_ok())
     }
 
     /// Format cells of an authorized projection. Diagnostic presentation separately
@@ -1135,7 +1150,7 @@ mod tests {
 
     #[test]
     fn contains_predicate_charges_filter_usage_and_blocks_classified_columns() {
-        let guard = Guard::new().with(OrderPolicy);
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
         let denied_ctx = Ctx::default();
         let allowed_ctx = Ctx {
             allow_pii: true,
@@ -1163,7 +1178,7 @@ mod tests {
     #[test]
     fn boundary_guarded_aggregates_work_for_sync_and_async_and_short_circuit_on_denial() {
         let orders = sample_orders();
-        let guard = Guard::new().with(OrderPolicy);
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
         let low = Ctx::default();
         let finance = Ctx {
             allow_budget: true,
@@ -1248,7 +1263,7 @@ mod tests {
     #[test]
     fn guarded_collection_terminals_use_their_own_demand() {
         let orders = sample_orders();
-        let guard = Guard::new().with(OrderPolicy);
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
         let low = Ctx::default();
 
         let classified = || (&orders).guarded(&guard, &low).select(|o| o.budget);
@@ -1273,7 +1288,7 @@ mod tests {
     #[test]
     fn group_members_are_authorized_even_when_only_keys_or_counts_survive() {
         let orders = sample_orders();
-        let guard = Guard::new().with(OrderPolicy);
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
         let low = Ctx::default();
         let finance = Ctx {
             allow_budget: true,
@@ -1303,7 +1318,7 @@ mod tests {
     #[test]
     fn scalar_cardinality_authorizes_checked_projections() {
         let orders = sample_orders();
-        let guard = Guard::new().with(OrderPolicy);
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
         let low = Ctx::default();
         let finance = Ctx {
             allow_budget: true,
@@ -1359,22 +1374,13 @@ mod tests {
     fn decimal_redaction_and_veiling_work_with_default_zero_redact_and_custom_veil() {
         struct BandVeil;
         impl GuardContributor<Ctx> for BandVeil {
-            fn veil_scalar(
-                &self,
-                column: &ColumnDef,
-                value: &Scalar,
-                _ctx: &Ctx,
-            ) -> Option<String> {
-                if column.note("guard", "class") == Some("finance.budget") {
-                    if let Scalar::Decimal(d) = value {
-                        return Some(if *d >= Decimal::new(200, 0) {
-                            ">=200".into()
-                        } else {
-                            "<200".into()
-                        });
-                    }
-                }
-                None
+            fn veil(&self, column: &ColumnDef, _: &Ctx) -> Option<Veil<Ctx>> {
+                if column.note("guard", "class") != Some("finance.budget") { return None; }
+                Some(|value, _| match value {
+                    Scalar::Decimal(d) if *d >= Decimal::new(200, 0) => ">=200".into(),
+                    Scalar::Decimal(_) => "<200".into(),
+                    _ => "[REDACTED]".into(),
+                })
             }
         }
 
@@ -1391,21 +1397,21 @@ mod tests {
             ..Ctx::default()
         };
 
-        let base = Guard::new().with(OrderPolicy);
+        let base = Guard::allow_unclassified().with(OrderPolicy);
         assert_eq!(base.present(budget_col, &val, &low), "[REDACTED]");
         assert_eq!(base.present(budget_col, &val, &finance), "150.5");
-        let masked = Guard::new().with(OrderPolicy).with(Mask);
+        let masked = Guard::allow_unclassified().with(OrderPolicy).with(Mask);
         assert_eq!(masked.present(budget_col, &val, &finance), "0");
-        let redacted = Guard::new().with(OrderPolicy).with(Redact);
+        let redacted = Guard::allow_unclassified().with(OrderPolicy).with(Redact);
         assert_eq!(redacted.present(budget_col, &val, &finance), "[REDACTED]");
-        let banded = Guard::new().with(OrderPolicy).with(BandVeil);
+        let banded = Guard::allow_unclassified().with(OrderPolicy).with(BandVeil);
         assert_eq!(banded.present(budget_col, &val, &finance), "<200");
     }
 
     #[test]
     fn permit_unifies_sealed_row_scope_and_erased_column_guard() {
         let orders = sample_orders();
-        let guard = Guard::new().with(OrderPolicy).with(Mask);
+        let guard = Guard::allow_unclassified().with(OrderPolicy).with(Mask);
         let budget_col = Order::schema()
             .columns
             .iter()
@@ -1425,7 +1431,7 @@ mod tests {
         );
 
         let deny_all_classified: Permit<Order> =
-            Permit::from_guard(Guard::<Ctx>::new(), Ctx::default());
+            Permit::from_guard(Guard::<Ctx>::allow_unclassified(), Ctx::default());
         assert!(!deny_all_classified.is_column_allowed(budget_col, ColumnUsage::Project));
         assert!(deny_all_classified.is_column_allowed(id_col, ColumnUsage::Project));
 

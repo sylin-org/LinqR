@@ -17,6 +17,7 @@ mongodb.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+linqr-live = { workspace = true, features = ["mongo"] }
 linqr = { workspace = true, features = ["guard"] }
 anyhow.workspace = true
 linqr-conformance.workspace = true

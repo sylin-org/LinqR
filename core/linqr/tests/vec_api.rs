@@ -315,7 +315,7 @@ fn projections_and_group_totals_are_query_inputs() {
     let guarded = tickets
         .query(|t| t.open)
         .select(|t| t.points)
-        .or(|points| *points > 6)
+        .query(|points| *points > 6)
         .all().run().unwrap();
     assert_eq!(guarded, [7]);
     assert_eq!(tickets.select(|t| t.open).query(|open| *open).count().run().unwrap(), 3);

@@ -6,8 +6,13 @@
 
 Run `cargo publish --workspace --locked --registry crates-io --dry-run` from a
 clean checkout to build the public archives without uploading them. Only
-packages that opt in to crates.io are distributed. Tests that use the private
-fixtures and conformance kit run from the repository.
+packages that opt in to crates.io are distributed. Run `python .github/check_packages.py`
+after the dry run to compare the license texts in every archive with the repository
+copies and to check the direct runtime dependencies. Use a fresh `CARGO_TARGET_DIR`
+for both commands when rechecking a changed tree at the same version. Cargo can
+reuse a crate unpacked from an earlier temporary registry.
+
+Tests that use the private fixtures and conformance kit run from the repository.
 
 ## Test coverage
 
@@ -21,16 +26,18 @@ and `LINQR_TEST_MONGODB_URI` at isolated test instances.
 
 ```sh
 cargo tree -p linqr -e normal
-cargo tree -p linqr-store -e normal,features --all-features
+cargo tree -p linqr-store -e normal --all-features
 cargo check --locked -p linqr --no-default-features
 cargo check --locked -p linqr-store --no-default-features
 cargo check --locked -p linqr-store --all-features
 cargo test --locked --workspace
 cargo test --locked -p linqr --all-features --tests
 LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --locked --release -p linqr-integration --test algebra
-cargo build --workspace --all-targets
+cargo build --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets
+RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 cargo test --locked -p linqr-mongodb --test live -- --include-ignored
-cargo test --locked -p linqr-sqlx --test live_pg -- --include-ignored
+cargo test --locked -p linqr-sqlx --tests -- --include-ignored
 ```
 
 | Coverage | Tests |
@@ -39,17 +46,41 @@ cargo test --locked -p linqr-sqlx --test live_pg -- --include-ignored
 | Unified `Exec`, pull-based `Rows`/`Pages`, `Monitor` lifecycle hooks and cancellation | `core/linqr/src/exec.rs`, `core/linqr/tests/step4_features.rs`, `integration/tests/questions.rs` |
 | `#[rules]` (`#[must]` / `#[should]`), `Policy<T>`, `Guard`, `Permit<T>`, `verify` v2 and `Router<T>` | `core/linqr/src/{policy.rs, guard.rs, verify.rs, router.rs}`, `integration/tests/epic04_*.rs` |
 | Dynamic `ScalarRow`, backward column pruning, `seek_after`, composite & `left_join`, `Rel<A, B>` | `core/linqr/tests/join_api.rs`, `storage/linqr-store/tests/*`, `adapters/linqr-wire/tests/wire.rs` |
-| 41 conformance capabilities and 20 sabotage mutants across SQLite, PostgreSQL 17, JsonDoc and MongoDB 8.0+ | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
+| 42 capabilities and 21 deliberately altered drivers across managed SQLite, SQLx SQLite, PostgreSQL 17, JsonDoc and MongoDB 8.0 | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
 | All 6,174 sequences of one to three stages from 18 operations across Vec, SQLite and JsonDoc | `integration/tests/algebra/stage_sequences.rs` |
 | Independent Rust expectations and multi-oracle property tests across Vec, SQLite, JsonDoc, PostgreSQL and MongoDB | `integration/tests/algebra.rs`, `integration/tests/algebra/observable.rs`, `integration/tests/algebra/composed.rs` |
 | File selection, live membership and startup | `adapters/linqr-fs/tests/files.rs` |
+
+The live PostgreSQL suites require `LINQR_TEST_POSTGRES_URI`. MongoDB discovery
+uses `LINQR_TEST_MONGODB_URI` or a local server on port 27017. An ordinary test run
+can skip unavailable servers. Use `LINQR_REQUIRE_LIVE_DATABASES=1` for the algebra
+suite and `--include-ignored` for the adapter suites to require live evidence.
+
+Randomized product queries, nested records, grouped measures and joins run on
+both live engines. PostgreSQL reuses temporary tables per input and session.
+MongoDB reuses collections within a suite. Each generated case replaces their
+contents. Run the [SQLx checks](../adapters/linqr-sqlx/tests/live_pg.rs) to measure
+nested decimal SQL size separately from query execution.
 
 ### Documentation tests
 
 `cargo doc --locked --workspace --no-deps` builds the public API reference.
 `cargo test --locked --doc -p linqr` runs the core crate's Rustdoc examples.
-Run `cargo test --locked -p linqr-doc-tests` to execute every published Rust example
-in `README.md` and `docs/*.md` via `docs/tests/cases.rs`.
+Run `cargo test --locked -p linqr-doc-tests` to execute the published Rust examples
+in `README.md`, `docs/*.md` and `docs/wiki/*.md` via `docs/tests/cases.rs`.
+
+## Wiki examples
+
+Edit [the tour](wiki/Home.md) in `docs/wiki/`. Each Rust block uses the same
+`<!-- example: name -->` marker and `example!(name)` fixture as the other guides.
+Run `cargo test --locked -p linqr-doc-tests --test guides wiki::` for the tour alone.
+Try the setup steps in a fresh Cargo project too. The guide tests use workspace
+dependencies, so they cannot catch a missing feature in a reader's manifest.
+
+Publish the tested Markdown and `_Sidebar.md` together to the GitHub wiki.
+Use wiki URLs for lesson links and repository links pinned to the example
+revision for reference material. Keep the revision on the home page and in
+each Cargo snippet in sync.
 
 ## Local checks for reusable questions
 
@@ -109,10 +140,10 @@ streaming selection with buffered execution.
 For a separate usability check, give a fresh reader only the quicksheet and a
 starter manifest with dependencies enabled. Ask for a rule change, a concrete
 newly accepted ticket, one saved sum, two snapshot results and the running answers
-from a finite feed. A blind coding agent completed the exercise on its first
-`cargo run` with six input rows. Both snapshots returned 20 and the feed emitted
-`[3, 11, 20]`. This tests discoverability with dependencies supplied. It does
-not measure human onboarding or package setup.
+from a finite feed. Check the snapshots against an ordinary Rust loop. Compare
+the feed with the distinct consecutive totals for each prefix. Record which
+calls the reader can discover without opening the reference guide. Test package
+setup separately in a fresh project.
 
 ## Measured cost of capture
 

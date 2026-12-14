@@ -283,6 +283,28 @@ let ids = (&scoped).select(|t| t.id).all().await?;
 
 ## 16. Which Rust files change?
 
+Choose the spelling that reads best in context. These three selectors build the
+same path predicate. A terminal can calculate a total or count, while `changes()`
+delivers the matching inventory followed by updates. A pull on an initially empty
+directory waits for the first matching change.
+
+<!-- example: inventory -->
+```rust
+use linqr_fs::prelude::*;
+
+let by_path = fs.files(root).query(|f| f.path.matches("**/*.rs"));
+let by_file = fs.files(root).query(|f| f.matches("**/*.rs"));
+let rust = fs.files(root).matching("**/*.rs");
+
+let bytes = by_path.sum(|f| f.size).await?;
+let count = by_file.count().await?;
+let mut changes = rust.changes().rows();
+let next = changes.pull(1).await?;
+```
+
+To reuse the selection, save it as a plan. The monitor below prints the first
+ten changes involving nonempty Rust files.
+
 <!-- example: files -->
 ```rust
 use linqr_fs::prelude::*;

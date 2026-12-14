@@ -1,0 +1,19 @@
+[package]
+name = "linqr-live"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[features]
+postgres = ["dep:linqr-sqlx", "dep:sqlx", "dep:tokio", "dep:linqr-store"]
+mongo = ["dep:linqr-mongodb", "dep:mongodb"]
+
+[dependencies]
+linqr-sqlx = { workspace = true, optional = true }
+linqr-store = { workspace = true, features = ["sql"], optional = true }
+linqr-mongodb = { workspace = true, optional = true }
+mongodb = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+sqlx = { version = "0.8.3", default-features = false, features = ["postgres", "runtime-tokio"], optional = true }

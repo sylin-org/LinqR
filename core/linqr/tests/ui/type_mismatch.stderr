@@ -15,6 +15,6 @@ error[E0277]: `Cap<'_, &str>` cannot be used as a query value of type `i64`
 note: required by a bound in `linqr::expression::ops::ge`
  --> src/expression.rs
   |
-  |     pub fn ge<T: OrdSem>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ge, l, r) }
-  |                                                                         ^^^^^^^^^^ required by this bound in `ge`
+  |     pub fn ge<T: Ordered>(a: &mut PlanArena, l: impl Operand<T>, r: impl Operand<T>) -> Ex<bool> { compare(a, CmpOp::Ge, l, r) }
+  |                                                                          ^^^^^^^^^^ required by this bound in `ge`
   = note: this error originates in the macro `q` (in Nightly builds, run with -Z macro-backtrace for more info)

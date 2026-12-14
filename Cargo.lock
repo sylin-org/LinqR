@@ -1772,6 +1772,7 @@ dependencies = [
  "linqr-cedar",
  "linqr-fs",
  "linqr-jsondoc",
+ "linqr-live",
  "linqr-mongodb",
  "linqr-sqlite",
  "linqr-sqlx",
@@ -1823,6 +1824,7 @@ dependencies = [
  "linqr-fs",
  "linqr-garde",
  "linqr-jsondoc",
+ "linqr-live",
  "linqr-mongodb",
  "linqr-sqlite",
  "linqr-sqlx",
@@ -1847,6 +1849,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "linqr-live"
+version = "0.2.0-rc.1"
+dependencies = [
+ "linqr-mongodb",
+ "linqr-sqlx",
+ "linqr-store",
+ "mongodb",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "linqr-macros"
 version = "0.2.0-rc.1"
 dependencies = [
@@ -1863,6 +1877,7 @@ dependencies = [
  "linqr",
  "linqr-conformance",
  "linqr-fixture",
+ "linqr-live",
  "linqr-store",
  "mongodb",
  "tokio",
@@ -1890,8 +1905,11 @@ dependencies = [
  "linqr",
  "linqr-conformance",
  "linqr-fixture",
+ "linqr-live",
+ "linqr-sqlite",
  "linqr-store",
  "sqlx",
+ "tempfile",
  "tokio",
 ]
 

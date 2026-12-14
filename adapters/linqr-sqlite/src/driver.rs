@@ -479,7 +479,7 @@ fn prepare_reader(
     .map_err(StorageError::unsupported)?;
     let sql = artifact
         .chunks
-        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations);
+        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations)?;
     let values = validate_and_bind_params(&artifact.binds, params)?;
     Ok(session::Reader {
         artifact,
@@ -510,7 +510,7 @@ impl DriverBase for SqliteDriver {
             compile_cached_sqlite(&req.template).map_err(StorageError::unsupported)?;
         let sql = artifact
             .chunks
-            .render_with_tables(PlaceholderStyle::QuestionNumbered, req.relations);
+            .render_with_tables(PlaceholderStyle::QuestionNumbered, req.relations)?;
         let values = validate_and_bind_params(&artifact.binds, &req.params)?;
         let guard = self.lock_conn()?;
         let mut query = guard
@@ -695,7 +695,7 @@ fn exec_scalar_rows_on_conn(
 ) -> Result<Vec<Vec<Scalar>>, StorageError> {
     let sql = artifact
         .chunks
-        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations);
+        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations)?;
     let sql_params = validate_and_bind_params(&artifact.binds, params)?;
     let width = artifact.outputs.len();
     let mut stmt = conn.prepare(&sql).map_err(engine)?;
@@ -716,7 +716,7 @@ fn exec_scalar_u64_on_conn(
 ) -> Result<u64, StorageError> {
     let sql = artifact
         .chunks
-        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations);
+        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations)?;
     let sql_params = validate_and_bind_params(&artifact.binds, params)?;
     let mut stmt = conn.prepare(&sql).map_err(engine)?;
     let count: i64 = stmt

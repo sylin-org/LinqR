@@ -1,4 +1,4 @@
-//! `#[rules]` domain vocabulary (including declarative `#[must]` / `#[warn]` invariants)
+//! `#[rules]` domain vocabulary (including declarative `#[must]` / `#[should]` invariants)
 //! and `#[derive(Validatable)]`.
 
 use proc_macro2::{Group, Ident, TokenStream as Tokens, TokenTree};
@@ -227,7 +227,7 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
         quote! {
             impl #entity {
                 /// Returns the [`Policy`](::linqr::policy::Policy) declared by `#[must(..)]` and
-                /// `#[warn(..)]` methods in this `#[rules]` block.
+                /// `#[should(..)]` methods in this `#[rules]` block.
                 pub fn policy() -> ::linqr::policy::Policy<Self> {
                     let mut __policy = ::linqr::policy::Policy::<Self>::new();
                     #(#declared_invariants)*

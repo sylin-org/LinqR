@@ -115,11 +115,7 @@ impl IndexAdvisor {
             }
             match stage {
                 LogicalStage::Filter(expr) => collector.visit_filter(*expr),
-                LogicalStage::Sort(keys) => {
-                    for key in keys {
-                        collector.visit_sort_expr(key.expr, key.dir);
-                    }
-                }
+                LogicalStage::Sort(_) => {}
                 LogicalStage::Group(spec) => {
                     for &key_expr in &spec.keys {
                         collector.visit_sort_expr(key_expr, SortDir::Asc);
@@ -135,7 +131,10 @@ impl IndexAdvisor {
             }
         }
 
-        if !seen_group && !plan.projections().is_empty() {
+        if !seen_group {
+            for key in plan.effective_order(linqr::ir::OrderState::UnorderedBag).keys {
+                collector.visit_sort_expr(key.expr, key.dir);
+            }
             for &expr in plan.projections() {
                 collector.collect_fields(expr);
             }
@@ -839,6 +838,16 @@ mod tests {
             sqlite.indexes[0].ddl,
             r#"CREATE INDEX IF NOT EXISTS "idx_orders_tenant_id" ON "orders" ("tenant_id")"#
         );
+    }
+
+    #[test]
+    fn later_sorts_are_primary_in_the_advised_index() {
+        let plan = Order::plan().order_by(|o| o.created_at).order_by(|o| o.total_cents.desc());
+        let report = advise_indexes(IndexDialect::Postgres, [&*plan]);
+        assert_eq!(report.indexes[0].columns, [
+            ("total_cents".to_owned(), SortDir::Desc),
+            ("created_at".to_owned(), SortDir::Asc),
+        ]);
     }
 
     #[test]

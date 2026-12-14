@@ -2,7 +2,7 @@
 //! operators and methods, the path tracer that replays a closure over every decision, and the
 //! binary decision diagram that reduces the recorded outcomes to one expression.
 
-use crate::expression::{self, ops, Cap, Ex, NumSem, Operand, OrdSem};
+use crate::expression::{self, ops, Cap, Ex, NumSem, Operand, OrdSem, Ordered};
 use crate::ir::*;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -115,7 +115,7 @@ impl<T: ColumnType> Operand<T> for Val<T> {
     fn into_ex(self, a: &mut PlanArena) -> Ex<T> { self.expr(a) }
 }
 
-impl<T: OrdSem> Val<T> {
+impl<T: Ordered> Val<T> {
     pub fn between(self, lo: T, hi: T) -> bool
     where
         for<'v> Cap<'v, T>: Operand<T>,
@@ -429,7 +429,7 @@ macro_rules! proxy_comparison {
     };
 }
 proxy_comparison!(OrdSem, OrdSem, T, other, Cap(other));
-proxy_comparison!(ColumnType, OrdSem, Val<T>, other, *other);
+proxy_comparison!(ColumnType, Ordered, Val<T>, other, *other);
 
 macro_rules! reversed_comparison {
     ($($t:ty),+) => {$(
@@ -470,8 +470,6 @@ macro_rules! literal_equality {
     )+};
 }
 literal_equality!(
-    String => &str, String => String, Option<String> => Option<&str>,
-    char => char, Option<char> => Option<char>,
     bool => bool, Option<bool> => Option<bool>,
 );
 macro_rules! literal_comparison {
@@ -494,6 +492,7 @@ macro_rules! literal_comparison {
     )+};
 }
 literal_comparison!(
+    String => &str, String => String, Option<String> => Option<&str>,
     Vec<u8> => &[u8],
 );
 impl<const N: usize> PartialEq<&[u8; N]> for Val<Vec<u8>> {
@@ -561,9 +560,6 @@ impl Val<String> {
     }
     pub fn ieq(self, other: &str) -> bool {
         probe(|a| self.expr(a).ieq(a, other))
-    }
-    pub fn eq_ignore_case(self, other: &str) -> bool {
-        probe(|a| self.expr(a).eq_ignore_case(a, other))
     }
     /// Rust `str::len()` semantics: UTF-8 byte length (`"é".len() == 2`).
     pub fn len(self) -> Val<usize> {

@@ -8,7 +8,8 @@ use linqr::guard::{
     guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardSourceExt, GuardedError,
 };
 use linqr::prelude::*;
-use linqr_mongodb::{live, Mongo};
+use linqr_live::mongo as live;
+use linqr_mongodb::{Mongo};
 use linqr_sqlite::Sqlite;
 use linqr_store::StorageError;
 use linqr_stream::{Feed, FeedError};
@@ -789,7 +790,7 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
     let sqlite_owned = sqlite_db.create_table::<Deal>()?;
     sqlite_db.insert(&data)?;
     let sqlite = &sqlite_owned;
-    let guard = Guard::new().with(FinanceAccess);
+    let guard = Guard::allow_unclassified().with(FinanceAccess);
 
     let public_rollup = Deal::plan()
         .group_by(|d| d.region)

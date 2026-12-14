@@ -5,7 +5,7 @@ collections. The [standalone consumer](../examples/tickets/Cargo.toml) uses just
 that dependency by default. Its `sqlite` feature adds the managed SQLite driver
 and a runtime.
 
-The workspace requires Rust 1.89 or later. CI checks every workspace library on
+The workspace requires Rust 1.89 or later. CI checks every workspace target on
 the compiler version declared in the [workspace manifest](../Cargo.toml).
 
 LinqR is available under your choice of [MIT](../LICENSE-MIT) or
@@ -35,13 +35,13 @@ It runs entirely in memory.
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
 ```
 
-To use Vec and SQLite in a separate application, add both crates from crates.io.
+For a sibling application beside a `LinqR` checkout, use both crates from that tree.
 The `linqr` prelude includes the derive macros, `Exec`, `Rows` and `Monitor`.
 
 ```toml
 [dependencies]
-linqr = "=0.2.0-rc.1"
-linqr-sqlite = "=0.2.0-rc.1"
+linqr = { path = "../LinqR/core/linqr" }
+linqr-sqlite = { path = "../LinqR/adapters/linqr-sqlite" }
 ```
 
 ## Choose dependencies
@@ -51,7 +51,8 @@ pin the same Git revision for every LinqR crate.
 
 - For collections, policies (`policy` default), guards (`guard` default), static
   filter proofs (`verify`) and standing-query routing (`router`), `linqr`
-  supplies everything with zero external dependencies.
+  depends only on the `linqr-macros` procedural macro crate at build time.
+  Optional type integrations add their own dependencies.
 - Add the [adapter for your source](PROVIDERS.md) in the crate that uses it.
   `linqr-sqlite` runs synchronously or asynchronously without requiring Tokio.
   Feed examples use `linqr-stream` and `futures-util` for stream construction
@@ -63,10 +64,8 @@ pin the same Git revision for every LinqR crate.
 
 - **Rust.** Use stable Rust. The [workspace job](../.github/workflows/ci.yml) pins
   1.98.1 for reproducible compiler diagnostics on Windows and Linux. The live job
-  follows stable. The standalone Vec and SQLite example also runs on 1.95.0.
-  Individual manifests declare a language floor. Optional features,
-  adapters and the resolved dependency graph can require newer compilers. The full
-  workspace includes Cedar, which requires at least 1.89.
+  follows stable. The minimum-version job checks the locked workspace on 1.89.
+  A different dependency resolution or extra features may require a newer compiler.
 - **Database.** The live jobs target PostgreSQL 17 and standalone MongoDB 8.0+.
   SQLite uses the bundled library. Test the plans with your own indexes, engine
   version, collation and data distribution. A planner can choose a different plan
@@ -79,9 +78,10 @@ pin the same Git revision for every LinqR crate.
 
 ## Upgrading
 
-During pre-release, LinqR provides no backward compatibility guarantees. Public query
-signatures, adapter contracts and storage mappings can change between revisions without
-a deprecation period. See the [design principles](../VISION.md#principles).
+[LinqR:Prelude](../VISION.md#prelude) covers every release before `1.0.0`,
+including patch releases. LinqR makes no backward compatibility guarantees
+during Prelude. Public query signatures, adapter contracts and storage mappings
+can change without a deprecation period.
 
 Rebuild the standalone example and your application's queries, then compare
 selected rows, ordering, empty inputs and errors against your fixtures. Exercise

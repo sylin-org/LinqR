@@ -127,19 +127,11 @@ impl Emit<'_> {
         if !column.nullable {
             return Ok(Expr::Literal(Literal::Bool(true)));
         }
-        let (&leaf, prefix) = column
-            .path
-            .split_last()
+        let attrs = NonEmpty::from_vec(column.path.iter().map(|&attr| attr.into()).collect())
             .ok_or(CedarEmitRefusal::UnsupportedExpression)?;
-        let parent = prefix
-            .iter()
-            .fold(Expr::Var(Var::Resource), |parent, &attr| Expr::GetAttr {
-                expr: Arc::new(parent),
-                attr: attr.into(),
-            });
         Ok(Expr::HasAttr {
-            expr: Arc::new(parent),
-            attrs: NonEmpty::new(leaf.into()),
+            expr: Arc::new(Expr::Var(Var::Resource)),
+            attrs,
         })
     }
 

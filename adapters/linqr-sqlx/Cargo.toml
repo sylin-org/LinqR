@@ -18,6 +18,9 @@ sqlx = { version = "0.8.3", default-features = false, features = ["sqlite", "pos
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+linqr-sqlite.workspace = true
+tempfile = "3"
+linqr-live = { workspace = true, features = ["postgres"] }
 linqr = { workspace = true, features = ["guard", "policy"] }
 anyhow.workspace = true
 linqr-conformance.workspace = true

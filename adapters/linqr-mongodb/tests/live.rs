@@ -10,7 +10,7 @@ use linqr::prelude::*;
 use linqr::Decimal;
 use linqr_conformance::fixture::*;
 use linqr_conformance::*;
-use linqr_mongodb::live::{database, discover_uri, Fixture, Scratch};
+use linqr_live::mongo::{self as live, database, discover_uri, Fixture, Scratch};
 use linqr_mongodb::*;
 use linqr_store::{decode_rows, PhysicalRequest, PhysicalTemplate, Scalar, StorageError, SyncDriver};
 use mongodb::error::{ErrorKind, WriteFailure};
@@ -288,7 +288,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     // 2. `Permit`, `Rows` + `Pages` + `Monitor` + `seek_after` + `explain`:
     let permit = Permit::new(
         Product::filter(|p| p.tenant_id == 7),
-        Guard::new().with(DenyDiscount),
+        Guard::allow_unclassified().with(DenyDiscount),
         (),
     );
     assert!(matches!(
@@ -465,5 +465,35 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
         "{rejected}"
     );
     raw_val_coll.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_appends_after_deletion_and_ordered_group_folds() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Charge {
+        id: i64,
+        account: i64,
+        amount: Decimal,
+        rate: f64,
+    }
+
+    let Some(raw) = database() else { return Ok(()); };
+    let db = Mongo::connect(&discover_uri().unwrap(), raw.name()).await?;
+    let rows: Vec<_> = (0..=4096).map(|id| Charge {
+        id, account: 1, amount: Decimal::new(25, 2), rate: 0.25,
+    }).collect();
+    let scratch = Scratch::seeded(raw, &rows[..2])?;
+    let name = scratch.0.name();
+    db.raw_collection(name).delete_one(mongodb::bson::doc! { "id": 0_i64 }).await?;
+    scratch.0.driver().insert_ordered_named(name, &rows[2..4])?;
+    db.insert_ordered_named(name, &rows[4..]).await?;
+
+    let source = db.collection_named::<Charge>(name);
+    let plan = Charge::plan().order_by(|r| r.id).group_by(|r| r.account)
+        .select(|g| (g.key, g.count(), g.sum(|r| r.amount), g.sum(|r| r.rate)));
+    let expected = rows[1..].apply(&plan).all().run()?;
+    assert_eq!((&source).apply(&plan).all().await?, expected);
+    assert_eq!((&scratch.0).apply(&plan).all().run()?, expected);
     Ok(())
 }

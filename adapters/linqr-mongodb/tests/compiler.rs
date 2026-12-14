@@ -143,7 +143,7 @@ fn sort_window_prefix_suffix_and_case_fold_compile_cleanly() {
         escape_regex_prefix("a.b*(c)[d]{e}^$|?+\\/-#"),
         "^a\\.b\\*\\(c\\)\\[d\\]\\{e\\}\\^\\$\\|\\?\\+\\\\\\/\\-\\#"
     );
-    assert_eq!(escape_pcre_suffix("file.rs"), "file\\.rs\\z");
+    assert_eq!(escape_regex_suffix("file.rs"), "file\\.rs\\z");
 }
 
 #[test]

@@ -348,7 +348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
         if n == 100_000 && std::env::args().any(|arg| arg == "--mongo") {
-            use linqr_mongodb::live::{database, Scratch};
+            use linqr_live::mongo::{database, Scratch};
             use linqr_mongodb::MongoCompiler;
             use linqr_store::{lower_to_physical, PlanCompiler, Fetch};
             use mongodb::bson::{doc, Document};

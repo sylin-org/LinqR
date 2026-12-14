@@ -224,3 +224,58 @@ fn a_reduction_is_never_an_embeddable_filter() {
         Err(PlanAlgebraError::ExpectedFilterOnly)
     ));
 }
+
+#[test]
+fn every_dynamic_operand_is_checked_before_simplification() {
+    use linqr::ir::CaptureError;
+    for bad in [
+        Filter::<Row>::try_from_expr(|b| {
+            let n = b.bind_param(Scalar::I64(7));
+            b.intern(ExprNode::Not(n))
+        }),
+        Filter::<Row>::try_from_expr(|b| {
+            let n = b.bind_param(Scalar::I64(7));
+            let yes = b.intern(ExprNode::ConstBool(true));
+            b.mk_and(yes, n)
+        }),
+        Filter::<Row>::try_from_expr(|b| {
+            let n = b.bind_param(Scalar::I64(7));
+            b.compare_literal(CmpOp::Eq, n, Scalar::Bool(true))
+        }),
+        Filter::<Row>::try_from_expr(|b| {
+            let n = b.bind_param(Scalar::I64(7));
+            b.ieq(n, "7")
+        }),
+    ] {
+        assert!(matches!(bad, Err(PlanAlgebraError::Capture(CaptureError::InvalidOperands))));
+    }
+}
+
+#[test]
+fn disjunction_needs_a_trailing_filter_in_the_current_shape() {
+    use linqr::ir::CaptureError;
+    let rows = vec![
+        Row { value: Some(1), open: true },
+        Row { value: Some(2), open: true },
+        Row { value: Some(2), open: false },
+    ];
+    assert_eq!(rows.query(|r| r.open).query(|r| r.value == Some(1))
+        .or(|r| r.value == Some(2)).count().run(), Ok(2));
+    assert!(matches!(rows.select(|r| r.value).try_or(|v| v.is_some()), Err(PlanAlgebraError::TrailingStageBarrier)));
+    assert_eq!(rows.query(|r| r.open).select(|r| r.value).or(|v| v.is_some()).plan().capture_error(), Some(CaptureError::InvalidComposition));
+    assert_eq!(Row::plan().take(1).not().capture_error(), Some(CaptureError::InvalidComposition));
+    assert_eq!(Row::plan().or_plan(&Row::plan().take(1)).capture_error(), Some(CaptureError::InvalidComposition));
+}
+
+#[test]
+fn text_order_works_with_both_inputs_and_ordered_vectors() {
+    #[derive(Queryable, PartialEq, Eq, PartialOrd, Ord)]
+    struct Name { value: String, alias: Option<String>, initial: char }
+    let rows: Vec<_> = ["A", "M", "É"].into_iter().map(|s| Name {
+        value: s.to_owned(), alias: None, initial: s.chars().next().unwrap(),
+    }).collect();
+    assert_eq!(rows.query(|r| r.value >= "M" && r.alias == None).count().run(), Ok(2));
+    assert_eq!(rows.query(q!(|r| r.value >= "M")).count().run(), Ok(2));
+    assert_eq!(rows.query(|r| r.initial >= 'M').max(|r| r.initial).run(), Ok(Some('É')));
+    assert_eq!(LinqSource::min(&rows, |r| r.initial).run(), Ok(Some('A')));
+}

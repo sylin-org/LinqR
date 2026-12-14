@@ -12,10 +12,9 @@
 //! [`push_postgres`], [`push_postgres_with_tables`], [`push_sqlite`], or
 //! [`push_sqlite_with_tables`] to append structured SQL and typed parameters to a [`QueryBuilder`].
 
-use linqr::ir::expression_is_fallible;
 use linqr::{Plan, Queryable};
 use linqr_store::sql::{
-    bind_relational_params, compile_relational, compile_relational_where, quote_ident, BindRecipe,
+    bind_relational_params, compile_relational, compile_relational_where, SqlPart, BindRecipe,
     ChunkList, CompiledRelational, PlaceholderStyle, RelationalDialect, RelationalShapeRefusal,
     RelationalValue, RelationalValueIssue, SqlChunk,
 };
@@ -37,14 +36,12 @@ pub use linqr_store::{
     Collection, Dataset, Db, ExecutionPlan, PhysicalTemplate, PlanStep, StepKind, StorageError,
     Table,
 };
-pub use pg::{live, Postgres, PostgresDriver};
+pub use pg::{Postgres, PostgresDriver};
 pub use sqlite::{SqlxSqlite, SqlxSqliteDriver};
 
 /// Why the SQLx adapter declines a plan shape or bound parameter value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SqlxRefusal {
-    /// Headless SQLite cannot guarantee checked 64-bit integer overflow/division-by-zero semantics in a policy predicate.
-    CheckedSqlitePredicate,
     TextPattern,
     UncheckedIntegerArithmetic,
     UncheckedDecimalArithmetic,
@@ -66,9 +63,6 @@ pub enum SqlxRefusal {
 impl std::fmt::Display for SqlxRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::CheckedSqlitePredicate => {
-                f.write_str("headless SQLite cannot preserve checked arithmetic in a WHERE predicate")
-            }
             Self::TextPattern => f.write_str("wildcard text predicates are unsupported"),
             Self::UncheckedIntegerArithmetic => {
                 f.write_str("headless SQLite cannot evaluate checked integer arithmetic")
@@ -294,13 +288,6 @@ pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
         return Err(StorageError::unsupported(SqlxRefusal::WherePlanShape));
     }
     let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
-    if let Some(expr) = template.blocks[0].filter {
-        if expression_is_fallible(&template.nodes, expr) {
-            return Err(StorageError::unsupported(
-                SqlxRefusal::CheckedSqlitePredicate,
-            ));
-        }
-    }
     let (chunks, binds) = compile_relational_where(&template, RelationalDialect::SqliteHeadless)
         .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
     let values = bind_relational_params(&binds, &params, RelationalDialect::SqliteHeadless)
@@ -357,7 +344,7 @@ pub fn push_sqlite<'args>(
     builder: &mut QueryBuilder<'args, SqlxSqliteBackend>,
     statement: &'args SqliteStatement,
 ) {
-    push_sqlite_chunks(builder, &statement.chunks, &statement.values, None);
+    push_sqlite_chunks(builder, &statement.chunks, &statement.values, None).expect("schema names need no slot mapping");
 }
 
 /// Appends a compiled SQLite statement to a caller's [`QueryBuilder<Sqlite>`], substituting
@@ -366,8 +353,8 @@ pub fn push_sqlite_with_tables<'args>(
     builder: &mut QueryBuilder<'args, SqlxSqliteBackend>,
     statement: &'args SqliteStatement,
     tables: &[String],
-) {
-    push_sqlite_chunks(builder, &statement.chunks, &statement.values, Some(tables));
+) -> Result<(), StorageError> {
+    push_sqlite_chunks(builder, &statement.chunks, &statement.values, Some(tables))
 }
 
 pub(crate) fn push_sqlite_chunks<'args>(
@@ -375,13 +362,13 @@ pub(crate) fn push_sqlite_chunks<'args>(
     chunks: &ChunkList,
     values: &'args [RelationalValue],
     tables: Option<&[String]>,
-) {
-    for chunk in chunks.as_slice() {
-        match chunk {
-            SqlChunk::Raw(raw) => {
+) -> Result<(), StorageError> {
+    chunks.visit(tables, |part| {
+        match part {
+            SqlPart::Sql(raw) => {
                 builder.push(raw);
             }
-            SqlChunk::Bind(slot) => match &values[*slot] {
+            SqlPart::Bind(slot) => match &values[slot] {
                 RelationalValue::Null => {
                     builder.push_bind(Option::<i64>::None);
                 }
@@ -407,15 +394,8 @@ pub(crate) fn push_sqlite_chunks<'args>(
                     unreachable!("SQLite uses integer, blob, and JSON bindings")
                 }
             },
-            SqlChunk::Table { slot, default_name } => {
-                if let Some(name) = tables.and_then(|t| t.get(usize::from(slot.0))) {
-                    builder.push(quote_ident(name));
-                } else {
-                    builder.push(default_name);
-                }
-            }
         }
-    }
+    })
 }
 
 /// Appends a compiled PostgreSQL statement or `WHERE` fragment directly to a caller's [`QueryBuilder<Postgres>`]
@@ -424,7 +404,7 @@ pub fn push_postgres<'args>(
     builder: &mut QueryBuilder<'args, SqlxPostgres>,
     statement: &'args PostgresStatement,
 ) {
-    push_postgres_chunks(builder, &statement.chunks, &statement.values, None);
+    push_postgres_chunks(builder, &statement.chunks, &statement.values, None).expect("schema names need no slot mapping");
 }
 
 /// Appends a compiled PostgreSQL statement to a caller's [`QueryBuilder<Postgres>`], substituting
@@ -433,8 +413,8 @@ pub fn push_postgres_with_tables<'args>(
     builder: &mut QueryBuilder<'args, SqlxPostgres>,
     statement: &'args PostgresStatement,
     tables: &[String],
-) {
-    push_postgres_chunks(builder, &statement.chunks, &statement.values, Some(tables));
+) -> Result<(), StorageError> {
+    push_postgres_chunks(builder, &statement.chunks, &statement.values, Some(tables))
 }
 
 pub(crate) fn push_postgres_chunks<'args>(
@@ -442,13 +422,13 @@ pub(crate) fn push_postgres_chunks<'args>(
     chunks: &ChunkList,
     values: &'args [RelationalValue],
     tables: Option<&[String]>,
-) {
-    for chunk in chunks.as_slice() {
-        match chunk {
-            SqlChunk::Raw(raw) => {
+) -> Result<(), StorageError> {
+    chunks.visit(tables, |part| {
+        match part {
+            SqlPart::Sql(raw) => {
                 builder.push(raw);
             }
-            SqlChunk::Bind(slot) => match &values[*slot] {
+            SqlPart::Bind(slot) => match &values[slot] {
                 RelationalValue::Null => {
                     builder.push_bind(Option::<String>::None);
                 }
@@ -480,13 +460,6 @@ pub(crate) fn push_postgres_chunks<'args>(
                     push_postgres_array(builder, *element, values);
                 }
             },
-            SqlChunk::Table { slot, default_name } => {
-                if let Some(name) = tables.and_then(|t| t.get(usize::from(slot.0))) {
-                    builder.push(quote_ident(name));
-                } else {
-                    builder.push(default_name);
-                }
-            }
         }
-    }
+    })
 }

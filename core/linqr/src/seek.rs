@@ -503,7 +503,6 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
         let data = self.exec_plan.data_mut();
         // The window still consumes its ordering keys. Keep only those intrinsic
         // expressions when a later terminal supplies the actual output projection.
-        data.cursor_keys = data.projections.split_off(self.layout.out_width);
         data.projections.truncate(width);
         if width == 0 {
             data.projection_start = 0;
@@ -822,9 +821,8 @@ impl<T: Queryable> LogicalPlan<T> {
                 .collect()
         };
         let out_width = projections.len();
-        for k in &effective_keys {
-            projections.push(k.expr);
-        }
+        data.cursor_keys.extend(effective_keys.iter().map(|k| k.expr));
+        projections.extend_from_slice(&data.cursor_keys);
         data.projections = projections;
         data.projection_start = data.stages.len();
 

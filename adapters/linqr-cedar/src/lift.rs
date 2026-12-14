@@ -481,20 +481,16 @@ impl<'id> Lift<'_, 'id> {
 }
 
 fn extract_has_path<'a>(
-    mut expr: &'a Expr,
+    expr: &Expr,
     attrs: &'a NonEmpty<SmolStr>,
 ) -> Result<Vec<&'a str>, CedarLiftRefusal> {
-    let mut prefix = Vec::new();
-    while let Expr::GetAttr { expr: parent, attr } = expr {
-        prefix.push(attr.as_str());
-        expr = parent;
+    // Only a resource-rooted path has total presence semantics.
+    match expr {
+        Expr::Unknown { name } if name.as_str() == "\"resource\"" =>
+            Ok(attrs.iter().map(SmolStr::as_str).collect()),
+        Expr::GetAttr { .. } => Err(CedarLiftRefusal::UnsupportedExpression),
+        _ => Err(CedarLiftRefusal::NonResourceAttribute),
     }
-    if !matches!(expr, Expr::Unknown { name } if name.as_str() == "\"resource\"") {
-        return Err(CedarLiftRefusal::NonResourceAttribute);
-    }
-    prefix.reverse();
-    prefix.extend(attrs.iter().map(SmolStr::as_str));
-    Ok(prefix)
 }
 
 fn coerce_literal(lit: &Literal, target: ValueKind) -> Result<Scalar, CedarLiftRefusal> {

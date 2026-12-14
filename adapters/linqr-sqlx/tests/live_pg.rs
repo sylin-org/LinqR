@@ -1,7 +1,7 @@
 //! Live PostgreSQL conformance and end-to-end join, semi-join, grouping, decimal, permit,
 //! keyset seek, rows/pages cursor, and monitor suite.
 //!
-//! Discovers PostgreSQL from `LINQR_TEST_POSTGRES_URI` or `127.0.0.1:5432`. Without a reachable
+//! Discovers PostgreSQL from `LINQR_TEST_POSTGRES_URI`. Without a reachable
 //! server, normal `cargo test` prints `SKIPPED` and passes; `cargo test -p linqr-sqlx --test live_pg -- --include-ignored`
 //! enforces that a live server is reachable and certifies the supported capabilities.
 
@@ -11,8 +11,10 @@ use linqr::prelude::*;
 use linqr::Decimal;
 use linqr_conformance::fixture::*;
 use linqr_conformance::*;
-use linqr_sqlx::live::{discover_uri, Fixture, LOCAL_URI, URI_ENV};
-use linqr_sqlx::{PhysicalTemplate, Postgres, SqlxRefusal, StorageError};
+mod support;
+use support::Target;
+use linqr_live::postgres::{discover_uri, Fixture, URI_ENV};
+use linqr_sqlx::{ Postgres, SqlxRefusal, StorageError};
 use std::future::IntoFuture;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,107 +28,11 @@ fn next_table_name(tag: &str) -> String {
     )
 }
 
-struct PgTarget<'a> {
-    rt: &'a tokio::runtime::Runtime,
-    fixture: Fixture<'a>,
-}
-
-impl ConformanceTarget for PgTarget<'_> {
-    const NAME: &'static str = "linqr-sqlx (postgres)";
-
-    fn execute_rows<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<T>, StorageError> {
-        let table = self.fixture.load(0, seed)?;
-        self.rt.block_on(table.driver().exec_template_rows(
-            tpl,
-            params,
-            &[table.name().to_owned()],
-        ))
-    }
-
-    fn execute_count<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<usize, StorageError> {
-        let table = self.fixture.load(0, seed)?;
-        self.rt.block_on(table.driver().exec_template_count(
-            tpl,
-            params,
-            &[table.name().to_owned()],
-        ))
-    }
-
-    fn execute_exists<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<bool, StorageError> {
-        let table = self.fixture.load(0, seed)?;
-        self.rt.block_on(table.driver().exec_template_exists(
-            tpl,
-            params,
-            &[table.name().to_owned()],
-        ))
-    }
-
-    fn execute_aggregate<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Scalar>, StorageError> {
-        let table = self.fixture.load(0, seed)?;
-        self.rt.block_on(table.driver().exec_template_aggregate(
-            tpl,
-            params,
-            &[table.name().to_owned()],
-        ))
-    }
-
-    fn execute_projected<T: TckEntity>(
-        &self,
-        seed: &[T],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let table = self.fixture.load(0, seed)?;
-        self.rt.block_on(table.driver().exec_template_projected(
-            tpl,
-            params,
-            &[table.name().to_owned()],
-        ))
-    }
-
-    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
-        &self,
-        left_seed: &[L],
-        right_seed: &[R],
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let left = self.fixture.load(0, left_seed)?;
-        let right = self.fixture.load(1, right_seed)?;
-        let mut tables = vec![right.name().to_owned(); relation_slot_count(tpl)];
-        tables[0] = left.name().to_owned();
-        self.rt.block_on(
-            left.driver()
-                .exec_template_projected(tpl, params, &tables),
-        )
-    }
-}
-
 #[test]
 #[ignore = "fails when no PostgreSQL server is reachable; run with --include-ignored to enforce the live suite"]
 fn a_postgresql_server_is_reachable() {
     let uri = discover_uri()
-        .unwrap_or_else(|| panic!("no PostgreSQL at {LOCAL_URI} and {URI_ENV} is not set"));
+        .unwrap_or_else(|| panic!("{URI_ENV} is required"));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -138,14 +44,13 @@ fn a_postgresql_server_is_reachable() {
 #[test]
 fn postgres_is_certified_across_its_supported_capabilities_and_every_mutant_is_caught() {
     let Some(uri) = discover_uri() else {
-        eprintln!("SKIPPED: no PostgreSQL at {LOCAL_URI} and {URI_ENV} is not set");
         return;
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let target = PgTarget {
+    let target = Target {
         rt: &rt,
         fixture: Fixture::connect(&rt, &uri).unwrap(),
     };
@@ -441,7 +346,7 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
             ],
         )
         .await?;
-    let guard = Guard::new().with(DenySecret);
+    let guard = Guard::allow_unclassified().with(DenySecret);
     let permit = Permit::new(ProtectedOrder::filter(|o| o.tenant_id == 10), guard, false);
     let denied = protected.permit(&permit).all().await;
     assert!(matches!(denied, Err(GuardedError::Denied(_))));
@@ -520,7 +425,6 @@ fn fixtures_keep_table_identity_and_reset_each_input_independently() {
 #[tokio::test(flavor = "current_thread")]
 async fn existing_postgres_types_support_native_rows_and_predicates() -> anyhow::Result<()> {
     let Some(uri) = discover_uri() else {
-        eprintln!("SKIPPED: no PostgreSQL at {LOCAL_URI} and {URI_ENV} is not set");
         return Ok(());
     };
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -810,5 +714,53 @@ async fn integer_arithmetic_and_checked_projection_use_the_logical_input() -> an
         })
         .await?;
     assert_eq!(values, [0]);
+    Ok(())
+}
+
+#[derive(Queryable)]
+struct Amount {
+    index: i64,
+    stock: u64,
+    unit: Decimal,
+    quantity: Decimal,
+    rate: f64,
+}
+
+#[test]
+fn postgres_checked_children_appear_once_per_operation() -> anyhow::Result<()> {
+    use linqr_sqlx::compile_postgres;
+    let sizes = [
+        compile_postgres(&Amount::plan().select(|r| r.unit * r.quantity))?,
+        compile_postgres(&Amount::plan().select(|r| r.unit * r.quantity + r.unit))?,
+        compile_postgres(&Amount::plan().select(|r| r.unit * r.quantity + r.unit + r.unit))?,
+        compile_postgres(&Amount::plan().select(|r| r.unit * r.quantity + r.unit + r.unit + r.unit))?,
+    ].map(|stmt| {
+        assert_eq!(stmt.sql().matches("\"quantity\"").count(), 1);
+        stmt.sql().len()
+    });
+    eprintln!("Nested decimal SQL bytes {sizes:?}");
+    assert_eq!(sizes[3] - sizes[2], sizes[1] - sizes[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn checked_values_round_trip_without_replacing_a_table() -> anyhow::Result<()> {
+    let Some(uri) = discover_uri() else { return Ok(()); };
+    let db = Postgres::connect(&uri).await?;
+    let name = next_table_name("amount");
+    let rows = [1, 2].map(|index| Amount {
+        index, stock: 6_000_000_000_000_000_000, unit: Decimal::new(125, 2),
+        quantity: Decimal::new(2, 0), rate: 4.0,
+    });
+    let table = db.create_table_named(&name, &rows).await?;
+    assert!(db.create_table_named::<Amount>(&name, &[]).await.is_err());
+    assert_eq!((&table).sum(|r| r.stock).await?, 12_000_000_000_000_000_000_u64);
+    let plan = Amount::plan().order_by(|r| r.index).select(|r| (
+        r.unit * r.quantity + r.unit + r.unit + r.unit, r.stock + r.stock, r.stock / 7, r.rate / 2.0,
+    ));
+    assert_eq!((&table).apply(&plan).all().await?, rows.apply(&plan).all().run()?);
+    assert_eq!((&table).order_by(|r| r.index).sum(|r| r.unit * r.quantity).await?, Decimal::new(5, 0));
+    assert!((&table).select(|r| r.stock * 4).all().await.is_err());
+    db.drop_table(&name).await?;
     Ok(())
 }

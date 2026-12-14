@@ -169,14 +169,13 @@ impl<'a> MongoDriver<'a> {
         self.db.collection(name)
     }
 
-    /// Appends `rows` into the default collection for `T`, numbering `_id` sequentially so source
-    /// order matches insertion order.
+    /// Appends `rows` into the default collection for `T`. MongoDB generates missing `_id` values.
     pub async fn insert_ordered<T: MongoEntity>(&self, rows: &[T]) -> Result<(), StorageError> {
         let name = collection_name(T::schema());
         self.insert_ordered_named(&name, rows).await
     }
 
-    /// Appends `rows` into collection `name`, numbering `_id` sequentially from the current count.
+    /// Appends `rows` into collection `name`. MongoDB generates missing `_id` values.
     pub async fn insert_ordered_named<T: MongoEntity>(
         &self,
         name: &str,
@@ -185,15 +184,8 @@ impl<'a> MongoDriver<'a> {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut docs = Vec::with_capacity(rows.len());
-        for row in rows {
-            docs.push(to_document(row)?);
-        }
+        let docs = rows.iter().map(to_document).collect::<Result<Vec<_>, _>>()?;
         let coll = self.db.collection::<Document>(name);
-        let base = coll.count_documents(Document::new()).await.map_err(engine)? as i64;
-        for (i, d) in docs.iter_mut().enumerate() {
-            d.insert("_id", base + i as i64);
-        }
         coll.insert_many(docs).await.map(|_| ()).map_err(engine)
     }
 
@@ -209,12 +201,7 @@ impl<'a> MongoDriver<'a> {
         name: &str,
         rows: &[T],
     ) -> Result<(), StorageError> {
-        let mut docs = Vec::with_capacity(rows.len());
-        for (i, row) in rows.iter().enumerate() {
-            let mut d = to_document(row)?;
-            d.insert("_id", i as i64);
-            docs.push(d);
-        }
+        let docs = rows.iter().map(to_document).collect::<Result<Vec<_>, _>>()?;
         let coll = self.db.collection::<Document>(name);
         coll.delete_many(doc! {}).await.map_err(engine)?;
         if !docs.is_empty() {
@@ -488,16 +475,9 @@ impl<'a> MongoSyncDriver<'a> {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut docs = Vec::with_capacity(rows.len());
-        for row in rows {
-            docs.push(to_document(row)?);
-        }
+        let docs = rows.iter().map(to_document).collect::<Result<Vec<_>, _>>()?;
         let coll = self.db.collection::<Document>(name);
         off_runtime(move || {
-            let base = coll.count_documents(Document::new()).run().map_err(engine)? as i64;
-            for (i, d) in docs.iter_mut().enumerate() {
-                d.insert("_id", base + i as i64);
-            }
             coll.insert_many(docs).run().map(|_| ()).map_err(engine)
         })
     }
@@ -512,12 +492,7 @@ impl<'a> MongoSyncDriver<'a> {
         name: &str,
         rows: &[T],
     ) -> Result<(), StorageError> {
-        let mut docs = Vec::with_capacity(rows.len());
-        for (i, row) in rows.iter().enumerate() {
-            let mut d = to_document(row)?;
-            d.insert("_id", i as i64);
-            docs.push(d);
-        }
+        let docs = rows.iter().map(to_document).collect::<Result<Vec<_>, _>>()?;
         let coll = self.db.collection::<Document>(name);
         off_runtime(move || {
             coll.delete_many(doc! {}).run().map_err(engine)?;

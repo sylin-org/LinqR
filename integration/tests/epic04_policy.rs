@@ -1,6 +1,7 @@
 use linqr::policy::{rules, Policy, PolicyExt, Validate};
 use linqr::prelude::*;
-use linqr_mongodb::{live, to_document, Mongo, MongoArtifact};
+use linqr_live::mongo as live;
+use linqr_mongodb::{to_document, Mongo, MongoArtifact};
 use linqr_sqlite::Sqlite;
 use linqr_stream::Feed;
 use mongodb::bson::Document;

@@ -1,6 +1,6 @@
 //! SQLite provider: live sync & async (`AsyncAdapter`) execution, sealed row scopes & `Permit`s,
 //! value-free cached artifacts, literal prefix/suffix matching, NUL guards, composite & left joins,
-//! `seek_after`, and full 41-capability certification with table fixture reuse.
+//! `seek_after`, and capability certification with table fixture reuse.
 
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit};
 use linqr::ir::{CaptureError, ColumnDef, EvalError};
@@ -140,7 +140,7 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     // 2. `.permit(&permit)` enforces column access & mandatory row scope.
     let permit = Permit::new(
         Product::filter(|p| p.tenant_id == 42),
-        Guard::new().with(DenyDiscount),
+        Guard::allow_unclassified().with(DenyDiscount),
         (),
     );
     assert!(matches!(
@@ -375,7 +375,7 @@ async fn relational_attributes_joins_left_joins_and_self_joins() -> Result<(), S
             .unwrap();
     let sql = SqliteCompiler::compile(&tpl).expect("supported").sql;
     assert!(
-        sql.contains("FROM people AS") && sql.contains("full_name") && sql.contains("home_city"),
+        sql.contains("FROM \"people\" AS") && sql.contains("full_name") && sql.contains("home_city"),
         "{sql}"
     );
 

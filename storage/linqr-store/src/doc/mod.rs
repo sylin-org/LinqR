@@ -92,7 +92,7 @@ pub enum DocVal {
     Param(ParamId),
     /// String parameter bound as an anchored, PCRE-escaped prefix regex (`^prefix`).
     PrefixRegex(ParamId),
-    /// String parameter bound as an anchored, PCRE-escaped suffix regex (`suffix$`).
+    /// String parameter bound as an anchored, PCRE-escaped suffix regex (`suffix\z`).
     SuffixRegex(ParamId),
     /// Foreign relation name hole for `$lookup.from` (bound from `&[&str]` / relation slice).
     Relation(RelationSlot),
@@ -217,11 +217,11 @@ pub fn escape_regex_prefix(raw: &str) -> String {
     out
 }
 
-/// Escapes every character that is special in a PCRE pattern and anchors with `$`.
+/// Escapes every character that is special in a PCRE pattern and anchors at the absolute end with `\z`.
 pub fn escape_regex_suffix(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 4);
     push_escaped_pcre(&mut out, raw);
-    out.push('$');
+    out.push_str("\\z");
     out
 }
 

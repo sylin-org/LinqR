@@ -299,7 +299,7 @@ fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek(
     assert_eq!(scoped_ids, vec![4]);
 
     // `.permit(&permit)` enforces column denial and pushes row scope.
-    let guard = Guard::new().with(DenySecret);
+    let guard = Guard::allow_unclassified().with(DenySecret);
     let permit = Permit::new(Item::filter(|i| i.tenant_id == 7), guard, false);
     assert!(matches!(col.permit(&permit).all().run(), Err(GuardedError::Denied(_))));
     let permitted: Vec<(u64, String)> = col

@@ -395,7 +395,7 @@ struct WideEntity {
 
 fn filter_wide_entities(rows: &[WideEntity], min_amount: i64) -> Result<Vec<&WideEntity>, EvalError> {
     rows.query(q!(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || matches!(r.s1, Stage::Review | Stage::Approved))))
-        .and(q!(|r| r.amount >= min_amount && r.note.is_none()))
+        .query(q!(|r| r.amount >= min_amount && r.note.is_none()))
         .collect().run()
 }
 
@@ -419,13 +419,13 @@ fn wide_entity_executes_with_all_capture_spellings() {
 
     let via_plain = rows
         .query(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || r.s1 == Stage::Review || r.s1 == Stage::Approved))
-        .and(|r| r.amount >= 400 && r.note.is_none())
+        .query(|r| r.amount >= 400 && r.note.is_none())
         .select(|r| r.id).all().run().unwrap();
     assert_eq!(via_plain, [1, 3]);
     let via_helper = filter_wide_entities(&rows, 400).unwrap();
     let via_q: Vec<&WideEntity> = rows
         .query(q!(|r| r.b0 && !r.b9 && (r.s0 == Stage::Approved || matches!(r.s1, Stage::Review | Stage::Approved))))
-        .and(q!(|r| r.amount >= 400 && r.note.is_none()))
+        .query(q!(|r| r.amount >= 400 && r.note.is_none()))
         .collect().run().unwrap();
 
     let helper_ids: Vec<u64> = via_helper.iter().map(|r| r.id).collect();
@@ -521,6 +521,7 @@ fn optional_text_accepts_an_untyped_none_and_a_borrowed_literal() {
     assert_eq!(rows.query(q!(|p| p.tag == tag)).count().run(), Ok(1));
 }
 
+#[allow(clippy::redundant_comparisons, reason = "exercise equivalent comparisons during capture replay")]
 #[test]
 fn capture_visits_reachable_paths_and_reuses_answers() {
     let calls = Cell::new(0);
@@ -605,6 +606,7 @@ fn direct_comparisons_keep_their_binding_order_when_the_tree_grows() {
     }
 }
 
+#[allow(clippy::redundant_comparisons, reason = "exercise equivalent comparisons during capture replay")]
 #[test]
 fn compact_predicates_retain_both_replay_outcomes() {
     let rows = tickets();

@@ -2,7 +2,7 @@
 use super::{algebra_config, mongo_database};
 use linqr::prelude::*;
 use linqr_jsondoc::JsonDoc;
-use linqr_mongodb::live;
+use linqr_live::mongo as live;
 use linqr_sqlite::Sqlite;
 use linqr_store::StorageError;
 use proptest::prelude::*;
@@ -74,8 +74,8 @@ fn proptest_observable_compositions_match_rust() {
     let js_owned = docs.collection_named::<Line>("lines");
     let js = &js_owned;
 
-    let pg = linqr_sqlx::live::discover_uri()
-        .map(|uri| linqr_sqlx::live::Fixture::connect(&rt, &uri).unwrap());
+    let pg = linqr_live::postgres::discover_uri()
+        .map(|uri| linqr_live::postgres::Fixture::connect(&rt, &uri).unwrap());
     assert!(pg.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none());
     let table = pg.as_ref().map(|f| f.load(0, &lines).unwrap());
     let mongo = mongo_database().map(|db| live::Fixture::new(&db));

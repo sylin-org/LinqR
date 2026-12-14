@@ -60,7 +60,7 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
     assert_eq!(statement.outputs().len(), 2);
     assert!(statement
         .sql()
-        .starts_with("SELECT _q1.id, CASE WHEN (_q1.id >= ?3)"));
+        .starts_with("SELECT _q1.\"id\", CASE WHEN (_q1.\"id\" >= ?3)"));
     assert!(statement.sql().contains("LIMIT ?2"));
     let mut builder = QueryBuilder::new("");
     push_sqlite(&mut builder, &statement);
@@ -126,7 +126,7 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
 
 #[tokio::test]
 async fn postgres_native_values_bind_inside_a_caller_transaction() -> anyhow::Result<()> {
-    let Some(uri) = linqr_sqlx::live::discover_uri() else {
+    let Some(uri) = linqr_live::postgres::discover_uri() else {
         eprintln!("SKIPPED: no PostgreSQL server available for caller transaction");
         return Ok(());
     };
@@ -156,7 +156,7 @@ async fn postgres_native_values_bind_inside_a_caller_transaction() -> anyhow::Re
         Delivery::plan().query(|row| row.id == id && row.due == due && row.delivered == delivered);
     let statement = compile_postgres(&filter.clone().select(|row| row.id))?;
     let mut builder = QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM (");
-    push_postgres_with_tables(&mut builder, &statement, &["caller_deliveries".to_owned()]);
+    push_postgres_with_tables(&mut builder, &statement, &["caller_deliveries".to_owned()]).unwrap();
     builder.push(") AS selected WHERE id = ");
     builder.push_bind(sqlx::types::Uuid::from_u128(id.as_u128()));
     let selected = builder
@@ -221,7 +221,7 @@ fn headless_policy_predicates_refuse_unchecked_sqlite_arithmetic() {
         compile_sqlite_where(&plan)
             .unwrap_err()
             .reason::<SqlxRefusal>(),
-        Some(SqlxRefusal::CheckedSqlitePredicate),
+        Some(SqlxRefusal::UncheckedIntegerArithmetic),
     ));
 }
 
@@ -270,28 +270,28 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     assert!(
         statement
             .sql()
-            .starts_with("SELECT _selected.id, (_selected.id + $6) FROM (SELECT "),
+            .starts_with("SELECT _selected.\"id\", (_selected.\"id\" + $6) FROM (SELECT "),
         "sql={}",
         statement.sql()
     );
     assert!(
-        statement.sql().contains("STARTS_WITH(_q1.name, $5)"),
+        statement.sql().contains("STARTS_WITH(_q1.\"name\", $5)"),
         "sql={}",
         statement.sql()
     );
     assert!(statement.sql().contains("LIMIT $2"));
     assert!(
-        statement.sql().contains("OCTET_LENGTH(_q1.name)"),
+        statement.sql().contains("OCTET_LENGTH(_q1.\"name\")"),
         "sql={}",
         statement.sql()
     );
     assert!(
-        statement.sql().contains("CHAR_LENGTH(_q1.name)"),
+        statement.sql().contains("CHAR_LENGTH(_q1.\"name\")"),
         "sql={}",
         statement.sql()
     );
     assert!(
-        statement.sql().contains("(_q1.points IS NULL)"),
+        statement.sql().contains("(_q1.\"points\" IS NULL)"),
         "sql={}",
         statement.sql()
     );
@@ -306,7 +306,7 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     assert!(!built_sql.contains(prefix));
     assert!(
         built_sql.starts_with(
-            "WITH filtered AS (SELECT _selected.id, (_selected.id + $1) FROM (SELECT "
+            "WITH filtered AS (SELECT _selected.\"id\", (_selected.\"id\" + $1) FROM (SELECT "
         ),
         "built_sql={built_sql}"
     );
@@ -329,7 +329,7 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     // accepts arithmetic policy predicates and membership `jsonb_array_elements`:
     let pg_arith_where = compile_postgres_where(&Record::plan().query(q!(|row| row.id + 1 > 0)))?;
     assert!(
-        pg_arith_where.sql().contains("((id + $1) > $2)"),
+        pg_arith_where.sql().contains("((\"id\" + $1) > $2)"),
         "sql={}",
         pg_arith_where.sql()
     );
@@ -382,7 +382,7 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     assert!(
         sqlite_grouped
             .sql()
-            .contains("GROUP BY _q0.name COLLATE BINARY"),
+            .contains("GROUP BY _q0.\"name\" COLLATE BINARY"),
         "sql={}",
         sqlite_grouped.sql()
     );
@@ -391,14 +391,14 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     assert!(
         pg_grouped
             .sql()
-            .contains("GROUP BY (_q0.name COLLATE \"C\")"),
+            .contains("GROUP BY (_q0.\"name\" COLLATE \"C\")"),
         "sql={}",
         pg_grouped.sql()
     );
     assert!(
         pg_grouped
             .sql()
-            .contains("SUM(CAST(_q0.points AS NUMERIC))::double precision"),
+            .contains("SUM(CAST(_q0.\"points\" AS NUMERIC))::double precision"),
         "sql={}",
         pg_grouped.sql()
     );
@@ -562,7 +562,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
             .await?;
         assert_eq!(has_gpu, vec![2]);
 
-        let guard = Guard::new().with(DenySecret);
+        let guard = Guard::allow_unclassified().with(DenySecret);
         let permit = Permit::new(TxOrder::filter(|o| o.tenant == 10), guard, false);
         assert!(matches!(orders.permit(&permit).all().await, Err(GuardedError::Denied(_))));
         let permitted = orders
@@ -615,7 +615,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
 
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Result<()> {
-    let Some(uri) = linqr_sqlx::live::discover_uri() else {
+    let Some(uri) = linqr_live::postgres::discover_uri() else {
         eprintln!("SKIPPED: no PostgreSQL server available for Postgres::tx test");
         return Ok(());
     };
@@ -698,7 +698,7 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
             .await?;
         assert_eq!(with_lines, vec![1, 2]);
 
-        let guard = Guard::new().with(DenySecret);
+        let guard = Guard::allow_unclassified().with(DenySecret);
         let permit = Permit::new(TxPgOrder::filter(|o| o.tenant == 10), guard, false);
         assert!(matches!(orders.permit(&permit).all().await, Err(GuardedError::Denied(_))));
         let permitted = orders
@@ -747,5 +747,58 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         Postgres::pool(&pool).table::<TxPgOrder>().count().await?,
         1
     );
+    Ok(())
+}
+
+#[derive(Queryable)]
+struct Stock {
+    index: i64,
+    name: String,
+    stock: u64,
+    reserved: u64,
+    price: f64,
+    quantity: f64,
+}
+
+#[test]
+fn every_headless_entry_point_requires_checked_operators_and_unicode_case() {
+    for plan in [
+        Stock::plan().query(|s| s.stock - s.reserved < 5),
+        Stock::plan().query(|s| s.price / s.quantity > 0.0),
+        Stock::plan().query(|s| s.name.to_lowercase() == "é"),
+        Stock::plan().query(|s| s.name.to_uppercase() == "É"),
+        Stock::plan().query(|s| s.name.ieq("é")),
+        Stock::plan().query(|s| s.name.icontains("é")),
+    ] {
+        assert!(compile_sqlite(&plan).unwrap_err().is_refusal());
+        assert!(compile_sqlite_where(&plan).unwrap_err().is_refusal());
+        assert!(linqr_sqlite::compile_sqlite(&plan).err().unwrap().is_refusal());
+        assert!(linqr_sqlite::compile_sqlite_where(&plan).err().unwrap().is_refusal());
+    }
+}
+
+#[tokio::test]
+async fn keyword_identifiers_and_complete_relation_bindings() -> anyhow::Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let writer = linqr_sqlite::Sqlite::open(file.path())?;
+    let table = writer.create_table_named::<Stock>("values")?;
+    writer.insert_named("values", &[Stock {
+        index: 7, name: "É".into(), stock: 1, reserved: 2, price: 1., quantity: 0.,
+    }])?;
+    let plan = Stock::plan().query(|s| s.index == 7).select(|s| s.index);
+    assert_eq!((&table).apply(&plan).all().run()?, [7]);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(file.path())).await?;
+    let reader = SqlxSqlite::pool(&pool).table_named::<Stock>("values");
+    assert_eq!((&reader).apply(&plan).all().await?, [7]);
+    let mut builder = QueryBuilder::new("prefix");
+    let stmt = compile_postgres(&plan)?;
+    assert!(push_postgres_with_tables(&mut builder, &stmt, &[]).is_err());
+    assert_eq!(builder.sql(), "prefix");
+    let mut builder = QueryBuilder::new("prefix");
+    let stmt = compile_sqlite(&plan)?;
+    assert!(linqr_sqlx::push_sqlite_with_tables(&mut builder, &stmt, &[]).is_err());
+    assert_eq!(builder.sql(), "prefix");
+    pool.close().await;
     Ok(())
 }

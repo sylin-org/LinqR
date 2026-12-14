@@ -18,127 +18,8 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn is_reserved_sql_ident(name: &str) -> bool {
-    matches!(
-        name,
-        "all"
-            | "analyse"
-            | "analyze"
-            | "and"
-            | "any"
-            | "array"
-            | "as"
-            | "asc"
-            | "asymmetric"
-            | "authorization"
-            | "binary"
-            | "both"
-            | "case"
-            | "cast"
-            | "check"
-            | "collate"
-            | "collation"
-            | "column"
-            | "concurrently"
-            | "constraint"
-            | "create"
-            | "cross"
-            | "current_catalog"
-            | "current_date"
-            | "current_role"
-            | "current_schema"
-            | "current_time"
-            | "current_timestamp"
-            | "current_user"
-            | "default"
-            | "deferrable"
-            | "desc"
-            | "distinct"
-            | "do"
-            | "else"
-            | "end"
-            | "except"
-            | "false"
-            | "fetch"
-            | "for"
-            | "foreign"
-            | "freeze"
-            | "from"
-            | "full"
-            | "grant"
-            | "group"
-            | "having"
-            | "ilike"
-            | "in"
-            | "initially"
-            | "inner"
-            | "intersect"
-            | "into"
-            | "is"
-            | "isnull"
-            | "join"
-            | "lateral"
-            | "leading"
-            | "left"
-            | "like"
-            | "limit"
-            | "localtime"
-            | "localtimestamp"
-            | "natural"
-            | "not"
-            | "notnull"
-            | "null"
-            | "offset"
-            | "on"
-            | "only"
-            | "or"
-            | "order"
-            | "outer"
-            | "overlaps"
-            | "placing"
-            | "primary"
-            | "references"
-            | "returning"
-            | "right"
-            | "select"
-            | "session_user"
-            | "similar"
-            | "some"
-            | "symmetric"
-            | "table"
-            | "tablesample"
-            | "then"
-            | "to"
-            | "trailing"
-            | "true"
-            | "union"
-            | "unique"
-            | "user"
-            | "using"
-            | "variadic"
-            | "verbose"
-            | "when"
-            | "where"
-            | "window"
-            | "with"
-    )
-}
-
 fn sql_col_ident(col: &linqr::entity::ColumnDef) -> String {
-    let raw = column_name(col);
-    let plain_lower = !raw.is_empty()
-        && raw
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    if plain_lower && !is_reserved_sql_ident(&raw) {
-        raw
-    } else {
-        quote_ident(&raw)
-    }
+    quote_ident(&column_name(col))
 }
 
 /// Parameter placeholder rendering convention for textual SQL inspection.
@@ -146,7 +27,7 @@ fn sql_col_ident(col: &linqr::entity::ColumnDef) -> String {
 pub enum PlaceholderStyle {
     /// SQLite numbered placeholders (`?1`, `?2`, ...).
     QuestionNumbered,
-    /// PostgreSQL / DuckDB numbered placeholders (`$1`, `$2`, ...).
+    /// PostgreSQL numbered placeholders (`$1`, `$2`, ...).
     DollarNumbered,
 }
 
@@ -244,52 +125,66 @@ impl ChunkList {
         out
     }
 
-    /// Renders SQL using unquoted default table names (`table_name(schema)`).
-    pub fn render(&self, style: PlaceholderStyle) -> String {
-        let mut sql = String::new();
-        for chunk in &self.0 {
-            match chunk {
-                SqlChunk::Raw(raw) => sql.push_str(raw),
-                SqlChunk::Bind(slot) => match style {
-                    PlaceholderStyle::QuestionNumbered => {
-                        write!(sql, "?{}", slot + 1).unwrap();
-                    }
-                    PlaceholderStyle::DollarNumbered => {
-                        write!(sql, "${}", slot + 1).unwrap();
-                    }
-                },
-                SqlChunk::Table { default_name, .. } => sql.push_str(default_name),
-            }
-        }
-        sql
-    }
-
-    /// Renders SQL substituting runtime table names (quoted via [`quote_ident`]) for each
-    /// [`RelationSlot`] present in `tables`.
-    pub fn render_with_tables<S: AsRef<str>>(&self, style: PlaceholderStyle, tables: &[S]) -> String {
-        let mut sql = String::new();
-        for chunk in &self.0 {
-            match chunk {
-                SqlChunk::Raw(raw) => sql.push_str(raw),
-                SqlChunk::Bind(slot) => match style {
-                    PlaceholderStyle::QuestionNumbered => {
-                        write!(sql, "?{}", slot + 1).unwrap();
-                    }
-                    PlaceholderStyle::DollarNumbered => {
-                        write!(sql, "${}", slot + 1).unwrap();
-                    }
-                },
-                SqlChunk::Table { slot, default_name } => {
-                    if let Some(name) = tables.get(usize::from(slot.0)) {
-                        sql.push_str(&quote_ident(name.as_ref()));
-                    } else {
-                        sql.push_str(default_name);
+    /// Resolve all relation slots before emitting any part of the statement.
+    /// Only a caller that omits the mapping entirely opts into schema names.
+    pub fn visit<S: AsRef<str>>(
+        &self,
+        tables: Option<&[S]>,
+        mut emit: impl FnMut(SqlPart<'_>),
+    ) -> Result<(), crate::StorageError> {
+        if let Some(names) = tables {
+            for chunk in &self.0 {
+                if let SqlChunk::Table { slot, .. } = chunk {
+                    if usize::from(slot.0) >= names.len() {
+                        return Err(crate::StorageError::value(format!("missing table for relation {}", slot.0)));
                     }
                 }
             }
         }
-        sql
+        for chunk in &self.0 {
+            match chunk {
+                SqlChunk::Raw(raw) => emit(SqlPart::Sql(raw)),
+                SqlChunk::Bind(slot) => emit(SqlPart::Bind(*slot)),
+                SqlChunk::Table { slot, default_name } => {
+                    let name = tables.map_or(default_name.as_str(), |t| t[usize::from(slot.0)].as_ref());
+                    emit(SqlPart::Sql(&quote_ident(name)));
+                }
+            }
+        }
+        Ok(())
     }
+
+    /// Render with the quoted schema names.
+    pub fn render(&self, style: PlaceholderStyle) -> String {
+        self.render_bound::<String>(style, None).expect("schema names need no slot mapping")
+    }
+
+    pub fn render_with_tables<S: AsRef<str>>(
+        &self, style: PlaceholderStyle, tables: &[S],
+    ) -> Result<String, crate::StorageError> {
+        self.render_bound(style, Some(tables))
+    }
+
+    fn render_bound<S: AsRef<str>>(
+        &self, style: PlaceholderStyle, tables: Option<&[S]>,
+    ) -> Result<String, crate::StorageError> {
+        let mut sql = String::new();
+        let prefix = match style {
+            PlaceholderStyle::QuestionNumbered => '?',
+            PlaceholderStyle::DollarNumbered => '$',
+        };
+        self.visit(tables, |part| match part {
+            SqlPart::Sql(raw) => sql.push_str(raw),
+            SqlPart::Bind(slot) => write!(sql, "{prefix}{}", slot + 1).unwrap(),
+        })?;
+        Ok(sql)
+    }
+}
+
+/// A fragment with all relation names resolved. Values remain separate.
+pub enum SqlPart<'a> {
+    Sql(&'a str),
+    Bind(usize),
 }
 
 /// Dialect syntax profile for relational compilation.
@@ -306,16 +201,14 @@ pub enum RelationalDialect {
     /// `CHAR_LENGTH`, `STARTS_WITH`, `STRPOS`, `jsonb_array_elements`, pure-SQL checked sums,
     /// `OFFSET n`).
     Postgres,
-    /// DuckDB syntax (`$1`, `OCTET_LENGTH`, `LENGTH`, `STRPOS`, `STARTS_WITH`,
-    /// `IS NOT DISTINCT FROM`, `OFFSET n`, standard SQL `SUM`).
-    DuckDb,
+
 }
 
 impl RelationalDialect {
     pub fn placeholder_style(self) -> PlaceholderStyle {
         match self {
             Self::SqliteHeadless | Self::SqliteChecked => PlaceholderStyle::QuestionNumbered,
-            Self::Postgres | Self::DuckDb => PlaceholderStyle::DollarNumbered,
+            Self::Postgres => PlaceholderStyle::DollarNumbered,
         }
     }
 
@@ -349,7 +242,7 @@ impl CompiledRelational {
         &self,
         style: PlaceholderStyle,
         tables: &[S],
-    ) -> String {
+    ) -> Result<String, crate::StorageError> {
         self.chunks.render_with_tables(style, tables)
     }
 }
@@ -734,7 +627,6 @@ pub fn compile_relational(
                 dialect,
                 &last_block.ordering,
                 &current_alias,
-                None,
                 &mut binds,
             )?;
             let mut counted = ChunkList::from_raw(&format!(
@@ -776,7 +668,7 @@ pub fn compile_relational(
                     let mut cols = Vec::with_capacity(exprs.len());
                     for &e in exprs {
                         let rendered = render_expr(&ctx, dialect, e, &current_alias, &mut binds)?;
-                        if dialect.is_pg() && ctx.ty(e).kind == ValueKind::Decimal {
+                        if dialect.is_pg() && matches!(ctx.ty(e).kind, ValueKind::Decimal | ValueKind::U64) {
                             cols.push(pg_cast_text(rendered));
                         } else {
                             cols.push(rendered);
@@ -803,7 +695,6 @@ pub fn compile_relational(
                         dialect,
                         &last_block.ordering,
                         &current_alias,
-                        None,
                         &mut binds,
                     )?;
                     if !order.is_empty() {
@@ -896,7 +787,7 @@ pub fn compile_relational(
                     &last_block.ordering,
                     &mut binds,
                 )?;
-                if dialect.is_pg() && op.output_type_nodes(&tpl.nodes).kind == ValueKind::Decimal {
+                if dialect.is_pg() && matches!(op.output_type_nodes(&tpl.nodes).kind, ValueKind::Decimal | ValueKind::U64) {
                     select_parts.push(pg_cast_text(rendered));
                 } else {
                     select_parts.push(rendered);
@@ -1030,23 +921,20 @@ pub fn compile_relational_where(
     Ok((chunks, binds))
 }
 
+// Keep a computed child in its own scalar subquery. OFFSET 0 prevents the
+// planner from flattening the binding into every use in the check. The
+// subquery stays inside any surrounding CASE arm.
+fn pg_checked(expr: ChunkList, check: &str) -> ChunkList {
+    let mut sql = ChunkList::from_raw(format!("(SELECT {check} FROM (SELECT "));
+    sql.append(expr);
+    sql.push_raw(" AS v OFFSET 0) AS _checked)");
+    sql
+}
+
 fn pg_check_decimal(expr: ChunkList) -> ChunkList {
-    let mut c = ChunkList::from_raw("(CASE WHEN (");
-    c.append(expr.clone());
-    c.push_raw(") IS NULL THEN NULL WHEN SCALE(TRIM_SCALE(");
-    c.append(expr.clone());
-    c.push_raw(")) > 28 THEN (SCALE(TRIM_SCALE(");
-    c.append(expr.clone());
-    c.push_raw(")) * 10)::numeric(2, 0) WHEN ABS((");
-    c.append(expr.clone());
-    c.push_raw(") * (10::numeric ^ SCALE(TRIM_SCALE(");
-    c.append(expr.clone());
-    c.push_raw(")))) > 79228162514264337593543950335::numeric THEN (ABS(");
-    c.append(expr.clone());
-    c.push_raw(") + 100)::numeric(2, 0) ELSE TRIM_SCALE(");
-    c.append(expr);
-    c.push_raw(") END)");
-    c
+    pg_checked(expr, "CASE WHEN SCALE(TRIM_SCALE(v)) > 28 OR \
+        ABS(v * (10::numeric ^ SCALE(TRIM_SCALE(v)))) > 79228162514264337593543950335::numeric \
+        THEN (ABS(v) + 100)::numeric(2, 0) ELSE TRIM_SCALE(v) END")
 }
 
 fn pg_cast_text(expr: ChunkList) -> ChunkList {
@@ -1057,27 +945,13 @@ fn pg_cast_text(expr: ChunkList) -> ChunkList {
 }
 
 fn pg_check_u64(expr: ChunkList) -> ChunkList {
-    let mut c = ChunkList::from_raw("CAST((CASE WHEN (");
-    c.append(expr.clone());
-    c.push_raw(") < 0 THEN ((");
-    c.append(expr.clone());
-    c.push_raw(") - 100)::numeric(2, 0) ELSE (");
-    c.append(expr);
-    c.push_raw(") END) AS BIGINT)");
-    c
+    pg_checked(expr, "CASE WHEN v < 0 OR v > 18446744073709551615::numeric \
+        THEN (ABS(v) + 100)::numeric(2, 0) ELSE v END")
 }
 
 fn pg_check_f64(expr: ChunkList) -> ChunkList {
-    let mut c = ChunkList::from_raw("(CASE WHEN (");
-    c.append(expr.clone());
-    c.push_raw(
-        ") IN ('Infinity'::double precision, '-Infinity'::double precision, 'NaN'::double precision) THEN CAST((",
-    );
-    c.append(expr.clone());
-    c.push_raw(") AS BIGINT)::double precision ELSE (");
-    c.append(expr);
-    c.push_raw(") END)");
-    c
+    pg_checked(expr, "CASE WHEN v IN ('Infinity'::double precision, '-Infinity'::double precision, \
+        'NaN'::double precision) THEN v::bigint::double precision ELSE v END")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1331,7 +1205,6 @@ fn collate_if_text(dialect: RelationalDialect, kind: ValueKind, mut chunks: Chun
                 chunks.push_raw(" COLLATE BINARY");
                 return chunks;
             }
-            RelationalDialect::DuckDb => {}
         }
     }
     chunks
@@ -1348,7 +1221,6 @@ fn render_sum_input(
     if ctx.ty(expr).kind == ValueKind::Null {
         let cast_ty = match (dialect, total) {
             (_, ValueKind::I64 | ValueKind::U64) => "BIGINT",
-            (RelationalDialect::DuckDb, ValueKind::F64) => "DOUBLE",
             (_, ValueKind::F64) => "DOUBLE PRECISION",
             (_, ValueKind::Decimal) => "NUMERIC",
             _ => unreachable!("validated sum total kind"),
@@ -1425,7 +1297,7 @@ fn prepare_pg_nonassoc_sums(
     *current_from = step1_from;
     *current_alias = step1_alias;
 
-    let order_sql = render_order(ctx, dialect, ordering, current_alias, None, binds)?;
+    let order_sql = render_order(ctx, dialect, ordering, current_alias, binds)?;
     let partition_sql = match group_key_spec {
         Some((keys, has_computed_key)) if !keys.is_empty() => {
             let mut part_parts = Vec::with_capacity(keys.len());
@@ -1464,27 +1336,11 @@ fn prepare_pg_nonassoc_sums(
         over.append(order_sql.clone());
         over.push_raw(" ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)");
         let mut rsum = match total {
-            ValueKind::F64 => {
-                let mut s = ChunkList::from_raw(format!("SUM(CAST({sval_ref} AS DOUBLE PRECISION))"));
-                s.append(over);
-                let mut c = ChunkList::from_raw("(CASE WHEN ");
-                c.append(s.clone());
-                c.push_raw(
-                    " IN ('Infinity'::double precision, '-Infinity'::double precision, 'NaN'::double precision) THEN CAST(",
-                );
-                c.append(s.clone());
-                c.push_raw(" AS BIGINT)::double precision ELSE ");
-                c.append(s);
-                c.push_raw(" END)");
-                c
-            }
-            ValueKind::Decimal => {
-                let mut s = ChunkList::from_raw(format!("SUM({sval_ref})"));
-                s.append(over);
-                pg_check_decimal(s)
-            }
+            ValueKind::F64 => ChunkList::from_raw(format!("SUM(CAST({sval_ref} AS DOUBLE PRECISION))")),
+            ValueKind::Decimal => ChunkList::from_raw(format!("SUM({sval_ref})")),
             _ => unreachable!(),
         };
+        rsum.append(over);
         rsum.push_raw(&format!(" AS __rsum_{idx}"));
         step2_select.push(rsum);
     }
@@ -1537,7 +1393,7 @@ fn render_aggregate_op(
                         _ => unreachable!(),
                     };
                     let val = render_expr(ctx, dialect, expr, alias, binds)?;
-                    let order = render_order(ctx, dialect, ordering, alias, None, binds)?;
+                    let order = render_order(ctx, dialect, ordering, alias, binds)?;
                     let mut c = ChunkList::from_raw(format!("{agg_fn}("));
                     c.append(val);
                     if !order.is_empty() {
@@ -1550,21 +1406,12 @@ fn render_aggregate_op(
                 RelationalDialect::Postgres => {
                     if pg_checked && matches!(total, ValueKind::F64 | ValueKind::Decimal) {
                         let sval = format!("{alias}.__sval_{op_idx}");
-                        let base = match total {
-                            ValueKind::F64 => ChunkList::from_raw(format!(
-                                "(CASE WHEN SUM(CAST({sval} AS DOUBLE PRECISION)) IN ('Infinity'::double precision, '-Infinity'::double precision, 'NaN'::double precision) THEN CAST(SUM(CAST({sval} AS DOUBLE PRECISION)) AS BIGINT)::double precision ELSE COALESCE(SUM(CAST({sval} AS DOUBLE PRECISION)), 0::double precision) END)"
-                            )),
-                            ValueKind::Decimal => {
-                                let mut c = ChunkList::from_raw("COALESCE(");
-                                c.append(pg_check_decimal(ChunkList::from_raw(format!("SUM({sval})"))));
-                                c.push_raw(", 0::numeric)");
-                                c
-                            }
-                            _ => unreachable!(),
-                        };
-                        let mut c = ChunkList::from_raw(format!(
-                            "(CASE WHEN COUNT({alias}.__rsum_{op_idx}) >= 0 THEN "
-                        ));
+                        let check = if total == ValueKind::Decimal { pg_check_decimal } else { pg_check_f64 };
+                        let prefix = check(ChunkList::from_raw(format!("{alias}.__rsum_{op_idx}")));
+                        let base = check(ChunkList::from_raw(format!("COALESCE(SUM({sval}), 0)")));
+                        let mut c = ChunkList::from_raw("(CASE WHEN COUNT(");
+                        c.append(prefix);
+                        c.push_raw(") >= 0 THEN ");
                         c.append(base);
                         c.push_raw(" END)");
                         return Ok(c);
@@ -1578,20 +1425,13 @@ fn render_aggregate_op(
                             Ok(c)
                         }
                         ValueKind::U64 => {
-                            let mut sum_expr = ChunkList::from_raw("SUM(");
+                            let mut sum_expr = ChunkList::from_raw("COALESCE(SUM(");
                             sum_expr.append(val);
-                            sum_expr.push_raw(")");
-                            let mut c = ChunkList::from_raw("CAST(COALESCE((CASE WHEN ");
-                            c.append(sum_expr.clone());
-                            c.push_raw(" < 0 THEN (");
-                            c.append(sum_expr.clone());
-                            c.push_raw(" - 100)::numeric(2, 0) ELSE ");
-                            c.append(sum_expr);
-                            c.push_raw(" END), 0) AS BIGINT)");
-                            Ok(c)
+                            sum_expr.push_raw("), 0::numeric)");
+                            Ok(pg_check_u64(sum_expr))
                         }
                         ValueKind::F64 => {
-                            let order = render_order(ctx, dialect, ordering, alias, None, binds)?;
+                            let order = render_order(ctx, dialect, ordering, alias, binds)?;
                             let mut sum_expr = ChunkList::from_raw("SUM(CAST(");
                             sum_expr.append(val);
                             sum_expr.push_raw(" AS DOUBLE PRECISION)");
@@ -1600,46 +1440,16 @@ fn render_aggregate_op(
                                 sum_expr.append(order);
                             }
                             sum_expr.push_raw(")");
-                            let mut c = ChunkList::from_raw("(CASE WHEN ");
-                            c.append(sum_expr.clone());
-                            c.push_raw(
-                                " IN ('Infinity'::double precision, '-Infinity'::double precision, 'NaN'::double precision) THEN CAST(",
-                            );
-                            c.append(sum_expr.clone());
-                            c.push_raw(" AS BIGINT)::double precision ELSE COALESCE(");
+                            let mut c = ChunkList::from_raw("COALESCE(");
                             c.append(sum_expr);
-                            c.push_raw(", 0::double precision) END)");
-                            Ok(c)
+                            c.push_raw(", 0::double precision)");
+                            Ok(pg_check_f64(c))
                         }
                         ValueKind::Decimal => {
                             let mut sum_expr = ChunkList::from_raw("COALESCE(SUM(");
                             sum_expr.append(val);
                             sum_expr.push_raw("), 0::numeric)");
                             Ok(pg_check_decimal(sum_expr))
-                        }
-                        _ => unreachable!("validated sum total kind"),
-                    }
-                }
-                RelationalDialect::DuckDb => {
-                    let val = render_sum_input(ctx, dialect, expr, total, alias, binds)?;
-                    match total {
-                        ValueKind::I64 | ValueKind::U64 => {
-                            let mut c = ChunkList::from_raw("CAST(COALESCE(SUM(");
-                            c.append(val);
-                            c.push_raw("), 0) AS BIGINT)");
-                            Ok(c)
-                        }
-                        ValueKind::F64 => {
-                            let mut c = ChunkList::from_raw("COALESCE(SUM(CAST(");
-                            c.append(val);
-                            c.push_raw(" AS DOUBLE)), 0.0)");
-                            Ok(c)
-                        }
-                        ValueKind::Decimal => {
-                            let mut c = ChunkList::from_raw("COALESCE(SUM(");
-                            c.append(val);
-                            c.push_raw("), 0)");
-                            Ok(c)
                         }
                         _ => unreachable!("validated sum total kind"),
                     }
@@ -1651,7 +1461,7 @@ fn render_aggregate_op(
             let val = render_expr(ctx, dialect, expr, alias, binds)?;
             match dialect {
                 RelationalDialect::SqliteChecked => {
-                    let order = render_order(ctx, dialect, ordering, alias, None, binds)?;
+                    let order = render_order(ctx, dialect, ordering, alias, binds)?;
                     let fn_name = if is_dec { "_linqr_avg_dec(" } else { "_linqr_avg(" };
                     let mut c = ChunkList::from_raw(fn_name);
                     c.append(val);
@@ -1685,12 +1495,6 @@ fn render_aggregate_op(
                     } else {
                         " AS NUMERIC))::double precision"
                     });
-                    Ok(c)
-                }
-                RelationalDialect::DuckDb => {
-                    let mut c = ChunkList::from_raw("CAST(AVG(");
-                    c.append(val);
-                    c.push_raw(") AS DOUBLE)");
                     Ok(c)
                 }
                 RelationalDialect::SqliteHeadless => {
@@ -1904,16 +1708,6 @@ fn render_arith_expr(
                 raw.push_raw(")");
                 Ok(pg_check_decimal(raw))
             }
-            RelationalDialect::DuckDb => {
-                let lhs = render_expr(ctx, dialect, l, col_prefix, binds)?;
-                let rhs = render_expr(ctx, dialect, r, col_prefix, binds)?;
-                let mut c = ChunkList::from_raw("(");
-                c.append(lhs);
-                c.push_raw(&format!(" {sym} "));
-                c.append(rhs);
-                c.push_raw(")");
-                Ok(c)
-            }
         };
     }
 
@@ -1972,25 +1766,19 @@ fn render_arith_expr(
                 Ok(c)
             }
             RelationalDialect::Postgres => {
-                let mut res = if op == ArithOp::Div {
-                    ChunkList::from_raw("TRUNC(CAST(")
-                } else {
-                    ChunkList::from_raw("(CAST(")
-                };
+                // Numeric division can round a large quotient before truncation.
+                let mut res = ChunkList::from_raw(if op == ArithOp::Div { "DIV(CAST(" } else { "(CAST(" });
                 res.append(lhs);
-                res.push_raw(&format!(" AS NUMERIC) {sym} CAST("));
+                if op == ArithOp::Div {
+                    res.push_raw(" AS NUMERIC), CAST(");
+                } else {
+                    res.push_raw(&format!(" AS NUMERIC) {sym} CAST("));
+                }
                 res.append(rhs);
                 res.push_raw(" AS NUMERIC))");
                 Ok(pg_check_u64(res))
             }
-            RelationalDialect::SqliteHeadless | RelationalDialect::DuckDb => {
-                let mut c = ChunkList::from_raw("(");
-                c.append(lhs);
-                c.push_raw(&format!(" {sym} "));
-                c.append(rhs);
-                c.push_raw(")");
-                Ok(c)
-            }
+            RelationalDialect::SqliteHeadless => return Err(RelationalShapeRefusal::UncheckedIntegerArithmetic),
         };
     }
 
@@ -2013,49 +1801,14 @@ fn render_arith_expr(
                 Ok(c)
             }
             RelationalDialect::Postgres => {
-                let mut lhs_dp = ChunkList::from_raw("CAST(");
-                lhs_dp.append(lhs);
-                lhs_dp.push_raw(" AS DOUBLE PRECISION)");
-
-                let mut rhs_dp = ChunkList::from_raw("CAST(");
-                rhs_dp.append(rhs);
-                rhs_dp.push_raw(" AS DOUBLE PRECISION)");
-
-                let mut raw = ChunkList::from_raw("(");
-                raw.append(lhs_dp.clone());
-                raw.push_raw(&format!(" {sym} "));
-                raw.append(rhs_dp.clone());
-                raw.push_raw(")");
-
-                if op == ArithOp::Div {
-                    let mut c = ChunkList::from_raw("(CASE WHEN (");
-                    c.append(rhs_dp);
-                    c.push_raw(") = 0.0::double precision AND (");
-                    c.append(lhs_dp);
-                    c.push_raw(
-                        ") IS NOT NULL THEN (1.0::numeric / 0.0::numeric)::double precision WHEN (",
-                    );
-                    c.append(raw.clone());
-                    c.push_raw(
-                        ") IN ('Infinity'::double precision, '-Infinity'::double precision, 'NaN'::double precision) THEN CAST((",
-                    );
-                    c.append(raw.clone());
-                    c.push_raw(") AS BIGINT)::double precision ELSE (");
-                    c.append(raw);
-                    c.push_raw(") END)");
-                    Ok(c)
-                } else {
-                    Ok(pg_check_f64(raw))
-                }
+                let mut raw = ChunkList::from_raw("(CAST(");
+                raw.append(lhs);
+                raw.push_raw(&format!(" AS DOUBLE PRECISION) {sym} CAST("));
+                raw.append(rhs);
+                raw.push_raw(" AS DOUBLE PRECISION))");
+                Ok(pg_check_f64(raw))
             }
-            RelationalDialect::SqliteHeadless | RelationalDialect::DuckDb => {
-                let mut c = ChunkList::from_raw("(");
-                c.append(lhs);
-                c.push_raw(&format!(" {sym} "));
-                c.append(rhs);
-                c.push_raw(")");
-                Ok(c)
-            }
+            RelationalDialect::SqliteHeadless => return Err(RelationalShapeRefusal::UnsupportedOperator("headless SQLite cannot check floating-point arithmetic")),
         };
     }
 
@@ -2256,12 +2009,7 @@ fn render_expr(
                     c.push_raw(") COLLATE \"und-x-icu\") COLLATE \"C\")");
                     c
                 }
-                RelationalDialect::SqliteHeadless | RelationalDialect::DuckDb => {
-                    let mut c = ChunkList::from_raw("LOWER(");
-                    c.append(inner);
-                    c.push_raw(")");
-                    c
-                }
+                RelationalDialect::SqliteHeadless => return Err(RelationalShapeRefusal::UnsupportedOperator("Unicode case conversion requires managed SQLite")),
             }
         }
         ExprNode::Upper(x) => {
@@ -2279,12 +2027,7 @@ fn render_expr(
                     c.push_raw(") COLLATE \"und-x-icu\") COLLATE \"C\")");
                     c
                 }
-                RelationalDialect::SqliteHeadless | RelationalDialect::DuckDb => {
-                    let mut c = ChunkList::from_raw("UPPER(");
-                    c.append(inner);
-                    c.push_raw(")");
-                    c
-                }
+                RelationalDialect::SqliteHeadless => return Err(RelationalShapeRefusal::UnsupportedOperator("Unicode case conversion requires managed SQLite")),
             }
         }
         ExprNode::ByteLen(x) => {
@@ -2354,18 +2097,6 @@ fn render_expr(
                     core.push_raw(")) COLLATE \"C\") = (");
                     core.push_bind(slot);
                     core.push_raw(" COLLATE \"C\")");
-                }
-                RelationalDialect::DuckDb => {
-                    core.push_raw("LENGTH(");
-                    core.append(lhs.clone());
-                    core.push_raw(") >= LENGTH(");
-                    core.push_bind(slot);
-                    core.push_raw(") AND RIGHT(");
-                    core.append(lhs);
-                    core.push_raw(", LENGTH(");
-                    core.push_bind(slot);
-                    core.push_raw(")) = ");
-                    core.push_bind(slot);
                 }
                 RelationalDialect::SqliteHeadless | RelationalDialect::SqliteChecked => {
                     core.push_raw("LENGTH(");
@@ -2461,23 +2192,6 @@ fn render_expr(
     })
 }
 
-fn col_type_for_kind(kind: ValueKind) -> Option<ColType> {
-    match kind {
-        ValueKind::U64 => Some(ColType::U64),
-        ValueKind::I64 => Some(ColType::I64),
-        ValueKind::Bool => Some(ColType::Bool),
-        ValueKind::Str => Some(ColType::Text),
-        ValueKind::Enum(_) => Some(ColType::Sym),
-        ValueKind::Bytes => Some(ColType::Bytes),
-        ValueKind::F64 => Some(ColType::F64),
-        ValueKind::Timestamp => Some(ColType::Timestamp),
-        ValueKind::Date => Some(ColType::Date),
-        ValueKind::Uuid => Some(ColType::Uuid),
-        ValueKind::Decimal => Some(ColType::Decimal),
-        ValueKind::Null | ValueKind::List | _ => None,
-    }
-}
-
 fn render_in_set(
     dialect: RelationalDialect,
     ty: ValueType,
@@ -2487,20 +2201,6 @@ fn render_in_set(
     binds: &mut Vec<BindRecipe>,
 ) -> ChunkList {
     let slot = binds.len();
-    if dialect == RelationalDialect::DuckDb {
-        let Some(col_ty) = col_type_for_kind(ty.kind) else {
-            binds.push(BindRecipe::JsonArray(pid));
-            return ChunkList::from_raw("FALSE");
-        };
-        binds.push(BindRecipe::Array(pid, col_ty));
-        let mut sql = ChunkList::from_raw("COALESCE((SELECT BOOL_OR(_e.v IS NOT DISTINCT FROM ");
-        sql.append(operand);
-        sql.push_raw(") FROM UNNEST(");
-        sql.push_bind(slot);
-        sql.push_raw(") AS _e(v)), FALSE)");
-        return sql;
-    }
-
     let pg = dialect.is_pg();
     if pg {
         let array = match ty.kind {
@@ -2616,7 +2316,6 @@ fn render_binary(
                 chunks.push_raw(" COLLATE BINARY");
                 return Ok(chunks);
             }
-            RelationalDialect::DuckDb => {}
         }
     }
     Ok(chunks)
@@ -2650,7 +2349,6 @@ fn render_order(
     dialect: RelationalDialect,
     ordering: &PhysicalOrdering,
     alias: &str,
-    tie_breaker: Option<&str>,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<ChunkList, RelationalShapeRefusal> {
     let mut parts = Vec::new();
@@ -2664,9 +2362,6 @@ fn render_order(
             expr.push_raw(direction);
             parts.push(expr);
         }
-    }
-    if let Some(column) = tie_breaker {
-        parts.push(ChunkList::from_raw(format!("{alias}.{column}")));
     }
     Ok(ChunkList::join(parts, ", "))
 }
@@ -2821,7 +2516,7 @@ fn render_block_subquery(
     }
 
     sql.append(input);
-    let order = render_order(ctx, dialect, &block.ordering, alias, None, binds)?;
+    let order = render_order(ctx, dialect, &block.ordering, alias, binds)?;
     if require_input || !order.is_empty() {
         sql.push_raw(" ORDER BY ");
         if require_input {

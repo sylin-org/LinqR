@@ -17,8 +17,9 @@ can report about progress. Unsupported operations return an [error](#errors).
 | --- | --- | --- |
 | Rust collections | `linqr` | Borrow, move or collect rows synchronously (`.run()?`) or via `.await?`. |
 | SQLite | `linqr-sqlite` | `Sqlite::in_memory()` and `Sqlite::open(path)` run synchronously (`.run()?`) or asynchronously (`.await?`, offloading onto one worker per active async connection with zero Tokio dependency). |
+| SQLite through SQLx | `linqr-sqlx` | `SqlxSqlite::pool(pool)` and `SqlxSqlite::tx(&mut tx)` use an existing connection without LinqR functions. See the [headless limits](#storage-types). |
 | PostgreSQL | `linqr-sqlx` | `Postgres::pool(pool)` and `Postgres::tx(&mut tx)` run asynchronous queries through SQLx. |
-| JSON documents | `linqr-jsondoc` | `JsonDoc::new()` executes document pipelines in process via `.run()?` or `.await?` without `serde_json`. |
+| JSON documents | `linqr-jsondoc` | `JsonDoc::new()` executes document pipelines in process with `serde_json`. Use `.run()?` or `.await?`. |
 | MongoDB | `linqr-mongodb` | `MongoSync::db(&db)` runs synchronously (`.run()?`); `Mongo::db(&db)` and `Mongo::connect(..)` use the native async driver (`.await?`). |
 | Live streams | `linqr-stream` | `Feed` consumes an async stream as rows arrive. |
 | Files | `linqr-fs` | [List entries or follow changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
@@ -87,8 +88,11 @@ on the same connection. [SQLite leaves visibility of such writes undefined](http
 during an active read. Finish the traversal before changing its input on the same
 handle, or use separate connections with appropriate transaction isolation.
 
-**Use PostgreSQL fixture helpers only on disposable data.** `create_table`
-and `create_table_named` drop and recreate the target table.
+PostgreSQL `create_table` and `create_table_named` create ordinary logged tables.
+If a table with that name exists, creation fails and the table stays intact.
+Use `insert_named` to append to an existing table. Temporary tables belong to a
+single database session. Use `create_temp_table_named` with a transaction or a
+dedicated connection. Use an explicit transaction for atomic creation and loading.
 
 For caller-owned connections, `linqr_store::sql` compiles plans into dialect-aware SQL chunks
 and recommends covering indexes (`advise_indexes`), `linqr-sqlx` binds chunks directly into
@@ -96,7 +100,10 @@ and recommends covering indexes (`advise_indexes`), `linqr-sqlx` binds chunks di
 `MongoArtifact` binds a BSON pipeline or emits a filter-only collection validator.
 The Garde bridge maps `Policy<T>` structural clause columns onto `garde::Report` field paths.
 The Cedar bridge emits a `when` clause or lifts a partial authorization response for an unknown
-resource into a typed `Filter<T>`. See [SQLx transactions](SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction)
+resource into a typed `Filter<T>`. For nested optional fields, use a presence
+test rooted at the resource, such as `resource has address.city`. Evaluating a
+parent attribute first can produce an error when that attribute is absent.
+LinqR declines to lift that form. See [SQLx transactions](SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction)
 and [Cedar policies](SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary).
 
 ## Map existing data
@@ -136,15 +143,26 @@ The managed store registers functions for checked integer, float and decimal ari
 case folding, and exact float `IN` set membership (encoded via compact binary payloads without
 `serde_json`).
 
+**Headless SQLite** covers `compile_sqlite`, `compile_sqlite_where` and
+`SqlxSqlite`. These paths cannot assume functions are installed on the target
+connection. They refuse checked arithmetic, checked sums, floating-point set
+membership and Unicode case conversion. This includes `ieq` and `icontains`,
+even with an ASCII search term. Use managed SQLite for these operations.
+Both SQLite modes store signed 64-bit integers. Choose an explicit unique
+ordering for a stable page.
+
 PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT`, `DOUBLE PRECISION`, `NUMERIC` (for `Decimal`),
 `TEXT COLLATE "C"` (with ICU `"und-x-icu"` for Unicode `LOWER`/`UPPER` case folding) and `BYTEA`
 (for byte strings). Map `Uuid` to `UUID`, `Date` to `DATE` and `Timestamp` to `TIMESTAMPTZ`.
 PostgreSQL reads also accept `SMALLINT` and `INTEGER` for integer columns and computed results.
-Logical integer arithmetic runs at 64-bit width. Timestamps represent UTC instants at microsecond
+Stored unsigned fields and bound values must fit `BIGINT`. Unsigned arithmetic and sums
+use `NUMERIC` intermediates and check the full `u64` result range. For example, adding
+two rows of 6,000,000,000,000,000,000 returns 12,000,000,000,000,000,000.
+Timestamps represent UTC instants at microsecond
 precision. Infinite dates and times and values outside the shared finite range return
 `StorageError::Value`.
 
-JsonDoc uses an internal zero-dependency document representation, encoding byte strings, decimals,
+JsonDoc uses `serde_json` and a typed representation that encodes byte strings, decimals,
 timestamps and UUIDs losslessly. MongoDB uses native double, `Decimal128`, date and binary types.
 MongoDB stores a `Date` as midnight on that date. It orders binary data by length first, so the
 adapter refuses `BytesOrder` and `min` or `max` on `Vec<u8>`. Because MongoDB's `$toLower` and
@@ -153,7 +171,7 @@ adapter refuses `BytesOrder` and `min` or `max` on `Vec<u8>`. Because MongoDB's 
 
 ## Grouping and joins
 
-Collections and all four database and document providers support row queries,
+Collections, managed SQLite, PostgreSQL, JsonDoc and MongoDB support row queries,
 count, existence, bounded cardinality, distinct values, stateless keyset pagination
 (`seek_after`), dynamic `ScalarRow` projection (`select_fields`), projected groups,
 relationship filters (`with` / `without` / `has` / `lacks`), composite-key inner joins,
@@ -199,7 +217,15 @@ and returns the rows or scalar. Empty input and all-null inputs total zero. Inte
 accumulates associatively in `Decimal128` and range-checks `i64`/`u64` bounds at completion.
 `Decimal` values bind as native BSON `Decimal128` with 96-bit scale-28 range checks. Floating-point
 sums and selectors with checked arithmetic use an ordered server-side fold to preserve rounding and
-the first arithmetic error.
+the first arithmetic error. Ordered folds for decimals, floats and checked expressions
+buffer the referenced values for each group on the server. Memory use grows with the
+largest group and the size of those values. Test representative group sizes against
+the server's aggregation limits. An ordered fold can fail before it returns a scalar.
+
+MongoDB generates missing `_id` values on insert. `insert_ordered` sends rows in batch
+order. Sorting by `_id` does not establish insertion order across writers. Specify an
+explicit unique final key for reproducible windows. A suffix match uses the absolute
+end of the string, so `"notes.rs\n"` does not end with `".rs"`.
 
 ## Progress and counts
 
@@ -262,51 +288,58 @@ Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`, `PgRefusa
 
 ## Conformance matrix
 
-`certify` runs the suite against each provider and checks that it catches 20 deliberately
-sabotaged implementations. Of the 41 capabilities, `linqr-sqlite` and `linqr-jsondoc` each verify
-40, `linqr-sqlx` (live PostgreSQL 17) verifies 39 and `linqr-mongodb` (live MongoDB 8.0+) verifies
-36. The [verification guide](VERIFICATION.md) lists the tested server versions and commands.
+Each column below represents an execution mode. `certify` checks its results and
+runs 21 deliberately altered implementations to test the suite itself. Each mode
+must pass all six mandatory capabilities. A refusal means the mode cannot cover
+the entire capability. Individual queries in that category may still work.
+For instance, a simple distinct projection can work on SQLx SQLite even though
+the full distinct suite includes checked expressions.
 
-| Capability | Mandatory | `linqr-sqlite` | `linqr-sqlx` (live PostgreSQL) | `linqr-jsondoc` | `linqr-mongodb` (live) |
-| --- | --- | --- | --- | --- | --- |
-| `BasicFilter` | yes | verified | verified | verified | verified |
-| `NullableTwoValuedEq` | yes | verified | verified | verified | verified |
-| `InSet` |  | verified | verified | verified | verified |
-| `TotalOrderSort` | yes | verified | verified | verified | verified |
-| `WindowTakeOffset` | yes | verified | verified | verified | verified |
-| `WindowedCount` | yes | verified | verified | verified | verified |
-| `WindowedExists` | yes | verified | verified | verified | verified |
-| `BoundedCount` |  | verified | verified | verified | verified |
-| `CheckedSum` |  | verified | verified | verified | verified |
-| `CountAndCheckedSum` |  | verified | verified | verified | verified |
-| `WholeQueryExtremesAndAvg` |  | verified | verified | verified | verified |
-| `GroupByAggregate` |  | verified | verified | verified | verified |
-| `MultiBlockStageBarrier` |  | verified | verified | verified | verified |
-| `StringContains` |  | verified | verified | verified | verified |
-| `StringEndsWith` |  | verified | verified | verified | verified |
-| `CaseFold` |  | verified | verified | verified | refused: `$toLower`/`$toUpper` fold ASCII only |
-| `TextPattern` |  | refused | refused | refused | refused |
-| `DistinctStage` |  | verified | verified | verified | verified |
-| `DecimalColumnAndArith` |  | verified | verified | verified | verified |
-| `ExactDecimalDivision` |  | verified | refused | verified | refused |
-| `UnsignedAndFloatArith` |  | verified | verified | verified | verified |
-| `OptionOrder` |  | verified | verified | verified | verified |
-| `SemiJoinWithWithout` |  | verified | verified | verified | verified |
-| `InnerJoinProjectAndGroup` |  | verified | verified | verified | verified |
-| `CompositeAndLeftJoin` |  | verified | verified | verified | verified |
-| `Utf8ByteLen` |  | verified | verified | verified | verified |
-| `UnicodeCharCount` |  | verified | verified | verified | verified |
-| `NulInText` |  | verified by rejecting the value | verified by rejecting the value | verified by executing it | verified by executing it |
-| `EnumDeclarationOrderSort` |  | verified | verified | verified | verified |
-| `EnumOrderedComparison` |  | verified | verified | verified | verified |
-| `NestedValuePath` |  | verified | verified | verified | verified |
-| `IntegerWidths` |  | verified | verified | verified | verified |
-| `CharColumn` |  | verified | verified | verified | verified |
-| `BytesEquality` |  | verified | verified | verified | verified |
-| `BytesOrder` |  | verified | verified | verified | refused: the server orders binary data by length first |
-| `FloatOrder` |  | verified | verified | verified | verified |
-| `NonFiniteFloatGuard` |  | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value |
-| `TimestampOrder` |  | verified | verified | verified | verified |
-| `SubMillisecondTimestamps` |  | verified | verified | verified | refused: a BSON date holds milliseconds |
-| `DateOrder` |  | verified | verified | verified | verified |
-| `UuidColumn` |  | verified | verified | verified | verified |
+The [verification guide](VERIFICATION.md) lists the server versions and commands.
+JsonDoc exercises the shared document compiler in process. Only the MongoDB
+column measures execution on a live MongoDB server.
+
+| Capability | Mandatory | Managed SQLite | SQLx SQLite | PostgreSQL 17 | `linqr-jsondoc` | `linqr-mongodb` (live) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `BasicFilter` | yes | verified | verified | verified | verified | verified |
+| `NullableTwoValuedEq` | yes | verified | verified | verified | verified | verified |
+| `InSet` |  | verified | verified | verified | verified | verified |
+| `TotalOrderSort` | yes | verified | verified | verified | verified | verified |
+| `WindowTakeOffset` | yes | verified | verified | verified | verified | verified |
+| `CheckedProjection` |  | verified | refused | verified | verified | verified |
+| `WindowedCount` | yes | verified | verified | verified | verified | verified |
+| `WindowedExists` | yes | verified | verified | verified | verified | verified |
+| `BoundedCount` |  | verified | verified | verified | verified | verified |
+| `CheckedSum` |  | verified | refused | verified | verified | verified |
+| `CountAndCheckedSum` |  | verified | refused | verified | verified | verified |
+| `WholeQueryExtremesAndAvg` |  | verified | refused | verified | verified | verified |
+| `GroupByAggregate` |  | verified | refused | verified | verified | verified |
+| `MultiBlockStageBarrier` |  | verified | refused | verified | verified | verified |
+| `StringContains` |  | verified | verified | verified | verified | verified |
+| `StringEndsWith` |  | verified | verified | verified | verified | verified |
+| `CaseFold` |  | verified | refused | verified | verified | refused: `$toLower`/`$toUpper` fold ASCII only |
+| `TextPattern` |  | refused | refused | refused | refused | refused |
+| `DistinctStage` |  | verified | refused | verified | verified | verified |
+| `DecimalColumnAndArith` |  | verified | refused | verified | verified | verified |
+| `ExactDecimalDivision` |  | verified | refused | refused | verified | refused |
+| `UnsignedAndFloatArith` |  | verified | refused | verified | verified | verified |
+| `OptionOrder` |  | verified | verified | verified | verified | verified |
+| `SemiJoinWithWithout` |  | verified | verified | verified | verified | verified |
+| `InnerJoinProjectAndGroup` |  | verified | refused | verified | verified | verified |
+| `CompositeAndLeftJoin` |  | verified | verified | verified | verified | verified |
+| `Utf8ByteLen` |  | verified | verified | verified | verified | verified |
+| `UnicodeCharCount` |  | verified | verified | verified | verified | verified |
+| `NulInText` |  | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by executing it | verified by executing it |
+| `EnumDeclarationOrderSort` |  | verified | verified | verified | verified | verified |
+| `EnumOrderedComparison` |  | verified | verified | verified | verified | verified |
+| `NestedValuePath` |  | verified | verified | verified | verified | verified |
+| `IntegerWidths` |  | verified | verified | verified | verified | verified |
+| `CharColumn` |  | verified | verified | verified | verified | verified |
+| `BytesEquality` |  | verified | verified | verified | verified | verified |
+| `BytesOrder` |  | verified | verified | verified | verified | refused: the server orders binary data by length first |
+| `FloatOrder` |  | verified | verified | verified | verified | verified |
+| `NonFiniteFloatGuard` |  | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value |
+| `TimestampOrder` |  | verified | verified | verified | verified | verified |
+| `SubMillisecondTimestamps` |  | verified | verified | verified | verified | refused: a BSON date holds milliseconds |
+| `DateOrder` |  | verified | verified | verified | verified | verified |
+| `UuidColumn` |  | verified | verified | verified | verified | verified |

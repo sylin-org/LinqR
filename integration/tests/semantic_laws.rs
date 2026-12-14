@@ -101,7 +101,7 @@ fn identity_and_association_preserve_captured_work_even_on_refusal() {
     let expected = Err(EvalError::Capture(CaptureError::RowDependentDirection));
     for (plan, fields) in [
         (direct.clone(), vec![FieldId(1)]),
-        (Ticket::plan().apply(&direct), vec![FieldId(1)]),
+        (Ticket::plan().then(&direct), vec![FieldId(1)]),
         (direct.then(&Ticket::plan()), vec![FieldId(1)]),
         (a.clone().then(&b).then(&c), vec![FieldId(0), FieldId(1)]),
         (a.then(&b.then(&c)), vec![FieldId(0), FieldId(1)]),
@@ -205,7 +205,7 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
             prefixes.push(expected);
         }
         let visible = Permit::from_filter(scope.clone());
-        let columns = Permit::from_guard(Guard::new(), ());
+        let columns = Permit::from_guard(Guard::allow_unclassified(), ());
         for bound in [
             rows.permit(&visible).permit(&columns),
             rows.permit(&columns).permit(&visible),
@@ -457,7 +457,7 @@ async fn zero_bound_keeps_group_column_requirements() -> anyhow::Result<()> {
             }
         }
     }
-    let permit = Permit::from_guard(Guard::new().with(HidePoints), ());
+    let permit = Permit::from_guard(Guard::allow_unclassified().with(HidePoints), ());
     let rows = tickets();
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Ticket>()?;
@@ -617,7 +617,7 @@ fn composed_refusal_preserves_terminal_demand() {
             }
         }
     }
-    let permit = Permit::from_guard(Guard::new().with(HideTitle), ());
+    let permit = Permit::from_guard(Guard::allow_unclassified().with(HideTitle), ());
     let rows = tickets();
     let bad = || {
         rows.permit(&permit).order_by(|t| {

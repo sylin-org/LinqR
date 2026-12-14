@@ -24,10 +24,10 @@ let local = tickets.exec(&workload).run()?;
 let stored = (&table).exec(&workload).await?;
 ```
 
-Every terminal returns a lazy `Exec` handle: `.await` works uniformly across collections,
-databases and live streams (with zero Tokio dependency in core), while `.run()` executes
-synchronously on collections and synchronous stores. The vector filters and sums in one pass;
-SQLite computes the sum inside the database and returns just the total. Both check for overflow.
+Both calls return a lazy `Exec` handle. Use `.run()` on a synchronous source or
+`.await` on any source. The vector sums matching tickets without collecting an
+intermediate list. SQLite computes the sum in the database and returns just the
+total. Both check for overflow.
 A source that can’t preserve the query’s meaning must [return an error](docs/PROVIDERS.md#errors).
 
 **Keep the dashboard up to date as tickets arrive.**
@@ -42,10 +42,13 @@ Matching tickets worth `0, 8, 0, 3` points produce **0, 8, 11**.
 
 ## Quick start
 
-1. Add [`linqr`](https://crates.io/crates/linqr) to `[dependencies]` in `Cargo.toml`.
+During [LinqR:Prelude](docs/COMPATIBILITY.md#upgrading), APIs can change
+between releases. Use one checkout or pin every LinqR crate to the same Git revision.
+
+1. Add `linqr` under `[dependencies]` in `Cargo.toml`. This path assumes your project sits beside a `LinqR` checkout.
 
    ```toml
-   linqr = "=0.2.0-rc.1"
+   linqr = { path = "../LinqR/core/linqr" }
    ```
 
 2. Import the prelude and derive `Queryable` on your type.
@@ -75,6 +78,8 @@ only the new rule accepts. [Run the example](docs/COMPATIBILITY.md#try-it-locall
 to check that ticket against both rules and reuse one question on a vector, SQLite and a feed.
 
 ## Go further
+
+[Take the wiki tour](https://github.com/sylin-org/LinqR/wiki) · [Run the ticket example](docs/wiki/Run-the-example.md) · [Follow a count across sources](docs/wiki/Follow-a-count.md)
 
 [Operator quicksheet](docs/QUICKSHEET.md) · [Worked examples](docs/SCENARIOS.md) · [Query reference](docs/QUERY.md) · [.NET LINQ comparison](docs/LINQ-COMPARISON.md)
 

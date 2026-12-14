@@ -52,6 +52,53 @@ mod readme {
     }
 }
 
+mod wiki {
+    example!(wiki_program);
+
+    #[test]
+    fn review_queue() -> anyhow::Result<()> {
+        main().unwrap();
+        let tickets = backlog();
+        example!(wiki_count);
+        assert_eq!(count, 2);
+        example!(wiki_rules);
+        assert_eq!(tickets.apply(&proposed).count().run()?, count);
+        example!(wiki_difference);
+        example!(wiki_ids);
+        assert_eq!((added, removed), (vec![42], vec![41]));
+        example!(wiki_proof);
+        assert!(change.added.witness().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn stage_order_and_errors() -> anyhow::Result<()> {
+        let tickets = backlog();
+        example!(wiki_rank);
+        example!(wiki_windows);
+        assert_eq!(open_in_top_two, [43]);
+        assert_eq!(top_two_open, [43, 42]);
+        example!(wiki_workload);
+        assert_eq!((jobs, points), (2, 21));
+        example!(wiki_failure);
+        example!(wiki_guard);
+        Ok(())
+    }
+
+    #[test]
+    fn follow_and_inspect() -> anyhow::Result<()> {
+        example!(wiki_sources);
+        main().unwrap();
+        let tickets = backlog();
+        let reviews = Ticket::filter(|t| t.open && t.points >= 8).count();
+        let db = Sqlite::in_memory()?;
+        let table = db.create_table::<Ticket>()?;
+        db.insert(&tickets)?;
+        example!(wiki_explain);
+        Ok(())
+    }
+}
+
 mod reference {
     use linqr_jsondoc::JsonDoc;
     use linqr_sqlite::Sqlite;
@@ -423,7 +470,7 @@ mod scenarios {
         assert_eq!(archived.len(), 1);
         assert_eq!(archived[0].id, 1);
 
-        let guard = Guard::new();
+        let guard = Guard::allow_unclassified();
         let context = ();
         example!(guard);
         assert!(!summary.to_string().is_empty());
@@ -486,7 +533,8 @@ mod scenarios {
 
     #[test]
     fn mongodb_guides() -> anyhow::Result<()> {
-        use linqr_mongodb::{live, MongoSync};
+        use linqr_live::mongo as live;
+use linqr_mongodb::{MongoSync};
         let Some(uri) = live::discover_uri() else {
             anyhow::ensure!(
                 std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none(),
@@ -634,4 +682,12 @@ async fn rust_files() -> anyhow::Result<()> {
         Ok(())
     })
     .await?
+}
+
+#[test]
+fn policy_and_index_advice() {
+    example!(policy_and_indexes);
+    assert!(Ticket { id: 1, points: 2 }.estimated());
+    assert_eq!(policy.len(), 1);
+    assert!(!advice.indexes.is_empty());
 }

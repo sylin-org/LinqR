@@ -66,7 +66,7 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
         clearance: false,
         audited: AtomicUsize::new(0),
     };
-    let denied = Guard::new().with(Access);
+    let denied = Guard::allow_unclassified().with(Access);
     assert_eq!(
         denied.check(&filtered, &context).unwrap_err().usage,
         ColumnUsage::Filter
@@ -87,7 +87,7 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
         clearance: true,
         audited: AtomicUsize::new(0),
     };
-    let masked = Guard::new().with(Access).with(Mask);
+    let masked = Guard::allow_unclassified().with(Access).with(Mask);
     masked.check(&filtered, &context)?;
     assert_eq!(context.audited.load(Ordering::Relaxed), 1);
     assert!(filtered
@@ -96,11 +96,11 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
     let masked_report = policy.explain_with(&row, &masked.presenter(&context));
     assert_eq!(masked_report[0].clauses[0].actual[0].1, "***-6789");
 
-    let redacted = Guard::new().with(Access).with(Redact);
+    let redacted = Guard::allow_unclassified().with(Access).with(Redact);
     assert!(filtered
         .describe_presented(&redacted.presenter(&context))
         .contains("[REDACTED]"));
-    let permitted = Guard::new().with(Access);
+    let permitted = Guard::allow_unclassified().with(Access);
     assert!(
         policy.explain_with(&row, &permitted.presenter(&context))[0].clauses[0].actual[0]
             .1
@@ -126,7 +126,7 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
             phone: "5550003333".into(),
         },
     ];
-    let guard = Guard::new().with(Access);
+    let guard = Guard::allow_unclassified().with(Access);
     let low_privilege = Context {
         clearance: false,
         audited: AtomicUsize::new(0),
@@ -175,7 +175,7 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
 
     let permit = Permit::new(
         Record::filter(|r| r.id <= 2),
-        Guard::new().with(Access),
+        Guard::allow_unclassified().with(Access),
         Context {
             clearance: false,
             audited: AtomicUsize::new(0),

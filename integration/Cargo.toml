@@ -9,6 +9,7 @@ publish.workspace = true
 license.workspace = true
 
 [dev-dependencies]
+linqr-live = { workspace = true, features = ["mongo", "postgres"] }
 linqr = { workspace = true, features = ["full"] }
 linqr-cedar.workspace = true
 linqr-garde.workspace = true

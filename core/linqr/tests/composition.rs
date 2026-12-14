@@ -60,7 +60,7 @@ fn refused_queries_stay_refused_without_probing_subsequent_steps() {
 fn a_late_refusal_preserves_completed_projection_expressions() {
     let refused = Ticket::plan().select(q!(|t| Ratio { score: 9 / t.points, points: t.points }))
         .order_by(|r| (r.score, if r.points > 0 { SortDir::Asc } else { SortDir::Desc }));
-    let prefixed = Ticket::plan().query(|t| t.cost > 0.0).apply(&refused);
+    let prefixed = Ticket::plan().query(|t| t.cost > 0.0).then(&refused);
     for plan in [&refused, &prefixed] {
         assert_eq!(plan.projections().len(), 2);
         assert_eq!(plan.projection_checks().count(), 1);

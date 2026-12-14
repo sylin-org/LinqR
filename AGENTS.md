@@ -25,7 +25,7 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   items, percentages and timings outside the logical plan. `Executor` / `AsyncExecutor`,
   `AggregateSource`, `JoinSource` / `JoinBackend`, and `RowSource` carry logical plans and let
   sources choose their error types. Engine names, binding rules and translation belong to adapters.
-- **The storage tier names no engine.** `linqr-store` holds lowering, the compile contract,
+- **The storage tier owns shared compilation.** `linqr-store` holds lowering, the compile contract,
   `ArtifactCache`, `StorageError` and its four kinds, universal `Db<'a, D>` / `Dataset<'a, D, T>`
   driver shells, SQL compilation and index advice (`feature = "sql"`), and document pipeline
   compilation (`feature = "doc"`), with zero external dependencies.
@@ -77,7 +77,7 @@ bridge can use `linqr` directly. The core is what the project is measured by.
 
 ## Semantics that must not drift
 
-- Predicates are two-valued. `None != Some(x)` is true; a comparison with a null operand is false.
+- Predicates are two-valued. `None == None` and `None != Some(x)` are true. Ordered comparisons with a null operand are false.
 - `.order_by(a).order_by(b)` is a stable sort by `b` of a stream ordered by `a`.
 - Stages apply in the order written. A filter after `take` or `skip` is not moved before it.
 - Enums order by declaration position, never by stored name.
@@ -98,8 +98,8 @@ bridge can use `linqr` directly. The core is what the project is measured by.
 
 ## Working rules
 
-- **Break and rebuild during pre-release.** Apply the [design principle](VISION.md#principles)
-  to public and internal changes alike. Give backward compatibility no weight. Remove obsolete
+- **Break and rebuild throughout [LinqR:Prelude](VISION.md#prelude).** Until `1.0.0`,
+  give backward compatibility no weight in public or internal changes. Remove obsolete
   APIs, duplicate representations and compatibility shims. Update all affected tiers, examples,
   tests and documentation in the same change.
 - Apply the [mechanism reuse principle](VISION.md#principles) when designing a feature.
@@ -139,12 +139,14 @@ cargo test --workspace
 cargo test --locked -p linqr --all-features --tests
 LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --release --locked -p linqr-integration --test algebra
 cargo build --workspace --all-targets      # zero warnings
-cargo test -p linqr-mongodb --test live -- --include-ignored   # fails without a MongoDB server
+cargo test -p linqr-mongodb --test live -- --include-ignored
+cargo test -p linqr-sqlx --tests -- --include-ignored
 ```
 
 The live MongoDB tests look for a server at `LINQR_TEST_MONGODB_URI`, then at `127.0.0.1:27017`.
-Without one they print `SKIPPED` and pass, so a plain `cargo test --workspace` is not evidence
-about MongoDB; the last command above is.
+Set `LINQR_TEST_POSTGRES_URI` for PostgreSQL. Use disposable databases. Normal workspace
+tests can skip absent servers. The live adapter commands require them. Reuse the private
+fixtures in `integration/live` across cases.
 
 Keep `integration/tests/algebra.proptest-regressions` under version control and never edit it by
 hand. After an intentional diagnostic change, re-record with `TRYBUILD=overwrite` and read the

@@ -4,7 +4,7 @@ use linqr_cedar::cedar_policy::{
     Authorizer, Context, Decision, Entities, EntityUid, PolicySet, Request,
 };
 use linqr_cedar::{emit_when, lift_authorization, lift_permit, CedarEmitRefusal, CedarLiftRefusal};
-use linqr_mongodb::live;
+use linqr_live::mongo as live;
 use linqr_sqlite::Sqlite;
 use serde_json::{json, Value};
 
@@ -469,5 +469,17 @@ async fn cedar_round_trips_enums_unsigned_ints_sets_and_guarded_optionals_across
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn nested_presence_is_a_resource_rooted_path() -> anyhow::Result<()> {
+    #[derive(Queryable)]
+    struct Address { city: Option<String> }
+    #[derive(Queryable)]
+    struct Customer { address: Address }
+    let emitted = emit_when(&Customer::filter(|c| c.address.city.is_some()))?;
+    let _: PolicySet = format!("permit(principal, action, resource) {emitted};").parse()?;
+    assert!(emitted.to_string().contains("resource has address.city"), "{emitted}");
     Ok(())
 }

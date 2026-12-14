@@ -51,10 +51,10 @@ impl SqliteBindings {
         prefix: &'static str,
         art: &CompiledRelational,
         tables: &[String],
-    ) -> QueryBuilder<'_, sqlx::Sqlite> {
+    ) -> Result<QueryBuilder<'_, sqlx::Sqlite>, StorageError> {
         let mut builder = QueryBuilder::new(prefix);
-        push_sqlite_chunks(&mut builder, &art.chunks, &self.0, Some(tables));
-        builder
+        push_sqlite_chunks(&mut builder, &art.chunks, &self.0, Some(tables))?;
+        Ok(builder)
     }
 }
 
@@ -264,16 +264,16 @@ impl SqlxSqliteDriver<'_> {
     ) -> Result<Vec<SqliteRow>, StorageError> {
         match &self.target {
             SqliteTarget::PoolRef(pool) => {
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_all(*pool).await
             }
             SqliteTarget::PoolOwned(pool) => {
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_all(pool.as_ref()).await
             }
             SqliteTarget::Tx(tx) => {
                 let mut guard = tx.lock().await;
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_all(&mut **guard).await
             }
         }
@@ -289,16 +289,16 @@ impl SqlxSqliteDriver<'_> {
     ) -> Result<SqliteRow, StorageError> {
         match &self.target {
             SqliteTarget::PoolRef(pool) => {
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_one(*pool).await
             }
             SqliteTarget::PoolOwned(pool) => {
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_one(pool.as_ref()).await
             }
             SqliteTarget::Tx(tx) => {
                 let mut guard = tx.lock().await;
-                let mut builder = bound.query(prefix, art, tables);
+                let mut builder = bound.query(prefix, art, tables)?;
                 builder.build().fetch_one(&mut **guard).await
             }
         }
@@ -460,7 +460,7 @@ impl<'a> AsyncDriver<'a> for SqlxSqliteDriver<'a> {
                 let (row_tx, row_rx) = mpsc::channel::<Vec<Scalar>>(32);
 
                 let worker = tokio::spawn(async move {
-                    let mut builder = bound.query("", &art, &relations);
+                    let mut builder = bound.query("", &art, &relations)?;
                     let query = builder.build();
                     let mut stream = query.fetch(&pool);
                     let width = art.outputs.len();

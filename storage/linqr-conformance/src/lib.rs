@@ -35,6 +35,8 @@ pub enum CapabilityTag {
     NullableTwoValuedEq,
     TotalOrderSort,
     WindowTakeOffset,
+    /// Evaluate checked output only on rows selected by the window.
+    CheckedProjection,
     MultiBlockStageBarrier,
     WindowedCount,
     WindowedExists,
@@ -108,6 +110,7 @@ impl CapabilityTag {
         CapabilityTag::NullableTwoValuedEq,
         CapabilityTag::TotalOrderSort,
         CapabilityTag::WindowTakeOffset,
+        CapabilityTag::CheckedProjection,
         CapabilityTag::MultiBlockStageBarrier,
         CapabilityTag::WindowedCount,
         CapabilityTag::WindowedExists,
@@ -1451,7 +1454,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     let selected = WorkItem::plan().order_by(|w| (w.points, w.id)).take(1)
         .select(|w| w.points + 1);
     check_projected(driver, &mut outcomes, &candidates, "checked_output_after_take",
-        CapabilityTag::WindowTakeOffset, &selected, OrderState::TotalOrder);
+        CapabilityTag::CheckedProjection, &selected, OrderState::TotalOrder);
 
     // A terminal may suppress the row, never an error produced by the group or key.
     let mut pair = work[..2].to_vec();
@@ -3673,7 +3676,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
                 }
             }
         }
-    }, &[WindowTakeOffset], false)?;
+    }, &[CheckedProjection], false)?;
     // A unique key can make an earlier sort redundant for ordering alone.
     caught("Mutant::DroppedCheckedSort", |t| {
         for block in &mut t.blocks {

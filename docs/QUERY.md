@@ -4,8 +4,8 @@
 
 A query describes a sequence of operations on rows. The engine preserves the
 order you write them in. A terminal such as `count`, `one` or `sum` returns a
-lazy `Exec` handle (`.await?` across all sources; `.run()?` on synchronous
-sources). A [detached plan](#plans-filters-and-questions) lets you save the
+lazy `Exec` handle. Use `.await?` on any source or `.run()?` on a synchronous
+source. A [detached plan](#plans-filters-and-questions) lets you save the
 work before choosing a source.
 
 ## Declaring entities
@@ -46,7 +46,7 @@ Enums contribute one column and compare in declaration order. See
 | Rust type | Meaning | Compare | Notes |
 | --- | --- | --- | --- |
 | `bool` | Boolean flag | `==` | |
-| `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64` | integer | `==` `<` | Checked `+ - * /` and associative `i128` / `u128` `.sum()`. A `u64` above `i64::MAX` is refused by SQLite, PostgreSQL and MongoDB |
+| `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64` | integer | `==` `<` | Checked `+ - * /` and associative `i128` / `u128` `.sum()`. SQLite, PostgreSQL and MongoDB require stored and bound unsigned values to fit in `i64`. [Computed results](PROVIDERS.md#storage-types) have provider-specific limits. |
 | `f64`, `f32` | float | `==` `<` | NaN and the infinities are refused. `-0.0` equals `0.0`; checked finite `+ - * /` |
 | `Decimal` | exact base-10 fixed-point (96-bit, scale 0..=28) | `==` `<` | `linqr::Decimal` (or optional `rust_decimal::Decimal`) supports checked `+ - * /`, `sum`, `min`, `max`, `avg`, and `group_by` keys |
 | `String`, `char` | text | `==` `<` | `String` supports `starts_with`, `ends_with`, `contains`, `to_lowercase`, `to_uppercase`, `istarts_with`, `iends_with`, `icontains`, `ieq`, `len`, `chars().count()` and Unicode whitespace `trim` |
@@ -56,14 +56,45 @@ Enums contribute one column and compare in declaration order. See
 | `Uuid` | 16 bytes | `==` `<` | `linqr::Uuid` sorts byte-wise (optional `uuid::Uuid`) |
 | a `#[derive(Queryable)]` enum | one of its variants | `==` `<` | declaration order |
 
-Each type supports sorting, grouping, `.distinct()`, `Option<T>` ordering (`None < Some(_)` in sorts;
-two-valued `false` for null operands in ordered predicates), and projection.
+### Missing values and arithmetic
+
+LinqR predicates always yield a Boolean. Equality treats two missing values as equal.
+An ordered comparison needs both operands. For two missing fields, `a == b` is true
+and `a <= b` is false. Rust's own `Option` ordering would make the second test true.
+When sorting, missing values come first in ascending order and last in descending order.
+
+For a row with optional fields `have` and `want`, both queries include a row
+where both are missing.
+
+<!-- example: nullable -->
+```rust
+let plain = rows.query(|r| r.have == r.want);
+let explicit = rows.query(q!(|r| r.have == r.want));
+```
+
+Text compares in Unicode scalar order. For example, `t.title >= "M"` works in both a
+closure and `q!`. This comparison is case-sensitive and independent of locale.
+
+`Decimal` division must be exact. Dividing 10 by 4 gives 2.5. Dividing 10 by 3
+returns `EvalError::InexactDivision` because no finite decimal represents the result.
+A provider that cannot enforce this rule refuses the operation. See the
+[provider matrix](PROVIDERS.md#conformance-matrix) for arithmetic support.
 
 ## Capture a predicate
 
 Use a plain closure for ordinary Rust expressions, `q!` to build an expression in a single
 AST pass, or `filter!(Ticket => |t| ..)` to build a composable `Filter<Ticket>` directly (`&`, `|`, `!`).
 Keep closures pure and terminating. Captured values become bound parameters.
+
+LinqR may replay a closure to learn which branch it takes. Independent decisions can
+double the number of paths. A probe allows 64 decisions and a capture allows 2,048
+in total. Counting matches with `terms.iter().filter(...).count() >= 2` can fit with
+eight independent terms and hit `CaptureError::TotalDecisions` with nine. Use
+`t.title.contains_at_least(terms, 2)` to express the threshold directly. For a fixed
+Boolean expression, `q!` lowers the syntax in one pass. Both forms still share the
+arena limits of 1,024 nodes and 1,024 parameters. Use `try_filter` or `try_query`
+to inspect a capture error immediately.
+
 Use the rows supplied to the current closure. A join supplies all its rows
 together, including scalar and tuple inputs. Use the key supplied by the
 current group and create measures with the group or summary that returns
@@ -102,7 +133,15 @@ values that underflow to zero are refused.
 `Ticket::plan()` creates a source-free `Plan<Ticket>`. A `Filter<T>` (`Plan<T, T, Predicate>`)
 supports `&`, `|`, `!`, `.not()`, `.or_plan(&other)`, `.except(&other)`, and single-row `.matches(&row)`,
 `.classify(before, after)`, and `.transition(before, after)`. Adding order or a window widens it
-to a whole-row plan. Use `source.apply(&plan)` to bind a plan to any source.
+to a whole-row plan. Combine detached stages with `first.then(&second)` and bind a
+saved plan with `source.apply(&plan)`.
+
+Each `query` adds a filter. The expression `query(a).query(b).or(c)` means
+**a AND (b OR c)**. Only the trailing filter can accept `or`. After a sort, window
+or projection, start a fresh `query`. For example, use
+`tickets.select(|t| t.points).query(|p| *p > 6)`. Use `try_or` for immediate feedback.
+For a whole plan, `try_not` and `try_or_plan` require filter-only inputs. Their
+chainable counterparts record `CaptureError::InvalidComposition` for execution.
 
 Calling a scalar or aggregate terminal on a detached `Plan` creates a `Question`. Execute it on any
 source with `source.exec(&question)`:
@@ -147,6 +186,17 @@ expression. A window can exclude the row that would have failed.
 `.rows()` gives you a traversal. Use `rows.next().await?` for one result,
 `rows.pull(n).await?` for up to `n`, or `rows.pages(n)` for fixed-size batches.
 Synchronous sources also support `next_sync()` and `pull_sync(n)`.
+
+For a query named `ranked`, this loop delivers each batch to `render`.
+It stops after the last row. A `take` on the query limits the whole traversal.
+
+<!-- example: draw -->
+```rust
+let mut pages = ranked.rows();
+while let Some(page) = pages.pull(20).await? {
+    render(page);
+}
+```
 
 A timeout can drop a pending wait. Keep the traversal and retry to resume the same
 read, even if the first page was only partially filled. You can change the batch size
@@ -199,7 +249,10 @@ if you need to distinguish `Unsatisfiable` from `Unknown`. Both yield `Ok(None)`
 
 ## Order, windows and keyset pagination
 
-Sorting is stable: the last `order_by` is primary and earlier calls break ties.
+The last `order_by` is primary. Earlier keys break ties. When all keys tie, a
+collection retains its input order. SQL can return tied rows in either order, and
+MongoDB uses `_id` as a final key. For repeatable windows across providers, end the
+sort tuple with a unique key such as `id`.
 
 <!-- example: sort -->
 ```rust
@@ -219,7 +272,9 @@ has hidden the source key.
 Pass the question to `source.exec(&page)`. Each permitted source checks every key,
 including keys omitted from the output, and applies its own row scope. Build a new
 question for the next cursor. Treat the cursor as opaque in application code.
-It encodes the ordering values, so only share it with callers allowed to read those keys.
+It encodes the ordering values in reversible form. A guard checks both projection
+and cursor access for each key. A masked key cannot be used in a cursor. Choose a
+public, unique sort key when exposing pages.
 
 A malformed page request fails during inspection or execution before a source read.
 A guard checks explicit fields even if a window prevents LinqR from preparing
@@ -228,6 +283,10 @@ keys, including for a zero limit or an invalid cursor. A denial takes precedence
 over the page error. A guarded execution reports access failures as
 `GuardedError::Denied` and page errors as
 `GuardedError::Source(SeekError::…)`.
+
+On a `Vec<T>` where `T: Ord`, Rust can resolve `tickets.max(...)` to `Ord::max`.
+Use `LinqSource::max(&tickets, |t| t.points)` for the whole vector or
+`tickets.query(|t| t.open).max(|t| t.points)` on a query. The same applies to `min`.
 
 ## Borrow, copy or move
 
@@ -421,7 +480,7 @@ assert_eq!((report.progress.seen, report.progress.yielded), (Some(3), 2));
 ## Domain rules, `Permit` guards, and standing-query routing
 
 `#[rules]` on an `impl Entity` block lowers methods across `&T`, unadorned closures and `q!`,
-and harvests `#[must]` / `#[should]` doc-comments into `Entity::rules_policy()`. `Policy<T>`
+and harvests `#[must]` / `#[should]` doc-comments into `Entity::policy()`. `Policy<T>`
 validates batches, explains failed clauses, audits sources (`.audit(&policy)`), and checks for
 redundant or contradictory rules (`policy.audit_rules()`).
 
@@ -450,10 +509,16 @@ the row predicate. Use it for trusted joins. Two inputs of the same Rust type ke
 independent row scopes.
 
 `on_access` observes approved column uses once every grant in the binding approves.
-Repeated references with the same usage count once per grant. `veil_scalar` formats each
-outgoing value, including JSON output, without requesting `ColumnUsage::Explain` (which
-is reserved for diagnostic rendering).
+Repeated references with the same usage count once per grant. `Guard::new()` requires
+explicit permission for each column use. `Guard::allow_unclassified()` makes
+unclassified columns available unless a contributor denies access. Classified
+columns still require a permit. A row scope alone leaves columns unrestricted.
+
+`GuardContributor::veil` selects a formatter for a field and context before reading
+any rows. It applies to presented scalars, including wire JSON. A typed Rust value
+keeps its original data. Filtering or sorting on a masked field needs an explicit
+permit. Cursor keys must be unmasked. `ColumnUsage::Explain` covers diagnostics.
 
 With `feature = "router"`,
-`Router<T>` indexes thousands of `Filter<T>` standing queries for sub-linear event and CDC delta
-routing (`route`, `route_cdc`).
+`Router<T>` indexes saved filters. Use `route` for an incoming event and `route_cdc`
+for a row change.

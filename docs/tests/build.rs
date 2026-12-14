@@ -6,7 +6,10 @@ fn main() {
     let mut tests = fs::read_to_string("cases.rs").unwrap();
     println!("cargo:rerun-if-changed=../../README.md");
     let mut guides = vec![PathBuf::from("../../README.md")];
-    for entry in fs::read_dir("..").unwrap() {
+    for entry in fs::read_dir("..")
+        .unwrap()
+        .chain(fs::read_dir("../wiki").unwrap())
+    {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "md") {
             guides.push(path);
@@ -47,10 +50,9 @@ fn main() {
             previous = line.trim();
         }
     }
-    assert!(
-        !tests.contains("example!("),
-        "a fixture has no matching example"
-    );
+    if let Some(missing) = tests.lines().find(|line| line.contains("example!(")) {
+        panic!("missing guide block for {}", missing.trim());
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("cases.rs"), tests).unwrap();
 }

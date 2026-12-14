@@ -43,12 +43,12 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `core/linqr-macros` | core | `#[derive(Queryable)]` (>128-column direct proxy fields, `Option<Nested>`, unit enums), `#[derive(Projection)]` (value constructors without `*Proj` leak), `q!` (single- and multi-row), `filter!`, `#[rules]` (`#[must]` / `#[should]`), `#[guard(..)]` |
 | `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Exec` / `Rows` / `Pages` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<T>`), `verify` v2, `router` (`Router<T>`) |
 | `core/linqr-fixture` | core | sample entities for workspace tests |
-| `storage/linqr-store` | storage | zero-dep `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler + `advise_indexes`, `doc` pipeline compiler, fused reference evaluators |
+| `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler + `advise_indexes`, `doc` pipeline compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
-| `storage/linqr-conformance` | storage | 41 capability cases, order-state comparison, 20 sabotage mutant drivers, `certify`, schema-driven row generation |
+| `storage/linqr-conformance` | storage | 42 capabilities, order-state comparison, 21 deliberately altered drivers, `certify`, schema-driven row generation |
 | `adapters/linqr-sqlite` | adapter | zero-Tokio, zero-`serde_json` `Sqlite` (`in_memory`, `open`), `SyncDriver` and `AsyncDriver` (one cursor for both), checked integer/float/decimal UDFs, Unicode case folding, headless `compile_sqlite` |
-| `adapters/linqr-sqlx` | adapter & bridge | `Postgres` (`pool`, `tx`, `connect`) over `sqlx`, plus headless `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
-| `adapters/linqr-jsondoc` | adapter | zero-`serde_json` in-process document store (`JsonDoc::new()`) interpreting `linqr_store::doc::DocPipeline` |
+| `adapters/linqr-sqlx` | adapter & bridge | `Postgres` (`pool`, `tx`, `connect`) and `SqlxSqlite` (`pool`, `tx`) over `sqlx`, plus `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
+| `adapters/linqr-jsondoc` | adapter | `serde_json`-backed in-process document store (`JsonDoc::new()`) interpreting `linqr_store::doc::DocPipeline` |
 | `adapters/linqr-mongodb` | adapter | `Mongo` (native async) and `MongoSync` (sync) over `linqr_store::doc`, BSON `Decimal128`, `$lookup` composite & left joins, `$expr` collection validators |
 | `adapters/linqr-stream` | stream source | `Feed<S>` (`RowStream`), single-pass $O(1)$ aggregates, `Rows` / `Pages` cursors, `changes` live totals, `watch_on` invalidation refresh |
 | `adapters/linqr-fs` | filesystem source | `Entries` directory traversal and `notify`-backed `.changes()` live membership feed |
@@ -56,7 +56,8 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and partial-evaluation `Filter<T>` lifting |
 | `adapters/linqr-wire` | boundary | `Guard`-filtered JSON Schema / MCP tool descriptors and bounded `ScalarRow` JSON query execution (`execute_sync`, `execute_async`) |
 | `integration` | all | cross-adapter tests, 20,000-case live-database multi-oracle property tests, and benchmarks |
-| `docs/tests` | test | `linqr-doc-tests` executes every published Rust example from `README.md` and `docs/*.md` |
+| `integration/live` | test | Private MongoDB and PostgreSQL connections and reusable fixtures for tests and benchmarks |
+| `docs/tests` | test | `linqr-doc-tests` runs the Rust examples from the README, the guides and the [wiki](wiki/Home.md) |
 
 ### Core modules
 
@@ -65,7 +66,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `entity` | `Queryable`, `QueryableEnum`, `HasKey`, `Field`, `OptionalField`, `ColumnType`, `FromRow`, `Schema`, `ColumnDef`, `ProxyOf` |
 | `capture`, `explicit`, `expression` | unadorned-closure probe driver & MDD reducer, `q!` / `filter!` single- and multi-row AST lowering, typed `Ex<T>` operators |
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
-| `query`, `seek` | `Query`, `LinqSource`, `Filter<T>` (`&`, `|`, `!`, `matches`, `classify`, `transition`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
+| `query`, `seek` | `Query`, `LinqSource`, `Filter<T>` (`&`, `\|`, `!`, `matches`, `classify`, `transition`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
 | `exec`, `rows`, `monitor` | lazy `Exec` / `ExecReport` (`IntoFuture` `.await` + sync `.run()`), pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
 | `group`, `join` | `AggregateSource`, server-pushed `GroupSpec`, `Rel<A, B>` / `RelatedTo<B>`, `FlatJoinExt` (`inner_join`, `left_join`, `NullableRow<R>`), `HasExt` (`has`, `lacks`, `with`, `without`, `having`) |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_query` |
@@ -152,9 +153,11 @@ share the exact struct name without leaking `*Proj` wrapper types.
   binding through `NarrowScope`. This keeps input totals and observed rows
   consistent across column guard and row filter attachment orders.
   Every grant checks the question's distinct field uses before any grant
-  receives an `on_access` notification. Cursor keys remain part of a saved
-  window even when its final output changes. A bound wire selection owns both
-  execution and JSON presentation. See [ADR 0048](adr/0048-binding-demands-and-presentation.md).
+  receives an `on_access` notification. A saved page retains its key requirements
+  even when its final output changes. A cursor contains reversible values, so
+  the guard rejects masked keys. A bound wire selection owns both execution
+  and JSON presentation. See [ADR 0048](adr/0048-binding-demands-and-presentation.md)
+  and [ADR 0053](adr/0053-expression-and-result-boundaries.md).
 - **Inspection.** `LogicalPlan::visit_columns` follows stages, group slots,
   cursor keys and consumed output expressions. Inspection, routing and column
   checks use that traversal. Row-producing operations, including audits, share
@@ -196,7 +199,12 @@ and `f64` sums.
 
 ## 4. Conformance and multi-oracle verification
 
-`linqr-conformance` certifies every database adapter against 41 capabilities and 20 sabotage
-mutants. `integration/tests/algebra.rs` cross-checks random pipelines, observable error ordering,
-grouped rollups, and composite/left joins across `Vec`, `Sqlite`, `JsonDoc`, live PostgreSQL 17,
-and live MongoDB 8.0+.
+`linqr-conformance` checks each [execution mode](PROVIDERS.md#conformance-matrix)
+against 42 capabilities. A further 21 deliberately altered drivers check whether
+the suite detects wrong answers. Managed SQLite and SQLite through SQLx have
+separate results.
+
+`integration/tests/algebra.rs` compares random pipelines, observable error
+ordering, grouped rollups and joins across collections, managed SQLite, JsonDoc,
+PostgreSQL 17 and MongoDB 8.0. The [verification guide](VERIFICATION.md)
+explains which checks require live databases.

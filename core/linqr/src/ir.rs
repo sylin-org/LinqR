@@ -24,6 +24,8 @@ pub enum CaptureError {
     ReplayDrift,
     ForeignCapture,
     InvalidReference,
+    InvalidOperands,
+    InvalidComposition,
     DecisionDiagram,
     RowDependentDirection,
 }
@@ -36,6 +38,8 @@ impl fmt::Display for CaptureError {
             Self::DecisionsPerProbe => write!(f, "closure capture exceeded {MAX_DECISIONS_PER_PROBE} decisions in one probe"),
             Self::TotalDecisions => write!(f, "closure capture exceeded {MAX_TOTAL_DECISIONS} decisions in total"),
             Self::InvalidReference => f.write_str("expression references an unavailable field, operand, parameter or group slot"),
+            Self::InvalidComposition => f.write_str("disjunction needs a trailing filter and set operations require filter-only plans"),
+            Self::InvalidOperands => f.write_str("expression operands have incompatible types"),
             Self::ForeignCapture => f.write_str("this value belongs to a different query capture. Use rows, keys and measures from the current builder"),
             Self::ReplayDrift => f.write_str("the closure's decisions changed during capture replay"),
             Self::RowDependentDirection => f.write_str("a sort direction must not depend on the row"),
@@ -738,6 +742,19 @@ impl<'id> PredicateBuilder<'id> {
         ScopedId(self.0.intern(node), PhantomData)
     }
 
+    /// Apply the same nullable equality and threshold rules as a typed comparison.
+    pub fn compare_literal(&mut self, op: CmpOp, left: PredicateExpr<'id>, value: Scalar) -> PredicateExpr<'id> {
+        ScopedId(self.0.compare_literal(op, left.0, value), PhantomData)
+    }
+
+    pub fn ieq(&mut self, text: PredicateExpr<'id>, value: &str) -> PredicateExpr<'id> {
+        ScopedId(self.0.ieq(text.0, value), PhantomData)
+    }
+
+    pub fn icontains(&mut self, text: PredicateExpr<'id>, value: &str) -> PredicateExpr<'id> {
+        ScopedId(self.0.icontains(text.0, value), PhantomData)
+    }
+
     pub fn bind_param(&mut self, value: Scalar) -> PredicateExpr<'id> {
         ScopedId(self.0.bind_param(value), PhantomData)
     }
@@ -831,60 +848,82 @@ impl PlanArena {
         ExprId(0)
     }
 
-    fn type_of(&self, node: &ExprNode) -> ValueType {
-        let merge = |a: ValueType, b: ValueType| ValueType {
-            kind: if a.kind == ValueKind::Null { b.kind } else { a.kind },
-            nullable: a.nullable || b.nullable,
+    fn type_of(&self, node: &ExprNode) -> Option<ValueType> {
+        use ExprNode::*;
+        use ValueKind as K;
+        let scalar = |value: &Scalar| match value.kind() {
+            ScalarKind::Null => ValueType::of(ValueKind::Null, true),
+            ScalarKind::Bool => ValueType::of(ValueKind::Bool, false),
+            ScalarKind::I64 => ValueType::of(ValueKind::I64, false),
+            ScalarKind::U64 => ValueType::of(ValueKind::U64, false),
+            ScalarKind::Str => ValueType::of(ValueKind::Str, false),
+            ScalarKind::Bytes => ValueType::of(ValueKind::Bytes, false),
+            ScalarKind::F64 => ValueType::of(ValueKind::F64, false),
+            ScalarKind::Timestamp => ValueType::of(ValueKind::Timestamp, false),
+            ScalarKind::Date => ValueType::of(ValueKind::Date, false),
+            ScalarKind::Uuid => ValueType::of(ValueKind::Uuid, false),
+            ScalarKind::Decimal => ValueType::of(ValueKind::Decimal, false),
+            ScalarKind::Sym(variants) => ValueType::of(ValueKind::Enum(EnumMeta { variants }), false),
+            ScalarKind::List => ValueType::of(ValueKind::List, false),
+            ScalarKind::Invalid => ValueType::of(ValueKind::Null, false),
         };
-        match node {
-            ExprNode::Field(f) => {
-                let schema = self.schema.expect("an arena that holds column references has a schema");
-                schema.col(*f).value_type()
+        let merge = |a: ValueType, b: ValueType| {
+            (a.kind == b.kind || a.kind == K::Null || b.kind == K::Null).then_some(ValueType {
+                kind: if a.kind == K::Null { b.kind } else { a.kind },
+                nullable: a.nullable || b.nullable,
+            })
+        };
+        let text = |id| matches!(self.ty(id).kind, K::Str | K::Null);
+        let boolean = |id| self.ty(id) == ValueType::BOOL;
+        Some(match node {
+            Field(f) => self.schema?.col(*f).value_type(),
+            Param(p) => {
+                let ty = scalar(self.param(*p));
+                if ty.kind == K::List { return None; }
+                ty
             }
-            ExprNode::Param(p) => match self.params[p.0 as usize].kind() {
-                ScalarKind::Null => ValueType::of(ValueKind::Null, true),
-                ScalarKind::Bool => ValueType::of(ValueKind::Bool, false),
-                ScalarKind::I64 => ValueType::of(ValueKind::I64, false),
-                ScalarKind::U64 => ValueType::of(ValueKind::U64, false),
-                ScalarKind::Str => ValueType::of(ValueKind::Str, false),
-                ScalarKind::Bytes => ValueType::of(ValueKind::Bytes, false),
-                ScalarKind::F64 => ValueType::of(ValueKind::F64, false),
-                ScalarKind::Timestamp => ValueType::of(ValueKind::Timestamp, false),
-                ScalarKind::Date => ValueType::of(ValueKind::Date, false),
-                ScalarKind::Uuid => ValueType::of(ValueKind::Uuid, false),
-                ScalarKind::Decimal => ValueType::of(ValueKind::Decimal, false),
-                ScalarKind::Sym(variants) => ValueType::of(ValueKind::Enum(EnumMeta { variants }), false),
-                ScalarKind::List => ValueType::of(ValueKind::List, false),
-                ScalarKind::Invalid => ValueType::of(ValueKind::Null, false),
-            },
-            ExprNode::Arith(_, l, r) => merge(self.ty(*l), self.ty(*r)),
-            ExprNode::Coalesce(l, r) => {
+            Arith(_, l, r) => {
+                let ty = merge(self.ty(*l), self.ty(*r))?;
+                if !matches!(ty.kind, K::I64 | K::U64 | K::F64 | K::Decimal | K::Null) {
+                    return None;
+                }
+                ty
+            }
+            Coalesce(l, r) => {
                 let (l, r) = (self.ty(*l), self.ty(*r));
-                ValueType { kind: merge(l, r).kind, nullable: l.nullable && r.nullable }
+                ValueType { kind: merge(l, r)?.kind, nullable: l.nullable && r.nullable }
             }
-            ExprNode::Trim(x) | ExprNode::Lower(x) | ExprNode::Upper(x) => {
-                ValueType::of(ValueKind::Str, self.ty(*x).nullable)
+            Trim(x) | Lower(x) | Upper(x) if text(*x) => ValueType::of(K::Str, self.ty(*x).nullable),
+            ByteLen(x) | CharCount(x) if text(*x) => ValueType::of(K::U64, self.ty(*x).nullable),
+            CaseWhen { arms, else_expr } => {
+                let mut ty = self.ty(*else_expr);
+                for &(condition, value) in arms {
+                    if !boolean(condition) { return None; }
+                    ty = merge(ty, self.ty(value))?;
+                }
+                ty
             }
-            ExprNode::ByteLen(x) | ExprNode::CharCount(x) => ValueType::of(ValueKind::U64, self.ty(*x).nullable),
-            ExprNode::CaseWhen { arms, else_expr } => {
-                arms.iter().fold(self.ty(*else_expr), |acc, &(_, v)| merge(self.ty(v), acc))
+            GroupSlot { ty, .. } => *ty,
+            ConstBool(_) | IsNull(_) | IsNotNull(_) => ValueType::BOOL,
+            Not(x) if boolean(*x) => ValueType::BOOL,
+            And(xs) | Or(xs) if xs.iter().copied().all(boolean) => ValueType::BOOL,
+            Cmp(_, a, b) | EqNullable(a, b) | NeNullable(a, b) => {
+                merge(self.ty(*a), self.ty(*b))?;
+                ValueType::BOOL
             }
-            ExprNode::GroupSlot { ty, .. } => *ty,
-            ExprNode::ConstBool(_)
-            | ExprNode::Not(_)
-            | ExprNode::And(_)
-            | ExprNode::Or(_)
-            | ExprNode::Cmp(..)
-            | ExprNode::IsNull(_)
-            | ExprNode::IsNotNull(_)
-            | ExprNode::EqNullable(..)
-            | ExprNode::NeNullable(..)
-            | ExprNode::StartsWith(..)
-            | ExprNode::EndsWith(..)
-            | ExprNode::Contains(..)
-            | ExprNode::Matches(..)
-            | ExprNode::InSet(..) => ValueType::BOOL,
-        }
+            StartsWith(x, p) | EndsWith(x, p) | Contains(x, p) | Matches(x, p, _)
+                if text(*x) && matches!(self.param(*p), Scalar::Str(_)) => ValueType::BOOL,
+            InSet(x, p) => {
+                let Scalar::List(values) = self.param(*p) else { return None; };
+                let mut ty = self.ty(*x);
+                for v in values {
+                    ty = merge(ty, scalar(v))?;
+                    if ty.kind == K::List { return None; }
+                }
+                ValueType::BOOL
+            }
+            _ => return None,
+        })
     }
 
     fn existing_field(&self, field: FieldId) -> Option<ExprId> {
@@ -929,7 +968,9 @@ impl PlanArena {
             return self.refuse(CaptureError::ArenaNodes);
         }
         let id = ExprId(self.nodes.len() as u16);
-        let ty = self.type_of(&node);
+        let Some(ty) = self.type_of(&node) else {
+            return self.refuse(CaptureError::InvalidOperands);
+        };
         let mut effects = node.effects(ty, &self.nodes);
         if let ExprNode::Field(f) = node {
             effects.validates |= self.schema.expect("field schema").col(f).validates;
@@ -1162,6 +1203,7 @@ impl PlanArena {
     }
 
     pub fn mk_negated(&mut self, id: ExprId) -> ExprId {
+        if self.ty(id) != ValueType::BOOL { return self.refuse(CaptureError::InvalidOperands); }
         match self.node(id).clone() {
             ExprNode::ConstBool(b) => self.intern(ExprNode::ConstBool(!b)),
             ExprNode::Not(inner) => inner,
@@ -1217,6 +1259,9 @@ impl PlanArena {
     }
 
     fn mk_connective(&mut self, a: ExprId, b: ExprId, and: bool) -> ExprId {
+        if self.ty(a) != ValueType::BOOL || self.ty(b) != ValueType::BOOL {
+            return self.refuse(CaptureError::InvalidOperands);
+        }
         let mut flat = Vec::new();
         for x in [a, b] {
             match self.node(x) {
@@ -1318,6 +1363,8 @@ pub enum ColumnUsage {
     Filter,
     Sort,
     Project,
+    /// Value included in a resumable cursor, independent of row presentation.
+    Cursor,
     Explain,
 }
 
@@ -1832,6 +1879,9 @@ impl<T: Queryable> LogicalPlan<T> {
                 }
                 LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
             }
+        }
+        for &expr in self.cursor_keys() {
+            read(expr, ColumnUsage::Cursor);
         }
         for expr in self.cursor_keys().iter().copied().chain(self.output_expressions()) {
             read(expr, ColumnUsage::Project);

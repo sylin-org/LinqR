@@ -1,6 +1,6 @@
 use linqr::prelude::*;
+use linqr_live::mongo::{database, discover_uri, Scratch};
 use linqr_mongodb::{
-    live::{database, discover_uri, Scratch},
     Mongo, MongoCompiler,
 };
 use linqr_store::{lower_to_physical, Fetch, PlanCompiler, StorageError};

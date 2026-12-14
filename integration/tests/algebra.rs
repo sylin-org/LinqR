@@ -15,7 +15,8 @@ use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_conformance::rows_match_by_order_state;
 use linqr_jsondoc::*;
-use linqr_mongodb::{live, MongoCompiler, MongoSync, MongoSyncDriver};
+use linqr_live::mongo as live;
+use linqr_mongodb::{MongoCompiler, MongoSync, MongoSyncDriver};
 use linqr_sqlite::*;
 use linqr_store::*;
 use proptest::prelude::*;
@@ -361,11 +362,13 @@ fn run_raw_exists<D: SyncDriver>(
 }
 
 #[test]
-fn proptest_three_oracle_equivalence() {
+fn proptest_pipeline_equivalence() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
+    let pg = linqr_live::postgres::discover_uri()
+        .map(|uri| linqr_live::postgres::Fixture::connect(&rt, &uri).unwrap());
     let scratch = mongo_database().map(|db| live::Fixture::new(&db));
     let sqlite_db = Sqlite::in_memory().unwrap();
     let sql_table = sqlite_db.create_table::<Product>().unwrap();
@@ -575,6 +578,17 @@ fn proptest_three_oracle_equivalence() {
         prop_assert_eq!(run_raw_count(sqlite_db.driver(), &sql_rel, &bounded, &args), expected.min(bound));
         prop_assert_eq!(run_raw_count(json_db.driver(), &json_rel, &bounded, &args), expected.min(bound));
 
+        if let Some(pg) = &pg {
+            let table = &pg.load(0, &dataset).unwrap();
+            for saved in [&plan, &plan_q] {
+                let actual = rt.block_on(async { table.apply(saved).all().await }).unwrap();
+                prop_assert!(rows_match_by_order_state(&oracle_a, &actual, order_state), "PostgreSQL rows for {steps:?}");
+            }
+            prop_assert_eq!(rt.block_on(async { table.apply(&plan).count().await }).unwrap(), expected);
+            prop_assert_eq!(rt.block_on(async { table.apply(&plan_q).exists().await }).unwrap(), expected != 0);
+            prop_assert_eq!(rt.block_on(async { table.apply(&plan).at_least(bound).await }).unwrap(), expected >= bound);
+        }
+
         if let Some(scratch) = &scratch {
             let mongo = scratch.load(&dataset).unwrap();
             let mongo_rel = mongo.name().to_owned();
@@ -664,7 +678,10 @@ fn arb_work_step() -> impl Strategy<Value = WorkStep> {
 }
 
 #[test]
-fn proptest_six_way_equivalence_on_nested_entity() {
+fn proptest_pipeline_equivalence_on_nested_entity() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let pg = linqr_live::postgres::discover_uri()
+        .map(|uri| linqr_live::postgres::Fixture::connect(&rt, &uri).unwrap());
     let scratch = mongo_database().map(|db| live::Fixture::new(&db));
     let sqlite_db = Sqlite::in_memory().unwrap();
     let sql_table = sqlite_db.create_table::<WorkItem>().unwrap();
@@ -801,6 +818,17 @@ fn proptest_six_way_equivalence_on_nested_entity() {
             expected_sum_row,
         );
 
+        if let Some(pg) = &pg {
+            let table = &pg.load(0, &dataset).unwrap();
+            for saved in [&plan, &plan_q] {
+                let actual = rt.block_on(async { table.apply(saved).all().await }).unwrap();
+                prop_assert!(same(&reference, &actual), "PostgreSQL rows for {steps:?}");
+                prop_assert_eq!(rt.block_on(async { table.apply(saved).sum(|w| w.points).await }).unwrap(), expected_sum);
+            }
+            prop_assert_eq!(rt.block_on(async { table.apply(&plan).count().await }).unwrap(), reference.len());
+            prop_assert_eq!(rt.block_on(async { table.apply(&plan_q).exists().await }).unwrap(), !reference.is_empty());
+        }
+
         if let Some(scratch) = &scratch {
             let mongo = scratch.load(&dataset).unwrap();
             let mongo_rel = mongo.name().to_owned();
@@ -899,6 +927,8 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         .enable_all()
         .build()
         .unwrap();
+    let pg = linqr_live::postgres::discover_uri()
+        .map(|uri| linqr_live::postgres::Fixture::connect(&rt, &uri).unwrap());
     let scratch = mongo_database().map(|db| live::Fixture::new(&db));
     let sqlite_db = Sqlite::in_memory().unwrap();
     let sqlite_owned = sqlite_db.create_table::<WorkItem>().unwrap();
@@ -1092,6 +1122,23 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         prop_assert_eq!(slice.apply(&by_reviewer_q).all().run().unwrap(), expected_reviewers.clone());
         prop_assert_eq!(rt.block_on(async { sqlite_tbl.apply(&by_reviewer).all().await }).unwrap(), expected_reviewers.clone());
         prop_assert_eq!(docs.apply(&by_reviewer_q).all().run().unwrap(), expected_reviewers.clone());
+
+        if let Some(pg) = &pg {
+            let table = &pg.load(0, &dataset).unwrap();
+            let summary = rt.block_on(async { table.apply(&base).summarize(|g| (
+                g.count(), g.sum(|w| w.points), g.min(|w| w.points), g.max(|w| w.points),
+                g.min(|w| w.meta.priority), g.max(|w| w.meta.priority),
+            )).await }).unwrap();
+            prop_assert_eq!(summary, expected_summary);
+            let avg = rt.block_on(async { table.apply(&base_q).avg(|w| w.points).await }).unwrap();
+            match (expected_avg, avg) {
+                (None, None) => {}
+                (Some(e), Some(a)) => prop_assert!((e - a).abs() <= 1e-11, "PostgreSQL avg {a} != {e}"),
+                other => prop_assert!(false, "PostgreSQL avg mismatch {other:?}"),
+            }
+            prop_assert_eq!(rt.block_on(async { table.apply(&grouped).all().await }).unwrap(), expected_groups.clone());
+            prop_assert_eq!(rt.block_on(async { table.apply(&by_reviewer_q).all().await }).unwrap(), expected_reviewers.clone());
+        }
 
         if let Some(scratch) = &scratch {
             let mongo = scratch.load(&dataset).unwrap();
@@ -1408,8 +1455,8 @@ fn proptest_epic07_cross_topology_oracles() {
         .build()
         .unwrap();
     let mongo = mongo_database().map(|db| (live::Fixture::new(&db), live::Fixture::new(&db)));
-    let pg = linqr_sqlx::live::discover_uri().map(|uri| {
-        linqr_sqlx::live::Fixture::connect(&rt, &uri)
+    let pg = linqr_live::postgres::discover_uri().map(|uri| {
+        linqr_live::postgres::Fixture::connect(&rt, &uri)
             .expect("reachable PostgreSQL must open a test pool")
     });
     assert!(
@@ -1622,8 +1669,8 @@ fn proptest_rebuild_operators_and_left_join_across_oracles() {
         .build()
         .unwrap();
     let mongo = mongo_database().map(|db| (live::Fixture::new(&db), live::Fixture::new(&db)));
-    let pg = linqr_sqlx::live::discover_uri().map(|uri| {
-        linqr_sqlx::live::Fixture::connect(&rt, &uri)
+    let pg = linqr_live::postgres::discover_uri().map(|uri| {
+        linqr_live::postgres::Fixture::connect(&rt, &uri)
             .expect("reachable PostgreSQL must open a test pool")
     });
     assert!(

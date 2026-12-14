@@ -2,7 +2,7 @@
 use super::{mongo_database, observable::evaluated};
 use linqr::prelude::*;
 use linqr_jsondoc::JsonDoc;
-use linqr_mongodb::live;
+use linqr_live::mongo as live;
 use linqr_sqlite::Sqlite;
 use linqr_store::StorageError;
 use std::sync::Mutex;
@@ -46,8 +46,8 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     let js_owned = db.collection_named::<Reading>("readings");
     let js = &js_owned;
 
-    let pg = linqr_sqlx::live::discover_uri()
-        .map(|uri| linqr_sqlx::live::Fixture::connect(&rt, &uri).unwrap());
+    let pg = linqr_live::postgres::discover_uri()
+        .map(|uri| linqr_live::postgres::Fixture::connect(&rt, &uri).unwrap());
     assert!(pg.is_some() || std::env::var_os("LINQR_REQUIRE_LIVE_DATABASES").is_none());
     let table = pg.as_ref().map(|f| f.load(0, &rows).unwrap());
     let mongo = mongo_database().map(|db| live::Fixture::new(&db));

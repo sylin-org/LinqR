@@ -2,7 +2,6 @@ use crate::{
     compile_relational_where, validate_and_bind_params, BindRecipe, PlaceholderStyle,
     RelationalDialect, SqliteArtifact, SqliteCompiler, SqliteRefusal,
 };
-use linqr::ir::expression_is_fallible;
 use linqr::{Plan, Queryable};
 use linqr_store::{
     lower_to_physical, ArtifactCache, ArtifactCacheStats, PhysicalTemplate, PlanCompiler,
@@ -93,11 +92,6 @@ pub fn compile_sqlite_where<T: Queryable, Out, Mode>(
         return Err(StorageError::unsupported(SqliteRefusal::WherePlanShape));
     }
     let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
-    if let Some(expr) = template.blocks[0].filter {
-        if expression_is_fallible(&template.nodes, expr) {
-            return Err(StorageError::unsupported(SqliteRefusal::CheckedPredicate));
-        }
-    }
     let (chunks, binds) = compile_relational_where(&template, RelationalDialect::SqliteHeadless)
         .map_err(|reason| StorageError::unsupported(SqliteRefusal::from(reason)))?;
     let sql = chunks.render(PlaceholderStyle::QuestionNumbered);

@@ -29,12 +29,12 @@ fn infallible_count_and_exists_keep_direct_indexable_predicates() {
         for (limit, expected) in [
             (
                 None,
-                format!("SELECT COUNT(*) FROM readings AS _q0 WHERE (_q0.id = {placeholder})"),
+                format!("SELECT COUNT(*) FROM \"readings\" AS _q0 WHERE (_q0.\"id\" = {placeholder})"),
             ),
             (
                 Some(1),
                 format!(
-                    "SELECT EXISTS(SELECT 1 FROM readings AS _q0 WHERE (_q0.id = {placeholder}))"
+                    "SELECT EXISTS(SELECT 1 FROM \"readings\" AS _q0 WHERE (_q0.\"id\" = {placeholder}))"
                 ),
             ),
         ] {
@@ -338,10 +338,10 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     db.insert(&rows)?;
     let visible = Permit::new(
         Entry::filter(|r| r.active),
-        Guard::new(),
+        Guard::allow_unclassified(),
         (),
     );
-    let denied = Permit::new(Entry::filter(|r| r.active), Guard::new().with(HideId), ());
+    let denied = Permit::new(Entry::filter(|r| r.active), Guard::allow_unclassified().with(HideId), ());
     // Both capabilities restrict rows, including a field denied to caller filters.
     let restrict_ids = Permit::from_filter(Entry::filter(|r| r.id < 4));
     let layered = || table.permit(&denied).permit(&restrict_ids);
@@ -364,12 +364,12 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
             }
         }
     }
-    let deny = |name| Permit::from_guard(Guard::new().with(HideProjection(name)), ());
+    let deny = |name| Permit::from_guard(Guard::allow_unclassified().with(HideProjection(name)), ());
     let window = Entry::plan().order_by(|e| e.score)
         .prepare_seek(None, 2)?.into_windowed_plan();
     let refused = window.clone()
         .order_by(|e| (e.id, if e.id > 0 { SortDir::Asc } else { SortDir::Desc }));
-    let prefixed = Entry::plan().query(|e| e.active).apply(&refused);
+    let prefixed = Entry::plan().query(|e| e.active).then(&refused);
     for plan in [&refused, &prefixed] {
         let rule = deny("id");
         let count = plan.clone().count();
@@ -573,13 +573,13 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
     let table = db.create_table::<Task>().unwrap();
     db.insert(&tasks).unwrap();
     let log = Arc::new(Log::default());
-    let rule = |deny| Guard::new().with(Rule(deny));
+    let rule = |deny| Guard::allow_unclassified().with(Rule(deny));
     let permit = Permit::new(Task::filter(|t| t.id == 2), rule(true), log.clone());
     let allow = Permit::from_guard(rule(false), log.clone());
     let one_id_project = vec![("id".to_owned(), ColumnUsage::Project)];
     let refused = Task::plan().query(|t| t.points > 0)
         .order_by(|t| (t.id, if t.id > 0 { SortDir::Asc } else { SortDir::Desc }));
-    let composed = Task::plan().apply(&refused);
+    let composed = Task::plan().then(&refused);
     assert!(refused.capture_error().is_some());
     assert_eq!(composed.capture_error(), refused.capture_error());
 

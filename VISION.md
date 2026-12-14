@@ -66,6 +66,22 @@ A plan also gives tools something concrete to inspect. They can formally compare
 expose a Guard-filtered safe query plane (`linqr-wire`) and [inspect a database plan](docs/PROVIDERS.md#inspect-a-run).
 A scoped or permitted handle applies its mandatory filter before caller stages.
 
+## Prelude
+
+**LinqR:Prelude** spans every release before `1.0.0`. Each verified release
+gives us a baseline for evaluating the next change.
+
+Compare the same question across versions. Is it easier to express? Does it
+still compose with other operations and give the same results and errors
+across sources? Measure the cost of compiling and running it. Removing a
+second implementation of the same rule is progress even when the query
+itself stays exactly the same.
+
+Our goal for the move to `1.0.0` is a one-line change in `Cargo.toml` for
+an application that uses only `linqr`. Applications that depend on adapters
+update those versions alongside it. In both cases, the same Rust source
+should compile and the same queries should produce the same results and errors.
+
 ## Principles
 
 1. **Separate the query from the run.** A detached plan holds the query.
@@ -86,7 +102,7 @@ A scoped or permitted handle applies its mandatory filter before caller stages.
 6. **Reuse mechanisms.** Give each responsibility one owner. When two features
    need the same behavior, share the implementation. `Rows` paging reads the
    same progress counters that `Monitor` reports.
-7. **Break and rebuild during pre-release.** Backward compatibility carries no
+7. **Break and rebuild throughout Prelude.** Backward compatibility carries no
    weight in design decisions. Replace a misaligned design across the workspace
    in one change. Update the callers, tests and documentation together. Remove
    obsolete paths and shims.

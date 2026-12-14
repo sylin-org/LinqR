@@ -4,7 +4,8 @@
 use linqr::prelude::*;
 use linqr::rows::{AsyncCursor, RowSource};
 use linqr_jsondoc::JsonDoc;
-use linqr_mongodb::{live, Mongo};
+use linqr_live::mongo as live;
+use linqr_mongodb::{Mongo};
 use linqr_sqlite::Sqlite;
 use std::convert::Infallible;
 use std::future::{Future, Ready};

@@ -82,7 +82,7 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
             }
         }
     }
-    let permit = Permit::from_guard(Guard::new().with(NoOperandOutput), ());
+    let permit = Permit::from_guard(Guard::allow_unclassified().with(NoOperandOutput), ());
     let mut prefixes = vec![Row::plan()];
     let mut cases = 0;
     for depth in 1..=3 {
