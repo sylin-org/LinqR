@@ -16,7 +16,7 @@ Add this line under `[dependencies]` in `Cargo.toml`. The revision keeps this
 tour reproducible while LinqR:Prelude evolves.
 
 ```toml
-linqr = { git = "https://github.com/sylin-org/LinqR", rev = "ffe814bf4c84fb56a8cffab8ca1b1d07d9775529" }
+linqr = { git = "https://github.com/sylin-org/LinqR", rev = "feaf8582d76a6eaf255c4fea19c1d9ad5e97d173" }
 ```
 
 Replace `src/main.rs` with the following program. Import the prelude and

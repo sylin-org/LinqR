@@ -12,8 +12,8 @@ Keep the import, `Ticket` and `backlog()` from [the ticket project](Run-the-exam
 Add these entries under `[dependencies]` alongside `linqr`.
 
 ```toml
-linqr-sqlite = { git = "https://github.com/sylin-org/LinqR", rev = "ffe814bf4c84fb56a8cffab8ca1b1d07d9775529" }
-linqr-stream = { git = "https://github.com/sylin-org/LinqR", rev = "ffe814bf4c84fb56a8cffab8ca1b1d07d9775529" }
+linqr-sqlite = { git = "https://github.com/sylin-org/LinqR", rev = "feaf8582d76a6eaf255c4fea19c1d9ad5e97d173" }
+linqr-stream = { git = "https://github.com/sylin-org/LinqR", rev = "feaf8582d76a6eaf255c4fea19c1d9ad5e97d173" }
 tokio = { version = "1", features = ["rt", "macros"] }
 ```
 
