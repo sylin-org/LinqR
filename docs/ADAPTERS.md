@@ -140,8 +140,9 @@ expression into the physical arena and produces the driver's `TerminalDemand`.
 A keyset page arrives as an ordinary bounded projection. Return the projected cells
 in order, including the trailing cursor keys and up to one lookahead row. The core
 decodes the page. Cursor tokens encode the actual ordering values. Check key
-columns as projected columns, including the implicit tie-breaker. Validate
-access before reporting a malformed cursor or zero limit. A cursor window keeps
+columns as projected columns, including the implicit tie-breaker. Use the
+prepared plan for these checks even when the cursor is malformed or the
+limit is zero. Report a denial before the page error. A cursor window keeps
 its effective keys when saved, composed or rebound. A later count requires those
 keys. Only the final projection determines which other fields the caller reads.
 

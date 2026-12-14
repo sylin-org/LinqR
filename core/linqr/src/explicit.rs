@@ -12,6 +12,9 @@
 //! `Operand<T>` (anything usable as a `T` value: another `Ex<T>`, or a captured Rust value).
 
 use crate::ir::*;
+use crate::capture::Owner;
+use std::cell::{Cell, RefCell, RefMut};
+use std::rc::Rc;
 pub use crate::expression::{Cap, Ex, Operand};
 
 /// What a `q!` closure returns: the built value, tagged so the query methods can tell it from the
@@ -76,13 +79,13 @@ pub trait ExShape {
     #[doc(hidden)]
     fn first(&self, a: &mut PlanArena) -> ExprId { self.ids(a)[0] }
     #[doc(hidden)]
-    fn pending(&self, _ctx: &ProxyCtx) -> Option<KnownExpr> { None }
+    fn pending(&self, _ctx: &Capture) -> Option<KnownExpr> { None }
     type Out: FromRow;
     fn ids(&self, a: &mut PlanArena) -> Vec<ExprId>;
 }
 impl<A: ColumnType> ExShape for Ex<A> {
     fn first(&self, a: &mut PlanArena) -> ExprId { self.resolve(a) }
-    fn pending(&self, ctx: &ProxyCtx) -> Option<KnownExpr> { (*self).pending(ctx) }
+    fn pending(&self, ctx: &Capture) -> Option<KnownExpr> { (*self).pending(ctx) }
     type Out = A;
     fn ids(&self, a: &mut PlanArena) -> Vec<ExprId> { vec![self.resolve(a)] }
 }
@@ -132,56 +135,101 @@ impl<K1: ExSortKey, K2: ExSortKey, K3: ExSortKey> ExSortKeys for (K1, K2, K3) {
     fn specs(self, a: &mut PlanArena) -> Vec<SortSpec> { vec![self.0.spec(a), self.1.spec(a), self.2.spec(a)] }
 }
 
-/// The typed column accessors for the proxy a `q!` closure received.
-pub fn fields_of<P: QProxy>(p: &P) -> P::Fields {
-    if P::FLAT {
-        P::fields()
-    } else {
-        p.with_ctx(|ctx| P::fields_at(ctx.field_base()))
-    }
-}
-// A helper may receive an enclosing proxy instead of its own. Do not
-// borrow or modify that proxy's arena. Its output must be foreign too.
-fn with_context<P: QProxy, R>(p: &P, f: impl FnOnce(&ProxyCtx) -> R) -> R {
-    p.with_ctx(|ctx| {
-        if ctx.owner.check().is_ok() { f(ctx) } else { foreign_context(f) }
-    })
+/// One explicit invocation owns one arena, including all the inputs of a join.
+/// Field handles carry only their capture identity and position in that schema.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Capture {
+    owner: Owner,
+    arena: RefCell<PlanArena>,
+    initial: Cell<Option<&'static Schema>>,
+    pending: Cell<Option<KnownExpr>>,
+    error: Cell<Option<CaptureError>>,
 }
 
-pub(crate) fn foreign_context<R>(f: impl FnOnce(&ProxyCtx) -> R) -> R {
-    let _scope = crate::capture::Owner::enter();
-    f(&ProxyCtx::default())
+impl Capture {
+    fn defer(&self, expr: KnownExpr) -> bool {
+        if self.initial.get().is_none() || self.pending.get().is_some() { return false; }
+        self.pending.set(Some(expr));
+        true
+    }
+    pub(crate) fn pending<T: ColumnType>(&self) -> Option<KnownExpr> {
+        if self.error.get().is_some() { return None; }
+        let expr = self.pending.get()?;
+        let kind = match expr {
+            KnownExpr::Field(f) => self.initial.get()?.columns.get(f.0 as usize)?.value_type().kind,
+            _ => ValueKind::Bool,
+        };
+        (T::COL.kind(T::VARIANTS) == kind).then_some(expr)
+    }
+    fn arena(&self) -> RefMut<'_, PlanArena> {
+        let mut arena = self.arena.borrow_mut();
+        if let Some(schema) = self.initial.take() {
+            *arena = PlanArena::for_schema(schema);
+            if let Some(expr) = self.pending.take() {
+                let id = expr.lower(&mut arena);
+                debug_assert_eq!(id, expr.root());
+            }
+        }
+        if let Some(error) = self.error.take() { arena.refuse(error); }
+        arena
+    }
+    pub(crate) fn take_arena(&self) -> PlanArena { std::mem::take(&mut *self.arena()) }
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Option<Rc<Capture>>> = const { RefCell::new(None) };
+}
+
+fn with_proxy<T: Queryable, R>(arena: PlanArena, f: impl FnOnce(&T::Proxy, &Capture) -> R) -> R {
+    struct Restore(Option<Rc<Capture>>);
+    impl Drop for Restore {
+        fn drop(&mut self) { ACTIVE.with(|slot| slot.replace(self.0.take())); }
+    }
+    let _scope = Owner::enter();
+    let ctx = Rc::new(Capture {
+        owner: Owner::current(), arena: RefCell::new(arena), ..Capture::default()
+    });
+    let _restore = Restore(ACTIVE.with(|slot| slot.replace(Some(ctx.clone()))));
+    f(&T::make_proxy(Default::default()), &ctx)
+}
+
+// Check every input, including secondary inputs that only supply column accessors.
+// A helper may already be borrowing the arena, so record a refusal independently.
+fn base<P: QProxy>(p: &P) -> Option<u16> {
+    let error = match p.checked_base() {
+        Ok(base) => return Some(base),
+        Err(error) => error,
+    };
+    ACTIVE.with_borrow(|slot| {
+        if let Some(ctx) = slot.as_ref().filter(|ctx| ctx.owner.check().is_ok()) {
+            if ctx.error.get().is_none() { ctx.error.set(Some(error)); }
+        }
+    });
+    None
+}
+
+/// The typed column accessors for a proxy passed to a `q!` closure.
+pub fn fields_of<P: QProxy>(p: &P) -> P::Fields { P::fields_at(base(p).unwrap_or_default()) }
+
+fn with_context<P: QProxy, R>(p: &P, f: impl FnOnce(&Capture, u16) -> R) -> R {
+    let ctx = ACTIVE.with_borrow(Clone::clone);
+    if let Some(ctx) = ctx.filter(|ctx| ctx.owner.check().is_ok()) {
+        if let Some(base) = base(p) { return f(&ctx, base); }
+    }
+    // A foreign helper must never borrow an enclosing arena or return a local handle.
+    let _scope = Owner::enter();
+    f(&Capture::default(), 0)
+}
+
+#[doc(hidden)]
+pub fn with_input<P: QProxy, R>(p: &P, f: impl FnOnce(&mut PlanArena, u16) -> R) -> R {
+    with_context(p, |ctx, base| f(&mut ctx.arena(), base))
 }
 
 /// The arena lent to a `q!` closure for the duration of its single call.
 pub fn with_arena<P: QProxy, R>(p: &P, f: impl FnOnce(&mut PlanArena) -> R) -> R {
-    with_context(p, |ctx| f(&mut ctx.arena()))
-}
-
-// Flat proxies have no slot for a context. Scope one to the synchronous capture call,
-// restoring the outer context even when an inner capture unwinds.
-thread_local! {
-    static FLAT_CTX: std::cell::RefCell<Option<std::rc::Rc<ProxyCtx>>> = const { std::cell::RefCell::new(None) };
-}
-pub(crate) fn flat_ctx<R>(f: impl FnOnce(&ProxyCtx) -> R) -> R {
-    let ctx = FLAT_CTX.with(|slot| slot.borrow().clone()).expect("a flat query capture is active");
-    f(&ctx)
-}
-
-/// Flat proxies use a scoped context. Derived proxies own the context for this call.
-fn with_proxy<T: Queryable, R>(arena: PlanArena, f: impl FnOnce(&T::Proxy, &ProxyCtx) -> R) -> R {
-    let _scope = crate::capture::Owner::enter();
-    if T::Proxy::FLAT {
-        struct Restore(Option<std::rc::Rc<ProxyCtx>>);
-        impl Drop for Restore {
-            fn drop(&mut self) { FLAT_CTX.with(|slot| slot.replace(self.0.take())); }
-        }
-        let ctx = std::rc::Rc::new(ProxyCtx::new(arena));
-        let _restore = Restore(FLAT_CTX.with(|slot| slot.replace(Some(ctx.clone()))));
-        return f(&T::inert_proxy(PlanArena::default()), &ctx);
-    }
-    let proxy = T::inert_proxy(arena);
-    proxy.with_ctx(|ctx| f(&proxy, ctx))
+    with_input(p, |a, _| f(a))
 }
 
 /// Runs a macro closure once against the destination arena.
@@ -199,9 +247,9 @@ pub(crate) use crate::ir::KnownExpr;
 
 #[doc(hidden)]
 pub fn direct_field<P: QProxy, C>(p: &P, path: &[&str], lower: impl FnOnce(&mut PlanArena) -> Ex<C>) -> Q<Ex<C>> {
-    with_context(p, |ctx| {
+    with_context(p, |ctx, base| {
         if let Some(field) = P::direct_field(path) {
-            let expr = KnownExpr::Field(field);
+            let expr = KnownExpr::Field(FieldId(base + field.0));
             if ctx.defer(expr) { return Q(Ex::new(expr.root())); }
         }
         Q(lower(&mut ctx.arena()))
@@ -213,8 +261,8 @@ pub fn direct_compare<P: QProxy, C, V: Operand<C>>(
     p: &P, path: &[&str], op: CmpOp, value: V, field_expr: impl FnOnce(&mut PlanArena) -> Ex<C>,
     lower: impl FnOnce(&mut PlanArena, Ex<C>, V) -> Ex<bool>,
 ) -> Q<Ex<bool>> {
-    with_context(p, |ctx| {
-        if let Some(expr) = P::direct_field(path).and_then(|f| value.integer_filter(f, op)) {
+    with_context(p, |ctx, base| {
+        if let Some(expr) = P::direct_field(path).and_then(|f| value.integer_filter(FieldId(base + f.0), op)) {
             if ctx.defer(expr) { return Q(Ex::new(expr.root())); }
         }
         let mut a = ctx.arena();
@@ -226,10 +274,10 @@ pub fn direct_compare<P: QProxy, C, V: Operand<C>>(
 /// Capture one explicit expression. An embedded helper materializes its pending root when
 /// the enclosing expression next asks for the arena, preserving ordinary expression IDs.
 pub(crate) fn initial<T: Queryable, V, R>(
-    f: impl FnOnce(&T::Proxy) -> Q<V>, finish: impl FnOnce(V, &ProxyCtx) -> R,
+    f: impl FnOnce(&T::Proxy) -> Q<V>, finish: impl FnOnce(V, &Capture) -> R,
 ) -> R {
     with_proxy::<T, _>(PlanArena::default(), |p, ctx| {
-        ctx.begin(T::schema());
+        ctx.initial.set(Some(T::schema()));
         finish(f(p).0, ctx)
     })
 }

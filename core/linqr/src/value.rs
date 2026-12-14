@@ -14,7 +14,7 @@
 use crate::capture::{IntoScalar, Val};
 use crate::entity::{
     leaf_column, leaf_optional_field, ColType, ColumnDef, ColumnType, DecodeError, Field, FromRow,
-    NotNested, ScalarDomain, INERT_EXPR,
+    NotNested, ScalarDomain,
 };
 use crate::expression::{Ex, NumSem, OrdSem};
 use crate::group::Measure;
@@ -834,18 +834,16 @@ macro_rules! value_type {
             fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
                 out.push(leaf_column::<Self>(prefix, name));
             }
-            fn make_proxy_at(_: &mut PlanArena, _: crate::capture::Probe, field_base: u16) -> Val<$t> {
+            fn make_proxy_at(_: crate::capture::Probe, field_base: u16) -> Val<$t> {
                 Val::field(FieldId(field_base))
             }
-            fn inert_proxy() -> Val<$t> { Val::new(INERT_EXPR) }
             fn fields_at(_: u16) -> NotNested { NotNested }
             fn leaf_at(a: &mut PlanArena, base: u16) -> Ex<$t> {
                 Ex::new(a.intern(ExprNode::Field(FieldId(base))))
             }
-            fn make_nullable_proxy_at(_: &mut PlanArena, _: crate::capture::Probe, field_base: u16) -> Self::NullableProxy {
+            fn make_nullable_proxy_at(_: crate::capture::Probe, field_base: u16) -> Self::NullableProxy {
                 Val::field(FieldId(field_base))
             }
-            fn inert_nullable_proxy() -> Self::NullableProxy { Val::new(INERT_EXPR) }
             fn nullable_fields_at(_: u16) -> Self::NullableFields { NotNested }
             fn nullable_leaf_at(a: &mut PlanArena, base: u16) -> Self::NullableLeaf {
                 Ex::new(a.intern(ExprNode::Field(FieldId(base))))

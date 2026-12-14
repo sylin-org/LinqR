@@ -54,11 +54,8 @@ impl Field for Money {
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
         out.push(entity::leaf_column::<Self>(prefix, name));
     }
-    fn make_proxy_at(a: &mut PlanArena, _: linqr::capture::Probe, f: u16) -> Self::Proxy {
-        MoneyProxy(Val::new(a.intern(ExprNode::Field(FieldId(f)))))
-    }
-    fn inert_proxy() -> Self::Proxy {
-        MoneyProxy(Val::new(ExprId(0)))
+    fn make_proxy_at(_: linqr::capture::Probe, f: u16) -> Self::Proxy {
+        MoneyProxy(Val::field(FieldId(f)))
     }
     fn fields_at(_: u16) -> Self::Fields {
         NotNested
@@ -75,11 +72,8 @@ impl Field for Money {
     type NullableProxy = Val<Option<Money>>;
     type NullableFields = NotNested;
     type NullableLeaf = Ex<Option<Money>>;
-    fn make_nullable_proxy_at(_: &mut PlanArena, _: linqr::capture::Probe, f: u16) -> Self::NullableProxy {
+    fn make_nullable_proxy_at(_: linqr::capture::Probe, f: u16) -> Self::NullableProxy {
         Val::field(FieldId(f))
-    }
-    fn inert_nullable_proxy() -> Self::NullableProxy {
-        Val::new(ExprId(0))
     }
     fn nullable_fields_at(_: u16) -> Self::NullableFields {
         NotNested
@@ -131,11 +125,11 @@ fn attributed_comparisons_preserve_domain_units_and_custom_filters() {
     assert_eq!(attributed(&rows, dollars), 1);
     assert_eq!(custom_flag(&rows), 1);
 
-    // A flat tuple still exposes its ordinary primitive column as a direct comparison.
+    // Both fields have direct offsets. Only the primitive has ordinary integer semantics.
     use linqr::entity::QProxy;
     type Pair = <(Money, i64) as Queryable>::Proxy;
-    assert_eq!(Pair::direct_integer_field(&["0"]), None);
-    assert_eq!(Pair::direct_integer_field(&["1"]), Some(FieldId(1)));
+    assert_eq!(Pair::direct_field(&["0"]), Some(FieldId(0)));
+    assert_eq!(Pair::direct_field(&["1"]), Some(FieldId(1)));
     let pairs = vec![(Money(Rc::new(450)), 1i64), (Money(Rc::new(650)), 2)];
     assert_eq!(pairs.query(q!(|r| r.0 >= dollars)).count().run().unwrap(), 1);
 }

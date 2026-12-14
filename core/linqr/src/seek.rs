@@ -517,6 +517,10 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
     // Preserve the complete column demand even if binding a token fails.
     // The only suffix built by seek_shape is the effective sort and lookahead.
     pub(crate) fn bind_cursor(&mut self, cursor: Option<&Cursor>) -> Result<(), SeekError> {
+        // The prepared plan must include every cursor key even for an invalid request.
+        if self.layout.limit == 0 {
+            return Err(SeekError::ZeroLimit);
+        }
         if let Some(cur) = cursor {
             let data = self.exec_plan.data_mut();
             let index = data.stages.len() - 2;
@@ -729,9 +733,6 @@ impl<T: Queryable> LogicalPlan<T> {
     }
 
     fn seek_shape(&self, limit: usize) -> Result<PreparedSeek<T, T>, SeekError> {
-        if limit == 0 {
-            return Err(SeekError::ZeroLimit);
-        }
         self.validate().map_err(SeekError::Source)?;
 
         if self.has_window() {

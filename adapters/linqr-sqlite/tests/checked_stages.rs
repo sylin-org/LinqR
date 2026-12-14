@@ -426,13 +426,17 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         Err(GuardedError::Denied(d)) if d.field == "id"));
     let bad = "invalid".parse().unwrap();
     let invalid_token = ordered.clone().seek_after(Some(&bad), 2);
-    assert!(matches!((&rows).permit(&denied).exec(&invalid_token).run(),
-        Err(GuardedError::Denied(d)) if d.field == "id"));
-    let invalid = ordered.seek_after(None, 0);
-    assert!(matches!(
-        table.permit(&denied).exec(&invalid).await,
-        Err(GuardedError::Source(SeekError::ZeroLimit))
-    ));
+    let zero = ordered.seek_after(None, 0);
+    for page in [&invalid_token, &zero] {
+        assert!(matches!((&rows).permit(&denied).exec(page).run(),
+            Err(GuardedError::Denied(d)) if d.field == "id"));
+        assert!(matches!(table.permit(&denied).exec(page).await,
+            Err(GuardedError::Denied(d)) if d.field == "id"));
+    }
+    assert!(matches!((&rows).permit(&visible).exec(&zero).run(),
+        Err(GuardedError::Source(SeekError::ZeroLimit))));
+    assert!(matches!(table.permit(&visible).exec(&zero).await,
+        Err(GuardedError::Source(SeekError::ZeroLimit))));
     Ok(())
 }
 

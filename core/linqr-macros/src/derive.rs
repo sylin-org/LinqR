@@ -137,17 +137,14 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     let mut columns = Vec::new();
     let mut views = Vec::new();
     let mut make_proxy = Vec::new();
-    let mut inert_proxy = Vec::new();
     let mut to_scalar = Vec::new();
     let mut scan_fields = Vec::new();
     let mut direct_fields = Vec::new();
-    let mut integer_fields = Vec::new();
     let mut visit_columns = Vec::new();
     let mut from_row = Vec::new();
     let mut duplicate = Vec::new();
     let mut opt_proxy_fields = Vec::new();
     let mut opt_make_proxy = Vec::new();
-    let mut opt_inert_proxy = Vec::new();
     let mut opt_accessors = Vec::new();
     let mut has_opt_method_collision = false;
 
@@ -189,10 +186,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             }
             opt_proxy_fields.push(quote! { #fvis #fname: #fld::NullableProxy, });
             opt_make_proxy.push(quote! {
-                #fname: #fld::make_nullable_proxy_at(arena, probe, field_base + (#lo) as u16),
-            });
-            opt_inert_proxy.push(quote! {
-                #fname: #fld::inert_nullable_proxy(),
+                #fname: #fld::make_nullable_proxy_at(probe, field_base + (#lo) as u16),
             });
             opt_accessors.push(quote! {
                 pub fn #fname(self, a: &mut #root::ir::PlanArena) -> #fld::NullableLeaf {
@@ -215,16 +209,11 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 [stringify!(#fname), rest @ ..] => #fld::direct_field(rest)
                     .map(|id| #root::ir::FieldId((#lo) as u16 + id.0)),
             });
-            integer_fields.push(quote! {
-                [stringify!(#fname), rest @ ..] => #fld::direct_integer_field(rest)
-                    .map(|id| #root::ir::FieldId((#lo) as u16 + id.0)),
-            });
             if is_known_non_flag(fty) {
                 proxy_fields.push(quote! { #fvis #fname: #fld::Proxy, });
                 make_proxy.push(quote! {
-                    #fname: #fld::make_proxy_at(arena, probe, field_base + (#lo) as u16),
+                    #fname: #fld::make_proxy_at(probe, field_base + (#lo) as u16),
                 });
-                inert_proxy.push(quote! { #fname: #fld::inert_proxy(), });
             } else {
                 views.push((fname, fvis, fld.clone(), lo.clone()));
             }
@@ -300,10 +289,6 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
 
         // Forced `Val<T>` column (`#[linqr(val)]` or non-bool projection field).
         direct_fields.push(quote! { [stringify!(#fname)] => Some(#root::ir::FieldId((#lo) as u16)), });
-        integer_fields.push(quote! {
-            [stringify!(#fname)] if #root::entity::is_primitive_integer::<#fty>() =>
-                Some(#root::ir::FieldId((#lo) as u16)),
-        });
         duplicate.push(quote! { #fname: #root::entity::ColumnType::dup(&self.#fname), });
         let fid = quote! { #root::ir::FieldId(field_base + (#lo) as u16) };
         columns.push(quote! { out.push(#root::entity::leaf_column::<#fty>(prefix, #col)); });
@@ -336,7 +321,6 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         make_proxy.push(quote! {
             #fname: #root::capture::Val::field(#fid),
         });
-        inert_proxy.push(quote! { #fname: #root::capture::Val::new(#root::entity::INERT_EXPR), });
         {
             let fty_c = fty.clone();
             let lo_c = lo.clone();
@@ -383,7 +367,6 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     let mut layers = Vec::new();
     let mut tail = quote! {};
     let mut live = quote! {};
-    let mut inert = quote! {};
     for (i, (field, visibility, ty, offset)) in views.iter().enumerate().rev() {
         let view = format_ident!("__{name}Field{i}");
         let (parent, previous) = if i == 0 {
@@ -412,15 +395,13 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         });
         tail = quote! { __next: #view, };
         live = quote! { __next: #view {
-            #field: #ty::make_proxy_at(arena, probe, field_base + (#offset) as u16),
+            #field: #ty::make_proxy_at(probe, field_base + (#offset) as u16),
             __flag: if #ty::NATIVE_FLAG { probe.flag(field_base + (#offset) as u16) } else { None },
             #live
         }, };
-        inert = quote! { __next: #view { #field: #ty::inert_proxy(), __flag: None, #inert }, };
     }
     proxy_fields.push(tail);
     make_proxy.push(live);
-    inert_proxy.push(inert);
 
     let prepare_fields = (!scan_fields.is_empty()).then(|| quote! {
         fn scan_field(field: #root::ir::FieldId) -> ::core::option::Option<#root::collections::prepared::Field<Self>> {
@@ -441,14 +422,10 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             type NullableLeaf = #opt_leaf;
             #[allow(unused_variables)]
             fn make_nullable_proxy_at(
-                arena: &mut #root::ir::PlanArena,
                 probe: #root::capture::Probe,
                 field_base: u16,
             ) -> #opt_proxy {
-                <#name as #root::entity::OptionalField>::make_opt_proxy_at(arena, probe, field_base)
-            }
-            fn inert_nullable_proxy() -> #opt_proxy {
-                <#name as #root::entity::OptionalField>::inert_opt_proxy()
+                <#name as #root::entity::OptionalField>::make_opt_proxy_at(probe, field_base)
             }
             fn nullable_fields_at(base: u16) -> #opt_fields {
                 <#name as #root::entity::OptionalField>::opt_fields_at(base)
@@ -468,13 +445,9 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             type NullableFields = #root::entity::NotNested;
             type NullableLeaf = #root::entity::NotAColumn;
             fn make_nullable_proxy_at(
-                _: &mut #root::ir::PlanArena,
                 _: #root::capture::Probe,
                 _: u16,
             ) -> #root::entity::NotAColumn {
-                #root::entity::NotAColumn
-            }
-            fn inert_nullable_proxy() -> #root::entity::NotAColumn {
                 #root::entity::NotAColumn
             }
             fn nullable_fields_at(_: u16) -> #root::entity::NotNested {
@@ -496,7 +469,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         impl #opt_proxy {
             pub fn is_none(&self) -> bool {
                 #root::capture::opt_struct_is_none(
-                    self.__base,
+                    self,
                     <#name as #q>::LEAVES,
                     <#name as #root::entity::OptionalField>::WITNESS_LEAF,
                 )
@@ -506,10 +479,10 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             }
             #[doc(hidden)]
             pub fn __linqr_q_is_none(&self) -> #root::explicit::Q<#root::explicit::Ex<bool>> {
-                #root::explicit::with_arena(self, |__a| {
+                #root::explicit::with_input(self, |__a, __base| {
                     #root::explicit::Q(#root::expression::opt_struct_is_none(
                         __a,
-                        self.__linqr.field_base(),
+                        __base,
                         <#name as #q>::LEAVES,
                         <#name as #root::entity::OptionalField>::WITNESS_LEAF,
                     ))
@@ -517,10 +490,10 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             }
             #[doc(hidden)]
             pub fn __linqr_q_is_some(&self) -> #root::explicit::Q<#root::explicit::Ex<bool>> {
-                #root::explicit::with_arena(self, |__a| {
+                #root::explicit::with_input(self, |__a, __base| {
                     let n = #root::expression::opt_struct_is_none(
                         __a,
-                        self.__linqr.field_base(),
+                        __base,
                         <#name as #q>::LEAVES,
                         <#name as #root::entity::OptionalField>::WITNESS_LEAF,
                     );
@@ -533,8 +506,6 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     let opt_items = (!projection).then(|| quote! {
         /// Generated by `#[derive(Queryable)]`: the nullable proxy for `Option<Self>`.
         #vis struct #opt_proxy {
-            #[doc(hidden)]
-            pub __base: u16,
             #(#opt_proxy_fields)*
             #[doc(hidden)]
             pub __linqr: #root::entity::ProxyCtx,
@@ -545,7 +516,9 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         impl #root::entity::QProxy for #opt_proxy {
             type Fields = #opt_fields;
             fn fields_at(base: u16) -> #opt_fields { #opt_fields { __base: base } }
-            fn with_ctx<R>(&self, f: impl FnOnce(&#root::entity::ProxyCtx) -> R) -> R { f(&self.__linqr) }
+            fn checked_base(&self) -> ::core::result::Result<u16, #root::ir::CaptureError> {
+                self.__linqr.checked_base()
+            }
         }
 
         /// Generated by `#[derive(Queryable)]`: typed nullable column accessors used by `q!`.
@@ -604,31 +577,12 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             }
             #[allow(unused_variables)]
             fn make_opt_proxy_at(
-                arena: &mut #root::ir::PlanArena,
                 probe: #root::capture::Probe,
                 field_base: u16,
             ) -> #opt_proxy {
                 #opt_proxy {
-                    __base: field_base,
                     #(#opt_make_proxy)*
                     __linqr: #root::entity::ProxyCtx::with_field_base(field_base),
-                }
-            }
-            fn inert_opt_proxy() -> #opt_proxy {
-                #opt_proxy {
-                    __base: 0,
-                    #(#opt_inert_proxy)*
-                    __linqr: #root::entity::ProxyCtx::default(),
-                }
-            }
-            fn inert_opt_proxy_shared(
-                arena: ::std::rc::Rc<::std::cell::RefCell<#root::ir::PlanArena>>,
-                field_base: u16,
-            ) -> #opt_proxy {
-                #opt_proxy {
-                    __base: field_base,
-                    #(#opt_inert_proxy)*
-                    __linqr: #root::entity::ProxyCtx::shared(arena, field_base),
                 }
             }
             fn opt_fields_at(base: u16) -> #opt_fields {
@@ -699,11 +653,10 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             fn direct_field(path: &[&str]) -> Option<#root::ir::FieldId> {
                 match path { #(#direct_fields)* _ => None }
             }
-            fn direct_integer_field(path: &[&str]) -> Option<#root::ir::FieldId> {
-                match path { #(#integer_fields)* _ => None }
-            }
             fn fields_at(base: u16) -> #fields_ty { #fields_ty { __base: base } }
-            fn with_ctx<R>(&self, f: impl FnOnce(&#root::entity::ProxyCtx) -> R) -> R { f(&self.__linqr) }
+            fn checked_base(&self) -> ::core::result::Result<u16, #root::ir::CaptureError> {
+                self.__linqr.checked_base()
+            }
         }
 
         impl #root::entity::FromRow for #name {
@@ -746,20 +699,10 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             }
             #[allow(unused_variables)]
             fn make_proxy_at(
-                arena: &mut #root::ir::PlanArena,
                 probe: #root::capture::Probe,
                 field_base: u16,
             ) -> #proxy {
                 #proxy { #(#make_proxy)* __linqr: #root::entity::ProxyCtx::with_field_base(field_base) }
-            }
-            fn inert_proxy(arena: #root::ir::PlanArena) -> #proxy {
-                #proxy { #(#inert_proxy)* __linqr: #root::entity::ProxyCtx::new(arena) }
-            }
-            fn inert_proxy_shared(
-                arena: ::std::rc::Rc<::std::cell::RefCell<#root::ir::PlanArena>>,
-                field_base: u16,
-            ) -> #proxy {
-                #proxy { #(#inert_proxy)* __linqr: #root::entity::ProxyCtx::shared(arena, field_base) }
             }
             #[inline]
             fn field_scalar(&self, f: #root::ir::FieldId) -> #root::ir::Scalar {
@@ -790,20 +733,14 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             fn direct_field(path: &[&str]) -> Option<#root::ir::FieldId> {
                 <#proxy as #root::entity::QProxy>::direct_field(path)
             }
-            fn direct_integer_field(path: &[&str]) -> Option<#root::ir::FieldId> {
-                <#proxy as #root::entity::QProxy>::direct_integer_field(path)
-            }
             const LEAVES: usize = <#name as #q>::LEAVES;
             fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut ::std::vec::Vec<#root::entity::ColumnDef>) {
                 let mut __p = prefix.to_vec();
                 __p.push(name);
                 <#name as #q>::push_columns(&__p, out);
             }
-            fn make_proxy_at(arena: &mut #root::ir::PlanArena, probe: #root::capture::Probe, field_base: u16) -> #proxy {
-                <#name as #q>::make_proxy_at(arena, probe, field_base)
-            }
-            fn inert_proxy() -> #proxy {
-                <#name as #q>::inert_proxy(#root::ir::PlanArena::default())
+            fn make_proxy_at(probe: #root::capture::Probe, field_base: u16) -> #proxy {
+                <#name as #q>::make_proxy_at(probe, field_base)
             }
             fn fields_at(base: u16) -> #fields_ty { #fields_ty { __base: base } }
             fn leaf_at(_: &mut #root::ir::PlanArena, _: u16) -> #root::entity::NotAColumn { #root::entity::NotAColumn }
@@ -890,8 +827,11 @@ pub fn projection(input: &DeriveInput) -> Result<Ts> {
         }
 
         // Group and whole-query aggregate shapes: `StageRollupProj { stage: g.key, deals: g.count(), .. }`.
-        impl<#(#params: #root::group::PortableGroupShape<Out = #tys>),*> #root::group::SlotKind for #proj<#(#params),*> {
+        impl<#(#params: #root::group::SlotKind<Kind = #root::group::PortableKind>),*> #root::group::SlotKind for #proj<#(#params),*> {
             type Kind = #root::group::PortableKind;
+            fn belongs_to(&self, owner: #root::capture::BuilderId) -> bool {
+                true #(&& #root::group::SlotKind::belongs_to(&self.#names, owner))*
+            }
         }
         impl<#(#params: #root::group::PortableGroupShape<Out = #tys>),*> #root::group::PortableGroupShape for #proj<#(#params),*> {
             type Out = #name;

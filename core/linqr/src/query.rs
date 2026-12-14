@@ -174,7 +174,7 @@ pub enum Initial<F> {
     Built(PlanArena, ExprId),
 }
 impl<F> Initial<F> {
-    fn explicit<V: ExShape>(out: V, ctx: &ProxyCtx) -> Self {
+    fn explicit<V: ExShape>(out: V, ctx: &crate::explicit::Capture) -> Self {
         if let Some(expr) = out.pending(ctx) { return Self::Known(expr); }
         let mut arena = ctx.take_arena();
         let id = out.first(&mut arena);

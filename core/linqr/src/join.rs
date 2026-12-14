@@ -9,10 +9,8 @@ use crate::ir::*;
 use crate::query::{LinqSource, Query, SelectShape};
 use std::any::Any;
 use std::borrow::Borrow;
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 mod plan;
@@ -365,7 +363,7 @@ impl<L: Queryable, R: Queryable> FromRow for Pair<L, R> {
     }
 }
 #[doc(hidden)]
-pub struct PairProxy<L, R>(L::Proxy, R::Proxy, ProxyCtx)
+pub struct PairProxy<L, R>(L::Proxy, R::Proxy)
 where
     L: Queryable,
     R: Queryable;
@@ -377,8 +375,8 @@ impl<L: Queryable, R: Queryable> QProxy for PairProxy<L, R> {
             R::Proxy::fields_at(base + L::LEAVES as u16),
         )
     }
-    fn with_ctx<T>(&self, f: impl FnOnce(&ProxyCtx) -> T) -> T {
-        f(&self.2)
+    fn checked_base(&self) -> Result<u16, CaptureError> {
+        self.0.checked_base()
     }
 }
 
@@ -398,22 +396,10 @@ impl<L: Queryable, R: Queryable> Queryable for Pair<L, R> {
     fn schema() -> &'static Schema {
         crate::flat::schema::<Self>()
     }
-    fn make_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field: u16) -> Self::Proxy {
+    fn make_proxy_at(probe: crate::capture::Probe, field: u16) -> Self::Proxy {
         PairProxy(
-            L::make_proxy_at(arena, probe, field),
-            R::make_proxy_at(arena, probe, field + L::LEAVES as u16),
-            ProxyCtx::default(),
-        )
-    }
-    fn inert_proxy(arena: PlanArena) -> Self::Proxy {
-        let rc = Rc::new(RefCell::new(arena));
-        Self::inert_proxy_shared(rc, 0)
-    }
-    fn inert_proxy_shared(arena: Rc<RefCell<PlanArena>>, field_base: u16) -> Self::Proxy {
-        PairProxy(
-            L::inert_proxy_shared(Rc::clone(&arena), field_base),
-            R::inert_proxy_shared(Rc::clone(&arena), field_base + L::LEAVES as u16),
-            ProxyCtx::shared(arena, field_base),
+            L::make_proxy_at(probe, field),
+            R::make_proxy_at(probe, field + L::LEAVES as u16),
         )
     }
     fn field_scalar(&self, field: FieldId) -> Scalar {
@@ -463,18 +449,10 @@ where
         crate::flat::schema::<Self>()
     }
     fn make_proxy_at(
-        arena: &mut PlanArena,
         probe: crate::capture::Probe,
         field_base: u16,
     ) -> Self::Proxy {
-        R::make_opt_proxy_at(arena, probe, field_base)
-    }
-    fn inert_proxy(arena: PlanArena) -> Self::Proxy {
-        let rc = Rc::new(RefCell::new(arena));
-        Self::inert_proxy_shared(rc, 0)
-    }
-    fn inert_proxy_shared(arena: Rc<RefCell<PlanArena>>, field_base: u16) -> Self::Proxy {
-        R::inert_opt_proxy_shared(arena, field_base)
+        R::make_opt_proxy_at(probe, field_base)
     }
     fn field_scalar(&self, f: FieldId) -> Scalar {
         R::opt_scalar_at(&self.0, f.0 as usize)

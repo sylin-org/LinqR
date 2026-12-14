@@ -13,9 +13,7 @@
 //! An adapter that wants something written beside the type attaches a [`Note`].
 
 use crate::collections::prepared::NativeRead;
-use crate::ir::{ExprId, ExprNode, FieldId, PlanArena, Scalar};
-use std::cell::{Cell, OnceCell, RefCell, RefMut};
-use std::rc::Rc;
+use crate::ir::{ExprNode, FieldId, PlanArena, Scalar};
 
 /// The kind of value a column holds. Several Rust types share one where they compare alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -292,8 +290,7 @@ pub trait ColumnType: Sized + 'static {
 
 /// Only these Rust types use the built-in integer proxy comparisons. A custom column can
 /// store an integer while giving its comparison operators different units or semantics.
-#[doc(hidden)]
-pub fn is_primitive_integer<C: ColumnType>() -> bool {
+pub(crate) fn is_primitive_integer<C: ColumnType>() -> bool {
     use std::any::TypeId;
     let ty = TypeId::of::<C>();
     ty == TypeId::of::<i64>() || ty == TypeId::of::<u64>() ||
@@ -593,16 +590,11 @@ pub trait Field: Sized + 'static {
     const LEAVES: usize;
     #[doc(hidden)]
     fn direct_field(_path: &[&str]) -> Option<FieldId> { None }
-    /// An integer comparison on this proxy has the ordinary Rust primitive's meaning.
-    #[doc(hidden)]
-    fn direct_integer_field(_path: &[&str]) -> Option<FieldId> { None }
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
-    fn make_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field_base: u16) -> Self::Proxy;
-    fn inert_proxy() -> Self::Proxy;
+    fn make_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::Proxy;
     fn fields_at(base: u16) -> Self::Fields;
     fn leaf_at(arena: &mut PlanArena, base: u16) -> Self::Leaf;
-    fn make_nullable_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field_base: u16) -> Self::NullableProxy;
-    fn inert_nullable_proxy() -> Self::NullableProxy;
+    fn make_nullable_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::NullableProxy;
     fn nullable_fields_at(base: u16) -> Self::NullableFields;
     fn nullable_leaf_at(arena: &mut PlanArena, base: u16) -> Self::NullableLeaf;
     /// The value of this field's `i`-th leaf.
@@ -641,11 +633,8 @@ impl Field for bool {
     fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
         out.push(leaf_column::<bool>(prefix, name));
     }
-    fn make_proxy_at(_: &mut PlanArena, probe: crate::capture::Probe, field: u16) -> bool {
+    fn make_proxy_at(probe: crate::capture::Probe, field: u16) -> bool {
         probe.value(FieldId(field))
-    }
-    fn inert_proxy() -> bool {
-        false
     }
     fn fields_at(_: u16) -> NotNested {
         NotNested
@@ -654,14 +643,10 @@ impl Field for bool {
         crate::explicit::Ex::new(a.intern(ExprNode::Field(FieldId(base))))
     }
     fn make_nullable_proxy_at(
-        _: &mut PlanArena,
         _: crate::capture::Probe,
         field_base: u16,
     ) -> Self::NullableProxy {
         crate::capture::Val::field(FieldId(field_base))
-    }
-    fn inert_nullable_proxy() -> Self::NullableProxy {
-        crate::capture::Val::new(INERT_EXPR)
     }
     fn nullable_fields_at(_: u16) -> Self::NullableFields {
         NotNested
@@ -714,17 +699,11 @@ macro_rules! val_column_field {
             fn direct_field(path: &[&str]) -> Option<FieldId> {
                 path.is_empty().then_some(FieldId(0))
             }
-            fn direct_integer_field(path: &[&str]) -> Option<FieldId> {
-                (path.is_empty() && is_primitive_integer::<$t>()).then_some(FieldId(0))
-            }
             fn push_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>) {
                 out.push(leaf_column::<Self>(prefix, name));
             }
-            fn make_proxy_at(_: &mut PlanArena, _: crate::capture::Probe, field_base: u16) -> crate::capture::Val<$t> {
+            fn make_proxy_at(_: crate::capture::Probe, field_base: u16) -> crate::capture::Val<$t> {
                 crate::capture::Val::field(FieldId(field_base))
-            }
-            fn inert_proxy() -> crate::capture::Val<$t> {
-                crate::capture::Val::new(INERT_EXPR)
             }
             fn fields_at(_: u16) -> NotNested {
                 NotNested
@@ -733,14 +712,10 @@ macro_rules! val_column_field {
                 crate::explicit::Ex::new(a.intern(ExprNode::Field(FieldId(base))))
             }
             fn make_nullable_proxy_at(
-                _: &mut PlanArena,
                 _: crate::capture::Probe,
                 field_base: u16,
             ) -> Self::NullableProxy {
                 crate::capture::Val::field(FieldId(field_base))
-            }
-            fn inert_nullable_proxy() -> Self::NullableProxy {
-                crate::capture::Val::new(INERT_EXPR)
             }
             fn nullable_fields_at(_: u16) -> Self::NullableFields {
                 NotNested
@@ -797,15 +772,7 @@ pub trait OptionalField: Sized + 'static {
     const WITNESS_LEAF: Option<usize> = Some(0);
     fn opt_direct_field(_path: &[&str]) -> Option<FieldId> { None }
     fn push_opt_columns(prefix: &[&'static str], name: &'static str, out: &mut Vec<ColumnDef>);
-    fn make_opt_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field_base: u16) -> Self::OptProxy;
-    fn inert_opt_proxy() -> Self::OptProxy;
-    #[doc(hidden)]
-    fn inert_opt_proxy_shared(
-        _arena: Rc<RefCell<PlanArena>>,
-        _field_base: u16,
-    ) -> Self::OptProxy {
-        Self::inert_opt_proxy()
-    }
+    fn make_opt_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::OptProxy;
     fn opt_fields_at(base: u16) -> Self::OptFields;
     fn opt_leaf_at(arena: &mut PlanArena, base: u16) -> Self::OptLeaf;
     fn opt_scalar_at(val: &Option<Self>, i: usize) -> Scalar;
@@ -847,14 +814,10 @@ macro_rules! leaf_optional_field {
                 out.push(crate::entity::leaf_column::<Option<Self>>(prefix, name));
             }
             fn make_opt_proxy_at(
-                _: &mut crate::ir::PlanArena,
                 _: crate::capture::Probe,
                 field_base: u16,
             ) -> Self::OptProxy {
                 crate::capture::Val::field(crate::ir::FieldId(field_base))
-            }
-            fn inert_opt_proxy() -> Self::OptProxy {
-                crate::capture::Val::new(crate::entity::INERT_EXPR)
             }
             fn opt_fields_at(_: u16) -> Self::OptFields {
                 crate::entity::NotNested
@@ -948,16 +911,11 @@ impl<T: OptionalField> Field for Option<T> {
         T::push_opt_columns(prefix, name, out);
     }
     fn make_proxy_at(
-        arena: &mut PlanArena,
         probe: crate::capture::Probe,
         field_base: u16,
     ) -> Self::Proxy {
         let _ = const { require_optional_witness::<T>() };
-        T::make_opt_proxy_at(arena, probe, field_base)
-    }
-    fn inert_proxy() -> Self::Proxy {
-        let _ = const { require_optional_witness::<T>() };
-        T::inert_opt_proxy()
+        T::make_opt_proxy_at(probe, field_base)
     }
     fn fields_at(base: u16) -> Self::Fields {
         let _ = const { require_optional_witness::<T>() };
@@ -968,16 +926,11 @@ impl<T: OptionalField> Field for Option<T> {
         T::opt_leaf_at(arena, base)
     }
     fn make_nullable_proxy_at(
-        arena: &mut PlanArena,
         probe: crate::capture::Probe,
         field_base: u16,
     ) -> Self::NullableProxy {
         let _ = const { require_optional_witness::<T>() };
-        T::make_opt_proxy_at(arena, probe, field_base)
-    }
-    fn inert_nullable_proxy() -> Self::NullableProxy {
-        let _ = const { require_optional_witness::<T>() };
-        T::inert_opt_proxy()
+        T::make_opt_proxy_at(probe, field_base)
     }
     fn nullable_fields_at(base: u16) -> Self::NullableFields {
         let _ = const { require_optional_witness::<T>() };
@@ -1052,74 +1005,21 @@ tuple_from_row!(A, B, C, D);
 tuple_from_row!(A, B, C, D, E);
 tuple_from_row!(A, B, C, D, E, F);
 
-/// Carried by every proxy. The concolic frontend leaves it empty (its arena lives in the tracer);
-/// the explicit frontend lends the plan's arena through it for the single call of a `q!` closure.
+/// Position of a derived row in the current capture's flattened schema.
+#[doc(hidden)]
 pub struct ProxyCtx {
-    pub(crate) owner: crate::capture::Owner,
-    arena: OnceCell<Rc<RefCell<PlanArena>>>,
-    // An initial explicit capture can describe a single operation before it needs an arena.
-    initial: Cell<Option<&'static Schema>>,
-    pending: Cell<Option<crate::ir::KnownExpr>>,
+    owner: crate::capture::Owner,
     field_base: u16,
 }
 
-impl Default for ProxyCtx {
-    fn default() -> Self {
-        Self {
-            owner: crate::capture::Owner::current(),
-            arena: OnceCell::new(),
-            initial: Cell::new(None),
-            pending: Cell::new(None),
-            field_base: 0,
-        }
-    }
-}
-
 impl ProxyCtx {
-    pub fn new(arena: PlanArena) -> Self {
-        Self { arena: OnceCell::from(Rc::new(RefCell::new(arena))), ..Self::default() }
-    }
     pub fn with_field_base(field_base: u16) -> Self {
-        Self { field_base, ..Self::default() }
+        Self { owner: crate::capture::Owner::current(), field_base }
     }
-    pub fn shared(arena: Rc<RefCell<PlanArena>>, field_base: u16) -> Self {
-        Self { arena: OnceCell::from(arena), field_base, ..Self::default() }
+    pub fn checked_base(&self) -> Result<u16, crate::ir::CaptureError> {
+        self.owner.check()?;
+        Ok(self.field_base)
     }
-    pub fn field_base(&self) -> u16 {
-        self.field_base
-    }
-    pub(crate) fn begin(&self, schema: &'static Schema) {
-        self.initial.set(Some(schema));
-    }
-    pub(crate) fn defer(&self, expr: crate::ir::KnownExpr) -> bool {
-        if self.initial.get().is_none() || self.pending.get().is_some() { return false; }
-        self.pending.set(Some(expr));
-        true
-    }
-    pub(crate) fn pending<T: ColumnType>(&self) -> Option<crate::ir::KnownExpr> {
-        use crate::ir::{KnownExpr, ValueKind};
-        let expr = self.pending.get()?;
-        let kind = match expr {
-            KnownExpr::Field(f) => self.initial.get()?.columns.get(f.0 as usize)?.value_type().kind,
-            _ => ValueKind::Bool,
-        };
-        (T::COL.kind(T::VARIANTS) == kind).then_some(expr)
-    }
-    pub fn arena(&self) -> RefMut<'_, PlanArena> {
-        let mut arena = self
-            .arena
-            .get_or_init(|| Rc::new(RefCell::new(PlanArena::default())))
-            .borrow_mut();
-        if let Some(schema) = self.initial.take() {
-            *arena = PlanArena::for_schema(schema);
-            if let Some(expr) = self.pending.take() {
-                let id = expr.lower(&mut arena);
-                debug_assert_eq!(id, expr.root());
-            }
-        }
-        arena
-    }
-    pub fn take_arena(&self) -> PlanArena { std::mem::take(&mut *self.arena()) }
 }
 
 /// The proxy type handed to query closures. Generated; `Fields` is the typed column-accessor
@@ -1128,16 +1028,10 @@ pub trait QProxy {
     type Fields: Copy;
     #[doc(hidden)]
     fn direct_field(_path: &[&str]) -> Option<FieldId> { None }
-    #[doc(hidden)]
-    fn direct_integer_field(_path: &[&str]) -> Option<FieldId> { None }
-    /// Accessors whose first leaf column is `FieldId(base)` (non-zero for a nested struct).
     fn fields_at(base: u16) -> Self::Fields;
-    fn fields() -> Self::Fields {
-        Self::fields_at(0)
-    }
-    fn with_ctx<R>(&self, f: impl FnOnce(&ProxyCtx) -> R) -> R;
-    /// Flat scalar and tuple proxies consist entirely of copyable expression handles.
-    const FLAT: bool = false;
+    /// The first column of this input, checked against the active capture.
+    #[doc(hidden)]
+    fn checked_base(&self) -> Result<u16, crate::ir::CaptureError>;
 }
 
 /// The proxy type of an entity, for signatures that take one: `fn helper(p: &ProxyOf<Product>) -> Pred`.
@@ -1156,20 +1050,10 @@ pub trait Queryable: FromRow + 'static {
     fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>);
     fn schema() -> &'static Schema;
 
-    /// Build the proxy for one path through an ordinary closure.
-    fn make_proxy_at(arena: &mut PlanArena, probe: crate::capture::Probe, field_base: u16) -> Self::Proxy;
-    fn make_proxy(arena: &mut PlanArena, probe: crate::capture::Probe) -> Self::Proxy {
-        Self::make_proxy_at(arena, probe, 0)
-    }
-    /// A proxy that only carries `arena`, for the explicit frontend. Its column handles are never read.
-    fn inert_proxy(arena: PlanArena) -> Self::Proxy;
-    #[doc(hidden)]
-    fn inert_proxy_shared(
-        arena: Rc<RefCell<PlanArena>>,
-        _field_base: u16,
-    ) -> Self::Proxy {
-        let taken = std::mem::take(&mut *arena.borrow_mut());
-        Self::inert_proxy(taken)
+    /// Both frontends use this layout. Only ordinary closures supply probe decisions.
+    fn make_proxy_at(probe: crate::capture::Probe, field_base: u16) -> Self::Proxy;
+    fn make_proxy(probe: crate::capture::Probe) -> Self::Proxy {
+        Self::make_proxy_at(probe, 0)
     }
     fn field_scalar(&self, f: FieldId) -> Scalar;
     /// Optional native selection primitive for this column.
@@ -1242,6 +1126,3 @@ pub fn leaf_column<C: ColumnType>(prefix: &[&'static str], name: &'static str) -
         notes: &[],
     }
 }
-
-/// Placeholder id for the column handles of an inert proxy.
-pub const INERT_EXPR: ExprId = ExprId(u16::MAX);

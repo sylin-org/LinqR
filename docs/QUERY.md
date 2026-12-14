@@ -64,6 +64,12 @@ two-valued `false` for null operands in ordered predicates), and projection.
 Use a plain closure for ordinary Rust expressions, `q!` to build an expression in a single
 AST pass, or `filter!(Ticket => |t| ..)` to build a composable `Filter<Ticket>` directly (`&`, `|`, `!`).
 Keep closures pure and terminating. Captured values become bound parameters.
+Use the rows supplied to the current closure. A join supplies all its rows
+together, including scalar and tuple inputs. Use the key supplied by the
+current group and create measures with the group or summary that returns
+them. Reusing a proxy, key or measure from another builder causes
+`CaptureError::ForeignCapture`. To reuse work,
+save the filter, plan or question.
 
 <!-- example: predicate -->
 ```rust
@@ -216,10 +222,11 @@ question for the next cursor. Treat the cursor as opaque in application code.
 It encodes the ordering values, so only share it with callers allowed to read those keys.
 
 A malformed page request fails during inspection or execution before a source read.
-A guard checks explicit fields even when the page size or window is invalid. It
-checks implicit keys once the order has been prepared, including when binding a
-cursor fails. A denial takes precedence over the page error. A guarded
-execution reports access failures as `GuardedError::Denied` and page errors as
+A guard checks explicit fields even if a window prevents LinqR from preparing
+the order. Once LinqR can determine the order, the guard also checks implicit
+keys, including for a zero limit or an invalid cursor. A denial takes precedence
+over the page error. A guarded execution reports access failures as
+`GuardedError::Denied` and page errors as
 `GuardedError::Source(SeekError::…)`.
 
 ## Borrow, copy or move

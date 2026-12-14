@@ -29,14 +29,10 @@ macro_rules! external_value_type {
                 out.push(crate::entity::leaf_column::<Self>(prefix, name));
             }
             fn make_proxy_at(
-                _: &mut crate::ir::PlanArena,
                 _: crate::capture::Probe,
                 field_base: u16,
             ) -> crate::capture::Val<$t> {
                 crate::capture::Val::field(crate::ir::FieldId(field_base))
-            }
-            fn inert_proxy() -> crate::capture::Val<$t> {
-                crate::capture::Val::new(crate::entity::INERT_EXPR)
             }
             fn fields_at(_: u16) -> crate::entity::NotNested {
                 crate::entity::NotNested
@@ -47,14 +43,10 @@ macro_rules! external_value_type {
                 )
             }
             fn make_nullable_proxy_at(
-                _: &mut crate::ir::PlanArena,
                 _: crate::capture::Probe,
                 field_base: u16,
             ) -> Self::NullableProxy {
                 crate::capture::Val::field(crate::ir::FieldId(field_base))
-            }
-            fn inert_nullable_proxy() -> Self::NullableProxy {
-                crate::capture::Val::new(crate::entity::INERT_EXPR)
             }
             fn nullable_fields_at(_: u16) -> Self::NullableFields {
                 crate::entity::NotNested
@@ -425,7 +417,6 @@ mod rust_decimal_support {
 
     impl SumTotal for ExtDecimal {
         type Acc = Self;
-        const ZERO: Self = ExtDecimal::ZERO;
         const ZERO_ACC: Self::Acc = ExtDecimal::ZERO;
         const KIND: ValueKind = ValueKind::Decimal;
         #[inline]
@@ -441,10 +432,6 @@ mod rust_decimal_support {
         #[inline]
         fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
             Ok(acc)
-        }
-        #[inline]
-        fn add(self, value: &Scalar) -> Option<Self> {
-            Self::add_acc(self, value)
         }
     }
 }

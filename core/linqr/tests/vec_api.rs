@@ -149,8 +149,7 @@ fn a_foreign_source_can_request_an_actual_linqr_proxy() {
     }
     impl Report {
         fn query(self, check: impl FnOnce(&ProxyOf<Ticket>) -> bool) -> String {
-            let mut arena = linqr::ir::PlanArena::for_schema(Ticket::schema());
-            let proxy = Ticket::make_proxy(&mut arena, Default::default());
+            let proxy = Ticket::make_proxy(Default::default());
             assert!(!check(&proxy));
             self.0
         }

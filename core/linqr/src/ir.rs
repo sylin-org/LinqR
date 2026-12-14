@@ -36,7 +36,7 @@ impl fmt::Display for CaptureError {
             Self::DecisionsPerProbe => write!(f, "closure capture exceeded {MAX_DECISIONS_PER_PROBE} decisions in one probe"),
             Self::TotalDecisions => write!(f, "closure capture exceeded {MAX_TOTAL_DECISIONS} decisions in total"),
             Self::InvalidReference => f.write_str("expression references an unavailable field, operand, parameter or group slot"),
-            Self::ForeignCapture => f.write_str("the expression belongs to a different query capture. Use .with(source.on(...)) or .join(source.on(...)) to compare rows"),
+            Self::ForeignCapture => f.write_str("this value belongs to a different query capture. Use rows, keys and measures from the current builder"),
             Self::ReplayDrift => f.write_str("the closure's decisions changed during capture replay"),
             Self::RowDependentDirection => f.write_str("a sort direction must not depend on the row"),
             Self::DecisionDiagram => f.write_str("closure capture exceeded the decision diagram reduction budget"),

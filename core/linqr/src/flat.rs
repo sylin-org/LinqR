@@ -46,24 +46,13 @@ macro_rules! flat_metadata {
         }
     };
 }
-macro_rules! flat_context {
-    () => {
-        const FLAT: bool = true;
-        fn with_ctx<R>(&self, f: impl FnOnce(&ProxyCtx) -> R) -> R {
-            if self.is_current() { crate::explicit::flat_ctx(f) } else { crate::explicit::foreign_context(f) }
-        }
-    };
-}
 impl<C: ColumnType> QProxy for Val<C> {
     type Fields = Column<C>;
     fn direct_field(path: &[&str]) -> Option<FieldId> { path.is_empty().then_some(FieldId(0)) }
-    fn direct_integer_field(path: &[&str]) -> Option<FieldId> {
-        (path.is_empty() && is_primitive_integer::<C>()).then_some(FieldId(0))
-    }
     fn fields_at(base: u16) -> Self::Fields {
         Column(base, PhantomData)
     }
-    flat_context!();
+    fn checked_base(&self) -> Result<u16, crate::ir::CaptureError> { self.field_base() }
 }
 impl<C: ColumnType> Queryable for C {
     type Proxy = Val<C>;
@@ -71,11 +60,8 @@ impl<C: ColumnType> Queryable for C {
     fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>) {
         out.push(leaf_column::<C>(prefix, "value"));
     }
-    fn make_proxy_at(_: &mut PlanArena, _: crate::capture::Probe, base: u16) -> Self::Proxy {
+    fn make_proxy_at(_: crate::capture::Probe, base: u16) -> Self::Proxy {
         Val::field(FieldId(base))
-    }
-    fn inert_proxy(_: PlanArena) -> Self::Proxy {
-        Val::new(INERT_EXPR)
     }
     fn scan_field(field: FieldId) -> Option<crate::collections::prepared::Field<Self>> {
         if field.0 == 0 { crate::collections::prepared::scalar_field::<Self, C, 0>() } else { None }
@@ -93,19 +79,16 @@ impl<C: ColumnType> Queryable for C {
 }
 pub trait FlatProxy: QProxy {
     const WIDTH: u16;
-    fn is_current(&self) -> bool;
 }
 impl<C: ColumnType> FlatProxy for Val<C> {
     const WIDTH: u16 = 1;
-    fn is_current(&self) -> bool { Val::is_current(self) }
 }
 
 pub trait FlatRow: FromRow {
     type Proxy: FlatProxy;
     fn push_columns_at(prefix: &[&'static str], name: Option<&'static str>, out: &mut Vec<ColumnDef>);
     fn leaf_col(offset: usize) -> (ColType, bool);
-    fn make_proxy_at(a: &mut PlanArena, base: u16) -> Self::Proxy;
-    fn inert_proxy() -> Self::Proxy;
+    fn make_proxy_at(base: u16) -> Self::Proxy;
     fn visit_at<Root: Queryable, V: crate::collections::prepared::ColumnVisitor<Root>>(
         offset: usize,
         visitor: V,
@@ -124,11 +107,8 @@ impl<C: ColumnType> FlatRow for C {
         debug_assert_eq!(offset, 0);
         (C::COL, C::NULLABLE)
     }
-    fn make_proxy_at(_: &mut PlanArena, base: u16) -> Self::Proxy {
+    fn make_proxy_at(base: u16) -> Self::Proxy {
         Val::field(FieldId(base))
-    }
-    fn inert_proxy() -> Self::Proxy {
-        Val::new(INERT_EXPR)
     }
     #[inline]
     fn visit_at<Root: Queryable, V: crate::collections::prepared::ColumnVisitor<Root>>(
@@ -187,18 +167,6 @@ macro_rules! tuple_row {
                 let _ = cur;
                 None
             }
-            fn direct_integer_field(path: &[&str]) -> Option<FieldId> {
-                let (head, rest) = path.split_first()?;
-                let mut cur = 0u16;
-                $(
-                    if *head == stringify!($i) {
-                        return $t::direct_integer_field(rest).map(|f| FieldId(cur + f.0));
-                    }
-                    cur += $t::WIDTH;
-                )+
-                let _ = cur;
-                None
-            }
             fn fields_at(base: u16) -> Self::Fields {
                 let mut cur = base;
                 ($({
@@ -208,10 +176,19 @@ macro_rules! tuple_row {
                     f
                 },)+)
             }
-            flat_context!();
+            fn checked_base(&self) -> Result<u16, crate::ir::CaptureError> {
+                // A tuple is copyable. A helper can reassemble it from unrelated columns.
+                let columns = [$((self.$i.checked_base()?, $t::WIDTH)),+];
+                let base = columns[0].0;
+                let mut next = base;
+                for (column, width) in columns {
+                    if column != next { return Err(crate::ir::CaptureError::InvalidReference); }
+                    next = next.checked_add(width).ok_or(crate::ir::CaptureError::InvalidReference)?;
+                }
+                Ok(base)
+            }
         }
         impl<$($t: FlatProxy),+> FlatProxy for ($($t,)+) {
-            fn is_current(&self) -> bool { $(self.$i.is_current())&&+ }
             const WIDTH: u16 = 0 $(+ $t::WIDTH)+;
         }
         impl<$($t: FlatRow),+> FlatRow for ($($t,)+) {
@@ -242,17 +219,14 @@ macro_rules! tuple_row {
                 let _ = offset;
                 unreachable!("invalid tuple column")
             }
-            fn make_proxy_at(a: &mut PlanArena, base: u16) -> Self::Proxy {
+            fn make_proxy_at(base: u16) -> Self::Proxy {
                 let mut cur = base;
                 ($({
-                    let p = $t::make_proxy_at(a, cur);
+                    let p = $t::make_proxy_at(cur);
                     cur += <$t::Proxy as FlatProxy>::WIDTH;
                     let _ = cur;
                     p
                 },)+)
-            }
-            fn inert_proxy() -> Self::Proxy {
-                ($($t::inert_proxy(),)+)
             }
             #[inline]
             fn visit_at<Root: Queryable, V: crate::collections::prepared::ColumnVisitor<Root>>(
@@ -298,11 +272,8 @@ macro_rules! tuple_row {
             fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>) {
                 <Self as FlatRow>::push_columns_at(prefix, None, out);
             }
-            fn make_proxy_at(a: &mut PlanArena, _: crate::capture::Probe, base: u16) -> Self::Proxy {
-                <Self as FlatRow>::make_proxy_at(a, base)
-            }
-            fn inert_proxy(_: PlanArena) -> Self::Proxy {
-                <Self as FlatRow>::inert_proxy()
+            fn make_proxy_at(_: crate::capture::Probe, base: u16) -> Self::Proxy {
+                <Self as FlatRow>::make_proxy_at(base)
             }
             fn scan_field(field: FieldId) -> Option<crate::collections::prepared::Field<Self>> {
                 scan_flat_field::<Self>(field)

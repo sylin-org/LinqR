@@ -11,6 +11,7 @@
 //!   `HashMap<K, Vec<_>>`, `BTreeMap<K, Vec<_>>`, `Vec<(K, Vec<_>)>`, iteration, or projections
 //!   containing `g.rows()`) borrow or move the group members directly.
 
+use crate::capture::BuilderId;
 use crate::collections::{
     prepared::{prepare, ColumnVisitor, Selection},
     visit_selected, MemSource, ProjectedMembers,
@@ -20,7 +21,7 @@ use crate::exec::{Exec, MemClosureOp};
 use crate::join::QueryInput;
 use crate::question::{Question, Measures};
 use crate::ir::{
-    eval_expr, eval_group_row, AggregateAcc, AggregateOp, EvalError,
+    eval_expr, eval_group_row, AggregateAcc, AggregateOp, CaptureError, EvalError,
     ExprId, ExprNode, FieldId, GroupSlot, GroupSpec, LogicalPlan, LogicalStage,
     Mean, OrderState, Plan, PlanArena, Projected, Scalar, ValueKind, WholeRow, WholeRowMode,
 };
@@ -95,13 +96,7 @@ impl<T: Queryable, K> PlanGrouped<T, K> {
         Sh: PortableGroupShape,
         F: FnOnce(&Group<T, K, ()>) -> Sh,
     {
-        let group = Group {
-            key: Key(PhantomData),
-            arena: RefCell::new(std::mem::take(&mut self.plan.logical.data_mut().arena)),
-            _marker: PhantomData,
-        };
-        let shape = f(&group);
-        self.plan.logical.data_mut().arena = group.arena.into_inner();
+        let shape = Group::build(&mut self.plan, f);
         append_group_stage::<T, Sh::Out>(self.plan, self.key, &shape)
     }
 }
@@ -128,20 +123,12 @@ impl<T: Queryable, O: Queryable> Plan<T, O, Projected> {
 }
 
 impl<T: Queryable, O: Queryable, K> ProjectedPlanGrouped<T, O, K> {
-    pub fn select<Sh, F>(mut self, f: F) -> Plan<T, Sh::Out, Projected>
+    pub fn select<Sh, F>(self, f: F) -> Plan<T, Sh::Out, Projected>
     where
         Sh: PortableGroupShape,
         F: FnOnce(&Group<O, K, ()>) -> Sh,
     {
-        let group = Group {
-            key: Key(PhantomData),
-            arena: RefCell::new(std::mem::take(&mut self.inner.plan.logical.data_mut().arena)),
-            _marker: PhantomData,
-        };
-        let shape = f(&group);
-        self.inner.plan.logical.data_mut().arena = group.arena.into_inner();
-        let suffix = append_group_stage::<O, Sh::Out>(self.inner.plan, self.inner.key, &shape);
-        self.base.then(&suffix)
+        self.base.then(&self.inner.select(f))
     }
 }
 
@@ -151,6 +138,9 @@ fn append_group_stage<T: Queryable, Out: FromRow>(
     shape: &impl PortableGroupShape,
 ) -> Plan<T, Out, Projected> {
     let data = plan.logical.data_mut();
+    if data.arena.capture_error().is_some() {
+        return Plan::from_logical(plan.logical);
+    }
     let mut slots = Vec::new();
     shape.push_slots(
         &mut |fid| data.arena.intern(ExprNode::Field(fid)),
@@ -331,13 +321,7 @@ impl<S: LinqSource, O: Queryable, K, I: QueryInput<S>> ProjectedGrouped<S, O, K,
         Sh::Kind: BuildProjectedGroupSelect<S, O, K, Sh, I>,
         F: FnOnce(&Group<O, K, ProjectedMembers<S, O>>) -> Sh,
     {
-        let group = Group {
-            key: Key(PhantomData),
-            arena: RefCell::new(std::mem::take(&mut self.inner.plan.logical.data_mut().arena)),
-            _marker: PhantomData,
-        };
-        let shape = f(&group);
-        self.inner.plan.logical.data_mut().arena = group.arena.into_inner();
+        let shape = Group::build(&mut self.inner.plan, f);
         <Sh::Kind as BuildProjectedGroupSelect<S, O, K, Sh, I>>::build(
             self.source,
             self.base,
@@ -382,6 +366,7 @@ impl CombineGroupKind<PortableKind> for RowsKind {
 #[doc(hidden)]
 pub trait SlotKind {
     type Kind;
+    fn belongs_to(&self, owner: BuilderId) -> bool;
 }
 
 #[doc(hidden)]
@@ -431,13 +416,7 @@ impl<S: LinqSource, K, I: QueryInput<S>> Grouped<S, K, I> {
             key,
             ..
         } = self;
-        let group = Group {
-            key: Key(PhantomData),
-            arena: RefCell::new(std::mem::take(&mut plan.logical.data_mut().arena)),
-            _marker: PhantomData,
-        };
-        let shape = f(&group);
-        plan.logical.data_mut().arena = group.arena.into_inner();
+        let shape = Group::build(&mut plan, f);
         <Sh::Kind as BuildGroupSelect<S, K, Sh, I>>::build(source, plan, key, shape)
     }
 }
@@ -543,6 +522,21 @@ pub struct Group<T: Queryable, K, S = ()> {
 }
 
 impl<T: Queryable, K, S> Group<T, K, S> {
+    fn build<Sh: SlotKind>(plan: &mut Plan<T>, f: impl FnOnce(&Self) -> Sh) -> Sh {
+        let arena = &mut plan.logical.data_mut().arena;
+        let group = Self {
+            key: Key(BuilderId::new(), PhantomData),
+            arena: RefCell::new(std::mem::take(arena)),
+            _marker: PhantomData,
+        };
+        let shape = f(&group);
+        *arena = group.arena.into_inner();
+        if !shape.belongs_to(group.key.0) {
+            arena.refuse(CaptureError::ForeignCapture);
+        }
+        shape
+    }
+
     fn lower<P: IntoSelect<T>, F: Fn(&T::Proxy) -> P>(&self, f: F) -> ExprId {
         let ids = P::lower(&mut self.arena.borrow_mut(), f);
         assert!(ids.len() == 1, "an aggregate takes one column expression");
@@ -551,7 +545,7 @@ impl<T: Queryable, K, S> Group<T, K, S> {
 
     /// How many rows the group has.
     pub fn count(&self) -> Count {
-        Count
+        Count { owner: self.key.0 }
     }
 
     /// The sum of a numeric expression over the group. Null values are skipped; a group with
@@ -564,6 +558,7 @@ impl<T: Queryable, K, S> Group<T, K, S> {
         F: Fn(&T::Proxy) -> P,
     {
         Sum {
+            owner: self.key.0,
             measure: MeasureExpr::Expression(self.lower(f)),
             _value: PhantomData,
         }
@@ -579,6 +574,7 @@ impl<T: Queryable, K, S> Group<T, K, S> {
         F: Fn(&T::Proxy) -> P,
     {
         Avg {
+            owner: self.key.0,
             expr: self.lower(f),
         }
     }
@@ -591,6 +587,7 @@ impl<T: Queryable, K, S> Group<T, K, S> {
         F: Fn(&T::Proxy) -> P,
     {
         Extreme {
+            owner: self.key.0,
             expr: self.lower(f),
             largest: false,
             _value: PhantomData,
@@ -605,6 +602,7 @@ impl<T: Queryable, K, S> Group<T, K, S> {
         F: Fn(&T::Proxy) -> P,
     {
         Extreme {
+            owner: self.key.0,
             expr: self.lower(f),
             largest: true,
             _value: PhantomData,
@@ -616,7 +614,7 @@ impl<T: Queryable, K, S: MemSource<Entity = T>> Group<T, K, S> {
     /// The group's members, in the stream's order: `&T` from a borrowed source, `T` from an
     /// owned one. Available on in-memory sources only; may appear once in a projection.
     pub fn rows(&self) -> Rows<S::Item> {
-        Rows(PhantomData)
+        Rows(self.key.0, PhantomData)
     }
 }
 
@@ -667,17 +665,13 @@ impl Summable for crate::value::Decimal {
 /// The type a sum is held in.
 pub trait SumTotal: ColumnType + Copy {
     type Acc: Copy;
-    const ZERO: Self;
     const ZERO_ACC: Self::Acc;
     const KIND: ValueKind;
     fn add_acc(acc: Self::Acc, value: &Scalar) -> Option<Self::Acc>;
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError>;
-    /// Convenience single-step addition (kept for compatibility).
-    fn add(self, value: &Scalar) -> Option<Self>;
 }
 impl SumTotal for i64 {
     type Acc = i128;
-    const ZERO: Self = 0;
     const ZERO_ACC: Self::Acc = 0;
     const KIND: ValueKind = ValueKind::I64;
     #[inline]
@@ -693,19 +687,9 @@ impl SumTotal for i64 {
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
         i64::try_from(acc).map_err(|_| EvalError::ArithmeticOverflow)
     }
-    #[inline]
-    fn add(self, value: &Scalar) -> Option<Self> {
-        match value {
-            Scalar::Null => Some(self),
-            Scalar::I64(v) => self.checked_add(*v),
-            Scalar::U64(v) => i64::try_from(*v).ok().and_then(|v| self.checked_add(v)),
-            other => panic!("expected an integer, got {:?}", other.kind()),
-        }
-    }
 }
 impl SumTotal for f64 {
     type Acc = f64;
-    const ZERO: Self = 0.0;
     const ZERO_ACC: Self::Acc = 0.0;
     const KIND: ValueKind = ValueKind::F64;
     #[inline]
@@ -721,14 +705,9 @@ impl SumTotal for f64 {
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
         Ok(acc)
     }
-    #[inline]
-    fn add(self, value: &Scalar) -> Option<Self> {
-        Self::add_acc(self, value)
-    }
 }
 impl SumTotal for u64 {
     type Acc = u128;
-    const ZERO: Self = 0;
     const ZERO_ACC: Self::Acc = 0;
     const KIND: ValueKind = ValueKind::U64;
     #[inline]
@@ -744,19 +723,9 @@ impl SumTotal for u64 {
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
         u64::try_from(acc).map_err(|_| EvalError::ArithmeticOverflow)
     }
-    #[inline]
-    fn add(self, value: &Scalar) -> Option<Self> {
-        match value {
-            Scalar::Null => Some(self),
-            Scalar::U64(v) => self.checked_add(*v),
-            Scalar::I64(v) => u64::try_from(*v).ok().and_then(|v| self.checked_add(v)),
-            other => panic!("expected an integer, got {:?}", other.kind()),
-        }
-    }
 }
 impl SumTotal for crate::value::Decimal {
     type Acc = Self;
-    const ZERO: Self = crate::value::Decimal::ZERO;
     const ZERO_ACC: Self::Acc = crate::value::Decimal::ZERO;
     const KIND: ValueKind = ValueKind::Decimal;
     #[inline]
@@ -771,14 +740,10 @@ impl SumTotal for crate::value::Decimal {
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
         Ok(acc)
     }
-    #[inline]
-    fn add(self, value: &Scalar) -> Option<Self> {
-        Self::add_acc(self, value)
-    }
 }
 
 /// Portable group projection shape lowerable into [`GroupSlot`]s for in-memory and server pushdown.
-pub trait PortableGroupShape {
+pub trait PortableGroupShape: SlotKind<Kind = PortableKind> {
     type Out: FromRow;
     #[doc(hidden)]
     fn push_slots(
@@ -790,7 +755,7 @@ pub trait PortableGroupShape {
 }
 
 /// Whole-query measure or tuple of measures lowerable into [`AggregateOp`]s for `.summarize(..)`.
-pub trait SummaryShape {
+pub trait SummaryShape: SlotKind<Kind = PortableKind> {
     type Out: FromRow;
     #[doc(hidden)]
     fn push_ops(
@@ -812,7 +777,7 @@ pub trait GroupShape<T: Queryable, I> {
 }
 
 /// `g.key`.
-pub struct Key<K>(PhantomData<fn() -> K>);
+pub struct Key<K>(BuilderId, PhantomData<fn() -> K>);
 impl<K> Clone for Key<K> {
     fn clone(&self) -> Self {
         *self
@@ -821,6 +786,7 @@ impl<K> Clone for Key<K> {
 impl<K> Copy for Key<K> {}
 impl<K> SlotKind for Key<K> {
     type Kind = PortableKind;
+    fn belongs_to(&self, owner: BuilderId) -> bool { self.0 == owner }
 }
 impl<K: FromRow> PortableGroupShape for Key<K> {
     type Out = K;
@@ -847,22 +813,32 @@ impl<T: Queryable, I, K: FromRow> GroupShape<T, I> for Key<K> {
     }
 }
 
+// A measure has one lowering. A portable group simply stores its operation in a slot.
+macro_rules! measure_slot {
+    ($name:ident $(<$v:ident: $bound:ident>)?) => {
+        impl$(<$v>)? SlotKind for $name$(<$v>)? {
+            type Kind = PortableKind;
+            fn belongs_to(&self, owner: BuilderId) -> bool { self.owner == owner }
+        }
+        impl$(<$v: $bound>)? PortableGroupShape for $name$(<$v>)? {
+            type Out = <Self as SummaryShape>::Out;
+            fn push_slots(
+                &self,
+                intern_field: &mut dyn FnMut(FieldId) -> ExprId,
+                _num_keys: usize,
+                out: &mut Vec<GroupSlot>,
+            ) {
+                self.push_ops(intern_field, &mut |op| out.push(GroupSlot::Aggregate(op)));
+            }
+        }
+    };
+}
+
 /// `g.count()`.
-pub struct Count;
-impl SlotKind for Count {
-    type Kind = PortableKind;
+pub struct Count {
+    owner: BuilderId,
 }
-impl PortableGroupShape for Count {
-    type Out = u64;
-    fn push_slots(
-        &self,
-        _intern_field: &mut dyn FnMut(FieldId) -> ExprId,
-        _num_keys: usize,
-        out: &mut Vec<GroupSlot>,
-    ) {
-        out.push(GroupSlot::Aggregate(AggregateOp::Count));
-    }
-}
+measure_slot!(Count);
 impl SummaryShape for Count {
     type Out = u64;
     fn push_ops(
@@ -890,30 +866,11 @@ impl<T: Queryable, I> GroupShape<T, I> for Count {
 
 /// `g.sum(..)`.
 pub struct Sum<V> {
+    owner: BuilderId,
     measure: MeasureExpr,
     _value: PhantomData<fn() -> V>,
 }
-impl<V> SlotKind for Sum<V> {
-    type Kind = PortableKind;
-}
-impl<V: SumTotal> PortableGroupShape for Sum<V> {
-    type Out = V;
-    fn push_slots(
-        &self,
-        intern_field: &mut dyn FnMut(FieldId) -> ExprId,
-        _num_keys: usize,
-        out: &mut Vec<GroupSlot>,
-    ) {
-        let expr = match self.measure {
-            MeasureExpr::SourceField(fid) => intern_field(fid),
-            MeasureExpr::Expression(e) => e,
-        };
-        out.push(GroupSlot::Aggregate(AggregateOp::Sum {
-            expr,
-            total: V::KIND,
-        }));
-    }
-}
+measure_slot!(Sum<V: SumTotal>);
 impl<V: SumTotal> SummaryShape for Sum<V> {
     type Out = V;
     fn push_ops(
@@ -964,22 +921,10 @@ impl<T: Queryable, I, V: SumTotal> GroupShape<T, I> for Sum<V> {
 
 /// `g.avg(..)`.
 pub struct Avg {
+    owner: BuilderId,
     expr: ExprId,
 }
-impl SlotKind for Avg {
-    type Kind = PortableKind;
-}
-impl PortableGroupShape for Avg {
-    type Out = Option<f64>;
-    fn push_slots(
-        &self,
-        _intern_field: &mut dyn FnMut(FieldId) -> ExprId,
-        _num_keys: usize,
-        out: &mut Vec<GroupSlot>,
-    ) {
-        out.push(GroupSlot::Aggregate(AggregateOp::Avg { expr: self.expr }));
-    }
-}
+measure_slot!(Avg);
 impl SummaryShape for Avg {
     type Out = Option<f64>;
     fn push_ops(
@@ -1013,29 +958,12 @@ impl<T: Queryable, I> GroupShape<T, I> for Avg {
 
 /// `g.min(..)` and `g.max(..)`.
 pub struct Extreme<V> {
+    owner: BuilderId,
     expr: ExprId,
     largest: bool,
     _value: PhantomData<fn() -> V>,
 }
-impl<V> SlotKind for Extreme<V> {
-    type Kind = PortableKind;
-}
-impl<V: ColumnType> PortableGroupShape for Extreme<V> {
-    type Out = Option<V>;
-    fn push_slots(
-        &self,
-        _intern_field: &mut dyn FnMut(FieldId) -> ExprId,
-        _num_keys: usize,
-        out: &mut Vec<GroupSlot>,
-    ) {
-        let op = if self.largest {
-            AggregateOp::Max { expr: self.expr }
-        } else {
-            AggregateOp::Min { expr: self.expr }
-        };
-        out.push(GroupSlot::Aggregate(op));
-    }
-}
+measure_slot!(Extreme<V: ColumnType>);
 impl<V: ColumnType> SummaryShape for Extreme<V> {
     type Out = Option<V>;
     fn push_ops(
@@ -1088,9 +1016,10 @@ impl<T: Queryable, I, V: ColumnType> GroupShape<T, I> for Extreme<V> {
 }
 
 /// `g.rows()`.
-pub struct Rows<I>(PhantomData<fn() -> I>);
+pub struct Rows<I>(BuilderId, PhantomData<fn() -> I>);
 impl<I> SlotKind for Rows<I> {
     type Kind = RowsKind;
+    fn belongs_to(&self, owner: BuilderId) -> bool { self.0 == owner }
 }
 impl<T: Queryable, I> GroupShape<T, I> for Rows<I> {
     type Acc = Vec<I>;
@@ -1109,73 +1038,26 @@ impl<T: Queryable, I> GroupShape<T, I> for Rows<I> {
     }
 }
 
-impl<A: SlotKind, B: SlotKind> SlotKind for (A, B)
-where
-    A::Kind: CombineGroupKind<B::Kind>,
-{
-    type Kind = <A::Kind as CombineGroupKind<B::Kind>>::Out;
-}
-
-impl<A: SlotKind, B: SlotKind, C: SlotKind> SlotKind for (A, B, C)
-where
-    A::Kind: CombineGroupKind<B::Kind>,
-    <A::Kind as CombineGroupKind<B::Kind>>::Out: CombineGroupKind<C::Kind>,
-{
-    type Kind = <<A::Kind as CombineGroupKind<B::Kind>>::Out as CombineGroupKind<C::Kind>>::Out;
-}
-
-impl<A: SlotKind, B: SlotKind, C: SlotKind, D: SlotKind> SlotKind for (A, B, C, D)
-where
-    A::Kind: CombineGroupKind<B::Kind>,
-    <A::Kind as CombineGroupKind<B::Kind>>::Out: CombineGroupKind<C::Kind>,
-    <<A::Kind as CombineGroupKind<B::Kind>>::Out as CombineGroupKind<C::Kind>>::Out:
-        CombineGroupKind<D::Kind>,
-{
-    type Kind =
-        <<<A::Kind as CombineGroupKind<B::Kind>>::Out as CombineGroupKind<C::Kind>>::Out as CombineGroupKind<
-            D::Kind,
-        >>::Out;
-}
-
-impl<A: SlotKind, B: SlotKind, C: SlotKind, D: SlotKind, E: SlotKind> SlotKind for (A, B, C, D, E)
-where
-    A::Kind: CombineGroupKind<B::Kind>,
-    <A::Kind as CombineGroupKind<B::Kind>>::Out: CombineGroupKind<C::Kind>,
-    <<A::Kind as CombineGroupKind<B::Kind>>::Out as CombineGroupKind<C::Kind>>::Out:
-        CombineGroupKind<D::Kind>,
-    <<<A::Kind as CombineGroupKind<B::Kind>>::Out as CombineGroupKind<C::Kind>>::Out as CombineGroupKind<
-        D::Kind,
-    >>::Out: CombineGroupKind<E::Kind>,
-{
-    type Kind = <<<<A::Kind as CombineGroupKind<B::Kind>>::Out as CombineGroupKind<
-        C::Kind,
-    >>::Out as CombineGroupKind<D::Kind>>::Out as CombineGroupKind<E::Kind>>::Out;
-}
-
-impl<A: SlotKind, B: SlotKind, C: SlotKind, D: SlotKind, E: SlotKind, F: SlotKind> SlotKind
-    for (A, B, C, D, E, F)
-where
-    A::Kind: CombineGroupKind<B::Kind>,
-    <A::Kind as CombineGroupKind<B::Kind>>::Out: CombineGroupKind<C::Kind>,
-    <<A::Kind as CombineGroupKind<B::Kind>>::Out as CombineGroupKind<C::Kind>>::Out:
-        CombineGroupKind<D::Kind>,
-    <<<A::Kind as CombineGroupKind<B::Kind>>::Out as CombineGroupKind<C::Kind>>::Out as CombineGroupKind<
-        D::Kind,
-    >>::Out: CombineGroupKind<E::Kind>,
-    <<<<A::Kind as CombineGroupKind<B::Kind>>::Out as CombineGroupKind<
-        C::Kind,
-    >>::Out as CombineGroupKind<D::Kind>>::Out as CombineGroupKind<E::Kind>>::Out:
-        CombineGroupKind<F::Kind>,
-{
-    type Kind = <<<<<A::Kind as CombineGroupKind<B::Kind>>::Out as CombineGroupKind<
-        C::Kind,
-    >>::Out as CombineGroupKind<D::Kind>>::Out as CombineGroupKind<E::Kind>>::Out as CombineGroupKind<
-        F::Kind,
-    >>::Out;
+impl<A: SlotKind> SlotKind for (A,) {
+    type Kind = A::Kind;
+    fn belongs_to(&self, owner: BuilderId) -> bool { self.0.belongs_to(owner) }
 }
 
 macro_rules! tuple_group_shape {
-    ($($t:ident . $i:tt),+) => {
+    ($first:ident . $head:tt, $($rest:ident . $idx:tt),+) => {
+        impl<$first: SlotKind, $($rest: SlotKind),+> SlotKind for ($first, $($rest,)+)
+        where
+            ($($rest,)+): SlotKind,
+            $first::Kind: CombineGroupKind<<($($rest,)+) as SlotKind>::Kind>,
+        {
+            type Kind = <$first::Kind as CombineGroupKind<<($($rest,)+) as SlotKind>::Kind>>::Out;
+            fn belongs_to(&self, owner: BuilderId) -> bool {
+                self.$head.belongs_to(owner) $(&& self.$idx.belongs_to(owner))+
+            }
+        }
+        tuple_group_shape!(@shape $first.$head, $($rest.$idx),+);
+    };
+    (@shape $($t:ident . $i:tt),+) => {
         impl<$($t: PortableGroupShape),+> PortableGroupShape for ($($t,)+) {
             type Out = ($($t::Out,)+);
             fn push_slots(
@@ -1260,6 +1142,7 @@ pub type TotalOf<C> = <<C as Measure>::Base as Summable>::Total;
 
 /// Measures available to a whole-query `summarize` closure.
 pub struct Summary<'a, T: Queryable, O = T, M = WholeRow> {
+    owner: BuilderId,
     plan: RefCell<&'a mut Plan<T, O, M>>,
 }
 
@@ -1274,7 +1157,7 @@ impl<T: Queryable, O: Queryable, M> Summary<'_, T, O, M> {
 
     /// Counts every selected row, including those with null measure values.
     pub fn count(&self) -> Count {
-        Count
+        Count { owner: self.owner }
     }
 
     /// Adds the non-null values of the selector with checked arithmetic.
@@ -1286,6 +1169,7 @@ impl<T: Queryable, O: Queryable, M> Summary<'_, T, O, M> {
         F: Fn(&O::Proxy) -> P,
     {
         Sum {
+            owner: self.owner,
             measure: self.plan.borrow_mut().measure(f),
             _value: PhantomData,
         }
@@ -1300,6 +1184,7 @@ impl<T: Queryable, O: Queryable, M> Summary<'_, T, O, M> {
         F: Fn(&O::Proxy) -> P,
     {
         Avg {
+            owner: self.owner,
             expr: self.lower_one(f),
         }
     }
@@ -1312,6 +1197,7 @@ impl<T: Queryable, O: Queryable, M> Summary<'_, T, O, M> {
         F: Fn(&O::Proxy) -> P,
     {
         Extreme {
+            owner: self.owner,
             expr: self.lower_one(f),
             largest: false,
             _value: PhantomData,
@@ -1326,6 +1212,7 @@ impl<T: Queryable, O: Queryable, M> Summary<'_, T, O, M> {
         F: Fn(&O::Proxy) -> P,
     {
         Extreme {
+            owner: self.owner,
             expr: self.lower_one(f),
             largest: true,
             _value: PhantomData,
@@ -1376,14 +1263,14 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         mut self,
         build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh,
     ) -> Question<T, Measures<Sh::Out>> {
-        let shape = {
-            let summary = Summary {
-                plan: RefCell::new(&mut self),
-            };
-            build(&summary)
-        };
+        let owner = BuilderId::new();
+        let shape = build(&Summary { owner, plan: RefCell::new(&mut self) });
         let ops = crate::question::Operations::build(|emit| {
-            shape.push_ops(&mut |fid| self.logical.field_expr(fid), emit);
+            if shape.belongs_to(owner) {
+                shape.push_ops(&mut |fid| self.logical.field_expr(fid), emit);
+            } else {
+                self.logical.data_mut().arena.refuse(CaptureError::ForeignCapture);
+            }
         });
         Question::reduce(self.logical, ops)
     }

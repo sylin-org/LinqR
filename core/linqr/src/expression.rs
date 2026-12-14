@@ -29,7 +29,7 @@ impl<T: ColumnType> Ex<T> {
         }
     }
 
-    pub(crate) fn pending(self, ctx: &ProxyCtx) -> Option<KnownExpr> {
+    pub(crate) fn pending(self, ctx: &crate::explicit::Capture) -> Option<KnownExpr> {
         ctx.pending::<T>().filter(|expr| self.owner.check().is_ok() && self.id == expr.root())
     }
 

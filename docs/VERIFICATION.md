@@ -53,6 +53,13 @@ in `README.md` and `docs/*.md` via `docs/tests/cases.rs`.
 
 ## Local checks for reusable questions
 
+Run `cargo test --locked -p linqr --test ownership` for join offsets,
+optional inputs, nested captures and aggregate slots. The tests compare
+results with literal rows and ordinary Rust arithmetic. The unfused and
+fused evaluators share expression evaluation and accumulator code, so their
+agreement checks lowering and fusion. SQLite also shares the mean accumulator.
+Independent expected values check the arithmetic itself.
+
 Run `cargo test --locked -p linqr-integration --test algebra stage_sequences::`
 for the local terminal matrix. It enumerates 6,174 short pipelines over rows
 that distinguish division by zero from overflow. The unfused evaluator supplies

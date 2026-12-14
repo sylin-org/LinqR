@@ -188,12 +188,12 @@ impl<T: Queryable> Policy<T> {
         self.entries.is_empty()
     }
 
-    #[allow(dead_code)]
+    #[cfg(feature = "verify")]
     pub(crate) fn arena(&self) -> &PlanArena {
         &self.arena
     }
 
-    #[allow(dead_code)]
+    #[cfg(feature = "verify")]
     pub(crate) fn entries(&self) -> &[RuleEntry] {
         &self.entries
     }

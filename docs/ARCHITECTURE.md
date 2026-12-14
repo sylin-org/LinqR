@@ -79,6 +79,17 @@ without recursive `Deref` chains, so entities with 150+ columns compile under Ru
 recursion limit. `Option<Nested>` fields automatically expose nullable leaf paths through
 `OptionalField`.
 
+Both frontends build proxies from the same column offsets. A join places the
+right input after all leaves of the left input, recursively. Each `q!` capture
+owns one arena for all inputs. A nested capture restores its caller on return
+or unwind. A custom `Field` builds a proxy with `Val::field(FieldId(base))`
+and leaves expression interning to capture.
+
+The `summarize` and group `select` builders issue their own keys and measures.
+They check the returned shape once, including nested tuples and derived
+projections, before lowering slots or retaining group members. A completed
+plan can be shared across threads without repeating these checks per row.
+
 `#[derive(Projection)]` generates both row decoding and a value-namespace constructor function
 `Summary(..)` so plain closures (`|t| Summary(t.id, ..)`) and `q!` (`Summary { id: t.id, .. }`)
 share the exact struct name without leaking `*Proj` wrapper types.
@@ -102,10 +113,11 @@ share the exact struct name without leaking `*Proj` wrapper types.
 [ADR 0046](adr/0046-question-binding-run.md) and
 [ADR 0050](adr/0050-terminal-demand.md) define the ownership boundaries.
 [ADR 0051](adr/0051-composing-questions.md) covers saved questions and checked outputs.
+[ADR 0052](adr/0052-capture-inputs-and-measures.md) covers join inputs and aggregate shapes.
 
 | Owner | Lifetime | Responsibility |
 | --- | --- | --- |
-| Expression builder | One capture | Resolve closure and `q!` handles in their capture. Dynamic predicate handles carry a scoped lifetime. |
+| Expression builder | One capture | Resolve every input against its capture and every aggregate slot against its builder. Dynamic predicate handles carry a scoped lifetime. |
 | Logical plan and question | Reusable | Own stages, projection, count bound, measure operands, cursor keys and policy predicates. The typed terminal supplies the Rust result type. A page caches its preparation result for its complete input. |
 | Binding | One source and question | Check the caller's operations against the source capabilities. Keep mandatory predicates separate until every layer has checked the user operations. Retain output masking through serialization. |
 | Run | One execution | Own dispatch, pending work, observed facts, partial pages and completion. A borrowed wait can be interrupted and resumed. |

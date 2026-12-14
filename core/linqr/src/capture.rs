@@ -18,15 +18,29 @@ pub(crate) struct Owner(u64, PhantomData<*const ()>);
 impl Owner {
     pub(crate) fn current() -> Self { ACTIVE.get() }
 
-    pub(crate) fn enter() -> CaptureScope {
+    fn next() -> u64 {
         let id = NEXT.get().checked_add(1).expect("capture identity exhausted");
         NEXT.set(id);
-        CaptureScope(ACTIVE.replace(Self(id, PhantomData)))
+        id
+    }
+
+    pub(crate) fn enter() -> CaptureScope {
+        CaptureScope(ACTIVE.replace(Self(Self::next(), PhantomData)))
     }
 
     pub(crate) fn check(self) -> Result<(), CaptureError> {
         if self == Self::current() { Ok(()) } else { Err(CaptureError::ForeignCapture) }
     }
+}
+
+/// A builder can issue slots while another builder is active. Its identity travels
+/// with the slots, which can cross threads in member-retaining queries.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BuilderId(std::thread::ThreadId, u64);
+
+impl BuilderId {
+    pub(crate) fn new() -> Self { Self(std::thread::current().id(), Owner::next()) }
 }
 
 pub(crate) struct CaptureScope(Owner);
@@ -64,7 +78,13 @@ impl<T> Val<T> {
 }
 
 impl<T: ColumnType> Val<T> {
-    pub(crate) fn is_current(&self) -> bool { self.owner.check().is_ok() }
+    pub(crate) fn field_base(&self) -> Result<u16, CaptureError> {
+        self.owner.check()?;
+        match self.handle {
+            Handle::Field(field) => Ok(field.0),
+            Handle::Expr(_) => Err(CaptureError::InvalidReference),
+        }
+    }
 
     fn handle(self) -> Handle {
         DRIVER.with_borrow_mut(|ctx| {
@@ -585,8 +605,11 @@ impl<T: ColumnType> Val<Option<T>> {
 }
 
 #[doc(hidden)]
-pub fn opt_struct_is_none(base: u16, leaves: usize, witness: Option<usize>) -> bool {
-    probe(|a| expression::opt_struct_is_none(a, base, leaves, witness))
+pub fn opt_struct_is_none(proxy: &impl QProxy, leaves: usize, witness: Option<usize>) -> bool {
+    probe(|a| match proxy.checked_base() {
+        Ok(base) => expression::opt_struct_is_none(a, base, leaves, witness),
+        Err(error) => Ex::new(a.refuse(error)),
+    })
 }
 
 // ============================================================================
@@ -764,7 +787,7 @@ where
         let (depth, proxy) = DRIVER.with_borrow_mut(|ctx| {
             ctx.cursor = 0;
             ctx.decisions = 0;
-            let proxy = T::make_proxy(&mut ctx.arena, Probe(Some(&ctx.path)));
+            let proxy = T::make_proxy(Probe(Some(&ctx.path)));
             ctx.arena.capture_error().map_or(Ok((ctx.path.len(), proxy)), Err)
         })?;
         let out = (self.f)(&proxy);
@@ -946,10 +969,10 @@ where
     F: FnOnce(&T::Proxy) -> crate::explicit::Q<crate::explicit::Ex<Col>>,
 {
     use crate::entity::QProxy;
-    let (owner, base) = caller_proxy.with_ctx(|ctx| (ctx.owner, ctx.field_base()));
-    if let Err(error) = owner.check() {
-        return Col::from_expr(DRIVER.with_borrow_mut(|ctx| ctx.arena.refuse(error)));
-    }
+    let base = match caller_proxy.checked_base() {
+        Ok(base) => base,
+        Err(error) => return Col::from_expr(DRIVER.with_borrow_mut(|ctx| ctx.arena.refuse(error))),
+    };
     let mut tmp = PlanArena::for_schema(T::schema());
     let ex = crate::explicit::run_explicit::<T, _, _>(&mut tmp, f, Ex::resolve);
     let id = DRIVER.with_borrow_mut(|ctx| {
