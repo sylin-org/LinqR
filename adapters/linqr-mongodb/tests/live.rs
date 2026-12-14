@@ -274,13 +274,13 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let exact_rs: Vec<u64> = tenant
         .query(|p| p.name.ends_with(".rs"))
         .order_by(|p| p.id)
-        .pluck(|p| p.id)
+        .select(|p| p.id)
         .await?;
     assert_eq!(exact_rs, vec![1]);
 
     let ci_err = tenant
         .query(|p| p.name.iends_with(".rs"))
-        .pluck(|p| p.id)
+        .select(|p| p.id)
         .await
         .unwrap_err();
     assert!(matches!(ci_err, StorageError::Unsupported(_)));
@@ -298,7 +298,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
     let permitted_ids: Vec<u64> = async_products_owned
         .permit(&permit)
         .order_by(|p| p.id)
-        .pluck(|p| p.id)
+        .select(|p| p.id)
         .await?;
     assert_eq!(permitted_ids, vec![1, 2, 3]);
 
@@ -310,7 +310,7 @@ async fn live_mongo_async_and_sync_support_permit_rows_monitor_seek_joins_and_va
         (&layered).all().await,
         Err(GuardedError::Denied(_))
     ));
-    assert_eq!((&layered).pluck(|p| p.id).await?, vec![1]);
+    assert_eq!((&layered).select(|p| p.id).await?, vec![1]);
     let eligible = async_products_owned
         .scoped_permit(&permit)
         .scoped_permit(&first);

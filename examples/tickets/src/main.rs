@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .order_by(|t| (t.points.desc(), t.id))
         .take(20);
     let workload = search.clone().sum(|t| t.points);
-    let total = tickets.exec(&workload).run()?;
+    let total = tickets.ask(&workload).run()?;
     let expected: i64 = tickets
         .iter()
         .filter(|t| t.open && t.title.contains("Fix") && t.title.contains("login"))
@@ -62,28 +62,26 @@ async fn inspect(
     expected: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use linqr_sqlite::Sqlite;
-    use std::sync::Mutex;
 
     let sqlite = Sqlite::in_memory()?;
     let db = sqlite.create_table::<Ticket>()?;
     sqlite.insert(tickets)?;
-    let ranked = (&db).apply(search);
+    let ranked = db.apply(search);
     println!("{}", ranked.explain()?);
-    assert_eq!((&db).exec(workload).await?, expected);
-    let delivered = Mutex::new(Vec::new());
-    let ids = (&db)
+    assert_eq!(db.ask(workload).await?, expected);
+    let mut delivered = Vec::new();
+    let ids = db
         .apply(search)
         .select(|t| t.id)
-        .all()
         .monitor(
             Monitor::new()
-                .on_item(|id: &i64, _| delivered.lock().unwrap().push(*id))
+                .on_item(|id: &i64, _| delivered.push(*id))
                 .on_finish(|r| {
                     println!("Rows delivered = {} in {:?}", r.progress.yielded, r.elapsed)
                 }),
         )
         .await?;
     assert_eq!(ids, [1]);
-    assert_eq!(ids, delivered.into_inner().unwrap());
+    assert_eq!(ids, delivered);
     Ok(())
 }

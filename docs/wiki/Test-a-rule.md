@@ -17,7 +17,7 @@ Insert this block just after the definitions of `current` and `proposed`.
 <!-- example: wiki_proof -->
 ```rust
 let change = current.compare(&proposed);
-if let Some(t) = change.added.materialize::<Ticket>()? {
+if let Some(t) = change.added.materialize()? {
     assert!(!current.matches(&t)? && proposed.matches(&t)?);
     println!("An assigned, open ticket worth {} points qualifies.", t.points);
 }

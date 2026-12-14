@@ -330,7 +330,7 @@ fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek(
         .permit(&permit)
         .query(|i| i.id >= 2)
         .order_by(|i| i.id)
-        .pluck(|i| (i.id, i.label))
+        .select(|i| (i.id, i.label))
         .run()
         .unwrap();
     assert_eq!(

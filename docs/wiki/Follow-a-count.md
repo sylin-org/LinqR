@@ -14,7 +14,6 @@ Add these entries under `[dependencies]` alongside `linqr`.
 ```toml
 linqr-sqlite = { git = "https://github.com/sylin-org/LinqR", rev = "9c9e2b5bf0c9e6cdb6e8bc52c3cbf8571db9a4b3" }
 linqr-stream = { git = "https://github.com/sylin-org/LinqR", rev = "9c9e2b5bf0c9e6cdb6e8bc52c3cbf8571db9a4b3" }
-futures-util = "0.3"
 tokio = { version = "1", features = ["rt", "macros"] }
 ```
 
@@ -23,7 +22,6 @@ exists only for this run. The feed replays the four tickets in order.
 
 <!-- example: wiki_sources -->
 ```rust
-use futures_util::{stream, TryStreamExt};
 use linqr_sqlite::Sqlite;
 use linqr_stream::Feed;
 
@@ -32,15 +30,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = backlog();
     let proposed = Ticket::filter(|t| t.open && t.points >= 8);
     let reviews = proposed.count();
-    let local = tickets.exec(&reviews).run()?;
+    let local = tickets.ask(&reviews).run()?;
 
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Ticket>()?;
     db.insert(&tickets)?;
-    let stored = (&table).exec(&reviews).await?;
+    let stored = table.ask(&reviews).await?;
 
-    let feed = Feed::new(stream::iter(tickets));
-    let updates: Vec<_> = feed.changes(&reviews).try_collect().await?;
+    let feed = Feed::replay(tickets);
+    let updates = feed.changes(&reviews).await?;
     assert_eq!((local, stored), (2, 2));
     assert_eq!(updates, [1, 2]);
     println!("Vec {local}, SQLite {stored}, feed {updates:?}");

@@ -57,6 +57,8 @@ cargo test --locked -p linqr-sqlx --tests -- --include-ignored
 | --- | --- |
 | Capture, >128-column proxies, canonical form, replay drift and compile diagnostics | `core/linqr/tests/capture.rs`, `core/linqr/tests/ui` |
 | Unified `Exec`, pull-based `Rows`/`Pages`, `Monitor` lifecycle hooks and cancellation | `core/linqr/src/exec.rs`, `core/linqr/tests/terminals.rs`, `integration/tests/questions.rs` |
+| A query run, awaited, monitored or reported without a terminal equals its `all` form; a table is asked repeatedly without a borrow | `core/linqr/tests/terminals.rs`, `storage/linqr-store/src/driver.rs`, `adapters/linqr-sqlite/tests/provider.rs`, `core/linqr/tests/ui/sync_run_without_terminal_on_async_only_source.rs` |
+| A replayed feed and awaited `changes` collect the answers the stream yields | `adapters/linqr-stream/tests/feed.rs` |
 | `#[rules]` (`#[must]` / `#[should]`), `Policy<T>`, `Guard`, `Permit<T>`, `verify` and `Router<T>` | `core/linqr/src/{policy.rs, guard.rs, verify.rs, router.rs}`, `integration/tests/{guard.rs, policy.rs, nullable_algebra.rs}` |
 | Dynamic `ScalarRow`, backward column pruning, `seek_after`, composite & `left_join`, `Rel<A, B>` | `core/linqr/tests/join_api.rs`, `storage/linqr-store/tests/*`, `adapters/linqr-wire/tests/wire.rs` |
 | 42 capabilities and 24 deliberately altered drivers across managed SQLite, SQLx SQLite, PostgreSQL 17, JsonDoc and MongoDB 8.0 | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |

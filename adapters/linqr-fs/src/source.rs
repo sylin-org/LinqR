@@ -104,7 +104,7 @@ impl Entries {
         let Ok(mut stages) = StreamingStages::new(effective_plan(scope, plan)) else {
             let rows = self.inventory()?;
             return Ok(match scope {
-                Some(scope) => rows.scoped_filter(scope).exec(question).run()?,
+                Some(scope) => rows.scoped_filter(scope).ask(question).run()?,
                 None => rows.as_slice().exec_aggregate(question)?,
             });
         };

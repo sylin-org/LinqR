@@ -118,6 +118,30 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let tenant_42_tbl = (&products_tbl).scoped(|p| p.tenant_id == 42);
     let tenant_42 = &tenant_42_tbl;
 
+    // A table is a source through a borrow, so repeated calls never consume it. A query run
+    // or awaited without a terminal returns the rows `.all()` returns.
+    let named = products_tbl
+        .query(|p| p.tenant_id == 42)
+        .order_by(|p| p.id)
+        .select(|p| p.id)
+        .all()
+        .run()?;
+    let direct = products_tbl
+        .query(|p| p.tenant_id == 42)
+        .order_by(|p| p.id)
+        .select(|p| p.id)
+        .run()?;
+    let awaited = products_tbl
+        .query(|p| p.tenant_id == 42)
+        .order_by(|p| p.id)
+        .select(|p| p.id)
+        .await?;
+    assert_eq!(direct, named);
+    assert_eq!(awaited, named);
+    let tenant_rows = Product::filter(|p| p.tenant_id == 42).count();
+    assert_eq!(products_tbl.ask(&tenant_rows).run()?, named.len());
+    assert_eq!(products_tbl.query(|p| p.tenant_id == 42).count().await?, named.len());
+
     // 1. Sync `.run()` and offloaded async `.await` return identical results.
     let rows_sync: Vec<Product> = tenant_42
         .query(|p| p.tier == Tier::Clearance)
@@ -150,7 +174,7 @@ async fn sync_and_async_scope_permit_seek_and_cache() -> anyhow::Result<()> {
     let permitted_ids: Vec<u64> = products_tbl
         .permit(&permit)
         .order_by(|p| p.id)
-        .pluck(|p| p.id)
+        .select(|p| p.id)
         .await?;
     assert_eq!(permitted_ids, vec![3, 4]);
 

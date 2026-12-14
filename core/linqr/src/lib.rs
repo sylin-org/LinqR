@@ -16,7 +16,7 @@
 //!     Invoice { id: 2, paid: true, days_overdue: 3 },
 //! ];
 //!
-//! assert_eq!(invoices.exec(&overdue).run()?, 1);
+//! assert_eq!(invoices.ask(&overdue).run()?, 1);
 //! # Ok::<(), linqr::EvalError>(())
 //! ```
 //!

@@ -157,20 +157,20 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                         .map(|items| items.into_iter().map(|r| r.id).collect::<Vec<_>>());
                     let want = prefix.as_ref().map(|v| v.len() >= k).map_err(Clone::clone);
                     let question = p.clone().at_least(k);
-                    assert_eq!(rows.exec(&question).run(), want, "Vec {p} at_least({k})");
+                    assert_eq!(rows.ask(&question).run(), want, "Vec {p} at_least({k})");
                     assert_eq!(
-                        evaluated(sql.exec(&question).await),
+                        evaluated(sql.ask(&question).await),
                         want,
                         "SQLite {p} at_least({k})"
                     );
                     assert_eq!(
-                        evaluated(docs.exec(&question).run()),
+                        evaluated(docs.ask(&question).run()),
                         want,
                         "JsonDoc {p} at_least({k})"
                     );
                     assert_eq!(
                         rows.permit(&permit)
-                            .exec(&question)
+                            .ask(&question)
                             .run()
                             .map_err(|e| match e {
                                 linqr::guard::GuardedError::Source(e) => e,
@@ -185,7 +185,7 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                         want.clone().map_err(FeedError::Evaluation)
                     };
                     assert_eq!(
-                        feed().exec(&question).await,
+                        feed().ask(&question).await,
                         streamed,
                         "Feed {p} at_least({k})"
                     );
@@ -217,7 +217,7 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                         "Feed {p} take({k})"
                     );
                     assert_eq!(
-                        rows.apply(&p).exec(&suffix).run(),
+                        rows.apply(&p).ask(&suffix).run(),
                         prefix,
                         "saved suffix {p} take({k})"
                     );

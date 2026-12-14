@@ -1108,7 +1108,7 @@ mod tests {
 
         fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
             let (rows, scope, question) = self.0.take().expect("polled after completion");
-            Poll::Ready(rows.scoped_filter(&scope).exec(&question).run())
+            Poll::Ready(rows.scoped_filter(&scope).ask(&question).run())
         }
     }
 

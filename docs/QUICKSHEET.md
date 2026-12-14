@@ -16,12 +16,12 @@ The last two rows use the `verify` feature.
 | Name a predicate | `let open = Ticket::filter(\|t\| t.open);` |
 | Test an optional field | `Ticket::filter(\|t\| t.open && t.assignee.is_none())` requires `None`. An empty string inside `Some` is present. |
 | Ask once | `let points = open.sum(\|t\| t.points);` |
-| Execute on a vector | `let total = tickets.exec(&points).run()?;` |
+| Ask a vector | `let total = tickets.ask(&points).run()?;` |
 | Create an in-memory SQLite fixture | `let db = linqr_sqlite::Sqlite::in_memory()?; let table = db.create_table::<Ticket>()?; db.insert(&tickets)?;` |
-| Execute on SQLite | `let total = (&table).exec(&points).await?;` Use `db.table::<Ticket>()` to open an existing table. |
-| Follow arrivals | `let feed = linqr_stream::Feed::new(incoming);` Use `futures_util::stream::iter(tickets)` for a finite input. |
-| Collect changes on a finite feed | `use futures_util::TryStreamExt; let values: Vec<_> = feed.changes(&points).try_collect().await?;` Equal consecutive answers are suppressed. |
-| Find a newly accepted row | `let change = before.compare(&after); let example = change.added.materialize::<Ticket>()?;` Use `removed` for the converse. |
+| Ask SQLite | `let total = table.ask(&points).await?;` Use `db.table::<Ticket>()` to open an existing table. |
+| Follow arrivals | `let feed = linqr_stream::Feed::new(incoming);` Use `Feed::replay(tickets)` for a finite input. |
+| Collect changes on a finite feed | `let values = feed.changes(&points).await?;` Equal consecutive answers are suppressed. `Changes` is also a stream for a feed that does not end. |
+| Find a newly accepted row | `let change = before.compare(&after); let example = change.added.materialize()?;` Use `removed` for the converse. |
 | Replay a witness | `if let Some(t) = example { assert!(!before.matches(&t)? && after.matches(&t)?); }` Both `Unknown` and `Unsatisfiable` return `None`. |
 
 ## Build a query
@@ -44,30 +44,33 @@ Read each example independently.
 | `distinct` | Deduplicate rows or projected values. | `open.select(\|t\| t.owner).distinct()` |
 | `scoped` / `scoped_filter` / `scoped_permit` | Seal a mandatory row filter ahead of caller stages on a base source (including join inputs). | `table.scoped(\|t\| t.tenant_id == tenant)` |
 | `permit` | Attach a sealed row filter and column rules at a base single-entity source boundary. | `table.permit(&permit)` |
-| `guarded` | Attach a column guard with borrowed context at a base single-entity source boundary. | `(&tickets).guarded(&guard, &ctx)` |
+| `guarded` | Attach a column guard with borrowed context at a base single-entity source boundary. | `tickets.guarded(&guard, &ctx)` |
 
 ## Execute a terminal (`Exec`)
 
 A terminal on a bound query returns a lazy `Exec`. Call `.await?` on **any** source (collections, sync stores,
 async databases, streams) or `.run()?` on synchronous sources (`Vec`, slices, `Sqlite`, `JsonDoc`,
-`MongoSync`).
+`MongoSync`). A query with no terminal runs the same way and returns all its rows.
+
+A table or collection is used through a borrow, so `table.query(..)` never consumes it. A handle
+derived with `scoped`, `permit` or `guarded` is a value. Borrow it, as in `(&tenant).query(..)`,
+to ask it more than once.
 
 | Terminal | What it returns | Example |
 | --- | --- | --- |
-| `all` | All surviving rows (`Vec<&T>` on borrowed slices, `Vec<T>` on database `Dataset`s and `Feed`). | `open.all().run()?` or `(&table).query(\|t\| t.open).all().await?` |
+| `all` | All surviving rows (`Vec<&T>` on borrowed slices, `Vec<T>` on database `Dataset`s and `Feed`). The answer when no terminal is named. | `open.run()?`, `open.all().run()?` or `table.query(\|t\| t.open).await?` |
 | `one` | First surviving row as `Option`, or `None`. | `open.order_by(\|t\| t.id).one().run()?` |
 | `collect::<Dest>()` | Materialize into `Vec<T>`, `VecDeque<T>`, `HashSet`, `BTreeSet`, `HashMap<K, V>`, `BTreeMap<K, V>`, or `Groups`. | `open.collect::<Vec<Ticket>>().run()?` |
-| `find(key)` | First output row whose key (`#[linqr(key)]` or `id`) matches, or `None`. | `(&table).find(42).await?` |
+| `find(key)` | First output row whose key (`#[linqr(key)]` or `id`) matches, or `None`. | `table.find(42).await?` |
 | `exists` / `every` / `none` | Existential and universal Boolean quantifiers. | `open.every(\|t\| t.points > 0).run()?` |
 | `at_least(n)` / `is_unique` | Test whether at least `n` rows or exactly one row survives. Earlier sorts and groups still run. | `open.at_least(2).await?` |
 | `count` | Surviving row count after filters and windows. | `open.take(3).count().run()?` |
-| `top(n, key)` / `bottom(n, key)` | Highest or lowest `n` rows by `key`. | `(&table).top(5, \|t\| (t.points, t.id)).await?` |
-| `pluck(f)` | Shorthand for `.select(f).all()`. | `open.pluck(\|t\| t.id).run()?` |
+| `top(n, key)` / `bottom(n, key)` | Highest or lowest `n` rows by `key`. | `table.top(5, \|t\| (t.points, t.id)).await?` |
 | `sum` / `avg` / `min` / `max` | Checked single-measure reductions (associative `i128`/`u128` for integer `sum`). | `open.sum(\|t\| t.points).await?` |
 | `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points))).await?` |
 | `seek_after(cursor, n)` | Return `SeekPage<Out>`. The next cursor encodes order keys and requires unmasked fields. | `ranked.seek_after(cursor.as_ref(), 20).await?` |
 | `audit(&policy)` | Explain violating rows. A required predicate error stops the audit. | `tickets.audit(&policy).run()?` |
-| `exec(&question)` | Execute a saved detached `Question` against any source. | `(&table).exec(&workload).await?` |
+| `ask(&question)` | Ask any source a saved detached `Question`. | `table.ask(&workload).await?` |
 | `into_source` / `retain_query` | Move owned rows from `Vec`/`VecDeque` or filter collections in place. | `tickets.retain_query(\|t\| t.open)?` |
 
 For vectors of ordered elements, `LinqSource::max(&tickets, |t| t.points)` and
@@ -77,14 +80,14 @@ For vectors of ordered elements, `LinqSource::max(&tickets, |t| t.points)` and
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `rows()` | Create a lazy `Rows` cursor over any source. | `let mut cursor = (&table).apply(&plan).rows();` |
+| `rows()` | Create a lazy `Rows` cursor over any source. | `let mut cursor = table.apply(&plan).rows();` |
 | `next` / `pull` / `pull_sync` | Read one item or up to `n`. [Resume after a timeout](QUERY.md#reading-rows-and-pages). | `while let Some(page) = cursor.pull(20).await? { process(page); }` |
-| `pages(n)` | Adapt a `Rows` cursor into fixed-size `Pages` batches. | `let mut pages = (&table).apply(&plan).pages(20);` |
+| `pages(n)` | Adapt a `Rows` cursor into fixed-size `Pages` batches. | `let mut pages = table.apply(&plan).pages(20);` |
 | `try_for_each` | Drain a `Rows` cursor through an async closure and return `RunReport`. | `cursor.try_for_each::<StorageError, _>(async \|row\| Ok(())).await?` |
 | `position` / `total` / `percent` | Read delivered count, exact output total (when known), and whole percentage synchronously. | `(cursor.position(), cursor.total(), cursor.percent())` |
 | `Monitor::new()` | Build a reusable observer with `on_start`, `on_item`, `on_progress`, `on_percent`, `on_finish`, `on_error`, `on_cancel`. | `Monitor::new().on_percent(\|p\| show_percent(p))` |
-| `.monitor(mon)` / `.report()` | Attach a `Monitor` to `Exec` or `Rows`, or return `(Output, RunReport)` from `Exec`. | `let (rows, report) = open.all().report().run()?;` |
-| `feed.changes(&q)` / `watch_on` | Fold a stream's running answer or refresh a saved `Question` on explicit invalidation signals (`linqr-stream`). | `feed.changes(&points)` or `(&table).watch_on(&points, signals)` |
+| `.monitor(mon)` / `.report()` | Attach a `Monitor` to `Exec` or `Rows`, or return `(Output, RunReport)` from `Exec`. | `let (rows, report) = open.report().run()?;` |
+| `feed.changes(&q)` / `watch_on` | Fold a stream's running answer or refresh a saved `Question` on explicit invalidation signals (`linqr-stream`). | `feed.changes(&points)` or `table.watch_on(&points, signals)` |
 
 ## Compose filters, joins, policies, proofs and routers
 

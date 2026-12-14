@@ -529,7 +529,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
         let lines = db.table::<TxLine>();
         let scoped = (&orders).scoped(|o| o.tenant == 10);
 
-        let ids = (&scoped).order_by(|o| o.id).pluck(|o| o.id).await?;
+        let ids = (&scoped).order_by(|o| o.id).select(|o| o.id).await?;
         assert_eq!(ids, vec![1, 2]);
         assert!((&scoped).exists().await?);
         assert_eq!(
@@ -558,7 +558,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
 
         let has_gpu = (&scoped)
             .has((&lines).query(|l| l.sku == "NIC"), |o, l| o.id == l.order_id)
-            .pluck(|o| o.id)
+            .select(|o| o.id)
             .await?;
         assert_eq!(has_gpu, vec![2]);
 
@@ -568,7 +568,7 @@ async fn sqlx_sqlite_pool_and_tx_participate_in_uncommitted_transactions() -> an
         let permitted = orders
             .permit(&permit)
             .order_by(|o| o.id)
-            .pluck(|o| o.customer)
+            .select(|o| o.customer)
             .await?;
         assert_eq!(permitted, vec!["Committed", "Uncommitted A"]);
 
@@ -669,7 +669,7 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         let lines = db.table::<TxPgLine>();
         let scoped = (&orders).scoped(|o| o.tenant == 10);
 
-        let ids = (&scoped).order_by(|o| o.id).pluck(|o| o.id).await?;
+        let ids = (&scoped).order_by(|o| o.id).select(|o| o.id).await?;
         assert_eq!(ids, vec![1, 2]);
         assert!((&scoped).exists().await?);
         assert_eq!(
@@ -694,7 +694,7 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         let with_lines = (&scoped)
             .has(&lines, |o, l| o.id == l.order_id)
             .order_by(|o| o.id)
-            .pluck(|o| o.id)
+            .select(|o| o.id)
             .await?;
         assert_eq!(with_lines, vec![1, 2]);
 
@@ -704,7 +704,7 @@ async fn postgres_tx_participates_in_uncommitted_transactions() -> anyhow::Resul
         let permitted = orders
             .permit(&permit)
             .order_by(|o| o.id)
-            .pluck(|o| o.customer)
+            .select(|o| o.customer)
             .await?;
         assert_eq!(permitted, vec!["Committed", "Draft"]);
 

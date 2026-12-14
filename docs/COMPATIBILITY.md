@@ -55,8 +55,8 @@ pin the same Git revision for every LinqR crate.
   Optional type integrations add their own dependencies.
 - Add the [adapter for your source](PROVIDERS.md) in the crate that uses it.
   `linqr-sqlite` runs synchronously or asynchronously without requiring Tokio.
-  Feed examples use `linqr-stream` and `futures-util` for stream construction
-  and `TryStreamExt`.
+  Feed examples use `linqr-stream`. Add `futures-util` to read a feed that does not end
+  with `TryStreamExt`.
 - For a [new database adapter](ADAPTERS.md), depend on `linqr-store` (`features = ["sql"]`
   or `features = ["doc"]`) and put `linqr-conformance` under `[dev-dependencies]`.
   The conformance kit is not published to a registry. Take it from the same

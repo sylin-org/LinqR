@@ -176,10 +176,10 @@ fn exec_sync_run_and_zero_tokio_await_agree_across_all_terminals() {
         vec![42, 50]
     );
 
-    // .exec(&question)
+    // .ask(&question)
     let question = Item::plan().query(|i| i.score >= 70).order_by(|i| i.id).all();
-    let exec_sync = items.exec(&question).run().unwrap();
-    let exec_async = block_on_ready(async { slice.exec(&question).await }).unwrap();
+    let exec_sync = items.ask(&question).run().unwrap();
+    let exec_async = block_on_ready(async { slice.ask(&question).await }).unwrap();
     assert_eq!(exec_sync, exec_async);
     assert_eq!(
         exec_sync.iter().map(|i| i.id).collect::<Vec<_>>(),
@@ -400,8 +400,8 @@ fn find_supports_u64_refs_string_keys_and_custom_key_attributes() {
 
     let find_q = Item::plan().find(42);
     assert_eq!(
-        items.exec(&find_q).run().unwrap(),
-        block_on_ready(items.as_slice().exec(&find_q)).unwrap()
+        items.ask(&find_q).run().unwrap(),
+        block_on_ready(items.as_slice().ask(&find_q)).unwrap()
     );
 
     let users = vec![
@@ -418,7 +418,7 @@ fn find_supports_u64_refs_string_keys_and_custom_key_attributes() {
     assert!(users.find("charlie").run().unwrap().is_none());
 
     let user_q = User::plan().find("bob");
-    assert_eq!(users.exec(&user_q).run().unwrap().unwrap().role, "viewer");
+    assert_eq!(users.ask(&user_q).run().unwrap().unwrap().role, "viewer");
 
     let accounts = vec![
         Account { code: 100, tier: 1 },
@@ -448,10 +448,10 @@ fn every_and_none_match_frontends_vacuous_truth_short_circuit_and_null_semantics
 
     assert!(empty.every(|r| r.score > Some(0)).run().unwrap());
     assert!(empty.every(q!(|r| r.score > Some(0))).run().unwrap());
-    assert!(empty.exec(&every_plain_q).run().unwrap());
+    assert!(empty.ask(&every_plain_q).run().unwrap());
     assert!(empty.none(|r| r.score > Some(0)).run().unwrap());
     assert!(empty.none(q!(|r| r.score > Some(0))).run().unwrap());
-    assert!(empty.exec(&none_plain_q).run().unwrap());
+    assert!(empty.ask(&none_plain_q).run().unwrap());
 
     // Strict two-valued Option<i64> None handling: None > Some(0) is false
     let only_none = [ScoreRow {
@@ -461,11 +461,11 @@ fn every_and_none_match_frontends_vacuous_truth_short_circuit_and_null_semantics
     }];
     assert!(!only_none.every(|r| r.score > Some(0)).run().unwrap());
     assert!(!only_none.every(q!(|r| r.score > Some(0))).run().unwrap());
-    assert!(!only_none.exec(&every_macro_q).run().unwrap());
+    assert!(!only_none.ask(&every_macro_q).run().unwrap());
 
     assert!(only_none.none(|r| r.score > Some(0)).run().unwrap());
     assert!(only_none.none(q!(|r| r.score > Some(0))).run().unwrap());
-    assert!(only_none.exec(&none_macro_q).run().unwrap());
+    assert!(only_none.ask(&none_macro_q).run().unwrap());
 
     // Early counterexample / witness rejection before hitting a later division by zero
     let short_circuit = [
@@ -505,7 +505,7 @@ fn every_and_none_match_frontends_vacuous_truth_short_circuit_and_null_semantics
 }
 
 #[test]
-fn top_bottom_and_pluck_agree_across_frontends_and_detached_plans() {
+fn top_and_bottom_agree_across_frontends_and_detached_plans() {
     let items = sample_items();
 
     // .top(3, |x| x.score) & .top(3, q!(|x| x.price * x.qty))
@@ -513,7 +513,7 @@ fn top_bottom_and_pluck_agree_across_frontends_and_detached_plans() {
     let top_q = items.top(3, q!(|x| x.score)).run().unwrap();
     let top_plan = Item::plan().top(3, q!(|x| x.score));
     assert_eq!(top_plain, top_q);
-    assert_eq!(top_plain, items.exec(&top_plan).run().unwrap());
+    assert_eq!(top_plain, items.ask(&top_plan).run().unwrap());
     assert_eq!(
         top_plain.iter().map(|i| i.id).collect::<Vec<_>>(),
         vec![42, 50, 10]
@@ -532,35 +532,98 @@ fn top_bottom_and_pluck_agree_across_frontends_and_detached_plans() {
     let bottom_q = items.bottom(2, q!(|x| (x.score, x.id))).run().unwrap();
     let bottom_plan = Item::plan().bottom(2, |x| (x.score, x.id));
     assert_eq!(bottom_plain, bottom_q);
-    assert_eq!(bottom_plain, items.exec(&bottom_plan).run().unwrap());
+    assert_eq!(bottom_plain, items.ask(&bottom_plan).run().unwrap());
     assert_eq!(
         bottom_plain.iter().map(|i| i.id).collect::<Vec<_>>(),
         vec![20, 10]
     );
+}
 
-    // .pluck(|x| (x.id, x.name)) & .pluck(q!(|x| x.price + 10))
-    let pluck_pairs_plain = items
+#[test]
+fn a_query_run_without_a_terminal_returns_the_rows_all_returns() {
+    let items = sample_items();
+
+    // Whole rows, after a filter and a sort.
+    let named = items.query(|x| x.score >= 70).order_by(|x| x.id).all().run().unwrap();
+    let direct = items.query(|x| x.score >= 70).order_by(|x| x.id).run().unwrap();
+    let awaited = block_on_ready(items.query(|x| x.score >= 70).order_by(|x| x.id)).unwrap();
+    assert_eq!(direct, named);
+    assert_eq!(awaited, named);
+    assert_eq!(direct.iter().map(|i| i.id).collect::<Vec<_>>(), vec![42, 50]);
+
+    // A projection, from either frontend.
+    let pairs = items
         .query(|x| x.score >= 70)
         .order_by(|x| x.id)
-        .pluck(|x| (x.id, x.name))
+        .select(|x| (x.id, x.name))
         .run()
         .unwrap();
-    let pluck_pairs_q = items
+    let pairs_q = items
         .query(q!(|x| x.score >= 70))
         .order_by(q!(|x| x.id))
-        .pluck(q!(|x| (x.id, x.name)))
+        .select(q!(|x| (x.id, x.name)))
         .run()
         .unwrap();
-    assert_eq!(pluck_pairs_plain, pluck_pairs_q);
-    assert_eq!(
-        pluck_pairs_plain,
-        vec![(42, "beta".to_string()), (50, "epsilon".to_string())]
-    );
+    assert_eq!(pairs, pairs_q);
+    assert_eq!(pairs, vec![(42, "beta".to_string()), (50, "epsilon".to_string())]);
 
-    let pluck_price_plain = items.pluck(|x| x.price + 10).run().unwrap();
-    let pluck_price_q = items.pluck(q!(|x| x.price + 10)).run().unwrap();
-    let pluck_plan = Item::plan().pluck(q!(|x| x.price + 10));
-    assert_eq!(pluck_price_plain, pluck_price_q);
-    assert_eq!(pluck_price_plain, items.exec(&pluck_plan).run().unwrap());
-    assert_eq!(pluck_price_plain, vec![35, 25, 5, 50, 30]);
+    // A computed value, and the same question saved from a detached plan.
+    let prices = items.select(|x| x.price + 10).run().unwrap();
+    let prices_q = block_on_ready(items.select(q!(|x| x.price + 10))).unwrap();
+    let saved = Item::plan().select(q!(|x| x.price + 10)).all();
+    assert_eq!(prices, prices_q);
+    assert_eq!(prices, items.ask(&saved).run().unwrap());
+    assert_eq!(prices, vec![35, 25, 5, 50, 30]);
+
+    // A window is part of the query, so the direct form returns the window.
+    let first_two = items.order_by(|x| x.id).take(2).run().unwrap();
+    assert_eq!(first_two, items.order_by(|x| x.id).take(2).all().run().unwrap());
+    assert_eq!(first_two.len(), 2);
+
+    // A failing row is reported the same way.
+    let failing = items.select(|x| x.price / (x.qty - x.qty)).run();
+    assert_eq!(failing, items.select(|x| x.price / (x.qty - x.qty)).all().run());
+    assert!(failing.is_err());
+
+    // A monitor or a report attaches to the same fetch.
+    let mut seen = Vec::new();
+    let (ids, report) = items
+        .query(|x| x.score >= 70)
+        .order_by(|x| x.id)
+        .select(|x| x.id)
+        .monitor(Monitor::new().on_item(|id: &u64, _| seen.push(*id)))
+        .report()
+        .run()
+        .unwrap();
+    assert_eq!((ids.as_slice(), seen.as_slice()), (&[42, 50][..], &[42, 50][..]));
+    let (named_ids, named_report) = items
+        .query(|x| x.score >= 70)
+        .order_by(|x| x.id)
+        .select(|x| x.id)
+        .all()
+        .report()
+        .run()
+        .unwrap();
+    let (reported_ids, direct_report) = items
+        .query(|x| x.score >= 70)
+        .order_by(|x| x.id)
+        .select(|x| x.id)
+        .report()
+        .run()
+        .unwrap();
+    assert_eq!((&ids, &reported_ids), (&named_ids, &named_ids));
+    assert_eq!(report.progress, named_report.progress);
+    assert_eq!(direct_report.progress, named_report.progress);
+
+    // Groups in memory follow the same rule.
+    let groups = items.group_by(|x| x.active).run().unwrap();
+    let groups_named = items.group_by(|x| x.active).all().run().unwrap();
+    let groups_awaited = block_on_ready(items.group_by(|x| x.active)).unwrap();
+    assert_eq!(groups, groups_named);
+    assert_eq!(groups, groups_awaited);
+    let counts = items.group_by(|x| x.active).select(|g| (g.key, g.count())).run().unwrap();
+    assert_eq!(
+        counts,
+        items.group_by(|x| x.active).select(|g| (g.key, g.count())).all().run().unwrap()
+    );
 }

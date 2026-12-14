@@ -59,7 +59,7 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     let files = entries.scoped_filter(&scope);
     let plan = FileEntry::plan().order_by(|f| f.path).skip(1);
     let summary = plan.clone().summarize(|g| (g.count(), g.sum(|f| f.size), g.sum(|f| f.depth)));
-    assert_eq!((&files).exec(&summary).run().unwrap(), (&memory).exec(&summary).run().unwrap());
+    assert_eq!((&files).ask(&summary).run().unwrap(), (&memory).ask(&summary).run().unwrap());
     let selected = plan.select(|f| f.size);
     let expected = (&memory).apply(&selected).all().run().unwrap();
     assert_eq!((&files).apply(&selected).all().run().unwrap(), expected);
@@ -70,8 +70,8 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     assert_eq!((&files).apply(&selected).rows().pull(9).await.unwrap().unwrap(), expected);
     let grouped = FileEntry::plan().group_by(|f| f.depth)
         .select(|g| (g.key, g.sum(|f| f.size))).sum(|g| g.1);
-    assert_eq!((&files).exec(&grouped).run().unwrap(), 9);
-    assert_eq!((&entries).exec(&grouped).run().unwrap(), (&rows).exec(&grouped).run().unwrap());
+    assert_eq!((&files).ask(&grouped).run().unwrap(), 9);
+    assert_eq!((&entries).ask(&grouped).run().unwrap(), (&rows).ask(&grouped).run().unwrap());
 }
 
 #[tokio::test]
@@ -562,14 +562,14 @@ fn file_terminals_observe_the_same_window_as_the_inventory() {
                 .run()
                 .map(|n| n >= k)
                 .map_err(FeedError::Evaluation);
-            assert_eq!((&entries).exec(&p.clone().at_least(k)).run(), target);
+            assert_eq!((&entries).ask(&p.clone().at_least(k)).run(), target);
             assert_eq!(
                 (&entries).apply(&p).take(k).count().run().map(|n| n >= k),
                 target
             );
             let suffix = u64::plan().take(k);
             assert_eq!(
-                (&entries).apply(&p).exec(&suffix.clone().all()).run(),
+                (&entries).apply(&p).ask(&suffix.clone().all()).run(),
                 (&entries).apply(&p).apply(&suffix).all().run()
             );
         }

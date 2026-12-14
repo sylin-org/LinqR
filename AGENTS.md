@@ -20,7 +20,8 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   column name, no engine term. Its tests depend on nothing outside `core/`.
   Guards: `cargo tree -p linqr`, `core/linqr/tests/ui/storage_name_on_entity.rs`.
 - **Execution contracts carry logical intent.** Every query terminal returns a lazy `Exec<S, K>`
-  (`.await` across all sources; `.run()` on synchronous sources). `Rows` drives pull-based row
+  (`.await` across all sources; `.run()` on synchronous sources). A query with no terminal
+  builds its `all` question and executes that. `Rows` drives pull-based row
   streaming and `.pages(n)` batching. `Monitor` / `Observe` observe execution lifecycle facts,
   items, percentages and timings outside the logical plan. `Executor` / `AsyncExecutor`,
   `AggregateSource`, `JoinSource` / `JoinBackend`, and `RowSource` carry logical plans and let

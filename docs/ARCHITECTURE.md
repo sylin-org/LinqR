@@ -124,6 +124,8 @@ share the exact struct name without leaking `*Proj` wrapper types.
 | Run | One execution | Own dispatch, pending work, observed facts, partial pages and completion. A borrowed wait can be interrupted and resumed. |
 
 - **Execution.** Use `.await` on any supported source and `.run()` on synchronous sources.
+  A query with no terminal builds its `all` question first, so `.run()`, `.await`,
+  `.monitor(..)` and `.report()` on a query execute the same plan as the named form.
   Converting an execution into a future is inert. First poll starts authorization,
   monitoring and dispatch. `InMemory` and `SyncAdapter` call `QuestionSync` at that point.
   A synchronous terminal needs no separate async implementation in those families.

@@ -543,6 +543,14 @@ pub struct Sealed;
 #[doc(hidden)]
 pub struct Related;
 
+/// A handle the engine derives from a table: a scoped dataset or a relationship filter.
+/// A derived handle is itself a source. A table is a source through a borrow, so a call on it
+/// never consumes it.
+#[doc(hidden)]
+pub trait DerivedAccess {}
+impl DerivedAccess for Sealed {}
+impl DerivedAccess for Related {}
+
 #[doc(hidden)]
 pub trait ScopableAccess {}
 impl ScopableAccess for Open {}
@@ -945,7 +953,7 @@ impl<D: DriverBase, T: Queryable> Input<D, T> for JoinTree<StoreJoin<'_, D>> {
     }
 }
 
-impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> LinqSource for Dataset<'_, D, T, A, I> {
+impl<D: DriverBase, T: Queryable, A: DerivedAccess, I: Input<D, T>> LinqSource for Dataset<'_, D, T, A, I> {
     type Entity = T;
     type Family = D::Family;
 }
@@ -955,7 +963,7 @@ impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> LinqSource for &Dataset<'_,
     type Family = D::Family;
 }
 
-impl<'a, D: DriverBase, T: Queryable, A> JoinSource for Dataset<'a, D, T, A> {
+impl<'a, D: DriverBase, T: Queryable, A: DerivedAccess> JoinSource for Dataset<'a, D, T, A> {
     type Backend = StoreJoin<'a, D>;
 
     fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
@@ -969,14 +977,16 @@ impl<'a, D: DriverBase, T: Queryable, A> JoinSource for &Dataset<'a, D, T, A> {
     type Backend = StoreJoin<'a, D>;
 
     fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
-        self.clone().join_leaf(plan)
+        let mut leaf = self.input.clone();
+        leaf.relation = Arc::new(Arc::unwrap_or_clone(leaf.relation).with_plan(&plan));
+        leaf
     }
 }
 
-impl<'a, D: DriverBase, T: Queryable, A> JoinStart for Dataset<'a, D, T, A> {}
+impl<'a, D: DriverBase, T: Queryable, A: DerivedAccess> JoinStart for Dataset<'a, D, T, A> {}
 impl<'a, D: DriverBase, T: Queryable, A> JoinStart for &Dataset<'a, D, T, A> {}
 
-impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for Dataset<'_, D, T, A, I> {
+impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for &Dataset<'_, D, T, A, I> {
     type Error = StorageError;
 
     fn exec_fetch<Out: FromRow>(
@@ -1005,7 +1015,7 @@ impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for Dataset<'_, D,
     }
 }
 
-impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for &Dataset<'_, D, T, A, I> {
+impl<D: SyncDriver, T: Queryable, A: DerivedAccess, I: Input<D, T>> Executor for Dataset<'_, D, T, A, I> {
     type Error = StorageError;
 
     fn exec_fetch<Out: FromRow>(
@@ -1013,22 +1023,22 @@ impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for &Dataset<'_, D
         plan: &LogicalPlan<Self::Entity>,
         fetch: Fetch,
     ) -> Result<Vec<Out>, Self::Error> {
-        (*self).exec_fetch(plan, fetch)
+        (&self).exec_fetch(plan, fetch)
     }
 
     fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error> {
-        (*self).exec_count(plan)
+        (&self).exec_count(plan)
     }
 
     fn exec_aggregate<Out: FromRow>(
         &self,
         question: &Question<Self::Entity, Measures<Out>>,
     ) -> Result<Out, Self::Error> {
-        (*self).exec_aggregate(question)
+        (&self).exec_aggregate(question)
     }
 }
 
-impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
+impl<'d, D: AsyncDriver<'d>, T: Queryable, A: DerivedAccess, I: Input<D, T>> AsyncExecutor
     for Dataset<'d, D, T, A, I>
 {
     type Error = StorageError;
@@ -1099,8 +1109,8 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
 // Both receiver forms prepare directly from a borrow. A cursor on &dataset
 // must not clone the input tree just to dispatch an owned physical request.
 macro_rules! dataset_readers {
-    ($($borrow:tt)*) => {
-        impl<'d, D, F, T, Out, Mode, A, I: Input<D, T>> RowSource<Out, Mode> for $($borrow)* Dataset<'d, D, T, A, I>
+    ([$($access:tt)*] $($borrow:tt)*) => {
+        impl<'d, D, F, T, Out, Mode, A: $($access)*, I: Input<D, T>> RowSource<Out, Mode> for $($borrow)* Dataset<'d, D, T, A, I>
         where
             D: DriverBase<Family = F> + FamilyRowDriver<'d, F>,
             T: Queryable,
@@ -1148,7 +1158,7 @@ macro_rules! dataset_readers {
             }
         }
 
-        impl<'d, D, F, T, Out, Mode, A, I: Input<D, T>> SyncRowSource<Out, Mode> for $($borrow)* Dataset<'d, D, T, A, I>
+        impl<'d, D, F, T, Out, Mode, A: $($access)*, I: Input<D, T>> SyncRowSource<Out, Mode> for $($borrow)* Dataset<'d, D, T, A, I>
         where
             D: DriverBase<Family = F> + FamilySyncRowDriver<'d, F>,
             T: Queryable,
@@ -1198,7 +1208,7 @@ macro_rules! dataset_readers {
             }
         }
 
-        impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> ExplainSource for $($borrow)* Dataset<'_, D, T, A, I> {
+        impl<D: DriverBase, T: Queryable, A: $($access)*, I: Input<D, T>> ExplainSource for $($borrow)* Dataset<'_, D, T, A, I> {
             type Explanation = D::Explanation;
 
             fn explain_error(error: linqr::question::PreparationError) -> Self::Explanation {
@@ -1219,8 +1229,8 @@ macro_rules! dataset_readers {
         }
     };
 }
-dataset_readers!();
-dataset_readers!(&);
+dataset_readers!([DerivedAccess]);
+dataset_readers!([Sized] &);
 
 // ============================================================================
 // Unit tests
@@ -1594,11 +1604,28 @@ mod tests {
         assert_eq!(orders.name(), "Order");
         assert_eq!(items.name(), "items");
 
-        // `.all().run()` and `.all().await` on borrowed `&Table`
-        let got = orders.clone().all().run().unwrap();
+        // A table is a source through a borrow, so neither call consumes `orders`.
+        let got = orders.all().run().unwrap();
         assert_eq!(got.len(), 2);
-        let got_async = block_on_ready((&orders).all()).unwrap();
+        let got_async = block_on_ready(orders.all()).unwrap();
         assert_eq!(got_async, got);
+
+        // A query run without a terminal sends the request `.all()` sends.
+        let named = orders.query(|o| o.id > 0).all().run().unwrap();
+        let named_call = driver.calls().pop().unwrap();
+        let direct = orders.query(|o| o.id > 0).run().unwrap();
+        let direct_call = driver.calls().pop().unwrap();
+        let awaited = block_on_ready(orders.query(|o| o.id > 0)).unwrap();
+        let awaited_call = driver.calls().pop().unwrap();
+        assert_eq!(direct, named);
+        assert_eq!(awaited, named);
+        for call in [&direct_call, &awaited_call] {
+            assert_eq!(call.kind, named_call.kind);
+            assert_eq!(call.relations, named_call.relations);
+            assert_eq!(call.params, named_call.params);
+            assert_eq!(call.has_filter, named_call.has_filter);
+            assert_eq!(call.exact_output_total, named_call.exact_output_total);
+        }
 
         // `.scoped(..)` pushes mandatory filter ahead of stage 0 even with `.take(1)`
         let scoped = (&orders).scoped(|o| o.tenant == 7);
@@ -1619,7 +1646,7 @@ mod tests {
         let permitted = orders
             .permit(&permit)
             .query(|o| o.id > 0)
-            .pluck(|o| (o.id, o.tenant))
+            .select(|o| (o.id, o.tenant))
             .run()
             .unwrap();
         assert_eq!(permitted.len(), 2);
@@ -1630,7 +1657,7 @@ mod tests {
         assert!(permit_call.params.contains(&Scalar::I64(1)));
 
         // `.rows()` pull cursor works both synchronously (`next_sync`) and asynchronously (`next().await`)
-        let mut sync_rows = orders.clone().rows();
+        let mut sync_rows = orders.rows();
         assert_eq!(sync_rows.next_sync().unwrap().unwrap().id, 1);
         assert_eq!(sync_rows.next_sync().unwrap().unwrap().id, 2);
         assert_eq!(sync_rows.next_sync().unwrap(), None);

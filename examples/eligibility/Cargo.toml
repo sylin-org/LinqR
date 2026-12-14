@@ -11,7 +11,6 @@ license = "MIT OR Apache-2.0"
 linqr = { path = "../../core/linqr" }
 linqr-stream = { path = "../../adapters/linqr-stream" }
 linqr-sqlx = { path = "../../adapters/linqr-sqlx" }
-futures-util = "0.3"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 anyhow = "1"

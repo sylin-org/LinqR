@@ -30,7 +30,7 @@ fn main() -> Result<(), linqr::EvalError> {
 
     // You need the tickets too. Name the rule so you write it once.
     let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
-    let rows = tickets.apply(&unassigned).all().run()?;
+    let rows = tickets.apply(&unassigned).run()?;
     assert_eq!(rows.len(), waiting);
 
     // Which one should a reviewer open first? Keep the rule and add to it.
@@ -38,15 +38,14 @@ fn main() -> Result<(), linqr::EvalError> {
         .apply(&unassigned)
         .order_by(|t| t.points.desc())
         .take(1)
-        .all()
         .run()?;
     assert_eq!(first[0].id, 43);
 
     // Someone proposes a different rule. The count is two either way.
     // A rule is a value, so take one away from the other to see who moves.
     let proposed = Ticket::filter(|t| t.open && t.points >= 8);
-    let joins = tickets.apply(&proposed.except(&unassigned)).select(|t| t.id).all().run()?;
-    let leaves = tickets.apply(&unassigned.except(&proposed)).select(|t| t.id).all().run()?;
+    let joins = tickets.apply(&proposed.except(&unassigned)).select(|t| t.id).run()?;
+    let leaves = tickets.apply(&unassigned.except(&proposed)).select(|t| t.id).run()?;
     assert_eq!((joins, leaves), (vec![42], vec![41]));
     Ok(())
 }
@@ -56,9 +55,10 @@ The same `unassigned` rule runs in a database or on a live stream through an
 adapter crate. [The overview](https://github.com/sylin-org/LinqR/blob/main/README.md) continues from here.
 
 Every terminal returns a lazy `Exec`. Call `.run()` on a synchronous source or
-`.await` on any source. Keep query closures pure, because LinqR can call them
-more than once. A source that cannot preserve the meaning of a query returns an
-error. `linqr` has one required dependency, its own macro crate.
+`.await` on any source. A query with no terminal returns all its rows. Keep
+query closures pure, because LinqR can call them more than once. A source that
+cannot preserve the meaning of a query returns an error. `linqr` has one
+required dependency, its own macro crate.
 
 ## Features
 

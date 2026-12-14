@@ -373,9 +373,9 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
     for plan in [&refused, &prefixed] {
         let rule = deny("id");
         let count = plan.clone().count();
-        assert!(matches!(rows.permit(&rule).exec(&count).run(),
+        assert!(matches!(rows.permit(&rule).ask(&count).run(),
             Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
-        assert!(matches!(table.permit(&rule).exec(&count).await,
+        assert!(matches!(table.permit(&rule).ask(&count).await,
             Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
     }
     let composed = Entry::plan().query(|e| e.active).then(&window);
@@ -383,14 +383,14 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         let count = plan.clone().count();
         for field in ["score", "id"] {
             let rule = deny(field);
-            assert!(matches!(rows.permit(&rule).exec(&count).run(),
+            assert!(matches!(rows.permit(&rule).ask(&count).run(),
                 Err(GuardedError::Denied(d)) if d.field == field && d.usage == ColumnUsage::Project));
-            assert!(matches!(table.permit(&rule).exec(&count).await,
+            assert!(matches!(table.permit(&rule).ask(&count).await,
                 Err(GuardedError::Denied(d)) if d.field == field && d.usage == ColumnUsage::Project));
         }
         let unrelated = deny("label");
-        assert_eq!(table.permit(&unrelated).exec(&count).await?, 2);
-        assert_eq!(rows.permit(&unrelated).exec(&count).run()?, 2);
+        assert_eq!(table.permit(&unrelated).ask(&count).await?, 2);
+        assert_eq!(rows.permit(&unrelated).ask(&count).run()?, 2);
     }
 
     let ordered = Entry::plan()
@@ -398,23 +398,23 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         .select(|r| r.label.clone());
     let first = ordered.clone().seek_after(None, 2);
     assert_eq!(first.plan().projections().len(), 3);
-    let local = (&rows).permit(&visible).exec(&first).run()?;
+    let local = (&rows).permit(&visible).ask(&first).run()?;
     assert_eq!(local.items, ["r2", "r3"]);
-    assert_eq!(table.permit(&visible).exec(&first).await?, local);
-    let unscoped = (&table).exec(&first);
+    assert_eq!(table.permit(&visible).ask(&first).await?, local);
+    let unscoped = (&table).ask(&first);
     assert!(unscoped.explain()?.logical.contains("seek_after(limit=2)"));
     assert_eq!(unscoped.run()?.items, ["r1", "r2"]);
 
     let next = ordered.clone().seek_after(local.next_cursor.as_ref(), 2);
-    let last = table.permit(&visible).exec(&next).run()?;
+    let last = table.permit(&visible).ask(&next).run()?;
     assert_eq!(last.items, ["r4", "r5"]);
     assert!(!last.has_more);
-    assert_eq!((&rows).permit(&visible).exec(&next).await?, last);
+    assert_eq!((&rows).permit(&visible).ask(&next).await?, last);
     // The implicit tie-breaker is absent from the user's projection.
     for page in [&first, &next] {
-        assert!(matches!(table.permit(&denied).exec(page).await,
+        assert!(matches!(table.permit(&denied).ask(page).await,
             Err(GuardedError::Denied(d)) if d.field == "id"));
-        assert!(matches!((&rows).permit(&denied).exec(page).run(),
+        assert!(matches!((&rows).permit(&denied).ask(page).run(),
             Err(GuardedError::Denied(d)) if d.field == "id"));
     }
     let forbidden = Entry::plan()
@@ -422,20 +422,20 @@ async fn saved_seek_reuses_the_order_and_rechecks_each_source_scope() -> anyhow:
         .order_by(|r| r.score)
         .select(|r| r.label.clone())
         .seek_after(None, 0);
-    assert!(matches!(table.permit(&denied).exec(&forbidden).await,
+    assert!(matches!(table.permit(&denied).ask(&forbidden).await,
         Err(GuardedError::Denied(d)) if d.field == "id"));
     let bad = "invalid".parse().unwrap();
     let invalid_token = ordered.clone().seek_after(Some(&bad), 2);
     let zero = ordered.seek_after(None, 0);
     for page in [&invalid_token, &zero] {
-        assert!(matches!((&rows).permit(&denied).exec(page).run(),
+        assert!(matches!((&rows).permit(&denied).ask(page).run(),
             Err(GuardedError::Denied(d)) if d.field == "id"));
-        assert!(matches!(table.permit(&denied).exec(page).await,
+        assert!(matches!(table.permit(&denied).ask(page).await,
             Err(GuardedError::Denied(d)) if d.field == "id"));
     }
-    assert!(matches!((&rows).permit(&visible).exec(&zero).run(),
+    assert!(matches!((&rows).permit(&visible).ask(&zero).run(),
         Err(GuardedError::Source(SeekError::ZeroLimit))));
-    assert!(matches!(table.permit(&visible).exec(&zero).await,
+    assert!(matches!(table.permit(&visible).ask(&zero).await,
         Err(GuardedError::Source(SeekError::ZeroLimit))));
     Ok(())
 }
@@ -452,7 +452,7 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
     db.insert(&[Issue { id: 1 }, Issue { id: 2 }])?;
     let policy = Policy::new().must_filter("valid", "id != 2", &Issue::filter(|r| r.id != 2))?;
     let saved = Issue::plan().audit(&policy);
-    let audit = (&table).exec(&saved);
+    let audit = (&table).ask(&saved);
     let expected = (&table).apply(&policy.violating_filter()).all().explain()?;
     let actual = audit.explain()?;
     assert_eq!(actual.steps, expected.steps);
@@ -468,15 +468,15 @@ async fn inspection_uses_the_prepared_question_or_its_refusal() -> anyhow::Resul
         ordered.clone().take(1).seek_after(None, 2),
         ordered.seek_after(Some(&bad), 2),
     ] {
-        let inspection = (&table).exec(&question).explain().unwrap_err();
+        let inspection = (&table).ask(&question).explain().unwrap_err();
         let refusal = inspection.reason::<SeekError>().unwrap().to_string();
         assert_eq!(
             refusal,
-            (&table).exec(&question).run().err().unwrap().to_string()
+            (&table).ask(&question).run().err().unwrap().to_string()
         );
         assert_eq!(
             refusal,
-            (&table).exec(&question).await.err().unwrap().to_string()
+            (&table).ask(&question).await.err().unwrap().to_string()
         );
     }
     Ok(())

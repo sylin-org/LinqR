@@ -1,7 +1,7 @@
 # Writing a LinqR database adapter
 
 A database adapter connects the LinqR query engine to a database. Start with
-`(&table).query(|t| t.open).count().await?`. The caller derives `Queryable` on the row.
+`table.query(|t| t.open).count().await?`. The caller derives `Queryable` on the row.
 LinqR captures the filter and the count. The adapter sends a native request
 and returns the count from the database.
 
@@ -49,7 +49,7 @@ Report unsupported shapes before execution when the limitation is known during c
 | Piece | First implementation | Reference |
 | --- | --- | --- |
 | Adapter crate | Add `adapters/linqr-<engine>` to the workspace. Depend on `linqr` and `linqr-store` (`features = ["sql"]` or `features = ["doc"]`), plus the engine driver. Add `linqr-conformance` as a dev dependency. | [SQLite manifest](../adapters/linqr-sqlite/Cargo.toml) · [MongoDB manifest](../adapters/linqr-mongodb/Cargo.toml) |
-| Driver implementation | Implement `DriverBase` and `SyncDriver`, `AsyncDriver`, or both for your driver type, then wrap it in `linqr_store::Db::new(driver)`. `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
+| Driver implementation | Implement `DriverBase` and `SyncDriver`, `AsyncDriver`, or both for your driver type, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`, so a call on a table or collection never consumes it. A handle derived by `scoped` or a relationship is a source by value. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
 | Compiler | Implement `PlanCompiler`. Its input is a `&PhysicalTemplate`. Its output is a native artifact or an adapter-defined refusal. | [Store contract](../storage/linqr-store/src/lib.rs) |
 | Database boundary | Bind this invocation’s values and relation names, execute the native command, and decode its result into canonical `Scalar`s. | [SQLite driver](../adapters/linqr-sqlite/src/lib.rs) · [MongoDB driver](../adapters/linqr-mongodb/src/driver.rs) |
 | Tests | Give the kit a `ConformanceTarget` backed by the actual database with reused table/collection fixtures. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |

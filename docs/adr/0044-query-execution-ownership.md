@@ -42,7 +42,7 @@ asynchronous work needs a separate implementation.
 
 Guarded seek failures use the ordinary `GuardedError<SeekError<E>>` wrapper.
 `WireQuery::compile_seek_plan` returns visible column descriptors and a prepared
-question. Callers pass the question to `exec`. Cursor keys are omitted from
+question. Callers pass the question to `ask`. Cursor keys are omitted from
 the visible JSON rows. Cursor tokens encode key values, so those values must
 be suitable for disclosure to the recipient.
 

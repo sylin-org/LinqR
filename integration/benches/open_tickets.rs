@@ -71,7 +71,7 @@ fn plan_reuse() {
             i64::from(black_box(&tickets).apply(&filter).exists().run().unwrap())
         });
         measure("LinqR saved question", reps, expected, || {
-            i64::from(black_box(&tickets).exec(&search).run().unwrap())
+            i64::from(black_box(&tickets).ask(&search).run().unwrap())
         });
     }
 
@@ -195,7 +195,7 @@ fn density() {
         println!("Open {percent}%");
         measure("Rust wide iterator", 50, expected, native);
         measure("LinqR saved question", 50, expected, || {
-            black_box(&rows).exec(&total).run().unwrap()
+            black_box(&rows).ask(&total).run().unwrap()
         });
     }
 }
@@ -421,10 +421,10 @@ fn questions() {
             .unwrap()
     });
     measure("Saved sum", 50, 412_899, || {
-        black_box(&rows).exec(&q).run().unwrap()
+        black_box(&rows).ask(&q).run().unwrap()
     });
     measure("Bind and first", 100_000, 1, || {
-        i64::from(black_box(&rows).exec(&lower(black_box(0)).exists()).run().unwrap())
+        i64::from(black_box(&rows).ask(&lower(black_box(0)).exists()).run().unwrap())
     });
 
     #[derive(Queryable)]
@@ -476,7 +476,7 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     db.insert_named("tickets", &rows)?;
     let before = sqlite_cache_stats();
     let start = Instant::now();
-    let value = (&table).exec(&total).run()?;
+    let value = (&table).ask(&total).run()?;
     let elapsed = start.elapsed();
     assert_eq!(value, expected);
     let cold = sqlite_cache_stats();
@@ -487,7 +487,7 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     measure("SQLite saved warm", 10, expected, || {
-        (&table).exec(&total).run().unwrap()
+        (&table).ask(&total).run().unwrap()
     });
     assert!(sqlite_cache_stats().hits > cold.hits);
     for (label, sql) in [
@@ -568,7 +568,7 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
             .is_none() as i64
     });
     measure("Saved complete question", 50, expected, || {
-        black_box(&rows).exec(&total).run().unwrap()
+        black_box(&rows).ask(&total).run().unwrap()
     });
     Ok(())
 }

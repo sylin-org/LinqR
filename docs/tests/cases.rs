@@ -42,7 +42,10 @@ mod readme {
         example!(readme_rule);
         let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
         shown(&format!("tickets.apply(&unassigned).count().run()?; // {count}"));
-        shown(&format!(".all().run()?; // tickets {} and {}", ids[0], ids[1]));
+        shown(&format!(
+            "tickets.apply(&unassigned).run()?; // tickets {} and {}",
+            ids[0], ids[1]
+        ));
         assert_eq!((count, ids), (2, vec![41, 43]));
 
         example!(readme_first);
@@ -51,14 +54,14 @@ mod readme {
 
         example!(ticket_table);
         example!(readme_database);
-        shown(&format!(".count().await?; // {count}"));
+        shown(&format!("table.apply(&unassigned).count().await?; // {count}"));
         assert_eq!(count, 2);
         let predicate = linqr_sqlx::compile_postgres_where(&unassigned)?;
         shown(&format!("becomes `{}`", predicate.sql()));
 
         example!(readme_change);
-        shown(&format!(".all().run()?; // {joins:?}"));
-        shown(&format!(".all().run()?; // {leaves:?}"));
+        shown(&format!(".select(|t| t.id).run()?; // {joins:?}"));
+        shown(&format!(".select(|t| t.id).run()?; // {leaves:?}"));
         shown(&format!(
             "Ticket {} joins the queue and ticket {} leaves it.",
             joins[0], leaves[0]
@@ -70,7 +73,7 @@ mod readme {
         let example = unassigned
             .compare(&proposed)
             .added
-            .materialize::<Ticket>()?
+            .materialize()?
             .expect("a ticket only the proposal accepts");
         assert!(!unassigned.matches(&example)? && proposed.matches(&example)?);
 
@@ -90,11 +93,11 @@ mod readme {
         let too_large = db.create_table_named::<Ticket>("oversized")?;
         db.insert_named("oversized", &overflow)?;
         assert_eq!(
-            overflow.exec(&workload).run(),
+            overflow.ask(&workload).run(),
             Err(EvalError::ArithmeticOverflow)
         );
         assert!(matches!(
-            (&too_large).exec(&workload).await,
+            too_large.ask(&workload).await,
             Err(linqr_store::StorageError::Eval(
                 EvalError::ArithmeticOverflow
             ))

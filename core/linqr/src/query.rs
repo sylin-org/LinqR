@@ -967,7 +967,7 @@ pub trait LinqSource: Sized {
     type Family;
 
     /// Bind a saved [`Question`] to this source, returning a lazy [`Exec`] handle.
-    fn exec<K>(
+    fn ask<K>(
         self,
         question: &Question<Self::Entity, K>,
     ) -> Exec<Self, &Question<Self::Entity, K>> {
@@ -1131,14 +1131,6 @@ pub trait LinqSource: Sized {
         F: Fn(&<Self::Entity as Queryable>::Proxy) -> K,
     {
         Query::start(self, Plan::new()).bottom(n, f)
-    }
-
-    fn pluck<P, F>(self, f: F) -> Exec<Self, Question<Self::Entity, AllOp<P::Out, Projected>>>
-    where
-        P: IntoSelect<Self::Entity>,
-        F: Fn(&<Self::Entity as Queryable>::Proxy) -> P,
-    {
-        Query::start(self, Plan::new()).pluck(f)
     }
 
     fn sum<P, F>(

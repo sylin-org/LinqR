@@ -56,8 +56,8 @@ qualify today.” You have two new filters. Neither has read a ticket yet.
 
 <!-- example: wiki_ids -->
 ```rust
-let added = tickets.apply(&entering).select(|t| t.id).all().run()?;
-let removed = tickets.apply(&leaving).select(|t| t.id).all().run()?;
+let added = tickets.apply(&entering).select(|t| t.id).run()?;
+let removed = tickets.apply(&leaving).select(|t| t.id).run()?;
 ```
 
 **Ticket 42 enters. Ticket 41 leaves.** Ticket 43 stays. Ticket 44 is

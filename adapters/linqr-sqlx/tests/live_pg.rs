@@ -192,10 +192,10 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     assert!(evidence.logical.contains("sum(id)"));
     assert!(!format!("{evidence:?}").contains("APPROVED"));
 
-    let expected = (&tenant_orders).exec(&saved).await?;
+    let expected = (&tenant_orders).ask(&saved).await?;
     let mut observed = None;
     let (val, report) = (&tenant_orders)
-        .exec(&saved)
+        .ask(&saved)
         .with_monitor(|m| m.on_item(|v, _| observed = Some(*v)))
         .report()
         .await?;
@@ -353,7 +353,7 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     let permitted_ids = protected
         .permit(&permit)
         .order_by(|o| o.id)
-        .pluck(|o| o.id)
+        .select(|o| o.id)
         .await?;
     assert_eq!(permitted_ids, vec![1]);
 
@@ -361,7 +361,7 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     // the mandatory row scope into same-entity relationship queries.
     let layered = protected.permit(&permit).permit(&permit);
     assert!(matches!((&layered).all().await, Err(GuardedError::Denied(_))));
-    assert_eq!((&layered).pluck(|o| o.id).await?, vec![1]);
+    assert_eq!((&layered).select(|o| o.id).await?, vec![1]);
     let eligible = protected.scoped_permit(&permit);
     let visible = (&protected)
         .has(&eligible, |o, e| o.id == e.id)

@@ -19,7 +19,7 @@ Give the rule a name.
 let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
 
 let count = tickets.apply(&unassigned).count().run()?; // 2
-let rows = tickets.apply(&unassigned).all().run()?; // tickets 41 and 43
+let rows = tickets.apply(&unassigned).run()?; // tickets 41 and 43
 ```
 
 Which one should a reviewer open first? Keep the rule and say what you want from it.
@@ -30,7 +30,6 @@ let first = tickets
     .apply(&unassigned)
     .order_by(|t| t.points.desc())
     .take(1)
-    .all()
     .run()?; // ticket 43
 ```
 
@@ -38,7 +37,7 @@ Then the tickets move into a database. The rule stays as it is.
 
 <!-- example: readme_database -->
 ```rust
-let count = (&table).apply(&unassigned).count().await?; // 2
+let count = table.apply(&unassigned).count().await?; // 2
 ```
 
 SQLite does the counting and returns one number. For PostgreSQL the same rule
@@ -53,8 +52,8 @@ let proposed = Ticket::filter(|t| t.open && t.points >= 8);
 let joining = proposed.except(&unassigned);
 let leaving = unassigned.except(&proposed);
 
-let joins = tickets.apply(&joining).select(|t| t.id).all().run()?; // [42]
-let leaves = tickets.apply(&leaving).select(|t| t.id).all().run()?; // [41]
+let joins = tickets.apply(&joining).select(|t| t.id).run()?; // [42]
+let leaves = tickets.apply(&leaving).select(|t| t.id).run()?; // [41]
 ```
 
 A rule is a value, so you can take one away from another.

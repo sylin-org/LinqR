@@ -5,7 +5,8 @@
 A query describes a sequence of operations on rows. The engine preserves the
 order you write them in. A terminal such as `count`, `one` or `sum` returns a
 lazy `Exec` handle. Use `.await?` on any source or `.run()?` on a synchronous
-source. A [detached plan](#plans-filters-and-questions) lets you save the
+source. A query with no terminal runs the same way and returns all its rows, so
+`.run()?` is short for `.all().run()?`. A [detached plan](#plans-filters-and-questions) lets you save the
 work before choosing a source.
 
 ## Declaring entities
@@ -105,11 +106,11 @@ save the filter, plan or question.
 <!-- example: predicate -->
 ```rust
 let min = 4;
-let by_closure: Vec<&Ticket> = tickets.query(|t| t.open && t.points >= min).all().run()?;
-let by_macro: Vec<&Ticket> = tickets.query(q!(|t| t.open && t.points >= min)).all().run()?;
+let by_closure = tickets.query(|t| t.open && t.points >= min).run()?;
+let by_macro = tickets.query(q!(|t| t.open && t.points >= min)).run()?;
 
 let urgent = q!(Ticket => |t| t.meta.priority >= Priority::High);
-let urgent_open: Vec<&Ticket> = tickets.query(&urgent).query(|t| t.open).all().run()?;
+let urgent_open = tickets.query(&urgent).query(|t| t.open).run()?;
 ```
 
 ### Differences between the frontends
@@ -144,28 +145,28 @@ For a whole plan, `try_not` and `try_or_plan` require filter-only inputs. Their
 chainable counterparts record `CaptureError::InvalidComposition` for execution.
 
 Calling a scalar or aggregate terminal on a detached `Plan` creates a `Question`. Execute it on any
-source with `source.exec(&question)`:
+source with `source.ask(&question)`:
 
 <!-- example: summary -->
 ```rust
 let summary = Ticket::plan().query(|t| t.open)
     .summarize(|g| (g.count(), g.sum(|t| t.points)));
-assert_eq!(tickets.exec(&summary).run()?, (4, 29));
-let seen = std::sync::Mutex::new(Vec::new());
+assert_eq!(tickets.ask(&summary).run()?, (4, 29));
+let mut seen = Vec::new();
 tickets
-    .exec(&summary)
-    .monitor(Monitor::new().on_item(|&(n, total), _| seen.lock().unwrap().push((n, total))))
+    .ask(&summary)
+    .monitor(Monitor::new().on_item(|&(n, total), _| seen.push((n, total))))
     .run()?;
-assert_eq!(seen.into_inner().unwrap(), [(4, 29)]);
+assert_eq!(seen, [(4, 29)]);
 ```
 
-The lazy handle returned by `exec(&summary)` borrows `summary`. Keep the
+The lazy handle returned by `ask(&summary)` borrows `summary`. Keep the
 question in scope until the handle runs. For a one-off call, chain the terminal
 directly on the query. An execution starts at `.run()` or the first poll of its
 future. Creating a future and dropping it unpolled produces no access or monitor events.
 
 A query can run a saved question over its current output. For example,
-`tickets.select(|t| t.points).exec(&first)` with `first = i64::plan().take(1).all()`
+`tickets.select(|t| t.points).ask(&first)` with `first = i64::plan().take(1).all()`
 evaluates the projection for the first result only. The query combines the stages
 before opening the source.
 
@@ -234,7 +235,7 @@ assert!(matches!(urgent.is_subset_of(&critical), Proof::Counterexample(_)));
 
 `Verify` supports Booleans, unit enums, `InSet`, signed and unsigned integers, `Decimal`, finite
 floats, `Date`, `Timestamp`, `Uuid`, `char`, `String` prefixes/suffixes and ordering, byte strings,
-field-to-field inequality chains, `Witness::materialize::<T>()`, and `policy.audit_rules()`.
+field-to-field inequality chains, `Witness::materialize()`, and `policy.audit_rules()`.
 
 To measure a rule change on real data, run `after.except(&before).count()`.
 Reverse the filters to count rows that leave the set. The
@@ -257,19 +258,19 @@ sort tuple with a unique key such as `id`.
 <!-- example: sort -->
 ```rust
 let stacked = tickets.order_by(|t| t.id)
-    .order_by(|t| t.meta.priority.desc()).all().run()?;
-let composite = tickets.order_by(|t| (t.meta.priority.desc(), t.id)).all().run()?;
-let cheap_then_open = tickets.order_by(|t| t.points).take(2).query(|t| t.open).all().run()?;
+    .order_by(|t| t.meta.priority.desc()).run()?;
+let composite = tickets.order_by(|t| (t.meta.priority.desc(), t.id)).run()?;
+let cheap_then_open = tickets.order_by(|t| t.points).take(2).query(|t| t.open).run()?;
 ```
 
 For stateless keyset pagination over a totally ordered query, call `.seek_after(cursor.as_ref(), limit)`
 to obtain a `SeekPage<Out>` with `items` and `next_cursor: Option<Cursor>`.
 On a detached plan this creates a reusable question for one page. LinqR prepares
 the cursor comparison, any implicit tie-breaker and the extra lookahead row once
-per complete query. With `query.exec(&page)` the page inherits the query's order.
+per complete query. With `query.ask(&page)` the page inherits the query's order.
 LinqR determines the unique key after combining the stages, even when a projection
 has hidden the source key.
-Pass the question to `source.exec(&page)`. Each permitted source checks every key,
+Pass the question to `source.ask(&page)`. Each permitted source checks every key,
 including keys omitted from the output, and applies its own row scope. Build a new
 question for the next cursor. Treat the cursor as opaque in application code.
 It encodes the ordering values in reversible form. A guard checks both projection
@@ -307,7 +308,7 @@ let points: BTreeMap<u64, i64> = tickets.query(|t| !t.open)
 ```rust
 let mut working = seed();
 assert_eq!(working.retain_query(|t| t.open)?, 1);
-let large: Vec<Ticket> = working.into_source().query(|t| t.points >= 8).all().run()?;
+let large: Vec<Ticket> = working.into_source().query(|t| t.points >= 8).run()?;
 ```
 
 ## Project and reuse rows
@@ -321,11 +322,10 @@ and supports struct literals inside `q!`, without auxiliary `*Proj` wrapper name
 struct Summary { id: u64, priority: Priority, weight: i64 }
 
 let weights = tickets.order_by(|t| t.id)
-    .select(q!(|t| if t.open { t.points * 2 } else { 0 })).all().run()?;
+    .select(q!(|t| if t.open { t.points * 2 } else { 0 })).run()?;
 let summaries = tickets.query(|t| t.tenant_id == 42 && t.open)
     .order_by(|t| t.id)
     .select(|t| Summary(t.id, t.meta.priority, t.points * 2))
-    .all()
     .run()?;
 ```
 
@@ -335,11 +335,11 @@ let summaries = tickets.query(|t| t.tenant_id == 42 && t.open)
 ```rust
 let by_id: HashMap<u64, Ticket> = seed().into_iter().map(|t| (t.id, t)).collect();
 let critical = by_id.query(|t| t.meta.priority == Priority::Critical)
-    .order_by(|t| t.id).all().run()?;
+    .order_by(|t| t.id).run()?;
 let backlog = Ticket::plan().query(|t| t.open)
     .order_by(|t| (t.meta.priority.desc(), t.id)).take(3);
-let from_vec = tickets.apply(&backlog).all().run()?;
-let from_map = by_id.apply(&backlog).all().run()?;
+let from_vec = tickets.apply(&backlog).run()?;
+let from_map = by_id.apply(&backlog).run()?;
 let queue: VecDeque<u64> = tickets.apply(&backlog).select(|t| t.id).collect().run()?;
 ```
 
@@ -351,14 +351,14 @@ Here `sqlite` is a `&Table<SqliteDriver, Ticket>` and `docs` is a `&Collection<J
 ```rust
 let filtered = Ticket::plan().query(|t| t.open && t.meta.reviewer.is_none())
     .order_by(|t| (t.meta.priority.desc(), t.id)).skip(1);
-let in_memory = tickets.apply(&filtered).all().run()?;
-let from_sqlite: Vec<Ticket> = sqlite.apply(&filtered).all().await?;
-let from_docs: Vec<Ticket> = docs.apply(&filtered).all().await?;
+let in_memory = tickets.apply(&filtered).run()?;
+let from_sqlite: Vec<Ticket> = sqlite.apply(&filtered).await?;
+let from_docs: Vec<Ticket> = docs.apply(&filtered).await?;
 ```
 
 A mandatory filter runs before the first caller stage. Collections, datasets
 and filesystem handles support borrowing for `.scoped(..)`. A reusable scoped
-collection can initiate a join with `(&orders).join((&items).on(|o, i| o.id == i.order_id))`.
+collection can initiate a join with `orders.join(items.on(|o, i| o.id == i.order_id))`.
 Base single-entity sources also support `.permit(&permit)` and `.guarded(&guard, &ctx)`
 for boundary column and row rules, and `.scoped_permit(&permit)` to lift a permit's
 mandatory row scope into multi-relation joins.
@@ -367,9 +367,9 @@ mandatory row scope into multi-relation joins.
 ```rust
 let tenant = sqlite.scoped(|t| t.tenant_id == 42);
 let widened: Vec<Ticket> = (&tenant)
-    .query(|t| t.points > 100).or(|_| true).order_by(|t| t.id).all().await?;
+    .query(|t| t.points > 100).or(|_| true).order_by(|t| t.id).await?;
 let first_two: Vec<Ticket> = (&tenant)
-    .order_by(|t| (t.points, SortDir::Desc)).take(2).all().await?;
+    .order_by(|t| (t.points, SortDir::Desc)).take(2).await?;
 ```
 
 ## Group members or compute measures
@@ -382,7 +382,7 @@ assert_eq!(by_tenant.get(&42).len(), 4);
 assert!(by_tenant.get(&7).is_empty());
 
 let open = by_tenant.get(&42).query(|t| t.open && t.points > 4)
-    .order_by(|t| t.points.desc()).all().run()?;
+    .order_by(|t| t.points.desc()).run()?;
 assert_eq!(open.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 1]);
 
 let by_priority: Groups<Priority, &Ticket> = tickets.group_by(q!(|t| t.meta.priority)).collect().run()?;
@@ -420,7 +420,6 @@ qualified `having` subqueries:
 let large = orders
     .with(items.having(|g| g.at_least(2)).on(|o, i| o.id == i.order_id))
     .select(|o| o.id)
-    .all()
     .run()?;
 assert_eq!(large, [1]);
 
@@ -429,7 +428,6 @@ let regions: Vec<String> = orders
     .select(|o| o.region)
     .distinct()
     .order_by(|r| *r)
-    .all()
     .run()?;
 assert_eq!(regions, ["NA"]);
 
@@ -440,7 +438,6 @@ let by_region: Vec<(String, u64, Decimal)> = orders
     .group_by(|r| r.0)
     .select(|g| (g.key, g.count(), g.sum(|r| r.1)))
     .order_by(|r| r.0)
-    .all()
     .run()?;
 assert_eq!(by_region, [("NA".into(), 2, dec("36.00"))]);
 ```
@@ -460,20 +457,19 @@ let samples = vec![
     Sample { active: true, score: 80 },
     Sample { active: true, score: 95 },
 ];
-let scores = std::sync::Mutex::new(Vec::new());
+let mut scores = Vec::new();
 let (_, report) = samples
     .query(|s| s.active)
     .select(|s| s.score)
-    .all()
     .monitor(
         Monitor::new()
             .on_start(|facts| assert_eq!(facts.input_total, Some(3)))
-            .on_item(|score: &i64, _| scores.lock().unwrap().push(*score))
+            .on_item(|score: &i64, _| scores.push(*score))
             .on_percent(|p| println!("{p}%")),
     )
     .report()
     .run()?;
-assert_eq!(scores.into_inner().unwrap(), [80, 95]);
+assert_eq!(scores, [80, 95]);
 assert_eq!((report.progress.seen, report.progress.yielded), (Some(3), 2));
 ```
 
@@ -485,7 +481,7 @@ validates batches, explains failed clauses, audits sources (`.audit(&policy)`), 
 redundant or contradictory rules (`policy.audit_rules()`).
 
 Save an audit with `Ticket::plan().audit(&policy)` and run it on multiple sources
-with `source.exec(&audit)`. Its plan contains the violation predicate.
+with `source.ask(&audit)`. Its plan contains the violation predicate.
 
 `audit_slice`, `triage` and source audits stop on the first evaluation error
 in the required predicate. `validate` preserves the input in either

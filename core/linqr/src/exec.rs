@@ -1583,7 +1583,7 @@ where
 }
 
 // ============================================================================
-// 4. `DX4` Domain Terminals (`KeyArg`, `find`, `every`, `none`, `top`, `bottom`, `pluck`)
+// 4. `DX4` Domain Terminals (`KeyArg`, `find`, `every`, `none`, `top`, `bottom`)
 //    and Canonical `Plan` / `Query` / `LinqSource` Terminal Methods
 // ============================================================================
 
@@ -1713,14 +1713,6 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         self.order_by(f).take(n).all()
     }
 
-    /// Detached projection-and-fetch shorthand (`select(f).all()`).
-    pub fn pluck<P, F>(self, f: F) -> Question<T, AllOp<P::Out, Projected>>
-    where
-        P: IntoSelect<O>,
-        F: Fn(&O::Proxy) -> P,
-    {
-        self.select(f).all()
-    }
 }
 
 /// A saved row decoder inherits ownership from the prefix just like `Plan::then`.
@@ -1774,12 +1766,60 @@ impl<M: WholeRowMode, T: Queryable> After<M> for AuditOp<T> {
 
 impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S, O, M, I> {
     /// Compose the saved question with the current output before opening the source.
-    pub fn exec<K: After<M>>(
+    pub fn ask<K: After<M>>(
         self,
         suffix: &Question<O, K>,
     ) -> Exec<S, Question<S::Entity, K::Decoder>> {
         let (source, prefix) = self.into_parts();
         Exec::new(source, suffix.prepend(prefix))
+    }
+}
+
+/// The question a query asks when it is run without a terminal: all of its rows.
+type AllRows<S, Out, M> = Question<<S as LinqSource>::Entity, AllOp<Out, M>>;
+
+impl<S: LinqSource, Out, M, I: crate::join::QueryInput<S>> Query<S, Out, M, I> {
+    /// Fetches all selected rows on a synchronous source. Shorthand for `.all().run()`.
+    #[allow(clippy::type_complexity)]
+    pub fn run(
+        self,
+    ) -> Result<
+        <AllRows<S, Out, M> as ExecSync<S>>::Output,
+        <AllRows<S, Out, M> as ExecSync<S>>::Error,
+    >
+    where
+        AllRows<S, Out, M>: ExecSync<S>,
+    {
+        self.all().run()
+    }
+
+    /// Observes the fetch of all selected rows. Shorthand for `.all().monitor(monitor)`.
+    pub fn monitor<Mon>(self, monitor: Mon) -> Exec<S, AllRows<S, Out, M>, Mon>
+    where
+        AllRows<S, Out, M>: ExecAsync<S, ()>,
+        Mon: Observe<<AllRows<S, Out, M> as ExecAsync<S, ()>>::Item>,
+    {
+        self.all().monitor(monitor)
+    }
+
+    /// Requests the [`RunReport`] beside all selected rows. Shorthand for `.all().report()`.
+    pub fn report(self) -> ExecReport<S, AllRows<S, Out, M>, ()> {
+        self.all().report()
+    }
+}
+
+/// Awaiting a query fetches all selected rows. Shorthand for `.all().await`.
+impl<S, Out, M, I> IntoFuture for Query<S, Out, M, I>
+where
+    S: LinqSource,
+    I: crate::join::QueryInput<S>,
+    AllRows<S, Out, M>: ExecAsync<S>,
+{
+    type Output = <Exec<S, AllRows<S, Out, M>> as IntoFuture>::Output;
+    type IntoFuture = <Exec<S, AllRows<S, Out, M>> as IntoFuture>::IntoFuture;
+
+    fn into_future(self) -> Self::IntoFuture {
+        self.all().into_future()
     }
 }
 
@@ -1901,16 +1941,6 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S, O, 
     {
         let (source, plan) = self.into_parts();
         Exec::new(source, plan.bottom(n, f))
-    }
-
-    /// Projects `f` and fetches all results (`select(f).all()`).
-    pub fn pluck<P, F>(self, f: F) -> Exec<S, Question<S::Entity, AllOp<P::Out, Projected>>>
-    where
-        P: IntoSelect<O>,
-        F: Fn(&O::Proxy) -> P,
-    {
-        let (source, plan) = self.into_parts();
-        Exec::new(source, plan.pluck(f))
     }
 
     /// Sums `f` with checked associative accumulation.
@@ -2035,8 +2065,8 @@ mod tests {
         let calls = Cell::new(0);
         let question = Question::new(Plan::<Row>::new().logical, Probe(&calls));
         let rows = vec![Row { id: 1 }];
-        let mut memory = std::pin::pin!((&rows).exec(&question).into_future());
-        let mut adapter = std::pin::pin!(Source.exec(&question).into_future());
+        let mut memory = std::pin::pin!((&rows).ask(&question).into_future());
+        let mut adapter = std::pin::pin!(Source.ask(&question).into_future());
         assert_eq!(calls.get(), 0);
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(memory.as_mut().poll(&mut cx), Poll::Ready(Ok(1)));

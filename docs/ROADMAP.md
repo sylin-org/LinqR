@@ -10,6 +10,7 @@ supported operations, see the [query reference](QUERY.md) and the
 
 | Question | Evidence needed |
 | --- | --- |
+| Can a scoped, permitted or guarded handle be asked more than once without a borrow? | A table already is. A derived handle is a source by value, so reuse is written `(&tenant).query(..)`. Show that a borrowed form keeps the mandatory scope sealed ahead of stage 0 in every terminal, join input and relationship filter. |
 | Can a detached plan bind through `query(&plan)`? | Ordinary closure parameters still infer. Binding after a projection preserves the output type, stage order, row ownership and early refusals. |
 | How can capture stay cheap on small inputs? | Measure fresh and saved predicates over nullable fields and text alongside the [native loop](VERIFICATION.md#the-open-tickets-benchmark). A reused closure site must observe current values. |
 | Which combinations of fields establish a unique order? | Prove that a declared composite key remains unique after projection and grouping. Compare consecutive pages with a complete ordered result, including ties and missing values. |

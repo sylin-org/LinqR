@@ -70,16 +70,16 @@ fn a_measure_cannot_alias_a_local_expression_or_a_missing_slot() {
     let valid = Ticket::plan().summarize(|outer| {
         let sum = outer.sum(|t| t.id + 1);
         let other = Ticket::plan().query(|t| t.points + 500 > 0).summarize(|_| sum);
-        foreign(data.exec(&other).run());
+        foreign(data.ask(&other).run());
         let sum = outer.sum(|t| t.id + 1);
         let missing = Ticket::plan().summarize(|_| sum);
-        foreign(data.exec(&missing).run());
-        foreign(Vec::<Ticket>::new().exec(&missing).run());
+        foreign(data.ask(&missing).run());
+        foreign(Vec::<Ticket>::new().ask(&missing).run());
         let nested = Ticket::plan().summarize(|s| (s.count(), outer.avg(|t| t.id + 1)));
-        foreign(data.exec(&nested).run());
+        foreign(data.ask(&nested).run());
         outer.sum(|t| t.id + 1)
     });
-    assert_eq!(data.exec(&valid).run(), Ok(5));
+    assert_eq!(data.ask(&valid).run(), Ok(5));
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn a_direct_measure_cannot_alias_the_same_field_number_on_another_type() {
     let _ = Ticket::plan().summarize(|outer| {
         let sum = outer.sum(|t| t.id);
         let inner = Swapped::plan().summarize(|_| sum);
-        foreign(other.exec(&inner).run());
+        foreign(other.ask(&inner).run());
         outer.sum(|t| t.id + 1)
     });
 }
@@ -179,7 +179,7 @@ fn derived_shapes_validate_every_leaf_before_projection_mapping() {
     let valid = Ticket::plan().summarize(|s| {
         let invalid = Ticket::plan().select(|t| t.points)
             .summarize(|local| Totals(local.count(), s.sum(|t| t.id)));
-        foreign(data.exec(&invalid).run());
+        foreign(data.ask(&invalid).run());
         let by_points = Ticket::plan().select(|t| t.points).group_by(|p| *p)
             .select(|g| Totals(g.count(), s.sum(|t| t.id)));
         foreign(data.apply(&by_points).all().run());
@@ -187,7 +187,7 @@ fn derived_shapes_validate_every_leaf_before_projection_mapping() {
             .select(|g| (g.key, (s.count(), g.rows()))).all().run());
         Totals(s.count(), s.sum(|t| t.points))
     });
-    assert_eq!(data.exec(&valid).run(), Ok(Totals { count: 2, sum: 30 }));
+    assert_eq!(data.ask(&valid).run(), Ok(Totals { count: 2, sum: 30 }));
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn slots_remain_distinct_across_builders_and_threads() {
     }).join().unwrap();
     let invalid = Ticket::plan().summarize(|_| slot);
     send_sync(&invalid);
-    foreign(data.exec(&invalid).run());
+    foreign(data.ask(&invalid).run());
 }
 
 #[test]

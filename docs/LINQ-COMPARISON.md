@@ -21,7 +21,7 @@ and check the [semantic differences](#semantic-differences-that-matter-in-a-port
 | Capability | `Enumerable` / `AsyncEnumerable` | `Queryable` and provider examples | LinqR |
 | --- | --- | --- | --- |
 | Filter & Boolean algebra | `Where` | `Where` commonly translates. | `query`, `or`, `unless`, `when`, `when_some`, plus `Filter<T>` `&`, `\|`, `!` and single-row `matches` / `classify` / `transition`. |
-| Project fields, calculations or dynamic subsets | `Select` | Scalar, tuple and record projections. | `select` into fields, tuples, computed scalars, `#[derive(Projection)]` structs, `.pluck(..)`, or runtime `ScalarRow` (`select_fields`). |
+| Project fields, calculations or dynamic subsets | `Select` | Scalar, tuple and record projections. | `select` into fields, tuples, computed scalars, `#[derive(Projection)]` structs, or runtime `ScalarRow` (`select_fields`). |
 | Sort, windows & keyset seek | `OrderBy`, `ThenBy`, `Skip`, `Take` | Basic paging commonly translates. | `order_by`, `skip`, `take`, `top(n, ..)`, `bottom(n, ..)`, and stateless keyset `.seek_after(cursor, limit)`. |
 | Distinct | `Distinct`, `DistinctBy` | Common SQL/MongoDB translations. | `.distinct()` across collections, SQLite, PostgreSQL, JsonDoc, and MongoDB (`Feed` refuses upfront). |
 | Quantifiers & key lookup | `Any`, `All`, `Count`, `FirstOrDefault`, `Find` | Translate subject to provider. | `exists`, `every`, `none`, `at_least(n)`, `is_unique`, `count`, `one`, and `HasKey` `.find(key)`. |
@@ -55,10 +55,9 @@ var ids = await FirstOpenIds(db.Tickets).ToListAsync();
 ```rust
 let first_open_ids = Ticket::plan().query(|t| t.open)
     .order_by(|t| t.id).take(10).select(|t| t.id);
-let ids = tickets.apply(&first_open_ids).all().run()?;
-(&sqlite)
+let ids = tickets.apply(&first_open_ids).run()?;
+sqlite
     .apply(&first_open_ids)
-    .all()
     .monitor(Monitor::new().on_item(|id: &i64, _| show_id(*id)))
     .await?;
 ```

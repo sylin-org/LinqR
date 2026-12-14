@@ -54,8 +54,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let entering = proposed.except(&current);
     let leaving = current.except(&proposed);
-    let added = tickets.apply(&entering).select(|t| t.id).all().run()?;
-    let removed = tickets.apply(&leaving).select(|t| t.id).all().run()?;
+    let added = tickets.apply(&entering).select(|t| t.id).run()?;
+    let removed = tickets.apply(&leaving).select(|t| t.id).run()?;
     println!("Entering {added:?}, leaving {removed:?}");
 
     Ok(())
@@ -77,7 +77,7 @@ Entering [42], leaving [41]
 | `tickets.apply(&current)` | The rule bound to these tickets. Use `.query(…)` for an inline closure. |
 | `.count()` on that query | A pending request for a number. No rows have been read. |
 | `.run()?` | Execute synchronously. In async Rust, `.await?` starts execution when first polled. |
-| `.select(…).all().run()?` | Collect just the selected values. Here those values are ticket IDs. |
+| `.select(…).run()?` | Collect just the selected values. Here those values are ticket IDs. |
 
 ## Change one character
 

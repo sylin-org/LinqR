@@ -42,18 +42,18 @@ async fn detached_questions_reuse_native_terminals() -> anyhow::Result<()> {
         .clone()
         .summarize(|g| (g.count(), g.sum(|t| t.points), g.avg(|t| t.points)));
     let cost = open.clone().sum(q!(|t| t.points));
-    assert_eq!(rows.exec(&cost).run()?, 11);
-    assert_eq!(table.exec(&cost).await?, 11);
-    assert_eq!((&table.scoped(|t| t.id < 2)).exec(&cost).await?, 8);
-    assert_eq!(table.exec(&dashboard).await?, (4, 11, Some(2.75)));
-    assert_eq!(rows.exec(&dashboard).run()?, table.exec(&dashboard).await?);
-    assert_eq!(Feed::new(stream::iter(tickets())).exec(&cost).await?, 11);
-    assert_eq!(table.exec(&open.clone().count()).await?, 4);
-    assert!(table.exec(&open.clone().exists()).await?);
-    assert!(rows.exec(&open.clone().at_least(4)).run()?);
-    assert!(!table.exec(&open.clone().is_unique()).await?);
-    assert_eq!(rows.exec(&open.clone().min(|t| t.points)).run()?, Some(0));
-    assert_eq!(rows.exec(&open.clone().max(|t| t.points)).run()?, Some(8));
+    assert_eq!(rows.ask(&cost).run()?, 11);
+    assert_eq!(table.ask(&cost).await?, 11);
+    assert_eq!((&table.scoped(|t| t.id < 2)).ask(&cost).await?, 8);
+    assert_eq!(table.ask(&dashboard).await?, (4, 11, Some(2.75)));
+    assert_eq!(rows.ask(&dashboard).run()?, table.ask(&dashboard).await?);
+    assert_eq!(Feed::new(stream::iter(tickets())).ask(&cost).await?, 11);
+    assert_eq!(table.ask(&open.clone().count()).await?, 4);
+    assert!(table.ask(&open.clone().exists()).await?);
+    assert!(rows.ask(&open.clone().at_least(4)).run()?);
+    assert!(!table.ask(&open.clone().is_unique()).await?);
+    assert_eq!(rows.ask(&open.clone().min(|t| t.points)).run()?, Some(0));
+    assert_eq!(rows.ask(&open.clone().max(|t| t.points)).run()?, Some(8));
 
     let unique = open.clone().take(4).is_unique();
     assert_eq!(table.explain(&unique)?.logical, unique.describe());
@@ -74,8 +74,8 @@ async fn detached_questions_reuse_native_terminals() -> anyhow::Result<()> {
         open.exists().describe()
     );
     let checked = Ticket::plan().select(|t| t.points / t.id).count();
-    assert_eq!(rows.exec(&checked).run(), Err(EvalError::DivisionByZero));
-    assert!(table.exec(&checked).await.is_err());
+    assert_eq!(rows.ask(&checked).run(), Err(EvalError::DivisionByZero));
+    assert!(table.ask(&checked).await.is_err());
     Ok(())
 }
 
@@ -121,7 +121,7 @@ async fn a_refresh_uses_the_same_bound_question_and_releases_the_reader() -> any
     let mut changes = table.watch_on(&cost, signals);
     assert_eq!(changes.next().await.transpose()?, Some(11));
     assert!(changes.next().await.is_none());
-    assert_eq!(table.exec(&cost).await?, 11);
+    assert_eq!(table.ask(&cost).await?, 11);
     Ok(())
 }
 
@@ -139,8 +139,8 @@ async fn arguments_are_independent_of_literals_and_other_bindings() -> anyhow::R
         q!(Ticket => |r| r.points != 0)(t)
     }
     let helper = filter!(Ticket => |t, floor: i64| nonzero(t) && t.points >= floor);
-    assert_eq!(rows.exec(&helper(8).into_plan().count()).run()?, 2);
-    assert_eq!(rows.exec(&helper(0).into_plan().count()).run()?, 3);
+    assert_eq!(rows.ask(&helper(8).into_plan().count()).run()?, 2);
+    assert_eq!(rows.ask(&helper(0).into_plan().count()).run()?, 3);
     let original = between(0, 0);
     for (lo, hi) in [(0, 0), (0, 8), (8, 3), (2, 4), (8, 8), (0, 0)] {
         let expected = rows
@@ -148,8 +148,8 @@ async fn arguments_are_independent_of_literals_and_other_bindings() -> anyhow::R
             .filter(|t| t.points >= lo && t.points <= hi && t.id != 0)
             .count();
         let question = between(lo, hi).into_plan().count();
-        assert_eq!(rows.exec(&question).run()?, expected);
-        assert_eq!(table.exec(&question).await?, expected);
+        assert_eq!(rows.ask(&question).run()?, expected);
+        assert_eq!(table.ask(&question).await?, expected);
         assert_eq!(
             rows.apply(&minimum(lo)).count().run()?,
             rows.iter().filter(|t| t.points >= lo).count()
@@ -265,7 +265,7 @@ async fn scalar_delivery_has_one_result_even_for_an_empty_population() -> anyhow
     let seen = Mutex::new(Vec::new());
     let percents = Mutex::new(Vec::new());
     let (_, report) = rows
-        .exec(&cost)
+        .ask(&cost)
         .monitor(
             Monitor::new()
                 .on_item(|n: &i64, _| seen.lock().unwrap().push(*n))
@@ -278,18 +278,18 @@ async fn scalar_delivery_has_one_result_even_for_an_empty_population() -> anyhow
     assert_eq!(*percents.lock().unwrap(), [0, 100]);
 
     table
-        .exec(&cost)
+        .ask(&cost)
         .monitor(Monitor::new().on_item(|n: &i64, _| seen.lock().unwrap().push(*n)))
         .await?;
     Feed::new(stream::empty::<Ticket>())
-        .exec(&cost)
+        .ask(&cost)
         .monitor(Monitor::new().on_item(|n: &i64, _| seen.lock().unwrap().push(*n)))
         .await?;
     assert_eq!(*seen.lock().unwrap(), [0, 0, 0]);
 
     let fail = Ticket::plan().sum(|t| t.points / t.id);
     assert!(tickets()
-        .exec(&fail)
+        .ask(&fail)
         .monitor(Monitor::new().on_finish(|_| panic!("failed execution")))
         .run()
         .is_err());
@@ -317,7 +317,7 @@ async fn first_render_and_later_updates_share_one_observation() -> anyhow::Resul
         points: 1,
     })?;
     assert_eq!(subscription.try_next().await?, None);
-    assert_eq!((&writable).exec(&q).await?, 7);
+    assert_eq!((&writable).ask(&q).await?, 7);
     Ok(())
 }
 
@@ -414,10 +414,10 @@ struct Wide {
 
 fn extrema(rows: &Vec<Wide>) -> Result<(Option<i64>, Option<i64>, Option<f64>), EvalError> {
     Ok((
-        rows.exec(&Wide::plan().query(|t| t.a && t.g).min(|t| t.points))
+        rows.ask(&Wide::plan().query(|t| t.a && t.g).min(|t| t.points))
             .run()?,
-        rows.exec(&Wide::plan().max(|t| t.points)).run()?,
-        rows.exec(&Wide::plan().avg(|t| t.points)).run()?,
+        rows.ask(&Wide::plan().max(|t| t.points)).run()?,
+        rows.ask(&Wide::plan().avg(|t| t.points)).run()?,
     ))
 }
 
@@ -599,19 +599,19 @@ async fn the_same_question_stops_at_its_first_answer_on_a_snapshot_and_an_open_f
     };
     let accepted = Ticket::plan().query(|t| t.open).query(|t| 10 / t.points > 0);
     let decision = accepted.clone().exists();
-    assert_eq!(input().exec(&decision).run(), Ok(true));
+    assert_eq!(input().ask(&decision).run(), Ok(true));
     let arrivals = stream::iter(input()).chain(stream::pending());
     assert_eq!(
-        Feed::new(arrivals).exec(&decision).into_future().now_or_never(),
+        Feed::new(arrivals).ask(&decision).into_future().now_or_never(),
         Some(Ok(true))
     );
     assert!(Feed::new(stream::iter(input()))
-        .exec(&accepted.count())
+        .ask(&accepted.count())
         .await
         .is_err());
     assert_eq!(
         input()
-            .exec(&Ticket::plan().query(|t| 10 / t.points > 0).count())
+            .ask(&Ticket::plan().query(|t| 10 / t.points > 0).count())
             .run(),
         Err(EvalError::DivisionByZero)
     );

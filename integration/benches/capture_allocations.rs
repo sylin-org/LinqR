@@ -70,14 +70,14 @@ fn main() {
     let filter = Ticket::plan().query(|t| t.open);
     let search = filter.clone().exists();
     let total = filter.clone().sum(|t| t.points);
-    let bind = count(|_| black_box(&tickets).exec(&total));
+    let bind = count(|_| black_box(&tickets).ask(&total));
     let saved = count(|_| black_box(&tickets).apply(&filter).exists().run().unwrap());
-    let hit = count(|_| black_box(&tickets).exec(&search).run().unwrap());
-    let sum = count(|_| black_box(&tickets).exec(&total).run().unwrap());
+    let hit = count(|_| black_box(&tickets).ask(&search).run().unwrap());
+    let sum = count(|_| black_box(&tickets).ask(&total).run().unwrap());
     let ready = count(|_| {
         use std::future::{Future, IntoFuture};
         use std::task::{Context, Poll, Waker};
-        let mut fut = std::pin::pin!(black_box(&tickets).exec(&total).into_future());
+        let mut fut = std::pin::pin!(black_box(&tickets).ask(&total).into_future());
         assert_eq!(
             fut.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Ok(9))

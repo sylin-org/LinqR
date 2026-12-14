@@ -489,11 +489,11 @@ fn proptest_observable_compositions_match_rust() {
             12 => {
                 let q = range(lo, hi).into_plan().sum(|l| l.units);
                 let expected = population.map(|l| l.units).sum::<i64>();
-                assert_eq!(lines.exec(&q).run().unwrap(), expected);
-                assert_eq!(js.exec(&q).run().unwrap(), expected);
-                assert_eq!(rt.block_on(async { sq.exec(&q).await }).unwrap(), expected);
-                if let Some(pg) = &table { assert_eq!(rt.block_on(async { pg.exec(&q).await }).unwrap(), expected); }
-                if let Some(coll) = &coll { assert_eq!(coll.exec(&q).run().unwrap(), expected); }
+                assert_eq!(lines.ask(&q).run().unwrap(), expected);
+                assert_eq!(js.ask(&q).run().unwrap(), expected);
+                assert_eq!(rt.block_on(async { sq.ask(&q).await }).unwrap(), expected);
+                if let Some(pg) = &table { assert_eq!(rt.block_on(async { pg.ask(&q).await }).unwrap(), expected); }
+                if let Some(coll) = &coll { assert_eq!(coll.ask(&q).run().unwrap(), expected); }
             }
             13..=15 => {
                 let expected = lines.iter().filter(|left| {

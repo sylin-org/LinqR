@@ -25,14 +25,38 @@ use crate::ir::{eval_fields, ExprId, ExprNode as N, FieldId, LogicalStage, PlanA
 use crate::policy::{Policy, RuleSeverity};
 use crate::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::marker::PhantomData;
 
 const PRODUCT_BUDGET: usize = 65_536;
 
-/// Values keyed by column path, in schema order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Witness(pub Vec<(Vec<&'static str>, Scalar)>);
+/// Values for a row of `T`, keyed by column path, in schema order.
+pub struct Witness<T>(
+    pub Vec<(Vec<&'static str>, Scalar)>,
+    PhantomData<fn() -> T>,
+);
 
-impl Witness {
+impl<T> Clone for Witness<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), PhantomData)
+    }
+}
+
+impl<T> fmt::Debug for Witness<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Witness").field(&self.0).finish()
+    }
+}
+
+impl<T> PartialEq for Witness<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T> Eq for Witness<T> {}
+
+impl<T> Witness<T> {
     /// Looks up the witness scalar assigned to `path` (e.g. `&["price"]` or `&["meta", "tier"]`).
     pub fn get(&self, path: &[&str]) -> Option<&Scalar> {
         self.0
@@ -41,16 +65,19 @@ impl Witness {
             .map(|(_, s)| s)
     }
 
+}
+
+impl<T: Queryable> Witness<T> {
     /// Hydrates a full entity, filling required siblings of present objects
     /// with type-appropriate defaults and leaving unconstrained options absent.
-    pub fn materialize<T: Queryable>(&self) -> Result<T, DecodeError> {
+    pub fn materialize(&self) -> Result<T, DecodeError> {
         self.complete()?
             .ok_or_else(|| DecodeError::new("inconsistent optional object"))
     }
 
     // None rules out an impossible assignment. A decode error instead means
     // that we could not construct a representative, so no proof follows.
-    fn complete<T: Queryable>(&self) -> Result<Option<T>, DecodeError> {
+    fn complete(&self) -> Result<Option<T>, DecodeError> {
         let schema = T::schema();
         let mut scalars = Vec::with_capacity(schema.columns.len());
         for (idx, col) in schema.columns.iter().enumerate() {
@@ -79,30 +106,22 @@ impl Witness {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Satisfiability {
-    Satisfiable(Witness),
+/// Whether some row of `T` satisfies a filter, with an example row when one was found.
+pub enum Satisfiability<T> {
+    Satisfiable(Witness<T>),
     Unsatisfiable,
     Unknown,
 }
 
-impl Satisfiability {
-    pub fn witness(&self) -> Option<&Witness> {
+impl<T> Satisfiability<T> {
+    pub fn witness(&self) -> Option<&Witness<T>> {
         match self {
             Self::Satisfiable(w) => Some(w),
             _ => None,
         }
     }
 
-    /// Hydrates a concrete entity `T` when `self` is [`Satisfiability::Satisfiable`].
-    pub fn materialize<T: Queryable>(&self) -> Result<Option<T>, DecodeError> {
-        match self {
-            Self::Satisfiable(w) => w.materialize::<T>().map(Some),
-            _ => Ok(None),
-        }
-    }
-
-    fn absence(self) -> Proof {
+    fn absence(self) -> Proof<T> {
         match self {
             Self::Unsatisfiable => Proof::Proven,
             Self::Satisfiable(w) => Proof::Counterexample(w),
@@ -111,56 +130,165 @@ impl Satisfiability {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Proof {
-    Proven,
-    Counterexample(Witness),
-    Unknown,
-}
-
-impl Proof {
-    pub fn counterexample(&self) -> Option<&Witness> {
+impl<T: Queryable> Satisfiability<T> {
+    /// Hydrates a concrete entity when `self` is [`Satisfiability::Satisfiable`].
+    pub fn materialize(&self) -> Result<Option<T>, DecodeError> {
         match self {
-            Self::Counterexample(w) => Some(w),
-            _ => None,
-        }
-    }
-
-    /// Hydrates a concrete counterexample entity `T` when `self` is [`Proof::Counterexample`].
-    pub fn materialize_counterexample<T: Queryable>(&self) -> Result<Option<T>, DecodeError> {
-        match self {
-            Self::Counterexample(w) => w.materialize::<T>().map(Some),
+            Self::Satisfiable(w) => w.materialize().map(Some),
             _ => Ok(None),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Comparison {
-    /// Accepted by the new filter only.
-    pub added: Satisfiability,
-    /// Accepted by the original filter only.
-    pub removed: Satisfiability,
+/// Whether a claim about rows of `T` holds, with a row that refutes it when one was found.
+pub enum Proof<T> {
+    Proven,
+    Counterexample(Witness<T>),
+    Unknown,
 }
 
+impl<T> Proof<T> {
+    pub fn counterexample(&self) -> Option<&Witness<T>> {
+        match self {
+            Self::Counterexample(w) => Some(w),
+            _ => None,
+        }
+    }
+}
+
+impl<T: Queryable> Proof<T> {
+    /// Hydrates a concrete counterexample entity when `self` is [`Proof::Counterexample`].
+    pub fn materialize_counterexample(&self) -> Result<Option<T>, DecodeError> {
+        match self {
+            Self::Counterexample(w) => w.materialize().map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// How the rows of `T` a filter accepts differ from another filter's.
+pub struct Comparison<T> {
+    /// Accepted by the new filter only.
+    pub added: Satisfiability<T>,
+    /// Accepted by the original filter only.
+    pub removed: Satisfiability<T>,
+}
+
+// The entity type is a marker here, so these hold for every `T`. A derive would require
+// the entity itself to be `Clone`, `Debug` and `Eq`.
+impl<T> Clone for Satisfiability<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Satisfiable(w) => Self::Satisfiable(w.clone()),
+            Self::Unsatisfiable => Self::Unsatisfiable,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl<T> fmt::Debug for Satisfiability<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Satisfiable(w) => f.debug_tuple("Satisfiable").field(w).finish(),
+            Self::Unsatisfiable => f.write_str("Unsatisfiable"),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
+impl<T> PartialEq for Satisfiability<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Satisfiable(a), Self::Satisfiable(b)) => a == b,
+            (Self::Unsatisfiable, Self::Unsatisfiable) | (Self::Unknown, Self::Unknown) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<T> Eq for Satisfiability<T> {}
+
+impl<T> Clone for Proof<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Proven => Self::Proven,
+            Self::Counterexample(w) => Self::Counterexample(w.clone()),
+            Self::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl<T> fmt::Debug for Proof<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Proven => f.write_str("Proven"),
+            Self::Counterexample(w) => f.debug_tuple("Counterexample").field(w).finish(),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
+impl<T> PartialEq for Proof<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Counterexample(a), Self::Counterexample(b)) => a == b,
+            (Self::Proven, Self::Proven) | (Self::Unknown, Self::Unknown) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<T> Eq for Proof<T> {}
+
+impl<T> Clone for Comparison<T> {
+    fn clone(&self) -> Self {
+        Self {
+            added: self.added.clone(),
+            removed: self.removed.clone(),
+        }
+    }
+}
+
+impl<T> fmt::Debug for Comparison<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Comparison")
+            .field("added", &self.added)
+            .field("removed", &self.removed)
+            .finish()
+    }
+}
+
+impl<T> PartialEq for Comparison<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.added == other.added && self.removed == other.removed
+    }
+}
+
+impl<T> Eq for Comparison<T> {}
+
 pub trait Verify {
-    fn is_satisfiable(&self) -> Satisfiability;
-    fn is_subset_of(&self, other: &Self) -> Proof;
-    fn is_disjoint(&self, other: &Self) -> Proof;
-    fn compare(&self, new: &Self) -> Comparison;
+    /// The row type the filter is about. Witnesses and counterexamples materialize into it.
+    type Entity;
+
+    fn is_satisfiable(&self) -> Satisfiability<Self::Entity>;
+    fn is_subset_of(&self, other: &Self) -> Proof<Self::Entity>;
+    fn is_disjoint(&self, other: &Self) -> Proof<Self::Entity>;
+    fn compare(&self, new: &Self) -> Comparison<Self::Entity>;
 }
 
 impl<T: Queryable> Verify for Filter<T> {
-    fn is_satisfiable(&self) -> Satisfiability {
+    type Entity = T;
+
+    fn is_satisfiable(&self) -> Satisfiability<T> {
         search(self, &Filter::empty(), |a, _| a)
     }
-    fn is_subset_of(&self, other: &Self) -> Proof {
+    fn is_subset_of(&self, other: &Self) -> Proof<T> {
         search(self, other, |a, b| a && !b).absence()
     }
-    fn is_disjoint(&self, other: &Self) -> Proof {
+    fn is_disjoint(&self, other: &Self) -> Proof<T> {
         search(self, other, |a, b| a && b).absence()
     }
-    fn compare(&self, new: &Self) -> Comparison {
+    fn compare(&self, new: &Self) -> Comparison<T> {
         Comparison {
             added: search(self, new, |a, b| b && !a),
             removed: search(self, new, |a, b| a && !b),
@@ -168,15 +296,15 @@ impl<T: Queryable> Verify for Filter<T> {
     }
 }
 
-pub fn is_satisfiable<T: Queryable>(filter: &Filter<T>) -> Satisfiability {
+pub fn is_satisfiable<T: Queryable>(filter: &Filter<T>) -> Satisfiability<T> {
     filter.is_satisfiable()
 }
 
-pub fn implies<T: Queryable>(lhs: &Filter<T>, rhs: &Filter<T>) -> Proof {
+pub fn implies<T: Queryable>(lhs: &Filter<T>, rhs: &Filter<T>) -> Proof<T> {
     lhs.is_subset_of(rhs)
 }
 
-pub fn are_equivalent<T: Queryable>(lhs: &Filter<T>, rhs: &Filter<T>) -> Proof {
+pub fn are_equivalent<T: Queryable>(lhs: &Filter<T>, rhs: &Filter<T>) -> Proof<T> {
     match lhs.is_subset_of(rhs) {
         Proof::Proven => rhs.is_subset_of(lhs),
         other => other,
@@ -1172,7 +1300,7 @@ fn search<T: Queryable>(
     a: &Filter<T>,
     b: &Filter<T>,
     test: fn(bool, bool) -> bool,
-) -> Satisfiability {
+) -> Satisfiability<T> {
     use Satisfiability::*;
     let mut collected = Collected::default();
     if collect_plan(a, &mut collected).is_none() || collect_plan(b, &mut collected).is_none() {
@@ -1278,8 +1406,8 @@ fn search<T: Queryable>(
                     (schema.columns[i].path.clone(), row[i].clone())
                 })
                 .collect();
-            let witness = Witness(fields);
-            let entity = match witness.complete::<T>() {
+            let witness = Witness::<T>(fields, PhantomData);
+            let entity = match witness.complete() {
                 Ok(None) => continue,
                 Ok(Some(entity)) => entity,
                 Err(_) => {
@@ -1348,7 +1476,7 @@ mod tests {
         let plain = Envelope::filter(|e| e.event.audit.score == Some(5));
         let row = explicit
             .is_satisfiable()
-            .materialize::<Envelope>()
+            .materialize()
             .unwrap()
             .unwrap();
         assert!(plain.matches(&row).unwrap());
@@ -1359,7 +1487,7 @@ mod tests {
         let parent_only = Envelope::filter(|e| e.event.is_some() && e.event.audit.is_none());
         let row = parent_only
             .is_satisfiable()
-            .materialize::<Envelope>()
+            .materialize()
             .unwrap()
             .unwrap();
         assert!(row.event.unwrap().audit.is_none());
@@ -1400,7 +1528,7 @@ mod tests {
         let row = absent
             .compare(&scored)
             .added
-            .materialize::<Event>()
+            .materialize()
             .unwrap()
             .unwrap();
         assert!(!absent.matches(&row).unwrap());
@@ -1408,7 +1536,7 @@ mod tests {
         assert!(row.audit.unwrap().note.is_none());
         let row = absent
             .is_satisfiable()
-            .materialize::<Event>()
+            .materialize()
             .unwrap()
             .unwrap();
         assert!(row.audit.is_none());
@@ -1431,7 +1559,7 @@ mod tests {
             d.margin > Decimal::from(1) && d.margin < Decimal::from(2) && d.status == Status::Review
         });
         let sat = dec_between.is_satisfiable();
-        let entity = sat.materialize::<Deal>().unwrap().expect("satisfiable witness");
+        let entity = sat.materialize().unwrap().expect("satisfiable witness");
         assert!(dec_between.matches(&entity).unwrap());
         assert_eq!(entity.status, Status::Review);
         assert!(entity.margin > Decimal::from(1) && entity.margin < Decimal::from(2));
@@ -1461,7 +1589,7 @@ mod tests {
                 && d.max_price < d.ceiling
                 && d.ceiling < 14
         });
-        let deal = fits.is_satisfiable().materialize::<Deal>().unwrap().unwrap();
+        let deal = fits.is_satisfiable().materialize().unwrap().unwrap();
         assert_eq!((deal.min_price, deal.max_price, deal.ceiling), (11, 12, 13));
     }
 
@@ -1480,7 +1608,7 @@ mod tests {
         let affix = Deal::filter(|d| {
             d.code.starts_with("ab") && d.code.ends_with("ba") && d.code != "aba"
         });
-        let deal = affix.is_satisfiable().materialize::<Deal>().unwrap().unwrap();
+        let deal = affix.is_satisfiable().materialize().unwrap().unwrap();
         assert!(affix.matches(&deal).unwrap());
     }
 
@@ -1501,7 +1629,7 @@ mod tests {
         let above_2p24 = FloatAndDecimalProbe::filter(|s| s.gain > 16_777_216.0_f32);
         let witness = above_2p24
             .is_satisfiable()
-            .materialize::<FloatAndDecimalProbe>()
+            .materialize()
             .unwrap()
             .expect("must find witness >= 16_777_218.0_f32");
         assert!(above_2p24.matches(&witness).unwrap());
@@ -1520,7 +1648,7 @@ mod tests {
         });
         let sub_w = subnormal_chain
             .is_satisfiable()
-            .materialize::<FloatAndDecimalProbe>()
+            .materialize()
             .unwrap()
             .expect("subnormal f32 chain witness");
         assert!(subnormal_chain.matches(&sub_w).unwrap());
@@ -1533,7 +1661,7 @@ mod tests {
         });
         let dec_w = dec_chain
             .is_satisfiable()
-            .materialize::<FloatAndDecimalProbe>()
+            .materialize()
             .unwrap()
             .expect("must find witness in (10, 11)");
         assert!(dec_chain.matches(&dec_w).unwrap());
@@ -1545,7 +1673,7 @@ mod tests {
         });
         let huge_w = huge_chain
             .is_satisfiable()
-            .materialize::<FloatAndDecimalProbe>()
+            .materialize()
             .unwrap()
             .expect("must find witness in (10^27, 10^27 + 1) at scale 1");
         assert!(huge_chain.matches(&huge_w).unwrap());
@@ -1558,7 +1686,7 @@ mod tests {
         });
         let row = interval
             .is_satisfiable()
-            .materialize::<FloatAndDecimalProbe>()
+            .materialize()
             .unwrap()
             .unwrap();
         assert!(interval.matches(&row).unwrap());
@@ -1596,7 +1724,7 @@ mod tests {
         let char_ne = FloatAndDecimalProbe::filter(|s| s.letter != 'a');
         let cw = char_ne
             .is_satisfiable()
-            .materialize::<FloatAndDecimalProbe>()
+            .materialize()
             .unwrap()
             .unwrap();
         assert_ne!(cw.letter, 'a');

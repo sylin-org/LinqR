@@ -1,5 +1,4 @@
 //! Generate a ticket whose eligibility changed and run the same question three ways.
-use futures_util::{stream, TryStreamExt};
 use linqr::prelude::*;
 use linqr_sqlite::Sqlite;
 use linqr_stream::Feed;
@@ -21,7 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(change.removed, Satisfiability::Unsatisfiable);
     let example = change
         .added
-        .materialize::<Ticket>()?
+        .materialize()?
         .expect("a newly eligible ticket");
     assert!(!before.matches(&example)? && after.matches(&example)?);
     println!("Newly eligible {example:?}");
@@ -71,12 +70,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // How many real tickets would the new rule admit?
     let added = after.except(&before);
     let impact = added.count();
-    let local_count = tickets.exec(&impact).run()?;
-    let stored_count = (&table).exec(&impact).await?;
-    let arrivals: Vec<_> = Feed::new(stream::iter(tickets.clone()))
-        .changes(&impact)
-        .try_collect()
-        .await?;
+    let local_count = tickets.ask(&impact).run()?;
+    let stored_count = table.ask(&impact).await?;
+    let arrivals = Feed::replay(tickets.clone()).changes(&impact).await?;
     assert_eq!((local_count, stored_count), (2, 2));
     assert_eq!(arrivals, [1, 2]);
     println!(
@@ -84,12 +80,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let workload = after.sum(|t| t.points);
-    let local = tickets.exec(&workload).run()?;
-    let stored = (&table).exec(&workload).await?;
-    let updates: Vec<i64> = Feed::new(stream::iter(tickets))
-        .changes(&workload)
-        .try_collect()
-        .await?;
+    let local = tickets.ask(&workload).run()?;
+    let stored = table.ask(&workload).await?;
+    let updates = Feed::replay(tickets).changes(&workload).await?;
     assert_eq!((local, stored), (points, points));
     assert_eq!(updates, expected);
     println!("Vec {local}, SQLite {stored}, feed {updates:?}");

@@ -1111,7 +1111,7 @@ async fn rolling_changes_and_signal_driven_watch_on_deliver_distinct_answers() {
         },
     ];
     let count_q = Event::plan().query(|e| e.visible).count();
-    assert_eq!(items.exec(&count_q).run().unwrap(), 2);
+    assert_eq!(items.ask(&count_q).run().unwrap(), 2);
 
     // 1. Rolling answers from a single pass through a Feed:
     let rolling: Vec<usize> = Feed::new(stream::iter(items.clone()))
@@ -1120,6 +1120,12 @@ async fn rolling_changes_and_signal_driven_watch_on_deliver_distinct_answers() {
         .await
         .unwrap();
     assert_eq!(rolling, vec![1, 2]);
+
+    // Awaiting the changes of a replayed feed collects the same answers, with no stream import.
+    assert_eq!(Feed::replay(items.clone()).changes(&count_q).await, Ok(rolling.clone()));
+    assert_eq!(Feed::replay(items.clone()).changes(&count_q).take(1).await, Ok(vec![1]));
+    let failing = Event::plan().sum(|e| e.id - 2);
+    assert!(Feed::replay(items.clone()).changes(&failing).await.is_err());
 
     // 2. Signal-driven `watch_on` only re-evaluates on initial subscription + explicit signal:
     let (mut sig_tx, sig_rx) = mpsc::channel::<()>(4);

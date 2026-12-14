@@ -8,7 +8,7 @@ request and asks the database for the result. A stream provider processes
 rows as they arrive.
 
 Use `apply` to bind a [saved plan](QUERY.md#plans-filters-and-questions) or
-`exec` to answer a saved question. Every terminal returns a lazy `Exec` handle
+`ask` to answer a saved question. Every terminal returns a lazy `Exec` handle
 (`.await` across all sources; `.run()` on synchronous sources). The source
 determines which operations it can execute, how it delivers results and what it
 can report about progress. Unsupported operations return an [error](#errors).
@@ -41,24 +41,21 @@ let table = db.create_table::<Ticket>()?;
 db.insert(&tickets)?;
 ```
 
-For a feed, add `linqr-stream` and `futures-util`. This finite stream replays the
-same tickets in order and stands in for arrivals. Each subscription starts with
-its own empty input.
+For a feed, add `linqr-stream`. This finite feed replays the same tickets in
+order and stands in for arrivals. Each subscription starts with its own empty input.
 
 <!-- example: ticket_feed -->
 ```rust
-use futures_util::{stream, TryStreamExt};
-
-let feed = linqr_stream::Feed::new(stream::iter(tickets));
+let feed = linqr_stream::Feed::replay(tickets);
 ```
 
-After `let updates = feed.changes(&reviews);`, collect the answers from this finite
+After `let updates = feed.changes(&reviews);`, await the answers of this finite
 feed. Tickets 42 and 43 qualify, so the count changes twice. For an unbounded feed,
 [read each answer as it arrives](SCENARIOS.md#19-render-a-total-and-follow-updates).
 
 <!-- example: ticket_answers -->
 ```rust
-assert_eq!(updates.try_collect::<Vec<_>>().await?, [1, 2]);
+assert_eq!(updates.await?, [1, 2]);
 ```
 
 A running sum must fit the output type at every observed prefix.
@@ -200,7 +197,9 @@ collections. `Feed` filters, projects, skips and takes in arrival order. It supp
 one, count, existence, bounded cardinality, `rows()` / `pages(n)` pulls and single-pass
 whole-stream aggregates with constant accumulator space. It refuses sorting, grouping, distinct
 and joins before polling upstream with `FeedError::UnsupportedSort`, `UnsupportedGroup`,
-`UnsupportedDistinct` or `UnsupportedJoin`.
+`UnsupportedDistinct` or `UnsupportedJoin`. `Feed::replay(rows)` builds a feed that delivers
+rows already in memory and then ends. `changes` is a stream, and awaiting it on a feed that
+ends collects every answer in order.
 
 ### MongoDB execution
 
@@ -218,7 +217,6 @@ let urgent: Vec<Ticket> = (&tenant)
     .query(|t| t.open && t.assignee != Some("bot") && t.title.contains("fix"))
     .order_by(|t| ((t.points, SortDir::Desc), t.id))
     .take(10)
-    .all()
     .run()?;
 let points = (&tenant).query(|t| t.open).sum(|t| t.points).run()?;
 let open = (&tenant).query(|t| t.open).count().run()?;
@@ -260,7 +258,7 @@ Use `.report()` on `Exec` when you want `(Output, RunReport)` directly.
 asks the database to plan the query while keeping `ranked` reusable. The report omits predicate
 values, command text and rejected alternatives.
 
-Use `ranked.all().report().await?` (or `.monitor(Monitor::new().on_finish(..))`) to measure
+Use `ranked.report().await?` (or `.monitor(Monitor::new().on_finish(..))`) to measure
 `opened_after`, `first_row_after` and `elapsed` wall-clock delivery times without issuing an extra query.
 
 ## Errors

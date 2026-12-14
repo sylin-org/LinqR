@@ -3052,7 +3052,7 @@ mod compact_capture {
         assert!(!query.question().plan().is_filter_only());
         assert!(!query.question().plan().has_group());
         let question = query.question().clone();
-        assert!(rows.exec(&question).run().unwrap());
+        assert!(rows.ask(&question).run().unwrap());
         assert_eq!(compact(question.plan()), compact(&filter));
     }
 

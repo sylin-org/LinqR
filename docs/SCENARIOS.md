@@ -32,11 +32,11 @@ let open = tickets.query(|t| t.open);
 let points = open.sum(|t| t.points).run()?;
 ```
 
-**Result** · `21`. Binding `open` describes a query. Call `.all().run()?` when the caller also needs the rows:
+**Result** · `21`. Binding `open` describes a query. Call `.run()?` when the caller also needs the rows:
 
 <!-- example: materialized -->
 ```rust
-let open = tickets.query(|t| t.open).all().run()?;
+let open = tickets.query(|t| t.open).run()?;
 let points = open.sum(|t| t.points).run()?;
 ```
 
@@ -48,7 +48,6 @@ let first_page = tickets.query(|t| t.open)
     .order_by(|t| (t.points.desc(), t.id))
     .take(2)
     .select(|t| t.id)
-    .all()
     .run()?;
 ```
 
@@ -79,7 +78,6 @@ let next_id = tickets.apply(&top_open).select(|t| t.id).one().run()?;
 let workload = tickets.query(|t| t.open)
     .group_by(|t| t.owner)
     .select(|g| (g.key, g.count(), g.sum(|t| t.points)))
-    .all()
     .run()?;
 ```
 
@@ -89,9 +87,9 @@ let workload = tickets.query(|t| t.open)
 
 <!-- example: paid -->
 ```rust
-let paid_total = (&orders)
+let paid_total = orders
     .query(|o| o.status == Status::Paid)
-    .join((&items).on(|o, i| o.id == i.order_id))
+    .join(items.on(|o, i| o.id == i.order_id))
     .sum(|_, i| i.item_value * i.item_count)
     .run()?;
 ```
@@ -117,12 +115,11 @@ let show_percent = |p: u8| println!("{p}%");
 
 let (_, local) = tickets
     .apply(&open_ids)
-    .all()
     .monitor(Monitor::new().on_item(show_id).on_percent(show_percent))
     .report()
     .run()?;
 
-let from_sqlite = (&sqlite)
+let from_sqlite = sqlite
     .apply(&open_ids)
     .rows()
     .monitor(Monitor::new().on_item(show_id).on_percent(show_percent))
@@ -144,7 +141,7 @@ For asynchronous MongoDB, obtain a `Dataset` from `Mongo::db` and request exact 
 ```rust
 let mongo = linqr_mongodb::Mongo::db(&raw_async_db);
 let collection = mongo.collection_named::<Ticket>("tickets");
-let remote = (&collection)
+let remote = collection
     .apply(&open_ids)
     .rows()
     .monitor(
@@ -187,7 +184,7 @@ Await the same summary on SQLite, PostgreSQL or MongoDB:
 
 <!-- example: totals -->
 ```rust
-let totals = (&db).apply(&backlog)
+let totals = db.apply(&backlog)
     .summarize(|g| (g.count(), g.sum(|t| t.points))).await?;
 ```
 
@@ -198,7 +195,6 @@ let totals = (&db).apply(&backlog)
 let waiting = orders.query(|o| o.status == Status::Paid)
     .lacks(&items, |o, i| o.id == i.order_id)
     .select(|o| o.id)
-    .all()
     .run()?;
 ```
 
@@ -212,8 +208,8 @@ let waiting = orders.query(|o| o.status == Status::Paid)
     .plan();
 
 let any = waiting.bind((&orders, &items)).exists().run()?;
-let local = waiting.bind((&orders, &items)).all().run()?;
-let remote: Vec<_> = waiting.bind((&db_orders, &db_items)).all().await?;
+let local = waiting.bind((&orders, &items)).run()?;
+let remote: Vec<_> = waiting.bind((&db_orders, &db_items)).await?;
 ```
 
 Reuse a shared in-memory key index across repeated checks:
@@ -230,7 +226,7 @@ let waiting = orders.without(indexed.on(|o, i| o.id == i.order_id)).count().run(
 <!-- example: values -->
 ```rust
 let line_value = |i: &ProxyOf<OrderItem>| i.item_value * i.item_count;
-let values = items.select(&line_value).all().run()?;
+let values = items.select(&line_value).run()?;
 let total = items.sum(&line_value).run()?;
 ```
 
@@ -245,7 +241,7 @@ let rules = Ticket::policy()
     .warn("sized", "Estimate points before dispatch", |t| t.points > 0)?;
 
 let triage = rules.triage(&tickets)?;
-let archived = (&db).apply(&rules.violating_plan()).all().await?;
+let archived = db.apply(&rules.violating_plan()).await?;
 ```
 
 ## 13. Check a plan before sending it to a provider
@@ -255,7 +251,7 @@ let archived = (&db).apply(&rules.violating_plan()).all().await?;
 let visible_ids = Ticket::plan().query(|t| t.open).select(|t| t.id);
 guard.check(&visible_ids, &context)?;
 let summary = visible_ids.describe_presented(&guard.presenter(&context));
-let ids = (&db).apply(&visible_ids).all().await?;
+let ids = db.apply(&visible_ids).await?;
 ```
 
 ## 14. Add a rule audit to a caller-owned SQLx transaction
@@ -278,7 +274,7 @@ let violations: Vec<i64> = query.build_query_scalar().fetch_all(&mut *transactio
 let condition = linqr_cedar::emit_when(&rules.compliant_filter())?;
 let authorized: Filter<Ticket> = linqr_cedar::lift_authorization(&partial_response)?;
 let scoped = db.scoped_filter(&authorized);
-let ids = (&scoped).select(|t| t.id).all().await?;
+let ids = (&scoped).select(|t| t.id).await?;
 ```
 
 ## 16. Which Rust files change?
@@ -317,7 +313,6 @@ fs.files(root)
     .query(|f| f.size > 0)
     .changes()
     .take(10)
-    .all()
     .monitor(Monitor::new().on_item(|c: &Change, _| println!("{:?} {}", c.kind, c.file.path)))
     .await?;
 ```
@@ -327,7 +322,7 @@ fs.files(root)
 <!-- example: ranked -->
 ```rust
 let terms = ["fix", "login", "bug"];
-let ranked = (&db)
+let ranked = db
     .query(|t| t.open && t.title.contains_at_least(terms, 2))
     .order_by(|t| (t.points.desc(), t.id))
     .take(20);
@@ -335,7 +330,6 @@ let ranked = (&db)
 let evidence = ranked.explain()?;
 println!("{evidence}");
 let rows = ranked
-    .all()
     .monitor(Monitor::new().on_finish(|run| {
         println!("Tickets delivered = {} in {:?}", run.progress.yielded, run.elapsed)
     }))
@@ -349,8 +343,8 @@ let rows = ranked
 let valid_rate = Invoice::policy().must("rate", "Unit price must be positive", |i| {
     i.quantity > 0 && i.total / i.quantity > 0
 })?;
-let rejected_ids = invoices.apply(&valid_rate.violating_plan()).select(|i| i.id).all().run()?;
-let violations = (&db).audit(&valid_rate).await?;
+let rejected_ids = invoices.apply(&valid_rate.violating_plan()).select(|i| i.id).run()?;
+let violations = db.audit(&valid_rate).await?;
 ```
 
 ## 19. Render a total and follow updates
@@ -361,7 +355,7 @@ use futures_util::TryStreamExt;
 use linqr_stream::WatchOnExt;
 
 let points = Ticket::plan().query(|t| t.open).sum(|t| t.points);
-let mut answers = (&db).watch_on(&points, signals);
+let mut answers = db.watch_on(&points, signals);
 if let Some(first) = answers.try_next().await? {
     println!("<output>{first}</output>");
 }

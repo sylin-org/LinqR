@@ -134,9 +134,9 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     check!(grouped.clone().query(|r| r.1 > 5), Ok(vec![(1, 10)]));
     check!(grouped.clone().query(q!(|r| r.1 == 2)), Ok(vec![(0, 2)]));
     let sum = grouped.sum(|r| r.1);
-    assert_eq!(js.exec(&sum).run()?, 12);
+    assert_eq!(js.ask(&sum).run()?, 12);
     if let Some(coll) = &coll {
-        assert_eq!(coll.exec(&sum).run()?, 12);
+        assert_eq!(coll.ask(&sum).run()?, 12);
     }
 
     let ordered = Reading::plan().order_by(|r| r.id);
@@ -149,20 +149,20 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
     ] {
         let sum = p.sum(|r| r.price + 1);
         let expected = Err(EvalError::ArithmeticOverflow);
-        assert_eq!(rows.exec(&sum).run(), expected);
-        assert_eq!(evaluated(js.exec(&sum).run()), expected);
+        assert_eq!(rows.ask(&sum).run(), expected);
+        assert_eq!(evaluated(js.ask(&sum).run()), expected);
         assert_eq!(
-            evaluated(rt.block_on(async { sq.exec(&sum).await })),
+            evaluated(rt.block_on(async { sq.ask(&sum).await })),
             expected
         );
         if let Some(pg) = &table {
             assert_eq!(
-                evaluated(rt.block_on(async { pg.exec(&sum).await })),
+                evaluated(rt.block_on(async { pg.ask(&sum).await })),
                 expected
             );
         }
         if let Some(coll) = &coll {
-            assert_eq!(evaluated(coll.exec(&sum).run()), expected);
+            assert_eq!(evaluated(coll.ask(&sum).run()), expected);
         }
     }
     let summary = ordered
@@ -182,11 +182,11 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
                 g.max(|r| r.id),
             )
         });
-    let expected = rows.exec(&summary).run()?;
+    let expected = rows.ask(&summary).run()?;
     assert_eq!(expected, (2, 8, Some(4.0), Some(3), Some(5)));
-    assert_eq!(js.exec(&summary).run()?, expected);
+    assert_eq!(js.ask(&summary).run()?, expected);
     if let Some(coll) = &coll {
-        assert_eq!(coll.exec(&summary).run()?, expected);
+        assert_eq!(coll.ask(&summary).run()?, expected);
     }
     let bounded = checked.clone().take(1).select(|r| r.id);
     check!(bounded.clone(), Ok(vec![0]));

@@ -12,7 +12,7 @@ In [the three-source program](Follow-a-count.md), insert this line after
 
 <!-- example: wiki_explain -->
 ```rust
-println!("{}", (&table).exec(&reviews).explain()?);
+println!("{}", table.ask(&reviews).explain()?);
 ```
 
 Look for the count and the selected source. The report describes the request

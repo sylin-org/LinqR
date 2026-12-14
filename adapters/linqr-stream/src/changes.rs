@@ -2,7 +2,7 @@
 use futures_core::Stream;
 use linqr::exec::ExecAsync;
 use linqr::prelude::*;
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -92,6 +92,54 @@ where
         }
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+/// Every answer of a [`Changes`], in order, once its input ends.
+pub struct AllChanges<S, T> {
+    changes: Changes<S, T>,
+    seen: Vec<T>,
+}
+
+impl<S, T> Unpin for AllChanges<S, T> {}
+
+impl<S, T, E> Future for AllChanges<S, T>
+where
+    S: Stream<Item = Result<T, E>>,
+    T: Clone + PartialEq,
+{
+    type Output = Result<Vec<T>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        // An input that is always ready with a new answer must still yield.
+        for _ in 0..super::ROWS_PER_POLL {
+            match std::task::ready!(Pin::new(&mut this.changes).poll_next(cx)) {
+                Some(Ok(value)) => this.seen.push(value),
+                Some(Err(error)) => return Poll::Ready(Err(error)),
+                None => return Poll::Ready(Ok(std::mem::take(&mut this.seen))),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// Awaiting the changes of a finite input collects every answer in order. An input that never
+/// ends never completes: read it as a stream instead.
+impl<S, T, E> IntoFuture for Changes<S, T>
+where
+    S: Stream<Item = Result<T, E>>,
+    T: Clone + PartialEq,
+{
+    type Output = Result<Vec<T>, E>;
+    type IntoFuture = AllChanges<S, T>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        AllChanges {
+            changes: self,
+            seen: Vec::new(),
+        }
     }
 }
 

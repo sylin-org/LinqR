@@ -2,7 +2,7 @@
 //!
 //! A [`Question`] combines a detached [`LogicalPlan`] over `T` with a terminal `K`
 //! (`all`, `one`, `count`, `exists`, `every`, `none`, `sum`, `summarize`, `seek_after`, etc.).
-//! Call `source.exec(&question)` to obtain a lazy [`Exec`](crate::Exec) handle, then `.await` or `.run()`.
+//! Call `source.ask(&question)` to obtain a lazy [`Exec`](crate::Exec) handle, then `.await` or `.run()`.
 
 use crate::cardinality::Cardinality;
 use crate::ir::{AggregateOp, LogicalPlan, Plan};

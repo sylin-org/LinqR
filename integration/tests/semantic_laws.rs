@@ -70,10 +70,10 @@ async fn find_means_filter_then_one_at_the_current_stage() -> anyhow::Result<()>
                 );
             }
             for question in [&plain, &explicit, &lookup] {
-                assert_eq!(rows.exec(question).run()?, expected);
-                assert_eq!((&table).exec(question).run()?, expected);
-                assert_eq!((&table).exec(question).await?, expected);
-                assert_eq!((&docs).exec(question).run()?, expected);
+                assert_eq!(rows.ask(question).run()?, expected);
+                assert_eq!((&table).ask(question).run()?, expected);
+                assert_eq!((&table).ask(question).await?, expected);
+                assert_eq!((&docs).ask(question).run()?, expected);
             }
             assert_eq!(duplicates.apply(&plan).find(key).run()?, expected);
         }
@@ -154,12 +154,12 @@ async fn stage_boundaries_preserve_membership_order_and_demand() -> anyhow::Resu
             ] {
                 let selected = plan.select(|t| t.id);
                 let all = selected.clone().all();
-                let (observed, report) = rows.exec(&all).report().run()?;
+                let (observed, report) = rows.ask(&all).report().run()?;
                 assert_eq!(observed, expected);
                 assert_eq!(report.progress.yielded as usize, expected.len());
                 assert_eq!(rows.apply(&selected).all().run()?, expected);
-                assert_eq!((&table).exec(&all).await?, expected);
-                assert_eq!((&docs).exec(&all).run()?, expected);
+                assert_eq!((&table).ask(&all).await?, expected);
+                assert_eq!((&docs).ask(&all).run()?, expected);
                 let mut pages = (&table).apply(&selected).rows().pages(1);
                 let mut paged = vec![];
                 while let Some(items) = pages.next().await? {
@@ -210,13 +210,13 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
             rows.permit(&visible).permit(&columns),
             rows.permit(&columns).permit(&visible),
         ] {
-            assert_eq!((&bound).exec(&question).run()?, expected);
-            assert_eq!((&bound).exec(&question).await?, expected);
+            assert_eq!((&bound).ask(&question).run()?, expected);
+            assert_eq!((&bound).ask(&question).await?, expected);
         }
-        assert_eq!(table.scoped_filter(&scope).exec(&question).await?, expected);
-        assert_eq!(docs.scoped_filter(&scope).exec(&question).run()?, expected);
+        assert_eq!(table.scoped_filter(&scope).ask(&question).await?, expected);
+        assert_eq!(docs.scoped_filter(&scope).ask(&question).run()?, expected);
         assert_eq!(
-            feed().scoped_filter(&scope).exec(&question).await?,
+            feed().scoped_filter(&scope).ask(&question).await?,
             expected
         );
         let answers: Vec<_> = feed()
@@ -229,8 +229,8 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
             .clone()
             .distinct()
             .summarize(|g| (g.count(), g.sum(|t| t.points * 3), g.sum(|t| t.id + 7)));
-        assert_eq!(rows.scoped_filter(&scope).exec(&grouped).run()?, expected);
-        assert_eq!(table.scoped_filter(&scope).exec(&grouped).await?, expected);
+        assert_eq!(rows.scoped_filter(&scope).ask(&grouped).run()?, expected);
+        assert_eq!(table.scoped_filter(&scope).ask(&grouped).await?, expected);
     }
     Ok(())
 }
@@ -262,8 +262,8 @@ fn lookup_uses_the_computed_key_over_a_same_typed_column() -> anyhow::Result<()>
                 id: key,
             });
             let question = plan.clone().find(key);
-            assert_eq!(rows.exec(&question).run()?, expected);
-            assert_eq!((&table).exec(&question).run()?, expected);
+            assert_eq!(rows.ask(&question).run()?, expected);
+            assert_eq!((&table).ask(&question).run()?, expected);
             assert_eq!(
                 rows.apply(&plan).query(|t| t.id == key).one().run()?,
                 expected
@@ -315,16 +315,16 @@ async fn only_selected_rows_contribute_errors_to_a_scoped_measure() -> anyhow::R
     let scope = Ticket::filter(|t| t.id != 5);
     let cost = Ticket::plan().sum(|t| 12 / (t.id - 5));
     let expected = -1;
-    assert_eq!(rows.scoped_filter(&scope).exec(&cost).run()?, expected);
-    assert_eq!(table.scoped_filter(&scope).exec(&cost).await?, expected);
-    assert_eq!(feed().scoped_filter(&scope).exec(&cost).await?, expected);
-    assert_eq!(rows.exec(&cost).run(), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.scoped_filter(&scope).ask(&cost).run()?, expected);
+    assert_eq!(table.scoped_filter(&scope).ask(&cost).await?, expected);
+    assert_eq!(feed().scoped_filter(&scope).ask(&cost).await?, expected);
+    assert_eq!(rows.ask(&cost).run(), Err(EvalError::DivisionByZero));
     assert!(matches!(
-        (&table).exec(&cost).await,
+        (&table).ask(&cost).await,
         Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
     ));
     assert!(matches!(
-        feed().exec(&cost).await,
+        feed().ask(&cost).await,
         Err(linqr_stream::FeedError::Evaluation(
             EvalError::DivisionByZero
         ))
@@ -382,13 +382,13 @@ async fn zero_output_does_not_cancel_required_work() -> anyhow::Result<()> {
         Err(PageError::Source(err.clone()))
     );
     for q in [sorted.at_least(0), grouped.at_least(0)] {
-        assert_eq!(rows.exec(&q).run(), Err(err.clone()));
+        assert_eq!(rows.ask(&q).run(), Err(err.clone()));
         assert!(matches!(
-            (&table).exec(&q).await,
+            (&table).ask(&q).await,
             Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
         ));
         assert!(matches!(
-            (&json).exec(&q).run(),
+            (&json).ask(&q).run(),
             Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
         ));
     }
@@ -401,8 +401,8 @@ async fn projected_sources_preserve_suffix_demand() -> anyhow::Result<()> {
     let prefix = || rows.select(|r| 12 / (r.id - 5));
     let one = i64::plan().take(1).all();
     assert_eq!(prefix().take(1).all().run(), Ok(vec![-4]));
-    assert_eq!(prefix().exec(&one).run(), Ok(vec![-4]));
-    assert_eq!(prefix().exec(&i64::plan().exists()).run(), Ok(true));
+    assert_eq!(prefix().ask(&one).run(), Ok(vec![-4]));
+    assert_eq!(prefix().ask(&i64::plan().exists()).run(), Ok(true));
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Ticket>()?;
     db.insert(&rows)?;
@@ -411,13 +411,13 @@ async fn projected_sources_preserve_suffix_demand() -> anyhow::Result<()> {
     let json = docs.collection::<Ticket>();
     let project = Ticket::plan().select(|t| 12 / (t.id - 5));
     let sum = i64::plan().take(1).sum(|x| *x * 2);
-    assert_eq!(prefix().exec(&sum).run()?, -8);
-    assert_eq!((&table).apply(&project).exec(&sum).await?, -8);
-    assert_eq!((&json).apply(&project).exec(&sum).run()?, -8);
+    assert_eq!(prefix().ask(&sum).run()?, -8);
+    assert_eq!((&table).apply(&project).ask(&sum).await?, -8);
+    assert_eq!((&json).apply(&project).ask(&sum).run()?, -8);
     assert_eq!(
         Feed::new(stream::iter(rows))
             .apply(&project)
-            .exec(&sum)
+            .ask(&sum)
             .await?,
         -8
     );
@@ -468,15 +468,15 @@ async fn zero_bound_keeps_group_column_requirements() -> anyhow::Result<()> {
         .at_least(0);
     let unused = Ticket::plan().select(|t| 12 / (t.points - 10)).at_least(0);
     assert!(matches!(
-        rows.permit(&permit).exec(&grouped).run(),
+        rows.permit(&permit).ask(&grouped).run(),
         Err(GuardedError::Denied(_))
     ));
     assert!(matches!(
-        (&table).permit(&permit).exec(&grouped).await,
+        (&table).permit(&permit).ask(&grouped).await,
         Err(GuardedError::Denied(_))
     ));
-    assert!(rows.permit(&permit).exec(&unused).run()?);
-    assert!((&table).permit(&permit).exec(&unused).await?);
+    assert!(rows.permit(&permit).ask(&unused).run()?);
+    assert!((&table).permit(&permit).ask(&unused).await?);
     Ok(())
 }
 
@@ -528,9 +528,9 @@ fn a_saved_seek_observes_an_earlier_window() {
     use linqr::seek::SeekError;
     let rows = tickets();
     let page = Ticket::plan().order_by(|t| t.id).seek_after(None, 1);
-    assert_eq!(rows.exec(&page).run().unwrap().items.len(), 1);
+    assert_eq!(rows.ask(&page).run().unwrap().items.len(), 1);
     assert!(matches!(
-        rows.take(2).exec(&page).run(),
+        rows.take(2).ask(&page).run(),
         Err(SeekError::WindowBeforeSeek)
     ));
 }
@@ -559,9 +559,9 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
     let page = Ticket::plan().order_by(|t| t.points).seek_after(None, 1);
     let inherit = Ticket::plan().seek_after(None, 1);
     // Prime both standalone layouts. Neither can supply the order of the prefix.
-    assert_eq!(rows.exec(&page).run()?.items[0].id, 2);
+    assert_eq!(rows.ask(&page).run()?.items[0].id, 2);
     assert!(matches!(
-        rows.exec(&inherit).run(),
+        rows.ask(&inherit).run(),
         Err(linqr::seek::SeekError::RequiresOrderBy)
     ));
     macro_rules! check {
@@ -577,15 +577,15 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
                     .order_by(|v| v.id)
                     .seek_after(cursor.as_ref(), 1);
                 let _ = saved.plan();
-                let actual = ($source).apply(&view).exec(&saved).run()?;
+                let actual = ($source).apply(&view).ask(&saved).run()?;
                 assert_eq!(actual.items.len(), 1);
                 assert_eq!(actual.items[0].title, expected);
                 assert_eq!(actual.next_cursor, direct.next_cursor);
                 cursor = actual.next_cursor;
             }
             assert!(cursor.is_none());
-            assert_eq!(($source).apply(&order).exec(&page).run()?.items[0].id, 5);
-            assert_eq!(($source).apply(&order).exec(&inherit).run()?.items[0].id, 9);
+            assert_eq!(($source).apply(&order).ask(&page).run()?.items[0].id, 5);
+            assert_eq!(($source).apply(&order).ask(&inherit).run()?.items[0].id, 9);
         }};
     }
     check!(&rows);
@@ -593,7 +593,7 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
     let docs = JsonDoc::new();
     docs.replace(&rows)?;
     check!(&docs.collection::<Ticket>());
-    assert_eq!(rows.exec(&page).run()?.items[0].id, 2);
+    assert_eq!(rows.ask(&page).run()?.items[0].id, 2);
     Ok(())
 }
 
@@ -633,13 +633,13 @@ fn composed_refusal_preserves_terminal_demand() {
     };
     let expected = || GuardedError::Source(EvalError::Capture(CaptureError::RowDependentDirection));
     assert_eq!(bad().count().run(), Err(expected()));
-    assert_eq!(bad().exec(&Ticket::plan().count()).run(), Err(expected()));
+    assert_eq!(bad().ask(&Ticket::plan().count()).run(), Err(expected()));
     assert_eq!(
-        bad().exec(&Ticket::plan().at_least(0)).run(),
+        bad().ask(&Ticket::plan().at_least(0)).run(),
         Err(expected())
     );
     assert_eq!(
-        bad().exec(&Ticket::plan().sum(|t| t.points)).run(),
+        bad().ask(&Ticket::plan().sum(|t| t.points)).run(),
         Err(expected())
     );
 }
@@ -668,17 +668,17 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
                 projected_id |= field == FieldId(2) && usage == linqr::guard::ColumnUsage::Project;
             });
             assert!(projected_id);
-            assert_eq!(rows.exec(q).run(), Err(EvalError::DivisionByZero));
+            assert_eq!(rows.ask(q).run(), Err(EvalError::DivisionByZero));
             assert!(matches!(
-                (&table).exec(q).await,
+                (&table).ask(q).await,
                 Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
             ));
             assert!(matches!(
-                (&json).exec(q).run(),
+                (&json).ask(q).run(),
                 Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
             ));
             assert_eq!(
-                feed().exec(q).await,
+                feed().ask(q).await,
                 Err(linqr_stream::FeedError::Evaluation(
                     EvalError::DivisionByZero
                 ))
@@ -695,13 +695,13 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
         .select(|g| g.key)
         .select(|id| 12 / (*id - 5))
         .summarize(|g| g.count());
-    assert_eq!(rows.exec(&grouped).run(), Err(EvalError::DivisionByZero));
+    assert_eq!(rows.ask(&grouped).run(), Err(EvalError::DivisionByZero));
     assert!(matches!(
-        (&table).exec(&grouped).await,
+        (&table).ask(&grouped).await,
         Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
     ));
     assert!(matches!(
-        (&json).exec(&grouped).run(),
+        (&json).ask(&grouped).run(),
         Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
     ));
     check!(Ticket::plan()
@@ -711,10 +711,10 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
         .clone()
         .skip(2)
         .summarize(|g| (g.count(), g.sum(|x| x.0)));
-    assert_eq!(rows.exec(&last).run()?, (1, 30));
-    assert_eq!((&table).exec(&last).await?, (1, 30));
-    assert_eq!((&json).exec(&last).run()?, (1, 30));
-    assert_eq!(feed().exec(&last).await?, (1, 30));
+    assert_eq!(rows.ask(&last).run()?, (1, 30));
+    assert_eq!((&table).ask(&last).await?, (1, 30));
+    assert_eq!((&json).ask(&last).run()?, (1, 30));
+    assert_eq!(feed().ask(&last).await?, (1, 30));
     assert_eq!(
         rows.apply(&projected)
             .take(1)

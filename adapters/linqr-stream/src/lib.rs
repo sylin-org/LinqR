@@ -31,7 +31,9 @@
 //! ```
 
 mod changes;
-pub use changes::{transition, watch_on, ChangeKind, Changes, WatchOn, WatchOnExt};
+pub use changes::{
+    transition, watch_on, AllChanges, ChangeKind, Changes, WatchOn, WatchOnExt,
+};
 use futures_core::Stream;
 use linqr::exec::AsyncAdapter;
 use linqr::ir::{Filter, LogicalPlan};
@@ -94,6 +96,13 @@ impl<S: RowStream> Feed<S> {
     /// Recover an unopened input to configure it before executing a query.
     pub fn into_inner(self) -> S {
         self.stream
+    }
+}
+
+impl<I: Iterator> Feed<futures_util::stream::Iter<I>> {
+    /// A finite feed that delivers `rows` in order, then ends.
+    pub fn replay<R: IntoIterator<IntoIter = I>>(rows: R) -> Self {
+        Self::new(futures_util::stream::iter(rows))
     }
 }
 

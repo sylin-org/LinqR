@@ -126,8 +126,8 @@ fn direct_sums_preserve_the_selected_population_and_wide_integer_domain() {
         .clone()
         .summarize(|g| (g.count(), g.sum(|p| p.words)));
     let refs: Vec<_> = posts.iter().collect();
-    assert_eq!(posts.exec(&summary).run(), Ok((3, i64::MAX)));
-    assert_eq!(refs.exec(&summary).run(), Ok((3, i64::MAX)));
+    assert_eq!(posts.ask(&summary).run(), Ok((3, i64::MAX)));
+    assert_eq!(refs.ask(&summary).run(), Ok((3, i64::MAX)));
     assert_eq!(
         posts.apply(&selected).sum(q!(|p| p.author)).run(),
         Ok(u64::MAX)

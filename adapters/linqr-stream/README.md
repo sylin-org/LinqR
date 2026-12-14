@@ -9,6 +9,10 @@ consumer drops the reader. It refuses sorting, grouping, distinct rows and
 joins before the first poll. `feed.changes(&question)` folds arrivals into a
 running answer, and `watch_on` re-runs a saved question on a signal.
 
+`Feed::new(stream)` reads any stream of rows. `Feed::replay(rows)` delivers rows
+you already hold and then ends. Read `changes` as a stream, or await it on a
+feed that ends to collect every answer in order.
+
 ## Documentation
 
 [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·

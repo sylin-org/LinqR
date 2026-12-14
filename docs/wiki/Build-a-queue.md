@@ -24,11 +24,11 @@ It holds no tickets. You can apply it to any queue of this type.
 ```rust
 let open_in_top_two = tickets.apply(&ranked)
     .take(2).query(|t| t.open)
-    .select(|t| t.id).all().run()?;
+    .select(|t| t.id).run()?;
 
 let top_two_open = tickets.apply(&ranked)
     .query(|t| t.open).take(2)
-    .select(|t| t.id).all().run()?;
+    .select(|t| t.id).run()?;
 
 println!("{open_in_top_two:?} versus {top_two_open:?}");
 ```
