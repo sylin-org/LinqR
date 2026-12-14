@@ -163,3 +163,40 @@ fn typed_filter_composes_infallibly_and_widens_on_sort_or_window() {
     assert_eq!(rows.query(|r| r.open).order_by(|r| r.value).count().run().unwrap(), 3);
     assert!(rows.query(|r| r.open).order_by(|r| r.value).exists().run().unwrap());
 }
+
+#[test]
+fn dynamic_predicates_refuse_invalid_references_before_type_inference() {
+    use linqr::ir::{CaptureError, ExprId, ParamId, PlanArena, ValueType};
+    let invalid = Filter::<Row>::try_from_expr(|b| b.intern(ExprNode::Field(FieldId(99))));
+    assert!(matches!(
+        invalid,
+        Err(PlanAlgebraError::Capture(CaptureError::InvalidReference))
+    ));
+    for node in [
+        ExprNode::Field(FieldId(99)),
+        ExprNode::Param(ParamId(0)),
+        ExprNode::Not(ExprId(0)),
+        ExprNode::GroupSlot {
+            generation: 0,
+            slot: 0,
+            ty: ValueType::BOOL,
+        },
+    ] {
+        let mut arena = PlanArena::for_schema(Row::schema());
+        arena.intern(node);
+        assert_eq!(arena.capture_error(), Some(CaptureError::InvalidReference));
+    }
+    let mut arena = PlanArena::for_schema(Row::schema());
+    let field = arena.intern(ExprNode::Field(FieldId(0)));
+    arena.intern(ExprNode::InSet(field, ParamId(0)));
+    assert_eq!(arena.capture_error(), Some(CaptureError::InvalidReference));
+}
+
+#[test]
+fn a_reduction_is_never_an_embeddable_filter() {
+    let count = Row::plan().query(|t| t.open).count();
+    assert!(matches!(
+        Filter::try_from(count.plan().clone()),
+        Err(PlanAlgebraError::ExpectedFilterOnly)
+    ));
+}

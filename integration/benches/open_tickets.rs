@@ -342,7 +342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             || {
                 let arena = black_box(negative.arena());
                 black_box(&tickets).iter().any(|t| {
-                    linqr::ir::eval_expr(&arena.nodes, &arena.params, *id, t).unwrap()
+                    linqr::ir::eval_expr(arena.nodes(), arena.params(), *id, t).unwrap()
                         == Scalar::Bool(true)
                 }) as i64
             },

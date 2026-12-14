@@ -1165,8 +1165,7 @@ mod tests {
             let mut arena = PlanArena::for_schema(UserAccount::schema());
             let region = arena.intern(ExprNode::Field(FieldId(1)));
             let lowered = arena.intern(ExprNode::Lower(region));
-            let pat = ParamId(arena.params.len() as u16);
-            arena.params.push(Scalar::Str(needle.to_owned()));
+            let pat = arena.alloc_param_id(Scalar::Str(needle.to_owned()));
             let ends = arena.intern(ExprNode::EndsWith(lowered, pat));
             let score = arena.intern(ExprNode::Field(FieldId(2)));
             let id = arena.intern(ExprNode::Field(FieldId(0)));
@@ -1175,12 +1174,13 @@ mod tests {
             let half_w = arena.bind_param(Scalar::F64(Real(0.5)));
             let id_div = arena.intern(ExprNode::Arith(ArithOp::Div, id, two_u64));
             let w_div = arena.intern(ExprNode::Arith(ArithOp::Div, weight, half_w));
-            let param_kinds: Vec<ScalarKind> = arena.params.iter().map(Scalar::kind).collect();
+            let (nodes, params) = arena.into_parts();
+            let param_kinds: Vec<ScalarKind> = params.iter().map(Scalar::kind).collect();
             let mut block = empty_block();
             block.filter = Some(ends);
             let tpl = PhysicalTemplate {
                 schema: UserAccount::schema(),
-                nodes: arena.nodes,
+                nodes,
                 param_kinds,
                 join: None,
                 groups: Vec::new(),
@@ -1188,7 +1188,7 @@ mod tests {
                 projection_checks: Vec::new(),
                 demand: TerminalDemand::Rows(ProjectionShape::Exprs(vec![score, id_div, w_div])),
             };
-            (tpl, arena.params)
+            (tpl, params)
         };
 
         let (tpl_a, params_a) = build("secret-suffix");
@@ -1214,7 +1214,7 @@ mod tests {
         let score = arena.intern(ExprNode::Field(FieldId(2)));
         let tpl = PhysicalTemplate {
             schema: UserAccount::schema(),
-            nodes: arena.nodes,
+            nodes: arena.into_parts().0,
             param_kinds: Vec::new(),
             join: None,
             groups: Vec::new(),
@@ -1267,7 +1267,7 @@ mod tests {
         };
         let tpl = PhysicalTemplate {
             schema: Joined::schema(),
-            nodes: arena.nodes,
+            nodes: arena.into_parts().0,
             param_kinds: Vec::new(),
             join: Some(PhysicalJoinSpec {
                 base,

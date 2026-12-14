@@ -286,7 +286,13 @@ mod policy_tests {
         assert_eq!(warnings[0].description, "Large order requires review");
         assert!(!warnings[0].clauses.is_empty());
 
-        let (rejected_order, violations) = invalid.validate(&policy).unwrap_err().into_parts();
+        let linqr::policy::Rejected::Violations {
+            value: rejected_order,
+            violations,
+        } = invalid.validate(&policy).unwrap_err()
+        else {
+            panic!("expected an ordinary rejection")
+        };
         assert_eq!(rejected_order.id, 3);
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].code, "ORD_POS");

@@ -53,6 +53,14 @@ in `README.md` and `docs/*.md` via `docs/tests/cases.rs`.
 
 ## Local checks for reusable questions
 
+Run `cargo test --locked -p linqr-integration --test algebra stage_sequences::`
+for the local terminal matrix. It enumerates 6,174 short pipelines over rows
+that distinguish division by zero from overflow. The unfused evaluator supplies
+the expected prefix or first error. Checks cover fetch, cursor delivery, count,
+existence, bounds 0, 1, 2 and 4, restricted sources and saved suffixes. Feed
+cases require an explicit refusal for unsupported sorting. Use
+`cargo test --locked -p linqr-fs --test files` for the filesystem cases.
+
 Run `cargo test --locked -p linqr-integration --test semantic_laws` without
 external services. These tests vary one aspect of the same question at a time.
 

@@ -1008,7 +1008,6 @@ macro_rules! joined_scope {
                     let exprs = P::lower_select(&mut data.arena, |p| f($(&p$(.$field)+),+));
                     data.projections = exprs;
                     data.projection_start = data.stages.len();
-                    data.refresh_mask();
                 }
                 Query::from_input(
                     Bound { spec: self.plan, handles: self.handles },
@@ -1027,9 +1026,9 @@ macro_rules! joined_scope {
                 let (plan, expr) = M::lower_measure(|p| f($(&p$(.$field)+),+));
                 Exec::new(
                     Backend::into_source::<$shape>(self.into_tree()),
-                    crate::Question::new(
+                    crate::Question::reduce(
                         plan,
-                        crate::question::Measures::build(|emit| emit(AggregateOp::Sum {
+                        crate::question::Operations::build(|emit| emit(AggregateOp::Sum {
                             expr,
                             total: <<M::Value as Summable>::Total as SumTotal>::KIND,
                         })),

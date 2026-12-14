@@ -59,6 +59,11 @@ feed. For an unbounded feed, [read each answer as it arrives](SCENARIOS.md#19-re
 assert_eq!(totals.try_collect::<Vec<_>>().await?, [0, 8, 11]);
 ```
 
+A running answer must fit the output type at every observed prefix.
+For the values `[i64::MAX, 1, -1]`, a final sum fits in `i64` because the
+accumulator is wider. `changes` reports `ArithmeticOverflow` on the second
+arrival, when the running sum first exceeds `i64::MAX`.
+
 ## Use an existing connection
 
 Your application owns schema changes, transactions and writes.

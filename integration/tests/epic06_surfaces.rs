@@ -7,7 +7,6 @@ use linqr::entity::ColumnDef;
 use linqr::guard::{
     guard, AccessDecision, ColumnUsage, Guard, GuardContributor, GuardSourceExt, GuardedError,
 };
-use linqr::ir::{AggregateOp, ValueKind};
 use linqr::prelude::*;
 use linqr_mongodb::{live, Mongo};
 use linqr_sqlite::Sqlite;
@@ -851,15 +850,11 @@ async fn guard_inspects_group_slots_and_aggregate_demands() -> anyhow::Result<()
         2
     );
 
-    let sum_margin = Deal::plan().select(|d| d.secret_margin);
-    let ops = [AggregateOp::Sum {
-        expr: sum_margin.projections()[0],
-        total: ValueKind::I64,
-    }];
-    let denied = guard.check_aggregate(&sum_margin, &ops, &false).unwrap_err();
+    let sum_margin = Deal::plan().sum(|d| d.secret_margin);
+    let denied = guard.check(sum_margin.plan(), &false).unwrap_err();
     assert_eq!(denied.field, "secret_margin");
     assert_eq!(denied.usage, ColumnUsage::Project);
-    guard.check_aggregate(&sum_margin, &ops, &true).unwrap();
+    guard.check(sum_margin.plan(), &true).unwrap();
 
     Ok(())
 }

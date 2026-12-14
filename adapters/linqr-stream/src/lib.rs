@@ -33,7 +33,6 @@
 mod changes;
 pub use changes::{transition, watch_on, ChangeKind, Changes, WatchOn, WatchOnExt};
 use futures_core::Stream;
-use linqr::cardinality::Cardinality;
 use linqr::exec::AsyncAdapter;
 use linqr::ir::{Filter, LogicalPlan};
 use linqr::question::Measures;
@@ -220,7 +219,7 @@ impl std::error::Error for FeedError {
 }
 
 mod fold;
-pub use fold::{FeedAggregate, FeedCount, FeedDecision, FeedNotExists, RollingQuestion};
+pub use fold::{FeedAggregate, FeedCount, RollingQuestion};
 use fold::{FeedFold, Tally};
 
 enum Read<S: RowStream, Out>
@@ -464,7 +463,6 @@ macro_rules! impl_feed_sources {
             type Error = FeedError;
             type FetchFuture<Out: FromRow> = FeedFetchFuture<S, Out>;
             type CountFuture = FeedCount<S>;
-            type BoolFuture = FeedDecision<S>;
             type AggregateFuture<Out: FromRow> = FeedAggregate<S, Out>;
 
             fn fetch_async<Out: FromRow>(
@@ -484,23 +482,11 @@ macro_rules! impl_feed_sources {
             fn count_async(self, $plan: LogicalPlan<S::Item>) -> Self::CountFuture {
                 let $this = self;
                 let effective = $logical;
-                FeedFold::start($this.stream, effective, Tally::new(()))
-            }
-
-            fn exists_async(self, $plan: LogicalPlan<S::Item>) -> Self::BoolFuture {
-                let $this = self;
-                let effective = $logical;
-                FeedFold::start($this.stream, effective, Tally::new(Cardinality::AtLeast(1)))
-            }
-
-            fn cardinality_async(
-                self,
-                $plan: LogicalPlan<S::Item>,
-                question: Cardinality,
-            ) -> Self::BoolFuture {
-                let $this = self;
-                let effective = $logical;
-                FeedFold::start($this.stream, effective, Tally::new(question))
+                FeedFold::start(
+                    $this.stream,
+                    effective,
+                    Tally::new(linqr::question::RowCount),
+                )
             }
 
             fn aggregate_async<Out: FromRow>(
@@ -733,7 +719,6 @@ macro_rules! impl_refused_join_source {
             type Error = FeedError;
             type FetchFuture<Out: FromRow> = FeedErrFuture<Vec<Out>>;
             type CountFuture = FeedErrFuture<usize>;
-            type BoolFuture = FeedErrFuture<bool>;
             type AggregateFuture<Out: FromRow> = FeedErrFuture<Out>;
 
             fn fetch_async<Out: FromRow>(
@@ -745,18 +730,6 @@ macro_rules! impl_refused_join_source {
             }
 
             fn count_async(self, _plan: LogicalPlan<$entity>) -> Self::CountFuture {
-                FeedErrFuture::new(FeedError::UnsupportedJoin)
-            }
-
-            fn exists_async(self, _plan: LogicalPlan<$entity>) -> Self::BoolFuture {
-                FeedErrFuture::new(FeedError::UnsupportedJoin)
-            }
-
-            fn cardinality_async(
-                self,
-                _plan: LogicalPlan<$entity>,
-                _question: Cardinality,
-            ) -> Self::BoolFuture {
                 FeedErrFuture::new(FeedError::UnsupportedJoin)
             }
 

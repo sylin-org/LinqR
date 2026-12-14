@@ -40,36 +40,39 @@ pub struct Clause {
     pub actual: Vec<(String, String)>,
 }
 
-pub struct Rejected<S> {
-    pub value: S,
-    pub violations: Vec<Violation>,
+/// Keeps the original input on either a failed decision or an evaluation error.
+pub enum Rejected<S> {
+    Violations { value: S, violations: Vec<Violation> },
+    Evaluation { value: S, error: EvalError },
 }
 
 impl<S> std::fmt::Debug for Rejected<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Rejected")
-            .field("violations", &self.violations)
-            .finish_non_exhaustive()
+        match self {
+            Self::Violations { violations, .. } => f.debug_tuple("Violations").field(violations).finish(),
+            Self::Evaluation { error, .. } => f.debug_tuple("Evaluation").field(error).finish(),
+        }
     }
 }
 
 impl<S> std::fmt::Display for Rejected<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let codes: Vec<&str> = self.violations.iter().map(|v| v.code.as_str()).collect();
-        write!(
-            f,
-            "policy validation rejected input ({} violation(s): {})",
-            self.violations.len(),
-            codes.join(", ")
-        )
+        match self {
+            Self::Violations { violations, .. } => {
+                let codes: Vec<_> = violations.iter().map(|v| v.code.as_str()).collect();
+                write!(f, "policy validation rejected input ({})", codes.join(", "))
+            }
+            Self::Evaluation { error, .. } => std::fmt::Display::fmt(error, f),
+        }
     }
 }
 
-impl<S> std::error::Error for Rejected<S> {}
-
-impl<S> Rejected<S> {
-    pub fn into_parts(self) -> (S, Vec<Violation>) {
-        (self.value, self.violations)
+impl<S> std::error::Error for Rejected<S> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Evaluation { error, .. } => Some(error),
+            Self::Violations { .. } => None,
+        }
     }
 }
 
@@ -376,13 +379,13 @@ impl<T: Queryable> Policy<T> {
         let Some(first) = required.next() else {
             return Ok((Filter::empty(), Filter::empty().not()));
         };
-        let compliant = Filter::try_from_expr(|arena| {
+        let compliant = Filter::from_arena(|arena| {
             let mut acc = arena.import_expr(source, first);
             for next in required {
                 let rhs = arena.import_expr(source, next);
                 acc = arena.mk_and(acc, rhs);
             }
-            acc
+            Ok::<_, PlanAlgebraError>(acc)
         })
         .map_err(|error| match error {
             PlanAlgebraError::Capture(error) => RuleError::Capture(error),
@@ -458,20 +461,20 @@ impl<T: Queryable> Policy<T> {
             .collect()
     }
 
-    /// Lazily audits a slice in 64-row bitmask blocks, yielding `(index, &row, violations)`
-    /// for each row that violates a required `Must` rule.
+    /// Selects violations with the same filter as a source audit. An evaluation
+    /// error aborts selection. Only selected rows receive diagnostic explanations.
     pub fn audit_slice<'a>(
-        &'a self,
+        &self,
         rows: &'a [T],
-    ) -> impl Iterator<Item = (usize, &'a T, Vec<Violation>)> + 'a {
+    ) -> Result<Vec<(usize, &'a T, Vec<Violation>)>, EvalError> {
         let mut results = Vec::new();
-        self.visit_failures(rows, |idx, violations| {
-            results.push((idx, &rows[idx], violations));
-        });
-        results.into_iter()
+        self.visit_failures(rows, |index, violations| {
+            results.push((index, &rows[index], violations));
+        })?;
+        Ok(results)
     }
 
-    pub fn triage<'a>(&self, rows: &'a [T]) -> Triage<'a, T> {
+    pub fn triage<'a>(&self, rows: &'a [T]) -> Result<Triage<'a, T>, EvalError> {
         let mut output = Triage {
             accepted: Vec::new(),
             rejected: Vec::new(),
@@ -483,39 +486,32 @@ impl<T: Queryable> Policy<T> {
             output.rejected.push((index, &rows[index]));
             output.violations.extend(violations);
             start = index + 1;
-        });
+        })?;
         output.accepted.extend(&rows[start..]);
-        output
+        Ok(output)
     }
 
-    fn required_failures(&self, rows: &[T]) -> Vec<Violation> {
+    fn required_failures(&self, rows: &[T]) -> Result<Vec<Violation>, EvalError> {
         let mut failures = Vec::new();
-        self.visit_failures(rows, |_, violations| failures.extend(violations));
-        failures
+        self.visit_failures(rows, |_, violations| failures.extend(violations))?;
+        Ok(failures)
     }
 
-    fn visit_failures(&self, rows: &[T], mut visit: impl FnMut(usize, Vec<Violation>)) {
-        let blocks = self
-            .compliant()
-            .selection_masks(rows)
-            .expect("policy contains only filters");
+    fn visit_failures(
+        &self,
+        rows: &[T],
+        mut visit: impl FnMut(usize, Vec<Violation>),
+    ) -> Result<(), EvalError> {
+        let blocks = self.violating().selection_masks(rows).expect("policy contains only filters");
         for (start, result) in blocks {
-            let block = &rows[start..rows.len().min(start + 64)];
-            let failing = match result {
-                Ok(mask) => (!mask) & (u64::MAX >> (64 - block.len())),
-                Err(_) => u64::MAX >> (64 - block.len()),
-            };
-            let mut rest = failing;
+            let mut rest = result?;
             while rest != 0 {
-                let offset = rest.trailing_zeros() as usize;
+                let index = start + rest.trailing_zeros() as usize;
                 rest &= rest - 1;
-                let violations =
-                    self.explain_at(&block[offset], Some(start + offset), &FieldLabels);
-                if violations.iter().any(|v| v.severity == RuleSeverity::Must) {
-                    visit(start + offset, violations);
-                }
+                visit(index, self.explain_at(&rows[index], Some(index), &FieldLabels));
             }
         }
+        Ok(())
     }
 }
 
@@ -602,11 +598,11 @@ pub struct Triage<'a, T> {
     pub violations: Vec<Violation>,
 }
 
-fn decision<S>(value: S, violations: Vec<Violation>) -> Result<S, Rejected<S>> {
-    if violations.is_empty() {
-        Ok(value)
-    } else {
-        Err(Rejected { value, violations })
+fn decision<S>(value: S, result: Result<Vec<Violation>, EvalError>) -> Result<S, Rejected<S>> {
+    match result {
+        Ok(violations) if violations.is_empty() => Ok(value),
+        Ok(violations) => Err(Rejected::Violations { value, violations }),
+        Err(error) => Err(Rejected::Evaluation { value, error }),
     }
 }
 
@@ -621,7 +617,7 @@ impl<T: Queryable, S: AsRef<[T]>> RuleBatch<T> for S {}
 impl<T: Queryable> Validate<T> for T {
     fn validate(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>> {
         let mut failures = policy.required_failures(std::slice::from_ref(&self));
-        for violation in &mut failures {
+        for violation in failures.iter_mut().flatten() {
             violation.index = None;
         }
         decision(self, failures)
@@ -631,7 +627,7 @@ impl<T: Queryable> Validate<T> for T {
 impl<T: Queryable> Validate<T> for &T {
     fn validate(self, policy: &Policy<T>) -> Result<Self, Rejected<Self>> {
         let mut failures = policy.required_failures(std::slice::from_ref(self));
-        for violation in &mut failures {
+        for violation in failures.iter_mut().flatten() {
             violation.index = None;
         }
         decision(self, failures)
@@ -676,16 +672,16 @@ impl<T: Queryable> Validate<T> for &VecDeque<T> {
         decision(self, deque_failures(policy, front, back))
     }
 }
-fn deque_failures<T: Queryable>(policy: &Policy<T>, front: &[T], back: &[T]) -> Vec<Violation> {
-    let mut failures = policy.required_failures(front);
+fn deque_failures<T: Queryable>(policy: &Policy<T>, front: &[T], back: &[T]) -> Result<Vec<Violation>, EvalError> {
+    let mut failures = policy.required_failures(front)?;
     failures.extend(
         policy
-            .required_failures(back)
+            .required_failures(back)?
             .into_iter()
             .map(|mut failure| {
                 failure.index = failure.index.map(|index| front.len() + index);
                 failure
             }),
     );
-    failures
+    Ok(failures)
 }

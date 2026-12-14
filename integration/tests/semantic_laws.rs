@@ -60,10 +60,13 @@ async fn find_means_filter_then_one_at_the_current_stage() -> anyhow::Result<()>
             for predicate in [&plain, &explicit] {
                 assert_eq!(lookup.plan().stages(), predicate.plan().stages());
                 assert_eq!(lookup.plan().projections(), predicate.plan().projections());
-                assert_eq!(lookup.plan().arena().nodes, predicate.plan().arena().nodes);
                 assert_eq!(
-                    lookup.plan().arena().params,
-                    predicate.plan().arena().params
+                    lookup.plan().arena().nodes(),
+                    predicate.plan().arena().nodes()
+                );
+                assert_eq!(
+                    lookup.plan().arena().params(),
+                    predicate.plan().arena().params()
                 );
             }
             for question in [&plain, &explicit, &lookup] {
@@ -345,4 +348,189 @@ async fn feed_fetch_and_cursor_share_selection_and_first_error() -> anyhow::Resu
     assert_eq!(scoped().apply(&cost).all().await?, expected);
     assert_eq!(scoped().apply(&cost).rows().pull(3).await?, Some(expected));
     Ok(())
+}
+
+#[tokio::test]
+async fn zero_output_does_not_cancel_required_work() -> anyhow::Result<()> {
+    let rows = tickets();
+    let sql = Sqlite::in_memory()?;
+    let table = sql.create_table::<Ticket>()?;
+    sql.insert(&rows)?;
+    let docs = JsonDoc::new();
+    docs.replace(&rows)?;
+    let json = docs.collection::<Ticket>();
+    let checked = Ticket::plan().query(|r| 12 / (r.id - 5) > 0);
+    let sorted = Ticket::plan().order_by(|r| 12 / (r.id - 5));
+    let grouped = Ticket::plan()
+        .group_by(|r| r.id)
+        .select(|g| (g.key, g.sum(|r| 12 / (r.id - 5))));
+    let err = EvalError::DivisionByZero;
+    assert_eq!(rows.apply(&checked.clone().take(0)).count().run(), Ok(0));
+    for plan in [checked.skip(10), sorted.clone().take(0)] {
+        assert_eq!(rows.apply(&plan).all().run(), Err(err.clone()));
+        assert_eq!(
+            rows.apply(&plan).rows().next_sync(),
+            Err(PageError::Source(err.clone()))
+        );
+        assert_eq!(
+            rows.apply(&plan).rows().next().await,
+            Err(PageError::Source(err.clone()))
+        );
+    }
+    assert_eq!(
+        rows.apply(&grouped.clone().take(0)).rows().next_sync(),
+        Err(PageError::Source(err.clone()))
+    );
+    for q in [sorted.at_least(0), grouped.at_least(0)] {
+        assert_eq!(rows.exec(&q).run(), Err(err.clone()));
+        assert!(matches!(
+            (&table).exec(&q).await,
+            Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
+        ));
+        assert!(matches!(
+            (&json).exec(&q).run(),
+            Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn projected_sources_preserve_suffix_demand() -> anyhow::Result<()> {
+    let rows = tickets();
+    let prefix = || rows.select(|r| 12 / (r.id - 5));
+    let one = i64::plan().take(1).all();
+    assert_eq!(prefix().take(1).all().run(), Ok(vec![-4]));
+    assert_eq!(prefix().exec(&one).run(), Ok(vec![-4]));
+    assert_eq!(prefix().exec(&i64::plan().exists()).run(), Ok(true));
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Ticket>()?;
+    db.insert(&rows)?;
+    let docs = JsonDoc::new();
+    docs.replace(&rows)?;
+    let json = docs.collection::<Ticket>();
+    let project = Ticket::plan().select(|t| 12 / (t.id - 5));
+    let sum = i64::plan().take(1).sum(|x| *x * 2);
+    assert_eq!(prefix().exec(&sum).run()?, -8);
+    assert_eq!((&table).apply(&project).exec(&sum).await?, -8);
+    assert_eq!((&json).apply(&project).exec(&sum).run()?, -8);
+    assert_eq!(
+        Feed::new(stream::iter(rows))
+            .apply(&project)
+            .exec(&sum)
+            .await?,
+        -8
+    );
+    Ok(())
+}
+
+#[test]
+fn plans_report_only_the_consumed_output_columns() {
+    let sum = Ticket::plan().sum(|t| t.points);
+    assert!(sum.plan().mentions(FieldId(1)));
+    assert_eq!(sum.plan().needed_fields(true), vec![FieldId(1)]);
+    let pair = Ticket::plan().select(|t| (t.id, t.points));
+    assert_eq!(
+        pair.clone().select(|p| p.0).needed_fields(false),
+        vec![FieldId(2)]
+    );
+    assert!(pair.count().plan().needed_fields(true).is_empty());
+}
+
+#[tokio::test]
+async fn zero_bound_keeps_group_column_requirements() -> anyhow::Result<()> {
+    use linqr::guard::{
+        AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit,
+    };
+    struct HidePoints;
+    impl GuardContributor<()> for HidePoints {
+        fn check_column(
+            &self,
+            c: &linqr::entity::ColumnDef,
+            usage: ColumnUsage,
+            _: &(),
+        ) -> AccessDecision {
+            if usage == ColumnUsage::Project && c.path == ["points"] {
+                AccessDecision::Deny("points".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+    let permit = Permit::from_guard(Guard::new().with(HidePoints), ());
+    let rows = tickets();
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Ticket>()?;
+    db.insert(&rows)?;
+    let grouped = Ticket::plan()
+        .group_by(|r| r.id)
+        .select(|g| (g.key, g.sum(|t| t.points)))
+        .at_least(0);
+    let unused = Ticket::plan().select(|t| 12 / (t.points - 10)).at_least(0);
+    assert!(matches!(
+        rows.permit(&permit).exec(&grouped).run(),
+        Err(GuardedError::Denied(_))
+    ));
+    assert!(matches!(
+        (&table).permit(&permit).exec(&grouped).await,
+        Err(GuardedError::Denied(_))
+    ));
+    assert!(rows.permit(&permit).exec(&unused).run()?);
+    assert!((&table).permit(&permit).exec(&unused).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn policy_decisions_propagate_the_same_first_error() -> anyhow::Result<()> {
+    use linqr::policy::{Policy, Rejected, Validate};
+    let rows = tickets();
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Ticket>()?;
+    db.insert(&rows)?;
+    let rule = Policy::<Ticket>::new().must("ratio", "positive", |t| t.points / (t.id - 5) > 0)?;
+    assert!(matches!(
+        rule.audit_slice(&rows),
+        Err(EvalError::DivisionByZero)
+    ));
+    assert!(matches!(rule.triage(&rows), Err(EvalError::DivisionByZero)));
+    assert!(
+        matches!((&rows).validate(&rule), Err(Rejected::Evaluation { value, error: EvalError::DivisionByZero }) if std::ptr::eq(value, &rows))
+    );
+    assert!(matches!(
+        (&rows[1]).validate(&rule),
+        Err(Rejected::Evaluation {
+            error: EvalError::DivisionByZero,
+            ..
+        })
+    ));
+    assert!(matches!(
+        (&rows).audit(&rule).run(),
+        Err(EvalError::DivisionByZero)
+    ));
+    assert!(matches!(
+        (&table).audit(&rule).await,
+        Err(linqr_store::StorageError::Eval(EvalError::DivisionByZero))
+    ));
+    let guarded = Policy::<Ticket>::new().must("ratio", "positive", |t| {
+        t.id != 5 && t.points / (t.id - 5) > 0
+    })?;
+    assert_eq!(guarded.audit_slice(&rows)?.len(), 2);
+    assert_eq!((&table).audit(&guarded).await?.len(), 2);
+    assert!(matches!(
+        (&rows).validate(&guarded),
+        Err(Rejected::Violations { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_saved_seek_observes_an_earlier_window() {
+    use linqr::seek::SeekError;
+    let rows = tickets();
+    let page = Ticket::plan().order_by(|t| t.id).seek_after(None, 1);
+    assert_eq!(rows.exec(&page).run().unwrap().items.len(), 1);
+    assert!(matches!(
+        rows.take(2).exec(&page).run(),
+        Err(SeekError::WindowBeforeSeek)
+    ));
 }

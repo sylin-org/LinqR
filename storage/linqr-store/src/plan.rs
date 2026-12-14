@@ -230,14 +230,6 @@ fn next_slot(existing: usize, additional: usize) -> Result<ParamId, EvalError> {
     Ok(ParamId(existing as u16))
 }
 
-fn push_window_param(params: &mut Vec<Scalar>, n: usize) -> Result<ParamId, EvalError> {
-    // Allocate by position. Equal offsets, limits, and expression values must still
-    // have independent slots so their later values can differ without changing the shape.
-    let id = next_slot(params.len(), 1)?;
-    params.push(Scalar::U64(n as u64));
-    Ok(id)
-}
-
 /// Value-free physical lowering of a join or semi-join input relation.
 /// Every [`ParamId`] inside `nodes` indexes into the enclosing [`PhysicalTemplate`]'s `param_kinds`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -335,66 +327,6 @@ pub enum TerminalDemand<P = ()> {
 impl TerminalDemand {
     pub const ROWS: Self = Self::Rows(());
     pub const FIRST: Self = Self::First(());
-}
-
-/// Inspection uses the same terminal and final physical window as execution.
-/// A bounded decision is a count whose limit is applied after all user stages.
-pub struct Inspection {
-    pub demand: TerminalDemand,
-    pub bound: Option<usize>,
-}
-
-impl<K: Into<TerminalDemand>> From<K> for Inspection {
-    fn from(k: K) -> Self {
-        Self {
-            demand: k.into(),
-            bound: None,
-        }
-    }
-}
-
-impl From<linqr::cardinality::Cardinality> for Inspection {
-    fn from(question: linqr::cardinality::Cardinality) -> Self {
-        let bound = question.bound();
-        Self {
-            demand: TerminalDemand::Count,
-            bound: i64::try_from(bound).is_ok().then_some(bound),
-        }
-    }
-}
-
-impl Inspection {
-    pub fn lower<T: Queryable>(
-        self,
-        scope: Option<&LogicalPlan<T>>,
-        plan: &LogicalPlan<T>,
-    ) -> Result<(PhysicalTemplate, Vec<Scalar>), EvalError> {
-        match self.bound {
-            Some(bound) => lower_bounded_count(scope, plan, bound),
-            None => lower_to_physical(scope, plan, self.demand),
-        }
-    }
-}
-
-impl From<linqr::question::RowCount> for TerminalDemand {
-    fn from(_: linqr::question::RowCount) -> Self {
-        Self::Count
-    }
-}
-impl From<linqr::question::Exists> for TerminalDemand {
-    fn from(_: linqr::question::Exists) -> Self {
-        Self::Exists
-    }
-}
-impl From<linqr::question::NotExists> for TerminalDemand {
-    fn from(_: linqr::question::NotExists) -> Self {
-        Self::Exists
-    }
-}
-impl<O> From<linqr::question::Measures<O>> for TerminalDemand {
-    fn from(measures: linqr::question::Measures<O>) -> Self {
-        Self::Aggregate(measures.into_ops())
-    }
 }
 
 impl QueryBlock {
@@ -526,7 +458,9 @@ impl BlockBuilder {
             && !self.has_window()
     }
 
-    fn build(self, params: &mut Vec<Scalar>) -> Result<QueryBlock, EvalError> {
+    fn build(self, arena: &mut PlanArena) -> Result<QueryBlock, EvalError> {
+        // Offset and limit are independent bindings even when equal.
+        let mut bind = |n: usize| arena.push_binding(Scalar::U64(n as u64));
         let ordering = if self.sorts.is_empty() {
             PhysicalOrdering::Unordered
         } else {
@@ -536,10 +470,10 @@ impl BlockBuilder {
         let window = match (self.skip, self.take) {
             (_, Some(0)) => PhysicalWindow::Empty,
             (0, None) => PhysicalWindow::Unbounded,
-            (0, Some(take)) => PhysicalWindow::Take(push_window_param(params, take)?),
+            (0, Some(take)) => PhysicalWindow::Take(bind(take)?),
             (skip, take) => PhysicalWindow::Offset {
-                skip: push_window_param(params, skip)?,
-                take: take.map(|n| push_window_param(params, n)).transpose()?,
+                skip: bind(skip)?,
+                take: take.map(|n| bind(n)).transpose()?,
             },
         };
 
@@ -622,7 +556,7 @@ fn fuse_stage_slice(
             }
         };
         if boundary {
-            blocks.push(std::mem::take(&mut cur).build(&mut arena.params)?);
+            blocks.push(std::mem::take(&mut cur).build(arena)?);
         }
         match stage {
             LoweredStage::Logical(LogicalStage::Filter(f)) => {
@@ -675,7 +609,7 @@ fn fuse_stage_slice(
     }
 
     if !cur.is_noop() || blocks.is_empty() {
-        blocks.push(cur.build(&mut arena.params)?);
+        blocks.push(cur.build(arena)?);
     }
 
     // Make inherited order explicit across inner-to-outer blocks within this segment.
@@ -696,7 +630,7 @@ fn fuse_stage_slice(
         // A checked filter already consumes ordered input. Sorting again after
         // filtering would inspect rows beyond a downstream limit.
         streaming_check =
-            !establishes_order && (streaming_check || b.checked_filter(&arena.nodes));
+            !establishes_order && (streaming_check || b.checked_filter(arena.nodes()));
         if !effective.is_empty() && needs_order && !streaming_check {
             b.ordering = PhysicalOrdering::By(effective.clone());
         } else {
@@ -805,7 +739,7 @@ fn partition_and_fuse_stages(
         let mut required = groups.last().is_some_and(|g| g.must_evaluate);
         for block in &mut blocks {
             block.requires_input = required;
-            required |= block.can_error(&arena.nodes);
+            required |= block.can_error(arena.nodes());
         }
         Ok::<_, EvalError>((blocks, required))
     };
@@ -848,58 +782,17 @@ pub fn lower_to_physical<T: Queryable>(
     Ok((template, values))
 }
 
-/// Caps the final physical window without widening an existing take or reviving an empty window.
-/// Apply to a lowered count when a bounded cardinality decision permits early termination.
-pub fn bound_template_window(
-    template: &mut PhysicalTemplate,
-    params: &mut Vec<Scalar>,
-    bound: usize,
-) -> Result<(), EvalError> {
-    let last = template
-        .blocks
-        .last_mut()
-        .expect("lowering produces at least one block");
-    if bound == 0 {
-        // Lowering adds the final window's independent bindings last.
-        let first_window_param = match last.window {
-            PhysicalWindow::Take(take) => Some(take),
-            PhysicalWindow::Offset { skip, .. } => Some(skip),
-            PhysicalWindow::Unbounded | PhysicalWindow::Empty => None,
-        };
-        if let Some(id) = first_window_param {
-            let index = id.0 as usize;
-            params.truncate(index);
-            template.param_kinds.truncate(index);
-        }
-        last.window = PhysicalWindow::Empty;
-        return Ok(());
-    }
-    let mut bind_bound = || {
-        let slot = push_window_param(params, bound)?;
-        template.param_kinds.push(ScalarKind::U64);
-        Ok::<_, EvalError>(slot)
-    };
-    match &mut last.window {
-        PhysicalWindow::Empty => {}
-        PhysicalWindow::Unbounded => last.window = PhysicalWindow::Take(bind_bound()?),
-        PhysicalWindow::Take(take) | PhysicalWindow::Offset { take: Some(take), .. } => {
-            let limited = window_param(params, *take).min(bound as u64);
-            params[take.0 as usize] = Scalar::U64(limited);
-        }
-        PhysicalWindow::Offset { take, .. } => *take = Some(bind_bound()?),
-    }
-    Ok(())
-}
-
 /// Counts up to `bound` rows after the scope and every user stage.
 pub fn lower_bounded_count<T: Queryable>(
     scope: Option<&LogicalPlan<T>>,
     plan: &LogicalPlan<T>,
     bound: usize,
 ) -> Result<(PhysicalTemplate, Vec<Scalar>), EvalError> {
-    let (mut template, mut params) = lower_to_physical(scope, plan, TerminalDemand::Count)?;
-    bound_template_window(&mut template, &mut params, bound)?;
-    Ok((template, params))
+    lower_to_physical(
+        scope,
+        &plan.clone().counting(Some(bound)),
+        TerminalDemand::Count,
+    )
 }
 
 // ============================================================================
@@ -1092,13 +985,14 @@ fn lower_subquery_relation<Meta: Clone>(
 
     let (mut groups, mut blocks) =
         partition_and_fuse_stages(&mut arena, ordered_stages, rel.unique_key, order_sensitive)?;
-    let offset = next_slot(shared_params.len(), arena.params.len())?.0;
-    shift_local_params(&mut arena.nodes, &mut groups, &mut blocks, offset);
-    shared_params.extend(arena.params);
+    let (mut nodes, params) = arena.into_parts();
+    let offset = next_slot(shared_params.len(), params.len())?.0;
+    shift_local_params(&mut nodes, &mut groups, &mut blocks, offset);
+    shared_params.extend(params);
 
     Ok(PhysicalSubquery {
         schema: rel.schema,
-        nodes: arena.nodes,
+        nodes,
         groups,
         blocks,
     })
@@ -1177,24 +1071,32 @@ fn finish_relation<T: Queryable>(
         ordered_stages.push(LoweredStage::Logical(st.import_into(&mut arena, prepared.plan().arena())));
     }
 
-    let (mapped_demand, projection_checks) = map_demand(&mut arena, prepared, demand);
-    if matches!(mapped_demand, TerminalDemand::First(_)) {
-        ordered_stages.push(LoweredStage::Logical(LogicalStage::Take(1)));
+    // A bound is a logical take. Fusion needs it before splitting the pipeline
+    // into blocks so a zero take can cancel streaming work up to the last barrier.
+    let bound = match demand {
+        TerminalDemand::First(_) => Some(1),
+        TerminalDemand::Count => prepared.plan().count_limit(),
+        _ => None,
+    };
+    if let Some(n) = bound.filter(|&n| i64::try_from(n).is_ok()) {
+        ordered_stages.push(LoweredStage::Logical(LogicalStage::Take(n)));
     }
+    let (mapped_demand, projection_checks) = map_demand(&mut arena, prepared, demand);
 
     let final_order_sens =
         !projection_checks.is_empty() || demand_is_order_sensitive(&arena, &mapped_demand);
     let (mut groups, mut blocks) =
         partition_and_fuse_stages(&mut arena, ordered_stages, T::KEY, final_order_sens)?;
-    let offset = next_slot(shared_params.len(), arena.params.len())?.0;
-    shift_local_params(&mut arena.nodes, &mut groups, &mut blocks, offset);
-    shared_params.extend(arena.params);
+    let (mut nodes, params) = arena.into_parts();
+    let offset = next_slot(shared_params.len(), params.len())?.0;
+    shift_local_params(&mut nodes, &mut groups, &mut blocks, offset);
+    shared_params.extend(params);
     let param_kinds = shared_params.iter().map(Scalar::kind).collect();
 
     Ok((
         PhysicalTemplate {
             schema: T::schema(),
-            nodes: arena.nodes,
+            nodes,
             param_kinds,
             join,
             groups,
@@ -2454,12 +2356,16 @@ mod tests {
 
 #[test]
 fn exhausted_physical_slots_refuse_without_rebinding_an_earlier_value() {
-    let mut values = vec![Scalar::U64(17); usize::from(u16::MAX)];
-    assert_eq!(push_window_param(&mut values, 12), Ok(ParamId(u16::MAX)));
+    let mut arena = PlanArena::default();
+    for _ in 0..u16::MAX {
+        arena.push_binding(Scalar::U64(17)).unwrap();
+    }
+    assert_eq!(arena.push_binding(Scalar::U64(12)), Ok(ParamId(u16::MAX)));
     assert_eq!(
-        push_window_param(&mut values, 34),
-        Err(EvalError::Capture(CaptureError::ArenaParameters))
+        arena.push_binding(Scalar::U64(34)),
+        Err(CaptureError::ArenaParameters)
     );
+    let values = arena.params();
     assert_eq!(values.len(), 65536);
     assert_eq!(values[0], Scalar::U64(17));
     assert_eq!(values.last(), Some(&Scalar::U64(12)));

@@ -511,7 +511,6 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
         if let Some(LogicalStage::Take(n)) = data.stages.last_mut() {
             *n = self.layout.limit;
         }
-        data.refresh_mask();
         self.exec_plan
     }
 
@@ -540,7 +539,6 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
             let seek_pred = build_seek_predicate(&mut data.arena, effective_keys, &vals);
             data.stages.insert(index, LogicalStage::Filter(seek_pred));
             data.projection_start += 1;
-            data.refresh_mask();
             self.exec_plan.validate().map_err(SeekError::Source)?;
         }
         Ok(())
@@ -729,13 +727,10 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
         }
         self.validate().map_err(SeekError::Source)?;
 
-        let stages = self.stages();
-        if stages
-            .iter()
-            .any(|s| matches!(s, LogicalStage::Skip(_) | LogicalStage::Take(_)))
-        {
+        if self.has_window() {
             return Err(SeekError::WindowBeforeSeek);
         }
+        let stages = self.stages();
 
         let src_arena = self.arena();
         let eff = self.effective_order(OrderState::UnorderedBag);
@@ -824,7 +819,6 @@ impl<T: Queryable, Out: FromRow, M> Plan<T, Out, M> {
         }
         data.projections = projections;
         data.projection_start = data.stages.len();
-        data.refresh_mask();
 
         out_plan.logical.validate().map_err(SeekError::Source)?;
 

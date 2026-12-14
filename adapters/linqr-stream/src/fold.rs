@@ -1,18 +1,13 @@
 //! One source-order driver for final answers and incremental answers.
 use super::*;
 use linqr::group::MeasureFold;
-use linqr::question::{Exists, NotExists, RowCount};
+use linqr::question::{CountAnswer, RowCount};
 
-pub type FeedDecision<S> = FeedFold<S, Tally<Cardinality>>;
-pub type FeedCount<S> = FeedFold<S, Tally<()>>;
-pub type FeedNotExists<S> = FeedFold<S, Tally<NotExists>>;
+pub type FeedCount<S> = FeedFold<S, Tally<RowCount>>;
 pub type FeedAggregate<S, O> = FeedFold<S, MeasureFold<Question<<S as RowStream>::Item, Measures<O>>>>;
 
 pub trait Reduction<T: Queryable> {
     type Value;
-    fn decisive(&self) -> bool {
-        false
-    }
     fn push(&mut self, stages: &mut StreamingStages<T>, row: &T) -> Result<bool, EvalError>;
     fn answer(&self) -> Result<Self::Value, FeedError>;
 }
@@ -31,47 +26,8 @@ impl<Q> Tally<Q> {
     }
 }
 
-pub trait CountAnswer: Copy {
-    type Value;
-    fn bound(self) -> usize;
-    fn finish(self, n: usize) -> Self::Value;
-}
-
-impl CountAnswer for () {
-    type Value = usize;
-    fn bound(self) -> usize {
-        usize::MAX
-    }
-    fn finish(self, n: usize) -> usize {
-        n
-    }
-}
-
-impl CountAnswer for Cardinality {
-    type Value = bool;
-    fn bound(self) -> usize {
-        self.bound()
-    }
-    fn finish(self, n: usize) -> bool {
-        self.finish(n)
-    }
-}
-
-impl CountAnswer for NotExists {
-    type Value = bool;
-    fn bound(self) -> usize {
-        1
-    }
-    fn finish(self, n: usize) -> bool {
-        n == 0
-    }
-}
-
 impl<T: Queryable, Q: CountAnswer> Reduction<T> for Tally<Q> {
     type Value = Q::Value;
-    fn decisive(&self) -> bool {
-        self.selected >= self.question.bound()
-    }
     fn push(&mut self, stages: &mut StreamingStages<T>, row: &T) -> Result<bool, EvalError> {
         let selected = stages.accept_for_count(row)?;
         self.selected += usize::from(selected);
@@ -105,7 +61,7 @@ where
     S::Item: Queryable,
 {
     stream: Option<Pin<Box<S>>>,
-    stages: Result<Option<StreamingStages<S::Item>>, FeedError>,
+    stages: Result<StreamingStages<S::Item>, FeedError>,
     reducer: R,
     opened: bool,
     yielded: bool,
@@ -122,11 +78,7 @@ where
     S::Item: Queryable,
 {
     pub(super) fn start(stream: S, plan: LogicalPlan<S::Item>, reducer: R) -> Self {
-        let stages = if reducer.decisive() {
-            plan.validate().map(|()| None).map_err(FeedError::from)
-        } else {
-            prepare_stages(plan).map(Some)
-        };
+        let stages = prepare_stages(plan.into_count_input());
         Self {
             stream: Some(Box::pin(stream)),
             stages,
@@ -137,9 +89,7 @@ where
     }
 
     fn advance(&mut self, cx: &mut Context<'_>, running: bool) -> Poll<Result<Advance, FeedError>> {
-        let Some(stages) = self.stages.as_mut().map_err(|e| e.clone())? else {
-            return Poll::Ready(Ok(Advance::Exhausted));
-        };
+        let stages = self.stages.as_mut().map_err(|e| e.clone())?;
         if stages.is_done() {
             return Poll::Ready(Ok(Advance::Exhausted));
         }
@@ -158,8 +108,7 @@ where
                 return Poll::Ready(Ok(Advance::Exhausted));
             };
             if self.reducer.push(stages, &row)? {
-                let done = self.reducer.decisive() || stages.is_done();
-                if done {
+                if stages.is_done() {
                     return Poll::Ready(Ok(Advance::Last));
                 }
                 if running {
@@ -239,37 +188,23 @@ where
     FeedFold::start(stream, selection, K::reducer(question))
 }
 
-impl<T: Queryable> RollingQuestion<T> for RowCount {
-    type Value = usize;
-    type Reducer = Tally<()>;
-    fn reducer(_: Question<T, Self>) -> Self::Reducer {
-        Tally::new(())
-    }
+macro_rules! rolling_count {
+    ($($op:ty),*) => {$(
+        impl<T: Queryable> RollingQuestion<T> for $op {
+            type Value = <Self as CountAnswer>::Value;
+            type Reducer = Tally<Self>;
+            fn reducer(question: Question<T, Self>) -> Self::Reducer {
+                Tally::new(*question.terminal())
+            }
+        }
+    )*};
 }
-
-impl<T: Queryable> RollingQuestion<T> for Exists {
-    type Value = bool;
-    type Reducer = Tally<Cardinality>;
-    fn reducer(_: Question<T, Self>) -> Self::Reducer {
-        Tally::new(Cardinality::AtLeast(1))
-    }
-}
-
-impl<T: Queryable> RollingQuestion<T> for NotExists {
-    type Value = bool;
-    type Reducer = Tally<NotExists>;
-    fn reducer(_: Question<T, Self>) -> Self::Reducer {
-        Tally::new(NotExists)
-    }
-}
-
-impl<T: Queryable> RollingQuestion<T> for Cardinality {
-    type Value = bool;
-    type Reducer = Tally<Cardinality>;
-    fn reducer(question: Question<T, Self>) -> Self::Reducer {
-        Tally::new(*question.terminal())
-    }
-}
+rolling_count!(
+    RowCount,
+    linqr::question::Exists,
+    linqr::question::NotExists,
+    linqr::Cardinality
+);
 
 impl<T: Queryable, Out: FromRow> RollingQuestion<T> for Measures<Out> {
     type Value = Out;

@@ -244,7 +244,7 @@ let rules = Ticket::policy()
     .must("active", "Ticket must be open", |t| t.open)?
     .warn("sized", "Estimate points before dispatch", |t| t.points > 0)?;
 
-let triage = rules.triage(&tickets);
+let triage = rules.triage(&tickets)?;
 let archived = (&db).apply(&rules.violating_plan()).all().await?;
 ```
 

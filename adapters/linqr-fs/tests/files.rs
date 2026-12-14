@@ -24,8 +24,8 @@ fn tree() -> TempDir {
 
 fn assert_same(a: &Plan<FileEntry>, b: &Plan<FileEntry>) {
     assert_eq!(a.stages(), b.stages());
-    assert_eq!(a.arena().nodes, b.arena().nodes);
-    assert_eq!(a.arena().params, b.arena().params);
+    assert_eq!(a.arena().nodes(), b.arena().nodes());
+    assert_eq!(a.arena().params(), b.arena().params());
     assert_eq!(a.describe(), b.describe());
 }
 
@@ -517,4 +517,61 @@ async fn links_are_entries_and_unrepresentable_paths_fail_the_run() {
         fs.files(dir.path()).count().run(),
         Err(FeedError::Input(std::io::ErrorKind::InvalidData, _))
     ));
+}
+
+#[test]
+fn bounded_counts_preserve_buffered_errors() {
+    let dir = tree();
+    let entries = fs.files(dir.path());
+    let plan = FileEntry::plan().order_by(|f| f.size / (f.size - f.size));
+    let err = FeedError::Evaluation(EvalError::DivisionByZero);
+    for k in [0, 1, 2, 6] {
+        assert_eq!((&entries).apply(&plan).at_least(k).run(), Err(err.clone()));
+        assert_eq!(
+            (&entries).apply(&plan).take(k).count().run(),
+            Err(err.clone())
+        );
+    }
+}
+
+#[test]
+fn file_terminals_observe_the_same_window_as_the_inventory() {
+    let dir = tree();
+    let entries = fs.files(dir.path());
+    let rows = (&entries).all().run().unwrap();
+    let checked = FileEntry::plan().query(|f| f.size / (f.size - f.size) > 0);
+    for plan in [
+        FileEntry::plan().query(|f| f.size > 3),
+        FileEntry::plan().order_by(|f| f.size).skip(1),
+        checked.clone().skip(10),
+        checked.take(0),
+    ] {
+        let p = plan.select(|f| f.size);
+        let expected = rows.apply(&p).all().run().map_err(FeedError::Evaluation);
+        assert_eq!((&entries).apply(&p).all().run(), expected);
+        let page = (&entries).apply(&p).rows().pull_sync(rows.len() + 1);
+        assert_eq!(
+            page.map(Option::unwrap_or_default),
+            expected.map_err(PageError::Source)
+        );
+        for k in [0, 1, 2, rows.len() + 1] {
+            let target = rows
+                .apply(&p)
+                .take(k)
+                .count()
+                .run()
+                .map(|n| n >= k)
+                .map_err(FeedError::Evaluation);
+            assert_eq!((&entries).exec(&p.clone().at_least(k)).run(), target);
+            assert_eq!(
+                (&entries).apply(&p).take(k).count().run().map(|n| n >= k),
+                target
+            );
+            let suffix = u64::plan().take(k);
+            assert_eq!(
+                (&entries).apply(&p).exec(&suffix.clone().all()).run(),
+                (&entries).apply(&p).apply(&suffix).all().run()
+            );
+        }
+    }
 }

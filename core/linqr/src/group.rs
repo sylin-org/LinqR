@@ -13,7 +13,7 @@
 
 use crate::collections::{
     prepared::{prepare, ColumnVisitor, Selection},
-    visit_selected, MemSource,
+    visit_selected, MemSource, ProjectedMembers,
 };
 use crate::entity::{ColumnType, FromRow, Queryable};
 use crate::exec::{Binding, Exec, MemClosureOp};
@@ -177,7 +177,7 @@ pub(crate) fn append_slots<T: Queryable>(
         .enumerate()
         .map(|(i, slot)| {
             let ty = slot.output_type(&data.arena, &keys);
-            data.arena.intern(ExprNode::GroupSlot {
+            data.arena.intern_checked(ExprNode::GroupSlot {
                 generation,
                 slot: i as u16,
                 ty,
@@ -192,7 +192,6 @@ pub(crate) fn append_slots<T: Queryable>(
     }));
     data.projections = projections;
     data.projection_start = data.stages.len();
-    data.refresh_mask();
 }
 
 /// A query whose rows are partitioned by a key. Built by `group_by`; consumed by `.select(..)`
@@ -303,10 +302,10 @@ impl<S, O, K, Sh, I: QueryInput<S>> BuildProjectedGroupSelect<S, O, K, Sh, I> fo
 where
     S: LinqSource,
     O: Queryable,
-    Query<S, O, Projected>: MemSource<Entity = O>,
-    Sh: GroupShape<O, <Query<S, O, Projected> as MemSource>::Item>,
+    ProjectedMembers<S, O>: MemSource<Entity = O>,
+    Sh: GroupShape<O, <ProjectedMembers<S, O> as MemSource>::Item>,
 {
-    type Selected = Aggregated<Query<S, O, Projected>, Sh>;
+    type Selected = Aggregated<ProjectedMembers<S, O>, Sh>;
     fn build(
         source: I,
         base: Plan<S::Entity, O, Projected>,
@@ -314,7 +313,7 @@ where
         shape: Sh,
     ) -> Self::Selected {
         Aggregated {
-            source: Query::start(source.resolve(), base),
+            source: ProjectedMembers(source.resolve(), base),
             plan: inner.plan,
             key: inner.key,
             shape,
@@ -330,7 +329,7 @@ impl<S: LinqSource, O: Queryable, K, I: QueryInput<S>> ProjectedGrouped<S, O, K,
     where
         Sh: SlotKind,
         Sh::Kind: BuildProjectedGroupSelect<S, O, K, Sh, I>,
-        F: FnOnce(&Group<O, K, Query<S, O, Projected>>) -> Sh,
+        F: FnOnce(&Group<O, K, ProjectedMembers<S, O>>) -> Sh,
     {
         let group = Group {
             key: Key(PhantomData),
@@ -347,12 +346,12 @@ impl<S: LinqSource, O: Queryable, K, I: QueryInput<S>> ProjectedGrouped<S, O, K,
         )
     }
 
-    fn into_mem_grouped(self) -> Grouped<Query<S, O, Projected>, K>
+    fn into_mem_grouped(self) -> Grouped<ProjectedMembers<S, O>, K>
     where
-        Query<S, O, Projected>: MemSource<Entity = O>,
+        ProjectedMembers<S, O>: MemSource<Entity = O>,
     {
         Grouped {
-            source: Query::start(self.source.resolve(), self.base),
+            source: ProjectedMembers(self.source.resolve(), self.base),
             plan: self.inner.plan,
             key: self.inner.key,
             _key: PhantomData,
@@ -672,11 +671,6 @@ pub trait SumTotal: ColumnType + Copy {
     const ZERO_ACC: Self::Acc;
     const KIND: ValueKind;
     fn add_acc(acc: Self::Acc, value: &Scalar) -> Option<Self::Acc>;
-    #[doc(hidden)]
-    #[inline]
-    fn add_acc_i64(acc: Self::Acc, value: i64) -> Option<Self::Acc> {
-        Self::add_acc(acc, &Scalar::I64(value))
-    }
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError>;
     /// Convenience single-step addition (kept for compatibility).
     fn add(self, value: &Scalar) -> Option<Self>;
@@ -694,10 +688,6 @@ impl SumTotal for i64 {
             Scalar::U64(v) => acc.checked_add(i128::from(*v)),
             other => panic!("expected an integer, got {:?}", other.kind()),
         }
-    }
-    #[inline(always)]
-    fn add_acc_i64(acc: Self::Acc, value: i64) -> Option<Self::Acc> {
-        acc.checked_add(i128::from(value))
     }
     #[inline]
     fn finish_acc(acc: Self::Acc) -> Result<Self, EvalError> {
@@ -1392,10 +1382,10 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
             };
             build(&summary)
         };
-        let measures = Measures::build(|emit| {
+        let ops = crate::question::Operations::build(|emit| {
             shape.push_ops(&mut |fid| self.logical.field_expr(fid), emit);
         });
-        Question::new(self.logical, measures)
+        Question::reduce(self.logical, ops)
     }
 }
 
@@ -1413,7 +1403,7 @@ pub struct MeasureFold<Q> {
 
 impl<Out: FromRow, Q: Binding<Op = Measures<Out>>> MeasureFold<Q> {
     pub fn new(binding: Q) -> Self {
-        let ops = binding.question().terminal().ops();
+        let ops = binding.question().plan().measures();
         let accs = ops.iter().copied().map(AggregateAcc::from_op).collect();
         Self { binding, accs }
     }
@@ -1421,7 +1411,7 @@ impl<Out: FromRow, Q: Binding<Op = Measures<Out>>> MeasureFold<Q> {
     fn step(&mut self, read: impl Fn(&PlanArena, ExprId) -> Result<Scalar, EvalError>) -> Result<(), EvalError> {
         let question = self.binding.question();
         let arena = question.plan().arena();
-        for (acc, op) in self.accs.iter_mut().zip(question.terminal().ops()) {
+        for (acc, op) in self.accs.iter_mut().zip(question.plan().measures()) {
             let value = match op.expr() {
                 Some(id) => read(arena, id)?,
                 None => Scalar::Null,
@@ -1454,7 +1444,7 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
     question: &Question<S::Entity, Measures<Out>>,
 ) -> Result<Out, EvalError> {
     let plan = question.plan();
-    let ops = question.terminal().ops();
+    let ops = question.plan().measures();
     if plan.has_group() {
         let (generation, rows) = crate::collections::grouped_population(source, plan, usize::MAX, None)?;
         let mut fold = MeasureFold::new(question);
@@ -1476,7 +1466,6 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
             expr: ExprId,
             count: bool,
         ) -> Result<impl Iterator<Item = Scalar>, EvalError> {
-            let expr = MeasureExpr::Expression(expr);
             let (n, sum) = if count {
                 fold_sum::<_, V, true>(source, plan, expr)?
             } else {
@@ -1507,7 +1496,7 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
                 selection,
                 observe: |val| acc.step_scalar(val),
             };
-            consumer.measure(plan, MeasureExpr::Expression(expr))?;
+            consumer.measure(plan, expr)?;
             let out_scalar = acc.finish()?;
             return Ok(Out::try_from_row(&mut std::iter::once(out_scalar))?);
         }
@@ -1531,58 +1520,53 @@ struct FoldColumn<'a, S: MemSource, F, const COUNT: bool> {
 impl<S: MemSource, F: FnMut(Scalar) -> Result<(), EvalError>, const COUNT: bool>
     FoldColumn<'_, S, F, COUNT>
 {
-    fn measure(self, plan: &LogicalPlan<S::Entity>, measure: MeasureExpr) -> Result<u64, EvalError> {
-        match measure {
-            MeasureExpr::SourceField(field) => S::Entity::visit_column(field, self),
-            MeasureExpr::Expression(expr) => {
-                let arena = plan.arena();
-                match arena.node(expr) {
-                    ExprNode::Field(field) => S::Entity::visit_column(*field, self),
-                    ExprNode::Arith(op, left, right) => {
-                        let binding = match (arena.node(*left), arena.node(*right)) {
-                            (ExprNode::Field(field), ExprNode::Param(param)) => {
-                                Some((*field, *param, true))
-                            }
-                            (ExprNode::Param(param), ExprNode::Field(field)) => {
-                                Some((*field, *param, false))
-                            }
-                            _ => None,
-                        };
-                        if let Some((field, parameter, field_on_left)) = binding {
-                            if let Scalar::I64(argument) = arena.params[parameter.0 as usize] {
-                                let FoldColumn {
-                                    source,
-                                    selection,
-                                    mut observe,
-                                } = self;
-                                return S::Entity::visit_column(
-                                    field,
-                                    FoldColumn::<_, _, COUNT> {
-                                        source,
-                                        selection,
-                                        observe: |value| {
-                                            observe(match value {
-                                                Scalar::I64(n) if field_on_left => {
-                                                    Scalar::I64(op.checked(n, argument)?)
-                                                }
-                                                Scalar::I64(n) => {
-                                                    Scalar::I64(op.checked(argument, n)?)
-                                                }
-                                                Scalar::Null => Scalar::Null,
-                                                _ => unreachable!(
-                                                    "checked arithmetic has an integer operand"
-                                                ),
-                                            })
-                                        },
-                                    },
-                                );
-                            }
-                        }
-                        self.run(|row| value(arena, expr, row))
+    fn measure(self, plan: &LogicalPlan<S::Entity>, expr: ExprId) -> Result<u64, EvalError> {
+        let arena = plan.arena();
+        match arena.node(expr) {
+            ExprNode::Field(field) => S::Entity::visit_column(*field, self),
+            ExprNode::Arith(op, left, right) => {
+                let binding = match (arena.node(*left), arena.node(*right)) {
+                    (ExprNode::Field(field), ExprNode::Param(param)) => {
+                        Some((*field, *param, true))
                     }
-                    _ => self.run(|row| value(arena, expr, row)),
+                    (ExprNode::Param(param), ExprNode::Field(field)) => {
+                        Some((*field, *param, false))
+                    }
+                    _ => None,
+                };
+                if let Some((field, parameter, field_on_left)) = binding {
+                    if let Scalar::I64(argument) = arena.params[parameter.0 as usize] {
+                        let FoldColumn {
+                            source,
+                            selection,
+                            mut observe,
+                        } = self;
+                        return S::Entity::visit_column(
+                            field,
+                            FoldColumn::<_, _, COUNT> {
+                                source,
+                                selection,
+                                observe: |value| {
+                                    observe(match value {
+                                        Scalar::I64(n) if field_on_left => {
+                                            Scalar::I64(op.checked(n, argument)?)
+                                        }
+                                        Scalar::I64(n) => {
+                                            Scalar::I64(op.checked(argument, n)?)
+                                        }
+                                        Scalar::Null => Scalar::Null,
+                                        _ => unreachable!(
+                                            "checked arithmetic has an integer operand"
+                                        ),
+                                    })
+                                },
+                            },
+                        );
+                    }
                 }
+                self.run(|row| value(arena, expr, row))
             }
+            _ => self.run(|row| value(arena, expr, row)),
         }
     }
 
@@ -1622,70 +1606,24 @@ struct FoldSum<'a, S: MemSource, V: SumTotal, const COUNT: bool> {
 
 impl<S: MemSource, V: SumTotal, const COUNT: bool> FoldSum<'_, S, V, COUNT> {
     #[inline]
-    fn measure(
-        self,
-        plan: &LogicalPlan<S::Entity>,
-        measure: MeasureExpr,
-    ) -> Result<(u64, V), EvalError> {
-        match measure {
-            MeasureExpr::SourceField(field) => S::Entity::visit_column(field, self),
-            MeasureExpr::Expression(expr) => {
-                let arena = plan.arena();
-                match arena.node(expr) {
-                    ExprNode::Field(field) => S::Entity::visit_column(*field, self),
-                    ExprNode::Arith(op, left, right) => {
-                        let binding = match (arena.node(*left), arena.node(*right)) {
-                            (ExprNode::Field(field), ExprNode::Param(param)) => {
-                                Some((*field, *param, true))
-                            }
-                            (ExprNode::Param(param), ExprNode::Field(field)) => {
-                                Some((*field, *param, false))
-                            }
-                            _ => None,
-                        };
-                        if let Some((field, parameter, field_on_left)) = binding {
-                            if let Scalar::I64(argument) = arena.params[parameter.0 as usize] {
-                                let FoldSum {
-                                    source, selection, ..
-                                } = self;
-                                let mut total = V::ZERO_ACC;
-                                let count = S::Entity::visit_column(
-                                    field,
-                                    FoldColumn::<_, _, COUNT> {
-                                        source,
-                                        selection,
-                                        observe: |value| {
-                                            match value {
-                                                Scalar::I64(n) => {
-                                                    let computed = if field_on_left {
-                                                        op.checked(n, argument)?
-                                                    } else {
-                                                        op.checked(argument, n)?
-                                                    };
-                                                    total = V::add_acc_i64(total, computed)
-                                                        .ok_or(EvalError::ArithmeticOverflow)?;
-                                                }
-                                                Scalar::Null => {}
-                                                _ => unreachable!(
-                                                    "checked arithmetic has an integer operand"
-                                                ),
-                                            }
-                                            Ok(())
-                                        },
-                                    },
-                                )?;
-                                return Ok((count, V::finish_acc(total)?));
-                            }
-                        }
-                        self.run_scalar(|row| value(arena, expr, row))
-                    }
-                    _ => self.run_scalar(|row| value(arena, expr, row)),
-                }
-            }
+    fn measure(self, plan: &LogicalPlan<S::Entity>, expr: ExprId) -> Result<(u64, V), EvalError> {
+        // Only direct fields have a dedicated native integer sum. Computed
+        // operands share the same reader as min, max and average.
+        if let ExprNode::Field(field) = plan.arena().node(expr) {
+            return S::Entity::visit_column(*field, self);
         }
+        let mut total = V::ZERO_ACC;
+        let count = FoldColumn::<_, _, COUNT> {
+            source: self.source,
+            selection: self.selection,
+            observe: |val| {
+                total = V::add_acc(total, &val).ok_or(EvalError::ArithmeticOverflow)?;
+                Ok(())
+            },
+        }.measure(plan, expr)?;
+        Ok((count, V::finish_acc(total)?))
     }
 
-    #[inline]
     fn run_scalar(
         mut self,
         read: impl Fn(&S::Entity) -> Result<Scalar, EvalError>,
@@ -1756,7 +1694,7 @@ impl<S: MemSource, V: SumTotal, const COUNT: bool> ColumnVisitor<S::Entity>
 fn fold_sum<S: MemSource, V: SumTotal, const COUNT: bool>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
-    measure: MeasureExpr,
+    expr: ExprId,
 ) -> Result<(u64, V), EvalError> {
     let (source, selection) = prepare(source, plan)?;
     let consumer = FoldSum::<_, V, COUNT> {
@@ -1764,7 +1702,7 @@ fn fold_sum<S: MemSource, V: SumTotal, const COUNT: bool>(
         selection,
         _total: PhantomData,
     };
-    consumer.measure(plan, measure)
+    consumer.measure(plan, expr)
 }
 
 // ============================================================================

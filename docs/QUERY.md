@@ -119,6 +119,17 @@ question in scope until the handle runs. For a one-off call, chain the terminal
 directly on the query. An execution starts at `.run()` or the first poll of its
 future. Creating a future and dropping it unpolled produces no access or monitor events.
 
+A query can run a saved question over its current output. For example,
+`tickets.select(|t| t.points).exec(&first)` with `first = i64::plan().take(1).all()`
+evaluates the projection for the first result only. The query combines the stages
+before opening the source.
+
+`at_least(k)` counts up to `k` selected rows. It observes the same errors as
+`take(k).count()`. A zero bound lets a streaming filter stop without reading
+a row. An earlier sort or group can still require the entire input, and a feed
+still reports an unsupported stage. A known output size describes progress.
+It cannot prove that a query will succeed.
+
 ## Reading rows and pages
 
 `.rows()` gives you a traversal. Use `rows.next().await?` for one result,
@@ -400,6 +411,13 @@ redundant or contradictory rules (`policy.audit_rules()`).
 
 Save an audit with `Ticket::plan().audit(&policy)` and run it on multiple sources
 with `source.exec(&audit)`. Its plan contains the violation predicate.
+
+`audit_slice`, `triage` and source audits stop on the first evaluation error
+in the required predicate. `validate` preserves the input in either
+`Rejected::Violations { value, violations }` or `Rejected::Evaluation { value, error }`.
+Guard division in the predicate when a zero denominator should fail the rule,
+as in `|t| t.units != 0 && t.price / t.units > 5`. `explain` is diagnostic
+and can report an individual rule's error in `Violation::error`.
 
 At a base single-entity source boundary, `.guarded(&guard, &context)` borrows a `Sync`
 context and `.permit(&permit)` attaches owned column rules and a sealed row filter.

@@ -10,7 +10,7 @@
 //! `#[sql(..)]` above `#[derive(Queryable)]` to override them.
 
 use crate::plan::{
-    bound_template_window, lower_bound_join, lower_relation_to_physical, lower_to_physical,
+    lower_bound_join, lower_relation_to_physical, lower_to_physical,
     PhysicalTemplate, StorageError, StorageRelation, TerminalDemand,
 };
 use linqr::entity::{ColumnDef, Schema};
@@ -142,16 +142,5 @@ impl<'a, Db: RelationalDatabase> RelationalQuery<'a, Db> {
             tables,
             exact_output_total: false,
         })
-    }
-}
-
-impl<Db, Tables> RelationalQuery<'_, Db, Tables> {
-    /// Larger bounds cannot be bound as a signed SQL limit. An unrestricted count
-    /// still answers the same question and preserves the query's own window.
-    pub fn bound_count(&mut self, bound: usize) -> Result<(), StorageError> {
-        if i64::try_from(bound).is_ok() {
-            bound_template_window(&mut self.template, &mut self.params, bound)?;
-        }
-        Ok(())
     }
 }

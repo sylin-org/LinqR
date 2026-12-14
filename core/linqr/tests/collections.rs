@@ -326,8 +326,12 @@ fn every_expression_node_carries_its_type() {
         .order_by(|i| (i.kind, i.name));
     let arena = plan.arena();
     let ty_of = |want: fn(&ExprNode) -> bool| {
-        let at = arena.nodes.iter().position(|n| want(&n.op)).expect("node present");
-        arena.nodes[at].ty
+        let at = arena
+            .nodes()
+            .iter()
+            .position(|n| want(&n.op))
+            .expect("node present");
+        arena.nodes()[at].ty
     };
 
     let kind = ty_of(|n| matches!(n, ExprNode::Field(f) if *f == Item::F_KIND));
@@ -341,7 +345,7 @@ fn every_expression_node_carries_its_type() {
     let product = ty_of(|n| matches!(n, ExprNode::Arith(..)));
     assert_eq!((product.kind, product.nullable), (ValueKind::I64, false));
 
-    for node in &arena.nodes {
+    for node in arena.nodes() {
         if matches!(node.op, ExprNode::Cmp(..) | ExprNode::And(_) | ExprNode::NeNullable(..)) {
             assert_eq!((node.ty.kind, node.ty.nullable), (ValueKind::Bool, false));
         }

@@ -8,7 +8,7 @@ use linqr::prelude::{LinqSource, ScopeExt};
 use linqr::scoped::prepend_scope_logical;
 use linqr::streaming::{StreamingSelection, StreamingStages};
 use linqr::{
-    Cardinality, Executor, Fetch, Filter, FromRow, Plan, ReadyCursor, RowSource,
+    Executor, Fetch, Filter, FromRow, Plan, ReadyCursor, RowSource,
     RunFacts, SyncCursor, SyncRowSource,
 };
 use linqr_stream::FeedError;
@@ -76,7 +76,7 @@ impl Entries {
 
     fn exec_count_with(&self, scope: Option<&Filter<FileEntry>>, plan: &Selection) -> Result<usize> {
         validate_inputs(scope, plan)?;
-        let effective = effective_plan(scope, plan);
+        let effective = effective_plan(scope, plan).into_count_input();
         let Ok(mut stages) = StreamingStages::new(effective.clone()) else {
             return Ok(self.inventory()?.as_slice().exec_count(&effective)?);
         };
@@ -92,39 +92,6 @@ impl Entries {
             Ok(!stages.is_done())
         })?;
         Ok(count)
-    }
-
-    fn exec_cardinality_with(
-        &self,
-        scope: Option<&Filter<FileEntry>>,
-        plan: &Selection,
-        question: Cardinality,
-    ) -> Result<bool> {
-        validate_inputs(scope, plan)?;
-        let bound = question.bound();
-        if bound == 0 {
-            self.validate_root()?;
-            return Ok(true);
-        }
-        let effective = effective_plan(scope, plan);
-        let Ok(mut stages) = StreamingStages::new(effective.clone()) else {
-            return Ok(self.inventory()?.as_slice().exec_cardinality(&effective, question)?);
-        };
-        self.validate_root()?;
-        if stages.is_done() {
-            return Ok(question.finish(0));
-        }
-        let mut count = 0usize;
-        self.walk_sync(&self.root, false, |entry| {
-            if stages.accept_for_count(&entry)? {
-                count += 1;
-                if count >= bound {
-                    return Ok(false);
-                }
-            }
-            Ok(!stages.is_done())
-        })?;
-        Ok(question.finish(count))
     }
 
     fn exec_aggregate_with<Out: FromRow>(
@@ -274,20 +241,6 @@ macro_rules! impl_fs_source {
                 let $this = self;
                 let (entries, scope) = $parts;
                 entries.exec_count_with(scope, plan)
-            }
-
-            fn exec_exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool> {
-                self.exec_cardinality(plan, Cardinality::AtLeast(1))
-            }
-
-            fn exec_cardinality(
-                &self,
-                plan: &LogicalPlan<Self::Entity>,
-                question: Cardinality,
-            ) -> Result<bool> {
-                let $this = self;
-                let (entries, scope) = $parts;
-                entries.exec_cardinality_with(scope, plan, question)
             }
 
             fn exec_aggregate<Out: FromRow>(

@@ -23,6 +23,7 @@ pub enum CaptureError {
     TotalDecisions,
     ReplayDrift,
     ForeignCapture,
+    InvalidReference,
     DecisionDiagram,
     RowDependentDirection,
 }
@@ -34,6 +35,7 @@ impl fmt::Display for CaptureError {
             Self::ArenaParameters => write!(f, "expression capture exceeded {MAX_ARENA_NODES} parameters"),
             Self::DecisionsPerProbe => write!(f, "closure capture exceeded {MAX_DECISIONS_PER_PROBE} decisions in one probe"),
             Self::TotalDecisions => write!(f, "closure capture exceeded {MAX_TOTAL_DECISIONS} decisions in total"),
+            Self::InvalidReference => f.write_str("expression references an unavailable field, operand, parameter or group slot"),
             Self::ForeignCapture => f.write_str("the expression belongs to a different query capture. Use .with(source.on(...)) or .join(source.on(...)) to compare rows"),
             Self::ReplayDrift => f.write_str("the closure's decisions changed during capture replay"),
             Self::RowDependentDirection => f.write_str("a sort direction must not depend on the row"),
@@ -402,33 +404,33 @@ impl ArithOp {
 
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ExprNode {
+pub enum ExprNode<E = ExprId, P = ParamId> {
     ConstBool(bool),
     Field(FieldId),
-    Param(ParamId),
-    Not(ExprId),
-    And(Vec<ExprId>),
-    Or(Vec<ExprId>),
-    Cmp(CmpOp, ExprId, ExprId),
-    Arith(ArithOp, ExprId, ExprId),
-    IsNull(ExprId),
-    IsNotNull(ExprId),
-    EqNullable(ExprId, ExprId),
-    NeNullable(ExprId, ExprId),
-    Coalesce(ExprId, ExprId),
-    Trim(ExprId),
-    Lower(ExprId),
-    Upper(ExprId),
-    ByteLen(ExprId),   // Rust `str::len()` (UTF-8 octets: "é".len() == 2)
-    CharCount(ExprId), // Rust `str::chars().count()` (Unicode scalar values: "é" == 1, "a\0b" == 3)
-    StartsWith(ExprId, ParamId),
-    EndsWith(ExprId, ParamId),
-    Contains(ExprId, ParamId),
-    Matches(ExprId, ParamId, Option<char>),
-    InSet(ExprId, ParamId), // Single `ParamId` holding `Scalar::List`
+    Param(P),
+    Not(E),
+    And(Vec<E>),
+    Or(Vec<E>),
+    Cmp(CmpOp, E, E),
+    Arith(ArithOp, E, E),
+    IsNull(E),
+    IsNotNull(E),
+    EqNullable(E, E),
+    NeNullable(E, E),
+    Coalesce(E, E),
+    Trim(E),
+    Lower(E),
+    Upper(E),
+    ByteLen(E),   // Rust `str::len()` (UTF-8 octets: "é".len() == 2)
+    CharCount(E), // Rust `str::chars().count()` (Unicode scalar values: "é" == 1, "a\0b" == 3)
+    StartsWith(E, P),
+    EndsWith(E, P),
+    Contains(E, P),
+    Matches(E, P, Option<char>),
+    InSet(E, P), // Single `P` holding `Scalar::List`
     CaseWhen {
-        arms: Vec<(ExprId, ExprId)>,
-        else_expr: ExprId,
+        arms: Vec<(E, E)>,
+        else_expr: E,
     },
     /// Reference to an output slot of a preceding [`LogicalStage::Group`].
     GroupSlot {
@@ -436,6 +438,49 @@ pub enum ExprNode {
         slot: u16,
         ty: ValueType,
     },
+}
+
+impl<E, P> ExprNode<E, P> {
+    // Shared by scoped construction and substitution into a different arena.
+    // Each child is visited before its parameter, in evaluation order.
+    fn map_ids<C>(
+        self,
+        cx: &mut C,
+        expr: impl Fn(&mut C, E) -> ExprId,
+        param: impl Fn(&mut C, P) -> ParamId,
+    ) -> ExprNode {
+        use ExprNode::*;
+        match self {
+            Field(f) => Field(f),
+            ConstBool(b) => ConstBool(b),
+            Param(p) => Param(param(cx, p)),
+            Not(a) => Not(expr(cx, a)),
+            And(xs) => And(xs.into_iter().map(|x| expr(cx, x)).collect()),
+            Or(xs) => Or(xs.into_iter().map(|x| expr(cx, x)).collect()),
+            Cmp(op, a, b) => Cmp(op, expr(cx, a), expr(cx, b)),
+            Arith(op, a, b) => Arith(op, expr(cx, a), expr(cx, b)),
+            IsNull(a) => IsNull(expr(cx, a)),
+            IsNotNull(a) => IsNotNull(expr(cx, a)),
+            EqNullable(a, b) => EqNullable(expr(cx, a), expr(cx, b)),
+            NeNullable(a, b) => NeNullable(expr(cx, a), expr(cx, b)),
+            Coalesce(a, b) => Coalesce(expr(cx, a), expr(cx, b)),
+            Trim(a) => Trim(expr(cx, a)),
+            Lower(a) => Lower(expr(cx, a)),
+            Upper(a) => Upper(expr(cx, a)),
+            ByteLen(a) => ByteLen(expr(cx, a)),
+            CharCount(a) => CharCount(expr(cx, a)),
+            StartsWith(a, p) => StartsWith(expr(cx, a), param(cx, p)),
+            EndsWith(a, p) => EndsWith(expr(cx, a), param(cx, p)),
+            Contains(a, p) => Contains(expr(cx, a), param(cx, p)),
+            Matches(a, p, sep) => Matches(expr(cx, a), param(cx, p), sep),
+            InSet(a, p) => InSet(expr(cx, a), param(cx, p)),
+            CaseWhen { arms, else_expr } => CaseWhen {
+                arms: arms.into_iter().map(|(a, b)| (expr(cx, a), expr(cx, b))).collect(),
+                else_expr: expr(cx, else_expr),
+            },
+            GroupSlot { generation, slot, ty } => GroupSlot { generation, slot, ty },
+        }
+    }
 }
 
 /// One scalar aggregate fold over a whole query or one group's members.
@@ -498,7 +543,7 @@ impl AggregateOp {
         }
     }
 
-    fn remap(self, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
+    pub(crate) fn remap(self, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
         match self {
             Self::Count => Self::Count,
             Self::Sum { expr, total } => Self::Sum { expr: map(expr), total },
@@ -676,6 +721,46 @@ impl ExprNode {
     }
 }
 
+/// A handle valid only inside one predicate builder. Invariance prevents
+/// nested builds from borrowing each other's slots, even for identical types.
+#[derive(Debug, Clone, Copy)]
+pub struct ScopedId<'id, I>(I, PhantomData<fn(&'id ()) -> &'id ()>);
+
+pub type PredicateExpr<'id> = ScopedId<'id, ExprId>;
+pub type PredicateParam<'id> = ScopedId<'id, ParamId>;
+
+/// Adapter entry point for constructing a predicate from dynamic input.
+pub struct PredicateBuilder<'id>(&'id mut PlanArena);
+
+impl<'id> PredicateBuilder<'id> {
+    pub fn intern(&mut self, node: ExprNode<PredicateExpr<'id>, PredicateParam<'id>>) -> PredicateExpr<'id> {
+        let node = node.map_ids(&mut (), |_, e| e.0, |_, p| p.0);
+        ScopedId(self.0.intern(node), PhantomData)
+    }
+
+    pub fn bind_param(&mut self, value: Scalar) -> PredicateExpr<'id> {
+        ScopedId(self.0.bind_param(value), PhantomData)
+    }
+
+    pub fn alloc_param_id(&mut self, value: Scalar) -> PredicateParam<'id> {
+        ScopedId(self.0.alloc_param_id(value), PhantomData)
+    }
+
+    pub fn ty(&self, id: PredicateExpr<'id>) -> ValueType { self.0.ty(id.0) }
+
+    pub fn mk_and(&mut self, a: PredicateExpr<'id>, b: PredicateExpr<'id>) -> PredicateExpr<'id> {
+        ScopedId(self.0.mk_and(a.0, b.0), PhantomData)
+    }
+
+    pub fn mk_or(&mut self, a: PredicateExpr<'id>, b: PredicateExpr<'id>) -> PredicateExpr<'id> {
+        ScopedId(self.0.mk_or(a.0, b.0), PhantomData)
+    }
+
+    pub fn mk_negated(&mut self, id: PredicateExpr<'id>) -> PredicateExpr<'id> {
+        ScopedId(self.0.mk_negated(id.0), PhantomData)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct PlanArena {
     // Dynamic arguments form a prefix. Equal initial values must never intern
@@ -683,8 +768,8 @@ pub struct PlanArena {
     arguments: usize,
     // Only a destination receiving fully bound expressions may reorder them.
     bound: bool,
-    pub nodes: Vec<TypedNode>,
-    pub params: Vec<Scalar>,
+    pub(crate) nodes: Vec<TypedNode>,
+    pub(crate) params: Vec<Scalar>,
     capture_error: Option<CaptureError>,
     dedup: HashMap<ExprNode, ExprId>,
     /// The entity's schema: the source of column types. `None` only for a placeholder arena.
@@ -699,6 +784,13 @@ pub fn expression_is_fallible(nodes: &[TypedNode], id: ExprId) -> bool {
 }
 
 impl PlanArena {
+    pub(crate) fn predicate<E>(
+        &mut self,
+        build: impl for<'id> FnOnce(&mut PredicateBuilder<'id>) -> Result<PredicateExpr<'id>, E>,
+    ) -> Result<ExprId, E> {
+        build(&mut PredicateBuilder(self)).map(|id| id.0)
+    }
+
     pub fn for_schema(schema: &'static Schema) -> Self {
         Self { schema: Some(schema), ..Self::default() }
     }
@@ -786,7 +878,35 @@ impl PlanArena {
         self.field_ids.get(field.0 as usize).copied().flatten()
     }
 
+    pub fn nodes(&self) -> &[TypedNode] { &self.nodes }
+    pub fn params(&self) -> &[Scalar] { &self.params }
+
+    /// Transfer ownership to a physical compiler after expression construction.
+    pub fn into_parts(self) -> (Vec<TypedNode>, Vec<Scalar>) { (self.nodes, self.params) }
+
+    /// Reserve an independent physical binding even if another slot has the same value.
+    pub fn push_binding(&mut self, value: Scalar) -> Result<ParamId, CaptureError> {
+        let index = u16::try_from(self.params.len()).map_err(|_| CaptureError::ArenaParameters)?;
+        self.params.push(value);
+        Ok(ParamId(index))
+    }
+
     pub fn intern(&mut self, node: ExprNode) -> ExprId {
+        use ExprNode::*;
+        let mut valid = match &node {
+            Field(f) => self.schema.is_some_and(|s| usize::from(f.0) < s.columns.len()),
+            Param(p) | StartsWith(_, p) | EndsWith(_, p) | Contains(_, p)
+            | Matches(_, p, _) | InSet(_, p) => usize::from(p.0) < self.params.len(),
+            GroupSlot { .. } => false,
+            _ => true,
+        };
+        node.visit_children(|child| valid &= usize::from(child.0) < self.nodes.len());
+        if !valid { return self.refuse(CaptureError::InvalidReference); }
+        self.intern_checked(node)
+    }
+
+    // Only the grouping stage can introduce an output slot.
+    pub(crate) fn intern_checked(&mut self, node: ExprNode) -> ExprId {
         if let ExprNode::Field(f) = node {
             if let Some(id) = self.existing_field(f) { return id; }
         } else if let Some(&id) = self.dedup.get(&node) {
@@ -1139,132 +1259,33 @@ impl PlanArena {
         if let Some(error) = self.capture_error {
             return self.refuse(error);
         }
-        match other.node(id).clone() {
-            ExprNode::ConstBool(b) => self.intern(ExprNode::ConstBool(b)),
-            ExprNode::Field(fid) => {
-                if fields.is_empty() {
-                    self.intern(ExprNode::Field(fid))
-                } else {
-                    fields[fid.0 as usize]
-                }
+        let Some(src) = other.nodes.get(id.0 as usize) else {
+            return self.refuse(CaptureError::InvalidReference);
+        };
+        let mut node = src.op.clone();
+        match &mut node {
+            ExprNode::Field(fid) if !fields.is_empty() => {
+                return fields.get(fid.0 as usize).copied()
+                    .unwrap_or_else(|| self.refuse(CaptureError::InvalidReference));
             }
-            ExprNode::Param(pid) => self.bind_param(other.param(pid).clone()),
-            ExprNode::Not(x) => {
-                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
-                self.intern(ExprNode::Not(nx))
+            ExprNode::And(xs) | ExprNode::Or(xs) if self.bound && fields.is_empty() => {
+                other.canonicalize_operands(xs);
             }
-            ExprNode::And(mut list) | ExprNode::Or(mut list) => {
-                // Order before interning to give equivalent bound expressions the
-                // same parameter numbering as well as the same operand order.
-                if self.bound && fields.is_empty() { other.canonicalize_operands(&mut list); }
-                for item in &mut list {
-                    *item = self.import_mapped_shifted(other, *item, fields, gen_offset);
-                }
-                self.intern(if matches!(other.node(id), ExprNode::And(_)) {
-                    ExprNode::And(list)
-                } else {
-                    ExprNode::Or(list)
-                })
+            ExprNode::GroupSlot { generation, .. } => {
+                let Some(shifted) = generation.checked_add(gen_offset) else {
+                    return self.refuse(CaptureError::InvalidReference);
+                };
+                *generation = shifted;
+                return self.intern_checked(node);
             }
-            ExprNode::Cmp(op, l, r) => {
-                let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
-                let nr = self.import_mapped_shifted(other, r, fields, gen_offset);
-                self.intern(ExprNode::Cmp(op, nl, nr))
-            }
-            ExprNode::Arith(op, l, r) => {
-                let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
-                let nr = self.import_mapped_shifted(other, r, fields, gen_offset);
-                self.intern(ExprNode::Arith(op, nl, nr))
-            }
-            ExprNode::IsNull(x) => {
-                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
-                self.intern(ExprNode::IsNull(nx))
-            }
-            ExprNode::IsNotNull(x) => {
-                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
-                self.intern(ExprNode::IsNotNull(nx))
-            }
-            ExprNode::EqNullable(l, r) => {
-                let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
-                let nr = self.import_mapped_shifted(other, r, fields, gen_offset);
-                self.intern(ExprNode::EqNullable(nl, nr))
-            }
-            ExprNode::NeNullable(l, r) => {
-                let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
-                let nr = self.import_mapped_shifted(other, r, fields, gen_offset);
-                self.intern(ExprNode::NeNullable(nl, nr))
-            }
-            ExprNode::Coalesce(l, r) => {
-                let nl = self.import_mapped_shifted(other, l, fields, gen_offset);
-                let nr = self.import_mapped_shifted(other, r, fields, gen_offset);
-                self.intern(ExprNode::Coalesce(nl, nr))
-            }
-            ExprNode::Trim(x) => {
-                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
-                self.intern(ExprNode::Trim(nx))
-            }
-            ExprNode::Lower(x) => {
-                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
-                self.intern(ExprNode::Lower(nx))
-            }
-            ExprNode::Upper(x) => {
-                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
-                self.intern(ExprNode::Upper(nx))
-            }
-            ExprNode::ByteLen(x) => {
-                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
-                self.intern(ExprNode::ByteLen(nx))
-            }
-            ExprNode::CharCount(x) => {
-                let nx = self.import_mapped_shifted(other, x, fields, gen_offset);
-                self.intern(ExprNode::CharCount(nx))
-            }
-            ExprNode::StartsWith(t, pid) => {
-                let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
-                let npid = self.alloc_param_id(other.param(pid).clone());
-                self.intern(ExprNode::StartsWith(nt, npid))
-            }
-            ExprNode::EndsWith(t, pid) => {
-                let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
-                let npid = self.alloc_param_id(other.param(pid).clone());
-                self.intern(ExprNode::EndsWith(nt, npid))
-            }
-            ExprNode::Matches(t, pid, separator) => {
-                let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
-                let npid = self.alloc_param_id(other.param(pid).clone());
-                self.intern(ExprNode::Matches(nt, npid, separator))
-            }
-            ExprNode::Contains(t, pid) => {
-                let nt = self.import_mapped_shifted(other, t, fields, gen_offset);
-                let npid = self.alloc_param_id(other.param(pid).clone());
-                self.intern(ExprNode::Contains(nt, npid))
-            }
-            ExprNode::InSet(value, pid) => {
-                let value = self.import_mapped_shifted(other, value, fields, gen_offset);
-                let param = self.alloc_param_id(other.param(pid).clone());
-                self.intern(ExprNode::InSet(value, param))
-            }
-            ExprNode::CaseWhen { arms, else_expr } => {
-                let narms = arms
-                    .into_iter()
-                    .map(|(c, v)| {
-                        (
-                            self.import_mapped_shifted(other, c, fields, gen_offset),
-                            self.import_mapped_shifted(other, v, fields, gen_offset),
-                        )
-                    })
-                    .collect();
-                let nelse = self.import_mapped_shifted(other, else_expr, fields, gen_offset);
-                self.intern(ExprNode::CaseWhen { arms: narms, else_expr: nelse })
-            }
-            ExprNode::GroupSlot { generation, slot, ty } => {
-                self.intern(ExprNode::GroupSlot {
-                    generation: generation + gen_offset,
-                    slot,
-                    ty,
-                })
-            }
+            _ => {}
         }
+        let mapped = node.map_ids(
+            self,
+            |dest, child| dest.import_mapped_shifted(other, child, fields, gen_offset),
+            |dest, pid| dest.alloc_param_id(other.param(pid).clone()),
+        );
+        self.intern(mapped)
     }
 }
 
@@ -1276,6 +1297,15 @@ impl PlanArena {
 pub struct SortSpec {
     pub expr: ExprId,
     pub dir: SortDir,
+}
+
+/// How a plan or diagnostic uses an input column. Access decisions belong to the binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ColumnUsage {
+    Filter,
+    Sort,
+    Project,
+    Explain,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1489,6 +1519,10 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
             plan.stages.push(stage.remap(gen_offset, &mut import));
         }
         plan.cursor_keys.extend(other.cursor_keys().iter().copied().map(&mut import));
+        let mut reduction = other.reduction.clone();
+        if let crate::question::Reduction::Measures(ops) = &mut reduction {
+            ops.remap(&mut import);
+        }
         if !other.projections().is_empty() {
             plan.projections = other.projections().iter().copied().map(import).collect();
             plan.projection_start = start + other.projection_start();
@@ -1497,7 +1531,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         if let Some(error) = other.capture_error() {
             plan.arena.refuse(error);
         }
-        plan.refresh_mask();
+        self.logical.reduction = reduction;
         self.logical
     }
 }
@@ -1530,7 +1564,6 @@ impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
             .collect();
         data.projections = projections;
         data.projection_start = data.stages.len();
-        data.refresh_mask();
         Ok(Plan::from_logical(self.logical))
     }
 }
@@ -1539,7 +1572,7 @@ impl<T: Queryable> Default for Plan<T> {
 }
 impl<T: Queryable> Plan<T> {
     pub fn new() -> Self {
-        Self::from_logical(LogicalPlan { snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
+        Self::from_logical(LogicalPlan { reduction: crate::question::Reduction::Rows, snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
     }
 }
 impl<T: Queryable> Default for Filter<T> {
@@ -1547,7 +1580,7 @@ impl<T: Queryable> Default for Filter<T> {
 }
 impl<T: Queryable> Filter<T> {
     pub fn empty() -> Self {
-        Self::from_logical(LogicalPlan { snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
+        Self::from_logical(LogicalPlan { reduction: crate::question::Reduction::Rows, snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
     }
     /// A refused predicate can have zero stages and must still fail on execution.
     pub(crate) fn is_identity(&self) -> bool {
@@ -1570,6 +1603,9 @@ impl<T: Queryable> From<Filter<T>> for Plan<T> {
 /// Clones share an immutable snapshot. Extending a shared query creates a new snapshot.
 pub struct LogicalPlan<T: Queryable> {
     snapshot: Snapshot<T>,
+    // Keep terminal demand outside the shared snapshot, so a saved predicate
+    // can answer different questions without copying its arena.
+    pub(crate) reduction: crate::question::Reduction,
 }
 
 enum Snapshot<T: Queryable> {
@@ -1589,8 +1625,6 @@ pub(crate) struct PlanData<T: Queryable> {
     pub(crate) cursor_keys: Vec<ExprId>,
     // A trailing disjunction may only extend a filter written since the last select.
     pub(crate) projection_start: usize,
-    mask: u64,
-    mask_hi: Vec<u64>,
     // Provider-only plans and one-shot predicates never allocate collection execution state.
     local: OnceLock<Box<crate::collections::prepared::Recipe<T>>>,
 }
@@ -1607,7 +1641,7 @@ impl<T: Queryable> Clone for LogicalPlan<T> {
                 }
             }
         };
-        Self { snapshot }
+        Self { snapshot, reduction: self.reduction.clone() }
     }
 }
 
@@ -1619,8 +1653,6 @@ impl<T: Queryable> Clone for PlanData<T> {
             projections: self.projections.clone(),
             cursor_keys: self.cursor_keys.clone(),
             projection_start: self.projection_start,
-            mask: self.mask,
-            mask_hi: self.mask_hi.clone(),
             local: OnceLock::new(),
         }
     }
@@ -1631,7 +1663,6 @@ impl<T: Queryable> fmt::Debug for LogicalPlan<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Plan")
             .field("stages", &self.data().stages.len())
-            .field("field_mask", &format!("0x{:04x}", self.data().mask))
             .field("params", &format!("[REDACTED; {} bound]", self.data().arena.params.len()))
             .finish()
     }
@@ -1707,10 +1738,57 @@ impl<T: Queryable> LogicalPlan<T> {
         }
     }
 
+    pub fn reduction(&self) -> &crate::question::Reduction { &self.reduction }
+
+    pub fn measures(&self) -> &[AggregateOp] {
+        match &self.reduction {
+            crate::question::Reduction::Measures(ops) => ops.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Attach the count requested by a terminal, preserving its input stages.
+    pub fn counting(mut self, limit: Option<usize>) -> Self {
+        self.reduction = crate::question::Reduction::Count(limit);
+        self
+    }
+
+    pub fn count_limit(&self) -> Option<usize> {
+        match self.reduction {
+            crate::question::Reduction::Count(limit) => limit,
+            _ => None,
+        }
+    }
+
+    /// Lower a bounded count to the final ordered window for sequential sources.
+    /// An engine with a native count bound can consume the reduction directly.
+    pub fn into_count_input(mut self) -> Self {
+        if let Some(n) = self.count_limit() {
+            self.data_mut().stages.push(LogicalStage::Take(n));
+        }
+        self.reduction = crate::question::Reduction::Rows;
+        self
+    }
+
     /// Output expressions a cardinality decision must still evaluate, in output order.
     /// The projection of an unconsumed row is never required.
     pub fn projection_checks(&self) -> impl Iterator<Item = ExprId> + '_ {
-        self.projections().iter().copied().filter(|&id| self.arena().can_error(id))
+        self.projections().iter().copied().filter(|&id| self.count_checks(id))
+    }
+
+    fn count_checks(&self, id: ExprId) -> bool {
+        self.count_limit() != Some(0) && self.arena().can_error(id)
+    }
+
+    /// Expressions actually consumed at the output. A count checks only
+    /// fallible projections, and a global reduction reads its own operands.
+    pub fn output_expressions(&self) -> impl Iterator<Item = ExprId> + '_ {
+        use crate::question::Reduction;
+        self.projections().iter().copied().filter(|&id| match self.reduction {
+            Reduction::Rows => true,
+            Reduction::Measures(_) => false,
+            Reduction::Count(_) => self.count_checks(id),
+        }).chain(self.measures().iter().filter_map(|op| op.expr()))
     }
 
     pub fn stages(&self) -> &[LogicalStage] {
@@ -1721,18 +1799,68 @@ impl<T: Queryable> LogicalPlan<T> {
         &self.data().arena.params
     }
 
+    /// Walk source columns in the finished plan. A reference to a group output
+    /// inherits its use at the point of reference, including a subsequent sort or filter.
+    pub fn visit_columns(&self, whole_row: bool, mut visit: impl FnMut(FieldId, ColumnUsage)) {
+        let mut read = |expr, usage| self.visit_column_expr(expr, usage, &mut visit);
+        for stage in self.stages() {
+            match stage {
+                LogicalStage::Filter(expr) => read(*expr, ColumnUsage::Filter),
+                LogicalStage::Sort(keys) => {
+                    for key in keys { read(key.expr, ColumnUsage::Sort); }
+                }
+                LogicalStage::Group(spec) => {
+                    for &key in &spec.keys { read(key, ColumnUsage::Sort); }
+                    for expr in spec.aggregates().filter_map(AggregateOp::expr) {
+                        read(expr, ColumnUsage::Project);
+                    }
+                }
+                LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
+            }
+        }
+        for expr in self.cursor_keys().iter().copied().chain(self.output_expressions()) {
+            read(expr, ColumnUsage::Project);
+        }
+        if whole_row && matches!(self.reduction, crate::question::Reduction::Rows)
+            && self.projections().is_empty() && !self.has_group()
+        {
+            for index in 0..T::LEAVES { visit(FieldId(index as u16), ColumnUsage::Project); }
+        }
+    }
+
+    fn visit_column_expr(
+        &self,
+        expr: ExprId,
+        usage: ColumnUsage,
+        visit: &mut impl FnMut(FieldId, ColumnUsage),
+    ) {
+        match self.arena().node(expr) {
+            ExprNode::Field(fid) => visit(*fid, usage),
+            ExprNode::GroupSlot { generation, slot, .. } => {
+                let Some(group) = self.stages().iter().rev().find_map(|stage| match stage {
+                    LogicalStage::Group(g) if g.generation == *generation => Some(g),
+                    _ => None,
+                }) else { return };
+                let operand = match group.slots.get(usize::from(*slot)) {
+                    Some(GroupSlot::Key(k)) => group.keys.get(*k).copied(),
+                    Some(GroupSlot::Aggregate(op)) => op.expr(),
+                    None => None,
+                };
+                if let Some(id) = operand { self.visit_column_expr(id, usage, visit); }
+            }
+            node => node.visit_children(|id| self.visit_column_expr(id, usage, visit)),
+        }
+    }
+
     pub fn mentions(&self, fid: FieldId) -> bool {
-        let index = usize::from(fid.0);
-        let data = self.data();
-        let word = match index / 64 {
-            0 => data.mask,
-            n => data.mask_hi.get(n - 1).copied().unwrap_or_default(),
-        };
-        word & (1u64 << (index % 64)) != 0
+        let mut found = false;
+        self.visit_columns(false, |field, _| found |= field == fid);
+        found
     }
 
     /// Whether this plan can be composed as a single whole-row predicate.
     pub fn is_filter_only(&self) -> bool {
+        if !matches!(self.reduction, crate::question::Reduction::Rows) { return false; }
         match &self.snapshot {
             Snapshot::Inline { .. } => true,
             Snapshot::Built(data) => {
@@ -1743,6 +1871,10 @@ impl<T: Queryable> LogicalPlan<T> {
                         .all(|s| matches!(s, LogicalStage::Filter(_)))
             }
         }
+    }
+
+    pub(crate) fn has_window(&self) -> bool {
+        self.stages().iter().any(|s| matches!(s, LogicalStage::Skip(_) | LogicalStage::Take(_)))
     }
 
     /// True if any stage in this plan performs a `group_by` fold.
@@ -1757,18 +1889,18 @@ impl<T: Queryable> LogicalPlan<T> {
     }
 
     /// Leaf `FieldId`s of `T` actually needed to evaluate this plan.
-    /// When `projects_whole_row` is `true` and `projections` is empty (and no `Group` stage replaced the row),
-    /// all `0..T::LEAVES` are needed; otherwise only referenced fields (`mentions(fid)`) are returned.
+    /// With `projects_whole_row` an unprojected row fetch also reads all source fields.
+    /// Counts and measures read only the expressions they need.
     pub fn needed_fields(&self, projects_whole_row: bool) -> Vec<FieldId> {
-        let all = projects_whole_row && self.projections().is_empty() && !self.has_group();
-        (0..T::LEAVES)
-            .map(|i| FieldId(i as u16))
-            .filter(|&fid| all || self.mentions(fid))
-            .collect()
+        let mut fields = Vec::new();
+        self.visit_columns(projects_whole_row, |field, _| fields.push(field));
+        fields.sort_unstable_by_key(|field| field.0);
+        fields.dedup();
+        fields
     }
 
     pub(crate) fn from_known_filter(filter: KnownExpr) -> Self {
-        Self { snapshot: Snapshot::Inline { filter: Some(filter), tree: OnceLock::new() } }
+        Self { reduction: crate::question::Reduction::Rows, snapshot: Snapshot::Inline { filter: Some(filter), tree: OnceLock::new() } }
     }
 
     pub(crate) fn known_filter(&self) -> Option<KnownExpr> {
@@ -1948,7 +2080,7 @@ impl<T: Queryable> LogicalPlan<T> {
 impl<T: Queryable> PlanData<T> {
     fn new() -> Self {
         Self { arena: PlanArena::for_schema(T::schema()), stages: Vec::new(), projections: Vec::new(),
-            cursor_keys: Vec::new(), projection_start: 0, mask: 0, mask_hi: Vec::new(), local: OnceLock::new() }
+            cursor_keys: Vec::new(), projection_start: 0, local: OnceLock::new() }
     }
 
     fn from_filter(filter: Option<KnownExpr>) -> Self {
@@ -1956,54 +2088,9 @@ impl<T: Queryable> PlanData<T> {
         if let Some(filter) = filter {
             let id = filter.lower(&mut data.arena);
             data.stages.push(LogicalStage::Filter(id));
-            data.refresh_mask();
         }
         data
     }
-
-    pub(crate) fn refresh_mask(&mut self) {
-        self.mask = 0;
-        self.mask_hi.clear();
-        // A refusal prevents execution. The captured prefix still describes its field uses.
-        let mut visit = |fid: FieldId| {
-            let index = usize::from(fid.0);
-            let bit = 1u64 << (index % 64);
-            if index < 64 {
-                self.mask |= bit;
-            } else {
-                let word = index / 64;
-                if self.mask_hi.len() < word {
-                    self.mask_hi.resize(word, 0);
-                }
-                self.mask_hi[word - 1] |= bit;
-            }
-        };
-        for stage in &self.stages {
-            match stage {
-                LogicalStage::Filter(expr) => self.arena.visit_fields(*expr, &mut visit),
-                LogicalStage::Sort(keys) => {
-                    for key in keys { self.arena.visit_fields(key.expr, &mut visit); }
-                }
-                LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
-                LogicalStage::Group(spec) => {
-                    for &key in &spec.keys {
-                        self.arena.visit_fields(key, &mut visit);
-                    }
-                    for slot in &spec.slots {
-                        if let GroupSlot::Aggregate(op) = slot {
-                            if let Some(expr) = op.expr() {
-                                self.arena.visit_fields(expr, &mut visit);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for &expr in self.projections.iter().chain(&self.cursor_keys) {
-            self.arena.visit_fields(expr, &mut visit);
-        }
-    }
-
 }
 
 // ============================================================================
@@ -2665,7 +2752,6 @@ pub fn eval_unfused_projected<T: Queryable>(
             let p = prefix.logical.data_mut();
             p.arena = arena.clone();
             p.stages = plan.stages()[..group_pos].to_vec();
-            p.refresh_mask();
         }
         let items = eval_unfused_items(mandatory_scope, &prefix, dataset.iter().collect::<Vec<&T>>())?;
         let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
@@ -2720,7 +2806,6 @@ pub fn eval_unfused_aggregate<T: Queryable>(
             let p = prefix.logical.data_mut();
             p.arena = arena.clone();
             p.stages = plan.stages()[..group_pos].to_vec();
-            p.refresh_mask();
         }
         let items = eval_unfused_items(mandatory_scope, &prefix, dataset.iter().collect::<Vec<&T>>())?;
         let LogicalStage::Group(spec) = &plan.stages()[group_pos] else {
@@ -2853,13 +2938,12 @@ mod compact_capture {
     }
 
     #[test]
-    fn cursor_keys_contribute_to_the_field_mask_without_a_sort() {
+    fn cursor_keys_contribute_to_column_demand_without_a_sort() {
         let mut plan = Ticket::plan();
         let key = plan.logical.field_expr(FieldId(2));
         let data = plan.logical.data_mut();
         data.cursor_keys.push(key);
-        data.refresh_mask();
-        assert_eq!(data.mask, 1 << 2);
+        assert_eq!(plan.needed_fields(false), vec![FieldId(2)]);
     }
 
     #[test]
@@ -2896,7 +2980,7 @@ mod compact_capture {
         }];
         let filter = Ticket::filter(|t| t.open);
         let query = rows.apply(&filter).exists();
-        assert!(query.question().plan().is_filter_only());
+        assert!(!query.question().plan().is_filter_only());
         assert!(!query.question().plan().has_group());
         let question = query.question().clone();
         assert!(rows.exec(&question).run().unwrap());

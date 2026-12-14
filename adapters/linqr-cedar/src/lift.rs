@@ -7,7 +7,7 @@ use cedar_policy_core::est::Clause;
 use linqr::entity::{Schema, SymVal};
 use linqr::guard::{Guard, Permit};
 use linqr::ir::{
-    CmpOp, ExprId, ExprNode, FieldId, PlanArena, Scalar, ValueKind, ValueType, MAX_ARENA_NODES,
+    CmpOp, ExprNode, FieldId, PredicateBuilder, PredicateExpr, Scalar, ValueKind, ValueType,
 };
 use linqr::{Filter, Queryable};
 use std::collections::BTreeSet;
@@ -80,12 +80,28 @@ pub fn lift_authorization<T: Queryable>(
     if response.definitely_errored().next().is_some() {
         return Err(CedarLiftRefusal::PolicyEvaluationError);
     }
+    Filter::try_build(|arena| lift::<T>(response, arena))
+}
+
+impl From<linqr::PlanAlgebraError> for CedarLiftRefusal {
+    fn from(error: linqr::PlanAlgebraError) -> Self {
+        match error {
+            linqr::PlanAlgebraError::Capture(_) => Self::ExpressionLimit,
+            _ => Self::ExpectedBoolean,
+        }
+    }
+}
+
+fn lift<'id, T: Queryable>(
+    response: &PartialResponse,
+    arena: &mut PredicateBuilder<'id>,
+) -> Result<PredicateExpr<'id>, CedarLiftRefusal> {
     let mut cx = Lift {
         schema: T::schema(),
-        arena: PlanArena::for_schema(T::schema()),
+        arena,
         guarded: BTreeSet::new(),
     };
-    let mut permits = cx.allocate(|arena| arena.intern(ExprNode::ConstBool(false)))?;
+    let mut permits = cx.arena.intern(ExprNode::ConstBool(false));
     let mut forbids = permits;
     for policy in response.all_residuals() {
         if !matches!(policy.principal_constraint(), PrincipalConstraint::Any)
@@ -104,7 +120,7 @@ pub fn lift_authorization<T: Queryable>(
             .ok_or(CedarLiftRefusal::InvalidResidual)?;
         let clauses: Vec<Clause> = serde_json::from_value(conditions.take())
             .map_err(|_| CedarLiftRefusal::InvalidResidual)?;
-        let mut condition = cx.allocate(|arena| arena.intern(ExprNode::ConstBool(true)))?;
+        let mut condition = cx.arena.intern(ExprNode::ConstBool(true));
         let mut clause_guards = BTreeSet::new();
         for clause in clauses {
             let (expr, negate) = match clause {
@@ -119,21 +135,19 @@ pub fn lift_authorization<T: Queryable>(
             let mut lifted = lifted?;
             if negate {
                 clause_guards.extend(cx.negative_has_guards(&expr));
-                lifted = cx.allocate(|arena| arena.intern(ExprNode::Not(lifted)))?;
+                lifted = cx.arena.intern(ExprNode::Not(lifted));
             } else {
                 clause_guards.extend(cx.positive_has_guards(&expr));
             }
-            condition = cx.allocate(|arena| arena.mk_and(condition, lifted))?;
+            condition = cx.arena.mk_and(condition, lifted);
         }
         match policy.effect() {
-            Effect::Permit => permits = cx.allocate(|arena| arena.mk_or(permits, condition))?,
-            Effect::Forbid => forbids = cx.allocate(|arena| arena.mk_or(forbids, condition))?,
+            Effect::Permit => permits = cx.arena.mk_or(permits, condition),
+            Effect::Forbid => forbids = cx.arena.mk_or(forbids, condition),
         }
     }
-    let permitted = cx.allocate(|arena| arena.intern(ExprNode::Not(forbids)))?;
-    let root = cx.allocate(|arena| arena.mk_and(permits, permitted))?;
-    Filter::try_from_expr(|arena| arena.import_expr(&cx.arena, root))
-        .map_err(|_| CedarLiftRefusal::ExpectedBoolean)
+    let permitted = cx.arena.intern(ExprNode::Not(forbids));
+    Ok(cx.arena.mk_and(permits, permitted))
 }
 
 /// Lifts the allow decision for a Cedar partial-evaluation response into a unified [`Permit<T>`]
@@ -158,24 +172,14 @@ where
     Ok(Permit::new(lift_authorization::<T>(response)?, guard, context))
 }
 
-struct Lift<'a> {
+struct Lift<'a, 'id> {
     schema: &'a Schema,
-    arena: PlanArena,
+    arena: &'a mut PredicateBuilder<'id>,
     guarded: BTreeSet<FieldId>,
 }
 
-impl Lift<'_> {
-    fn allocate(
-        &mut self,
-        insert: impl FnOnce(&mut PlanArena) -> ExprId,
-    ) -> Result<ExprId, CedarLiftRefusal> {
-        if self.arena.nodes.len() >= MAX_ARENA_NODES {
-            return Err(CedarLiftRefusal::ExpressionLimit);
-        }
-        Ok(insert(&mut self.arena))
-    }
-
-    fn boolean(&mut self, expr: &Expr) -> Result<ExprId, CedarLiftRefusal> {
+impl<'id> Lift<'_, 'id> {
+    fn boolean(&mut self, expr: &Expr) -> Result<PredicateExpr<'id>, CedarLiftRefusal> {
         let id = self.expr(expr)?;
         if self.arena.ty(id) == ValueType::BOOL {
             Ok(id)
@@ -257,20 +261,20 @@ impl Lift<'_> {
         }
     }
 
-    fn expr(&mut self, expr: &Expr) -> Result<ExprId, CedarLiftRefusal> {
+    fn expr(&mut self, expr: &Expr) -> Result<PredicateExpr<'id>, CedarLiftRefusal> {
         match expr {
             Expr::Literal(Literal::Bool(value)) => {
-                self.allocate(|arena| arena.intern(ExprNode::ConstBool(*value)))
+                Ok(self.arena.intern(ExprNode::ConstBool(*value)))
             }
             Expr::Literal(Literal::Long(value)) => {
-                self.allocate(|arena| arena.bind_param(Scalar::I64(*value)))
+                Ok(self.arena.bind_param(Scalar::I64(*value)))
             }
             Expr::Literal(Literal::String(value)) => {
-                self.allocate(|arena| arena.bind_param(Scalar::Str(value.to_string())))
+                Ok(self.arena.bind_param(Scalar::Str(value.to_string())))
             }
             Expr::GetAttr { .. } => {
                 let (fid, _) = self.attribute_field(expr)?;
-                self.allocate(|arena| arena.intern(ExprNode::Field(fid)))
+                Ok(self.arena.intern(ExprNode::Field(fid)))
             }
             Expr::HasAttr { expr, attrs } => self.has_attribute(expr, attrs),
             Expr::UnaryOp {
@@ -278,7 +282,7 @@ impl Lift<'_> {
                 expr,
             } => {
                 let expr = self.boolean(expr)?;
-                self.allocate(|arena| arena.intern(ExprNode::Not(expr)))
+                Ok(self.arena.intern(ExprNode::Not(expr)))
             }
             Expr::BinaryOp {
                 op: BinaryOp::And,
@@ -292,7 +296,7 @@ impl Lift<'_> {
                 let b = self.boolean(right);
                 self.guarded = saved;
                 let b = b?;
-                self.allocate(|arena| arena.mk_and(a, b))
+                Ok(self.arena.mk_and(a, b))
             }
             Expr::BinaryOp {
                 op: BinaryOp::Or,
@@ -306,7 +310,7 @@ impl Lift<'_> {
                 let b = self.boolean(right);
                 self.guarded = saved;
                 let b = b?;
-                self.allocate(|arena| arena.mk_or(a, b))
+                Ok(self.arena.mk_or(a, b))
             }
             Expr::BinaryOp {
                 op: BinaryOp::Contains,
@@ -330,7 +334,7 @@ impl Lift<'_> {
                 if !supports_kind_cmp(op, left_kind, right_kind) {
                     return Err(CedarLiftRefusal::IncompatibleComparison);
                 }
-                self.allocate(|arena| arena.intern(ExprNode::Cmp(op, left_id, right_id)))
+                Ok(self.arena.intern(ExprNode::Cmp(op, left_id, right_id)))
             }
             _ => Err(CedarLiftRefusal::UnsupportedExpression),
         }
@@ -340,27 +344,31 @@ impl Lift<'_> {
         &mut self,
         left: &Expr,
         right: &Expr,
-    ) -> Result<(ExprId, ExprId), CedarLiftRefusal> {
+    ) -> Result<(PredicateExpr<'id>, PredicateExpr<'id>), CedarLiftRefusal> {
         match (left, right) {
             (Expr::GetAttr { .. }, Expr::Literal(lit)) => {
                 let (fid, ty) = self.attribute_field(left)?;
-                let lhs = self.allocate(|arena| arena.intern(ExprNode::Field(fid)))?;
+                let lhs = self.arena.intern(ExprNode::Field(fid));
                 let scalar = coerce_literal(lit, ty.kind)?;
-                let rhs = self.allocate(|arena| arena.bind_param(scalar))?;
+                let rhs = self.arena.bind_param(scalar);
                 Ok((lhs, rhs))
             }
             (Expr::Literal(lit), Expr::GetAttr { .. }) => {
                 let (fid, ty) = self.attribute_field(right)?;
                 let scalar = coerce_literal(lit, ty.kind)?;
-                let lhs = self.allocate(|arena| arena.bind_param(scalar))?;
-                let rhs = self.allocate(|arena| arena.intern(ExprNode::Field(fid)))?;
+                let lhs = self.arena.bind_param(scalar);
+                let rhs = self.arena.intern(ExprNode::Field(fid));
                 Ok((lhs, rhs))
             }
             _ => Ok((self.expr(left)?, self.expr(right)?)),
         }
     }
 
-    fn lift_contains(&mut self, left: &Expr, right: &Expr) -> Result<ExprId, CedarLiftRefusal> {
+    fn lift_contains(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<PredicateExpr<'id>, CedarLiftRefusal> {
         let Expr::Set(items) = left else {
             if matches!(left, Expr::GetAttr { .. }) {
                 let _ = self.attribute_field(left)?;
@@ -378,18 +386,16 @@ impl Lift<'_> {
             };
             scalars.push(coerce_literal(lit, ty.kind)?);
         }
-        self.allocate(|arena| {
-            let pid = arena.alloc_param_id(Scalar::List(scalars));
-            let value = arena.intern(ExprNode::Field(fid));
-            arena.intern(ExprNode::InSet(value, pid))
-        })
+        let pid = self.arena.alloc_param_id(Scalar::List(scalars));
+        let value = self.arena.intern(ExprNode::Field(fid));
+        Ok(self.arena.intern(ExprNode::InSet(value, pid)))
     }
 
     fn lift_like(
         &mut self,
         expr: &Expr,
         pattern: &[PatternElem],
-    ) -> Result<ExprId, CedarLiftRefusal> {
+    ) -> Result<PredicateExpr<'id>, CedarLiftRefusal> {
         let target = self.expr(expr)?;
         if self.arena.ty(target).kind != ValueKind::Str {
             return Err(CedarLiftRefusal::IncompatibleComparison);
@@ -419,17 +425,15 @@ impl Lift<'_> {
             }
             _ => return Err(CedarLiftRefusal::UnsupportedExpression),
         };
-        self.allocate(|arena| {
-            let pid = arena.alloc_param_id(Scalar::Str(needle));
-            arena.intern(ExprNode::Contains(target, pid))
-        })
+        let pid = self.arena.alloc_param_id(Scalar::Str(needle));
+        Ok(self.arena.intern(ExprNode::Contains(target, pid)))
     }
 
     fn has_attribute(
         &mut self,
         expr: &Expr,
         attrs: &NonEmpty<SmolStr>,
-    ) -> Result<ExprId, CedarLiftRefusal> {
+    ) -> Result<PredicateExpr<'id>, CedarLiftRefusal> {
         let path = extract_has_path(expr, attrs)?;
         let (index, column) = self
             .schema
@@ -442,11 +446,11 @@ impl Lift<'_> {
             return Err(CedarLiftRefusal::UnsupportedAttribute(path.join(".")));
         }
         if !column.nullable {
-            return self.allocate(|arena| arena.intern(ExprNode::ConstBool(true)));
+            return Ok(self.arena.intern(ExprNode::ConstBool(true)));
         }
         let fid = FieldId(index as u16);
-        let field_id = self.allocate(|arena| arena.intern(ExprNode::Field(fid)))?;
-        self.allocate(|arena| arena.intern(ExprNode::IsNotNull(field_id)))
+        let field_id = self.arena.intern(ExprNode::Field(fid));
+        Ok(self.arena.intern(ExprNode::IsNotNull(field_id)))
     }
 
     fn attribute_field(&self, mut expr: &Expr) -> Result<(FieldId, ValueType), CedarLiftRefusal> {

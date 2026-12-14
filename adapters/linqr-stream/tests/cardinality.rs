@@ -118,15 +118,17 @@ fn a_window_can_exhaust_the_feed_and_zero_needs_no_input() {
         Some(Ok(true))
     ));
 
-    let feed = Feed::new(stream::poll_fn(|_| -> Poll<Option<Event>> {
+    let empty_demand = || Feed::new(stream::poll_fn(|_| -> Poll<Option<Event>> {
         panic!("a zero threshold needs no arrivals");
     }));
+    assert_eq!(empty_demand().at_least(0).into_future().now_or_never(), Some(Ok(true)));
+    let feed = empty_demand();
     assert!(matches!(
         feed.order_by(|event| event.id)
             .at_least(0)
             .into_future()
             .now_or_never(),
-        Some(Ok(true))
+        Some(Err(FeedError::UnsupportedSort))
     ));
 }
 

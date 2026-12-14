@@ -7,8 +7,7 @@
 //! [`ExplainSource`], and [`Monitor`](linqr::Monitor) instrumentation.
 
 use crate::plan::{
-    bound_template_window, decode_row, decode_rows, lower_bound_join,
-    lower_relation_to_physical, Inspection, PhysicalTemplate,
+    decode_row, decode_rows, lower_bound_join, lower_relation_to_physical, PhysicalTemplate,
     StorageError, StorageRelation, TerminalDemand,
 };
 use linqr::inspect::ExplainSource;
@@ -22,7 +21,7 @@ use linqr::join::{
 };
 use linqr::scoped::{NarrowScope, ScopeExt};
 use linqr::{
-    AsyncAdapter, AsyncCursor, AsyncExecutor, BoxFuture, Cardinality, Executor, Fetch, FromRow,
+    AsyncAdapter, AsyncCursor, AsyncExecutor, BoxFuture, Executor, Fetch, FromRow,
     LinqSource, Queryable, ReadyCursor, RowSource, RunFacts, SyncAdapter, SyncCursor,
     SyncRowSource,
 };
@@ -754,22 +753,12 @@ impl<D> PreparedRequest<D> {
     where
         D: SyncDriver,
     {
-        self.dispatch(|d, req| d.query_count_sync(req))
-    }
-
-    fn exists_sync(self) -> Result<bool, StorageError>
-    where
-        D: SyncDriver,
-    {
-        self.dispatch(|d, req| d.query_exists_sync(req))
-    }
-
-    fn cardinality_sync(self, question: Cardinality) -> Result<bool, StorageError>
-    where
-        D: SyncDriver,
-    {
-        let count = self.count_sync()?;
-        Ok(question.finish(count))
+        if matches!(self.template.demand, TerminalDemand::Exists) {
+            self.dispatch(|d, req| d.query_exists_sync(req))
+                .map(usize::from)
+        } else {
+            self.dispatch(|d, req| d.query_count_sync(req))
+        }
     }
 
     fn aggregate_sync<Out: FromRow>(self) -> Result<Out, StorageError>
@@ -824,41 +813,15 @@ impl<D> PreparedRequest<D> {
         D: AsyncDriver<'d>,
     {
         match res {
+            Ok(req) if matches!(req.template.demand, TerminalDemand::Exists) => {
+                let fut = req
+                    .driver
+                    .query_exists_async(req.template, req.params, req.relations);
+                Box::pin(async move { fut.await.map(usize::from) })
+            }
             Ok(req) => req
                 .driver
                 .query_count_async(req.template, req.params, req.relations),
-            Err(err) => Box::pin(ready(Err(err))),
-        }
-    }
-
-    fn exists_async<'d>(
-        res: Result<Self, StorageError>,
-    ) -> BoxFuture<'d, Result<bool, StorageError>>
-    where
-        D: AsyncDriver<'d>,
-    {
-        match res {
-            Ok(req) => req
-                .driver
-                .query_exists_async(req.template, req.params, req.relations),
-            Err(err) => Box::pin(ready(Err(err))),
-        }
-    }
-
-    fn cardinality_async<'d>(
-        res: Result<Self, StorageError>,
-        question: Cardinality,
-    ) -> BoxFuture<'d, Result<bool, StorageError>>
-    where
-        D: AsyncDriver<'d>,
-    {
-        match res {
-            Ok(req) => {
-                let fut = req
-                    .driver
-                    .query_count_async(req.template, req.params, req.relations);
-                Box::pin(async move { Ok(question.finish(fut.await?)) })
-            }
             Err(err) => Box::pin(ready(Err(err))),
         }
     }
@@ -927,14 +890,17 @@ trait Input<D: DriverBase, T: Queryable>: Clone {
     fn prepare_request(
         &self,
         plan: &LogicalPlan<T>,
-        demand: TerminalDemand,
-        bound: Option<usize>,
+        rows: impl Into<TerminalDemand>,
         exact_output_total: bool,
     ) -> Result<PreparedRequest<D>, StorageError> {
-        let (driver, mut template, mut params, relations) = self.lower(plan, demand)?;
-        if let Some(limit) = bound.filter(|&n| i64::try_from(n).is_ok()) {
-            bound_template_window(&mut template, &mut params, limit)?;
-        }
+        use linqr::question::Reduction;
+        let demand = match plan.reduction() {
+            Reduction::Rows => rows.into(),
+            Reduction::Count(Some(1)) => TerminalDemand::Exists,
+            Reduction::Count(_) => TerminalDemand::Count,
+            Reduction::Measures(ops) => TerminalDemand::Aggregate(ops.as_slice().to_vec()),
+        };
+        let (driver, template, params, relations) = self.lower(plan, demand)?;
         Ok(PreparedRequest {
             driver,
             template,
@@ -1020,30 +986,14 @@ impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for Dataset<'_, D,
         fetch: Fetch,
     ) -> Result<Vec<Out>, Self::Error> {
         self.input
-            .prepare_request(plan, fetch.into(), None, false)?
+            .prepare_request(plan, fetch, false)?
             .fetch_sync()
     }
 
     fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error> {
         self.input
-            .prepare_request(plan, TerminalDemand::Count, None, false)?
+            .prepare_request(plan, TerminalDemand::Count, false)?
             .count_sync()
-    }
-
-    fn exec_exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool, Self::Error> {
-        self.input
-            .prepare_request(plan, TerminalDemand::Exists, None, false)?
-            .exists_sync()
-    }
-
-    fn exec_cardinality(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Result<bool, Self::Error> {
-        self.input
-            .prepare_request(plan, TerminalDemand::Count, Some(question.bound()), false)?
-            .cardinality_sync(question)
     }
 
     fn exec_aggregate<Out: FromRow>(
@@ -1051,7 +1001,7 @@ impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for Dataset<'_, D,
         question: &Question<Self::Entity, Measures<Out>>,
     ) -> Result<Out, Self::Error> {
         self.input
-            .prepare_request(question.plan(), question.terminal().clone().into(), None, false)?
+            .prepare_request(question.plan(), Fetch::All, false)?
             .aggregate_sync()
     }
 }
@@ -1071,18 +1021,6 @@ impl<D: SyncDriver, T: Queryable, A, I: Input<D, T>> Executor for &Dataset<'_, D
         (*self).exec_count(plan)
     }
 
-    fn exec_exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool, Self::Error> {
-        (*self).exec_exists(plan)
-    }
-
-    fn exec_cardinality(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Result<bool, Self::Error> {
-        (*self).exec_cardinality(plan, question)
-    }
-
     fn exec_aggregate<Out: FromRow>(
         &self,
         question: &Question<Self::Entity, Measures<Out>>,
@@ -1098,7 +1036,6 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
     type FetchFuture<Out: FromRow> =
         DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
     type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
-    type BoolFuture = BoxFuture<'d, Result<bool, StorageError>>;
     type AggregateFuture<Out: FromRow> =
         DecodeAggregateFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
 
@@ -1112,14 +1049,6 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
 
     fn count_async(self, plan: LogicalPlan<T>) -> Self::CountFuture {
         (&self).count_async(plan)
-    }
-
-    fn exists_async(self, plan: LogicalPlan<T>) -> Self::BoolFuture {
-        (&self).exists_async(plan)
-    }
-
-    fn cardinality_async(self, plan: LogicalPlan<T>, question: Cardinality) -> Self::BoolFuture {
-        (&self).cardinality_async(plan, question)
     }
 
     fn aggregate_async<Out: FromRow>(
@@ -1137,7 +1066,6 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
     type FetchFuture<Out: FromRow> =
         DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
     type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
-    type BoolFuture = BoxFuture<'d, Result<bool, StorageError>>;
     type AggregateFuture<Out: FromRow> =
         DecodeAggregateFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
 
@@ -1146,48 +1074,24 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
         plan: LogicalPlan<Self::Entity>,
         fetch: Fetch,
     ) -> Self::FetchFuture<Out> {
-        PreparedRequest::fetch_async(self.input.prepare_request(&plan, fetch.into(), None, false))
+        PreparedRequest::fetch_async(self.input.prepare_request(&plan, fetch, false))
     }
 
     fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture {
         PreparedRequest::count_async(self.input.prepare_request(
             &plan,
             TerminalDemand::Count,
-            None,
             false,
         ))
-    }
-
-    fn exists_async(self, plan: LogicalPlan<Self::Entity>) -> Self::BoolFuture {
-        PreparedRequest::exists_async(self.input.prepare_request(
-            &plan,
-            TerminalDemand::Exists,
-            None,
-            false,
-        ))
-    }
-
-    fn cardinality_async(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Self::BoolFuture {
-        PreparedRequest::cardinality_async(
-            self.input
-                .prepare_request(&plan, TerminalDemand::Count, Some(question.bound()), false),
-            question,
-        )
     }
 
     fn aggregate_async<Out: FromRow>(
         self,
         question: Question<Self::Entity, Measures<Out>>,
     ) -> Self::AggregateFuture<Out> {
-        let (plan, measures) = question.into_parts();
         PreparedRequest::aggregate_async(self.input.prepare_request(
-            &plan,
-            measures.into(),
-            None,
+            question.plan(),
+            Fetch::All,
             false,
         ))
     }
@@ -1239,8 +1143,7 @@ macro_rules! dataset_readers {
             {
                 PreparedRequest::open_async(self.input.prepare_request(
                     &plan,
-                    TerminalDemand::ROWS,
-                    None,
+                    Fetch::All,
                     exact_output_total,
                 ))
             }
@@ -1276,8 +1179,7 @@ macro_rules! dataset_readers {
             {
                 self.input.prepare_request(
                     &plan,
-                    TerminalDemand::ROWS,
-                    None,
+                    Fetch::All,
                     exact_output_total,
                 )?
                 .open_sync()
@@ -1299,7 +1201,6 @@ macro_rules! dataset_readers {
 
         impl<D: DriverBase, T: Queryable, A, I: Input<D, T>> ExplainSource for $($borrow)* Dataset<'_, D, T, A, I> {
             type Explanation = D::Explanation;
-            type Demand = Inspection;
 
             fn explain_error(error: linqr::question::PreparationError) -> Self::Explanation {
                 D::explain_error(StorageError::unsupported(error))
@@ -1308,11 +1209,11 @@ macro_rules! dataset_readers {
             fn explain_plan(
                 self,
                 plan: LogicalPlan<Self::Entity>,
-                demand: Self::Demand,
+                fetch: Fetch,
                 description: String,
             ) -> Self::Explanation {
                 PreparedRequest::explain_with(
-                    self.input.prepare_request(&plan, demand.demand, demand.bound, false),
+                    self.input.prepare_request(&plan, fetch, false),
                     description,
                 )
             }

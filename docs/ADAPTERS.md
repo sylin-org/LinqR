@@ -95,6 +95,18 @@ for tables, relationships and joins. The driver receives a `PhysicalRequest` wit
 value-free template and this invocation's arguments and relation names. Keep readers,
 queue state and cancellation handles local to the run.
 
+Read `LogicalPlan::reduction()` for the terminal operation. One count implementation
+serves `count`, `exists`, `every`, `none`, `at_least` and `is_unique`.
+The plan supplies `count_limit()`. Return the bounded count and let the terminal
+decode it. A sequential source can use `into_count_input()` to turn the bound
+into a final `take`. Storage lowers that window before stage fusion and can
+select a native existence probe for a one-row bound. Validate source capabilities
+and preserve earlier sorts and groups even when the bound is zero.
+
+For dynamic filters, `Filter::try_build` lends a `PredicateBuilder`.
+Expression and parameter handles stay inside its closure. For physical lowering,
+read `PlanArena::nodes()` and `params()` or take ownership with `into_parts()`.
+
 Pass the complete aggregate question through dispatch. `Executor::exec_aggregate`
 borrows a `Question<T, Measures<Out>>`. `AsyncExecutor::aggregate_async` takes
 ownership. An expression ID is an index into its question's arena. Looking up that

@@ -123,7 +123,7 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
         .iter()
         .any(|clause| clause.expression.contains("Amount charged")));
 
-    let triage = policy.triage(&invoices);
+    let triage = policy.triage(&invoices)?;
     let compliant = triage
         .accepted
         .iter()
@@ -226,7 +226,7 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
         );
     }
 
-    let triage = policy.triage(&invoices);
+    let triage = policy.triage(&invoices)?;
     let expected_compliant = triage
         .accepted
         .iter()

@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
     let mut sets = Vec::new();
     for minimum in [100, 150] {
         let policy = eligibility(minimum)?;
-        let intake = policy.triage(&invoices);
+        let intake = policy.triage(&invoices)?;
         let eligible = policy.compliant_plan();
         let ids = eligible.clone().select(|i| i.id);
         let local: Vec<i64> = invoices.apply(&ids).all().run()?;

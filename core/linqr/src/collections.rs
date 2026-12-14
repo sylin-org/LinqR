@@ -14,11 +14,10 @@
 #[doc(hidden)]
 pub mod prepared;
 
-use crate::cardinality::Cardinality;
 use crate::entity::{ColumnType, FromRow, Queryable};
 use crate::ir::{eval_expr, EvalError, LogicalPlan, LogicalStage, OrderState, Plan, Projected, Scalar};
 use crate::monitor::{unmonitored_report, ActiveRun, Observe, RunFacts, RunReport};
-use crate::query::{Collect, Executor, Fetch, IntoFilter, LinqSource, Query};
+use crate::query::{Collect, Executor, Fetch, IntoFilter, LinqSource};
 use crate::question::{Measures, Question};
 use crate::rows::{ReadyCursor, RowSource, SyncCursor, SyncRowSource};
 use std::any::Any;
@@ -299,7 +298,6 @@ pub(crate) fn prefix_before_group<T: Queryable>(
     let p = prefix.logical.data_mut();
     p.arena = plan.arena().clone();
     p.stages = plan.stages()[..group_pos].to_vec();
-    p.refresh_mask();
     prefix.logical
 }
 
@@ -349,11 +347,11 @@ pub(crate) fn try_eval_grouped_scalars<S: MemSource>(
 
 /// A checked projection observes both order and the terminal's stopping point.
 /// Reuse the selected masks so no projected rows need to be materialized.
-fn selected_count<S: MemSource>(
+pub(crate) fn mem_count<S: MemSource>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
-    limit: usize,
 ) -> Result<usize, EvalError> {
+    let limit = plan.count_limit().unwrap_or(usize::MAX);
     let checks: Vec<_> = plan.projection_checks().collect();
     if plan.has_group() {
         let (generation, rows) = grouped_population(source, plan, limit, None)?;
@@ -367,19 +365,13 @@ fn selected_count<S: MemSource>(
         }
         return Ok(rows.len().min(limit));
     }
-    let mut selected = 0;
     if checks.is_empty() {
         let (input, mut scan) = prepared::prepare_unordered(source, plan)?;
-        if limit == 1 {
-            return scan.has_match(input).map(usize::from);
-        }
-        scan.blocks(input, |_, mask| {
-            selected += mask.count_ones() as usize;
-            Ok(selected < limit)
-        })?;
+        scan.count(input, limit)
     } else {
         let (input, mut scan) = prepared::prepare(source, plan)?;
         let arena = plan.arena();
+        let mut selected = 0;
         scan.blocks(input, |rows, mask| {
             rows.visit(mask, |row| {
                 if selected < limit {
@@ -392,36 +384,8 @@ fn selected_count<S: MemSource>(
             })?;
             Ok(selected < limit)
         })?;
+        Ok(selected)
     }
-    Ok(selected.min(limit))
-}
-
-pub(crate) fn mem_count<S: MemSource>(
-    source: S,
-    plan: &LogicalPlan<S::Entity>,
-) -> Result<usize, EvalError> {
-    selected_count(source, plan, usize::MAX)
-}
-
-pub(crate) fn mem_exists<S: MemSource>(
-    source: S,
-    plan: &LogicalPlan<S::Entity>,
-) -> Result<bool, EvalError> {
-    selected_count(source, plan, 1).map(|n| n != 0)
-}
-
-pub(crate) fn mem_cardinality<S: MemSource>(
-    source: S,
-    plan: &LogicalPlan<S::Entity>,
-    question: Cardinality,
-) -> Result<bool, EvalError> {
-    let cap = question.bound();
-    if cap == 0 {
-        source.validate_input()?;
-        plan.validate()?;
-        return Ok(true);
-    }
-    selected_count(source, plan, cap).map(|n| question.finish(n))
 }
 
 pub(crate) fn project_item<T: Queryable, I: MemItem<T>, O: FromRow>(
@@ -475,14 +439,6 @@ impl<T: Queryable> Executor for &[T] {
         mem_count(*self, plan)
     }
 
-    fn exec_exists(&self, plan: &LogicalPlan<T>) -> Result<bool, EvalError> {
-        mem_exists(*self, plan)
-    }
-
-    fn exec_cardinality(&self, plan: &LogicalPlan<T>, question: Cardinality) -> Result<bool, EvalError> {
-        mem_cardinality(*self, plan, question)
-    }
-
     fn exec_aggregate<Out: FromRow>(&self, question: &Question<T, Measures<Out>>) -> Result<Out, EvalError> {
         crate::group::eval_mem_aggregate(*self, question)
     }
@@ -491,7 +447,6 @@ impl<T: Queryable> Executor for &[T] {
 pub(crate) fn limit_to_first<T: Queryable>(plan: &mut LogicalPlan<T>) {
     let data = plan.data_mut();
     data.stages.push(LogicalStage::Take(1));
-    data.refresh_mask();
 }
 
 pub(crate) fn mem_facts<S: MemSource>(
@@ -632,21 +587,26 @@ pub(crate) fn exec_mem_projected_all<S: MemSource, Out: FromRow, Mon: Observe<Ou
     }
 }
 
-// Grouping consumes the actual output rows (including projected group members).
-impl<S: MemSource, O: Queryable> LinqSource for Query<S, O, Projected> {
+// Only member-retaining groups materialize their projected input. Ordinary
+// projected queries remain plans and cannot be mistaken for a new source.
+#[doc(hidden)]
+pub struct ProjectedMembers<S: LinqSource, O: Queryable>(
+    pub(crate) S,
+    pub(crate) Plan<S::Entity, O, Projected>,
+);
+impl<S: MemSource, O: Queryable> LinqSource for ProjectedMembers<S, O> {
     type Entity = O;
     type Family = crate::exec::InMemory;
 }
-impl<S: MemSource, O: Queryable> MemSource for Query<S, O, Projected> {
+impl<S: MemSource, O: Queryable> MemSource for ProjectedMembers<S, O> {
     type Item = O;
     const ORDER: OrderState = S::ORDER;
     fn validate_input(&self) -> Result<(), EvalError> {
-        self.source.validate_input()?;
-        self.plan.validate()
+        self.0.validate_input()?;
+        self.1.validate()
     }
     fn try_into_items(self) -> Result<Vec<O>, EvalError> {
-        let (source, plan) = self.into_parts();
-        collect_projected(source, &plan)
+        collect_projected(self.0, &self.1)
     }
 }
 
@@ -729,16 +689,6 @@ pub struct MemRowCursor<'a, Item> {
     output_total: Option<u64>,
     seen_delta: u64,
     pull: MemPull<'a, Item>,
-}
-
-impl<'a, Item> MemRowCursor<'a, Item> {
-    fn empty(output_total: Option<u64>) -> Self {
-        Self {
-            output_total,
-            seen_delta: 0,
-            pull: MemPull::Empty,
-        }
-    }
 }
 
 impl<Item> SyncCursor for MemRowCursor<'_, Item> {
@@ -872,9 +822,6 @@ where
         self.validate_input()?;
         plan.logical.validate()?;
         let facts = mem_facts(&self, &plan.logical);
-        if facts.output_total == Some(0) {
-            return Ok((facts, ReadyCursor(MemRowCursor::empty(facts.output_total))));
-        }
         let (facts, cursor) =
             self.open_mem_cursor(plan.logical, facts, |item, _| Ok(item))?;
         Ok((facts, ReadyCursor(cursor)))
@@ -937,9 +884,6 @@ where
         self.validate_input()?;
         plan.logical.validate()?;
         let facts = mem_facts(&self, &plan.logical);
-        if facts.output_total == Some(0) {
-            return Ok((facts, ReadyCursor(MemRowCursor::empty(facts.output_total))));
-        }
         if plan.logical.has_group() {
             let mut seen_delta = 0u64;
             let (generation, rows) = grouped_population(

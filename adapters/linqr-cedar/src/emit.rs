@@ -175,7 +175,7 @@ impl Emit<'_> {
                 Ok(if expect_null { not_expr(has) } else { has })
             }
             ExprNode::Param(pid) => {
-                let is_null = self.arena.params[pid.0 as usize] == Scalar::Null;
+                let is_null = self.arena.params()[pid.0 as usize] == Scalar::Null;
                 Ok(Expr::Literal(Literal::Bool(is_null == expect_null)))
             }
             _ => Err(CedarEmitRefusal::UnsupportedExpression),
@@ -247,7 +247,7 @@ impl Emit<'_> {
             ExprNode::ConstBool(value) => Expr::Literal(Literal::Bool(*value)),
             ExprNode::Field(fid) => self.field_get(*fid)?,
             ExprNode::Param(pid) => {
-                Expr::Literal(scalar_literal(&self.arena.params[pid.0 as usize])?)
+                Expr::Literal(scalar_literal(&self.arena.params()[pid.0 as usize])?)
             }
             ExprNode::Not(expr) => not_expr(self.boolean(*expr)?),
             ExprNode::And(exprs) => boolean_chain(
@@ -301,7 +301,7 @@ impl Emit<'_> {
                 if target_ty.kind != ValueKind::Str {
                     return Err(CedarEmitRefusal::UnsupportedExpression);
                 }
-                let Scalar::Str(needle) = &self.arena.params[pid.0 as usize] else {
+                let Scalar::Str(needle) = &self.arena.params()[pid.0 as usize] else {
                     return Err(CedarEmitRefusal::UnsupportedExpression);
                 };
                 let g_target = self.nullable_guard(*target)?;
@@ -331,7 +331,7 @@ impl Emit<'_> {
                 if !supports_kind(col.value_type().kind) {
                     return Err(CedarEmitRefusal::UnsupportedAttribute(col.path.join(".")));
                 }
-                let Scalar::List(items) = &self.arena.params[pid.0 as usize] else {
+                let Scalar::List(items) = &self.arena.params()[pid.0 as usize] else {
                     return Err(CedarEmitRefusal::UnsupportedExpression);
                 };
                 let mut has_null = false;

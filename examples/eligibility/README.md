@@ -9,7 +9,7 @@ for a PostgreSQL backfill.
 
 ```rust
 let policy = eligibility(minimum)?;
-let intake = policy.triage(&invoices);
+let intake = policy.triage(&invoices)?;
 let eligible = policy.compliant_plan();
 let ids = eligible.clone().select(|i| i.id);
 let predicate = compile_postgres_where(&eligible)?;

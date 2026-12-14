@@ -163,7 +163,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         .compile_scalar_plan::<Ticket>(Some(&permit), limits)
         .unwrap();
     // All string literals travel as bound parameters in `PlanArena`, never interpolated.
-    assert!(plan.plan().arena().params.len() >= 3);
+    assert!(plan.plan().arena().params().len() >= 3);
 
     let seed = vec![
         Ticket {

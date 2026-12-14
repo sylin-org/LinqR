@@ -16,11 +16,6 @@ impl Cardinality {
         }
     }
 
-    /// An answer that is independent of any further selected rows.
-    pub fn decisive(self, selected: usize) -> Option<bool> {
-        (selected >= self.bound()).then(|| self.finish(selected))
-    }
-
     /// The answer when the input ends or the bound has been reached.
     pub fn finish(self, selected: usize) -> bool {
         match self {

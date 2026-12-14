@@ -441,7 +441,6 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         let plan = self.logical.data_mut();
         plan.projections = projections;
         plan.projection_start = plan.stages.len();
-        plan.refresh_mask();
         Plan::from_logical(self.logical)
     }
     pub fn query<R: IntoFilter<Out>, F: Fn(&Out::Proxy) -> R>(mut self, f: F) -> Self {
@@ -478,7 +477,6 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         let Ok(expr) = predicate else { return self };
         let plan = self.logical.data_mut();
         plan.stages.push(LogicalStage::Filter(expr));
-        plan.refresh_mask();
         self
     }
     /// Adds a predicate, returning capture refusal before the plan can be bound.
@@ -503,7 +501,6 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         let Ok(keys) = keys else { return Plan::from_logical(self.logical) };
         let plan = self.logical.data_mut();
         plan.stages.push(LogicalStage::Sort(keys));
-        plan.refresh_mask();
         Plan::from_logical(self.logical)
     }
 }
@@ -567,18 +564,11 @@ impl std::fmt::Display for PlanAlgebraError {
 impl std::error::Error for PlanAlgebraError {}
 
 impl<T: Queryable> Plan<T> {
-    /// Builds a filter-only plan from the public typed expression arena.
-    pub fn try_filter_expr(build: impl FnOnce(&mut PlanArena) -> ExprId) -> Result<Self, PlanAlgebraError> {
-        let mut result = Self::new();
-        let data = result.logical.data_mut();
-        let expr = build(&mut data.arena);
-        if let Some(error) = data.arena.capture_error() { return Err(PlanAlgebraError::Capture(error)); }
-        if !data.arena.nodes.get(expr.0 as usize).is_some_and(|node| node.ty.kind == ValueKind::Bool && !node.ty.nullable) {
-            return Err(PlanAlgebraError::ExpectedBooleanExpression);
-        }
-        data.stages.push(LogicalStage::Filter(expr));
-        data.refresh_mask();
-        Ok(result)
+    /// Builds a filter-only plan with the same scoped handles as [`Filter::try_from_expr`].
+    pub fn try_filter_expr(
+        build: impl for<'id> FnOnce(&mut PredicateBuilder<'id>) -> PredicateExpr<'id>,
+    ) -> Result<Self, PlanAlgebraError> {
+        Filter::try_from_expr(build).map(Filter::into_plan)
     }
 
     /// Complements the selected population of a filter-only plan.
@@ -631,11 +621,46 @@ impl<T: Queryable> Filter<T> {
     pub fn try_from_plan<M: WholeRowMode>(plan: Plan<T, T, M>) -> Result<Self, PlanAlgebraError> {
         Self::try_from(plan.logical)
     }
-    /// Builds a statically typed `Filter<T>` from the public expression arena.
+    /// Build a predicate over this schema. Handles cannot be transferred between builds.
+    ///
+    /// ```compile_fail,E0521
+    /// use linqr::ir::{ExprNode, Filter};
+    /// let _ = Filter::<i64>::try_from_expr(|outer| {
+    ///     let foreign = outer.intern(ExprNode::ConstBool(true));
+    ///     let _ = Filter::<i64>::try_from_expr(|inner| {
+    ///         let _local = inner.intern(ExprNode::ConstBool(false));
+    ///         foreign
+    ///     });
+    ///     foreign
+    /// });
+    /// ```
     pub fn try_from_expr(
-        build: impl FnOnce(&mut PlanArena) -> ExprId,
+        build: impl for<'id> FnOnce(&mut PredicateBuilder<'id>) -> PredicateExpr<'id>,
     ) -> Result<Self, PlanAlgebraError> {
-        Plan::<T>::try_filter_expr(build).map(|p| Plan::from_logical(p.logical))
+        Self::try_build(|arena| Ok(build(arena)))
+    }
+
+    /// A fallible adapter can return its own translation errors directly.
+    pub fn try_build<E: From<PlanAlgebraError>>(
+        build: impl for<'id> FnOnce(&mut PredicateBuilder<'id>) -> Result<PredicateExpr<'id>, E>,
+    ) -> Result<Self, E> {
+        Self::from_arena(|arena| arena.predicate(build))
+    }
+
+    pub(crate) fn from_arena<E: From<PlanAlgebraError>>(
+        build: impl FnOnce(&mut PlanArena) -> Result<ExprId, E>,
+    ) -> Result<Self, E> {
+        let mut result = Self::empty();
+        let data = result.logical.data_mut();
+        let expr = build(&mut data.arena)?;
+        if let Some(error) = data.arena.capture_error() {
+            return Err(PlanAlgebraError::Capture(error).into());
+        }
+        if data.arena.ty(expr) != ValueType::BOOL {
+            return Err(PlanAlgebraError::ExpectedBooleanExpression.into());
+        }
+        data.stages.push(LogicalStage::Filter(expr));
+        Ok(result)
     }
 
     /// Infallibly complements a typed `Filter<T>`.
@@ -843,7 +868,6 @@ impl<T: Queryable, M> Plan<T, T, M> {
             Ok(id) => data.stages.push(LogicalStage::Filter(id)),
             Err(error) => { data.arena.refuse(error); }
         }
-        data.refresh_mask();
         Self::from_logical(result.logical)
     }
 }
@@ -1260,7 +1284,6 @@ impl<S: LinqSource, O: Queryable, M, I: QueryInput<S>> Query<S, O, M, I> {
             }
             Some(_) => unreachable!("stage checked before capture"),
         }
-        plan.refresh_mask();
         Ok(self)
     }
 
@@ -1369,15 +1392,9 @@ pub trait Executor: LinqSource {
         fetch: Fetch,
     ) -> Result<Vec<Out>, Self::Error>;
 
+    /// Return the selected count up to `plan.count_limit()`, respecting earlier
+    /// materialization boundaries and checked output expressions.
     fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error>;
-
-    fn exec_exists(&self, plan: &LogicalPlan<Self::Entity>) -> Result<bool, Self::Error>;
-
-    fn exec_cardinality(
-        &self,
-        plan: &LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Result<bool, Self::Error>;
 
     fn exec_aggregate<Out: FromRow>(
         &self,
@@ -1390,7 +1407,6 @@ pub trait AsyncExecutor: LinqSource {
     type Error: Display;
     type FetchFuture<Out: FromRow>: Future<Output = Result<Vec<Out>, Self::Error>>;
     type CountFuture: Future<Output = Result<usize, Self::Error>>;
-    type BoolFuture: Future<Output = Result<bool, Self::Error>>;
     type AggregateFuture<Out: FromRow>: Future<Output = Result<Out, Self::Error>>;
 
     fn fetch_async<Out: FromRow>(
@@ -1399,15 +1415,9 @@ pub trait AsyncExecutor: LinqSource {
         fetch: Fetch,
     ) -> Self::FetchFuture<Out>;
 
+    /// Async equivalent of [`Executor::exec_count`]. A sequential adapter can
+    /// consume [`LogicalPlan::into_count_input`] through its usual stage evaluator.
     fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture;
-
-    fn exists_async(self, plan: LogicalPlan<Self::Entity>) -> Self::BoolFuture;
-
-    fn cardinality_async(
-        self,
-        plan: LogicalPlan<Self::Entity>,
-        question: Cardinality,
-    ) -> Self::BoolFuture;
 
     fn aggregate_async<Out: FromRow>(
         self,

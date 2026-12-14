@@ -46,7 +46,6 @@ impl Criterion {
             .arena
             .compare_literal(self.comparison, output, self.threshold);
         data.stages.push(LogicalStage::Filter(condition));
-        data.refresh_mask();
         plan.validate()
     }
 }
@@ -129,9 +128,9 @@ impl<T: Queryable> Matches<T> {
         M::Out: Measure,
         <M::Out as Measure>::Base: Summable,
     {
-        let (plan, ops) = T::plan().sum(f).into_parts();
+        let (plan, _) = T::plan().sum(f).into_parts();
         RelatedSum {
-            measure: (plan.arena().clone(), ops.ops()[0]),
+            measure: (plan.arena().clone(), plan.measures()[0]),
             output: PhantomData,
         }
     }

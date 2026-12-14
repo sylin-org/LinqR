@@ -319,10 +319,8 @@ impl<T: Queryable> Router<T> {
             }
         }
 
-        for col_idx in 0..self.field_subs.len() {
-            if filter.mentions(FieldId(col_idx as u16)) {
-                self.field_subs[col_idx].push(id);
-            }
+        for field in filter.needed_fields(false) {
+            self.field_subs[usize::from(field.0)].push(id);
         }
         self.refresh_active_fields();
         self.subs.insert(id, SubEntry { filter, receipts });
@@ -334,10 +332,8 @@ impl<T: Queryable> Router<T> {
         let Some(entry) = self.subs.remove(&id) else {
             return false;
         };
-        for col_idx in 0..self.field_subs.len() {
-            if entry.filter.mentions(FieldId(col_idx as u16)) {
-                self.field_subs[col_idx].retain(|&s| s != id);
-            }
+        for field in entry.filter.needed_fields(false) {
+            self.field_subs[usize::from(field.0)].retain(|&s| s != id);
         }
         if entry.receipts.is_empty() {
             self.impossible_count = self.impossible_count.saturating_sub(1);

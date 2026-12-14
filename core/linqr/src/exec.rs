@@ -22,7 +22,7 @@ use crate::query::{
     AsyncExecutor, Collect, Executor, Fetch, IntoFilter, IntoOrder, IntoSelect, LinqSource, Query,
     StagedMode,
 };
-use crate::question::{Exists, Measures, NotExists, Question, RowCount, Terminal};
+use crate::question::{CountAnswer, Exists, Measures, NotExists, Question, RowCount, Terminal};
 use crate::seek::{Cursor, SeekError, SeekLayout, SeekPage};
 use std::fmt::Display;
 use std::future::{Future, IntoFuture};
@@ -305,8 +305,6 @@ where
     where
         S: ExplainSource + Clone,
         Op: Terminal,
-        Op::Demand: From<Op>,
-        S::Demand: From<Op::Demand>,
     {
         self.source.clone().explain(self.question())
     }
@@ -720,16 +718,8 @@ impl<Out, Mode> Clone for AllOp<Out, Mode> {
 impl<Out, Mode> Copy for AllOp<Out, Mode> {}
 
 impl<Out, Mode> Terminal for AllOp<Out, Mode> {
-    type Demand = Fetch;
-
     fn describe<T: Queryable>(&self, _plan: &LogicalPlan<T>) -> String {
         "all".into()
-    }
-}
-
-impl<Out, Mode> From<AllOp<Out, Mode>> for Fetch {
-    fn from(_: AllOp<Out, Mode>) -> Self {
-        Fetch::All
     }
 }
 
@@ -756,16 +746,12 @@ impl<Out, Mode> Clone for OneOp<Out, Mode> {
 impl<Out, Mode> Copy for OneOp<Out, Mode> {}
 
 impl<Out, Mode> Terminal for OneOp<Out, Mode> {
-    type Demand = Fetch;
+    fn fetch(&self) -> Fetch {
+        Fetch::First
+    }
 
     fn describe<T: Queryable>(&self, _plan: &LogicalPlan<T>) -> String {
         "one".into()
-    }
-}
-
-impl<Out, Mode> From<OneOp<Out, Mode>> for Fetch {
-    fn from(_: OneOp<Out, Mode>) -> Self {
-        Fetch::First
     }
 }
 
@@ -791,17 +777,13 @@ impl<Out, Dest, Mode> Clone for CollectOp<Out, Dest, Mode> {
 }
 impl<Out, Dest, Mode> Copy for CollectOp<Out, Dest, Mode> {}
 
-impl<Out, Dest, Mode> Terminal for CollectOp<Out, Dest, Mode> {
-    type Demand = Fetch;
+impl<Out, Dest: Collect<Out>, Mode> Terminal for CollectOp<Out, Dest, Mode> {
+    fn fetch(&self) -> Fetch {
+        Dest::FETCH
+    }
 
     fn describe<T: Queryable>(&self, _plan: &LogicalPlan<T>) -> String {
         "collect".into()
-    }
-}
-
-impl<Out, Dest: Collect<Out>, Mode> From<CollectOp<Out, Dest, Mode>> for Fetch {
-    fn from(_: CollectOp<Out, Dest, Mode>) -> Self {
-        Dest::FETCH
     }
 }
 
@@ -829,8 +811,6 @@ impl<Out> Clone for SeekOp<Out> {
 }
 
 impl<Out> Terminal for SeekOp<Out> {
-    type Demand = Fetch;
-
     fn preparation_error(&self) -> Option<crate::question::PreparationError> {
         self.layout.as_ref().err().map(|e| Box::new(e.clone()) as _)
     }
@@ -840,12 +820,6 @@ impl<Out> Terminal for SeekOp<Out> {
             Ok(layout) => format!("seek_after(limit={})", layout.limit),
             Err(_) => "seek_after(invalid)".into(),
         }
-    }
-}
-
-impl<Out> From<SeekOp<Out>> for Fetch {
-    fn from(_: SeekOp<Out>) -> Self {
-        Fetch::All
     }
 }
 
@@ -876,17 +850,8 @@ impl<T: Queryable> AuditOp<T> {
 
 #[cfg(feature = "policy")]
 impl<T: Queryable> Terminal for AuditOp<T> {
-    type Demand = Fetch;
-
     fn describe<E: Queryable>(&self, _plan: &LogicalPlan<E>) -> String {
         "audit".into()
-    }
-}
-
-#[cfg(feature = "policy")]
-impl<T: Queryable> From<AuditOp<T>> for Fetch {
-    fn from(_: AuditOp<T>) -> Self {
-        Fetch::All
     }
 }
 
@@ -1005,86 +970,24 @@ where
     }
 }
 
-impl<S, Mon> QuestionSync<S, Mon, InMemory> for RowCount
+impl<S, Mon, C: CountAnswer> QuestionSync<S, Mon, InMemory> for C
 where
     S: MemSource<Family = InMemory>,
 {
-    type Item = usize;
-    type Output = usize;
+    type Item = C::Value;
+    type Output = C::Value;
     type Error = EvalError;
 
     fn answer_sync(
         question: &Question<S::Entity, Self>,
         source: S,
         monitor: Mon,
-    ) -> Result<(usize, RunReport), EvalError>
+    ) -> Result<(C::Value, RunReport), EvalError>
     where
-        Mon: Observe<usize>,
-    {
-        run_sync_scalar(monitor, || collections::mem_count(source, question.plan()))
-    }
-}
-
-impl<S, Mon> QuestionSync<S, Mon, InMemory> for Exists
-where
-    S: MemSource<Family = InMemory>,
-{
-    type Item = bool;
-    type Output = bool;
-    type Error = EvalError;
-
-    fn answer_sync(
-        question: &Question<S::Entity, Self>,
-        source: S,
-        monitor: Mon,
-    ) -> Result<(bool, RunReport), EvalError>
-    where
-        Mon: Observe<bool>,
-    {
-        run_sync_scalar(monitor, || collections::mem_exists(source, question.plan()))
-    }
-}
-
-impl<S, Mon> QuestionSync<S, Mon, InMemory> for NotExists
-where
-    S: MemSource<Family = InMemory>,
-{
-    type Item = bool;
-    type Output = bool;
-    type Error = EvalError;
-
-    fn answer_sync(
-        question: &Question<S::Entity, Self>,
-        source: S,
-        monitor: Mon,
-    ) -> Result<(bool, RunReport), EvalError>
-    where
-        Mon: Observe<bool>,
+        Mon: Observe<C::Value>,
     {
         run_sync_scalar(monitor, || {
-            collections::mem_exists(source, question.plan()).map(|b| !b)
-        })
-    }
-}
-
-impl<S, Mon> QuestionSync<S, Mon, InMemory> for Cardinality
-where
-    S: MemSource<Family = InMemory>,
-{
-    type Item = bool;
-    type Output = bool;
-    type Error = EvalError;
-
-    fn answer_sync(
-        question: &Question<S::Entity, Self>,
-        source: S,
-        monitor: Mon,
-    ) -> Result<(bool, RunReport), EvalError>
-    where
-        Mon: Observe<bool>,
-    {
-        run_sync_scalar(monitor, || {
-            collections::mem_cardinality(source, question.plan(), *question.terminal())
+            collections::mem_count(source, question.plan()).map(|n| question.terminal().finish(n))
         })
     }
 }
@@ -1254,83 +1157,27 @@ macro_rules! impl_executor_sync {
             }
         }
 
-        impl<S, Mon> QuestionSync<S, Mon, $family> for RowCount
+        impl<S, Mon, C: CountAnswer> QuestionSync<S, Mon, $family> for C
         where
             S: Executor<Family = $family>,
         {
-            type Item = usize;
-            type Output = usize;
+            type Item = C::Value;
+            type Output = C::Value;
             type Error = S::Error;
 
             fn answer_sync(
                 question: &Question<S::Entity, Self>,
                 source: S,
                 monitor: Mon,
-            ) -> Result<(usize, RunReport), S::Error>
+            ) -> Result<(C::Value, RunReport), S::Error>
             where
-                Mon: Observe<usize>,
+                Mon: Observe<C::Value>,
             {
-                run_sync_scalar(monitor, || source.exec_count(question.plan()))
-            }
-        }
-
-        impl<S, Mon> QuestionSync<S, Mon, $family> for Exists
-        where
-            S: Executor<Family = $family>,
-        {
-            type Item = bool;
-            type Output = bool;
-            type Error = S::Error;
-
-            fn answer_sync(
-                question: &Question<S::Entity, Self>,
-                source: S,
-                monitor: Mon,
-            ) -> Result<(bool, RunReport), S::Error>
-            where
-                Mon: Observe<bool>,
-            {
-                run_sync_scalar(monitor, || source.exec_exists(question.plan()))
-            }
-        }
-
-        impl<S, Mon> QuestionSync<S, Mon, $family> for NotExists
-        where
-            S: Executor<Family = $family>,
-        {
-            type Item = bool;
-            type Output = bool;
-            type Error = S::Error;
-
-            fn answer_sync(
-                question: &Question<S::Entity, Self>,
-                source: S,
-                monitor: Mon,
-            ) -> Result<(bool, RunReport), S::Error>
-            where
-                Mon: Observe<bool>,
-            {
-                run_sync_scalar(monitor, || source.exec_exists(question.plan()).map(|b| !b))
-            }
-        }
-
-        impl<S, Mon> QuestionSync<S, Mon, $family> for Cardinality
-        where
-            S: Executor<Family = $family>,
-        {
-            type Item = bool;
-            type Output = bool;
-            type Error = S::Error;
-
-            fn answer_sync(
-                question: &Question<S::Entity, Self>,
-                source: S,
-                monitor: Mon,
-            ) -> Result<(bool, RunReport), S::Error>
-            where
-                Mon: Observe<bool>,
-            {
-                run_sync_scalar(monitor, || source.exec_cardinality(question.plan(), *question.terminal()))
+                run_sync_scalar(monitor, || {
+                    source
+                        .exec_count(question.plan())
+                        .map(|n| question.terminal().finish(n))
+                })
             }
         }
 
@@ -1450,18 +1297,20 @@ where
 // 3. native asynchronous implementations (`AsyncExecutor`)
 // ============================================================================
 
-/// Negates an async `bool` future without heap boxing.
-pub struct NegateBoolFuture<Fut>(Fut);
+/// Decode a bounded count without another provider-specific future.
+pub struct FinishCount<F, C>(F, C);
 
-impl<Fut, Err> Future for NegateBoolFuture<Fut>
+impl<F, C: CountAnswer, E> Future for FinishCount<F, C>
 where
-    Fut: Future<Output = Result<bool, Err>>,
+    F: Future<Output = Result<usize, E>>,
 {
-    type Output = Result<bool, Err>;
-
+    type Output = Result<C::Value, E>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
-        inner.poll(cx).map(|res| res.map(|b| !b))
+        let answer = self.1;
+        // SAFETY: the count future is structurally pinned and never moved out.
+        unsafe { self.map_unchecked_mut(|s| &mut s.0) }
+            .poll(cx)
+            .map(|res| res.map(|n| answer.finish(n)))
     }
 }
 
@@ -1628,91 +1477,22 @@ where
     }
 }
 
-impl<S, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for RowCount
+impl<S, Mon, Q, C: CountAnswer> QuestionAsync<S, Mon, AsyncAdapter, Q> for C
 where
     S: AsyncExecutor<Family = AsyncAdapter>,
     Q: Binding<Entity = S::Entity, Op = Self>,
-    Mon: Observe<usize>,
+    Mon: Observe<C::Value>,
 {
-    type Item = usize;
-    type Output = usize;
+    type Item = C::Value;
+    type Output = C::Value;
     type Error = S::Error;
-    type Fut = ObserveScalarFuture<S::CountFuture, usize, Mon>;
+    type Fut = ObserveScalarFuture<FinishCount<S::CountFuture, C>, C::Value, Mon>;
 
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
-        let (plan, _op) = binding.detach().into_parts();
+        let (plan, answer) = binding.detach().into_parts();
         let start = Instant::now();
         ObserveScalarFuture::new(
-            source.count_async(plan),
-            monitor,
-            start,
-            RunFacts::output(1),
-        )
-    }
-}
-
-impl<S, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for Exists
-where
-    S: AsyncExecutor<Family = AsyncAdapter>,
-    Q: Binding<Entity = S::Entity, Op = Self>,
-    Mon: Observe<bool>,
-{
-    type Item = bool;
-    type Output = bool;
-    type Error = S::Error;
-    type Fut = ObserveScalarFuture<S::BoolFuture, bool, Mon>;
-
-    fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
-        let (plan, _op) = binding.detach().into_parts();
-        let start = Instant::now();
-        ObserveScalarFuture::new(
-            source.exists_async(plan),
-            monitor,
-            start,
-            RunFacts::output(1),
-        )
-    }
-}
-
-impl<S, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for NotExists
-where
-    S: AsyncExecutor<Family = AsyncAdapter>,
-    Q: Binding<Entity = S::Entity, Op = Self>,
-    Mon: Observe<bool>,
-{
-    type Item = bool;
-    type Output = bool;
-    type Error = S::Error;
-    type Fut = ObserveScalarFuture<NegateBoolFuture<S::BoolFuture>, bool, Mon>;
-
-    fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
-        let (plan, _op) = binding.detach().into_parts();
-        let start = Instant::now();
-        ObserveScalarFuture::new(
-            NegateBoolFuture(source.exists_async(plan)),
-            monitor,
-            start,
-            RunFacts::output(1),
-        )
-    }
-}
-
-impl<S, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for Cardinality
-where
-    S: AsyncExecutor<Family = AsyncAdapter>,
-    Q: Binding<Entity = S::Entity, Op = Self>,
-    Mon: Observe<bool>,
-{
-    type Item = bool;
-    type Output = bool;
-    type Error = S::Error;
-    type Fut = ObserveScalarFuture<S::BoolFuture, bool, Mon>;
-
-    fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
-        let (plan, _op) = binding.detach().into_parts();
-        let start = Instant::now();
-        ObserveScalarFuture::new(
-            source.cardinality_async(plan, _op),
+            FinishCount(source.count_async(plan), answer),
             monitor,
             start,
             RunFacts::output(1),
@@ -1930,7 +1710,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
-        Question::new(self.unless(f).logical, NotExists)
+        self.unless(f).tally(NotExists)
     }
 
     /// Detached negated existential quantifier: `true` iff zero surviving rows satisfy `f`.
@@ -1939,7 +1719,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
     {
-        Question::new(self.query(f).logical, NotExists)
+        self.query(f).tally(NotExists)
     }
 
     /// Detached top-`n` question (descending order on `f` followed by `take(n)`).
@@ -1969,6 +1749,75 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         F: Fn(&O::Proxy) -> P,
     {
         self.select(f).all()
+    }
+}
+
+/// A saved row decoder inherits ownership from the prefix just like `Plan::then`.
+/// Scalar decoders and prepared page layouts are independent of row ownership.
+#[doc(hidden)]
+pub trait After<M> {
+    type Decoder;
+    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self::Decoder;
+}
+impl<M, Out, N: crate::query::ComposeMode<M>> After<M> for AllOp<Out, N> {
+    type Decoder = AllOp<Out, N::Output>;
+    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self::Decoder {
+        AllOp::new()
+    }
+}
+impl<M, Out, N: crate::query::ComposeMode<M>> After<M> for OneOp<Out, N> {
+    type Decoder = OneOp<Out, N::Output>;
+    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self::Decoder {
+        OneOp::new()
+    }
+}
+impl<M, Out, Dest, N: crate::query::ComposeMode<M>> After<M> for CollectOp<Out, Dest, N> {
+    type Decoder = CollectOp<Out, Dest, N::Output>;
+    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self::Decoder {
+        CollectOp::new()
+    }
+}
+impl<M, C: CountAnswer> After<M> for C {
+    type Decoder = Self;
+    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self {
+        *self
+    }
+}
+impl<M, O> After<M> for Measures<O> {
+    type Decoder = Self;
+    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self {
+        self.clone()
+    }
+}
+impl<M, O> After<M> for SeekOp<O> {
+    type Decoder = Self;
+    fn after(&self, prefix: &LogicalPlan<impl Queryable>) -> Self {
+        if self.layout.is_ok() && prefix.has_window() {
+            return Self::from_layout(Err(SeekError::WindowBeforeSeek));
+        }
+        self.clone()
+    }
+}
+#[cfg(feature = "policy")]
+impl<M: WholeRowMode, T: Queryable> After<M> for AuditOp<T> {
+    type Decoder = Self;
+    fn after(&self, _: &LogicalPlan<impl Queryable>) -> Self {
+        self.clone()
+    }
+}
+
+impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>> Query<S, O, M, I> {
+    /// Compose the saved question with the current output before opening the source.
+    pub fn exec<K: After<M>>(
+        self,
+        suffix: &Question<O, K>,
+    ) -> Exec<S, Question<S::Entity, K::Decoder>> {
+        let (source, prefix) = self.into_parts();
+        let decoder = suffix.terminal().after(&prefix);
+        Exec::new(
+            source,
+            Question::new(prefix.append_logical(suffix.plan()), decoder),
+        )
     }
 }
 

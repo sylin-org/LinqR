@@ -54,14 +54,14 @@ async databases, streams) or `.run()?` on synchronous sources (`Vec`, slices, `S
 | `collect::<Dest>()` | Materialize into `Vec<T>`, `VecDeque<T>`, `HashSet`, `BTreeSet`, `HashMap<K, V>`, `BTreeMap<K, V>`, or `Groups`. | `open.collect::<Vec<Ticket>>().run()?` |
 | `find(key)` | First output row whose key (`#[linqr(key)]` or `id`) matches, or `None`. | `(&table).find(42).await?` |
 | `exists` / `every` / `none` | Existential and universal Boolean quantifiers. | `open.every(\|t\| t.points > 0).run()?` |
-| `at_least(n)` / `is_unique` | Bounded cardinality checks without fetching all rows. | `open.at_least(2).await?` |
+| `at_least(n)` / `is_unique` | Count up to `n` or two rows. Earlier sorts and groups still run. | `open.at_least(2).await?` |
 | `count` | Surviving row count after filters and windows. | `open.take(3).count().run()?` |
 | `top(n, key)` / `bottom(n, key)` | Highest or lowest `n` rows by `key`. | `(&table).top(5, \|t\| (t.points, t.id)).await?` |
 | `pluck(f)` | Shorthand for `.select(f).all()`. | `open.pluck(\|t\| t.id).run()?` |
 | `sum` / `avg` / `min` / `max` | Checked single-measure reductions (associative `i128`/`u128` for integer `sum`). | `open.sum(\|t\| t.points).await?` |
 | `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points))).await?` |
 | `seek_after(cursor, n)` | Stateless keyset pagination returning `SeekPage<Out>` with an opaque next `Cursor`. | `ranked.seek_after(cursor.as_ref(), 20).await?` |
-| `audit(&policy)` | Explain violating rows or save the audit as a question. | `Ticket::plan().audit(&policy)` |
+| `audit(&policy)` | Explain violating rows. A required predicate error stops the audit. | `Ticket::plan().audit(&policy)` |
 | `exec(&question)` | Execute a saved detached `Question` against any source. | `(&table).exec(&workload).await?` |
 | `into_source` / `retain_query` | Move owned rows from `Vec`/`VecDeque` or filter collections in place. | `tickets.retain_query(\|t\| t.open)?` |
 

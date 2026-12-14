@@ -237,7 +237,7 @@ impl<T: Queryable> Policy<T> {
         let source_arena = self.arena();
         for entry in self.entries() {
             let expr_id = entry.expr;
-            let Ok(rule_filter) = Filter::<T>::try_from_expr(|dest| dest.import_expr(source_arena, expr_id)) else {
+            let Ok(rule_filter) = Filter::<T>::from_arena::<crate::PlanAlgebraError>(|dest| Ok(dest.import_expr(source_arena, expr_id))) else {
                 unchecked_codes.push(entry.code.clone());
                 continue;
             };

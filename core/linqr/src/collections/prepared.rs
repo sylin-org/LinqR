@@ -467,16 +467,26 @@ impl<'a, T: Queryable> Selection<'a, T> {
         self.scan::<false, S>(source, consume)
     }
 
-    pub(super) fn has_match<S: MemSource<Entity = T>>(
+    // Only the last streaming segment is bounded. Preparation has already
+    // consumed any earlier sort inputs. Keep the native first-match search.
+    pub(super) fn count<S: MemSource<Entity = T>>(
         &mut self,
         source: S,
-    ) -> Result<bool, EvalError> {
-        let mut found = false;
-        self.scan::<true, S>(source, |_, _| {
-            found = true;
-            Ok(false)
-        })?;
-        Ok(found)
+        limit: usize,
+    ) -> Result<usize, EvalError> {
+        let mut selected = 0;
+        match limit {
+            0 => {}
+            1 => self.scan::<true, S>(source, |_, _| {
+                selected = 1;
+                Ok(false)
+            })?,
+            _ => self.blocks(source, |_, mask| {
+                selected += mask.count_ones() as usize;
+                Ok(selected < limit)
+            })?,
+        }
+        Ok(selected.min(limit))
     }
 
     fn scan<const FIRST_MATCH: bool, S: MemSource<Entity = T>>(

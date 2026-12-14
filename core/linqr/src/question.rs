@@ -58,8 +58,10 @@ pub type PreparationError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Metadata contract for a terminal inside a [`Question`].
 pub trait Terminal: Clone {
-    /// The operation a source inspects. Row-producing terminals share one fetch demand.
-    type Demand;
+    /// The shape of a row fetch. Scalar reductions are part of the logical plan.
+    fn fetch(&self) -> crate::query::Fetch {
+        crate::query::Fetch::All
+    }
 
     /// An invalid question has no execution plan to inspect.
     fn preparation_error(&self) -> Option<PreparationError> {
@@ -92,13 +94,19 @@ enum Ops {
     Many(Vec<AggregateOp>),
 }
 
-/// Terminal evaluating one or more whole-query [`AggregateOp`]s.
-pub struct Measures<O> {
-    ops: Ops,
-    output: PhantomData<fn() -> O>,
+/// The last logical operation. A global fold has one result even for empty input.
+/// Its operands use the same arena as every preceding stage.
+#[derive(Clone)]
+pub enum Reduction {
+    Rows,
+    Count(Option<usize>),
+    Measures(Operations),
 }
 
-impl<O> Measures<O> {
+#[derive(Clone)]
+pub struct Operations(Ops);
+
+impl Operations {
     pub(crate) fn build(emit: impl FnOnce(&mut dyn FnMut(AggregateOp))) -> Self {
         let mut ops = Ops::Inline {
             values: [AggregateOp::Count; 2],
@@ -112,43 +120,47 @@ impl<O> Measures<O> {
             Ops::Inline { values, .. } => ops = Ops::Many(vec![values[0], values[1], op]),
             Ops::Many(values) => values.push(op),
         });
-        Self {
-            ops,
-            output: PhantomData,
-        }
+        Self(ops)
     }
 
-    pub fn ops(&self) -> &[AggregateOp] {
-        match &self.ops {
+    pub fn as_slice(&self) -> &[AggregateOp] {
+        match &self.0 {
             Ops::Inline { values, len } => &values[..*len],
             Ops::Many(values) => values,
         }
     }
 
-    pub fn into_ops(self) -> Vec<AggregateOp> {
-        match self.ops {
-            Ops::Inline { values, len } => values[..len].to_vec(),
-            Ops::Many(values) => values,
+    pub(crate) fn remap(&mut self, map: &mut impl FnMut(crate::ir::ExprId) -> crate::ir::ExprId) {
+        let slice = match &mut self.0 {
+            Ops::Inline { values, len } => &mut values[..*len],
+            Ops::Many(values) => values.as_mut_slice(),
+        };
+        for op in slice {
+            *op = op.remap(map);
         }
     }
 }
 
+/// The Rust decoder for the single output of a global reduction.
+pub struct Measures<O>(pub(crate) PhantomData<fn() -> O>);
 impl<O> Clone for Measures<O> {
     fn clone(&self) -> Self {
-        Self {
-            ops: self.ops.clone(),
-            output: PhantomData,
-        }
+        Self(PhantomData)
+    }
+}
+
+impl<T: Queryable, O> Question<T, Measures<O>> {
+    pub(crate) fn reduce(mut plan: LogicalPlan<T>, ops: Operations) -> Self {
+        plan.reduction = Reduction::Measures(ops);
+        Question::new(plan, Measures(PhantomData))
     }
 }
 
 impl<O> Terminal for Measures<O> {
-    type Demand = Self;
-
     fn describe<T: Queryable>(&self, plan: &LogicalPlan<T>) -> String {
         struct Redacted;
         impl ScalarPresenter for Redacted {}
-        self.ops()
+        plan.measures()
             .iter()
             .map(|op| {
                 let name = match op {
@@ -167,32 +179,24 @@ impl<O> Terminal for Measures<O> {
 }
 
 impl Terminal for RowCount {
-    type Demand = Self;
-
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
         "count".into()
     }
 }
 
 impl Terminal for Exists {
-    type Demand = Self;
-
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
         "exists".into()
     }
 }
 
 impl Terminal for NotExists {
-    type Demand = Self;
-
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
         "not_exists".into()
     }
 }
 
 impl Terminal for Cardinality {
-    type Demand = Self;
-
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String {
         match self {
             Self::ExactlyOne => "is_unique".into(),
@@ -201,20 +205,69 @@ impl Terminal for Cardinality {
     }
 }
 
+/// Count decoders carry only the conversion from the selected count to Rust.
+#[doc(hidden)]
+pub trait CountAnswer: Copy {
+    type Value;
+    fn limit(self) -> Option<usize>;
+    fn finish(self, n: usize) -> Self::Value;
+}
+
+impl CountAnswer for RowCount {
+    type Value = usize;
+    fn limit(self) -> Option<usize> {
+        None
+    }
+    fn finish(self, n: usize) -> usize {
+        n
+    }
+}
+impl CountAnswer for Exists {
+    type Value = bool;
+    fn limit(self) -> Option<usize> {
+        Some(1)
+    }
+    fn finish(self, n: usize) -> bool {
+        n != 0
+    }
+}
+impl CountAnswer for NotExists {
+    type Value = bool;
+    fn limit(self) -> Option<usize> {
+        Some(1)
+    }
+    fn finish(self, n: usize) -> bool {
+        n == 0
+    }
+}
+impl CountAnswer for Cardinality {
+    type Value = bool;
+    fn limit(self) -> Option<usize> {
+        Some(self.bound())
+    }
+    fn finish(self, n: usize) -> bool {
+        self.finish(n)
+    }
+}
+
 impl<T: Queryable, O, M> Plan<T, O, M> {
+    pub(crate) fn tally<C: CountAnswer>(self, answer: C) -> Question<T, C> {
+        Question::new(self.logical.counting(answer.limit()), answer)
+    }
+
     pub fn count(self) -> Question<T, RowCount> {
-        Question::new(self.logical, RowCount)
+        self.tally(RowCount)
     }
 
     pub fn exists(self) -> Question<T, Exists> {
-        Question::new(self.logical, Exists)
+        self.tally(Exists)
     }
 
     pub fn at_least(self, n: usize) -> Question<T, Cardinality> {
-        Question::new(self.logical, Cardinality::AtLeast(n))
+        self.tally(Cardinality::AtLeast(n))
     }
 
     pub fn is_unique(self) -> Question<T, Cardinality> {
-        Question::new(self.logical, Cardinality::ExactlyOne)
+        self.tally(Cardinality::ExactlyOne)
     }
 }

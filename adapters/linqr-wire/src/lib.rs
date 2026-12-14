@@ -2,7 +2,7 @@
 //! JSON Schema generator for LinqR.
 //!
 //! This adapter bridges untrusted JSON query payloads and LLM/REST tool schemas
-//! with LinqR's zero-trust [`Permit`] authorization and parameterized [`PlanArena`]
+//! with LinqR's zero-trust [`Permit`] authorization and parameterized [`PredicateBuilder`]
 //! intermediate representation:
 //!
 //! - [`entity_json_schema`] emits a JSON Schema (`draft/2020-12`) for `T`,
@@ -23,7 +23,7 @@ use linqr::exec::{AllOp, ExecAsync, ExecSync, SeekOp};
 use linqr::explicit::{with_arena, Ex, Q};
 use linqr::guard::{ColumnUsage, Denied, Permit, Columns, GuardedError, IntoRestricted, Restricted};
 use linqr::ir::{
-    CmpOp, ExprId, ExprNode, FieldId, Filter, Plan, PlanArena, Projected, Real, Scalar, ScalarRow,
+    CmpOp, ExprNode, FieldId, Filter, Plan, PredicateBuilder, PredicateExpr, Projected, Real, Scalar, ScalarRow,
     SortDir,
 };
 use linqr::query::LinqSource;
@@ -1190,7 +1190,13 @@ fn normalize_int_cmp(op: CmpOp, value: Scalar) -> (CmpOp, Scalar) {
     }
 }
 
-fn compile_eq_ne(arena: &mut PlanArena, field_expr: ExprId, col: &ColumnDef, ne: bool, val: Scalar) -> ExprId {
+fn compile_eq_ne<'id>(
+    arena: &mut PredicateBuilder<'id>,
+    field_expr: PredicateExpr<'id>,
+    col: &ColumnDef,
+    ne: bool,
+    val: Scalar,
+) -> PredicateExpr<'id> {
     if col.nullable {
         let param = arena.bind_param(val);
         let eq = arena.intern(ExprNode::EqNullable(field_expr, param));
@@ -1218,13 +1224,13 @@ fn compile_eq_ne(arena: &mut PlanArena, field_expr: ExprId, col: &ColumnDef, ne:
     }
 }
 
-fn compile_predicate(
-    arena: &mut PlanArena,
+fn compile_predicate<'id>(
+    arena: &mut PredicateBuilder<'id>,
     schema: &'static Schema,
     field: &str,
     op: WireOp,
     value: Option<&Value>,
-) -> Result<ExprId, WireError> {
+) -> Result<PredicateExpr<'id>, WireError> {
     let (fid, col) = resolve_column(schema, field)?;
 
     let field_expr = arena.intern(ExprNode::Field(fid));
@@ -1389,11 +1395,11 @@ fn compile_predicate(
     }
 }
 
-fn compile_filter_node(
-    arena: &mut PlanArena,
+fn compile_filter_node<'id>(
+    arena: &mut PredicateBuilder<'id>,
     schema: &'static Schema,
     node: &WireFilter,
-) -> Result<ExprId, WireError> {
+) -> Result<PredicateExpr<'id>, WireError> {
     match node {
         WireFilter::And { and } => {
             if and.is_empty() {
@@ -1512,37 +1518,23 @@ fn compile_user_filter<T: Queryable>(
     let Some(ref root) = wire.filter else {
         return Ok(Filter::empty());
     };
-    let schema = T::schema();
-    let mut wire_err: Option<WireError> = None;
-    let built = Filter::<T>::try_from_expr(|arena| {
-        match compile_filter_node(arena, schema, root) {
-            Ok(id) => id,
-            Err(err) => {
-                wire_err = Some(err);
-                arena.intern(ExprNode::ConstBool(false))
-            }
-        }
-    });
-    if let Some(err) = wire_err {
-        return Err(err);
-    }
-    let filter = match built {
-        Ok(f) => f,
-        Err(PlanAlgebraError::Capture(cap)) => {
-            return Err(WireError::ValueOutOfRange {
+    Filter::try_build(|arena| compile_filter_node(arena, T::schema(), root))
+}
+
+impl From<PlanAlgebraError> for WireError {
+    fn from(error: PlanAlgebraError) -> Self {
+        match error {
+            PlanAlgebraError::Capture(cap) => Self::ValueOutOfRange {
                 field: "<filter>".into(),
                 detail: cap.to_string(),
-            });
-        }
-        Err(other) => {
-            return Err(WireError::TypeMismatch {
+            },
+            other => Self::TypeMismatch {
                 field: "<filter>".into(),
                 expected: "boolean predicate".into(),
                 detail: other.to_string(),
-            });
+            },
         }
-    };
-    Ok(filter)
+    }
 }
 
 fn resolve_projection<T: Queryable>(

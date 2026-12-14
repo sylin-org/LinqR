@@ -1,29 +1,25 @@
 //! Boundary column-usage governance, value veiling, and sealed capabilities (`Guard`, `Permit`).
 //!
 //! [`Guard`] evaluates application column policies (`Filter`, `Sort`, `Project`, `Explain`) and
-//! scalar transformations (`veil_scalar`) against a finished [`LogicalPlan`] or [`Question`].
+//! scalar transformations (`veil_scalar`) against a finished [`LogicalPlan`].
 //! [`Permit`] pairs a flat column policy set with a sealed mandatory row [`Filter`] at a source
 //! or wire boundary, keeping the core query algebra and physical storage tier completely
 //! governance-agnostic.
 
-use crate::cardinality::Cardinality;
 #[cfg(test)]
 use crate::entity::FromRow;
 use crate::entity::{ColumnDef, Schema};
-#[cfg(feature = "policy")]
-use crate::exec::AuditOp;
-use crate::exec::{
-    AllOp, Binding, CollectOp, OneOp, QuestionAsync, QuestionSync, SeekOp,
-};
-use crate::ir::{
-    AggregateOp, ExprId, ExprNode, FieldId, Filter, GroupSlot, GroupSpec, LogicalPlan,
-    LogicalStage, Plan, PlanArena, Scalar,
-};
+use crate::exec::{Binding, QuestionAsync, QuestionSync};
+use crate::ir::{FieldId, Filter, LogicalPlan, Plan, Scalar};
+#[cfg(test)]
+use crate::ir::LogicalStage;
 use crate::monitor::{ActiveRun, Observe, RunFacts, RunReport};
 #[cfg(test)]
 use crate::query::{AsyncExecutor, Fetch};
 use crate::query::LinqSource;
-use crate::question::{Exists, Measures, NotExists, Question, RowCount};
+use crate::question::Question;
+#[cfg(test)]
+use crate::question::Measures;
 use crate::rows::{AsyncCursor, RowSource, SyncRowSource};
 use crate::scoped::{NarrowScope, ScopeExt};
 use crate::Queryable;
@@ -39,33 +35,7 @@ use std::time::Instant;
 pub use crate::ScalarPresenter;
 pub use linqr_macros::guard;
 
-/// Column operation kind inspected by a [`GuardContributor`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ColumnUsage {
-    Filter,
-    Sort,
-    Project,
-    Explain,
-}
-
-/// Output projection demand inspected during column-usage analysis.
-#[derive(Clone, Copy, Debug)]
-enum ProjectionAccess<'a> {
-    Rows,
-    Cardinality,
-    Measures(&'a [AggregateOp]),
-    StagesOnly,
-}
-
-/// Terminal demand shape inspected by [`Guard::check_demand`] and [`Permit::check_demand`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuardDemand {
-    /// Output rows or projected column values leave the query (`all`, `one`, `collect`, `rows`).
-    Rows,
-    /// Only row cardinality or existence leaves the query (`count`, `exists`, `at_least`, `is_unique`).
-    /// Only output expressions that can fail are treated as projected.
-    ScalarAggregate,
-}
+pub use crate::ir::ColumnUsage;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessDecision {
@@ -138,132 +108,10 @@ pub trait GuardContributor<Ctx> {
 // Pure logical-plan column demand extraction
 // ============================================================================
 
-fn visit_resolved_touches(
-    arena: &PlanArena,
-    groups: &[&GroupSpec],
-    id: ExprId,
-    usage: ColumnUsage,
-    out: &mut Vec<(u16, ColumnUsage)>,
-) {
-    match arena.node(id) {
-        ExprNode::Field(fid) => out.push((fid.0, usage)),
-        ExprNode::GroupSlot {
-            generation, slot, ..
-        } => {
-            if let Some(spec) = groups.iter().find(|g| g.generation == *generation) {
-                if let Some(gs) = spec.slots.get(*slot as usize) {
-                    match gs {
-                        GroupSlot::Key(k) => {
-                            visit_resolved_touches(arena, groups, spec.keys[*k], usage, out);
-                        }
-                        GroupSlot::Aggregate(op) => {
-                            if let Some(expr) = op.expr() {
-                                visit_resolved_touches(arena, groups, expr, usage, out);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        node => node.visit_children(|child| visit_resolved_touches(arena, groups, child, usage, out)),
-    }
-}
-
-fn collect_stage_expr_touches(
-    arena: &PlanArena,
-    groups: &[&GroupSpec],
-    stage: &LogicalStage,
-    include_group_aggs: bool,
-    out: &mut Vec<(u16, ColumnUsage)>,
-) {
-    match stage {
-        LogicalStage::Filter(expr) => {
-            visit_resolved_touches(arena, groups, *expr, ColumnUsage::Filter, out);
-        }
-        LogicalStage::Sort(keys) => {
-            for key in keys {
-                visit_resolved_touches(arena, groups, key.expr, ColumnUsage::Sort, out);
-            }
-        }
-        LogicalStage::Group(spec) => {
-            for &key in &spec.keys {
-                visit_resolved_touches(arena, groups, key, ColumnUsage::Sort, out);
-            }
-            if include_group_aggs {
-                for expr in spec.aggregates().filter_map(AggregateOp::expr) {
-                    visit_resolved_touches(arena, groups, expr, ColumnUsage::Project, out);
-                }
-            }
-        }
-        LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
-    }
-}
-
-fn collect_plan_touches<T: Queryable>(
-    plan: &LogicalPlan<T>,
-    projection: ProjectionAccess<'_>,
-) -> BTreeSet<(u16, ColumnUsage)> {
-    let include_group_aggs = !matches!(projection, ProjectionAccess::StagesOnly);
-    let arena = plan.arena();
-    let group_specs: Vec<&GroupSpec> = plan
-        .stages()
-        .iter()
-        .filter_map(|s| match s {
-            LogicalStage::Group(spec) => Some(spec),
-            _ => None,
-        })
-        .collect();
-
-    let mut local = Vec::with_capacity(8);
-    for stage in plan.stages() {
-        collect_stage_expr_touches(arena, &group_specs, stage, include_group_aggs, &mut local);
-    }
-
-    let mut project = |expr| {
-        visit_resolved_touches(arena, &group_specs, expr, ColumnUsage::Project, &mut local);
-    };
-    plan.cursor_keys().iter().copied().for_each(&mut project);
-    match projection {
-        ProjectionAccess::Rows if plan.projections().is_empty() => {
-            if let Some(last_group) = group_specs.last() {
-                for gs in &last_group.slots {
-                    match gs {
-                        GroupSlot::Key(k) => {
-                            visit_resolved_touches(
-                                arena,
-                                &group_specs,
-                                last_group.keys[*k],
-                                ColumnUsage::Project,
-                                &mut local,
-                            );
-                        }
-                        GroupSlot::Aggregate(op) => {
-                            if let Some(expr) = op.expr() {
-                                visit_resolved_touches(
-                                    arena,
-                                    &group_specs,
-                                    expr,
-                                    ColumnUsage::Project,
-                                    &mut local,
-                                );
-                            }
-                        }
-                    }
-                }
-            } else {
-                for id in 0..T::LEAVES {
-                    local.push((id as u16, ColumnUsage::Project));
-                }
-            }
-        }
-        ProjectionAccess::Rows => plan.projections().iter().copied().for_each(&mut project),
-        ProjectionAccess::Cardinality => plan.projection_checks().for_each(&mut project),
-        ProjectionAccess::Measures(ops) => {
-            ops.iter().filter_map(|op| op.expr()).for_each(&mut project)
-        }
-        ProjectionAccess::StagesOnly => {}
-    }
-    local.into_iter().collect()
+fn collect_plan_touches<T: Queryable>(plan: &LogicalPlan<T>) -> BTreeSet<(u16, ColumnUsage)> {
+    let mut touches = BTreeSet::new();
+    plan.visit_columns(true, |field, usage| { touches.insert((field.0, usage)); });
+    touches
 }
 
 // ============================================================================
@@ -331,39 +179,7 @@ impl<Ctx> Guard<Ctx> {
     /// Inspects all explicit filter, sort, and projection references before row execution.
     /// A whole-row result implicitly projects every leaf.
     pub fn check<E: Queryable>(&self, plan: &LogicalPlan<E>, context: &Ctx) -> Result<(), Denied> {
-        self.check_demand(plan, GuardDemand::Rows, context)
-    }
-
-    /// Demand-aware column access check. Under [`GuardDemand::ScalarAggregate`] (`count`, `exists`,
-    /// `at_least`, `is_unique`), fallible output expressions still require [`ColumnUsage::Project`].
-    pub fn check_demand<E: Queryable>(
-        &self,
-        plan: &LogicalPlan<E>,
-        demand: GuardDemand,
-        context: &Ctx,
-    ) -> Result<(), Denied> {
-        let projection = match demand {
-            GuardDemand::Rows => ProjectionAccess::Rows,
-            GuardDemand::ScalarAggregate => ProjectionAccess::Cardinality,
-        };
-        self.check_touches(E::schema(), &collect_plan_touches(plan, projection), context, true)
-    }
-
-    /// Checks a whole-query aggregate request (`sum`, `min`, `max`, `avg`, `summarize`), charging
-    /// [`ColumnUsage::Project`] for each referenced measure column while keeping unreferenced
-    /// columns unprojected.
-    pub fn check_aggregate<E: Queryable>(
-        &self,
-        plan: &LogicalPlan<E>,
-        ops: &[AggregateOp],
-        context: &Ctx,
-    ) -> Result<(), Denied> {
-        self.check_touches(
-            E::schema(),
-            &collect_plan_touches(plan, ProjectionAccess::Measures(ops)),
-            context,
-            true,
-        )
+        self.check_touches(E::schema(), &collect_plan_touches(plan), context, true)
     }
 
     fn check_touches(
@@ -516,13 +332,12 @@ impl<T: Queryable> Columns<'_, T> {
     fn check_access(
         &self,
         plan: &LogicalPlan<T>,
-        projection: ProjectionAccess<'_>,
         notify: bool,
     ) -> Result<(), Denied> {
         if self.0.is_empty() {
             return Ok(());
         }
-        let touches = collect_plan_touches(plan, projection);
+        let touches = collect_plan_touches(plan);
         let schema = T::schema();
         for rule in &self.0 {
             for &(fid, usage) in &touches {
@@ -653,30 +468,12 @@ impl<T: Queryable> Permit<T> {
 
     /// Inspects all explicit filter, sort, and projection references before row execution.
     pub fn check(&self, plan: &LogicalPlan<T>) -> Result<(), Denied> {
-        self.check_demand(plan, GuardDemand::Rows)
-    }
-
-    /// Demand-aware column access check under this capability's guard.
-    pub fn check_demand(&self, plan: &LogicalPlan<T>, demand: GuardDemand) -> Result<(), Denied> {
-        let projection = match demand {
-            GuardDemand::Rows => ProjectionAccess::Rows,
-            GuardDemand::ScalarAggregate => ProjectionAccess::Cardinality,
-        };
-        self.columns.check_access(plan, projection, true)
+        self.columns.check_access(plan, true)
     }
 
     /// Check a detached row question without recording an execution.
     pub fn validate_rows(&self, plan: &LogicalPlan<T>) -> Result<(), Denied> {
-        self.columns.check_access(plan, ProjectionAccess::Rows, false)
-    }
-
-    /// Checks a whole-query aggregate request under this capability's guard.
-    pub fn check_aggregate(
-        &self,
-        plan: &LogicalPlan<T>,
-        ops: &[AggregateOp],
-    ) -> Result<(), Denied> {
-        self.columns.check_access(plan, ProjectionAccess::Measures(ops), true)
+        self.columns.check_access(plan, false)
     }
 
     pub fn is_column_allowed(&self, column: &ColumnDef, usage: ColumnUsage) -> bool {
@@ -697,7 +494,7 @@ impl<T: Queryable> Permit<T> {
         filter: &Filter<T>,
         row: &T,
     ) -> Result<bool, GuardedError<crate::EvalError>> {
-        self.check_demand(filter, GuardDemand::ScalarAggregate)?;
+        self.check(filter.clone().exists().plan())?;
         let scope = self.scope.matcher().map_err(GuardedError::Source)?;
         let matches = filter.matcher().map_err(GuardedError::Source)?;
         Ok(scope(row).map_err(GuardedError::Source)? && matches(row).map_err(GuardedError::Source)?)
@@ -804,7 +601,7 @@ impl<'g, S: LinqSource> Restricted<'g, S> {
 
     /// Validate a refused row question before reporting its preparation error.
     pub fn validate_rows(&self, plan: &LogicalPlan<S::Entity>) -> Result<(), Denied> {
-        self.columns.check_access(plan, ProjectionAccess::Rows, false)
+        self.columns.check_access(plan, false)
     }
 
     fn with_guard<Ctx: Sync + 'g>(
@@ -884,46 +681,12 @@ fn fail_monitor<Item: ?Sized, Mon: Observe<Item>, Err: Display>(monitor: Mon, er
 }
 
 // The source already owns every mandatory predicate. Check only the caller's question.
-trait Authorize {
-    fn projection(&self) -> ProjectionAccess<'_>;
-}
-
-macro_rules! access {
-    ($(impl[$($g:tt)*] $op:ty => |$this:ident| $projection:expr;)+) => {$(
-        impl<$($g)*> Authorize for $op {
-            fn projection(&self) -> ProjectionAccess<'_> {
-                let $this = self;
-                $projection
-            }
-        }
-    )+};
-}
-
-access! {
-    impl[Out, Mode] AllOp<Out, Mode> => |_op| ProjectionAccess::Rows;
-    impl[Out, Mode] OneOp<Out, Mode> => |_op| ProjectionAccess::Rows;
-    impl[Out, Dest, Mode] CollectOp<Out, Dest, Mode> => |_op| ProjectionAccess::Rows;
-    impl[Out] SeekOp<Out> => |_op| ProjectionAccess::Rows;
-    impl[Out] Measures<Out> => |op| ProjectionAccess::Measures(op.ops());
-    impl[] RowCount => |_op| ProjectionAccess::Cardinality;
-    impl[] Exists => |_op| ProjectionAccess::Cardinality;
-    impl[] NotExists => |_op| ProjectionAccess::Cardinality;
-    impl[] Cardinality => |op| if op.bound() == 0 {
-        ProjectionAccess::StagesOnly
-    } else {
-        ProjectionAccess::Cardinality
-    };
-}
-
-#[cfg(feature = "policy")]
-access! { impl[T: Queryable] AuditOp<T> => |_op| ProjectionAccess::Rows; }
-
 impl<R, S, Mon, F, Op> QuestionSync<R, Mon, GuardedFamily<F>> for Op
 where
     R: LinqSource<Entity = S::Entity, Family = GuardedFamily<F>>
         + IntoRestricted<Entity = S::Entity, Base = S>,
     S: LinqSource<Family = F>,
-    Op: Authorize + QuestionSync<S, Mon, F>,
+    Op: QuestionSync<S, Mon, F>,
 {
     type Item = Op::Item;
     type Output = Op::Output;
@@ -938,7 +701,7 @@ where
         Mon: Observe<Self::Item>,
     {
         let source = source.into_restricted();
-        match source.columns.check_access(question.plan(), question.terminal().projection(), true) {
+        match source.columns.check_access(question.plan(), true) {
             Ok(()) => Op::answer_sync(question, source.source, monitor)
                 .map_err(GuardedError::Source),
             Err(denied) => {
@@ -981,7 +744,7 @@ where
         + IntoRestricted<Entity = S::Entity, Base = S>,
     S: LinqSource<Family = F>,
     Q: Binding<Entity = S::Entity, Op = Op>,
-    Op: Authorize + QuestionAsync<S, Mon, F, Q>,
+    Op: QuestionAsync<S, Mon, F, Q>,
 {
     type Item = Op::Item;
     type Output = Op::Output;
@@ -994,7 +757,7 @@ where
     {
         let q = binding.question();
         let source = source.into_restricted();
-        match source.columns.check_access(q.plan(), q.terminal().projection(), true) {
+        match source.columns.check_access(q.plan(), true) {
             Ok(()) => GuardedExecFuture::Running(Op::answer_async(binding, source.source, monitor)),
             Err(denied) => {
                 fail_monitor::<Self::Item, _, _>(monitor, &denied);
@@ -1114,7 +877,7 @@ macro_rules! checked_rows {
                 Mode: 'a,
             {
                 let source = self.into_restricted();
-                if let Err(denied) = source.columns.check_access(&plan, ProjectionAccess::Rows, true) {
+                if let Err(denied) = source.columns.check_access(&plan, true) {
                     return GuardedOpenFuture::Denied(Some(denied));
                 }
                 GuardedOpenFuture::Opening(
@@ -1151,7 +914,7 @@ macro_rules! checked_rows {
                 Mode: 'a,
             {
                 let source = self.into_restricted();
-                source.columns.check_access(&plan, ProjectionAccess::Rows, true)?;
+                source.columns.check_access(&plan, true)?;
                 let (facts, cursor) = source
                     .source
                     .open_rows_sync_with_options(plan, exact_output_total)
@@ -1307,7 +1070,6 @@ mod tests {
             if fetch == Fetch::First {
                 let data = plan.data_mut();
                 data.stages.push(LogicalStage::Take(1));
-                data.refresh_mask();
             }
             Poll::Ready(
                 crate::collections::exec_mem_projected_all::<_, Out, ()>(
@@ -1333,31 +1095,6 @@ mod tests {
         }
     }
 
-    enum MockBoolTask<T: Queryable> {
-        Exists(Vec<T>, LogicalPlan<T>),
-        Cardinality(Vec<T>, LogicalPlan<T>, Cardinality),
-    }
-
-    struct MockBoolFuture<T: Queryable>(Option<MockBoolTask<T>>);
-
-    impl<T: Queryable> Unpin for MockBoolFuture<T> {}
-
-    impl<T: Queryable> Future for MockBoolFuture<T> {
-        type Output = Result<bool, EvalError>;
-
-        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let res = match self.0.take().expect("polled after completion") {
-                MockBoolTask::Exists(rows, plan) => {
-                    crate::collections::mem_exists(rows.into_source(), &plan)
-                }
-                MockBoolTask::Cardinality(rows, plan, question) => {
-                    crate::collections::mem_cardinality(rows.into_source(), &plan, question)
-                }
-            };
-            Poll::Ready(res)
-        }
-    }
-
     struct MockAggregateFuture<T: Queryable, Out>(
         Option<(Vec<T>, Filter<T>, Question<T, Measures<Out>>)>,
     );
@@ -1377,7 +1114,6 @@ mod tests {
         type Error = EvalError;
         type FetchFuture<Out: FromRow> = MockFetchFuture<T, Out>;
         type CountFuture = MockCountFuture<T>;
-        type BoolFuture = MockBoolFuture<T>;
         type AggregateFuture<Out: FromRow> = MockAggregateFuture<T, Out>;
 
         fn fetch_async<Out: FromRow>(
@@ -1394,22 +1130,6 @@ mod tests {
             self.invocations.fetch_add(1, Ordering::SeqCst);
             let plan = crate::scoped::prepend_scope_logical(&self.scope, &plan);
             MockCountFuture(Some((self.rows, plan)))
-        }
-
-        fn exists_async(self, plan: LogicalPlan<Self::Entity>) -> Self::BoolFuture {
-            self.invocations.fetch_add(1, Ordering::SeqCst);
-            let plan = crate::scoped::prepend_scope_logical(&self.scope, &plan);
-            MockBoolFuture(Some(MockBoolTask::Exists(self.rows, plan)))
-        }
-
-        fn cardinality_async(
-            self,
-            plan: LogicalPlan<Self::Entity>,
-            question: Cardinality,
-        ) -> Self::BoolFuture {
-            self.invocations.fetch_add(1, Ordering::SeqCst);
-            let plan = crate::scoped::prepend_scope_logical(&self.scope, &plan);
-            MockBoolFuture(Some(MockBoolTask::Cardinality(self.rows, plan, question)))
         }
 
         fn aggregate_async<Out: FromRow>(
@@ -1624,7 +1344,7 @@ mod tests {
         };
         projected_budget(
             guard
-                .check_demand(&checked, GuardDemand::ScalarAggregate, &low)
+                .check(checked.clone().count().plan(), &low)
                 .unwrap_err(),
         );
         assert!(matches!(

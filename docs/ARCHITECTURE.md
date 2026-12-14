@@ -99,11 +99,13 @@ share the exact struct name without leaking `*Proj` wrapper types.
 
 ## 2. Unified execution (`Exec`), cursors (`Rows`), and observation (`Monitor`)
 
-[ADR 0046](adr/0046-question-binding-run.md) defines three ownership rules.
+[ADR 0046](adr/0046-question-binding-run.md) and
+[ADR 0050](adr/0050-terminal-demand.md) define the ownership boundaries.
 
 | Owner | Lifetime | Responsibility |
 | --- | --- | --- |
-| Question | Reusable | Prepare the complete logical query, including policy predicates, cursor keys, lookahead and any preparation failure. Inspection and execution use that same question. |
+| Expression builder | One capture | Resolve fields and parameters against one arena. Dynamic predicates use scoped handles. |
+| Logical plan and question | Reusable | Own stages, projection, count bound, measure operands, cursor keys and policy predicates. The typed terminal supplies the Rust result and any preparation failure. |
 | Binding | One source and question | Check the caller's operations against the source capabilities. Keep mandatory predicates separate until every layer has checked the user operations. Retain output masking through serialization. |
 | Run | One execution | Own dispatch, pending work, observed facts, partial pages and completion. A borrowed wait can be interrupted and resumed. |
 
@@ -120,8 +122,8 @@ share the exact struct name without leaking `*Proj` wrapper types.
   or a group slot. Composition, seek windows and storage lowering share
   `LogicalStage`'s expression mapping. A failed capture retains the field uses
   of every completed stage. See [ADR 0049](adr/0049-expression-ownership.md).
-- **Aggregation.** A `Question<T, Measures<Out>>` pairs the operations with the
-  plan that owns their expressions. A scoped source can change which rows it
+- **Aggregation.** A `Question<T, Measures<Out>>` stores the operations in
+  `LogicalPlan::reduction()`. `Measures<Out>` specifies the result type. A scoped source can change which rows it
   offers to `MeasureFold` while the fold reads from that original plan.
   Collections use the same fold for general summaries and grouped results.
   The filesystem streams entries directly when possible. A sort or group runs
@@ -136,9 +138,10 @@ share the exact struct name without leaking `*Proj` wrapper types.
   receives an `on_access` notification. Cursor keys remain part of a saved
   window even when its final output changes. A bound wire selection owns both
   execution and JSON presentation. See [ADR 0048](adr/0048-binding-demands-and-presentation.md).
-- **Inspection.** A terminal identifies the demand its source inspects.
-  Row-producing operations, including audits, share `Fetch`. The storage
-  library compiles against core with all optional features disabled.
+- **Inspection.** `LogicalPlan::visit_columns` follows stages, group slots,
+  cursor keys and consumed output expressions. Inspection, routing and column
+  checks use that traversal. Row-producing operations, including audits, share
+  `Fetch`. Storage compiles against core with all optional features disabled.
 - **Traversal.** `Rows` owns one opening operation, cursor and partial page. `next()`,
   `pull(n)` and `pages(n)` share the [same delivery rules](QUERY.md#reading-rows-and-pages).
   On a feed, `.all()` and `.one()` drive the same cursor with a shared input
