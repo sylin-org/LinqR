@@ -75,5 +75,5 @@ queue or [against a database](Follow-a-count.md).
 - [Inspect a query](Inspect-a-query.md) and see what happens when evaluation fails.
 
 **LinqR:Prelude** covers every release before 1.0. The examples use
-[revision 9c9e2b5](https://github.com/sylin-org/LinqR/tree/9c9e2b5bf0c9e6cdb6e8bc52c3cbf8571db9a4b3).
+[revision ffe814b](https://github.com/sylin-org/LinqR/tree/ffe814bf4c84fb56a8cffab8ca1b1d07d9775529).
 [Pin the engine and its adapters together](../COMPATIBILITY.md#upgrading).
