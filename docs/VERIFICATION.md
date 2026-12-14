@@ -20,8 +20,9 @@ active builds and run `cargo clean` from the repository root.
 
 Run `python -B .github/check_packages.py` from a clean checkout. The command
 checks direct dependencies, builds the public crates in a fresh directory under
-`target/` with `cargo publish --dry-run` and compares both license texts in each
-archive with the repository copies. It removes the temporary registry and build
+`target/` with `cargo publish --dry-run`, compares both license texts in each
+archive with the repository copies and checks `linqr`'s packaged `SKILL.md`
+against [skills/linqr/SKILL.md](../skills/linqr/SKILL.md). It removes the temporary registry and build
 files on exit. Add `--allow-dirty` to check uncommitted changes locally.
 
 Tests that use the private fixtures and conformance kit run from the repository.
@@ -51,7 +52,14 @@ RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
 cargo test --locked -p linqr-mongodb --test live -- --include-ignored
 cargo test --locked -p linqr-sqlx --tests -- --include-ignored
+cargo +1.89 check --locked --workspace --all-targets
+cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
+cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
+cargo run --locked --release --manifest-path examples/eligibility/Cargo.toml
 ```
+
+The last four cover the declared minimum Rust version and the standalone
+examples, which are separate workspaces with their own lockfiles.
 
 | Coverage | Tests |
 | --- | --- |
@@ -81,11 +89,15 @@ nested decimal SQL size separately from query execution.
 
 `cargo doc --locked --workspace --no-deps` builds the public API reference.
 `cargo test --locked --doc -p linqr` runs the core crate's Rustdoc examples and
-the example in [its README](../core/linqr/README.md).
+the examples in [its README](../core/linqr/README.md) and bundled [SKILL.md](../core/linqr/SKILL.md).
 Run `cargo test --locked -p linqr-doc-tests` to execute the published Rust examples
 in `README.md`, `docs/*.md` and `docs/wiki/*.md` via `docs/tests/cases.rs`. The same run
 compares each figure the README prints with the result it describes: the ticket rows,
-the answer beside each query and the PostgreSQL predicate.
+the answer beside each query and the PostgreSQL predicate. It also checks every
+compiler message quoted in [Read a compiler error](DIAGNOSTICS.md) against the
+recorded case the page names. Each adapter's README example compiles with that
+crate's own documentation tests. The SQLx and MongoDB examples need a server
+and are not run.
 
 ## Wiki examples
 
@@ -95,10 +107,13 @@ Run `cargo test --locked -p linqr-doc-tests --test guides wiki::` for the tour a
 Try the setup steps in a fresh Cargo project too. The guide tests use workspace
 dependencies, so they cannot catch a missing feature in a reader's manifest.
 
-Publish the tested Markdown and `_Sidebar.md` together to the GitHub wiki.
-Use wiki URLs for lesson links and repository links pinned to the example
-revision for reference material. Keep the revision on the home page and in
-each Cargo snippet in sync.
+Render the pages for the GitHub wiki with
+`python -B .github/render_wiki.py --out target/wiki`. Lesson links become wiki
+URLs, repository links point at the example revision and the example markers
+stay behind. The command warns when a page pins another revision or links a
+file the pinned revision lacks, and renders the pages either way. Add
+`--check <wiki checkout>` to list the pages that differ from a clone of the wiki. Copy the rendered pages and `_Sidebar.md` into that clone
+and push them together.
 
 ## Local checks for reusable questions
 

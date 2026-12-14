@@ -2444,7 +2444,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             },
         );
 
-        // Whole-query `AggregateSource` (`Count`, `Sum`, `Min`, `Max`, `Avg` via `TerminalDemand::Aggregate`).
+        // Whole-query aggregates through `Executor::exec_aggregate` (`Count`, `Sum`, `Min`, `Max`, `Avg` via `TerminalDemand::Aggregate`).
         // Rows `{2, 4, 7, 9}` have `unit_price` in `[-2.25, 0, 2.0, 12.5]` (sum = `12.25`, count = `4`,
         // avg = `3.0625`, an exact binary fraction `49 / 16` with zero IEEE-754 rounding drift).
         let dyadic_sel = LedgerLine::plan()

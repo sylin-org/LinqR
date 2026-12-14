@@ -13,6 +13,44 @@ approximated.
 
 This crate pins `cedar-policy` to one exact version.
 
+## Example
+
+```rust
+use linqr::prelude::*;
+use linqr_cedar::cedar_policy::{Authorizer, Context, Entities, PolicySet, Request};
+use linqr_cedar::{emit_when, lift_authorization};
+
+#[derive(Queryable)]
+struct Ticket {
+    id: i64,
+    open: bool,
+    points: i64,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // LinqR to Cedar: a filter becomes a `when` clause.
+    let urgent = Ticket::filter(|t| t.open && t.points >= 8);
+    let clause = emit_when(&urgent)?;
+    let policies: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
+
+    // Cedar to LinqR: with the resource unknown, what Cedar leaves undecided becomes a filter.
+    let request = Request::builder()
+        .principal(r#"User::"alice""#.parse()?)
+        .action(r#"Action::"read""#.parse()?)
+        .context(Context::empty())
+        .build();
+    let partial = Authorizer::new().is_authorized_partial(&request, &policies, &Entities::empty());
+    let allowed: Filter<Ticket> = lift_authorization(&partial)?;
+
+    let tickets = vec![
+        Ticket { id: 41, open: true, points: 3 },
+        Ticket { id: 42, open: true, points: 8 },
+    ];
+    assert_eq!(tickets.apply(&allowed).select(|t| t.id).run()?, [42]);
+    Ok(())
+}
+```
+
 ## Documentation
 
 [Reuse a filter at a policy boundary](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary) ·

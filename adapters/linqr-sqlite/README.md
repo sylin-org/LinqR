@@ -14,6 +14,38 @@ never a wrapped or missing value.
 this crate does not manage. They refuse an expression that needs those
 functions.
 
+## Example
+
+```rust
+use linqr::prelude::*;
+use linqr_sqlite::Sqlite;
+
+#[derive(Queryable)]
+struct Ticket {
+    id: i64,
+    open: bool,
+    assignee: Option<String>,
+    points: i64,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Sqlite::in_memory()?;
+    let tickets = db.create_table::<Ticket>()?;
+    db.insert(&[
+        Ticket { id: 41, open: true, assignee: None, points: 3 },
+        Ticket { id: 42, open: true, assignee: Some("Jo".into()), points: 8 },
+        Ticket { id: 43, open: true, assignee: None, points: 13 },
+    ])?;
+
+    let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
+    let ids = tickets.apply(&unassigned).order_by(|t| t.id).select(|t| t.id).run()?;
+    let points = tickets.apply(&unassigned).sum(|t| t.points).run()?;
+
+    assert_eq!((ids, points), (vec![41, 43], 16));
+    Ok(())
+}
+```
+
 ## Documentation
 
 [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·

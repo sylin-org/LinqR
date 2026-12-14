@@ -23,13 +23,13 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   (`.await` across all sources; `.run()` on synchronous sources). A query with no terminal
   builds its `all` question and executes that. `Rows` drives pull-based row
   streaming and `.pages(n)` batching. `Monitor` / `Observe` observe execution lifecycle facts,
-  items, percentages and timings outside the logical plan. `Executor` / `AsyncExecutor`,
-  `AggregateSource`, `JoinSource` / `JoinBackend`, and `RowSource` carry logical plans and let
-  sources choose their error types. Engine names, binding rules and translation belong to adapters.
+  items, percentages and timings outside the logical plan. `Executor` / `AsyncExecutor`
+  (rows, counts and aggregate measures), `JoinSource` / `JoinBackend`, and `RowSource` carry
+  logical plans and let sources choose their error types. Engine names, binding rules and translation belong to adapters.
 - **The storage tier owns shared compilation.** `linqr-store` holds lowering, the compile contract,
   `ArtifactCache`, `StorageError` and its four kinds, universal `Db<'a, D>` / `Dataset<'a, D, T>`
   driver shells, SQL compilation and index advice (`feature = "sql"`), and document pipeline
-  compilation (`feature = "doc"`), with zero external dependencies.
+  compilation (`feature = "doc"`), with no runtime dependency outside this workspace.
 - **An adapter owns its engine.** Its stored forms, its decoding, its names, and its reasons for
   refusing are defined in the adapter, and reach the caller inside a `StorageError` as its source.
   Do not add an engine's limit to a shared enum, and do not teach `ColumnType::from_scalar` a
@@ -149,12 +149,25 @@ LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --release --locke
 cargo build --workspace --all-targets      # zero warnings
 cargo test -p linqr-mongodb --test live -- --include-ignored
 cargo test -p linqr-sqlx --tests -- --include-ignored
+
+# CI also refuses a change that fails any of these.
+cargo clippy --locked --workspace --all-targets -- -D clippy::suspicious
+RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
+RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
+cargo +1.89 check --locked --workspace --all-targets    # the declared minimum Rust
+python -B .github/check_packages.py --allow-dirty       # every crate packages and builds alone
+
+# The standalone examples are separate workspaces. `cargo test --workspace` does not build them.
+cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
+cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
+cargo run --locked --release --manifest-path examples/eligibility/Cargo.toml
 ```
 
 The live MongoDB tests look for a server at `LINQR_TEST_MONGODB_URI`, then at `127.0.0.1:27017`.
 Set `LINQR_TEST_POSTGRES_URI` for PostgreSQL. Use disposable databases. Normal workspace
-tests can skip absent servers. The live adapter commands require them. Reuse the private
-fixtures in `integration/live` across cases.
+tests can skip absent servers. The live adapter commands require them, and the eligibility
+example requires PostgreSQL. Reuse the private fixtures in `integration/live` across cases.
+The [workflow](.github/workflows/ci.yml) is the full list.
 
 Keep `integration/tests/algebra.proptest-regressions` under version control and never edit it by
 hand. After an intentional diagnostic change, re-record with `TRYBUILD=overwrite` and read the

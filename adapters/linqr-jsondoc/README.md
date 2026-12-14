@@ -9,6 +9,40 @@ compiler in `linqr-store` with `linqr-mongodb`. It is not a MongoDB emulator:
 certify a query on the engine that will run it. Nested structs are nested
 objects and an enum is its variant name.
 
+## Example
+
+```rust
+use linqr::prelude::*;
+use linqr_jsondoc::JsonDoc;
+
+#[derive(Queryable)]
+struct Ticket {
+    id: i64,
+    open: bool,
+    points: i64,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let db = JsonDoc::new();
+    db.insert(&[
+        Ticket { id: 41, open: true, points: 3 },
+        Ticket { id: 42, open: false, points: 21 },
+        Ticket { id: 43, open: true, points: 13 },
+    ])?;
+
+    let tickets = db.collection::<Ticket>();
+    let biggest_open = tickets
+        .query(|t| t.open)
+        .order_by(|t| t.points.desc())
+        .take(1)
+        .select(|t| t.id)
+        .run()?;
+
+    assert_eq!(biggest_open, [43]);
+    Ok(())
+}
+```
+
 ## Documentation
 
 [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·

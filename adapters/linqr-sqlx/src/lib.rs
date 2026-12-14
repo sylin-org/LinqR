@@ -11,6 +11,44 @@
 //! For a caller-owned statement, compile a full query or a filter and use
 //! [`push_postgres`], [`push_postgres_with_tables`], [`push_sqlite`], or
 //! [`push_sqlite_with_tables`] to append structured SQL and typed parameters to a [`QueryBuilder`].
+//!
+//! # Example
+//!
+//! ```
+//! use linqr::prelude::*;
+//! use linqr_sqlx::{compile_postgres_where, push_postgres, Postgres};
+//! use sqlx::{PgPool, QueryBuilder};
+//!
+//! #[derive(Queryable)]
+//! struct Ticket {
+//!     id: i64,
+//!     open: bool,
+//!     assignee: Option<String>,
+//!     points: i64,
+//! }
+//!
+//! async fn waiting(pool: &PgPool) -> Result<(usize, Vec<i64>), Box<dyn std::error::Error>> {
+//!     let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
+//!
+//!     // Ask the pool through LinqR.
+//!     let db = Postgres::pool(pool);
+//!     let tickets = db.table_named::<Ticket>("tickets");
+//!     let count = tickets.apply(&unassigned).count().await?;
+//!
+//!     // Or add the same rule to a statement of your own.
+//!     let predicate = compile_postgres_where(&unassigned)?;
+//!     let mut query = QueryBuilder::new("SELECT id FROM tickets WHERE ");
+//!     push_postgres(&mut query, &predicate);
+//!     let ids: Vec<i64> = query.build_query_scalar().fetch_all(pool).await?;
+//!
+//!     Ok((count, ids))
+//! }
+//! ```
+
+// The crate README compiles with the documentation tests. Its example needs a server and is not run.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 use linqr::{Plan, Queryable};
 use linqr_store::sql::{

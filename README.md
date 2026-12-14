@@ -127,13 +127,18 @@ LinqR is in [Prelude](VISION.md#prelude), and APIs can change between releases.
 [Run the ticket example](docs/wiki/Run-the-example.md) builds the whole program
 with one crate and four rows. It needs no server and no async runtime.
 
+Using a coding agent? Point it at [skills/linqr/SKILL.md](skills/linqr/SKILL.md) or
+install the skill with `npx skills add sylin-org/LinqR`.
+
 ## Where to go next
 
 | To | Start here |
 | --- | --- |
 | Learn it by following one problem | [The tour](https://github.com/sylin-org/LinqR/wiki) picks up where this page stops |
+| Set up a coding agent to use LinqR | [Agent skill](skills/linqr/SKILL.md) (`npx skills add sylin-org/LinqR`) · [Quicksheet](docs/QUICKSHEET.md) |
 | Connect a database, a feed or a directory | [Choosing a source](docs/PROVIDERS.md) |
 | Look up an operator | [Quicksheet](docs/QUICKSHEET.md) · [Query reference](docs/QUERY.md) |
+| Make sense of a compiler error | [Read a compiler error](docs/DIAGNOSTICS.md) |
 | See a problem like yours solved | [Worked examples](docs/SCENARIOS.md) |
 | Reuse a rule for validation or authorization | [Validate a batch](docs/SCENARIOS.md#12-validate-a-batch-and-audit-stored-rows) · [Share a filter with a policy engine](docs/SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary) |
 | Compare it with .NET LINQ | [Capability matrix](docs/LINQ-COMPARISON.md) |
@@ -142,4 +147,4 @@ with one crate and four rows. It needs no server and no async runtime.
 | Add a source of your own | [Adapter guide](docs/ADAPTERS.md) |
 | Understand the design | [Vision](VISION.md) · [Architecture](docs/ARCHITECTURE.md) · [Decisions](docs/adr/README.md) |
 
-Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your choice.
+Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your choice · Development and architecture assisted by AI: [AI declaration and BoM](AI-DECLARATION.md).

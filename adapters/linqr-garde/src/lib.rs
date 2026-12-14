@@ -3,6 +3,54 @@
 //! `#[garde(custom(policy.as_garde()))]` applies the policy to the annotated field
 //! of a Garde DTO. Use [`GardePolicyExt::validate_garde`] when reporting errors at
 //! individual paths within the validated row.
+//!
+//! # Example
+//!
+//! ```
+//! use garde::Validate;
+//! use linqr::policy::{Policy, PolicyExt};
+//! use linqr::prelude::*;
+//! use linqr_garde::GardePolicyExt;
+//!
+//! #[derive(Queryable)]
+//! struct Order {
+//!     quantity: i64,
+//!     capacity: i64,
+//! }
+//!
+//! type OrderPolicy = Policy<Order>;
+//!
+//! #[derive(Validate)]
+//! #[garde(context(OrderPolicy as policy))]
+//! struct Request {
+//!     #[garde(length(min = 1))]
+//!     name: String,
+//!     #[garde(custom(policy.as_garde()))]
+//!     order: Order,
+//! }
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let policy = Order::policy().must("capacity", "Quantity exceeds capacity", |o| {
+//!         o.quantity <= o.capacity
+//!     })?;
+//!
+//!     let request = Request {
+//!         name: "Restock".into(),
+//!         order: Order { quantity: 750, capacity: 2 },
+//!     };
+//!     let report = request.validate_with(&policy).unwrap_err();
+//!     let (path, error) = report.iter().next().unwrap();
+//!
+//!     assert_eq!(path.to_string(), "order");
+//!     assert_eq!(error.to_string(), "Quantity exceeds capacity (capacity)");
+//!     Ok(())
+//! }
+//! ```
+
+// The crate README compiles and runs with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 use garde::error::{Path, Report};
 use linqr::policy::{Policy, RuleSeverity, Violation};

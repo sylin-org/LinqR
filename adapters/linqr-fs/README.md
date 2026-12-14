@@ -9,6 +9,22 @@ additions, then follows filesystem changes without polling. Paths are UTF-8,
 relative to the root and separated by `/`. Traversal never intentionally
 follows a symbolic link.
 
+## Example
+
+```rust
+use linqr_fs::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A saved selection. No IO takes place until a query runs.
+    let rust = fs.files("src").matching("**/*.rs").plan();
+
+    let files = fs.files("src").apply(&rust).count().run()?;
+    let bytes = fs.files("src").apply(&rust).sum(|f| f.size).run()?;
+    println!("{files} Rust files, {bytes} bytes");
+    Ok(())
+}
+```
+
 ## Documentation
 
 [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Worked examples](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md)

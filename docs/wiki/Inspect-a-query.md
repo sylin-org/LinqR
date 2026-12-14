@@ -1,6 +1,6 @@
 # Where did the work happen?
 
-[Home](Home.md) · [Three sources](Follow-a-count.md) · **Inspect a query**
+[Home](Home.md) · [Run the example](Run-the-example.md) · [Check a rule](Test-a-rule.md) · [Build a queue](Build-a-queue.md) · [Follow the count](Follow-a-count.md) · **Inspect a query**
 
 A count of two tells you nothing about how many rows crossed the database
 boundary. Inspect the exact question you plan to run.
@@ -55,4 +55,4 @@ A provider that cannot preserve an operation must return an error.
 [Check the four kinds of storage error](../PROVIDERS.md#errors) and the
 [provider matrix](../PROVIDERS.md#conformance-matrix) before moving a query.
 
-[Review the queue](Build-a-queue.md) · [Check a rule](Test-a-rule.md) · [Verify an adapter](../ADAPTERS.md#verify-before-claiming-support)
+**End of the tour.** Reference: [Read a compiler error](../DIAGNOSTICS.md) · [Worked examples](../SCENARIOS.md) · [Verify an adapter](../ADAPTERS.md#verify-before-claiming-support)

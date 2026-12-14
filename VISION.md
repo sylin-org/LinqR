@@ -27,14 +27,40 @@ the meaning of a query from the source that answers it.
 
 - A domain crate derives `Queryable` and writes queries, policies, guards,
   static filter proofs and standing-query routers using the fields of its own
-  types. `linqr` has zero external dependencies: no database driver, no async
-  runtime and no serialization framework.
+  types. `linqr` depends only on its own procedural macros: no database driver,
+  no async runtime and no serialization framework.
 - An adapter uses `linqr-store` (or `linqr` directly for streams) to connect a
   source through the universal `Db<D>` and `Dataset<D, T>` handles. It can
   specialize execution wherever it can preserve the required behavior.
 - The [conformance kit](docs/PROVIDERS.md#conformance-matrix) checks database
   adapters against the reference behavior. Deliberately faulty implementations
   establish that the checks can detect a wrong answer.
+
+## One rule, every place it runs
+
+LinqR started as a query language. A captured rule turned out to be useful
+well beyond a query. It is a value that each part of a program can execute in
+its own way. One filter can select rows from a vector, become a `WHERE` clause,
+test a single row, confine a handle to one tenant's rows and be compared with
+the rule that will replace it.
+
+LinqR links those places. Established libraries keep the work they already do
+well, and a bridge crate translates in each direction it can preserve.
+
+- SQLx keeps the pool and the transaction. `linqr-sqlx` runs a question on
+  either, or appends a compiled predicate to your own `QueryBuilder`.
+- Cedar keeps the policy. `linqr-cedar` writes a filter as a `when` clause and
+  lifts a partial authorization response into a filter the database can run.
+- Garde keeps validation. `linqr-garde` calls a LinqR policy as a custom rule.
+- A JSON request from a client or an agent becomes a typed plan in
+  `linqr-wire`, limited to the columns a `Permit` allows.
+
+A bridge refuses a condition it cannot translate with the same meaning.
+
+The same question drives event-driven code. A `Feed` folds each arrival into a
+running answer, `watch_on` asks again when a signal arrives and `Router<T>`
+finds the standing queries an event affects. The program states its intent
+once and reacts to it without plumbing written by hand.
 
 ## Core, store and adapters
 
@@ -46,10 +72,10 @@ execution observation (`Monitor`) and in-memory execution.
 The store tier (`linqr-store`) translates a logical plan or multi-relation join
 DAG into a value-free `PhysicalTemplate` and separates the bound values for this
 run. Relational adapters share `linqr_store::sql` (including index DDL advice).
-Document adapters share `linqr_store::doc`. Both share zero external dependencies.
-Each database adapter binds the request, executes it and decodes the result.
-The database chooses indexes, access paths and join algorithms. Stream sources
-use the core directly.
+Document adapters share `linqr_store::doc`. Neither adds a runtime dependency
+outside the workspace. Each database adapter binds the request, executes it and
+decodes the result. The database chooses indexes, access paths and join
+algorithms. Stream sources use the core directly.
 
 That division gives third-party adapters the same tools as the providers in
 this repository with the fewest moving parts. See the [architecture](docs/ARCHITECTURE.md)
@@ -111,6 +137,10 @@ should compile and the same queries should produce the same results and errors.
    preserve the stage position, expression and bound values. They share evaluation,
    traversal, caching and subscriptions. Optimizing the underlying expression
    benefits every spelling. [ADR 0029](docs/adr/0029-canonical-predicates-and-filesystem-changes.md)
+9. **Intent without scaffolding.** Every word a caller types should say
+   something about the question. A query with no terminal returns its rows.
+   A table answers without a borrow. A generated witness needs no type argument.
+   A word the engine could have inferred is a defect to remove.
 
 ## Non-goals
 
@@ -118,6 +148,8 @@ should compile and the same queries should produce the same results and errors.
   compiles. Each database owns its query optimizer, storage, indexes and transactions.
 - **Entity lifecycle.** Applications own writes, migrations, change tracking,
   object relationships and lazy loading.
+- **Replacing established libraries.** SQLx, Cedar, Garde, `notify` and your
+  own stream types keep their roles. LinqR hands each one a question it can run.
 - **Arbitrary code translation.** LinqR captures pure expressions over typed
   proxies. The [query reference](docs/QUERY.md#differences-between-the-frontends)
   describes the supported syntax. Raw SQL stays outside a LinqR plan.

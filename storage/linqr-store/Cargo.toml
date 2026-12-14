@@ -1,6 +1,6 @@
 [package]
 name = "linqr-store"
-description = "Zero-dependency storage engine, physical DAG lowering, universal Db/Dataset shell, and SQL/document compilers for LinqR."
+description = "The storage tier of LinqR: value-free plan lowering, the Db and Dataset handles, and the SQL and document compilers that database adapters share."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

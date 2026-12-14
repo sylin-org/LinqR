@@ -18,6 +18,11 @@
 //!     Ok(())
 //! }
 //! ```
+// The crate README compiles and runs with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 mod scan;
 mod source;
 

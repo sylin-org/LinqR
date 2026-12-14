@@ -68,7 +68,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
 | `query`, `seek` | `Query`, `LinqSource`, `Filter<T>` (`&`, `\|`, `!`, `matches`, `classify`, `transition`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
 | `exec`, `rows`, `monitor` | lazy `Exec` / `ExecReport` (`IntoFuture` `.await` + sync `.run()`), pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
-| `group`, `join` | `AggregateSource`, server-pushed `GroupSpec`, `Rel<A, B>` / `RelatedTo<B>`, `FlatJoinExt` (`inner_join`, `left_join`, `NullableRow<R>`), `HasExt` (`has`, `lacks`, `with`, `without`, `having`) |
+| `group`, `join` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>` / `RelatedTo<B>`, `FlatJoinExt` (`inner_join`, `left_join`, `NullableRow<R>`), `HasExt` (`has`, `lacks`, `with`, `without`, `having`) |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_query` |
 | `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`), `Guard` / `Permit<T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
 

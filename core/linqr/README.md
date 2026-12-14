@@ -86,8 +86,9 @@ required dependency, its own macro crate.
 
 ## Documentation
 
-[Overview](https://github.com/sylin-org/LinqR/blob/main/README.md) · [Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) ·
+[Overview](https://github.com/sylin-org/LinqR/blob/main/README.md) · [Agent skill](https://github.com/sylin-org/LinqR/blob/main/skills/linqr/SKILL.md) · [Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) ·
 [Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md) · [Worked examples](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) ·
+[Compiler errors](https://github.com/sylin-org/LinqR/blob/main/docs/DIAGNOSTICS.md) ·
 [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Tests and benchmarks](https://github.com/sylin-org/LinqR/blob/main/docs/VERIFICATION.md)
 
 ## Versions
@@ -98,4 +99,4 @@ Every LinqR crate in a build has the same version. During
 
 ## License
 
-Licensed under [MIT](https://github.com/sylin-org/LinqR/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/sylin-org/LinqR/blob/main/LICENSE-APACHE), at your choice.
+Licensed under [MIT](https://github.com/sylin-org/LinqR/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/sylin-org/LinqR/blob/main/LICENSE-APACHE), at your choice · Development and architecture assisted by AI: [AI declaration and BoM](https://github.com/sylin-org/LinqR/blob/main/AI-DECLARATION.md).

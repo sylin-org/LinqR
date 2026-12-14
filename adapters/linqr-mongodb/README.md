@@ -9,6 +9,31 @@ Parameters and foreign collection names bind as BSON values, with decimals as
 meaning. Sorting by a byte string is one such case, because MongoDB compares
 binary lengths before byte values.
 
+## Example
+
+```rust
+use linqr::prelude::*;
+use linqr_mongodb::Mongo;
+
+#[derive(Queryable)]
+struct Ticket {
+    id: i64,
+    tenant_id: i64,
+    open: bool,
+    points: i64,
+}
+
+async fn open_points(raw: &mongodb::Database) -> Result<i64, Box<dyn std::error::Error>> {
+    let mongo = Mongo::db(raw);
+    let tickets = mongo.collection_named::<Ticket>("tickets");
+
+    // The scope becomes the first `$match` of every pipeline this handle builds.
+    let tenant = tickets.scoped(|t| t.tenant_id == 42);
+    let points = tenant.query(|t| t.open).sum(|t| t.points).await?;
+    Ok(points)
+}
+```
+
 ## Documentation
 
 [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·

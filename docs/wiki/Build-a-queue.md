@@ -1,6 +1,6 @@
 # Which two tickets come first?
 
-[Home](Home.md) · [Ticket project](Run-the-example.md) · **Build a queue** · [Inspect a query](Inspect-a-query.md)
+[Home](Home.md) · [Run the example](Run-the-example.md) · [Check a rule](Test-a-rule.md) · **Build a queue** · [Follow the count](Follow-a-count.md) · [Inspect a query](Inspect-a-query.md)
 
 The team can review two tickets today. A teammate asks for the biggest
 open tickets. You rank the backlog, take two and check that they're open.
@@ -60,4 +60,4 @@ need the numbers.
 For a longer queue, [pull pages on demand](../SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks).
 For a breakdown by owner, [group the rows](../SCENARIOS.md#5-how-is-open-work-split-between-owners).
 
-[Save a plan or a question](../QUERY.md#plans-filters-and-questions) · [Use a database](Follow-a-count.md)
+**Next:** [Follow the count](Follow-a-count.md) · Reference: [Save a plan or a question](../QUERY.md#plans-filters-and-questions)

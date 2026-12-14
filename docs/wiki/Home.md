@@ -1,7 +1,7 @@
 # LinqR
 
-**A native query engine for Rust.** Write a question about your data, run it on a
-collection, ask a database, or follow the answer as new rows arrive.
+**Ask your data a question in one line of Rust.** Run it on a collection, ask a
+database, or follow the answer as new rows arrive.
 
 [Try it in Rust](Run-the-example.md) · [Choose a source](../PROVIDERS.md) · [Look up an operator](../QUICKSHEET.md)
 
@@ -68,11 +68,11 @@ queue or [against a database](Follow-a-count.md).
 
 ## Where to go next
 
-- [Run the example](Run-the-example.md) and change one character in the rule.
-- [Check a rule without test data](Test-a-rule.md) and generate a ticket that distinguishes two rules.
-- [Build a review queue](Build-a-queue.md) and see why the order of two calls matters.
-- [Follow the count](Follow-a-count.md) in memory, in SQLite and on a feed.
-- [Inspect a query](Inspect-a-query.md) and see what happens when evaluation fails.
+1. [Run the example](Run-the-example.md) and change one character in the rule.
+2. [Check a rule](Test-a-rule.md) without test data and generate a ticket that distinguishes two rules.
+3. [Build a queue](Build-a-queue.md) and see why the order of two calls matters.
+4. [Follow the count](Follow-a-count.md) in memory, in SQLite and on a feed.
+5. [Inspect a query](Inspect-a-query.md) and see what happens when evaluation fails.
 
 **LinqR:Prelude** covers every release before 1.0. The examples use
 [revision ffe814b](https://github.com/sylin-org/LinqR/tree/ffe814bf4c84fb56a8cffab8ca1b1d07d9775529).

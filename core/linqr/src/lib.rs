@@ -1,8 +1,10 @@
-//! LinqR is a native domain modeling and query engine for Rust.
+//! LinqR is a native query engine for Rust. Ask your data a question in one line, then run the
+//! same question on a collection, a database or a stream.
 //!
 //! Import the [prelude], derive `Queryable` on a row type and query any collection or database
 //! handle directly. Every terminal returns a lazy [`Exec`] handle that supports `.await` across
-//! all sources and `.run()` on synchronous sources.
+//! all sources and `.run()` on synchronous sources. A query with no terminal runs the same way
+//! and returns all its rows.
 //!
 //! ```
 //! use linqr::prelude::*;
@@ -17,10 +19,13 @@
 //! ];
 //!
 //! assert_eq!(invoices.ask(&overdue).run()?, 1);
+//!
+//! let unpaid = invoices.query(|i| !i.paid).run()?;
+//! assert_eq!(unpaid[0].id, 1);
 //! # Ok::<(), linqr::EvalError>(())
 //! ```
 //!
-//! # Core Loci
+//! # What the crate contains
 //!
 //! - **Entities & Rules:** `#[derive(Queryable)]` and `#[rules]` declare domain entities and
 //!   first-class `#[must]` / `#[should]` business invariants.
@@ -30,16 +35,22 @@
 //!   `.run()` on synchronous sources) or pull-first [`Rows`] cursor (`.rows()`, `.pages(n)`,
 //!   `.try_for_each(async |item| ..)`).
 //! - **Observation (`Monitor` & `Observe`):** Runtime progress, per-item hooks, timing reports,
-//!   error hooks, and drop-safe cancellation live in standalone [`Monitor`] objects attached at
-//!   the leaf execution locus (`.monitor(&mut mon)` or `.report()`).
+//!   error hooks, and drop-safe cancellation live in standalone [`Monitor`] objects attached to
+//!   one run with `.monitor(&mut mon)` or `.report()`.
+//!
+//! A coding-agent usage guide ships with this crate as `SKILL.md` (`[package.metadata.ai]`).
 
 // Derive output names `::linqr::..`; this alias lets it compile inside this crate and its tests.
 extern crate self as linqr;
 
-// The crate README's example compiles and runs with the documentation tests.
+// The crate README and bundled agent skill compile and run with the documentation tests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
+
+#[cfg(doctest)]
+#[doc = include_str!("../SKILL.md")]
+struct Skill;
 
 pub mod capture;
 pub mod cardinality;

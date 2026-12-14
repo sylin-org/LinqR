@@ -1010,17 +1010,17 @@ mod tests {
         let table = driver.create_table::<Sample>()?;
         driver.insert(&(1..=64).map(|id| Sample { id }).collect::<Vec<_>>())?;
         let monitor = || Monitor::lifecycle().on_start(|_| panic!("unpolled execution started"));
-        drop((&table).count().monitor(monitor()).into_future());
-        drop((&table).count().report().monitor(monitor()).into_future());
+        drop(table.count().monitor(monitor()).into_future());
+        drop(table.count().report().monitor(monitor()).into_future());
         drop(
-            (&table)
+            table
                 .seek_after(None, 0)
                 .monitor(monitor())
                 .into_future(),
         );
         assert!(driver.inner.worker.lock().unwrap().is_none());
 
-        let mut rows = (&table).order_by(|r| r.id).rows().uncounted();
+        let mut rows = table.order_by(|r| r.id).rows().uncounted();
         for expected in [1, 34] {
             {
                 let _busy = driver.lock_conn()?;
@@ -1048,7 +1048,7 @@ mod tests {
         let events = Mutex::new(Vec::new());
         {
             let _busy = driver.lock_conn()?;
-            let mut opening = (&table).rows().monitor(
+            let mut opening = table.rows().monitor(
                 Monitor::new()
                     .on_start(|_| events.lock().unwrap().push("start"))
                     .on_cancel(|_| events.lock().unwrap().push("cancel")),
@@ -1073,7 +1073,7 @@ mod tests {
         driver.insert(&(1..=bad).map(|id| Sample { id }).collect::<Vec<_>>())?;
         let mut seen = Vec::new();
         let mut failures = 0;
-        let mut rows = (&table)
+        let mut rows = table
             .order_by(|r| r.id)
             .select(|r| r.id * (r.id - bad) / (r.id - bad))
             .rows()
@@ -1123,7 +1123,7 @@ mod tests {
         let table = driver.create_table::<Sample>()?;
         driver.insert(&(1..=64).map(|id| Sample { id }).collect::<Vec<_>>())?;
         let reader = || {
-            (&table)
+            table
                 .order_by(|r| r.id)
                 .select(|r| r.id)
                 .rows()

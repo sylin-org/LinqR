@@ -30,6 +30,11 @@
 //! }
 //! ```
 
+// The crate README compiles and runs with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 mod changes;
 pub use changes::{transition, watch_on, AllChanges, ChangeKind, Changes, WatchOnExt};
 use futures_core::Stream;

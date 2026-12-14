@@ -1,6 +1,6 @@
 # Could anyone qualify under the new rule alone?
 
-[Home](Home.md) · [Run it](Run-the-example.md) · **Check a rule** · [Follow the count](Follow-a-count.md)
+[Home](Home.md) · [Run the example](Run-the-example.md) · **Check a rule** · [Build a queue](Build-a-queue.md) · [Follow the count](Follow-a-count.md) · [Inspect a query](Inspect-a-query.md)
 
 Suppose the queue is empty. Running `proposed.except(&current)` over it
 finds nobody. Would that still be true tomorrow?
@@ -44,4 +44,4 @@ The last two cases can both yield `None` from `materialize`. Check
 Use `compare` to reason about possible rows. Run [the difference](Home.md#ask-what-changed)
 on your own tickets to find the actual impact.
 
-[Verification semantics](../QUERY.md#bind-and-compare-filters) · [Follow the count](Follow-a-count.md)
+**Next:** [Build a queue](Build-a-queue.md) · Reference: [Verification semantics](../QUERY.md#bind-and-compare-filters)

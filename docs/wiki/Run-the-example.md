@@ -1,6 +1,6 @@
 # Run the ticket example
 
-[Home](Home.md) · **Run it** · [Check a rule](Test-a-rule.md) · [Follow the count](Follow-a-count.md)
+[Home](Home.md) · **Run the example** · [Check a rule](Test-a-rule.md) · [Build a queue](Build-a-queue.md) · [Follow the count](Follow-a-count.md) · [Inspect a query](Inspect-a-query.md)
 
 The [review queue](Home.md) takes one crate and four rows. Start with a
 current stable Rust toolchain. No server or async runtime is required.
@@ -98,4 +98,5 @@ rules. Ticket 41 still leaves.
 
 Restore `>= 8` before continuing. Each lesson starts with this original program.
 
-**Next** · [Build a queue](Build-a-queue.md) · [Check a rule without data](Test-a-rule.md) · [Use SQLite and a feed](Follow-a-count.md)
+**Next:** [Check a rule](Test-a-rule.md). Each later page starts from this program,
+so you can also go straight to [Build a queue](Build-a-queue.md) or [Follow the count](Follow-a-count.md).

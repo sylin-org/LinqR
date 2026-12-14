@@ -17,6 +17,51 @@
 //!   all bound views. Literals travel as parameters in the plan arena.
 //! - [`scalar_row_to_json`] and [`rows_to_json`] encode projected [`ScalarRow`]s
 //!   back into JSON objects, applying any [`Permit`] veil or redaction.
+//!
+//! # Example
+//!
+//! ```
+//! use linqr::guard::Permit;
+//! use linqr::prelude::*;
+//! use linqr_wire::{WireLimits, WireQuery};
+//! use serde_json::json;
+//!
+//! #[derive(Queryable)]
+//! struct Ticket {
+//!     id: u64,
+//!     tenant_id: u64,
+//!     open: bool,
+//!     points: i64,
+//! }
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let tickets = vec![
+//!         Ticket { id: 41, tenant_id: 42, open: true, points: 3 },
+//!         Ticket { id: 42, tenant_id: 42, open: true, points: 8 },
+//!         Ticket { id: 43, tenant_id: 7, open: true, points: 13 },
+//!     ];
+//!
+//!     // A request as a client or an agent sends it.
+//!     let request = WireQuery::from_json_value(json!({
+//!         "filter": { "field": "open", "op": "eq", "value": true },
+//!         "order_by": [{ "field": "points", "dir": "desc" }],
+//!         "select": ["id", "points"]
+//!     }))?;
+//!
+//!     // The caller sees tenant 42 only, whatever the request asks for.
+//!     let permit = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 42));
+//!     let limits = WireLimits { default_take: Some(10), max_take: 50 };
+//!     let rows = request.execute_sync(&tickets, Some(&permit), limits)?;
+//!
+//!     assert_eq!(rows, [json!({ "id": 42, "points": 8 }), json!({ "id": 41, "points": 3 })]);
+//!     Ok(())
+//! }
+//! ```
+
+// The crate README compiles and runs with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 use linqr::entity::{ColType, ColumnDef, FromRow, Queryable, ScalarDomain, SymVal};
 use linqr::exec::{AllOp, ExecAsync, ExecSync, SeekOp};

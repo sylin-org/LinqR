@@ -8,6 +8,45 @@
 //!
 //! Nested structs become nested objects. An enum uses its variant name.
 //! Bytes use `{"$bytes": "<hex>"}` and decimals use `{"$decimal": "<norm>"}`.
+//!
+//! # Example
+//!
+//! ```
+//! use linqr::prelude::*;
+//! use linqr_jsondoc::JsonDoc;
+//!
+//! #[derive(Queryable)]
+//! struct Ticket {
+//!     id: i64,
+//!     open: bool,
+//!     points: i64,
+//! }
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let db = JsonDoc::new();
+//!     db.insert(&[
+//!         Ticket { id: 41, open: true, points: 3 },
+//!         Ticket { id: 42, open: false, points: 21 },
+//!         Ticket { id: 43, open: true, points: 13 },
+//!     ])?;
+//!
+//!     let tickets = db.collection::<Ticket>();
+//!     let biggest_open = tickets
+//!         .query(|t| t.open)
+//!         .order_by(|t| t.points.desc())
+//!         .take(1)
+//!         .select(|t| t.id)
+//!         .run()?;
+//!
+//!     assert_eq!(biggest_open, [43]);
+//!     Ok(())
+//! }
+//! ```
+
+// The crate README compiles and runs with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 mod eval;
 

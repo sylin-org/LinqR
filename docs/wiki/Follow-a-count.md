@@ -1,6 +1,6 @@
 # How many tickets need review right now?
 
-[Home](Home.md) · [Run it](Run-the-example.md) · [Check a rule](Test-a-rule.md) · **Follow the count**
+[Home](Home.md) · [Run the example](Run-the-example.md) · [Check a rule](Test-a-rule.md) · [Build a queue](Build-a-queue.md) · **Follow the count** · [Inspect a query](Inspect-a-query.md)
 
 The team adopts the eight-point rule. You want to test the dashboard count
 locally, ask a database and follow new arrivals. Save the complete question
@@ -82,4 +82,4 @@ Only ticket 43 qualifies. The result is `Vec 1, SQLite 1, feed [1]`.
 
 </details>
 
-[Inspect the database query](Inspect-a-query.md) · [Choose another source](../PROVIDERS.md) · [Follow filesystem changes](../SCENARIOS.md#16-which-rust-files-change)
+**Next:** [Inspect a query](Inspect-a-query.md) · Reference: [Choose another source](../PROVIDERS.md) · [Follow filesystem changes](../SCENARIOS.md#16-which-rust-files-change)

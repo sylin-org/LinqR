@@ -745,3 +745,87 @@ fn policy_and_index_advice() {
     assert_eq!(policy.len(), 1);
     assert!(!advice.indexes.is_empty());
 }
+
+mod diagnostics {
+    use linqr::prelude::*;
+    use linqr_store::relational;
+    use linqr_stream::Feed;
+
+    /// The page the reader sees. Each compiler message it quotes is checked against a recorded case.
+    const PAGE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../DIAGNOSTICS.md"));
+    const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
+
+    #[derive(Clone, Queryable)]
+    struct Product {
+        id: u64,
+        available: bool,
+        adult_only: bool,
+        price: i64,
+    }
+
+    example!(diagnostic_nested);
+    example!(diagnostic_table);
+
+    #[test]
+    fn each_quoted_error_is_a_recorded_diagnostic() {
+        let page = PAGE.replace("\r\n", "\n");
+        let mut lines = page.lines();
+        let mut cases = 0;
+        while let Some(line) = lines.next() {
+            let Some(case) = line
+                .strip_prefix("<!-- recorded: ")
+                .and_then(|rest| rest.strip_suffix(" -->"))
+            else {
+                continue;
+            };
+            assert!(
+                std::path::Path::new(&format!("{WORKSPACE}{case}.rs")).exists(),
+                "{case}.rs is missing"
+            );
+            let recorded = std::fs::read_to_string(format!("{WORKSPACE}{case}.stderr"))
+                .unwrap_or_else(|_| panic!("{case}.stderr is missing"));
+            let recorded: Vec<&str> = recorded.lines().map(str::trim).collect();
+            assert_eq!(lines.next(), Some("```text"), "{case} needs a text block");
+            let mut quoted = 0;
+            for line in lines.by_ref().take_while(|line| *line != "```") {
+                assert!(
+                    recorded.contains(&line.trim()),
+                    "{case}.stderr does not record `{line}`"
+                );
+                quoted += 1;
+            }
+            assert!(quoted > 0, "{case} quotes nothing");
+            cases += 1;
+        }
+        assert_eq!(cases, 13);
+    }
+
+    #[tokio::test]
+    async fn each_fix_compiles_and_selects_the_expected_rows() -> anyhow::Result<()> {
+        let products: Vec<Product> = [(1, true, false, 50), (2, true, false, 250), (3, false, true, 900)]
+            .map(|(id, available, adult_only, price)| Product { id, available, adult_only, price })
+            .into();
+        let matching = |rule: &Plan<Product>| products.apply(rule).count().run();
+
+        example!(diagnostic_bool);
+        assert_eq!(matching(&priced)?, 3);
+        example!(diagnostic_named);
+        assert_eq!(count, 2);
+        example!(diagnostic_value);
+        assert_eq!(matching(&at_least)?, 2);
+        example!(diagnostic_flag);
+        assert_eq!(matching(&adults)?, 1);
+        example!(diagnostic_inline);
+        assert_eq!((matching(&half_price)?, matching(&above_five)?), (2, 3));
+        example!(diagnostic_projection);
+        assert_eq!((briefs.len(), briefs[0].id, briefs[0].price), (3, 1, 50));
+        example!(diagnostic_saved);
+        assert_eq!(rows[2], (3, 900));
+        // The entity declarations on the page compile as written.
+        assert_eq!((User::schema().entity, Person::schema().entity), ("User", "Person"));
+
+        example!(diagnostic_await);
+        assert_eq!(available.len(), 2);
+        Ok(())
+    }
+}

@@ -18,6 +18,9 @@ workspace = true
 [package.metadata.docs.rs]
 all-features = true
 
+[package.metadata.ai]
+skill = "SKILL.md"
+
 [features]
 default = ["policy", "guard"]
 policy = []

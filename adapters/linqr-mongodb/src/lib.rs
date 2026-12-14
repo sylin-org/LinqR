@@ -4,6 +4,36 @@
 //! binding parameters and foreign collection names to BSON (including native `Decimal128` values and
 //! PCRE `\z`-anchored suffix regexes) while refusing byte-string ordering because MongoDB compares
 //! binary lengths before byte values.
+//!
+//! # Example
+//!
+//! ```
+//! use linqr::prelude::*;
+//! use linqr_mongodb::Mongo;
+//!
+//! #[derive(Queryable)]
+//! struct Ticket {
+//!     id: i64,
+//!     tenant_id: i64,
+//!     open: bool,
+//!     points: i64,
+//! }
+//!
+//! async fn open_points(raw: &mongodb::Database) -> Result<i64, Box<dyn std::error::Error>> {
+//!     let mongo = Mongo::db(raw);
+//!     let tickets = mongo.collection_named::<Ticket>("tickets");
+//!
+//!     // The scope becomes the first `$match` of every pipeline this handle builds.
+//!     let tenant = tickets.scoped(|t| t.tenant_id == 42);
+//!     let points = tenant.query(|t| t.open).sum(|t| t.points).await?;
+//!     Ok(points)
+//! }
+//! ```
+
+// The crate README compiles with the documentation tests. Its example needs a server and is not run.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 mod driver;
 mod inspect;

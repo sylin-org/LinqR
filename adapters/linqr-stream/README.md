@@ -13,6 +13,37 @@ running answer, and `watch_on` re-runs a saved question on a signal.
 you already hold and then ends. Read `changes` as a stream, or await it on a
 feed that ends to collect every answer in order.
 
+## Example
+
+```rust
+use linqr::prelude::*;
+use linqr_stream::Feed;
+
+#[derive(Queryable)]
+struct Ticket {
+    id: i64,
+    open: bool,
+    points: i64,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let reviews = Ticket::plan().query(|t| t.open && t.points >= 8).count();
+
+    // `Feed::new` reads any `Stream`. `Feed::replay` delivers these rows and ends.
+    let feed = Feed::replay(vec![
+        Ticket { id: 41, open: true, points: 3 },
+        Ticket { id: 42, open: true, points: 8 },
+        Ticket { id: 43, open: true, points: 13 },
+    ]);
+
+    // One answer each time the count changes.
+    let answers = feed.changes(&reviews).await?;
+    assert_eq!(answers, [1, 2]);
+    Ok(())
+}
+```
+
 ## Documentation
 
 [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·

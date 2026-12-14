@@ -40,6 +40,10 @@ def verify_archives(target):
                 content = archive.extractfile(f"{stem}/{name}").read()
                 if content != (ROOT / name).read_bytes():
                     raise SystemExit(f"Wrong {name} in {stem}")
+            if crate["name"] == "linqr":
+                skill = archive.extractfile(f"{stem}/SKILL.md").read()
+                if skill != (ROOT / "skills/linqr/SKILL.md").read_bytes():
+                    raise SystemExit(f"Wrong SKILL.md in {stem}")
             print(f"Verified {stem}")
 
 

@@ -479,7 +479,7 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     db.insert_named("tickets", &rows)?;
     let before = sqlite_cache_stats();
     let start = Instant::now();
-    let value = (&table).ask(&total).run()?;
+    let value = table.ask(&total).run()?;
     let elapsed = start.elapsed();
     assert_eq!(value, expected);
     let cold = sqlite_cache_stats();
@@ -490,7 +490,7 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     measure("SQLite saved warm", 10, expected, || {
-        (&table).ask(&total).run().unwrap()
+        table.ask(&total).run().unwrap()
     });
     assert!(sqlite_cache_stats().hits > cold.hits);
     for (label, sql) in [
@@ -517,19 +517,19 @@ fn local_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     let mut reused = Vec::new();
     for trial in 0..105 {
         let start = Instant::now();
-        let mut owner = (&table).rows().uncounted();
+        let mut owner = table.rows().uncounted();
         let item = owner.pull_sync(1)?.unwrap();
         let first_elapsed = start.elapsed();
         assert_eq!(item[0].points, rows[0].points);
         assert_eq!(item[0].open, rows[0].open);
         let start = Instant::now();
         drop(owner);
-        let mut next = (&table).rows().uncounted();
+        let mut next = table.rows().uncounted();
         assert!(next.pull_sync(1)?.is_some());
         let reuse_elapsed = start.elapsed();
         drop(next);
         let cancel_elapsed = db.with_connection(|_| {
-            let mut waiter = (&table).rows().uncounted();
+            let mut waiter = table.rows().uncounted();
             let mut pull = Box::pin(waiter.pull(1));
             assert!(pull
                 .as_mut()
@@ -599,7 +599,7 @@ fn polling() -> Result<(), Box<dyn std::error::Error>> {
         "Future bytes (Vec exists / Vec sum / SQLite sum): {} / {} / {}",
         size_of_val(&tiny.ask(&search).into_future()),
         size_of_val(&data.ask(&sum).into_future()),
-        size_of_val(&(&table).ask(&sum).into_future())
+        size_of_val(&table.ask(&sum).into_future())
     );
     measure("Vec first hit, first poll", 100_000, 1, || {
         i64::from(
@@ -632,14 +632,14 @@ fn polling() -> Result<(), Box<dyn std::error::Error>> {
         answers.len() as i64
     });
     measure("SQLite sum, await", 300, batch_sum, || {
-        rt.block_on((&table).ask(&sum).into_future()).unwrap()
+        rt.block_on(table.ask(&sum).into_future()).unwrap()
     });
     measure("SQLite fetch 65, await", 100, 65, || {
-        rt.block_on((&table).all().into_future()).unwrap().len() as i64
+        rt.block_on(table.all().into_future()).unwrap().len() as i64
     });
     measure("SQLite cursor 65, await", 100, batch_sum, || {
         rt.block_on(async {
-            let mut rows = (&table).rows().uncounted();
+            let mut rows = table.rows().uncounted();
             let mut total = 0;
             while let Some(row) = rows.next().await.unwrap() {
                 if row.open {

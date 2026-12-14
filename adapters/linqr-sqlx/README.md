@@ -14,6 +14,39 @@ registers. This crate refuses the expressions that need them. On PostgreSQL an
 evaluation error is a failed statement, which aborts an enclosing transaction
 unless a savepoint holds it.
 
+## Example
+
+```rust
+use linqr::prelude::*;
+use linqr_sqlx::{compile_postgres_where, push_postgres, Postgres};
+use sqlx::{PgPool, QueryBuilder};
+
+#[derive(Queryable)]
+struct Ticket {
+    id: i64,
+    open: bool,
+    assignee: Option<String>,
+    points: i64,
+}
+
+async fn waiting(pool: &PgPool) -> Result<(usize, Vec<i64>), Box<dyn std::error::Error>> {
+    let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
+
+    // Ask the pool through LinqR.
+    let db = Postgres::pool(pool);
+    let tickets = db.table_named::<Ticket>("tickets");
+    let count = tickets.apply(&unassigned).count().await?;
+
+    // Or add the same rule to a statement of your own.
+    let predicate = compile_postgres_where(&unassigned)?;
+    let mut query = QueryBuilder::new("SELECT id FROM tickets WHERE ");
+    push_postgres(&mut query, &predicate);
+    let ids: Vec<i64> = query.build_query_scalar().fetch_all(pool).await?;
+
+    Ok((count, ids))
+}
+```
+
 ## Documentation
 
 [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·

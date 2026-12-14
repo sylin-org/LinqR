@@ -115,6 +115,9 @@ let urgent_open = tickets.query(&urgent).query(|t| t.open).run()?;
 
 ### Differences between the frontends
 
+When a query does not compile, [Read a compiler error](DIAGNOSTICS.md) explains the
+common messages.
+
 | | Unadorned closure | `q!` / `filter!` |
 | --- | --- | --- |
 | How it is captured | Replays the decisions reached by the closure. Unused flags add no paths. | Rewritten at compile time and called once |
