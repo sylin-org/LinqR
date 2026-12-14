@@ -15,18 +15,15 @@ relational or document databases, and live streams.
 
 ## Manifest and crate layout
 
-Give `linqr` and every `linqr-*` adapter crate in your workspace the same
-version. An API can change between releases before `1.0.0`, so pin the exact
-version and commit the lockfile.
+Add `linqr` and the adapter crates you use. Each adapter requires the core
+release it was built with, so Cargo keeps every LinqR crate on one version.
 
-```toml
-[dependencies]
-linqr = "=0.2.0-rc.1"
-linqr-sqlite = "=0.2.0-rc.1"
+```sh
+cargo add linqr linqr-sqlite
 ```
 
-To build from the repository instead, give every LinqR crate the same `git`
-URL and `rev`.
+An API can change between releases before `1.0.0`. To build from the
+repository instead, give every LinqR crate the same `git` URL and `rev`.
 
 - Keep domain crates on `linqr` alone. It pulls in no database driver, no async
   runtime, and no `serde`.

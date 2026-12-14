@@ -44,9 +44,6 @@ def verify_archives(target):
                 skill = archive.extractfile(f"{stem}/SKILL.md").read()
                 if skill != (ROOT / "skills/linqr/SKILL.md").read_bytes():
                     raise SystemExit(f"Wrong SKILL.md in {stem}")
-                # The skill tells an agent which release to depend on.
-                if f'linqr = "={crate["version"]}"'.encode() not in skill:
-                    raise SystemExit(f"SKILL.md does not pin linqr {crate['version']}")
             print(f"Verified {stem}")
 
 

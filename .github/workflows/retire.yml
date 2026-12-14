@@ -1,0 +1,32 @@
+name: Retire a crate release
+on:
+  workflow_dispatch:
+    inputs:
+      crate:
+        description: The crate's name on crates.io
+        required: true
+      version:
+        description: The version to yank
+        required: true
+      restore:
+        description: Undo an earlier yank of that version
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  yank:
+    if: github.repository == 'sylin-org/LinqR'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Yank or restore the version on crates.io
+        run: |
+          if [ "$RESTORE" = "true" ]; then undo=--undo; fi
+          cargo yank ${undo:-} --version "$VERSION" "$CRATE"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CRATE: ${{ inputs.crate }}
+          VERSION: ${{ inputs.version }}
+          RESTORE: ${{ inputs.restore }}
