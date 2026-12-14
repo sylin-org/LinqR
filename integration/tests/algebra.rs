@@ -1449,7 +1449,7 @@ proptest! {
 }
 
 #[test]
-fn proptest_epic07_cross_topology_oracles() {
+fn proptest_cross_topology_oracles() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1657,7 +1657,7 @@ fn proptest_epic07_cross_topology_oracles() {
 }
 
 // ============================================================================
-// Epic 22: Suffix matching (`EndsWith`), Unicode case folding (`Lower`/`Upper`),
+// Suffix matching (`EndsWith`), Unicode case folding (`Lower`/`Upper`),
 // `Option` ordering, composite & `left_join`, and `.has` / `.lacks` across
 // both frontends and all live engines.
 // ============================================================================

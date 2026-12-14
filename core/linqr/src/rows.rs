@@ -980,10 +980,7 @@ mod tests {
                     let log = log.clone();
                     move |err, p| log.lock().unwrap().push(format!("error:{err}:{}", p.yielded))
                 })
-                .on_cancel({
-                    let log = log;
-                    move |p| log.lock().unwrap().push(format!("cancel:{}", p.yielded))
-                })
+                .on_cancel(move |p| log.lock().unwrap().push(format!("cancel:{}", p.yielded)))
         };
 
         // 1. Clean completion via Pages.

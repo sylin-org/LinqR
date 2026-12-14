@@ -49,6 +49,15 @@ impl RunFacts {
         }
     }
 
+    /// The same run without an input count or an input counter.
+    pub(crate) fn without_input(self) -> Self {
+        Self {
+            input_total: None,
+            observes_input: false,
+            ..self
+        }
+    }
+
     /// The source exposes result rows, without an exact total or an input counter.
     pub fn unknown() -> Self {
         Self {

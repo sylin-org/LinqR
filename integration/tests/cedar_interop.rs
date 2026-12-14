@@ -477,9 +477,80 @@ fn nested_presence_is_a_resource_rooted_path() -> anyhow::Result<()> {
     #[derive(Queryable)]
     struct Address { city: Option<String> }
     #[derive(Queryable)]
-    struct Customer { address: Address }
+    struct Customer { id: i64, address: Address }
     let emitted = emit_when(&Customer::filter(|c| c.address.city.is_some()))?;
     let _: PolicySet = format!("permit(principal, action, resource) {emitted};").parse()?;
     assert!(emitted.to_string().contains("resource has address.city"), "{emitted}");
+
+    let rows = [("Oslo", 1), ("", 2), ("Bergen", 3), ("", 4)].map(|(city, id)| Customer {
+        id,
+        address: Address { city: (!city.is_empty()).then(|| city.to_owned()) },
+    });
+    let entities = Entities::from_json_value(
+        Value::Array(
+            rows.iter()
+                .map(|row| {
+                    let address = match &row.address.city {
+                        Some(city) => json!({ "city": city }),
+                        None => json!({}),
+                    };
+                    json!({
+                        "uid": {"type": "Customer", "id": row.id.to_string()},
+                        "attrs": { "id": row.id, "address": address },
+                        "parents": []
+                    })
+                })
+                .collect(),
+        ),
+        None,
+    )?;
+    let decided = |cedar: &PolicySet| -> Vec<i64> {
+        rows.iter()
+            .filter(|row| {
+                let request = Request::new(
+                    "User::\"alice\"".parse().unwrap(),
+                    "Action::\"review\"".parse().unwrap(),
+                    format!("Customer::\"{}\"", row.id).parse().unwrap(),
+                    Context::empty(),
+                    None,
+                )
+                .unwrap();
+                let result = Authorizer::new().is_authorized(&request, cedar, &entities);
+                assert_eq!(result.diagnostics().errors().count(), 0);
+                result.decision() == Decision::Allow
+            })
+            .map(|row| row.id)
+            .collect()
+    };
+
+    // Each question is emitted, decided row by row in Cedar, partially evaluated with the
+    // resource unknown, and lifted back. All three readings select the same rows.
+    for (question, expected) in [
+        (Customer::filter(|c| c.address.city.is_some()), vec![1, 3]),
+        (Customer::filter(|c| c.address.city.is_none()), vec![2, 4]),
+        (Customer::filter(|c| c.address.city == Some("Oslo")), vec![1]),
+        (Customer::filter(|c| c.address.city != Some("Oslo") && c.id > 2), vec![3, 4]),
+    ] {
+        let clause = emit_when(&question)?;
+        let cedar: PolicySet = format!("permit (principal, action, resource) {clause};").parse()?;
+        let local: Vec<i64> = rows.apply(&question).select(|c| c.id).all().run()?;
+        assert_eq!(local, expected, "{clause}");
+        assert_eq!(decided(&cedar), expected, "{clause}");
+        let partial = Authorizer::new().is_authorized_partial(&request(), &cedar, &Entities::empty());
+        let lifted = lift_authorization::<Customer>(&partial)?;
+        let lifted_ids: Vec<i64> = rows.apply(&lifted).select(|c| c.id).all().run()?;
+        assert_eq!(lifted_ids, expected, "{clause}");
+    }
+
+    // Presence asked of an intermediate record is not total: Cedar errors when the record
+    // itself is absent, so the lift refuses it.
+    let partial_path: PolicySet =
+        "permit (principal, action, resource) when { resource.address has city };".parse()?;
+    let partial =
+        Authorizer::new().is_authorized_partial(&request(), &partial_path, &Entities::empty());
+    assert_eq!(
+        lift_authorization::<Customer>(&partial).unwrap_err(),
+        CedarLiftRefusal::UnsupportedExpression
+    );
     Ok(())
 }

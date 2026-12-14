@@ -18,7 +18,7 @@
 //! - [`scalar_row_to_json`] and [`rows_to_json`] encode projected [`ScalarRow`]s
 //!   back into JSON objects, applying any [`Permit`] veil or redaction.
 
-use linqr::entity::{ColType, ColumnDef, FromRow, Queryable, ScalarDomain, Schema, SymVal};
+use linqr::entity::{ColType, ColumnDef, FromRow, Queryable, ScalarDomain, SymVal};
 use linqr::exec::{AllOp, ExecAsync, ExecSync, SeekOp};
 use linqr::explicit::Q;
 use linqr::guard::{ColumnUsage, Denied, Permit, Columns, GuardedError, IntoRestricted, Restricted};
@@ -57,6 +57,8 @@ pub enum WireError {
     TakeExceedsLimit { requested: usize, max: usize },
     /// No columns were selected or permitted for projection.
     EmptyProjection,
+    /// `select` named the same field more than once.
+    DuplicateProjection(String),
     /// A keyset pagination cursor token or seek configuration was invalid.
     InvalidCursor(String),
     /// JSON deserialization failed.
@@ -84,6 +86,9 @@ impl fmt::Display for WireError {
             }
             Self::EmptyProjection => {
                 f.write_str("projection requires at least one permitted column")
+            }
+            Self::DuplicateProjection(field) => {
+                write!(f, "`select` names `{field}` more than once")
             }
             Self::InvalidCursor(reason) => write!(f, "invalid cursor: {reason}"),
             Self::Json(err) => write!(f, "invalid wire JSON: {err}"),
@@ -227,7 +232,7 @@ impl From<WireSortDir> for SortDir {
 
 /// Structured, injection-free filter AST deserialized from JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum WireFilter {
     And {
         and: Vec<WireFilter>,
@@ -584,6 +589,7 @@ pub fn mcp_query_tool_descriptor<T: Queryable>(
         json!({
             "type": "array",
             "minItems": 1,
+            "uniqueItems": true,
             "items": {
                 "type": "string",
                 "enum": project_fields
@@ -641,17 +647,23 @@ pub fn mcp_query_tool_descriptor<T: Queryable>(
 // Schema Resolution & Type-Checked Scalar Parsing
 // ============================================================================
 
-fn resolve_column<'a>(
-    schema: &'static Schema,
+/// Resolve a field and check the caller's permit for this use before any operand is read,
+/// so a refused column reports the refusal and nothing about its type or domain.
+fn resolve_column<T: Queryable>(
+    permit: Option<&Permit<T>>,
     path: &str,
-) -> Result<(FieldId, &'a ColumnDef), WireError> {
-    schema
+    usage: ColumnUsage,
+) -> Result<(FieldId, &'static ColumnDef), WireError> {
+    let (idx, col) = T::schema()
         .columns
         .iter()
         .enumerate()
         .find(|(_, col)| col.path.join(".") == path)
-        .map(|(idx, col)| (FieldId(idx as u16), col))
-        .ok_or_else(|| WireError::UnknownField(path.to_owned()))
+        .ok_or_else(|| WireError::UnknownField(path.to_owned()))?;
+    if let Some(permit) = permit {
+        permit.check_column(col, usage)?;
+    }
+    Ok((FieldId(idx as u16), col))
 }
 
 fn parse_signed_int(field: &str, col: &ColumnDef, value: &Value) -> Result<Scalar, WireError> {
@@ -1173,14 +1185,14 @@ fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value) -> Result<
 // Filter, Sort, Window & Plan Compilation
 // ============================================================================
 
-fn compile_predicate<'id>(
+fn compile_predicate<'id, T: Queryable>(
     arena: &mut PredicateBuilder<'id>,
-    schema: &'static Schema,
+    permit: Option<&Permit<T>>,
     field: &str,
     op: WireOp,
     value: Option<&Value>,
 ) -> Result<PredicateExpr<'id>, WireError> {
-    let (fid, col) = resolve_column(schema, field)?;
+    let (fid, col) = resolve_column(permit, field, ColumnUsage::Filter)?;
 
     let field_expr = arena.intern(ExprNode::Field(fid));
 
@@ -1330,9 +1342,9 @@ fn compile_predicate<'id>(
     }
 }
 
-fn compile_filter_node<'id>(
+fn compile_filter_node<'id, T: Queryable>(
     arena: &mut PredicateBuilder<'id>,
-    schema: &'static Schema,
+    permit: Option<&Permit<T>>,
     node: &WireFilter,
 ) -> Result<PredicateExpr<'id>, WireError> {
     match node {
@@ -1340,9 +1352,9 @@ fn compile_filter_node<'id>(
             if and.is_empty() {
                 return Ok(arena.intern(ExprNode::ConstBool(true)));
             }
-            let mut acc = compile_filter_node(arena, schema, &and[0])?;
+            let mut acc = compile_filter_node(arena, permit, &and[0])?;
             for child in &and[1..] {
-                let rhs = compile_filter_node(arena, schema, child)?;
+                let rhs = compile_filter_node(arena, permit, child)?;
                 acc = arena.mk_and(acc, rhs);
             }
             Ok(acc)
@@ -1351,19 +1363,19 @@ fn compile_filter_node<'id>(
             if or.is_empty() {
                 return Ok(arena.intern(ExprNode::ConstBool(false)));
             }
-            let mut acc = compile_filter_node(arena, schema, &or[0])?;
+            let mut acc = compile_filter_node(arena, permit, &or[0])?;
             for child in &or[1..] {
-                let rhs = compile_filter_node(arena, schema, child)?;
+                let rhs = compile_filter_node(arena, permit, child)?;
                 acc = arena.mk_or(acc, rhs);
             }
             Ok(acc)
         }
         WireFilter::Not { not } => {
-            let inner = compile_filter_node(arena, schema, not)?;
+            let inner = compile_filter_node(arena, permit, not)?;
             Ok(arena.mk_negated(inner))
         }
         WireFilter::Predicate { field, op, value } => {
-            compile_predicate(arena, schema, field, *op, value.as_ref())
+            compile_predicate(arena, permit, field, *op, value.as_ref())
         }
     }
 }
@@ -1381,16 +1393,15 @@ fn resolve_take(requested: Option<usize>, limits: WireLimits) -> Result<Option<u
 
 fn resolve_sort_specs<T: Queryable>(
     order_by: &[WireSort],
+    permit: Option<&Permit<T>>,
 ) -> Result<Vec<(FieldId, SortDir)>, WireError> {
-    let schema = T::schema();
     let mut specs = Vec::with_capacity(order_by.len());
     for item in order_by {
-        let (fid, _) = resolve_column(schema, &item.field)?;
+        let (fid, _) = resolve_column(permit, &item.field, ColumnUsage::Sort)?;
         specs.push((fid, SortDir::from(item.dir)));
     }
     Ok(specs)
 }
-
 
 fn map_seek_error<E: fmt::Display>(err: SeekError<E>) -> WireError {
     match err {
@@ -1412,11 +1423,12 @@ fn map_seek_error<E: fmt::Display>(err: SeekError<E>) -> WireError {
 
 fn compile_user_filter<T: Queryable>(
     wire: &WireQuery,
+    permit: Option<&Permit<T>>,
 ) -> Result<Filter<T>, WireError> {
     let Some(ref root) = wire.filter else {
         return Ok(Filter::empty());
     };
-    Filter::try_build(|arena| compile_filter_node(arena, T::schema(), root))
+    Filter::try_build(|arena| compile_filter_node(arena, permit, root))
 }
 
 impl From<PlanAlgebraError> for WireError {
@@ -1435,8 +1447,11 @@ impl From<PlanAlgebraError> for WireError {
     }
 }
 
+/// A row is a JSON object keyed by field name, so each name appears at most once.
+/// An implicit selection is every column the bound source lets the caller project.
 fn resolve_projection<T: Queryable>(
     select: Option<&[String]>,
+    permit: Option<&Permit<T>>,
     bound: Option<&Columns<'_, T>>,
 ) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>), WireError> {
     let schema = T::schema();
@@ -1448,7 +1463,10 @@ fn resolve_projection<T: Queryable>(
             let mut ids = Vec::with_capacity(fields.len());
             let mut cols = Vec::with_capacity(fields.len());
             for name in fields {
-                let (fid, col) = resolve_column(schema, name)?;
+                let (fid, col) = resolve_column(permit, name, ColumnUsage::Project)?;
+                if ids.contains(&fid) {
+                    return Err(WireError::DuplicateProjection(name.clone()));
+                }
                 ids.push(fid);
                 cols.push(col);
             }
@@ -1748,7 +1766,7 @@ impl<T: Queryable, K> Selection<T, K> {
         let rebuilt;
         let (columns, intent) = match &self.implicit {
             Some((plan, page)) => {
-                let (ids, columns) = resolve_projection::<T>(None, Some(&presenter))?;
+                let (ids, columns) = resolve_projection::<T>(None, None, Some(&presenter))?;
                 if columns.len() == self.columns.len() {
                     (columns, &self.intent)
                 } else {
@@ -1789,9 +1807,9 @@ impl<T: Queryable> Selection<T, Question<T, PageOp>> {
 }
 
 impl WireQuery {
-    fn ordered<T: Queryable>(&self) -> Result<Plan<T>, WireError> {
-        let filter = compile_user_filter::<T>(self)?;
-        let order = resolve_sort_specs::<T>(&self.order_by)?;
+    fn ordered<T: Queryable>(&self, permit: Option<&Permit<T>>) -> Result<Plan<T>, WireError> {
+        let filter = compile_user_filter(self, permit)?;
+        let order = resolve_sort_specs(&self.order_by, permit)?;
         let plan = filter.into_plan();
         Ok(if order.is_empty() { plan } else { plan.order_by(|_| Q(order.as_slice())) })
     }
@@ -1828,11 +1846,13 @@ impl WireQuery {
         &self,
         permit: Option<&Permit<T>>,
     ) -> Result<Compiled<T, Filter<T>>, WireError> {
-        Ok(Compiled::new(compile_user_filter(self)?, permit))
+        Ok(Compiled::new(compile_user_filter(self, permit)?, permit))
     }
 
-    fn base<T: Queryable>(&self, limits: WireLimits) -> Result<(Plan<T>, Option<PageRequest>), WireError> {
-        let plan = self.ordered()?;
+    fn base<T: Queryable>(
+        &self, permit: Option<&Permit<T>>, limits: WireLimits,
+    ) -> Result<(Plan<T>, Option<PageRequest>), WireError> {
+        let plan = self.ordered(permit)?;
         if self.cursor.is_some() {
             Ok((plan, Some(self.page(limits)?)))
         } else {
@@ -1844,7 +1864,7 @@ impl WireQuery {
     pub fn compile_whole_plan<T: Queryable>(
         &self, permit: Option<&Permit<T>>, limits: WireLimits,
     ) -> Result<Compiled<T, Window<T>>, WireError> {
-        let (base, page) = self.base(limits)?;
+        let (base, page) = self.base(permit, limits)?;
         Ok(Compiled::new(window(base, page.as_ref()), permit))
     }
 
@@ -1852,8 +1872,8 @@ impl WireQuery {
     pub fn compile_scalar_plan<T: Queryable>(
         &self, permit: Option<&Permit<T>>, limits: WireLimits,
     ) -> Result<Selection<T, ScalarWindow<T>>, WireError> {
-        let (base, page) = self.base(limits)?;
-        let (ids, columns) = resolve_projection::<T>(self.select.as_deref(), None)?;
+        let (base, page) = self.base(permit, limits)?;
+        let (ids, columns) = resolve_projection(self.select.as_deref(), permit, None)?;
         let intent = window(project(base.clone(), &ids)?, page.as_ref());
         Ok(Selection {
             intent, columns, implicit: self.select.is_none().then_some((base, page)), permit: permit.cloned(),
@@ -1864,8 +1884,8 @@ impl WireQuery {
     pub fn compile_seek_plan<T: Queryable>(
         &self, permit: Option<&Permit<T>>, limits: WireLimits,
     ) -> Result<Selection<T, Question<T, PageOp>>, WireError> {
-        let base = self.ordered()?;
-        let (ids, columns) = resolve_projection::<T>(self.select.as_deref(), None)?;
+        let base = self.ordered(permit)?;
+        let (ids, columns) = resolve_projection(self.select.as_deref(), permit, None)?;
         let page = self.page(limits)?;
         let intent = page.question(project(base.clone(), &ids)?);
         Ok(Selection {

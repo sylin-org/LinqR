@@ -2,15 +2,27 @@
 
 [Provider conformance](PROVIDERS.md#conformance-matrix) · [Test coverage](#test-coverage) · [Capture](#measured-cost-of-capture) · [Open tickets](#the-open-tickets-benchmark)
 
+## Build artifacts
+
+Run Cargo from the checkout. The [Cargo configuration](../.cargo/config.toml)
+shares one ignored `target/` across the workspace and standalone examples.
+Build scripts, tests and examples use it for temporary files. Development and
+test builds omit debug symbols. Set `CARGO_PROFILE_DEV_DEBUG=2` or
+`CARGO_PROFILE_TEST_DEBUG=2` for a debugging session.
+
+Keep logs, probes and disposable datasets in a dedicated subdirectory of
+`target/` or `.tmp/`. For an isolated build, point `CARGO_TARGET_DIR` at a fresh
+subdirectory of `target/` and remove that directory when the run ends, including
+on failure. Leave the shared cache in place between runs. To reclaim it, stop
+active builds and run `cargo clean` from the repository root.
+
 ## Release verification
 
-Run `cargo publish --workspace --locked --registry crates-io --dry-run` from a
-clean checkout to build the public archives without uploading them. Only
-packages that opt in to crates.io are distributed. Run `python .github/check_packages.py`
-after the dry run to compare the license texts in every archive with the repository
-copies and to check the direct runtime dependencies. Use a fresh `CARGO_TARGET_DIR`
-for both commands when rechecking a changed tree at the same version. Cargo can
-reuse a crate unpacked from an earlier temporary registry.
+Run `python -B .github/check_packages.py` from a clean checkout. The command
+checks direct dependencies, builds the public crates in a fresh directory under
+`target/` with `cargo publish --dry-run` and compares both license texts in each
+archive with the repository copies. It removes the temporary registry and build
+files on exit. Add `--allow-dirty` to check uncommitted changes locally.
 
 Tests that use the private fixtures and conformance kit run from the repository.
 
@@ -34,8 +46,9 @@ cargo test --locked --workspace
 cargo test --locked -p linqr --all-features --tests
 LINQR_REQUIRE_LIVE_DATABASES=1 PROPTEST_CASES=20000 cargo test --locked --release -p linqr-integration --test algebra
 cargo build --locked --workspace --all-targets
-cargo clippy --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D clippy::suspicious
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
+RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
 cargo test --locked -p linqr-mongodb --test live -- --include-ignored
 cargo test --locked -p linqr-sqlx --tests -- --include-ignored
 ```
@@ -43,10 +56,10 @@ cargo test --locked -p linqr-sqlx --tests -- --include-ignored
 | Coverage | Tests |
 | --- | --- |
 | Capture, >128-column proxies, canonical form, replay drift and compile diagnostics | `core/linqr/tests/capture.rs`, `core/linqr/tests/ui` |
-| Unified `Exec`, pull-based `Rows`/`Pages`, `Monitor` lifecycle hooks and cancellation | `core/linqr/src/exec.rs`, `core/linqr/tests/step4_features.rs`, `integration/tests/questions.rs` |
-| `#[rules]` (`#[must]` / `#[should]`), `Policy<T>`, `Guard`, `Permit<T>`, `verify` v2 and `Router<T>` | `core/linqr/src/{policy.rs, guard.rs, verify.rs, router.rs}`, `integration/tests/epic04_*.rs` |
+| Unified `Exec`, pull-based `Rows`/`Pages`, `Monitor` lifecycle hooks and cancellation | `core/linqr/src/exec.rs`, `core/linqr/tests/terminals.rs`, `integration/tests/questions.rs` |
+| `#[rules]` (`#[must]` / `#[should]`), `Policy<T>`, `Guard`, `Permit<T>`, `verify` and `Router<T>` | `core/linqr/src/{policy.rs, guard.rs, verify.rs, router.rs}`, `integration/tests/{guard.rs, policy.rs, nullable_algebra.rs}` |
 | Dynamic `ScalarRow`, backward column pruning, `seek_after`, composite & `left_join`, `Rel<A, B>` | `core/linqr/tests/join_api.rs`, `storage/linqr-store/tests/*`, `adapters/linqr-wire/tests/wire.rs` |
-| 42 capabilities and 21 deliberately altered drivers across managed SQLite, SQLx SQLite, PostgreSQL 17, JsonDoc and MongoDB 8.0 | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
+| 42 capabilities and 24 deliberately altered drivers across managed SQLite, SQLx SQLite, PostgreSQL 17, JsonDoc and MongoDB 8.0 | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
 | All 6,174 sequences of one to three stages from 18 operations across Vec, SQLite and JsonDoc | `integration/tests/algebra/stage_sequences.rs` |
 | Independent Rust expectations and multi-oracle property tests across Vec, SQLite, JsonDoc, PostgreSQL and MongoDB | `integration/tests/algebra.rs`, `integration/tests/algebra/observable.rs`, `integration/tests/algebra/composed.rs` |
 | File selection, live membership and startup | `adapters/linqr-fs/tests/files.rs` |
@@ -65,9 +78,12 @@ nested decimal SQL size separately from query execution.
 ### Documentation tests
 
 `cargo doc --locked --workspace --no-deps` builds the public API reference.
-`cargo test --locked --doc -p linqr` runs the core crate's Rustdoc examples.
+`cargo test --locked --doc -p linqr` runs the core crate's Rustdoc examples and
+the example in [its README](../core/linqr/README.md).
 Run `cargo test --locked -p linqr-doc-tests` to execute the published Rust examples
-in `README.md`, `docs/*.md` and `docs/wiki/*.md` via `docs/tests/cases.rs`.
+in `README.md`, `docs/*.md` and `docs/wiki/*.md` via `docs/tests/cases.rs`. The same run
+compares each figure the README prints with the result it describes: the ticket rows,
+the answer beside each query and the PostgreSQL predicate.
 
 ## Wiki examples
 
@@ -237,10 +253,11 @@ first row. Timings exclude exact totals and long-running statements.
 ### Core feature cost
 
 Run `cargo check --locked --offline -p linqr --lib` with `CARGO_PROFILE_DEV_DEBUG=0`
-and `CARGO_INCREMENTAL=0`. Use an empty `CARGO_TARGET_DIR` per configuration and
-repeat the command once in that directory. The figures include Cargo startup and
-locally cached dependencies. They are wall-clock medians over three rotations
-of the configuration order on the same machine.
+and `CARGO_INCREMENTAL=0`. Use an [isolated build](#build-artifacts) for each
+configuration and repeat the command once in that directory before cleanup.
+The figures include Cargo startup and locally cached dependencies. They are
+wall-clock medians over three rotations of the configuration order on the same
+machine.
 
 | Core flags | Empty target | Unchanged repeat |
 | --- | ---: | ---: |

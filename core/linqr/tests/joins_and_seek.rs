@@ -3,7 +3,7 @@ use linqr::prelude::*;
 use std::str::FromStr;
 
 // ============================================================================
-// Shared domain types for Step 3 tests
+// Shared domain types
 // ============================================================================
 
 #[derive(Queryable, Debug, PartialEq)]

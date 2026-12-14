@@ -27,12 +27,12 @@ can report about progress. Unsupported operations return an [error](#errors).
 
 ## Try the ticket queries
 
-Use the [ticket type and questions](../README.md) in an async function that returns
-`Result`. Add [the adapter dependencies](COMPATIBILITY.md#choose-dependencies) at
-the same revision as `linqr`.
+Use the [ticket type, rows and rules](../README.md) in an
+async function that returns `Result`. Add [the adapter dependencies](COMPATIBILITY.md#choose-dependencies)
+at the same revision as `linqr`.
 
-For a disposable SQLite table, add `linqr-sqlite` and run this before the
-`workload` example. The table holds a copy of your vector's rows.
+For a disposable SQLite table, add `linqr-sqlite` and run this before asking the
+database. The table holds a copy of your vector's rows.
 
 <!-- example: ticket_table -->
 ```rust
@@ -41,26 +41,27 @@ let table = db.create_table::<Ticket>()?;
 db.insert(&tickets)?;
 ```
 
-For a feed, add `linqr-stream` and `futures-util`. This finite stream stands in
-for arriving tickets. Each subscription starts with its own empty input.
+For a feed, add `linqr-stream` and `futures-util`. This finite stream replays the
+same tickets in order and stands in for arrivals. Each subscription starts with
+its own empty input.
 
 <!-- example: ticket_feed -->
 ```rust
 use futures_util::{stream, TryStreamExt};
 
-let rows = [0, 8, 0, 3].map(|points| Ticket { open: true, assignee: None, points });
-let feed = linqr_stream::Feed::new(stream::iter(rows));
+let feed = linqr_stream::Feed::new(stream::iter(tickets));
 ```
 
-After `let totals = feed.changes(&workload);`, collect the answers from this finite
-feed. For an unbounded feed, [read each answer as it arrives](SCENARIOS.md#19-render-a-total-and-follow-updates).
+After `let updates = feed.changes(&reviews);`, collect the answers from this finite
+feed. Tickets 42 and 43 qualify, so the count changes twice. For an unbounded feed,
+[read each answer as it arrives](SCENARIOS.md#19-render-a-total-and-follow-updates).
 
 <!-- example: ticket_answers -->
 ```rust
-assert_eq!(totals.try_collect::<Vec<_>>().await?, [0, 8, 11]);
+assert_eq!(updates.try_collect::<Vec<_>>().await?, [1, 2]);
 ```
 
-A running answer must fit the output type at every observed prefix.
+A running sum must fit the output type at every observed prefix.
 For the values `[i64::MAX, 1, -1]`, a final sum fits in `i64` because the
 accumulator is wider. `changes` reports `ArithmeticOverflow` on the second
 arrival, when the running sum first exceeds `i64::MAX`.
@@ -93,6 +94,12 @@ If a table with that name exists, creation fails and the table stays intact.
 Use `insert_named` to append to an existing table. Temporary tables belong to a
 single database session. Use `create_temp_table_named` with a transaction or a
 dedicated connection. Use an explicit transaction for atomic creation and loading.
+
+PostgreSQL reports an evaluation error, such as an overflow or a division by
+zero, as a failed statement. Inside `Postgres::tx(&mut tx)` that failure aborts
+the transaction, and PostgreSQL refuses every later statement until you roll
+back. LinqR opens no savepoint of its own. To keep the earlier work, run the
+query in a savepoint (`tx.begin()`), then roll back the savepoint on error.
 
 For caller-owned connections, `linqr_store::sql` compiles plans into dialect-aware SQL chunks
 and recommends covering indexes (`advise_indexes`), `linqr-sqlx` binds chunks directly into
@@ -168,6 +175,11 @@ MongoDB stores a `Date` as midnight on that date. It orders binary data by lengt
 adapter refuses `BytesOrder` and `min` or `max` on `Vec<u8>`. Because MongoDB's `$toLower` and
 `$toUpper` fold ASCII only, `linqr-mongodb` refuses `CaseFold` (`to_lowercase`, `to_uppercase`,
 `icontains`, `istarts_with`, `iends_with`, `ieq`).
+
+Managed SQLite and JsonDoc read an integer stored in an `f64` field when it is
+that float exactly, such as 2^53. They return an error for a wider integer such
+as 2^53 + 1. They never round it. This covers the value read. An expression the
+engine evaluates on such a stored integer is not checked.
 
 ## Grouping and joins
 
@@ -283,13 +295,13 @@ assert!(error.is_refusal());
 assert_eq!(error.reason::<SqliteRefusal>(), Some(&SqliteRefusal::IntegerArithmetic));
 ```
 
-Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`, `PgRefusal`,
+Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`, `SqlxRefusal`,
 `MongoRefusal` or `JsonDocRefusal`.
 
 ## Conformance matrix
 
 Each column below represents an execution mode. `certify` checks its results and
-runs 21 deliberately altered implementations to test the suite itself. Each mode
+runs 24 deliberately altered implementations to test the suite itself. Each mode
 must pass all six mandatory capabilities. A refusal means the mode cannot cover
 the entire capability. Individual queries in that category may still work.
 For instance, a simple distinct projection can work on SQLx SQLite even though

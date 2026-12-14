@@ -39,7 +39,7 @@ name = "open_tickets"
 harness = false
 
 [[bench]]
-name = "epic_02"
+name = "sources"
 harness = false
 
 [[bench]]

@@ -111,13 +111,19 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
         max_take: 20,
     };
 
-    // Denied column in filter or projection is rejected before touching any store.
+    // The caller's permit refuses a column while compiling. A restriction that only the
+    // source carries is checked when the compiled query is bound to it.
     let denied_q = WireQuery::from_json_value(json!({
         "filter": { "field": "secret_token", "op": "eq", "value": "leak" }
     }))
     .unwrap();
     assert!(matches!(
-        denied_q.compile_filter::<Ticket>(Some(&permit)).unwrap().bind(&Vec::<Ticket>::new()).exists().run(),
+        denied_q.compile_filter::<Ticket>(Some(&permit)),
+        Err(WireError::AccessDenied(_))
+    ));
+    let tickets = Vec::<Ticket>::new();
+    assert!(matches!(
+        denied_q.compile_filter::<Ticket>(None).unwrap().bind((&tickets).permit(&permit)).exists().run(),
         Err(GuardedError::Denied(_))
     ));
 
@@ -243,7 +249,7 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
 
     assert!(matches!(
         denied_q.execute_sync(&seed, Some(&strict_permit), limits),
-        Err(WireExecError::Source(GuardedError::Denied(_)))
+        Err(WireExecError::Wire(WireError::AccessDenied(_)))
     ));
 
     let flat_json = plan.bind(seed.permit(&permit)).unwrap().run().unwrap();
@@ -874,4 +880,70 @@ fn a_cursor_requires_public_keys_including_the_implicit_tie_breaker() {
         let rows = Vec::<Item>::new();
         assert!(q.execute_seek_sync(&rows, Some(&permit), WireLimits::default()).is_err());
     }
+}
+
+#[test]
+fn a_row_object_names_each_field_once() {
+    let limits = WireLimits::default();
+    let query = WireQuery::from_json_value(json!({
+        "order_by": [{"field": "id"}], "select": ["id", "title", "id"]
+    })).unwrap();
+    let repeated = Some(WireError::DuplicateProjection("id".into()));
+    assert_eq!(query.compile_scalar_plan::<Ticket>(None, limits).err(), repeated);
+    assert_eq!(query.compile_seek_plan::<Ticket>(None, limits).err(), repeated);
+
+    let tool = mcp_query_tool_descriptor::<Ticket>("tickets", "Query tickets", None, limits.max_take);
+    assert_eq!(tool["inputSchema"]["properties"]["select"]["uniqueItems"], json!(true));
+}
+
+#[test]
+fn a_filter_object_has_exactly_one_shape() {
+    let leaf = json!({"field": "id", "op": "eq", "value": 1});
+    for filter in [
+        json!({"and": [], "field": "id", "op": "eq", "value": 1}),
+        json!({"field": "id", "op": "eq", "value": 1, "extra": true}),
+        json!({"not": leaf, "or": []}),
+        json!({"and": [leaf], "or": [leaf]}),
+    ] {
+        let parsed = WireQuery::from_json_value(json!({ "filter": filter }));
+        assert!(matches!(parsed, Err(WireError::Json(_))), "{filter} parsed as {parsed:?}");
+    }
+    WireQuery::from_json_value(json!({ "filter": {"and": [leaf, {"not": leaf}]} })).unwrap();
+}
+
+#[test]
+fn a_refused_column_reports_the_refusal_before_its_operand_is_read() {
+    let permit = support_permit();
+    let compile = |query: serde_json::Value, permit: Option<&Permit<Ticket>>| {
+        WireQuery::from_json_value(query).unwrap()
+            .compile_scalar_plan::<Ticket>(permit, WireLimits::default())
+            .err()
+    };
+    let wrong_type = json!({"filter": {"field": "secret_token", "op": "eq", "value": 7}});
+    for query in [
+        wrong_type.clone(),
+        json!({"filter": {"field": "secret_token", "op": "lt"}}),
+        json!({"filter": {"field": "secret_token", "op": "in", "value": "not a list"}}),
+        json!({"order_by": [{"field": "secret_token"}]}),
+        json!({"select": ["secret_token"]}),
+    ] {
+        match compile(query.clone(), Some(&permit)) {
+            Some(WireError::AccessDenied(denied)) => {
+                assert_eq!(denied.reason, "secret_token is never exposed", "{query}");
+            }
+            other => panic!("{query} compiled to {other:?}"),
+        }
+    }
+    // A grant is per use: this permit lets the caller filter by tenant, never project it.
+    assert!(compile(json!({"filter": {"field": "tenant_id", "op": "eq", "value": 42}}), Some(&permit)).is_none());
+    assert!(matches!(
+        compile(json!({"select": ["tenant_id"]}), Some(&permit)),
+        Some(WireError::AccessDenied(denied)) if denied.usage == ColumnUsage::Project
+    ));
+    // The operand is read once the column is granted, and a missing name stays a missing name.
+    assert!(matches!(compile(wrong_type, None), Some(WireError::TypeMismatch { .. })));
+    assert!(matches!(
+        compile(json!({"filter": {"field": "absent", "op": "eq", "value": 7}}), Some(&permit)),
+        Some(WireError::UnknownField(_))
+    ));
 }

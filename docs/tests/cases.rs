@@ -2,36 +2,87 @@
 mod readme {
     example!(ticket);
 
-    #[tokio::test]
-    async fn unassigned_work() -> anyhow::Result<()> {
-        let tickets = vec![
-            Ticket {
-                open: true,
-                assignee: None,
-                points: 8,
-            },
-            Ticket {
-                open: true,
-                assignee: Some("Sam".into()),
-                points: 13,
-            },
-            Ticket {
-                open: false,
-                assignee: None,
-                points: 5,
-            },
-        ];
-        example!(unassigned);
-        assert_eq!(count, 1);
-        example!(ticket_table);
-        example!(workload_points);
-        assert_eq!((local, stored), (8, 8));
-        example!(ticket_feed);
-        example!(follow);
-        example!(ticket_answers);
+    /// The page the reader sees. Each figure it prints is checked against this run.
+    const README: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
 
-        // Reuse the published question on an independent input that cannot fit in i64.
-        let overflow = [i64::MAX, 1].map(|points| Ticket {
+    fn backlog() -> Vec<Ticket> {
+        [
+            (41, true, None, 3),
+            (42, true, Some("Jo"), 8),
+            (43, true, None, 13),
+            (44, false, None, 21),
+        ]
+        .map(|(id, open, assignee, points)| Ticket {
+            id,
+            open,
+            assignee: assignee.map(String::from),
+            points,
+        })
+        .into()
+    }
+
+    fn shown(figure: &str) {
+        // A checkout may hold the page with either newline style.
+        let page = README.replace("\r\n", "\n");
+        assert!(page.contains(figure), "README.md does not show `{figure}`");
+    }
+
+    #[tokio::test]
+    async fn each_step_of_the_story_gives_the_answer_shown() -> anyhow::Result<()> {
+        let tickets = backlog();
+        for t in &tickets {
+            let open = if t.open { "Yes" } else { "No" };
+            let assignee = t.assignee.as_deref().unwrap_or("—");
+            shown(&format!("| {} | {open} | {assignee} | {} |", t.id, t.points));
+        }
+        example!(readme_count);
+        shown(&format!("t.assignee.is_none()).count().run()?; // {waiting}"));
+        assert_eq!(waiting, 2);
+
+        example!(readme_rule);
+        let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
+        shown(&format!("tickets.apply(&unassigned).count().run()?; // {count}"));
+        shown(&format!(".all().run()?; // tickets {} and {}", ids[0], ids[1]));
+        assert_eq!((count, ids), (2, vec![41, 43]));
+
+        example!(readme_first);
+        shown(&format!(".run()?; // ticket {}", first[0].id));
+        assert_eq!(first.len(), 1);
+
+        example!(ticket_table);
+        example!(readme_database);
+        shown(&format!(".count().await?; // {count}"));
+        assert_eq!(count, 2);
+        let predicate = linqr_sqlx::compile_postgres_where(&unassigned)?;
+        shown(&format!("becomes `{}`", predicate.sql()));
+
+        example!(readme_change);
+        shown(&format!(".all().run()?; // {joins:?}"));
+        shown(&format!(".all().run()?; // {leaves:?}"));
+        shown(&format!(
+            "Ticket {} joins the queue and ticket {} leaves it.",
+            joins[0], leaves[0]
+        ));
+        assert_eq!((joins, leaves), (vec![42], vec![41]));
+        // The count is two either way.
+        assert_eq!(tickets.apply(&proposed).count().run()?, count);
+        // With no tickets at all, a ticket only the new rule accepts.
+        let example = unassigned
+            .compare(&proposed)
+            .added
+            .materialize::<Ticket>()?
+            .expect("a ticket only the proposal accepts");
+        assert!(!unassigned.matches(&example)? && proposed.matches(&example)?);
+
+        example!(ticket_feed);
+        example!(readme_feed);
+        example!(ticket_answers);
+        shown("let updates = feed.changes(&reviews); // 1, then 2");
+
+        // A sum that cannot fit in i64 is the same error on a vector and in a database.
+        let workload = Ticket::plan().query(|t| t.open).sum(|t| t.points);
+        let overflow = [(1, i64::MAX), (2, 1)].map(|(id, points)| Ticket {
+            id,
             open: true,
             assignee: None,
             points,

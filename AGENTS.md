@@ -98,6 +98,13 @@ bridge can use `linqr` directly. The core is what the project is measured by.
 
 ## Working rules
 
+- **Keep all disposable output inside a Git-ignored directory in this checkout.**
+  Share the root `target/` for Cargo builds, tests, examples and benchmarks.
+  Put one-off probes, logs, scratch projects and generated data in a fresh
+  subdirectory of `target/` or `.tmp/`. Clean up only that run's files on success
+  and failure. Keep any `CARGO_TARGET_DIR` override inside the ignored `target/`.
+  Run Python helpers with `-B`. See
+  [build artifacts](docs/VERIFICATION.md#build-artifacts).
 - **Break and rebuild throughout [LinqR:Prelude](VISION.md#prelude).** Until `1.0.0`,
   give backward compatibility no weight in public or internal changes. Remove obsolete
   APIs, duplicate representations and compatibility shims. Update all affected tiers, examples,

@@ -6,9 +6,14 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish = ["crates-io"]
-readme.workspace = true
+readme = "README.md"
+keywords = ["linq", "query", "collections", "rules", "policy"]
+categories = ["data-structures", "rust-patterns", "database"]
 exclude.workspace = true
 license.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["policy", "guard"]

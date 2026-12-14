@@ -2,7 +2,9 @@
 
 ## Status
 
-Proposed. Horizon architecture recorded in [ROADMAP.md](../ROADMAP.md#8-horizon). Not yet implemented.
+Partly implemented. Static verification and standing-query routing are the `verify` and `router`
+features of `linqr`. `linqr-wire` accepts JSON queries at a boundary. The columnar adapters remain a
+[further direction](../ROADMAP.md#8-horizon).
 
 ## Context
 

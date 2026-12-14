@@ -500,6 +500,9 @@ Combining them checks all applicable rules in one flat binding. Use `(&checked).
 to reuse a cloneable handle. A grant produced by `permit.and_filter(&extra)` shares its
 original checks. A column guard preserves the known length of a collection.
 Adding a row filter makes its input total unknown in either attachment order.
+A collected result counts the rows in scope as its input. A reader opened with
+`.rows()` on a scoped or permitted collection scans the collection underneath,
+so it reports no input count and `Progress::seen` stays `None`.
 `permit.matches(&filter, &row)` validates capture before checking membership.
 It skips the caller's row expression when the scope excludes that row.
 

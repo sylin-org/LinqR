@@ -802,3 +802,59 @@ async fn keyword_identifiers_and_complete_relation_bindings() -> anyhow::Result<
     pool.close().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_postgres_evaluation_error_ends_the_callers_transaction_unless_a_savepoint_holds_it(
+) -> anyhow::Result<()> {
+    let Some(uri) = linqr_live::postgres::discover_uri() else {
+        eprintln!("SKIPPED: no PostgreSQL server available for the evaluation error test");
+        return Ok(());
+    };
+
+    #[derive(Queryable)]
+    struct TxPgStep {
+        id: i64,
+        n: i64,
+    }
+    let overflows = TxPgStep::plan().order_by(|s| s.id).select(|s| s.n + 1);
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&uri)
+        .await?;
+    sqlx::query("CREATE TEMP TABLE tx_pg_steps (id BIGINT PRIMARY KEY, n BIGINT NOT NULL)")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO tx_pg_steps VALUES (1, 9223372036854775807)")
+        .execute(&pool)
+        .await?;
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO tx_pg_steps VALUES (2, 5)")
+        .execute(&mut *tx)
+        .await?;
+
+    // The caller's savepoint takes the failure. The transaction and its insert continue.
+    let mut savepoint = tx.begin().await?;
+    assert!(matches!(
+        (&Postgres::tx(&mut savepoint).table::<TxPgStep>()).apply(&overflows).all().await,
+        Err(StorageError::Eval(EvalError::ArithmeticOverflow))
+    ));
+    savepoint.rollback().await?;
+    assert_eq!(Postgres::tx(&mut tx).table::<TxPgStep>().count().await?, 2);
+
+    // Without one, PostgreSQL refuses every later statement until the caller rolls back.
+    assert!(matches!(
+        (&Postgres::tx(&mut tx).table::<TxPgStep>()).apply(&overflows).all().await,
+        Err(StorageError::Eval(EvalError::ArithmeticOverflow))
+    ));
+    assert!(Postgres::tx(&mut tx).table::<TxPgStep>().count().await.is_err());
+    let refused = sqlx::query("SELECT 1").execute(&mut *tx).await.unwrap_err();
+    assert_eq!(
+        refused.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("25P02")
+    );
+    tx.rollback().await?;
+    assert_eq!(Postgres::pool(&pool).table::<TxPgStep>().count().await?, 1);
+    Ok(())
+}

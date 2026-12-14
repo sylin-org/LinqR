@@ -167,7 +167,7 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
     let orders = db.create_table_named(&orders_name, &orders_seed).await?;
     let lines = db.create_table_named(&lines_name, &lines_seed).await?;
 
-    // Sealed tenant scope + Step 4 `Exec` / `Monitor` / `Explain`:
+    // Sealed tenant scope + `Exec` / `Monitor` / `Explain`:
     let tenant_orders = orders.scoped(|o| o.tenant_id == 10);
     let ranked = (&tenant_orders)
         .query(|o| o.customer.contains_at_least(["APPROVED", ": ", "unlisted"], 2))
@@ -270,7 +270,7 @@ async fn live_pg_database_supports_scoped_permits_joins_semi_joins_grouping_rows
         Err(StorageError::Eval(EvalError::UnsupportedJoin(_)))
     ));
 
-    // Step 4 `.rows()` + `.monitor(..)` + `.pages(n)`:
+    // `.rows()` + `.monitor(..)` + `.pages(n)`:
     let mut seen_total = None;
     let mut watched_ids = Vec::new();
     let mon = Monitor::new()

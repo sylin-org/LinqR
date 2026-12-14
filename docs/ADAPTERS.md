@@ -171,10 +171,15 @@ Add `.nested()` before execution for nested JSON. The binding owns both the
 execution and the presentation rules. Its `.columns()` accessor describes the
 visible fields.
 
-Compilation checks names, types and request limits. It retains any supplied
-permit. Binding combines the permit with the source's grants. Implicit selection
-includes only columns that every grant permits. An explicit selection of a denied
-column fails on execution. A page used as a bounded input retains all cursor key
+Compilation checks names, types and request limits. A `select` names each field
+once, because a JSON row has one entry per name. A filter object is one
+comparison or one of `and`, `or` and `not`. An object with any other key is
+refused. With a permit, compilation checks each named field for its use before
+it reads the operand. A refused field returns `WireError::AccessDenied` and
+reveals neither its type nor its enum variants. Compilation retains the permit.
+Binding combines it with the source's grants. Implicit selection includes only
+columns that every grant permits. A column that only a source grant denies fails
+on execution. A page used as a bounded input retains all cursor key
 requirements, even for a later `.count()`. A malformed cursor can fail at binding
 after those requirements have been checked.
 
@@ -260,7 +265,7 @@ and `.pages(n)` work automatically with `Monitor` hooks (`on_start`, `on_item`, 
 | `WindowedExists` | Skip beyond the last match. The underlying collection has rows and the result is false. |
 
 Certification requires every baseline tag to verify and every executed case to avoid failure across
-all 42 capabilities. The kit also runs 21 deliberately altered drivers to check
+all 42 capabilities. The kit also runs 24 deliberately altered drivers to check
 that it detects incorrect results. `WindowTakeOffset` checks pagination.
 `CheckedProjection` also requires the provider to evaluate fallible output only for
 selected rows. Certify each execution mode on its own connection. The

@@ -36,6 +36,11 @@
 // Derive output names `::linqr::..`; this alias lets it compile inside this crate and its tests.
 extern crate self as linqr;
 
+// The crate README's example compiles and runs with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 pub mod capture;
 pub mod cardinality;
 pub mod collections;

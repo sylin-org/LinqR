@@ -477,3 +477,31 @@ fn managed_fixtures_refuse_nullable_keys_before_sqlite_can_assign_a_rowid() {
     let err = db.create_table::<Draft>().unwrap_err();
     assert_eq!(err.reason::<SqliteRefusal>(), Some(&SqliteRefusal::NullableKey));
 }
+
+#[test]
+fn an_integer_in_a_float_column_is_read_exactly_or_refused() -> anyhow::Result<()> {
+    #[derive(Queryable, Debug)]
+    struct Reading {
+        id: i64,
+        ratio: f64,
+    }
+
+    // A column without REAL affinity keeps the integers a caller stored in it.
+    let conn = rusqlite::Connection::open_in_memory()?;
+    conn.execute_batch(
+        "CREATE TABLE readings (id INTEGER PRIMARY KEY, ratio);
+         INSERT INTO readings VALUES (1, 3), (2, 9007199254740992), (3, 9007199254740993),
+            (4, 9223372036854775807);",
+    )?;
+    let db = Sqlite::from_connection(conn)?;
+    let readings = db.table_named::<Reading>("readings");
+    let ratio = |id: i64| (&readings).query(|r| r.id == id).select(|r| r.ratio).all().run();
+
+    assert_eq!(ratio(1)?, [3.0]);
+    assert_eq!(ratio(2)?, [9_007_199_254_740_992.0]);
+    for id in [3, 4] {
+        let err = ratio(id).unwrap_err();
+        assert!(matches!(err, StorageError::Engine(_)), "{err:?}");
+    }
+    Ok(())
+}

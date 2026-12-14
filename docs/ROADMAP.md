@@ -55,4 +55,4 @@ adapter. An engine name alone establishes no query capability.
 A new capability needs an independent expected result and a test that fails
 when the provider deliberately changes that operation. See
 [verification](VERIFICATION.md) for the release checks and
-[architecture decisions](adr/) for design rationale.
+[architecture decisions](adr/README.md) for design rationale.

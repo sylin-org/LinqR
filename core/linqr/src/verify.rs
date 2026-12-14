@@ -1,8 +1,8 @@
 //! Compare LinqR filters, prove subset/disjointness/equivalence, materialize concrete
-//! counterexample entities, and audit domain [`Policy`](crate::policy::Policy) rule sets
+//! counterexample entities, and audit domain [`Policy`] rule sets
 //! without opening a data source.
 //!
-//! Supported expression fragment (`Verify` v2):
+//! Supported expression fragment:
 //! - Boolean constants, column references, `Not`, `And`, `Or`, `IsNull`, `IsNotNull`.
 //! - Literal comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), nullable two-valued equality
 //!   (`EqNullable`, `NeNullable`), and set membership (`InSet`).

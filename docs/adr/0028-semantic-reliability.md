@@ -70,6 +70,6 @@ need an explicit order when the source has no contractual order.
 ## Evidence
 
 - [Cross-engine plan reuse and repeated inputs](../../integration/tests/semantic_plans.rs)
-- [Expression and arithmetic tests](../../core/linqr/tests/epic07_core.rs)
+- [Expression and arithmetic tests](../../core/linqr/tests/decimal.rs)
 - [In-memory relationship tests](../../core/linqr/tests/relationship.rs)
 - [Conformance kit](../../storage/linqr-conformance/src/lib.rs) and [multi-oracle properties](../../integration/tests/algebra.rs)

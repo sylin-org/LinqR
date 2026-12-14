@@ -428,6 +428,8 @@ where
     type Output = Result<Out, Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
+        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
         let inner = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
         inner.poll(cx).map(|res| res.map(|(out, _)| out))
     }
@@ -479,6 +481,8 @@ where
     type Output = Result<(Out, RunReport), Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
+        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
         let this = unsafe { self.get_unchecked_mut() };
         match unsafe { Pin::new_unchecked(&mut this.fut) }.poll(cx) {
             Poll::Pending => Poll::Pending,
@@ -532,6 +536,8 @@ where
     type Output = Result<(Dest, RunReport), Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
+        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
         let this = unsafe { self.get_unchecked_mut() };
         match unsafe { Pin::new_unchecked(&mut this.fut) }.poll(cx) {
             Poll::Pending => Poll::Pending,
@@ -1330,6 +1336,8 @@ where
     type Output = Result<Vec<(T, Vec<crate::policy::Violation>)>, Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
+        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
         let this = unsafe { self.get_unchecked_mut() };
         match unsafe { Pin::new_unchecked(&mut this.fut) }.poll(cx) {
             Poll::Pending => Poll::Pending,

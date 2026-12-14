@@ -6,7 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish = ["crates-io"]
-readme.workspace = true
+readme = "README.md"
+keywords = ["linq", "query", "json", "document"]
+categories = ["database", "data-structures"]
 exclude.workspace = true
 license.workspace = true
 

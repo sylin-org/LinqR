@@ -176,6 +176,19 @@ fn unbind(v: Value) -> Result<Scalar, StorageError> {
     })
 }
 
+/// An integer read as a float must be that float exactly. A wider integer is refused, never rounded.
+fn exact_float(stored: impl Into<i128> + Copy + std::fmt::Display) -> Result<Scalar, StorageError> {
+    let wide: i128 = stored.into();
+    let float = wide as f64;
+    if float as i128 == wide {
+        Ok(Scalar::F64(Real(float)))
+    } else {
+        Err(StorageError::engine(format!(
+            "the stored integer {stored} is not exactly a 64-bit float"
+        )))
+    }
+}
+
 /// Decodes a JSON value into the requested [`ValueType`].
 fn decode(ty: ValueType, raw: Value) -> Result<Scalar, StorageError> {
     Ok(match (ty.kind, unbind(raw)?) {
@@ -190,8 +203,8 @@ fn decode(ty: ValueType, raw: Value) -> Result<Scalar, StorageError> {
         (ValueKind::Str, Scalar::Str(v)) => Scalar::Str(v),
         (ValueKind::Bytes, Scalar::Bytes(v)) => Scalar::Bytes(v),
         (ValueKind::F64, Scalar::F64(v)) => Scalar::F64(v),
-        (ValueKind::F64, Scalar::I64(v)) => Scalar::F64(Real(v as f64)),
-        (ValueKind::F64, Scalar::U64(v)) => Scalar::F64(Real(v as f64)),
+        (ValueKind::F64, Scalar::I64(v)) => exact_float(v)?,
+        (ValueKind::F64, Scalar::U64(v)) => exact_float(v)?,
         (ValueKind::Timestamp, Scalar::I64(v)) => Scalar::Timestamp(v),
         (ValueKind::Date, Scalar::I64(v)) if i32::try_from(v).is_ok() => Scalar::Date(v as i32),
         (ValueKind::Uuid, Scalar::Str(text)) => match linqr::Uuid::parse_str(&text) {

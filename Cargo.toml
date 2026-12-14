@@ -27,7 +27,6 @@ edition = "2021"
 rust-version = "1.89"
 repository = "https://github.com/sylin-org/LinqR"
 publish = false
-readme = "README.md"
 # Integration tests use private workspace fixtures.
 exclude = ["/tests"]
 license = "MIT OR Apache-2.0"

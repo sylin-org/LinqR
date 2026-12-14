@@ -125,6 +125,9 @@ where
     >;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // SAFETY: `signals` and a running future are structurally pinned. A phase change drops
+        // the finished future in place and installs one that has not been polled. Nothing is
+        // moved out, and `WatchOn` has no `Drop` or `Unpin` implementation of its own.
         let this = unsafe { self.get_unchecked_mut() };
         loop {
             match &mut this.phase {

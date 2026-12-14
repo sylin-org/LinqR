@@ -784,6 +784,19 @@ fn scalar_to_sql(s: Scalar) -> Result<SqlValue, StorageError> {
     })
 }
 
+/// An integer read as a float must be that float exactly. A wider integer is refused, never rounded.
+fn exact_float(stored: impl Into<i128> + Copy + std::fmt::Display) -> Result<Scalar, StorageError> {
+    let wide: i128 = stored.into();
+    let float = wide as f64;
+    if float as i128 == wide {
+        Ok(Scalar::F64(Real(float)))
+    } else {
+        Err(StorageError::engine(format!(
+            "the stored integer {stored} is not exactly a 64-bit float"
+        )))
+    }
+}
+
 /// Decodes a SQLite-returned scalar into the requested query [`ValueType`].
 fn decode(ty: ValueType, raw: Scalar) -> Result<Scalar, StorageError> {
     Ok(match (ty.kind, raw) {
@@ -804,7 +817,7 @@ fn decode(ty: ValueType, raw: Scalar) -> Result<Scalar, StorageError> {
             }
             Scalar::F64(v)
         }
-        (ValueKind::F64, Scalar::I64(v)) => Scalar::F64(Real(v as f64)),
+        (ValueKind::F64, Scalar::I64(v)) => exact_float(v)?,
         (ValueKind::Timestamp, Scalar::I64(v)) => Scalar::Timestamp(v),
         (ValueKind::Date, Scalar::I64(v)) if i32::try_from(v).is_ok() => Scalar::Date(v as i32),
         (ValueKind::Uuid, Scalar::Bytes(v)) if v.len() == 16 => {

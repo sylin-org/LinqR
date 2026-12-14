@@ -1,54 +1,111 @@
 # LinqR
 
-**A native query engine for Rust.**
+**Ask your data a question in one line of Rust.**
 
-Express complex data operations in simple, readable Rust. Query collections,
-databases and live streams through a single, composable API.
+Your team needs to know how many open tickets nobody has picked up.
 
-**How many open tickets are unassigned?**
-
-<!-- example: unassigned -->
+<!-- example: readme_count -->
 ```rust
-let count = tickets.query(|t| t.open && t.assignee.is_none()).count().await?;
+let waiting = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?; // 2
 ```
 
-**How many points are those tickets worth?** Save the question and ask a `Vec` or SQLite.
+Simple, and Rust gives you other ways to write it. But now you need the tickets
+too. How do you get them without writing the condition twice?
 
-<!-- example: workload_points -->
+Give the rule a name.
+
+<!-- example: readme_rule -->
 ```rust
-let workload = Ticket::plan()
-    .query(|t| t.open && t.assignee.is_none())
-    .sum(|t| t.points);
+let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
 
-let local = tickets.exec(&workload).run()?;
-let stored = (&table).exec(&workload).await?;
+let count = tickets.apply(&unassigned).count().run()?; // 2
+let rows = tickets.apply(&unassigned).all().run()?; // tickets 41 and 43
 ```
 
-Both calls return a lazy `Exec` handle. Use `.run()` on a synchronous source or
-`.await` on any source. The vector sums matching tickets without collecting an
-intermediate list. SQLite computes the sum in the database and returns just the
-total. Both check for overflow.
-A source that can’t preserve the query’s meaning must [return an error](docs/PROVIDERS.md#errors).
+Which one should a reviewer open first? Keep the rule and say what you want from it.
 
-**Keep the dashboard up to date as tickets arrive.**
-
-<!-- example: follow -->
+<!-- example: readme_first -->
 ```rust
-let totals = feed.changes(&workload);
+let first = tickets
+    .apply(&unassigned)
+    .order_by(|t| t.points.desc())
+    .take(1)
+    .all()
+    .run()?; // ticket 43
 ```
 
-Matching tickets worth `0, 8, 0, 3` points produce **0, 8, 11**.
-[Render the first answer and stream updates](docs/SCENARIOS.md#19-render-a-total-and-follow-updates).
+Then the tickets move into a database. The rule stays as it is.
+
+<!-- example: readme_database -->
+```rust
+let count = (&table).apply(&unassigned).count().await?; // 2
+```
+
+SQLite does the counting and returns one number. For PostgreSQL the same rule
+becomes `(("open") AND (("assignee" IS NULL)))`.
+
+Now someone proposes a different rule: review every open ticket worth eight
+points or more. The count is two either way. Did anything change?
+
+<!-- example: readme_change -->
+```rust
+let proposed = Ticket::filter(|t| t.open && t.points >= 8);
+let joining = proposed.except(&unassigned);
+let leaving = unassigned.except(&proposed);
+
+let joins = tickets.apply(&joining).select(|t| t.id).all().run()?; // [42]
+let leaves = tickets.apply(&leaving).select(|t| t.id).all().run()?; // [41]
+```
+
+A rule is a value, so you can take one away from another.
+Ticket 42 joins the queue and ticket 41 leaves it.
+With no tickets at all, LinqR can still [build one that only the new rule accepts](docs/wiki/Test-a-rule.md).
+
+The team adopts the new rule and wants the dashboard to keep up as tickets arrive.
+
+<!-- example: readme_feed -->
+```rust
+let reviews = proposed.count();
+let updates = feed.changes(&reviews); // 1, then 2
+```
+
+[Run it in a new project](docs/wiki/Run-the-example.md) · [Follow the tour](https://github.com/sylin-org/LinqR/wiki) · [Connect your own database](docs/PROVIDERS.md) · [Look up an operator](docs/QUICKSHEET.md)
+
+<details>
+<summary>The four tickets behind these answers</summary>
+
+| Ticket | Open | Assignee | Points |
+| ---: | :---: | --- | ---: |
+| 41 | Yes | — | 3 |
+| 42 | Yes | Jo | 8 |
+| 43 | Yes | — | 13 |
+| 44 | No | — | 21 |
+
+</details>
+
+## How can a closure do that?
+
+`#[derive(Queryable)]` gives `Ticket` a typed stand-in for a row. LinqR runs
+your closure against it and records the comparisons it makes and the branches
+it takes. A misspelled field or a mismatched type is a compile error. Values
+the closure captures become bound parameters.
+
+Keep the closure pure, because LinqR may run it more than once. `q!` builds
+the same plan in a single pass when an expression has many branches.
+[Capture rules and limits](docs/QUERY.md#capture-a-predicate)
+
+A source that can't preserve a query's meaning [returns an error](docs/PROVIDERS.md#errors).
+A database adapter never fetches rows to finish the work in your process.
 
 ## Quick start
 
-During [LinqR:Prelude](docs/COMPATIBILITY.md#upgrading), APIs can change
-between releases. Use one checkout or pin every LinqR crate to the same Git revision.
+LinqR is in [Prelude](VISION.md#prelude), and APIs can change between releases.
 
-1. Add `linqr` under `[dependencies]` in `Cargo.toml`. This path assumes your project sits beside a `LinqR` checkout.
+1. Add `linqr` under `[dependencies]` in `Cargo.toml`. Add `rev = "…"` to pin a
+   revision, and use the same one for [every LinqR crate](docs/COMPATIBILITY.md#choose-dependencies).
 
    ```toml
-   linqr = { path = "../LinqR/core/linqr" }
+   linqr = { git = "https://github.com/sylin-org/LinqR" }
    ```
 
 2. Import the prelude and derive `Queryable` on your type.
@@ -57,32 +114,33 @@ between releases. Use one checkout or pin every LinqR crate to the same Git revi
    ```rust
    use linqr::prelude::*;
 
-   #[derive(Queryable)]
+   #[derive(Debug, Queryable)]
    struct Ticket {
+       id: i64,
        open: bool,
        assignee: Option<String>,
        points: i64,
    }
    ```
 
-3. Run the first query on a `Vec<Ticket>` with `.run()?` (or `.await?` inside `async fn`).
-   Keep query closures pure. LinqR may call them more than once.
+3. Ask a `Vec<Ticket>` the first question above. Use `.run()?`, or `.await?` in async code.
 
-[Run a complete example](docs/COMPATIBILITY.md#try-it-locally) · [Connect SQLite, PostgreSQL, MongoDB or a feed](docs/PROVIDERS.md)
+[Run the ticket example](docs/wiki/Run-the-example.md) builds the whole program
+with one crate and four rows. It needs no server and no async runtime.
 
-## What changed when the rule changed?
+## Where to go next
 
-A filter can also explain a decision. With the `verify` feature,
-`before.compare(&after).added.materialize::<Ticket>()?` can produce a ticket that
-only the new rule accepts. [Run the example](docs/COMPATIBILITY.md#try-it-locally)
-to check that ticket against both rules and reuse one question on a vector, SQLite and a feed.
-
-## Go further
-
-[Take the wiki tour](https://github.com/sylin-org/LinqR/wiki) · [Run the ticket example](docs/wiki/Run-the-example.md) · [Follow a count across sources](docs/wiki/Follow-a-count.md)
-
-[Operator quicksheet](docs/QUICKSHEET.md) · [Worked examples](docs/SCENARIOS.md) · [Query reference](docs/QUERY.md) · [.NET LINQ comparison](docs/LINQ-COMPARISON.md)
-
-[Tests and benchmarks](docs/VERIFICATION.md) · [Adapter guide](docs/ADAPTERS.md) · [Architecture](docs/ARCHITECTURE.md) · [Design principles](VISION.md#principles)
+| To | Start here |
+| --- | --- |
+| Learn it by following one problem | [The tour](https://github.com/sylin-org/LinqR/wiki) picks up where this page stops |
+| Connect a database, a feed or a directory | [Choosing a source](docs/PROVIDERS.md) |
+| Look up an operator | [Quicksheet](docs/QUICKSHEET.md) · [Query reference](docs/QUERY.md) |
+| See a problem like yours solved | [Worked examples](docs/SCENARIOS.md) |
+| Reuse a rule for validation or authorization | [Validate a batch](docs/SCENARIOS.md#12-validate-a-batch-and-audit-stored-rows) · [Share a filter with a policy engine](docs/SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary) |
+| Compare it with .NET LINQ | [Capability matrix](docs/LINQ-COMPARISON.md) |
+| Check the evidence | [What each source is tested for](docs/PROVIDERS.md#conformance-matrix) · [Tests and benchmarks](docs/VERIFICATION.md) |
+| Know what can change | [Compatibility](docs/COMPATIBILITY.md) · [Roadmap](docs/ROADMAP.md) |
+| Add a source of your own | [Adapter guide](docs/ADAPTERS.md) |
+| Understand the design | [Vision](VISION.md) · [Architecture](docs/ARCHITECTURE.md) · [Decisions](docs/adr/README.md) |
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your choice.

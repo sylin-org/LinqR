@@ -369,8 +369,13 @@ impl<T: Queryable> Columns<'_, T> {
         Ok(())
     }
 
+    /// The first refusal among the bound rules for one use of a column.
+    pub fn check_column(&self, column: &ColumnDef, usage: ColumnUsage) -> Result<(), Denied> {
+        self.0.iter().try_for_each(|g| g.check(column, usage))
+    }
+
     pub fn allows(&self, column: &ColumnDef, usage: ColumnUsage) -> bool {
-        self.0.iter().all(|g| g.check(column, usage).is_ok())
+        self.check_column(column, usage).is_ok()
     }
 
     /// Format cells of an authorized projection. Diagnostic presentation separately
@@ -493,6 +498,11 @@ impl<T: Queryable> Permit<T> {
 
     pub fn is_column_allowed(&self, column: &ColumnDef, usage: ColumnUsage) -> bool {
         self.columns.allows(column, usage)
+    }
+
+    /// Check one column use without a plan, keeping the guard's reason for a refusal.
+    pub fn check_column(&self, column: &ColumnDef, usage: ColumnUsage) -> Result<(), Denied> {
+        self.columns.check_column(column, usage)
     }
 
     pub fn present(&self, column: &ColumnDef, value: &Scalar) -> String {
@@ -767,6 +777,8 @@ where
     type Output = Result<Option<Item>, GuardedError<Err>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
+        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
         let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0) };
         inner.poll(cx).map(|res| res.map_err(GuardedError::Source))
     }

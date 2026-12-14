@@ -1,0 +1,13 @@
+# The standalone examples have their own manifests but share the workspace cache.
+[build]
+target-dir = "target"
+
+# The test profile inherits dev. Set CARGO_PROFILE_{DEV,TEST}_DEBUG=2 for debugging.
+[profile.dev]
+debug = 0
+
+# Cargo creates target/ before launching build scripts, tests and examples.
+[env]
+TMPDIR = { value = "target", relative = true, force = true }
+TEMP = { value = "target", relative = true, force = true }
+TMP = { value = "target", relative = true, force = true }

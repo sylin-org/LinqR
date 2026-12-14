@@ -129,6 +129,10 @@ impl<S: MemSource> MemSource for Scoped<S> {
         if self.filter.is_identity() { self.source.as_rows() } else { None }
     }
 
+    fn cursor_counts_own_input(&self) -> bool {
+        self.filter.is_identity() && self.source.cursor_counts_own_input()
+    }
+
     fn open_mem_cursor<'a, Out: 'a>(
         self,
         plan: LogicalPlan<Self::Entity>,
@@ -191,6 +195,10 @@ impl<S: MemSource + Clone> MemSource for &Scoped<S> {
 
     fn as_rows(&self) -> Option<crate::collections::prepared::Rows<'_, Self::Entity>> {
         Scoped::<S>::as_rows(self)
+    }
+
+    fn cursor_counts_own_input(&self) -> bool {
+        Scoped::<S>::cursor_counts_own_input(self)
     }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {

@@ -59,6 +59,10 @@ pin the same Git revision for every LinqR crate.
   and `TryStreamExt`.
 - For a [new database adapter](ADAPTERS.md), depend on `linqr-store` (`features = ["sql"]`
   or `features = ["doc"]`) and put `linqr-conformance` under `[dev-dependencies]`.
+  The conformance kit is not published to a registry. Take it from the same
+  checkout or Git revision as `linqr` and `linqr-store`. Cargo treats a registry
+  `linqr` and a Git `linqr` as two different crates, and the kit then certifies
+  neither.
 
 ## What to pin
 

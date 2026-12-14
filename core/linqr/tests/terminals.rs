@@ -377,7 +377,7 @@ fn pull_first_rows_pages_and_async_try_for_each_work_and_cancel_on_user_error() 
 }
 
 #[test]
-fn dx4_find_supports_u64_refs_string_keys_and_custom_key_attributes() {
+fn find_supports_u64_refs_string_keys_and_custom_key_attributes() {
     #[derive(Queryable, Debug, PartialEq)]
     struct User {
         #[linqr(key)]
@@ -429,7 +429,7 @@ fn dx4_find_supports_u64_refs_string_keys_and_custom_key_attributes() {
 }
 
 #[test]
-fn dx4_every_and_none_match_frontends_vacuous_truth_short_circuit_and_null_semantics() {
+fn every_and_none_match_frontends_vacuous_truth_short_circuit_and_null_semantics() {
     #[derive(Queryable, Debug)]
     struct ScoreRow {
         id: u64,
@@ -505,7 +505,7 @@ fn dx4_every_and_none_match_frontends_vacuous_truth_short_circuit_and_null_seman
 }
 
 #[test]
-fn dx4_top_bottom_and_pluck_agree_across_frontends_and_detached_plans() {
+fn top_bottom_and_pluck_agree_across_frontends_and_detached_plans() {
     let items = sample_items();
 
     // .top(3, |x| x.score) & .top(3, q!(|x| x.price * x.qty))

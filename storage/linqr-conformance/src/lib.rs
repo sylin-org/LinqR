@@ -282,12 +282,15 @@ impl ConformanceTarget for RejectAllDriver {
 }
 
 type Sabotage = fn(&mut PhysicalTemplate);
+/// Alters one value on its way into the driver, as an adapter that changes what it stores or binds.
+type Corruption = fn(&mut Scalar);
 
 /// Reuses the same instantiated test suite for every sabotage of a given driver.
 struct Mutated<'a, D> {
     driver: &'a D,
     name: &'static str,
     sabotage: Sabotage,
+    corruption: Option<Corruption>,
 }
 
 impl<D> Mutated<'_, D> {
@@ -295,6 +298,57 @@ impl<D> Mutated<'_, D> {
         let mut template = template.clone();
         (self.sabotage)(&mut template);
         template
+    }
+
+    /// The rows and bound values the driver receives, or `None` when this mutant leaves them alone.
+    /// A row keeps its values when none changes or when the change leaves a column's domain.
+    fn corrupt<T: TckEntity>(&self, seed: &[T], params: &[Scalar]) -> Option<(Vec<T>, Vec<Scalar>)> {
+        let corruption = self.corruption?;
+        let alter = |mut value: Scalar| {
+            corruption(&mut value);
+            value
+        };
+        let rows = seed
+            .iter()
+            .map(|row| {
+                let stored = row.leaf_scalars();
+                let altered: Vec<Scalar> = stored.iter().cloned().map(alter).collect();
+                if altered == stored {
+                    return row.duplicate();
+                }
+                T::try_from_row(&mut altered.into_iter()).unwrap_or_else(|_| row.duplicate())
+            })
+            .collect();
+        Some((rows, params.iter().cloned().map(alter).collect()))
+    }
+}
+
+/// An engine that keeps text as a C string stores it up to the first NUL.
+fn truncate_text_at_nul(value: &mut Scalar) {
+    if let Scalar::Str(text) = value {
+        if let Some(end) = text.find('\0') {
+            text.truncate(end);
+        }
+    }
+}
+
+/// Stores or binds zero in place of NaN and the infinities.
+fn coerce_non_finite_floats(value: &mut Scalar) {
+    if let Scalar::F64(float) = value {
+        if !float.0.is_finite() {
+            float.0 = 0.0;
+        }
+    }
+}
+
+/// Measures text in the other unit: bytes for `chars().count()`, scalar values for `len()`.
+fn swap_length_units(t: &mut PhysicalTemplate) {
+    for node in &mut t.nodes {
+        node.op = match node.op {
+            ExprNode::ByteLen(x) => ExprNode::CharCount(x),
+            ExprNode::CharCount(x) => ExprNode::ByteLen(x),
+            _ => continue,
+        };
     }
 }
 
@@ -306,23 +360,38 @@ impl<D: ConformanceTarget> ConformanceTarget for Mutated<'_, D> {
     }
 
     fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
-        self.driver.execute_rows(seed, &self.mutate(tpl), params)
+        match self.corrupt(seed, params) {
+            Some((seed, params)) => self.driver.execute_rows(&seed, &self.mutate(tpl), &params),
+            None => self.driver.execute_rows(seed, &self.mutate(tpl), params),
+        }
     }
 
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
-        self.driver.execute_count(seed, &self.mutate(tpl), params)
+        match self.corrupt(seed, params) {
+            Some((seed, params)) => self.driver.execute_count(&seed, &self.mutate(tpl), &params),
+            None => self.driver.execute_count(seed, &self.mutate(tpl), params),
+        }
     }
 
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
-        self.driver.execute_exists(seed, &self.mutate(tpl), params)
+        match self.corrupt(seed, params) {
+            Some((seed, params)) => self.driver.execute_exists(&seed, &self.mutate(tpl), &params),
+            None => self.driver.execute_exists(seed, &self.mutate(tpl), params),
+        }
     }
 
     fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
-        self.driver.execute_aggregate(seed, &self.mutate(tpl), params)
+        match self.corrupt(seed, params) {
+            Some((seed, params)) => self.driver.execute_aggregate(&seed, &self.mutate(tpl), &params),
+            None => self.driver.execute_aggregate(seed, &self.mutate(tpl), params),
+        }
     }
 
     fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        self.driver.execute_projected(seed, &self.mutate(tpl), params)
+        match self.corrupt(seed, params) {
+            Some((seed, params)) => self.driver.execute_projected(&seed, &self.mutate(tpl), &params),
+            None => self.driver.execute_projected(seed, &self.mutate(tpl), params),
+        }
     }
 
     fn execute_multi_projected<L: TckEntity, R: TckEntity>(
@@ -332,7 +401,12 @@ impl<D: ConformanceTarget> ConformanceTarget for Mutated<'_, D> {
         tpl: &PhysicalTemplate,
         params: &[Scalar],
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        self.driver.execute_multi_projected(left_seed, right_seed, &self.mutate(tpl), params)
+        match (self.corrupt(left_seed, params), self.corrupt(right_seed, &[])) {
+            (Some((left, params)), Some((right, _))) => {
+                self.driver.execute_multi_projected(&left, &right, &self.mutate(tpl), &params)
+            }
+            _ => self.driver.execute_multi_projected(left_seed, right_seed, &self.mutate(tpl), params),
+        }
     }
 }
 
@@ -3579,8 +3653,8 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         ));
     }
 
-    let caught = |name: &'static str, sabotage: Sabotage, sabotaged: &[CapabilityTag], exact: bool| -> Result<(), String> {
-        let mutant = run_conformance_suite(&Mutated { driver, name, sabotage });
+    let judged = |mutant: Mutated<'_, D>, sabotaged: &[CapabilityTag], exact: bool| -> Result<(), String> {
+        let mutant = run_conformance_suite(&mutant);
         let expected: Vec<_> = sabotaged.iter().copied().filter(|c| report.verified_capabilities.contains(c)).collect();
         if let Some(missed) = expected.iter().find(|c| !mutant.failed(**c)) {
             return Err(format!("{} around {} was not caught on {missed:?}", mutant.driver_name, report.driver_name));
@@ -3591,6 +3665,12 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
             return Err(format!("{} around {} failed {failed:?}, expected subset of {allowed:?} covering {expected:?}", mutant.driver_name, report.driver_name));
         }
         Ok(())
+    };
+    let caught = |name: &'static str, sabotage: Sabotage, sabotaged: &[CapabilityTag], exact: bool| {
+        judged(Mutated { driver, name, sabotage, corruption: None }, sabotaged, exact)
+    };
+    let caught_corrupting = |name: &'static str, corruption: Corruption, sabotaged: &[CapabilityTag]| {
+        judged(Mutated { driver, name, sabotage: |_| {}, corruption: Some(corruption) }, sabotaged, true)
     };
     caught(
         "Mutant::FilterDroppingDriver", drop_filters,
@@ -3767,5 +3847,12 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         &[CompositeAndLeftJoin],
         true,
     )?;
+    caught(
+        "Mutant::LengthUnitSwappingDriver", swap_length_units,
+        &[Utf8ByteLen, UnicodeCharCount],
+        true,
+    )?;
+    caught_corrupting("Mutant::NulTruncatingDriver", truncate_text_at_nul, &[NulInText])?;
+    caught_corrupting("Mutant::NonFiniteCoercingDriver", coerce_non_finite_floats, &[NonFiniteFloatGuard])?;
     Ok(report)
 }

@@ -1,6 +1,6 @@
 //! Certifies the JSON document provider across every capability and mutant
 //! and exercises `JsonDoc::new()`, `Db` / `Collection`, `Exec`, `Rows`, `Monitor`,
-//! `Permit`, `inner_join` / `left_join` / semi-joins, `seek_after`, and Step 2/3 operators.
+//! `Permit`, `inner_join` / `left_join` / semi-joins, `seek_after`, and the expression operators.
 
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError};
 use linqr::ir::{ColumnDef, EvalError};
@@ -186,6 +186,30 @@ fn out_of_domain_documents_return_engine_error_instead_of_panicking() {
     }
 }
 
+#[test]
+fn an_integer_in_a_float_field_is_read_exactly_or_refused() {
+    #[derive(linqr::Queryable, Debug)]
+    struct Reading {
+        ratio: f64,
+    }
+
+    // 2^53 and 2^63 are floats. Their odd neighbours and `u64::MAX` are not.
+    for (stored, exact) in [
+        (serde_json::json!({ "ratio": 3 }), Some(3.0)),
+        (serde_json::json!({ "ratio": 9_007_199_254_740_992_i64 }), Some(9_007_199_254_740_992.0)),
+        (serde_json::json!({ "ratio": 9_223_372_036_854_775_808_u64 }), Some(9_223_372_036_854_775_808.0)),
+        (serde_json::json!({ "ratio": 9_007_199_254_740_993_i64 }), None),
+        (serde_json::json!({ "ratio": i64::MAX }), None),
+        (serde_json::json!({ "ratio": u64::MAX }), None),
+    ] {
+        match (from_document::<Reading>(&stored), exact) {
+            (Ok(row), Some(expected)) => assert_eq!(row.ratio, expected),
+            (Err(err), None) => assert!(matches!(err, StorageError::Engine(_)), "{err:?}"),
+            (other, _) => panic!("{stored}: {other:?}"),
+        }
+    }
+}
+
 #[guard]
 #[derive(Queryable, Clone, Debug, PartialEq)]
 struct Item {
@@ -348,7 +372,7 @@ fn jsondoc_db_collection_exec_rows_monitor_scoped_permit_and_seek(
 }
 
 #[test]
-fn jsondoc_supports_step2_and_step3_operators() -> Result<(), StorageError> {
+fn jsondoc_supports_the_expression_operators() -> Result<(), StorageError> {
     let items = vec![
         Item {
             id: 1,

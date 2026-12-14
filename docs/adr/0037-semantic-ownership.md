@@ -131,5 +131,5 @@ the cause. The faster compound capture times do not imply a faster scan.
 As a separate control under the same mask, .NET 10.0.12 measured 32.5 ns for
 `Any(predicate)` on a first hit and 43.86 µs on a miss. `Where().Sum()` took
 431.77 µs and checked `foreach` took 86.81 µs. The first-hit result was sensitive
-to affinity. [Verification](../VERIFICATION.md#saved-plans-and-typed-expressions-on-vec)
+to affinity. [Verification](../VERIFICATION.md#the-open-tickets-benchmark)
 reports the normal scheduler results and commands.

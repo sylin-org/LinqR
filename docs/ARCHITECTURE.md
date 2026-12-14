@@ -25,7 +25,7 @@ Rust expression -> logical plan ---+-- stream -> incremental O(1) evaluation
 ```
 
 **Core** (`linqr`) defines the query language, observable semantics, collection execution,
-`Exec` / `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify` v2,
+`Exec` / `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify`,
 and `Router<T>`. **Store** (`linqr-store`) translates plans and join DAGs into value-free
 templates, provides the universal `Db<D>` / `Dataset<D, T>` driver shells, compiles SQL
 (`feature = "sql"`, including `advise_indexes`) and document pipelines (`feature = "doc"`),
@@ -41,11 +41,11 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | Path | Tier | Contents |
 | --- | --- | --- |
 | `core/linqr-macros` | core | `#[derive(Queryable)]` (>128-column direct proxy fields, `Option<Nested>`, unit enums), `#[derive(Projection)]` (value constructors without `*Proj` leak), `q!` (single- and multi-row), `filter!`, `#[rules]` (`#[must]` / `#[should]`), `#[guard(..)]` |
-| `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Exec` / `Rows` / `Pages` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<T>`), `verify` v2, `router` (`Router<T>`) |
+| `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Exec` / `Rows` / `Pages` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<T>`), `verify`, `router` (`Router<T>`) |
 | `core/linqr-fixture` | core | sample entities for workspace tests |
 | `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler + `advise_indexes`, `doc` pipeline compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
-| `storage/linqr-conformance` | storage | 42 capabilities, order-state comparison, 21 deliberately altered drivers, `certify`, schema-driven row generation |
+| `storage/linqr-conformance` | storage | 42 capabilities, order-state comparison, 24 deliberately altered drivers, `certify`, schema-driven row generation |
 | `adapters/linqr-sqlite` | adapter | zero-Tokio, zero-`serde_json` `Sqlite` (`in_memory`, `open`), `SyncDriver` and `AsyncDriver` (one cursor for both), checked integer/float/decimal UDFs, Unicode case folding, headless `compile_sqlite` |
 | `adapters/linqr-sqlx` | adapter & bridge | `Postgres` (`pool`, `tx`, `connect`) and `SqlxSqlite` (`pool`, `tx`) over `sqlx`, plus `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
 | `adapters/linqr-jsondoc` | adapter | `serde_json`-backed in-process document store (`JsonDoc::new()`) interpreting `linqr_store::doc::DocPipeline` |
@@ -70,7 +70,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `exec`, `rows`, `monitor` | lazy `Exec` / `ExecReport` (`IntoFuture` `.await` + sync `.run()`), pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
 | `group`, `join` | `AggregateSource`, server-pushed `GroupSpec`, `Rel<A, B>` / `RelatedTo<B>`, `FlatJoinExt` (`inner_join`, `left_join`, `NullableRow<R>`), `HasExt` (`has`, `lacks`, `with`, `without`, `having`) |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_query` |
-| `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`), `Guard` / `Permit<T>`, interval & string/enum/field-chain `verify` v2 (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
+| `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`), `Guard` / `Permit<T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
 
 ## 1. Entities, proxies and column types
 
@@ -200,7 +200,7 @@ and `f64` sums.
 ## 4. Conformance and multi-oracle verification
 
 `linqr-conformance` checks each [execution mode](PROVIDERS.md#conformance-matrix)
-against 42 capabilities. A further 21 deliberately altered drivers check whether
+against 42 capabilities. A further 24 deliberately altered drivers check whether
 the suite detects wrong answers. Managed SQLite and SQLite through SQLx have
 separate results.
 

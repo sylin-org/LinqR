@@ -9,8 +9,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   minimum-rust:
@@ -36,13 +34,17 @@ jobs:
       - run: cargo doc --locked --workspace --no-deps
         env:
           RUSTDOCFLAGS: -Dwarnings
-      - run: cargo clippy --locked --workspace --all-targets
+      - name: Build the reference with every feature, as docs.rs does
+        run: cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+      - name: Fail on lints that usually mark a defect and report the rest
+        run: cargo clippy --locked --workspace --all-targets -- -D clippy::suspicious
       - name: Report formatting differences
         run: cargo fmt --all --check --message-format short
         continue-on-error: true
       - name: Verify the publishable workspace without credentials
-        run: cargo publish --locked --workspace --registry crates-io --dry-run
-      - run: python3 .github/check_packages.py
+        run: python3 -B .github/check_packages.py
 
   workspace:
     strategy:
@@ -61,6 +63,7 @@ jobs:
       - run: cargo test --locked -p linqr --all-features --tests
       - run: cargo run --locked --manifest-path examples/tickets/Cargo.toml
       - run: cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
+      - run: cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
       - run: cargo run --locked -p linqr-integration --example live_total
 
   databases:
@@ -91,7 +94,7 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo +stable test --locked --release -p linqr-sqlx --tests -- --include-ignored
       - run: cargo +stable test --locked --release -p linqr-mongodb --test live -- --include-ignored
-      - run: cargo +stable run --locked --release --manifest-path examples/eligibility/Cargo.toml --target-dir target
+      - run: cargo +stable run --locked --release --manifest-path examples/eligibility/Cargo.toml
       - run: cargo +stable test --locked --release -p linqr-doc-tests
       - run: cargo +stable test --locked --release -p linqr-integration --test algebra
         env:
@@ -110,6 +113,6 @@ jobs:
       - run: rustup toolchain install 1.98.1 --profile minimal
       - run: rustup override set 1.98.1
       - name: Publish verified crates in dependency order
-        run: python3 .github/publish.py
+        run: python3 -B .github/publish.py
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

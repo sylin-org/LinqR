@@ -313,6 +313,8 @@ where
     type Output = Result<Option<Out>, StorageError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
+        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
         let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
         match fut.poll(cx) {
             Poll::Pending => Poll::Pending,
@@ -403,6 +405,8 @@ where
     type Output = Result<Vec<Out>, StorageError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
+        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
         let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
         match fut.poll(cx) {
             Poll::Pending => Poll::Pending,
@@ -426,6 +430,8 @@ where
     type Output = Result<Out, StorageError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: the inner future is structurally pinned. It is never moved out or replaced,
+        // and this wrapper has no `Drop` or `Unpin` implementation of its own.
         let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
         match fut.poll(cx) {
             Poll::Pending => Poll::Pending,

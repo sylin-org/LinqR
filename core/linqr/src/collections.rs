@@ -110,6 +110,12 @@ pub trait MemSource: LinqSource {
     #[doc(hidden)]
     fn exact_len(&self) -> Option<usize> { None }
 
+    /// Whether the input a pull cursor counts is this source's own rows. A narrowed
+    /// source hands its scan to the collection underneath, so that counter would also
+    /// cover the rows outside its scope.
+    #[doc(hidden)]
+    fn cursor_counts_own_input(&self) -> bool { true }
+
     /// Visit source items until the consumer returns false, preserving source errors.
     fn try_visit_until(self, mut visit: impl FnMut(Self::Item) -> Result<bool, EvalError>) -> Result<(), EvalError> {
         let mut more = true;
@@ -476,6 +482,12 @@ pub(crate) fn mem_facts<S: MemSource>(
     }
 }
 
+/// Facts for a pull cursor. See [`MemSource::cursor_counts_own_input`].
+fn mem_cursor_facts<S: MemSource>(source: &S, plan: &LogicalPlan<S::Entity>) -> RunFacts {
+    let facts = mem_facts(source, plan);
+    if source.cursor_counts_own_input() { facts } else { facts.without_input() }
+}
+
 pub(crate) fn exec_mem_whole_all<S: MemSource, Mon: Observe<S::Item>>(
     source: S,
     plan: &LogicalPlan<S::Entity>,
@@ -792,7 +804,7 @@ where
         M: 'a;
 
     fn initial_facts(&self, plan: &LogicalPlan<Self::Entity>) -> RunFacts {
-        mem_facts(self, plan)
+        mem_cursor_facts(self, plan)
     }
 
     fn open_rows<'a>(self, plan: Plan<Self::Entity, S::Entity, M>) -> Self::OpenFuture<'a>
@@ -821,7 +833,7 @@ where
     {
         self.validate_input()?;
         plan.logical.validate()?;
-        let facts = mem_facts(&self, &plan.logical);
+        let facts = mem_cursor_facts(&self, &plan.logical);
         let (facts, cursor) =
             self.open_mem_cursor(plan.logical, facts, |item, _| Ok(item))?;
         Ok((facts, ReadyCursor(cursor)))
@@ -856,7 +868,7 @@ where
         Out: 'a;
 
     fn initial_facts(&self, plan: &LogicalPlan<Self::Entity>) -> RunFacts {
-        mem_facts(self, plan)
+        mem_cursor_facts(self, plan)
     }
 
     fn open_rows<'a>(self, plan: Plan<Self::Entity, Out, Projected>) -> Self::OpenFuture<'a>
@@ -883,7 +895,7 @@ where
     {
         self.validate_input()?;
         plan.logical.validate()?;
-        let facts = mem_facts(&self, &plan.logical);
+        let facts = mem_cursor_facts(&self, &plan.logical);
         if plan.logical.has_group() {
             let mut seen_delta = 0u64;
             let (generation, rows) = grouped_population(
