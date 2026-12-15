@@ -17,7 +17,7 @@ use crate::monitor::{ActiveRun, Observe, RunFacts, RunReport};
 #[cfg(test)]
 use crate::query::{AsyncExecutor, Fetch};
 use crate::query::LinqSource;
-use crate::question::Question;
+use crate::question::{Question, Terminal};
 #[cfg(test)]
 use crate::question::Measures;
 use crate::rows::{AsyncCursor, RowSource, SyncRowSource};
@@ -308,6 +308,7 @@ trait Rule: Send + Sync {
     fn check(&self, column: &ColumnDef, usage: ColumnUsage) -> Result<(), Denied>;
     fn publish(&self, column: &ColumnDef, usage: ColumnUsage);
     fn replacement(&self, column: &ColumnDef, value: &Scalar, diagnostic: bool) -> Option<String>;
+    fn veils(&self, column: &ColumnDef) -> bool;
 }
 
 struct StoredGuard<Ctx, C> {
@@ -332,6 +333,10 @@ where
         self.guard
             .replacement(column, value, self.context.borrow(), diagnostic)
     }
+
+    fn veils(&self, column: &ColumnDef) -> bool {
+        self.guard.veil(column, self.context.borrow()).is_some()
+    }
 }
 
 /// The column policies of a binding, without its row predicates.
@@ -352,16 +357,52 @@ impl<T: Queryable> Columns<'_, T> {
         if self.0.is_empty() {
             return Ok(());
         }
-        let touches = collect_plan_touches(plan);
+        self.check_touches(&collect_plan_touches(plan), &BTreeSet::new(), notify)
+    }
+
+    /// The question's plan, and the columns its terminal writes into the answer as text.
+    /// That text is written without this handle's presentation, so each such column needs
+    /// `Explain` access and must not be veiled for the caller.
+    fn check_question(&self, plan: &LogicalPlan<T>, terminal: &impl Terminal) -> Result<(), Denied> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut touches = collect_plan_touches(plan);
+        let mut explained = BTreeSet::new();
+        terminal.explained(&mut |field| {
+            explained.insert(field.0);
+        });
+        touches.extend(explained.iter().map(|&fid| (fid, ColumnUsage::Explain)));
+        self.check_touches(&touches, &explained, true)
+    }
+
+    fn check_touches(
+        &self,
+        touches: &BTreeSet<(u16, ColumnUsage)>,
+        explained: &BTreeSet<u16>,
+        notify: bool,
+    ) -> Result<(), Denied> {
         let schema = T::schema();
         for rule in &self.0 {
-            for &(fid, usage) in &touches {
+            for &(fid, usage) in touches {
                 rule.check(schema.col(FieldId(fid)), usage)?;
+            }
+        }
+        for rule in &self.0 {
+            for &fid in explained {
+                let column = schema.col(FieldId(fid));
+                if rule.veils(column) {
+                    return Err(Denied {
+                        field: column.path.join("."),
+                        usage: ColumnUsage::Explain,
+                        reason: "an explanation would show a masked field in clear".into(),
+                    });
+                }
             }
         }
         if notify {
             for rule in &self.0 {
-                for &(fid, usage) in &touches {
+                for &(fid, usage) in touches {
                     rule.publish(schema.col(FieldId(fid)), usage);
                 }
             }
@@ -711,7 +752,7 @@ where
     R: LinqSource<Entity = S::Entity, Family = GuardedFamily<F>>
         + IntoRestricted<Entity = S::Entity, Base = S>,
     S: LinqSource<Family = F>,
-    Op: QuestionSync<S, Mon, F>,
+    Op: QuestionSync<S, Mon, F> + Terminal,
 {
     type Item = Op::Item;
     type Output = Op::Output;
@@ -726,7 +767,7 @@ where
         Mon: Observe<Self::Item>,
     {
         let source = source.into_restricted();
-        match source.columns.check_access(question.plan(), true) {
+        match source.columns.check_question(question.plan(), question.terminal()) {
             Ok(()) => Op::answer_sync(question, source.source, monitor)
                 .map_err(GuardedError::Source),
             Err(denied) => {
@@ -744,7 +785,7 @@ where
         + IntoRestricted<Entity = S::Entity, Base = S>,
     S: LinqSource<Family = F>,
     Q: Binding<Entity = S::Entity, Op = Op>,
-    Op: QuestionAsync<S, Mon, F, Q>,
+    Op: QuestionAsync<S, Mon, F, Q> + Terminal,
 {
     type Item = Op::Item;
     type Output = Op::Output;
@@ -757,7 +798,7 @@ where
     {
         let q = binding.question();
         let source = source.into_restricted();
-        match source.columns.check_access(q.plan(), true) {
+        match source.columns.check_question(q.plan(), q.terminal()) {
             Ok(()) => PrecheckedFuture::Running(Op::answer_async(binding, source.source, monitor), GuardedError::Source),
             Err(denied) => {
                 fail_monitor::<Self::Item, _, _>(monitor, &denied);
@@ -1508,5 +1549,58 @@ mod tests {
         let async_sum = block_on_ready(allowed_async.sum(|o| o.budget).into_future()).unwrap();
         assert_eq!(async_sum, Decimal::new(15050, 2));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// An audit writes the values its rules read into each explanation as text.
+    #[cfg(feature = "policy")]
+    #[test]
+    fn a_guarded_audit_needs_explain_access_and_refuses_a_masked_column() {
+        use crate::policy::Policy;
+
+        let orders = sample_orders();
+        let budget = Policy::<Order>::new()
+            .must("BUDGET", "a budget stays under 200", |o| o.budget < Decimal::new(200, 0))
+            .unwrap();
+        let region = Policy::<Order>::new()
+            .must("REGION", "an order ships within NA", |o| o.region == "NA")
+            .unwrap();
+        // An audit reads whole rows, so the caller holds every clearance.
+        let cleared = || Ctx { allow_pii: true, allow_budget: true, ..Ctx::default() };
+
+        // The guard is asked about `Explain`, and a permitted caller reads the value.
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
+        let ctx = cleared();
+        let audited = orders.as_slice().guarded(&guard, &ctx).audit(&budget).run().unwrap();
+        assert_eq!(audited.len(), 1);
+        assert_eq!(audited[0].1[0].clauses[0].actual, [("budget".to_owned(), "249.5".to_owned())]);
+        // Two classified columns are read into the row, and `budget` is filtered and explained.
+        assert_eq!(ctx.order_audits.load(Ordering::SeqCst), 4);
+
+        // A caller without the clearance is refused before any row is read.
+        let low = Ctx::default();
+        let denied = orders.as_slice().guarded(&guard, &low).audit(&budget).run().unwrap_err();
+        assert!(matches!(denied, GuardedError::Denied(_)));
+
+        // A masked column cannot be explained in clear, on the synchronous and awaited paths.
+        let masked = Guard::allow_unclassified().with(OrderPolicy).with(Mask);
+        let ctx = cleared();
+        let refusal = |denied: GuardedError<EvalError>| match denied {
+            GuardedError::Denied(d) => (d.field, d.usage),
+            other => panic!("{other}"),
+        };
+        let sync = orders.as_slice().guarded(&masked, &ctx).audit(&budget).run().unwrap_err();
+        assert_eq!(refusal(sync), ("budget".to_owned(), ColumnUsage::Explain));
+        let awaited = block_on_ready(orders.as_slice().guarded(&masked, &ctx).audit(&budget).into_future());
+        assert_eq!(refusal(awaited.unwrap_err()), ("budget".to_owned(), ColumnUsage::Explain));
+        assert_eq!(ctx.order_audits.load(Ordering::SeqCst), 0);
+
+        // Rules over other columns are still audited, and the masked value stays out of the text.
+        let audited = orders.as_slice().guarded(&masked, &ctx).audit(&region).run().unwrap();
+        assert_eq!(audited.len(), 1);
+        assert!(!format!("{:?}", audited[0].1).contains("249.5"));
+        // The explanation of a masked column is written through the handle's presentation.
+        let handle = orders.as_slice().guarded(&masked, &ctx);
+        let shown = budget.explain_with(&orders[1], handle.columns());
+        assert_eq!(shown[0].clauses[0].actual, [("budget".to_owned(), "0".to_owned())]);
     }
 }

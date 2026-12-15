@@ -160,12 +160,14 @@ pub(crate) fn from_hex(hex: &str) -> Result<Vec<u8>, StorageError> {
     if hex.len() % 2 != 0 {
         return Err(StorageError::engine("odd-length hex byte string"));
     }
-    (0..hex.len() / 2)
-        .map(|i| {
-            u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
-                .map_err(|_| StorageError::engine("invalid hex byte string"))
-        })
-        .collect()
+    // Read as bytes: a stored string can hold any character, and a `str` slice that splits
+    // one panics.
+    let digit = |byte: u8| char::from(byte).to_digit(16).map(|d| d as u8);
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(|| StorageError::engine("invalid hex byte string"))
 }
 
 fn bind(p: &Scalar) -> Value {
@@ -436,6 +438,19 @@ impl JsonDocDriver {
         Ok(())
     }
 
+    /// Appends ready-made JSON documents to the named collection, as another writer would
+    /// have stored them. A document is not checked against an entity. A comparison on a
+    /// field it lacks, or on an enum name the entity does not declare, is false, and reading
+    /// such a field into a row is an error. A value that is not a stored form, such as a
+    /// `$bytes` string that is not hex, is an error for every query over the collection.
+    pub fn insert_documents(&self, name: &str, docs: impl IntoIterator<Item = Value>) {
+        let mut map = self.collections.lock().unwrap();
+        let entry = map
+            .entry(name.to_owned())
+            .or_insert_with(|| Arc::new(Vec::new()));
+        Arc::make_mut(entry).extend(docs);
+    }
+
     /// Replaces `T`'s default collection with `rows`.
     pub fn replace<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
         self.replace_named(&collection_name(T::schema()), rows)
@@ -519,17 +534,17 @@ impl DriverBase for JsonDocDriver {
     fn explain_request(&self, req: PhysicalRequest<'_>, description: String) -> Self::Explanation {
         let (art, cache_hit) =
             compile_cached_jsondoc(&req.template).map_err(StorageError::unsupported)?;
+        // A step is the stage's name. Its fields and operators stay out of the report, as
+        // they do for a database, so a handle does not print the shape of its mandatory scope.
         let steps = art
             .stages
             .iter()
-            .map(|stage| {
-                let kind = match stage {
-                    DocVal::Doc(pairs) if pairs.len() == 1 && pairs[0].0 == "$sort" => {
-                        StepKind::Sort
-                    }
-                    _ => StepKind::Other,
-                };
-                PlanStep::new(eval::doc_val_to_json(stage).to_string(), kind)
+            .map(|stage| match stage {
+                DocVal::Doc(pairs) if pairs.len() == 1 => {
+                    let kind = if pairs[0].0 == "$sort" { StepKind::Sort } else { StepKind::Other };
+                    PlanStep::new(pairs[0].0.to_string(), kind)
+                }
+                _ => PlanStep::new("stage", StepKind::Other),
             })
             .collect();
         Ok(ExecutionPlan {

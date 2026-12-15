@@ -340,14 +340,17 @@ pub struct RuleAuditIssue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyAuditReport {
     pub issues: Vec<RuleAuditIssue>,
-    /// Rule codes whose predicates fell outside the decidable verifier fragment (`Unknown`).
+    /// Codes of the rules for which at least one check could not be decided (`Unknown`).
     pub unchecked_codes: Vec<String>,
 }
 
 #[cfg(feature = "policy")]
 impl PolicyAuditReport {
+    /// Whether every rule was checked and no issue was found. A rule the audit could not
+    /// decide is in [`unchecked_codes`](Self::unchecked_codes) and keeps the report from
+    /// being clean.
     pub fn is_clean(&self) -> bool {
-        self.issues.is_empty()
+        self.issues.is_empty() && self.unchecked_codes.is_empty()
     }
 }
 
@@ -386,19 +389,31 @@ impl<T: Queryable> Policy<T> {
                 Satisfiability::Satisfiable(_) => {}
             }
 
-            if matches!((!&rule_filter).is_satisfiable(), Satisfiability::Unsatisfiable) {
-                issues.push(RuleAuditIssue {
-                    code: entry.code.clone(),
-                    severity: entry.severity,
-                    kind: RuleAuditIssueKind::Tautology,
-                });
-                continue;
+            // One undecided check leaves the rule unchecked, whatever the other checks found.
+            let mut undecided = false;
+            match (!&rule_filter).is_satisfiable() {
+                Satisfiability::Unsatisfiable => {
+                    issues.push(RuleAuditIssue {
+                        code: entry.code.clone(),
+                        severity: entry.severity,
+                        kind: RuleAuditIssueKind::Tautology,
+                    });
+                    continue;
+                }
+                Satisfiability::Unknown => undecided = true,
+                Satisfiability::Satisfiable(_) => {}
             }
 
             let mut redundant = false;
-            if !prior_must_codes.is_empty()
-                && matches!(acc_must.is_subset_of(&rule_filter), Proof::Proven)
-            {
+            let mut implied_by_musts = false;
+            if !prior_must_codes.is_empty() {
+                match acc_must.is_subset_of(&rule_filter) {
+                    Proof::Proven => implied_by_musts = true,
+                    Proof::Unknown => undecided = true,
+                    Proof::Counterexample(_) => {}
+                }
+            }
+            if implied_by_musts {
                 issues.push(RuleAuditIssue {
                     code: entry.code.clone(),
                     severity: entry.severity,
@@ -408,10 +423,18 @@ impl<T: Queryable> Policy<T> {
                 });
                 redundant = true;
             } else if entry.severity == RuleSeverity::Warn {
-                if let Some((prior_code, _)) = prior_warns
-                    .iter()
-                    .find(|(_, w)| matches!(w.is_subset_of(&rule_filter), Proof::Proven))
-                {
+                let mut implied_by = None;
+                for (prior_code, warn) in &prior_warns {
+                    match warn.is_subset_of(&rule_filter) {
+                        Proof::Proven => {
+                            implied_by = Some(prior_code);
+                            break;
+                        }
+                        Proof::Unknown => undecided = true,
+                        Proof::Counterexample(_) => {}
+                    }
+                }
+                if let Some(prior_code) = implied_by {
                     issues.push(RuleAuditIssue {
                         code: entry.code.clone(),
                         severity: entry.severity,
@@ -442,9 +465,7 @@ impl<T: Queryable> Policy<T> {
                                 prior_must_codes.push(entry.code.clone());
                             }
                         }
-                        Satisfiability::Unknown => {
-                            unchecked_codes.push(entry.code.clone());
-                        }
+                        Satisfiability::Unknown => undecided = true,
                     }
                 }
                 RuleSeverity::Warn => {
@@ -452,6 +473,9 @@ impl<T: Queryable> Policy<T> {
                         prior_warns.push((entry.code.clone(), rule_filter));
                     }
                 }
+            }
+            if undecided {
+                unchecked_codes.push(entry.code.clone());
             }
         }
 
@@ -1296,6 +1320,27 @@ fn evaluate_filter_row<T: Queryable>(plan: &Filter<T>, row: &[Scalar]) -> Option
     Some(true)
 }
 
+/// Whether two columns compared with each other can share sampling points. Columns of one
+/// domain always can. Integer columns of different widths can, because their bounds become
+/// shared cuts. Any other pair is left undecided.
+fn domains_link(a: &crate::entity::ColumnDef, b: &crate::entity::ColumnDef) -> bool {
+    a.domain == b.domain
+        || matches!(
+            (a.domain, b.domain),
+            (ScalarDomain::Signed { .. }, ScalarDomain::Signed { .. })
+                | (ScalarDomain::Unsigned { .. }, ScalarDomain::Unsigned { .. })
+        )
+}
+
+/// The least and greatest value of an integer domain, as cut points.
+fn domain_bounds(domain: ScalarDomain) -> Vec<Scalar> {
+    match domain {
+        ScalarDomain::Signed { min, max } => vec![Scalar::I64(min), Scalar::I64(max)],
+        ScalarDomain::Unsigned { min, max } => vec![Scalar::U64(min), Scalar::U64(max)],
+        _ => Vec::new(),
+    }
+}
+
 fn search<T: Queryable>(
     a: &Filter<T>,
     b: &Filter<T>,
@@ -1323,7 +1368,7 @@ fn search<T: Queryable>(
         }
     }
     for &(u, v) in &collected.links {
-        if schema.col(u).ty != schema.col(v).ty {
+        if schema.col(u).ty != schema.col(v).ty || !domains_link(schema.col(u), schema.col(v)) {
             return Unknown;
         }
         let ru = find(&mut parent, u);
@@ -1351,6 +1396,14 @@ fn search<T: Queryable>(
                 }
                 shared.cuts.extend(fc.cuts.iter().cloned());
                 shared.uses_order |= fc.uses_order;
+            }
+            // Members whose ranges differ sample around every member's bounds. A value of
+            // one member then always has a representative that the other members sample.
+            let first = schema.col(members[0]).domain;
+            if members.iter().any(|&m| schema.col(m).domain != first) {
+                for &m in members {
+                    shared.cuts.extend(domain_bounds(schema.col(m).domain));
+                }
             }
             for &m in members {
                 merged_constraints.insert(m, (shared.clone(), density));
@@ -1431,6 +1484,7 @@ fn search<T: Queryable>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::CmpOp;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Queryable)]
     enum Status {
@@ -1593,6 +1647,69 @@ mod tests {
         assert_eq!((deal.min_price, deal.max_price, deal.ceiling), (11, 12, 13));
     }
 
+    /// `min_price < quota`, where `min_price` is `i64` and `quota` is `u8`. A closure cannot
+    /// compare columns of two integer types, so the test builds the comparison directly, as a
+    /// bridge from another policy language does.
+    fn price_below_quota(extra: Option<(CmpOp, i64)>) -> Filter<Deal> {
+        let field = |name: &str| {
+            let index = Deal::schema().columns.iter().position(|c| c.path == [name]).unwrap();
+            FieldId(index as u16)
+        };
+        Filter::try_from_expr(|b| {
+            let price = b.intern(N::Field(field("min_price")));
+            let quota = b.intern(N::Field(field("quota")));
+            let below = b.intern(N::Cmp(CmpOp::Lt, price, quota));
+            match extra {
+                None => below,
+                Some((op, value)) => {
+                    let literal = b.compare_literal(op, price, Scalar::I64(value));
+                    b.mk_and(below, literal)
+                }
+            }
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn columns_of_different_integer_widths_share_sampling_points() {
+        let nothing = Deal::filter(|_| false);
+        let admits = |f: &Filter<Deal>, price: i64, quota: u8| {
+            let deal = Deal {
+                id: 1,
+                status: Status::Draft,
+                min_price: price,
+                max_price: 0,
+                ceiling: 0,
+                margin: Decimal::from(1),
+                code: String::new(),
+                quota,
+                note: None,
+            };
+            f.matches(&deal).unwrap()
+        };
+
+        // A literal outside the narrow column's range must not hide the rows the rule admits.
+        for extra in [None, Some((CmpOp::Ne, 1000)), Some((CmpOp::Lt, 1000)), Some((CmpOp::Ne, -1000))] {
+            let rule = price_below_quota(extra);
+            assert!(admits(&rule, 0, 1));
+            let found = rule.is_satisfiable().materialize().unwrap().expect("a row the rule admits");
+            assert!(admits(&rule, found.min_price, found.quota));
+            assert!(nothing.compare(&rule).added.witness().is_some());
+            assert!(matches!(rule.is_subset_of(&nothing), Proof::Counterexample(_)));
+        }
+
+        // The only prices below a quota that are also above 253 are 254 with a quota of 255.
+        let top = price_below_quota(Some((CmpOp::Gt, 253)));
+        let found = top.is_satisfiable().materialize().unwrap().unwrap();
+        assert_eq!((found.min_price, found.quota), (254, 255));
+
+        // No `u8` exceeds 255, and no price below one is 255 or more.
+        assert_eq!(price_below_quota(Some((CmpOp::Ge, 255))).is_satisfiable(), Satisfiability::Unsatisfiable);
+        // A negative price is below every quota.
+        let negative = price_below_quota(Some((CmpOp::Lt, -5)));
+        assert!(negative.is_satisfiable().materialize().unwrap().unwrap().min_price < -5);
+    }
+
     #[test]
     fn proves_string_prefix_suffix_and_lexicographic_order() {
         // `starts_with("INV-")` implies `starts_with("INV")`:
@@ -1743,6 +1860,7 @@ mod tests {
 
         let report = policy.audit_rules();
         assert!(!report.is_clean());
+        assert!(report.unchecked_codes.is_empty());
         assert_eq!(
             report.issues,
             vec![
@@ -1762,5 +1880,39 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[cfg(feature = "policy")]
+    #[test]
+    fn an_audit_with_an_undecided_rule_is_not_clean() {
+        // `contains` is outside what the audit decides.
+        let undecided = Deal::policy()
+            .must("MENTIONS_X", "code mentions x", |d| d.code.contains("x"))
+            .unwrap();
+        let report = undecided.audit_rules();
+        assert!(report.issues.is_empty());
+        assert_eq!(report.unchecked_codes, ["MENTIONS_X"]);
+        assert!(!report.is_clean());
+
+        // A decided rule beside an undecided one leaves exactly that one unchecked, once.
+        let mixed = Deal::policy()
+            .must("POSITIVE_MIN", "min_price >= 100", |d| d.min_price >= 100)
+            .unwrap()
+            .must("MENTIONS_X", "code mentions x", |d| d.code.contains("x"))
+            .unwrap()
+            .warn("CAPPED", "ceiling < 500", |d| d.ceiling < 500)
+            .unwrap();
+        let report = mixed.audit_rules();
+        assert_eq!(report.unchecked_codes, ["MENTIONS_X"]);
+        assert!(!report.is_clean());
+
+        let decided = Deal::policy()
+            .must("POSITIVE_MIN", "min_price >= 100", |d| d.min_price >= 100)
+            .unwrap()
+            .warn("CAPPED", "ceiling < 500", |d| d.ceiling < 500)
+            .unwrap();
+        let report = decided.audit_rules();
+        assert!(report.unchecked_codes.is_empty());
+        assert!(report.is_clean());
     }
 }

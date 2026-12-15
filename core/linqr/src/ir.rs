@@ -2197,6 +2197,18 @@ pub(crate) fn eval_row(
     group_slot: &(impl Fn(u16, u16) -> Scalar + ?Sized),
 ) -> Result<Scalar, EvalError> {
     let rec = |child| eval_row(nodes, params, child, row, group_slot);
+    // A comparison reads a parameter in place. Copying one for every row would cost the
+    // parameter's whole length each time, whatever the row holds.
+    let operand = |child: ExprId| -> Result<std::borrow::Cow<'_, Scalar>, EvalError> {
+        match &nodes[child.0 as usize].op {
+            ExprNode::Param(pid) => {
+                let param = &params[pid.0 as usize];
+                param.validate()?;
+                Ok(std::borrow::Cow::Borrowed(param))
+            }
+            _ => rec(child).map(std::borrow::Cow::Owned),
+        }
+    };
     Ok(match &nodes[id.0 as usize].op {
         ExprNode::ConstBool(b) => Scalar::Bool(*b),
         ExprNode::Field(fid) => row(*fid).checked()?,
@@ -2223,9 +2235,9 @@ pub(crate) fn eval_row(
             Scalar::Bool(false)
         }
         ExprNode::Cmp(op, l, r) => {
-            let lv = rec(*l)?;
-            let rv = rec(*r)?;
-            if lv == Scalar::Null || rv == Scalar::Null {
+            let lv = operand(*l)?;
+            let rv = operand(*r)?;
+            if *lv == Scalar::Null || *rv == Scalar::Null {
                 return Ok(Scalar::Bool(false));
             }
             let ord = cmp_non_null(&lv, &rv);
@@ -2255,8 +2267,8 @@ pub(crate) fn eval_row(
         }
         ExprNode::IsNull(x) => Scalar::Bool(rec(*x)? == Scalar::Null),
         ExprNode::IsNotNull(x) => Scalar::Bool(rec(*x)? != Scalar::Null),
-        ExprNode::EqNullable(l, r) => Scalar::Bool(rec(*l)? == rec(*r)?),
-        ExprNode::NeNullable(l, r) => Scalar::Bool(rec(*l)? != rec(*r)?),
+        ExprNode::EqNullable(l, r) => Scalar::Bool(operand(*l)? == operand(*r)?),
+        ExprNode::NeNullable(l, r) => Scalar::Bool(operand(*l)? != operand(*r)?),
         ExprNode::Coalesce(l, r) => {
             let v = rec(*l)?;
             if v == Scalar::Null { rec(*r)? } else { v }

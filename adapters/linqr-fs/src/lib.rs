@@ -7,6 +7,8 @@
 //! File paths are UTF-8, relative to the supplied root and separated by '/'.
 //! A root is always a literal directory. Traversal includes descendants and
 //! never intentionally follows symbolic links. Unrepresentable paths fail the run.
+//! The walk classifies each path and then opens a directory by name, so a process that
+//! rewrites the tree during a walk can have it list what a link points to.
 //!
 //! ```no_run
 //! use linqr_fs::prelude::*;
@@ -71,7 +73,8 @@ pub struct FileEntry {
     pub depth: u32,
     /// Length in bytes for regular files, zero for other entries.
     pub size: u64,
-    /// Nanoseconds relative to the Unix epoch, if available.
+    /// Nanoseconds relative to the Unix epoch. `None` when the platform reports no time, or
+    /// a time outside the years 1677 to 2262 that this field can hold.
     pub modified_ns: Option<i64>,
     pub readonly: bool,
 }

@@ -288,21 +288,61 @@ impl Cx<'_> {
         self.ty(id).nullable
     }
 
+    /// Whether a comparison guards this operand against an absent or null value. A stored
+    /// document can lack a column the entity declares as required, so a column read is
+    /// guarded whatever its declared type.
+    fn guarded(&self, id: ExprId) -> bool {
+        self.nullable(id) || matches!(self.node(id), ExprNode::Field(_))
+    }
+
+    /// A predicate in expression form. A Boolean column is compared with `true`, as the
+    /// `{path: true}` query form compares it, so a stored value of another type is not
+    /// truthy.
+    pub(crate) fn test(&self, id: ExprId) -> DocVal {
+        match self.node(id) {
+            ExprNode::Field(_) | ExprNode::GroupSlot { .. } => {
+                d([("$eq", arr([self.agg(id), lit_bool(true)]))])
+            }
+            _ => self.agg(id),
+        }
+    }
+
+    /// The conjuncts of a checked filter that precede its first checked conjunct, in query
+    /// operator form. A row that fails one of them fails the filter before anything can
+    /// raise, so they can also run as an ordinary match ahead of the expression form. A
+    /// mandatory scope sits there, and then decides the same rows whatever the caller's
+    /// filter adds.
+    pub(crate) fn safe_prefix(&self, id: ExprId) -> Option<DocVal> {
+        let ExprNode::And(conjuncts) = self.node(id) else {
+            return None;
+        };
+        let safe: Vec<DocVal> = conjuncts
+            .iter()
+            .take_while(|&&c| !expression_is_fallible(self.nodes, c))
+            .map(|&c| self.matcher(c))
+            .collect();
+        match safe.len() {
+            0 => None,
+            1 => safe.into_iter().next(),
+            _ => Some(d([("$and", DocVal::Arr(safe))])),
+        }
+    }
+
     /// Aggregation expression with LinqR's two-valued, null-as-absent semantics.
     pub(crate) fn agg(&self, id: ExprId) -> DocVal {
         let many = |op: &str, v: &[ExprId]| {
-            d([(op, DocVal::Arr(v.iter().map(|x| self.agg(*x)).collect()))])
+            d([(op, DocVal::Arr(v.iter().map(|x| self.test(*x)).collect()))])
         };
         match self.node(id) {
             ExprNode::ConstBool(b) => d([("$literal", lit_bool(*b))]),
             ExprNode::Field(f) => self.field(*f),
             ExprNode::GroupSlot { generation, slot, .. } => self.group_slot(*generation, *slot),
             ExprNode::Param(p) => d([("$literal", DocVal::Param(*p))]),
-            ExprNode::Not(x) => d([("$not", arr([self.agg(*x)]))]),
+            ExprNode::Not(x) => d([("$not", arr([self.test(*x)]))]),
             ExprNode::And(v) | ExprNode::Or(v) if expression_is_fallible(self.nodes, id) => {
                 let and = matches!(self.node(id), ExprNode::And(_));
                 v.iter().rev().fold(lit_bool(and), |rest, &child| {
-                    let test = self.agg(child);
+                    let test = self.test(child);
                     let arms = if and {
                         [test, rest, lit_bool(false)]
                     } else {
@@ -330,9 +370,18 @@ impl Cx<'_> {
                 let side = |x: ExprId| if ordered { self.ranked(x) } else { self.agg(x) };
                 let mut parts: Vec<DocVal> = [*l, *r]
                     .into_iter()
-                    .filter(|x| self.nullable(*x))
+                    .filter(|x| self.guarded(*x))
                     .map(|x| present(self.agg(x)))
                     .collect();
+                // A stored name that the enum does not declare has no rank, and no order.
+                if ordered {
+                    parts.extend(
+                        [*l, *r]
+                            .into_iter()
+                            .filter(|x| self.ty(*x).is_enum() && !matches!(self.node(*x), ExprNode::Param(_)))
+                            .map(|x| d([("$gte", arr([self.ranked(x), lit_i32(0)]))])),
+                    );
+                }
                 parts.push(d([(name, arr([side(*l), side(*r)]))]));
                 if parts.len() == 1 {
                     parts.pop().expect("one part")
@@ -406,7 +455,7 @@ impl Cx<'_> {
             ExprNode::CaseWhen { arms, else_expr } => {
                 let branches = arms
                     .iter()
-                    .map(|(c, v)| d([("case", self.agg(*c)), ("then", self.agg(*v))]))
+                    .map(|(c, v)| d([("case", self.test(*c)), ("then", self.agg(*v))]))
                     .collect();
                 d([(
                     "$switch",
@@ -471,7 +520,13 @@ impl Cx<'_> {
             ExprNode::And(_) | ExprNode::Or(_)
                 if expression_is_fallible(self.nodes, id) =>
             {
-                d([("$expr", self.agg(id))])
+                // The expression keeps every conjunct in order. The safe prefix also runs as
+                // an ordinary match, so both forms must accept a row.
+                let checked = d([("$expr", self.agg(id))]);
+                match self.safe_prefix(id) {
+                    Some(prefix) => d([("$and", arr([prefix, checked]))]),
+                    None => checked,
+                }
             }
             ExprNode::And(v) => many("$and", v),
             ExprNode::Or(v) => many("$or", v),
@@ -702,7 +757,10 @@ impl Cx<'_> {
                     // A match can migrate into the source cursor and evaluate
                     // the rest of its batch. Keep this decision on the current
                     // document, downstream of the established order.
-                    let keep = d([("$cond", arr([self.agg(f), lit_str("$$KEEP"), lit_str("$$PRUNE")]))]);
+                    if let Some(prefix) = self.safe_prefix(f) {
+                        out.push(d([("$match", prefix)]));
+                    }
+                    let keep = d([("$cond", arr([self.test(f), lit_str("$$KEEP"), lit_str("$$PRUNE")]))]);
                     out.push(d([("$redact", keep)]));
                 } else {
                     out.push(d([("$match", self.matcher(f))]));

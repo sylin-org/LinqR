@@ -722,21 +722,26 @@ fn extract_dnf_triggers(arena: &PlanArena, id: ExprId) -> BranchSet {
                 return BranchSet::Impossible;
             }
             let mut vals = Vec::new();
+            let mut holds_null = false;
             for elem in list {
-                if matches!(elem, Scalar::Invalid(_)) {
-                    return BranchSet::Unindexed;
-                }
-                if !matches!(elem, Scalar::Null) {
-                    vals.push(elem.clone());
+                match elem {
+                    Scalar::Invalid(_) => return BranchSet::Unindexed,
+                    Scalar::Null => holds_null = true,
+                    value => vals.push(value.clone()),
                 }
             }
-            if vals.is_empty() {
-                BranchSet::Impossible
-            } else if vals.len() <= MAX_INSET_KEYS {
-                BranchSet::Branches(vec![vec![TriggerAtom::InSet(*fid, vals)]])
-            } else {
-                BranchSet::Unindexed
+            if vals.len() > MAX_INSET_KEYS {
+                return BranchSet::Unindexed;
             }
+            let mut branches = Vec::new();
+            if !vals.is_empty() {
+                branches.push(vec![TriggerAtom::InSet(*fid, vals)]);
+            }
+            // A list that holds null accepts a row whose field is null, as the filter does.
+            if holds_null {
+                branches.push(vec![TriggerAtom::IsNull(*fid)]);
+            }
+            BranchSet::Branches(branches)
         }
         ExprNode::StartsWith(x, pid) => match arena.node(*x) {
             ExprNode::Field(fid) => match &arena.params[pid.0 as usize] {
@@ -987,5 +992,40 @@ mod tests {
             router.route(&ev_short_circuited_nan),
             Err(EvalError::NonFiniteFloat)
         ));
+    }
+
+    #[test]
+    fn a_list_that_holds_null_routes_rows_whose_field_is_null() {
+        #[derive(Clone, Debug, Queryable)]
+        struct Signal {
+            id: i64,
+            tag: Option<String>,
+        }
+        let signal = |id, tag: Option<&str>| Signal { id, tag: tag.map(str::to_owned) };
+
+        let filters = [
+            Signal::filter(|s| s.tag.is_in([None, Some("vip".to_owned())])),
+            Signal::filter(|s| s.tag.is_in([None::<String>])),
+            Signal::filter(|s| s.tag.is_in([Some("vip".to_owned()), Some("staff".to_owned())])),
+            Signal::filter(|s| s.id > 0 && s.tag.is_in([None, Some("staff".to_owned())])),
+        ];
+        let mut router = Router::<Signal>::new();
+        let ids: Vec<SubId> = filters.iter().map(|f| router.subscribe(f.clone()).unwrap()).collect();
+
+        // Every delivery is exactly what each filter decides on its own.
+        for event in [signal(1, None), signal(2, Some("vip")), signal(3, Some("staff")), signal(4, Some("guest")), signal(0, None)] {
+            let expected: Vec<SubId> = filters
+                .iter()
+                .zip(&ids)
+                .filter(|(f, _)| f.matches(&event).unwrap())
+                .map(|(_, id)| *id)
+                .collect();
+            assert_eq!(router.route(&event).unwrap(), expected, "{event:?}");
+        }
+        assert_eq!(router.route(&signal(1, None)).unwrap(), [ids[0], ids[1], ids[3]]);
+
+        // Leaving removes the null posting with the others.
+        router.unsubscribe(ids[1]);
+        assert_eq!(router.route(&signal(1, None)).unwrap(), [ids[0], ids[3]]);
     }
 }

@@ -575,3 +575,26 @@ fn file_terminals_observe_the_same_window_as_the_inventory() {
         }
     }
 }
+
+#[test]
+fn a_file_dated_outside_the_nanosecond_range_is_listed_without_a_time() {
+    let dir = tree();
+    let far = disk::File::options().write(true).open(dir.path().join("other.txt")).unwrap();
+    // The year 2302. Nanoseconds in an `i64` end in 2262.
+    let dated = std::time::UNIX_EPOCH + Duration::from_secs(332 * 365 * 86_400);
+    if far.set_modified(dated).is_err() {
+        eprintln!("SKIPPED: this filesystem does not hold a time in 2302");
+        return;
+    }
+    drop(far);
+
+    let entries = &fs.files(dir.path());
+    // A query that never looks at the file, or at its time, is not disturbed by it.
+    assert_eq!(entries.query(|f| f.matching("**/*.rs")).count().run().unwrap(), 3);
+    assert_eq!(entries.count().run().unwrap(), 5);
+    // The time is neither before nor after any moment, and can be asked for by its absence.
+    let undated = entries.query(|f| f.modified_ns.is_none()).select(|f| f.path).run().unwrap();
+    assert_eq!(undated, ["other.txt"]);
+    assert_eq!(entries.query(|f| f.modified_ns > Some(0)).count().run().unwrap(), 4);
+    assert_eq!(entries.query(|f| f.modified_ns < Some(i64::MAX)).count().run().unwrap(), 4);
+}

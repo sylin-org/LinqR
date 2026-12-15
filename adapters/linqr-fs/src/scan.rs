@@ -106,19 +106,15 @@ impl Entries {
                 .extension()
                 .and_then(|x| x.to_str())
                 .map(str::to_owned);
-            let modified_ns = meta
-                .modified()
-                .ok()
-                .map(|t| {
-                    let ns = match t.duration_since(UNIX_EPOCH) {
-                        Ok(d) => d.as_nanos() as i128,
-                        Err(e) => -(e.duration().as_nanos() as i128),
-                    };
-                    i64::try_from(ns).map_err(|_| {
-                        error(ErrorKind::InvalidData, "timestamp outside nanosecond range")
-                    })
-                })
-                .transpose()?;
+            // Anyone who can write a file can date it outside the range of the field. Such
+            // a time is not available as nanoseconds, and the entry is still listed.
+            let modified_ns = meta.modified().ok().and_then(|t| {
+                let ns = match t.duration_since(UNIX_EPOCH) {
+                    Ok(d) => i128::try_from(d.as_nanos()).ok()?,
+                    Err(e) => -i128::try_from(e.duration().as_nanos()).ok()?,
+                };
+                i64::try_from(ns).ok()
+            });
             let size = if meta.is_file() { meta.len() } else { 0 };
             return Ok(Some(FileEntry {
                 path: path_text,

@@ -9,6 +9,15 @@ additions, then follows filesystem changes without polling. Paths are UTF-8,
 relative to the root and separated by `/`. Traversal never intentionally
 follows a symbolic link.
 
+The walk classifies each path and then opens a directory by name. A process
+that can rewrite the tree during a walk can swap a directory for a link between
+those two steps, and the walk then lists what the link points to. Entries read
+that way keep paths under the root. Query a tree that only trusted processes
+can modify when the listing must stay inside it.
+
+`modified_ns` is `None` for a file dated outside the years 1677 to 2262, which
+is the range of nanoseconds in an `i64`. Such a file is still listed.
+
 ## Example
 
 ```rust

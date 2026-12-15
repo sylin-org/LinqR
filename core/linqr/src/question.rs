@@ -125,6 +125,11 @@ pub trait Terminal: Clone {
     }
 
     fn describe<T: Queryable>(&self, plan: &LogicalPlan<T>) -> String;
+
+    /// Columns whose values this terminal writes into its answer as text, outside any
+    /// projection. A guarded handle asks for
+    /// [`ColumnUsage::Explain`](crate::ir::ColumnUsage::Explain) on each one.
+    fn explained(&self, _visit: &mut dyn FnMut(crate::ir::FieldId)) {}
 }
 
 /// Terminal counting surviving rows.

@@ -606,6 +606,12 @@ impl Cx<'_> {
             if let Some(i) = blocks[start..].iter().position(|b| b.checked_filter(self.nodes)) {
                 let (prefix, tail) = blocks.split_at(start + i);
                 let order = self.compile_block_slice(prefix, out)?;
+                // The fold reads every row that reaches it into one group. Rows that its
+                // first filter refuses before anything can raise, such as rows outside a
+                // mandatory scope, are matched away ahead of the sort and the group.
+                if let Some(safe) = tail[0].filter.and_then(|f| self.safe_prefix(f)) {
+                    out.push(d([("$match", safe)]));
+                }
                 if order.is_empty() {
                     out.push(d([("$sort", d([("_id", lit_i32(1))]))]));
                 }
@@ -637,7 +643,7 @@ impl Cx<'_> {
 
         for (i, b) in blocks.iter().enumerate() {
             if let Some(f) = b.filter {
-                keep = cond(keep, row.agg(f), lit_bool(false));
+                keep = cond(keep, row.test(f), lit_bool(false));
             }
             let (skip, take) = match b.window {
                 PhysicalWindow::Unbounded => continue,

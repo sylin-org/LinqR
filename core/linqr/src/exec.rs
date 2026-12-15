@@ -837,6 +837,10 @@ impl<T: Queryable> Terminal for AuditOp<T> {
     fn describe<E: Queryable>(&self, _plan: &LogicalPlan<E>) -> String {
         "audit".into()
     }
+
+    fn explained(&self, visit: &mut dyn FnMut(crate::ir::FieldId)) {
+        self.policy.visit_fields(visit);
+    }
 }
 
 // ============================================================================

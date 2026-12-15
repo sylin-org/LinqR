@@ -23,7 +23,7 @@ can report about progress. Unsupported operations return an [error](#errors).
 | MongoDB | `linqr-mongodb` | `MongoSync::db(&db)` runs synchronously (`.run()?`); `Mongo::db(&db)` and `Mongo::connect(..)` use the native async driver (`.await?`). |
 | Live streams | `linqr-stream` | `Feed` consumes an async stream as rows arrive. |
 | Files | `linqr-fs` | [List entries or follow changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
-| Guarded wire JSON | `linqr-wire` | Exposes `Guard`-filtered JSON Schema / MCP descriptors and executes bounded `ScalarRow` JSON queries. Comparisons and `in` lists bind JSON numbers to the field’s float width. Values outside the finite range are refused. |
+| Guarded wire JSON | `linqr-wire` | Exposes `Guard`-filtered JSON Schema / MCP descriptors and executes bounded `ScalarRow` JSON queries: every request has a row limit, a field sorts once, a filter nests at most 64 levels and its `in` lists hold at most 1,024 values together. Comparisons and `in` lists bind JSON numbers to the field’s float width. Values outside the finite range are refused. |
 
 ## Try the ticket queries
 
@@ -172,6 +172,13 @@ MongoDB stores a `Date` as midnight on that date. It orders binary data by lengt
 adapter refuses `BytesOrder` and `min` or `max` on `Vec<u8>`. Because MongoDB's `$toLower` and
 `$toUpper` fold ASCII only, `linqr-mongodb` refuses `CaseFold` (`to_lowercase`, `to_uppercase`,
 `icontains`, `istarts_with`, `iends_with`, `ieq`).
+
+A document store holds what any writer put there. On JsonDoc and MongoDB, a comparison is
+false for a document that lacks the compared field, holds null in it, or holds an enum name
+the entity does not declare, and a Boolean column counts only when it holds `true`. A
+mandatory scope's conjuncts run as query operators ahead of any checked expression, so the
+scope selects the same documents whatever the caller's query adds. Reading such a field
+into a row is an error.
 
 Managed SQLite and JsonDoc read an integer stored in an `f64` field when it is
 that float exactly, such as 2^53. They return an error for a wider integer such

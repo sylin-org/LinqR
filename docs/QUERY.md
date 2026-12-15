@@ -481,7 +481,9 @@ assert_eq!((report.progress.seen, report.progress.yielded), (Some(3), 2));
 `#[rules]` on an `impl Entity` block lowers methods across `&T`, unadorned closures and `q!`,
 and harvests `#[must]` / `#[should]` doc-comments into `Entity::policy()`. `Policy<T>`
 validates batches, explains failed clauses, audits sources (`.audit(&policy)`), and checks for
-redundant or contradictory rules (`policy.audit_rules()`).
+redundant or contradictory rules (`policy.audit_rules()`). The report lists a rule it could
+not decide in `unchecked_codes`, and `is_clean()` is true only when that list and the issues
+are both empty.
 
 Save an audit with `Ticket::plan().audit(&policy)` and run it on multiple sources
 with `source.ask(&audit)`. Its plan contains the violation predicate.
@@ -520,6 +522,10 @@ columns still require a permit. A row scope alone leaves columns unrestricted.
 any rows. It applies to presented scalars, including wire JSON. A typed Rust value
 keeps its original data. Filtering or sorting on a masked field needs an explicit
 permit. Cursor keys must be unmasked. `ColumnUsage::Explain` covers diagnostics.
+An audit writes the values its rules read into each explanation, so a guarded handle
+asks for `Explain` on those columns and refuses the audit when one of them is masked.
+Explain such a row with `policy.explain_with(&row, handle.columns())`, which writes the
+masked form.
 
 With `feature = "router"`,
 `Router<T>` indexes saved filters. Use `route` for an incoming event and `route_cdc`

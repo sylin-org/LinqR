@@ -9,6 +9,12 @@ compiles them against an entity's schema. Values bind as parameters. A
 refused column reports the refusal and nothing about its type. Rows come back
 as JSON objects, with veiled columns already replaced.
 
+A request is bounded whatever it holds. `WireLimits` gives every request a row
+limit. A field sorts once, a filter nests at most 64 levels, and its `in` lists
+hold at most 1,024 values together. An error message escapes control characters
+and shortens long request text. Limit the size of the request body where you
+receive it.
+
 `entity_json_schema` and `mcp_query_tool_descriptor` describe the permitted
 surface as JSON Schema and as an MCP tool, for REST endpoints and agents.
 
@@ -44,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The caller sees tenant 42 only, whatever the request asks for.
     let permit = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 42));
-    let limits = WireLimits { default_take: Some(10), max_take: 50 };
+    let limits = WireLimits { default_take: 10, max_take: 50 };
     let rows = request.execute_sync(&tickets, Some(&permit), limits)?;
 
     assert_eq!(rows, [json!({ "id": 42, "points": 8 }), json!({ "id": 41, "points": 3 })]);

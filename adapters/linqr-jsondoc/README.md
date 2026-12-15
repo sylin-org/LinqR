@@ -9,6 +9,10 @@ compiler in `linqr-store` with `linqr-mongodb`. It is not a MongoDB emulator:
 certify a query on the engine that will run it. Nested structs are nested
 objects and an enum is its variant name.
 
+`insert_documents` on the driver stores ready-made JSON documents, as another
+writer would have left them. A comparison is false for a document that lacks
+the compared field or holds an enum name the entity does not declare.
+
 ## Example
 
 ```rust

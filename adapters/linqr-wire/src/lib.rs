@@ -15,6 +15,10 @@
 //!   [Compiled] operations. Binding a source retains the original restriction
 //!   and checks the caller's stages against that source. JSON output applies
 //!   all bound views. Literals travel as parameters in the plan arena.
+//! - A request is bounded whatever it holds. [`WireLimits`] gives every request a row
+//!   limit. A field sorts once, a filter nests at most [`MAX_FILTER_DEPTH`] levels, and its
+//!   `in` lists hold at most [`MAX_IN_VALUES`] values together. The size of the request
+//!   body is the receiving server's to limit.
 //! - [`scalar_row_to_json`] and [`rows_to_json`] encode projected [`ScalarRow`]s
 //!   back into JSON objects, applying any [`Permit`] veil or redaction.
 //!
@@ -50,7 +54,7 @@
 //!
 //!     // The caller sees tenant 42 only, whatever the request asks for.
 //!     let permit = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 42));
-//!     let limits = WireLimits { default_take: Some(10), max_take: 50 };
+//!     let limits = WireLimits { default_take: 10, max_take: 50 };
 //!     let rows = request.execute_sync(&tickets, Some(&permit), limits)?;
 //!
 //!     assert_eq!(rows, [json!({ "id": 42, "points": 8 }), json!({ "id": 41, "points": 3 })]);
@@ -76,12 +80,42 @@ use linqr::question::Question;
 use linqr::seek::{Cursor, SeekError, SeekPage};
 use linqr::value::{Date, Decimal, Timestamp, Uuid};
 use linqr::PlanAlgebraError;
+use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
 const JSON_SCHEMA_DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+
+/// The deepest nesting of `and`, `or` and `not` a request's filter may have.
+pub const MAX_FILTER_DEPTH: usize = 64;
+
+/// The most values the `in` lists of one filter may hold together. A list is compared with
+/// every row a query visits, so the values of a request are counted as one total.
+pub const MAX_IN_VALUES: usize = 1_024;
+
+/// Request text inside an error message. Control characters are escaped and long text is cut,
+/// so a message is safe to log and stays short whatever the request held.
+struct Shown<'a>(&'a str);
+
+impl fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MOST: usize = 120;
+        let mut chars = self.0.chars();
+        for c in chars.by_ref().take(MOST) {
+            if c.is_control() {
+                write!(f, "{}", c.escape_default())?;
+            } else {
+                f.write_char(c)?;
+            }
+        }
+        if chars.next().is_some() {
+            f.write_char('…')?;
+        }
+        Ok(())
+    }
+}
 
 /// Errors produced when parsing, validating, authorizing, or compiling a [`WireQuery`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +138,11 @@ pub enum WireError {
     EmptyProjection,
     /// `select` named the same field more than once.
     DuplicateProjection(String),
+    /// `order_by` named the same field more than once.
+    DuplicateSort(String),
+    /// The `in` lists of a filter held more than [`MAX_IN_VALUES`] values together. `field`
+    /// names the list that passed the limit.
+    TooManyListValues { field: String, max: usize },
     /// A keyset pagination cursor token or seek configuration was invalid.
     InvalidCursor(String),
     /// JSON deserialization failed.
@@ -113,7 +152,7 @@ pub enum WireError {
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownField(field) => write!(f, "unknown field `{field}`"),
+            Self::UnknownField(field) => write!(f, "unknown field `{}`", Shown(field)),
             Self::AccessDenied(denied) => denied.fmt(f),
             Self::TypeMismatch {
                 field,
@@ -121,10 +160,12 @@ impl fmt::Display for WireError {
                 detail,
             } => write!(
                 f,
-                "type mismatch for `{field}` (expected {expected}): {detail}"
+                "type mismatch for `{}` (expected {expected}): {}",
+                Shown(field),
+                Shown(detail)
             ),
             Self::ValueOutOfRange { field, detail } => {
-                write!(f, "value out of range for `{field}`: {detail}")
+                write!(f, "value out of range for `{}`: {}", Shown(field), Shown(detail))
             }
             Self::TakeExceedsLimit { requested, max } => {
                 write!(f, "requested take {requested} exceeds max_take {max}")
@@ -133,10 +174,18 @@ impl fmt::Display for WireError {
                 f.write_str("projection requires at least one permitted column")
             }
             Self::DuplicateProjection(field) => {
-                write!(f, "`select` names `{field}` more than once")
+                write!(f, "`select` names `{}` more than once", Shown(field))
             }
-            Self::InvalidCursor(reason) => write!(f, "invalid cursor: {reason}"),
-            Self::Json(err) => write!(f, "invalid wire JSON: {err}"),
+            Self::DuplicateSort(field) => {
+                write!(f, "`order_by` names `{}` more than once", Shown(field))
+            }
+            Self::TooManyListValues { field, max } => write!(
+                f,
+                "the `in` lists of a filter hold more than {max} values together (at `{}`)",
+                Shown(field)
+            ),
+            Self::InvalidCursor(reason) => write!(f, "invalid cursor: {}", Shown(reason)),
+            Self::Json(err) => write!(f, "invalid wire JSON: {}", Shown(err)),
         }
     }
 }
@@ -205,19 +254,21 @@ pub struct WireSeekPage {
     pub has_more: bool,
 }
 
-/// Server-enforced row limit policy applied when compiling a [`WireQuery`].
+/// Server-enforced row limit policy applied when compiling a [`WireQuery`]. Every request is
+/// bounded: one that names no `take` receives `default_take` rows at most.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WireLimits {
-    /// Applied when `WireQuery::take` is `None` (clamped to `max_take`).
-    pub default_take: Option<usize>,
-    /// Hard upper bound on `WireQuery::take`.
+    /// The row limit of a request that names no `take`. A value above `max_take` counts as
+    /// `max_take`.
+    pub default_take: usize,
+    /// The most rows any request receives. A request whose `take` exceeds it is refused.
     pub max_take: usize,
 }
 
 impl Default for WireLimits {
     fn default() -> Self {
         Self {
-            default_take: Some(50),
+            default_take: 50,
             max_take: 500,
         }
     }
@@ -276,8 +327,12 @@ impl From<WireSortDir> for SortDir {
 }
 
 /// Structured, injection-free filter AST deserialized from JSON.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+///
+/// A filter object has exactly one shape: `and`, `or`, `not`, or a `field` with an `op` and an
+/// optional `value`. Reading one takes a single pass and refuses nesting deeper than
+/// [`MAX_FILTER_DEPTH`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
 pub enum WireFilter {
     And {
         and: Vec<WireFilter>,
@@ -291,20 +346,123 @@ pub enum WireFilter {
     Predicate {
         field: String,
         op: WireOp,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "deserialize_present_opt"
-        )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         value: Option<Value>,
     },
 }
 
-fn deserialize_present_opt<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Value::deserialize(deserializer).map(Some)
+impl<'de> Deserialize<'de> for WireFilter {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        FilterAt { depth: 1 }.deserialize(deserializer)
+    }
+}
+
+/// Reads one filter object at a known nesting depth. A derived untagged reader buffers each
+/// object and reads it once per shape, at every level, so a nested request cost memory in
+/// proportion to its size times its depth.
+#[derive(Clone, Copy)]
+struct FilterAt {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for FilterAt {
+    type Value = WireFilter;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<WireFilter, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+/// Reads the filters of an `and` or `or` list, each one level below `depth`.
+struct FiltersBelow {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for FiltersBelow {
+    type Value = Vec<WireFilter>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Vec<WireFilter>, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FiltersBelow {
+    type Value = Vec<WireFilter>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list of filters")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<WireFilter>, A::Error> {
+        let mut filters = Vec::new();
+        while let Some(filter) = seq.next_element_seed(FilterAt { depth: self.depth + 1 })? {
+            filters.push(filter);
+        }
+        Ok(filters)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum FilterKey {
+    And,
+    Or,
+    Not,
+    Field,
+    Op,
+    Value,
+}
+
+impl<'de> Visitor<'de> for FilterAt {
+    type Value = WireFilter;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a filter object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireFilter, A::Error> {
+        if self.depth > MAX_FILTER_DEPTH {
+            return Err(A::Error::custom(format_args!(
+                "a filter nests deeper than {MAX_FILTER_DEPTH} levels"
+            )));
+        }
+        let (mut and, mut or, mut not) = (None, None, None);
+        let (mut field, mut op, mut value) = (None::<String>, None::<WireOp>, None::<Value>);
+        fn once<T, E: serde::de::Error>(slot: &mut Option<T>, key: &'static str, value: T) -> Result<(), E> {
+            match slot.replace(value) {
+                Some(_) => Err(E::duplicate_field(key)),
+                None => Ok(()),
+            }
+        }
+        while let Some(key) = map.next_key()? {
+            match key {
+                FilterKey::And => once(&mut and, "and", map.next_value_seed(FiltersBelow { depth: self.depth })?)?,
+                FilterKey::Or => once(&mut or, "or", map.next_value_seed(FiltersBelow { depth: self.depth })?)?,
+                FilterKey::Not => {
+                    let inner = map.next_value_seed(FilterAt { depth: self.depth + 1 })?;
+                    once(&mut not, "not", Box::new(inner))?;
+                }
+                FilterKey::Field => once(&mut field, "field", map.next_value()?)?,
+                FilterKey::Op => once(&mut op, "op", map.next_value()?)?,
+                // A `value` that is present and null stays `Some(Value::Null)`.
+                FilterKey::Value => once(&mut value, "value", map.next_value()?)?,
+            }
+        }
+        let leaf = field.is_some() || op.is_some() || value.is_some();
+        match (and, or, not, leaf) {
+            (Some(and), None, None, false) => Ok(WireFilter::And { and }),
+            (None, Some(or), None, false) => Ok(WireFilter::Or { or }),
+            (None, None, Some(not), false) => Ok(WireFilter::Not { not }),
+            (None, None, None, true) => Ok(WireFilter::Predicate {
+                field: field.ok_or_else(|| A::Error::missing_field("field"))?,
+                op: op.ok_or_else(|| A::Error::missing_field("op"))?,
+                value,
+            }),
+            _ => Err(A::Error::custom(
+                "a filter is exactly one of `and`, `or`, `not`, or a `field` with an `op`",
+            )),
+        }
+    }
 }
 
 /// Supported wire filter predicate operators.
@@ -544,6 +702,7 @@ fn filter_value_schema_for_column(col: &ColumnDef) -> Value {
             scalar_schema,
             {
                 "type": "array",
+                "maxItems": MAX_IN_VALUES,
                 "items": item_schema
             }
         ]
@@ -651,6 +810,7 @@ pub fn mcp_query_tool_descriptor<T: Queryable>(
     } else {
         json!({
             "type": "array",
+            "maxItems": sort_fields.len(),
             "items": {
                 "type": "object",
                 "additionalProperties": false,
@@ -680,6 +840,9 @@ pub fn mcp_query_tool_descriptor<T: Queryable>(
             },
             "$defs": {
                 "filter": {
+                    "description": format!(
+                        "Nests at most {MAX_FILTER_DEPTH} levels. All `in` lists together hold at most {MAX_IN_VALUES} values."
+                    ),
                     "anyOf": filter_variants
                 }
             },
@@ -1230,9 +1393,11 @@ fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value) -> Result<
 // Filter, Sort, Window & Plan Compilation
 // ============================================================================
 
+/// `list_values` counts the `in` values of the whole filter so far.
 fn compile_predicate<'id, T: Queryable>(
     arena: &mut PredicateBuilder<'id>,
     permit: Option<&Permit<T>>,
+    list_values: &mut usize,
     field: &str,
     op: WireOp,
     value: Option<&Value>,
@@ -1327,6 +1492,13 @@ fn compile_predicate<'id, T: Queryable>(
                     detail: format!("got {v}"),
                 });
             };
+            *list_values = list_values.saturating_add(arr.len());
+            if *list_values > MAX_IN_VALUES {
+                return Err(WireError::TooManyListValues {
+                    field: field.to_owned(),
+                    max: MAX_IN_VALUES,
+                });
+            }
             let mut scalars = Vec::with_capacity(arr.len());
             for item in arr {
                 if item.is_null() {
@@ -1390,6 +1562,7 @@ fn compile_predicate<'id, T: Queryable>(
 fn compile_filter_node<'id, T: Queryable>(
     arena: &mut PredicateBuilder<'id>,
     permit: Option<&Permit<T>>,
+    list_values: &mut usize,
     node: &WireFilter,
 ) -> Result<PredicateExpr<'id>, WireError> {
     match node {
@@ -1397,9 +1570,9 @@ fn compile_filter_node<'id, T: Queryable>(
             if and.is_empty() {
                 return Ok(arena.intern(ExprNode::ConstBool(true)));
             }
-            let mut acc = compile_filter_node(arena, permit, &and[0])?;
+            let mut acc = compile_filter_node(arena, permit, list_values, &and[0])?;
             for child in &and[1..] {
-                let rhs = compile_filter_node(arena, permit, child)?;
+                let rhs = compile_filter_node(arena, permit, list_values, child)?;
                 acc = arena.mk_and(acc, rhs);
             }
             Ok(acc)
@@ -1408,31 +1581,33 @@ fn compile_filter_node<'id, T: Queryable>(
             if or.is_empty() {
                 return Ok(arena.intern(ExprNode::ConstBool(false)));
             }
-            let mut acc = compile_filter_node(arena, permit, &or[0])?;
+            let mut acc = compile_filter_node(arena, permit, list_values, &or[0])?;
             for child in &or[1..] {
-                let rhs = compile_filter_node(arena, permit, child)?;
+                let rhs = compile_filter_node(arena, permit, list_values, child)?;
                 acc = arena.mk_or(acc, rhs);
             }
             Ok(acc)
         }
         WireFilter::Not { not } => {
-            let inner = compile_filter_node(arena, permit, not)?;
+            let inner = compile_filter_node(arena, permit, list_values, not)?;
             Ok(arena.mk_negated(inner))
         }
         WireFilter::Predicate { field, op, value } => {
-            compile_predicate(arena, permit, field, *op, value.as_ref())
+            compile_predicate(arena, permit, list_values, field, *op, value.as_ref())
         }
     }
 }
 
-fn resolve_take(requested: Option<usize>, limits: WireLimits) -> Result<Option<usize>, WireError> {
+/// The row limit of a request. One that names no `take` receives the default, so every
+/// request has a limit and none exceeds `max_take`.
+fn resolve_take(requested: Option<usize>, limits: WireLimits) -> Result<usize, WireError> {
     match requested {
         Some(n) if n > limits.max_take => Err(WireError::TakeExceedsLimit {
             requested: n,
             max: limits.max_take,
         }),
-        Some(n) => Ok(Some(n)),
-        None => Ok(limits.default_take.map(|n| n.min(limits.max_take))),
+        Some(n) => Ok(n),
+        None => Ok(limits.default_take.min(limits.max_take)),
     }
 }
 
@@ -1440,9 +1615,13 @@ fn resolve_sort_specs<T: Queryable>(
     order_by: &[WireSort],
     permit: Option<&Permit<T>>,
 ) -> Result<Vec<(FieldId, SortDir)>, WireError> {
-    let mut specs = Vec::with_capacity(order_by.len());
+    // A field sorts once, so a request has at most one key per column.
+    let mut specs: Vec<(FieldId, SortDir)> = Vec::new();
     for item in order_by {
         let (fid, _) = resolve_column(permit, &item.field, ColumnUsage::Sort)?;
+        if specs.iter().any(|(seen, _)| *seen == fid) {
+            return Err(WireError::DuplicateSort(item.field.clone()));
+        }
         specs.push((fid, SortDir::from(item.dir)));
     }
     Ok(specs)
@@ -1473,7 +1652,8 @@ fn compile_user_filter<T: Queryable>(
     let Some(ref root) = wire.filter else {
         return Ok(Filter::empty());
     };
-    Filter::try_build(|arena| compile_filter_node(arena, permit, root))
+    let mut list_values = 0;
+    Filter::try_build(|arena| compile_filter_node(arena, permit, &mut list_values, root))
 }
 
 impl From<PlanAlgebraError> for WireError {
@@ -1861,7 +2041,7 @@ impl WireQuery {
                 "skip cannot be combined with cursor pagination".into(),
             ));
         }
-        let limit = resolve_take(self.take, limits)?.unwrap_or(limits.max_take);
+        let limit = resolve_take(self.take, limits)?;
         let cursor = self
             .cursor
             .as_deref()
@@ -1879,7 +2059,7 @@ impl WireQuery {
     ) -> Result<Plan<T>, WireError> {
         Ok(plan
             .skip_opt(self.skip)
-            .take_opt(resolve_take(self.take, limits)?))
+            .take(resolve_take(self.take, limits)?))
     }
 
     /// Compile a predicate with its mandatory restriction sealed outside the predicate.

@@ -7,8 +7,9 @@ use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_wire::{
     entity_json_schema, mcp_query_tool_descriptor, WireError, WireExecError, WireLimits, WireQuery,
+    MAX_FILTER_DEPTH, MAX_IN_VALUES,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::future::Future;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
@@ -107,7 +108,7 @@ fn permit_filtered_json_schema_and_mcp_tool_descriptor_hide_denied_columns() {
 fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows() {
     let permit = support_permit();
     let limits = WireLimits {
-        default_take: Some(10),
+        default_take: 10,
         max_take: 20,
     };
 
@@ -946,4 +947,175 @@ fn a_refused_column_reports_the_refusal_before_its_operand_is_read() {
         compile(json!({"filter": {"field": "absent", "op": "eq", "value": 7}}), Some(&permit)),
         Some(WireError::UnknownField(_))
     ));
+}
+
+/// A small entity for the request-size tests.
+#[derive(Clone, Debug, Queryable)]
+struct Line {
+    id: i64,
+    label: String,
+}
+
+fn lines(n: i64) -> Vec<Line> {
+    (1..=n).map(|id| Line { id, label: format!("line {id}") }).collect()
+}
+
+#[test]
+fn a_field_sorts_once() {
+    let limits = WireLimits::default();
+    // Each sort key costs memory for every visible row, so a request cannot repeat one.
+    let repeated = WireQuery::from_json_value(json!({
+        "order_by": [{"field": "id"}, {"field": "label"}, {"field": "id", "dir": "desc"}]
+    })).unwrap();
+    let refused = Some(WireError::DuplicateSort("id".into()));
+    assert_eq!(repeated.compile_scalar_plan::<Line>(None, limits).err(), refused);
+    assert_eq!(repeated.compile_seek_plan::<Line>(None, limits).err(), refused);
+    assert!(matches!(
+        repeated.execute_sync(&lines(3), None, limits),
+        Err(WireExecError::Wire(WireError::DuplicateSort(_)))
+    ));
+
+    let distinct = WireQuery::from_json_value(json!({
+        "order_by": [{"field": "label", "dir": "desc"}, {"field": "id"}], "select": ["id"]
+    })).unwrap();
+    assert_eq!(
+        distinct.execute_sync(&lines(3), None, limits).unwrap(),
+        [json!({"id": 3}), json!({"id": 2}), json!({"id": 1})]
+    );
+
+    let tool = mcp_query_tool_descriptor::<Line>("lines", "Query lines", None, limits.max_take);
+    assert_eq!(tool["inputSchema"]["properties"]["order_by"]["maxItems"], json!(2));
+}
+
+#[test]
+fn a_filter_nests_to_a_stated_depth_and_reads_the_same_from_text_and_values() {
+    let nested = |depth: usize| {
+        let mut filter = json!({"field": "id", "op": "in", "value": [1, 2, 3]});
+        for _ in 1..depth {
+            filter = json!({"not": filter});
+        }
+        json!({ "filter": filter })
+    };
+    let ids = |q: &WireQuery| -> Vec<Value> {
+        let rows = q.execute_sync(&lines(5), None, WireLimits::default()).unwrap();
+        rows.into_iter().map(|row| row["id"].clone()).collect()
+    };
+
+    let deepest = nested(MAX_FILTER_DEPTH);
+    let from_value = WireQuery::from_json_value(deepest.clone()).unwrap();
+    let from_text = WireQuery::from_json_str(&deepest.to_string()).unwrap();
+    assert_eq!(from_value, from_text);
+    // What was read writes back as the request that was sent.
+    assert_eq!(serde_json::to_value(&from_value).unwrap()["filter"], deepest["filter"]);
+    // The deepest filter negates the list an odd number of times; one level less restores it.
+    assert_eq!(MAX_FILTER_DEPTH % 2, 0);
+    assert_eq!(ids(&from_value), [json!(4), json!(5)]);
+    let restored = WireQuery::from_json_value(nested(MAX_FILTER_DEPTH - 1)).unwrap();
+    assert_eq!(ids(&restored), [json!(1), json!(2), json!(3)]);
+
+    for too_deep in [nested(MAX_FILTER_DEPTH + 1), nested(MAX_FILTER_DEPTH + 40)] {
+        let parsed = WireQuery::from_json_value(too_deep.clone());
+        let Err(WireError::Json(reason)) = parsed else { panic!("a filter nested too deep was read") };
+        assert!(reason.contains("nests deeper than 64 levels"), "{reason}");
+        assert!(matches!(WireQuery::from_json_str(&too_deep.to_string()), Err(WireError::Json(_))));
+    }
+    // Lists nest by the same count as `not`.
+    let listed = |depth: usize| {
+        let mut filter = json!({"field": "id", "op": "eq", "value": 1});
+        for level in 1..depth {
+            filter = if level % 2 == 0 { json!({"and": [filter]}) } else { json!({"or": [filter]}) };
+        }
+        json!({ "filter": filter })
+    };
+    assert_eq!(ids(&WireQuery::from_json_value(listed(MAX_FILTER_DEPTH)).unwrap()), [json!(1)]);
+    assert!(matches!(WireQuery::from_json_value(listed(MAX_FILTER_DEPTH + 1)), Err(WireError::Json(_))));
+
+    // A key that appears twice is refused.
+    let twice = r#"{"filter": {"not": {"field": "id", "op": "eq", "value": 1}, "not": {"field": "id", "op": "eq", "value": 2}}}"#;
+    assert!(matches!(WireQuery::from_json_str(twice), Err(WireError::Json(_))));
+    // A present null `value` is kept apart from an absent one.
+    for leaf in [
+        json!({"field": "label", "op": "eq", "value": null}),
+        json!({"field": "label", "op": "is_null"}),
+    ] {
+        let read = WireQuery::from_json_value(json!({ "filter": leaf })).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap()["filter"], leaf);
+    }
+}
+
+#[test]
+fn the_in_lists_of_a_filter_share_one_length_limit() {
+    let limits = WireLimits::default();
+    let list = |from: i64, len: usize| json!({
+        "field": "id", "op": "in", "value": (from..from + len as i64).collect::<Vec<_>>()
+    });
+    let query = |filter: Value| WireQuery::from_json_value(json!({ "filter": filter, "take": 2 })).unwrap();
+    let refused = WireError::TooManyListValues { field: "id".into(), max: MAX_IN_VALUES };
+
+    let rows = query(list(1, MAX_IN_VALUES)).execute_sync(&lines(5), None, limits).unwrap();
+    assert_eq!(rows.len(), 2);
+    let one_over = query(list(1, MAX_IN_VALUES + 1));
+    assert_eq!(one_over.compile_scalar_plan::<Line>(None, limits).err().as_ref(), Some(&refused));
+    assert_eq!(one_over.compile_filter::<Line>(None).err().as_ref(), Some(&refused));
+
+    // A list is compared with every row, so several lists count as one total.
+    let half = MAX_IN_VALUES / 2;
+    let halves = query(json!({"or": [list(1, half), {"not": list(5_000, half)}]}));
+    assert_eq!(halves.execute_sync(&lines(5), None, limits).unwrap().len(), 2);
+    let over = query(json!({"or": [list(1, half), {"not": list(5_000, half + 1)}]}));
+    assert_eq!(over.compile_scalar_plan::<Line>(None, limits).err().as_ref(), Some(&refused));
+    assert_eq!(
+        refused.to_string(),
+        "the `in` lists of a filter hold more than 1024 values together (at `id`)"
+    );
+
+    let tool = mcp_query_tool_descriptor::<Line>("lines", "Query lines", None, limits.max_take);
+    assert!(tool.to_string().contains(r#""maxItems":1024"#));
+    let note = tool["inputSchema"]["$defs"]["filter"]["description"].as_str().unwrap();
+    assert!(note.contains("64 levels") && note.contains("1024 values"));
+}
+
+#[test]
+fn every_request_has_a_row_limit() {
+    let all = lines(40);
+    let count = |request: Value, limits: WireLimits| {
+        WireQuery::from_json_value(request).unwrap().execute_sync(&all, None, limits).map(|rows| rows.len())
+    };
+    let limits = WireLimits { default_take: 5, max_take: 20 };
+    assert_eq!(count(json!({}), limits).unwrap(), 5);
+    assert_eq!(count(json!({"take": 20}), limits).unwrap(), 20);
+    assert!(matches!(
+        count(json!({"take": 21}), limits),
+        Err(WireExecError::Wire(WireError::TakeExceedsLimit { requested: 21, max: 20 }))
+    ));
+    // A default above the maximum counts as the maximum.
+    let wide = WireLimits { default_take: 1_000, max_take: 20 };
+    assert_eq!(count(json!({}), wide).unwrap(), 20);
+    assert_eq!(count(json!({"skip": 30}), wide).unwrap(), 10);
+
+    // A keyset page without `take` receives the same default.
+    let page = WireQuery::from_json_value(json!({"order_by": [{"field": "id"}]})).unwrap()
+        .execute_seek_sync(&all, None, limits).unwrap();
+    assert_eq!(page.items.len(), 5);
+    assert!(page.has_more);
+}
+
+#[test]
+fn an_error_message_escapes_and_shortens_request_text() {
+    let limits = WireLimits::default();
+    let refusal = |request: Value| {
+        WireQuery::from_json_value(request).unwrap().compile_scalar_plan::<Line>(None, limits).err().unwrap()
+    };
+    // Control characters cannot start a line or drive a terminal from a log.
+    let forged = "id\nINFO forged\u{1b}[31m";
+    let unknown = refusal(json!({"filter": {"field": forged, "op": "eq", "value": 1}}));
+    assert_eq!(unknown.to_string(), r"unknown field `id\nINFO forged\u{1b}[31m`");
+    // The error value itself still holds the field as sent.
+    assert_eq!(unknown, WireError::UnknownField(forged.into()));
+
+    // Long text is cut, whether it is a field name or a refused value.
+    let long_field = refusal(json!({"filter": {"field": "x".repeat(5_000), "op": "eq", "value": 1}})).to_string();
+    assert!(long_field.chars().count() < 200 && long_field.ends_with("…`"), "{long_field}");
+    let long_value = refusal(json!({"filter": {"field": "id", "op": "eq", "value": "y".repeat(5_000)}})).to_string();
+    assert!(long_value.chars().count() < 250 && long_value.ends_with('…'), "{long_value}");
 }

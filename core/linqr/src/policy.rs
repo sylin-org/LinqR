@@ -425,6 +425,13 @@ impl<T: Queryable> Policy<T> {
         self.violating_filter().into_plan()
     }
 
+    /// Visits every column the rules read. An explanation holds the value of each one.
+    pub fn visit_fields(&self, visit: &mut dyn FnMut(crate::ir::FieldId)) {
+        for rule in &self.entries {
+            self.arena.visit_fields(rule.expr, &mut |field| visit(field));
+        }
+    }
+
     /// Describes failed rules and includes the values of evaluated clauses.
     pub fn explain(&self, row: &T) -> Vec<Violation> {
         self.explain_with(row, &FieldLabels)

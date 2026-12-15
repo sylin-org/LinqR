@@ -497,3 +497,91 @@ async fn mixed_appends_after_deletion_and_ordered_group_folds() -> anyhow::Resul
     assert_eq!((&scratch.0).apply(&plan).all().run()?, expected);
     Ok(())
 }
+
+/// Documents another writer stored: a missing field, a null in a required field, an enum name
+/// this build does not declare, a value of another type. A mandatory scope decides the same
+/// rows whatever the caller's query adds, and admits no document it cannot read.
+#[test]
+fn a_scope_decides_the_same_rows_in_every_query_and_refuses_what_it_cannot_read() -> anyhow::Result<()> {
+    use mongodb::bson::{doc, Bson};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
+    enum Clearance {
+        Public,
+        Internal,
+        Secret,
+    }
+
+    #[derive(Debug, Queryable)]
+    struct Paper {
+        id: i64,
+        level: i64,
+        clearance: Clearance,
+        public: bool,
+        price: i64,
+        qty: i64,
+    }
+
+    // Each `price * qty` is 6, so a sum counts the rows that reached it.
+    macro_rules! seen_through {
+        ($scoped:expr) => {{
+            let scoped = &$scoped;
+            let ids = |mut found: Vec<i64>| {
+                found.sort_unstable();
+                found
+            };
+            let plain = ids(scoped.select(|p| p.id).run()?);
+            let checked = ids(scoped.query(|p| p.price * p.qty > 0).select(|p| p.id).run()?);
+            let windowed = ids(
+                scoped.query(|p| p.price * p.qty > 0).order_by(|p| p.id).take(100).select(|p| p.id).run()?,
+            );
+            let n = plain.len();
+            assert_eq!(checked, plain, "a checked filter changed the rows of the scope");
+            assert_eq!(windowed, plain, "a checked, windowed filter changed the rows of the scope");
+            assert_eq!(scoped.count().run()?, n);
+            assert_eq!(scoped.query(|p| p.price * p.qty > 0).count().run()?, n);
+            assert_eq!(scoped.query(|p| p.qty > 0).count().run()?, n);
+            assert_eq!(scoped.exists().run()?, n > 0);
+            assert_eq!(scoped.sum(|p| p.qty).run()?, 3 * n as i64);
+            assert_eq!(scoped.query(|p| p.price * p.qty > 0).sum(|p| p.price * p.qty).run()?, 6 * n as i64);
+            plain
+        }};
+    }
+
+    let Some(raw) = database() else { return Ok(()); };
+    let scratch = Scratch::<Paper>::seeded(raw, &[])?;
+    let papers = &scratch.0;
+    let stored = |id: i64, level: Bson, clearance: Bson, public: Bson| {
+        let mut paper = doc! { "id": id, "clearance": clearance, "public": public, "price": 2_i64, "qty": 3_i64 };
+        if level != Bson::Undefined {
+            paper.insert("level", level);
+        }
+        paper
+    };
+    papers.driver().raw_collection(papers.name()).insert_many([
+        stored(1, Bson::Int64(1), "Public".into(), true.into()),
+        stored(2, Bson::Int64(9), "Secret".into(), false.into()),
+        // No `level`, and a clearance this build does not declare.
+        stored(3, Bson::Undefined, "TopSecret".into(), true.into()),
+        // A null where the entity requires a value.
+        stored(4, Bson::Null, "Internal".into(), true.into()),
+        // A flag of another type.
+        stored(5, Bson::Int64(2), "Internal".into(), "yes".into()),
+    ]).run()?;
+
+    assert_eq!(seen_through!(papers.scoped(|p| p.level <= 3)), [1, 5]);
+    assert_eq!(seen_through!(papers.scoped(|p| p.level != 9)), [1, 5]);
+    assert_eq!(seen_through!(papers.scoped(|p| p.level >= 0)), [1, 2, 5]);
+    assert_eq!(seen_through!(papers.scoped(|p| p.level <= p.price)), [1, 5]);
+    assert_eq!(seen_through!(papers.scoped(|p| p.level != p.price)), [1, 2]);
+    assert_eq!(seen_through!(papers.scoped(|p| p.clearance <= Clearance::Internal)), [1, 4, 5]);
+    assert_eq!(seen_through!(papers.scoped(|p| p.clearance >= Clearance::Public)), [1, 2, 4, 5]);
+    assert_eq!(seen_through!(papers.scoped(|p| p.clearance > Clearance::Secret)), [0i64; 0]);
+    assert_eq!(seen_through!(papers.scoped(|p| p.public)), [1, 3, 4]);
+    assert_eq!(seen_through!(papers.scoped(|p| p.public && p.level <= 3)), [1]);
+
+    // Reading a field the document does not hold is an error, never a default value.
+    assert!(papers.scoped(|p| p.id == 3).select(|p| p.level).run().is_err());
+    assert!(papers.scoped(|p| p.id == 3).select(|p| p.clearance).run().is_err());
+    Ok(())
+}

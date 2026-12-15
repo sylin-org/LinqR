@@ -42,7 +42,9 @@ impl WorkerHandle {
                         Ok(g) => g,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    job(&mut guard);
+                    // A job that panics drops its completion slot, which reports the failure
+                    // to its caller. The worker stays up for the jobs that follow.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut guard)));
                     guard.reap();
                 }
             })
@@ -209,15 +211,14 @@ impl SqliteDriver {
         })
     }
 
+    /// A caller that panicked while holding the connection, in its own
+    /// [`with_connection`](Self::with_connection) closure for example, leaves the lock
+    /// poisoned. SQLite keeps the connection consistent, so later callers proceed, as the
+    /// worker thread does.
     fn lock_conn(&self) -> Result<MutexGuard<'_, Session>, StorageError> {
-        self.inner
-            .conn
-            .lock()
-            .map(|mut session| {
-                session.reap();
-                session
-            })
-            .map_err(|_| StorageError::engine("SQLite connection lock poisoned"))
+        let mut session = self.inner.conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        session.reap();
+        Ok(session)
     }
 
     fn submit<R: Send + 'static>(
@@ -846,15 +847,24 @@ fn decode(ty: ValueType, raw: Scalar) -> Result<Scalar, StorageError> {
     })
 }
 
+/// Reads one row as stored. A database file holds what any writer put there, and SQLite
+/// does not check that a text cell is UTF-8. Such a cell is an error here: the owned
+/// conversion of `rusqlite` panics on it.
 fn read_scalars(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Vec<Scalar>> {
+    use rusqlite::types::{Type, ValueRef};
     (0..n)
         .map(|i| {
-            Ok(match row.get::<_, SqlValue>(i)? {
-                SqlValue::Null => Scalar::Null,
-                SqlValue::Integer(v) => Scalar::I64(v),
-                SqlValue::Text(t) => Scalar::Str(t),
-                SqlValue::Blob(b) => Scalar::Bytes(b),
-                SqlValue::Real(v) => Scalar::F64(Real(v)),
+            Ok(match row.get_ref(i)? {
+                ValueRef::Null => Scalar::Null,
+                ValueRef::Integer(v) => Scalar::I64(v),
+                ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+                    Ok(text) => Scalar::Str(text.to_owned()),
+                    Err(error) => {
+                        return Err(rusqlite::Error::FromSqlConversionFailure(i, Type::Text, Box::new(error)))
+                    }
+                },
+                ValueRef::Blob(bytes) => Scalar::Bytes(bytes.to_vec()),
+                ValueRef::Real(v) => Scalar::F64(Real(v)),
             })
         })
         .collect()

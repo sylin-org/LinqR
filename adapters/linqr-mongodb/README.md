@@ -9,6 +9,10 @@ Parameters and foreign collection names bind as BSON values, with decimals as
 meaning. Sorting by a byte string is one such case, because MongoDB compares
 binary lengths before byte values.
 
+A collection holds what any writer put there. A comparison is false for a
+document that lacks the compared field, holds null in it, or holds an enum name
+the entity does not declare. Reading such a field into a row is an error.
+
 ## Example
 
 ```rust
