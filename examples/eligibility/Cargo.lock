@@ -585,14 +585,14 @@ dependencies = [
 
 [[package]]
 name = "linqr"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "linqr-macros",
 ]
 
 [[package]]
 name = "linqr-macros"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-sqlx"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "futures-core",
  "linqr",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-store"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "linqr",
  "linqr-store-macros",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-store-macros"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "linqr-stream"
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 dependencies = [
  "futures-core",
  "futures-util",
