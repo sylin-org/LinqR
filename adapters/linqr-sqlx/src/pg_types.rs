@@ -117,7 +117,7 @@ pub(crate) fn bind_postgres_params(
 }
 
 pub(crate) fn push_postgres_array(
-    builder: &mut QueryBuilder<'_, Postgres>,
+    builder: &mut QueryBuilder<Postgres>,
     element: ColType,
     values: &[Scalar],
 ) {

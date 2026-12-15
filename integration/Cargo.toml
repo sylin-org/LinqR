@@ -3,7 +3,8 @@ name = "linqr-integration"
 description = "Cross-provider tests, property tests and benchmarks for the LinqR query engine."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The minimum of sqlx 0.9.
+rust-version = "1.94"
 repository.workspace = true
 publish.workspace = true
 license.workspace = true

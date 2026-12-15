@@ -378,27 +378,27 @@ pub fn compile_postgres_where<T: Queryable, Out, Mode>(
 
 /// Appends a compiled SQLite statement or `WHERE` fragment directly to a caller's [`QueryBuilder<Sqlite>`]
 /// by walking its structured [`SqlChunk`]s — with zero SQL text re-lexing.
-pub fn push_sqlite<'args>(
-    builder: &mut QueryBuilder<'args, SqlxSqliteBackend>,
-    statement: &'args SqliteStatement,
+pub fn push_sqlite(
+    builder: &mut QueryBuilder<SqlxSqliteBackend>,
+    statement: &SqliteStatement,
 ) {
     push_sqlite_chunks(builder, &statement.chunks, &statement.values, None).expect("schema names need no slot mapping");
 }
 
 /// Appends a compiled SQLite statement to a caller's [`QueryBuilder<Sqlite>`], substituting
 /// quoted runtime table names for each [`linqr_store::RelationSlot`] in `tables`.
-pub fn push_sqlite_with_tables<'args>(
-    builder: &mut QueryBuilder<'args, SqlxSqliteBackend>,
-    statement: &'args SqliteStatement,
+pub fn push_sqlite_with_tables(
+    builder: &mut QueryBuilder<SqlxSqliteBackend>,
+    statement: &SqliteStatement,
     tables: &[String],
 ) -> Result<(), StorageError> {
     push_sqlite_chunks(builder, &statement.chunks, &statement.values, Some(tables))
 }
 
-pub(crate) fn push_sqlite_chunks<'args>(
-    builder: &mut QueryBuilder<'args, SqlxSqliteBackend>,
+pub(crate) fn push_sqlite_chunks(
+    builder: &mut QueryBuilder<SqlxSqliteBackend>,
     chunks: &ChunkList,
-    values: &'args [RelationalValue],
+    values: &[RelationalValue],
     tables: Option<&[String]>,
 ) -> Result<(), StorageError> {
     chunks.visit(tables, |part| {
@@ -438,27 +438,27 @@ pub(crate) fn push_sqlite_chunks<'args>(
 
 /// Appends a compiled PostgreSQL statement or `WHERE` fragment directly to a caller's [`QueryBuilder<Postgres>`]
 /// by walking its structured [`SqlChunk`]s — renumbering `$n` slots automatically in text order.
-pub fn push_postgres<'args>(
-    builder: &mut QueryBuilder<'args, SqlxPostgres>,
-    statement: &'args PostgresStatement,
+pub fn push_postgres(
+    builder: &mut QueryBuilder<SqlxPostgres>,
+    statement: &PostgresStatement,
 ) {
     push_postgres_chunks(builder, &statement.chunks, &statement.values, None).expect("schema names need no slot mapping");
 }
 
 /// Appends a compiled PostgreSQL statement to a caller's [`QueryBuilder<Postgres>`], substituting
 /// quoted runtime table names for each [`linqr_store::RelationSlot`] in `tables`.
-pub fn push_postgres_with_tables<'args>(
-    builder: &mut QueryBuilder<'args, SqlxPostgres>,
-    statement: &'args PostgresStatement,
+pub fn push_postgres_with_tables(
+    builder: &mut QueryBuilder<SqlxPostgres>,
+    statement: &PostgresStatement,
     tables: &[String],
 ) -> Result<(), StorageError> {
     push_postgres_chunks(builder, &statement.chunks, &statement.values, Some(tables))
 }
 
-pub(crate) fn push_postgres_chunks<'args>(
-    builder: &mut QueryBuilder<'args, SqlxPostgres>,
+pub(crate) fn push_postgres_chunks(
+    builder: &mut QueryBuilder<SqlxPostgres>,
     chunks: &ChunkList,
-    values: &'args [RelationalValue],
+    values: &[RelationalValue],
     tables: Option<&[String]>,
 ) -> Result<(), StorageError> {
     chunks.visit(tables, |part| {

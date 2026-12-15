@@ -444,7 +444,8 @@ fn portable_summary() -> anyhow::Result<()> {
                     .query_row(
                         "SELECT COUNT(*), COALESCE(SUM(points ORDER BY rowid), 0) FROM tickets WHERE open",
                         [],
-                        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)?)),
+                        // SQLite integers are signed, and a count is never negative.
+                        |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)?)),
                     )
                     .unwrap()
             })

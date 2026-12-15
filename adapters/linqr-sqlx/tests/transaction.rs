@@ -64,7 +64,7 @@ async fn plans_and_policy_predicates_bind_inside_a_caller_transaction() -> anyho
     assert!(statement.sql().contains("LIMIT ?2"));
     let mut builder = QueryBuilder::new("");
     push_sqlite(&mut builder, &statement);
-    assert!(!builder.sql().contains(prefix));
+    assert!(!builder.sql().as_str().contains(prefix));
     let rows = builder
         .build_query_as::<(i64, i64)>()
         .fetch_all(&mut *transaction)
@@ -303,6 +303,7 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     builder.push(") SELECT * FROM filtered WHERE id > ");
     builder.push_bind(0_i64);
     let built_sql = builder.sql();
+    let built_sql = built_sql.as_str();
     assert!(!built_sql.contains(prefix));
     assert!(
         built_sql.starts_with(
@@ -347,15 +348,12 @@ fn postgres_chunks_render_dollar_binds_and_renumber_inside_caller_query_builder(
     push_postgres(&mut where_builder, &pg_in_where);
     where_builder.push(")");
     // Nullable `InSet` references slot 0 twice, so `QueryBuilder<Postgres>` assigns `$2` and `$3`:
+    let where_sql = where_builder.sql();
+    let where_sql = where_sql.as_str();
     assert!(
-        where_builder
-            .sql()
-            .contains("jsonb_array_elements($2::jsonb)")
-            && where_builder
-                .sql()
-                .contains("jsonb_array_elements($3::jsonb)"),
-        "where_sql={}",
-        where_builder.sql()
+        where_sql.contains("jsonb_array_elements($2::jsonb)")
+            && where_sql.contains("jsonb_array_elements($3::jsonb)"),
+        "where_sql={where_sql}"
     );
 
     // Server-side `GROUP BY ... HAVING` emission for both headless SQLite and PostgreSQL:

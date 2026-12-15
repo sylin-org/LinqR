@@ -3,7 +3,8 @@ name = "linqr-sqlx"
 description = "Run LinqR queries on PostgreSQL and SQLite pools and caller-owned transactions."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The minimum of sqlx 0.9.
+rust-version = "1.94"
 repository.workspace = true
 publish = ["crates-io"]
 readme = "README.md"
@@ -19,7 +20,7 @@ workspace = true
 futures-core = "0.3"
 linqr.workspace = true
 linqr-store = { workspace = true, default-features = false, features = ["sql"] }
-sqlx = { version = "0.8.3", default-features = false, features = ["sqlite", "postgres", "json", "runtime-tokio", "uuid"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "postgres", "json", "runtime-tokio", "uuid"] }
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]

@@ -50,7 +50,7 @@ impl PgBindings {
         prefix: &'static str,
         art: &CompiledRelational,
         tables: &[String],
-    ) -> Result<QueryBuilder<'_, sqlx::Postgres>, StorageError> {
+    ) -> Result<QueryBuilder<sqlx::Postgres>, StorageError> {
         let mut builder = QueryBuilder::new(prefix);
         push_postgres_chunks(&mut builder, &art.chunks, &self.0, Some(tables))?;
         Ok(builder)
@@ -196,9 +196,9 @@ fn decode_pg_row(row: &PgRow, outputs: &[ValueType]) -> Result<Vec<Scalar>, Stor
         .collect()
 }
 
-fn push_seed_batch<'args>(
-    builder: &mut QueryBuilder<'args, sqlx::Postgres>,
-    batch: &'args [Vec<Scalar>],
+fn push_seed_batch(
+    builder: &mut QueryBuilder<sqlx::Postgres>,
+    batch: &[Vec<Scalar>],
 ) {
     for (r_i, vals) in batch.iter().enumerate() {
         if r_i > 0 {
@@ -332,13 +332,16 @@ impl<'a> PostgresDriver<'a> {
         }
     }
 
+    /// Runs a statement this adapter wrote. Every name in it went through `quote_ident`,
+    /// and it holds no caller value.
     async fn execute_sql(&self, sql: &str) -> Result<(), StorageError> {
+        let statement = sqlx::query(sqlx::AssertSqlSafe(sql));
         match &self.target {
-            PgTarget::PoolRef(pool) => sqlx::query(sql).execute(*pool).await.map(|_| ()),
-            PgTarget::PoolOwned(pool) => sqlx::query(sql).execute(pool.as_ref()).await.map(|_| ()),
+            PgTarget::PoolRef(pool) => statement.execute(*pool).await.map(|_| ()),
+            PgTarget::PoolOwned(pool) => statement.execute(pool.as_ref()).await.map(|_| ()),
             PgTarget::Tx(tx) => {
                 let mut guard = tx.lock().await;
-                sqlx::query(sql).execute(&mut **guard).await.map(|_| ())
+                statement.execute(&mut **guard).await.map(|_| ())
             }
         }
         .map_err(map_sqlx_error)

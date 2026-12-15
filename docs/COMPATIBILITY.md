@@ -5,8 +5,9 @@ collections. The [standalone consumer](../examples/tickets/Cargo.toml) uses just
 that dependency by default. Its `sqlite` feature adds the managed SQLite driver
 and a runtime.
 
-The workspace requires Rust 1.89 or later. CI checks every workspace target on
-the compiler version declared in the [workspace manifest](../Cargo.toml).
+The workspace requires Rust 1.89 or later. `linqr-sqlx` requires Rust 1.94, the
+minimum of `sqlx`. CI checks every workspace target on the compiler version its
+manifest declares.
 
 LinqR is available under your choice of [MIT](../LICENSE-MIT) or
 [Apache-2.0](../LICENSE-APACHE). Each adapter requires the core release it was
@@ -69,7 +70,8 @@ build from a checkout or from Git instead, take every LinqR crate from the same 
 
 - **Rust.** Use stable Rust. The [workspace job](../.github/workflows/ci.yml) pins
   1.98.1 for reproducible compiler diagnostics on Windows and Linux. The live job
-  follows stable. The minimum-version job checks the locked workspace on 1.89.
+  follows stable. The minimum-version job checks the locked workspace on 1.89
+  and the SQLx adapter on 1.94.
   A different dependency resolution or extra features may require a newer compiler.
 - **Database.** The live jobs target PostgreSQL 17 and standalone MongoDB 8.0+.
   SQLite uses the bundled library. Test the plans with your own indexes, engine

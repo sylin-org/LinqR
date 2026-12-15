@@ -52,14 +52,16 @@ RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
 cargo test --locked -p linqr-mongodb --test live -- --include-ignored
 cargo test --locked -p linqr-sqlx --tests -- --include-ignored
-cargo +1.89 check --locked --workspace --all-targets
+cargo +1.89 check --locked --workspace --all-targets --exclude linqr-sqlx --exclude linqr-integration --exclude linqr-doc-tests
+cargo +1.94 check --locked --workspace --all-targets
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
 cargo run --locked --release --manifest-path examples/eligibility/Cargo.toml
 ```
 
-The last four cover the declared minimum Rust version and the standalone
-examples, which are separate workspaces with their own lockfiles.
+The last five cover the declared minimum Rust versions and the standalone
+examples, which are separate workspaces with their own lockfiles. `linqr-sqlx`
+and the packages that test it declare Rust 1.94, the minimum of `sqlx`.
 
 | Coverage | Tests |
 | --- | --- |

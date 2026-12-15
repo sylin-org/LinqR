@@ -16,4 +16,4 @@ linqr-store = { workspace = true, features = ["sql"], optional = true }
 linqr-mongodb = { workspace = true, optional = true }
 mongodb = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-sqlx = { version = "0.8.3", default-features = false, features = ["postgres", "runtime-tokio"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"], optional = true }

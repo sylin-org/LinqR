@@ -562,7 +562,8 @@ async fn existing_postgres_types_support_native_rows_and_predicates() -> anyhow:
     let sql = format!(
         "SELECT pg_typeof(id)::text, pg_typeof(due)::text, pg_typeof(created)::text FROM {name} LIMIT 1"
     );
-    let types: (String, String, String) = sqlx::query_as(&sql).fetch_one(pool_ref).await?;
+    let types: (String, String, String) =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_one(pool_ref).await?;
     assert_eq!(
         types,
         (

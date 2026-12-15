@@ -28,7 +28,7 @@ fn backfill(
     predicate: &PostgresStatement,
     batch: i64,
     explain: bool,
-) -> QueryBuilder<'_, Postgres> {
+) -> QueryBuilder<Postgres> {
     let mut query = QueryBuilder::new(if explain {
         "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) "
     } else {

@@ -15,11 +15,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check all workspace targets on the declared Rust version
+      - name: Check all workspace targets on their declared Rust versions
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
-          rustup toolchain install "$version" --profile minimal
-          cargo +"$version" check --locked --workspace --all-targets
+          workspace=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          sqlx=$(python3 -c 'import tomllib; print(tomllib.load(open("adapters/linqr-sqlx/Cargo.toml", "rb"))["package"]["rust-version"])')
+          rustup toolchain install "$workspace" "$sqlx" --profile minimal
+          # sqlx sets the minimum of its adapter and of the packages that test it.
+          cargo +"$workspace" check --locked --workspace --all-targets --exclude linqr-sqlx --exclude linqr-integration --exclude linqr-doc-tests
+          cargo +"$sqlx" check --locked --workspace --all-targets
 
   distribution:
     runs-on: ubuntu-latest

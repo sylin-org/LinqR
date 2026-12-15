@@ -49,9 +49,10 @@ impl<'a> Fixture<'a> {
         let mut names = self.names.borrow_mut();
         let key = (TypeId::of::<T>(), slot);
         let name = if let Some(name) = names.get(&key) {
-            let sql = format!("DELETE FROM pg_temp.{}", quote_ident(name));
+            // The fixture chose this name, and it is quoted.
+            let sql = sqlx::AssertSqlSafe(format!("DELETE FROM pg_temp.{}", quote_ident(name)));
             self.rt
-                .block_on(sqlx::query(&sql).execute(self.db.pool().expect("pool fixture")))
+                .block_on(sqlx::query(sql).execute(self.db.pool().expect("pool fixture")))
                 .map_err(StorageError::engine)?;
             name.clone()
         } else {

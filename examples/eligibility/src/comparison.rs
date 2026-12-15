@@ -78,8 +78,9 @@ pub async fn measure(
         .fetch_all(&mut *db)
         .await?;
     println!("LinqR\n{}", plan.join("\n"));
-    let explain = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {HAND}");
-    let manual = sqlx::query_scalar::<_, String>(&explain)
+    // Both parts are constants of this file.
+    let explain = sqlx::AssertSqlSafe(format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {HAND}"));
+    let manual = sqlx::query_scalar::<_, String>(explain)
         .bind(batch)
         .bind(minimum)
         .fetch_all(&mut *db)

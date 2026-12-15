@@ -51,7 +51,7 @@ impl SqliteBindings {
         prefix: &'static str,
         art: &CompiledRelational,
         tables: &[String],
-    ) -> Result<QueryBuilder<'_, sqlx::Sqlite>, StorageError> {
+    ) -> Result<QueryBuilder<sqlx::Sqlite>, StorageError> {
         let mut builder = QueryBuilder::new(prefix);
         push_sqlite_chunks(&mut builder, &art.chunks, &self.0, Some(tables))?;
         Ok(builder)
