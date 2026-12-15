@@ -49,8 +49,17 @@ order and stands in for arrivals. Each subscription starts with its own empty in
 let feed = linqr_stream::Feed::replay(tickets);
 ```
 
-After `let updates = feed.changes(&reviews);`, await the answers of this finite
-feed. Tickets 42 and 43 qualify, so the count changes twice. For an unbounded feed,
+Ask the feed to follow a count. This one counts the open tickets worth eight
+points or more.
+
+<!-- example: ticket_changes -->
+```rust
+let reviews = Ticket::filter(|t| t.open && t.points >= 8).count();
+let updates = feed.changes(&reviews);
+```
+
+Await the answers of this finite feed. Tickets 42 and 43 qualify, so the count
+changes twice. For an unbounded feed,
 [read each answer as it arrives](SCENARIOS.md#19-render-a-total-and-follow-updates).
 
 <!-- example: ticket_answers -->

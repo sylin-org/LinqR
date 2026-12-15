@@ -48,10 +48,6 @@ mod readme {
         ));
         assert_eq!((count, ids), (2, vec![41, 43]));
 
-        example!(readme_first);
-        shown(&format!(".run()?; // ticket {}", first[0].id));
-        assert_eq!(first.len(), 1);
-
         example!(ticket_table);
         example!(readme_database);
         shown(&format!("table.apply(&unassigned).count().await?; // {count}"));
@@ -59,28 +55,25 @@ mod readme {
         let predicate = linqr_sqlx::compile_postgres_where(&unassigned)?;
         shown(&format!("becomes `{}`", predicate.sql()));
 
-        example!(readme_change);
-        shown(&format!(".select(|t| t.id).run()?; // {joins:?}"));
-        shown(&format!(".select(|t| t.id).run()?; // {leaves:?}"));
+        example!(readme_scope);
         shown(&format!(
-            "Ticket {} joins the queue and ticket {} leaves it.",
-            joins[0], leaves[0]
+            "triage.query(|t| t.points >= 8).count().await?; // {heavy}"
         ));
-        assert_eq!((joins, leaves), (vec![42], vec![41]));
-        // The count is two either way.
-        assert_eq!(tickets.apply(&proposed).count().run()?, count);
-        // With no tickets at all, a ticket only the new rule accepts.
-        let example = unassigned
-            .compare(&proposed)
-            .added
-            .materialize()?
-            .expect("a ticket only the proposal accepts");
-        assert!(!unassigned.matches(&example)? && proposed.matches(&example)?);
+        assert_eq!(heavy, 1);
+        // Three tickets are worth eight points or more.
+        assert_eq!(tickets.query(|t| t.points >= 8).count().run()?, 3);
+        // Nothing written after the scope takes it off.
+        let widened = table
+            .scoped_filter(&unassigned)
+            .query(|t| t.points >= 8)
+            .or(|_| true)
+            .count()
+            .await?;
+        assert_eq!(widened, 2);
 
         example!(ticket_feed);
-        example!(readme_feed);
+        example!(ticket_changes);
         example!(ticket_answers);
-        shown("let updates = feed.changes(&reviews); // 1, then 2");
 
         // A sum that cannot fit in i64 is the same error on a vector and in a database.
         let workload = Ticket::plan().query(|t| t.open).sum(|t| t.points);

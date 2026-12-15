@@ -1,9 +1,9 @@
 # linqr
 
-**Ask your data a question in one line of Rust.**
+**Ask your data a question in one line of Rust.** The same question goes to a
+list in memory or, through an adapter crate, to a table in a database.
 
-Your team needs to know how many open tickets nobody has picked up. Then it
-needs the tickets, then the one to open first, then what a new rule would change.
+Your team needs to know how many open tickets nobody has picked up.
 
 ```rust
 use linqr::prelude::*;
@@ -28,37 +28,54 @@ fn main() -> Result<(), linqr::EvalError> {
     let waiting = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?;
     assert_eq!(waiting, 2);
 
-    // You need the tickets too. Name the rule so you write it once.
+    // Name the rule so you write it once, then ask it for the rows.
     let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
     let rows = tickets.apply(&unassigned).run()?;
     assert_eq!(rows.len(), waiting);
 
-    // Which one should a reviewer open first? Keep the rule and add to it.
-    let first = tickets
-        .apply(&unassigned)
-        .order_by(|t| t.points.desc())
-        .take(1)
-        .run()?;
-    assert_eq!(first[0].id, 43);
-
-    // Someone proposes a different rule. The count is two either way.
-    // A rule is a value, so take one away from the other to see who moves.
-    let proposed = Ticket::filter(|t| t.open && t.points >= 8);
-    let joins = tickets.apply(&proposed.except(&unassigned)).select(|t| t.id).run()?;
-    let leaves = tickets.apply(&unassigned.except(&proposed)).select(|t| t.id).run()?;
-    assert_eq!((joins, leaves), (vec![42], vec![41]));
+    // Hand someone the tickets with the rule built in. Three tickets are worth
+    // eight points or more. Only ticket 43 is also open and unassigned.
+    let triage = (&tickets).scoped_filter(&unassigned);
+    let heavy = triage.query(|t| t.points >= 8).count().run()?;
+    assert_eq!(heavy, 1);
     Ok(())
 }
 ```
 
-The same `unassigned` rule runs in a database or on a live stream through an
-adapter crate. [The overview](https://github.com/sylin-org/LinqR/blob/main/README.md) continues from here.
+An adapter crate takes the same `unassigned` rule to a database or a live
+stream, and the database does the work. A source that cannot preserve the
+meaning of a query returns an error. [The overview](https://github.com/sylin-org/LinqR/blob/main/README.md)
+shows the rule in SQLite and PostgreSQL.
+
+## Is this just another query library?
+
+| If you expected | What you get |
+| --- | --- |
+| Iterator adaptors | The same shape, but the question is a value, so it can leave your process. With an adapter, the database does the counting. |
+| An ORM | LinqR only asks. Writes, migrations and connections stay yours. It asks through the [SQLx pool or transaction](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-sqlx/README.md) you already have, or compiles a rule to a `WHERE` clause for your own statement. |
+| .NET LINQ | The LINQ part without the Entity Framework part. [What carries over](https://github.com/sylin-org/LinqR/blob/main/docs/LINQ-COMPARISON.md) |
+
+The rule built into `triage` runs ahead of anything the caller adds, and nothing
+written after it can take it off. A permit adds rules for columns: which ones a
+caller may filter by, sort by and see. Through
+[`linqr-wire`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-wire/README.md), a caller you don't trust,
+such as an AI agent, asks in JSON and stays inside the permit. The
+[security policy](https://github.com/sylin-org/LinqR/blob/main/SECURITY.md) lists what these two promise.
+
+## How it works
+
+`#[derive(Queryable)]` gives `Ticket` a typed stand-in for a row. LinqR runs
+your closure against the stand-in and records the comparisons it makes. A
+misspelled field or a mismatched type is a compile error. Values the closure
+captures become bound parameters.
+
+LinqR runs the closure once for each path through it. If two runs disagree it
+reports an error. It can't catch every impure closure, so keep yours pure, or
+wrap it in `q!(..)`, which is rewritten at compile time and called once.
 
 Every terminal returns a lazy `Exec`. Call `.run()` on a synchronous source or
-`.await` on any source. A query with no terminal returns all its rows. Keep
-query closures pure, because LinqR can call them more than once. A source that
-cannot preserve the meaning of a query returns an error. `linqr` has one
-required dependency, its own macro crate.
+`.await` on any source. A query with no terminal returns all its rows. `linqr`
+has one required dependency, its own macro crate.
 
 ## Features
 
