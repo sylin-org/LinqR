@@ -131,11 +131,13 @@ impl Date {
         Timestamp(i64::from(self.0) * MICROS_PER_DAY)
     }
 }
-/// `1970-01-01`.
+/// `1970-01-01`. A year outside 0000 to 9999 carries its sign and at least four digits, as
+/// ISO 8601 writes it: `-0001-01-01`, `+10000-01-01`.
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (y, m, d) = self.ymd();
-        write!(f, "{y:04}-{m:02}-{d:02}")
+        let sign = if y < 0 { "-" } else if y > 9999 { "+" } else { "" };
+        write!(f, "{sign}{:04}-{m:02}-{d:02}", y.unsigned_abs())
     }
 }
 

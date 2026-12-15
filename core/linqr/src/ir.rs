@@ -1580,6 +1580,9 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
                 plan.stages.push(stage.remap(gen_offset, &mut import));
             }
             plan.cursor_keys.extend(other.cursor_keys().iter().copied().map(&mut import));
+            if let Snapshot::Built(data) = &other.snapshot {
+                plan.cursor_stage = plan.cursor_stage.or(data.cursor_stage.map(|index| start + index));
+            }
             if let crate::question::Reduction::Measures(ops) = &mut reduction {
                 ops.remap(&mut import);
             }
@@ -1686,6 +1689,9 @@ pub(crate) struct PlanData<T: Queryable> {
     pub(crate) projections: Vec<ExprId>,
     // Key expressions consumed by bounded cursor windows, independent of the final output.
     pub(crate) cursor_keys: Vec<ExprId>,
+    // The stage that resumes after a cursor's position. It compares the cursor keys and
+    // nothing else, so it is a use of the cursor and not a filter the caller wrote.
+    pub(crate) cursor_stage: Option<usize>,
     // A trailing disjunction may only extend a filter written since the last select.
     pub(crate) projection_start: usize,
     // Provider-only plans and one-shot predicates never allocate collection execution state.
@@ -1715,6 +1721,7 @@ impl<T: Queryable> Clone for PlanData<T> {
             stages: self.stages.clone(),
             projections: self.projections.clone(),
             cursor_keys: self.cursor_keys.clone(),
+            cursor_stage: self.cursor_stage,
             projection_start: self.projection_start,
             local: OnceLock::new(),
         }
@@ -1863,10 +1870,16 @@ impl<T: Queryable> LogicalPlan<T> {
 
     /// Walk source columns in the finished plan. A reference to a group output
     /// inherits its use at the point of reference, including a subsequent sort or filter.
+    /// The stage that resumes after a bound cursor reads its keys as `Cursor`.
     pub fn visit_columns(&self, whole_row: bool, mut visit: impl FnMut(FieldId, ColumnUsage)) {
         let mut read = |expr, usage| self.visit_column_expr(expr, usage, &mut visit);
-        for stage in self.stages() {
+        let cursor_stage = match &self.snapshot {
+            Snapshot::Inline { .. } => None,
+            Snapshot::Built(data) => data.cursor_stage,
+        };
+        for (index, stage) in self.stages().iter().enumerate() {
             match stage {
+                LogicalStage::Filter(expr) if cursor_stage == Some(index) => read(*expr, ColumnUsage::Cursor),
                 LogicalStage::Filter(expr) => read(*expr, ColumnUsage::Filter),
                 LogicalStage::Sort(keys) => {
                     for key in keys { read(key.expr, ColumnUsage::Sort); }
@@ -2145,7 +2158,7 @@ impl<T: Queryable> LogicalPlan<T> {
 impl<T: Queryable> PlanData<T> {
     fn new() -> Self {
         Self { arena: PlanArena::for_schema(T::schema()), stages: Vec::new(), projections: Vec::new(),
-            cursor_keys: Vec::new(), projection_start: 0, local: OnceLock::new() }
+            cursor_keys: Vec::new(), cursor_stage: None, projection_start: 0, local: OnceLock::new() }
     }
 
     fn from_filter(filter: Option<KnownExpr>) -> Self {

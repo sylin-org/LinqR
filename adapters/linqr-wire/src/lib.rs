@@ -89,6 +89,9 @@ use std::str::FromStr;
 const JSON_SCHEMA_DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 
 /// The deepest nesting of `and`, `or` and `not` a request's filter may have.
+///
+/// A request read from text also meets the JSON reader's own nesting limit. A chain of `and`
+/// or `or` reaches it at this depth and reads to 63 levels; a chain of `not` reads to 64.
 pub const MAX_FILTER_DEPTH: usize = 64;
 
 /// The most values the `in` lists of one filter may hold together. A list is compared with
@@ -855,10 +858,10 @@ pub fn mcp_query_tool_descriptor<T: Queryable>(
 // Schema Resolution & Type-Checked Scalar Parsing
 // ============================================================================
 
-/// Resolve a field and check the caller's permit for this use before any operand is read,
+/// Resolve a field and ask the grants in force for this use before any operand is read,
 /// so a refused column reports the refusal and nothing about its type or domain.
 fn resolve_column<T: Queryable>(
-    permit: Option<&Permit<T>>,
+    grants: Option<&Columns<'_, T>>,
     path: &str,
     usage: ColumnUsage,
 ) -> Result<(FieldId, &'static ColumnDef), WireError> {
@@ -868,8 +871,8 @@ fn resolve_column<T: Queryable>(
         .enumerate()
         .find(|(_, col)| col.path.join(".") == path)
         .ok_or_else(|| WireError::UnknownField(path.to_owned()))?;
-    if let Some(permit) = permit {
-        permit.check_column(col, usage)?;
+    if let Some(grants) = grants {
+        grants.check_column(col, usage)?;
     }
     Ok((FieldId(idx as u16), col))
 }
@@ -1035,7 +1038,7 @@ fn b64_std_val(b: u8) -> Option<u8> {
 fn parse_base64(field: &str, input: &str) -> Result<Vec<u8>, WireError> {
     let err = |msg: &str| WireError::TypeMismatch {
         field: field.to_owned(),
-        expected: "hex or base64 byte string".into(),
+        expected: "base64 byte string after `base64:`".into(),
         detail: msg.to_owned(),
     };
     let bytes = input.as_bytes();
@@ -1080,18 +1083,15 @@ fn parse_bytes(field: &str, value: &Value) -> Result<Scalar, WireError> {
     let Some(s) = value.as_str() else {
         return Err(WireError::TypeMismatch {
             field: field.to_owned(),
-            expected: "hex or base64 string".into(),
+            expected: "hex string, or `base64:` and a base64 string".into(),
             detail: format!("got {value}"),
         });
     };
-    let bytes = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        parse_hex(field, hex)?
-    } else if let Some(b64) = s.strip_prefix("base64:") {
-        parse_base64(field, b64)?
-    } else if s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        parse_hex(field, s)?
-    } else {
-        parse_base64(field, s)?
+    // Bare text is hex, as a returned row writes it. Text that is both valid hex and valid
+    // base64 spells different bytes in each, so base64 is read only when the prefix asks.
+    let bytes = match s.strip_prefix("base64:") {
+        Some(b64) => parse_base64(field, b64)?,
+        None => parse_hex(field, s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s))?,
     };
     Ok(Scalar::Bytes(bytes))
 }
@@ -1109,26 +1109,28 @@ fn parse_iso_date_str(field: &str, s: &str) -> Result<Date, WireError> {
         expected: "ISO-8601 date (YYYY-MM-DD)".into(),
         detail: format!("got `{s}`"),
     };
-    let (neg, rest) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s),
-    };
-    let bytes = rest.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return Err(syntax_err());
-    }
-    if !bytes[0..4].iter().all(u8::is_ascii_digit) {
-        return Err(syntax_err());
-    }
-    let y_abs: i32 = rest[0..4].parse().map_err(|_| syntax_err())?;
-    let year = if neg { -y_abs } else { y_abs };
-    let month = parse_two_digits(&bytes[5..7]).ok_or_else(syntax_err)?;
-    let day = parse_two_digits(&bytes[8..10]).ok_or_else(syntax_err)?;
-
-    Date::from_ymd(year, month, day).ok_or_else(|| WireError::ValueOutOfRange {
+    let range_err = || WireError::ValueOutOfRange {
         field: field.to_owned(),
         detail: format!("invalid calendar date `{s}`"),
-    })
+    };
+    // A year outside 0000 to 9999 carries a sign and more digits, as a returned day does.
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let bytes = rest.as_bytes();
+    let Some(year_len) = bytes.len().checked_sub(6).filter(|&len| len >= 4) else {
+        return Err(syntax_err());
+    };
+    if bytes[year_len] != b'-' || bytes[year_len + 3] != b'-' || !bytes[..year_len].iter().all(u8::is_ascii_digit) {
+        return Err(syntax_err());
+    }
+    let month = parse_two_digits(&bytes[year_len + 1..year_len + 3]).ok_or_else(syntax_err)?;
+    let day = parse_two_digits(&bytes[year_len + 4..]).ok_or_else(syntax_err)?;
+    let y_abs: i32 = rest[..year_len].parse().map_err(|_| range_err())?;
+    let year = if neg { -y_abs } else { y_abs };
+
+    Date::from_ymd(year, month, day).ok_or_else(range_err)
 }
 
 fn parse_rfc3339_str(field: &str, s: &str) -> Result<Timestamp, WireError> {
@@ -1419,13 +1421,13 @@ fn parse_non_null_scalar(field: &str, col: &ColumnDef, value: &Value) -> Result<
 /// `list_values` counts the `in` values of the whole filter so far.
 fn compile_predicate<'id, T: Queryable>(
     arena: &mut PredicateBuilder<'id>,
-    permit: Option<&Permit<T>>,
+    grants: Option<&Columns<'_, T>>,
     list_values: &mut usize,
     field: &str,
     op: WireOp,
     value: Option<&Value>,
 ) -> Result<PredicateExpr<'id>, WireError> {
-    let (fid, col) = resolve_column(permit, field, ColumnUsage::Filter)?;
+    let (fid, col) = resolve_column(grants, field, ColumnUsage::Filter)?;
 
     let field_expr = arena.intern(ExprNode::Field(fid));
 
@@ -1584,7 +1586,7 @@ fn compile_predicate<'id, T: Queryable>(
 
 fn compile_filter_node<'id, T: Queryable>(
     arena: &mut PredicateBuilder<'id>,
-    permit: Option<&Permit<T>>,
+    grants: Option<&Columns<'_, T>>,
     list_values: &mut usize,
     node: &WireFilter,
 ) -> Result<PredicateExpr<'id>, WireError> {
@@ -1593,9 +1595,9 @@ fn compile_filter_node<'id, T: Queryable>(
             if and.is_empty() {
                 return Ok(arena.intern(ExprNode::ConstBool(true)));
             }
-            let mut acc = compile_filter_node(arena, permit, list_values, &and[0])?;
+            let mut acc = compile_filter_node(arena, grants, list_values, &and[0])?;
             for child in &and[1..] {
-                let rhs = compile_filter_node(arena, permit, list_values, child)?;
+                let rhs = compile_filter_node(arena, grants, list_values, child)?;
                 acc = arena.mk_and(acc, rhs);
             }
             Ok(acc)
@@ -1604,19 +1606,19 @@ fn compile_filter_node<'id, T: Queryable>(
             if or.is_empty() {
                 return Ok(arena.intern(ExprNode::ConstBool(false)));
             }
-            let mut acc = compile_filter_node(arena, permit, list_values, &or[0])?;
+            let mut acc = compile_filter_node(arena, grants, list_values, &or[0])?;
             for child in &or[1..] {
-                let rhs = compile_filter_node(arena, permit, list_values, child)?;
+                let rhs = compile_filter_node(arena, grants, list_values, child)?;
                 acc = arena.mk_or(acc, rhs);
             }
             Ok(acc)
         }
         WireFilter::Not { not } => {
-            let inner = compile_filter_node(arena, permit, list_values, not)?;
+            let inner = compile_filter_node(arena, grants, list_values, not)?;
             Ok(arena.mk_negated(inner))
         }
         WireFilter::Predicate { field, op, value } => {
-            compile_predicate(arena, permit, list_values, field, *op, value.as_ref())
+            compile_predicate(arena, grants, list_values, field, *op, value.as_ref())
         }
     }
 }
@@ -1636,12 +1638,12 @@ fn resolve_take(requested: Option<usize>, limits: WireLimits) -> Result<usize, W
 
 fn resolve_sort_specs<T: Queryable>(
     order_by: &[WireSort],
-    permit: Option<&Permit<T>>,
+    grants: Option<&Columns<'_, T>>,
 ) -> Result<Vec<(FieldId, SortDir)>, WireError> {
     // A field sorts once, so a request has at most one key per column.
     let mut specs: Vec<(FieldId, SortDir)> = Vec::new();
     for item in order_by {
-        let (fid, _) = resolve_column(permit, &item.field, ColumnUsage::Sort)?;
+        let (fid, _) = resolve_column(grants, &item.field, ColumnUsage::Sort)?;
         if specs.iter().any(|(seen, _)| *seen == fid) {
             return Err(WireError::DuplicateSort(item.field.clone()));
         }
@@ -1670,13 +1672,13 @@ fn map_seek_error<E: fmt::Display>(err: SeekError<E>) -> WireError {
 
 fn compile_user_filter<T: Queryable>(
     wire: &WireQuery,
-    permit: Option<&Permit<T>>,
+    grants: Option<&Columns<'_, T>>,
 ) -> Result<Filter<T>, WireError> {
     let Some(ref root) = wire.filter else {
         return Ok(Filter::empty());
     };
     let mut list_values = 0;
-    Filter::try_build(|arena| compile_filter_node(arena, permit, &mut list_values, root))
+    Filter::try_build(|arena| compile_filter_node(arena, grants, &mut list_values, root))
 }
 
 impl From<PlanAlgebraError> for WireError {
@@ -1699,7 +1701,7 @@ impl From<PlanAlgebraError> for WireError {
 /// An implicit selection is every column the bound source lets the caller project.
 fn resolve_projection<T: Queryable>(
     select: Option<&[String]>,
-    permit: Option<&Permit<T>>,
+    grants: Option<&Columns<'_, T>>,
     bound: Option<&Columns<'_, T>>,
 ) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>), WireError> {
     let schema = T::schema();
@@ -1711,7 +1713,7 @@ fn resolve_projection<T: Queryable>(
             let mut ids = Vec::with_capacity(fields.len());
             let mut cols = Vec::with_capacity(fields.len());
             for name in fields {
-                let (fid, col) = resolve_column(permit, name, ColumnUsage::Project)?;
+                let (fid, col) = resolve_column(grants, name, ColumnUsage::Project)?;
                 if ids.contains(&fid) {
                     return Err(WireError::DuplicateProjection(name.clone()));
                 }
@@ -2051,9 +2053,9 @@ impl<T: Queryable> Selection<T, Question<T, PageOp>> {
 }
 
 impl WireQuery {
-    fn ordered<T: Queryable>(&self, permit: Option<&Permit<T>>) -> Result<Plan<T>, WireError> {
-        let filter = compile_user_filter(self, permit)?;
-        let order = resolve_sort_specs(&self.order_by, permit)?;
+    fn ordered<T: Queryable>(&self, grants: Option<&Columns<'_, T>>) -> Result<Plan<T>, WireError> {
+        let filter = compile_user_filter(self, grants)?;
+        let order = resolve_sort_specs(&self.order_by, grants)?;
         let plan = filter.into_plan();
         Ok(if order.is_empty() { plan } else { plan.order_by(|_| Q(order.as_slice())) })
     }
@@ -2090,13 +2092,13 @@ impl WireQuery {
         &self,
         permit: Option<&Permit<T>>,
     ) -> Result<Compiled<T, Filter<T>>, WireError> {
-        Ok(Compiled::new(compile_user_filter(self, permit)?, permit))
+        Ok(Compiled::new(compile_user_filter(self, permit.map(Permit::presenter))?, permit))
     }
 
     fn base<T: Queryable>(
-        &self, permit: Option<&Permit<T>>, limits: WireLimits,
+        &self, grants: Option<&Columns<'_, T>>, limits: WireLimits,
     ) -> Result<(Plan<T>, Option<PageRequest>), WireError> {
-        let plan = self.ordered(permit)?;
+        let plan = self.ordered(grants)?;
         if self.cursor.is_some() {
             Ok((plan, Some(self.page(limits)?)))
         } else {
@@ -2108,16 +2110,26 @@ impl WireQuery {
     pub fn compile_whole_plan<T: Queryable>(
         &self, permit: Option<&Permit<T>>, limits: WireLimits,
     ) -> Result<Compiled<T, Window<T>>, WireError> {
-        let (base, page) = self.base(permit, limits)?;
+        let (base, page) = self.base(permit.map(Permit::presenter), limits)?;
         Ok(Compiled::new(window(base, page.as_ref()), permit))
     }
 
     /// Compile the caller's selection. Binding determines the final visible columns.
+    ///
+    /// Only `permit` is asked here. A grant that a source carries is asked at binding, after
+    /// the operands have been read. The `execute_*` methods ask both before any operand.
     pub fn compile_scalar_plan<T: Queryable>(
         &self, permit: Option<&Permit<T>>, limits: WireLimits,
     ) -> Result<Selection<T, ScalarWindow<T>>, WireError> {
-        let (base, page) = self.base(permit, limits)?;
-        let (ids, columns) = resolve_projection(self.select.as_deref(), permit, None)?;
+        self.scalar_plan(permit.map(Permit::presenter), permit, limits)
+    }
+
+    /// `grants` are asked about every field the request names before its operand is read.
+    fn scalar_plan<T: Queryable>(
+        &self, grants: Option<&Columns<'_, T>>, permit: Option<&Permit<T>>, limits: WireLimits,
+    ) -> Result<Selection<T, ScalarWindow<T>>, WireError> {
+        let (base, page) = self.base(grants, limits)?;
+        let (ids, columns) = resolve_projection(self.select.as_deref(), grants, None)?;
         let intent = window(project(base.clone(), &ids)?, page.as_ref());
         Ok(Selection {
             intent, columns, implicit: self.select.is_none().then_some((base, page)), permit: permit.cloned(),
@@ -2128,8 +2140,14 @@ impl WireQuery {
     pub fn compile_seek_plan<T: Queryable>(
         &self, permit: Option<&Permit<T>>, limits: WireLimits,
     ) -> Result<Selection<T, Question<T, PageOp>>, WireError> {
-        let base = self.ordered(permit)?;
-        let (ids, columns) = resolve_projection(self.select.as_deref(), permit, None)?;
+        self.seek_plan(permit.map(Permit::presenter), permit, limits)
+    }
+
+    fn seek_plan<T: Queryable>(
+        &self, grants: Option<&Columns<'_, T>>, permit: Option<&Permit<T>>, limits: WireLimits,
+    ) -> Result<Selection<T, Question<T, PageOp>>, WireError> {
+        let base = self.ordered(grants)?;
+        let (ids, columns) = resolve_projection(self.select.as_deref(), grants, None)?;
         let page = self.page(limits)?;
         let intent = page.question(project(base.clone(), &ids)?);
         Ok(Selection {
@@ -2139,6 +2157,9 @@ impl WireQuery {
 
     /// Atomically compiles, authorizes (both [`Permit`] column usages and mandatory row scope),
     /// executes synchronously against `source`, and serializes veiled flat JSON row objects.
+    ///
+    /// Every `execute_*` method asks `permit` and the grants `source` carries about each field
+    /// the request names before it reads that field's operand.
     pub fn execute_sync<'g, S>(
         &self,
         source: S,
@@ -2155,8 +2176,9 @@ impl WireQuery {
         Question<S::Entity, AllOp<ScalarRow, Projected>>:
             ExecSync<Checked<'g, S>, Output = Vec<ScalarRow>>,
     {
-        self.compile_scalar_plan(permit, limits)?.bind(source)?.run()
-            .map_err(WireExecError::Source)
+        let source = restrict(source, permit);
+        let selection = self.scalar_plan(Some(source.columns()), permit, limits)?;
+        selection.bind(source)?.run().map_err(WireExecError::Source)
     }
 
     /// Atomically compiles, authorizes (both [`Permit`] column usages and mandatory row scope),
@@ -2177,8 +2199,9 @@ impl WireQuery {
         Question<S::Entity, AllOp<ScalarRow, Projected>>:
             ExecAsync<Checked<'g, S>, Output = Vec<ScalarRow>>,
     {
-        self.compile_scalar_plan(permit, limits)?.bind(source)?.await
-            .map_err(WireExecError::Source)
+        let source = restrict(source, permit);
+        let selection = self.scalar_plan(Some(source.columns()), permit, limits)?;
+        selection.bind(source)?.await.map_err(WireExecError::Source)
     }
 
     /// Atomically compiles, authorizes, executes synchronously against `source`, and serializes
@@ -2199,8 +2222,9 @@ impl WireQuery {
         Question<S::Entity, AllOp<ScalarRow, Projected>>:
             ExecSync<Checked<'g, S>, Output = Vec<ScalarRow>>,
     {
-        self.compile_scalar_plan(permit, limits)?.bind(source)?.nested().run()
-            .map_err(WireExecError::Source)
+        let source = restrict(source, permit);
+        let selection = self.scalar_plan(Some(source.columns()), permit, limits)?;
+        selection.bind(source)?.nested().run().map_err(WireExecError::Source)
     }
 
     /// Atomically compiles, authorizes, executes asynchronously against `source`, and serializes
@@ -2221,8 +2245,9 @@ impl WireQuery {
         Question<S::Entity, AllOp<ScalarRow, Projected>>:
             ExecAsync<Checked<'g, S>, Output = Vec<ScalarRow>>,
     {
-        self.compile_scalar_plan(permit, limits)?.bind(source)?.nested().await
-            .map_err(WireExecError::Source)
+        let source = restrict(source, permit);
+        let selection = self.scalar_plan(Some(source.columns()), permit, limits)?;
+        selection.bind(source)?.nested().await.map_err(WireExecError::Source)
     }
 
     /// Atomically compiles, authorizes, executes stateless keyset pagination synchronously against
@@ -2241,8 +2266,9 @@ impl WireQuery {
         Question<S::Entity, SeekOp<ScalarRow>>:
             ExecSync<Checked<'g, S>, Output = SeekPage<ScalarRow>>,
     {
-        self.compile_seek_plan(permit, limits)?.bind(source)?.run()
-            .map_err(WireExecError::Source)
+        let source = restrict(source, permit);
+        let selection = self.seek_plan(Some(source.columns()), permit, limits)?;
+        selection.bind(source)?.run().map_err(WireExecError::Source)
     }
 
     /// Atomically compiles, authorizes, executes stateless keyset pagination asynchronously against
@@ -2261,8 +2287,9 @@ impl WireQuery {
         Question<S::Entity, SeekOp<ScalarRow>>:
             ExecAsync<Checked<'g, S>, Output = SeekPage<ScalarRow>>,
     {
-        self.compile_seek_plan(permit, limits)?.bind(source)?.await
-            .map_err(WireExecError::Source)
+        let source = restrict(source, permit);
+        let selection = self.seek_plan(Some(source.columns()), permit, limits)?;
+        selection.bind(source)?.await.map_err(WireExecError::Source)
     }
 }
 

@@ -201,3 +201,89 @@ async fn guarded_and_permitted_flows_allow_unreferenced_scalar_aggregates_and_en
     assert!(matches!(whole_err, Err(GuardedError::Denied(_))));
     Ok(())
 }
+
+/// The key may order rows, key a cursor and be returned. It may not be filtered.
+struct NoFilterOnTheKey;
+
+impl GuardContributor<()> for NoFilterOnTheKey {
+    fn check_column(&self, column: &ColumnDef, usage: ColumnUsage, _: &()) -> AccessDecision {
+        if column.path == ["id"] && usage == ColumnUsage::Filter {
+            AccessDecision::Deny("no filter on the key".into())
+        } else {
+            AccessDecision::Abstain
+        }
+    }
+}
+
+// Whoever may page by a key may follow every page. Resuming after a cursor is a use of
+// the cursor, and a filter the caller writes on the same key is still refused.
+#[tokio::test]
+async fn a_served_page_can_be_followed_on_a_key_that_refuses_a_filter() -> anyhow::Result<()> {
+    let rows: Vec<Record> = (1..=3).map(|id| Record { id, phone: format!("555000{id}") }).collect();
+    let guard = Guard::allow_unclassified().with(NoFilterOnTheKey);
+    let (mut seen, mut cursor) = (Vec::new(), None);
+    loop {
+        let page = rows
+            .guarded(&guard, &())
+            .order_by(|r| r.id)
+            .select(|r| r.id)
+            .seek_after(cursor.as_ref(), 2)
+            .run()?;
+        seen.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, [1, 2, 3]);
+
+    let first = rows.guarded(&guard, &()).order_by(|r| r.id).select(|r| r.id).seek_after(None, 1).run()?;
+    // This filter is the very comparison the cursor makes, and it is the caller's.
+    let filtered = rows
+        .guarded(&guard, &())
+        .query(|r| r.id > 1)
+        .order_by(|r| r.id)
+        .select(|r| r.id)
+        .seek_after(first.next_cursor.as_ref(), 1)
+        .run();
+    assert!(matches!(
+        filtered,
+        Err(GuardedError::Denied(ref d)) if d.field == "id" && d.usage == ColumnUsage::Filter
+    ));
+
+    let sqlite = Sqlite::in_memory()?;
+    let table = sqlite.create_table::<Record>()?;
+    sqlite.insert(&rows)?;
+    let permit = Permit::new(
+        Record::filter(|r| r.phone != "5550003"),
+        Guard::allow_unclassified().with(NoFilterOnTheKey),
+        (),
+    );
+    let (mut seen, mut cursor) = (Vec::new(), None);
+    loop {
+        let page = table
+            .permit(&permit)
+            .order_by(|r| r.id)
+            .select(|r| r.id)
+            .seek_after(cursor.as_ref(), 1)
+            .await?;
+        seen.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, [1, 2]);
+    let filtered = table
+        .permit(&permit)
+        .query(|r| r.id > 1)
+        .order_by(|r| r.id)
+        .select(|r| r.id)
+        .seek_after(None, 1)
+        .await;
+    assert!(matches!(
+        filtered,
+        Err(GuardedError::Denied(ref d)) if d.field == "id" && d.usage == ColumnUsage::Filter
+    ));
+    Ok(())
+}

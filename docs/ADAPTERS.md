@@ -190,8 +190,10 @@ refused. With a permit, compilation checks each named field for its use before
 it reads the operand. A refused field returns `WireError::AccessDenied` and
 reveals neither its type nor its enum variants. Compilation retains the permit.
 Binding combines it with the source's grants. Implicit selection includes only
-columns that every grant permits. A column that only a source grant denies fails
-on execution. A page used as a bounded input retains all cursor key
+columns that every grant permits. The `execute_*` methods ask the permit and the
+source's grants together, before any operand. A request compiled on its own knows
+only its permit, so a column that only a source grant denies is refused at binding,
+after its operand has been read. A page used as a bounded input retains all cursor key
 requirements, even for a later `.count()`. A malformed cursor can fail at binding
 after those requirements have been checked.
 

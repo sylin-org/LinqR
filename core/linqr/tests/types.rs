@@ -180,6 +180,13 @@ fn the_value_types_are_plain_values() {
     let leap = Date::from_ymd(2024, 2, 29).unwrap();
     assert_eq!(leap.ymd(), (2024, 2, 29));
     assert_eq!(leap.to_string(), "2024-02-29");
+    // A year outside 0000 to 9999 carries its sign and at least four digits.
+    let written = |y| Date::from_ymd(y, 1, 1).unwrap().to_string();
+    assert_eq!(
+        [0, 1, 9999, -1, -44, -10_000, 10_000, 275_760].map(written),
+        ["0000-01-01", "0001-01-01", "9999-01-01", "-0001-01-01", "-0044-01-01", "-10000-01-01", "+10000-01-01", "+275760-01-01"]
+    );
+    assert_eq!(Date::from_ymd(-1, 12, 31).unwrap().start().to_string(), "-0001-12-31T00:00:00.000000Z");
     assert_eq!(Date::from_ymd(1970, 1, 1), Some(Date::from_days(0)));
     assert_eq!(Date::from_ymd(1969, 12, 31).map(Date::days), Some(-1));
     assert_eq!(Date::from_ymd(2023, 2, 29), None);

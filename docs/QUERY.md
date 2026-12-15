@@ -277,8 +277,10 @@ Pass the question to `source.ask(&page)`. Each permitted source checks every key
 including keys omitted from the output, and applies its own row scope. Build a new
 question for the next cursor. Treat the cursor as opaque in application code.
 It encodes the ordering values in reversible form. A guard checks both projection
-and cursor access for each key. A masked key cannot be used in a cursor. Choose a
-public, unique sort key when exposing pages.
+and cursor access for each key. Following a cursor asks for nothing more: resuming
+after it is a use of the cursor, so a key that refuses a filter still serves every
+page. A masked key cannot be used in a cursor. Choose a public, unique sort key when
+exposing pages.
 
 A malformed page request fails during inspection or execution before a source read.
 A guard checks explicit fields even if a window prevents LinqR from preparing

@@ -536,6 +536,29 @@ fn a_saved_seek_observes_an_earlier_window() {
 }
 
 #[test]
+fn a_cursor_reads_its_keys_as_cursor_use_wherever_its_stage_lands() {
+    use linqr::guard::ColumnUsage;
+    let rows = tickets();
+    let ordered = || Ticket::plan().query(|t| t.points > 0).order_by(|t| t.id);
+    let first = rows.ask(&ordered().seek_after(None, 1)).run().unwrap();
+    let next = ordered().seek_after(first.next_cursor.as_ref(), 1);
+    // A scope placed ahead moves the stage that resumes after the cursor.
+    let scope = Ticket::filter(|t| t.title != "");
+    let scoped = linqr::scoped::prepend_scope_logical(&scope, next.plan());
+    for (plan, scope_reads) in [(next.plan().clone(), false), (scoped, true)] {
+        let mut uses = std::collections::BTreeSet::new();
+        plan.visit_columns(false, |field, usage| {
+            uses.insert((field, usage));
+        });
+        assert!(uses.contains(&(FieldId(2), ColumnUsage::Cursor)));
+        assert!(!uses.contains(&(FieldId(2), ColumnUsage::Filter)));
+        assert!(uses.contains(&(FieldId(1), ColumnUsage::Filter)));
+        assert_eq!(uses.contains(&(FieldId(0), ColumnUsage::Filter)), scope_reads);
+    }
+    assert_eq!(rows.ask(&next).run().unwrap().items[0].id, 5);
+}
+
+#[test]
 fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()> {
     #[derive(Projection, Debug)]
     struct View {

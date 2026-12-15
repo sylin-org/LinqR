@@ -6,14 +6,21 @@ Accept a query as JSON from an untrusted client and run it as a typed
 `WireQuery` deserializes a filter, an order, a projection and a window, then
 compiles them against an entity's schema. Values bind as parameters. A
 `Permit` decides which columns a request can filter, sort and return, and a
-refused column reports the refusal and nothing about its type. Rows come back
-as JSON objects, with veiled columns already replaced.
+refused column reports the refusal and nothing about its type. The `execute_*`
+methods ask the permit and any grant the source carries before they read an
+operand. Rows come back as JSON objects, with veiled columns already replaced.
 
 A request is bounded whatever it holds. `WireLimits` gives every request a row
 limit. A field sorts once, a filter nests at most 64 levels, and its `in` lists
-hold at most 1,024 values together. An error message escapes control characters
-and shortens long request text. Limit the size of the request body where you
-receive it.
+hold at most 1,024 values together. Read from text, a chain of `and` or `or`
+meets the JSON reader's own nesting limit first and reads to 63 levels. An error
+message escapes control characters and shortens long request text. Limit the
+size of the request body where you receive it.
+
+A value a row returns is a literal a request can send back. A byte string is
+hex, with or without `0x`; base64 is read only after `base64:`. A day is
+`YYYY-MM-DD`, and a year outside 0000 to 9999 carries its sign: `-0044-03-15`,
+`+10000-01-01`.
 
 `entity_json_schema` and `mcp_query_tool_descriptor` describe the permitted
 surface as JSON Schema and as an MCP tool, for REST endpoints and agents.

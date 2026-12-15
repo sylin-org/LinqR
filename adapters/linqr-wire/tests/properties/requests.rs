@@ -155,28 +155,6 @@ impl MFilter {
         }
     }
 
-    /// What is left of a filter once its constants are folded. An `and` of nothing holds and an
-    /// `or` of nothing does not; a constant decides its group or leaves it. The answer is the
-    /// constant, or the columns the rest still reads.
-    pub fn folded(&self) -> Result<bool, Vec<usize>> {
-        let group = |items: &[MFilter], decides: bool| {
-            let mut read = Vec::new();
-            for item in items {
-                match item.folded() {
-                    Ok(constant) if constant == decides => return Ok(decides),
-                    Ok(_) => {}
-                    Err(columns) => read.extend(columns),
-                }
-            }
-            if read.is_empty() { Ok(!decides) } else { Err(read) }
-        };
-        match self {
-            MFilter::And(items) => group(items, false),
-            MFilter::Or(items) => group(items, true),
-            MFilter::Not(inner) => inner.folded().map(|constant| !constant),
-            MFilter::Leaf { col, .. } => Err(vec![*col]),
-        }
-    }
 }
 
 /// The keys a keyset page orders by: the request's keys up to and including the row key, or
@@ -193,14 +171,11 @@ pub fn page_keys(order: &[(usize, bool, u8)]) -> Vec<(usize, bool)> {
     keys
 }
 
-/// What the policy has to refuse for a request, and what it may.
+/// What the policy has to refuse for a request.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Refusals {
-    /// Uses of a column the request certainly makes and the policy refuses.
+    /// Uses of a column the request makes and the policy refuses.
     pub certain: Vec<(usize, ColumnUsage)>,
-    /// Uses of a column a source may never be asked for: a sort key after the row key in a
-    /// page order, and a comparison that folding removed from the filter.
-    pub possible: Vec<(usize, ColumnUsage)>,
     pub empty_projection: bool,
 }
 
@@ -219,10 +194,9 @@ impl MRequest {
         }
     }
 
-    /// `on_source` says the permit travels with the source alone, which sees the plan after
-    /// its constants are folded. A permit passed with the request is asked about every field
-    /// the request names.
-    pub fn refusals(&self, policy: &Policy, paged: bool, on_source: bool) -> Refusals {
+    /// The policy is asked about every field the request names, including a comparison that
+    /// folding would drop and a sort key after the row key of a page.
+    pub fn refusals(&self, policy: &Policy, paged: bool) -> Refusals {
         let mut refused = Refusals::default();
         let check = |list: &mut Vec<(usize, ColumnUsage)>, col: usize, usage: ColumnUsage| {
             if !policy.allows(col, usage) && !list.contains(&(col, usage)) {
@@ -233,21 +207,14 @@ impl MRequest {
         if let Some(filter) = &self.filter {
             filter.columns(&mut filtered);
         }
-        let read = match self.filter.as_ref().map(MFilter::folded) {
-            Some(Err(columns)) => columns,
-            _ => Vec::new(),
-        };
         for col in filtered {
-            let folded = on_source && !read.contains(&col);
-            check(if folded { &mut refused.possible } else { &mut refused.certain }, col, ColumnUsage::Filter);
+            check(&mut refused.certain, col, ColumnUsage::Filter);
         }
-        let keys = page_keys(&self.order);
-        for (position, &(col, _, _)) in self.order.iter().enumerate() {
-            let past_key = paged && on_source && position >= keys.len();
-            check(if past_key { &mut refused.possible } else { &mut refused.certain }, col, ColumnUsage::Sort);
+        for &(col, _, _) in &self.order {
+            check(&mut refused.certain, col, ColumnUsage::Sort);
         }
         if paged && !self.order.is_empty() {
-            for (col, _) in keys {
+            for (col, _) in page_keys(&self.order) {
                 for usage in [ColumnUsage::Sort, ColumnUsage::Cursor, ColumnUsage::Project] {
                     check(&mut refused.certain, col, usage);
                 }
@@ -318,14 +285,11 @@ pub const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr
 const DAY_MICROS: i64 = 86_400_000_000;
 
 /// An instant at an offset from UTC, with `digits` fractional digits (trailing zeros past six).
-/// `None` when the local year leaves `0000..=9999` or the digits would drop part of the value.
+/// `None` when the digits would drop part of the value.
 pub fn instant_text(micros: i64, offset_minutes: i32, digits: usize, lower: bool) -> Option<String> {
     let local = micros.checked_add(i64::from(offset_minutes) * 60_000_000)?;
     let (day, rest) = (local.div_euclid(DAY_MICROS), local.rem_euclid(DAY_MICROS));
     let (year, month, date) = civil(day);
-    if !(0..=9999).contains(&year) {
-        return None;
-    }
     let (secs, frac) = (rest / 1_000_000, rest % 1_000_000);
     let fraction = format!("{frac:06}000");
     if fraction[digits..].bytes().any(|b| b != b'0') {
@@ -337,7 +301,8 @@ pub fn instant_text(micros: i64, offset_minutes: i32, digits: usize, lower: bool
     };
     let dot = if digits == 0 { "" } else { "." };
     Some(format!(
-        "{year:04}-{month:02}-{date:02}{}{:02}:{:02}:{:02}{dot}{}{zone}",
+        "{}-{month:02}-{date:02}{}{:02}:{:02}:{:02}{dot}{}{zone}",
+        year_text(year),
         if lower { 't' } else { 'T' },
         secs / 3600,
         secs / 60 % 60,

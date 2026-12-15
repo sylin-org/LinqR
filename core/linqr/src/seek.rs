@@ -541,6 +541,7 @@ impl<T: Queryable, Out> PreparedSeek<T, Out> {
             }
             let seek_pred = build_seek_predicate(&mut data.arena, effective_keys, &vals);
             data.stages.insert(index, LogicalStage::Filter(seek_pred));
+            data.cursor_stage = Some(index);
             data.projection_start += 1;
             self.exec_plan.validate().map_err(SeekError::Source)?;
         }

@@ -277,9 +277,14 @@ pub fn civil(mut days: i64) -> (i64, u32, u32) {
     (year, month as u32 + 1, days as u32 + 1)
 }
 
+/// A year outside 0000 to 9999 is written with its sign.
+pub fn year_text(year: i64) -> String {
+    format!("{}{:04}", if year < 0 { "-" } else if year > 9999 { "+" } else { "" }, year.abs())
+}
+
 fn day_text(days: i64) -> String {
     let (y, m, d) = civil(days);
-    format!("{}{:04}-{m:02}-{d:02}", if y < 0 { "-" } else { "" }, y.abs())
+    format!("{}-{m:02}-{d:02}", year_text(y))
 }
 
 pub fn date_text(days: i32) -> String {
@@ -561,14 +566,14 @@ pub fn arb_text() -> BoxedStrategy<String> {
 }
 
 const CHARS: [char; 8] = ['a', 'A', 'b', '\u{e9}', '\u{1f600}', '\0', ' ', '\u{10ffff}'];
-/// Days of the years 1 to 9999. A day before year 0 comes back in a form no request reads
-/// (`a_day_that_was_returned_can_be_asked_for`), and a year of five digits has no literal.
-const DAYS: [(i32, u32, u32); 8] = [
+/// Days on both sides of the years 0000 and 9999, where the written year gains a sign.
+const DAYS: [(i32, u32, u32); 12] = [
     (1970, 1, 1), (1969, 12, 31), (2000, 2, 29), (1, 1, 1), (9999, 12, 31), (2024, 3, 15), (1900, 3, 1), (1600, 2, 29),
+    (0, 2, 29), (-1, 12, 31), (10_000, 1, 1), (-4713, 11, 24),
 ];
-const MOMENTS: [i64; 9] = [
+const MOMENTS: [i64; 11] = [
     0, 1, -1, DAY_MICROS, 1_700_000_000_123_456, -62_135_596_800_000_000, 253_402_300_799_999_999, 951_782_400_000_000,
-    -DAY_MICROS + 500_000,
+    -DAY_MICROS + 500_000, 253_402_300_800_000_000, -62_198_755_200_000_000,
 ];
 const UUIDS: [u128; 5] = [0, 1, u128::MAX, 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef, 1 << 127];
 const DECIMALS: [(i64, u8); 9] = [(0, 0), (5, 1), (-5, 1), (125, 2), (1, 0), (-1, 0), (10_001, 4), (99_999, 0), (-12, 3)];
