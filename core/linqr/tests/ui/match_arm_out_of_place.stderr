@@ -1,0 +1,11 @@
+error: q!: a guard on the last arm (the last arm becomes ELSE) is not supported in a query predicate
+ --> tests/ui/match_arm_out_of_place.rs:6:9
+  |
+6 |         _ if p.available => false,
+  |         ^
+
+error: q!: a catch-all arm that is not the last arm is not supported in a query predicate
+ --> tests/ui/match_arm_out_of_place.rs:9:9
+  |
+9 |         _ => true,
+  |         ^

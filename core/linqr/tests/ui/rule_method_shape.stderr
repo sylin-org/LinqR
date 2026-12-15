@@ -1,0 +1,11 @@
+error: a domain rule needs a plain &self method
+  --> tests/ui/rule_method_shape.rs:11:5
+   |
+11 |     fn repriced(&mut self) -> bool {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a domain rule needs a plain &self method
+  --> tests/ui/rule_method_shape.rs:18:5
+   |
+18 |     unsafe fn unchecked(&self) -> bool {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

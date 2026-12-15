@@ -5,9 +5,12 @@ collections. The [standalone consumer](../examples/tickets/Cargo.toml) uses just
 that dependency by default. Its `sqlite` feature adds the managed SQLite driver
 and a runtime.
 
-The workspace requires Rust 1.89 or later. `linqr-sqlx` requires Rust 1.94, the
-minimum of `sqlx`. CI checks every workspace target on the compiler version its
-manifest declares.
+The core, the storage tier and most adapters require Rust 1.89 or later. An
+adapter built on a driver declares that driver's minimum: `linqr-fs` requires
+1.91 (`notify`), `linqr-sqlx` 1.94 (`sqlx`) and `linqr-mongodb` 1.94.1
+(`mongodb`). CI checks every workspace package on the compiler version its
+manifest declares. The crates are written in the 2024 edition and your crate
+can use the 2021 or the 2024 edition: the workspace tests the macros from both.
 
 LinqR is available under your choice of [MIT](../LICENSE-MIT) or
 [Apache-2.0](../LICENSE-APACHE). Each adapter requires the core release it was
@@ -69,11 +72,11 @@ build from a checkout or from Git instead, take every LinqR crate from the same 
 ## What to pin
 
 - **Rust.** Use stable Rust. The [workspace job](../.github/workflows/ci.yml) pins
-  1.98.1 for reproducible compiler diagnostics on Windows and Linux. The live job
-  follows stable. The minimum-version job checks the locked workspace on 1.89
-  and the SQLx adapter on 1.94.
+  1.100.1 for reproducible compiler diagnostics on Windows and Linux. The live job
+  follows stable. The minimum-version job checks each package of the locked
+  workspace on the version its manifest declares.
   A different dependency resolution or extra features may require a newer compiler.
-- **Database.** The live jobs target PostgreSQL 17 and standalone MongoDB 8.0+.
+- **Database.** The live jobs target PostgreSQL 19 and standalone MongoDB 9.0.
   SQLite uses the bundled library. Test the plans with your own indexes, engine
   version, collation and data distribution. A planner can choose a different plan
   for the next request. The [adapter matrix](PROVIDERS.md#conformance-matrix)

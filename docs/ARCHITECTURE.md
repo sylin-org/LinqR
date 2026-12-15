@@ -57,6 +57,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `adapters/linqr-wire` | boundary | `Guard`-filtered JSON Schema / MCP tool descriptors and bounded `ScalarRow` JSON query execution (`execute_sync`, `execute_async`) |
 | `integration` | all | cross-adapter tests, 20,000-case live-database multi-oracle property tests, and benchmarks |
 | `integration/live` | test | Private MongoDB and PostgreSQL connections and reusable fixtures for tests and benchmarks |
+| `integration/edition-2021` | test | `linqr-edition-2021` calls every macro from a 2021-edition crate |
 | `docs/tests` | test | `linqr-doc-tests` runs the Rust examples from the README, the guides and the [wiki](wiki/Home.md) |
 
 ### Core modules
@@ -214,5 +215,5 @@ separate results.
 
 `integration/tests/algebra.rs` compares random pipelines, observable error
 ordering, grouped rollups and joins across collections, managed SQLite, JsonDoc,
-PostgreSQL 17 and MongoDB 8.0. The [verification guide](VERIFICATION.md)
+PostgreSQL 19 and MongoDB 9.0. The [verification guide](VERIFICATION.md)
 explains which checks require live databases.

@@ -1566,11 +1566,11 @@ pub fn eval_fused_multi_projected(
             })
             .collect()
     } else {
-        let (gen, rows) = eval_grouped_population_multi(template, params, relations)?;
+        let (generation, rows) = eval_grouped_population_multi(template, params, relations)?;
         match shape {
             ProjectionShape::AllEntityColumns => Ok(rows),
             ProjectionShape::Exprs(exprs) => {
-                project_group_rows(&template.nodes, params, gen, rows, exprs)
+                project_group_rows(&template.nodes, params, generation, rows, exprs)
             }
         }
     }
@@ -1654,10 +1654,10 @@ pub fn eval_fused_multi_aggregate(
             })?;
         }
     } else {
-        let (gen, rows) = eval_grouped_population_multi(template, params, relations)?;
+        let (generation, rows) = eval_grouped_population_multi(template, params, relations)?;
         for row in &rows {
             AggregateAcc::step_row(&mut accs, ops, template.projection_checks.iter().copied(), |id| {
-                eval_group_row(&template.nodes, params, id, gen, row)
+                eval_group_row(&template.nodes, params, id, generation, row)
             })?;
         }
     }

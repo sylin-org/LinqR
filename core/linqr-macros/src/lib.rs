@@ -410,6 +410,14 @@ fn direct_body(row: &Ident, body: &Expr, px: &Ident) -> Option<Ts> {
     })
 }
 
+/// Splits a match arm into its pattern and its guard. syn holds a guard inside the pattern.
+fn arm_parts(arm: &syn::Arm) -> (&Pat, Option<&Expr>) {
+    match &arm.pat {
+        Pat::Guard(guarded) => (&guarded.pat, Some(&guarded.guard)),
+        pat => (pat, None),
+    }
+}
+
 fn match_operands(m: &syn::ExprMacro) -> Result<(Expr, Pat)> {
     m.mac.parse_body_with(|input: syn::parse::ParseStream| {
         let value = input.parse()?;
@@ -754,9 +762,10 @@ impl Cx {
                 let Some((last, rest)) = m.arms.split_last() else {
                     return self.unsupported(&m.match_token, "an empty match");
                 };
-                if last.guard.is_some() {
+                let (last_pat, last_guard) = arm_parts(last);
+                if last_guard.is_some() {
                     return self.unsupported(
-                        &last.pat,
+                        last_pat,
                         "a guard on the last arm (the last arm becomes ELSE)",
                     );
                 }
@@ -764,11 +773,8 @@ impl Cx {
                 let (hs, os) = (self.hoist(&s, "__s"), self.operand_named(&s, "__s"));
 
                 let check_arms = m.arms.iter().map(|arm| {
-                    let pat = &arm.pat;
-                    let guard = arm
-                        .guard
-                        .as_ref()
-                        .map(|_| quote! { if ::linqr::explicit::guard() });
+                    let (pat, guard) = arm_parts(arm);
+                    let guard = guard.map(|_| quote! { if ::linqr::explicit::guard() });
                     quote_spanned! { pat.span()=> #pat #guard => (), }
                 });
                 let check = quote_spanned! { m.match_token.span()=>
@@ -779,9 +785,10 @@ impl Cx {
                 let (hl, ol) = (self.hoist(&lv, "__e"), self.operand_named(&lv, "__e"));
                 let mut acc = quote! { { #hl #ops_id::value(#arena_id, #ol) } };
                 for arm in rest.iter().rev() {
-                    let pat_cond = self.pat_cond(&os, &arm.pat)?;
-                    let guard = match &arm.guard {
-                        Some((_, g)) => Some(self.tr(g)?),
+                    let (pat, guard) = arm_parts(arm);
+                    let pat_cond = self.pat_cond(&os, pat)?;
+                    let guard = match guard {
+                        Some(g) => Some(self.tr(g)?),
                         None => None,
                     };
                     let cond = match (pat_cond, guard) {
@@ -798,7 +805,7 @@ impl Cx {
                         }
                         (None, None) => {
                             return self.unsupported(
-                                &arm.pat,
+                                pat,
                                 "a catch-all arm that is not the last arm",
                             );
                         }

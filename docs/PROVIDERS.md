@@ -316,7 +316,7 @@ The [verification guide](VERIFICATION.md) lists the server versions and commands
 JsonDoc exercises the shared document compiler in process. Only the MongoDB
 column measures execution on a live MongoDB server.
 
-| Capability | Mandatory | Managed SQLite | SQLx SQLite | PostgreSQL 17 | `linqr-jsondoc` | `linqr-mongodb` (live) |
+| Capability | Mandatory | Managed SQLite | SQLx SQLite | PostgreSQL 19 | `linqr-jsondoc` | `linqr-mongodb` (live) |
 | --- | --- | --- | --- | --- | --- | --- |
 | `BasicFilter` | yes | verified | verified | verified | verified | verified |
 | `NullableTwoValuedEq` | yes | verified | verified | verified | verified | verified |

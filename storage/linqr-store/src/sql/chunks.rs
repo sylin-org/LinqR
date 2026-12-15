@@ -1020,11 +1020,12 @@ fn compile_group_segment(
         render_block_where(ctx, dialect, last_block, current_alias, alias_seq, binds)?
     };
 
-    let gen = seg.group.generation;
+    let generation = seg.group.generation;
 
     // A window over the whole result prevents a later predicate, LIMIT or scalar
     // terminal from skipping a checked group. A non-null marker consumes each
     // output (including nullable folds) without changing the returned columns.
+    // NULLIF keeps a planner from proving that and counting rows unevaluated.
     let group_source = |sql: ChunkList, cols: &[String], alias: &str| {
         let mut source = ChunkList::from_raw("(");
         if seg.must_evaluate {
@@ -1035,7 +1036,7 @@ fn compile_group_segment(
                 .collect::<Vec<_>>()
                 .join(" + ");
             source.push_raw(&format!(
-                "SELECT {columns} FROM (SELECT {columns}, COUNT({marker}) OVER () AS __checked FROM ("
+                "SELECT {columns} FROM (SELECT {columns}, COUNT(NULLIF({marker}, -1)) OVER () AS __checked FROM ("
             ));
         }
         source.append(sql);
@@ -1054,7 +1055,7 @@ fn compile_group_segment(
             let GroupSlot::Key(k_idx) = slot else {
                 unreachable!("distinct GroupSpec contains only key slots");
             };
-            let col_alias = format!("__g{gen}_{slot_idx}");
+            let col_alias = format!("__g{generation}_{slot_idx}");
             let mut expr_chunks =
                 render_binary(ctx, dialect, seg.group.keys[k_idx], current_alias, binds)?;
             expr_chunks.push_raw(&format!(" AS {col_alias}"));
@@ -1135,7 +1136,7 @@ fn compile_group_segment(
     let mut select_slots = Vec::with_capacity(seg.group.slots.len());
     let mut out_cols = Vec::with_capacity(seg.group.slots.len());
     for (slot_idx, &slot) in seg.group.slots.iter().enumerate() {
-        let col_alias = format!("__g{gen}_{slot_idx}");
+        let col_alias = format!("__g{generation}_{slot_idx}");
         let mut expr_chunks = match slot {
             GroupSlot::Key(k_idx) => {
                 if has_computed_key {
@@ -2368,6 +2369,8 @@ fn render_order(
 
 // Each term is non-null without requiring any particular value or type from the checked
 // expression. Addition consumes all terms and COUNT can count each evaluated input row.
+// The sum is never -1, so NULLIF returns it unchanged. A planner that can prove a COUNT
+// argument non-null counts rows without evaluating it, and NULLIF withholds that proof.
 fn render_evaluation_marker(
     ctx: &ExprCtx<'_>,
     dialect: RelationalDialect,
@@ -2383,7 +2386,10 @@ fn render_evaluation_marker(
             Ok(term)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(ChunkList::join(terms, " + "))
+    let mut marker = ChunkList::from_raw("NULLIF(");
+    marker.append(ChunkList::join(terms, " + "));
+    marker.push_raw(", -1)");
+    Ok(marker)
 }
 
 fn window_column(ctx: &ExprCtx<'_>, alias_seq: &mut usize) -> String {

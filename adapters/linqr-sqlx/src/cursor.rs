@@ -29,7 +29,7 @@ impl Drop for SqlxCursor {
     fn drop(&mut self) {
         if let CursorInner::Stream { rows, worker } = &mut self.inner {
             rows.close();
-            if let Some(ref handle) = worker {
+            if let Some(handle) = worker {
                 handle.abort();
             }
         }

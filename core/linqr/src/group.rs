@@ -1359,7 +1359,7 @@ pub(crate) fn eval_mem_aggregate<S: MemSource, Out: FromRow>(
             plan: &LogicalPlan<S::Entity>,
             expr: ExprId,
             count: bool,
-        ) -> Result<impl Iterator<Item = Scalar>, EvalError> {
+        ) -> Result<impl Iterator<Item = Scalar> + use<S, V>, EvalError> {
             let (n, sum) = if count {
                 fold_sum::<_, V, true>(source, plan, expr)?
             } else {

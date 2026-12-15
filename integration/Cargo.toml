@@ -3,11 +3,15 @@ name = "linqr-integration"
 description = "Cross-provider tests, property tests and benchmarks for the LinqR query engine."
 version.workspace = true
 edition.workspace = true
-# The minimum of sqlx 0.9.
-rust-version = "1.94"
+# The highest minimum among the drivers under test.
+rust-version = "1.94.1"
 repository.workspace = true
 publish.workspace = true
 license.workspace = true
+
+# Empty on purpose: the allocation benchmark implements `GlobalAlloc`, which the
+# workspace lints forbid.
+[lints]
 
 [dev-dependencies]
 linqr-live = { workspace = true, features = ["mongo", "postgres"] }

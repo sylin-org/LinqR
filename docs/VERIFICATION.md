@@ -52,16 +52,16 @@ RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
 cargo test --locked -p linqr-mongodb --test live -- --include-ignored
 cargo test --locked -p linqr-sqlx --tests -- --include-ignored
-cargo +1.89 check --locked --workspace --all-targets --exclude linqr-sqlx --exclude linqr-integration --exclude linqr-doc-tests
-cargo +1.94 check --locked --workspace --all-targets
+python -B .github/check_rust_versions.py
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
 cargo run --locked --release --manifest-path examples/eligibility/Cargo.toml
 ```
 
-The last five cover the declared minimum Rust versions and the standalone
-examples, which are separate workspaces with their own lockfiles. `linqr-sqlx`
-and the packages that test it declare Rust 1.94, the minimum of `sqlx`.
+The last four cover the declared minimum Rust versions and the standalone
+examples, which are separate workspaces with their own lockfiles. The script
+checks each package on the compiler version its manifest declares and installs
+a missing compiler with `rustup`.
 
 | Coverage | Tests |
 | --- | --- |
@@ -71,7 +71,7 @@ and the packages that test it declare Rust 1.94, the minimum of `sqlx`.
 | A replayed feed and awaited `changes` collect the answers the stream yields | `adapters/linqr-stream/tests/feed.rs` |
 | `#[rules]` (`#[must]` / `#[should]`), `Policy<T>`, `Guard`, `Permit<T>`, `verify` and `Router<T>` | `core/linqr/src/{policy.rs, guard.rs, verify.rs, router.rs}`, `integration/tests/{guard.rs, policy.rs, nullable_algebra.rs}` |
 | Dynamic `ScalarRow`, backward column pruning, `seek_after`, composite & `left_join`, `Rel<A, B>` | `core/linqr/tests/join_api.rs`, `storage/linqr-store/tests/*`, `adapters/linqr-wire/tests/wire.rs` |
-| 42 capabilities and 24 deliberately altered drivers across managed SQLite, SQLx SQLite, PostgreSQL 17, JsonDoc and MongoDB 8.0 | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
+| 42 capabilities and 24 deliberately altered drivers across managed SQLite, SQLx SQLite, PostgreSQL 19, JsonDoc and MongoDB 9.0 | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
 | All 6,174 sequences of one to three stages from 18 operations across Vec, SQLite and JsonDoc | `integration/tests/algebra/stage_sequences.rs` |
 | Independent Rust expectations and multi-oracle property tests across Vec, SQLite, JsonDoc, PostgreSQL and MongoDB | `integration/tests/algebra.rs`, `integration/tests/algebra/observable.rs`, `integration/tests/algebra/composed.rs` |
 | File selection, live membership and startup | `adapters/linqr-fs/tests/files.rs` |

@@ -114,7 +114,7 @@ impl<T: Queryable> GardePolicyExt<T> for Policy<T> {
 fn required_violations<T: Queryable>(
     policy: &Policy<T>,
     row: &T,
-) -> impl Iterator<Item = Violation> {
+) -> impl Iterator<Item = Violation> + use<T> {
     policy
         .explain(row)
         .into_iter()

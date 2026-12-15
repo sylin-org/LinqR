@@ -1,0 +1,22 @@
+[package]
+name = "linqr-edition-2021"
+description = "LinqR's macros called from a 2021-edition crate."
+version.workspace = true
+# The tokens a macro generates are compiled as 2024 code and the tokens its caller wrote
+# keep the caller's edition. Every other package here is on 2024, so this one checks the
+# mix a 2021 caller gets.
+edition = "2021"
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "macros"
+path = "macros.rs"
+
+[dev-dependencies]
+linqr = { workspace = true, features = ["full"] }
+linqr-store = { workspace = true, features = ["sql"] }

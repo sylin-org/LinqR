@@ -121,7 +121,7 @@ common messages.
 | | Unadorned closure | `q!` / `filter!` |
 | --- | --- | --- |
 | How it is captured | Replays the decisions reached by the closure. Unused flags add no paths. | Rewritten at compile time and called once |
-| Control flow | pure Rust over the supported proxy operations | `&&` `\|\|` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals, `let`, calls to helper functions |
+| Control flow | pure Rust over the supported proxy operations | `&&` `\|\|` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals with an `if` guard on any arm but the last, `let`, calls to helper functions |
 | Joined bindings | Flat closures (`\|a, b\| ..`) for `inner_join`, `left_join`, `has`, `lacks`, `select`, `query`, and `sum` | Single- and multi-row `q!(\|a, b\| ..)` across joins and single-source stages |
 | Wide entities | Direct proxy fields allow >128-column structs under default recursion limits | Single-pass AST lowering with zero replay budget |
 | Rebinding values | capture a closure with current values | `q!(Ticket => \|t, min: i64\| t.points >= min)` returns a callable filter factory; `filter!(Ticket => \|t\| ..)` returns a `Filter<Ticket>` |

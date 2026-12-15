@@ -3,10 +3,13 @@ name = "linqr-doc-tests"
 description = "Executable Rust examples from the LinqR guides."
 version.workspace = true
 edition.workspace = true
-# The minimum of sqlx 0.9.
-rust-version = "1.94"
+# The highest minimum among the drivers under test.
+rust-version = "1.94.1"
 license.workspace = true
 publish = false
+
+[lints]
+workspace = true
 
 [[test]]
 name = "guides"

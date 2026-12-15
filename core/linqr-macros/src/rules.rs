@@ -6,7 +6,7 @@ use quote::{format_ident, quote, ToTokens};
 use syn::parse::{Parse, ParseStream};
 use syn::{
     Attribute, Error, Expr, ExprLit, FnArg, ImplItem, Item, ItemImpl, Lit, LitStr, Meta, Pat,
-    ReturnType, Token, Type,
+    ReceiverKind, ReturnType, Safety, Token, Type,
 };
 
 pub fn expand_rules(args: Tokens, input: Item) -> syn::Result<Tokens> {
@@ -116,12 +116,12 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
             return Err(Error::new_spanned(member, "rules expects methods"));
         };
         let sig = &method.sig;
-        if !sig
-            .receiver()
-            .is_some_and(|receiver| receiver.reference.is_some() && receiver.mutability.is_none())
-            || !sig.generics.params.is_empty()
+        if !sig.receiver().is_some_and(|receiver| {
+            matches!(receiver.kind, ReceiverKind::Reference(_, _, None))
+                && receiver.mutability.is_none()
+        }) || !sig.generics.params.is_empty()
             || sig.asyncness.is_some()
-            || sig.unsafety.is_some()
+            || !matches!(sig.safety, Safety::Default)
             || sig.constness.is_some()
         {
             return Err(Error::new_spanned(

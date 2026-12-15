@@ -3,7 +3,8 @@ name = "linqr-fs"
 description = "Query filesystem entries with LinqR and follow changes to the matching files."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The minimum of notify 9.
+rust-version = "1.91"
 repository.workspace = true
 publish = ["crates-io"]
 readme = "README.md"
@@ -20,7 +21,7 @@ futures-core = "0.3"
 linqr.workspace = true
 linqr-stream.workspace = true
 tokio = { workspace = true, features = ["sync"] }
-notify = "8.2"
+notify = "9.0"
 
 [dev-dependencies]
 linqr = { workspace = true, features = ["guard"] }

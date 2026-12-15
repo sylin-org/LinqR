@@ -3,7 +3,8 @@ name = "linqr-mongodb"
 description = "Execute LinqR queries as MongoDB aggregation pipelines with synchronous and asynchronous drivers."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The minimum of mongodb 3.11.
+rust-version = "1.94.1"
 repository.workspace = true
 publish = ["crates-io"]
 readme = "README.md"

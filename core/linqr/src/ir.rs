@@ -2851,7 +2851,7 @@ pub fn eval_unfused_projected<T: Queryable>(
         for item in items {
             fold.observe_entity(item)?;
         }
-        let (gen, grouped) = eval_post_group_stages(
+        let (generation, grouped) = eval_post_group_stages(
             &arena.nodes,
             &arena.params,
             &plan.stages()[group_pos + 1..],
@@ -2859,7 +2859,7 @@ pub fn eval_unfused_projected<T: Queryable>(
             fold.finish()?,
             usize::MAX,
         )?;
-        project_group_rows(&arena.nodes, &arena.params, gen, grouped, plan.projections())
+        project_group_rows(&arena.nodes, &arena.params, generation, grouped, plan.projections())
     } else {
         let mut rows = Vec::new();
         visit_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>(), |row| {
@@ -2905,7 +2905,7 @@ pub fn eval_unfused_aggregate<T: Queryable>(
         for item in items {
             fold.observe_entity(item)?;
         }
-        let (gen, grouped) = eval_post_group_stages(
+        let (generation, grouped) = eval_post_group_stages(
             &arena.nodes,
             &arena.params,
             &plan.stages()[group_pos + 1..],
@@ -2915,7 +2915,7 @@ pub fn eval_unfused_aggregate<T: Queryable>(
         )?;
         for row in &grouped {
             AggregateAcc::step_row(&mut accs, ops, plan.projection_checks(), |id| {
-                eval_group_row(&arena.nodes, &arena.params, id, gen, row)
+                eval_group_row(&arena.nodes, &arena.params, id, generation, row)
             })?;
         }
     } else {

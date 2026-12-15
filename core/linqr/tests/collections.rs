@@ -170,6 +170,41 @@ fn an_entity_needs_no_trait_but_queryable() {
 }
 
 #[test]
+fn a_guarded_match_arm_selects_like_the_same_rust_match() {
+    let mut data = parcels();
+    data.push(Parcel {
+        id: 4,
+        label: "sand".into(),
+        fragile: false,
+        origin: Origin { region: "south".into(), level: Level::Low },
+    });
+
+    // A guard on a variant, on an or-pattern and on a wildcard: a failed guard falls through.
+    let picked: Vec<&Parcel> = data
+        .query(q!(|p| match p.origin.level {
+            Level::High if p.fragile => false,
+            Level::Low | Level::High if p.origin.region == "north" => true,
+            _ if p.id == 3 => true,
+            _ => false,
+        }))
+        .order_by(|p| p.id)
+        .collect().run().unwrap();
+
+    let expected: Vec<u64> = data
+        .iter()
+        .filter(|p| match p.origin.level {
+            Level::High if p.fragile => false,
+            Level::Low | Level::High if p.origin.region == "north" => true,
+            _ if p.id == 3 => true,
+            _ => false,
+        })
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(expected, [1, 3]);
+    assert_eq!(picked.iter().map(|p| p.id).collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn an_owned_source_moves_surviving_rows_into_the_result() {
     let data = items();
     let open: Vec<Item> = data.into_source().query(|i| !i.done).order_by(|i| i.weight).skip(1).collect().run().unwrap();

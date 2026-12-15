@@ -154,8 +154,7 @@ cargo test -p linqr-sqlx --tests -- --include-ignored
 cargo clippy --locked --workspace --all-targets -- -D clippy::suspicious
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
-cargo +1.89 check --locked --workspace --all-targets --exclude linqr-sqlx --exclude linqr-integration --exclude linqr-doc-tests    # the declared minimum Rust
-cargo +1.94 check --locked --workspace --all-targets    # the minimum of sqlx, for its adapter and the packages that test it
+python -B .github/check_rust_versions.py                # every package on the Rust version its manifest declares
 python -B .github/check_packages.py --allow-dirty       # every crate packages and builds alone
 
 # The standalone examples are separate workspaces. `cargo test --workspace` does not build them.

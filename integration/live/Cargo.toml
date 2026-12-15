@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish = false
 license.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 postgres = ["dep:linqr-sqlx", "dep:sqlx", "dep:tokio", "dep:linqr-store"]
 mongo = ["dep:linqr-mongodb", "dep:mongodb"]
