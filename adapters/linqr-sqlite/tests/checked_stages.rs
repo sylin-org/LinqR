@@ -664,3 +664,51 @@ fn row_scopes_compose_across_same_schema_joins_and_boundary_permits_notify_atomi
     check!(&tasks);
     check!(&table);
 }
+
+// A planner that merges two query levels tests their predicates in the order it prefers.
+// A later predicate that can fail is kept out of the level below it; one that cannot fail
+// leaves that level open, and the planner keeps its choice of index.
+#[test]
+fn a_fence_guards_grouped_rows_only_from_a_filter_that_can_fail() {
+    let grouped = Reading::plan()
+        .query(|r| r.id > 0)
+        .group_by(|r| r.denominator)
+        .select(|g| (g.key, g.count()));
+    for (plan, fenced) in [
+        (grouped.clone().query(|g| g.0 > 1), false),
+        (grouped.query(|g| 10 / g.0 > 1), true),
+    ] {
+        let (template, _) = lower_to_physical(None, &plan, Fetch::All).unwrap();
+        for (dialect, fence) in [
+            (RelationalDialect::SqliteChecked, " LIMIT -1 OFFSET 0) AS "),
+            (RelationalDialect::Postgres, " OFFSET 0) AS "),
+        ] {
+            let sql = compile_relational(&template, dialect, false)
+                .unwrap()
+                .render_sql(dialect.placeholder_style());
+            let (grouping, later) = sql.split_once(" GROUP BY ").unwrap();
+            assert!(grouping.contains(" WHERE "), "{sql}");
+            assert_eq!(later.contains(fence), fenced, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_fence_guards_join_inputs_only_from_a_filter_that_can_fail() -> Result<(), StorageError> {
+    let db = Sqlite::in_memory()?;
+    let table = db.create_table::<Reading>()?;
+    db.insert(&[
+        Reading { id: 1, numerator: 8, denominator: 2 },
+        Reading { id: 2, numerator: 8, denominator: 0 },
+    ])?;
+    let visible = table.scoped(|r| r.denominator == 2 || r.denominator == 4);
+    let closed = |plan: linqr_store::ExecutionPlan| {
+        plan.steps.iter().any(|step| step.operation.contains("CO-ROUTINE") || step.operation.contains("MATERIALIZE"))
+    };
+    let joined = || (&visible).inner_join(&visible, |a, b| a.id == b.id);
+    assert!(!closed(joined().query(|_, b| b.numerator > 0).select(|a, _| a.id).all().explain()?));
+    let checked = || joined().query(|_, b| b.numerator / b.denominator > 0).select(|a, _| a.id).all();
+    assert!(closed(checked().explain()?));
+    assert_eq!(checked().run()?, [1]);
+    Ok(())
+}

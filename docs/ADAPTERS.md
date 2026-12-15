@@ -84,6 +84,12 @@ earlier restriction. Use `Filter::then` for a stored filter. Apply all scopes
 ahead of every caller stage and preserve capture errors even for a filter with
 no stages. A database driver inherits this contract from `Dataset`.
 
+The written order is not enough for an engine that chooses its own order for
+predicates. An expression of the caller that can fail, a division for example,
+must never be tested on a row a scope hides, because the error would describe
+that row. `certify` asks for this after a grouping and after a join, with a
+scope that costs more to test than the caller's expression.
+
 Report input facts for the scoped source. Check that reversing the order of
 a column guard and a row permit leaves both results and progress unchanged.
 
@@ -271,7 +277,7 @@ and `.pages(n)` work automatically with `Monitor` hooks (`on_start`, `on_item`, 
 | `WindowedExists` | Skip beyond the last match. The underlying collection has rows and the result is false. |
 
 Certification requires every baseline tag to verify and every executed case to avoid failure across
-all 42 capabilities. The kit also runs 24 deliberately altered drivers to check
+all 42 capabilities. The kit also runs 27 deliberately altered drivers to check
 that it detects incorrect results. `WindowTakeOffset` checks pagination.
 `CheckedProjection` also requires the provider to evaluate fallible output only for
 selected rows. Certify each execution mode on its own connection. The

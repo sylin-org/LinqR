@@ -199,6 +199,13 @@ To run a multi-relation query on SQLite, PostgreSQL, JsonDoc or MongoDB, obtain 
 filter and pre-join stages apply before matching, and cross-database handle combinations are
 refused before sending a command.
 
+A filter written after a join or a grouping tests only the rows the earlier filters kept,
+each input's mandatory scope included. A SQL planner may move such a filter down beside the
+earlier ones and test the cheaper first. When the later filter can fail, managed SQLite and
+PostgreSQL therefore close each join input and the grouped rows to the planner (`OFFSET 0`),
+so a division by zero on a hidden row is never reported. A filter that cannot fail leaves
+them open, and the planner keeps its choice of index.
+
 Member lists (`g.rows()`, `Groups<K, _>`) and borrowed `.pairs()` require in-memory
 collections. `Feed` filters, projects, skips and takes in arrival order. It supports
 one, count, existence, bounded cardinality, `rows()` / `pages(n)` pulls and single-pass
@@ -306,7 +313,7 @@ Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`, `SqlxRefu
 ## Conformance matrix
 
 Each column below represents an execution mode. `certify` checks its results and
-runs 24 deliberately altered implementations to test the suite itself. Each mode
+runs 27 deliberately altered implementations to test the suite itself. Each mode
 must pass all six mandatory capabilities. A refusal means the mode cannot cover
 the entire capability. Individual queries in that category may still work.
 For instance, a simple distinct projection can work on SQLx SQLite even though

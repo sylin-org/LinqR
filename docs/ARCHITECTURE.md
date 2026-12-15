@@ -45,7 +45,7 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `core/linqr-fixture` | core | sample entities for workspace tests |
 | `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler + `advise_indexes`, `doc` pipeline compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
-| `storage/linqr-conformance` | storage | 42 capabilities, order-state comparison, 24 deliberately altered drivers, `certify`, schema-driven row generation |
+| `storage/linqr-conformance` | storage | 42 capabilities, order-state comparison, 27 deliberately altered drivers, `certify`, schema-driven row generation |
 | `adapters/linqr-sqlite` | adapter | zero-Tokio, zero-`serde_json` `Sqlite` (`in_memory`, `open`), `SyncDriver` and `AsyncDriver` (one cursor for both), checked integer/float/decimal UDFs, Unicode case folding, headless `compile_sqlite` |
 | `adapters/linqr-sqlx` | adapter & bridge | `Postgres` (`pool`, `tx`, `connect`) and `SqlxSqlite` (`pool`, `tx`) over `sqlx`, plus `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
 | `adapters/linqr-jsondoc` | adapter | `serde_json`-backed in-process document store (`JsonDoc::new()`) interpreting `linqr_store::doc::DocPipeline` |
@@ -209,7 +209,7 @@ and `f64` sums.
 ## 4. Conformance and multi-oracle verification
 
 `linqr-conformance` checks each [execution mode](PROVIDERS.md#conformance-matrix)
-against 42 capabilities. A further 24 deliberately altered drivers check whether
+against 42 capabilities. A further 27 deliberately altered drivers check whether
 the suite detects wrong answers. Managed SQLite and SQLite through SQLx have
 separate results.
 

@@ -223,6 +223,12 @@ impl RelationalDialect {
     fn is_pg(self) -> bool {
         self == Self::Postgres
     }
+
+    /// Closes a subquery to the planner: it is neither merged into the query that reads
+    /// it nor handed that query's predicates. The rows it returns are unchanged.
+    fn fence(self) -> &'static str {
+        if self.is_sqlite() { " LIMIT -1 OFFSET 0" } else { " OFFSET 0" }
+    }
 }
 
 /// Value-free compiled relational template ready for caching and binding.
@@ -298,10 +304,14 @@ fn is_noop_subquery(sub: &PhysicalSubquery) -> bool {
         && sub.blocks[0].window == PhysicalWindow::Unbounded
 }
 
+/// `fenced` keeps a predicate of the enclosing query out of this relation. A planner
+/// that merges the two levels orders their predicates by cost, and a predicate that
+/// can fail would then run on rows this relation's own filters reject.
 fn compile_subquery_as(
     sub: &PhysicalSubquery,
     slot: RelationSlot,
     target_alias: String,
+    fenced: bool,
     dialect: RelationalDialect,
     alias_seq: &mut usize,
     binds: &mut Vec<BindRecipe>,
@@ -331,11 +341,12 @@ fn compile_subquery_as(
     let mut current_alias = inner_alias;
     let mut current_cols = entity_cols.clone();
 
-    for seg in &sub.groups {
+    for (i, seg) in sub.groups.iter().enumerate() {
         compile_group_segment(
             &ctx,
             dialect,
             seg,
+            fails_after_group(&sub.groups, &sub.blocks, i, &sub.nodes),
             &mut current_from,
             &mut current_alias,
             &mut current_cols,
@@ -379,7 +390,7 @@ fn compile_subquery_as(
         current_from,
         &current_alias,
         ChunkList::from_raw(&cols_sql),
-        BlockPlacement::Terminal,
+        if fenced { BlockPlacement::FencedInput } else { BlockPlacement::Terminal },
         alias_seq,
         binds,
     )?;
@@ -400,10 +411,20 @@ fn compile_join_source(
     alias_seq: &mut usize,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<(ChunkList, String, Vec<String>), RelationalShapeRefusal> {
+    // The filters written after the join sit one level above its inputs, and the first
+    // block that reads the join sits one level above those.
+    let reader = tpl.groups.first().map_or(&tpl.blocks, |seg| &seg.blocks);
+    let fenced = reader[0].checked_filter(&tpl.nodes)
+        || join
+            .steps
+            .iter()
+            .flat_map(|step| &step.filters)
+            .any(|&filter| expression_is_fallible(&tpl.nodes, filter));
     let base_rel = compile_subquery_as(
         &join.base,
         RelationSlot(0),
         "_j0".to_owned(),
+        fenced,
         dialect,
         alias_seq,
         binds,
@@ -429,6 +450,7 @@ fn compile_join_source(
             &step.right,
             step.relation_slot,
             r_alias,
+            fenced,
             dialect,
             alias_seq,
             binds,
@@ -534,11 +556,12 @@ pub fn compile_relational(
         base_cols: &base_cols,
     };
 
-    for seg in &tpl.groups {
+    for (i, seg) in tpl.groups.iter().enumerate() {
         compile_group_segment(
             &ctx,
             dialect,
             seg,
+            fails_after_group(&tpl.groups, &tpl.blocks, i, &tpl.nodes),
             &mut current_from,
             &mut current_alias,
             &mut current_cols,
@@ -954,11 +977,25 @@ fn pg_check_f64(expr: ChunkList) -> ChunkList {
         'NaN'::double precision) THEN v::bigint::double precision ELSE v END")
 }
 
+/// True when the block reading group `index` filters it with a predicate that can fail.
+fn fails_after_group(
+    groups: &[GroupSegment],
+    blocks: &[QueryBlock],
+    index: usize,
+    nodes: &[TypedNode],
+) -> bool {
+    let reader = groups.get(index + 1).map_or(blocks, |seg| &seg.blocks);
+    reader[0].checked_filter(nodes)
+}
+
+/// `fenced` keeps the next block's predicate above the grouping. A predicate over a
+/// group key can otherwise move below it, beside the filters that chose the grouped rows.
 #[allow(clippy::too_many_arguments)]
 fn compile_group_segment(
     ctx: &ExprCtx<'_>,
     dialect: RelationalDialect,
     seg: &GroupSegment,
+    fenced: bool,
     current_from: &mut ChunkList,
     current_alias: &mut String,
     current_cols: &mut Vec<String>,
@@ -1026,7 +1063,10 @@ fn compile_group_segment(
     // terminal from skipping a checked group. A non-null marker consumes each
     // output (including nullable folds) without changing the returned columns.
     // NULLIF keeps a planner from proving that and counting rows unevaluated.
-    let group_source = |sql: ChunkList, cols: &[String], alias: &str| {
+    let group_source = |mut sql: ChunkList, cols: &[String], alias: &str| {
+        if fenced {
+            sql.push_raw(dialect.fence());
+        }
         let mut source = ChunkList::from_raw("(");
         if seg.must_evaluate {
             let columns = cols.join(", ");
@@ -1556,10 +1596,12 @@ fn render_semi_join(
 ) -> Result<ChunkList, RelationalShapeRefusal> {
     let sj_alias = format!("_sj{}", *alias_seq);
     *alias_seq += 1;
+    // Only key equalities join this relation to the enclosing one, and they cannot fail.
     let right_rel = compile_subquery_as(
         &sj.right,
         sj.relation_slot,
         sj_alias,
+        false,
         dialect,
         alias_seq,
         binds,
@@ -2411,6 +2453,8 @@ enum BlockPlacement {
     Terminal,
     BeforeProjection,
     BeforeStage,
+    /// The last block of a join input that a later predicate must not enter.
+    FencedInput,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2545,11 +2589,7 @@ fn render_block_subquery(
         PhysicalWindow::Unbounded if require_input || placement != BlockPlacement::Terminal => {
             // An unwindowed block boundary separates checked work from another stage. Fence
             // both sides of that sequence even when the checked stage is the outer one.
-            sql.push_raw(if dialect.is_sqlite() {
-                " LIMIT -1 OFFSET 0"
-            } else {
-                " OFFSET 0"
-            });
+            sql.push_raw(dialect.fence());
         }
         PhysicalWindow::Unbounded => {}
         PhysicalWindow::Empty => sql.push_raw(" LIMIT 0"),

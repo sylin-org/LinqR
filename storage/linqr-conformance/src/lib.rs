@@ -576,6 +576,134 @@ fn drop_join_filters(t: &mut PhysicalTemplate) {
     }
 }
 
+/// Silently drops the filters of a join's left input and of every semi-join's right input.
+fn drop_input_filters(t: &mut PhysicalTemplate) {
+    fn clear(input: &mut PhysicalSubquery) {
+        let grouped = input.groups.iter_mut().flat_map(|seg| &mut seg.blocks);
+        for block in grouped.chain(&mut input.blocks) {
+            block.filter = None;
+        }
+    }
+    fn clear_right_inputs(blocks: &mut [QueryBlock]) {
+        for sj in blocks.iter_mut().flat_map(|block| &mut block.semi_joins) {
+            clear(&mut sj.right);
+        }
+    }
+    if let Some(join) = &mut t.join {
+        clear(&mut join.base);
+    }
+    for seg in &mut t.groups {
+        clear_right_inputs(&mut seg.blocks);
+    }
+    clear_right_inputs(&mut t.blocks);
+}
+
+enum Grafted {
+    Node(ExprNode),
+    Existing(ExprId),
+}
+
+/// Copies the expression `id` of `from` to the end of `to`, rewriting each field and group
+/// slot with `leaf`. `None` when the expression holds a node this helper does not copy.
+fn graft(
+    from: &[TypedNode],
+    id: ExprId,
+    to: &mut Vec<TypedNode>,
+    leaf: &dyn Fn(&ExprNode) -> Option<Grafted>,
+) -> Option<ExprId> {
+    let source = &from[usize::from(id.0)];
+    let mut copy = |child: &ExprId| graft(from, *child, to, leaf);
+    let op = match &source.op {
+        node @ (ExprNode::Field(_) | ExprNode::GroupSlot { .. }) => match leaf(node)? {
+            Grafted::Existing(id) => return Some(id),
+            Grafted::Node(node) => node,
+        },
+        node @ (ExprNode::Param(_) | ExprNode::ConstBool(_)) => node.clone(),
+        ExprNode::Not(x) => ExprNode::Not(copy(x)?),
+        ExprNode::IsNull(x) => ExprNode::IsNull(copy(x)?),
+        ExprNode::IsNotNull(x) => ExprNode::IsNotNull(copy(x)?),
+        ExprNode::And(items) => ExprNode::And(items.iter().map(&mut copy).collect::<Option<_>>()?),
+        ExprNode::Or(items) => ExprNode::Or(items.iter().map(&mut copy).collect::<Option<_>>()?),
+        ExprNode::Cmp(op, a, b) => ExprNode::Cmp(*op, copy(a)?, copy(b)?),
+        ExprNode::Arith(op, a, b) => ExprNode::Arith(*op, copy(a)?, copy(b)?),
+        ExprNode::EqNullable(a, b) => ExprNode::EqNullable(copy(a)?, copy(b)?),
+        ExprNode::NeNullable(a, b) => ExprNode::NeNullable(copy(a)?, copy(b)?),
+        _ => return None,
+    };
+    to.push(TypedNode { op, ..source.clone() });
+    Some(ExprId(u16::try_from(to.len() - 1).ok()?))
+}
+
+/// `first && rest..`, tested in that order.
+fn conjunction(
+    nodes: &mut Vec<TypedNode>,
+    first: ExprId,
+    rest: impl IntoIterator<Item = ExprId>,
+) -> ExprId {
+    let mut node = nodes[usize::from(first.0)].clone();
+    node.op = ExprNode::And(std::iter::once(first).chain(rest).collect());
+    nodes.push(node);
+    ExprId((nodes.len() - 1) as u16)
+}
+
+/// Tests a filter over group keys below the grouping and ahead of the filter that chose the
+/// grouped rows, as a planner does when it merges the two levels and orders them by cost.
+fn sink_group_key_filter(t: &mut PhysicalTemplate) {
+    let [seg] = &mut t.groups[..] else { return };
+    let [input] = &mut seg.blocks[..] else { return };
+    let (Some(below), Some(above)) = (input.filter, t.blocks[0].filter) else { return };
+    if !expression_is_fallible(&t.nodes, above) {
+        return;
+    }
+    let group = &seg.group;
+    let key = |node: &ExprNode| match node {
+        ExprNode::GroupSlot { generation, slot, .. } if *generation == group.generation => {
+            match group.slots.get(usize::from(*slot))? {
+                GroupSlot::Key(key) => Some(Grafted::Existing(group.keys[*key])),
+                GroupSlot::Aggregate(_) => None,
+            }
+        }
+        _ => None,
+    };
+    let source = t.nodes.clone();
+    let Some(sunk) = graft(&source, above, &mut t.nodes, &key) else { return };
+    input.filter = Some(conjunction(&mut t.nodes, sunk, [below]));
+}
+
+/// Tests each inner-join input's own filter after the filter that reads the join, as a
+/// planner does when it merges an input into the join and orders the predicates by cost.
+fn defer_join_input_filters(t: &mut PhysicalTemplate) {
+    let PhysicalTemplate { nodes: root, join: Some(join), groups, blocks, .. } = t else { return };
+    if join.steps.iter().any(|step| !matches!(step.kind, PhysicalJoinKind::Inner)) {
+        return;
+    }
+    let reader = &mut groups.first_mut().map_or(blocks, |seg| &mut seg.blocks)[0];
+    let Some(above) = reader.filter.filter(|&filter| expression_is_fallible(root, filter)) else {
+        return;
+    };
+    let rights = join.steps.iter_mut().map(|step| (&mut step.right, step.left_width));
+    let mut deferred = Vec::new();
+    for (input, offset) in std::iter::once((&mut join.base, 0)).chain(rights) {
+        let PhysicalSubquery { nodes, groups, blocks, .. } = input;
+        let ([], [block]) = (&groups[..], &mut blocks[..]) else { continue };
+        let plain = block.semi_joins.is_empty()
+            && block.window == PhysicalWindow::Unbounded
+            && matches!(block.ordering, PhysicalOrdering::Unordered);
+        let Some(filter) = block.filter.filter(|_| plain) else { continue };
+        let shifted = |node: &ExprNode| match node {
+            ExprNode::Field(field) => Some(Grafted::Node(ExprNode::Field(FieldId(field.0 + offset)))),
+            _ => None,
+        };
+        if let Some(moved) = graft(nodes, filter, root, &shifted) {
+            block.filter = None;
+            deferred.push(moved);
+        }
+    }
+    if !deferred.is_empty() {
+        reader.filter = Some(conjunction(root, above, deferred));
+    }
+}
+
 /// Swaps suffix `.ends_with(..)` into prefix `.starts_with(..)`.
 fn swap_ends_with_to_starts_with(t: &mut PhysicalTemplate) {
     for node in &mut t.nodes {
@@ -1582,6 +1710,23 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 },
             });
         }
+    }
+
+    // A filter chooses the rows a later expression can see, and the row it hides here fails
+    // the later one. The filter is four comparisons and the later predicate one division: an
+    // engine that moves a predicate over a group key below the grouping, and orders what it
+    // finds there by cost, divides first.
+    let seen = WorkItem::plan()
+        .query(|w| w.points == 1 || w.points == 2 || w.points == 3 || w.points == 4);
+    let grouped = seen.clone().group_by(|w| w.points).select(|g| (g.key, g.count()))
+        .query(|g| 10 / g.0 > 0);
+    let distinct = seen.select(|w| w.points).distinct().query(|points| 10 / *points > 0);
+    for (capability, plan) in [
+        (CapabilityTag::GroupByAggregate, &*grouped),
+        (CapabilityTag::DistinctStage, &*distinct),
+    ] {
+        check_projected(driver, &mut outcomes, &pair, "filter_over_group_key_stays_above_the_grouping",
+            capability, plan, OrderState::UnorderedBag);
     }
 
     // 1. BasicFilter (UnorderedBag multiset comparison)
@@ -3000,6 +3145,58 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 Some(&mem2_scalars),
             );
         }
+
+        // 3. Sealed scopes on both inputs, then a filter over the join that fails on a line the
+        //    right scope hides (`line_no == 0`). That scope is four comparisons and the filter is
+        //    one division: an engine that merges an input into the join and orders the
+        //    predicates by cost divides first.
+        {
+            assert!(lines_seed.iter().any(|l| l.line_no == 0 && l.order_id == 3));
+            let scoped_orders =
+                TckTable::<LedgerOrder>::scoped(LedgerOrder::plan().query(|o| o.tenant_id == 7));
+            let scoped_lines = TckTable::<LedgerLine>::scoped(LedgerLine::plan().query(|l| {
+                l.line_no == 1 || l.line_no == 2 || l.line_no == 3 || l.line_no == 4
+            }));
+            let q3 = scoped_orders
+                .join(scoped_lines.on(|o, l| o.id == l.order_id))
+                .query(|_, l| 12 / l.line_no >= 4)
+                .select(|o, l| (o.id, l.id))
+                .order_by(|r| r.1);
+            let (src3, plan3) = q3.into_parts();
+            let (tpl3, params3, rels3) = lower_join_to_physical(
+                &map_tck_join_tree(src3.tree()),
+                &plan3,
+                Fetch::All,
+            )
+            .expect("valid scoped join lowering");
+            let mem_orders = (&orders_seed).scoped(|o| o.tenant_id == 7);
+            let mem_lines = (&lines_seed)
+                .scoped(|l| l.line_no == 1 || l.line_no == 2 || l.line_no == 3 || l.line_no == 4);
+            let mem3: Vec<(u64, u64)> = mem_orders
+                .join(mem_lines.on(|o, l| o.id == l.order_id))
+                .query(|_, l| 12 / l.line_no >= 4)
+                .select(|o, l| (o.id, l.id))
+                .order_by(|r| r.1)
+                .all()
+                .run()
+                .expect("the scope hides the line the filter fails on");
+            assert_eq!(mem3.len(), 7);
+            let mem3_scalars: Vec<Vec<Scalar>> =
+                mem3.iter().map(Queryable::leaf_scalars).collect();
+            check_multi_projected(
+                driver,
+                &mut outcomes,
+                &orders_seed,
+                &lines_seed,
+                "inner_join_filter_stays_behind_the_scopes_of_its_inputs",
+                CapabilityTag::InnerJoinProjectAndGroup,
+                &tpl3,
+                &params3,
+                rels3.len(),
+                OrderState::TotalOrder,
+                Some(&mem3_scalars),
+            );
+        }
     }
 
     // 29. StringEndsWith: `.ends_with(..)` over empty suffix, ASCII, multi-byte UTF-8,
@@ -3815,6 +4012,22 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
     caught(
         "Mutant::JoinFilterDroppingDriver", drop_join_filters,
         &[InnerJoinProjectAndGroup, CompositeAndLeftJoin],
+        true,
+    )?;
+    caught(
+        "Mutant::InputFilterDroppingDriver", drop_input_filters,
+        &[SemiJoinWithWithout, InnerJoinProjectAndGroup, CompositeAndLeftJoin],
+        true,
+    )?;
+    // These two change only the order in which an engine tests what it was given.
+    caught(
+        "Mutant::GroupKeyFilterSinkingDriver", sink_group_key_filter,
+        &[GroupByAggregate, DistinctStage],
+        true,
+    )?;
+    caught(
+        "Mutant::JoinInputFilterDeferringDriver", defer_join_input_filters,
+        &[InnerJoinProjectAndGroup],
         true,
     )?;
     caught(

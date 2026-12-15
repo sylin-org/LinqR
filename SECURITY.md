@@ -18,7 +18,8 @@ A caller relies on LinqR for these. A way to break one is a vulnerability:
 
 - A mandatory row scope applies ahead of every stage a caller writes. A query,
   a cursor or a saved plan that skips it, runs it after a window or evaluates it
-  on the client breaks that.
+  on the client breaks that. So does an error that a caller's expression raises
+  on a row the scope hides.
 - A guard decides which columns a query can filter, sort and return. A read of a
   refused column, or a veiled column returned in the clear, breaks that.
 - A value in a query reaches an engine as a bound parameter, never as query text.
