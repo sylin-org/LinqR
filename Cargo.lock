@@ -1910,6 +1910,7 @@ name = "linqr-wire"
 version = "0.2.0-rc.1"
 dependencies = [
  "linqr",
+ "proptest",
  "serde",
  "serde_json",
 ]

@@ -923,6 +923,9 @@ fn parse_unsigned_int(field: &str, col: &ColumnDef, value: &Value) -> Result<Sca
             field: field.to_owned(),
             detail: format!("{num} cannot be negative for unsigned integer"),
         });
+    } else if num.as_i64() == Some(0) {
+        // `-0` is zero. Text keeps its sign, which a value read from the same text has lost.
+        0
     } else {
         return Err(WireError::TypeMismatch {
             field: field.to_owned(),
@@ -1249,6 +1252,25 @@ fn parse_timestamp(field: &str, col: &ColumnDef, value: &Value) -> Result<Scalar
     Ok(Scalar::Timestamp(us))
 }
 
+/// Whether `text` is written as a decimal number, whatever its magnitude or scale.
+fn is_decimal_numeral(text: &str) -> bool {
+    let text = text.trim();
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (coefficient, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((coefficient, exponent)) => (coefficient, Some(exponent)),
+        None => (unsigned, None),
+    };
+    let (whole, fraction) = coefficient.split_once('.').unwrap_or((coefficient, ""));
+    !(whole.is_empty() && fraction.is_empty())
+        && digits(whole)
+        && digits(fraction)
+        && exponent.is_none_or(|e| {
+            let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+            !e.is_empty() && digits(e)
+        })
+}
+
 fn parse_decimal(field: &str, value: &Value) -> Result<Scalar, WireError> {
     let text = match value {
         Value::String(s) => s.clone(),
@@ -1277,7 +1299,8 @@ fn parse_decimal(field: &str, value: &Value) -> Result<Scalar, WireError> {
     match Decimal::from_str(&text) {
         Ok(d) => Ok(Scalar::Decimal(d)),
         Err(err) => {
-            if err.0.contains("range") || err.0.contains("scale") {
+            // The reason quotes the literal, so the literal must not classify itself.
+            if is_decimal_numeral(&text) {
                 Err(WireError::ValueOutOfRange {
                     field: field.to_owned(),
                     detail: err.0,

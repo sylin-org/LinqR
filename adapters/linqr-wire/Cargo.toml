@@ -19,3 +19,6 @@ workspace = true
 linqr = { workspace = true, features = ["guard"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
+
+[dev-dependencies]
+proptest.workspace = true
