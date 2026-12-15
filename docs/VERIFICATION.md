@@ -52,6 +52,9 @@ RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
 cargo test --locked -p linqr-mongodb --test live -- --include-ignored
 cargo test --locked -p linqr-sqlx --tests -- --include-ignored
+cargo audit
+cargo audit --file examples/tickets/Cargo.lock
+cargo audit --file examples/eligibility/Cargo.lock
 python -B .github/check_rust_versions.py
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
@@ -62,6 +65,11 @@ The last four cover the declared minimum Rust versions and the standalone
 examples, which are separate workspaces with their own lockfiles. The script
 checks each package on the compiler version its manifest declares and installs
 a missing compiler with `rustup`.
+
+[`cargo audit`](https://crates.io/crates/cargo-audit) compares each of the three
+lockfiles with the RustSec advisory database. A known vulnerability fails the
+check. A notice, such as an unmaintained crate, is printed and does not. To
+report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 
 | Coverage | Tests |
 | --- | --- |

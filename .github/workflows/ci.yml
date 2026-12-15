@@ -43,6 +43,20 @@ jobs:
       - name: Verify the publishable workspace without credentials
         run: python3 -B .github/check_packages.py
 
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable install --locked cargo-audit
+      - name: Refuse a locked dependency with a known vulnerability
+        run: |
+          cargo audit
+          cargo audit --file examples/tickets/Cargo.lock
+          cargo audit --file examples/eligibility/Cargo.lock
+
   workspace:
     strategy:
       fail-fast: false
@@ -99,7 +113,7 @@ jobs:
 
   crates:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'sylin-org/LinqR'
-    needs: [minimum-rust, workspace, databases, distribution]
+    needs: [minimum-rust, workspace, databases, distribution, advisories]
     runs-on: ubuntu-latest
     timeout-minutes: 300
     concurrency: crates-io

@@ -156,6 +156,9 @@ RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
 python -B .github/check_rust_versions.py                # every package on the Rust version its manifest declares
 python -B .github/check_packages.py --allow-dirty       # every crate packages and builds alone
+cargo audit                                             # no known vulnerability in a locked dependency
+cargo audit --file examples/tickets/Cargo.lock
+cargo audit --file examples/eligibility/Cargo.lock
 
 # The standalone examples are separate workspaces. `cargo test --workspace` does not build them.
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
