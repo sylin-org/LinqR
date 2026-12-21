@@ -1,0 +1,632 @@
+    use super::*;
+    use crate::ir::EvalError;
+    use crate::prelude::*;
+    use std::future::IntoFuture;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut pinned = Box::pin(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("test future did not resolve immediately"),
+        }
+    }
+
+    #[guard]
+    #[derive(Queryable, Clone, Debug, PartialEq)]
+    struct Order {
+        id: u64,
+        region: String,
+        #[guard(class = "pii.note", veil = "last4")]
+        customer_note: String,
+        #[guard(class = "finance.budget", veil = "zero")]
+        budget: Decimal,
+    }
+
+    #[derive(Default)]
+    struct Ctx {
+        allow_pii: bool,
+        allow_budget: bool,
+        order_audits: AtomicUsize,
+    }
+
+    struct OrderPolicy;
+    impl GuardContributor<Ctx> for OrderPolicy {
+        fn check_column(
+            &self,
+            column: &ColumnDef,
+            _usage: ColumnUsage,
+            ctx: &Ctx,
+        ) -> AccessDecision {
+            match column.note("guard", "class") {
+                Some("pii.note") => {
+                    if ctx.allow_pii {
+                        AccessDecision::Permit
+                    } else {
+                        AccessDecision::Deny("pii clearance required".into())
+                    }
+                }
+                Some("finance.budget") => {
+                    if ctx.allow_budget {
+                        AccessDecision::Permit
+                    } else {
+                        AccessDecision::Deny("budget clearance required".into())
+                    }
+                }
+                _ => AccessDecision::Abstain,
+            }
+        }
+
+        fn on_access(&self, column: &ColumnDef, _usage: ColumnUsage, ctx: &Ctx) {
+            if column.note("guard", "class").is_some() {
+                ctx.order_audits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct AsyncMockSource<T: Queryable> {
+        rows: Vec<T>,
+        invocations: Arc<AtomicUsize>,
+        scope: Filter<T>,
+    }
+
+    impl<T: Queryable> AsyncMockSource<T> {
+        fn new(rows: Vec<T>, invocations: Arc<AtomicUsize>) -> Self {
+            Self {
+                rows,
+                invocations,
+                scope: Filter::empty(),
+            }
+        }
+    }
+
+    impl<T: Queryable> LinqSource for AsyncMockSource<T> {
+        type Entity = T;
+        type Family = crate::exec::AsyncAdapter;
+    }
+
+    impl<T: Queryable> ScopeExt for AsyncMockSource<T> {
+        type Scoped = Self;
+
+        fn scoped_filter(self, filter: &Filter<T>) -> Self {
+            self.narrow(filter)
+        }
+    }
+
+    impl<T: Queryable> NarrowScope for AsyncMockSource<T> {
+        type Entity = T;
+        type OwnedSource = Self;
+
+        fn narrow(mut self, filter: &Filter<T>) -> Self {
+            self.scope = self.scope.then(filter);
+            self
+        }
+
+        fn into_owned_source(self) -> Self {
+            self
+        }
+    }
+
+    impl<T: Queryable> OneShotSource for AsyncMockSource<T> {}
+
+    struct MockFetchFuture<T: Queryable, Out>(
+        Option<(Vec<T>, LogicalPlan<T>, Fetch)>,
+        PhantomData<fn() -> Out>,
+    );
+
+    impl<T: Queryable, Out> Unpin for MockFetchFuture<T, Out> {}
+
+    impl<T: Queryable, Out: FromRow> Future for MockFetchFuture<T, Out> {
+        type Output = Result<Vec<Out>, EvalError>;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let (rows, mut plan, fetch) = self.0.take().expect("polled after completion");
+            if fetch == Fetch::First {
+                let data = plan.data_mut();
+                data.stages.push(LogicalStage::Take(1));
+            }
+            Poll::Ready(
+                crate::collections::exec_mem_projected_all::<_, Out, ()>(
+                    rows.into_source(),
+                    &plan,
+                    (),
+                )
+                .map(|(v, _)| v),
+            )
+        }
+    }
+
+    struct MockCountFuture<T: Queryable>(Option<(Vec<T>, LogicalPlan<T>)>);
+
+    impl<T: Queryable> Unpin for MockCountFuture<T> {}
+
+    impl<T: Queryable> Future for MockCountFuture<T> {
+        type Output = Result<usize, EvalError>;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let (rows, plan) = self.0.take().expect("polled after completion");
+            Poll::Ready(crate::collections::mem_count(rows.into_source(), &plan))
+        }
+    }
+
+    struct MockAggregateFuture<T: Queryable, Out>(
+        Option<(Vec<T>, Filter<T>, Question<T, Measures<Out>>)>,
+    );
+
+    impl<T: Queryable, Out> Unpin for MockAggregateFuture<T, Out> {}
+
+    impl<T: Queryable, Out: FromRow> Future for MockAggregateFuture<T, Out> {
+        type Output = Result<Out, EvalError>;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let (rows, scope, question) = self.0.take().expect("polled after completion");
+            Poll::Ready(rows.scoped_filter(&scope).ask(&question).run())
+        }
+    }
+
+    impl<T: Queryable + Send> AsyncExecutor for AsyncMockSource<T> {
+        type Error = EvalError;
+        type FetchFuture<Out: FromRow> = MockFetchFuture<T, Out>;
+        type CountFuture = MockCountFuture<T>;
+        type AggregateFuture<Out: FromRow> = MockAggregateFuture<T, Out>;
+
+        fn fetch_async<Out: FromRow>(
+            self,
+            plan: LogicalPlan<Self::Entity>,
+            fetch: Fetch,
+        ) -> Self::FetchFuture<Out> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            let plan = crate::scoped::prepend_scope_logical(&self.scope, &plan);
+            MockFetchFuture(Some((self.rows, plan, fetch)), PhantomData)
+        }
+
+        fn count_async(self, plan: LogicalPlan<Self::Entity>) -> Self::CountFuture {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            let plan = crate::scoped::prepend_scope_logical(&self.scope, &plan);
+            MockCountFuture(Some((self.rows, plan)))
+        }
+
+        fn aggregate_async<Out: FromRow>(
+            self,
+            question: Question<Self::Entity, Measures<Out>>,
+        ) -> Self::AggregateFuture<Out> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            MockAggregateFuture(Some((self.rows, self.scope, question)))
+        }
+    }
+
+    fn sample_orders() -> Vec<Order> {
+        vec![
+            Order {
+                id: 1,
+                region: "NA".into(),
+                customer_note: "VIP-9876".into(),
+                budget: Decimal::new(15050, 2),
+            },
+            Order {
+                id: 2,
+                region: "EU".into(),
+                customer_note: "STD-1234".into(),
+                budget: Decimal::new(24950, 2),
+            },
+        ]
+    }
+
+    #[test]
+    fn contains_predicate_charges_filter_usage_and_blocks_classified_columns() {
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
+        let denied_ctx = Ctx::default();
+        let allowed_ctx = Ctx {
+            allow_pii: true,
+            ..Ctx::default()
+        };
+
+        let plan_inline = Order::plan()
+            .query(|o| o.customer_note.contains("VIP"))
+            .select(|o| o.id);
+        let plan_q = Order::plan()
+            .query(q!(|o| o.customer_note.contains("VIP")))
+            .select(q!(|o| o.id));
+
+        for plan in [&plan_inline, &plan_q] {
+            let err = guard.check(plan, &denied_ctx).unwrap_err();
+            assert_eq!(err.field, "customer_note");
+            assert_eq!(err.usage, ColumnUsage::Filter);
+            assert_eq!(denied_ctx.order_audits.load(Ordering::SeqCst), 0);
+
+            guard.check(plan, &allowed_ctx).unwrap();
+        }
+        assert_eq!(allowed_ctx.order_audits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn boundary_guarded_aggregates_work_for_sync_and_async_and_short_circuit_on_denial() {
+        let orders = sample_orders();
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
+        let low = Ctx::default();
+        let finance = Ctx {
+            allow_budget: true,
+            ..Ctx::default()
+        };
+
+        let id_sum = (&orders).guarded(&guard, &low).sum(|o| o.id).run().unwrap();
+        assert_eq!(id_sum, 3);
+
+        let denied = (&orders)
+            .guarded(&guard, &low)
+            .sum(|o| o.budget)
+            .run()
+            .unwrap_err();
+        assert!(matches!(
+            denied,
+            GuardedError::Denied(ref d) if d.field == "budget" && d.usage == ColumnUsage::Project
+        ));
+
+        let summary = (&orders)
+            .scoped(|o| o.region == "NA")
+            .guarded(&guard, &finance)
+            .summarize(|g| (
+                g.count(),
+                g.sum(|o| o.budget),
+                g.min(|o| o.budget),
+                g.max(|o| o.budget),
+                g.avg(|o| o.budget),
+            ))
+            .run()
+            .unwrap();
+        assert_eq!(
+            summary,
+            (
+                1,
+                Decimal::new(15050, 2),
+                Some(Decimal::new(15050, 2)),
+                Some(Decimal::new(15050, 2)),
+                Some(150.5),
+            )
+        );
+        assert_eq!(finance.order_audits.load(Ordering::SeqCst), 1);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mock_denied_op = AsyncMockSource::new(orders.clone(), Arc::clone(&calls));
+        let err = block_on_ready(
+            mock_denied_op
+                .guarded(&guard, &low)
+                .summarize(|g| (g.count(), g.sum(|o| o.budget)))
+                .into_future(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            GuardedError::Denied(ref d) if d.field == "budget" && d.usage == ColumnUsage::Project
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let mock_denied_filter = AsyncMockSource::new(orders.clone(), Arc::clone(&calls));
+        let err = block_on_ready(
+            mock_denied_filter
+                .guarded(&guard, &low)
+                .query(|o| o.customer_note.contains("VIP"))
+                .sum(|o| o.id)
+                .into_future(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            GuardedError::Denied(ref d) if d.field == "customer_note" && d.usage == ColumnUsage::Filter
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let mock_ok = AsyncMockSource::new(orders, Arc::clone(&calls));
+        let total =
+            block_on_ready(mock_ok.guarded(&guard, &finance).sum(|o| o.budget).into_future())
+                .unwrap();
+        assert_eq!(total, Decimal::new(400, 0));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn guarded_collection_terminals_use_their_own_demand() {
+        let orders = sample_orders();
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
+        let low = Ctx::default();
+
+        let guarded = (&orders).guarded(&guard, &low);
+        let classified = || guarded.select(|o| o.budget);
+        assert_eq!(classified().count().run().unwrap(), 2);
+        assert!(classified().exists().run().unwrap());
+        assert!(matches!(
+            classified().all().run(),
+            Err(GuardedError::Denied(ref denial)) if denial.field == "budget"
+        ));
+
+        let signed = vec![1_i64];
+        assert!(matches!(
+            (&signed)
+                .guarded(&guard, &low)
+                .select(|value| *value / 0)
+                .all()
+                .run(),
+            Err(GuardedError::Source(EvalError::DivisionByZero))
+        ));
+    }
+
+    #[test]
+    fn group_members_are_authorized_even_when_only_keys_or_counts_survive() {
+        let orders = sample_orders();
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
+        let low = Ctx::default();
+        let finance = Ctx {
+            allow_budget: true,
+            ..Ctx::default()
+        };
+        let grouped = Order::plan()
+            .group_by(|o| o.region)
+            .select(|g| (g.key, g.sum(|o| o.budget / Decimal::ZERO)));
+        let keys = grouped.clone().select(|r| r.0);
+        let denied = || (&orders).guarded(&guard, &low);
+        assert!(matches!(
+            denied().apply(&grouped).count().run(),
+            Err(GuardedError::Denied(d)) if d.field == "budget" && d.usage == ColumnUsage::Project
+        ));
+        assert!(matches!(
+            denied().apply(&keys).all().run(),
+            Err(GuardedError::Denied(d)) if d.field == "budget"
+        ));
+        assert_eq!(low.order_audits.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            (&orders).guarded(&guard, &finance).apply(&keys).count().run(),
+            Err(GuardedError::Source(EvalError::DivisionByZero))
+        ));
+        assert_eq!(finance.order_audits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scalar_cardinality_authorizes_checked_projections() {
+        let orders = sample_orders();
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
+        let low = Ctx::default();
+        let finance = Ctx {
+            allow_budget: true,
+            ..Ctx::default()
+        };
+        let checked = Order::plan().select(|o| (o.budget / Decimal::new(0, 0), o.customer_note));
+        let low_orders = (&orders).guarded(&guard, &low);
+        let guarded = || low_orders.apply(&checked);
+        let projected_budget = |denial: Denied| {
+            assert_eq!(
+                (denial.field.as_str(), denial.usage),
+                ("budget", ColumnUsage::Project)
+            );
+        };
+        projected_budget(
+            guard
+                .check(checked.clone().count().plan(), &low)
+                .unwrap_err(),
+        );
+        assert!(matches!(
+            guarded().count().run(),
+            Err(GuardedError::Denied(d)) if d.field == "budget"
+        ));
+        assert!(matches!(
+            guarded().exists().run(),
+            Err(GuardedError::Denied(d)) if d.field == "budget"
+        ));
+        assert!(matches!(
+            (&orders).guarded(&guard, &finance).apply(&checked).count().run(),
+            Err(GuardedError::Source(EvalError::DivisionByZero))
+        ));
+        assert_eq!(finance.order_audits.load(Ordering::SeqCst), 1);
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let bounded = || {
+            AsyncMockSource::new(orders.clone(), Arc::clone(&invocations))
+                .guarded(&guard, &low)
+                .apply(&checked)
+        };
+        assert!(matches!(
+            block_on_ready(bounded().is_unique().into_future()),
+            Err(GuardedError::Denied(d)) if d.field == "budget"
+        ));
+        assert!(matches!(
+            block_on_ready(bounded().at_least(1).into_future()),
+            Err(GuardedError::Denied(d)) if d.field == "budget"
+        ));
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+        assert!(block_on_ready(bounded().at_least(0).into_future()).unwrap());
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn decimal_redaction_and_veiling_work_with_default_zero_redact_and_custom_veil() {
+        struct BandVeil;
+        impl GuardContributor<Ctx> for BandVeil {
+            fn veil(&self, column: &ColumnDef, _: &Ctx) -> Option<Veil<Ctx>> {
+                if column.note("guard", "class") != Some("finance.budget") { return None; }
+                Some(|value, _| match value {
+                    Scalar::Decimal(d) if *d >= Decimal::new(200, 0) => ">=200".into(),
+                    Scalar::Decimal(_) => "<200".into(),
+                    _ => "[REDACTED]".into(),
+                })
+            }
+        }
+
+        let budget_col = Order::schema()
+            .columns
+            .iter()
+            .find(|c| c.path == ["budget"])
+            .unwrap();
+        let val = Scalar::Decimal(Decimal::new(15050, 2));
+
+        let low = Ctx::default();
+        let finance = Ctx {
+            allow_budget: true,
+            ..Ctx::default()
+        };
+
+        let base = Guard::allow_unclassified().with(OrderPolicy);
+        assert_eq!(base.present(budget_col, &val, &low), "[REDACTED]");
+        assert_eq!(base.present(budget_col, &val, &finance), "150.5");
+        let masked = Guard::allow_unclassified().with(OrderPolicy).with(Mask);
+        assert_eq!(masked.present(budget_col, &val, &finance), "0");
+        let redacted = Guard::allow_unclassified().with(OrderPolicy).with(Redact);
+        assert_eq!(redacted.present(budget_col, &val, &finance), "[REDACTED]");
+        let banded = Guard::allow_unclassified().with(OrderPolicy).with(BandVeil);
+        assert_eq!(banded.present(budget_col, &val, &finance), "<200");
+    }
+
+    #[test]
+    fn permit_unifies_sealed_row_scope_and_erased_column_guard() {
+        let orders = sample_orders();
+        let guard = Guard::allow_unclassified().with(OrderPolicy).with(Mask);
+        let budget_col = Order::schema()
+            .columns
+            .iter()
+            .find(|c| c.path == ["budget"])
+            .unwrap();
+        let id_col = Order::schema()
+            .columns
+            .iter()
+            .find(|c| c.path == ["id"])
+            .unwrap();
+
+        let unrestricted: Permit<Order> = Permit::unrestricted();
+        assert!(unrestricted.is_column_allowed(budget_col, ColumnUsage::Project));
+        assert_eq!(
+            unrestricted.present(budget_col, &Scalar::Decimal(Decimal::new(15050, 2))),
+            "150.5"
+        );
+
+        let deny_all_classified: Permit<Order> =
+            Permit::from_guard(Guard::<Ctx>::allow_unclassified(), Ctx::default());
+        assert!(!deny_all_classified.is_column_allowed(budget_col, ColumnUsage::Project));
+        assert!(deny_all_classified.is_column_allowed(id_col, ColumnUsage::Project));
+
+        let finance_permit = Permit::new(
+            Order::filter(|o| o.region == "NA"),
+            guard,
+            Ctx {
+                allow_budget: true,
+                ..Ctx::default()
+            },
+        );
+        assert!(finance_permit.is_column_allowed(budget_col, ColumnUsage::Project));
+        assert!(!finance_permit.is_column_allowed(
+            Order::schema()
+                .columns
+                .iter()
+                .find(|c| c.path == ["customer_note"])
+                .unwrap(),
+            ColumnUsage::Project,
+        ));
+        assert_eq!(
+            finance_permit.present(budget_col, &Scalar::Decimal(Decimal::new(15050, 2))),
+            "0"
+        );
+
+        let narrowed = finance_permit.and_filter(&Order::filter(|o| o.id == 1));
+        let rows = (&orders)
+            .permit(&narrowed)
+            .query(|o| o.id == 2)
+            .or(|o| o.region == "EU")
+            .select(|o| o.id)
+            .all()
+            .run()
+            .unwrap();
+        assert!(rows.is_empty());
+
+        let sum = (&orders)
+            .permit(&finance_permit)
+            .sum(|o| o.budget)
+            .run()
+            .unwrap();
+        assert_eq!(sum, Decimal::new(15050, 2));
+
+        let denied = (&orders)
+            .permit(&finance_permit)
+            .select(|o| o.customer_note)
+            .all()
+            .run()
+            .unwrap_err();
+        assert!(matches!(
+            denied,
+            GuardedError::Denied(ref d) if d.field == "customer_note" && d.usage == ColumnUsage::Project
+        ));
+
+        let is_one = (&orders)
+            .permit(&finance_permit)
+            .is_unique()
+            .run()
+            .unwrap();
+        assert!(is_one);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let denied_async = AsyncMockSource::new(orders.clone(), Arc::clone(&calls)).permit(&finance_permit);
+        let err = block_on_ready(denied_async.select(|o| o.customer_note).all().into_future())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GuardedError::Denied(ref d) if d.field == "customer_note" && d.usage == ColumnUsage::Project
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let allowed_async = AsyncMockSource::new(orders, Arc::clone(&calls)).permit(&finance_permit);
+        let async_sum = block_on_ready(allowed_async.sum(|o| o.budget).into_future()).unwrap();
+        assert_eq!(async_sum, Decimal::new(15050, 2));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// An audit writes the values its rules read into each explanation as text.
+    #[cfg(feature = "policy")]
+    #[test]
+    fn a_guarded_audit_needs_explain_access_and_refuses_a_masked_column() {
+        use crate::policy::Policy;
+
+        let orders = sample_orders();
+        let budget = Policy::<Order>::new()
+            .must("BUDGET", "a budget stays under 200", |o| o.budget < Decimal::new(200, 0))
+            .unwrap();
+        let region = Policy::<Order>::new()
+            .must("REGION", "an order ships within NA", |o| o.region == "NA")
+            .unwrap();
+        // An audit reads whole rows, so the caller holds every clearance.
+        let cleared = || Ctx { allow_pii: true, allow_budget: true, ..Ctx::default() };
+
+        // The guard is asked about `Explain`, and a permitted caller reads the value.
+        let guard = Guard::allow_unclassified().with(OrderPolicy);
+        let ctx = cleared();
+        let audited = orders.as_slice().guarded(&guard, &ctx).audit(&budget).run().unwrap();
+        assert_eq!(audited.len(), 1);
+        assert_eq!(audited[0].1[0].clauses[0].actual, [("budget".to_owned(), "249.5".to_owned())]);
+        // Two classified columns are read into the row, and `budget` is filtered and explained.
+        assert_eq!(ctx.order_audits.load(Ordering::SeqCst), 4);
+
+        // A caller without the clearance is refused before any row is read.
+        let low = Ctx::default();
+        let denied = orders.as_slice().guarded(&guard, &low).audit(&budget).run().unwrap_err();
+        assert!(matches!(denied, GuardedError::Denied(_)));
+
+        // A masked column cannot be explained in clear, on the synchronous and awaited paths.
+        let masked = Guard::allow_unclassified().with(OrderPolicy).with(Mask);
+        let ctx = cleared();
+        let refusal = |denied: GuardedError<EvalError>| match denied {
+            GuardedError::Denied(d) => (d.field, d.usage),
+            other => panic!("{other}"),
+        };
+        let sync = orders.as_slice().guarded(&masked, &ctx).audit(&budget).run().unwrap_err();
+        assert_eq!(refusal(sync), ("budget".to_owned(), ColumnUsage::Explain));
+        let awaited = block_on_ready(orders.as_slice().guarded(&masked, &ctx).audit(&budget).into_future());
+        assert_eq!(refusal(awaited.unwrap_err()), ("budget".to_owned(), ColumnUsage::Explain));
+        assert_eq!(ctx.order_audits.load(Ordering::SeqCst), 0);
+
+        // Rules over other columns are still audited, and the masked value stays out of the text.
+        let audited = orders.as_slice().guarded(&masked, &ctx).audit(&region).run().unwrap();
+        assert_eq!(audited.len(), 1);
+        assert!(!format!("{:?}", audited[0].1).contains("249.5"));
+        // The explanation of a masked column is written through the handle's presentation.
+        let handle = orders.as_slice().guarded(&masked, &ctx);
+        let shown = budget.explain_with(&orders[1], handle.columns());
+        assert_eq!(shown[0].clauses[0].actual, [("budget".to_owned(), "0".to_owned())]);
+    }

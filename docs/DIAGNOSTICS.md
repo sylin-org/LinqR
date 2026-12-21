@@ -17,11 +17,11 @@ integer `price` and the Boolean columns `available` and `adult_only`.
 | the method `run` exists … but its trait bounds were not satisfied | [The source answers only with `.await`](#the-source-answers-only-with-await) |
 | a filter closure must return `bool` | [The filter returns a column](#the-filter-returns-a-column) |
 | type annotations needed | [A `q!` saved in a variable has no row type](#a-q-saved-in-a-variable-has-no-row-type) |
-| `Cap<'_, &str>` cannot be used as a query value of type `i64` | [A value has a different type from its column](#a-value-has-a-different-type-from-its-column) |
+| `linqr::explicit::Cap<'_, &str>` cannot be used as a query value of type `i64` | [A value has a different type from its column](#a-value-has-a-different-type-from-its-column) |
 | no method named `prise` found for struct `ProductFields` | [A column name is misspelled](#a-column-name-is-misspelled) |
-| the trait bound `bool: linqr::expression::Ordered` is not satisfied | [A type has no order](#a-type-has-no-order) |
+| the trait bound `OpaqueId: linqr::expression::Ordered` is not satisfied | [A type has no order](#a-type-has-no-order) |
 | q!: … is not supported in a query predicate | [`q!` cannot translate the expression](#q-cannot-translate-the-expression) |
-| … is not a query value | [A projection has more than six values](#a-projection-has-more-than-six-values) |
+| … is not a query value | [A projection has more than eight values](#a-projection-has-more-than-eight-values) |
 | mismatched types, with a tuple where you expected the row | [A saved plan changes the row type](#a-saved-plan-changes-the-row-type) |
 | evaluation panicked: Option<Nested> requires … | [An optional nested struct has only optional fields](#an-optional-nested-struct-has-only-optional-fields) |
 | Queryable: a struct takes no #[linqr(..)] option | [A table name was put on the entity](#a-table-name-was-put-on-the-entity) |
@@ -84,7 +84,7 @@ let count = products.query(&cheap).count().run()?;
 
 <!-- recorded: core/linqr/tests/ui/type_mismatch -->
 ```text
-error[E0277]: `Cap<'_, &str>` cannot be used as a query value of type `i64`
+error[E0277]: `linqr::explicit::Cap<'_, &str>` cannot be used as a query value of type `i64`
 4 |     let _ = Product::plan().query(q!(|p| p.price >= "cheap"));
   = note: inside `q!`, a captured Rust value must have the same type as the column it meets
 ```
@@ -116,12 +116,12 @@ method. Take its suggestion.
 
 <!-- recorded: core/linqr/tests/ui/unordered_type -->
 ```text
-error[E0277]: the trait bound `bool: linqr::expression::Ordered` is not satisfied
-4 |     let _ = Product::plan().query(q!(|p| p.adult_only >= true));
+error[E0277]: the trait bound `OpaqueId: linqr::expression::Ordered` is not satisfied
+28 |     let _ = Record::plan().query(q!(|r| r.tag >= OpaqueId(1)));
 ```
 
-`<`, `<=`, `>` and `>=` need a type with an order, and a Boolean has none in a
-query. Test the column itself.
+`<`, `<=`, `>` and `>=` need a type that implements `OrdSem` (`Ordered`). A
+custom column type without `OrdSem` supports only equality (`==` and `!=`).
 
 <!-- example: diagnostic_flag -->
 ```rust
@@ -154,15 +154,15 @@ let half_price = Product::plan().query(q!(|p| p.price / 2 >= 100));
 let above_five = Product::plan().query(q!(|p| p.price > 5));
 ```
 
-## A projection has more than six values
+## A projection has more than eight values
 
 <!-- recorded: core/linqr/tests/ui/projection_wrong_shape -->
 ```text
-error[E0277]: `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>)` is not a query value
-   = note: sort keys take up to three values and projections up to six; for more, use a `#[derive(Projection)]` struct
+error[E0277]: `(Val<u64>, Val<u64>, Val<i64>, Val<i64>, bool, bool, Val<linqr_fixture::Tier>, Val<bool>, Val<i64>)` is not a query value
+   = note: sort keys, group keys, and projections take up to eight values; for more, use a `#[derive(Projection)]` struct
 ```
 
-A tuple projection holds up to six values and a sort key up to three. Declare
+A tuple projection, group key, or sort key holds up to eight values. Declare
 a struct for a wider row and give it as many fields as you need.
 
 <!-- example: diagnostic_projection -->

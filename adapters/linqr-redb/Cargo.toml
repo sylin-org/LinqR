@@ -1,0 +1,29 @@
+[package]
+name = "linqr-redb"
+description = "Query embedded single-file and in-memory redb key-value stores with LinqR using order-preserving key pushdown."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+readme = "README.md"
+keywords = ["linq", "query", "kv", "redb", "embedded"]
+categories = ["database", "data-structures"]
+exclude.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+linqr.workspace = true
+linqr-store = { workspace = true, default-features = false, features = ["kv"] }
+redb = "2"
+
+[dev-dependencies]
+linqr = { workspace = true, features = ["guard", "policy"] }
+linqr-conformance.workspace = true
+linqr-fixture.workspace = true
+linqr-parquet.workspace = true
+linqr-sqlite.workspace = true
+tempfile = "3"

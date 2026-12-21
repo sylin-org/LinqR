@@ -1961,5 +1961,145 @@ fn proptest_wildcards_agree_across_paths_plans_and_streams() {
     });
 }
 
+// ============================================================================
+// Fixed-dimension `Vector<N>`, exact distances (`l2_distance`,
+// `cosine_distance`, `inner_product`), `linqr-parquet` (multi-row-group
+// projection & statistics pruning), and `linqr-redb` (B-tree key pushdown)
+// across all five in-process engines and both frontends.
+// ============================================================================
+
+#[derive(Queryable, Debug, Clone, PartialEq)]
+struct VecDoc {
+    #[linqr(key)]
+    id: u64,
+    tenant_id: u64,
+    score: i64,
+    embedding: linqr::Vector<3>,
+    backup: Option<linqr::Vector<3>>,
+}
+
+fn arb_vec3() -> impl Strategy<Value = linqr::Vector<3>> {
+    prop::array::uniform3(-8i16..=8i16).prop_map(|[a, b, c]| {
+        linqr::Vector::new([a as f32 * 0.25, b as f32 * 0.25, c as f32 * 0.25])
+    })
+}
+
+fn arb_vec_doc(id: u64) -> impl Strategy<Value = VecDoc> {
+    (
+        1u64..=2,
+        -20i64..=20,
+        arb_vec3(),
+        prop::option::of(arb_vec3()),
+    )
+        .prop_map(move |(tenant_id, score, embedding, backup)| VecDoc {
+            id,
+            tenant_id,
+            score,
+            embedding,
+            backup,
+        })
+}
+
+#[test]
+fn proptest_vector_parquet_and_redb_oracles_agree_with_memory() {
+    let sqlite = Sqlite::in_memory().unwrap();
+    let sq_docs_owned = sqlite.create_table_named::<VecDoc>("vec_docs").unwrap();
+    let sq_docs = &sq_docs_owned;
+
+    let jsondoc = JsonDoc::new();
+    let jd_docs_owned = jsondoc.collection_named::<VecDoc>("vec_docs");
+    let jd_docs = &jd_docs_owned;
+
+    let parquet = linqr_parquet::Parquet::with_row_group_size(2);
+    let pq_docs_owned = parquet.dataset_named::<VecDoc>("vec_docs");
+    let pq_docs = &pq_docs_owned;
+
+    let redb = linqr_redb::Redb::in_memory().unwrap();
+    let rb_docs_owned = redb.table_named::<VecDoc>("vec_docs");
+    let rb_docs = &rb_docs_owned;
+
+    proptest!(algebra_config(), |(
+        docs in prop::collection::vec(0u8..1, 0..=8).prop_flat_map(|slots| {
+            (0..slots.len()).map(|i| arb_vec_doc((i + 1) as u64)).collect::<Vec<_>>()
+        }),
+        probe in arb_vec3(),
+        lo_id in 1u64..=5,
+        span in 0u64..=6,
+        dist_limit in 0i16..=30,
+        top_k in 1usize..=4,
+    )| {
+        let hi_id = lo_id + span;
+        let limit = dist_limit as f64 * 0.25;
+
+        sqlite.replace_rows_named("vec_docs", &docs).unwrap();
+        jsondoc.replace_named("vec_docs", &docs).unwrap();
+        parquet.replace_named("vec_docs", &docs).unwrap();
+        redb.replace_named("vec_docs", &docs).unwrap();
+
+        // 1. Exact Top-K L2 search with pre-filter exercising Parquet row-group pruning
+        //    and Redb B-tree key-range pushdown across both frontends.
+        let l2_c = VecDoc::plan()
+            .query(move |d| d.tenant_id == 1 && d.id >= lo_id && d.id <= hi_id)
+            .query(move |d| d.embedding.l2_distance(probe) <= limit)
+            .order_by(move |d| (d.embedding.l2_distance(probe), d.id))
+            .take(top_k)
+            .select(move |d| (d.id, d.embedding.l2_distance(probe), d.embedding.inner_product(probe)));
+        let l2_q = VecDoc::plan()
+            .query(q!(|d| d.tenant_id == 1 && d.id >= lo_id && d.id <= hi_id))
+            .query(q!(|d| d.embedding.l2_distance(probe) <= limit))
+            .order_by(q!(|d| (d.embedding.l2_distance(probe), d.id)))
+            .take(top_k)
+            .select(q!(|d| (d.id, d.embedding.l2_distance(probe), d.embedding.inner_product(probe))));
+
+        let expected_l2 = docs.apply(&l2_c).all().run().unwrap();
+        prop_assert_eq!(docs.apply(&l2_q).all().run().unwrap(), expected_l2.clone());
+        prop_assert_eq!(sq_docs.apply(&l2_c).all().run().unwrap(), expected_l2.clone());
+        prop_assert_eq!(sq_docs.apply(&l2_q).all().run().unwrap(), expected_l2.clone());
+        prop_assert_eq!(jd_docs.apply(&l2_c).all().run().unwrap(), expected_l2.clone());
+        prop_assert_eq!(pq_docs.apply(&l2_c).all().run().unwrap(), expected_l2.clone());
+        prop_assert_eq!(pq_docs.apply(&l2_q).all().run().unwrap(), expected_l2.clone());
+        prop_assert_eq!(rb_docs.apply(&l2_c).all().run().unwrap(), expected_l2.clone());
+        prop_assert_eq!(rb_docs.apply(&l2_q).all().run().unwrap(), expected_l2);
+
+        // 2. Cosine distance (including zero-norm `EvalError::NonFiniteFloat` parity) across all 5 oracles.
+        let cos_plan = VecDoc::plan()
+            .query(move |d| d.id >= lo_id && d.id <= hi_id)
+            .order_by(|d| d.id)
+            .select(move |d| (d.id, d.embedding.cosine_distance(probe)));
+
+        let mem_cos = docs.apply(&cos_plan).all().run();
+        let sq_cos = sq_docs.apply(&cos_plan).all().run();
+        let jd_cos = jd_docs.apply(&cos_plan).all().run();
+        let pq_cos = pq_docs.apply(&cos_plan).all().run();
+        let rb_cos = rb_docs.apply(&cos_plan).all().run();
+
+        match mem_cos {
+            Ok(want) => {
+                prop_assert_eq!(sq_cos.unwrap(), want.clone());
+                prop_assert_eq!(jd_cos.unwrap(), want.clone());
+                prop_assert_eq!(pq_cos.unwrap(), want.clone());
+                prop_assert_eq!(rb_cos.unwrap(), want);
+            }
+            Err(want_err) => {
+                prop_assert!(matches!(sq_cos, Err(linqr_store::StorageError::Eval(e)) if e == want_err));
+                prop_assert!(matches!(jd_cos, Err(linqr_store::StorageError::Eval(e)) if e == want_err));
+                prop_assert!(matches!(pq_cos, Err(linqr_store::StorageError::Eval(e)) if e == want_err));
+                prop_assert!(matches!(rb_cos, Err(linqr_store::StorageError::Eval(e)) if e == want_err));
+            }
+        }
+
+        // 3. Optional `Vector<3>` two-valued equality and nullable distance across all 5 oracles.
+        let opt_plan = VecDoc::plan()
+            .query(move |d| d.backup == Some(probe) || d.backup.l2_distance(probe) <= Some(limit))
+            .order_by(|d| d.id)
+            .select(|d| (d.id, d.backup));
+        let expected_opt = docs.apply(&opt_plan).all().run().unwrap();
+        prop_assert_eq!(sq_docs.apply(&opt_plan).all().run().unwrap(), expected_opt.clone());
+        prop_assert_eq!(jd_docs.apply(&opt_plan).all().run().unwrap(), expected_opt.clone());
+        prop_assert_eq!(pq_docs.apply(&opt_plan).all().run().unwrap(), expected_opt.clone());
+        prop_assert_eq!(rb_docs.apply(&opt_plan).all().run().unwrap(), expected_opt);
+    });
+}
+
 #[path = "algebra/composed.rs"]
 mod composed;

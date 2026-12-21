@@ -65,11 +65,14 @@ macro_rules! tuple_qroot {
         }
     };
 }
+tuple_qroot!(A.0);
 tuple_qroot!(A.0, B.1);
 tuple_qroot!(A.0, B.1, C.2);
 tuple_qroot!(A.0, B.1, C.2, D.3);
 tuple_qroot!(A.0, B.1, C.2, D.3, E.4);
 tuple_qroot!(A.0, B.1, C.2, D.3, E.4, F.5);
+tuple_qroot!(A.0, B.1, C.2, D.3, E.4, F.5, G.6);
+tuple_qroot!(A.0, B.1, C.2, D.3, E.4, F.5, G.6, H.7);
 
 /// A projection built by `q!`: one expression, a tuple of up to six, or a
 /// `#[derive(Projection)]` struct whose fields are expressions.
@@ -102,6 +105,8 @@ tuple_ex_shape!(A.0, B.1, C.2);
 tuple_ex_shape!(A.0, B.1, C.2, D.3);
 tuple_ex_shape!(A.0, B.1, C.2, D.3, E.4);
 tuple_ex_shape!(A.0, B.1, C.2, D.3, E.4, F.5);
+tuple_ex_shape!(A.0, B.1, C.2, D.3, E.4, F.5, G.6);
+tuple_ex_shape!(A.0, B.1, C.2, D.3, E.4, F.5, G.6, H.7);
 
 /// Sort keys built by `q!`: `p.id`, `(p.price, SortDir::Desc)`, or a tuple of two or three of those.
 pub trait ExSortKey {
@@ -128,12 +133,23 @@ impl<T: ColumnType> ExSortKeys for Ex<T> {
 impl<T: ColumnType> ExSortKeys for (Ex<T>, SortDir) {
     fn specs(self, a: &mut PlanArena) -> Vec<SortSpec> { vec![self.spec(a)] }
 }
-impl<K1: ExSortKey, K2: ExSortKey> ExSortKeys for (K1, K2) {
-    fn specs(self, a: &mut PlanArena) -> Vec<SortSpec> { vec![self.0.spec(a), self.1.spec(a)] }
+macro_rules! tuple_ex_sort_keys {
+    ($($k:ident . $i:tt),+) => {
+        impl<$($k: ExSortKey),+> ExSortKeys for ($($k,)+) {
+            fn specs(self, a: &mut PlanArena) -> Vec<SortSpec> {
+                vec![$(self.$i.spec(a)),+]
+            }
+        }
+    };
 }
-impl<K1: ExSortKey, K2: ExSortKey, K3: ExSortKey> ExSortKeys for (K1, K2, K3) {
-    fn specs(self, a: &mut PlanArena) -> Vec<SortSpec> { vec![self.0.spec(a), self.1.spec(a), self.2.spec(a)] }
-}
+tuple_ex_sort_keys!(K1.0);
+tuple_ex_sort_keys!(K1.0, K2.1);
+tuple_ex_sort_keys!(K1.0, K2.1, K3.2);
+tuple_ex_sort_keys!(K1.0, K2.1, K3.2, K4.3);
+tuple_ex_sort_keys!(K1.0, K2.1, K3.2, K4.3, K5.4);
+tuple_ex_sort_keys!(K1.0, K2.1, K3.2, K4.3, K5.4, K6.5);
+tuple_ex_sort_keys!(K1.0, K2.1, K3.2, K4.3, K5.4, K6.5, K7.6);
+tuple_ex_sort_keys!(K1.0, K2.1, K3.2, K4.3, K5.4, K6.5, K7.6, K8.7);
 
 /// One explicit invocation owns one arena, including all the inputs of a join.
 /// Field handles carry only their capture identity and position in that schema.
@@ -236,9 +252,20 @@ pub fn with_arena<P: QProxy, R>(p: &P, f: impl FnOnce(&mut PlanArena) -> R) -> R
 pub(crate) fn run_explicit<T: Queryable, V, R>(
     arena: &mut PlanArena, f: impl FnOnce(&T::Proxy) -> Q<V>, finish: impl FnOnce(V, &mut PlanArena) -> R,
 ) -> R {
+    struct RestoreArena<'a> {
+        dest: &'a mut PlanArena,
+        ctx: &'a Capture,
+    }
+    impl Drop for RestoreArena<'_> {
+        fn drop(&mut self) {
+            *self.dest = self.ctx.take_arena();
+        }
+    }
     with_proxy::<T, _>(std::mem::take(arena), |p, ctx| {
-        let out = f(p).0;
-        *arena = ctx.take_arena();
+        let out = {
+            let _restore = RestoreArena { dest: arena, ctx };
+            f(p).0
+        };
         finish(out, arena)
     })
 }

@@ -48,7 +48,7 @@ use linqr::join::{
 use linqr::monitor::RunFacts;
 use linqr::query::{AsyncExecutor, Fetch};
 use linqr::rows::{AsyncCursor, RowSource};
-use linqr::scoped::{prepend_scope_logical, prepend_scope_plan, NarrowScope};
+use linqr::scoped::{prepend_scope_logical, prepend_scope_plan, NarrowScope, OneShotSource};
 use linqr::streaming::{StreamBarrier, StreamingSelection, StreamingStages};
 use linqr::{EvalError, FromRow, LinqSource, Plan, Queryable, Question, ScopeExt};
 use std::fmt;
@@ -59,6 +59,49 @@ use std::task::{Context, Poll};
 
 // Keep a permanently ready upstream from monopolizing the runtime.
 const ROWS_PER_POLL: usize = 64;
+
+thread_local! {
+    static POLL_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct PollBudgetGuard(bool);
+
+impl PollBudgetGuard {
+    pub(crate) fn enter() -> Self {
+        let owns = POLL_BUDGET.with(|slot| {
+            if slot.get().is_none() {
+                slot.set(Some(ROWS_PER_POLL));
+                true
+            } else {
+                false
+            }
+        });
+        Self(owns)
+    }
+}
+
+impl Drop for PollBudgetGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            POLL_BUDGET.with(|slot| slot.set(None));
+        }
+    }
+}
+
+pub(crate) fn remaining_poll_budget() -> usize {
+    POLL_BUDGET.with(|slot| slot.get().unwrap_or(ROWS_PER_POLL))
+}
+
+pub(crate) fn consume_poll_budget() -> bool {
+    POLL_BUDGET.with(|slot| match slot.get() {
+        Some(0) => false,
+        Some(n) => {
+            slot.set(Some(n - 1));
+            true
+        }
+        None => true,
+    })
+}
 
 /// A fallible sequence. Ordinary streams need no wrapper. A source with startup
 /// work can delay the cursor open until it is ready to deliver results.
@@ -147,11 +190,20 @@ impl<S: RowStream> NarrowScope for ScopedFeed<S>
 where
     S::Item: Queryable,
 {
+    type Entity = S::Item;
+    type OwnedSource = Self;
+
     fn narrow(mut self, filter: &Filter<S::Item>) -> Self {
         self.mandatory_scope = self.mandatory_scope.then(filter);
         self
     }
+
+    fn into_owned_source(self) -> Self {
+        self
+    }
 }
+
+impl<S: RowStream> OneShotSource for ScopedFeed<S> where S::Item: Queryable {}
 
 impl<S: RowStream> LinqSource for Feed<S>
 where

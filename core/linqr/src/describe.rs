@@ -303,6 +303,18 @@ fn format_expression(
             write_expr(out, *else_expr);
             out.push_str(" end");
         }
+        ExprNode::VectorDistance { metric, lhs, rhs } => {
+            let name = match metric {
+                crate::ir::VectorMetric::L2 => "l2_distance",
+                crate::ir::VectorMetric::Cosine => "cosine_distance",
+                crate::ir::VectorMetric::InnerProduct => "inner_product",
+            };
+            write!(out, "{name}(").unwrap();
+            write_expr(out, *lhs);
+            out.push_str(", ");
+            write_expr(out, *rhs);
+            out.push(')');
+        }
     }
 }
 

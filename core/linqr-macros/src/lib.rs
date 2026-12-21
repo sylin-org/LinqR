@@ -7,9 +7,10 @@ use proc_macro2::{Ident, Span, TokenStream as Ts, TokenTree};
 use quote::{format_ident, quote, quote_spanned, ToTokens};
 use std::cell::RefCell;
 use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
 use syn::{
-    parse_macro_input, BinOp, Block, Error, Expr, ExprClosure, Item, ItemStruct, Member, Pat,
-    Result, Stmt, Token, UnOp,
+    parse_macro_input, Arm, BinOp, Block, Error, Expr, ExprClosure, ExprMacro, ExprPath, Item,
+    ItemStruct, Member, Pat, Result, Stmt, Token, UnOp,
 };
 
 mod derive;
@@ -426,17 +427,142 @@ fn match_operands(m: &syn::ExprMacro) -> Result<(Expr, Pat)> {
     })
 }
 
+fn collect_pat_idents(pat: &Pat, out: &mut Vec<Ident>) {
+    match pat {
+        Pat::Ident(pi) => {
+            out.push(pi.ident.clone());
+            if let Some((_, sub)) = &pi.subpat {
+                collect_pat_idents(sub, out);
+            }
+        }
+        Pat::Tuple(t) => t.elems.iter().for_each(|p| collect_pat_idents(p, out)),
+        Pat::TupleStruct(ts) => ts.elems.iter().for_each(|p| collect_pat_idents(p, out)),
+        Pat::Struct(s) => s.fields.iter().for_each(|f| collect_pat_idents(&f.pat, out)),
+        Pat::Slice(s) => s.elems.iter().for_each(|p| collect_pat_idents(p, out)),
+        Pat::Reference(r) => collect_pat_idents(&r.pat, out),
+        Pat::Type(t) => collect_pat_idents(&t.pat, out),
+        Pat::Paren(p) => collect_pat_idents(&p.pat, out),
+        Pat::Or(o) => {
+            if let Some(first) = o.cases.first() {
+                collect_pat_idents(first, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct MentionFinder<F> {
+    matches: F,
+    shadowed: Vec<Ident>,
+    found: bool,
+}
+
+impl<F: Fn(&Ident) -> bool> MentionFinder<F> {
+    fn tokens_mention(&self, ts: Ts) -> bool {
+        ts.into_iter().any(|tt| match tt {
+            TokenTree::Ident(i) => !self.shadowed.contains(&i) && (self.matches)(&i),
+            TokenTree::Group(g) => self.tokens_mention(g.stream()),
+            _ => false,
+        })
+    }
+}
+
+impl<'ast, F: Fn(&Ident) -> bool> Visit<'ast> for MentionFinder<F> {
+    fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+        if self.found {
+            return;
+        }
+        if node.qself.is_none() {
+            if let Some(ident) = node.path.get_ident() {
+                if !self.shadowed.contains(ident) && (self.matches)(ident) {
+                    self.found = true;
+                    return;
+                }
+            }
+        }
+        visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr_macro(&mut self, node: &'ast ExprMacro) {
+        if self.found {
+            return;
+        }
+        if node.mac.path.is_ident("matches") {
+            if let Ok((value, _)) = match_operands(node) {
+                self.visit_expr(&value);
+                return;
+            }
+        }
+        if self.tokens_mention(node.mac.tokens.clone()) {
+            self.found = true;
+        }
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast ExprClosure) {
+        if self.found {
+            return;
+        }
+        let mark = self.shadowed.len();
+        for pat in &node.inputs {
+            collect_pat_idents(pat, &mut self.shadowed);
+        }
+        self.visit_expr(&node.body);
+        self.shadowed.truncate(mark);
+    }
+
+    fn visit_arm(&mut self, node: &'ast Arm) {
+        if self.found {
+            return;
+        }
+        let mark = self.shadowed.len();
+        let (pat, guard) = arm_parts(node);
+        collect_pat_idents(pat, &mut self.shadowed);
+        if let Some(guard) = guard {
+            self.visit_expr(guard);
+        }
+        self.visit_expr(&node.body);
+        self.shadowed.truncate(mark);
+    }
+
+    fn visit_block(&mut self, node: &'ast Block) {
+        if self.found {
+            return;
+        }
+        let mark = self.shadowed.len();
+        for stmt in &node.stmts {
+            if self.found {
+                break;
+            }
+            if let Stmt::Local(local) = stmt {
+                if let Some(init) = &local.init {
+                    self.visit_expr(&init.expr);
+                    if let Some((_, diverge)) = &init.diverge {
+                        self.visit_expr(diverge);
+                    }
+                }
+                collect_pat_idents(&local.pat, &mut self.shadowed);
+            } else {
+                self.visit_stmt(stmt);
+            }
+        }
+        self.shadowed.truncate(mark);
+    }
+}
+
 impl Cx {
     fn find_row(&self, ident: &Ident) -> Option<&RowBinding> {
         self.rows.iter().find(|r| r.row == *ident)
     }
 
-    fn mentions_row(&self, ts: Ts) -> bool {
-        ts.into_iter().any(|tt| match tt {
-            TokenTree::Ident(i) => self.find_row(&i).is_some() || self.locals.borrow().contains(&i),
-            TokenTree::Group(g) => self.mentions_row(g.stream()),
-            _ => false,
-        })
+    fn mentions_row(&self, expr: &Expr) -> bool {
+        let locals = self.locals.borrow();
+        let mut finder = MentionFinder {
+            matches: |i: &Ident| self.find_row(i).is_some() || locals.contains(i),
+            shadowed: Vec::new(),
+            found: false,
+        };
+        finder.visit_expr(expr);
+        finder.found
     }
 
     fn hoist(&self, t: &Tr, name: &str) -> Ts {
@@ -470,7 +596,7 @@ impl Cx {
 
     fn tr(&self, e: &Expr) -> Result<Tr> {
         let (arena_id, ops_id) = (id("__a"), id("__ops"));
-        if !self.mentions_row(e.to_token_stream()) {
+        if !self.mentions_row(e) {
             return Ok(Tr::Captured(e.to_token_stream()));
         }
         match e {
@@ -621,16 +747,12 @@ impl Cx {
                     }
                 };
                 if let Some(binding) = row_recv {
-                    if let Some(bad) = m
-                        .args
-                        .iter()
-                        .find(|a| self.mentions_row(a.to_token_stream()))
-                    {
+                    if let Some(bad) = m.args.iter().find(|a| self.mentions_row(a)) {
                         return self.unsupported(bad, "a column inside a rule method argument");
                     }
                     if let Some(bad) = m.args.iter().find(|a| {
                         let bound = self.bound.borrow();
-                        Self::mentions_any(a.to_token_stream(), &bound)
+                        Self::mentions_any(a, &bound)
                     }) {
                         return self.unsupported(
                             bad,
@@ -646,17 +768,63 @@ impl Cx {
                     });
                     return Ok(Tr::Row(quote! { #name.0 }));
                 }
-                if !self.mentions_row(m.receiver.to_token_stream()) {
+                if !self.mentions_row(&m.receiver) {
                     return self.unsupported(
                         &m.method,
                         "calling a method on a captured value with a column as argument",
                     );
                 }
-                if let Some(bad) = m
-                    .args
-                    .iter()
-                    .find(|a| self.mentions_row(a.to_token_stream()))
-                {
+                if m.method == "is_some_and" && m.args.len() == 1 {
+                    if let Expr::Closure(cl) = &m.args[0] {
+                        if cl.inputs.len() != 1 {
+                            return self.unsupported(
+                                cl,
+                                "is_some_and requires a single-argument closure",
+                            );
+                        }
+                        let pat = &cl.inputs[0];
+                        let var = match pat {
+                            Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => {
+                                Some(pi.ident.clone())
+                            }
+                            Pat::Wild(_) => None,
+                            _ => {
+                                return self.unsupported(
+                                    pat,
+                                    "is_some_and closure parameter must be a simple identifier or `_`",
+                                );
+                            }
+                        };
+                        let recv = self.tr(&m.receiver)?;
+                        let (h, o) = (
+                            self.hoist(&recv, "__recv"),
+                            self.operand_named(&recv, "__recv"),
+                        );
+                        let param_ident = var.clone().unwrap_or_else(|| id("__some"));
+                        if let Some(ref v) = var {
+                            self.locals.borrow_mut().push(v.clone());
+                            self.bound.borrow_mut().push(v.clone());
+                        }
+                        let body = self.tr(&cl.body);
+                        if var.is_some() {
+                            self.locals.borrow_mut().pop();
+                            self.bound.borrow_mut().pop();
+                        }
+                        let body = body?;
+                        let (hb, ob) = (
+                            self.hoist(&body, "__some_body"),
+                            self.operand_named(&body, "__some_body"),
+                        );
+                        return Ok(Tr::Row(quote_spanned! { m.method.span()=> {
+                            #h
+                            #o.is_some_and(#arena_id, |#arena_id, #param_ident| {
+                                #hb
+                                #ops_id::value::<bool>(#arena_id, #ob)
+                            })
+                        } }));
+                    }
+                }
+                if let Some(bad) = m.args.iter().find(|a| self.mentions_row(a)) {
                     return self.unsupported(bad, "a column inside a method argument");
                 }
                 let recv = self.tr(&m.receiver)?;
@@ -682,15 +850,12 @@ impl Cx {
                     );
                 }
                 let rest: Vec<&Expr> = c.args.iter().filter(|a| row_arg(a).is_none()).collect();
-                if let Some(bad) = rest
-                    .iter()
-                    .find(|a| self.mentions_row(a.to_token_stream()))
-                {
+                if let Some(bad) = rest.iter().find(|a| self.mentions_row(a)) {
                     return self.unsupported(*bad, "a column inside a helper argument");
                 }
                 if let Some(bad) = rest.iter().find(|a| {
                     let bound = self.bound.borrow();
-                    Self::mentions_any(a.to_token_stream(), &bound)
+                    Self::mentions_any(a, &bound)
                 }) {
                     return self.unsupported(bad, "a binding made inside q! as a helper argument");
                 }
@@ -753,7 +918,7 @@ impl Cx {
             }
 
             Expr::Match(m) => {
-                if !self.mentions_row(m.expr.to_token_stream()) {
+                if !self.mentions_row(&m.expr) {
                     return self.unsupported(
                         &m.expr,
                         "matching on a captured value with columns in the arms (decide outside q!, or match on a column)",
@@ -826,12 +991,14 @@ impl Cx {
         }
     }
 
-    fn mentions_any(ts: Ts, names: &[Ident]) -> bool {
-        ts.into_iter().any(|tt| match tt {
-            TokenTree::Ident(i) => names.contains(&i),
-            TokenTree::Group(g) => Self::mentions_any(g.stream(), names),
-            _ => false,
-        })
+    fn mentions_any(expr: &Expr, names: &[Ident]) -> bool {
+        let mut finder = MentionFinder {
+            matches: |i: &Ident| names.contains(i),
+            shadowed: Vec::new(),
+            found: false,
+        };
+        finder.visit_expr(expr);
+        finder.found
     }
 
     fn tr_block(&self, block: &Block) -> Result<Tr> {

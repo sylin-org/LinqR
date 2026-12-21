@@ -84,6 +84,7 @@ let updates = feed.changes(&reviews); // emits 1, then 2
 
 When external clients or AI agents query your schema, seal mandatory row scopes ahead of caller stages and attach column `Guard` / `Permit` rules:
 
+<!-- example: readme_scope -->
 ```rust
 let tenant_table = table.scoped(|t| t.tenant_id == current_tenant);
 ```

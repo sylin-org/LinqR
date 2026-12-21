@@ -32,7 +32,7 @@ const PRODUCT_BUDGET: usize = 65_536;
 
 /// Values for a row of `T`, keyed by column path, in schema order.
 pub struct Witness<T>(
-    pub Vec<(Vec<&'static str>, Scalar)>,
+    Vec<(Vec<&'static str>, Scalar)>,
     PhantomData<fn() -> T>,
 );
 
@@ -57,6 +57,11 @@ impl<T> PartialEq for Witness<T> {
 impl<T> Eq for Witness<T> {}
 
 impl<T> Witness<T> {
+    /// Returns the witness entries `(column_path, scalar)` in schema order.
+    pub fn entries(&self) -> &[(Vec<&'static str>, Scalar)] {
+        &self.0
+    }
+
     /// Looks up the witness scalar assigned to `path` (e.g. `&["price"]` or `&["meta", "tier"]`).
     pub fn get(&self, path: &[&str]) -> Option<&Scalar> {
         self.0
@@ -656,6 +661,10 @@ impl<T: Queryable> ColumnVisitor<T> for DefaultColumnScalar<'_> {
             ColType::Date => vec![Scalar::Date(0)],
             ColType::Uuid => vec![Scalar::Uuid(0)],
             ColType::Decimal => vec![Scalar::Decimal(Decimal::ZERO)],
+            ColType::Vector(dim) => vec![Scalar::Vector(crate::ir::VectorData::from_slice(&vec![
+                0.0f32;
+                usize::from(dim)
+            ]))],
         };
         candidates
             .into_iter()
@@ -679,6 +688,10 @@ fn default_domain_scalar(col: &crate::entity::ColumnDef) -> Option<Scalar> {
         ScalarDomain::Enum(variants) => {
             (!variants.is_empty()).then_some(Scalar::Sym(SymVal { ord: 0, variants }))
         }
+        ScalarDomain::Vector(dim) => Some(Scalar::Vector(crate::ir::VectorData::from_slice(&vec![
+            0.0f32;
+            usize::from(dim)
+        ]))),
         ScalarDomain::Custom => None,
     }
 }
@@ -954,6 +967,7 @@ fn sample_for_domain(
                 _ => return None,
             }
         }
+        ScalarDomain::Vector(_) => return None,
     }
 
     Some(DomainSamples {
@@ -1298,13 +1312,25 @@ fn sample_bytes_order(raw_cuts: &[Vec<u8>], k: usize) -> BTreeSet<Vec<u8>> {
 
 fn evaluate_filter_row<T: Queryable>(plan: &Filter<T>, row: &[Scalar]) -> Option<bool> {
     if let Some(known) = plan.known_filter() {
-        let mut scratch = PlanArena::for_schema(T::schema());
-        let id = known.lower(&mut scratch);
-        return match eval_fields(&scratch.nodes, &scratch.params, id, &|f| row[f.0 as usize].clone()).ok()? {
-            Scalar::Bool(true) => Some(true),
-            Scalar::Bool(false) | Scalar::Null => Some(false),
-            _ => None,
+        let cmp = |ord: std::cmp::Ordering, op: crate::ir::CmpOp| match op {
+            crate::ir::CmpOp::Eq => ord.is_eq(),
+            crate::ir::CmpOp::Ne => ord.is_ne(),
+            crate::ir::CmpOp::Lt => ord.is_lt(),
+            crate::ir::CmpOp::Le => ord.is_le(),
+            crate::ir::CmpOp::Gt => ord.is_gt(),
+            crate::ir::CmpOp::Ge => ord.is_ge(),
         };
+        return Some(match known {
+            crate::ir::KnownExpr::Field(f) => row[f.0 as usize] == Scalar::Bool(true),
+            crate::ir::KnownExpr::Signed(f, op, rhs) => match &row[f.0 as usize] {
+                Scalar::I64(lhs) => cmp(lhs.cmp(&rhs), op),
+                _ => false,
+            },
+            crate::ir::KnownExpr::Unsigned(f, op, rhs) => match &row[f.0 as usize] {
+                Scalar::U64(lhs) => cmp(lhs.cmp(&rhs), op),
+                _ => false,
+            },
+        });
     }
     let a = plan.arena();
     for stage in plan.stages() {

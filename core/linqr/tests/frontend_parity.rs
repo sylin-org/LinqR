@@ -306,6 +306,47 @@ mod policy_tests {
         assert_eq!(explained[0].code, "ORD_POS");
         assert_eq!(explained[0].description, "Order total must be positive");
         assert!(!explained[0].clauses.is_empty());
+
+        // `audit` & `audit_slice` evaluate both `#[must]` and `#[should]` rules in one pass,
+        // matching `explain` and preserving `RuleSeverity`.
+        let orders = vec![
+            Order { id: 1, total: 250 },
+            Order { id: 2, total: 25_000 },
+            Order { id: 3, total: -15 },
+        ];
+        let audited = orders.audit(&policy).run().unwrap();
+        assert_eq!(audited.len(), 2);
+        assert_eq!(audited[0].0.id, 2);
+        assert_eq!(audited[0].1.len(), 1);
+        assert_eq!(audited[0].1[0].code, "ORD_LARGE");
+        assert_eq!(audited[0].1[0].severity, RuleSeverity::Warn);
+        assert_eq!(audited[1].0.id, 3);
+        assert_eq!(audited[1].1.len(), 1);
+        assert_eq!(audited[1].1[0].code, "ORD_POS");
+        assert_eq!(audited[1].1[0].severity, RuleSeverity::Must);
+
+        let slice_audited = policy.audit_slice(&orders).unwrap();
+        assert_eq!(slice_audited.len(), 2);
+        assert_eq!(slice_audited[0].0, 1);
+        assert_eq!(slice_audited[1].0, 2);
+
+        // `Policy::only` narrows audits (and pushdown filters) to a single severity.
+        let must_only = policy.only(RuleSeverity::Must);
+        let must_audited = orders.audit(&must_only).run().unwrap();
+        assert_eq!(must_audited.len(), 1);
+        assert_eq!(must_audited[0].0.id, 3);
+        assert_eq!(must_audited[0].1[0].code, "ORD_POS");
+        assert_eq!(must_audited[0].1[0].severity, RuleSeverity::Must);
+
+        let warn_only = policy.only(RuleSeverity::Warn);
+        let warn_audited = orders.audit(&warn_only).run().unwrap();
+        assert_eq!(warn_audited.len(), 1);
+        assert_eq!(warn_audited[0].0.id, 2);
+        assert_eq!(warn_audited[0].1[0].code, "ORD_LARGE");
+        assert_eq!(warn_audited[0].1[0].severity, RuleSeverity::Warn);
+        // Enforcement gates (`validate`, `triage`) still enforce `Must` rules only.
+        assert!((&orders[1]).validate(&warn_only).is_ok());
+        assert!(policy.triage(&orders).unwrap().rejected.len() == 1);
     }
 }
 
@@ -733,4 +774,318 @@ mod verify_tests {
         assert!(matches!(verify::is_satisfiable(&a), Satisfiability::Satisfiable(_)));
         assert_eq!(verify::is_satisfiable(&impossible), Satisfiability::Unsatisfiable);
     }
+}
+
+#[test]
+fn q_captured_expressions_may_share_row_variable_identifier() {
+    #[derive(Queryable)]
+    struct OrderRow {
+        id: u64,
+        points: i64,
+    }
+    struct Req {
+        order: u64,
+    }
+    impl Req {
+        fn id(&self) -> u64 {
+            self.order
+        }
+    }
+    mod order {
+        pub const LIMIT: i64 = 5;
+    }
+
+    let req = Req { order: 2 };
+    let rows = vec![
+        OrderRow { id: 1, points: 3 },
+        OrderRow { id: 2, points: 8 },
+        OrderRow { id: 3, points: 10 },
+    ];
+
+    // Captured field name (`req.order`), method name (`req.id()`), and module segment (`order::LIMIT`)
+    // share the closure parameter name without being mistaken for row references.
+    let by_field: Vec<u64> = rows
+        .query(q!(|order| order.id == req.order && order.points >= order::LIMIT))
+        .select(|t| t.id)
+        .run()
+        .unwrap();
+    let by_method: Vec<u64> = rows
+        .query(q!(|id| id.id == req.id()))
+        .select(|t| t.id)
+        .run()
+        .unwrap();
+    let by_shadowed_closure: Vec<u64> = rows
+        .query(q!(|order| order.id == [1u64, 2].into_iter().find(|&order| order == 2).unwrap()))
+        .select(|t| t.id)
+        .run()
+        .unwrap();
+
+    assert_eq!(by_field, vec![2]);
+    assert_eq!(by_method, vec![2]);
+    assert_eq!(by_shadowed_closure, vec![2]);
+}
+
+#[test]
+fn epic_2_1_closed_frontend_parity_gaps() {
+    #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq)]
+    enum Status {
+        Open,
+        Closed,
+    }
+
+    #[derive(Queryable, Clone, Debug, PartialEq)]
+    struct ParityRow {
+        id: u64,
+        count: usize,
+        flag_a: bool,
+        flag_b: bool,
+        label: Option<String>,
+        created: linqr::Date,
+        ts: linqr::Timestamp,
+        uid: linqr::Uuid,
+        amount: linqr::Decimal,
+        status: Status,
+    }
+
+    let d1 = linqr::Date::from_ymd(2025, 1, 1).unwrap();
+    let d2 = linqr::Date::from_ymd(2025, 6, 1).unwrap();
+    let rows = vec![
+        ParityRow {
+            id: 10,
+            count: 3,
+            flag_a: false,
+            flag_b: true,
+            label: Some("alpha".into()),
+            created: d1,
+            ts: linqr::Timestamp::from_secs(100).unwrap(),
+            uid: linqr::Uuid::from_u128(1),
+            amount: linqr::Decimal::try_new(100, 1).unwrap(),
+            status: Status::Open,
+        },
+        ParityRow {
+            id: 2,
+            count: 7,
+            flag_a: true,
+            flag_b: false,
+            label: None,
+            created: d2,
+            ts: linqr::Timestamp::from_secs(200).unwrap(),
+            uid: linqr::Uuid::from_u128(2),
+            amount: linqr::Decimal::try_new(200, 1).unwrap(),
+            status: Status::Closed,
+        },
+    ];
+
+    // 1. Reversed comparison for u64 & usize
+    let f_rev_closure = ParityRow::filter(|r| 5u64 < r.id && 2usize < r.count);
+    let f_rev_q = filter!(ParityRow => |r| 5u64 < r.id && 2usize < r.count);
+    assert_eq!(
+        rows.apply(&f_rev_closure).select(|r| r.id).run().unwrap(),
+        rows.apply(&f_rev_q).select(|r| r.id).run().unwrap()
+    );
+    assert_eq!(rows.apply(&f_rev_closure).count().run().unwrap(), 1);
+
+    // 2. bool ordering in both frontends
+    let f_bool_closure = ParityRow::filter(|r| r.flag_a < r.flag_b);
+    let f_bool_q = filter!(ParityRow => |r| r.flag_a < r.flag_b);
+    assert_eq!(
+        rows.apply(&f_bool_closure).select(|r| r.id).run().unwrap(),
+        vec![10]
+    );
+    assert_eq!(rows.apply(&f_bool_q).select(|r| r.id).run().unwrap(), vec![10]);
+
+    // 3. &Option<String> equality without breaking bare `== None`
+    let target: Option<String> = Some("alpha".into());
+    assert_eq!(rows.query(|r| r.label == &target).count().run().unwrap(), 1);
+    assert_eq!(rows.query(|r| r.label == None).count().run().unwrap(), 1);
+
+    // 4. .is_some_and(|v| ...) parity in closures and q!
+    let f_some_closure = ParityRow::filter(|r| r.label.is_some_and(|s| s.starts_with("al")));
+    let f_some_q = filter!(ParityRow => |r| r.label.is_some_and(|s| s.starts_with("al")));
+    assert_eq!(format!("{f_some_closure}"), format!("{f_some_q}"));
+    assert_eq!(rows.apply(&f_some_q).select(|r| r.id).run().unwrap(), vec![10]);
+
+    // 5. usize in Measure, Summable, and VecElement; QueryableEnum VecElement::as_rows
+    assert_eq!(rows.sum(|r| r.count).run().unwrap(), 10u64);
+    let counts: Vec<usize> = vec![3, 7, 11];
+    assert_eq!(counts.query(|c| *c > 5).count().run().unwrap(), 2);
+    let statuses: Vec<Status> = vec![Status::Open, Status::Closed, Status::Open];
+    assert_eq!(statuses.query(|s| *s == Status::Open).count().run().unwrap(), 2);
+
+    // 6. q! typed arguments for Date, Timestamp, Uuid, Decimal, usize
+    let by_date = q!(ParityRow => |r, d: linqr::Date, min_c: usize| r.created >= d && r.count >= min_c);
+    assert_eq!(rows.apply(&by_date(d2, 5)).select(|r| r.id).run().unwrap(), vec![2]);
+    let by_dec = q!(ParityRow => |r, amt: linqr::Decimal| r.amount >= amt);
+    assert_eq!(
+        rows.apply(&by_dec(linqr::Decimal::try_new(150, 1).unwrap())).count().run().unwrap(),
+        1
+    );
+}
+
+#[cfg(feature = "rust_decimal")]
+#[test]
+fn rust_decimal_reversed_division_and_argument_parity() {
+    #[derive(Queryable)]
+    struct PriceRow {
+        id: u64,
+        price: rust_decimal::Decimal,
+    }
+    let rows = vec![
+        PriceRow { id: 1, price: rust_decimal::Decimal::new(2, 0) },
+        PriceRow { id: 2, price: rust_decimal::Decimal::new(5, 0) },
+    ];
+    let ten = rust_decimal::Decimal::new(10, 0);
+    let three = rust_decimal::Decimal::new(3, 0);
+    let by_closure = rows.query(|r| ten / r.price > three).select(|r| r.id).run().unwrap();
+    let by_q = rows.query(q!(|r| ten / r.price > three)).select(|r| r.id).run().unwrap();
+    assert_eq!(by_closure, vec![1]);
+    assert_eq!(by_q, vec![1]);
+
+    let parameterized = q!(PriceRow => |r, min_p: rust_decimal::Decimal| r.price >= min_p);
+    assert_eq!(rows.apply(&parameterized(three)).select(|r| r.id).run().unwrap(), vec![2]);
+}
+
+#[test]
+fn epic_2_2_uniform_tuple_arities_up_to_eight() {
+    #[derive(Queryable, Clone, Debug, PartialEq)]
+    struct Wide {
+        a: i64,
+        b: i64,
+        c: i64,
+        d: i64,
+        e: i64,
+        f: i64,
+        g: i64,
+        h: i64,
+    }
+
+    let rows = vec![
+        Wide { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 9 },
+        Wide { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 },
+    ];
+
+    // 8-key order_by in both frontends
+    let sorted_closure: Vec<i64> = rows
+        .order_by(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h))
+        .select(|w| w.h)
+        .run()
+        .unwrap();
+    let sorted_q: Vec<i64> = rows
+        .order_by(q!(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h)))
+        .select(q!(|w| w.h))
+        .run()
+        .unwrap();
+    assert_eq!(sorted_closure, vec![8, 9]);
+    assert_eq!(sorted_q, vec![8, 9]);
+
+    // 8-column select in both frontends
+    let proj_c = rows
+        .order_by(|w| (w.h,))
+        .select(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h))
+        .run()
+        .unwrap();
+    let proj_q = rows
+        .order_by(q!(|w| (w.h,)))
+        .select(q!(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h)))
+        .run()
+        .unwrap();
+    assert_eq!(proj_c, proj_q);
+    assert_eq!(proj_c[0], (1, 2, 3, 4, 5, 6, 7, 8));
+
+    // 4-column and 8-column group_by into Groups
+    let groups4 = rows
+        .group_by(|w| (w.a, w.b, w.c, w.d))
+        .select(|g| (g.key, g.count()))
+        .run()
+        .unwrap();
+    assert_eq!(groups4.len(), 1);
+    assert_eq!(groups4[0], ((1, 2, 3, 4), 2));
+
+    let groups8 = rows
+        .group_by(|w| (w.a, w.b, w.c, w.d, w.e, w.f, w.g, w.h))
+        .select(|g| (g.key, g.count()))
+        .run()
+        .unwrap();
+    assert_eq!(groups8.len(), 2);
+}
+
+#[test]
+fn enum_rename_all_and_per_variant_rename_preserve_declaration_order() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
+    #[linqr(rename_all = "snake_case")]
+    enum PortKind {
+        LinkUp,
+        #[linqr(rename = "usb-c")]
+        UsbC,
+        Wildcard,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
+    #[linqr(rename_all = "kebab-case")]
+    enum KebabKind {
+        FastPath,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
+    #[linqr(rename_all = "camelCase")]
+    enum CamelKind {
+        LinkUp,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
+    #[linqr(rename_all = "SCREAMING_SNAKE_CASE")]
+    enum ScreamingKind {
+        LinkUp,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
+    #[linqr(rename_all = "SCREAMING-KEBAB-CASE")]
+    enum ScreamingKebabKind {
+        LinkUp,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
+    #[linqr(rename_all = "lowercase")]
+    enum LowerKind {
+        LinkUp,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
+    #[linqr(rename_all = "UPPERCASE")]
+    enum UpperKind {
+        LinkUp,
+    }
+
+    assert_eq!(<PortKind as QueryableEnum>::VARIANTS, &["link_up", "usb-c", "wildcard"]);
+    assert_eq!(PortKind::LinkUp.as_str(), "link_up");
+    assert_eq!(PortKind::UsbC.as_str(), "usb-c");
+    assert_eq!(PortKind::try_from_name("usb-c").unwrap(), PortKind::UsbC);
+    assert!(PortKind::try_from_name("UsbC").is_err());
+    assert_eq!(KebabKind::FastPath.as_str(), "fast-path");
+    assert_eq!(CamelKind::LinkUp.as_str(), "linkUp");
+    assert_eq!(ScreamingKind::LinkUp.as_str(), "LINK_UP");
+    assert_eq!(ScreamingKebabKind::LinkUp.as_str(), "LINK-UP");
+    assert_eq!(LowerKind::LinkUp.as_str(), "linkup");
+    assert_eq!(UpperKind::LinkUp.as_str(), "LINKUP");
+
+    #[derive(Clone, Debug, PartialEq, Eq, Queryable)]
+    struct Port {
+        id: u64,
+        kind: PortKind,
+    }
+
+    let schema = Port::schema();
+    assert_eq!(schema.columns[1].variants, Some(<PortKind as QueryableEnum>::VARIANTS));
+
+    let ports = vec![
+        Port { id: 1, kind: PortKind::Wildcard },
+        Port { id: 2, kind: PortKind::LinkUp },
+        Port { id: 3, kind: PortKind::UsbC },
+    ];
+    // Declaration order (LinkUp < UsbC < Wildcard), even though "link_up" < "usb-c" < "wildcard"
+    // or if renamed out of alphabetical order:
+    let by_closure: Vec<u64> = ports.order_by(|p| p.kind).select(|p| p.id).run().unwrap();
+    let by_q: Vec<u64> = ports.order_by(q!(|p| p.kind)).select(q!(|p| p.id)).run().unwrap();
+    assert_eq!(by_closure, vec![2, 3, 1]);
+    assert_eq!(by_q, vec![2, 3, 1]);
 }

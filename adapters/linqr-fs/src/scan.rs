@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::mpsc::{channel, Receiver as Rows, Sender};
 
 pub(crate) fn error(kind: ErrorKind, msg: impl ToString) -> FeedError {
@@ -26,6 +26,25 @@ pub(crate) fn io_error(path: &Path, e: io::Error) -> FeedError {
 fn text(path: &Path) -> Result<&str, FeedError> {
     path.to_str()
         .ok_or_else(|| error(ErrorKind::InvalidData, format!("non-UTF-8 path {path:?}")))
+}
+
+pub(crate) struct WalkItem {
+    path: PathBuf,
+    entry: Option<std::fs::DirEntry>,
+    depth: u32,
+    emit_self: bool,
+}
+
+fn kind_from_file_type(ft: std::fs::FileType) -> EntryKind {
+    if ft.is_symlink() {
+        EntryKind::Symlink
+    } else if ft.is_dir() {
+        EntryKind::Directory
+    } else if ft.is_file() {
+        EntryKind::File
+    } else {
+        EntryKind::Other
+    }
 }
 
 impl Entries {
@@ -47,7 +66,7 @@ impl Entries {
         &self,
         start: &Path,
         include_start: bool,
-    ) -> Result<Vec<(PathBuf, u32, bool)>, FeedError> {
+    ) -> Result<Vec<WalkItem>, FeedError> {
         let relative_start = start.strip_prefix(&self.root).map_err(|_| {
             error(
                 ErrorKind::InvalidData,
@@ -55,30 +74,43 @@ impl Entries {
             )
         })?;
         let start_depth = relative_start.components().count() as u32;
-        Ok(vec![(start.to_owned(), start_depth, include_start)])
+        Ok(vec![WalkItem {
+            path: start.to_owned(),
+            entry: None,
+            depth: start_depth,
+            emit_self: include_start,
+        }])
     }
 
     /// Advance one matching [`FileEntry`] from a depth-first directory traversal stack.
-    /// Every node is classified with `symlink_metadata`, so a link is emitted as an entry and
-    /// is never traversed.
+    /// Every node is classified without following symlinks (`DirEntry::metadata` /
+    /// `symlink_metadata`), so a link is emitted as an entry and is never traversed.
     pub(crate) fn step_walk(
         &self,
-        stack: &mut Vec<(PathBuf, u32, bool)>,
+        stack: &mut Vec<WalkItem>,
     ) -> Result<Option<FileEntry>, FeedError> {
-        while let Some((path, depth, emit_self)) = stack.pop() {
-            let meta = match path.symlink_metadata() {
+        while let Some(WalkItem {
+            path,
+            entry,
+            depth,
+            emit_self,
+        }) = stack.pop()
+        {
+            if let Some(dir_entry) = &entry {
+                if let Ok(ft) = dir_entry.file_type() {
+                    let kind = kind_from_file_type(ft);
+                    if kind != EntryKind::Directory
+                        && (!emit_self || self.kind.is_some_and(|wanted| wanted != kind))
+                    {
+                        continue;
+                    }
+                }
+            }
+            let meta = match entry.as_ref().map(|e| e.metadata()).unwrap_or_else(|| path.symlink_metadata()) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 res => res.map_err(|e| io_error(&path, e))?,
             };
-            let kind = if meta.file_type().is_symlink() {
-                EntryKind::Symlink
-            } else if meta.is_dir() {
-                EntryKind::Directory
-            } else if meta.is_file() {
-                EntryKind::File
-            } else {
-                EntryKind::Other
-            };
+            let kind = kind_from_file_type(meta.file_type());
             if kind == EntryKind::Directory {
                 let children = match std::fs::read_dir(&path) {
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -89,7 +121,12 @@ impl Entries {
                         Err(e) if e.kind() == ErrorKind::NotFound => continue,
                         res => res.map_err(|e| io_error(&path, e))?,
                     };
-                    stack.push((child.path(), depth + 1, true));
+                    stack.push(WalkItem {
+                        path: child.path(),
+                        entry: Some(child),
+                        depth: depth + 1,
+                        emit_self: true,
+                    });
                 }
             }
             if !emit_self {
@@ -708,17 +745,25 @@ fn watch_deltas<T: Send + 'static, M: linqr::ir::WholeRowMode + Send + 'static>(
             if !received && !full_rescan {
                 continue;
             }
-            // Coalesce an OS notification burst before reading metadata.
-            // Waiting on `signals` lets `Drop` wake the worker immediately.
+            // Coalesce an OS notification burst across the full 20ms debounce window
+            // before reading metadata. Waiting on `signals` lets `Drop` wake the worker
+            // immediately.
             if received {
-                let _ = signals.recv_timeout(Duration::from_millis(20));
-                if tx.is_closed() {
-                    break;
+                let deadline = Instant::now() + Duration::from_millis(20);
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let _ = signals.recv_timeout(remaining);
+                    if tx.is_closed() {
+                        return Ok(());
+                    }
+                    while let Ok(event) = invalidations.try_recv() {
+                        affected.extend(event.paths);
+                    }
+                    full_rescan |= overflow.swap(false, Ordering::AcqRel);
                 }
-                while let Ok(event) = invalidations.try_recv() {
-                    affected.extend(event.paths);
-                }
-                full_rescan |= overflow.swap(false, Ordering::AcqRel);
             }
             reconcile(
                 &entries,

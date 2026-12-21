@@ -1,14 +1,13 @@
-use crate::udf::{engine, register_checked_functions, wide_unsigned};
+use crate::udf::{engine, register_checked_functions};
 use crate::{
     column_name, compile_cached_counted_sqlite, compile_cached_sqlite, quote_ident, table_name,
     validate_and_bind_params, PlaceholderStyle, SqliteArtifact, SqliteRefusal,
 };
 use linqr::{AsyncAdapter, AsyncCursor, BoxFuture, Queryable, RunFacts, SyncCursor};
-use linqr_store::sql::{check_relational_scalar, RelationalValueIssue};
 use linqr_store::{
-    enum_value, AsyncDriver, ColType, DriverBase, ExecutionPlan, FieldId, PhysicalRequest,
-    PhysicalTemplate, PlanStep, Real, Scalar, Schema, StepKind, StorageError, SyncDriver, Table,
-    ValueKind, ValueType,
+    canonical_finite_f64, enum_value, exact_int_to_f64, AsyncDriver, ColType, DriverBase,
+    ExecutionPlan, FieldId, PhysicalRequest, PhysicalTemplate, PlanStep, Scalar, Schema,
+    StepKind, StorageError, SyncDriver, Table, ValueKind, ValueType,
 };
 use rusqlite::{types::Value as SqlValue, Connection};
 
@@ -16,147 +15,14 @@ mod session;
 use session::{Batch, Session};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, Weak};
-use std::task::{Context, Poll, Waker};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::task::{Context, Poll};
 
-// ============================================================================
-// Worker thread & zero-dependency Future for AsyncDriver<'static>
-// ============================================================================
-
-type WorkerJob = Box<dyn FnOnce(&mut Session) + Send + 'static>;
-
-struct WorkerHandle {
-    tx: Option<mpsc::Sender<WorkerJob>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl WorkerHandle {
-    fn spawn(conn: Arc<Mutex<Session>>) -> Result<Self, StorageError> {
-        let (tx, rx) = mpsc::channel::<WorkerJob>();
-        let thread = thread::Builder::new()
-            .name("linqr-sqlite-worker".to_owned())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    let mut guard = match conn.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    // A job that panics drops its completion slot, which reports the failure
-                    // to its caller. The worker stays up for the jobs that follow.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut guard)));
-                    guard.reap();
-                }
-            })
-            .map_err(StorageError::engine)?;
-        Ok(Self {
-            tx: Some(tx),
-            thread: Some(thread),
-        })
-    }
-
-    fn send(&self, job: WorkerJob) -> Result<(), StorageError> {
-        self.tx
-            .as_ref()
-            .ok_or_else(|| StorageError::engine("SQLite worker channel closed"))?
-            .send(job)
-            .map_err(|_| StorageError::engine("SQLite worker thread terminated"))
-    }
-}
-
-// The caller owns the queued payload. The worker holds only a weak ticket
-// until it has the connection, so cancelling also discards parameters and wakers.
-type Pending<R> = Box<dyn FnOnce(&mut Session, CompletionSlot<R>) + Send>;
-
-struct SharedState<R> {
-    pending: Option<Pending<R>>,
-    result: Option<Result<R, StorageError>>,
-    waker: Option<Waker>,
-}
-
-struct Reply<R> {
-    state: Mutex<SharedState<R>>,
-    cv: Condvar,
-}
-
-struct WorkerFuture<R>(Arc<Reply<R>>);
-
-impl<R> WorkerFuture<R> {
-    fn wait(self) -> Result<R, StorageError> {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(result) = state.result.take() {
-                return result;
-            }
-            state = self.0.cv.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-impl<R> Future for WorkerFuture<R> {
-    type Output = Result<R, StorageError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(result) = state.result.take() {
-            return Poll::Ready(result);
-        }
-        if let Some(waker) = &mut state.waker {
-            waker.clone_from(cx.waker());
-        } else {
-            state.waker = Some(cx.waker().clone());
-        }
-        Poll::Pending
-    }
-}
-
-struct CompletionSlot<R>(Weak<Reply<R>>);
-
-impl<R> CompletionSlot<R> {
-    fn run(self, conn: &mut Session) {
-        let Some(reply) = self.0.upgrade() else {
-            return;
-        };
-        let job = reply
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending
-            .take()
-            .expect("worker job admitted once");
-        drop(reply);
-        job(conn, self);
-    }
-
-    fn complete(mut self, value: Result<R, StorageError>) {
-        self.send(value);
-    }
-
-    fn send(&mut self, value: Result<R, StorageError>) {
-        let Some(reply) = std::mem::take(&mut self.0).upgrade() else {
-            return;
-        };
-        let waker = {
-            let mut state = reply.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.result = Some(value);
-            state.waker.take()
-        };
-        reply.cv.notify_one();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-impl<R> Drop for CompletionSlot<R> {
-    fn drop(&mut self) {
-        if self.0.strong_count() != 0 {
-            self.send(Err(StorageError::engine(
-                "SQLite worker job aborted before completion",
-            )));
-        }
-    }
-}
+mod codec;
+mod worker;
+pub(crate) use codec::map_relational_issue;
+use codec::*;
+use worker::*;
 
 // ============================================================================
 // SqliteDriver
@@ -578,6 +444,16 @@ impl SyncDriver for SqliteDriver {
         exec_scalar_rows_on_conn(&conn, &artifact, req.relations, &req.params)
     }
 
+    fn query_decoded_sync<Out: linqr_store::FromRow>(
+        &self,
+        req: PhysicalRequest<'_>,
+    ) -> Result<Vec<Out>, StorageError> {
+        let (artifact, _) =
+            compile_cached_sqlite(&req.template).map_err(StorageError::unsupported)?;
+        let conn = self.lock_conn()?;
+        exec_decoded_rows_on_conn(&conn, &artifact, req.relations, &req.params)
+    }
+
     fn query_count_sync(&self, req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
         let (artifact, _) =
             compile_cached_sqlite(&req.template).map_err(StorageError::unsupported)?;
@@ -684,327 +560,105 @@ impl AsyncDriver<'static> for SqliteDriver {
     }
 }
 
-// ============================================================================
-// Physical execution, row encoding & decoding helpers
-// ============================================================================
 
-fn exec_scalar_rows_on_conn(
-    conn: &Connection,
-    artifact: &SqliteArtifact,
-    relations: &[String],
-    params: &[Scalar],
-) -> Result<Vec<Vec<Scalar>>, StorageError> {
-    let sql = artifact
-        .chunks
-        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations)?;
-    let sql_params = validate_and_bind_params(&artifact.binds, params)?;
-    let width = artifact.outputs.len();
-    let mut stmt = conn.prepare(&sql).map_err(engine)?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(sql_params), |row| {
-            read_scalars(row, width)
-        })
-        .map_err(engine)?;
-    rows.map(|r| decode_row(r.map_err(engine)?, &artifact.outputs))
-        .collect()
-}
-
-fn exec_scalar_u64_on_conn(
-    conn: &Connection,
-    artifact: &SqliteArtifact,
-    relations: &[String],
-    params: &[Scalar],
-) -> Result<u64, StorageError> {
-    let sql = artifact
-        .chunks
-        .render_with_tables(PlaceholderStyle::QuestionNumbered, relations)?;
-    let sql_params = validate_and_bind_params(&artifact.binds, params)?;
-    let mut stmt = conn.prepare(&sql).map_err(engine)?;
-    let count: i64 = stmt
-        .query_row(rusqlite::params_from_iter(sql_params), |row| row.get(0))
-        .map_err(engine)?;
-    u64::try_from(count).map_err(|_| StorageError::engine("negative SQLite scalar count"))
-}
-
-pub(crate) fn map_relational_issue(issue: RelationalValueIssue) -> StorageError {
-    match issue {
-        RelationalValueIssue::InvalidScalar(err) => StorageError::value(err),
-        RelationalValueIssue::EmbeddedNul { param_index } => {
-            StorageError::value(SqliteRefusal::EmbeddedNul { param_index })
-        }
-        RelationalValueIssue::NonFiniteFloat => {
-            StorageError::value(SqliteRefusal::NonFiniteFloat)
-        }
-        RelationalValueIssue::UnsignedOverflow { value } => {
-            StorageError::value(SqliteRefusal::UnsignedOverflow { value })
-        }
+impl linqr_store::SyncVerifySchema for SqliteDriver {
+    fn verify_schema_sync(
+        &self,
+        schema: &'static Schema,
+        relation: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        verify_sqlite_on_conn(&conn, schema, relation)
     }
 }
 
-fn encode_rows<T: Queryable>(rows: &[T]) -> Result<Vec<Vec<SqlValue>>, StorageError> {
-    rows.iter()
-        .enumerate()
-        .map(|(idx, row)| encode_row(row, idx))
-        .collect()
-}
-
-fn encode_row<T: Queryable>(row: &T, index: usize) -> Result<Vec<SqlValue>, StorageError> {
-    (0..T::schema().columns.len())
-        .map(|field| {
-            let value = row.field_scalar(FieldId(field as u16));
-            check_relational_scalar(&value, index).map_err(map_relational_issue)?;
-            scalar_to_sql(value)
-        })
-        .collect()
-}
-
-fn scalar_to_sql(s: Scalar) -> Result<SqlValue, StorageError> {
-    Ok(match s {
-        Scalar::Null => SqlValue::Null,
-        Scalar::Bool(b) => SqlValue::Integer(i64::from(b)),
-        Scalar::I64(n) => SqlValue::Integer(n),
-        Scalar::U64(u) => SqlValue::Integer(u as i64),
-        Scalar::Str(t) => SqlValue::Text(t),
-        Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
-        Scalar::Bytes(b) => SqlValue::Blob(b),
-        Scalar::F64(v) => SqlValue::Real(if v.0 == 0.0 { 0.0 } else { v.0 }),
-        // Microseconds and days as integers; a UUID as its 16 bytes, which `memcmp` orders as
-        // the query does.
-        Scalar::Timestamp(micros) => SqlValue::Integer(micros),
-        Scalar::Date(days) => SqlValue::Integer(i64::from(days)),
-        Scalar::Uuid(v) => SqlValue::Blob(v.to_be_bytes().to_vec()),
-        Scalar::Decimal(d) => SqlValue::Blob(d.to_ordered_bytes().to_vec()),
-        Scalar::List(_) => unreachable!("a column value is never a list"),
-        Scalar::Invalid(_) => unreachable!("invalid scalars are refused before SQL conversion"),
-        #[allow(unreachable_patterns)]
-        other => {
-            return Err(StorageError::value(SqliteRefusal::UnsupportedValue(
-                format!("{:?}", other.kind()),
-            )))
-        }
-    })
-}
-
-/// An integer read as a float must be that float exactly. A wider integer is refused, never rounded.
-fn exact_float(stored: impl Into<i128> + Copy + std::fmt::Display) -> Result<Scalar, StorageError> {
-    let wide: i128 = stored.into();
-    let float = wide as f64;
-    if float as i128 == wide {
-        Ok(Scalar::F64(Real(float)))
-    } else {
-        Err(StorageError::engine(format!(
-            "the stored integer {stored} is not exactly a 64-bit float"
-        )))
+impl linqr_store::AsyncVerifySchema<'static> for SqliteDriver {
+    fn verify_schema_async(
+        self,
+        schema: &'static Schema,
+        relation: String,
+    ) -> BoxFuture<'static, Result<(), StorageError>> {
+        self.dispatch_async(move |conn| verify_sqlite_on_conn(conn, schema, &relation))
     }
 }
 
-/// Decodes a SQLite-returned scalar into the requested query [`ValueType`].
-fn decode(ty: ValueType, raw: Scalar) -> Result<Scalar, StorageError> {
-    Ok(match (ty.kind, raw) {
-        (_, Scalar::Null) => Scalar::Null,
-        (ValueKind::Bool, Scalar::I64(v)) => Scalar::Bool(v != 0),
-        (ValueKind::I64, Scalar::I64(v)) => Scalar::I64(v),
-        (ValueKind::U64, Scalar::I64(v)) if v >= 0 => Scalar::U64(v as u64),
-        (ValueKind::U64, Scalar::Str(text)) => wide_unsigned(text.as_bytes())
-            .map(Scalar::U64)
-            .map_err(|_| {
-                StorageError::engine(format!("`{text}` is not an unsigned 64-bit integer"))
-            })?,
-        (ValueKind::Str, Scalar::Str(v)) => Scalar::Str(v),
-        (ValueKind::Bytes, Scalar::Bytes(v)) => Scalar::Bytes(v),
-        (ValueKind::F64, Scalar::F64(v)) => {
-            if !v.0.is_finite() {
-                return Err(StorageError::value(SqliteRefusal::NonFiniteFloat));
-            }
-            Scalar::F64(v)
-        }
-        (ValueKind::F64, Scalar::I64(v)) => exact_float(v)?,
-        (ValueKind::Timestamp, Scalar::I64(v)) => Scalar::Timestamp(v),
-        (ValueKind::Date, Scalar::I64(v)) if i32::try_from(v).is_ok() => Scalar::Date(v as i32),
-        (ValueKind::Uuid, Scalar::Bytes(v)) if v.len() == 16 => {
-            Scalar::Uuid(u128::from_be_bytes(v.try_into().expect("16 bytes")))
-        }
-        (ValueKind::Decimal, Scalar::Bytes(v)) if v.len() == 24 => {
-            let arr: [u8; 24] = v.try_into().expect("24 bytes");
-            linqr::Decimal::from_ordered_bytes(arr)
-                .map(Scalar::Decimal)
-                .ok_or_else(|| StorageError::engine("invalid 24-byte decimal blob"))?
-        }
-        (ValueKind::Enum(meta), Scalar::Str(name)) => match enum_value(meta, &name) {
-            Some(value) => value,
-            None => {
-                return Err(StorageError::engine(format!(
-                    "`{name}` is not a variant of the stored enum"
-                )))
-            }
-        },
-        (kind, raw) => {
-            return Err(StorageError::engine(format!(
-                "a stored {:?} is not a value of type {kind:?}",
-                raw.kind()
-            )))
-        }
-    })
-}
-
-/// Reads one row as stored. A database file holds what any writer put there, and SQLite
-/// does not check that a text cell is UTF-8. Such a cell is an error here: the owned
-/// conversion of `rusqlite` panics on it.
-fn read_scalars(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Vec<Scalar>> {
-    use rusqlite::types::{Type, ValueRef};
-    (0..n)
-        .map(|i| {
-            Ok(match row.get_ref(i)? {
-                ValueRef::Null => Scalar::Null,
-                ValueRef::Integer(v) => Scalar::I64(v),
-                ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
-                    Ok(text) => Scalar::Str(text.to_owned()),
-                    Err(error) => {
-                        return Err(rusqlite::Error::FromSqlConversionFailure(i, Type::Text, Box::new(error)))
-                    }
-                },
-                ValueRef::Blob(bytes) => Scalar::Bytes(bytes.to_vec()),
-                ValueRef::Real(v) => Scalar::F64(Real(v)),
-            })
-        })
-        .collect()
-}
-
-fn decode_row(raw: Vec<Scalar>, outputs: &[ValueType]) -> Result<Vec<Scalar>, StorageError> {
-    raw.into_iter()
-        .zip(outputs)
-        .map(|(raw, ty)| decode(*ty, raw))
-        .collect()
-}
-
-fn create_table_on_conn<T: Queryable>(conn: &Connection, table: &str) -> Result<(), StorageError> {
-    let schema = T::schema();
-    // SQLite assigns a rowid to NULL in an INTEGER PRIMARY KEY, changing the input.
-    if schema.key.is_some_and(|key| schema.col(key).nullable) {
-        return Err(StorageError::unsupported(SqliteRefusal::NullableKey));
-    }
-    let names: Vec<_> = schema
-        .columns
-        .iter()
-        .map(|c| quote_ident(&column_name(c)))
-        .collect();
-    let cols: Vec<String> = schema
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let ty = match c.ty {
-                ColType::U64 | ColType::I64 | ColType::Bool | ColType::Timestamp | ColType::Date => {
-                    "INTEGER"
-                }
-                ColType::Text | ColType::Sym => "TEXT",
-                ColType::Bytes | ColType::Uuid | ColType::Decimal => "BLOB",
-                ColType::F64 => "REAL",
-                #[allow(unreachable_patterns)]
-        other => {
-                    return Err(StorageError::unsupported(
-                        SqliteRefusal::UnsupportedColumnType(format!("{other:?}")),
-                    ))
-                }
-            };
-            let constraint = if Some(FieldId(i as u16)) == schema.key {
-                "PRIMARY KEY"
-            } else if c.nullable {
-                "NULL"
-            } else {
-                "NOT NULL"
-            };
-            Ok(format!("{} {ty} {constraint}", names[i]))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let quoted = quote_ident(table);
-    conn.execute_batch(&format!("CREATE TABLE {quoted} ({});", cols.join(", ")))
-        .map_err(engine)
-}
-
-fn insert_encoded_on_conn<T: Queryable>(
+fn verify_sqlite_on_conn(
     conn: &Connection,
+    schema: &'static Schema,
     table: &str,
-    rows: Vec<Vec<SqlValue>>,
 ) -> Result<(), StorageError> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    with_savepoint(conn, "_linqr_insert", || {
-        write_encoded_rows::<T>(conn, table, rows)
-    })
-}
-
-fn replace_encoded_on_conn<T: Queryable>(
-    conn: &Connection,
-    table: &str,
-    rows: Vec<Vec<SqlValue>>,
-) -> Result<(), StorageError> {
-    let quoted = quote_ident(table);
-    with_savepoint(conn, "_linqr_replace", || {
-        conn.execute(&format!("DELETE FROM {quoted}"), [])
-            .map_err(engine)?;
-        if !rows.is_empty() {
-            write_encoded_rows::<T>(conn, table, rows)?;
-        }
-        Ok(())
-    })
-}
-
-fn write_encoded_rows<T: Queryable>(
-    conn: &Connection,
-    table: &str,
-    rows: Vec<Vec<SqlValue>>,
-) -> Result<(), StorageError> {
-    let schema = T::schema();
-    let n = schema.columns.len();
-    let names: Vec<_> = schema
-        .columns
-        .iter()
-        .map(|c| quote_ident(&column_name(c)))
-        .collect();
-    let holes: Vec<String> = (1..=n).map(|i| format!("?{i}")).collect();
+    use linqr_store::sql::{verify_sqlite_catalog, SqliteColumnInfo};
     let quoted = quote_ident(table);
     let mut stmt = conn
-        .prepare(&format!(
-            "INSERT INTO {quoted} ({}) VALUES ({})",
-            names.join(", "),
-            holes.join(", ")
-        ))
+        .prepare(&format!("PRAGMA table_xinfo({quoted})"))
         .map_err(engine)?;
-    for vals in rows {
-        stmt.execute(rusqlite::params_from_iter(vals))
-            .map_err(engine)?;
-    }
-    Ok(())
-}
+    let columns: Vec<SqliteColumnInfo> = stmt
+        .query_map([], |row| {
+            Ok(SqliteColumnInfo {
+                name: row.get::<_, String>(1)?,
+                decl_type: row.get::<_, String>(2)?,
+                notnull: row.get::<_, i64>(3)? != 0,
+                pk: row.get::<_, i64>(5)?,
+            })
+        })
+        .map_err(engine)?
+        .collect::<Result<_, _>>()
+        .map_err(engine)?;
 
-fn with_savepoint<R>(
-    conn: &Connection,
-    name: &str,
-    f: impl FnOnce() -> Result<R, StorageError>,
-) -> Result<R, StorageError> {
-    conn.execute_batch(&format!("SAVEPOINT {name};"))
-        .map_err(engine)?;
-    match f() {
-        Ok(res) => {
-            conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+    let mut unique_indexes = Vec::new();
+    if !columns.is_empty() && !schema.key.is_empty() {
+        let mut idx_stmt = conn
+            .prepare(&format!("PRAGMA index_list({quoted})"))
+            .map_err(engine)?;
+        let idx_names: Vec<String> = idx_stmt
+            .query_map([], |row| {
+                let name: String = row.get(1)?;
+                let unique: i64 = row.get(2)?;
+                let partial: i64 = row.get(4)?;
+                Ok((name, unique != 0 && partial == 0))
+            })
+            .map_err(engine)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(engine)?
+            .into_iter()
+            .filter_map(|(name, ok)| ok.then_some(name))
+            .collect();
+
+        for idx_name in idx_names {
+            let iq = quote_ident(&idx_name);
+            let mut info_stmt = conn
+                .prepare(&format!("PRAGMA index_info({iq})"))
                 .map_err(engine)?;
-            Ok(res)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch(&format!(
-                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
-            ));
-            Err(err)
+            let cols: Vec<String> = info_stmt
+                .query_map([], |row| row.get::<_, Option<String>>(2))
+                .map_err(engine)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(engine)?
+                .into_iter()
+                .flatten()
+                .collect();
+            if !cols.is_empty() {
+                unique_indexes.push(cols);
+            }
         }
     }
+
+    let create_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = lower(?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .ok();
+
+    verify_sqlite_catalog(table, schema, &columns, &unique_indexes, create_sql.as_deref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::Waker;
+    use std::thread;
 
     #[derive(linqr::Queryable)]
     struct Sample {

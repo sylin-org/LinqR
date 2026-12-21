@@ -30,7 +30,7 @@ mod source;
 
 use linqr::ir::{PlanArena, WholeRowMode};
 use linqr::prelude::*;
-use linqr::scoped::{prepend_scope_plan, NarrowScope};
+use linqr::scoped::{prepend_scope_plan, NarrowScope, ReusableScope};
 use linqr::SyncAdapter;
 use linqr_stream::Feed;
 use std::path::{Path, PathBuf};
@@ -153,9 +153,33 @@ impl ScopeExt for &ScopedEntries {
     }
 }
 
+/// Internal by-value runnable wrapper around [`ScopedEntries`].
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct OwnedScopedEntries(pub(crate) ScopedEntries);
+
 impl NarrowScope for ScopedEntries {
+    type Entity = FileEntry;
+    type OwnedSource = OwnedScopedEntries;
+
     fn narrow(mut self, filter: &Filter<FileEntry>) -> Self {
         self.mandatory_scope = self.mandatory_scope.then(filter);
+        self
+    }
+
+    fn into_owned_source(self) -> OwnedScopedEntries {
+        OwnedScopedEntries(self)
+    }
+}
+
+impl ReusableScope for ScopedEntries {
+    type Family = SyncAdapter;
+    type Borrowed<'r>
+        = &'r Self
+    where
+        Self: 'r;
+
+    fn borrow_source(&self) -> &Self {
         self
     }
 }
@@ -192,7 +216,7 @@ impl LinqSource for &Entries {
     type Family = SyncAdapter;
 }
 
-impl LinqSource for ScopedEntries {
+impl LinqSource for OwnedScopedEntries {
     type Entity = FileEntry;
     type Family = SyncAdapter;
 }
@@ -259,12 +283,6 @@ impl Matching for &Entries {
         self.query(|f| f.matches(pattern))
     }
 }
-impl Matching for ScopedEntries {
-    type Output = Query<Self, FileEntry>;
-    fn matching(self, pattern: &str) -> Self::Output {
-        self.query(|f| f.matches(pattern))
-    }
-}
 impl Matching for &ScopedEntries {
     type Output = Query<Self, FileEntry>;
     fn matching(self, pattern: &str) -> Self::Output {
@@ -304,17 +322,12 @@ impl Changes for Entries {
 }
 impl Changes for &Entries {
     fn changes(self) -> ChangeFeed {
-        self.clone().changes()
-    }
-}
-impl Changes for ScopedEntries {
-    fn changes(self) -> ChangeFeed {
         self.apply(&FileEntry::plan()).changes()
     }
 }
 impl Changes for &ScopedEntries {
     fn changes(self) -> ChangeFeed {
-        self.clone().changes()
+        self.apply(&FileEntry::plan()).changes()
     }
 }
 impl<M: WholeRowMode + Send + 'static> Changes for Query<Entries, FileEntry, M> {
@@ -327,13 +340,6 @@ impl<M: WholeRowMode + Send + 'static> Changes for Query<&Entries, FileEntry, M>
     fn changes(self) -> ChangeFeed {
         let (entries, plan) = self.into_parts();
         Feed::new(Input::changes(entries.clone(), plan))
-    }
-}
-impl<M: WholeRowMode + Send + 'static> Changes for Query<ScopedEntries, FileEntry, M> {
-    fn changes(self) -> ChangeFeed {
-        let (scoped, plan) = self.into_parts();
-        let effective = prepend_scope_plan(&scoped.mandatory_scope, &plan);
-        Feed::new(Input::changes(scoped.entries, effective))
     }
 }
 impl<M: WholeRowMode + Send + 'static> Changes for Query<&ScopedEntries, FileEntry, M> {
@@ -351,17 +357,12 @@ impl Deltas for Entries {
 }
 impl Deltas for &Entries {
     fn deltas(self) -> DeltaStream {
-        self.clone().deltas()
-    }
-}
-impl Deltas for ScopedEntries {
-    fn deltas(self) -> DeltaStream {
         self.apply(&FileEntry::plan()).deltas()
     }
 }
 impl Deltas for &ScopedEntries {
     fn deltas(self) -> DeltaStream {
-        self.clone().deltas()
+        self.apply(&FileEntry::plan()).deltas()
     }
 }
 impl<M: WholeRowMode + Send + 'static> Deltas for Query<Entries, FileEntry, M> {
@@ -374,13 +375,6 @@ impl<M: WholeRowMode + Send + 'static> Deltas for Query<&Entries, FileEntry, M> 
     fn deltas(self) -> DeltaStream {
         let (entries, plan) = self.into_parts();
         DeltaStream::new(Input::deltas(entries.clone(), plan))
-    }
-}
-impl<M: WholeRowMode + Send + 'static> Deltas for Query<ScopedEntries, FileEntry, M> {
-    fn deltas(self) -> DeltaStream {
-        let (scoped, plan) = self.into_parts();
-        let effective = prepend_scope_plan(&scoped.mandatory_scope, &plan);
-        DeltaStream::new(Input::deltas(scoped.entries, effective))
     }
 }
 impl<M: WholeRowMode + Send + 'static> Deltas for Query<&ScopedEntries, FileEntry, M> {

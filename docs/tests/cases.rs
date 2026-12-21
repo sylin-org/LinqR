@@ -32,7 +32,7 @@ mod readme {
         let tickets = backlog();
         for t in &tickets {
             let open = if t.open { "Yes" } else { "No" };
-            let assignee = t.assignee.as_deref().unwrap_or("—");
+            let assignee = t.assignee.as_deref().unwrap_or(" - ");
             shown(&format!("| {} | {open} | {assignee} | {} |", t.id, t.points));
         }
         example!(readme_count);
@@ -48,21 +48,58 @@ mod readme {
         ));
         assert_eq!((count, ids), (2, vec![41, 43]));
 
+        example!(readme_first);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, 43);
+        shown(&format!(".run()?; // ticket {}", first[0].id));
+
         example!(ticket_table);
         example!(readme_database);
         shown(&format!("table.apply(&unassigned).count().await?; // {count}"));
         assert_eq!(count, 2);
         let predicate = linqr_sqlx::compile_postgres_where(&unassigned)?;
-        shown(&format!("becomes `{}`", predicate.sql()));
+        shown(&format!("compiles to `{}`", predicate.sql()));
 
-        example!(readme_scope);
+        example!(readme_change);
         shown(&format!(
-            "triage.query(|t| t.points >= 8).count().await?; // {heavy}"
+            "tickets.apply(&joining).select(|t| t.id).run()?; // {joins:?}"
         ));
-        assert_eq!(heavy, 1);
+        shown(&format!(
+            "tickets.apply(&leaving).select(|t| t.id).run()?; // {leaves:?}"
+        ));
+        assert_eq!((joins, leaves), (vec![42], vec![41]));
+
+        {
+            let feed = linqr_stream::Feed::replay(backlog());
+            example!(readme_feed);
+            assert_eq!(updates.await?, [1, 2]);
+        }
+
+        {
+            #[derive(Queryable)]
+            struct TenantTicket {
+                id: i64,
+                tenant_id: u64,
+                open: bool,
+            }
+            let current_tenant = 42u64;
+            let table = db.create_table::<TenantTicket>()?;
+            db.insert(&[
+                TenantTicket { id: 1, tenant_id: 42, open: true },
+                TenantTicket { id: 2, tenant_id: 99, open: true },
+            ])?;
+            example!(readme_scope);
+            // Nothing written after the scope takes it off.
+            let widened = (&tenant_table)
+                .query(|t| t.open)
+                .or(|_| true)
+                .count()
+                .await?;
+            assert_eq!(widened, 1);
+        }
+
         // Three tickets are worth eight points or more.
         assert_eq!(tickets.query(|t| t.points >= 8).count().run()?, 3);
-        // Nothing written after the scope takes it off.
         let widened = table
             .scoped_filter(&unassigned)
             .query(|t| t.points >= 8)

@@ -4,7 +4,7 @@
 use crate::inspect::{explain_async, explain_sync};
 use crate::{
     compile_cached_counted_mongo, decode_aggregate_docs, decode_columns, decode_count_docs,
-    document_values_by_schema, engine, mongo_error, off_runtime, prepare_pipeline,
+    document_values_by_schema, engine, mongo_error, off_runtime_static, prepare_pipeline,
     simple_collation, to_document, MongoArtifact, MongoEntity, MongoRefusal,
 };
 use linqr::{AsyncAdapter, BoxFuture, Queryable, SyncAdapter};
@@ -25,6 +25,22 @@ use std::sync::Arc;
 // Entrypoints: `Mongo` (async) and `MongoSync` (sync)
 // ============================================================================
 
+#[derive(Clone, Debug)]
+enum DbIdentity {
+    Borrowed(usize),
+    Owned(Arc<()>),
+}
+
+impl DbIdentity {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Borrowed(a), Self::Borrowed(b)) => a == b,
+            (Self::Owned(a), Self::Owned(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 /// Entrypoint for native asynchronous MongoDB [`Db`] handles.
 pub struct Mongo;
 
@@ -33,7 +49,7 @@ impl Mongo {
     pub fn db<'a>(db: &'a mongodb::Database) -> Db<'a, MongoDriver<'a>> {
         Db::new(MongoDriver {
             db: db.clone(),
-            identity: Arc::new(()),
+            identity: DbIdentity::Borrowed(std::ptr::from_ref(db) as usize),
             _lt: PhantomData,
         })
     }
@@ -42,7 +58,7 @@ impl Mongo {
     pub fn from_db(db: mongodb::Database) -> Db<'static, MongoDriver<'static>> {
         Db::new(MongoDriver {
             db,
-            identity: Arc::new(()),
+            identity: DbIdentity::Owned(Arc::new(())),
             _lt: PhantomData,
         })
     }
@@ -65,7 +81,7 @@ impl MongoSync {
     pub fn db<'a>(db: &'a mongodb::sync::Database) -> Db<'a, MongoSyncDriver<'a>> {
         Db::new(MongoSyncDriver {
             db: db.clone(),
-            identity: Arc::new(()),
+            identity: DbIdentity::Borrowed(std::ptr::from_ref(db) as usize),
             _lt: PhantomData,
         })
     }
@@ -74,7 +90,7 @@ impl MongoSync {
     pub fn from_db(db: mongodb::sync::Database) -> Db<'static, MongoSyncDriver<'static>> {
         Db::new(MongoSyncDriver {
             db,
-            identity: Arc::new(()),
+            identity: DbIdentity::Owned(Arc::new(())),
             _lt: PhantomData,
         })
     }
@@ -86,7 +102,7 @@ impl MongoSync {
     ) -> Result<Db<'static, MongoSyncDriver<'static>>, StorageError> {
         let uri = uri.to_owned();
         let db_name = db_name.to_owned();
-        let db = off_runtime(move || {
+        let db = off_runtime_static(move || {
             let client = mongodb::sync::Client::with_uri_str(&uri).map_err(engine)?;
             Ok::<_, StorageError>(client.database(&db_name))
         })?;
@@ -156,7 +172,7 @@ fn base_collection_name(relations: &[String], schema: &'static Schema) -> String
 #[derive(Clone, Debug)]
 pub struct MongoDriver<'a> {
     db: mongodb::Database,
-    identity: Arc<()>,
+    identity: DbIdentity,
     _lt: PhantomData<&'a ()>,
 }
 
@@ -284,12 +300,12 @@ impl<'a> DriverBase for MongoDriver<'a> {
     }
 
     fn same_database(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.identity, &other.identity)
+        self.identity.same(&other.identity) && self.db.name() == other.db.name()
     }
 
     fn cross_database_error() -> StorageError {
         StorageError::unsupported(MongoRefusal::Operator(
-            "cannot join collections from different database bindings",
+            "cannot join collections from different database bindings; use .seam() to execute across database boundaries",
         ))
     }
 
@@ -449,7 +465,7 @@ impl<'a> AsyncDriver<'a> for MongoDriver<'a> {
 #[derive(Clone, Debug)]
 pub struct MongoSyncDriver<'a> {
     db: mongodb::sync::Database,
-    identity: Arc<()>,
+    identity: DbIdentity,
     _lt: PhantomData<&'a ()>,
 }
 
@@ -477,7 +493,7 @@ impl<'a> MongoSyncDriver<'a> {
         }
         let docs = rows.iter().map(to_document).collect::<Result<Vec<_>, _>>()?;
         let coll = self.db.collection::<Document>(name);
-        off_runtime(move || {
+        off_runtime_static(move || {
             coll.insert_many(docs).run().map(|_| ()).map_err(engine)
         })
     }
@@ -494,7 +510,7 @@ impl<'a> MongoSyncDriver<'a> {
     ) -> Result<(), StorageError> {
         let docs = rows.iter().map(to_document).collect::<Result<Vec<_>, _>>()?;
         let coll = self.db.collection::<Document>(name);
-        off_runtime(move || {
+        off_runtime_static(move || {
             coll.delete_many(doc! {}).run().map_err(engine)?;
             if !docs.is_empty() {
                 coll.insert_many(docs).run().map_err(engine)?;
@@ -510,7 +526,7 @@ impl<'a> MongoSyncDriver<'a> {
 
     pub fn clear_named(&self, name: &str) -> Result<(), StorageError> {
         let coll = self.db.collection::<Document>(name);
-        off_runtime(move || coll.delete_many(doc! {}).run().map(|_| ()).map_err(engine))
+        off_runtime_static(move || coll.delete_many(doc! {}).run().map(|_| ()).map_err(engine))
     }
 
     fn run_pipeline(
@@ -519,7 +535,7 @@ impl<'a> MongoSyncDriver<'a> {
         pipeline: Vec<Document>,
     ) -> Result<Vec<Document>, StorageError> {
         let coll = self.db.collection::<Document>(coll_name);
-        off_runtime(move || {
+        off_runtime_static(move || {
             let cursor = coll
                 .aggregate(pipeline)
                 .collation(simple_collation())
@@ -557,12 +573,12 @@ impl<'a> DriverBase for MongoSyncDriver<'a> {
     }
 
     fn same_database(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.identity, &other.identity)
+        self.identity.same(&other.identity) && self.db.name() == other.db.name()
     }
 
     fn cross_database_error() -> StorageError {
         StorageError::unsupported(MongoRefusal::Operator(
-            "cannot join collections from different database bindings",
+            "cannot join collections from different database bindings; use .seam() to execute across database boundaries",
         ))
     }
 

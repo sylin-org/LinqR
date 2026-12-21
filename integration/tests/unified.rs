@@ -593,7 +593,7 @@ fn derive_emits_schema_and_field_metadata() {
             "due_in_days"
         ]
     );
-    assert_eq!(schema.key, Some(Ticket::F_NUMBER));
+    assert_eq!(schema.key, &[Ticket::F_NUMBER]);
     assert!(schema.columns[6].nullable && !schema.columns[0].nullable);
     assert_eq!(linqr_sqlite::table_name(Product::schema()), "products");
 }

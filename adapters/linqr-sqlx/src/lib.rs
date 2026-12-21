@@ -94,8 +94,6 @@ pub enum SqlxRefusal {
     PostgresTimestampRange,
     /// Tables participating in one SQLx join or semi-join must belong to the same database or transaction.
     CrossDatabaseJoin,
-    /// A mandatory scope on a table handle requires a filter-only plan.
-    FilterPlanRequired,
 }
 
 impl std::fmt::Display for SqlxRefusal {
@@ -132,10 +130,7 @@ impl std::fmt::Display for SqlxRefusal {
                 f.write_str("timestamp is outside the shared finite PostgreSQL TIMESTAMPTZ range")
             }
             Self::CrossDatabaseJoin => {
-                f.write_str("all tables in a SQLx join or semi-join must belong to the same database")
-            }
-            Self::FilterPlanRequired => {
-                f.write_str("a mandatory table scope requires a filter-only plan")
+                f.write_str("all tables in a SQLx join or semi-join must belong to the same database; use .seam() to execute across database boundaries")
             }
         }
     }
@@ -172,6 +167,15 @@ pub(crate) fn map_value_issue(issue: RelationalValueIssue) -> StorageError {
         RelationalValueIssue::UnsignedOverflow { value } => {
             StorageError::value(SqlxRefusal::UnsignedOverflow { value })
         }
+        RelationalValueIssue::UnexpectedList => {
+            StorageError::value("list parameter requires an array bind recipe")
+        }
+        RelationalValueIssue::InvalidBindSlot { param_index } => {
+            StorageError::value(format!("missing parameter at bind slot {param_index}"))
+        }
+        RelationalValueIssue::ExpectedList { param_index } => {
+            StorageError::value(format!("expected list parameter at bind slot {param_index}"))
+        }
     }
 }
 
@@ -180,6 +184,7 @@ pub(crate) fn map_sqlx_error(err: sqlx::Error) -> StorageError {
         match db_err.code().as_deref() {
             Some("22012") => return EvalError::DivisionByZero.into(),
             Some("22003") => return EvalError::ArithmeticOverflow.into(),
+            Some("2201E") => return EvalError::NonFiniteFloat.into(),
             _ => {}
         }
     }
@@ -207,8 +212,20 @@ impl PlanCompiler for PostgresChunkCompiler {
     }
 }
 
+pub(crate) struct PostgresPgVectorChunkCompiler;
+impl PlanCompiler for PostgresPgVectorChunkCompiler {
+    type Artifact = CompiledRelational;
+    type Refusal = SqlxRefusal;
+
+    fn compile(template: &PhysicalTemplate) -> Result<Self::Artifact, Self::Refusal> {
+        compile_relational(template, RelationalDialect::PostgresPgVector, false)
+            .map_err(map_shape_refusal)
+    }
+}
+
 pub(crate) static SQLITE_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
 pub(crate) static POSTGRES_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
+pub(crate) static POSTGRES_PGVECTOR_CACHE: ArtifactCache<CompiledRelational> = ArtifactCache::new();
 
 /// Cache activity for SQLx statements targeting SQLite.
 pub fn sqlite_cache_stats() -> ArtifactCacheStats {
@@ -346,7 +363,7 @@ pub fn compile_postgres<T: Queryable, Out, Mode>(
     let (artifact, _) = POSTGRES_CACHE
         .get_or_compile::<PostgresChunkCompiler>(&template)
         .map_err(StorageError::unsupported)?;
-    let values = bind_postgres_params(&artifact.binds, &params)?;
+    let values = bind_postgres_params(&artifact.binds, &params, false)?;
     Ok(PostgresStatement::from_parts(
         artifact.chunks.clone(),
         artifact.binds.clone(),
@@ -367,7 +384,7 @@ pub fn compile_postgres_where<T: Queryable, Out, Mode>(
     let (template, params) = lower_to_physical(None, plan, Fetch::All)?;
     let (chunks, binds) = compile_relational_where(&template, RelationalDialect::Postgres)
         .map_err(|e| StorageError::unsupported(map_shape_refusal(e)))?;
-    let values = bind_postgres_params(&binds, &params)?;
+    let values = bind_postgres_params(&binds, &params, false)?;
     Ok(PostgresStatement::from_parts(
         chunks,
         binds,

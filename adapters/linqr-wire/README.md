@@ -20,7 +20,11 @@ size of the request body where you receive it.
 A value a row returns is a literal a request can send back. A byte string is
 hex, with or without `0x`; base64 is read only after `base64:`. A day is
 `YYYY-MM-DD`, and a year outside 0000 to 9999 carries its sign: `-0044-03-15`,
-`+10000-01-01`.
+`+10000-01-01`. Unit enums use their canonical `QueryableEnum::VARIANTS` names
+(customizable with `#[linqr(rename_all = "...")]` / `#[linqr(rename = "...")]`).
+Veiled columns are masked in row projections and refused in `distinct`,
+`group_by`, and `summarize`/`aggregates` so masked values cannot leak through
+grouping or reductions.
 
 `entity_json_schema` and `mcp_query_tool_descriptor` describe the permitted
 surface as JSON Schema and as an MCP tool, for REST endpoints and agents.

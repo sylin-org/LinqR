@@ -207,8 +207,7 @@ macro_rules! scalar_vec_elements {
         }
     )+};
 }
-scalar_vec_elements!(bool, char, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, String, Vec<u8>,
-    crate::Date, crate::Timestamp, crate::Uuid, crate::Decimal);
+crate::expression::for_all_column_types!(primitives => scalar_vec_elements);
 impl<C: ColumnType> VecElement for Option<C> {
     type Row = Self;
     fn as_rows(items: &[Self]) -> Option<prepared::Rows<'_, Self>> { Some(prepared::Rows::Values(items)) }
@@ -434,9 +433,7 @@ impl<T: Queryable> Executor for &[T] {
 
     fn exec_fetch<Out: FromRow>(&self, plan: &LogicalPlan<T>, fetch: Fetch) -> Result<Vec<Out>, EvalError> {
         if fetch == Fetch::First {
-            let mut limited = plan.clone();
-            limit_to_first(&mut limited);
-            return collect_projected(*self, &limited);
+            return Ok(collect_projected_one(*self, plan)?.into_iter().collect());
         }
         collect_projected(*self, plan)
     }
@@ -446,6 +443,25 @@ impl<T: Queryable> Executor for &[T] {
     }
 
     fn exec_aggregate<Out: FromRow>(&self, question: &Question<T, Measures<Out>>) -> Result<Out, EvalError> {
+        crate::group::eval_mem_aggregate(*self, question)
+    }
+}
+
+impl<E: VecElement> Executor for &Vec<E> {
+    type Error = EvalError;
+
+    fn exec_fetch<Out: FromRow>(&self, plan: &LogicalPlan<E::Row>, fetch: Fetch) -> Result<Vec<Out>, EvalError> {
+        if fetch == Fetch::First {
+            return Ok(collect_projected_one(*self, plan)?.into_iter().collect());
+        }
+        collect_projected(*self, plan)
+    }
+
+    fn exec_count(&self, plan: &LogicalPlan<E::Row>) -> Result<usize, EvalError> {
+        mem_count(*self, plan)
+    }
+
+    fn exec_aggregate<Out: FromRow>(&self, question: &Question<E::Row, Measures<Out>>) -> Result<Out, EvalError> {
         crate::group::eval_mem_aggregate(*self, question)
     }
 }
@@ -486,6 +502,58 @@ pub(crate) fn mem_facts<S: MemSource>(
 fn mem_cursor_facts<S: MemSource>(source: &S, plan: &LogicalPlan<S::Entity>) -> RunFacts {
     let facts = mem_facts(source, plan);
     if source.cursor_counts_own_input() { facts } else { facts.without_input() }
+}
+
+pub(crate) fn collect_projected_one<S: MemSource, Out: FromRow>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+) -> Result<Option<Out>, EvalError> {
+    if plan.has_group() {
+        let mut limited = plan.clone();
+        limit_to_first(&mut limited);
+        return Ok(collect_projected(source, &limited)?.into_iter().next());
+    }
+    let (input, mut scan) = prepared::prepare(source, plan)?;
+    let Some(item) = scan.first_item(input)? else {
+        return Ok(None);
+    };
+    let mut values = Vec::new();
+    project_item(item, plan, &mut values).map(Some)
+}
+
+pub(crate) fn exec_mem_whole_one<S: MemSource, Mon: Observe<S::Item>>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+    monitor: Mon,
+) -> Result<(Option<S::Item>, RunReport), EvalError> {
+    if !Mon::ACTIVE {
+        let facts = mem_facts(&source, plan);
+        let (input, mut scan) = prepared::prepare(source, plan)?;
+        let item = scan.first_item(input)?;
+        let yielded = u64::from(item.is_some());
+        return Ok((item, unmonitored_report(facts, yielded)));
+    }
+    let mut limited = plan.clone();
+    limit_to_first(&mut limited);
+    let (rows, report) = exec_mem_whole_all(source, &limited, monitor)?;
+    Ok((rows.into_iter().next(), report))
+}
+
+pub(crate) fn exec_mem_projected_one<S: MemSource, Out: FromRow, Mon: Observe<Out>>(
+    source: S,
+    plan: &LogicalPlan<S::Entity>,
+    monitor: Mon,
+) -> Result<(Option<Out>, RunReport), EvalError> {
+    if !Mon::ACTIVE {
+        let facts = mem_facts(&source, plan);
+        let item = collect_projected_one(source, plan)?;
+        let yielded = u64::from(item.is_some());
+        return Ok((item, unmonitored_report(facts, yielded)));
+    }
+    let mut limited = plan.clone();
+    limit_to_first(&mut limited);
+    let (rows, report) = exec_mem_projected_all(source, &limited, monitor)?;
+    Ok((rows.into_iter().next(), report))
 }
 
 pub(crate) fn exec_mem_whole_all<S: MemSource, Mon: Observe<S::Item>>(

@@ -7,7 +7,7 @@ use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_wire::{
     entity_json_schema, mcp_query_tool_descriptor, WireError, WireExecError, WireLimits, WireQuery,
-    MAX_FILTER_DEPTH, MAX_IN_VALUES,
+    WireResponse, MAX_FILTER_DEPTH, MAX_IN_VALUES,
 };
 use serde_json::{json, Value};
 use std::future::Future;
@@ -1118,4 +1118,418 @@ fn an_error_message_escapes_and_shortens_request_text() {
     assert!(long_field.chars().count() < 200 && long_field.ends_with("…`"), "{long_field}");
     let long_value = refusal(json!({"filter": {"field": "id", "op": "eq", "value": "y".repeat(5_000)}})).to_string();
     assert!(long_value.chars().count() < 250 && long_value.ends_with('…'), "{long_value}");
+}
+
+#[test]
+fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema() {
+    let mk = |id, tenant_id, title: &str, priority, state| Ticket {
+        id,
+        tenant_id,
+        title: title.into(),
+        priority,
+        state,
+        secret_token: "top-secret".into(),
+        customer_email: "alice@example.com".into(),
+        note: None,
+        meta: Meta {
+            region: "us".into(),
+        },
+    };
+    let rows = vec![
+        mk(1, 42, "Login failure", 10, TicketState::Open),
+        mk(2, 42, "CSV export", 20, TicketState::Closed),
+        mk(3, 42, "Billing check", 30, TicketState::Open),
+        mk(4, 99, "Other tenant", 99, TicketState::Open),
+    ];
+    let permit = support_permit();
+    let limits = WireLimits::default();
+
+    // 1. istarts_with & iends_with under Permit row scope (tenant_id == 42).
+    let q_sw = WireQuery::from_json_value(json!({
+        "filter": {"field": "title", "op": "istarts_with", "value": "login"},
+        "terminal": "count"
+    }))
+    .unwrap();
+    assert_eq!(
+        q_sw.answer_sync(&rows, Some(&permit), limits).unwrap(),
+        WireResponse::Count(1)
+    );
+
+    let q_ew = WireQuery::from_json_value(json!({
+        "filter": {"field": "title", "op": "iends_with", "value": "EXPORT"},
+        "terminal": "exists"
+    }))
+    .unwrap();
+    assert_eq!(
+        q_ew.answer_sync(&rows, Some(&permit), limits).unwrap(),
+        WireResponse::Exists(true)
+    );
+
+    // 2. distinct projection under Permit.
+    let q_dist = WireQuery::from_json_value(json!({
+        "select": ["state"],
+        "distinct": true
+    }))
+    .unwrap();
+    let WireResponse::Rows(mut dist_rows) =
+        q_dist.answer_sync(&rows, Some(&permit), limits).unwrap()
+    else {
+        panic!("expected Rows");
+    };
+    dist_rows.sort_by_key(|v| v["state"].as_str().unwrap().to_owned());
+    assert_eq!(
+        dist_rows,
+        vec![json!({"state": "Closed"}), json!({"state": "Open"})]
+    );
+
+    // 3. summarize under Permit row scope (tenant_id == 42 has priority 10, 20, 30 -> sum 60).
+    let q_sum = WireQuery::from_json_value(json!({
+        "summarize": {
+            "n": {"op": "count"},
+            "total": {"op": "sum", "field": "priority"},
+            "hi": {"op": "max", "field": "priority"}
+        }
+    }))
+    .unwrap();
+    let WireResponse::Summary(summary) =
+        q_sum.answer_sync(&rows, Some(&permit), limits).unwrap()
+    else {
+        panic!("expected Summary");
+    };
+    assert_eq!(summary["n"], json!(3));
+    assert_eq!(summary["total"], json!(60));
+    assert_eq!(summary["hi"], json!(30));
+
+    // 4. group_by + aggregates + post-group order_by.
+    let q_grp = WireQuery::from_json_value(json!({
+        "group_by": ["state"],
+        "aggregates": {
+            "n": {"op": "count"},
+            "pts": {"op": "sum", "field": "priority"}
+        },
+        "order_by": [{"field": "pts", "dir": "desc"}]
+    }))
+    .unwrap();
+    let WireResponse::Groups(groups) =
+        q_grp.answer_sync(&rows, Some(&permit), limits).unwrap()
+    else {
+        panic!("expected Groups");
+    };
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0]["state"], json!("Open"));
+    assert_eq!(groups[0]["pts"], json!(40));
+    assert_eq!(groups[1]["state"], json!("Closed"));
+    assert_eq!(groups[1]["pts"], json!(20));
+
+    // 5. Unpermitted column AND veiled column in group_by are denied.
+    for col in ["secret_token", "customer_email"] {
+        let q_denied = WireQuery::from_json_value(json!({
+            "group_by": [col],
+            "aggregates": {"n": {"op": "count"}}
+        }))
+        .unwrap();
+        assert!(matches!(
+            q_denied.answer_sync(&rows, Some(&permit), limits),
+            Err(WireExecError::Wire(WireError::AccessDenied(_)))
+        ));
+    }
+
+    // 6. MCP descriptor includes operator-discriminated filter branches and outputSchema.
+    let tool = mcp_query_tool_descriptor::<Ticket>("tickets", "Query tickets", Some(&permit), 50);
+    assert!(tool.get("outputSchema").is_some());
+    assert!(tool["inputSchema"]["properties"].get("group_by").is_some());
+    assert!(tool["inputSchema"]["properties"].get("summarize").is_some());
+    assert!(tool["inputSchema"]["properties"].get("terminal").is_some());
+    assert!(tool["inputSchema"]["properties"].get("distinct").is_some());
+}
+
+#[test]
+fn renamed_queryable_enum_flows_through_wire_schema_filters_and_output() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Queryable)]
+    #[linqr(rename_all = "snake_case")]
+    enum LinkState {
+        #[linqr(rename = "usb-c")]
+        UsbC,
+        Up,
+        Down,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Queryable)]
+    struct Nic {
+        id: u64,
+        state: LinkState,
+    }
+
+    let schema = entity_json_schema::<Nic>(None);
+    assert_eq!(schema["properties"]["state"]["enum"], json!(["usb-c", "up", "down"]));
+
+    let rows = vec![
+        Nic { id: 1, state: LinkState::Down },
+        Nic { id: 2, state: LinkState::UsbC },
+        Nic { id: 3, state: LinkState::Up },
+    ];
+    let q = WireQuery::from_json_value(json!({
+        "filter": { "field": "state", "op": "in", "value": ["usb-c", "up"] },
+        "order_by": [{ "field": "state", "dir": "asc" }],
+        "select": ["id", "state"]
+    }))
+    .unwrap();
+    let out = q.execute_sync(&rows, None, WireLimits::default()).unwrap();
+    // Declaration order: UsbC (ord 0, "usb-c") before Up (ord 1, "up") — NOT alphabetical!
+    assert_eq!(
+        out,
+        vec![
+            json!({ "id": 2, "state": "usb-c" }),
+            json!({ "id": 3, "state": "up" }),
+        ]
+    );
+
+    // Rust identifier is rejected when renamed.
+    let bad = WireQuery::from_json_value(json!({
+        "filter": { "field": "state", "op": "eq", "value": "UsbC" }
+    }))
+    .unwrap();
+    assert!(matches!(
+        bad.execute_sync(&rows, None, WireLimits::default()),
+        Err(WireExecError::Wire(WireError::TypeMismatch { .. }))
+    ));
+}
+
+#[test]
+fn veiled_columns_are_rejected_in_summarize_distinct_and_group_by_without_spurious_explain_access() {
+    use std::sync::{Arc, Mutex};
+
+    struct AuditGuard {
+        events: Arc<Mutex<Vec<(String, ColumnUsage)>>>,
+    }
+
+    impl GuardContributor<()> for AuditGuard {
+        fn check_column(&self, col: &ColumnDef, usage: ColumnUsage, _: &()) -> AccessDecision {
+            // Deny `Explain` on `state`, while allowing Filter/Sort/Project.
+            if col.path == ["state"] && usage == ColumnUsage::Explain {
+                return AccessDecision::Deny("no explain".into());
+            }
+            if col.path == ["customer_email"] {
+                return AccessDecision::Permit;
+            }
+            AccessDecision::Abstain
+        }
+
+        fn veil(&self, col: &ColumnDef, _: &()) -> Option<linqr::guard::Veil<()>> {
+            if col.path == ["customer_email"] {
+                Some(|_, _| "[MASKED]".into())
+            } else {
+                None
+            }
+        }
+
+        fn on_access(&self, col: &ColumnDef, usage: ColumnUsage, _: &()) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((col.path.join("."), usage));
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let permit = Permit::new(
+        Ticket::filter(|t| t.tenant_id == 42),
+        Guard::allow_unclassified().with(AuditGuard {
+            events: Arc::clone(&events),
+        }),
+        (),
+    );
+    let rows = vec![
+        Ticket {
+            id: 1,
+            tenant_id: 42,
+            title: "Alpha".into(),
+            priority: 10,
+            state: TicketState::Open,
+            secret_token: "s1".into(),
+            customer_email: "alice@example.com".into(),
+            note: None,
+            meta: Meta { region: "us".into() },
+        },
+        Ticket {
+            id: 2,
+            tenant_id: 42,
+            title: "Beta".into(),
+            priority: 20,
+            state: TicketState::Closed,
+            secret_token: "s2".into(),
+            customer_email: "bob@example.com".into(),
+            note: None,
+            meta: Meta { region: "eu".into() },
+        },
+    ];
+    let limits = WireLimits::default();
+
+    // 1. `group_by: ["state"]` succeeds even though `state` denies `Explain`, and never fires
+    // spurious `on_access(ColumnUsage::Explain)` callbacks.
+    let grp = WireQuery::from_json_value(json!({
+        "group_by": ["state"],
+        "aggregates": { "n": { "op": "count" } }
+    }))
+    .unwrap();
+    let WireResponse::Groups(groups) = grp.answer_sync(&rows, Some(&permit), limits).unwrap() else {
+        panic!("expected Groups");
+    };
+    assert_eq!(groups.len(), 2);
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, u)| *u == ColumnUsage::Explain),
+        "group_by must not probe Explain access"
+    );
+
+    // 2. `summarize` on a veiled column is refused even when Filter + Project are permitted.
+    let sum_leak = WireQuery::from_json_value(json!({
+        "summarize": { "leak": { "op": "min", "field": "customer_email" } }
+    }))
+    .unwrap();
+    assert!(matches!(
+        sum_leak.answer_sync(&rows, Some(&permit), limits),
+        Err(WireExecError::Wire(WireError::AccessDenied(_)))
+    ));
+
+    // 3. `distinct` on a veiled column is refused.
+    let dist_leak = WireQuery::from_json_value(json!({
+        "select": ["customer_email"],
+        "distinct": true
+    }))
+    .unwrap();
+    assert!(matches!(
+        dist_leak.execute_sync(&rows, Some(&permit), limits),
+        Err(WireExecError::Wire(WireError::AccessDenied(_)))
+    ));
+
+    // 4. `distinct` honors `order_by` on selected columns and rejects unselected `order_by`.
+    let dist_ordered = WireQuery::from_json_value(json!({
+        "select": ["state"],
+        "distinct": true,
+        "order_by": [{ "field": "state", "dir": "desc" }]
+    }))
+    .unwrap();
+    assert_eq!(
+        dist_ordered.execute_sync(&rows, Some(&permit), limits).unwrap(),
+        vec![json!({ "state": "Closed" }), json!({ "state": "Open" })]
+    );
+
+    let dist_bad_sort = WireQuery::from_json_value(json!({
+        "select": ["state"],
+        "distinct": true,
+        "order_by": [{ "field": "priority", "dir": "asc" }]
+    }))
+    .unwrap();
+    assert!(matches!(
+        dist_bad_sort.execute_sync(&rows, Some(&permit), limits),
+        Err(WireExecError::Wire(WireError::TypeMismatch { .. }))
+    ));
+
+    // 5. MCP descriptor omits veiled `customer_email` from `group_by` and aggregate field enums.
+    let tool = mcp_query_tool_descriptor::<Ticket>("t", "d", Some(&permit), 50);
+    let group_enum = tool["inputSchema"]["properties"]["group_by"]["items"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(!group_enum.contains(&json!("customer_email")));
+}
+
+#[test]
+fn vector_columns_schema_filter_and_presentation() {
+    #[derive(Queryable, Clone)]
+    struct VecRow {
+        id: u64,
+        embedding: linqr::Vector<3>,
+        backup: Option<linqr::Vector<3>>,
+    }
+
+    let schema = entity_json_schema::<VecRow>(None);
+    assert_eq!(
+        schema["properties"]["embedding"],
+        json!({
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 3,
+            "maxItems": 3,
+            "x-linqr-usages": ["filter", "sort", "project"]
+        })
+    );
+    assert_eq!(
+        schema["properties"]["backup"],
+        json!({
+            "type": ["array", "null"],
+            "items": { "type": "number" },
+            "minItems": 3,
+            "maxItems": 3,
+            "x-linqr-usages": ["filter", "sort", "project"]
+        })
+    );
+
+    let rows = vec![
+        VecRow {
+            id: 1,
+            embedding: linqr::Vector::new([1.0, 0.0, 0.0]),
+            backup: None,
+        },
+        VecRow {
+            id: 2,
+            embedding: linqr::Vector::new([0.0, 2.0, -1.5]),
+            backup: Some(linqr::Vector::new([1.0, 0.0, 0.0])),
+        },
+    ];
+    let limits = WireLimits::default();
+
+    // `-0.0` normalizes to `0.0` and matches `Vector::new([1.0, 0.0, 0.0])`.
+    let q_eq = WireQuery::from_json_value(json!({
+        "filter": { "field": "embedding", "op": "eq", "value": [1.0, -0.0, 0.0] },
+        "order_by": [{ "field": "id", "dir": "asc" }]
+    }))
+    .unwrap();
+    assert_eq!(
+        q_eq.execute_sync(&rows, None, limits).unwrap(),
+        vec![json!({ "id": 1, "embedding": [1.0, 0.0, 0.0], "backup": null })]
+    );
+
+    // Optional vector equality.
+    let q_opt = WireQuery::from_json_value(json!({
+        "filter": { "field": "backup", "op": "eq", "value": [1.0, 0.0, 0.0] },
+        "select": ["id", "backup"]
+    }))
+    .unwrap();
+    assert_eq!(
+        q_opt.execute_sync(&rows, None, limits).unwrap(),
+        vec![json!({ "id": 2, "backup": [1.0, 0.0, 0.0] })]
+    );
+
+    // Wrong vector length is rejected.
+    let q_dim = WireQuery::from_json_value(json!({
+        "filter": { "field": "embedding", "op": "eq", "value": [1.0, 0.0] }
+    }))
+    .unwrap();
+    assert!(matches!(
+        q_dim.execute_sync(&rows, None, limits),
+        Err(WireExecError::Wire(WireError::ValueOutOfRange { .. }))
+    ));
+
+    // Ordered comparison and sorting on vectors are rejected.
+    let q_ord = WireQuery::from_json_value(json!({
+        "filter": { "field": "embedding", "op": "gt", "value": [1.0, 0.0, 0.0] }
+    }))
+    .unwrap();
+    assert!(matches!(
+        q_ord.execute_sync(&rows, None, limits),
+        Err(WireExecError::Wire(WireError::TypeMismatch { .. }))
+    ));
+
+    let q_sort = WireQuery::from_json_value(json!({
+        "order_by": [{ "field": "embedding", "dir": "asc" }]
+    }))
+    .unwrap();
+    assert!(matches!(
+        q_sort.execute_sync(&rows, None, limits),
+        Err(WireExecError::Wire(WireError::TypeMismatch { .. }))
+    ));
 }

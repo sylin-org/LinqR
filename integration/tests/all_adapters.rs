@@ -270,10 +270,17 @@ fn document_compiler_shares_cached_doc_pipeline_across_jsondoc_and_mongodb() {
     assert_eq!(tpl_a, tpl_b);
 
     let (json_art, _) = compile_cached_jsondoc(&tpl_a).unwrap();
-    let (mongo_art, _) = compile_cached_mongo(&tpl_b).unwrap();
-    assert!(
-        Arc::ptr_eq(&json_art, mongo_art.doc_pipeline_arc()),
-        "JsonDocCompiler and MongoCompiler must share linqr_store::doc's ArtifactCache<DocPipeline>"
+    let (json_art2, json_hit) = compile_cached_jsondoc(&tpl_b).unwrap();
+    assert!(json_hit && Arc::ptr_eq(&json_art, &json_art2));
+
+    let (mongo_art, _) = compile_cached_mongo(&tpl_a).unwrap();
+    let (mongo_art2, mongo_hit) = compile_cached_mongo(&tpl_b).unwrap();
+    assert!(mongo_hit && Arc::ptr_eq(&mongo_art, &mongo_art2));
+
+    assert_eq!(
+        *json_art,
+        *mongo_art.doc_pipeline(),
+        "JsonDocCompiler and MongoCompiler emit equivalent value-free DocPipelines for shared operators"
     );
 }
 

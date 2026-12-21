@@ -5,11 +5,11 @@ use crate::plan::{
     PhysicalSubquery, PhysicalTemplate, PhysicalWindow, ProjectionShape, QueryBlock, RelationSlot,
     TerminalDemand, ValueType, TRIM_WHITESPACE,
 };
-use crate::sql::{column_name, table_name};
+use crate::sql::{column_name, sqlite_udf, table_name};
 use linqr::entity::{ColType, Schema};
 use linqr::ir::{
-    expression_is_fallible, AggregateOp, ArithOp, CmpOp, EncodeError, ExprId, ExprNode, FieldId,
-    GroupSlot, ParamId, Scalar, SortDir, TypedNode, ValueKind,
+    expression_is_fallible, AggregateOp, ArithOp, CmpOp, ExprId, ExprNode, FieldId, GroupSlot,
+    ParamId, SortDir, TypedNode, ValueKind,
 };
 use std::fmt::Write as _;
 
@@ -31,7 +31,7 @@ pub enum PlaceholderStyle {
     DollarNumbered,
 }
 
-/// Declarative parameter binding recipe. Stores no runtime [`Scalar`] values.
+/// Declarative parameter binding recipe. Stores no runtime [`linqr::ir::Scalar`] values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindRecipe {
     Direct(ParamId),
@@ -154,6 +154,20 @@ impl ChunkList {
         Ok(())
     }
 
+    /// Returns `true` when every relation slot in this chunk list matches its default schema name
+    /// in `tables`, allowing callers to reuse a pre-rendered SQL string without allocating.
+    pub fn matches_default_tables<S: AsRef<str>>(&self, tables: &[S]) -> bool {
+        for chunk in &self.0 {
+            if let SqlChunk::Table { slot, default_name } = chunk {
+                match tables.get(usize::from(slot.0)) {
+                    Some(name) if name.as_ref() == default_name.as_str() => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
     /// Render with the quoted schema names.
     pub fn render(&self, style: PlaceholderStyle) -> String {
         self.render_bound::<String>(style, None).expect("schema names need no slot mapping")
@@ -201,19 +215,99 @@ pub enum RelationalDialect {
     /// `CHAR_LENGTH`, `STARTS_WITH`, `STRPOS`, `jsonb_array_elements`, pure-SQL checked sums,
     /// `OFFSET n`).
     Postgres,
+    /// PostgreSQL syntax with `pgvector` extension enabled (`vector(N)`, `<->`, `<=>`, `<#>`).
+    PostgresPgVector,
+}
 
+/// Explicit physical and syntax capabilities of a relational SQL dialect.
+///
+/// Separates physical value representation (such as boolean, temporal, UUID,
+/// decimal, and JSON-array encoding) from syntax rules so adapters and
+/// compilers never infer storage layout from unrelated flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialectCapabilities {
+    pub placeholder_style: PlaceholderStyle,
+    /// Booleans are stored as `0`/`1` integers rather than native SQL `BOOLEAN`.
+    pub bool_as_integer: bool,
+    /// `Date` and `Timestamp` are stored as `INTEGER` (days / microseconds) rather than native types.
+    pub temporal_as_integer: bool,
+    /// `Uuid` is stored as a 16-byte big-endian `BLOB` rather than a native `UUID` type.
+    pub uuid_as_bytes: bool,
+    /// `Decimal` is stored as a 24-byte order-preserving `BLOB` rather than SQL `NUMERIC`.
+    pub decimal_as_ordered_blob: bool,
+    /// `Vector<N>` is bound as `pgvector` text (`"[1,2,3]"`) rather than packed little-endian `BLOB`.
+    pub vector_as_text: bool,
+    /// `F64` values inside JSON membership arrays travel as `i64` IEEE-754 bit patterns
+    /// decoded via `_linqr_f64(value)` so the engine's JSON parser never rounds them.
+    pub json_f64_as_i64_bits: bool,
+    /// Checked `_linqr_*` scalar and aggregate UDFs are registered on the connection.
+    pub checked_udfs: bool,
+    /// Native PostgreSQL `pgvector` distance operators (`<->`, `<=>`, `<#>`) are available.
+    pub pgvector: bool,
+    /// Subquery optimization fence clause.
+    pub fence: &'static str,
 }
 
 impl RelationalDialect {
-    pub fn placeholder_style(self) -> PlaceholderStyle {
+    pub const fn capabilities(self) -> DialectCapabilities {
         match self {
-            Self::SqliteHeadless | Self::SqliteChecked => PlaceholderStyle::QuestionNumbered,
-            Self::Postgres => PlaceholderStyle::DollarNumbered,
+            Self::SqliteHeadless => DialectCapabilities {
+                placeholder_style: PlaceholderStyle::QuestionNumbered,
+                bool_as_integer: true,
+                temporal_as_integer: true,
+                uuid_as_bytes: true,
+                decimal_as_ordered_blob: true,
+                vector_as_text: false,
+                json_f64_as_i64_bits: true,
+                checked_udfs: false,
+                pgvector: false,
+                fence: " LIMIT -1 OFFSET 0",
+            },
+            Self::SqliteChecked => DialectCapabilities {
+                placeholder_style: PlaceholderStyle::QuestionNumbered,
+                bool_as_integer: true,
+                temporal_as_integer: true,
+                uuid_as_bytes: true,
+                decimal_as_ordered_blob: true,
+                vector_as_text: false,
+                json_f64_as_i64_bits: true,
+                checked_udfs: true,
+                pgvector: false,
+                fence: " LIMIT -1 OFFSET 0",
+            },
+            Self::Postgres => DialectCapabilities {
+                placeholder_style: PlaceholderStyle::DollarNumbered,
+                bool_as_integer: false,
+                temporal_as_integer: false,
+                uuid_as_bytes: false,
+                decimal_as_ordered_blob: false,
+                vector_as_text: false,
+                json_f64_as_i64_bits: false,
+                checked_udfs: false,
+                pgvector: false,
+                fence: " OFFSET 0",
+            },
+            Self::PostgresPgVector => DialectCapabilities {
+                placeholder_style: PlaceholderStyle::DollarNumbered,
+                bool_as_integer: false,
+                temporal_as_integer: false,
+                uuid_as_bytes: false,
+                decimal_as_ordered_blob: false,
+                vector_as_text: true,
+                json_f64_as_i64_bits: false,
+                checked_udfs: false,
+                pgvector: true,
+                fence: " OFFSET 0",
+            },
         }
     }
 
+    pub fn placeholder_style(self) -> PlaceholderStyle {
+        self.capabilities().placeholder_style
+    }
+
     pub fn bool_as_integer(self) -> bool {
-        matches!(self, Self::SqliteHeadless | Self::SqliteChecked)
+        self.capabilities().bool_as_integer
     }
 
     fn is_sqlite(self) -> bool {
@@ -221,13 +315,13 @@ impl RelationalDialect {
     }
 
     fn is_pg(self) -> bool {
-        self == Self::Postgres
+        matches!(self, Self::Postgres | Self::PostgresPgVector)
     }
 
     /// Closes a subquery to the planner: it is neither merged into the query that reads
     /// it nor handed that query's predicates. The rows it returns are unchanged.
     fn fence(self) -> &'static str {
-        if self.is_sqlite() { " LIMIT -1 OFFSET 0" } else { " OFFSET 0" }
+        self.capabilities().fence
     }
 }
 
@@ -269,6 +363,7 @@ struct ExprCtx<'a> {
     schema: &'static Schema,
     nodes: &'a [TypedNode],
     base_cols: &'a [String],
+    syn: &'a str,
 }
 
 impl<'a> ExprCtx<'a> {
@@ -328,10 +423,12 @@ fn compile_subquery_as(
         });
     }
 
+    let syn_prefix = crate::conflict_free_prefix_for_schema(sub.schema);
     let ctx = ExprCtx {
         schema: sub.schema,
         nodes: &sub.nodes,
         base_cols: &entity_cols,
+        syn: &syn_prefix,
     };
     let inner_alias = format!("_q{}", *alias_seq);
     *alias_seq += 1;
@@ -510,6 +607,7 @@ fn compile_join_source(
             schema: tpl.schema,
             nodes: &tpl.nodes,
             base_cols: &accum_refs,
+            syn: "__",
         };
         let mut preds = Vec::with_capacity(all_step_filters.len());
         for &fid in &all_step_filters {
@@ -550,10 +648,12 @@ pub fn compile_relational(
         }
     };
     let mut current_cols = base_cols.clone();
+    let syn_prefix = crate::conflict_free_prefix(tpl);
     let ctx = ExprCtx {
         schema: tpl.schema,
         nodes: &tpl.nodes,
         base_cols: &base_cols,
+        syn: &syn_prefix,
     };
 
     for (i, seg) in tpl.groups.iter().enumerate() {
@@ -670,12 +770,16 @@ pub fn compile_relational(
         TerminalDemand::Rows(proj) | TerminalDemand::First(proj) => {
             let mut select_cols = match proj {
                 ProjectionShape::AllEntityColumns => {
-                    if dialect.is_pg() && outputs.iter().any(|vt| vt.kind == ValueKind::Decimal) {
+                    if dialect.is_pg()
+                        && outputs
+                            .iter()
+                            .any(|vt| matches!(vt.kind, ValueKind::Decimal | ValueKind::Vector(_)))
+                    {
                         let cols = current_cols
                             .iter()
                             .zip(&outputs)
                             .map(|(col, vt)| {
-                                if vt.kind == ValueKind::Decimal {
+                                if matches!(vt.kind, ValueKind::Decimal | ValueKind::Vector(_)) {
                                     ChunkList::from_raw(format!("({col})::text"))
                                 } else {
                                     ChunkList::from_raw(col.clone())
@@ -691,7 +795,12 @@ pub fn compile_relational(
                     let mut cols = Vec::with_capacity(exprs.len());
                     for &e in exprs {
                         let rendered = render_expr(&ctx, dialect, e, &current_alias, &mut binds)?;
-                        if dialect.is_pg() && matches!(ctx.ty(e).kind, ValueKind::Decimal | ValueKind::U64) {
+                        if dialect.is_pg()
+                            && matches!(
+                                ctx.ty(e).kind,
+                                ValueKind::Decimal | ValueKind::U64 | ValueKind::Vector(_)
+                            )
+                        {
                             cols.push(pg_cast_text(rendered));
                         } else {
                             cols.push(rendered);
@@ -932,6 +1041,7 @@ pub fn compile_relational_where(
         schema: tpl.schema,
         nodes: &tpl.nodes,
         base_cols: &entity_cols,
+        syn: "__",
     };
     let chunks = match tpl.blocks[0].filter {
         Some(expr) => render_predicate(&ctx, dialect, expr, "", &mut binds)?,
@@ -975,6 +1085,14 @@ fn pg_check_u64(expr: ChunkList) -> ChunkList {
 fn pg_check_f64(expr: ChunkList) -> ChunkList {
     pg_checked(expr, "CASE WHEN v IN ('Infinity'::double precision, '-Infinity'::double precision, \
         'NaN'::double precision) THEN v::bigint::double precision ELSE v END")
+}
+
+// Raises PostgreSQL SQLSTATE 2201E (`invalid_argument_for_logarithm`) so adapters map
+// non-finite vector distances (such as zero-norm cosine distance) to `EvalError::NonFiniteFloat`.
+// Referencing `v` inside `LN(...)` prevents PostgreSQL from constant-folding the error at plan time.
+fn pg_check_finite_f64(expr: ChunkList) -> ChunkList {
+    pg_checked(expr, "CASE WHEN v IN ('Infinity'::double precision, '-Infinity'::double precision, \
+        'NaN'::double precision) THEN LN(CASE WHEN v IS NOT NULL THEN -1.0::double precision ELSE 1.0::double precision END) ELSE v END")
 }
 
 /// True when the block reading group `index` filters it with a predicate that can fail.
@@ -1068,6 +1186,7 @@ fn compile_group_segment(
             sql.push_raw(dialect.fence());
         }
         let mut source = ChunkList::from_raw("(");
+        let pfx = ctx.syn;
         if seg.must_evaluate {
             let columns = cols.join(", ");
             let marker = cols
@@ -1076,12 +1195,12 @@ fn compile_group_segment(
                 .collect::<Vec<_>>()
                 .join(" + ");
             source.push_raw(&format!(
-                "SELECT {columns} FROM (SELECT {columns}, COUNT(NULLIF({marker}, -1)) OVER () AS __checked FROM ("
+                "SELECT {columns} FROM (SELECT {columns}, COUNT(NULLIF({marker}, -1)) OVER () AS {pfx}checked FROM ("
             ));
         }
         source.append(sql);
         if seg.must_evaluate {
-            source.push_raw(") AS _fold) AS _groups WHERE __checked > 0");
+            source.push_raw(&format!(") AS _fold) AS _groups WHERE {pfx}checked > 0"));
         }
         source.push_raw(&format!(") AS {alias}"));
         source
@@ -1095,7 +1214,7 @@ fn compile_group_segment(
             let GroupSlot::Key(k_idx) = slot else {
                 unreachable!("distinct GroupSpec contains only key slots");
             };
-            let col_alias = format!("__g{generation}_{slot_idx}");
+            let col_alias = format!("{}g{generation}_{slot_idx}", ctx.syn);
             let mut expr_chunks =
                 render_binary(ctx, dialect, seg.group.keys[k_idx], current_alias, binds)?;
             expr_chunks.push_raw(&format!(" AS {col_alias}"));
@@ -1132,7 +1251,7 @@ fn compile_group_segment(
         }
         for (i, &k) in seg.group.keys.iter().enumerate() {
             let mut kc = render_binary(ctx, dialect, k, current_alias, binds)?;
-            kc.push_raw(&format!(" AS __gk{i}"));
+            kc.push_raw(&format!(" AS {}gk{i}", ctx.syn));
             pre_select.push(kc);
         }
         let mut pre_sql = ChunkList::from_raw("SELECT ");
@@ -1176,11 +1295,11 @@ fn compile_group_segment(
     let mut select_slots = Vec::with_capacity(seg.group.slots.len());
     let mut out_cols = Vec::with_capacity(seg.group.slots.len());
     for (slot_idx, &slot) in seg.group.slots.iter().enumerate() {
-        let col_alias = format!("__g{generation}_{slot_idx}");
+        let col_alias = format!("{}g{generation}_{slot_idx}", ctx.syn);
         let mut expr_chunks = match slot {
             GroupSlot::Key(k_idx) => {
                 if has_computed_key {
-                    ChunkList::from_raw(format!("{current_alias}.__gk{k_idx}"))
+                    ChunkList::from_raw(format!("{current_alias}.{}gk{k_idx}", ctx.syn))
                 } else {
                     render_binary(ctx, dialect, seg.group.keys[k_idx], current_alias, binds)?
                 }
@@ -1204,7 +1323,7 @@ fn compile_group_segment(
     let mut group_keys = Vec::with_capacity(seg.group.keys.len());
     for (k_idx, &k_expr) in seg.group.keys.iter().enumerate() {
         if has_computed_key {
-            group_keys.push(ChunkList::from_raw(format!("{current_alias}.__gk{k_idx}")));
+            group_keys.push(ChunkList::from_raw(format!("{current_alias}.{}gk{k_idx}", ctx.syn)));
         } else {
             group_keys.push(render_binary(ctx, dialect, k_expr, current_alias, binds)?);
         }
@@ -1236,7 +1355,7 @@ fn compile_group_segment(
 fn collate_if_text(dialect: RelationalDialect, kind: ValueKind, mut chunks: ChunkList) -> ChunkList {
     if matches!(kind, ValueKind::Str | ValueKind::Enum(_)) {
         match dialect {
-            RelationalDialect::Postgres => {
+            RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
                 let mut wrapped = ChunkList::from_raw("(");
                 wrapped.append(chunks);
                 wrapped.push_raw(" COLLATE \"C\")");
@@ -1286,7 +1405,7 @@ fn prepare_pg_nonassoc_sums(
     alias_seq: &mut usize,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<bool, RelationalShapeRefusal> {
-    if dialect != RelationalDialect::Postgres || !matches!(ordering, PhysicalOrdering::By(_)) {
+    if !dialect.is_pg() || !matches!(ordering, PhysicalOrdering::By(_)) {
         return Ok(false);
     }
     let mut sums: Vec<(usize, ExprId, ValueKind)> = Vec::new();
@@ -1306,7 +1425,7 @@ fn prepare_pg_nonassoc_sums(
     }
 
     let extra_gks: Vec<String> = match group_key_spec {
-        Some((keys, true)) => (0..keys.len()).map(|i| format!("__gk{i}")).collect(),
+        Some((keys, true)) => (0..keys.len()).map(|i| format!("{}gk{i}", ctx.syn)).collect(),
         _ => Vec::new(),
     };
     let mut step1_select =
@@ -1319,7 +1438,7 @@ fn prepare_pg_nonassoc_sums(
     }
     for &(idx, expr, total) in &sums {
         let mut val_sql = render_sum_input(ctx, dialect, expr, total, current_alias, binds)?;
-        val_sql.push_raw(&format!(" AS __sval_{idx}"));
+        val_sql.push_raw(&format!(" AS {}sval_{idx}", ctx.syn));
         step1_select.push(val_sql);
     }
     let mut step1_sql = ChunkList::from_raw("SELECT ");
@@ -1344,7 +1463,7 @@ fn prepare_pg_nonassoc_sums(
             let mut part_parts = Vec::with_capacity(keys.len());
             for (k_idx, &k_expr) in keys.iter().enumerate() {
                 if has_computed_key {
-                    part_parts.push(ChunkList::from_raw(format!("{current_alias}.__gk{k_idx}")));
+                    part_parts.push(ChunkList::from_raw(format!("{current_alias}.{}gk{k_idx}", ctx.syn)));
                 } else {
                     part_parts.push(render_binary(ctx, dialect, k_expr, current_alias, binds)?);
                 }
@@ -1363,8 +1482,8 @@ fn prepare_pg_nonassoc_sums(
         step2_select.push(ChunkList::from_raw(format!("{current_alias}.{gk}")));
     }
     for &(idx, _, total) in &sums {
-        let sval_ref = format!("{current_alias}.__sval_{idx}");
-        step2_select.push(ChunkList::from_raw(format!("{sval_ref} AS __sval_{idx}")));
+        let sval_ref = format!("{current_alias}.{}sval_{idx}", ctx.syn);
+        step2_select.push(ChunkList::from_raw(format!("{sval_ref} AS {}sval_{idx}", ctx.syn)));
         let mut over = ChunkList::from_raw(" OVER (");
         if let Some(part) = partition_sql.as_ref() {
             if !part.is_empty() {
@@ -1382,7 +1501,7 @@ fn prepare_pg_nonassoc_sums(
             _ => unreachable!(),
         };
         rsum.append(over);
-        rsum.push_raw(&format!(" AS __rsum_{idx}"));
+        rsum.push_raw(&format!(" AS {}rsum_{idx}", ctx.syn));
         step2_select.push(rsum);
     }
     let mut step2_sql = ChunkList::from_raw("SELECT ");
@@ -1427,16 +1546,16 @@ fn render_aggregate_op(
                 }
                 RelationalDialect::SqliteChecked => {
                     let agg_fn = match total {
-                        ValueKind::I64 => "_linqr_sum_i64",
-                        ValueKind::U64 => "_linqr_sum_u64",
-                        ValueKind::F64 => "_linqr_sum_f64",
-                        ValueKind::Decimal => "_linqr_sum_dec",
+                        ValueKind::I64 => sqlite_udf::SUM_I64,
+                        ValueKind::U64 => sqlite_udf::SUM_U64,
+                        ValueKind::F64 => sqlite_udf::SUM_F64,
+                        ValueKind::Decimal => sqlite_udf::SUM_DEC,
                         _ => unreachable!(),
                     };
-                    let val = render_expr(ctx, dialect, expr, alias, binds)?;
-                    let order = render_order(ctx, dialect, ordering, alias, binds)?;
                     let mut c = ChunkList::from_raw(format!("{agg_fn}("));
-                    c.append(val);
+                    emit_expr(ctx, dialect, expr, alias, binds, &mut c)?;
+                    let mut order = ChunkList::new();
+                    emit_order(ctx, dialect, ordering, alias, binds, &mut order)?;
                     if !order.is_empty() {
                         c.push_raw(" ORDER BY ");
                         c.append(order);
@@ -1444,11 +1563,11 @@ fn render_aggregate_op(
                     c.push_raw(")");
                     Ok(c)
                 }
-                RelationalDialect::Postgres => {
+                RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
                     if pg_checked && matches!(total, ValueKind::F64 | ValueKind::Decimal) {
-                        let sval = format!("{alias}.__sval_{op_idx}");
+                        let sval = format!("{alias}.{}sval_{op_idx}", ctx.syn);
                         let check = if total == ValueKind::Decimal { pg_check_decimal } else { pg_check_f64 };
-                        let prefix = check(ChunkList::from_raw(format!("{alias}.__rsum_{op_idx}")));
+                        let prefix = check(ChunkList::from_raw(format!("{alias}.{}rsum_{op_idx}", ctx.syn)));
                         let base = check(ChunkList::from_raw(format!("COALESCE(SUM({sval}), 0)")));
                         let mut c = ChunkList::from_raw("(CASE WHEN COUNT(");
                         c.append(prefix);
@@ -1502,10 +1621,15 @@ fn render_aggregate_op(
             let val = render_expr(ctx, dialect, expr, alias, binds)?;
             match dialect {
                 RelationalDialect::SqliteChecked => {
-                    let order = render_order(ctx, dialect, ordering, alias, binds)?;
-                    let fn_name = if is_dec { "_linqr_avg_dec(" } else { "_linqr_avg(" };
-                    let mut c = ChunkList::from_raw(fn_name);
+                    let fn_name = if is_dec {
+                        sqlite_udf::AVG_DEC
+                    } else {
+                        sqlite_udf::AVG
+                    };
+                    let mut c = ChunkList::from_raw(format!("{fn_name}("));
                     c.append(val);
+                    let mut order = ChunkList::new();
+                    emit_order(ctx, dialect, ordering, alias, binds, &mut order)?;
                     if !order.is_empty() {
                         c.push_raw(" ORDER BY ");
                         c.append(order);
@@ -1513,7 +1637,7 @@ fn render_aggregate_op(
                     c.push_raw(")");
                     Ok(c)
                 }
-                RelationalDialect::Postgres => {
+                RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
                     let ty = ctx.ty(expr);
                     if matches!(ty.kind, ValueKind::I64 | ValueKind::U64) {
                         // Keep cancellation exact, including on INT2/INT4 columns.
@@ -1676,6 +1800,29 @@ fn render_block_where(
 // SQLite matches partial index predicates syntactically. The same non-null Boolean
 // can be a bare flag in a partial index or a leading equality key in a composite
 // index. Preserve both forms in predicate positions on the 0/1 storage domain.
+fn emit_predicate(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    id: ExprId,
+    col_prefix: &str,
+    binds: &mut Vec<BindRecipe>,
+    out: &mut ChunkList,
+) -> Result<(), RelationalShapeRefusal> {
+    if dialect.bool_as_integer()
+        && matches!(ctx.node(id), ExprNode::Field(_))
+        && ctx.ty(id).kind == ValueKind::Bool
+        && !ctx.ty(id).nullable
+    {
+        out.push_raw("(");
+        emit_expr(ctx, dialect, id, col_prefix, binds, out)?;
+        out.push_raw(" AND ");
+        emit_expr(ctx, dialect, id, col_prefix, binds, out)?;
+        out.push_raw(" = 1)");
+        return Ok(());
+    }
+    emit_expr(ctx, dialect, id, col_prefix, binds, out)
+}
+
 fn render_predicate(
     ctx: &ExprCtx<'_>,
     dialect: RelationalDialect,
@@ -1683,23 +1830,13 @@ fn render_predicate(
     col_prefix: &str,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<ChunkList, RelationalShapeRefusal> {
-    let expr = render_expr(ctx, dialect, id, col_prefix, binds)?;
-    if dialect.bool_as_integer()
-        && matches!(ctx.node(id), ExprNode::Field(_))
-        && ctx.ty(id).kind == ValueKind::Bool
-        && !ctx.ty(id).nullable
-    {
-        let mut predicate = ChunkList::from_raw("(");
-        predicate.append(expr.clone());
-        predicate.push_raw(" AND ");
-        predicate.append(expr);
-        predicate.push_raw(" = 1)");
-        return Ok(predicate);
-    }
-    Ok(expr)
+    let mut out = ChunkList::new();
+    emit_predicate(ctx, dialect, id, col_prefix, binds, &mut out)?;
+    Ok(out)
 }
 
-fn render_arith_expr(
+#[allow(clippy::too_many_arguments)]
+fn emit_arith_expr(
     ctx: &ExprCtx<'_>,
     dialect: RelationalDialect,
     id: ExprId,
@@ -1708,7 +1845,8 @@ fn render_arith_expr(
     r: ExprId,
     col_prefix: &str,
     binds: &mut Vec<BindRecipe>,
-) -> Result<ChunkList, RelationalShapeRefusal> {
+    out: &mut ChunkList,
+) -> Result<(), RelationalShapeRefusal> {
     let kind = ctx.ty(id).kind;
     let sym = match op {
         ArithOp::Add => "+",
@@ -1723,33 +1861,31 @@ fn render_arith_expr(
                 Err(RelationalShapeRefusal::UncheckedDecimalArithmetic)
             }
             RelationalDialect::SqliteChecked => {
-                let lhs = render_expr(ctx, dialect, l, col_prefix, binds)?;
-                let rhs = render_expr(ctx, dialect, r, col_prefix, binds)?;
                 let udf = match op {
-                    ArithOp::Add => "_linqr_dec_add",
-                    ArithOp::Sub => "_linqr_dec_sub",
-                    ArithOp::Mul => "_linqr_dec_mul",
-                    ArithOp::Div => "_linqr_dec_div",
+                    ArithOp::Add => sqlite_udf::DEC_ADD,
+                    ArithOp::Sub => sqlite_udf::DEC_SUB,
+                    ArithOp::Mul => sqlite_udf::DEC_MUL,
+                    ArithOp::Div => sqlite_udf::DEC_DIV,
                 };
-                let mut c = ChunkList::from_raw(format!("{udf}("));
-                c.append(lhs);
-                c.push_raw(", ");
-                c.append(rhs);
-                c.push_raw(")");
-                Ok(c)
+                out.push_raw(udf);
+                out.push_raw("(");
+                emit_expr(ctx, dialect, l, col_prefix, binds, out)?;
+                out.push_raw(", ");
+                emit_expr(ctx, dialect, r, col_prefix, binds, out)?;
+                out.push_raw(")");
+                Ok(())
             }
-            RelationalDialect::Postgres => {
+            RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
                 if op == ArithOp::Div {
                     return Err(RelationalShapeRefusal::UncheckedDecimalArithmetic);
                 }
-                let lhs = render_expr(ctx, dialect, l, col_prefix, binds)?;
-                let rhs = render_expr(ctx, dialect, r, col_prefix, binds)?;
                 let mut raw = ChunkList::from_raw("(");
-                raw.append(lhs);
+                emit_expr(ctx, dialect, l, col_prefix, binds, &mut raw)?;
                 raw.push_raw(&format!(" {sym} "));
-                raw.append(rhs);
+                emit_expr(ctx, dialect, r, col_prefix, binds, &mut raw)?;
                 raw.push_raw(")");
-                Ok(pg_check_decimal(raw))
+                out.append(pg_check_decimal(raw));
+                Ok(())
             }
         };
     }
@@ -1758,111 +1894,116 @@ fn render_arith_expr(
         if dialect == RelationalDialect::SqliteHeadless {
             return Err(RelationalShapeRefusal::UncheckedIntegerArithmetic);
         }
-        let lhs = render_expr(ctx, dialect, l, col_prefix, binds)?;
-        let rhs = render_expr(ctx, dialect, r, col_prefix, binds)?;
         if dialect == RelationalDialect::SqliteChecked {
             let udf = match op {
-                ArithOp::Add => "_linqr_add",
-                ArithOp::Sub => "_linqr_sub",
-                ArithOp::Mul => "_linqr_mul",
-                ArithOp::Div => "_linqr_div",
+                ArithOp::Add => sqlite_udf::ADD,
+                ArithOp::Sub => sqlite_udf::SUB,
+                ArithOp::Mul => sqlite_udf::MUL,
+                ArithOp::Div => sqlite_udf::DIV,
             };
-            let mut c = ChunkList::from_raw(format!("{udf}("));
-            c.append(lhs);
-            c.push_raw(", ");
-            c.append(rhs);
-            c.push_raw(")");
-            return Ok(c);
+            out.push_raw(udf);
+            out.push_raw("(");
+            emit_expr(ctx, dialect, l, col_prefix, binds, out)?;
+            out.push_raw(", ");
+            emit_expr(ctx, dialect, r, col_prefix, binds, out)?;
+            out.push_raw(")");
+            return Ok(());
         }
         // PostgreSQL chooses the operator from physical operand types. One
         // bigint operand widens the pair before arithmetic, even for two int2s.
         let widen = dialect.is_pg()
             && !matches!(ctx.node(l), ExprNode::Param(_))
             && !matches!(ctx.node(r), ExprNode::Param(_));
-        let mut c = ChunkList::from_raw(if widen { "(CAST(" } else { "(" });
-        c.append(lhs);
+        out.push_raw(if widen { "(CAST(" } else { "(" });
+        emit_expr(ctx, dialect, l, col_prefix, binds, out)?;
         if widen {
-            c.push_raw(" AS BIGINT)");
+            out.push_raw(" AS BIGINT)");
         }
-        c.push_raw(&format!(" {sym} "));
-        c.append(rhs);
-        c.push_raw(")");
-        return Ok(c);
+        out.push_raw(&format!(" {sym} "));
+        emit_expr(ctx, dialect, r, col_prefix, binds, out)?;
+        out.push_raw(")");
+        return Ok(());
     }
 
     if kind == ValueKind::U64 {
-        let lhs = render_expr(ctx, dialect, l, col_prefix, binds)?;
-        let rhs = render_expr(ctx, dialect, r, col_prefix, binds)?;
         return match dialect {
             RelationalDialect::SqliteChecked => {
                 let udf = match op {
-                    ArithOp::Add => "_linqr_uadd",
-                    ArithOp::Sub => "_linqr_usub",
-                    ArithOp::Mul => "_linqr_umul",
-                    ArithOp::Div => "_linqr_udiv",
+                    ArithOp::Add => sqlite_udf::UADD,
+                    ArithOp::Sub => sqlite_udf::USUB,
+                    ArithOp::Mul => sqlite_udf::UMUL,
+                    ArithOp::Div => sqlite_udf::UDIV,
                 };
-                let mut c = ChunkList::from_raw(format!("{udf}("));
-                c.append(lhs);
-                c.push_raw(", ");
-                c.append(rhs);
-                c.push_raw(")");
-                Ok(c)
+                out.push_raw(udf);
+                out.push_raw("(");
+                emit_expr(ctx, dialect, l, col_prefix, binds, out)?;
+                out.push_raw(", ");
+                emit_expr(ctx, dialect, r, col_prefix, binds, out)?;
+                out.push_raw(")");
+                Ok(())
             }
-            RelationalDialect::Postgres => {
+            RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
                 // Numeric division can round a large quotient before truncation.
-                let mut res = ChunkList::from_raw(if op == ArithOp::Div { "DIV(CAST(" } else { "(CAST(" });
-                res.append(lhs);
+                let mut res = ChunkList::from_raw(if op == ArithOp::Div {
+                    "DIV(CAST("
+                } else {
+                    "(CAST("
+                });
+                emit_expr(ctx, dialect, l, col_prefix, binds, &mut res)?;
                 if op == ArithOp::Div {
                     res.push_raw(" AS NUMERIC), CAST(");
                 } else {
                     res.push_raw(&format!(" AS NUMERIC) {sym} CAST("));
                 }
-                res.append(rhs);
+                emit_expr(ctx, dialect, r, col_prefix, binds, &mut res)?;
                 res.push_raw(" AS NUMERIC))");
-                Ok(pg_check_u64(res))
+                out.append(pg_check_u64(res));
+                Ok(())
             }
-            RelationalDialect::SqliteHeadless => return Err(RelationalShapeRefusal::UncheckedIntegerArithmetic),
+            RelationalDialect::SqliteHeadless => {
+                Err(RelationalShapeRefusal::UncheckedIntegerArithmetic)
+            }
         };
     }
 
     if kind == ValueKind::F64 {
-        let lhs = render_expr(ctx, dialect, l, col_prefix, binds)?;
-        let rhs = render_expr(ctx, dialect, r, col_prefix, binds)?;
         return match dialect {
             RelationalDialect::SqliteChecked => {
                 let udf = match op {
-                    ArithOp::Add => "_linqr_fadd",
-                    ArithOp::Sub => "_linqr_fsub",
-                    ArithOp::Mul => "_linqr_fmul",
-                    ArithOp::Div => "_linqr_fdiv",
+                    ArithOp::Add => sqlite_udf::FADD,
+                    ArithOp::Sub => sqlite_udf::FSUB,
+                    ArithOp::Mul => sqlite_udf::FMUL,
+                    ArithOp::Div => sqlite_udf::FDIV,
                 };
-                let mut c = ChunkList::from_raw(format!("{udf}("));
-                c.append(lhs);
-                c.push_raw(", ");
-                c.append(rhs);
-                c.push_raw(")");
-                Ok(c)
+                out.push_raw(udf);
+                out.push_raw("(");
+                emit_expr(ctx, dialect, l, col_prefix, binds, out)?;
+                out.push_raw(", ");
+                emit_expr(ctx, dialect, r, col_prefix, binds, out)?;
+                out.push_raw(")");
+                Ok(())
             }
-            RelationalDialect::Postgres => {
+            RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
                 let mut raw = ChunkList::from_raw("(CAST(");
-                raw.append(lhs);
+                emit_expr(ctx, dialect, l, col_prefix, binds, &mut raw)?;
                 raw.push_raw(&format!(" AS DOUBLE PRECISION) {sym} CAST("));
-                raw.append(rhs);
+                emit_expr(ctx, dialect, r, col_prefix, binds, &mut raw)?;
                 raw.push_raw(" AS DOUBLE PRECISION))");
-                Ok(pg_check_f64(raw))
+                out.append(pg_check_f64(raw));
+                Ok(())
             }
-            RelationalDialect::SqliteHeadless => return Err(RelationalShapeRefusal::UnsupportedOperator("headless SQLite cannot check floating-point arithmetic")),
+            RelationalDialect::SqliteHeadless => Err(RelationalShapeRefusal::UnsupportedOperator(
+                "headless SQLite cannot check floating-point arithmetic",
+            )),
         };
     }
 
-    let lhs = render_expr(ctx, dialect, l, col_prefix, binds)?;
-    let rhs = render_expr(ctx, dialect, r, col_prefix, binds)?;
-    let mut c = ChunkList::from_raw("(");
-    c.append(lhs);
-    c.push_raw(&format!(" {sym} "));
-    c.append(rhs);
-    c.push_raw(")");
-    Ok(c)
+    out.push_raw("(");
+    emit_expr(ctx, dialect, l, col_prefix, binds, out)?;
+    out.push_raw(&format!(" {sym} "));
+    emit_expr(ctx, dialect, r, col_prefix, binds, out)?;
+    out.push_raw(")");
+    Ok(())
 }
 
 fn render_expr(
@@ -1872,41 +2013,58 @@ fn render_expr(
     col_prefix: &str,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<ChunkList, RelationalShapeRefusal> {
+    let mut out = ChunkList::new();
+    emit_expr(ctx, dialect, id, col_prefix, binds, &mut out)?;
+    Ok(out)
+}
+
+fn emit_expr(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    id: ExprId,
+    col_prefix: &str,
+    binds: &mut Vec<BindRecipe>,
+    out: &mut ChunkList,
+) -> Result<(), RelationalShapeRefusal> {
     let is_pg = dialect.is_pg();
     let bool_int = dialect.bool_as_integer();
     let false_lit = if bool_int { "0" } else { "FALSE" };
-    Ok(match ctx.node(id) {
-        ExprNode::ConstBool(true) => ChunkList::from_raw(if bool_int { "1 = 1" } else { "TRUE" }),
-        ExprNode::ConstBool(false) => ChunkList::from_raw(if bool_int { "1 = 0" } else { "FALSE" }),
+    match ctx.node(id) {
+        ExprNode::ConstBool(true) => out.push_raw(if bool_int { "1 = 1" } else { "TRUE" }),
+        ExprNode::ConstBool(false) => out.push_raw(if bool_int { "1 = 0" } else { "FALSE" }),
         ExprNode::Field(fid) => {
             let col = ctx.col_name(*fid);
-            if col_prefix.is_empty() {
-                ChunkList::from_raw(col)
-            } else {
-                ChunkList::from_raw(format!("{col_prefix}.{col}"))
+            if !col_prefix.is_empty() {
+                out.push_raw(col_prefix);
+                out.push_raw(".");
             }
+            out.push_raw(col);
         }
         ExprNode::Param(pid) => {
             if !bool_int && ctx.ty(id).kind == ValueKind::Null {
-                return Ok(ChunkList::from_raw("NULL"));
+                out.push_raw("NULL");
+                return Ok(());
             }
             let slot = binds.len();
             binds.push(BindRecipe::Direct(*pid));
-            let mut c = ChunkList::new();
             if is_pg && ctx.ty(id).kind == ValueKind::Decimal {
-                c.push_raw("(");
-                c.push_bind(slot);
-                c.push_raw(")::numeric");
+                out.push_raw("(");
+                out.push_bind(slot);
+                out.push_raw(")::numeric");
+            } else if dialect.capabilities().vector_as_text
+                && matches!(ctx.ty(id).kind, ValueKind::Vector(_))
+            {
+                out.push_raw("(");
+                out.push_bind(slot);
+                out.push_raw(")::vector");
             } else {
-                c.push_bind(slot);
+                out.push_bind(slot);
             }
-            c
         }
         ExprNode::Not(x) => {
-            let mut c = ChunkList::from_raw("(NOT (");
-            c.append(render_expr(ctx, dialect, *x, col_prefix, binds)?);
-            c.push_raw("))");
-            c
+            out.push_raw("(NOT (");
+            emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+            out.push_raw("))");
         }
         ExprNode::And(items) | ExprNode::Or(items) => {
             let is_and = matches!(ctx.node(id), ExprNode::And(_));
@@ -1919,80 +2077,116 @@ fn render_expr(
                     (false, true) => (") = 0 THEN 0", " ELSE 1 END"),
                     (false, false) => (") = 1 THEN 1", " ELSE 0 END"),
                 };
-                let mut c = ChunkList::from_raw("CASE");
+                out.push_raw("CASE");
                 for &child in items {
-                    c.push_raw(" WHEN (");
-                    c.append(render_expr(ctx, dialect, child, col_prefix, binds)?);
-                    c.push_raw(when);
+                    out.push_raw(" WHEN (");
+                    emit_expr(ctx, dialect, child, col_prefix, binds, out)?;
+                    out.push_raw(when);
                 }
-                c.push_raw(otherwise);
-                c
+                out.push_raw(otherwise);
             } else {
-                let mut parts = Vec::with_capacity(items.len());
-                for &child in items {
-                    let mut p = ChunkList::from_raw("(");
-                    p.append(render_predicate(ctx, dialect, child, col_prefix, binds)?);
-                    p.push_raw(")");
-                    parts.push(p);
+                let sep = if is_and { " AND " } else { " OR " };
+                out.push_raw("(");
+                for (idx, &child) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_raw(sep);
+                    }
+                    out.push_raw("(");
+                    emit_predicate(ctx, dialect, child, col_prefix, binds, out)?;
+                    out.push_raw(")");
                 }
-                let mut group = ChunkList::from_raw("(");
-                group.append(ChunkList::join(parts, if is_and { " AND " } else { " OR " }));
-                group.push_raw(")");
-                group
+                out.push_raw(")");
             }
         }
         ExprNode::Cmp(op, l, r) => {
             let sym = match op {
-                CmpOp::Eq => "=",
-                CmpOp::Ne => "!=",
-                CmpOp::Lt => "<",
-                CmpOp::Le => "<=",
-                CmpOp::Gt => ">",
-                CmpOp::Ge => ">=",
+                CmpOp::Eq => " = ",
+                CmpOp::Ne => " != ",
+                CmpOp::Lt => " < ",
+                CmpOp::Le => " <= ",
+                CmpOp::Gt => " > ",
+                CmpOp::Ge => " >= ",
             };
             let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
-            let (ls, rs) = if ordered {
-                (
-                    render_ranked(ctx, dialect, *l, col_prefix, binds)?,
-                    render_ranked(ctx, dialect, *r, col_prefix, binds)?,
-                )
-            } else {
-                (
-                    render_binary(ctx, dialect, *l, col_prefix, binds)?,
-                    render_expr(ctx, dialect, *r, col_prefix, binds)?,
-                )
-            };
             let nullable = ctx.ty(*l).nullable || ctx.ty(*r).nullable;
-            let mut c = ChunkList::new();
             if nullable {
-                c.push_raw("COALESCE((");
-                c.append(ls);
-                c.push_raw(&format!(" {sym} "));
-                c.append(rs);
-                c.push_raw(&format!("), {false_lit})"));
+                out.push_raw("COALESCE((");
             } else {
-                c.push_raw("(");
-                c.append(ls);
-                c.push_raw(&format!(" {sym} "));
-                c.append(rs);
-                c.push_raw(")");
+                out.push_raw("(");
             }
-            c
+            if ordered {
+                emit_ranked(ctx, dialect, *l, col_prefix, binds, out)?;
+                out.push_raw(sym);
+                emit_ranked(ctx, dialect, *r, col_prefix, binds, out)?;
+            } else {
+                emit_binary(ctx, dialect, *l, col_prefix, binds, out)?;
+                out.push_raw(sym);
+                emit_expr(ctx, dialect, *r, col_prefix, binds, out)?;
+            }
+            if nullable {
+                out.push_raw("), ");
+                out.push_raw(false_lit);
+                out.push_raw(")");
+            } else {
+                out.push_raw(")");
+            }
         }
         ExprNode::Arith(op, l, r) => {
-            render_arith_expr(ctx, dialect, id, *op, *l, *r, col_prefix, binds)?
+            emit_arith_expr(ctx, dialect, id, *op, *l, *r, col_prefix, binds, out)?;
         }
+        ExprNode::VectorDistance { metric, lhs, rhs } => match dialect {
+            RelationalDialect::SqliteChecked => {
+                let udf = match metric {
+                    linqr::VectorMetric::L2 => sqlite_udf::VEC_L2,
+                    linqr::VectorMetric::Cosine => sqlite_udf::VEC_COSINE,
+                    linqr::VectorMetric::InnerProduct => sqlite_udf::VEC_INNER,
+                };
+                out.push_raw(udf);
+                out.push_raw("(");
+                emit_expr(ctx, dialect, *lhs, col_prefix, binds, out)?;
+                out.push_raw(", ");
+                emit_expr(ctx, dialect, *rhs, col_prefix, binds, out)?;
+                out.push_raw(")");
+            }
+            RelationalDialect::PostgresPgVector => match metric {
+                linqr::VectorMetric::L2 => {
+                    out.push_raw("(");
+                    emit_expr(ctx, dialect, *lhs, col_prefix, binds, out)?;
+                    out.push_raw(" <-> ");
+                    emit_expr(ctx, dialect, *rhs, col_prefix, binds, out)?;
+                    out.push_raw(")");
+                }
+                linqr::VectorMetric::Cosine => {
+                    let mut raw = ChunkList::from_raw("(");
+                    emit_expr(ctx, dialect, *lhs, col_prefix, binds, &mut raw)?;
+                    raw.push_raw(" <=> ");
+                    emit_expr(ctx, dialect, *rhs, col_prefix, binds, &mut raw)?;
+                    raw.push_raw(")");
+                    out.append(pg_check_finite_f64(raw));
+                }
+                linqr::VectorMetric::InnerProduct => {
+                    out.push_raw("(-(");
+                    emit_expr(ctx, dialect, *lhs, col_prefix, binds, out)?;
+                    out.push_raw(" <#> ");
+                    emit_expr(ctx, dialect, *rhs, col_prefix, binds, out)?;
+                    out.push_raw("))");
+                }
+            },
+            RelationalDialect::SqliteHeadless | RelationalDialect::Postgres => {
+                return Err(RelationalShapeRefusal::UnsupportedOperator(
+                    "vector distance",
+                ));
+            }
+        },
         ExprNode::IsNull(x) => {
-            let mut c = ChunkList::from_raw("(");
-            c.append(render_expr(ctx, dialect, *x, col_prefix, binds)?);
-            c.push_raw(" IS NULL)");
-            c
+            out.push_raw("(");
+            emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+            out.push_raw(" IS NULL)");
         }
         ExprNode::IsNotNull(x) => {
-            let mut c = ChunkList::from_raw("(");
-            c.append(render_expr(ctx, dialect, *x, col_prefix, binds)?);
-            c.push_raw(" IS NOT NULL)");
-            c
+            out.push_raw("(");
+            emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+            out.push_raw(" IS NOT NULL)");
         }
         ExprNode::EqNullable(l, r) => {
             let op_sql = if bool_int {
@@ -2000,12 +2194,11 @@ fn render_expr(
             } else {
                 " IS NOT DISTINCT FROM "
             };
-            let mut c = ChunkList::from_raw("(");
-            c.append(render_binary(ctx, dialect, *l, col_prefix, binds)?);
-            c.push_raw(op_sql);
-            c.append(render_expr(ctx, dialect, *r, col_prefix, binds)?);
-            c.push_raw(")");
-            c
+            out.push_raw("(");
+            emit_binary(ctx, dialect, *l, col_prefix, binds, out)?;
+            out.push_raw(op_sql);
+            emit_expr(ctx, dialect, *r, col_prefix, binds, out)?;
+            out.push_raw(")");
         }
         ExprNode::NeNullable(l, r) => {
             let op_sql = if bool_int {
@@ -2013,187 +2206,167 @@ fn render_expr(
             } else {
                 " IS DISTINCT FROM "
             };
-            let mut c = ChunkList::from_raw("(");
-            c.append(render_binary(ctx, dialect, *l, col_prefix, binds)?);
-            c.push_raw(op_sql);
-            c.append(render_expr(ctx, dialect, *r, col_prefix, binds)?);
-            c.push_raw(")");
-            c
+            out.push_raw("(");
+            emit_binary(ctx, dialect, *l, col_prefix, binds, out)?;
+            out.push_raw(op_sql);
+            emit_expr(ctx, dialect, *r, col_prefix, binds, out)?;
+            out.push_raw(")");
         }
         ExprNode::Coalesce(l, r) => {
-            let mut c = ChunkList::from_raw("COALESCE(");
-            c.append(render_expr(ctx, dialect, *l, col_prefix, binds)?);
-            c.push_raw(", ");
-            c.append(render_expr(ctx, dialect, *r, col_prefix, binds)?);
-            c.push_raw(")");
-            c
+            out.push_raw("COALESCE(");
+            emit_expr(ctx, dialect, *l, col_prefix, binds, out)?;
+            out.push_raw(", ");
+            emit_expr(ctx, dialect, *r, col_prefix, binds, out)?;
+            out.push_raw(")");
         }
         ExprNode::Trim(x) => {
-            let fn_name = if is_pg { "BTRIM(" } else { "TRIM(" };
-            let mut c = ChunkList::from_raw(fn_name);
-            c.append(render_expr(ctx, dialect, *x, col_prefix, binds)?);
-            c.push_raw(", '");
-            c.push_raw(TRIM_WHITESPACE);
-            c.push_raw("')");
-            c
+            out.push_raw(if is_pg { "BTRIM(" } else { "TRIM(" });
+            emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+            out.push_raw(", '");
+            out.push_raw(TRIM_WHITESPACE);
+            out.push_raw("')");
         }
-        ExprNode::Lower(x) => {
-            let inner = render_expr(ctx, dialect, *x, col_prefix, binds)?;
-            match dialect {
-                RelationalDialect::SqliteChecked => {
-                    let mut c = ChunkList::from_raw("_linqr_lower(");
-                    c.append(inner);
-                    c.push_raw(")");
-                    c
-                }
-                RelationalDialect::Postgres => {
-                    let mut c = ChunkList::from_raw("(LOWER((");
-                    c.append(inner);
-                    c.push_raw(") COLLATE \"und-x-icu\") COLLATE \"C\")");
-                    c
-                }
-                RelationalDialect::SqliteHeadless => return Err(RelationalShapeRefusal::UnsupportedOperator("Unicode case conversion requires managed SQLite")),
+        ExprNode::Lower(x) => match dialect {
+            RelationalDialect::SqliteChecked => {
+                out.push_raw(sqlite_udf::LOWER);
+                out.push_raw("(");
+                emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+                out.push_raw(")");
             }
-        }
-        ExprNode::Upper(x) => {
-            let inner = render_expr(ctx, dialect, *x, col_prefix, binds)?;
-            match dialect {
-                RelationalDialect::SqliteChecked => {
-                    let mut c = ChunkList::from_raw("_linqr_upper(");
-                    c.append(inner);
-                    c.push_raw(")");
-                    c
-                }
-                RelationalDialect::Postgres => {
-                    let mut c = ChunkList::from_raw("(UPPER((");
-                    c.append(inner);
-                    c.push_raw(") COLLATE \"und-x-icu\") COLLATE \"C\")");
-                    c
-                }
-                RelationalDialect::SqliteHeadless => return Err(RelationalShapeRefusal::UnsupportedOperator("Unicode case conversion requires managed SQLite")),
+            RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
+                out.push_raw("(LOWER((");
+                emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+                out.push_raw(") COLLATE \"und-x-icu\") COLLATE \"C\")");
             }
-        }
+            RelationalDialect::SqliteHeadless => {
+                return Err(RelationalShapeRefusal::UnsupportedOperator(
+                    "Unicode case conversion requires managed SQLite",
+                ));
+            }
+        },
+        ExprNode::Upper(x) => match dialect {
+            RelationalDialect::SqliteChecked => {
+                out.push_raw(sqlite_udf::UPPER);
+                out.push_raw("(");
+                emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+                out.push_raw(")");
+            }
+            RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
+                out.push_raw("(UPPER((");
+                emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+                out.push_raw(") COLLATE \"und-x-icu\") COLLATE \"C\")");
+            }
+            RelationalDialect::SqliteHeadless => {
+                return Err(RelationalShapeRefusal::UnsupportedOperator(
+                    "Unicode case conversion requires managed SQLite",
+                ));
+            }
+        },
         ExprNode::ByteLen(x) => {
             if !bool_int {
-                let mut c = ChunkList::from_raw("OCTET_LENGTH(");
-                c.append(render_expr(ctx, dialect, *x, col_prefix, binds)?);
-                c.push_raw(")");
-                c
+                out.push_raw("OCTET_LENGTH(");
+                emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+                out.push_raw(")");
             } else {
-                let mut c = ChunkList::from_raw("LENGTH(CAST(");
-                c.append(render_expr(ctx, dialect, *x, col_prefix, binds)?);
-                c.push_raw(" AS BLOB))");
-                c
+                out.push_raw("LENGTH(CAST(");
+                emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+                out.push_raw(" AS BLOB))");
             }
         }
         ExprNode::CharCount(x) => {
-            let fn_name = if is_pg { "CHAR_LENGTH(" } else { "LENGTH(" };
-            let mut c = ChunkList::from_raw(fn_name);
-            c.append(render_expr(ctx, dialect, *x, col_prefix, binds)?);
-            c.push_raw(")");
-            c
+            out.push_raw(if is_pg { "CHAR_LENGTH(" } else { "LENGTH(" });
+            emit_expr(ctx, dialect, *x, col_prefix, binds, out)?;
+            out.push_raw(")");
         }
         ExprNode::StartsWith(t, pid) => {
-            let lhs = render_expr(ctx, dialect, *t, col_prefix, binds)?;
-            let slot = binds.len();
-            binds.push(BindRecipe::Direct(*pid));
             let nullable = ctx.ty(*t).nullable;
-            let mut core = ChunkList::new();
+            if nullable {
+                out.push_raw("COALESCE(");
+            }
             if !bool_int {
-                core.push_raw("STARTS_WITH(");
-                core.append(lhs);
-                core.push_raw(", ");
-                core.push_bind(slot);
-                core.push_raw(")");
+                out.push_raw("STARTS_WITH(");
+                emit_expr(ctx, dialect, *t, col_prefix, binds, out)?;
+                let slot = binds.len();
+                binds.push(BindRecipe::Direct(*pid));
+                out.push_raw(", ");
+                out.push_bind(slot);
+                out.push_raw(")");
             } else {
-                core.push_raw("(INSTR(");
-                core.append(lhs);
-                core.push_raw(", ");
-                core.push_bind(slot);
-                core.push_raw(") = 1)");
+                out.push_raw("(INSTR(");
+                emit_expr(ctx, dialect, *t, col_prefix, binds, out)?;
+                let slot = binds.len();
+                binds.push(BindRecipe::Direct(*pid));
+                out.push_raw(", ");
+                out.push_bind(slot);
+                out.push_raw(") = 1)");
             }
             if nullable {
-                let mut wrapped = ChunkList::from_raw("COALESCE(");
-                wrapped.append(core);
-                wrapped.push_raw(&format!(", {false_lit})"));
-                wrapped
-            } else {
-                core
+                out.push_raw(", ");
+                out.push_raw(false_lit);
+                out.push_raw(")");
             }
         }
         ExprNode::EndsWith(t, pid) => {
-            let lhs = render_expr(ctx, dialect, *t, col_prefix, binds)?;
-            let slot = binds.len();
-            binds.push(BindRecipe::Direct(*pid));
+            // Single-evaluation suffix check:
+            // - Postgres: RIGHT(lhs, CHAR_LENGTH($s)) returns the last N chars (or all of lhs
+            //   if shorter, which can never equal $s; and "" when N = 0).
+            // - SQLite: SUBSTR(lhs, -LENGTH(?s), LENGTH(?s)) returns the last N chars (or all
+            //   of lhs if shorter, and "" when N = 0).
             let nullable = ctx.ty(*t).nullable;
-            let mut core = ChunkList::from_raw("(");
+            if nullable {
+                out.push_raw("COALESCE(");
+            }
+            out.push_raw("(");
             match dialect {
-                RelationalDialect::Postgres => {
-                    core.push_raw("CHAR_LENGTH(");
-                    core.append(lhs.clone());
-                    core.push_raw(") >= CHAR_LENGTH(");
-                    core.push_bind(slot);
-                    core.push_raw(") AND (RIGHT(");
-                    core.append(lhs);
-                    core.push_raw(", CHAR_LENGTH(");
-                    core.push_bind(slot);
-                    core.push_raw(")) COLLATE \"C\") = (");
-                    core.push_bind(slot);
-                    core.push_raw(" COLLATE \"C\")");
+                RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
+                    out.push_raw("(RIGHT(");
+                    emit_expr(ctx, dialect, *t, col_prefix, binds, out)?;
+                    let slot = binds.len();
+                    binds.push(BindRecipe::Direct(*pid));
+                    out.push_raw(", CHAR_LENGTH(");
+                    out.push_bind(slot);
+                    out.push_raw(")) COLLATE \"C\") = (");
+                    out.push_bind(slot);
+                    out.push_raw(" COLLATE \"C\")");
                 }
                 RelationalDialect::SqliteHeadless | RelationalDialect::SqliteChecked => {
-                    core.push_raw("LENGTH(");
-                    core.append(lhs.clone());
-                    core.push_raw(") >= LENGTH(");
-                    core.push_bind(slot);
-                    core.push_raw(") AND (SUBSTR(");
-                    core.append(lhs.clone());
-                    core.push_raw(", LENGTH(");
-                    core.append(lhs);
-                    core.push_raw(") - LENGTH(");
-                    core.push_bind(slot);
-                    core.push_raw(") + 1) COLLATE BINARY) = (");
-                    core.push_bind(slot);
-                    core.push_raw(" COLLATE BINARY)");
+                    out.push_raw("(SUBSTR(");
+                    emit_expr(ctx, dialect, *t, col_prefix, binds, out)?;
+                    let slot = binds.len();
+                    binds.push(BindRecipe::Direct(*pid));
+                    out.push_raw(", -LENGTH(");
+                    out.push_bind(slot);
+                    out.push_raw("), LENGTH(");
+                    out.push_bind(slot);
+                    out.push_raw(")) COLLATE BINARY) = (");
+                    out.push_bind(slot);
+                    out.push_raw(" COLLATE BINARY)");
                 }
             }
-            core.push_raw(")");
+            out.push_raw(")");
             if nullable {
-                let mut wrapped = ChunkList::from_raw("COALESCE(");
-                wrapped.append(core);
-                wrapped.push_raw(&format!(", {false_lit})"));
-                wrapped
-            } else {
-                core
+                out.push_raw(", ");
+                out.push_raw(false_lit);
+                out.push_raw(")");
             }
         }
         ExprNode::Matches(..) => return Err(RelationalShapeRefusal::TextPattern),
         ExprNode::Contains(t, pid) => {
-            let lhs = render_expr(ctx, dialect, *t, col_prefix, binds)?;
+            let nullable = ctx.ty(*t).nullable;
+            if nullable {
+                out.push_raw("COALESCE(");
+            }
+            out.push_raw(if !bool_int { "(STRPOS(" } else { "(INSTR(" });
+            emit_expr(ctx, dialect, *t, col_prefix, binds, out)?;
             let slot = binds.len();
             binds.push(BindRecipe::Direct(*pid));
-            let nullable = ctx.ty(*t).nullable;
-            let mut core = ChunkList::new();
-            if !bool_int {
-                core.push_raw("(STRPOS(");
-                core.append(lhs);
-                core.push_raw(", ");
-                core.push_bind(slot);
-                core.push_raw(") > 0)");
-            } else {
-                core.push_raw("(INSTR(");
-                core.append(lhs);
-                core.push_raw(", ");
-                core.push_bind(slot);
-                core.push_raw(") > 0)");
-            }
+            out.push_raw(", ");
+            out.push_bind(slot);
+            out.push_raw(") > 0)");
             if nullable {
-                let mut wrapped = ChunkList::from_raw("COALESCE(");
-                wrapped.append(core);
-                wrapped.push_raw(&format!(", {false_lit})"));
-                wrapped
-            } else {
-                core
+                out.push_raw(", ");
+                out.push_raw(false_lit);
+                out.push_raw(")");
             }
         }
         ExprNode::InSet(value, pid) => {
@@ -2201,48 +2374,63 @@ fn render_expr(
             if dialect == RelationalDialect::SqliteHeadless && ty.kind == ValueKind::F64 {
                 return Err(RelationalShapeRefusal::FloatMembership);
             }
+            let simple_col = matches!(
+                ctx.node(*value),
+                ExprNode::Field(_) | ExprNode::GroupSlot { .. }
+            );
             let operand = render_expr(ctx, dialect, *value, col_prefix, binds)?;
-            render_in_set(dialect, ty, operand, ctx.is_fallible(*value), *pid, binds)
+            emit_in_set(
+                dialect,
+                ty,
+                operand,
+                simple_col,
+                ctx.is_fallible(*value),
+                *pid,
+                binds,
+                out,
+            );
         }
         ExprNode::CaseWhen { arms, else_expr } => {
-            let mut c = ChunkList::from_raw("CASE");
+            out.push_raw("CASE");
             for &(cond, val) in arms {
-                c.push_raw(" WHEN ");
-                c.append(render_expr(ctx, dialect, cond, col_prefix, binds)?);
-                c.push_raw(" THEN ");
-                c.append(render_expr(ctx, dialect, val, col_prefix, binds)?);
+                out.push_raw(" WHEN ");
+                emit_expr(ctx, dialect, cond, col_prefix, binds, out)?;
+                out.push_raw(" THEN ");
+                emit_expr(ctx, dialect, val, col_prefix, binds, out)?;
             }
-            c.push_raw(" ELSE ");
-            c.append(render_expr(ctx, dialect, *else_expr, col_prefix, binds)?);
-            c.push_raw(" END");
-            c
+            out.push_raw(" ELSE ");
+            emit_expr(ctx, dialect, *else_expr, col_prefix, binds, out)?;
+            out.push_raw(" END");
         }
         ExprNode::GroupSlot {
             generation, slot, ..
         } => {
-            let col = format!("__g{generation}_{slot}");
-            if col_prefix.is_empty() {
-                ChunkList::from_raw(col)
-            } else {
-                ChunkList::from_raw(format!("{col_prefix}.{col}"))
+            if !col_prefix.is_empty() {
+                out.push_raw(col_prefix);
+                out.push_raw(".");
             }
+            out.push_raw(&format!("{}g{generation}_{slot}", ctx.syn));
         }
         _ => {
             return Err(RelationalShapeRefusal::UnsupportedOperator(
                 "unhandled expression node",
             ));
         }
-    })
+    }
+    Ok(())
 }
 
-fn render_in_set(
+#[allow(clippy::too_many_arguments)]
+fn emit_in_set(
     dialect: RelationalDialect,
     ty: ValueType,
     operand: ChunkList,
+    simple_col: bool,
     checked: bool,
     pid: ParamId,
     binds: &mut Vec<BindRecipe>,
-) -> ChunkList {
+    out: &mut ChunkList,
+) {
     let slot = binds.len();
     let pg = dialect.is_pg();
     if pg {
@@ -2254,32 +2442,41 @@ fn render_in_set(
         };
         if let Some(column) = array {
             binds.push(BindRecipe::Array(pid, column));
-            let mut sql = ChunkList::from_raw("(array_position(");
-            sql.push_bind(slot);
-            sql.push_raw(", ");
-            sql.append(operand);
-            sql.push_raw(") IS NOT NULL)");
-            return sql;
+            out.push_raw("(array_position(");
+            out.push_bind(slot);
+            out.push_raw(", ");
+            out.append(operand);
+            out.push_raw(") IS NOT NULL)");
+            return;
         }
     }
     binds.push(BindRecipe::JsonArray(pid));
-    let mut sql = ChunkList::new();
+    // For nullable complex/parameter-bearing expressions, bind the operand once via a
+    // single-row scalar subquery so parameters and fallible subexpressions are never
+    // emitted or evaluated twice.
+    let bind_once = ty.nullable && !simple_col;
+    let val_expr = if bind_once {
+        out.push_raw("(SELECT ");
+        ChunkList::from_raw("_e._v")
+    } else {
+        operand.clone()
+    };
     if ty.nullable {
-        sql.push_raw("(CASE WHEN ");
-        sql.append(operand.clone());
-        sql.push_raw(if pg {
+        out.push_raw("(CASE WHEN ");
+        out.append(val_expr.clone());
+        out.push_raw(if pg {
             " IS NULL THEN EXISTS (SELECT 1 FROM jsonb_array_elements("
         } else {
             " IS NULL THEN EXISTS (SELECT 1 FROM json_each("
         });
-        sql.push_bind(slot);
-        sql.push_raw(if pg {
+        out.push_bind(slot);
+        out.push_raw(if pg {
             "::jsonb) AS _e WHERE jsonb_typeof(_e) = 'null') ELSE "
         } else {
             ") WHERE type = 'null') ELSE "
         });
     }
-    sql.push_raw("COALESCE(");
+    out.push_raw("COALESCE(");
     if pg {
         let (prefix, suffix, item, kind) = match ty.kind {
             ValueKind::Bytes => ("UPPER(ENCODE(", ", 'hex'))", "_e #>> '{}'", "string"),
@@ -2287,56 +2484,95 @@ fn render_in_set(
             ValueKind::Bool => ("", "", "(_e)::boolean", "boolean"),
             ValueKind::F64 => ("", "", "(_e)::double precision", "number"),
             ValueKind::I64 | ValueKind::U64 => ("", "", "(_e)::bigint", "number"),
-            ValueKind::Decimal => ("", "", "(_e)::numeric", ""),
+            ValueKind::Decimal | ValueKind::Vector(_) => ("", "", "", ""),
             _ => unreachable!("membership requires a scalar operand"),
         };
-        sql.push_raw(prefix);
-        sql.append(operand);
-        sql.push_raw(suffix);
+        out.push_raw(prefix);
+        out.append(val_expr);
+        out.push_raw(suffix);
         // An empty IN subquery can suppress evaluation of its left expression.
         // A scalar array comparison evaluates both operands, even for an empty array.
-        sql.push_raw(if checked { " = ANY(ARRAY(" } else { " IN (" });
+        out.push_raw(if checked { " = ANY(ARRAY(" } else { " IN (" });
         if ty.kind == ValueKind::Decimal {
-            sql.push_raw("SELECT (_e)::numeric FROM jsonb_array_elements_text(");
-            sql.push_bind(slot);
-            sql.push_raw("::jsonb) AS _e WHERE _e IS NOT NULL");
+            out.push_raw("SELECT (_e)::numeric FROM jsonb_array_elements_text(");
+            out.push_bind(slot);
+            out.push_raw("::jsonb) AS _e WHERE _e IS NOT NULL");
+        } else if matches!(ty.kind, ValueKind::Vector(_)) {
+            out.push_raw("SELECT (_e)::vector FROM jsonb_array_elements_text(");
+            out.push_bind(slot);
+            out.push_raw("::jsonb) AS _e WHERE _e IS NOT NULL");
         } else {
-            sql.push_raw(&format!("SELECT {item} FROM jsonb_array_elements("));
-            sql.push_bind(slot);
-            sql.push_raw(&format!("::jsonb) AS _e WHERE jsonb_typeof(_e) = '{kind}'"));
+            out.push_raw(&format!("SELECT {item} FROM jsonb_array_elements("));
+            out.push_bind(slot);
+            out.push_raw(&format!("::jsonb) AS _e WHERE jsonb_typeof(_e) = '{kind}'"));
         }
         if checked {
-            sql.push_raw(")");
+            out.push_raw(")");
         }
-        sql.push_raw("), FALSE)");
+        out.push_raw("), FALSE)");
     } else {
         let hex = matches!(
             ty.kind,
-            ValueKind::Bytes | ValueKind::Uuid | ValueKind::Decimal
+            ValueKind::Bytes | ValueKind::Uuid | ValueKind::Decimal | ValueKind::Vector(_)
         );
         if hex {
-            sql.push_raw("HEX(");
+            out.push_raw("HEX(");
         }
-        sql.append(operand);
+        out.append(val_expr);
         if hex {
-            sql.push_raw(")");
+            out.push_raw(")");
         }
         if matches!(ty.kind, ValueKind::Str | ValueKind::Enum(_)) {
-            sql.push_raw(" COLLATE BINARY");
+            out.push_raw(" COLLATE BINARY");
         }
-        let item = if ty.kind == ValueKind::F64 {
-            "_linqr_f64(value)"
+        out.push_raw(" IN (SELECT ");
+        if ty.kind == ValueKind::F64 {
+            out.push_raw(sqlite_udf::F64);
+            out.push_raw("(value)");
         } else {
-            "value"
-        };
-        sql.push_raw(&format!(" IN (SELECT {item} FROM json_each("));
-        sql.push_bind(slot);
-        sql.push_raw(")), 0)");
+            out.push_raw("value");
+        }
+        out.push_raw(" FROM json_each(");
+        out.push_bind(slot);
+        out.push_raw(")), 0)");
     }
     if ty.nullable {
-        sql.push_raw(" END)");
+        out.push_raw(" END)");
     }
-    sql
+    if bind_once {
+        out.push_raw(if pg {
+            " FROM LATERAL (SELECT "
+        } else {
+            " FROM (SELECT "
+        });
+        out.append(operand);
+        out.push_raw(" AS _v) AS _e)");
+    }
+}
+
+fn emit_binary(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    id: ExprId,
+    col_prefix: &str,
+    binds: &mut Vec<BindRecipe>,
+    out: &mut ChunkList,
+) -> Result<(), RelationalShapeRefusal> {
+    if matches!(ctx.ty(id).kind, ValueKind::Str | ValueKind::Enum(_)) {
+        match dialect {
+            RelationalDialect::Postgres | RelationalDialect::PostgresPgVector => {
+                out.push_raw("(");
+                emit_expr(ctx, dialect, id, col_prefix, binds, out)?;
+                out.push_raw(" COLLATE \"C\")");
+            }
+            RelationalDialect::SqliteHeadless | RelationalDialect::SqliteChecked => {
+                emit_expr(ctx, dialect, id, col_prefix, binds, out)?;
+                out.push_raw(" COLLATE BINARY");
+            }
+        }
+        return Ok(());
+    }
+    emit_expr(ctx, dialect, id, col_prefix, binds, out)
 }
 
 fn render_binary(
@@ -2346,22 +2582,32 @@ fn render_binary(
     col_prefix: &str,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<ChunkList, RelationalShapeRefusal> {
-    let mut chunks = render_expr(ctx, dialect, id, col_prefix, binds)?;
-    if matches!(ctx.ty(id).kind, ValueKind::Str | ValueKind::Enum(_)) {
-        match dialect {
-            RelationalDialect::Postgres => {
-                let mut wrapped = ChunkList::from_raw("(");
-                wrapped.append(chunks);
-                wrapped.push_raw(" COLLATE \"C\")");
-                return Ok(wrapped);
+    let mut out = ChunkList::new();
+    emit_binary(ctx, dialect, id, col_prefix, binds, &mut out)?;
+    Ok(out)
+}
+
+fn emit_ranked(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    id: ExprId,
+    col_prefix: &str,
+    binds: &mut Vec<BindRecipe>,
+    out: &mut ChunkList,
+) -> Result<(), RelationalShapeRefusal> {
+    match ctx.ty(id).enum_meta().map(|m| m.variants) {
+        None => emit_binary(ctx, dialect, id, col_prefix, binds, out),
+        Some(variants) => {
+            out.push_raw("CASE ");
+            emit_binary(ctx, dialect, id, col_prefix, binds, out)?;
+            for (i, v) in variants.iter().enumerate() {
+                let value = v.replace('\'', "''");
+                out.push_raw(&format!(" WHEN '{value}' THEN {i}"));
             }
-            RelationalDialect::SqliteHeadless | RelationalDialect::SqliteChecked => {
-                chunks.push_raw(" COLLATE BINARY");
-                return Ok(chunks);
-            }
+            out.push_raw(" END");
+            Ok(())
         }
     }
-    Ok(chunks)
 }
 
 fn render_ranked(
@@ -2371,20 +2617,49 @@ fn render_ranked(
     col_prefix: &str,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<ChunkList, RelationalShapeRefusal> {
-    let sql = render_binary(ctx, dialect, id, col_prefix, binds)?;
-    Ok(match ctx.ty(id).enum_meta().map(|m| m.variants) {
-        None => sql,
-        Some(variants) => {
-            let mut out = ChunkList::from_raw("CASE ");
-            out.append(sql);
-            for (i, v) in variants.iter().enumerate() {
-                let value = v.replace('\'', "''");
-                out.push_raw(&format!(" WHEN '{value}' THEN {i}"));
+    let mut out = ChunkList::new();
+    emit_ranked(ctx, dialect, id, col_prefix, binds, &mut out)?;
+    Ok(out)
+}
+
+fn emit_order(
+    ctx: &ExprCtx<'_>,
+    dialect: RelationalDialect,
+    ordering: &PhysicalOrdering,
+    alias: &str,
+    binds: &mut Vec<BindRecipe>,
+    out: &mut ChunkList,
+) -> Result<(), RelationalShapeRefusal> {
+    if let PhysicalOrdering::By(keys) = ordering {
+        for (idx, key) in keys.iter().enumerate() {
+            if idx > 0 {
+                out.push_raw(", ");
             }
-            out.push_raw(" END");
-            out
+            if dialect.capabilities().pgvector && key.dir == SortDir::Desc {
+                if let ExprNode::VectorDistance {
+                    metric: linqr::VectorMetric::InnerProduct,
+                    lhs,
+                    rhs,
+                } = ctx.node(key.expr)
+                {
+                    // `pgvector` HNSW/IVFFlat `vector_ip_ops` indexes accelerate `ORDER BY col <#> $1 ASC`,
+                    // which orders descending inner product with NULLs last identically to `-(col <#> $1) DESC NULLS LAST`.
+                    out.push_raw("(");
+                    emit_expr(ctx, dialect, *lhs, alias, binds, out)?;
+                    out.push_raw(" <#> ");
+                    emit_expr(ctx, dialect, *rhs, alias, binds, out)?;
+                    out.push_raw(") ASC NULLS LAST");
+                    continue;
+                }
+            }
+            emit_ranked(ctx, dialect, key.expr, alias, binds, out)?;
+            out.push_raw(match key.dir {
+                SortDir::Asc => " ASC NULLS FIRST",
+                SortDir::Desc => " DESC NULLS LAST",
+            });
         }
-    })
+    }
+    Ok(())
 }
 
 fn render_order(
@@ -2394,19 +2669,9 @@ fn render_order(
     alias: &str,
     binds: &mut Vec<BindRecipe>,
 ) -> Result<ChunkList, RelationalShapeRefusal> {
-    let mut parts = Vec::new();
-    if let PhysicalOrdering::By(keys) = ordering {
-        for key in keys {
-            let mut expr = render_ranked(ctx, dialect, key.expr, alias, binds)?;
-            let direction = match key.dir {
-                SortDir::Asc => " ASC NULLS FIRST",
-                SortDir::Desc => " DESC NULLS LAST",
-            };
-            expr.push_raw(direction);
-            parts.push(expr);
-        }
-    }
-    Ok(ChunkList::join(parts, ", "))
+    let mut out = ChunkList::new();
+    emit_order(ctx, dialect, ordering, alias, binds, &mut out)?;
+    Ok(out)
 }
 
 // Each term is non-null without requiring any particular value or type from the checked
@@ -2611,226 +2876,105 @@ fn render_block_subquery(
     Ok(sql)
 }
 
-// ============================================================================
-// Engine-neutral relational driver values and parameter validation
-// ============================================================================
 
-/// Driver-neutral bound relational parameter value.
-#[derive(Clone, Debug, PartialEq)]
-pub enum RelationalValue {
-    Null,
-    Bool(bool),
-    I64(i64),
-    F64(f64),
-    Text(String),
-    Bytes(Vec<u8>),
-    /// Days since 1970-01-01.
-    Date(i32),
-    /// Microseconds since 1970-01-01T00:00:00Z.
-    Timestamp(i64),
-    Uuid(u128),
-    Array(ColType, Vec<Scalar>),
-}
+mod params;
+pub use params::*;
 
-/// Reason a runtime [`Scalar`] cannot be bound into a signed-64-bit relational parameter.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RelationalValueIssue {
-    InvalidScalar(EncodeError),
-    EmbeddedNul { param_index: usize },
-    NonFiniteFloat,
-    UnsignedOverflow { value: u64 },
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::lower_to_physical;
+    use linqr::prelude::*;
+    use linqr::Fetch;
 
-fn has_embedded_nul(s: &Scalar) -> bool {
-    match s {
-        Scalar::Str(text) => text.contains('\0'),
-        Scalar::Sym(sym) => sym.name().contains('\0'),
-        Scalar::List(items) => items.iter().any(has_embedded_nul),
-        _ => false,
+    #[derive(Queryable, Clone, Debug)]
+    struct Item {
+        id: i64,
+        tag: Option<String>,
+        alt: Option<String>,
     }
-}
 
-/// Validates a runtime [`Scalar`] against relational 64-bit signed integer, finite float, and NUL-free text domains.
-pub fn check_relational_scalar(
-    value: &Scalar,
-    param_index: usize,
-) -> Result<(), RelationalValueIssue> {
-    if let Some(err) = value.invalid_reason() {
-        return Err(RelationalValueIssue::InvalidScalar(err.clone()));
-    }
-    if has_embedded_nul(value) {
-        return Err(RelationalValueIssue::EmbeddedNul { param_index });
-    }
-    if value.non_finite() {
-        return Err(RelationalValueIssue::NonFiniteFloat);
-    }
-    let unsigned_overflow = |v: &Scalar| match v {
-        Scalar::U64(n) if *n > i64::MAX as u64 => Some(*n),
-        _ => None,
-    };
-    let overflow = match value {
-        Scalar::List(items) => items.iter().find_map(unsigned_overflow),
-        v => unsigned_overflow(v),
-    };
-    if let Some(value) = overflow {
-        return Err(RelationalValueIssue::UnsignedOverflow { value });
-    }
-    Ok(())
-}
+    #[test]
+    fn complex_ends_with_and_nullable_in_set_emit_operand_once() {
+        let fallback = "fallback".to_string();
+        let suffix = "fix".to_string();
+        let plan_ew = Plan::<Item>::new()
+            .query(|r| r.tag.unwrap_or(fallback.clone()).ends_with(suffix.as_str()));
+        let (tpl_ew, _) = lower_to_physical(None, &plan_ew, Fetch::All).unwrap();
 
-/// Converts a single validated column [`Scalar`] into a [`RelationalValue`].
-pub fn scalar_to_relational(value: &Scalar, bool_as_integer: bool) -> RelationalValue {
-    match value {
-        Scalar::Null => RelationalValue::Null,
-        Scalar::Bool(b) => {
-            if bool_as_integer {
-                RelationalValue::I64(i64::from(*b))
-            } else {
-                RelationalValue::Bool(*b)
-            }
+        for dialect in [RelationalDialect::SqliteChecked, RelationalDialect::Postgres] {
+            let compiled = compile_relational(&tpl_ew, dialect, false).unwrap();
+            // Slot 0 is `fallback` inside COALESCE(tag, ?1); it must be emitted once.
+            let slot0_count = compiled
+                .chunks
+                .as_slice()
+                .iter()
+                .filter(|c| **c == SqlChunk::Bind(0))
+                .count();
+            assert_eq!(slot0_count, 1, "ends_with duplicated lhs bind in {dialect:?}");
         }
-        Scalar::I64(n) => RelationalValue::I64(*n),
-        Scalar::U64(u) => RelationalValue::I64(*u as i64),
-        Scalar::Str(s) => RelationalValue::Text(s.clone()),
-        Scalar::Sym(t) => RelationalValue::Text(t.name().to_owned()),
-        Scalar::Bytes(b) => RelationalValue::Bytes(b.clone()),
-        Scalar::F64(v) => RelationalValue::F64(if v.0 == 0.0 { 0.0 } else { v.0 }),
-        Scalar::Timestamp(micros) if bool_as_integer => RelationalValue::I64(*micros),
-        Scalar::Date(days) if bool_as_integer => RelationalValue::I64(i64::from(*days)),
-        Scalar::Uuid(v) if bool_as_integer => RelationalValue::Bytes(v.to_be_bytes().to_vec()),
-        Scalar::Timestamp(micros) => RelationalValue::Timestamp(*micros),
-        Scalar::Date(days) => RelationalValue::Date(*days),
-        Scalar::Uuid(v) => RelationalValue::Uuid(*v),
-        Scalar::Decimal(d) => {
-            if bool_as_integer {
-                RelationalValue::Bytes(d.to_ordered_bytes().to_vec())
-            } else {
-                RelationalValue::Text(d.to_string())
-            }
-        }
-        Scalar::List(_) => unreachable!("list parameters require an array bind recipe"),
-        Scalar::Invalid(_) => unreachable!("invalid scalars are refused before conversion"),
-    }
-}
 
-/// Validates `params` and materializes `binds` into [`RelationalValue`]s.
-pub fn bind_relational_params(
-    binds: &[BindRecipe],
-    params: &[Scalar],
-    dialect: RelationalDialect,
-) -> Result<Vec<RelationalValue>, RelationalValueIssue> {
-    for (idx, p) in params.iter().enumerate() {
-        check_relational_scalar(p, idx)?;
-    }
-    let bool_as_int = dialect.bool_as_integer();
-    let mut out = Vec::with_capacity(binds.len());
-    for recipe in binds {
-        let val = match recipe {
-            BindRecipe::Direct(pid) => scalar_to_relational(&params[pid.0 as usize], bool_as_int),
-            BindRecipe::JsonArray(pid) => {
-                let Scalar::List(items) = &params[pid.0 as usize] else {
-                    unreachable!("JsonArray binds a Scalar::List")
-                };
-                RelationalValue::Text(format_json_array(items, bool_as_int))
-            }
-            BindRecipe::Array(pid, ty) => {
-                let Scalar::List(items) = &params[pid.0 as usize] else {
-                    unreachable!("Array binds a Scalar::List")
-                };
-                RelationalValue::Array(*ty, items.clone())
-            }
-        };
-        out.push(val);
-    }
-    Ok(out)
-}
+        let targets = [Some("a".to_string()), None];
+        let plan_in = Plan::<Item>::new()
+            .query(q!(|r| (if r.id > 0 { r.tag } else { r.alt }).is_in(targets.as_slice())));
+        let (tpl_in, _) = lower_to_physical(None, &plan_in, Fetch::All).unwrap();
 
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                write!(out, "\\u{:04x}", c as u32).unwrap();
-            }
-            c => out.push(c),
+        for dialect in [RelationalDialect::SqliteChecked, RelationalDialect::Postgres] {
+            let compiled = compile_relational(&tpl_in, dialect, false).unwrap();
+            let sql = compiled.render_sql(dialect.placeholder_style());
+            // Slot 0 is `0i64` inside `r.id > ?1`; complex nullable operand is bound once via `_e._v`.
+            let slot0_count = compiled
+                .chunks
+                .as_slice()
+                .iter()
+                .filter(|c| **c == SqlChunk::Bind(0))
+                .count();
+            assert_eq!(slot0_count, 1, "nullable is_in duplicated operand bind in {dialect:?}: {sql}");
         }
     }
-    out.push('"');
-}
 
-/// Formats a slice of validated column [`Scalar`]s as an RFC-8259 JSON array without external
-/// dependencies.
-pub fn format_json_array(items: &[Scalar], sqlite: bool) -> String {
-    let mut out = String::with_capacity(2 + items.len() * 8);
-    out.push('[');
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
+    #[test]
+    fn pgvector_dialect_compiles_distance_operators_and_ip_index_sort() {
+        #[derive(Queryable)]
+        struct Doc {
+            id: u64,
+            embedding: linqr::Vector<3>,
         }
-        match item {
-            Scalar::Bytes(bytes) => {
-                out.push('"');
-                for byte in bytes {
-                    write!(out, "{byte:02X}").unwrap();
-                }
-                out.push('"');
-            }
-            Scalar::Uuid(value) => {
-                write!(out, "\"{value:032X}\"").unwrap();
-            }
-            Scalar::Decimal(value) => {
-                if sqlite {
-                    out.push('"');
-                    for byte in value.to_ordered_bytes() {
-                        write!(out, "{byte:02X}").unwrap();
-                    }
-                    out.push('"');
-                } else {
-                    write!(out, "\"{value}\"").unwrap();
-                }
-            }
-            Scalar::Bool(value) => {
-                if sqlite {
-                    out.push(if *value { '1' } else { '0' });
-                } else {
-                    out.push_str(if *value { "true" } else { "false" });
-                }
-            }
-            Scalar::Null => out.push_str("null"),
-            Scalar::I64(value) | Scalar::Timestamp(value) => {
-                write!(out, "{value}").unwrap();
-            }
-            Scalar::Date(value) => {
-                write!(out, "{value}").unwrap();
-            }
-            Scalar::U64(value) => {
-                write!(out, "{value}").unwrap();
-            }
-            // SQLite's JSON decimal parser can round a finite f64 to an adjacent
-            // value. An i64 JSON token transports every bit through json_each.
-            Scalar::F64(value) if sqlite => {
-                write!(out, "{}", value.0.to_bits() as i64).unwrap();
-            }
-            Scalar::F64(value) => {
-                let f = if value.0 == 0.0 { 0.0 } else { value.0 };
-                debug_assert!(f.is_finite());
-                write!(out, "{f}").unwrap();
-            }
-            Scalar::Str(value) => push_json_str(&mut out, value),
-            Scalar::Sym(value) => push_json_str(&mut out, value.name()),
-            Scalar::List(_) => unreachable!("a membership list holds column values"),
-            Scalar::Invalid(_) => {
-                unreachable!("invalid scalars are refused before JSON serialization")
-            }
-        }
+        let target = linqr::Vector::new([1.0, 0.0, 0.0]);
+
+        let l2_plan = Doc::plan()
+            .order_by(|d| (d.embedding.l2_distance(&target), d.id))
+            .take(5)
+            .select(|d| (d.id, d.embedding.l2_distance(&target)));
+        let (l2_tpl, _) = lower_to_physical(None, &l2_plan, Fetch::All).unwrap();
+        assert!(compile_relational(&l2_tpl, RelationalDialect::Postgres, false).is_err());
+        let l2_sql = compile_relational(&l2_tpl, RelationalDialect::PostgresPgVector, false)
+            .unwrap()
+            .render_sql(PlaceholderStyle::DollarNumbered);
+        assert!(l2_sql.contains("<->"), "expected <-> in {l2_sql}");
+        assert!(l2_sql.contains("::vector"), "expected ::vector cast in {l2_sql}");
+
+        let ip_plan = Doc::plan()
+            .order_by(|d| d.embedding.inner_product(&target).desc())
+            .take(5)
+            .select(|d| (d.id, d.embedding.inner_product(&target)));
+        let (ip_tpl, _) = lower_to_physical(None, &ip_plan, Fetch::All).unwrap();
+        let ip_sql = compile_relational(&ip_tpl, RelationalDialect::PostgresPgVector, false)
+            .unwrap()
+            .render_sql(PlaceholderStyle::DollarNumbered);
+        assert!(
+            ip_sql.contains("<#>") && ip_sql.contains("ASC NULLS LAST"),
+            "expected HNSW-friendly `<#> ... ASC NULLS LAST` in {ip_sql}"
+        );
+
+        let cos_plan = Doc::plan().select(|d| d.embedding.cosine_distance(&target));
+        let (cos_tpl, _) = lower_to_physical(None, &cos_plan, Fetch::All).unwrap();
+        let cos_sql = compile_relational(&cos_tpl, RelationalDialect::PostgresPgVector, false)
+            .unwrap()
+            .render_sql(PlaceholderStyle::DollarNumbered);
+        assert!(
+            cos_sql.contains("<=>") && cos_sql.contains("LN(CASE WHEN v IS NOT NULL THEN -1.0::double precision"),
+            "expected guarded <=> in {cos_sql}"
+        );
     }
-    out.push(']');
-    out
 }

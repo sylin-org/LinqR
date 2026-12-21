@@ -20,11 +20,12 @@ pub use fold::{
 };
 
 use crate::plan::{
-    expression_is_fallible, CmpOp, ColType, ExprId, ExprNode, FieldId, GroupSegment, ParamId,
-    PhysicalJoinKind, PhysicalOrdering, PhysicalSemiJoin, PhysicalSubquery, PhysicalWindow,
-    ProjectionShape, QueryBlock, Scalar, Schema, SortDir, SortSpec, TerminalDemand, TypedNode,
-    ValueKind, ValueType, TRIM_WHITESPACE,
+    expression_is_fallible, ArithOp, CmpOp, ColType, ExprId, ExprNode, FieldId, GroupSegment,
+    ParamId, PhysicalJoinKind, PhysicalOrdering, PhysicalSemiJoin, PhysicalSubquery,
+    PhysicalWindow, ProjectionShape, QueryBlock, Scalar, Schema, SortDir, SortSpec,
+    TerminalDemand, TypedNode, ValueKind, ValueType, TRIM_WHITESPACE,
 };
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -46,28 +47,47 @@ pub fn collection_name(schema: &Schema) -> String {
     {
         return name.to_owned();
     }
-    let mut out = String::new();
-    for (i, ch) in schema.entity.chars().enumerate() {
-        if ch.is_uppercase() && i > 0 {
-            out.push('_');
-        }
-        out.extend(ch.to_lowercase());
-    }
-    let vowel_before_y =
-        out.len() >= 2 && matches!(out.as_bytes()[out.len() - 2], b'a' | b'e' | b'i' | b'o' | b'u');
-    if out.ends_with('y') && !vowel_before_y {
-        out.pop();
-        out.push_str("ies");
-    } else if out.ends_with('s')
-        || out.ends_with('x')
-        || out.ends_with("ch")
-        || out.ends_with("sh")
-    {
-        out.push_str("es");
-    } else {
-        out.push('s');
-    }
-    out
+    crate::default_plural_name(schema.entity)
+}
+
+/// Dialect capabilities for document pipeline compilation.
+///
+/// Allows each document adapter (`linqr-jsondoc`, `linqr-mongodb`) to declare its
+/// native capabilities upfront so [`DocumentCompiler`] emits the exact target
+/// pipeline in a single pass with zero post-compilation AST rewriting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DocDialect {
+    /// Engine supports exact fixed-point decimal division (`$exactDecimalDiv`).
+    pub exact_decimal_div: bool,
+    /// Engine supports native exact fixed-point decimal multiplication (`$exactDecimalMul`);
+    /// when `false`, multiplication lowers to checked Decimal128 aggregation operators.
+    pub native_exact_decimal_mul: bool,
+    /// Engine's `$toLower` / `$toUpper` perform full-Unicode case folding.
+    pub unicode_case_fold: bool,
+    /// Engine orders binary byte strings lexicographically byte-by-byte.
+    pub bytes_order: bool,
+    /// Engine evaluates `ExprNode::VectorDistance` operators (`$vecL2`, `$vecCosine`, `$vecInner`).
+    pub vector_distance: bool,
+}
+
+impl DocDialect {
+    /// Full-capability in-process document interpreter (`linqr-jsondoc`).
+    pub const JSONDOC: Self = Self {
+        exact_decimal_div: true,
+        native_exact_decimal_mul: true,
+        unicode_case_fold: true,
+        bytes_order: true,
+        vector_distance: true,
+    };
+
+    /// MongoDB server aggregation pipeline dialect (`linqr-mongodb`).
+    pub const MONGODB: Self = Self {
+        exact_decimal_div: false,
+        native_exact_decimal_mul: false,
+        unicode_case_fold: false,
+        bytes_order: false,
+        vector_distance: false,
+    };
 }
 
 /// Engine-agnostic document value AST holding operators, dotted paths, and structural constants,
@@ -82,12 +102,8 @@ pub enum DocVal {
     I64(i64),
     F64(f64),
     Str(String),
-    Doc(Vec<(String, DocVal)>),
+    Doc(Vec<(Cow<'static, str>, DocVal)>),
     Arr(Vec<DocVal>),
-    /// Exact fixed-point division, for interpreters that can preserve the decimal domain.
-    ExactDecimalDiv(Box<[DocVal; 2]>),
-    /// Exact fixed-point multiplication, with lowering available for Decimal128 engines.
-    ExactDecimalMul(Box<[DocVal; 2]>),
     /// Runtime query parameter hole (bound from `&[Scalar]` at execution time).
     Param(ParamId),
     /// String parameter bound as an anchored, PCRE-escaped prefix regex (`^prefix`).
@@ -98,8 +114,8 @@ pub enum DocVal {
     Relation(RelationSlot),
 }
 
-pub(crate) fn d<const N: usize>(pairs: [(&str, DocVal); N]) -> DocVal {
-    DocVal::Doc(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+pub(crate) fn d<const N: usize>(pairs: [(&'static str, DocVal); N]) -> DocVal {
+    DocVal::Doc(pairs.into_iter().map(|(k, v)| (Cow::Borrowed(k), v)).collect())
 }
 pub(crate) fn arr<const N: usize>(items: [DocVal; N]) -> DocVal {
     DocVal::Arr(items.into())
@@ -237,6 +253,8 @@ pub(crate) struct Cx<'a> {
     pub(crate) strip_left_prefix: usize,
     pub(crate) fold: Option<&'a RefCell<FoldCaptures>>,
     pub(crate) bytes_order_op: &'a Cell<Option<&'static str>>,
+    pub(crate) syn: &'a str,
+    pub(crate) dialect: DocDialect,
 }
 
 impl Cx<'_> {
@@ -280,7 +298,7 @@ impl Cx<'_> {
             cap.borrow_mut().group_slots.insert((generation, slot));
             lit_str(format!("$$this.g{generation}_{slot}"))
         } else {
-            lit_str(format!("$__g{generation}_{slot}"))
+            lit_str(format!("${}g{generation}_{slot}", self.syn))
         }
     }
 
@@ -330,7 +348,7 @@ impl Cx<'_> {
 
     /// Aggregation expression with LinqR's two-valued, null-as-absent semantics.
     pub(crate) fn agg(&self, id: ExprId) -> DocVal {
-        let many = |op: &str, v: &[ExprId]| {
+        let many = |op: &'static str, v: &[ExprId]| {
             d([(op, DocVal::Arr(v.iter().map(|x| self.test(*x)).collect()))])
         };
         match self.node(id) {
@@ -392,13 +410,21 @@ impl Cx<'_> {
             ExprNode::Arith(op, l, r) => {
                 let (a, b) = (self.agg(*l), self.agg(*r));
                 match self.ty(id).kind {
-                    ValueKind::Decimal => fold::checked_decimal_arith(*op, a, b),
+                    ValueKind::Decimal => fold::checked_decimal_arith(self.dialect, *op, a, b),
                     ValueKind::I64 => fold::checked_i64_arith(*op, a, b),
                     ValueKind::U64 => fold::checked_u64_arith(*op, a, b),
                     ValueKind::F64 => fold::checked_f64_arith(*op, a, b),
                     ValueKind::Null => null(),
                     other => unreachable!("unsupported arithmetic kind `{other:?}`"),
                 }
+            }
+            ExprNode::VectorDistance { metric, lhs, rhs } => {
+                let op_name = match metric {
+                    linqr::VectorMetric::L2 => "$vecL2",
+                    linqr::VectorMetric::Cosine => "$vecCosine",
+                    linqr::VectorMetric::InnerProduct => "$vecInner",
+                };
+                d([(op_name, arr([self.agg(*lhs), self.agg(*rhs)]))])
             }
             ExprNode::IsNull(x) => d([("$lte", arr([self.agg(*x), null()]))]),
             ExprNode::IsNotNull(x) => present(self.agg(*x)),
@@ -474,7 +500,7 @@ impl Cx<'_> {
         }
     }
 
-    fn unless_null(&self, x: ExprId, op: &str) -> DocVal {
+    fn unless_null(&self, x: ExprId, op: &'static str) -> DocVal {
         let value = d([(op, self.agg(x))]);
         if self.nullable(x) {
             fold::cond(present(self.agg(x)), value, null())
@@ -503,15 +529,17 @@ impl Cx<'_> {
     pub(crate) fn matcher(&self, id: ExprId) -> DocVal {
         let field = |x: ExprId| match self.node(x) {
             ExprNode::Field(f) => Some(self.path(*f)),
-            ExprNode::GroupSlot { generation, slot, .. } => Some(format!("__g{generation}_{slot}")),
+            ExprNode::GroupSlot { generation, slot, .. } => Some(format!("{}g{generation}_{slot}", self.syn)),
             _ => None,
         };
         let param = |x: ExprId| match self.node(x) {
             ExprNode::Param(p) => Some(*p),
             _ => None,
         };
-        let on = |path: String, op: &str, value: DocVal| DocVal::Doc(vec![(path, d([(op, value)]))]);
-        let many = |op: &str, v: &[ExprId]| {
+        let on = |path: String, op: &'static str, value: DocVal| {
+            DocVal::Doc(vec![(Cow::Owned(path), d([(op, value)]))])
+        };
+        let many = |op: &'static str, v: &[ExprId]| {
             d([(op, DocVal::Arr(v.iter().map(|x| self.matcher(*x)).collect()))])
         };
 
@@ -531,9 +559,9 @@ impl Cx<'_> {
             ExprNode::And(v) => many("$and", v),
             ExprNode::Or(v) => many("$or", v),
             ExprNode::Not(x) => d([("$nor", arr([self.matcher(*x)]))]),
-            ExprNode::Field(f) => DocVal::Doc(vec![(self.path(*f), lit_bool(true))]),
+            ExprNode::Field(f) => DocVal::Doc(vec![(Cow::Owned(self.path(*f)), lit_bool(true))]),
             ExprNode::GroupSlot { generation, slot, .. } => {
-                DocVal::Doc(vec![(format!("__g{generation}_{slot}"), lit_bool(true))])
+                DocVal::Doc(vec![(Cow::Owned(format!("{}g{generation}_{slot}", self.syn)), lit_bool(true))])
             }
             ExprNode::Cmp(op, l, r) => {
                 let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
@@ -564,7 +592,7 @@ impl Cx<'_> {
                 d([("$expr", self.agg(id))])
             }
             ExprNode::IsNull(x) => match field(*x) {
-                Some(path) => DocVal::Doc(vec![(path, null())]),
+                Some(path) => DocVal::Doc(vec![(Cow::Owned(path), null())]),
                 None => d([("$expr", self.agg(id))]),
             },
             ExprNode::IsNotNull(x) => match field(*x) {
@@ -604,20 +632,20 @@ impl Cx<'_> {
         &self,
         keys: &[SortSpec],
         materialize: bool,
-    ) -> (Vec<(String, DocVal)>, Vec<(String, DocVal)>) {
+    ) -> (Vec<(Cow<'static, str>, DocVal)>, Vec<(Cow<'static, str>, DocVal)>) {
         let (mut computed, mut spec, mut seen) = (Vec::new(), Vec::new(), Vec::<String>::new());
         for (i, k) in keys.iter().enumerate() {
             let direct = match self.node(k.expr) {
                 ExprNode::Field(f) if !self.ty(k.expr).is_enum() => Some(self.path(*f)),
                 ExprNode::GroupSlot { generation, slot, .. } if !self.ty(k.expr).is_enum() => {
-                    Some(format!("__g{generation}_{slot}"))
+                    Some(format!("{}g{generation}_{slot}", self.syn))
                 }
                 _ => None,
             };
             let temporary = format!("{SORT_FIELD_PREFIX}{i}");
             let source_name = direct.as_ref().unwrap_or(&temporary);
             let name = if direct.is_none() || materialize {
-                computed.push((temporary.clone(), self.ranked(k.expr)));
+                computed.push((Cow::Owned(temporary.clone()), self.ranked(k.expr)));
                 &temporary
             } else {
                 source_name
@@ -625,18 +653,18 @@ impl Cx<'_> {
             if !seen.contains(source_name) {
                 seen.push(source_name.clone());
                 spec.push((
-                    name.clone(),
+                    Cow::Owned(name.clone()),
                     lit_i32(if k.dir == SortDir::Asc { 1 } else { -1 }),
                 ));
             }
         }
-        spec.push(("_id".to_owned(), lit_i32(1)));
+        spec.push((Cow::Borrowed("_id"), lit_i32(1)));
         (computed, spec)
     }
 
     fn sort(&self, keys: &[SortSpec], out: &mut Vec<DocVal>) {
         let (computed, spec) = self.sort_fields(keys, false);
-        let temporaries: Vec<DocVal> = computed.iter().map(|(name, _)| lit_str(name.clone())).collect();
+        let temporaries: Vec<DocVal> = computed.iter().map(|(name, _)| lit_str(name.as_ref())).collect();
         if !computed.is_empty() {
             out.push(d([("$addFields", DocVal::Doc(computed))]));
         }
@@ -649,8 +677,11 @@ impl Cx<'_> {
     pub(crate) fn projected_fields<'a>(
         &'a self,
         exprs: &'a [ExprId],
-    ) -> impl Iterator<Item = (String, DocVal)> + 'a {
-        exprs.iter().enumerate().map(|(i, e)| (format!("c{i}"), self.agg(*e)))
+    ) -> impl Iterator<Item = (Cow<'static, str>, DocVal)> + 'a {
+        exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (Cow::Owned(format!("c{i}")), self.agg(*e)))
     }
 
     fn compile_semi_join(
@@ -671,21 +702,21 @@ impl Cx<'_> {
 
             let left_path = self.path(left_key);
             let right_path = match sj.right.groups.last() {
-                Some(segment) => format!("__g{}_{}", segment.group.generation, right_slot),
+                Some(segment) => format!("{}g{}_{}", self.syn, segment.group.generation, right_slot),
                 None => right_col.path.join("."),
             };
 
             let var_name = format!("k{i}");
             let var_ref = lit_str(format!("$${var_name}"));
             let right_ref = lit_str(format!("${right_path}"));
-            let_vars.push((var_name, lit_str(format!("$left.{left_path}"))));
+            let_vars.push((Cow::Owned(var_name), lit_str(format!("$left.{left_path}"))));
             match_preds.push(present(var_ref.clone()));
             match_preds.push(present(right_ref.clone()));
             match_preds.push(d([("$eq", arr([right_ref, var_ref]))]));
         }
 
         let mut foreign = Vec::new();
-        compile_subquery(&sj.right, self.bytes_order_op, &mut foreign)?;
+        compile_subquery(&sj.right, self.dialect, self.bytes_order_op, &mut foreign)?;
         if !match_preds.is_empty() {
             foreign.push(d([(
                 "$match",
@@ -836,25 +867,50 @@ fn validate_join_key(ty: ColType) -> Result<(), DocShapeRefusal> {
     }
 }
 
-fn validate_nodes(nodes: &[TypedNode]) -> Result<(), DocShapeRefusal> {
-    if nodes.iter().any(|n| matches!(n.op, ExprNode::Matches(..))) {
-        return Err(DocShapeRefusal::Operator("wildcard text predicate"));
+fn validate_nodes(nodes: &[TypedNode], dialect: DocDialect) -> Result<(), DocShapeRefusal> {
+    for n in nodes {
+        match n.op {
+            ExprNode::Matches(..) => {
+                return Err(DocShapeRefusal::Operator("wildcard text predicate"));
+            }
+            ExprNode::Lower(_) | ExprNode::Upper(_) if !dialect.unicode_case_fold => {
+                return Err(DocShapeRefusal::Operator(
+                    "Unicode case folding (MongoDB $toLower/$toUpper are ASCII-only)",
+                ));
+            }
+            ExprNode::Arith(ArithOp::Div, ..)
+                if !dialect.exact_decimal_div && n.ty.kind == ValueKind::Decimal =>
+            {
+                return Err(DocShapeRefusal::Operator("exact Decimal division"));
+            }
+            ExprNode::VectorDistance { .. } if !dialect.vector_distance => {
+                return Err(DocShapeRefusal::Operator("vector distance"));
+            }
+            _ if !dialect.vector_distance && matches!(n.ty.kind, ValueKind::Vector(_)) => {
+                return Err(DocShapeRefusal::Operator("vector column"));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
 
 fn compile_subquery(
     sub: &PhysicalSubquery,
+    dialect: DocDialect,
     bytes_order_op: &Cell<Option<&'static str>>,
     out: &mut Vec<DocVal>,
 ) -> Result<(), DocShapeRefusal> {
-    validate_nodes(&sub.nodes)?;
+    validate_nodes(&sub.nodes, dialect)?;
+    let syn_prefix = crate::conflict_free_prefix_for_schema(sub.schema);
     let cx = Cx {
         schema: sub.schema,
         nodes: &sub.nodes,
         strip_left_prefix: 0,
         fold: None,
         bytes_order_op,
+        syn: &syn_prefix,
+        dialect,
     };
     cx.compile_groups(&sub.groups, out)?;
     let _ = cx.compile_block_slice(&sub.blocks, out)?;
@@ -935,13 +991,21 @@ impl DocumentCompiler {
         tpl: &PhysicalTemplate,
         exact_output_total: bool,
     ) -> Result<DocPipeline, DocShapeRefusal> {
-        validate_nodes(&tpl.nodes)?;
+        Self::compile_with_dialect(tpl, DocDialect::JSONDOC, exact_output_total)
+    }
+
+    pub fn compile_with_dialect(
+        tpl: &PhysicalTemplate,
+        dialect: DocDialect,
+        exact_output_total: bool,
+    ) -> Result<DocPipeline, DocShapeRefusal> {
+        validate_nodes(&tpl.nodes, dialect)?;
         let bytes_order_op = Cell::new(None);
         let mut out = Vec::new();
 
         // 1. Multi-relation `INNER JOIN` / `LEFT JOIN` tree (if any).
         if let Some(join) = &tpl.join {
-            compile_subquery(&join.base, &bytes_order_op, &mut out)?;
+            compile_subquery(&join.base, dialect, &bytes_order_op, &mut out)?;
             let total_steps = join.steps.len();
             for (step_idx, step) in join.steps.iter().enumerate() {
                 let strip_left = (total_steps - 1) - step_idx;
@@ -965,14 +1029,14 @@ impl DocumentCompiler {
                     let var_name = format!("k{i}");
                     let var_ref = lit_str(format!("$${var_name}"));
                     let right_ref = lit_str(format!("${right_path}"));
-                    let_vars.push((var_name, lit_str(format!("${left_path}"))));
+                    let_vars.push((Cow::Owned(var_name), lit_str(format!("${left_path}"))));
                     match_preds.push(present(var_ref.clone()));
                     match_preds.push(present(right_ref.clone()));
                     match_preds.push(d([("$eq", arr([right_ref, var_ref]))]));
                 }
 
                 let mut foreign = Vec::new();
-                compile_subquery(&step.right, &bytes_order_op, &mut foreign)?;
+                compile_subquery(&step.right, dialect, &bytes_order_op, &mut foreign)?;
                 if !match_preds.is_empty() {
                     foreign.push(d([(
                         "$match",
@@ -1009,6 +1073,7 @@ impl DocumentCompiler {
                     )]),
                 )]));
 
+                let syn_prefix = crate::conflict_free_prefix(tpl);
                 if !step.filters.is_empty() {
                     let step_cx = Cx {
                         schema: tpl.schema,
@@ -1016,6 +1081,8 @@ impl DocumentCompiler {
                         strip_left_prefix: strip_left,
                         fold: None,
                         bytes_order_op: &bytes_order_op,
+                        syn: &syn_prefix,
+                        dialect,
                     };
                     for &fid in &step.filters {
                         out.push(d([("$match", step_cx.matcher(fid))]));
@@ -1025,12 +1092,15 @@ impl DocumentCompiler {
         }
 
         // 2. Root groups (`$group` / `.distinct()`) and post-group / ungrouped blocks.
+        let syn_prefix = crate::conflict_free_prefix(tpl);
         let cx = Cx {
             schema: tpl.schema,
             nodes: &tpl.nodes,
             strip_left_prefix: 0,
             fold: None,
             bytes_order_op: &bytes_order_op,
+            syn: &syn_prefix,
+            dialect,
         };
         cx.compile_groups(&tpl.groups, &mut out)?;
         let established = if matches!(tpl.demand, TerminalDemand::Aggregate(_)) {
@@ -1060,9 +1130,12 @@ impl DocumentCompiler {
                             if let Some(last_seg) = last_group {
                                 let g = last_seg.group.generation;
                                 let width = last_seg.group.slots.len();
-                                let mut fields = vec![("_id".to_owned(), lit_i32(0))];
+                                let mut fields = vec![(Cow::Borrowed("_id"), lit_i32(0))];
                                 for i in 0..width {
-                                    fields.push((format!("c{i}"), lit_str(format!("$__g{g}_{i}"))));
+                                    fields.push((
+                                        Cow::Owned(format!("c{i}")),
+                                        lit_str(format!("${}g{g}_{i}", cx.syn)),
+                                    ));
                                 }
                                 out.push(d([("$project", DocVal::Doc(fields))]));
                                 projected = Some(width);
@@ -1071,7 +1144,7 @@ impl DocumentCompiler {
                             }
                         }
                         ProjectionShape::Exprs(es) => {
-                            let mut fields = vec![("_id".to_owned(), lit_i32(0))];
+                            let mut fields = vec![(Cow::Borrowed("_id"), lit_i32(0))];
                             fields.extend(cx.projected_fields(es));
                             out.push(d([("$project", DocVal::Doc(fields))]));
                             projected = Some(es.len());
@@ -1095,8 +1168,8 @@ impl DocumentCompiler {
                     // A bare count lets the engine discard a preceding projection.
                     // Consume every checked expression in the same constant-space fold.
                     let mut fields = vec![
-                        ("_id".to_owned(), null()),
-                        ("n".to_owned(), d([("$sum", lit_i32(1))])),
+                        (Cow::Borrowed("_id"), null()),
+                        (Cow::Borrowed("n"), d([("$sum", lit_i32(1))])),
                     ];
                     fields.extend(cx.projected_fields(&tpl.projection_checks)
                         .map(|(name, value)| (name, d([("$min", present(value))]))));
@@ -1106,7 +1179,7 @@ impl DocumentCompiler {
             }
             TerminalDemand::Exists => {
                 out.push(d([("$limit", lit_i64(1))]));
-                let mut fields = vec![("_id".to_owned(), lit_i32(1))];
+                let mut fields = vec![(Cow::Borrowed("_id"), lit_i32(1))];
                 fields.extend(cx.projected_fields(&tpl.projection_checks)
                     .map(|(name, value)| (name, present(value))));
                 out.push(d([("$project", DocVal::Doc(fields))]));
@@ -1114,11 +1187,18 @@ impl DocumentCompiler {
             }
         };
 
+        let bytes_order_op = bytes_order_op.get();
+        if !dialect.bytes_order {
+            if let Some(op) = bytes_order_op {
+                return Err(DocShapeRefusal::Operator(op));
+            }
+        }
+
         Ok(DocPipeline {
             stages: out,
             result,
             outputs: tpl.output_types(),
-            bytes_order_op: bytes_order_op.get(),
+            bytes_order_op,
             relation_slots: count_relation_slots(tpl),
         })
     }
@@ -1130,17 +1210,35 @@ pub fn compile_filter_matcher(
     tpl: &PhysicalTemplate,
     filter: ExprId,
 ) -> Result<(DocVal, Option<&'static str>), DocShapeRefusal> {
-    validate_nodes(&tpl.nodes)?;
+    compile_filter_matcher_with_dialect(tpl, filter, DocDialect::JSONDOC)
+}
+
+/// Compiles a filter expression from `tpl` into a `$match` [`DocVal`] for a specific [`DocDialect`].
+pub fn compile_filter_matcher_with_dialect(
+    tpl: &PhysicalTemplate,
+    filter: ExprId,
+    dialect: DocDialect,
+) -> Result<(DocVal, Option<&'static str>), DocShapeRefusal> {
+    validate_nodes(&tpl.nodes, dialect)?;
     let bytes_order_op = Cell::new(None);
+    let syn_prefix = crate::conflict_free_prefix(tpl);
     let cx = Cx {
         schema: tpl.schema,
         nodes: &tpl.nodes,
         strip_left_prefix: 0,
         fold: None,
         bytes_order_op: &bytes_order_op,
+        syn: &syn_prefix,
+        dialect,
     };
     let doc = cx.matcher(filter);
-    Ok((doc, bytes_order_op.get()))
+    let bytes_op = bytes_order_op.get();
+    if !dialect.bytes_order {
+        if let Some(op) = bytes_op {
+            return Err(DocShapeRefusal::Operator(op));
+        }
+    }
+    Ok((doc, bytes_op))
 }
 
 static DOC_CACHE: ArtifactCache<DocPipeline> = ArtifactCache::new();

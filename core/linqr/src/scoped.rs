@@ -5,16 +5,27 @@
 //! Storage enforces mandatory row filters on each relation before lowering its user stages.
 
 use crate::collections::{try_run, MemSource, Owned};
-use crate::entity::Queryable;
+use crate::entity::{FromRow, Queryable};
 use crate::ir::{EvalError, Filter, LogicalPlan, OrderState, Plan};
-use crate::query::{IntoFilter, LinqSource, PlanAlgebraError};
+use crate::query::{Executor, Fetch, IntoFilter, LinqSource, PlanAlgebraError};
+use crate::question::{Measures, Question};
 use std::borrow::Borrow;
 
 /// A source carrying a private mandatory row filter ahead of stage 0.
+///
+/// Over reusable sources (`&[T]`, `&Vec<T>`, etc.), `&Scoped<S>` implements [`LinqSource`], so
+/// querying, counting, streaming, joining, or calling `.seam()` on a `Scoped` handle borrows it
+/// automatically without consuming it. Over one-shot [`Owned`] collections, `Scoped<Owned<C>>`
+/// implements [`LinqSource`] by value and moves surviving elements out on execution.
 pub struct Scoped<S: LinqSource> {
     source: S,
     filter: Filter<S::Entity>,
 }
+
+/// Internal by-value runnable wrapper around [`Scoped`] used for owned query execution and inline
+/// join arguments while keeping reusable [`Scoped`] handles auto-borrowed on `.` method calls.
+#[doc(hidden)]
+pub struct OwnedScoped<S: LinqSource>(pub(crate) Scoped<S>);
 
 impl<S: LinqSource + Clone> Clone for Scoped<S> {
     fn clone(&self) -> Self {
@@ -22,9 +33,23 @@ impl<S: LinqSource + Clone> Clone for Scoped<S> {
     }
 }
 
-impl<S: LinqSource> LinqSource for Scoped<S> {
+impl<S: LinqSource + Clone> Clone for OwnedScoped<S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<S: LinqSource> LinqSource for OwnedScoped<S> {
     type Entity = S::Entity;
     type Family = S::Family;
+}
+
+impl<C> LinqSource for Scoped<Owned<C>>
+where
+    Owned<C>: MemSource,
+{
+    type Entity = <Owned<C> as LinqSource>::Entity;
+    type Family = <Owned<C> as LinqSource>::Family;
 }
 
 impl<S: LinqSource + Clone> LinqSource for &Scoped<S> {
@@ -51,15 +76,70 @@ impl<S: LinqSource> Scoped<S> {
 #[doc(hidden)]
 pub trait BaseMemSource: MemSource {}
 
-/// An already scoped handle can only narrow its input. This consumes the handle
-/// so one-shot sources can add predicates without cloning their rows.
-pub trait NarrowScope: LinqSource {
+/// An already scoped handle can only narrow its input.
+pub trait NarrowScope {
+    type Entity: Queryable;
+    #[doc(hidden)]
+    type OwnedSource: LinqSource<Entity = Self::Entity>;
+
     fn narrow(self, filter: &Filter<Self::Entity>) -> Self;
+
+    #[doc(hidden)]
+    fn into_owned_source(self) -> Self::OwnedSource;
+}
+
+/// Marker for one-shot handles whose input is consumed on execution (`Scoped<Owned<C>>`, `ScopedFeed<S>`).
+#[doc(hidden)]
+pub trait OneShotSource: NarrowScope + LinqSource<Entity = <Self as NarrowScope>::Entity> {}
+
+/// Marker for reusable scoped handles whose queries execute through `&Self` without consuming the handle.
+#[doc(hidden)]
+pub trait ReusableScope: NarrowScope + Clone {
+    type Family;
+    type Borrowed<'r>: LinqSource<Entity = Self::Entity, Family = Self::Family>
+    where
+        Self: 'r;
+
+    fn borrow_source(&self) -> Self::Borrowed<'_>;
 }
 
 impl<S: LinqSource> NarrowScope for Scoped<S> {
+    type Entity = S::Entity;
+    type OwnedSource = OwnedScoped<S>;
+
     fn narrow(self, filter: &Filter<Self::Entity>) -> Self {
         Self::new(self.source, self.filter.then(filter))
+    }
+
+    fn into_owned_source(self) -> Self::OwnedSource {
+        OwnedScoped(self)
+    }
+}
+
+impl<S: LinqSource> NarrowScope for OwnedScoped<S> {
+    type Entity = S::Entity;
+    type OwnedSource = Self;
+
+    fn narrow(self, filter: &Filter<Self::Entity>) -> Self {
+        Self(self.0.narrow(filter))
+    }
+
+    fn into_owned_source(self) -> Self::OwnedSource {
+        self
+    }
+}
+
+impl<C> OneShotSource for Scoped<Owned<C>> where Owned<C>: MemSource {}
+
+impl<S: LinqSource + Clone> ReusableScope for Scoped<S> {
+    type Family = S::Family;
+    type Borrowed<'r>
+        = &'r Self
+    where
+        Self: 'r;
+
+    fn borrow_source(&self) -> &Self {
+        self
     }
 }
 
@@ -112,25 +192,51 @@ where
     }
 }
 
-impl<S: MemSource> MemSource for Scoped<S> {
-    type Item = S::Item;
-    const ORDER: OrderState = S::ORDER;
-
-    fn validate_input(&self) -> Result<(), EvalError> {
+impl<S: MemSource> Scoped<S> {
+    fn check_input(&self) -> Result<(), EvalError> {
         self.source.validate_input()?;
         self.filter.validate()
     }
 
+    fn known_exact_len(&self) -> Option<usize> {
+        if self.filter.is_identity() {
+            self.source.exact_len()
+        } else {
+            None
+        }
+    }
+
+    fn direct_rows(&self) -> Option<crate::collections::prepared::Rows<'_, S::Entity>> {
+        if self.filter.is_identity() {
+            self.source.as_rows()
+        } else {
+            None
+        }
+    }
+
+    fn counts_own_input(&self) -> bool {
+        self.filter.is_identity() && self.source.cursor_counts_own_input()
+    }
+}
+
+impl<S: MemSource> MemSource for OwnedScoped<S> {
+    type Item = S::Item;
+    const ORDER: OrderState = S::ORDER;
+
+    fn validate_input(&self) -> Result<(), EvalError> {
+        self.0.check_input()
+    }
+
     fn exact_len(&self) -> Option<usize> {
-        if self.filter.is_identity() { self.source.exact_len() } else { None }
+        self.0.known_exact_len()
     }
 
     fn as_rows(&self) -> Option<crate::collections::prepared::Rows<'_, Self::Entity>> {
-        if self.filter.is_identity() { self.source.as_rows() } else { None }
+        self.0.direct_rows()
     }
 
     fn cursor_counts_own_input(&self) -> bool {
-        self.filter.is_identity() && self.source.cursor_counts_own_input()
+        self.0.counts_own_input()
     }
 
     fn open_mem_cursor<'a, Out: 'a>(
@@ -143,28 +249,28 @@ impl<S: MemSource> MemSource for Scoped<S> {
         Self: 'a,
         Self::Item: 'a,
     {
-        self.validate_input()?;
-        let merged = if self.filter.is_identity() {
+        self.0.check_input()?;
+        let merged = if self.0.filter.is_identity() {
             plan
         } else {
-            prepend_scope_logical(&self.filter, &plan)
+            prepend_scope_logical(&self.0.filter, &plan)
         };
-        self.source.open_mem_cursor(merged, facts, map)
+        self.0.source.open_mem_cursor(merged, facts, map)
     }
 
     fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
-        try_run(self.source, &self.filter)
+        try_run(self.0.source, &self.0.filter)
     }
 
     fn try_visit_until(
         self,
         mut visit: impl FnMut(Self::Item) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
-        if self.filter.is_identity() {
-            return self.source.try_visit_until(visit);
+        if self.0.filter.is_identity() {
+            return self.0.source.try_visit_until(visit);
         }
-        let mut keep = crate::collections::keeper(self.filter.prepare()?);
-        self.source.try_visit_until(|item| {
+        let mut keep = crate::collections::keeper(self.0.filter.prepare()?);
+        self.0.source.try_visit_until(|item| {
             if keep(item.borrow())? {
                 visit(item)
             } else {
@@ -181,28 +287,27 @@ impl<S: MemSource> MemSource for Scoped<S> {
     }
 }
 
-impl<S: MemSource + Clone> MemSource for &Scoped<S> {
-    type Item = S::Item;
-    const ORDER: OrderState = S::ORDER;
+impl<C> MemSource for Scoped<Owned<C>>
+where
+    Owned<C>: MemSource,
+{
+    type Item = <Owned<C> as MemSource>::Item;
+    const ORDER: OrderState = <Owned<C> as MemSource>::ORDER;
 
     fn validate_input(&self) -> Result<(), EvalError> {
-        Scoped::<S>::validate_input(self)
+        self.check_input()
     }
 
     fn exact_len(&self) -> Option<usize> {
-        Scoped::<S>::exact_len(self)
+        self.known_exact_len()
     }
 
     fn as_rows(&self) -> Option<crate::collections::prepared::Rows<'_, Self::Entity>> {
-        Scoped::<S>::as_rows(self)
+        self.direct_rows()
     }
 
     fn cursor_counts_own_input(&self) -> bool {
-        Scoped::<S>::cursor_counts_own_input(self)
-    }
-
-    fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
-        Scoped::clone(self).try_into_items()
+        self.counts_own_input()
     }
 
     fn open_mem_cursor<'a, Out: 'a>(
@@ -215,21 +320,117 @@ impl<S: MemSource + Clone> MemSource for &Scoped<S> {
         Self: 'a,
         Self::Item: 'a,
     {
-        Scoped::clone(self).open_mem_cursor(plan, facts, map)
+        OwnedScoped(self).open_mem_cursor(plan, facts, map)
+    }
+
+    fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
+        OwnedScoped(self).try_into_items()
     }
 
     fn try_visit_until(
         self,
         visit: impl FnMut(Self::Item) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
-        Scoped::clone(self).try_visit_until(visit)
+        OwnedScoped(self).try_visit_until(visit)
     }
 
     fn try_for_each_item(
         self,
         visit: impl FnMut(Self::Item) -> Result<(), EvalError>,
     ) -> Result<(), EvalError> {
-        Scoped::clone(self).try_for_each_item(visit)
+        OwnedScoped(self).try_for_each_item(visit)
+    }
+}
+
+impl<S: MemSource + Clone> MemSource for &Scoped<S> {
+    type Item = S::Item;
+    const ORDER: OrderState = S::ORDER;
+
+    fn validate_input(&self) -> Result<(), EvalError> {
+        self.check_input()
+    }
+
+    fn exact_len(&self) -> Option<usize> {
+        self.known_exact_len()
+    }
+
+    fn as_rows(&self) -> Option<crate::collections::prepared::Rows<'_, Self::Entity>> {
+        self.direct_rows()
+    }
+
+    fn cursor_counts_own_input(&self) -> bool {
+        self.counts_own_input()
+    }
+
+    fn try_into_items(self) -> Result<Vec<Self::Item>, EvalError> {
+        OwnedScoped(Scoped::clone(self)).try_into_items()
+    }
+
+    fn open_mem_cursor<'a, Out: 'a>(
+        self,
+        plan: LogicalPlan<Self::Entity>,
+        facts: crate::monitor::RunFacts,
+        map: impl FnMut(Self::Item, &LogicalPlan<Self::Entity>) -> Result<Out, EvalError> + 'a,
+    ) -> Result<(crate::monitor::RunFacts, crate::collections::MemRowCursor<'a, Out>), EvalError>
+    where
+        Self: 'a,
+        Self::Item: 'a,
+    {
+        OwnedScoped(Scoped::clone(self)).open_mem_cursor(plan, facts, map)
+    }
+
+    fn try_visit_until(
+        self,
+        visit: impl FnMut(Self::Item) -> Result<bool, EvalError>,
+    ) -> Result<(), EvalError> {
+        OwnedScoped(Scoped::clone(self)).try_visit_until(visit)
+    }
+
+    fn try_for_each_item(
+        self,
+        visit: impl FnMut(Self::Item) -> Result<(), EvalError>,
+    ) -> Result<(), EvalError> {
+        OwnedScoped(Scoped::clone(self)).try_for_each_item(visit)
+    }
+}
+
+impl<S: Executor + Clone> Executor for &Scoped<S> {
+    type Error = S::Error;
+
+    fn exec_fetch<Out: FromRow>(
+        &self,
+        plan: &LogicalPlan<Self::Entity>,
+        fetch: Fetch,
+    ) -> Result<Vec<Out>, Self::Error> {
+        let merged = if self.filter.is_identity() {
+            plan.clone()
+        } else {
+            prepend_scope_logical(&self.filter, plan)
+        };
+        self.source.exec_fetch(&merged, fetch)
+    }
+
+    fn exec_count(&self, plan: &LogicalPlan<Self::Entity>) -> Result<usize, Self::Error> {
+        let merged = if self.filter.is_identity() {
+            plan.clone()
+        } else {
+            prepend_scope_logical(&self.filter, plan)
+        };
+        self.source.exec_count(&merged)
+    }
+
+    fn exec_aggregate<Out: FromRow>(
+        &self,
+        question: &Question<Self::Entity, Measures<Out>>,
+    ) -> Result<Out, Self::Error> {
+        if self.filter.is_identity() {
+            return self.source.exec_aggregate(question);
+        }
+        let scoped_q = Question::new(
+            prepend_scope_logical(&self.filter, question.plan()),
+            question.terminal().clone(),
+        );
+        self.source.exec_aggregate(&scoped_q)
     }
 }
 

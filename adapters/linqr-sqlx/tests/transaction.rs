@@ -856,3 +856,111 @@ async fn a_postgres_evaluation_error_ends_the_callers_transaction_unless_a_savep
     assert_eq!(Postgres::pool(&pool).table::<TxPgStep>().count().await?, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlx_sqlite_refuses_lossy_i64_in_f64_column_and_classifies_covering_index() -> anyhow::Result<()> {
+    #[derive(Queryable, Debug, PartialEq)]
+    struct Metric {
+        id: i64,
+        val: f64,
+    }
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::query("CREATE TABLE metrics (id INTEGER PRIMARY KEY, val NUMERIC NOT NULL)")
+        .execute(&pool)
+        .await?;
+    sqlx::query("CREATE INDEX idx_metrics_val ON metrics (val)")
+        .execute(&pool)
+        .await?;
+    // 2^53 is exact in f64; 2^53 + 1 would silently round if coerced via sqlite3_column_double.
+    sqlx::query("INSERT INTO metrics (id, val) VALUES (1, 9007199254740992), (2, 9007199254740993)")
+        .execute(&pool)
+        .await?;
+
+    let db = SqlxSqlite::pool(&pool);
+    let metrics = db.table::<Metric>();
+
+    let exact: Vec<f64> = metrics.query(|m| m.id == 1).select(|m| m.val).all().await?;
+    assert_eq!(exact, vec![9_007_199_254_740_992.0]);
+
+    let lossy = metrics.query(|m| m.id == 2).select(|m| m.val).all().await;
+    assert!(
+        matches!(lossy, Err(StorageError::Engine(_))),
+        "expected refusal for 2^53 + 1 in f64 column, got {lossy:?}"
+    );
+
+    let explained = metrics.order_by(|m| m.val).select(|m| m.val).explain().await?;
+    assert!(
+        explained
+            .steps
+            .iter()
+            .any(|step| step.operation.contains("INDEX") && step.kind == linqr_store::StepKind::Index),
+        "expected covering index scan to classify as StepKind::Index, got {:?}",
+        explained.steps
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloned_sqlx_pools_share_database_identity_and_distinct_pools_suggest_seam() -> anyhow::Result<()> {
+    #[derive(Queryable, Debug, PartialEq)]
+    struct LeftRow {
+        id: i64,
+        right_id: i64,
+    }
+    #[derive(Queryable, Debug, PartialEq)]
+    struct RightRow {
+        id: i64,
+        label: String,
+    }
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::query("CREATE TABLE left_rows (id INTEGER PRIMARY KEY, right_id INTEGER NOT NULL)")
+        .execute(&pool)
+        .await?;
+    sqlx::query("CREATE TABLE right_rows (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO left_rows VALUES (1, 10)")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO right_rows VALUES (10, 'ok')")
+        .execute(&pool)
+        .await?;
+
+    // Two distinct Db wrappers over cloned handles of the SAME pool can join natively.
+    let db_a = SqlxSqlite::from_pool(pool.clone());
+    let db_b = SqlxSqlite::from_pool(pool.clone());
+    let joined: Vec<(i64, String)> = db_a
+        .table::<LeftRow>()
+        .inner_join(&db_b.table::<RightRow>(), |l, r| l.right_id == r.id)
+        .select(|l, r| (l.id, r.label))
+        .all()
+        .await?;
+    assert_eq!(joined, vec![(1, "ok".into())]);
+
+    // Separate pool instances are refused with the `.seam()` hint.
+    let other_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    let db_other = SqlxSqlite::from_pool(other_pool);
+    let err = db_a
+        .table::<LeftRow>()
+        .inner_join(&db_other.table::<RightRow>(), |l, r| l.right_id == r.id)
+        .select(|l, r| (l.id, r.label))
+        .all()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("use .seam() to execute across database boundaries"),
+        "expected .seam() hint in error, got: {err}"
+    );
+    Ok(())
+}

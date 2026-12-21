@@ -11,11 +11,15 @@ members = [
     "adapters/linqr-sqlx",
     "adapters/linqr-jsondoc",
     "adapters/linqr-mongodb",
+    "adapters/linqr-parquet",
+    "adapters/linqr-redb",
+    "adapters/linqr-qdrant",
     "adapters/linqr-stream",
     "adapters/linqr-fs",
     "adapters/linqr-cedar",
     "adapters/linqr-garde",
     "adapters/linqr-wire",
+    "adapters/linqr-codec",
     "integration",
     "integration/live",
     "integration/edition-2021",
@@ -47,10 +51,13 @@ linqr-sqlite = { path = "adapters/linqr-sqlite", version = "=0.2.0-rc.2" }
 linqr-sqlx = { path = "adapters/linqr-sqlx", version = "=0.2.0-rc.2" }
 linqr-jsondoc = { path = "adapters/linqr-jsondoc", version = "=0.2.0-rc.2" }
 linqr-mongodb = { path = "adapters/linqr-mongodb", version = "=0.2.0-rc.2" }
+linqr-parquet = { path = "adapters/linqr-parquet", version = "=0.2.0-rc.2" }
+linqr-redb = { path = "adapters/linqr-redb", version = "=0.2.0-rc.2" }
 linqr-fs = { path = "adapters/linqr-fs", version = "=0.2.0-rc.2" }
 linqr-stream = { path = "adapters/linqr-stream", version = "=0.2.0-rc.2" }
 linqr-cedar = { path = "adapters/linqr-cedar", version = "=0.2.0-rc.2" }
 linqr-garde = { path = "adapters/linqr-garde", version = "=0.2.0-rc.2" }
+linqr-wire = { path = "adapters/linqr-wire", version = "=0.2.0-rc.2" }
 mongodb = { version = "3.11", features = ["sync"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

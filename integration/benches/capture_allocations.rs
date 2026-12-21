@@ -60,19 +60,24 @@ fn main() {
 
     #[derive(Queryable)]
     struct Ticket {
+        id: u64,
         open: bool,
         points: i64,
     }
     let tickets = vec![Ticket {
+        id: 42,
         open: true,
         points: 9,
     }];
     let filter = Ticket::plan().query(|t| t.open);
     let search = filter.clone().exists();
+    let first_q = filter.clone().one();
     let total = filter.clone().sum(|t| t.points);
     let bind = count(|_| black_box(&tickets).ask(&total));
     let saved = count(|_| black_box(&tickets).apply(&filter).exists().run().unwrap());
     let hit = count(|_| black_box(&tickets).ask(&search).run().unwrap());
+    let one = count(|_| black_box(&tickets).ask(&first_q).run().unwrap());
+    let found = count(|_| black_box(&tickets).find(42).run().unwrap());
     let sum = count(|_| black_box(&tickets).ask(&total).run().unwrap());
     let ready = count(|_| {
         use std::future::{Future, IntoFuture};
@@ -83,8 +88,8 @@ fn main() {
             Poll::Ready(Ok(9))
         );
     });
-    println!("Allocations per 1,000 warm Vec calls: bind {bind}, apply + exists {saved}, saved exists {hit}, saved sum {sum}, first poll {ready}");
-    assert_eq!([bind, saved, hit, sum, ready], [0; 5]);
+    println!("Allocations per 1,000 warm Vec calls: bind {bind}, apply + exists {saved}, saved exists {hit}, saved one {one}, find(42) {found}, saved sum {sum}, first poll {ready}");
+    assert_eq!([bind, saved, hit, one, found, sum, ready], [0; 7]);
 
     use futures_util::{stream, FutureExt};
     use std::future::IntoFuture;
@@ -105,4 +110,24 @@ fn main() {
         initial, refreshed,
         "refreshes must not allocate for a saved Vec search"
     );
+
+    let sqlite = linqr_sqlite::Sqlite::in_memory().unwrap();
+    let sql_tickets = sqlite.create_table::<Ticket>().unwrap();
+    sqlite.insert(&tickets).unwrap();
+    let sql_one = count(|_| {
+        let got: Option<Ticket> = black_box(&sql_tickets).ask(&first_q).run().unwrap();
+        assert_eq!(got.unwrap().id, 42);
+    });
+    let sql_sum = count(|_| {
+        let got = black_box(&sql_tickets).ask(&total).run().unwrap();
+        assert_eq!(got, 9);
+    });
+    let jsondoc = linqr_jsondoc::JsonDoc::new();
+    let doc_tickets = jsondoc.collection::<Ticket>();
+    jsondoc.insert(&tickets).unwrap();
+    let doc_one = count(|_| {
+        let got: Option<Ticket> = black_box(&doc_tickets).ask(&first_q).run().unwrap();
+        assert_eq!(got.unwrap().id, 42);
+    });
+    println!("Allocations per 1,000 warm adapter calls: Sqlite saved one {sql_one}, Sqlite saved sum {sql_sum}, JsonDoc saved one {doc_one}");
 }

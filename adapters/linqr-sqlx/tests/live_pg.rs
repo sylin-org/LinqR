@@ -61,7 +61,9 @@ fn postgres_is_certified_across_its_supported_capabilities_and_every_mutant_is_c
         .filter(|capability| {
             !matches!(
                 capability,
-                CapabilityTag::ExactDecimalDivision | CapabilityTag::TextPattern
+                CapabilityTag::ExactDecimalDivision
+                    | CapabilityTag::TextPattern
+                    | CapabilityTag::VectorDistance
             )
         })
         .collect();

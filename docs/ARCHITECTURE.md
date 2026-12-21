@@ -28,7 +28,10 @@ Rust expression -> logical plan ---+-- stream -> incremental O(1) evaluation
 `Exec` / `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify`,
 and `Router<T>`. **Store** (`linqr-store`) translates plans and join DAGs into value-free
 templates, provides the universal `Db<D>` / `Dataset<D, T>` driver shells, compiles SQL
-(`feature = "sql"`, including `advise_indexes`) and document pipelines (`feature = "doc"`),
+(`feature = "sql"`, including `pgvector` and `advise_indexes`), document pipelines (`feature = "doc"`),
+columnar projection and row-group pruning plans (`feature = "columnar"`), key-value
+access plans with order-preserving key encoding (`feature = "kv"`), and vector search
+pre-filter / Top-K plans (`feature = "vector"`),
 and pairs with `linqr-conformance`. **Adapters** connect concrete engines, live streams,
 filesystems, policy languages, and wire boundaries. [ADR 0013](adr/0013-an-agnostic-core.md)
 and [ADR 0043](adr/0043-minimalist-ddd-topology-and-unified-execution.md) record these boundaries.
@@ -40,21 +43,24 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 
 | Path | Tier | Contents |
 | --- | --- | --- |
-| `core/linqr-macros` | core | `#[derive(Queryable)]` (>128-column direct proxy fields, `Option<Nested>`, unit enums), `#[derive(Projection)]` (value constructors without `*Proj` leak), `q!` (single- and multi-row), `filter!`, `#[rules]` (`#[must]` / `#[should]`), `#[guard(..)]` |
+| `core/linqr-macros` | core | `#[derive(Queryable)]` (>128-column direct proxy fields, `Option<Nested>`, unit enums with optional `rename_all`/`rename`), `#[derive(Projection)]` (value constructors without `*Proj` leak), `q!` (single- and multi-row), `filter!`, `#[rules]` (`#[must]` / `#[should]`), `#[guard(..)]` |
 | `core/linqr` | core | entity contract, capture, logical plans (`ScalarRow`, backward column pruning), `Exec` / `Rows` / `Pages` / `Monitor`, `seek_after`, composite & `left_join`, `Rel<A, B>`, in-memory execution, `policy`, `guard` (`Permit<T>`), `verify`, `router` (`Router<T>`) |
 | `core/linqr-fixture` | core | sample entities for workspace tests |
-| `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler + `advise_indexes`, `doc` pipeline compiler, fused reference evaluators |
+| `storage/linqr-store` | storage | value-free `PhysicalTemplate`, `lower_to_physical`, `lower_join_to_physical`, `ArtifactCache`, `StorageError`, universal `Db<'a, D>` / `Dataset<'a, D, T>`, `sql` compiler (`pgvector` + `advise_indexes`), `doc` pipeline compiler, `columnar` projection/row-group pruning compiler, `kv` order-preserving key-access compiler, `vector` pre-filter/Top-K search compiler, fused reference evaluators |
 | `storage/linqr-store-macros` | storage | `#[relational(..)]` table and column naming attribute |
-| `storage/linqr-conformance` | storage | 42 capabilities, order-state comparison, 27 deliberately altered drivers, `certify`, schema-driven row generation |
-| `adapters/linqr-sqlite` | adapter | zero-Tokio, zero-`serde_json` `Sqlite` (`in_memory`, `open`), `SyncDriver` and `AsyncDriver` (one cursor for both), checked integer/float/decimal UDFs, Unicode case folding, headless `compile_sqlite` |
-| `adapters/linqr-sqlx` | adapter & bridge | `Postgres` (`pool`, `tx`, `connect`) and `SqlxSqlite` (`pool`, `tx`) over `sqlx`, plus `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
+| `storage/linqr-conformance` | storage | 43 capabilities, order-state comparison, 28 deliberately altered drivers, `certify`, schema-driven row generation |
+| `adapters/linqr-sqlite` | adapter | zero-Tokio, zero-`serde_json` `Sqlite` (`in_memory`, `open`), `SyncDriver` and `AsyncDriver` (one cursor for both), checked integer/float/decimal/vector UDFs, Unicode case folding, headless `compile_sqlite` |
+| `adapters/linqr-sqlx` | adapter & bridge | `Postgres` (`pool`, `tx`, `connect`, `.with_pgvector()`) and `SqlxSqlite` (`pool`, `tx`) over `sqlx`, plus `sqlx::QueryBuilder<Sqlite>` and `QueryBuilder<Postgres>` chunk binders |
 | `adapters/linqr-jsondoc` | adapter | `serde_json`-backed in-process document store (`JsonDoc::new()`) interpreting `linqr_store::doc::DocPipeline` |
 | `adapters/linqr-mongodb` | adapter | `Mongo` (native async) and `MongoSync` (sync) over `linqr_store::doc`, BSON `Decimal128`, `$lookup` composite & left joins, `$expr` collection validators |
+| `adapters/linqr-parquet` | adapter | pure-Rust Apache Parquet and Arrow `RecordBatch` adapter (`Parquet::in_memory`, `Parquet::open_dir`) over `linqr_store::columnar` with `ProjectionMask` and row-group pruning |
+| `adapters/linqr-redb` | adapter | pure-Rust embedded single-file and in-memory `redb` key-value adapter (`Redb::in_memory`, `Redb::open`) over `linqr_store::kv` with B-tree key pushdown |
+| `adapters/linqr-qdrant` | adapter | pure-Rust Qdrant REST vector adapter (`Qdrant::connect`) over `linqr_store::vector` with pre-filtered `/points/query`, `SearchMode::Exact` default, and opt-in HNSW `SearchMode::Approximate` |
 | `adapters/linqr-stream` | stream source | `Feed<S>` (`RowStream`), single-pass $O(1)$ aggregates, `Rows` / `Pages` cursors, `changes` live totals, `watch_on` invalidation refresh |
 | `adapters/linqr-fs` | filesystem source | `Entries` directory traversal and `notify`-backed `.changes()` live membership feed |
 | `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` mapping structural `&ColumnDef` clause metadata onto `garde` field paths |
 | `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and partial-evaluation `Filter<T>` lifting |
-| `adapters/linqr-wire` | boundary | `Guard`-filtered JSON Schema / MCP tool descriptors and bounded `ScalarRow` JSON query execution (`execute_sync`, `execute_async`) |
+| `adapters/linqr-wire` | boundary | `Guard`-filtered JSON Schema / MCP tool descriptors (with `outputSchema`) and bounded JSON query + analytical execution (`execute_sync`, `execute_async`, `answer_sync`, `answer_async`) |
 | `integration` | all | cross-adapter tests, 20,000-case live-database multi-oracle property tests, and benchmarks |
 | `integration/live` | test | Private MongoDB and PostgreSQL connections and reusable fixtures for tests and benchmarks |
 | `integration/edition-2021` | test | `linqr-edition-2021` calls every macro from a 2021-edition crate |
@@ -64,14 +70,14 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 
 | Module | Contents |
 | --- | --- |
-| `entity` | `Queryable`, `QueryableEnum`, `HasKey`, `Field`, `OptionalField`, `ColumnType`, `FromRow`, `Schema`, `ColumnDef`, `ProxyOf` |
+| `entity` | `Queryable`, `QueryableEnum`, `HasKey` (1..=8 `#[linqr(key)]` fields or `id`), `Field`, `OptionalField`, `ColumnType`, `FromRow`, `RowAccess`, `Schema`, `ColumnDef`, `ProxyOf` |
 | `capture`, `explicit`, `expression` | unadorned-closure probe driver & MDD reducer, `q!` / `filter!` single- and multi-row AST lowering, typed `Ex<T>` operators |
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
 | `query`, `seek` | `Query`, `LinqSource`, `Filter<T>` (`&`, `\|`, `!`, `matches`, `classify`, `transition`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
 | `exec`, `rows`, `monitor` | lazy `Exec` / `ExecReport` (`IntoFuture` `.await` + sync `.run()`), pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
-| `group`, `join` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>` / `RelatedTo<B>`, `FlatJoinExt` (`inner_join`, `left_join`, `NullableRow<R>`), `HasExt` (`has`, `lacks`, `with`, `without`, `having`) |
+| `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>` / `RelatedTo<B>`, `FlatJoinExt` (`inner_join`, `left_join`, `NullableRow<R>`), `HasExt` (`has`, `lacks`, `with`, `without`, `having`), explicit cross-source `Seam` / `AsyncSeam` (`.seam()` / `.seam_async()`) |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_query` |
-| `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`), `Guard` / `Permit<T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
+| `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`, `Policy::only`, `any_violating_filter`), `Guard` / `Permit<T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
 
 ## 1. Entities, proxies and column types
 
@@ -108,6 +114,7 @@ share the exact struct name without leaking `*Proj` wrapper types.
 | `Timestamp` | `Timestamp(i64)` | `linqr::Timestamp` (UTC microseconds; optional `chrono` / `time`) |
 | `Date` | `Date(i32)` | `linqr::Date` (days since 1970-01-01; optional `chrono` / `time`) |
 | `Uuid` | `Uuid(u128)` | `linqr::Uuid` (byte-wise order; optional `uuid`) |
+| `Vector(u16)` | `Vector(VectorData)` | `linqr::Vector<N>` (`1 <= N <= 65535`, finite `f32`, `-0.0 == 0.0`, exact `l2_distance`, `cosine_distance`, `inner_product`) |
 | `Sym` | `Sym` | unit enums with `#[derive(Queryable)]` (ordered by declaration position) |
 
 ## 2. Unified execution (`Exec`), cursors (`Rows`), and observation (`Monitor`)
@@ -209,11 +216,11 @@ and `f64` sums.
 ## 4. Conformance and multi-oracle verification
 
 `linqr-conformance` checks each [execution mode](PROVIDERS.md#conformance-matrix)
-against 42 capabilities. A further 27 deliberately altered drivers check whether
+against 43 capabilities. A further 28 deliberately altered drivers check whether
 the suite detects wrong answers. Managed SQLite and SQLite through SQLx have
 separate results.
 
 `integration/tests/algebra.rs` compares random pipelines, observable error
-ordering, grouped rollups and joins across collections, managed SQLite, JsonDoc,
-PostgreSQL 19 and MongoDB 9.0. The [verification guide](VERIFICATION.md)
+ordering, grouped rollups, joins and vector distances across collections, managed SQLite,
+JsonDoc, Parquet, Redb, PostgreSQL 19 and MongoDB 9.0. The [verification guide](VERIFICATION.md)
 explains which checks require live databases.

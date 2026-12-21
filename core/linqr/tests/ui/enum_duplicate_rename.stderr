@@ -1,0 +1,5 @@
+error: Queryable: duplicate enum symbol name `up` (collides with variant `Up`)
+ --> tests/ui/enum_duplicate_rename.rs:7:5
+  |
+7 |     UP,
+  |     ^^

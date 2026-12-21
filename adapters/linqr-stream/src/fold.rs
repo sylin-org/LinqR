@@ -100,7 +100,8 @@ where
                 Err(err) => return Poll::Ready(Err(err)),
             }
         }
-        for _ in 0..ROWS_PER_POLL {
+        let _budget = super::PollBudgetGuard::enter();
+        while super::consume_poll_budget() {
             if stages.is_done() {
                 return Poll::Ready(Ok(Advance::Exhausted));
             }

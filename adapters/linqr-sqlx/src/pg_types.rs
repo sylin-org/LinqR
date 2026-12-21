@@ -111,9 +111,15 @@ pub(crate) fn check_temporal_scalar(value: &Scalar) -> Result<(), StorageError> 
 pub(crate) fn bind_postgres_params(
     binds: &[BindRecipe],
     params: &[Scalar],
+    pgvector: bool,
 ) -> Result<Vec<RelationalValue>, StorageError> {
     params.iter().try_for_each(check_temporal_scalar)?;
-    bind_relational_params(binds, params, RelationalDialect::Postgres).map_err(map_value_issue)
+    let dialect = if pgvector {
+        RelationalDialect::PostgresPgVector
+    } else {
+        RelationalDialect::Postgres
+    };
+    bind_relational_params(binds, params, dialect).map_err(map_value_issue)
 }
 
 pub(crate) fn push_postgres_array(

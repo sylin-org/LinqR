@@ -84,7 +84,7 @@ impl std::fmt::Display for JsonDocRefusal {
             JsonDocRefusal::NonFiniteFloat => f.write_str("JSON has no NaN and no infinity"),
             JsonDocRefusal::Shape(e) => write!(f, "{e}"),
             JsonDocRefusal::DifferentDatabase => {
-                f.write_str("joining JsonDoc handles from different database instances")
+                f.write_str("joining JsonDoc handles from different database instances; use .seam() to execute across database boundaries")
             }
         }
     }
@@ -153,7 +153,13 @@ pub(crate) fn decimal_str(v: &Value) -> Option<&str> {
 }
 
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 pub(crate) fn from_hex(hex: &str) -> Result<Vec<u8>, StorageError> {
@@ -179,11 +185,16 @@ fn bind(p: &Scalar) -> Value {
         Scalar::Str(s) => json!(s),
         Scalar::Sym(v) => json!(v.name()),
         Scalar::Bytes(b) => json!({ BYTES_KEY: to_hex(b) }),
-        Scalar::F64(v) => json!(v.0),
+        Scalar::F64(v) => json!(if v.0 == 0.0 { 0.0 } else { v.0 }),
         Scalar::Timestamp(micros) => json!(micros),
         Scalar::Date(days) => json!(days),
         Scalar::Uuid(v) => json!(linqr::Uuid::from_u128(*v).to_string()),
         Scalar::Decimal(d) => json!({ DECIMAL_KEY: d.to_string() }),
+        Scalar::Vector(v) => Value::Array(
+            v.iter()
+                .map(|&c| json!(if c == 0.0 { 0.0f32 } else { c }))
+                .collect(),
+        ),
         Scalar::List(items) => Value::Array(items.iter().map(bind).collect()),
         Scalar::Invalid(_) => unreachable!("invalid scalars are refused before JSON conversion"),
     }
@@ -198,7 +209,9 @@ fn unbind(v: Value) -> Result<Scalar, StorageError> {
             .as_i64()
             .map(Scalar::I64)
             .or(n.as_u64().map(Scalar::U64))
-            .or(n.as_f64().map(|v| Scalar::F64(Real(v))))
+            .or(n
+                .as_f64()
+                .map(|v| Scalar::F64(Real(if v == 0.0 { 0.0 } else { v }))))
             .ok_or_else(|| StorageError::engine("unrepresentable JSON number"))?,
         ref bytes if bytes_hex(bytes).is_some() => {
             Scalar::Bytes(from_hex(bytes_hex(bytes).expect("checked"))?)
@@ -217,21 +230,36 @@ fn unbind(v: Value) -> Result<Scalar, StorageError> {
     })
 }
 
-/// An integer read as a float must be that float exactly. A wider integer is refused, never rounded.
-fn exact_float(stored: impl Into<i128> + Copy + std::fmt::Display) -> Result<Scalar, StorageError> {
-    let wide: i128 = stored.into();
-    let float = wide as f64;
-    if float as i128 == wide {
-        Ok(Scalar::F64(Real(float)))
-    } else {
-        Err(StorageError::engine(format!(
-            "the stored integer {stored} is not exactly a 64-bit float"
-        )))
-    }
-}
-
 /// Decodes a JSON value into the requested [`ValueType`].
 fn decode(ty: ValueType, raw: Value) -> Result<Scalar, StorageError> {
+    if let ValueKind::Vector(dim) = ty.kind {
+        return match raw {
+            Value::Null => Ok(Scalar::Null),
+            Value::Array(items) => {
+                if items.len() != usize::from(dim) {
+                    return Err(StorageError::engine(format!(
+                        "expected vector of length {dim}, got {}",
+                        items.len()
+                    )));
+                }
+                let mut coords = Vec::with_capacity(items.len());
+                for item in items {
+                    let f = item
+                        .as_f64()
+                        .ok_or_else(|| StorageError::engine("vector element must be a number"))?;
+                    let f32_val = f as f32;
+                    if !f.is_finite() || !f32_val.is_finite() {
+                        return Err(StorageError::value(JsonDocRefusal::NonFiniteFloat));
+                    }
+                    coords.push(if f32_val == 0.0 { 0.0 } else { f32_val });
+                }
+                Ok(Scalar::Vector(linqr::VectorData::from_slice(&coords)))
+            }
+            other => Err(StorageError::engine(format!(
+                "a stored {other} is not a value of type Vector({dim})"
+            ))),
+        };
+    }
     Ok(match (ty.kind, unbind(raw)?) {
         (_, Scalar::Null) => Scalar::Null,
         (ValueKind::Bool, Scalar::Bool(v)) => Scalar::Bool(v),
@@ -243,9 +271,11 @@ fn decode(ty: ValueType, raw: Value) -> Result<Scalar, StorageError> {
         }
         (ValueKind::Str, Scalar::Str(v)) => Scalar::Str(v),
         (ValueKind::Bytes, Scalar::Bytes(v)) => Scalar::Bytes(v),
-        (ValueKind::F64, Scalar::F64(v)) => Scalar::F64(v),
-        (ValueKind::F64, Scalar::I64(v)) => exact_float(v)?,
-        (ValueKind::F64, Scalar::U64(v)) => exact_float(v)?,
+        (ValueKind::F64, Scalar::F64(v)) => linqr_store::canonical_finite_f64(v.0)
+            .map(Scalar::F64)
+            .ok_or_else(|| StorageError::value(JsonDocRefusal::NonFiniteFloat))?,
+        (ValueKind::F64, Scalar::I64(v)) => linqr_store::exact_int_to_f64(v)?,
+        (ValueKind::F64, Scalar::U64(v)) => linqr_store::exact_int_to_f64(v)?,
         (ValueKind::Timestamp, Scalar::I64(v)) => Scalar::Timestamp(v),
         (ValueKind::Date, Scalar::I64(v)) if i32::try_from(v).is_ok() => Scalar::Date(v as i32),
         (ValueKind::Uuid, Scalar::Str(text)) => match linqr::Uuid::parse_str(&text) {
@@ -409,7 +439,7 @@ pub struct JsonDocDriver {
 
 impl std::fmt::Debug for JsonDocDriver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self.collections.lock().unwrap().len();
+        let count = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
         f.debug_struct("JsonDocDriver")
             .field("collections", &count)
             .finish()
@@ -430,7 +460,7 @@ impl JsonDocDriver {
     /// Appends `rows` into the named collection `name`.
     pub fn insert_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
         let docs = encode_seed(rows)?;
-        let mut map = self.collections.lock().unwrap();
+        let mut map = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map
             .entry(name.to_owned())
             .or_insert_with(|| Arc::new(Vec::new()));
@@ -444,7 +474,7 @@ impl JsonDocDriver {
     /// such a field into a row is an error. A value that is not a stored form, such as a
     /// `$bytes` string that is not hex, is an error for every query over the collection.
     pub fn insert_documents(&self, name: &str, docs: impl IntoIterator<Item = Value>) {
-        let mut map = self.collections.lock().unwrap();
+        let mut map = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map
             .entry(name.to_owned())
             .or_insert_with(|| Arc::new(Vec::new()));
@@ -459,7 +489,7 @@ impl JsonDocDriver {
     /// Replaces the named collection `name` with `rows`.
     pub fn replace_named<T: Queryable>(&self, name: &str, rows: &[T]) -> Result<(), StorageError> {
         let docs = Arc::new(encode_seed(rows)?);
-        self.collections.lock().unwrap().insert(name.to_owned(), docs);
+        self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_owned(), docs);
         Ok(())
     }
 
@@ -487,7 +517,7 @@ impl JsonDocDriver {
     }
 
     fn snapshot_relations(&self, names: &[String]) -> Vec<Arc<Vec<Value>>> {
-        let map = self.collections.lock().unwrap();
+        let map = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let empty = Arc::new(Vec::new());
         names
             .iter()

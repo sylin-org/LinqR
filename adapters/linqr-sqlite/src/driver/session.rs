@@ -2,7 +2,7 @@
 //! async frame keeps the statement and its borrowed Rows together without a
 //! lifetime cast. The session polls it explicitly once per requested batch.
 use super::{
-    decode_row, engine, read_scalars, Connection, Scalar, SqlValue, SqliteArtifact, StorageError,
+    engine, read_decoded_scalars, Connection, Scalar, SqlValue, SqliteArtifact, StorageError,
     CURSOR_BUFFER_CAP,
 };
 use std::cell::RefCell;
@@ -145,7 +145,7 @@ async fn read(
     reader: Reader,
     batch: Rc<RefCell<Batch>>,
 ) -> Result<(), StorageError> {
-    let mut stmt = conn.prepare(&reader.sql).map_err(engine)?;
+    let mut stmt = conn.prepare_cached(&reader.sql).map_err(engine)?;
     let mut rows = stmt
         .query(rusqlite::params_from_iter(reader.values))
         .map_err(engine)?;
@@ -173,8 +173,7 @@ async fn read(
                 );
             }
             first = false;
-            let raw = read_scalars(row, outputs.len()).map_err(engine)?;
-            let values = decode_row(raw, outputs)?;
+            let values = read_decoded_scalars(row, outputs)?;
             batch.borrow_mut().rows.push_back(Ok(values));
         }
         // Session::step takes this whole batch before polling again.

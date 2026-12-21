@@ -135,6 +135,15 @@ impl<T: Queryable, P: Clone, const LEFT: bool> Clone for Branch<T, P, LEFT> {
         }
     }
 }
+impl<T: Queryable> Branch<T, (), false> {
+    #[doc(hidden)]
+    pub fn empty() -> Self {
+        Self {
+            input: (),
+            plan: T::plan().logical,
+        }
+    }
+}
 impl<T: Queryable, P, const LEFT: bool> Branch<T, P, LEFT> {
     pub(super) fn into_left(self) -> Branch<T, P, true> {
         Branch {

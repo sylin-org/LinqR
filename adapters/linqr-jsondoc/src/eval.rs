@@ -13,7 +13,10 @@ use linqr_store::doc::{
 };
 use linqr_store::{ArithOp, EvalError, ParamId, Scalar, StorageError};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 #[derive(Clone, Debug)]
@@ -207,6 +210,16 @@ fn scalar_to_jval(s: &Scalar) -> Result<JVal, StorageError> {
         Scalar::Date(days) => JVal::I64(i64::from(*days)),
         Scalar::Uuid(v) => JVal::Str(linqr::Uuid::from_u128(*v).to_string()),
         Scalar::Decimal(d) => JVal::Decimal(*d),
+        Scalar::Vector(v) => {
+            let mut elems = Vec::with_capacity(v.len());
+            for &c in v.iter() {
+                if !c.is_finite() {
+                    return Err(StorageError::value(JsonDocRefusal::NonFiniteFloat));
+                }
+                elems.push(JVal::F64(f64::from(if c == 0.0 { 0.0 } else { c })));
+            }
+            JVal::Arr(elems)
+        }
         Scalar::List(items) => {
             JVal::Arr(items.iter().map(scalar_to_jval).collect::<Result<_, _>>()?)
         }
@@ -239,6 +252,88 @@ fn lookup_path<'a>(root: &'a JVal, path: &str) -> &'a JVal {
         }
     }
     cur
+}
+
+/// Canonical hash/equality key wrapper matching [`jval_eq`].
+struct JValKey(JVal);
+
+impl PartialEq for JValKey {
+    fn eq(&self, other: &Self) -> bool {
+        jval_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for JValKey {}
+
+fn hash_jval<H: Hasher>(v: &JVal, state: &mut H) {
+    match v {
+        JVal::Missing | JVal::Null => 0u8.hash(state),
+        JVal::Bool(b) => {
+            1u8.hash(state);
+            b.hash(state);
+        }
+        JVal::Str(s) => {
+            2u8.hash(state);
+            s.hash(state);
+        }
+        JVal::Bytes(b) => {
+            3u8.hash(state);
+            b.hash(state);
+        }
+        JVal::I64(n) => {
+            4u8.hash(state);
+            let f = *n as f64;
+            (if f == 0.0 { 0.0f64 } else { f }).to_bits().hash(state);
+        }
+        JVal::U64(n) => {
+            4u8.hash(state);
+            let f = *n as f64;
+            (if f == 0.0 { 0.0f64 } else { f }).to_bits().hash(state);
+        }
+        JVal::F64(x) => {
+            4u8.hash(state);
+            let f = if *x == 0.0 {
+                0.0f64
+            } else if x.is_nan() {
+                f64::NAN
+            } else {
+                *x
+            };
+            f.to_bits().hash(state);
+        }
+        JVal::Decimal(d) => {
+            4u8.hash(state);
+            let f = d.to_string().parse::<f64>().unwrap_or(0.0);
+            let f = if f == 0.0 { 0.0f64 } else { f };
+            f.to_bits().hash(state);
+        }
+        JVal::Arr(items) => {
+            5u8.hash(state);
+            items.len().hash(state);
+            for item in items {
+                hash_jval(item, state);
+            }
+        }
+        JVal::Obj(entries) => {
+            6u8.hash(state);
+            entries.len().hash(state);
+            for (k, val) in entries {
+                k.hash(state);
+                hash_jval(val, state);
+            }
+        }
+        JVal::DecDiv { trunc_i128, .. } => {
+            7u8.hash(state);
+            trunc_i128.hash(state);
+        }
+        JVal::DecOverflow => 8u8.hash(state),
+    }
+}
+
+impl Hash for JValKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_jval(&self.0, state);
+    }
 }
 
 fn jval_eq(a: &JVal, b: &JVal) -> bool {
@@ -391,16 +486,13 @@ fn eval_literal(val: &DocVal, env: &Env<'_>) -> Result<JVal, StorageError> {
         DocVal::PrefixRegex(p) => JVal::Str(escape_regex_prefix(env.regex_str(*p, "prefix")?)),
         DocVal::SuffixRegex(p) => JVal::Str(escape_regex_suffix(env.regex_str(*p, "suffix")?)),
         DocVal::Relation(slot) => JVal::I64(i64::from(slot.0)),
-        DocVal::ExactDecimalDiv(_) | DocVal::ExactDecimalMul(_) => {
-            return Err(StorageError::engine("unexpected arithmetic in a literal"));
-        }
         DocVal::Arr(items) => {
             JVal::Arr(items.iter().map(|i| eval_literal(i, env)).collect::<Result<_, _>>()?)
         }
         DocVal::Doc(pairs) => {
             let mut entries = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
-                entries.push((k.clone(), eval_literal(v, env)?));
+                entries.push((k.as_ref().to_owned(), eval_literal(v, env)?));
             }
             JVal::Obj(entries)
         }
@@ -418,21 +510,6 @@ fn eval_agg(expr: &DocVal, doc: &JVal, env: &mut Env<'_>) -> Result<JVal, Storag
         DocVal::PrefixRegex(p) => Ok(JVal::Str(escape_regex_prefix(env.regex_str(*p, "prefix")?))),
         DocVal::SuffixRegex(p) => Ok(JVal::Str(escape_regex_suffix(env.regex_str(*p, "suffix")?))),
         DocVal::Relation(slot) => Ok(JVal::I64(i64::from(slot.0))),
-        DocVal::ExactDecimalDiv(operands) | DocVal::ExactDecimalMul(operands) => {
-            let left = eval_agg(&operands[0], doc, env)?;
-            let right = eval_agg(&operands[1], doc, env)?;
-            if left.is_null_or_missing() || right.is_null_or_missing() {
-                return Ok(JVal::Null);
-            }
-            let (Some(left), Some(right)) = (left.as_decimal(), right.as_decimal()) else {
-                return Err(StorageError::engine("invalid operands for exact decimal arithmetic"));
-            };
-            let op = match expr {
-                DocVal::ExactDecimalDiv(_) => ArithOp::Div,
-                _ => ArithOp::Mul,
-            };
-            Ok(JVal::Decimal(op.checked_decimal(left, right)?))
-        }
         DocVal::Str(s) => {
             if let Some(var_path) = s.strip_prefix("$$") {
                 if matches!(var_path, "KEEP" | "PRUNE") { return Ok(JVal::Str(s.clone())); }
@@ -469,7 +546,7 @@ fn eval_agg(expr: &DocVal, doc: &JVal, env: &mut Env<'_>) -> Result<JVal, Storag
             } else {
                 let mut entries = Vec::with_capacity(pairs.len());
                 for (k, v) in pairs {
-                    entries.push((k.clone(), eval_agg(v, doc, env)?));
+                    entries.push((k.as_ref().to_owned(), eval_agg(v, doc, env)?));
                 }
                 Ok(JVal::Obj(entries))
             }
@@ -494,17 +571,20 @@ fn as_arr(v: &DocVal) -> Result<&[DocVal], StorageError> {
     }
 }
 
-fn as_doc(v: &DocVal) -> Result<&[(String, DocVal)], StorageError> {
+fn as_doc(v: &DocVal) -> Result<&[(Cow<'static, str>, DocVal)], StorageError> {
     match v {
         DocVal::Doc(pairs) => Ok(pairs),
         other => Err(StorageError::engine(format!("expected document operand, got {other:?}"))),
     }
 }
 
-fn doc_get<'a>(pairs: &'a [(String, DocVal)], key: &str) -> Result<&'a DocVal, StorageError> {
+fn doc_get<'a>(
+    pairs: &'a [(Cow<'static, str>, DocVal)],
+    key: &str,
+) -> Result<&'a DocVal, StorageError> {
     pairs
         .iter()
-        .find(|(k, _)| k == key)
+        .find(|(k, _)| k.as_ref() == key)
         .map(|(_, v)| v)
         .ok_or_else(|| StorageError::engine(format!("missing required key `{key}`")))
 }
@@ -516,6 +596,71 @@ fn eval_agg_op(
     env: &mut Env<'_>,
 ) -> Result<JVal, StorageError> {
     match op {
+        "$exactDecimalDiv" | "$exactDecimalMul" => {
+            let items = as_arr(arg)?;
+            if items.len() != 2 {
+                return Err(StorageError::engine(format!("{op} expects 2 operands")));
+            }
+            let left = eval_agg(&items[0], doc, env)?;
+            let right = eval_agg(&items[1], doc, env)?;
+            if left.is_null_or_missing() || right.is_null_or_missing() {
+                return Ok(JVal::Null);
+            }
+            let (Some(left), Some(right)) = (left.as_decimal(), right.as_decimal()) else {
+                return Err(StorageError::engine("invalid operands for exact decimal arithmetic"));
+            };
+            let arith = if op == "$exactDecimalDiv" {
+                ArithOp::Div
+            } else {
+                ArithOp::Mul
+            };
+            Ok(JVal::Decimal(arith.checked_decimal(left, right)?))
+        }
+        "$vecL2" | "$vecCosine" | "$vecInner" => {
+            let items = as_arr(arg)?;
+            if items.len() != 2 {
+                return Err(StorageError::engine(format!("{op} expects 2 operands")));
+            }
+            let left = eval_agg(&items[0], doc, env)?;
+            let right = eval_agg(&items[1], doc, env)?;
+            if left.is_null_or_missing() || right.is_null_or_missing() {
+                return Ok(JVal::Null);
+            }
+            let extract_vec = |v: &JVal| -> Result<Vec<f32>, StorageError> {
+                let JVal::Arr(elems) = v else {
+                    return Err(StorageError::engine(format!(
+                        "invalid operand for {op}: expected vector array"
+                    )));
+                };
+                let mut out = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    let f = match elem {
+                        JVal::F64(x) => *x as f32,
+                        JVal::I64(x) => *x as f32,
+                        JVal::U64(x) => *x as f32,
+                        _ => {
+                            return Err(StorageError::engine(
+                                "vector coordinate must be numeric",
+                            ));
+                        }
+                    };
+                    if !f.is_finite() {
+                        return Err(EvalError::NonFiniteFloat.into());
+                    }
+                    out.push(f);
+                }
+                Ok(out)
+            };
+            let a = extract_vec(&left)?;
+            let b = extract_vec(&right)?;
+            let metric = match op {
+                "$vecL2" => linqr::VectorMetric::L2,
+                "$vecCosine" => linqr::VectorMetric::Cosine,
+                _ => linqr::VectorMetric::InnerProduct,
+            };
+            let dist = linqr::value::vector_distance(metric, &a, &b)?;
+            Ok(JVal::F64(dist))
+        }
         "$literal" => eval_literal(arg, env),
         "$not" => {
             let items = as_arr(arg)?;
@@ -577,7 +722,7 @@ fn eval_agg_op(
             let vars_doc = as_doc(doc_get(pairs, "vars")?)?;
             let mut bound = Vec::with_capacity(vars_doc.len());
             for (k, v) in vars_doc {
-                bound.push((k.clone(), eval_agg(v, doc, env)?));
+                bound.push((k.as_ref().to_owned(), eval_agg(v, doc, env)?));
             }
             let prev_len = env.vars.len();
             env.vars.extend(bound);
@@ -1107,7 +1252,7 @@ fn eval_arith(op: &str, l: JVal, r: JVal) -> Result<JVal, StorageError> {
 fn eval_match(matcher: &DocVal, doc: &JVal, env: &mut Env<'_>) -> Result<bool, StorageError> {
     let pairs = as_doc(matcher)?;
     for (k, v) in pairs {
-        let ok = match k.as_str() {
+        let ok = match k.as_ref() {
             "$expr" => truthy(&eval_agg(v, doc, env)?),
             "$and" => {
                 let mut all = true;
@@ -1161,7 +1306,7 @@ fn eval_field_predicate(
         DocVal::Bool(b) => Ok(matches!(field_val, JVal::Bool(x) if x == b)),
         DocVal::Doc(ops) => {
             for (op, rhs) in ops {
-                let ok = match op.as_str() {
+                let ok = match op.as_ref() {
                     "$exists" => {
                         let DocVal::Bool(want) = rhs else {
                             return Err(StorageError::engine("$exists expects bool"));
@@ -1190,7 +1335,7 @@ fn eval_field_predicate(
                             false
                         } else {
                             let ord = value_cmp(field_val, &target);
-                            match op.as_str() {
+                            match op.as_ref() {
                                 "$lt" => ord == Some(Ordering::Less),
                                 "$lte" => matches!(ord, Some(Ordering::Less | Ordering::Equal)),
                                 "$gt" => ord == Some(Ordering::Greater),
@@ -1247,7 +1392,7 @@ fn eval_field_predicate(
     }
 }
 
-fn sort_docs(docs: &mut Vec<JVal>, spec: &[(String, DocVal)]) -> Result<(), StorageError> {
+fn sort_docs(docs: &mut Vec<JVal>, spec: &[(Cow<'static, str>, DocVal)]) -> Result<(), StorageError> {
     let mut keys: Vec<(&str, i32)> = Vec::with_capacity(spec.len());
     for (path, dir_val) in spec {
         let dir = match dir_val {
@@ -1255,7 +1400,7 @@ fn sort_docs(docs: &mut Vec<JVal>, spec: &[(String, DocVal)]) -> Result<(), Stor
             DocVal::I64(d) => *d as i32,
             _ => return Err(StorageError::engine("$sort direction must be 1 or -1")),
         };
-        keys.push((path.as_str(), dir));
+        keys.push((path.as_ref(), dir));
     }
     docs.sort_by(|a, b| {
         for &(path, dir) in &keys {
@@ -1296,14 +1441,14 @@ fn run_stages(
             return Err(StorageError::engine("pipeline stage must have one operator"));
         };
         stages = &stages[1..];
-        match op.as_str() {
+        match op.as_ref() {
             "$match" | "$redact" | "$skip" | "$limit" => {
                 let mut selection = linqr::collections::prepared::RowSelection::default();
                 let mut current = (op, spec);
                 loop {
                     let (name, value) = current;
                     if name == "$match" || name == "$redact" {
-                        selection.filter((name.as_str(), value));
+                        selection.filter((name.as_ref(), value));
                     } else {
                         let n = eval_literal(value, env)?.as_i128()
                             .and_then(|n| usize::try_from(n).ok())
@@ -1312,7 +1457,7 @@ fn run_stages(
                     }
                     let Some(stage) = stages.first() else { break; };
                     let [(name, value)] = as_doc(stage)? else { break; };
-                    if !matches!(name.as_str(), "$match" | "$redact" | "$skip" | "$limit") { break; }
+                    if !matches!(name.as_ref(), "$match" | "$redact" | "$skip" | "$limit") { break; }
                     stages = &stages[1..];
                     current = (name, value);
                 }
@@ -1330,7 +1475,7 @@ fn run_stages(
                 for doc in &mut cur {
                     let mut updates = Vec::with_capacity(fields.len());
                     for (k, expr) in fields {
-                        updates.push((k.clone(), eval_agg(expr, doc, env)?));
+                        updates.push((k.as_ref().to_owned(), eval_agg(expr, doc, env)?));
                     }
                     for (k, v) in updates {
                         doc.set_field(k, v);
@@ -1371,16 +1516,85 @@ fn run_stages(
                 let DocVal::Str(as_field) = doc_get(spec_doc, "as")? else {
                     return Err(StorageError::engine("$lookup `as` must be a string"));
                 };
-                for doc in &mut cur {
-                    let mut bound = Vec::with_capacity(let_doc.len());
-                    for (k, v) in let_doc {
-                        bound.push((k.clone(), eval_agg(v, doc, env)?));
+                if let Some((match_idx, right_paths, var_names)) =
+                    detect_equijoin_lookup(let_doc, sub_pipeline)
+                {
+                    // Run prefix stages on the foreign collection once instead of per outer row.
+                    let prepared_foreign = if match_idx == 0 {
+                        foreign_docs.clone()
+                    } else {
+                        run_stages(&sub_pipeline[..match_idx], foreign_docs.clone(), env)?
+                    };
+                    let tail = &sub_pipeline[match_idx + 1..];
+                    // Index prepared foreign rows by their non-null equijoin key tuple.
+                    let mut index: HashMap<Vec<JValKey>, Vec<usize>> =
+                        HashMap::with_capacity(prepared_foreign.len());
+                    for (idx, fdoc) in prepared_foreign.iter().enumerate() {
+                        let mut key = Vec::with_capacity(right_paths.len());
+                        let mut all_present = true;
+                        for path in &right_paths {
+                            let val = lookup_path(fdoc, path);
+                            if val.is_null_or_missing() {
+                                all_present = false;
+                                break;
+                            }
+                            key.push(JValKey(val.clone()));
+                        }
+                        if all_present {
+                            index.entry(key).or_default().push(idx);
+                        }
                     }
-                    let prev_len = env.vars.len();
-                    env.vars.extend(bound);
-                    let matched = run_stages(sub_pipeline, foreign_docs.clone(), env);
-                    env.vars.truncate(prev_len);
-                    doc.set_field(as_field.clone(), JVal::Arr(matched?));
+                    // Map let_doc order to var_names order.
+                    let let_order: Vec<&DocVal> = var_names
+                        .iter()
+                        .map(|vn| {
+                            let_doc
+                                .iter()
+                                .find(|(k, _)| k.as_ref() == *vn)
+                                .map(|(_, v)| v)
+                                .unwrap()
+                        })
+                        .collect();
+                    for doc in &mut cur {
+                        let mut key = Vec::with_capacity(let_order.len());
+                        let mut all_present = true;
+                        for expr in &let_order {
+                            let val = eval_agg(expr, doc, env)?;
+                            if val.is_null_or_missing() {
+                                all_present = false;
+                                break;
+                            }
+                            key.push(JValKey(val));
+                        }
+                        let matched = if !all_present {
+                            Vec::new()
+                        } else if let Some(indices) = index.get(&key) {
+                            let rows: Vec<JVal> = indices
+                                .iter()
+                                .map(|&i| prepared_foreign[i].clone())
+                                .collect();
+                            if tail.is_empty() {
+                                rows
+                            } else {
+                                run_stages(tail, rows, env)?
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        doc.set_field(as_field.clone(), JVal::Arr(matched));
+                    }
+                } else {
+                    for doc in &mut cur {
+                        let mut bound = Vec::with_capacity(let_doc.len());
+                        for (k, v) in let_doc {
+                            bound.push((k.as_ref().to_owned(), eval_agg(v, doc, env)?));
+                        }
+                        let prev_len = env.vars.len();
+                        env.vars.extend(bound);
+                        let matched = run_stages(sub_pipeline, foreign_docs.clone(), env);
+                        env.vars.truncate(prev_len);
+                        doc.set_field(as_field.clone(), JVal::Arr(matched?));
+                    }
                 }
             }
             "$unwind" => {
@@ -1446,15 +1660,18 @@ fn run_stages(
 
                 // Group indices into partitions preserving first-seen partition order.
                 let mut partitions: Vec<(JVal, Vec<JVal>)> = Vec::new();
+                let mut part_index: HashMap<JValKey, usize> = HashMap::new();
                 for doc in cur {
                     let key = match partition_expr {
                         Some(pe) => eval_agg(pe, &doc, env)?,
                         None => JVal::Null,
                     };
-                    if let Some((_, members)) = partitions.iter_mut().find(|(k, _)| jval_eq(k, &key))
-                    {
-                        members.push(doc);
+                    let lookup = JValKey(key.clone());
+                    if let Some(&idx) = part_index.get(&lookup) {
+                        partitions[idx].1.push(doc);
                     } else {
+                        let idx = partitions.len();
+                        part_index.insert(lookup, idx);
                         partitions.push((key, vec![doc]));
                     }
                 }
@@ -1467,17 +1684,17 @@ fn run_stages(
                     let part_len = members.len() as i64;
                     for (out_name, win_def) in outputs {
                         let win_pairs = as_doc(win_def)?;
-                        if let Some((_, sum_expr)) = win_pairs.iter().find(|(k, _)| k == "$sum") {
+                        if let Some((_, sum_expr)) = win_pairs.iter().find(|(k, _)| k.as_ref() == "$sum") {
                             let mut running: Option<JVal> = None;
                             for doc in &mut members {
                                 let v = eval_agg(sum_expr, doc, env)?;
                                 sum_add(&mut running, v)?;
                                 let val = running.clone().unwrap_or(JVal::I64(0));
-                                doc.set_field(out_name.clone(), val);
+                                doc.set_field(out_name.as_ref().to_owned(), val);
                             }
-                        } else if win_pairs.iter().any(|(k, _)| k == "$count") {
+                        } else if win_pairs.iter().any(|(k, _)| k.as_ref() == "$count") {
                             for doc in &mut members {
-                                doc.set_field(out_name.clone(), JVal::I64(part_len));
+                                doc.set_field(out_name.as_ref().to_owned(), JVal::I64(part_len));
                             }
                         } else {
                             return Err(StorageError::engine(format!(
@@ -1494,10 +1711,10 @@ fn run_stages(
                 let id_expr = doc_get(spec_doc, "_id")?;
                 let acc_defs: Vec<(&str, &str, &DocVal)> = spec_doc
                     .iter()
-                    .filter(|(k, _)| k != "_id")
+                    .filter(|(k, _)| k.as_ref() != "_id")
                     .map(|(k, v)| {
                         let op_doc = as_doc(v)?;
-                        Ok((k.as_str(), op_doc[0].0.as_str(), &op_doc[0].1))
+                        Ok((k.as_ref(), op_doc[0].0.as_ref(), &op_doc[0].1))
                     })
                     .collect::<Result<_, StorageError>>()?;
 
@@ -1509,10 +1726,12 @@ fn run_stages(
                 }
 
                 let mut groups: Vec<(JVal, Vec<GroupAcc>)> = Vec::new();
+                let mut group_index: HashMap<JValKey, usize> = HashMap::new();
                 for doc in &cur {
                     let gk = eval_agg(id_expr, doc, env)?;
-                    let pos = match groups.iter().position(|(k, _)| jval_eq(k, &gk)) {
-                        Some(p) => p,
+                    let lookup = JValKey(gk.clone());
+                    let pos = match group_index.get(&lookup) {
+                        Some(&p) => p,
                         None => {
                             let accs = acc_defs
                                 .iter()
@@ -1526,8 +1745,10 @@ fn run_stages(
                                     ))),
                                 })
                                 .collect::<Result<_, _>>()?;
+                            let idx = groups.len();
+                            group_index.insert(lookup, idx);
                             groups.push((gk, accs));
-                            groups.len() - 1
+                            idx
                         }
                     };
                     for (acc, &(_, _, expr)) in groups[pos].1.iter_mut().zip(&acc_defs) {
@@ -1598,7 +1819,7 @@ fn run_stages(
                             } else {
                                 eval_agg(v, doc, env)?
                             };
-                            entries.push((k.clone(), val));
+                            entries.push((k.as_ref().to_owned(), val));
                         }
                         next.push(JVal::Obj(entries));
                     }
@@ -1687,15 +1908,109 @@ pub(crate) fn doc_val_to_json(v: &DocVal) -> Value {
         DocVal::PrefixRegex(p) => json!({ "$prefixRegex": p.0 }),
         DocVal::SuffixRegex(p) => json!({ "$suffixRegex": p.0 }),
         DocVal::Relation(slot) => json!({ "$relation": slot.0 }),
-        DocVal::ExactDecimalDiv(operands) => json!({ "$exactDecimalDiv": operands.each_ref().map(doc_val_to_json) }),
-        DocVal::ExactDecimalMul(operands) => json!({ "$exactDecimalMul": operands.each_ref().map(doc_val_to_json) }),
         DocVal::Arr(items) => Value::Array(items.iter().map(doc_val_to_json).collect()),
         DocVal::Doc(pairs) => {
             let mut map = Map::with_capacity(pairs.len());
             for (k, val) in pairs {
-                map.insert(k.clone(), doc_val_to_json(val));
+                map.insert(k.as_ref().to_owned(), doc_val_to_json(val));
             }
             Value::Object(map)
         }
     }
+}
+
+/// Detects the standard equijoin `$lookup` pattern emitted by `DocumentCompiler`:
+/// `[prefix_stages (no let-var refs)..., { "$match": { "$expr": { "$and": [present($$ki), present($ri), { "$eq": [$ri, $$ki] }, ...] } } }, tail_stages (no let-var refs)...]`
+fn detect_equijoin_lookup<'a>(
+    let_doc: &[(Cow<'static, str>, DocVal)],
+    sub_pipeline: &'a [DocVal],
+) -> Option<(usize, Vec<&'a str>, Vec<&'a str>)> {
+    if let_doc.is_empty() {
+        return None;
+    }
+    let let_names: Vec<&str> = let_doc.iter().map(|(k, _)| k.as_ref()).collect();
+    let uses_let = |v: &DocVal| -> bool {
+        fn walk(v: &DocVal, names: &[&str]) -> bool {
+            match v {
+                DocVal::Str(s) => s
+                    .strip_prefix("$$")
+                    .is_some_and(|rest| {
+                        let var = rest.split('.').next().unwrap_or(rest);
+                        names.contains(&var)
+                    }),
+                DocVal::Arr(items) => items.iter().any(|i| walk(i, names)),
+                DocVal::Doc(pairs) => pairs.iter().any(|(_, iv)| walk(iv, names)),
+                _ => false,
+            }
+        }
+        walk(v, &let_names)
+    };
+
+    // Find the single stage that references let variables.
+    let mut match_idx = None;
+    for (idx, stage) in sub_pipeline.iter().enumerate() {
+        if uses_let(stage) {
+            if match_idx.is_some() {
+                return None;
+            }
+            match_idx = Some(idx);
+        }
+    }
+    let match_idx = match_idx?;
+    let DocVal::Doc(stage_pairs) = &sub_pipeline[match_idx] else {
+        return None;
+    };
+    if stage_pairs.len() != 1 || stage_pairs[0].0.as_ref() != "$match" {
+        return None;
+    }
+    let DocVal::Doc(match_pairs) = &stage_pairs[0].1 else {
+        return None;
+    };
+    if match_pairs.len() != 1 || match_pairs[0].0.as_ref() != "$expr" {
+        return None;
+    }
+    let DocVal::Doc(expr_pairs) = &match_pairs[0].1 else {
+        return None;
+    };
+    if expr_pairs.len() != 1 || expr_pairs[0].0.as_ref() != "$and" {
+        return None;
+    }
+    let DocVal::Arr(preds) = &expr_pairs[0].1 else {
+        return None;
+    };
+    if preds.len() != let_doc.len() * 3 {
+        return None;
+    }
+
+    let mut right_paths = Vec::with_capacity(let_doc.len());
+    let mut var_names = Vec::with_capacity(let_doc.len());
+    for chunk in preds.chunks_exact(3) {
+        // Expect: ($gt [$$var, null]), ($gt [$rpath, null]), ($eq [$rpath, $$var])
+        let DocVal::Doc(eq_pairs) = &chunk[2] else {
+            return None;
+        };
+        if eq_pairs.len() != 1 || eq_pairs[0].0.as_ref() != "$eq" {
+            return None;
+        }
+        let DocVal::Arr(eq_args) = &eq_pairs[0].1 else {
+            return None;
+        };
+        if eq_args.len() != 2 {
+            return None;
+        }
+        let (DocVal::Str(r_str), DocVal::Str(v_str)) = (&eq_args[0], &eq_args[1]) else {
+            return None;
+        };
+        let r_path = r_str.strip_prefix('$')?;
+        if r_path.starts_with('$') {
+            return None;
+        }
+        let v_name = v_str.strip_prefix("$$")?;
+        if !let_names.contains(&v_name) {
+            return None;
+        }
+        right_paths.push(r_path);
+        var_names.push(v_name);
+    }
+    Some((match_idx, right_paths, var_names))
 }

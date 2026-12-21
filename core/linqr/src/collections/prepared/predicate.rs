@@ -1,5 +1,5 @@
 //! Bind field operations and current parameters to composable block predicates.
-use super::block::{MatchRows, Prefix};
+use super::block::{cmp_ord, MatchRows, Prefix};
 use super::Rows;
 use crate::entity::{ColumnType, Queryable};
 use crate::ir::{CmpOp, ExprId, ExprNode, FieldId, KnownExpr, PlanArena, Scalar};
@@ -60,11 +60,17 @@ pub enum NativeRead<C> {
     Signed(fn(&C) -> i64),
     Unsigned(fn(&C) -> u64),
     Text(fn(&C) -> &str),
+    Enum(fn(&C) -> u16),
+    Date(fn(&C) -> i32),
+    Timestamp(fn(&C) -> i64),
+    Uuid(fn(&C) -> u128),
+    Decimal(fn(&C) -> crate::value::Decimal),
     Nullable(fn(&C) -> Option<Key<'_>>),
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-enum Comparison {
+pub enum Comparison {
     Flag,
     Signed(CmpOp, i64),
     Unsigned(CmpOp, u64),
@@ -80,16 +86,7 @@ impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for TestColumn<R> {
 
     #[inline]
     fn column<C: ColumnType>(self, read: impl Fn(&T) -> &C) -> Self::Out {
-        match (self.comparison, C::SCAN_READ?) {
-            (Comparison::Flag, NativeRead::Flag(key)) => Some(self.rows.matching(|r| key(read(r)))),
-            (Comparison::Signed(op, n), NativeRead::Signed(key)) => {
-                Some(self.rows.compare(op, n, |r| key(read(r))))
-            }
-            (Comparison::Unsigned(op, n), NativeRead::Unsigned(key)) => {
-                Some(self.rows.compare(op, n, |r| key(read(r))))
-            }
-            _ => None,
-        }
+        C::scan_match(self.rows, self.comparison, read)
     }
 
     fn indirect(self, _: FieldId) -> Self::Out {
@@ -130,6 +127,59 @@ pub enum Key<'a> {
     Signed(i64),
     Unsigned(u64),
     Text(&'a str),
+    Enum(u16),
+    Date(i32),
+    Timestamp(i64),
+    Uuid(u128),
+    Decimal(crate::value::Decimal),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum ScalarKey {
+    Null,
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Text(String),
+    Enum(u16),
+    Date(i32),
+    Timestamp(i64),
+    Uuid(u128),
+    Decimal(crate::value::Decimal),
+}
+
+impl ScalarKey {
+    fn from_scalar(s: &Scalar) -> Option<Self> {
+        Some(match s {
+            Scalar::Null => Self::Null,
+            Scalar::Bool(v) => Self::Bool(*v),
+            Scalar::I64(v) => Self::Signed(*v),
+            Scalar::U64(v) => Self::Unsigned(*v),
+            Scalar::Str(v) => Self::Text(v.clone()),
+            Scalar::Sym(v) => Self::Enum(v.ord),
+            Scalar::Date(v) => Self::Date(*v),
+            Scalar::Timestamp(v) => Self::Timestamp(*v),
+            Scalar::Uuid(v) => Self::Uuid(*v),
+            Scalar::Decimal(v) => Self::Decimal(*v),
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    fn as_key(&self) -> Option<Key<'_>> {
+        match self {
+            Self::Null => None,
+            Self::Bool(v) => Some(Key::Bool(*v)),
+            Self::Signed(v) => Some(Key::Signed(*v)),
+            Self::Unsigned(v) => Some(Key::Unsigned(*v)),
+            Self::Text(v) => Some(Key::Text(v.as_str())),
+            Self::Enum(v) => Some(Key::Enum(*v)),
+            Self::Date(v) => Some(Key::Date(*v)),
+            Self::Timestamp(v) => Some(Key::Timestamp(*v)),
+            Self::Uuid(v) => Some(Key::Uuid(*v)),
+            Self::Decimal(v) => Some(Key::Decimal(*v)),
+        }
+    }
 }
 
 impl<C> NativeRead<C> {
@@ -140,6 +190,11 @@ impl<C> NativeRead<C> {
             Self::Signed(f) => Key::Signed(f(value)),
             Self::Unsigned(f) => Key::Unsigned(f(value)),
             Self::Text(f) => Key::Text(f(value)),
+            Self::Enum(f) => Key::Enum(f(value)),
+            Self::Date(f) => Key::Date(f(value)),
+            Self::Timestamp(f) => Key::Timestamp(f(value)),
+            Self::Uuid(f) => Key::Uuid(f(value)),
+            Self::Decimal(f) => Key::Decimal(f(value)),
             Self::Nullable(f) => return f(value),
         })
     }
@@ -164,8 +219,39 @@ pub(super) enum TextMatch {
 
 pub(super) enum Test {
     Pair(CmpOp, FieldId, bool),
+    ConstCmp(CmpOp, ScalarKey, bool),
+    InSet(Vec<ScalarKey>, bool),
     Null(bool),
     Text(String, TextMatch),
+}
+
+impl Test {
+    #[inline]
+    fn eval_key(&self, lhs: Option<Key<'_>>) -> bool {
+        match self {
+            Test::Null(is_null) => lhs.is_none() == *is_null,
+            Test::ConstCmp(op, rhs, nullable) => {
+                let rhs = rhs.as_key();
+                if !*nullable && (lhs.is_none() || rhs.is_none()) {
+                    return false;
+                }
+                cmp_ord(*op, lhs, rhs)
+            }
+            Test::InSet(values, has_null) => match lhs {
+                None => *has_null,
+                Some(lhs) => values.iter().any(|v| v.as_key() == Some(lhs)),
+            },
+            Test::Text(pattern, kind) => match lhs {
+                Some(Key::Text(text)) => match kind {
+                    TextMatch::StartsWith => text.starts_with(pattern.as_str()),
+                    TextMatch::EndsWith => text.ends_with(pattern.as_str()),
+                    TextMatch::Contains => text.contains(pattern.as_str()),
+                },
+                _ => false,
+            },
+            Test::Pair(..) => unreachable!("handled before eval_key"),
+        }
+    }
 }
 
 struct Inspect<'a, R>(R, &'a Test);
@@ -176,28 +262,42 @@ impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for Inspect<'_, R> {
     }
     fn column<C: ColumnType>(self, read: impl Fn(&T) -> &C) -> Self::Out {
         let key = C::SCAN_READ.unwrap();
-        match self.1 {
-            Test::Null(is_null) => self.0.matching(|r| key.key(read(r)).is_none() == *is_null),
-            Test::Text(pattern, kind) => self.0.matching(|r| match key.key(read(r)) {
-                Some(Key::Text(text)) => match kind {
-                    TextMatch::StartsWith => text.starts_with(pattern.as_str()),
-                    TextMatch::EndsWith => text.ends_with(pattern.as_str()),
-                    TextMatch::Contains => text.contains(pattern.as_str()),
-                },
-                _ => false,
-            }),
-            Test::Pair(op, other, nullable) => {
-                // Erase one reader before resolving the other. A wide entity
-                // requires linear code size instead of one loop per field pair.
-                let compare = |left| T::visit_column(*other, Compare(self.0, left, *op, *nullable));
-                match key {
-                    NativeRead::Signed(f) => compare(Left::Signed(&|r| f(read(r)))),
-                    NativeRead::Unsigned(f) => compare(Left::Unsigned(&|r| f(read(r)))),
-                    _ => compare(Left::Other(&|r| key.key(read(r)))),
+        if let Test::Pair(op, other, nullable) = self.1 {
+            // Erase one reader before resolving the other, and keep the inner
+            // visitor out of line so LLVM sees O(F) rather than O(F^2) IR on wide entities.
+            return match key {
+                NativeRead::Signed(f) => {
+                    eval_pair(*other, self.0, Left::Signed(&|r| f(read(r))), *op, *nullable)
                 }
-            }
+                NativeRead::Unsigned(f) => {
+                    eval_pair(*other, self.0, Left::Unsigned(&|r| f(read(r))), *op, *nullable)
+                }
+                _ => eval_pair(*other, self.0, Left::Other(&|r| key.key(read(r))), *op, *nullable),
+            };
         }
+        let test = self.1;
+        self.0.matching_dyn(&|r| test.eval_key(key.key(read(r))))
     }
+}
+
+#[inline(never)]
+fn eval_pair<T: Queryable, R: MatchRows<T>>(
+    other: FieldId,
+    rows: R,
+    left: Left<'_, T>,
+    op: CmpOp,
+    nullable: bool,
+) -> R::Output {
+    T::visit_column(other, Compare(rows, left, op, nullable))
+}
+
+#[inline(never)]
+fn eval_inspect<T: Queryable, R: MatchRows<T>>(
+    id: FieldId,
+    rows: R,
+    test: &Test,
+) -> R::Output {
+    T::visit_column(id, Inspect(rows, test))
 }
 
 // Returning a tagged nullable value through a dynamic call is expensive.
@@ -215,16 +315,17 @@ impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for Compare<'_, T, R> {
     }
     fn column<C: ColumnType>(self, read: impl Fn(&T) -> &C) -> Self::Out {
         let key = C::SCAN_READ.unwrap();
+        let op = self.2;
         match (&self.1, &key) {
             (Left::Signed(a), NativeRead::Signed(b)) => {
-                return self.0.compare_by(self.2, *a, |r| b(read(r)))
+                return self.0.matching_dyn(&|r| cmp_ord(op, a(r), b(read(r))));
             }
             (Left::Unsigned(a), NativeRead::Unsigned(b)) => {
-                return self.0.compare_by(self.2, *a, |r| b(read(r)))
+                return self.0.matching_dyn(&|r| cmp_ord(op, a(r), b(read(r))));
             }
             _ => (),
         }
-        self.0.matching(|r| {
+        self.0.matching_dyn(&|r| {
             let a = match self.1 {
                 Left::Signed(f) => Some(Key::Signed(f(r))),
                 Left::Unsigned(f) => Some(Key::Unsigned(f(r))),
@@ -234,14 +335,7 @@ impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for Compare<'_, T, R> {
             if !self.3 && (a.is_none() || b.is_none()) {
                 return false;
             }
-            match self.2 {
-                CmpOp::Eq => a == b,
-                CmpOp::Ne => a != b,
-                CmpOp::Lt => a < b,
-                CmpOp::Le => a <= b,
-                CmpOp::Gt => a > b,
-                CmpOp::Ge => a >= b,
-            }
+            cmp_ord(op, a, b)
         })
     }
 }
@@ -340,13 +434,60 @@ impl<T: Queryable> Predicate<T> {
                 };
                 Self::Inspect(*a, Box::new(Test::Pair(op, *b, nullable)))
             }
+            ExprNode::InSet(x, slot) => {
+                let ExprNode::Field(f) = arena.node(*x) else {
+                    return None;
+                };
+                if !T::visit_column(*f, Readable) {
+                    return None;
+                }
+                let Scalar::List(list) = arena.param(*slot) else {
+                    return None;
+                };
+                let mut keys = Vec::with_capacity(list.len());
+                let mut has_null = false;
+                for item in list {
+                    if matches!(item, Scalar::Null) {
+                        has_null = true;
+                    } else {
+                        keys.push(ScalarKey::from_scalar(item)?);
+                    }
+                }
+                Self::Inspect(*f, Box::new(Test::InSet(keys, has_null)))
+            }
             ExprNode::Cmp(op, l, r) => {
                 let (id, slot, op) = match (arena.node(*l), arena.node(*r)) {
                     (ExprNode::Field(id), ExprNode::Param(slot)) => (*id, *slot, *op),
                     (ExprNode::Param(slot), ExprNode::Field(id)) => (*id, *slot, reverse(*op)),
                     _ => return None,
                 };
-                return Self::from_known(KnownExpr::integer(id, op, arena.param(slot))?);
+                if let Some(known) = KnownExpr::integer(id, op, arena.param(slot)) {
+                    if let Some(fast) = Self::from_known(known) {
+                        return Some(fast);
+                    }
+                }
+                if !T::visit_column(id, Readable) {
+                    return None;
+                }
+                let rhs = ScalarKey::from_scalar(arena.param(slot))?;
+                Self::Inspect(id, Box::new(Test::ConstCmp(op, rhs, false)))
+            }
+            ExprNode::EqNullable(l, r) | ExprNode::NeNullable(l, r) => {
+                let (field_id, slot) = match (arena.node(*l), arena.node(*r)) {
+                    (ExprNode::Field(fid), ExprNode::Param(slot))
+                    | (ExprNode::Param(slot), ExprNode::Field(fid)) => (*fid, *slot),
+                    _ => return None,
+                };
+                if !T::visit_column(field_id, Readable) {
+                    return None;
+                }
+                let rhs = ScalarKey::from_scalar(arena.param(slot))?;
+                let op = if matches!(arena.node(id), ExprNode::EqNullable(..)) {
+                    CmpOp::Eq
+                } else {
+                    CmpOp::Ne
+                };
+                Self::Inspect(field_id, Box::new(Test::ConstCmp(op, rhs, true)))
             }
             _ => return None,
         })
@@ -354,9 +495,7 @@ impl<T: Queryable> Predicate<T> {
 
     pub(super) fn seek(&self, rows: Rows<'_, T>) -> Option<usize> {
         let (field, comparison) = match self {
-            Self::Inspect(id, test) => {
-                return Some(T::visit_column(*id, Inspect(Prefix(rows), test)))
-            }
+            Self::Inspect(id, test) => return Some(eval_inspect(*id, Prefix(rows), test)),
             Self::Flag(id, _) => (*id, Comparison::Flag),
             Self::Signed(id, _, op, n) => (*id, Comparison::Signed(*op, *n)),
             Self::Unsigned(id, _, op, n) => (*id, Comparison::Unsigned(*op, *n)),
@@ -376,7 +515,7 @@ impl<T: Queryable> Predicate<T> {
             return 0;
         }
         match self {
-            Self::Inspect(id, test) => active & T::visit_column(*id, Inspect(rows, test)),
+            Self::Inspect(id, test) => active & eval_inspect(*id, rows, test),
             Self::Const(true) => active,
             Self::Const(false) => 0,
             Self::Flag(_, f) => active & f(rows),

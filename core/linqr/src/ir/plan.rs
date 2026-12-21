@@ -1,0 +1,988 @@
+use super::*;
+
+// ============================================================================
+// Ordered logical stages, `OrderState` and `Plan`
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SortSpec {
+    pub expr: ExprId,
+    pub dir: SortDir,
+}
+
+/// How a plan or diagnostic uses an input column. Access decisions belong to the binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ColumnUsage {
+    Filter,
+    Sort,
+    Project,
+    /// Value included in a resumable cursor, independent of row presentation.
+    Cursor,
+    Explain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogicalStage {
+    Filter(ExprId),
+    Sort(Vec<SortSpec>),
+    Skip(usize),
+    Take(usize),
+    Group(GroupSpec),
+}
+
+impl LogicalStage {
+    /// Copy this stage and its operands together when lowering a completed plan.
+    pub fn import_into(&self, dst: &mut PlanArena, src: &PlanArena) -> Self {
+        self.remap(0, &mut |id| dst.import_expr(src, id))
+    }
+
+    fn remap(&self, offset: u16, map: &mut impl FnMut(ExprId) -> ExprId) -> Self {
+        match self {
+            Self::Filter(expr) => Self::Filter(map(*expr)),
+            Self::Sort(keys) => Self::Sort(keys.iter().map(|key| SortSpec {
+                expr: map(key.expr), dir: key.dir,
+            }).collect()),
+            Self::Skip(n) => Self::Skip(*n),
+            Self::Take(n) => Self::Take(*n),
+            Self::Group(spec) => Self::Group(spec.remap(offset, map)),
+        }
+    }
+
+    /// A failing expression observes its input order through the first error.
+    pub fn checked(&self, arena: &PlanArena) -> bool {
+        match self {
+            Self::Filter(id) => arena.can_error(*id),
+            Self::Sort(keys) => keys.iter().any(|k| arena.can_error(k.expr)),
+            Self::Group(group) => group.can_error(arena),
+            Self::Skip(_) | Self::Take(_) => false,
+        }
+    }
+
+    /// Prefix whose stable sorts are observable even when the terminal ignores order.
+    /// Stage indices are retained across intervening operations such as joins.
+    pub fn ordered_prefix<'a>(
+        arena: &PlanArena,
+        stages: impl Iterator<Item = (usize, &'a Self)>,
+    ) -> usize {
+        let mut through = 0;
+        let mut pending_check = false;
+        for (i, stage) in stages {
+            // A sort after a checked filter is a real materialization boundary,
+            // even when the terminal does not otherwise observe its order.
+            if stage.checked(arena) || matches!(stage, Self::Skip(1..) | Self::Take(_))
+                || (pending_check && matches!(stage, Self::Sort(_))) {
+                through = i + 1;
+            }
+            match stage {
+                Self::Filter(_) => pending_check |= stage.checked(arena),
+                Self::Sort(_) | Self::Group(_) => pending_check = false,
+                _ => {}
+            }
+        }
+        through
+    }
+}
+
+/// First-class semantic ordering state of a pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderState {
+    /// Unordered multiset: a source that promises no row order.
+    UnorderedBag,
+    /// Sorted by non-unique columns; the relative order of ties is unspecified.
+    PartialOrder,
+    /// Sorted by keys including a unique key (`Schema::key`), or a sequence with a fixed order.
+    TotalOrder,
+}
+
+/// Statically guaranteed filter-only mode: no sort, window, or projection stages exist.
+#[derive(Clone, Copy, Debug)]
+pub struct Predicate;
+/// Identity queries can yield references into their source.
+#[derive(Clone, Copy, Debug)]
+pub struct WholeRow;
+/// A projection computes its own result values.
+#[derive(Clone, Copy, Debug)]
+pub struct Projected;
+
+/// Modes whose output is the un-projected entity `T` (borrowing `&'a T` from slice sources).
+pub trait WholeRowMode {}
+impl WholeRowMode for Predicate {}
+impl WholeRowMode for WholeRow {}
+
+/// A statically guaranteed filter-only plan over `T`.
+pub type Filter<T> = Plan<T, T, Predicate>;
+
+/// How a row's membership in a [`Filter`] changed between `before` and `after`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transition {
+    Unmatched,
+    Entered,
+    Modified,
+    Exited,
+}
+
+/// Change-data-capture transition event classified by [`Filter::transition`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delta<R> {
+    Entered(R),
+    Modified { before: R, after: R },
+    Exited(R),
+}
+
+/// A dynamically-typed row of [`Scalar`] values produced by [`Plan::select_fields`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ScalarRow(pub Vec<Scalar>);
+
+impl ScalarRow {
+    pub fn new(values: Vec<Scalar>) -> Self {
+        Self(values)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn as_slice(&self) -> &[Scalar] {
+        &self.0
+    }
+    pub fn into_vec(self) -> Vec<Scalar> {
+        self.0
+    }
+    pub fn get(&self, index: usize) -> Option<&Scalar> {
+        self.0.get(index)
+    }
+}
+
+impl std::ops::Index<usize> for ScalarRow {
+    type Output = Scalar;
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.0[index]
+    }
+}
+
+impl IntoIterator for ScalarRow {
+    type Item = Scalar;
+    type IntoIter = std::vec::IntoIter<Scalar>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a ScalarRow {
+    type Item = &'a Scalar;
+    type IntoIter = std::slice::Iter<'a, Scalar>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl FromRow for ScalarRow {
+    const WIDTH: usize = 0;
+    fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError> {
+        Ok(Self(it.collect()))
+    }
+}
+
+/// A reusable specification, including the type and ownership of its output.
+pub struct Plan<T: Queryable, Out = T, Mode = WholeRow> {
+    pub(crate) logical: LogicalPlan<T>,
+    output: PhantomData<fn() -> (Out, Mode)>,
+}
+
+impl<T: Queryable, O, M> Clone for Plan<T, O, M> {
+    fn clone(&self) -> Self { Self::from_logical(self.logical.clone()) }
+}
+impl<T: Queryable, O, M> From<Plan<T, O, M>> for LogicalPlan<T> {
+    fn from(plan: Plan<T, O, M>) -> Self { plan.logical }
+}
+impl<T: Queryable, O, M> std::ops::Deref for Plan<T, O, M> {
+    type Target = LogicalPlan<T>;
+    fn deref(&self) -> &Self::Target { &self.logical }
+}
+impl<T: Queryable, O, M> fmt::Debug for Plan<T, O, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.logical.fmt(f) }
+}
+impl<T: Queryable, O, M> Plan<T, O, M> {
+    pub(crate) fn from_logical(logical: LogicalPlan<T>) -> Self {
+        Self { logical, output: PhantomData }
+    }
+}
+impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
+    /// Import the completed prefix under the current projection. Group slots
+    /// and the stages that produce them move by the same generation offset.
+    pub(crate) fn append_logical(mut self, other: &LogicalPlan<O>) -> LogicalPlan<T> {
+        // The terminal belongs to the whole question even when the prefix
+        // refused capture. Only completed expressions can cross that boundary.
+        let mut reduction = other.reduction.clone();
+        if self.capture_error().is_none() {
+            let plan = self.logical.data_mut();
+            let start = plan.stages.len();
+            let gen_offset = plan
+                .stages
+                .iter()
+                .filter_map(|s| match s {
+                    LogicalStage::Group(spec) => Some(spec.generation + 1),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let mut import =
+                |id| plan.arena.import_mapped_shifted(other.arena(), id, &plan.projections, gen_offset);
+            for stage in other.stages() {
+                plan.stages.push(stage.remap(gen_offset, &mut import));
+            }
+            plan.cursor_keys.extend(other.cursor_keys().iter().copied().map(&mut import));
+            if let Snapshot::Built(data) = &other.snapshot {
+                plan.cursor_stage = plan.cursor_stage.or(data.cursor_stage.map(|index| start + index));
+            }
+            if let crate::question::Reduction::Measures(ops) = &mut reduction {
+                ops.remap(&mut import);
+            }
+            if !other.projections().is_empty() {
+                plan.projections = other.projections().iter().copied().map(import).collect();
+                plan.projection_start = start + other.projection_start();
+            }
+            // Column checks must see the same completed stages as a directly bound plan.
+            if let Some(error) = other.capture_error() {
+                plan.arena.refuse(error);
+            }
+        } else if let crate::question::Reduction::Measures(ops) = &mut reduction {
+            *ops = crate::question::Operations::build(|_| {});
+        }
+        self.logical.reduction = reduction;
+        self.logical
+    }
+}
+/// Dynamic aggregate specification over entity leaf fields (used by dynamic wire/analytics builders).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldAggregate {
+    Count,
+    Sum(FieldId),
+    Avg(FieldId),
+    Min(FieldId),
+    Max(FieldId),
+}
+
+fn validate_field_agg<T: Queryable>(
+    arena: &mut PlanArena,
+    agg: FieldAggregate,
+) -> Result<AggregateOp, DecodeError> {
+    let check_fid = |fid: FieldId| -> Result<(), DecodeError> {
+        if usize::from(fid.0) >= T::LEAVES {
+            return Err(DecodeError::new(format!(
+                "field index {} is out of range for {} ({} columns)",
+                fid.0,
+                T::NAME,
+                T::LEAVES
+            )));
+        }
+        Ok(())
+    };
+    Ok(match agg {
+        FieldAggregate::Count => AggregateOp::Count,
+        FieldAggregate::Sum(fid) => {
+            check_fid(fid)?;
+            let expr = arena.intern(ExprNode::Field(fid));
+            let total = arena.ty(expr).kind;
+            if !matches!(
+                total,
+                ValueKind::I64 | ValueKind::U64 | ValueKind::F64 | ValueKind::Decimal
+            ) {
+                return Err(DecodeError::new(format!(
+                    "sum requires a numeric column, got {total:?}"
+                )));
+            }
+            AggregateOp::Sum { expr, total }
+        }
+        FieldAggregate::Avg(fid) => {
+            check_fid(fid)?;
+            let expr = arena.intern(ExprNode::Field(fid));
+            let kind = arena.ty(expr).kind;
+            if !matches!(
+                kind,
+                ValueKind::I64 | ValueKind::U64 | ValueKind::F64 | ValueKind::Decimal
+            ) {
+                return Err(DecodeError::new(format!(
+                    "avg requires a numeric column, got {kind:?}"
+                )));
+            }
+            AggregateOp::Avg { expr }
+        }
+        FieldAggregate::Min(fid) => {
+            check_fid(fid)?;
+            let expr = arena.intern(ExprNode::Field(fid));
+            AggregateOp::Min { expr }
+        }
+        FieldAggregate::Max(fid) => {
+            check_fid(fid)?;
+            let expr = arena.intern(ExprNode::Field(fid));
+            AggregateOp::Max { expr }
+        }
+    })
+}
+
+impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
+    /// Projects a runtime-selected list of leaf `FieldId`s into [`ScalarRow`] outputs.
+    pub fn select_fields(
+        mut self,
+        fields: &[FieldId],
+    ) -> Result<Plan<T, ScalarRow, Projected>, DecodeError> {
+        if fields.is_empty() {
+            return Err(DecodeError::new("select_fields requires at least one column"));
+        }
+        for &fid in fields {
+            if usize::from(fid.0) >= T::LEAVES {
+                return Err(DecodeError::new(format!(
+                    "field index {} is out of range for {} ({} columns)",
+                    fid.0,
+                    T::NAME,
+                    T::LEAVES
+                )));
+            }
+        }
+        if self.logical.capture_error().is_some() {
+            return Ok(Plan::from_logical(self.logical));
+        }
+        let data = self.logical.data_mut();
+        let projections = fields
+            .iter()
+            .map(|&fid| data.arena.intern(ExprNode::Field(fid)))
+            .collect();
+        data.projections = projections;
+        data.projection_start = data.stages.len();
+        Ok(Plan::from_logical(self.logical))
+    }
+
+    /// Computes runtime-selected whole-query aggregate measures into a single [`ScalarRow`].
+    pub fn summarize_fields(
+        mut self,
+        aggs: &[FieldAggregate],
+    ) -> Result<crate::Question<T, crate::question::Measures<ScalarRow>>, DecodeError> {
+        if aggs.is_empty() {
+            return Err(DecodeError::new(
+                "summarize_fields requires at least one aggregate",
+            ));
+        }
+        let mut built = Vec::with_capacity(aggs.len());
+        if self.logical.capture_error().is_none() {
+            let data = self.logical.data_mut();
+            for &agg in aggs {
+                built.push(validate_field_agg::<T>(&mut data.arena, agg)?);
+            }
+        }
+        let ops = crate::question::Operations::build(|out| {
+            for op in built {
+                out(op);
+            }
+        });
+        Ok(crate::Question::reduce(self.logical, ops))
+    }
+
+    /// Groups by runtime-selected leaf `FieldId`s and computes `aggs`, yielding one [`ScalarRow`]
+    /// per group with columns `[keys..., aggs...]`, optionally ordered by `(slot_index, SortDir)`.
+    pub fn group_by_fields(
+        mut self,
+        keys: &[FieldId],
+        aggs: &[FieldAggregate],
+        order: &[(usize, SortDir)],
+    ) -> Result<Plan<T, ScalarRow, Projected>, DecodeError> {
+        if keys.is_empty() || keys.len() > 8 {
+            return Err(DecodeError::new(
+                "group_by_fields requires between 1 and 8 key columns",
+            ));
+        }
+        for &fid in keys {
+            if usize::from(fid.0) >= T::LEAVES {
+                return Err(DecodeError::new(format!(
+                    "field index {} is out of range for {} ({} columns)",
+                    fid.0,
+                    T::NAME,
+                    T::LEAVES
+                )));
+            }
+        }
+        let total_slots = keys.len() + aggs.len();
+        for &(slot_idx, _) in order {
+            if slot_idx >= total_slots {
+                return Err(DecodeError::new(format!(
+                    "group sort slot {slot_idx} is out of range ({total_slots} slots)"
+                )));
+            }
+        }
+        if self.logical.capture_error().is_some() {
+            return Ok(Plan::from_logical(self.logical));
+        }
+        let data = self.logical.data_mut();
+        let key_exprs: Vec<ExprId> = keys
+            .iter()
+            .map(|&fid| data.arena.intern(ExprNode::Field(fid)))
+            .collect();
+        let mut slots = Vec::with_capacity(total_slots);
+        for i in 0..key_exprs.len() {
+            slots.push(GroupSlot::Key(i));
+        }
+        for &agg in aggs {
+            let op = validate_field_agg::<T>(&mut data.arena, agg)?;
+            slots.push(GroupSlot::Aggregate(op));
+        }
+
+        crate::group::append_slots(&mut self.logical, key_exprs, slots, aggs.is_empty());
+        if !order.is_empty() {
+            let data = self.logical.data_mut();
+            let sort_specs = order
+                .iter()
+                .map(|&(slot_idx, dir)| SortSpec {
+                    expr: data.projections[slot_idx],
+                    dir,
+                })
+                .collect();
+            data.stages.push(LogicalStage::Sort(sort_specs));
+        }
+        Ok(Plan::from_logical(self.logical))
+    }
+}
+impl<T: Queryable> Default for Plan<T> {
+    fn default() -> Self { Self::new() }
+}
+impl<T: Queryable> Plan<T> {
+    pub fn new() -> Self {
+        Self::from_logical(LogicalPlan { reduction: crate::question::Reduction::Rows, snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
+    }
+}
+impl<T: Queryable> Default for Filter<T> {
+    fn default() -> Self { Self::empty() }
+}
+impl<T: Queryable> Filter<T> {
+    pub fn empty() -> Self {
+        Self::from_logical(LogicalPlan { reduction: crate::question::Reduction::Rows, snapshot: Snapshot::Inline { filter: None, tree: OnceLock::new() } })
+    }
+    /// A refused predicate can have zero stages and must still fail on execution.
+    pub(crate) fn is_identity(&self) -> bool {
+        match &self.logical.snapshot {
+            Snapshot::Inline { filter, .. } => filter.is_none(),
+            Snapshot::Built(data) => data.stages.is_empty() && data.arena.capture_error().is_none(),
+        }
+    }
+    /// Widens this pure predicate into a general stage-capable `Plan<T>`.
+    pub fn into_plan(self) -> Plan<T> {
+        Plan::from_logical(self.logical)
+    }
+}
+impl<T: Queryable> From<Filter<T>> for Plan<T> {
+    fn from(filter: Filter<T>) -> Self {
+        filter.into_plan()
+    }
+}
+/// Read-only query instructions passed to evaluators and compilers.
+/// Clones share an immutable snapshot. Extending a shared query creates a new snapshot.
+pub struct LogicalPlan<T: Queryable> {
+    pub(super) snapshot: Snapshot<T>,
+    // Keep terminal demand outside the shared snapshot, so a saved predicate
+    // can answer different questions without copying its arena.
+    pub(crate) reduction: crate::question::Reduction,
+}
+
+pub(super) enum Snapshot<T: Queryable> {
+    Built(Arc<PlanData<T>>),
+    Inline {
+        filter: Option<KnownExpr>,
+        // Build the tree when an inspector or another handle needs it.
+        tree: OnceLock<Arc<PlanData<T>>>,
+    },
+}
+
+pub(crate) struct PlanData<T: Queryable> {
+    pub(crate) arena: PlanArena,
+    pub(crate) stages: Vec<LogicalStage>,
+    pub(crate) projections: Vec<ExprId>,
+    // Key expressions consumed by bounded cursor windows, independent of the final output.
+    pub(crate) cursor_keys: Vec<ExprId>,
+    // The stage that resumes after a cursor's position. It compares the cursor keys and
+    // nothing else, so it is a use of the cursor and not a filter the caller wrote.
+    pub(crate) cursor_stage: Option<usize>,
+    // A trailing disjunction may only extend a filter written since the last select.
+    pub(crate) projection_start: usize,
+    // Provider-only plans and one-shot predicates never allocate collection execution state.
+    local: OnceLock<Box<crate::collections::prepared::Recipe<T>>>,
+}
+
+impl<T: Queryable> Clone for LogicalPlan<T> {
+    fn clone(&self) -> Self {
+        let snapshot = match &self.snapshot {
+            Snapshot::Built(data) => Snapshot::Built(data.clone()),
+            Snapshot::Inline { filter, tree } => {
+                // Copy the compact expression without forcing arena construction.
+                Snapshot::Inline {
+                    filter: *filter,
+                    tree: tree.clone(),
+                }
+            }
+        };
+        Self { snapshot, reduction: self.reduction.clone() }
+    }
+}
+
+impl<T: Queryable> Clone for PlanData<T> {
+    fn clone(&self) -> Self {
+        Self {
+            arena: self.arena.clone(),
+            stages: self.stages.clone(),
+            projections: self.projections.clone(),
+            cursor_keys: self.cursor_keys.clone(),
+            cursor_stage: self.cursor_stage,
+            projection_start: self.projection_start,
+            local: OnceLock::new(),
+        }
+    }
+}
+
+// `fmt::Debug` is redacted by construction: it never prints parameter values, which may hold PII.
+impl<T: Queryable> fmt::Debug for LogicalPlan<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Plan")
+            .field("stages", &self.data().stages.len())
+            .field("params", &format!("[REDACTED; {} bound]", self.data().arena.params.len()))
+            .finish()
+    }
+}
+
+/// Borrowed evidence that capture succeeded. Only a valid snapshot can bind a recipe.
+pub struct PreparedPlan<'a, T: Queryable>(&'a LogicalPlan<T>);
+
+impl<'a, T: Queryable> PreparedPlan<'a, T> {
+    pub fn plan(&self) -> &'a LogicalPlan<T> { self.0 }
+
+    /// A fresh destination for the fully composed expressions of this snapshot.
+    /// Normalization happens during import, without copying an intermediate plan.
+    pub fn execution_arena(&self) -> PlanArena {
+        PlanArena::for_execution(self.0.schema())
+    }
+
+    /// Earlier sorts observed by windows or checked work in this plan.
+    pub(crate) fn ordered_prefix(&self) -> usize {
+        LogicalStage::ordered_prefix(self.0.arena(), self.0.stages().iter().enumerate())
+    }
+
+    pub(crate) fn recipe(&self) -> &'a crate::collections::prepared::Recipe<T> {
+        self.0.data().local.get_or_init(|| Box::new(crate::collections::prepared::Recipe::bind(self)))
+    }
+}
+
+impl From<CaptureError> for EvalError {
+    fn from(error: CaptureError) -> Self { Self::Capture(error) }
+}
+
+impl<T: Queryable> LogicalPlan<T> {
+    pub fn schema(&self) -> &'static Schema {
+        T::schema()
+    }
+
+    /// The first capture refusal, if this query could not build its expressions.
+    pub fn capture_error(&self) -> Option<CaptureError> {
+        match &self.snapshot {
+            Snapshot::Inline { .. } => None,
+            Snapshot::Built(data) => data.arena.capture_error(),
+        }
+    }
+
+    /// Check capture before touching the source, including for an empty input.
+    pub fn prepare(&self) -> Result<PreparedPlan<'_, T>, CaptureError> {
+        match self.capture_error() {
+            Some(error) => Err(error),
+            None => Ok(PreparedPlan(self)),
+        }
+    }
+
+    /// For sources which only need to check capture before opening their input.
+    pub fn validate(&self) -> Result<(), EvalError> {
+        self.prepare().map(drop).map_err(EvalError::from)
+    }
+
+    /// The expression arena the stages and projections refer to.
+    pub fn arena(&self) -> &PlanArena {
+        &self.data().arena
+    }
+
+    /// Projected expressions; empty for a query that yields its entity.
+    pub fn projections(&self) -> &[ExprId] {
+        match &self.snapshot { Snapshot::Inline { .. } => &[], Snapshot::Built(data) => &data.projections }
+    }
+
+    /// Keys read by a cursor window even after its output has been reprojected.
+    pub fn cursor_keys(&self) -> &[ExprId] {
+        match &self.snapshot {
+            Snapshot::Inline { .. } => &[],
+            Snapshot::Built(data) => &data.cursor_keys,
+        }
+    }
+
+    pub fn reduction(&self) -> &crate::question::Reduction { &self.reduction }
+
+    pub fn measures(&self) -> &[AggregateOp] {
+        match &self.reduction {
+            crate::question::Reduction::Measures(ops) => ops.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Attach the count requested by a terminal, preserving its input stages.
+    pub fn counting(mut self, limit: Option<usize>) -> Self {
+        self.reduction = crate::question::Reduction::Count(limit);
+        self
+    }
+
+    pub fn count_limit(&self) -> Option<usize> {
+        match self.reduction {
+            crate::question::Reduction::Count(limit) => limit,
+            _ => None,
+        }
+    }
+
+    /// Lower a bounded count to the final ordered window for sequential sources.
+    /// An engine with a native count bound can consume the reduction directly.
+    pub fn into_count_input(mut self) -> Self {
+        if let Some(n) = self.count_limit() {
+            self.data_mut().stages.push(LogicalStage::Take(n));
+        }
+        self.reduction = crate::question::Reduction::Rows;
+        self
+    }
+
+    /// Output expressions a reduction must still evaluate, in output order.
+    /// The projection of an unconsumed row is never required.
+    pub fn projection_checks(&self) -> impl Iterator<Item = ExprId> + '_ {
+        self.projections().iter().copied().filter(|&id| self.checks_output(id))
+    }
+
+    fn checks_output(&self, id: ExprId) -> bool {
+        self.count_limit() != Some(0) && self.arena().can_error(id)
+    }
+
+    /// A reduction consumes checked outputs before its operands. A row
+    /// terminal consumes the whole projection.
+    pub fn output_expressions(&self) -> impl Iterator<Item = ExprId> + '_ {
+        use crate::question::Reduction;
+        self.projections().iter().copied().filter(|&id| match self.reduction {
+            Reduction::Rows => true,
+            Reduction::Measures(_) | Reduction::Count(_) => self.checks_output(id),
+        }).chain(self.measures().iter().filter_map(|op| op.expr()))
+    }
+
+    pub fn stages(&self) -> &[LogicalStage] {
+        &self.data().stages
+    }
+
+    pub fn params_unredacted(&self) -> &[Scalar] {
+        &self.data().arena.params
+    }
+
+    /// Walk source columns in the finished plan. A reference to a group output
+    /// inherits its use at the point of reference, including a subsequent sort or filter.
+    /// The stage that resumes after a bound cursor reads its keys as `Cursor`.
+    pub fn visit_columns(&self, whole_row: bool, mut visit: impl FnMut(FieldId, ColumnUsage)) {
+        let mut read = |expr, usage| self.visit_column_expr(expr, usage, &mut visit);
+        let cursor_stage = match &self.snapshot {
+            Snapshot::Inline { .. } => None,
+            Snapshot::Built(data) => data.cursor_stage,
+        };
+        for (index, stage) in self.stages().iter().enumerate() {
+            match stage {
+                LogicalStage::Filter(expr) if cursor_stage == Some(index) => read(*expr, ColumnUsage::Cursor),
+                LogicalStage::Filter(expr) => read(*expr, ColumnUsage::Filter),
+                LogicalStage::Sort(keys) => {
+                    for key in keys { read(key.expr, ColumnUsage::Sort); }
+                }
+                LogicalStage::Group(spec) => {
+                    for &key in &spec.keys { read(key, ColumnUsage::Sort); }
+                    for expr in spec.aggregates().filter_map(AggregateOp::expr) {
+                        read(expr, ColumnUsage::Project);
+                    }
+                }
+                LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
+            }
+        }
+        for &expr in self.cursor_keys() {
+            read(expr, ColumnUsage::Cursor);
+        }
+        for expr in self.cursor_keys().iter().copied().chain(self.output_expressions()) {
+            read(expr, ColumnUsage::Project);
+        }
+        if whole_row && matches!(self.reduction, crate::question::Reduction::Rows)
+            && self.projections().is_empty() && !self.has_group()
+        {
+            for index in 0..T::LEAVES { visit(FieldId(index as u16), ColumnUsage::Project); }
+        }
+    }
+
+    fn visit_column_expr(
+        &self,
+        expr: ExprId,
+        usage: ColumnUsage,
+        visit: &mut impl FnMut(FieldId, ColumnUsage),
+    ) {
+        match self.arena().node(expr) {
+            ExprNode::Field(fid) => visit(*fid, usage),
+            ExprNode::GroupSlot { generation, slot, .. } => {
+                let Some(group) = self.stages().iter().rev().find_map(|stage| match stage {
+                    LogicalStage::Group(g) if g.generation == *generation => Some(g),
+                    _ => None,
+                }) else { return };
+                let operand = match group.slots.get(usize::from(*slot)) {
+                    Some(GroupSlot::Key(k)) => group.keys.get(*k).copied(),
+                    Some(GroupSlot::Aggregate(op)) => op.expr(),
+                    None => None,
+                };
+                if let Some(id) = operand { self.visit_column_expr(id, usage, visit); }
+            }
+            node => node.visit_children(|id| self.visit_column_expr(id, usage, visit)),
+        }
+    }
+
+    pub fn mentions(&self, fid: FieldId) -> bool {
+        let mut found = false;
+        self.visit_columns(false, |field, _| found |= field == fid);
+        found
+    }
+
+    /// Whether this plan can be composed as a single whole-row predicate.
+    pub fn is_filter_only(&self) -> bool {
+        if !matches!(self.reduction, crate::question::Reduction::Rows) { return false; }
+        match &self.snapshot {
+            Snapshot::Inline { .. } => true,
+            Snapshot::Built(data) => {
+                data.projections.is_empty()
+                    && data
+                        .stages
+                        .iter()
+                        .all(|s| matches!(s, LogicalStage::Filter(_)))
+            }
+        }
+    }
+
+    pub(crate) fn has_window(&self) -> bool {
+        self.stages().iter().any(|s| matches!(s, LogicalStage::Skip(_) | LogicalStage::Take(_)))
+    }
+
+    /// True if any stage in this plan performs a `group_by` fold.
+    pub fn has_group(&self) -> bool {
+        match &self.snapshot {
+            Snapshot::Inline { .. } => false,
+            Snapshot::Built(data) => data
+                .stages
+                .iter()
+                .any(|s| matches!(s, LogicalStage::Group(_))),
+        }
+    }
+
+    /// Leaf `FieldId`s of `T` actually needed to evaluate this plan.
+    /// With `projects_whole_row` an unprojected row fetch also reads all source fields.
+    /// Counts and measures read only the expressions they need.
+    pub fn needed_fields(&self, projects_whole_row: bool) -> Vec<FieldId> {
+        let mut fields = Vec::new();
+        self.visit_columns(projects_whole_row, |field, _| fields.push(field));
+        fields.sort_unstable_by_key(|field| field.0);
+        fields.dedup();
+        fields
+    }
+
+    pub(crate) fn from_known_filter(filter: KnownExpr) -> Self {
+        Self { reduction: crate::question::Reduction::Rows, snapshot: Snapshot::Inline { filter: Some(filter), tree: OnceLock::new() } }
+    }
+
+    pub(crate) fn known_filter(&self) -> Option<KnownExpr> {
+        match &self.snapshot { Snapshot::Inline { filter, .. } => *filter, Snapshot::Built(_) => None }
+    }
+
+    pub(crate) fn is_empty_plan(&self) -> bool {
+        matches!(self.snapshot, Snapshot::Inline { filter: None, .. })
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        match &self.snapshot {
+            Snapshot::Built(data) => Arc::strong_count(data) > 1,
+            Snapshot::Inline { tree, .. } => tree.get().is_some_and(|data| Arc::strong_count(data) > 1),
+        }
+    }
+
+    fn data(&self) -> &PlanData<T> {
+        match &self.snapshot {
+            Snapshot::Built(data) => data,
+            Snapshot::Inline { filter, tree } => tree.get_or_init(|| Arc::new(PlanData::from_filter(*filter))),
+        }
+    }
+
+    pub(crate) fn data_mut(&mut self) -> &mut PlanData<T> {
+        if let Snapshot::Inline { filter, tree } = &mut self.snapshot {
+            let data = tree.take().unwrap_or_else(|| Arc::new(PlanData::from_filter(*filter)));
+            self.snapshot = Snapshot::Built(data);
+        }
+        let Snapshot::Built(data) = &mut self.snapshot else { unreachable!() };
+        let data = Arc::make_mut(data);
+        data.local.take();
+        data
+    }
+
+    pub(crate) fn field_expr(&mut self, field: FieldId) -> ExprId {
+        if let Some(id) = self.arena().existing_field(field) { return id; }
+        self.data_mut().arena.intern(ExprNode::Field(field))
+    }
+
+    pub(crate) fn projection_start(&self) -> usize {
+        match &self.snapshot { Snapshot::Inline { .. } => 0, Snapshot::Built(data) => data.projection_start }
+    }
+}
+
+/// Uniqueness domain governing when a composite sort key establishes a [`OrderState::TotalOrder`].
+#[derive(Clone, Copy, Debug)]
+pub enum UniqueDomain<'a> {
+    Entity(&'a [FieldId]),
+    Group(&'a GroupSpec),
+}
+
+/// Drops sort keys that cannot change row order (duplicate expressions and keys following the
+/// domain's unique key), while retaining fallible expressions so checked arithmetic errors are
+/// never optimized away. Returns `(normalized_keys, establishes_unique_order)`.
+pub fn normalize_sort_keys_with_uniqueness(
+    arena: &PlanArena,
+    keys: Vec<SortSpec>,
+    domain: &UniqueDomain<'_>,
+) -> (Vec<SortSpec>, bool) {
+    let mut out: Vec<SortSpec> = Vec::with_capacity(keys.len());
+    let mut total = matches!(domain, UniqueDomain::Group(spec) if spec.keys.is_empty());
+    let mut covered_keys = match domain {
+        UniqueDomain::Entity(key_fields) => vec![false; key_fields.len()],
+        UniqueDomain::Group(spec) => vec![false; spec.keys.len()],
+    };
+    for k in keys {
+        let fallible = arena.is_fallible(k.expr);
+        if (total || out.iter().any(|o| o.expr == k.expr)) && !fallible {
+            continue;
+        }
+        match domain {
+            UniqueDomain::Entity(key_fields) if !key_fields.is_empty() => {
+                if let ExprNode::Field(f) = arena.node(k.expr) {
+                    if let Some(pos) = key_fields.iter().position(|kf| kf == f) {
+                        covered_keys[pos] = true;
+                        if covered_keys.iter().all(|&c| c) {
+                            total = true;
+                        }
+                    }
+                }
+            }
+            UniqueDomain::Entity(_) => {}
+            UniqueDomain::Group(spec) => {
+                if let ExprNode::GroupSlot {
+                    generation, slot, ..
+                } = arena.node(k.expr)
+                {
+                    if *generation == spec.generation {
+                        if let Some(GroupSlot::Key(idx)) = spec.slots.get(*slot as usize) {
+                            covered_keys[*idx] = true;
+                            if covered_keys.iter().all(|&c| c) {
+                                total = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(k);
+    }
+    (out, total)
+}
+
+/// Authoritative ordering summary of a [`LogicalPlan`] from an `initial` source order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveOrder {
+    pub state: OrderState,
+    /// Inherited composite sort keys in the plan's final row domain (`[primary, ..., tie_breaker]`).
+    pub keys: Vec<SortSpec>,
+    /// True iff `keys` alone uniquely identify every row in the final row domain.
+    pub keys_unique: bool,
+    /// True iff any non-zero `Skip` or `Take` ran while `state != OrderState::TotalOrder`.
+    pub has_nondeterministic_window: bool,
+}
+
+impl<T: Queryable> LogicalPlan<T> {
+    /// Computes the authoritative [`EffectiveOrder`] across all stages starting from `initial`.
+    pub fn effective_order(&self, initial: OrderState) -> EffectiveOrder {
+        let data = self.data();
+        let arena = &data.arena;
+        let mut state = initial;
+        let mut domain = UniqueDomain::Entity(T::KEY);
+        let mut keys: Vec<SortSpec> = Vec::new();
+        let mut keys_unique = false;
+        let mut has_nondeterministic_window = false;
+
+        for st in &data.stages {
+            match st {
+                LogicalStage::Group(spec) => {
+                    domain = UniqueDomain::Group(spec);
+                    keys.clear();
+                    keys_unique = spec.keys.is_empty();
+                    state = if keys_unique
+                        || (initial == OrderState::TotalOrder && state == OrderState::TotalOrder)
+                    {
+                        OrderState::TotalOrder
+                    } else {
+                        OrderState::UnorderedBag
+                    };
+                }
+                LogicalStage::Sort(new_keys) if !new_keys.is_empty() => {
+                    let mut merged = new_keys.clone();
+                    merged.extend(keys);
+                    let (norm, unique) =
+                        normalize_sort_keys_with_uniqueness(arena, merged, &domain);
+                    keys = norm;
+                    keys_unique = unique;
+                    state = if unique || state == OrderState::TotalOrder {
+                        OrderState::TotalOrder
+                    } else {
+                        OrderState::PartialOrder
+                    };
+                }
+                LogicalStage::Skip(n) | LogicalStage::Take(n) => {
+                    if *n > 0 && state != OrderState::TotalOrder {
+                        has_nondeterministic_window = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        EffectiveOrder {
+            state,
+            keys,
+            keys_unique,
+            has_nondeterministic_window,
+        }
+    }
+
+    /// Computes semantic `OrderState` starting from `initial` (`UnorderedBag` for a source with no row order, `TotalOrder` for a slice).
+    pub fn order_state(&self, initial: OrderState) -> OrderState {
+        self.effective_order(initial).state
+    }
+
+    /// True if `Skip` or `Take` is applied while ordering is not `TotalOrder` (non-deterministic row selection).
+    pub fn has_nondeterministic_window(&self, initial: OrderState) -> bool {
+        self.effective_order(initial).has_nondeterministic_window
+    }
+}
+
+impl<T: Queryable> PlanData<T> {
+    fn new() -> Self {
+        Self { arena: PlanArena::for_schema(T::schema()), stages: Vec::new(), projections: Vec::new(),
+            cursor_keys: Vec::new(), cursor_stage: None, projection_start: 0, local: OnceLock::new() }
+    }
+
+    fn from_filter(filter: Option<KnownExpr>) -> Self {
+        let mut data = Self::new();
+        if let Some(filter) = filter {
+            let id = filter.lower(&mut data.arena);
+            data.stages.push(LogicalStage::Filter(id));
+        }
+        data
+    }
+}
+

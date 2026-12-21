@@ -50,8 +50,8 @@ pub use linqr_store::{Collection, Dataset, Db, ExecutionPlan, PlanStep, StepKind
 
 use linqr::{Decimal, Queryable};
 use linqr_store::doc::{
-    compile_cached_counted_document, compile_cached_document, compile_filter_matcher,
-    lower_decimal128_product, INVALID_COLUMN_TAG, NON_FINITE_TAG, OVERFLOW_TAG, ZERO_DIVISOR_TAG,
+    compile_filter_matcher_with_dialect, DocDialect, DocumentCompiler, INVALID_COLUMN_TAG,
+    NON_FINITE_TAG, OVERFLOW_TAG, ZERO_DIVISOR_TAG,
 };
 use linqr_store::{
     enum_value, expression_is_fallible, lower_to_physical, ArtifactCache, ArtifactCacheStats,
@@ -78,8 +78,6 @@ pub enum MongoRefusal {
     UnsignedOverflow { value: u64 },
     /// Collection validators and mandatory scopes accept only row filters.
     FilterPlanRequired,
-    /// An incoming row failed its handle's mandatory filter.
-    ScopeViolation { row_index: usize },
     /// A caller omitted a parameter required by a pipeline.
     MissingParameter { param_index: usize },
     /// A caller omitted a foreign collection name required by a multi-relation pipeline.
@@ -106,9 +104,6 @@ impl std::fmt::Display for MongoRefusal {
             MongoRefusal::FilterPlanRequired => {
                 f.write_str("a collection validator or scope requires a filter-only plan")
             }
-            MongoRefusal::ScopeViolation { row_index } => {
-                write!(f, "row {row_index} is outside the mandatory scope")
-            }
             MongoRefusal::MissingParameter { param_index } => {
                 write!(f, "missing pipeline parameter {param_index}")
             }
@@ -125,70 +120,6 @@ fn map_doc_refusal(err: DocShapeRefusal) -> MongoRefusal {
         DocShapeRefusal::Operator(what) => MongoRefusal::Operator(what),
         DocShapeRefusal::UnsupportedJoinKey(_) => MongoRefusal::Operator("MongoDB join key type"),
     }
-}
-
-fn check_mongo_doc_val(value: &DocVal, needs_product: &mut bool) -> Result<(), MongoRefusal> {
-    match value {
-        DocVal::ExactDecimalDiv(_) => {
-            return Err(MongoRefusal::Operator("exact Decimal division"));
-        }
-        DocVal::ExactDecimalMul(operands) => {
-            *needs_product = true;
-            operands
-                .iter()
-                .try_for_each(|value| check_mongo_doc_val(value, needs_product))?;
-        }
-        DocVal::Doc(fields) => {
-            for (key, inner) in fields {
-                if matches!(key.as_str(), "$toLower" | "$toUpper") {
-                    return Err(MongoRefusal::Operator(
-                        "Unicode case folding (MongoDB $toLower/$toUpper are ASCII-only)",
-                    ));
-                }
-                check_mongo_doc_val(inner, needs_product)?;
-            }
-        }
-        DocVal::Arr(items) => items
-            .iter()
-            .try_for_each(|value| check_mongo_doc_val(value, needs_product))?,
-        _ => {}
-    }
-    Ok(())
-}
-
-fn check_mongo_pipeline(mut pipe: Arc<DocPipeline>) -> Result<MongoArtifact, MongoRefusal> {
-    fn lower_product(value: DocVal) -> DocVal {
-        match value {
-            DocVal::ExactDecimalMul(operands) => {
-                let [left, right] = *operands;
-                lower_decimal128_product(lower_product(left), lower_product(right))
-            }
-            DocVal::Doc(fields) => DocVal::Doc(
-                fields
-                    .into_iter()
-                    .map(|(k, v)| (k, lower_product(v)))
-                    .collect(),
-            ),
-            DocVal::Arr(items) => DocVal::Arr(items.into_iter().map(lower_product).collect()),
-            other => other,
-        }
-    }
-
-    if let Some(op) = pipe.bytes_order_op {
-        return Err(MongoRefusal::Operator(op));
-    }
-    let mut needs_product = false;
-    for stage in &pipe.stages {
-        check_mongo_doc_val(stage, &mut needs_product)?;
-    }
-    if needs_product {
-        let stages = &mut Arc::make_mut(&mut pipe).stages;
-        *stages = std::mem::take(stages)
-            .into_iter()
-            .map(lower_product)
-            .collect();
-    }
-    Ok(MongoArtifact { inner: pipe })
 }
 
 // ============================================================================
@@ -236,6 +167,11 @@ pub(crate) fn bind_scalar(s: &Scalar) -> Result<Bson, StorageError> {
             let d128 = d.to_string().parse::<bson::Decimal128>().map_err(engine)?;
             Bson::Decimal128(d128)
         }
+        Scalar::Vector(_) => {
+            return Err(StorageError::unsupported(DocShapeRefusal::Operator(
+                "vector column",
+            )));
+        }
         Scalar::List(items) => {
             Bson::Array(items.iter().map(bind_scalar).collect::<Result<_, _>>()?)
         }
@@ -261,21 +197,11 @@ fn bind_doc_val<S: AsRef<str>>(
         DocVal::I32(n) => Bson::Int32(*n),
         DocVal::I64(n) => Bson::Int64(*n),
         DocVal::F64(v) => Bson::Double(*v),
-        DocVal::ExactDecimalDiv(_) => {
-            return Err(StorageError::unsupported(MongoRefusal::Operator(
-                "exact Decimal division",
-            )));
-        }
-        DocVal::ExactDecimalMul(_) => {
-            return Err(StorageError::unsupported(MongoRefusal::Operator(
-                "untranslated exact Decimal multiplication",
-            )));
-        }
         DocVal::Str(s) => Bson::String(s.clone()),
         DocVal::Doc(pairs) => {
             let mut doc = Document::new();
             for (k, v) in pairs {
-                doc.insert(k.clone(), bind_doc_val(v, params, relations)?);
+                doc.insert(k.as_ref().to_owned(), bind_doc_val(v, params, relations)?);
             }
             Bson::Document(doc)
         }
@@ -394,22 +320,16 @@ impl MongoArtifact {
                 "checked arithmetic in a row validator or scope",
             )));
         }
-        let (matcher, bytes_order_op) = compile_filter_matcher(&template, filter)
-            .map_err(|e| StorageError::unsupported(map_doc_refusal(e)))?;
-        if bytes_order_op.is_some() {
-            return Err(StorageError::unsupported(MongoRefusal::Operator(
-                "byte-string ordering in a row validator or scope",
-            )));
-        }
-        let mut needs_product = false;
-        check_mongo_doc_val(&matcher, &mut needs_product).map_err(StorageError::unsupported)?;
+        let (matcher, _) =
+            compile_filter_matcher_with_dialect(&template, filter, DocDialect::MONGODB)
+                .map_err(|e| StorageError::unsupported(map_doc_refusal(e)))?;
         let empty: [&str; 0] = [];
         bind_doc_stage(&matcher, &params, &empty)
     }
 }
 
 // ============================================================================
-// Compiler & shared `linqr_store::doc` cache
+// Compiler & MongoDB-dialect `ArtifactCache`
 // ============================================================================
 
 static MONGO_CACHE: ArtifactCache<MongoArtifact> = ArtifactCache::new();
@@ -430,8 +350,11 @@ impl PlanCompiler for MongoCompiler {
     type Refusal = MongoRefusal;
 
     fn compile(tpl: &PhysicalTemplate) -> Result<MongoArtifact, MongoRefusal> {
-        let (pipe, _) = compile_cached_document(tpl).map_err(map_doc_refusal)?;
-        check_mongo_pipeline(pipe)
+        let pipe = DocumentCompiler::compile_with_dialect(tpl, DocDialect::MONGODB, false)
+            .map_err(map_doc_refusal)?;
+        Ok(MongoArtifact {
+            inner: Arc::new(pipe),
+        })
     }
 }
 
@@ -442,8 +365,11 @@ impl PlanCompiler for CountedMongoCompiler {
     type Refusal = MongoRefusal;
 
     fn compile(tpl: &PhysicalTemplate) -> Result<MongoArtifact, MongoRefusal> {
-        let (pipe, _) = compile_cached_counted_document(tpl).map_err(map_doc_refusal)?;
-        check_mongo_pipeline(pipe)
+        let pipe = DocumentCompiler::compile_with_dialect(tpl, DocDialect::MONGODB, true)
+            .map_err(map_doc_refusal)?;
+        Ok(MongoArtifact {
+            inner: Arc::new(pipe),
+        })
     }
 }
 
@@ -513,9 +439,48 @@ pub(crate) fn mongo_error(error: mongodb::error::Error) -> StorageError {
 }
 
 /// The driver's synchronous API must not run on an async runtime's thread.
+/// Outside a Tokio runtime it runs directly on the caller's thread with zero overhead;
+/// inside a Tokio runtime it offloads via a scoped thread.
 pub(crate) fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return f();
+    }
     std::thread::scope(|s| s.spawn(f).join())
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Offloads a `'static` synchronous MongoDB operation onto a persistent worker thread when
+/// called from inside a Tokio runtime, avoiding per-query OS thread creation.
+pub(crate) fn off_runtime_static<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> R {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return f();
+    }
+    use std::sync::{mpsc, OnceLock};
+    static WORKER: OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>> = OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
+        std::thread::Builder::new()
+            .name("linqr-mongo-sync-worker".to_owned())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .expect("spawn linqr-mongo-sync-worker");
+        tx
+    });
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    tx.send(Box::new(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = reply_tx.send(res);
+    }))
+    .expect("linqr-mongo-sync-worker channel open");
+    match reply_rx.recv().expect("linqr-mongo-sync-worker replied") {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 pub(crate) fn decode(ty: ValueType, v: Option<&Bson>) -> Result<Scalar, StorageError> {
@@ -530,8 +495,10 @@ pub(crate) fn decode(ty: ValueType, v: Option<&Bson>) -> Result<Scalar, StorageE
         }
         (ValueKind::Str, Scalar::Str(v)) => Scalar::Str(v),
         (ValueKind::Bytes, Scalar::Bytes(v)) => Scalar::Bytes(v),
-        (ValueKind::F64, Scalar::F64(v)) if v.is_finite() => Scalar::F64(v),
-        (ValueKind::F64, Scalar::F64(_)) => return Err(EvalError::NonFiniteFloat.into()),
+        (ValueKind::F64, Scalar::F64(v)) => linqr_store::canonical_finite_f64(v.0)
+            .map(Scalar::F64)
+            .ok_or_else(|| StorageError::value(MongoRefusal::NonFiniteFloat))?,
+        (ValueKind::F64, Scalar::I64(v)) => linqr_store::exact_int_to_f64(v)?,
         (ValueKind::Timestamp, Scalar::Timestamp(v)) => Scalar::Timestamp(v),
         (ValueKind::Date, Scalar::Timestamp(v))
             if v % MICROS_PER_DAY == 0 && i32::try_from(v / MICROS_PER_DAY).is_ok() =>

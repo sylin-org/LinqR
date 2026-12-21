@@ -11,14 +11,17 @@ use std::sync::{Mutex, OnceLock};
 /// Generic statics are shared across instantiations. Keep exactly one schema per concrete row type.
 pub(crate) fn schema<T: Queryable>() -> &'static Schema {
     static SCHEMAS: OnceLock<Mutex<HashMap<TypeId, &'static Schema>>> = OnceLock::new();
-    let mut schemas = SCHEMAS.get_or_init(Default::default).lock().unwrap();
+    let mut schemas = SCHEMAS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     schemas.entry(TypeId::of::<T>()).or_insert_with(|| {
         let mut columns = Vec::new();
         T::push_columns(&[], &mut columns);
         Box::leak(Box::new(Schema {
             entity: T::NAME,
             columns,
-            key: None,
+            key: &[],
             notes: &[],
         }))
     })
@@ -40,7 +43,7 @@ macro_rules! flat_metadata {
     ($name:expr, $width:expr) => {
         const NAME: &'static str = $name;
         const LEAVES: usize = $width;
-        const KEY: Option<FieldId> = None;
+        const KEY: &'static [FieldId] = &[];
         fn schema() -> &'static Schema {
             schema::<Self>()
         }
@@ -147,7 +150,8 @@ fn scan_flat_field<T: Queryable + FlatRow>(field: FieldId) -> Option<crate::coll
     dispatch!(
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
         16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-        32, 33, 34, 35
+        32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
     )
 }
 
@@ -300,3 +304,5 @@ tuple_row!(A.0,B.1,C.2);
 tuple_row!(A.0,B.1,C.2,D.3);
 tuple_row!(A.0,B.1,C.2,D.3,E.4);
 tuple_row!(A.0,B.1,C.2,D.3,E.4,F.5);
+tuple_row!(A.0,B.1,C.2,D.3,E.4,F.5,G.6);
+tuple_row!(A.0,B.1,C.2,D.3,E.4,F.5,G.6,H.7);

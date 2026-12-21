@@ -1,0 +1,22 @@
+[package]
+name = "linqr-codec"
+description = "Load-once hot query-language codec, declarative host-clause dialect bootloader, and prepared decode cache for LinqR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+readme = "README.md"
+keywords = ["linq", "query", "dsl", "codec", "parser"]
+categories = ["parsing", "encoding"]
+exclude.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+linqr = { workspace = true, features = ["guard"] }
+linqr-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -62,8 +62,8 @@ build from a checkout or from Git instead, take every LinqR crate from the same 
   `linqr-sqlite` runs synchronously or asynchronously without requiring Tokio.
   Feed examples use `linqr-stream`. Add `futures-util` to read a feed that does not end
   with `TryStreamExt`.
-- For a [new database adapter](ADAPTERS.md), depend on `linqr-store` (`features = ["sql"]`
-  or `features = ["doc"]`) and put `linqr-conformance` under `[dev-dependencies]`.
+- For a [new database adapter](ADAPTERS.md), depend on `linqr-store` (`features = ["sql"]`,
+  `["doc"]`, `["columnar"]`, `["kv"]`, or `["vector"]`) and put `linqr-conformance` under `[dev-dependencies]`.
   The conformance kit is not published to a registry. Take it from the same
   checkout or Git revision as `linqr` and `linqr-store`. Cargo treats a registry
   `linqr` and a Git `linqr` as two different crates, and the kit then certifies

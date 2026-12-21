@@ -1,129 +1,6 @@
-//! Optional `ColumnType` integrations for ecosystem value crates (`uuid`, `chrono`, `time`).
+//! Optional `ColumnType` integrations for ecosystem value crates (`uuid`, `chrono`, `time`, `rust_decimal`).
 //!
 //! All features are off by default so `linqr` carries no external dependencies unless opted in.
-
-#[cfg(any(
-    feature = "uuid",
-    feature = "chrono",
-    feature = "time",
-    feature = "rust_decimal"
-))]
-macro_rules! external_value_type {
-    ($($t:ty),+ $(,)?) => {$(
-        impl crate::entity::Field for $t {
-            type Proxy = crate::capture::Val<$t>;
-            fn direct_field(path: &[&str]) -> Option<crate::ir::FieldId> {
-                path.is_empty().then_some(crate::ir::FieldId(0))
-            }
-            type Fields = crate::entity::NotNested;
-            type Leaf = crate::explicit::Ex<$t>;
-            type NullableProxy = crate::capture::Val<Option<Self>>;
-            type NullableFields = crate::entity::NotNested;
-            type NullableLeaf = crate::explicit::Ex<Option<Self>>;
-            const LEAVES: usize = 1;
-            fn push_columns(
-                prefix: &[&'static str],
-                name: &'static str,
-                out: &mut Vec<crate::entity::ColumnDef>,
-            ) {
-                out.push(crate::entity::leaf_column::<Self>(prefix, name));
-            }
-            fn make_proxy_at(
-                _: crate::capture::Probe,
-                field_base: u16,
-            ) -> crate::capture::Val<$t> {
-                crate::capture::Val::field(crate::ir::FieldId(field_base))
-            }
-            fn fields_at(_: u16) -> crate::entity::NotNested {
-                crate::entity::NotNested
-            }
-            fn leaf_at(a: &mut crate::ir::PlanArena, base: u16) -> crate::explicit::Ex<$t> {
-                crate::explicit::Ex::new(
-                    a.intern(crate::ir::ExprNode::Field(crate::ir::FieldId(base))),
-                )
-            }
-            fn make_nullable_proxy_at(
-                _: crate::capture::Probe,
-                field_base: u16,
-            ) -> Self::NullableProxy {
-                crate::capture::Val::field(crate::ir::FieldId(field_base))
-            }
-            fn nullable_fields_at(_: u16) -> Self::NullableFields {
-                crate::entity::NotNested
-            }
-            fn nullable_leaf_at(a: &mut crate::ir::PlanArena, base: u16) -> Self::NullableLeaf {
-                crate::explicit::Ex::new(
-                    a.intern(crate::ir::ExprNode::Field(crate::ir::FieldId(base))),
-                )
-            }
-            #[inline]
-            fn scalar_at(&self, _: usize) -> crate::ir::Scalar {
-                crate::entity::ColumnType::to_scalar(self)
-            }
-            fn duplicate(&self) -> Self {
-                *self
-            }
-            fn try_field_from_row(
-                it: &mut dyn Iterator<Item = crate::ir::Scalar>,
-            ) -> Result<Self, crate::entity::DecodeError> {
-                <Self as crate::entity::FromRow>::try_from_row(it)
-            }
-            #[inline]
-            fn scan_leaf<Root: crate::entity::Queryable, const BASE: u16>(
-                offset: usize,
-            ) -> Option<crate::collections::prepared::Field<Root>> {
-                (offset == 0)
-                    .then(|| crate::collections::prepared::scalar_field::<Root, Self, BASE>())
-                    .flatten()
-            }
-            #[inline]
-            fn visit_leaf<
-                Root: crate::entity::Queryable,
-                V: crate::collections::prepared::ColumnVisitor<Root>,
-            >(
-                offset: usize,
-                base: u16,
-                visitor: V,
-                read: impl Fn(&Root) -> &Self,
-            ) -> V::Out {
-                if offset == 0 {
-                    visitor.column(read)
-                } else {
-                    visitor.indirect(crate::ir::FieldId(base + offset as u16))
-                }
-            }
-        }
-        impl crate::capture::RuleOutput for $t {
-            type Proxy = crate::capture::Val<$t>;
-            fn from_expr(id: crate::ir::ExprId) -> crate::capture::Val<$t> {
-                crate::capture::Val::new(id)
-            }
-        }
-        impl crate::group::Measure for $t {
-            type Base = $t;
-        }
-        impl crate::capture::IntoScalar for $t {
-            fn into_scalar(self) -> crate::ir::Scalar {
-                crate::entity::ColumnType::to_scalar(&self)
-            }
-        }
-
-        #[diagnostic::do_not_recommend]
-        impl crate::expression::OrdSem for $t {}
-        crate::capture::reversed_comparison!($t);
-        crate::entity::leaf_optional_field!($t);
-        impl crate::collections::VecElement for $t {
-            type Row = Self;
-            type Borrowed<'a> = &'a Self;
-            fn row(&self) -> &Self {
-                self
-            }
-            fn as_rows(items: &[Self]) -> Option<crate::collections::prepared::Rows<'_, Self>> {
-                Some(crate::collections::prepared::Rows::Values(items))
-            }
-        }
-    )+};
-}
 
 #[cfg(feature = "uuid")]
 mod uuid_support {
@@ -155,7 +32,7 @@ mod uuid_support {
         }
     }
 
-    external_value_type!(uuid::Uuid);
+    crate::value::impl_value_type!(uuid::Uuid => Scalar::Uuid(0));
 }
 
 #[cfg(feature = "chrono")]
@@ -261,7 +138,10 @@ mod chrono_support {
         }
     }
 
-    external_value_type!(NaiveDate, DateTime<Utc>);
+    crate::value::impl_value_type!(
+        NaiveDate => Scalar::Date(0),
+        DateTime<Utc> => Scalar::Timestamp(0),
+    );
 }
 
 #[cfg(feature = "time")]
@@ -363,7 +243,10 @@ mod time_support {
         }
     }
 
-    external_value_type!(Date, OffsetDateTime);
+    crate::value::impl_value_type!(
+        Date => Scalar::Date(0),
+        OffsetDateTime => Scalar::Timestamp(0),
+    );
 }
 
 #[cfg(feature = "rust_decimal")]
@@ -407,7 +290,7 @@ mod rust_decimal_support {
         }
     }
 
-    external_value_type!(ExtDecimal);
+    crate::value::impl_value_type!(ExtDecimal => Scalar::Decimal(LinqrDecimal::ZERO));
 
     impl NumSem for ExtDecimal {}
 

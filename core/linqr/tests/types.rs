@@ -267,3 +267,99 @@ fn an_average_is_finite_whenever_its_values_are() {
     let plain: Vec<Option<f64>> = seed().group_by(|s| s.id > 100).select(|g| g.avg(|s| s.port)).collect().run().unwrap();
     assert_eq!(plain, [Some((80.0 + 65535.0 + 443.0 + 8080.0) / 4.0)]);
 }
+
+#[test]
+fn vectors_compute_exact_distances_enforce_finiteness_and_agree_across_frontends() {
+    #[derive(Queryable, Clone, Debug, PartialEq)]
+    struct Doc {
+        id: u64,
+        tenant: u64,
+        embedding: Vector<3>,
+        backup: Option<Vector<3>>,
+    }
+
+    // Non-finite coordinates are refused; -0.0 normalizes to 0.0.
+    assert!(Vector::try_new([1.0, f32::NAN, 0.0]).is_err());
+    assert!(Vector::try_new([1.0, f32::INFINITY, 0.0]).is_err());
+    assert_eq!(Vector::new([-0.0, 1.0, 0.0]), Vector::new([0.0, 1.0, 0.0]));
+
+    let rows = vec![
+        Doc { id: 1, tenant: 7, embedding: Vector::new([1.0, 0.0, 0.0]), backup: Some(Vector::new([0.0, 1.0, 0.0])) },
+        Doc { id: 2, tenant: 7, embedding: Vector::new([0.0, 1.0, 0.0]), backup: None },
+        Doc { id: 3, tenant: 7, embedding: Vector::new([3.0, 4.0, 0.0]), backup: Some(Vector::new([1.0, 0.0, 0.0])) },
+        // Different tenant with a zero-norm vector: must never be reached when pre-filtered to tenant 7.
+        Doc { id: 4, tenant: 9, embedding: Vector::new([0.0, 0.0, 0.0]), backup: None },
+    ];
+    let target = Vector::new([1.0, 0.0, 0.0]);
+
+    // 1. Pre-filtered top-2 by L2 distance: closure vs q! agree identically.
+    let closure_ids: Vec<u64> = (&rows)
+        .query(|d| d.tenant == 7)
+        .order_by(|d| d.embedding.l2_distance(&target))
+        .take(2)
+        .select(|d| d.id)
+        .run()
+        .unwrap();
+    let macro_ids: Vec<u64> = (&rows)
+        .query(q!(|d| d.tenant == 7))
+        .order_by(q!(|d| d.embedding.l2_distance(&target)))
+        .take(2)
+        .select(q!(|d| d.id))
+        .run()
+        .unwrap();
+    assert_eq!(closure_ids, vec![1, 2]);
+    assert_eq!(macro_ids, closure_ids);
+
+    // 2. Cosine distance & inner product match exact Rust methods; pre-filter skips tenant 9's zero-norm vector.
+    let cos_scores: Vec<(u64, f64)> = (&rows)
+        .query(|d| d.tenant == 7)
+        .order_by(|d| d.id)
+        .select(|d| (d.id, d.embedding.cosine_distance(&target)))
+        .run()
+        .unwrap();
+    assert!((cos_scores[0].1 - 0.0).abs() < 1e-12);
+    assert!((cos_scores[1].1 - 1.0).abs() < 1e-12);
+    assert!((cos_scores[2].1 - (1.0 - 0.6)).abs() < 1e-12);
+
+    let ip_top: Vec<(u64, f64)> = (&rows)
+        .query(|d| d.tenant == 7)
+        .order_by(|d| d.embedding.inner_product(&target).desc())
+        .take(2)
+        .select(|d| (d.id, d.embedding.inner_product(&target)))
+        .run()
+        .unwrap();
+    assert_eq!(ip_top, vec![(3, 3.0), (1, 1.0)]);
+
+    // 3. Unfiltered cosine distance hits tenant 9's zero-norm vector -> NonFiniteFloat error!
+    let err = (&rows)
+        .select(|d| d.embedding.cosine_distance(&target))
+        .run()
+        .unwrap_err();
+    assert_eq!(err, linqr::EvalError::NonFiniteFloat);
+
+    // 4. Optional vector column yields None for missing values and Some(dist) when present.
+    let opt_dists: Vec<(u64, Option<f64>)> = (&rows)
+        .query(|d| d.tenant == 7)
+        .order_by(|d| d.id)
+        .select(|d| (d.id, d.backup.l2_distance(&target)))
+        .run()
+        .unwrap();
+    assert_eq!(opt_dists[0].0, 1);
+    assert!((opt_dists[0].1.unwrap() - 2.0f64.sqrt()).abs() < 1e-12);
+    assert_eq!(opt_dists[1], (2, None));
+    assert_eq!(opt_dists[2], (3, Some(0.0)));
+
+    // 5. Vector equality filter (closure and q!).
+    let eq_hits: Vec<u64> = (&rows)
+        .query(|d| d.embedding == target)
+        .select(|d| d.id)
+        .run()
+        .unwrap();
+    let eq_hits_q: Vec<u64> = (&rows)
+        .query(q!(|d| d.embedding == target))
+        .select(q!(|d| d.id))
+        .run()
+        .unwrap();
+    assert_eq!(eq_hits, vec![1]);
+    assert_eq!(eq_hits_q, vec![1]);
+}

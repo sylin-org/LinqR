@@ -6,7 +6,7 @@
 //! `Queryable` is the only derive the engine needs. The others are here because the kit and the
 //! tests clone, compare, sort and print these rows.
 
-use linqr::{Date, Decimal, Queryable, Timestamp, Uuid};
+use linqr::{Date, Decimal, Queryable, Timestamp, Uuid, Vector};
 
 #[derive(Queryable, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
@@ -121,4 +121,13 @@ pub struct LedgerLine {
     pub qty: Decimal,
     pub unit_price: Decimal,
     pub rebate: Option<Decimal>,
+}
+
+/// Eighth fixture entity: fixed-dimension embedding vectors (`Vector<3>` and `Option<Vector<3>>`).
+#[derive(Queryable, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EmbeddingDoc {
+    pub id: u64,
+    pub tenant_id: u64,
+    pub embedding: Vector<3>,
+    pub backup: Option<Vector<3>>,
 }

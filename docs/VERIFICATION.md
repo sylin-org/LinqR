@@ -79,7 +79,7 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 | A replayed feed and awaited `changes` collect the answers the stream yields | `adapters/linqr-stream/tests/feed.rs` |
 | `#[rules]` (`#[must]` / `#[should]`), `Policy<T>`, `Guard`, `Permit<T>`, `verify` and `Router<T>` | `core/linqr/src/{policy.rs, guard.rs, verify.rs, router.rs}`, `integration/tests/{guard.rs, policy.rs, nullable_algebra.rs}` |
 | Dynamic `ScalarRow`, backward column pruning, `seek_after`, composite & `left_join`, `Rel<A, B>` | `core/linqr/tests/join_api.rs`, `storage/linqr-store/tests/*`, `adapters/linqr-wire/tests/wire.rs` |
-| 42 capabilities and 27 deliberately altered drivers across managed SQLite, SQLx SQLite, PostgreSQL 19, JsonDoc and MongoDB 9.0 | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
+| 43 capabilities and 28 deliberately altered drivers across managed SQLite, SQLx SQLite, PostgreSQL 19, PostgreSQL + `pgvector`, JsonDoc, MongoDB 9.0, Parquet, Redb and Qdrant | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
 | A `linqr-wire` request of any JSON shape and a cursor of any bytes stay inside the `WireLimits` and the `Permit`, compared with a reference answer written in plain Rust | `adapters/linqr-wire/tests/properties.rs` |
 | A caller's expression that can fail never runs on a row a mandatory scope hides: 30 query shapes under three scopes across Vec, SQLite, JsonDoc, PostgreSQL and MongoDB | `integration/tests/scope_oracle.rs`, `adapters/linqr-sqlite/tests/checked_stages.rs` |
 | All 6,174 sequences of one to three stages from 18 operations across Vec, SQLite and JsonDoc | `integration/tests/algebra/stage_sequences.rs` |

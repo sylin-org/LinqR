@@ -36,18 +36,28 @@ struct Ticket { id: u64, tenant_id: u64, title: String, open: bool, points: i64,
 | 4 | 42 | patch cache | yes | 3 | High |
 | 5 | 99 | other tenant | yes | 13 | Critical |
 
-A field named `id` supplies the unique key (`HasKey`). Mark a different field with `#[linqr(key)]`.
+A non-nullable single-leaf field named `id` supplies the default unique key (`HasKey`).
+Mark one to eight non-nullable fields with `#[linqr(key)]` to declare a custom or composite
+primary key (overriding `id`); composite keys are queried with a tuple in `.find((k1, k2))`,
+establish sort and `seek_after` uniqueness only once every key column is present in the sort
+prefix, and emit a composite `PRIMARY KEY` in SQL DDL.
 A nested struct (including `Option<Nested>`) contributes its leaf columns. For example,
 `Ticket::schema().entity` is `"Ticket"` and `Ticket::schema().columns.len()` is eight.
-Enums contribute one column and compare in declaration order. See
+Enums contribute one column and compare in declaration order. By default, each variant's
+canonical symbol name (`QueryableEnum::VARIANTS`, used by `linqr-wire`, `explain`, cursors,
+and storage adapters) is its Rust identifier. Add `#[linqr(rename_all = "...")]` on the enum
+(`"lowercase"`, `"UPPERCASE"`, `"PascalCase"`, `"camelCase"`, `"snake_case"`,
+`"SCREAMING_SNAKE_CASE"`, `"kebab-case"`, or `"SCREAMING-KEBAB-CASE"`, matching `serde`)
+and/or per-variant `#[linqr(rename = "...")]` to customize symbol names while keeping
+idiomatic `PascalCase` Rust variants and declaration-order comparison. See
 [storage names and overrides](PROVIDERS.md#map-existing-data).
 
 ### Column types
 
 | Rust type | Meaning | Compare | Notes |
 | --- | --- | --- | --- |
-| `bool` | Boolean flag | `==` | |
-| `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64` | integer | `==` `<` | Checked `+ - * /` and associative `i128` / `u128` `.sum()`. SQLite, PostgreSQL and MongoDB require stored and bound unsigned values to fit in `i64`. [Computed results](PROVIDERS.md#storage-types) have provider-specific limits. |
+| `bool` | Boolean flag | `==` `<` | `false < true` in both closures and `q!` |
+| `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64`, `usize` | integer | `==` `<` | Checked `+ - * /` and associative `i128` / `u128` `.sum()`. SQLite, PostgreSQL and MongoDB require stored and bound unsigned values to fit in `i64`. [Computed results](PROVIDERS.md#storage-types) have provider-specific limits. |
 | `f64`, `f32` | float | `==` `<` | NaN and the infinities are refused. `-0.0` equals `0.0`; checked finite `+ - * /` |
 | `Decimal` | exact base-10 fixed-point (96-bit, scale 0..=28) | `==` `<` | `linqr::Decimal` (or optional `rust_decimal::Decimal`) supports checked `+ - * /`, `sum`, `min`, `max`, `avg`, and `group_by` keys |
 | `String`, `char` | text | `==` `<` | `String` supports `starts_with`, `ends_with`, `contains`, `to_lowercase`, `to_uppercase`, `istarts_with`, `iends_with`, `icontains`, `ieq`, `len`, `chars().count()` and Unicode whitespace `trim` |
@@ -55,6 +65,7 @@ Enums contribute one column and compare in declaration order. See
 | `Timestamp` | an instant, to the microsecond, UTC | `==` `<` | `linqr::Timestamp` (optional `chrono::DateTime<Utc>`, `time::OffsetDateTime`) |
 | `Date` | a calendar day | `==` `<` | `linqr::Date` (optional `chrono::NaiveDate`, `time::Date`) |
 | `Uuid` | 16 bytes | `==` `<` | `linqr::Uuid` sorts byte-wise (optional `uuid::Uuid`) |
+| `Vector<N>` | fixed-dimension `f32` vector (`1 <= N <= 65535`) | `==` | Finite coordinates (`-0.0 == 0.0`). Supports exact `l2_distance`, `cosine_distance` and `inner_product` returning `f64` (orderable for exact Top-K) in both closures and `q!`. |
 | a `#[derive(Queryable)]` enum | one of its variants | `==` `<` | declaration order |
 
 ### Missing values and arithmetic
@@ -488,10 +499,14 @@ not decide in `unchecked_codes`, and `is_clean()` is true only when that list an
 are both empty.
 
 Save an audit with `Ticket::plan().audit(&policy)` and run it on multiple sources
-with `source.ask(&audit)`. Its plan contains the violation predicate.
+with `source.ask(&audit)`. Its plan pushes down `policy.any_violating_filter()`, selecting
+every row for which `policy.explain(&row)` is non-empty (both `Must` and `Warn` rules,
+preserving `RuleSeverity`). Narrow with `policy.only(RuleSeverity::Must)` or
+`policy.only(RuleSeverity::Warn)` to audit and push down a single severity.
 
-`audit_slice`, `triage` and source audits stop on the first evaluation error
-in the required predicate. `validate` preserves the input in either
+`validate`, `triage`, `compliant_filter`, and `violating_filter` enforce `Must` rules only.
+`audit_slice`, `triage`, and source audits stop on the first evaluation error
+in any evaluated predicate. `validate` preserves the input in either
 `Rejected::Violations { value, violations }` or `Rejected::Evaluation { value, error }`.
 Guard division in the predicate when a zero denominator should fail the rule,
 as in `|t| t.units != 0 && t.price / t.units > 5`. `explain` is diagnostic

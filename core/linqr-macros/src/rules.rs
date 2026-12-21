@@ -4,9 +4,10 @@
 use proc_macro2::{Group, Ident, TokenStream as Tokens, TokenTree};
 use quote::{format_ident, quote, ToTokens};
 use syn::parse::{Parse, ParseStream};
+use syn::visit_mut::{self, VisitMut};
 use syn::{
-    Attribute, Error, Expr, ExprLit, FnArg, ImplItem, Item, ItemImpl, Lit, LitStr, Meta, Pat,
-    ReceiverKind, ReturnType, Safety, Token, Type,
+    Attribute, Block, Error, Expr, ExprLit, ExprMacro, ExprPath, FnArg, ImplItem, Item, ItemImpl,
+    Lit, LitStr, Meta, Pat, ReceiverKind, ReturnType, Safety, Token, Type,
 };
 
 pub fn expand_rules(args: Tokens, input: Item) -> syn::Result<Tokens> {
@@ -201,11 +202,18 @@ fn expand_impl(mut item: ItemImpl) -> syn::Result<Tokens> {
         let vis = &method.vis;
         let attrs = &method.attrs;
         let body = &method.block;
-        let expression = match body.stmts.as_slice() {
-            [syn::Stmt::Expr(expr, None)] => expr.to_token_stream(),
-            _ => body.to_token_stream(),
+        let explicit = match body.stmts.as_slice() {
+            [syn::Stmt::Expr(expr, None)] => {
+                let mut cloned = expr.clone();
+                replace_receiver_expr(&mut cloned, &receiver);
+                cloned.to_token_stream()
+            }
+            _ => {
+                let mut cloned = body.clone();
+                replace_receiver_block(&mut cloned, &receiver);
+                cloned.to_token_stream()
+            }
         };
-        let explicit = replace_receiver(expression, &receiver);
         methods.push(quote! {
             #(#attrs)*
             #vis fn #name(#inputs) -> <#col_ty as ::linqr::capture::RuleOutput>::Proxy {
@@ -265,15 +273,44 @@ fn rule_column_type(ty: &Type) -> Tokens {
     ty.to_token_stream()
 }
 
-fn replace_receiver(tokens: Tokens, receiver: &Ident) -> Tokens {
+struct ReceiverRewriter<'a> {
+    receiver: &'a Ident,
+}
+
+impl VisitMut for ReceiverRewriter<'_> {
+    fn visit_expr_path_mut(&mut self, node: &mut ExprPath) {
+        if node.qself.is_none() && node.path.is_ident("self") {
+            let span = node.path.segments[0].ident.span();
+            node.path.segments[0].ident = Ident::new(&self.receiver.to_string(), span);
+            return;
+        }
+        visit_mut::visit_expr_path_mut(self, node);
+    }
+
+    fn visit_expr_macro_mut(&mut self, node: &mut ExprMacro) {
+        node.mac.tokens = replace_receiver_tokens(node.mac.tokens.clone(), self.receiver);
+    }
+}
+
+fn replace_receiver_expr(expr: &mut Expr, receiver: &Ident) {
+    ReceiverRewriter { receiver }.visit_expr_mut(expr);
+}
+
+fn replace_receiver_block(block: &mut Block, receiver: &Ident) {
+    ReceiverRewriter { receiver }.visit_block_mut(block);
+}
+
+fn replace_receiver_tokens(tokens: Tokens, receiver: &Ident) -> Tokens {
     tokens
         .into_iter()
         .map(|token| match token {
-            TokenTree::Ident(ident) if ident == "self" => TokenTree::Ident(receiver.clone()),
+            TokenTree::Ident(ident) if ident == "self" => {
+                TokenTree::Ident(Ident::new(&receiver.to_string(), ident.span()))
+            }
             TokenTree::Group(group) => {
                 let mut replacement = Group::new(
                     group.delimiter(),
-                    replace_receiver(group.stream(), receiver),
+                    replace_receiver_tokens(group.stream(), receiver),
                 );
                 replacement.set_span(group.span());
                 TokenTree::Group(replacement)

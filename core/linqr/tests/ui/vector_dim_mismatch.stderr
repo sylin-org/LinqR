@@ -1,0 +1,17 @@
+error[E0277]: the trait bound `&linqr::Vector<4>: Borrow<linqr::Vector<3>>` is not satisfied
+  --> tests/ui/vector_dim_mismatch.rs:11:62
+   |
+11 |     let _ = Doc::plan().order_by(|d| d.embedding.l2_distance(&wrong));
+   |                                                  ----------- ^^^^^^ the trait `Borrow<linqr::Vector<3>>` is not implemented for `&linqr::Vector<4>`
+   |                                                  |
+   |                                                  required by a bound introduced by this call
+   |
+note: required by a bound in `Val::<linqr::Vector<N>>::l2_distance`
+  --> src/capture.rs
+   |
+   | impl<const N: usize> Val<crate::value::Vector<N>> {
+   |     /// Euclidean (L2) distance `sqrt(sum_i (a_i - b_i)^2)`.
+   |     pub fn l2_distance(
+   |         self,
+   |         target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Val::<Vector<N>>::l2_distance`

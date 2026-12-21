@@ -160,12 +160,14 @@ fn mongodb_is_certified_across_its_supported_capabilities_and_every_mutant_is_ca
     // - SubMillisecondTimestamps (BSON DateTime keeps milliseconds)
     // - ExactDecimalDivision (Decimal128 rounds inexact quotients)
     // - CaseFold (MongoDB `$toLower`/`$toUpper` fold ASCII `A-Z`/`a-z` only, not Unicode)
+    // - VectorDistance (exact vector distance operators are not yet mapped to MongoDB)
     let unsupported = [
         CapabilityTag::TextPattern,
         CapabilityTag::BytesOrder,
         CapabilityTag::SubMillisecondTimestamps,
         CapabilityTag::ExactDecimalDivision,
         CapabilityTag::CaseFold,
+        CapabilityTag::VectorDistance,
     ];
     let expected: Vec<_> = CapabilityTag::ALL
         .iter()

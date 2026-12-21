@@ -165,13 +165,7 @@ impl<'a, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a BTreeSet<T> 
 impl<'a, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a HashSet<T> {}
 impl<'a, K, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a BTreeMap<K, T> {}
 impl<'a, K, T: Queryable + Field<Leaf = NotAColumn>> JoinStart for &'a HashMap<K, T> {}
-impl<S: MemSource> JoinStart for crate::scoped::Scoped<S>
-where
-    Self: JoinSource,
-    S::Entity: Field<Leaf = NotAColumn>,
-{
-}
-impl<S: MemSource> JoinStart for &crate::scoped::Scoped<S>
+impl<S: MemSource + Clone> JoinStart for &crate::scoped::Scoped<S>
 where
     Self: JoinSource,
     S::Entity: Field<Leaf = NotAColumn>,
@@ -384,7 +378,7 @@ impl<L: Queryable, R: Queryable> Queryable for Pair<L, R> {
     type Proxy = PairProxy<L, R>;
     const NAME: &'static str = "Join";
     const LEAVES: usize = L::LEAVES + R::LEAVES;
-    const KEY: Option<FieldId> = None;
+    const KEY: &'static [FieldId] = &[];
 
     fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>) {
         let mut path = prefix.to_vec();
@@ -437,7 +431,7 @@ where
     type Proxy = R::OptProxy;
     const NAME: &'static str = R::NAME;
     const LEAVES: usize = <R as Queryable>::LEAVES;
-    const KEY: Option<FieldId> = None;
+    const KEY: &'static [FieldId] = &[];
 
     fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>) {
         let _ = const { crate::entity::require_left_join_witness::<R>() };
@@ -637,6 +631,15 @@ where
     }
 }
 
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "cannot implicitly join sources from different backends (`{Self}` vs `{B}`)",
+    label = "this source uses a different execution backend than the left side",
+    note = "call .seam() on the left source to execute an explicit cross-source join with column pruning and key pushdown"
+)]
+pub trait SameBackend<B> {}
+impl<B> SameBackend<B> for B {}
+
 /// Flat natural-language inner and left joins accepting capturing closures and `q!(|a, b| ..)`.
 pub trait FlatJoinExt: JoinStart + Sized {
     fn inner_join<J, Out, F>(
@@ -651,6 +654,8 @@ pub trait FlatJoinExt: JoinStart + Sized {
         (Self::Handles, J::Handles),
     >
     where
+        J: JoinInput,
+        J::Backend: SameBackend<Self::Backend>,
         J: JoinInput<Backend = Self::Backend>,
         Out: IntoJoinFilter<Pair<Self::Row, J::Row>>,
         F: Fn(&<Self::Row as Queryable>::Proxy, &<J::Row as Queryable>::Proxy) -> Out,
@@ -677,6 +682,8 @@ pub trait FlatJoinExt: JoinStart + Sized {
         (Self::Handles, J::Handles),
     >
     where
+        J: JoinInput,
+        J::Backend: SameBackend<Self::Backend>,
         J: JoinInput<Backend = Self::Backend>,
         J::Row: OptionalField,
         <J::Row as OptionalField>::OptProxy: QProxy,
@@ -703,6 +710,8 @@ where
 {
     fn has<J, Out, F>(self, right: J, on: F) -> RelatedQuery<Self, J>
     where
+        J: JoinInput,
+        J::Backend: SameBackend<Self::Backend>,
         J: JoinInput<Backend = Self::Backend>,
         Out: IntoJoinFilter<Pair<Self::Row, J::Row>>,
         F: Fn(&<Self::Row as Queryable>::Proxy, &<J::Row as Queryable>::Proxy) -> Out,
@@ -712,6 +721,8 @@ where
 
     fn lacks<J, Out, F>(self, right: J, on: F) -> RelatedQuery<Self, J>
     where
+        J: JoinInput,
+        J::Backend: SameBackend<Self::Backend>,
         J: JoinInput<Backend = Self::Backend>,
         Out: IntoJoinFilter<Pair<Self::Row, J::Row>>,
         F: Fn(&<Self::Row as Queryable>::Proxy, &<J::Row as Queryable>::Proxy) -> Out,
@@ -1182,7 +1193,7 @@ impl MemoryJoin<'_> {
             Ok(Arc::new(keys))
         };
         if let Some(indexes) = self.indexes {
-            let mut indexes = indexes.lock().expect("relationship index lock");
+            let mut indexes = indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(index) = indexes.get(&field) {
                 return Ok(Arc::clone(index));
             }
@@ -1244,13 +1255,13 @@ impl<'a, K, T: Queryable> JoinSource for &'a HashMap<K, T> {
     }
 }
 impl<'a, S: MemSource + JoinSource<Backend = MemoryJoin<'a>> + 'a> JoinSource
-    for crate::scoped::Scoped<S>
+    for crate::scoped::OwnedScoped<S>
 where
     S::Item: 'a,
 {
     type Backend = MemoryJoin<'a>;
     fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
-        let (inner, scope) = self.into_scoped_parts();
+        let (inner, scope) = self.0.into_scoped_parts();
         inner.join_leaf(crate::scoped::prepend_scope_logical(&scope, &plan))
     }
 }
@@ -1261,7 +1272,7 @@ where
 {
     type Backend = MemoryJoin<'a>;
     fn join_leaf(self, plan: LogicalPlan<Self::Entity>) -> Self::Backend {
-        self.clone().join_leaf(plan)
+        crate::scoped::OwnedScoped(self.clone()).join_leaf(plan)
     }
 }
 

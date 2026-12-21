@@ -1,4 +1,4 @@
-// A projection is one value, a tuple of up to six, or a `#[derive(Projection)]` struct whose
+// A projection is one value, a tuple of up to eight, or a `#[derive(Projection)]` struct whose
 // fields have the declared types. Both mistakes below are ordinary trait errors.
 use linqr::prelude::*;
 use linqr_fixture::*;
@@ -12,9 +12,9 @@ struct Brief {
 fn main() {
     let rows: Vec<Product> = Vec::new();
 
-    // Seven values.
-    let _: Vec<(u64, u64, i64, i64, bool, bool, Tier)> = rows
-        .select(|p| (p.id, p.tenant_id, p.price, p.price, p.available, p.featured, p.tier))
+    // Nine values (above the uniform 8-tuple limit).
+    let _: Vec<(u64, u64, i64, i64, bool, bool, Tier, bool, i64)> = rows
+        .select(|p| (p.id, p.tenant_id, p.price, p.price, p.available, p.featured, p.tier, p.adult_only, p.price))
         .collect().run().unwrap();
 
     // `price` is declared `i64`; a `String` column does not fit, in either frontend.

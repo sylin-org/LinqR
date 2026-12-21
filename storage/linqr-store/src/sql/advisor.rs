@@ -71,6 +71,7 @@ struct CandidateIndex {
 pub struct IndexAdvisor {
     dialect: IndexDialect,
     candidates: Vec<CandidateIndex>,
+    vector_indexes: Vec<(String, String, linqr::VectorMetric)>,
     join_keys: Vec<(String, String)>,
     warnings: Vec<IndexWarning>,
 }
@@ -81,6 +82,7 @@ impl IndexAdvisor {
         Self {
             dialect,
             candidates: Vec::new(),
+            vector_indexes: Vec::new(),
             join_keys: Vec::new(),
             warnings: Vec::new(),
         }
@@ -105,6 +107,7 @@ impl IndexAdvisor {
             sort: Vec::new(),
             range: Vec::new(),
             projected: Vec::new(),
+            vector_sorts: Vec::new(),
             warnings: &mut self.warnings,
         };
 
@@ -140,6 +143,12 @@ impl IndexAdvisor {
             }
         }
 
+        for (fid, metric) in &collector.vector_sorts {
+            let entry = (table.clone(), column_name(schema.col(*fid)), *metric);
+            if !self.vector_indexes.contains(&entry) {
+                self.vector_indexes.push(entry);
+            }
+        }
         if let Some(candidate) = collector.into_candidate() {
             self.candidates.push(candidate);
         }
@@ -165,7 +174,7 @@ impl IndexAdvisor {
     /// recommendation (and an [`WarningKind::UnindexedJoinKey`] warning if no observed query
     /// already places that column first).
     pub fn observe_join_key<T: Queryable>(&mut self, field: FieldId) -> &mut Self {
-        if Some(field) == T::KEY {
+        if T::KEY.first() == Some(&field) {
             return self;
         }
         let schema = T::schema();
@@ -281,6 +290,34 @@ impl IndexAdvisor {
             });
         }
 
+        for (table, col, metric) in self.vector_indexes {
+            let (suffix, opclass, label) = match metric {
+                linqr::VectorMetric::L2 => ("l2", "vector_l2_ops", "L2 distance"),
+                linqr::VectorMetric::Cosine => ("cosine", "vector_cosine_ops", "cosine distance"),
+                linqr::VectorMetric::InnerProduct => {
+                    ("ip", "vector_ip_ops", "inner product")
+                }
+            };
+            let index_name = format!("idx_{table}_{col}_hnsw_{suffix}");
+            if used_names.insert((table.clone(), index_name.clone())) {
+                let ddl = format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {} USING hnsw ({} {opclass})",
+                    quote_ident(&index_name),
+                    quote_ident(&table),
+                    quote_ident(&col),
+                );
+                indexes.push(IndexAdvice {
+                    table,
+                    index_name,
+                    columns: vec![(col.clone(), SortDir::Asc)],
+                    include: Vec::new(),
+                    partial_where: None,
+                    ddl,
+                    reason: format!("pgvector HNSW index for {label} on {col}"),
+                });
+            }
+        }
+
         indexes.sort_by(|a, b| a.table.cmp(&b.table).then_with(|| a.index_name.cmp(&b.index_name)));
 
         let mut warnings = Vec::with_capacity(self.warnings.len());
@@ -316,6 +353,7 @@ struct PlanCollector<'a> {
     sort: Vec<(FieldId, SortDir)>,
     range: Vec<FieldId>,
     projected: Vec<FieldId>,
+    vector_sorts: Vec<(FieldId, linqr::VectorMetric)>,
     warnings: &'a mut Vec<IndexWarning>,
 }
 
@@ -551,6 +589,30 @@ impl<'a> PlanCollector<'a> {
         match self.arena.node(expr) {
             ExprNode::Field(fid) => self.sort.push((*fid, dir)),
             ExprNode::GroupSlot { .. } => {}
+            ExprNode::VectorDistance { metric, lhs, rhs }
+                if self.dialect == IndexDialect::Postgres =>
+            {
+                let vec_field = match (self.arena.node(*lhs), self.arena.node(*rhs)) {
+                    (ExprNode::Field(fid), ExprNode::Param(_))
+                    | (ExprNode::Param(_), ExprNode::Field(fid)) => Some(*fid),
+                    _ => None,
+                };
+                if let Some(fid) = vec_field {
+                    self.vector_sorts.push((fid, *metric));
+                } else {
+                    let fields = self.field_list(expr);
+                    if !fields.is_empty() {
+                        let cols = self.field_names_csv(&fields);
+                        self.warn(
+                            WarningKind::ExpressionSort,
+                            format!(
+                                "expression sort/group key on `{cols}` in `{}` cannot use a plain column B-tree index",
+                                self.table
+                            ),
+                        );
+                    }
+                }
+            }
             _ => {
                 let fields = self.field_list(expr);
                 if !fields.is_empty() {
@@ -654,7 +716,7 @@ impl<'a> PlanCollector<'a> {
         // Drop indices that cover only the entity's primary key.
         if partial_where.is_none()
             && seen_fields.len() == 1
-            && Some(seen_fields[0]) == self.schema.key
+            && self.schema.key.first() == Some(&seen_fields[0])
         {
             return None;
         }
@@ -923,5 +985,43 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.kind == WarningKind::UnindexedJoinKey && w.message.contains("total_cents")));
+    }
+
+    #[test]
+    fn advises_pgvector_hnsw_indexes_for_vector_distance_sorts() {
+        #[derive(Queryable)]
+        struct EmbeddingItem {
+            id: u64,
+            tenant_id: u64,
+            embedding: linqr::Vector<3>,
+        }
+        let q = linqr::Vector::new([1.0, 0.0, 0.0]);
+        let l2 = EmbeddingItem::plan()
+            .query(|e| e.tenant_id == 7)
+            .order_by(|e| (e.embedding.l2_distance(&q), e.id))
+            .take(5);
+        let cos = EmbeddingItem::plan()
+            .order_by(|e| e.embedding.cosine_distance(&q))
+            .take(5);
+        let ip = EmbeddingItem::plan()
+            .order_by(|e| e.embedding.inner_product(&q).desc())
+            .take(5);
+
+        let report = advise_indexes(IndexDialect::Postgres, [&*l2, &*cos, &*ip]);
+        assert!(
+            report.warnings.is_empty(),
+            "expected no ExpressionSort warnings for pgvector HNSW sorts: {:?}",
+            report.warnings
+        );
+        let ddls: Vec<&str> = report.indexes.iter().map(|i| i.ddl.as_str()).collect();
+        assert!(ddls
+            .iter()
+            .any(|d| d.contains("USING hnsw (\"embedding\" vector_l2_ops)")));
+        assert!(ddls
+            .iter()
+            .any(|d| d.contains("USING hnsw (\"embedding\" vector_cosine_ops)")));
+        assert!(ddls
+            .iter()
+            .any(|d| d.contains("USING hnsw (\"embedding\" vector_ip_ops)")));
     }
 }

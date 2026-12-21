@@ -37,6 +37,8 @@ pub enum ColType {
     Uuid,
     /// Exact base-10 fixed-point decimal (96-bit signed mantissa, scale 0..=28).
     Decimal,
+    /// Fixed-dimension `f32` embedding vector (`1..=65535`).
+    Vector(u16),
 }
 
 /// A note attached to an entity or to one of its fields, for the adapter named in `owner`. The
@@ -70,6 +72,8 @@ pub enum ScalarDomain {
     Timestamp { min: i64, max: i64 },
     Uuid,
     Enum(&'static [&'static str]),
+    /// Fixed-dimension `f32` vector with finite coordinates (`1..=65535`).
+    Vector(u16),
     /// A custom [`ColumnType`] whose Rust domain is validated by `try_from_scalar` / `try_to_scalar`.
     Custom,
 }
@@ -96,6 +100,9 @@ impl ScalarDomain {
             (Self::Enum(variants), Scalar::Sym(sym)) => {
                 (std::ptr::eq(sym.variants, variants) || sym.variants == variants)
                     && (sym.ord as usize) < variants.len()
+            }
+            (Self::Vector(dim), Scalar::Vector(v)) => {
+                v.len() == usize::from(dim) && v.iter().all(|c| c.is_finite())
             }
             (Self::Custom, other) => !matches!(other, Scalar::Null | Scalar::Invalid(_) | Scalar::List(_)),
             _ => false,
@@ -158,6 +165,7 @@ impl ColType {
             ColType::Date => ValueKind::Date,
             ColType::Uuid => ValueKind::Uuid,
             ColType::Decimal => ValueKind::Decimal,
+            ColType::Vector(dim) => ValueKind::Vector(dim),
         }
     }
 }
@@ -169,7 +177,7 @@ pub struct Schema {
     /// The Rust type's name (`SupportTicket`). An adapter derives a storage name from it.
     pub entity: &'static str,
     pub columns: Vec<ColumnDef>,
-    pub key: Option<FieldId>,
+    pub key: &'static [FieldId],
     /// Notes for adapters. See [`Note`].
     pub notes: &'static [Note],
 }
@@ -286,6 +294,39 @@ pub trait ColumnType: Sized + 'static {
     }
     /// An equal value. Entities are not required to be `Clone`; this is what copies a column.
     fn dup(&self) -> Self;
+
+    /// Direct native block-predicate scan for primitive `bool` and integer columns.
+    #[doc(hidden)]
+    #[inline]
+    fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
+        _rows: R,
+        _cmp: crate::collections::prepared::Comparison,
+        _read: impl Fn(&T) -> &Self,
+    ) -> Option<R::Output> {
+        None
+    }
+
+    /// Direct native block sum for primitive signed integer columns (`i8..=i64`, `u8..=u32`).
+    #[doc(hidden)]
+    #[inline]
+    fn sum_signed_block<T>(
+        _rows: crate::collections::prepared::Rows<'_, T>,
+        _mask: u64,
+        _read: impl Fn(&T) -> &Self,
+    ) -> Option<i128> {
+        None
+    }
+
+    /// Direct native block sum for primitive `u64` columns.
+    #[doc(hidden)]
+    #[inline]
+    fn sum_unsigned_block<T>(
+        _rows: crate::collections::prepared::Rows<'_, T>,
+        _mask: u64,
+        _read: impl Fn(&T) -> &Self,
+    ) -> Option<u128> {
+        None
+    }
 }
 
 /// Only these Rust types use the built-in integer proxy comparisons. A custom column can
@@ -317,8 +358,32 @@ impl ColumnType for u64 {
     fn from_scalar(s: Scalar) -> Self {
         Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
+    #[inline]
+    fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
+        rows: R,
+        cmp: crate::collections::prepared::Comparison,
+        read: impl Fn(&T) -> &Self,
+    ) -> Option<R::Output> {
+        match cmp {
+            crate::collections::prepared::Comparison::Unsigned(op, n) => {
+                Some(rows.compare(op, n, |r| *read(r)))
+            }
+            _ => None,
+        }
+    }
+    #[inline]
+    fn sum_unsigned_block<T>(
+        rows: crate::collections::prepared::Rows<'_, T>,
+        mask: u64,
+        read: impl Fn(&T) -> &Self,
+    ) -> Option<u128> {
+        Some(rows.integer_sum(mask, |row, keep| {
+            u128::from(*read(row) & u64::from(keep).wrapping_neg())
+        }))
+    }
 }
 impl ColumnType for usize {
+    const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Unsigned(|v| *v as u64));
     const VALIDATES: bool = false;
     const COL: ColType = ColType::U64;
     const DOMAIN: ScalarDomain = ScalarDomain::Unsigned { min: 0, max: usize::MAX as u64 };
@@ -330,6 +395,19 @@ impl ColumnType for usize {
     }
     fn from_scalar(s: Scalar) -> Self {
         Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
+    }
+    #[inline]
+    fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
+        rows: R,
+        cmp: crate::collections::prepared::Comparison,
+        read: impl Fn(&T) -> &Self,
+    ) -> Option<R::Output> {
+        match cmp {
+            crate::collections::prepared::Comparison::Unsigned(op, n) => {
+                Some(rows.compare(op, n, |r| *read(r) as u64))
+            }
+            _ => None,
+        }
     }
 }
 impl ColumnType for i64 {
@@ -349,6 +427,29 @@ impl ColumnType for i64 {
     }
     fn from_scalar(s: Scalar) -> Self {
         Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
+    }
+    #[inline]
+    fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
+        rows: R,
+        cmp: crate::collections::prepared::Comparison,
+        read: impl Fn(&T) -> &Self,
+    ) -> Option<R::Output> {
+        match cmp {
+            crate::collections::prepared::Comparison::Signed(op, n) => {
+                Some(rows.compare(op, n, |r| *read(r)))
+            }
+            _ => None,
+        }
+    }
+    #[inline]
+    fn sum_signed_block<T>(
+        rows: crate::collections::prepared::Rows<'_, T>,
+        mask: u64,
+        read: impl Fn(&T) -> &Self,
+    ) -> Option<i128> {
+        Some(rows.integer_sum(mask, |row, keep| {
+            i128::from(*read(row) & i64::from(keep).wrapping_neg())
+        }))
     }
 }
 // Narrower integers share the `I64` kind. A stored value outside the Rust type's range
@@ -376,6 +477,29 @@ macro_rules! narrow_int_column {
             }
             fn from_scalar(s: Scalar) -> Self {
                 Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
+            }
+            #[inline]
+            fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
+                rows: R,
+                cmp: crate::collections::prepared::Comparison,
+                read: impl Fn(&T) -> &Self,
+            ) -> Option<R::Output> {
+                match cmp {
+                    crate::collections::prepared::Comparison::Signed(op, n) => {
+                        Some(rows.compare(op, n, |r| i64::from(*read(r))))
+                    }
+                    _ => None,
+                }
+            }
+            #[inline]
+            fn sum_signed_block<T>(
+                rows: crate::collections::prepared::Rows<'_, T>,
+                mask: u64,
+                read: impl Fn(&T) -> &Self,
+            ) -> Option<i128> {
+                Some(rows.integer_sum(mask, |row, keep| {
+                    i128::from(i64::from(*read(row)) & i64::from(keep).wrapping_neg())
+                }))
             }
         }
     )+};
@@ -476,6 +600,17 @@ impl ColumnType for bool {
     fn from_scalar(s: Scalar) -> Self {
         Self::try_from_scalar(s).unwrap_or_else(|e| panic!("{e}"))
     }
+    #[inline]
+    fn scan_match<T, R: crate::collections::prepared::MatchRows<T>>(
+        rows: R,
+        cmp: crate::collections::prepared::Comparison,
+        read: impl Fn(&T) -> &Self,
+    ) -> Option<R::Output> {
+        match cmp {
+            crate::collections::prepared::Comparison::Flag => Some(rows.matching(|r| *read(r))),
+            _ => None,
+        }
+    }
 }
 impl ColumnType for String {
     const SCAN_READ: Option<NativeRead<Self>> = Some(NativeRead::Text(String::as_str));
@@ -528,7 +663,7 @@ impl<T: ColumnType> ColumnType for Option<T> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a query value",
     label = "expected a proxy field, a column expression, or a `#[derive(Queryable)]` enum",
-    note = "sort keys take up to three values and projections up to six; for more, use a `#[derive(Projection)]` struct"
+    note = "sort keys, group keys, and projections take up to eight values; for more, use a `#[derive(Projection)]` struct"
 )]
 pub trait QueryableEnum: Sized + 'static {
     /// Variant names in declaration order; the stored representation.
@@ -970,12 +1105,59 @@ impl<T: OptionalField> Field for Option<T> {
     }
 }
 
-/// A value a query can yield per row: an entity, one column value, a tuple of up to six column
+/// Streaming cell-by-cell row reader allowing database drivers to decode [`FromRow`] values
+/// directly from native engine rows without allocating an intermediate `Vec<Scalar>` per row.
+pub trait RowAccess {
+    /// Pulls the next column value in declaration / projection order, or `Ok(None)` at end of row.
+    fn next_scalar(&mut self) -> Result<Option<Scalar>, DecodeError>;
+}
+
+/// Adapts a [`RowAccess`] stream into an `Iterator<Item = Scalar>`, capturing the first error.
+struct AccessIter<'a> {
+    access: &'a mut dyn RowAccess,
+    err: Option<DecodeError>,
+}
+
+impl Iterator for AccessIter<'_> {
+    type Item = Scalar;
+
+    #[inline]
+    fn next(&mut self) -> Option<Scalar> {
+        if self.err.is_some() {
+            return None;
+        }
+        match self.access.next_scalar() {
+            Ok(Some(scalar)) => Some(scalar),
+            Ok(None) => None,
+            Err(err) => {
+                self.err = Some(err);
+                None
+            }
+        }
+    }
+}
+
+/// Decodes `Out` directly from a streaming [`RowAccess`] without intermediate `Vec<Scalar>` allocation.
+#[inline]
+pub fn decode_from_access<Out: FromRow, R: RowAccess>(access: &mut R) -> Result<Out, DecodeError> {
+    Out::try_from_access(access)
+}
+
+/// A value a query can yield per row: an entity, one column value, a tuple of up to eight column
 /// values, or a `#[derive(Projection)]` struct. Decoded from the row's scalars, left to right.
 pub trait FromRow: Sized + 'static {
     const WIDTH: usize;
     /// Fallible row decoding, returning [`DecodeError`] when a scalar is missing or out of domain.
     fn try_from_row(it: &mut dyn Iterator<Item = Scalar>) -> Result<Self, DecodeError>;
+    /// Streaming cell-by-cell row decoding directly from a [`RowAccess`] reader.
+    fn try_from_access(access: &mut dyn RowAccess) -> Result<Self, DecodeError> {
+        let mut iter = AccessIter { access, err: None };
+        let res = Self::try_from_row(&mut iter);
+        if let Some(err) = iter.err {
+            return Err(err);
+        }
+        res
+    }
     /// `Some(copy)` when `row` already is a `Self` (an un-projected query over the entity), so
     /// in-memory results skip the scalar round trip. Overridden by `#[derive(Queryable)]`.
     fn from_entity(_row: &dyn std::any::Any) -> Option<Self> {
@@ -999,11 +1181,14 @@ macro_rules! tuple_from_row {
         }
     };
 }
+tuple_from_row!(A);
 tuple_from_row!(A, B);
 tuple_from_row!(A, B, C);
 tuple_from_row!(A, B, C, D);
 tuple_from_row!(A, B, C, D, E);
 tuple_from_row!(A, B, C, D, E, F);
+tuple_from_row!(A, B, C, D, E, F, G);
+tuple_from_row!(A, B, C, D, E, F, G, H);
 
 /// Position of a derived row in the current capture's flattened schema.
 #[doc(hidden)]
@@ -1045,7 +1230,7 @@ pub trait Queryable: FromRow + 'static {
     const NAME: &'static str;
     /// Leaf columns, nested structs included.
     const LEAVES: usize;
-    const KEY: Option<FieldId>;
+    const KEY: &'static [FieldId];
 
     fn push_columns(prefix: &[&'static str], out: &mut Vec<ColumnDef>);
     fn schema() -> &'static Schema;
@@ -1101,14 +1286,30 @@ pub trait Queryable: FromRow + 'static {
     }
 }
 
-/// An entity with a declared primary key (`id` or `#[linqr(key)]`), enabling `.find(key)`.
+/// Marker for valid primary key types: a single [`ColumnType`] or a composite tuple of 2..=8 columns.
+pub trait PrimaryKey: Sized + 'static {}
+impl<C: ColumnType> PrimaryKey for C {}
+macro_rules! tuple_primary_key {
+    ($($t:ident),+) => {
+        impl<$($t: ColumnType),+> PrimaryKey for ($($t,)+) {}
+    };
+}
+tuple_primary_key!(K1, K2);
+tuple_primary_key!(K1, K2, K3);
+tuple_primary_key!(K1, K2, K3, K4);
+tuple_primary_key!(K1, K2, K3, K4, K5);
+tuple_primary_key!(K1, K2, K3, K4, K5, K6);
+tuple_primary_key!(K1, K2, K3, K4, K5, K6, K7);
+tuple_primary_key!(K1, K2, K3, K4, K5, K6, K7, K8);
+
+/// An entity with a declared primary key (`id` or one or more `#[linqr(key)]` columns), enabling `.find(key)`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not declare a primary key for `.find(key)`",
-    note = "name a column `id` or annotate the key field with `#[linqr(key)]`"
+    note = "name a column `id` or annotate one or more key fields with `#[linqr(key)]`"
 )]
 pub trait HasKey: Queryable {
-    type Key: ColumnType;
-    const KEY_FIELD: FieldId;
+    type Key: PrimaryKey;
+    const KEY_FIELDS: &'static [FieldId];
 }
 
 /// Helpers the derive output calls.

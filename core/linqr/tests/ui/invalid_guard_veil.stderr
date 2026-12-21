@@ -1,0 +1,5 @@
+error: unknown guard veil mode (expected "redact", "zero", "last4", or "email")
+ --> tests/ui/invalid_guard_veil.rs:7:39
+  |
+7 |     #[guard(class = "pii.ssn", veil = "last_4")]
+  |                                       ^^^^^^^^

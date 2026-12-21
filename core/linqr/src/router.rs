@@ -13,7 +13,7 @@
 
 use crate::ir::{CmpOp, Delta, EvalError, ExprId, ExprNode, FieldId, Filter, KnownExpr, LogicalStage, PlanArena, Scalar};
 use crate::Queryable;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 const MAX_DNF_BRANCHES: usize = 16;
@@ -92,7 +92,7 @@ impl BytePrefixNode {
         for &b in bytes {
             cur = cur.children.entry(b).or_default();
         }
-        if !cur.subs.contains(&id) {
+        if cur.subs.last() != Some(&id) {
             cur.subs.push(id);
         }
     }
@@ -105,8 +105,8 @@ impl BytePrefixNode {
                     self.children.remove(&first);
                 }
             }
-        } else {
-            self.subs.retain(|&s| s != id);
+        } else if let Ok(pos) = self.subs.binary_search(&id) {
+            self.subs.remove(pos);
         }
     }
 
@@ -114,19 +114,15 @@ impl BytePrefixNode {
         self.subs.is_empty() && self.children.is_empty()
     }
 
-    fn collect_prefixes(&self, bytes: &[u8], candidates: &mut BTreeSet<SubId>) {
+    fn collect_prefixes(&self, bytes: &[u8], candidates: &mut Vec<SubId>) {
         let mut cur = self;
-        for &s in &cur.subs {
-            candidates.insert(s);
-        }
+        candidates.extend_from_slice(&cur.subs);
         for &b in bytes {
             let Some(next) = cur.children.get(&b) else {
                 break;
             };
             cur = next;
-            for &s in &cur.subs {
-                candidates.insert(s);
-            }
+            candidates.extend_from_slice(&cur.subs);
         }
     }
 }
@@ -169,22 +165,16 @@ impl FieldIndex {
         }
     }
 
-    fn probe(&self, val: &Scalar, candidates: &mut BTreeSet<SubId>) {
+    fn probe(&self, val: &Scalar, candidates: &mut Vec<SubId>) {
         if matches!(val, Scalar::Null) {
-            for &id in &self.is_null {
-                candidates.insert(id);
-            }
+            candidates.extend_from_slice(&self.is_null);
             return;
         }
 
-        for &id in &self.is_not_null {
-            candidates.insert(id);
-        }
+        candidates.extend_from_slice(&self.is_not_null);
 
         if let Some(ids) = self.eq.get(val) {
-            for &id in ids {
-                candidates.insert(id);
-            }
+            candidates.extend_from_slice(ids);
         }
 
         if let Scalar::Str(s) = val {
@@ -195,27 +185,19 @@ impl FieldIndex {
 
         if !self.lt.is_empty() {
             let start = self.lt.partition_point(|(b, _)| b <= val);
-            for &(_, id) in &self.lt[start..] {
-                candidates.insert(id);
-            }
+            candidates.extend(self.lt[start..].iter().map(|&(_, id)| id));
         }
         if !self.le.is_empty() {
             let start = self.le.partition_point(|(b, _)| b < val);
-            for &(_, id) in &self.le[start..] {
-                candidates.insert(id);
-            }
+            candidates.extend(self.le[start..].iter().map(|&(_, id)| id));
         }
         if !self.gt.is_empty() {
             let end = self.gt.partition_point(|(b, _)| b < val);
-            for &(_, id) in &self.gt[..end] {
-                candidates.insert(id);
-            }
+            candidates.extend(self.gt[..end].iter().map(|&(_, id)| id));
         }
         if !self.ge.is_empty() {
             let end = self.ge.partition_point(|(b, _)| b <= val);
-            for &(_, id) in &self.ge[..end] {
-                candidates.insert(id);
-            }
+            candidates.extend(self.ge[..end].iter().map(|&(_, id)| id));
         }
     }
 }
@@ -341,12 +323,16 @@ impl<T: Queryable> Router<T> {
         for receipt in entry.receipts {
             match receipt {
                 PostingReceipt::Always => {
-                    self.always_candidates.retain(|&s| s != id);
+                    if let Ok(pos) = self.always_candidates.binary_search(&id) {
+                        self.always_candidates.remove(pos);
+                    }
                 }
                 PostingReceipt::Eq(f, val) => {
                     let fi = &mut self.fields[f as usize];
                     if let Some(list) = fi.eq.get_mut(&val) {
-                        list.retain(|&s| s != id);
+                        if let Ok(pos) = list.binary_search(&id) {
+                            list.remove(pos);
+                        }
                         if list.is_empty() {
                             fi.eq.remove(&val);
                         }
@@ -358,10 +344,16 @@ impl<T: Queryable> Router<T> {
                         .remove(prefix.as_bytes(), id);
                 }
                 PostingReceipt::IsNull(f) => {
-                    self.fields[f as usize].is_null.retain(|&s| s != id);
+                    let list = &mut self.fields[f as usize].is_null;
+                    if let Ok(pos) = list.binary_search(&id) {
+                        list.remove(pos);
+                    }
                 }
                 PostingReceipt::IsNotNull(f) => {
-                    self.fields[f as usize].is_not_null.retain(|&s| s != id);
+                    let list = &mut self.fields[f as usize].is_not_null;
+                    if let Ok(pos) = list.binary_search(&id) {
+                        list.remove(pos);
+                    }
                 }
                 PostingReceipt::Lt(f, b) => {
                     FieldIndex::remove_bound(&mut self.fields[f as usize].lt, &b, id);
@@ -396,8 +388,10 @@ impl<T: Queryable> Router<T> {
         if self.subs.is_empty() {
             return Ok(());
         }
-        let mut candidates = BTreeSet::new();
+        let mut candidates = Vec::new();
         self.collect_candidates(event, &mut candidates);
+        candidates.sort_unstable();
+        candidates.dedup();
 
         for id in candidates {
             if let Some(sub) = self.subs.get(&id) {
@@ -420,13 +414,15 @@ impl<T: Queryable> Router<T> {
             return Ok(Vec::new());
         }
 
-        let mut candidates = BTreeSet::new();
+        let mut candidates = Vec::new();
         if let Some(b) = before {
             self.collect_candidates(b, &mut candidates);
         }
         if let Some(a) = after {
             self.collect_candidates(a, &mut candidates);
         }
+        candidates.sort_unstable();
+        candidates.dedup();
 
         let mut out = Vec::new();
         for id in candidates {
@@ -439,16 +435,12 @@ impl<T: Queryable> Router<T> {
         Ok(out)
     }
 
-    fn collect_candidates(&self, event: &T, candidates: &mut BTreeSet<SubId>) {
-        for &id in &self.always_candidates {
-            candidates.insert(id);
-        }
+    fn collect_candidates(&self, event: &T, candidates: &mut Vec<SubId>) {
+        candidates.extend_from_slice(&self.always_candidates);
         for &f in &self.referenced_fields {
             match event.field_scalar(FieldId(f)).checked() {
                 Err(_) => {
-                    for &id in &self.field_subs[f as usize] {
-                        candidates.insert(id);
-                    }
+                    candidates.extend_from_slice(&self.field_subs[f as usize]);
                 }
                 Ok(val) if self.fields[f as usize].is_active() => {
                     self.fields[f as usize].probe(&val, candidates);
@@ -482,13 +474,13 @@ impl<T: Queryable> Router<T> {
             TriggerAtom::Eq(fid, val) => {
                 if matches!(val, Scalar::Null) {
                     let list = &mut self.fields[fid.0 as usize].is_null;
-                    if !list.contains(&id) {
+                    if list.last() != Some(&id) {
                         list.push(id);
                         receipts.push(PostingReceipt::IsNull(fid.0));
                     }
                 } else {
                     let list = self.fields[fid.0 as usize].eq.entry(val.clone()).or_default();
-                    if !list.contains(&id) {
+                    if list.last() != Some(&id) {
                         list.push(id);
                         receipts.push(PostingReceipt::Eq(fid.0, val));
                     }
@@ -500,7 +492,7 @@ impl<T: Queryable> Router<T> {
                         continue;
                     }
                     let list = self.fields[fid.0 as usize].eq.entry(val.clone()).or_default();
-                    if !list.contains(&id) {
+                    if list.last() != Some(&id) {
                         list.push(id);
                         receipts.push(PostingReceipt::Eq(fid.0, val));
                     }
@@ -514,14 +506,14 @@ impl<T: Queryable> Router<T> {
             }
             TriggerAtom::IsNull(fid) => {
                 let list = &mut self.fields[fid.0 as usize].is_null;
-                if !list.contains(&id) {
+                if list.last() != Some(&id) {
                     list.push(id);
                     receipts.push(PostingReceipt::IsNull(fid.0));
                 }
             }
             TriggerAtom::IsNotNull(fid) => {
                 let list = &mut self.fields[fid.0 as usize].is_not_null;
-                if !list.contains(&id) {
+                if list.last() != Some(&id) {
                     list.push(id);
                     receipts.push(PostingReceipt::IsNotNull(fid.0));
                 }
@@ -605,7 +597,10 @@ fn analyze_subscription<T: Queryable>(filter: &Filter<T>) -> IndexPlan {
         let LogicalStage::Filter(e) = stage else {
             return IndexPlan::Always;
         };
-        if arena.can_error(*e) {
+        // Checked arithmetic or invalid bound parameters require full evaluation,
+        // whereas column validation (e.g. non-finite f64 or out-of-range DateTime) is
+        // already trapped by `collect_candidates` via `field_subs[f]`.
+        if arena.is_fallible(*e) || arena.params().iter().any(|p| p.validate().is_err()) {
             return IndexPlan::Always;
         }
         stage_exprs.push(*e);
@@ -1027,5 +1022,32 @@ mod tests {
         // Leaving removes the null posting with the others.
         router.unsubscribe(ids[1]);
         assert_eq!(router.route(&signal(1, None)).unwrap(), [ids[0], ids[3]]);
+    }
+
+    #[test]
+    fn float_range_subscriptions_are_indexed_and_still_trap_nan() {
+        #[derive(Clone, Debug, Queryable)]
+        struct Sensor {
+            id: i64,
+            temp: f64,
+        }
+
+        let mut router = Router::<Sensor>::new();
+        for i in 0..1_000 {
+            let threshold = f64::from(i);
+            router
+                .subscribe(Sensor::filter(|s| s.temp >= threshold && s.temp < threshold + 1.0))
+                .unwrap();
+        }
+        assert!(
+            router.always_candidates.is_empty(),
+            "float range subscriptions should be indexed, not in always_candidates"
+        );
+        let hits = router.route(&Sensor { id: 1, temp: 42.5 }).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            router.route(&Sensor { id: 2, temp: f64::NAN }),
+            Err(EvalError::NonFiniteFloat)
+        );
     }
 }

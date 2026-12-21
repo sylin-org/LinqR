@@ -1,0 +1,438 @@
+use super::*;
+use crate::udf::{engine, wide_unsigned};
+use linqr_store::sql::{check_relational_scalar, RelationalValueIssue};
+use linqr_store::{decode_from_access, DecodeError, FromRow, RowAccess};
+use rusqlite::types::{Type, Value as SqlValue, ValueRef};
+use rusqlite::Connection;
+
+// ============================================================================
+// Physical execution, row encoding & decoding helpers
+// ============================================================================
+
+/// Stack-allocated [`RowAccess`] streaming directly from a `rusqlite::Row` with zero
+/// intermediate `Vec<Scalar>`, `String` (for enums/wide u64), or `Vec<u8>` (for UUID/Decimal).
+struct SqliteRowAccess<'r, 'o> {
+    row: &'r rusqlite::Row<'r>,
+    outputs: &'o [ValueType],
+    col: usize,
+    storage_err: Option<StorageError>,
+}
+
+impl<'r, 'o> SqliteRowAccess<'r, 'o> {
+    fn new(row: &'r rusqlite::Row<'r>, outputs: &'o [ValueType]) -> Self {
+        Self {
+            row,
+            outputs,
+            col: 0,
+            storage_err: None,
+        }
+    }
+}
+
+impl RowAccess for SqliteRowAccess<'_, '_> {
+    #[inline]
+    fn next_scalar(&mut self) -> Result<Option<Scalar>, DecodeError> {
+        let Some(&ty) = self.outputs.get(self.col) else {
+            return Ok(None);
+        };
+        let idx = self.col;
+        self.col += 1;
+        match decode_cell_ref(self.row, idx, ty) {
+            Ok(scalar) => Ok(Some(scalar)),
+            Err(err) => {
+                self.storage_err = Some(err);
+                Err(DecodeError("SQLite cell decode failed".into()))
+            }
+        }
+    }
+}
+
+pub(super) fn exec_decoded_rows_on_conn<Out: FromRow>(
+    conn: &Connection,
+    artifact: &SqliteArtifact,
+    relations: &[String],
+    params: &[Scalar],
+) -> Result<Vec<Out>, StorageError> {
+    let sql = artifact.sql_for_relations(relations)?;
+    let sql_params = validate_and_bind_params(&artifact.binds, params)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(engine)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(sql_params))
+        .map_err(engine)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(engine)? {
+        let mut access = SqliteRowAccess::new(row, &artifact.outputs);
+        match decode_from_access::<Out, _>(&mut access) {
+            Ok(item) => out.push(item),
+            Err(decode_err) => {
+                return Err(access
+                    .storage_err
+                    .unwrap_or_else(|| StorageError::engine(decode_err)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn exec_scalar_rows_on_conn(
+    conn: &Connection,
+    artifact: &SqliteArtifact,
+    relations: &[String],
+    params: &[Scalar],
+) -> Result<Vec<Vec<Scalar>>, StorageError> {
+    let sql = artifact.sql_for_relations(relations)?;
+    let sql_params = validate_and_bind_params(&artifact.binds, params)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(engine)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(sql_params))
+        .map_err(engine)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(engine)? {
+        out.push(read_decoded_scalars(row, &artifact.outputs)?);
+    }
+    Ok(out)
+}
+
+pub(super) fn exec_scalar_u64_on_conn(
+    conn: &Connection,
+    artifact: &SqliteArtifact,
+    relations: &[String],
+    params: &[Scalar],
+) -> Result<u64, StorageError> {
+    let sql = artifact.sql_for_relations(relations)?;
+    let sql_params = validate_and_bind_params(&artifact.binds, params)?;
+    let mut stmt = conn.prepare_cached(&sql).map_err(engine)?;
+    let count: i64 = stmt
+        .query_row(rusqlite::params_from_iter(sql_params), |row| row.get(0))
+        .map_err(engine)?;
+    u64::try_from(count).map_err(|_| StorageError::engine("negative SQLite scalar count"))
+}
+
+pub(crate) fn map_relational_issue(issue: RelationalValueIssue) -> StorageError {
+    match issue {
+        RelationalValueIssue::InvalidScalar(err) => StorageError::value(err),
+        RelationalValueIssue::EmbeddedNul { param_index } => {
+            StorageError::value(SqliteRefusal::EmbeddedNul { param_index })
+        }
+        RelationalValueIssue::NonFiniteFloat => {
+            StorageError::value(SqliteRefusal::NonFiniteFloat)
+        }
+        RelationalValueIssue::UnsignedOverflow { value } => {
+            StorageError::value(SqliteRefusal::UnsignedOverflow { value })
+        }
+        RelationalValueIssue::UnexpectedList => {
+            StorageError::value("list parameter requires an array bind recipe")
+        }
+        RelationalValueIssue::InvalidBindSlot { param_index } => {
+            StorageError::value(format!("missing parameter at bind slot {param_index}"))
+        }
+        RelationalValueIssue::ExpectedList { param_index } => {
+            StorageError::value(format!("expected list parameter at bind slot {param_index}"))
+        }
+    }
+}
+
+pub(super) fn encode_rows<T: Queryable>(rows: &[T]) -> Result<Vec<Vec<SqlValue>>, StorageError> {
+    rows.iter()
+        .enumerate()
+        .map(|(idx, row)| encode_row(row, idx))
+        .collect()
+}
+
+pub(super) fn encode_row<T: Queryable>(row: &T, index: usize) -> Result<Vec<SqlValue>, StorageError> {
+    (0..T::schema().columns.len())
+        .map(|field| {
+            let value = row.field_scalar(FieldId(field as u16));
+            check_relational_scalar(&value, index).map_err(map_relational_issue)?;
+            scalar_to_sql(value)
+        })
+        .collect()
+}
+
+fn scalar_to_sql(s: Scalar) -> Result<SqlValue, StorageError> {
+    Ok(match s {
+        Scalar::Null => SqlValue::Null,
+        Scalar::Bool(b) => SqlValue::Integer(i64::from(b)),
+        Scalar::I64(n) => SqlValue::Integer(n),
+        Scalar::U64(u) => SqlValue::Integer(u as i64),
+        Scalar::Str(t) => SqlValue::Text(t),
+        Scalar::Sym(t) => SqlValue::Text(t.name().to_owned()),
+        Scalar::Bytes(b) => SqlValue::Blob(b),
+        Scalar::F64(v) => SqlValue::Real(if v.0 == 0.0 { 0.0 } else { v.0 }),
+        // Microseconds and days as integers; a UUID as its 16 bytes, which `memcmp` orders as
+        // the query does.
+        Scalar::Timestamp(micros) => SqlValue::Integer(micros),
+        Scalar::Date(days) => SqlValue::Integer(i64::from(days)),
+        Scalar::Uuid(v) => SqlValue::Blob(v.to_be_bytes().to_vec()),
+        Scalar::Decimal(d) => SqlValue::Blob(d.to_ordered_bytes().to_vec()),
+        Scalar::Vector(v) => {
+            let mut bytes = Vec::with_capacity(v.len() * 4);
+            for &c in v.iter() {
+                if !c.is_finite() {
+                    return Err(StorageError::value(SqliteRefusal::NonFiniteFloat));
+                }
+                let f = if c == 0.0 { 0.0f32 } else { c };
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+            SqlValue::Blob(bytes)
+        }
+        Scalar::List(_) => unreachable!("a column value is never a list"),
+        Scalar::Invalid(_) => unreachable!("invalid scalars are refused before SQL conversion"),
+        #[allow(unreachable_patterns)]
+        other => {
+            return Err(StorageError::value(SqliteRefusal::UnsupportedValue(
+                format!("{:?}", other.kind()),
+            )))
+        }
+    })
+}
+
+/// Decodes a single cell directly from a borrowed `rusqlite::Row` `ValueRef` into `Scalar`,
+/// avoiding intermediate `String` / `Vec<u8>` allocations for enums, wide `u64`, UUIDs, and Decimals.
+pub(super) fn decode_cell_ref(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+    ty: ValueType,
+) -> Result<Scalar, StorageError> {
+    let vref = row.get_ref(idx).map_err(engine)?;
+    Ok(match (ty.kind, vref) {
+        (_, ValueRef::Null) => Scalar::Null,
+        (ValueKind::Bool, ValueRef::Integer(v)) => Scalar::Bool(v != 0),
+        (ValueKind::I64, ValueRef::Integer(v)) => Scalar::I64(v),
+        (ValueKind::U64, ValueRef::Integer(v)) if v >= 0 => Scalar::U64(v as u64),
+        (ValueKind::U64, ValueRef::Text(bytes)) => {
+            let text = std::str::from_utf8(bytes).map_err(|e| {
+                engine(rusqlite::Error::FromSqlConversionFailure(
+                    idx,
+                    Type::Text,
+                    Box::new(e),
+                ))
+            })?;
+            wide_unsigned(bytes).map(Scalar::U64).map_err(|_| {
+                StorageError::engine(format!("`{text}` is not an unsigned 64-bit integer"))
+            })?
+        }
+        (ValueKind::Str, ValueRef::Text(bytes)) => {
+            let text = std::str::from_utf8(bytes).map_err(|e| {
+                engine(rusqlite::Error::FromSqlConversionFailure(
+                    idx,
+                    Type::Text,
+                    Box::new(e),
+                ))
+            })?;
+            Scalar::Str(text.to_owned())
+        }
+        (ValueKind::Bytes, ValueRef::Blob(bytes)) => Scalar::Bytes(bytes.to_vec()),
+        (ValueKind::F64, ValueRef::Real(v)) => canonical_finite_f64(v)
+            .map(Scalar::F64)
+            .ok_or_else(|| StorageError::value(SqliteRefusal::NonFiniteFloat))?,
+        (ValueKind::F64, ValueRef::Integer(v)) => exact_int_to_f64(v)?,
+        (ValueKind::Timestamp, ValueRef::Integer(v)) => Scalar::Timestamp(v),
+        (ValueKind::Date, ValueRef::Integer(v)) if i32::try_from(v).is_ok() => {
+            Scalar::Date(v as i32)
+        }
+        (ValueKind::Uuid, ValueRef::Blob(bytes)) if bytes.len() == 16 => {
+            Scalar::Uuid(u128::from_be_bytes(bytes.try_into().expect("16 bytes")))
+        }
+        (ValueKind::Decimal, ValueRef::Blob(bytes)) if bytes.len() == 24 => {
+            let arr: [u8; 24] = bytes.try_into().expect("24 bytes");
+            linqr::Decimal::from_ordered_bytes(arr)
+                .map(Scalar::Decimal)
+                .ok_or_else(|| StorageError::engine("invalid 24-byte decimal blob"))?
+        }
+        (ValueKind::Vector(dim), ValueRef::Blob(bytes)) => {
+            let expected = usize::from(dim) * 4;
+            if bytes.len() != expected {
+                return Err(StorageError::engine(format!(
+                    "expected {expected}-byte vector blob for Vector<{dim}>, got {} bytes",
+                    bytes.len()
+                )));
+            }
+            let mut coords = Vec::with_capacity(usize::from(dim));
+            for chunk in bytes.chunks_exact(4) {
+                let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !f.is_finite() {
+                    return Err(StorageError::value(SqliteRefusal::NonFiniteFloat));
+                }
+                coords.push(if f == 0.0 { 0.0 } else { f });
+            }
+            Scalar::Vector(linqr::VectorData::from_slice(&coords))
+        }
+        (ValueKind::Enum(meta), ValueRef::Text(bytes)) => {
+            let name = std::str::from_utf8(bytes).map_err(|e| {
+                engine(rusqlite::Error::FromSqlConversionFailure(
+                    idx,
+                    Type::Text,
+                    Box::new(e),
+                ))
+            })?;
+            match enum_value(meta, name) {
+                Some(value) => value,
+                None => {
+                    return Err(StorageError::engine(format!(
+                        "`{name}` is not a variant of the stored enum"
+                    )))
+                }
+            }
+        }
+        (kind, other) => {
+            let stored = match other {
+                ValueRef::Null => "Null",
+                ValueRef::Integer(_) => "I64",
+                ValueRef::Real(_) => "F64",
+                ValueRef::Text(_) => "Str",
+                ValueRef::Blob(_) => "Bytes",
+            };
+            return Err(StorageError::engine(format!(
+                "a stored {stored} is not a value of type {kind:?}"
+            )));
+        }
+    })
+}
+
+/// Reads and decodes one row directly from `rusqlite::Row` into a single `Vec<Scalar>`.
+pub(super) fn read_decoded_scalars(
+    row: &rusqlite::Row<'_>,
+    outputs: &[ValueType],
+) -> Result<Vec<Scalar>, StorageError> {
+    let mut out = Vec::with_capacity(outputs.len());
+    for (idx, &ty) in outputs.iter().enumerate() {
+        out.push(decode_cell_ref(row, idx, ty)?);
+    }
+    Ok(out)
+}
+
+pub(super) fn create_table_on_conn<T: Queryable>(conn: &Connection, table: &str) -> Result<(), StorageError> {
+    let schema = T::schema();
+    // SQLite assigns a rowid to NULL in an INTEGER PRIMARY KEY, changing the input.
+    if schema.key.iter().any(|&key| schema.col(key).nullable) {
+        return Err(StorageError::unsupported(SqliteRefusal::NullableKey));
+    }
+    let names: Vec<_> = schema
+        .columns
+        .iter()
+        .map(|c| quote_ident(&column_name(c)))
+        .collect();
+    let mut cols: Vec<String> = schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let ty = match c.ty {
+                ColType::U64 | ColType::I64 | ColType::Bool | ColType::Timestamp | ColType::Date => {
+                    "INTEGER"
+                }
+                ColType::Text | ColType::Sym => "TEXT",
+                ColType::Bytes | ColType::Uuid | ColType::Decimal | ColType::Vector(_) => "BLOB",
+                ColType::F64 => "REAL",
+                #[allow(unreachable_patterns)]
+        other => {
+                    return Err(StorageError::unsupported(
+                        SqliteRefusal::UnsupportedColumnType(format!("{other:?}")),
+                    ))
+                }
+            };
+            let fid = FieldId(i as u16);
+            let constraint = if schema.key == [fid] {
+                "PRIMARY KEY"
+            } else if c.nullable {
+                "NULL"
+            } else {
+                "NOT NULL"
+            };
+            Ok(format!("{} {ty} {constraint}", names[i]))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if schema.key.len() > 1 {
+        let pk_cols: Vec<&str> = schema
+            .key
+            .iter()
+            .map(|&k| names[usize::from(k.0)].as_str())
+            .collect();
+        cols.push(format!("PRIMARY KEY ({})", pk_cols.join(", ")));
+    }
+
+    let quoted = quote_ident(table);
+    conn.execute_batch(&format!("CREATE TABLE {quoted} ({});", cols.join(", ")))
+        .map_err(engine)
+}
+
+pub(super) fn insert_encoded_on_conn<T: Queryable>(
+    conn: &Connection,
+    table: &str,
+    rows: Vec<Vec<SqlValue>>,
+) -> Result<(), StorageError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    with_savepoint(conn, "_linqr_insert", || {
+        write_encoded_rows::<T>(conn, table, rows)
+    })
+}
+
+pub(super) fn replace_encoded_on_conn<T: Queryable>(
+    conn: &Connection,
+    table: &str,
+    rows: Vec<Vec<SqlValue>>,
+) -> Result<(), StorageError> {
+    let quoted = quote_ident(table);
+    with_savepoint(conn, "_linqr_replace", || {
+        conn.execute(&format!("DELETE FROM {quoted}"), [])
+            .map_err(engine)?;
+        if !rows.is_empty() {
+            write_encoded_rows::<T>(conn, table, rows)?;
+        }
+        Ok(())
+    })
+}
+
+fn write_encoded_rows<T: Queryable>(
+    conn: &Connection,
+    table: &str,
+    rows: Vec<Vec<SqlValue>>,
+) -> Result<(), StorageError> {
+    let schema = T::schema();
+    let n = schema.columns.len();
+    let names: Vec<_> = schema
+        .columns
+        .iter()
+        .map(|c| quote_ident(&column_name(c)))
+        .collect();
+    let holes: Vec<String> = (1..=n).map(|i| format!("?{i}")).collect();
+    let quoted = quote_ident(table);
+    let mut stmt = conn
+        .prepare_cached(&format!(
+            "INSERT INTO {quoted} ({}) VALUES ({})",
+            names.join(", "),
+            holes.join(", ")
+        ))
+        .map_err(engine)?;
+    for vals in rows {
+        stmt.execute(rusqlite::params_from_iter(vals))
+            .map_err(engine)?;
+    }
+    Ok(())
+}
+
+pub(super) fn with_savepoint<R>(
+    conn: &Connection,
+    name: &str,
+    f: impl FnOnce() -> Result<R, StorageError>,
+) -> Result<R, StorageError> {
+    conn.execute_batch(&format!("SAVEPOINT {name};"))
+        .map_err(engine)?;
+    match f() {
+        Ok(res) => {
+            conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+                .map_err(engine)?;
+            Ok(res)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+            Err(err)
+        }
+    }
+}
+

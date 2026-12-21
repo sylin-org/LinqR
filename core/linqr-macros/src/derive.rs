@@ -128,7 +128,8 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     }
     let entity = name.to_string();
 
-    let mut key: Option<(Ts, &Type)> = None;
+    let mut explicit_keys: Vec<(Ts, &Type)> = Vec::new();
+    let mut key_asserts: Vec<Ts> = Vec::new();
     let mut id_field: Option<(Ts, &Type)> = None;
 
     let mut proxy_fields = Vec::new();
@@ -149,26 +150,50 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     let mut has_opt_method_collision = false;
 
     // Nested structs contribute a leaf count known only to rustc.
-    let mut leaf_off = quote! { 0usize };
+    // Compute offsets once in an O(F) const array instead of O(F^2) nested sums.
+    let field_count = named.len();
+    let offsets_len = field_count + 1;
+    let mut prev_indices: Vec<usize> = Vec::with_capacity(field_count);
+    let mut next_indices: Vec<usize> = Vec::with_capacity(field_count);
+    let mut step_exprs: Vec<Ts> = Vec::with_capacity(field_count);
     let mut nested_visit_leaves = Vec::new();
     let mut witness_steps: Vec<Box<dyn FnOnce(Ts) -> Ts>> = Vec::new();
 
     // Projection fields are columns by contract, including custom `ColumnType`-only types.
-    for f in named.iter() {
+    for (idx, f) in named.iter().enumerate() {
         let fname = f.ident.as_ref().unwrap();
         let fty = &f.ty;
         let fvis = &f.vis;
         let attrs = field_attrs(&f.attrs)?;
         let col = fname.to_string();
-        let lo = leaf_off.clone();
+        let lo = quote! { #fields_ty::__OFFSETS[#idx] };
         let force_val = attrs.val || (projection && last_ident(fty).as_deref() != Some("bool"));
         let fld = quote! { <#fty as #root::entity::Field> };
 
+        prev_indices.push(idx);
+        next_indices.push(idx + 1);
+        if force_val {
+            step_exprs.push(quote! { 1usize });
+        } else {
+            step_exprs.push(quote! { #fld::LEAVES });
+        }
+
         if attrs.key {
-            if key.is_some() {
-                return Err(Error::new(f.span(), "Queryable: more than one #[linqr(key)] field"));
+            if explicit_keys.len() >= 8 {
+                return Err(Error::new(
+                    f.span(),
+                    "Queryable: at most 8 #[linqr(key)] fields are supported",
+                ));
             }
-            key = Some((lo.clone(), fty));
+            if !force_val {
+                key_asserts.push(quote! {
+                    ::core::assert!(
+                        #fld::LEAVES == 1,
+                        "Queryable: #[linqr(key)] must be a single-column field, not a nested struct"
+                    );
+                });
+            }
+            explicit_keys.push((lo.clone(), fty));
         }
         if fname == "id" {
             id_field = Some((lo.clone(), fty));
@@ -252,11 +277,12 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             });
             visit_columns.push(quote! {
                 if #leaves.contains(&(field.0 as usize)) {
+                    let __read: fn(&Self) -> &#fty = |row: &Self| &row.#fname;
                     return #fld::visit_leaf::<Self, V>(
                         (field.0 as usize) - (#lo),
                         (#lo) as u16,
                         visitor,
-                        |row: &Self| &row.#fname,
+                        __read,
                     );
                 }
             });
@@ -283,7 +309,6 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                     }
                 }));
             }
-            leaf_off = quote! { #lo + #n };
             continue;
         }
 
@@ -312,7 +337,10 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             }
         });
         visit_columns.push(quote! {
-            if field.0 as usize == (#lo) { return visitor.column(|row: &Self| &row.#fname); }
+            if field.0 as usize == (#lo) {
+                let __read: fn(&Self) -> &#fty = |row: &Self| &row.#fname;
+                return visitor.column(__read);
+            }
         });
         nested_visit_leaves.push(quote! {
             if offset == (#lo) { return visitor.column(|root: &Root| &read(root).#fname); }
@@ -335,8 +363,9 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
                 }
             }));
         }
-        leaf_off = quote! { #lo + 1usize };
     }
+
+    let leaf_off = quote! { #fields_ty::__OFFSETS[#field_count] };
 
     let mut first_non_null_leaf = quote! { ::core::option::Option::None };
     for step in witness_steps.into_iter().rev() {
@@ -344,23 +373,33 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
     }
 
     // A struct without a key is a value struct (usable nested, or as a keyless root).
-    let chosen_key = key.or(id_field);
-    let key = match &chosen_key {
-        Some((off, _)) => quote! { ::core::option::Option::Some(#root::ir::FieldId((#off) as u16)) },
-        None => quote! { ::core::option::Option::None },
+    let chosen_keys: Vec<(Ts, &Type)> = if !explicit_keys.is_empty() {
+        explicit_keys
+    } else if let Some(id) = id_field {
+        vec![id]
+    } else {
+        Vec::new()
     };
-    let has_key = (!projection)
-        .then(|| {
-            chosen_key.map(|(off, kty)| {
-                quote! {
-                    impl #root::entity::HasKey for #name {
-                        type Key = #kty;
-                        const KEY_FIELD: #root::ir::FieldId = #root::ir::FieldId((#off) as u16);
-                    }
-                }
-            })
-        })
-        .flatten();
+    let key_fids: Vec<Ts> = chosen_keys
+        .iter()
+        .map(|(off, _)| quote! { #root::ir::FieldId((#off) as u16) })
+        .collect();
+    let key = quote! { &[#(#key_fids),*] };
+    let has_key = (!projection && !chosen_keys.is_empty()).then(|| {
+        let key_ty = if chosen_keys.len() == 1 {
+            let kty = chosen_keys[0].1;
+            quote! { #kty }
+        } else {
+            let ktys: Vec<&Type> = chosen_keys.iter().map(|(_, ty)| *ty).collect();
+            quote! { (#(#ktys,)*) }
+        };
+        quote! {
+            impl #root::entity::HasKey for #name {
+                type Key = #key_ty;
+                const KEY_FIELDS: &'static [#root::ir::FieldId] = <#name as #q>::KEY;
+            }
+        }
+    });
     // Rust resolves `row.flag` by walking Deref to the first view containing that
     // field. A run of native flags is one lookup, refined at each step. A final
     // non-flag cancels the candidate. Rust resolves NATIVE_FLAG even for aliases.
@@ -640,6 +679,12 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
 
         #[allow(dead_code)]
         impl #fields_ty {
+            #[doc(hidden)]
+            pub const __OFFSETS: [usize; #offsets_len] = {
+                let mut __o = [0usize; #offsets_len];
+                #(__o[#next_indices] = __o[#prev_indices] + #step_exprs;)*
+                __o
+            };
             #(#accessors)*
         }
 
@@ -684,7 +729,7 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
             type Proxy = #proxy;
             const NAME: &'static str = #entity;
             const LEAVES: usize = #leaf_off;
-            const KEY: ::core::option::Option<#root::ir::FieldId> = #key;
+            const KEY: &'static [#root::ir::FieldId] = #key;
 
             fn push_columns(prefix: &[&'static str], out: &mut ::std::vec::Vec<#root::entity::ColumnDef>) {
                 #(#columns)*
@@ -722,6 +767,14 @@ fn struct_row(input: &DeriveInput, projection: bool) -> Result<Ts> {
         }
 
         #has_key
+
+        const _: () = {
+            ::core::assert!(
+                <#name as #q>::LEAVES <= ::core::primitive::u16::MAX as usize,
+                "Queryable: entity exceeds 65,535 leaf columns"
+            );
+            #(#key_asserts)*
+        };
 
         // What a struct that holds this one as a field needs: its leaves are inlined there.
         impl #root::entity::Field for #name {
@@ -857,12 +910,94 @@ pub fn projection(input: &DeriveInput) -> Result<Ts> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum RenameRule {
+    Lower,
+    Upper,
+    Pascal,
+    Camel,
+    Snake,
+    ScreamingSnake,
+    Kebab,
+    ScreamingKebab,
+}
+
+impl RenameRule {
+    fn parse(lit: &syn::LitStr) -> Result<Self> {
+        match lit.value().as_str() {
+            "lowercase" => Ok(Self::Lower),
+            "UPPERCASE" => Ok(Self::Upper),
+            "PascalCase" => Ok(Self::Pascal),
+            "camelCase" => Ok(Self::Camel),
+            "snake_case" => Ok(Self::Snake),
+            "SCREAMING_SNAKE_CASE" => Ok(Self::ScreamingSnake),
+            "kebab-case" => Ok(Self::Kebab),
+            "SCREAMING-KEBAB-CASE" => Ok(Self::ScreamingKebab),
+            _ => Err(Error::new(
+                lit.span(),
+                "unknown #[linqr(rename_all = \"...\")] rule (expected one of \"lowercase\", \"UPPERCASE\", \"PascalCase\", \"camelCase\", \"snake_case\", \"SCREAMING_SNAKE_CASE\", \"kebab-case\", or \"SCREAMING-KEBAB-CASE\")",
+            )),
+        }
+    }
+
+    /// Matches `serde`'s `RenameRule::apply_to_variant` so enums deriving both `serde` and
+    /// `Queryable` with the same `rename_all` produce identical symbol names.
+    fn apply(self, variant: &str) -> String {
+        match self {
+            Self::Pascal => variant.to_owned(),
+            Self::Lower => variant.to_ascii_lowercase(),
+            Self::Upper => variant.to_ascii_uppercase(),
+            Self::Camel => {
+                let mut chars = variant.chars();
+                match chars.next() {
+                    Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+            Self::Snake => to_delimited_case(variant, '_', false),
+            Self::ScreamingSnake => to_delimited_case(variant, '_', true),
+            Self::Kebab => to_delimited_case(variant, '-', false),
+            Self::ScreamingKebab => to_delimited_case(variant, '-', true),
+        }
+    }
+}
+
+fn to_delimited_case(variant: &str, sep: char, upper: bool) -> String {
+    let mut out = String::with_capacity(variant.len() + 4);
+    for (i, ch) in variant.char_indices() {
+        if i > 0 && ch.is_uppercase() {
+            out.push(sep);
+        }
+        out.push(if upper {
+            ch.to_ascii_uppercase()
+        } else {
+            ch.to_ascii_lowercase()
+        });
+    }
+    out
+}
+
 pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
     let Data::Enum(data) = &input.data else {
         return Err(Error::new(input.span(), "Queryable can only be derived for a struct with named fields or a unit enum"));
     };
     if data.variants.is_empty() {
         return Err(Error::new(input.span(), "Queryable: an enum needs at least one variant"));
+    }
+    let mut rename_all: Option<RenameRule> = None;
+    for a in input.attrs.iter().filter(|a| a.path().is_ident("linqr")) {
+        a.parse_nested_meta(|m| {
+            if m.path.is_ident("rename_all") {
+                if rename_all.is_some() {
+                    return Err(m.error("duplicate `rename_all` option in #[linqr(..)]"));
+                }
+                let lit = m.value()?.parse::<syn::LitStr>()?;
+                rename_all = Some(RenameRule::parse(&lit)?);
+                Ok(())
+            } else {
+                Err(m.error("unknown #[linqr(..)] enum option (expected `rename_all = \"...\"`)"))
+            }
+        })?;
     }
     for v in &data.variants {
         if !matches!(v.fields, Fields::Unit) {
@@ -872,7 +1007,52 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
     let name = &input.ident;
     let root = quote! { ::linqr };
     let idents: Vec<_> = data.variants.iter().map(|v| &v.ident).collect();
-    let names: Vec<String> = idents.iter().map(|i| i.to_string()).collect();
+    let mut names: Vec<String> = Vec::with_capacity(idents.len());
+    let mut seen: Vec<(String, &syn::Ident)> = Vec::with_capacity(idents.len());
+    for v in &data.variants {
+        let mut explicit_rename: Option<syn::LitStr> = None;
+        for a in v.attrs.iter().filter(|a| a.path().is_ident("linqr")) {
+            a.parse_nested_meta(|m| {
+                if m.path.is_ident("rename") {
+                    if explicit_rename.is_some() {
+                        return Err(m.error("duplicate `rename` option in #[linqr(..)]"));
+                    }
+                    let lit = m.value()?.parse::<syn::LitStr>()?;
+                    if lit.value().is_empty() {
+                        return Err(Error::new(
+                            lit.span(),
+                            "Queryable: #[linqr(rename = \"...\")] must not be empty",
+                        ));
+                    }
+                    explicit_rename = Some(lit);
+                    Ok(())
+                } else {
+                    Err(m.error("unknown #[linqr(..)] enum variant option (expected `rename = \"...\"`)"))
+                }
+            })?;
+        }
+        let symbol = match explicit_rename {
+            Some(lit) => lit.value(),
+            None => {
+                let raw = v.ident.to_string();
+                let base = raw.strip_prefix("r#").unwrap_or(&raw);
+                match rename_all {
+                    Some(rule) => rule.apply(base),
+                    None => base.to_owned(),
+                }
+            }
+        };
+        if let Some((_, prev)) = seen.iter().find(|(existing, _)| *existing == symbol) {
+            return Err(Error::new(
+                v.span(),
+                format!(
+                    "Queryable: duplicate enum symbol name `{symbol}` (collides with variant `{prev}`)"
+                ),
+            ));
+        }
+        seen.push((symbol.clone(), &v.ident));
+        names.push(symbol);
+    }
     let indexes: Vec<usize> = (0..idents.len()).collect();
 
     Ok(quote! {
@@ -880,7 +1060,15 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
             type Row = Self;
             type Borrowed<'a> = &'a Self;
             fn row(&self) -> &Self { self }
+            fn as_rows(items: &[Self]) -> Option<#root::collections::prepared::Rows<'_, Self>> {
+                Some(#root::collections::prepared::Rows::Values(items))
+            }
         }
+
+        const _: () = ::core::assert!(
+            <#name as #root::entity::QueryableEnum>::VARIANTS.len() <= ::core::primitive::u16::MAX as usize,
+            "Queryable: enum exceeds 65,535 variants"
+        );
 
         impl #root::entity::QueryableEnum for #name {
             const VARIANTS: &'static [&'static str] = &[#(#names),*];
@@ -926,6 +1114,10 @@ pub fn queryable_enum(input: &DeriveInput) -> Result<Ts> {
         }
 
         impl #root::entity::ColumnType for #name {
+            const SCAN_READ: ::core::option::Option<#root::collections::prepared::NativeRead<Self>> =
+                ::core::option::Option::Some(#root::collections::prepared::NativeRead::Enum(|v| {
+                    #root::entity::QueryableEnum::index(v) as u16
+                }));
             const VALIDATES: bool = false;
             const COL: #root::entity::ColType = #root::entity::ColType::Sym;
             const DOMAIN: #root::entity::ScalarDomain =

@@ -392,7 +392,7 @@ macro_rules! literal_arithmetic {
 }
 literal_arithmetic!(i64, i32, i16, i8, u64, u32, u16, u8, usize, f64, f32, crate::value::Decimal);
 #[cfg(feature = "rust_decimal")]
-literal_arithmetic!(rust_decimal::Decimal; Add add, Sub sub, Mul mul);
+literal_arithmetic!(rust_decimal::Decimal; Add add, Sub sub, Mul mul, Div div);
 
 impl<T: ColumnType> Val<T> {
     fn compare(self, op: CmpOp, rhs: impl Operand<T>) -> bool {
@@ -449,7 +449,7 @@ macro_rules! reversed_comparison {
     )+};
 }
 pub(crate) use reversed_comparison;
-reversed_comparison!(i64, i8, i16, i32, u8, u16, u32, f32, f64);
+reversed_comparison!(bool, i64, u64, usize, i8, i16, i32, u8, u16, u32, f32, f64);
 
 macro_rules! scalar_proxy {
     ($($t:ty),+) => {$(
@@ -462,16 +462,6 @@ scalar_proxy!(i8, i16, i32, u8, u16, u32, f32, f64, char, Vec<u8>);
 
 // Offer exactly one optional literal per column so bare None remains inferable.
 // Text literals are borrowed, including Some("text").
-macro_rules! literal_equality {
-    ($($col:ty => $rhs:ty),+ $(,)?) => {$(
-        impl PartialEq<$rhs> for Val<$col> {
-            fn eq(&self, other: &$rhs) -> bool { probe(|a| ops::eq(a, *self, Cap(other))) }
-        }
-    )+};
-}
-literal_equality!(
-    bool => bool, Option<bool> => Option<bool>,
-);
 macro_rules! literal_comparison {
     ($($col:ty => $rhs:ty),+ $(,)?) => {$(
         impl PartialEq<$rhs> for Val<$col> {
@@ -495,6 +485,14 @@ literal_comparison!(
     String => &str, String => String, Option<String> => Option<&str>,
     Vec<u8> => &[u8],
 );
+impl PartialEq<&Option<String>> for Val<Option<String>> {
+    fn eq(&self, other: &&Option<String>) -> bool {
+        self.compare(CmpOp::Eq, Cap(&other.as_deref()))
+    }
+    fn ne(&self, other: &&Option<String>) -> bool {
+        self.compare(CmpOp::Ne, Cap(&other.as_deref()))
+    }
+}
 impl<const N: usize> PartialEq<&[u8; N]> for Val<Vec<u8>> {
     fn eq(&self, other: &&[u8; N]) -> bool { self.compare(CmpOp::Eq, Cap(other)) }
     fn ne(&self, other: &&[u8; N]) -> bool { self.compare(CmpOp::Ne, Cap(other)) }
@@ -597,6 +595,98 @@ impl<T: ColumnType> Val<Option<T>> {
 impl<T: ColumnType> Val<Option<T>> {
     pub fn unwrap_or(self, fallback: T) -> Val<T> {
         build(|a| self.expr(a).unwrap_or(a, fallback))
+    }
+}
+
+impl<const N: usize> Val<crate::value::Vector<N>> {
+    /// Euclidean (L2) distance `sqrt(sum_i (a_i - b_i)^2)`.
+    pub fn l2_distance(
+        self,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Val<f64> {
+        build(|a| self.expr(a).l2_distance(a, target.borrow()))
+    }
+
+    /// Cosine distance `1 - (a · b) / (||a|| * ||b||)`, returning an error on zero-norm vectors.
+    pub fn cosine_distance(
+        self,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Val<f64> {
+        build(|a| self.expr(a).cosine_distance(a, target.borrow()))
+    }
+
+    /// Exact inner product `sum_i (a_i * b_i)`.
+    pub fn inner_product(
+        self,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Val<f64> {
+        build(|a| self.expr(a).inner_product(a, target.borrow()))
+    }
+}
+
+impl<const N: usize> Val<Option<crate::value::Vector<N>>> {
+    /// Euclidean (L2) distance, yielding `None` when the column value is `None`.
+    pub fn l2_distance(
+        self,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Val<Option<f64>> {
+        build(|a| self.expr(a).l2_distance(a, target.borrow()))
+    }
+
+    /// Cosine distance, yielding `None` when the column value is `None`.
+    pub fn cosine_distance(
+        self,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Val<Option<f64>> {
+        build(|a| self.expr(a).cosine_distance(a, target.borrow()))
+    }
+
+    /// Exact inner product, yielding `None` when the column value is `None`.
+    pub fn inner_product(
+        self,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Val<Option<f64>> {
+        build(|a| self.expr(a).inner_product(a, target.borrow()))
+    }
+}
+
+impl<const N: usize> PartialEq<crate::value::Vector<N>> for Val<crate::value::Vector<N>> {
+    fn eq(&self, other: &crate::value::Vector<N>) -> bool {
+        self.compare(CmpOp::Eq, Cap(other))
+    }
+    fn ne(&self, other: &crate::value::Vector<N>) -> bool {
+        self.compare(CmpOp::Ne, Cap(other))
+    }
+}
+
+impl<const N: usize> PartialEq<Option<crate::value::Vector<N>>>
+    for Val<Option<crate::value::Vector<N>>>
+{
+    fn eq(&self, other: &Option<crate::value::Vector<N>>) -> bool {
+        self.compare(CmpOp::Eq, Cap(other))
+    }
+    fn ne(&self, other: &Option<crate::value::Vector<N>>) -> bool {
+        self.compare(CmpOp::Ne, Cap(other))
+    }
+}
+
+impl<const N: usize> PartialEq<Val<crate::value::Vector<N>>> for crate::value::Vector<N> {
+    fn eq(&self, rhs: &Val<crate::value::Vector<N>>) -> bool {
+        rhs.eq(self)
+    }
+    fn ne(&self, rhs: &Val<crate::value::Vector<N>>) -> bool {
+        rhs.ne(self)
+    }
+}
+
+impl<const N: usize> PartialEq<Val<Option<crate::value::Vector<N>>>>
+    for Option<crate::value::Vector<N>>
+{
+    fn eq(&self, rhs: &Val<Option<crate::value::Vector<N>>>) -> bool {
+        rhs.eq(self)
+    }
+    fn ne(&self, rhs: &Val<Option<crate::value::Vector<N>>>) -> bool {
+        rhs.ne(self)
     }
 }
 
@@ -944,7 +1034,7 @@ macro_rules! val_rule_output {
 
 val_rule_output!(
     u64, u32, u16, u8, usize,
-    i64, i32, i16, i8, isize,
+    i64, i32, i16, i8,
     f64, f32, char, String, Vec<u8>
 );
 

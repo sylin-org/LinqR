@@ -100,8 +100,6 @@ pub enum SqliteRefusal {
     CheckedSum,
     SummaryShape,
     WherePlanShape,
-    ScopePlanShape,
-    ScopeViolation,
     /// SQLite's text functions stop at a NUL character.
     EmbeddedNul { param_index: usize },
     /// SQLite stores NaN as NULL.
@@ -132,8 +130,6 @@ impl std::fmt::Display for SqliteRefusal {
             Self::CheckedSum => f.write_str("standalone checked sum is not supported by SQLite"),
             Self::SummaryShape => f.write_str("SQLite summaries require a signed integer total, an accessible rowid, and infallible expressions"),
             Self::WherePlanShape => f.write_str("a SQLite WHERE predicate requires a filter-only plan"),
-            Self::ScopePlanShape => f.write_str("a SQLite row scope requires a filter-only plan"),
-            Self::ScopeViolation => f.write_str("the row does not satisfy the SQLite write scope"),
             Self::EmbeddedNul { param_index } => write!(f, "value {param_index} is text with a NUL character, which SQLite's text functions stop at"),
             Self::NonFiniteFloat => f.write_str("SQLite stores NaN as NULL, and LinqR has no infinite floats"),
             Self::UnsignedOverflow { value } => write!(f, "{value} does not fit SQLite's signed 64-bit integer"),
@@ -142,7 +138,7 @@ impl std::fmt::Display for SqliteRefusal {
             Self::FloatMembership => f.write_str("headless SQLite cannot decode exact floating-point membership sets"),
             Self::NullableKey => f.write_str("managed SQLite tables require a non-null key"),
             Self::IntegerArithmetic => f.write_str("headless SQLite cannot evaluate checked integer arithmetic"),
-            Self::CrossDatabaseJoin => f.write_str("all tables in a SQLite join must belong to the same database"),
+            Self::CrossDatabaseJoin => f.write_str("all tables in a SQLite join must belong to the same database; use .seam() to execute across database boundaries"),
             Self::UnsupportedOperator(op) => write!(f, "SQLite does not support operator `{op}`"),
             Self::UnsupportedColumnType(ty) => write!(f, "SQLite does not support column type `{ty}`"),
             Self::UnsupportedValue(val) => write!(f, "SQLite does not support scalar value `{val}`"),
@@ -158,6 +154,23 @@ pub struct SqliteArtifact {
     pub binds: Vec<BindRecipe>,
     /// The type of each selected value, to decode what SQLite returns.
     pub outputs: Vec<ValueType>,
+}
+
+impl SqliteArtifact {
+    /// Returns the pre-rendered SQL string without allocating when all relation slots
+    /// match their default schema table names, or renders with the custom `relations`.
+    pub(crate) fn sql_for_relations<'a>(
+        &'a self,
+        relations: &[String],
+    ) -> Result<std::borrow::Cow<'a, str>, StorageError> {
+        if self.chunks.matches_default_tables(relations) {
+            Ok(std::borrow::Cow::Borrowed(self.sql.as_str()))
+        } else {
+            self.chunks
+                .render_with_tables(PlaceholderStyle::QuestionNumbered, relations)
+                .map(std::borrow::Cow::Owned)
+        }
+    }
 }
 
 pub struct SqliteCompiler;

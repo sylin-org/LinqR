@@ -125,6 +125,18 @@ impl PlanArena {
         self.intern(ExprNode::Contains(lower, param))
     }
 
+    pub(crate) fn istarts_with(&mut self, text: ExprId, value: &str) -> ExprId {
+        let lower = self.intern(ExprNode::Lower(text));
+        let param = self.alloc_param_id(Scalar::Str(value.to_lowercase()));
+        self.intern(ExprNode::StartsWith(lower, param))
+    }
+
+    pub(crate) fn iends_with(&mut self, text: ExprId, value: &str) -> ExprId {
+        let lower = self.intern(ExprNode::Lower(text));
+        let param = self.alloc_param_id(Scalar::Str(value.to_lowercase()));
+        self.intern(ExprNode::EndsWith(lower, param))
+    }
+
     // Normalize integer thresholds before binding. The successor may not exist,
     // in which case the original comparison (and any checked operand) must remain.
     pub(crate) fn compare_literal(&mut self, op: CmpOp, left: ExprId, value: Scalar) -> ExprId {
@@ -172,13 +184,31 @@ impl PlanArena {
     }
 }
 
+/// Central registry of built-in scalar column types, categorized by capability.
+/// Adding a new built-in column type starts here so trait registrations stay aligned.
+macro_rules! for_all_column_types {
+    (ordered_non_text => $mac:ident) => {
+        $mac!(bool, i64, u64, usize, i8, i16, i32, u8, u16, u32, f64, f32, Vec<u8>, char);
+    };
+    (numeric => $mac:ident) => {
+        $mac!(i64, i32, i16, i8, u64, u32, u16, u8, usize, f64, f32);
+    };
+    (primitives => $mac:ident) => {
+        $mac!(bool, char, i8, i16, i32, i64, u8, u16, u32, u64, usize, f32, f64, String, Vec<u8>);
+    };
+    (value_types => $mac:ident) => {
+        $mac!(crate::Date, crate::Timestamp, crate::Uuid, crate::Decimal);
+    };
+}
+pub(crate) use for_all_column_types;
+
 /// Types with a defined ordering. Unit enums get it from
 /// `#[derive(Queryable)]` (declaration order).
 pub trait OrdSem: ColumnType {}
 macro_rules! ordered {
     ($($t:ty),+) => { $(impl OrdSem for $t {})+ };
 }
-ordered!(i64, u64, usize, i8, i16, i32, u8, u16, u32, f64, f32, Vec<u8>, char);
+for_all_column_types!(ordered_non_text => ordered);
 impl<T: OrdSem> OrdSem for Option<T> {}
 
 /// Ordering also applies to text, whose optional literals are borrowed.
@@ -192,7 +222,7 @@ pub trait NumSem: ColumnType {}
 macro_rules! numeric {
     ($($t:ty),+) => { $(impl NumSem for $t {})+ };
 }
-numeric!(i64, i32, i16, i8, u64, u32, u16, u8, usize, f64, f32);
+for_all_column_types!(numeric => numeric);
 
 pub(crate) fn in_set(arena: &mut PlanArena, id: ExprId, values: Vec<Scalar>) -> ExprId {
     if let Some(error) = arena.capture_error() { return arena.refuse(error); }
@@ -394,6 +424,17 @@ impl<T: ColumnType> Ex<Option<T>> {
         let id = self.resolve(a);
         Ex::new(a.intern(ExprNode::IsNotNull(id)))
     }
+    #[doc(hidden)]
+    pub fn is_some_and<F: FnOnce(&mut PlanArena, Ex<T>) -> Ex<bool>>(
+        self,
+        a: &mut PlanArena,
+        f: F,
+    ) -> Ex<bool> {
+        let id = self.resolve(a);
+        let some = Ex::new(a.intern(ExprNode::IsNotNull(id)));
+        let cond = f(a, Ex::new(id));
+        ops::and(a, some, cond)
+    }
     pub fn unwrap_or<'v, V>(self, a: &mut PlanArena, fallback: V) -> Ex<T>
     where
         V: 'v,
@@ -430,11 +471,19 @@ pub fn opt_struct_is_none(
 
 /// Non-null arguments whose scalar kind is stable for all bindings.
 #[doc(hidden)]
-pub trait Argument: ColumnType + Default {}
-macro_rules! argument {
-    ($($t:ty),+) => { $(impl Argument for $t {})+ };
+pub trait Argument: ColumnType {
+    fn placeholder() -> Scalar;
 }
-argument!(i64, u64, i8, i16, i32, u8, u16, u32, String, bool, char, Vec<u8>, f32, f64);
+macro_rules! argument {
+    ($($t:ty),+) => { $(
+        impl Argument for $t {
+            fn placeholder() -> Scalar {
+                <$t as Default>::default().to_scalar()
+            }
+        }
+    )+ };
+}
+for_all_column_types!(primitives => argument);
 
 /// Called only by the typed q! factory. Never mutate a previously issued plan.
 #[doc(hidden)]
@@ -458,4 +507,84 @@ pub fn bind_arguments<T: Queryable, const N: usize>(template: &Filter<T>, args: 
         *slot = value;
     }
     plan
+}
+
+impl<const N: usize> Ex<crate::value::Vector<N>> {
+    fn distance(
+        self,
+        a: &mut PlanArena,
+        metric: VectorMetric,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Ex<f64> {
+        let lhs = self.resolve(a);
+        let rhs = a.bind_param(target.borrow().to_scalar());
+        Ex::new(a.intern(ExprNode::VectorDistance { metric, lhs, rhs }))
+    }
+
+    /// Euclidean (L2) distance `sqrt(sum_i (a_i - b_i)^2)`.
+    pub fn l2_distance(
+        self,
+        a: &mut PlanArena,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Ex<f64> {
+        self.distance(a, VectorMetric::L2, target)
+    }
+
+    /// Cosine distance `1 - (a · b) / (||a|| * ||b||)`, returning an error on zero-norm vectors.
+    pub fn cosine_distance(
+        self,
+        a: &mut PlanArena,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Ex<f64> {
+        self.distance(a, VectorMetric::Cosine, target)
+    }
+
+    /// Exact inner product `sum_i (a_i * b_i)`.
+    pub fn inner_product(
+        self,
+        a: &mut PlanArena,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Ex<f64> {
+        self.distance(a, VectorMetric::InnerProduct, target)
+    }
+}
+
+impl<const N: usize> Ex<Option<crate::value::Vector<N>>> {
+    fn distance(
+        self,
+        a: &mut PlanArena,
+        metric: VectorMetric,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Ex<Option<f64>> {
+        let lhs = self.resolve(a);
+        let rhs = a.bind_param(target.borrow().to_scalar());
+        Ex::new(a.intern(ExprNode::VectorDistance { metric, lhs, rhs }))
+    }
+
+    /// Euclidean (L2) distance, returning `None` when the column value is `None`.
+    pub fn l2_distance(
+        self,
+        a: &mut PlanArena,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Ex<Option<f64>> {
+        self.distance(a, VectorMetric::L2, target)
+    }
+
+    /// Cosine distance, returning `None` when the column value is `None`.
+    pub fn cosine_distance(
+        self,
+        a: &mut PlanArena,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Ex<Option<f64>> {
+        self.distance(a, VectorMetric::Cosine, target)
+    }
+
+    /// Exact inner product, returning `None` when the column value is `None`.
+    pub fn inner_product(
+        self,
+        a: &mut PlanArena,
+        target: impl std::borrow::Borrow<crate::value::Vector<N>>,
+    ) -> Ex<Option<f64>> {
+        self.distance(a, VectorMetric::InnerProduct, target)
+    }
 }

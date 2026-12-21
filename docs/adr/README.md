@@ -65,3 +65,5 @@ a record and the code disagree, the code and the architecture document are right
 | [0052](0052-capture-inputs-and-measures.md) | Capture inputs and aggregate slots | Refines 0051. |
 | [0053](0053-expression-and-result-boundaries.md) | Expression types, cursor keys and provider capabilities | Refines 0048 and 0050. |
 | [0054](0054-movable-future-handles.md) | Sources own pinning | Refines 0045. |
+| [0055](0055-prelude-consolidation-composite-keys-and-explicit-seams.md) | Prelude consolidation: composite keys, zero-copy storage boundaries, schema verification, analytical wire, and explicit seams | Refines 0008, 0013, 0043, and 0046. |
+| [0056](0056-reusable-handles-federated-streaming-columnar-parquet-and-vector-search.md) | Reusable boundary handles, streaming federated seams, pure-Rust Parquet, and exact vector search | Refines 0008, 0013, 0035, 0043, 0048, and 0055. |

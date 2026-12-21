@@ -24,8 +24,8 @@ use linqr::guard::{ColumnUsage, Denied, GuardedError, Permit};
 use linqr::ir::Scalar;
 use linqr::prelude::*;
 use linqr_wire::{
-    entity_json_schema, mcp_query_tool_descriptor, WireError, WireExecError, WireFilter, WireLimits, WireOp, WireQuery,
-    WireSeekPage, MAX_FILTER_DEPTH, MAX_IN_VALUES,
+    entity_json_schema, mcp_query_tool_descriptor, WireError, WireExecError, WireFilter, WireLimits,
+    WireOp, WireQuery, WireResponse, WireSeekPage, MAX_FILTER_DEPTH, MAX_IN_VALUES,
 };
 use model::*;
 // A workspace build turns on the core feature whose prelude also names a `Policy`.
@@ -222,6 +222,14 @@ impl<'a> Stage<'a> {
 
     fn page_async(&self, query: &WireQuery, mode: Mode) -> Answer<WireSeekPage> {
         in_mode!(self, mode, |source, permit| now(query.execute_seek_async(source, permit, self.limits)))
+    }
+
+    fn answer(&self, query: &WireQuery, mode: Mode) -> Answer<WireResponse> {
+        in_mode!(self, mode, |source, permit| query.answer_sync(source, permit, self.limits))
+    }
+
+    fn answer_async(&self, query: &WireQuery, mode: Mode) -> Answer<WireResponse> {
+        in_mode!(self, mode, |source, permit| now(query.answer_async(source, permit, self.limits)))
     }
 }
 
@@ -1082,10 +1090,27 @@ proptest! {
         prop_assert_eq!(&input["properties"]["take"]["maximum"], &json!(max_take));
         let branches: Vec<&Value> = input["$defs"]["filter"]["anyOf"].as_array().expect("filter branches").iter()
             .filter(|branch| branch["properties"].get("field").is_some()).collect();
-        let filterable: Vec<&str> = branches.iter().filter_map(|branch| branch["properties"]["field"]["const"].as_str()).collect();
+        let mut filterable: Vec<&str> = Vec::new();
+        for branch in &branches {
+            if let Some(f) = branch["properties"]["field"]["const"].as_str()
+                && !filterable.contains(&f)
+            {
+                filterable.push(f);
+            }
+        }
         prop_assert_eq!(&filterable, &allowed(ColumnUsage::Filter));
         prop_assert_eq!(names(&input["properties"]["order_by"]["items"]["properties"]["field"]["enum"]), allowed(ColumnUsage::Sort));
         prop_assert_eq!(names(&input["properties"]["select"]["items"]["enum"]), allowed(ColumnUsage::Project));
+        let expected_group: Vec<&str> = (0..COLS.len())
+            .filter(|&c| {
+                policy.allows(c, ColumnUsage::Filter)
+                    && policy.allows(c, ColumnUsage::Sort)
+                    && policy.allows(c, ColumnUsage::Project)
+                    && !policy.veils(c)
+            })
+            .map(|c| COLS[c].name)
+            .collect();
+        prop_assert_eq!(names(&input["properties"]["group_by"]["items"]["enum"]), expected_group);
 
         let mut said = Vec::new();
         words(&schema, &mut said);
@@ -1103,7 +1128,11 @@ proptest! {
         let read = |doc: J| WireQuery::from_json_str(&doc.text()).map_err(|error| TestCaseError::fail(format!("{}: {error}", doc.text())));
         for branch in &branches {
             let col = col_named(branch["properties"]["field"]["const"].as_str().unwrap()).unwrap();
-            for op in names(&branch["properties"]["op"]["enum"]) {
+            let mut ops = names(&branch["properties"]["op"]["enum"]);
+            if let Some(single) = branch["properties"]["op"]["const"].as_str() {
+                ops.push(single);
+            }
+            for op in ops {
                 let query = read(J::obj([("filter", leaf(col, op, operand_for(COLS[col].kind, op)))]))?;
                 let compiled = query.compile_filter(Some(&permit)).map(|_| ());
                 prop_assert_eq!(compiled, Ok(()), "`{}` lists `{}`", COLS[col].name, op);
@@ -1516,8 +1545,325 @@ fn the_model_names_the_schema() {
     for (column, model) in columns.iter().zip(COLS) {
         assert_eq!((column.path.join("."), column.nullable), (model.name.to_owned(), model.nullable));
     }
-    assert_eq!(Parcel::KEY, Some(linqr::ir::FieldId(ID as u16)));
+    assert_eq!(Parcel::KEY, &[linqr::ir::FieldId(ID as u16)]);
     // The limits the generators aim at are the documented ones.
     assert_eq!((MAX_FILTER_DEPTH, MAX_IN_VALUES), (64, 1_024));
     let _ = (entity_json_schema::<Parcel>(None), mcp_query_tool_descriptor::<Parcel>("p", "d", None, 1), json!(null));
+}
+
+// ----------------------------------------------------------------------------
+// Analytical wire surface (`answer_sync` / `answer_async`, `terminal`,
+// `summarize`, `group_by`, `distinct`): exactness, veil safety, non-interference
+// ----------------------------------------------------------------------------
+
+fn is_numeric_kind(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::U64 | Kind::U8 | Kind::I64 | Kind::I16 | Kind::I32 | Kind::F64 | Kind::F32 | Kind::Dec
+    )
+}
+
+#[derive(Clone, Debug)]
+enum AnalyticalSpec {
+    Terminal {
+        exists: bool,
+        filter: Option<MFilter>,
+    },
+    Distinct {
+        filter: Option<MFilter>,
+        select: Option<Vec<usize>>,
+        order: Vec<(usize, bool)>,
+        skip: Option<usize>,
+        take: Option<usize>,
+    },
+    Summarize {
+        filter: Option<MFilter>,
+        measures: Vec<(String, &'static str, Option<usize>)>,
+    },
+    GroupBy {
+        filter: Option<MFilter>,
+        keys: Vec<usize>,
+        measures: Vec<(String, &'static str, Option<usize>)>,
+        order_slot: Option<(usize, bool)>,
+        skip: Option<usize>,
+        take: Option<usize>,
+    },
+    ConflictingModes,
+}
+
+fn arb_measure() -> BoxedStrategy<(&'static str, Option<usize>)> {
+    prop_oneof![
+        2 => Just(("count", None)),
+        2 => (0..COLS.len()).prop_map(|c| ("min", Some(c))),
+        2 => (0..COLS.len()).prop_map(|c| ("max", Some(c))),
+        1 => (0..COLS.len()).prop_map(|c| ("sum", Some(c))),
+        1 => (0..COLS.len()).prop_map(|c| ("avg", Some(c))),
+    ]
+    .boxed()
+}
+
+fn arb_analytical() -> BoxedStrategy<AnalyticalSpec> {
+    let opt_filter = prop::option::of(arb_filter());
+    let opt_skip = prop::option::of(0usize..4);
+    let opt_take = prop::option::of(0usize..8);
+    prop_oneof![
+        2 => (any::<bool>(), opt_filter.clone())
+            .prop_map(|(exists, filter)| AnalyticalSpec::Terminal { exists, filter }),
+        3 => (
+            opt_filter.clone(),
+            prop::option::of(prop::collection::vec(0..COLS.len(), 1..=3)),
+            prop::collection::vec((0..COLS.len(), any::<bool>()), 0..=2),
+            opt_skip.clone(),
+            opt_take.clone(),
+        )
+            .prop_map(|(filter, select, order, skip, take)| AnalyticalSpec::Distinct {
+                filter,
+                select,
+                order,
+                skip,
+                take,
+            }),
+        3 => (opt_filter.clone(), prop::collection::vec(arb_measure(), 1..=3)).prop_map(
+            |(filter, raw)| {
+                let measures = raw
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (op, col))| (format!("m{i}"), op, col))
+                    .collect();
+                AnalyticalSpec::Summarize { filter, measures }
+            }
+        ),
+        3 => (
+            opt_filter,
+            prop::collection::vec(0..COLS.len(), 1..=3),
+            prop::collection::vec(arb_measure(), 0..=2),
+            prop::option::of((0usize..5, any::<bool>())),
+            opt_skip,
+            opt_take,
+        )
+            .prop_map(|(filter, keys, raw, order_slot, skip, take)| {
+                let measures = raw
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (op, col))| (format!("agg_{i}"), op, col))
+                    .collect();
+                AnalyticalSpec::GroupBy {
+                    filter,
+                    keys,
+                    measures,
+                    order_slot,
+                    skip,
+                    take,
+                }
+            }),
+        1 => Just(AnalyticalSpec::ConflictingModes),
+    ]
+    .boxed()
+}
+
+fn analytical_to_wire(spec: &AnalyticalSpec) -> WireQuery {
+    let mut map = serde_json::Map::new();
+    let put_filter = |m: &mut serde_json::Map<String, Value>, f: &Option<MFilter>| {
+        if let Some(filter) = f {
+            m.insert("filter".into(), serde_json::from_str(&filter_json(filter).text()).unwrap());
+        }
+    };
+    let build_aggs = |measures: &[(String, &'static str, Option<usize>)]| {
+        let mut aggs = serde_json::Map::new();
+        for (alias, op, col) in measures {
+            let mut obj = serde_json::Map::new();
+            obj.insert("op".into(), json!(op));
+            if let Some(c) = col {
+                obj.insert("field".into(), json!(COLS[*c].name));
+            }
+            aggs.insert(alias.clone(), Value::Object(obj));
+        }
+        Value::Object(aggs)
+    };
+    match spec {
+        AnalyticalSpec::Terminal { exists, filter } => {
+            put_filter(&mut map, filter);
+            map.insert("terminal".into(), json!(if *exists { "exists" } else { "count" }));
+        }
+        AnalyticalSpec::Distinct { filter, select, order, skip, take } => {
+            put_filter(&mut map, filter);
+            map.insert("distinct".into(), json!(true));
+            if let Some(cols) = select {
+                map.insert("select".into(), json!(cols.iter().map(|&c| COLS[c].name).collect::<Vec<_>>()));
+            }
+            if !order.is_empty() {
+                map.insert(
+                    "order_by".into(),
+                    json!(order
+                        .iter()
+                        .map(|(c, desc)| json!({ "field": COLS[*c].name, "dir": if *desc { "desc" } else { "asc" } }))
+                        .collect::<Vec<_>>()),
+                );
+            }
+            if let Some(s) = skip { map.insert("skip".into(), json!(s)); }
+            if let Some(t) = take { map.insert("take".into(), json!(t)); }
+        }
+        AnalyticalSpec::Summarize { filter, measures } => {
+            put_filter(&mut map, filter);
+            map.insert("summarize".into(), build_aggs(measures));
+        }
+        AnalyticalSpec::GroupBy { filter, keys, measures, order_slot, skip, take } => {
+            put_filter(&mut map, filter);
+            let key_names: Vec<&str> = keys.iter().map(|&c| COLS[c].name).collect();
+            map.insert("group_by".into(), json!(key_names));
+            if !measures.is_empty() {
+                map.insert("aggregates".into(), build_aggs(measures));
+            }
+            if let Some((slot, desc)) = order_slot {
+                let mut names: Vec<String> = keys.iter().map(|&c| COLS[c].name.to_owned()).collect();
+                names.extend(measures.iter().map(|(a, _, _)| a.clone()));
+                if let Some(target) = names.get(*slot % names.len().max(1)) {
+                    map.insert(
+                        "order_by".into(),
+                        json!([{ "field": target, "dir": if *desc { "desc" } else { "asc" } }]),
+                    );
+                }
+            }
+            if let Some(s) = skip { map.insert("skip".into(), json!(s)); }
+            if let Some(t) = take { map.insert("take".into(), json!(t)); }
+        }
+        AnalyticalSpec::ConflictingModes => {
+            map.insert("terminal".into(), json!("count"));
+            map.insert("summarize".into(), json!({ "n": { "op": "count" } }));
+        }
+    }
+    WireQuery::from_json_value(Value::Object(map)).expect("analytical spec builds valid WireQuery")
+}
+
+proptest! {
+    #![proptest_config(cases(250))]
+
+    /// Every analytical mode (`terminal`, `distinct`, `summarize`, `group_by`) agrees between
+    /// sync and async, obeys `WireLimits`, refuses denied/veiled aggregation and grouping
+    /// columns, never leaks out-of-scope or unobservable data, and matches the plain-Rust
+    /// reference oracle on valid count/exists queries.
+    #[test]
+    fn analytical_queries_obey_limits_veils_and_non_interference(
+        rows in arb_rows(),
+        other in arb_rows(),
+        policy in arb_policy(),
+        limits in arb_limits(),
+        spec in arb_analytical(),
+    ) {
+        let query = analytical_to_wire(&spec);
+        let stage = Stage::new(&rows, &policy, limits);
+        let changed = with_columns_from(stage.rows, &other, &policy.unobservable());
+        let elsewhere = stage.over(&changed);
+        let visible: Vec<Parcel> = rows.iter().filter(|row| policy.holds(row)).cloned().collect();
+        let mut unreadable = rows.clone();
+        for row in unreadable.iter_mut().filter(|row| !policy.holds(row)) {
+            (row.ratio, row.gain) = (f64::NAN, f32::INFINITY);
+        }
+        let hidden = visible.len() < rows.len();
+        let (without, poisoned) = (stage.over(&visible), stage.over(&unreadable));
+
+        for &mode in stage.modes() {
+            let reply = calm("answer_sync", || stage.answer(&query, mode))?;
+            prop_assert_eq!(
+                &reply,
+                &calm("answer_async", || stage.answer_async(&query, mode))?,
+                "sync vs async analytical answer, {:?}",
+                mode
+            );
+            // Non-interference: unobservable columns & out-of-scope rows never influence the reply.
+            prop_assert_eq!(
+                &reply,
+                &calm("answer_sync", || elsewhere.answer(&query, mode))?,
+                "analytical answer depends on unobservable columns {:?}, {:?}",
+                policy.unobservable(),
+                mode
+            );
+            if hidden {
+                prop_assert_eq!(
+                    &reply,
+                    &calm("answer_sync", || without.answer(&query, mode))?,
+                    "analytical answer depends on out-of-scope rows, {:?}",
+                    mode
+                );
+                prop_assert_eq!(
+                    &reply,
+                    &calm("answer_sync", || poisoned.answer(&query, mode))?,
+                    "analytical answer read out-of-scope rows, {:?}",
+                    mode
+                );
+            }
+
+            // Mode-specific invariants and reference oracle checks.
+            match (&spec, &reply) {
+                (AnalyticalSpec::ConflictingModes, _) => {
+                    let is_mismatch = matches!(reply, Err(Refusal::Wire(WireError::TypeMismatch { .. })));
+                    prop_assert!(is_mismatch, "expected TypeMismatch, got {reply:?}");
+                }
+                (AnalyticalSpec::Terminal { exists, filter }, Ok(resp)) => {
+                    if let Some(f) = filter {
+                        let mut cols = Vec::new();
+                        f.columns(&mut cols);
+                        prop_assert!(cols.iter().all(|&c| policy.allows(c, ColumnUsage::Filter)));
+                    }
+                    let expected_count = visible
+                        .iter()
+                        .filter(|r| filter.as_ref().is_none_or(|f| f.holds(r)))
+                        .count() as u64;
+                    if *exists {
+                        prop_assert_eq!(resp, &WireResponse::Exists(expected_count > 0));
+                    } else {
+                        prop_assert_eq!(resp, &WireResponse::Count(expected_count));
+                    }
+                }
+                (AnalyticalSpec::Distinct { select, order, .. }, Ok(WireResponse::Rows(out))) => {
+                    prop_assert!(out.len() <= row_limit(&query, limits));
+                    if let Some(cols) = select {
+                        for &c in cols {
+                            prop_assert!(policy.allows(c, ColumnUsage::Project));
+                            prop_assert!(!policy.veils(c), "distinct accepted veiled `{}`", COLS[c].name);
+                        }
+                    }
+                    for &(c, _) in order {
+                        prop_assert!(policy.allows(c, ColumnUsage::Sort));
+                    }
+                }
+                (AnalyticalSpec::Summarize { measures, .. }, Ok(WireResponse::Summary(map))) => {
+                    prop_assert_eq!(map.len(), measures.len());
+                    for (_, op, col) in measures {
+                        if let Some(c) = col {
+                            prop_assert!(policy.allows(*c, ColumnUsage::Filter));
+                            prop_assert!(policy.allows(*c, ColumnUsage::Project));
+                            prop_assert!(!policy.veils(*c), "summarize accepted veiled `{}`", COLS[*c].name);
+                            if matches!(*op, "sum" | "avg") {
+                                prop_assert!(is_numeric_kind(COLS[*c].kind));
+                            }
+                        }
+                    }
+                }
+                (AnalyticalSpec::GroupBy { keys, measures, .. }, Ok(WireResponse::Groups(groups))) => {
+                    prop_assert!(groups.len() <= row_limit(&query, limits));
+                    for &c in keys {
+                        prop_assert!(policy.allows(c, ColumnUsage::Filter));
+                        prop_assert!(policy.allows(c, ColumnUsage::Sort));
+                        prop_assert!(policy.allows(c, ColumnUsage::Project));
+                        prop_assert!(!policy.veils(c), "group_by accepted veiled `{}`", COLS[c].name);
+                    }
+                    for (_, op, col) in measures {
+                        if let Some(c) = col {
+                            prop_assert!(policy.allows(*c, ColumnUsage::Filter));
+                            prop_assert!(policy.allows(*c, ColumnUsage::Project));
+                            prop_assert!(!policy.veils(*c), "group aggregate accepted veiled `{}`", COLS[*c].name);
+                            if matches!(*op, "sum" | "avg") {
+                                prop_assert!(is_numeric_kind(COLS[*c].kind));
+                            }
+                        }
+                    }
+                }
+                (_, Err(_)) => {}
+                (spec, ok) => {
+                    return Err(TestCaseError::fail(format!("unexpected response {ok:?} for {spec:?}")));
+                }
+            }
+        }
+    }
 }

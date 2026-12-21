@@ -68,9 +68,15 @@ where
         let Some(input) = &mut this.input else {
             return Poll::Ready(None);
         };
+        let _budget = super::PollBudgetGuard::enter();
         // Even an infinite, always-ready sequence of equal answers must yield.
-        for _ in 0..super::ROWS_PER_POLL {
-            match std::task::ready!(input.as_mut().poll_next(cx)) {
+        while super::remaining_poll_budget() > 0 {
+            let before = super::remaining_poll_budget();
+            let polled = std::task::ready!(input.as_mut().poll_next(cx));
+            if super::remaining_poll_budget() == before {
+                let _ = super::consume_poll_budget();
+            }
+            match polled {
                 Some(Ok(value)) => {
                     if transition(this.previous.as_ref(), Some(&value)).is_none() {
                         continue;
@@ -113,9 +119,15 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        let _budget = super::PollBudgetGuard::enter();
         // An input that is always ready with a new answer must still yield.
-        for _ in 0..super::ROWS_PER_POLL {
-            match std::task::ready!(Pin::new(&mut this.changes).poll_next(cx)) {
+        while super::remaining_poll_budget() > 0 {
+            let before = super::remaining_poll_budget();
+            let polled = std::task::ready!(Pin::new(&mut this.changes).poll_next(cx));
+            if super::remaining_poll_budget() == before {
+                let _ = super::consume_poll_budget();
+            }
+            match polled {
                 Some(Ok(value)) => this.seen.push(value),
                 Some(Err(error)) => return Poll::Ready(Err(error)),
                 None => return Poll::Ready(Ok(std::mem::take(&mut this.seen))),
@@ -190,3 +202,65 @@ pub trait WatchOnExt: LinqSource + Clone {
 }
 
 impl<S: LinqSource + Clone> WatchOnExt for S {}
+
+#[cfg(test)]
+mod tests {
+    use crate::RowStream;
+    use linqr::prelude::*;
+    use std::future::{Future, IntoFuture};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Queryable, Clone, Debug, PartialEq)]
+    struct Tick {
+        id: i64,
+    }
+
+    struct CountingStream {
+        polls: Arc<AtomicUsize>,
+        remaining: usize,
+    }
+
+    impl RowStream for CountingStream {
+        type Item = Tick;
+
+        fn poll_row(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<Self::Item>, crate::FeedError>> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            if self.remaining == 0 {
+                Poll::Ready(Ok(None))
+            } else {
+                self.remaining -= 1;
+                Poll::Ready(Ok(Some(Tick {
+                    id: self.remaining as i64,
+                })))
+            }
+        }
+    }
+
+    #[test]
+    fn all_changes_shares_single_poll_budget_with_feed_fold() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let stream = CountingStream {
+            polls: polls.clone(),
+            remaining: 1000,
+        };
+        let question = Plan::<Tick>::new().query(|t| t.id >= 0).count();
+        let fold = crate::fold::start_question(stream, None, question);
+        let mut fut = super::Changes::new(fold).into_future();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let first = Pin::new(&mut fut).poll(&mut cx);
+        assert!(matches!(first, Poll::Pending));
+        assert!(
+            polls.load(Ordering::Relaxed) <= crate::ROWS_PER_POLL,
+            "single outer poll must not exceed ROWS_PER_POLL ({}), got {}",
+            crate::ROWS_PER_POLL,
+            polls.load(Ordering::Relaxed)
+        );
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "linqr-parquet"
+description = "Query Apache Parquet files and Arrow RecordBatches with LinqR using column projection and row-group statistics pruning."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+readme = "README.md"
+keywords = ["linq", "query", "parquet", "arrow", "columnar"]
+categories = ["database", "data-structures"]
+exclude.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+linqr.workspace = true
+linqr-store = { workspace = true, default-features = false, features = ["columnar"] }
+arrow-array = { version = "60", default-features = false }
+arrow-buffer = { version = "60", default-features = false }
+arrow-schema = { version = "60", default-features = false }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
+bytes = "1"
+
+[dev-dependencies]
+linqr = { workspace = true, features = ["guard", "policy"] }
+linqr-conformance.workspace = true
+linqr-fixture.workspace = true
+linqr-sqlite.workspace = true
+tempfile = "3"

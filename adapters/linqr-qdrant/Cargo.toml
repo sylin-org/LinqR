@@ -1,0 +1,32 @@
+[package]
+name = "linqr-qdrant"
+description = "Query Qdrant vector databases with LinqR using pre-filtered exact and approximate vector search."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = ["crates-io"]
+readme = "README.md"
+keywords = ["linq", "query", "qdrant", "vector", "search"]
+categories = ["database", "data-structures"]
+exclude.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+tls = ["ureq/rustls"]
+
+[dependencies]
+linqr.workspace = true
+linqr-store = { workspace = true, default-features = false, features = ["vector"] }
+serde_json.workspace = true
+ureq = { version = "3", default-features = false }
+
+[dev-dependencies]
+linqr = { workspace = true, features = ["guard", "policy"] }
+linqr-conformance.workspace = true
+linqr-fixture.workspace = true
+linqr-sqlite.workspace = true

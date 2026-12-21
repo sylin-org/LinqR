@@ -6,14 +6,20 @@ mod predicate;
 use super::MemSource;
 use crate::entity::Queryable;
 use crate::ir::{EvalError, ExprId, LogicalPlan, LogicalStage, PlanArena, PreparedPlan, Scalar};
-pub use block::Rows;
+pub use block::{MatchRows, Rows};
 use block::{borrowed, drop_first, low_bits, WIDTH};
 use predicate::Predicate;
-pub use predicate::{scalar_field, scalar_field_by_col, ColumnVisitor, Field, NativeRead, Key};
+pub use predicate::{scalar_field, scalar_field_by_col, ColumnVisitor, Comparison, Field, NativeRead, Key};
 
 enum Test<T> {
     Native(Predicate<T>),
-    Checked(ExprId),
+    Interpreted { id: ExprId, can_error: bool },
+}
+
+impl<T> Test<T> {
+    fn can_error(&self) -> bool {
+        matches!(self, Self::Interpreted { can_error: true, .. })
+    }
 }
 
 enum Step<F> {
@@ -138,9 +144,14 @@ impl<T: Queryable> Recipe<T> {
                     continue;
                 }
                 LogicalStage::Filter(id) => {
-                    let test = Predicate::bind(plan.arena(), *id)
-                        .map_or(Test::Checked(*id), Test::Native);
-                    segment.checked |= matches!(test, Test::Checked(_));
+                    let test = Predicate::bind(plan.arena(), *id).map_or_else(
+                        || Test::Interpreted {
+                            id: *id,
+                            can_error: plan.arena().can_error(*id),
+                        },
+                        Test::Native,
+                    );
+                    segment.checked |= test.can_error();
                     segment.filter(test);
                 }
                 LogicalStage::Skip(n) => segment.skip(*n),
@@ -184,7 +195,13 @@ fn single_filter<'a, T: Queryable>(ready: &PreparedPlan<'a, T>) -> Option<Select
     if plan.is_shared() { return None; }
     let [LogicalStage::Filter(id)] = plan.stages() else { return None; };
     let arena = plan.arena();
-    let stage = Stage::Filter(Predicate::bind(arena, *id).map_or(Test::Checked(*id), Test::Native));
+    let stage = Stage::Filter(Predicate::bind(arena, *id).map_or_else(
+        || Test::Interpreted {
+            id: *id,
+            can_error: arena.can_error(*id),
+        },
+        Test::Native,
+    ));
     Some(Selection::single(stage, Some(arena)))
 }
 
@@ -322,7 +339,7 @@ impl ScanPosition {
         input: &mut dyn Iterator<Item = I>,
         block: &mut Vec<I>,
         single_row: bool,
-        mut seen: Option<&mut u64>,
+        seen: Option<&mut u64>,
     ) -> Result<Option<u64>, EvalError> {
         block.clear();
         if self.done { return Ok(None); }
@@ -334,7 +351,7 @@ impl ScanPosition {
             self.done = true;
             return Ok(None);
         }
-        if let Some(seen) = seen.as_deref_mut() {
+        if let Some(seen) = seen {
             *seen = seen.saturating_add(block.len() as u64);
         }
         let mask = borrowed(block, |rows| scan.mask(rows));
@@ -409,8 +426,12 @@ impl<'a, T: Queryable> Selection<'a, T> {
     }
 
     fn single(stage: Stage<T>, arena: Option<&'a PlanArena>) -> Self {
-        Self { checked: matches!(stage, Stage::Filter(Test::Checked(_))), arena,
-            stages: Stages::Single(stage), position: ScanPosition::default() }
+        Self {
+            checked: matches!(&stage, Stage::Filter(t) if t.can_error()),
+            arena,
+            stages: Stages::Single(stage),
+            position: ScanPosition::default(),
+        }
     }
 
     // Infallible masks can safely run ahead. A fallible stage must give the consumer
@@ -434,8 +455,8 @@ impl<'a, T: Queryable> Selection<'a, T> {
     fn refine<const FIRST: usize>(&mut self, rows: Rows<'_, T>, mask: u64) -> Result<u64, EvalError> {
         self.position.refine(&self.stages[FIRST..], mask, |test, active| match test {
             Test::Native(p) => Ok(p.select(rows, active)),
-            Test::Checked(id) => {
-                let arena = self.arena.expect("a checked expression has an arena");
+            Test::Interpreted { id, .. } => {
+                let arena = self.arena.expect("an interpreted expression has an arena");
                 rows.checked_mask(active, |row| {
                     Ok(crate::ir::eval_expr(&arena.nodes, &arena.params, *id, row)? == Scalar::Bool(true))
                 })
@@ -462,9 +483,9 @@ impl<'a, T: Queryable> Selection<'a, T> {
     pub(crate) fn blocks<S: MemSource<Entity = T>>(
         &mut self,
         source: S,
-        consume: impl FnMut(Rows<'_, T>, u64) -> Result<bool, EvalError>,
+        mut consume: impl FnMut(Rows<'_, T>, u64) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
-        self.scan::<false, S>(source, consume)
+        self.scan_dyn::<false, S>(source, &mut consume)
     }
 
     // Only the last streaming segment is bounded. Preparation has already
@@ -477,7 +498,7 @@ impl<'a, T: Queryable> Selection<'a, T> {
         let mut selected = 0;
         match limit {
             0 => {}
-            1 => self.scan::<true, S>(source, |_, _| {
+            1 => self.scan_dyn::<true, S>(source, &mut |_, _| {
                 selected = 1;
                 Ok(false)
             })?,
@@ -489,10 +510,10 @@ impl<'a, T: Queryable> Selection<'a, T> {
         Ok(selected.min(limit))
     }
 
-    fn scan<const FIRST_MATCH: bool, S: MemSource<Entity = T>>(
+    fn scan_dyn<const FIRST_MATCH: bool, S: MemSource<Entity = T>>(
         &mut self,
         source: S,
-        mut consume: impl FnMut(Rows<'_, T>, u64) -> Result<bool, EvalError>,
+        consume: &mut dyn FnMut(Rows<'_, T>, u64) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
         if let Some(rows) = source.as_rows() {
             let mut start = 0;
@@ -520,7 +541,7 @@ impl<'a, T: Queryable> Selection<'a, T> {
             }
             return Ok(());
         }
-        self.batches::<false, S>(source, |items, mask| {
+        self.batches_dyn::<false, S>(source, &mut |items, mask| {
             borrowed(items, |rows| consume(rows, mask))
         })
     }
@@ -532,6 +553,69 @@ impl<'a, T: Queryable> Selection<'a, T> {
             Stage::Filter(Test::Native(p)) => p.seek(rows),
             _ => None,
         }
+    }
+
+    /// Returns the first selected item without cloning the plan or buffering subsequent rows.
+    pub(crate) fn first_item<S: MemSource<Entity = T>>(
+        &mut self,
+        source: S,
+    ) -> Result<Option<S::Item>, EvalError> {
+        if let Some(rows) = source.as_rows() {
+            let mut target: Option<usize> = None;
+            let mut start = 0usize;
+            if !self.position.done && rows.len() > WIDTH {
+                if let Some(skip) = self.rejected_prefix(rows) {
+                    if skip == rows.len() {
+                        return Ok(None);
+                    }
+                    let row = rows.slice(skip, skip + 1);
+                    start = skip + 1;
+                    if self.refine::<1>(row, 1)? != 0 {
+                        target = Some(skip);
+                    }
+                }
+            }
+            if target.is_none() {
+                for chunk_start in (start..rows.len()).step_by(self.width()) {
+                    if self.position.done {
+                        break;
+                    }
+                    let chunk = rows.slice(
+                        chunk_start,
+                        rows.len().min(chunk_start.saturating_add(self.width())),
+                    );
+                    let mask = self.mask(chunk)?;
+                    if mask != 0 {
+                        target = Some(chunk_start + mask.trailing_zeros() as usize);
+                        break;
+                    }
+                }
+            }
+            let Some(idx) = target else {
+                return Ok(None);
+            };
+            let mut seen = 0usize;
+            let mut found = None;
+            source.try_visit_until(|item| {
+                if seen == idx {
+                    found = Some(item);
+                    return Ok(false);
+                }
+                seen += 1;
+                Ok(true)
+            })?;
+            return Ok(found);
+        }
+        let mut found = None;
+        self.batches_dyn::<false, S>(source, &mut |items, mask| {
+            if mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                found = Some(items.swap_remove(idx));
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        Ok(found)
     }
 
     /// Delivers original items (owned or borrowed) to materializers and grouping.
@@ -554,7 +638,7 @@ impl<'a, T: Queryable> Selection<'a, T> {
         if OBSERVE_INPUT && self.position.done {
             return Ok(());
         }
-        self.batches::<OBSERVE_INPUT, S>(source, |items, mask| {
+        self.batches_dyn::<OBSERVE_INPUT, S>(source, &mut |items, mask| {
             let len = items.len();
             for (i, item) in items.drain(..).enumerate() {
                 if OBSERVE_INPUT {
@@ -574,10 +658,10 @@ impl<'a, T: Queryable> Selection<'a, T> {
         })
     }
 
-    fn batches<const OBSERVE_INPUT: bool, S: MemSource<Entity = T>>(
+    fn batches_dyn<const OBSERVE_INPUT: bool, S: MemSource<Entity = T>>(
         &mut self,
         source: S,
-        mut consume: impl FnMut(&mut Vec<S::Item>, u64) -> Result<bool, EvalError>,
+        consume: &mut dyn FnMut(&mut Vec<S::Item>, u64) -> Result<bool, EvalError>,
     ) -> Result<(), EvalError> {
         if self.position.done { return Ok(()); }
         // Pulling an opaque input can itself run a checked scope. Never prefetch it.

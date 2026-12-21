@@ -1,17 +1,17 @@
-error[E0277]: `Cap<'_, &str>` cannot be used as a query value of type `i64`
+error[E0277]: `linqr::explicit::Cap<'_, &str>` cannot be used as a query value of type `i64`
  --> tests/ui/type_mismatch.rs:4:35
   |
 4 |     let _ = Product::plan().query(q!(|p| p.price >= "cheap"));
   |                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^ this side of the expression has the wrong type for the column it is combined with
   |
-  = help: the trait `Operand<i64>` is not implemented for `Cap<'_, &str>`
+  = help: the trait `linqr::explicit::Operand<i64>` is not implemented for `linqr::explicit::Cap<'_, &str>`
   = note: inside `q!`, a captured Rust value must have the same type as the column it meets
-  = help: the following other types implement trait `Operand<T>`:
-            `Cap<'_, &[u8; N]>` implements `Operand<Vec<u8>>`
-            `Cap<'_, &[u8]>` implements `Operand<Vec<u8>>`
-            `Cap<'_, &str>` implements `Operand<String>`
-            `Cap<'_, Option<&str>>` implements `Operand<Option<String>>`
-            `Cap<'_, T>` implements `Operand<T>`
+  = help: the following other types implement trait `linqr::explicit::Operand<T>`:
+            `linqr::explicit::Cap<'_, &[u8; N]>` implements `linqr::explicit::Operand<Vec<u8>>`
+            `linqr::explicit::Cap<'_, &[u8]>` implements `linqr::explicit::Operand<Vec<u8>>`
+            `linqr::explicit::Cap<'_, &str>` implements `linqr::explicit::Operand<String>`
+            `linqr::explicit::Cap<'_, Option<&str>>` implements `linqr::explicit::Operand<Option<String>>`
+            `linqr::explicit::Cap<'_, T>` implements `linqr::explicit::Operand<T>`
 note: required by a bound in `linqr::expression::ops::ge`
  --> src/expression.rs
   |

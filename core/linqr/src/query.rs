@@ -89,24 +89,30 @@ impl<K: SingleSortKey> IntoSortKeys for K {
         sink(term, dir);
     }
 }
-impl<K1: SingleSortKey, K2: SingleSortKey> IntoSortKeys for (K1, K2) {
-    const ARITY: usize = 2;
-    fn keys(&self) -> Vec<(LeafTerm, SortDir)> { vec![self.0.key(), self.1.key()] }
-    fn visit(&self, sink: &mut dyn FnMut(LeafTerm, SortDir)) {
-        for (term, dir) in [self.0.key(), self.1.key()] {
-            sink(term, dir);
+macro_rules! tuple_sort_keys {
+    ($n:expr; $($k:ident . $i:tt),+) => {
+        impl<$($k: SingleSortKey),+> IntoSortKeys for ($($k,)+) {
+            const ARITY: usize = $n;
+            fn keys(&self) -> Vec<(LeafTerm, SortDir)> {
+                vec![$(self.$i.key()),+]
+            }
+            fn visit(&self, sink: &mut dyn FnMut(LeafTerm, SortDir)) {
+                $(
+                    let (term, dir) = self.$i.key();
+                    sink(term, dir);
+                )+
+            }
         }
-    }
+    };
 }
-impl<K1: SingleSortKey, K2: SingleSortKey, K3: SingleSortKey> IntoSortKeys for (K1, K2, K3) {
-    const ARITY: usize = 3;
-    fn keys(&self) -> Vec<(LeafTerm, SortDir)> { vec![self.0.key(), self.1.key(), self.2.key()] }
-    fn visit(&self, sink: &mut dyn FnMut(LeafTerm, SortDir)) {
-        for (term, dir) in [self.0.key(), self.1.key(), self.2.key()] {
-            sink(term, dir);
-        }
-    }
-}
+tuple_sort_keys!(1; K1.0);
+tuple_sort_keys!(2; K1.0, K2.1);
+tuple_sort_keys!(3; K1.0, K2.1, K3.2);
+tuple_sort_keys!(4; K1.0, K2.1, K3.2, K4.3);
+tuple_sort_keys!(5; K1.0, K2.1, K3.2, K4.3, K5.4);
+tuple_sort_keys!(6; K1.0, K2.1, K3.2, K4.3, K5.4, K6.5);
+tuple_sort_keys!(7; K1.0, K2.1, K3.2, K4.3, K5.4, K6.5, K7.6);
+tuple_sort_keys!(8; K1.0, K2.1, K3.2, K4.3, K5.4, K6.5, K7.6, K8.7);
 
 /// What an unadorned projection closure returns: one leaf, a tuple of up to six, or a
 /// `#[derive(Projection)]` struct's `..Proj { .. }` literal.
@@ -148,6 +154,8 @@ tuple_select_shape!(3; A.0, B.1, C.2);
 tuple_select_shape!(4; A.0, B.1, C.2, D.3);
 tuple_select_shape!(5; A.0, B.1, C.2, D.3, E.4);
 tuple_select_shape!(6; A.0, B.1, C.2, D.3, E.4, F.5);
+tuple_select_shape!(7; A.0, B.1, C.2, D.3, E.4, F.5, G.6);
+tuple_select_shape!(8; A.0, B.1, C.2, D.3, E.4, F.5, G.6, H.7);
 
 // ============================================================================
 // Frontend traits: implemented by closure return types (see module docs)
@@ -458,14 +466,31 @@ impl<T: Queryable, Out: Queryable, M> Plan<T, Out, M> {
         self.with_filter(e)
     }
 
-    // Key equality is an ordinary predicate over the current output schema.
-    pub(crate) fn filter_key(mut self, value: Scalar) -> Self
+    // Key equality is an ordinary conjunctive predicate over the current output schema.
+    pub(crate) fn filter_key(mut self, values: Vec<Scalar>) -> Self
     where
         Out: HasKey,
     {
+        if self.logical.is_empty_plan() && Out::KEY_FIELDS.len() == 1 && values.len() == 1 {
+            if let Some(known) = crate::ir::KnownExpr::integer(
+                Out::KEY_FIELDS[0],
+                CmpOp::Eq,
+                &values[0],
+            ) {
+                return Plan::from_logical(LogicalPlan::from_known_filter(known));
+            }
+        }
         let key = self.capture_expr(|arena| {
-            let field = arena.intern(ExprNode::Field(Out::KEY_FIELD));
-            arena.compare_literal(CmpOp::Eq, field, value)
+            let mut acc = None;
+            for (&fid, value) in Out::KEY_FIELDS.iter().zip(values) {
+                let field = arena.intern(ExprNode::Field(fid));
+                let eq = arena.compare_literal(CmpOp::Eq, field, value);
+                acc = Some(match acc {
+                    None => eq,
+                    Some(prev) => arena.mk_and(prev, eq),
+                });
+            }
+            acc.unwrap_or_else(|| arena.intern(ExprNode::ConstBool(true)))
         });
         self.with_filter(key)
     }

@@ -1,0 +1,5 @@
+error: unknown #[linqr(rename_all = "...")] rule (expected one of "lowercase", "UPPERCASE", "PascalCase", "camelCase", "snake_case", "SCREAMING_SNAKE_CASE", "kebab-case", or "SCREAMING-KEBAB-CASE")
+ --> tests/ui/enum_invalid_rename_all.rs:4:22
+  |
+4 | #[linqr(rename_all = "train_case")]
+  |                      ^^^^^^^^^^^^

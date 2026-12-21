@@ -2,13 +2,14 @@
 //! pipeline stages for `linqr-store`'s document compiler.
 
 use super::{
-    arr, d, lit_bool, lit_f64, lit_i32, lit_i64, lit_str, null, present, Cx, DocShapeRefusal,
-    DocVal, FoldCaptures,
+    arr, d, lit_bool, lit_f64, lit_i32, lit_i64, lit_str, null, present, Cx, DocDialect,
+    DocShapeRefusal, DocVal, FoldCaptures,
 };
 use crate::plan::{
     expression_is_fallible, AggregateOp, ArithOp, ExprId, ExprNode, GroupSlot, GroupSpec,
     PhysicalOrdering, PhysicalWindow, ProjectionShape, QueryBlock, SortSpec, ValueKind, ValueType,
 };
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 pub const OVERFLOW_TAG: &str = "linqr.sum.overflow:";
@@ -54,7 +55,7 @@ const POW10_STRS: [&str; 29] = [
     "10000000000000000000000000000",
 ];
 
-fn op(name: &str, left: DocVal, right: DocVal) -> DocVal {
+fn op(name: &'static str, left: DocVal, right: DocVal) -> DocVal {
     d([(name, arr([left, right]))])
 }
 
@@ -347,11 +348,22 @@ fn check_decimal_domain(exact_guard: DocVal) -> DocVal {
     )
 }
 
-pub(crate) fn checked_decimal_arith(kind: ArithOp, a: DocVal, b: DocVal) -> DocVal {
+pub(crate) fn checked_decimal_arith(
+    dialect: DocDialect,
+    kind: ArithOp,
+    a: DocVal,
+    b: DocVal,
+) -> DocVal {
     match kind {
         ArithOp::Add | ArithOp::Sub => checked_decimal128_arith(kind, a, b),
-        ArithOp::Mul => DocVal::ExactDecimalMul(Box::new([a, b])),
-        ArithOp::Div => DocVal::ExactDecimalDiv(Box::new([a, b])),
+        ArithOp::Mul => {
+            if dialect.native_exact_decimal_mul {
+                d([("$exactDecimalMul", arr([a, b]))])
+            } else {
+                lower_decimal128_product(a, b)
+            }
+        }
+        ArithOp::Div => d([("$exactDecimalDiv", arr([a, b]))]),
     }
 }
 
@@ -407,7 +419,7 @@ fn checked_decimal128_arith(kind: ArithOp, a: DocVal, b: DocVal) -> DocVal {
 
 /// Checked `Decimal` addition for non-null `$reduce` accumulator steps.
 pub(crate) fn checked_decimal_add(a: DocVal, b: DocVal) -> DocVal {
-    checked_decimal_arith(ArithOp::Add, a, b)
+    checked_decimal128_arith(ArithOp::Add, a, b)
 }
 
 fn finite(x: DocVal, tag: &str) -> DocVal {
@@ -563,7 +575,7 @@ impl Cx<'_> {
         out: &mut Vec<DocVal>,
     ) -> Result<(), DocShapeRefusal> {
         let out_names: Vec<String> = (0..spec.slots.len())
-            .map(|i| format!("__g{}_{i}", spec.generation))
+            .map(|i| format!("{}g{}_{i}", self.syn, spec.generation))
             .collect();
         self.compile_fold_pipeline(&spec.keys, &spec.slots, &out_names, true, order, out)
     }
@@ -571,10 +583,10 @@ impl Cx<'_> {
     fn capture_items(&self, cap: FoldCaptures) -> DocVal {
         let mut items = Vec::with_capacity(cap.fields.len() + cap.group_slots.len());
         for f in cap.fields {
-            items.push((format!("f{}", f.0), self.field(f)));
+            items.push((Cow::Owned(format!("f{}", f.0)), self.field(f)));
         }
         for (g, s) in cap.group_slots {
-            items.push((format!("g{g}_{s}"), self.group_slot(g, s)));
+            items.push((Cow::Owned(format!("g{g}_{s}")), self.group_slot(g, s)));
         }
         d([("$push", DocVal::Doc(items))])
     }
@@ -634,10 +646,10 @@ impl Cx<'_> {
         -> Result<(), DocShapeRefusal> {
         let captures = RefCell::new(FoldCaptures::default());
         let row = Cx { fold: Some(&captures), ..*self };
-        let mut initial = Vec::new();
-        let mut next = Vec::new();
-        let mut result = vec![("_id".to_owned(), lit_i32(0))];
-        let mut guards = Vec::new();
+        let mut initial: Vec<(Cow<'static, str>, DocVal)> = Vec::new();
+        let mut next: Vec<(Cow<'static, str>, DocVal)> = Vec::new();
+        let mut result: Vec<(Cow<'static, str>, DocVal)> = vec![(Cow::Borrowed("_id"), lit_i32(0))];
+        let mut guards: Vec<(Cow<'static, str>, DocVal)> = Vec::new();
         let mut keep = lit_bool(true);
         let mut full = Vec::new();
 
@@ -654,9 +666,9 @@ impl Cx<'_> {
             let name = format!("w{i}");
             let seen = lit_str(format!("$$value.{name}"));
             let advanced = lit_str(format!("$${name}"));
-            initial.push((name.clone(), lit_i64(0)));
-            guards.push((name.clone(), cond(keep, op("$add", seen.clone(), lit_i64(1)), seen.clone())));
-            next.push((name, advanced.clone()));
+            initial.push((Cow::Owned(name.clone()), lit_i64(0)));
+            guards.push((Cow::Owned(name.clone()), cond(keep, op("$add", seen.clone(), lit_i64(1)), seen.clone())));
+            next.push((Cow::Owned(name), advanced.clone()));
             keep = op("$gt", advanced, seen.clone());
             let consumed = if let Some(n) = skip {
                 let passed = op("$subtract", seen, DocVal::Param(n));
@@ -667,7 +679,7 @@ impl Cx<'_> {
                 full.push(op("$gte", consumed, DocVal::Param(n)));
             }
         }
-        guards.push(("keep".to_owned(), row.check_outputs(checks, keep)));
+        guards.push((Cow::Borrowed("keep"), row.check_outputs(checks, keep)));
         for (i, &measure) in ops.iter().enumerate() {
             let name = format!("c{i}");
             let old = lit_str(format!("$$value.{name}"));
@@ -709,10 +721,10 @@ impl Cx<'_> {
                     (null(), step, val)
                 }
             };
-            initial.push((name.clone(), zero));
+            initial.push((Cow::Owned(name.clone()), zero));
             let update = with_vars(d([("value", old.clone())]), step);
-            next.push((name.clone(), cond(lit_str("$$keep"), update, old)));
-            result.push((name, final_value));
+            next.push((Cow::Owned(name.clone()), cond(lit_str("$$keep"), update, old)));
+            result.push((Cow::Owned(name), final_value));
         }
 
         let mut step = DocVal::Doc(next);
@@ -804,10 +816,10 @@ impl Cx<'_> {
         let group_id = if keys.is_empty() {
             null()
         } else {
-            let gk_doc: Vec<(String, DocVal)> = keys
+            let gk_doc: Vec<(Cow<'static, str>, DocVal)> = keys
                 .iter()
                 .enumerate()
-                .map(|(ki, &ke)| (format!("k{ki}"), self.group_key_expr(ke)))
+                .map(|(ki, &ke)| (Cow::Owned(format!("k{ki}")), self.group_key_expr(ke)))
                 .collect();
             DocVal::Doc(gk_doc)
         };
@@ -819,11 +831,13 @@ impl Cx<'_> {
             strip_left_prefix: self.strip_left_prefix,
             fold: Some(&captures),
             bytes_order_op: self.bytes_order_op,
+            syn: self.syn,
+            dialect: self.dialect,
         };
 
-        let mut group_doc: Vec<(String, DocVal)> = vec![("_id".to_owned(), group_id)];
-        let mut post_project: Vec<(String, DocVal)> = vec![(
-            "_id".to_owned(),
+        let mut group_doc: Vec<(Cow<'static, str>, DocVal)> = vec![(Cow::Borrowed("_id"), group_id)];
+        let mut post_project: Vec<(Cow<'static, str>, DocVal)> = vec![(
+            Cow::Borrowed("_id"),
             if keep_id { lit_i32(1) } else { lit_i32(0) },
         )];
 
@@ -832,7 +846,7 @@ impl Cx<'_> {
                 GroupSlot::Key(ki) => lit_str(format!("$_id.k{ki}")),
                 GroupSlot::Aggregate(AggregateOp::Count) => {
                     let acc = format!("__a{i}");
-                    group_doc.push((acc.clone(), d([("$sum", lit_i64(1))])));
+                    group_doc.push((Cow::Owned(acc.clone()), d([("$sum", lit_i64(1))])));
                     lit_str(format!("${acc}"))
                 }
                 GroupSlot::Aggregate(AggregateOp::Min { expr })
@@ -848,7 +862,7 @@ impl Cx<'_> {
                             d([("$indexOfArray", arr([names.clone(), e]))]),
                             null(),
                         );
-                        group_doc.push((acc.clone(), d([(mop, ranked)])));
+                        group_doc.push((Cow::Owned(acc.clone()), d([(mop, ranked)])));
                         let r_ref = lit_str(format!("${acc}"));
                         cond(
                             present(r_ref.clone()),
@@ -856,7 +870,7 @@ impl Cx<'_> {
                             null(),
                         )
                     } else {
-                        group_doc.push((acc.clone(), d([(mop, self.agg(expr))])));
+                        group_doc.push((Cow::Owned(acc.clone()), d([(mop, self.agg(expr))])));
                         lit_str(format!("${acc}"))
                     }
                 }
@@ -871,7 +885,7 @@ impl Cx<'_> {
                         // Infallible `I64` and `U64` use associative Decimal128 `$sum` and check
                         // `[i64::MIN, i64::MAX]` / `[0, u64::MAX]` at completion.
                         let n_acc = format!("__n{i}");
-                        group_doc.push((n_acc.clone(), d([("$sum", self.numeric(expr))])));
+                        group_doc.push((Cow::Owned(n_acc.clone()), d([("$sum", self.numeric(expr))])));
                         finish_sum(lit_str(format!("${n_acc}")), total)
                     }
                 }
@@ -885,20 +899,20 @@ impl Cx<'_> {
                         let s_acc = format!("__as{i}");
                         let c_acc = format!("__ac{i}");
                         let validated = self.numeric(expr);
-                        group_doc.push((s_acc.clone(), d([("$sum", validated.clone())])));
+                        group_doc.push((Cow::Owned(s_acc.clone()), d([("$sum", validated.clone())])));
                         group_doc.push((
-                            c_acc.clone(),
+                            Cow::Owned(c_acc.clone()),
                             d([("$sum", cond(present(validated), lit_i64(1), lit_i64(0)))]),
                         ));
                         average(lit_str(format!("${s_acc}")), lit_str(format!("${c_acc}")))
                     }
                 }
             };
-            post_project.push((out_name.clone(), answer));
+            post_project.push((Cow::Owned(out_name.clone()), answer));
         }
 
         if needs_push_reduce {
-            group_doc.push(("__items".to_owned(), self.capture_items(captures.into_inner())));
+            group_doc.push((Cow::Borrowed("__items"), self.capture_items(captures.into_inner())));
         }
 
         out.push(d([("$group", DocVal::Doc(group_doc))]));
@@ -921,8 +935,8 @@ impl Cx<'_> {
     pub(super) fn counted_rows(&self, row: DocVal, order: &[SortSpec], out: &mut Vec<DocVal>) {
         let (keys, ordering) = self.sort_fields(order, true);
         let mut envelope = vec![
-            (COUNTED_ROW_FIELD.to_owned(), row),
-            ("_id".to_owned(), lit_str("$_id")),
+            (Cow::Borrowed(COUNTED_ROW_FIELD), row),
+            (Cow::Borrowed("_id"), lit_str("$_id")),
         ];
         envelope.extend(keys);
         out.push(d([("$replaceWith", DocVal::Doc(envelope))]));
@@ -947,8 +961,8 @@ impl Cx<'_> {
                 if let Some(last_seg) = last_group {
                     let g = last_seg.generation;
                     let width = last_seg.slots.len();
-                    let doc_fields: Vec<(String, DocVal)> = (0..width)
-                        .map(|i| (format!("c{i}"), lit_str(format!("$__g{g}_{i}"))))
+                    let doc_fields: Vec<(Cow<'static, str>, DocVal)> = (0..width)
+                        .map(|i| (Cow::Owned(format!("c{i}")), lit_str(format!("${}g{g}_{i}", self.syn))))
                         .collect();
                     (DocVal::Doc(doc_fields), Some(width))
                 } else {

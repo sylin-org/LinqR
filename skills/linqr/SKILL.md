@@ -108,17 +108,28 @@ fn main() -> Result<(), linqr::EvalError> {
   branch-heavy expressions or multi-row joins (`q!(|a, b| ..)`).
 - **Minimal entity derives.** `#[derive(Queryable)]` works on structs (including
   nested structs and `Option<Nested>`) and unit enums without `Clone` or
-  `serde`. A field named `id` provides `HasKey` for `.find(key)` (override with
-  `#[linqr(key)]`). Custom output structs use `#[derive(Projection)]`, which
-  generates `Summary(..)` for closures and accepts `Summary { .. }` inside `q!`.
-  Optional SQL table/column renames use `#[relational(..)]` from `linqr-store`.
+  `serde`. A non-nullable field named `id` provides `HasKey` for `.find(key)`
+  (override with `#[linqr(key)]` on one to eight fields for custom or composite
+  keys). Custom output structs use `#[derive(Projection)]`, which generates
+  `Summary(..)` for closures and accepts `Summary { .. }` inside `q!`. Optional
+  SQL table/column renames use `#[relational(..)]` from `linqr-store`. Call
+  `table.verify().await?` (or `db.verify::<T>().run()?`) on SQLite or PostgreSQL
+  to check live table columns, nullability, unique keys, and `COLLATE "C"`.
 - **Stage order stays as written.** `tickets.take(10).query(|t| t.open)` filters
   the first 10 rows; `tickets.query(|t| t.open).take(10)` takes the first 10
   open rows. Never assume a later filter moves ahead of `take` or `skip`.
 - **Two-valued missing values and enum ordering.** Predicates return `bool`.
   `None == None` and `None != Some(x)` are `true`; ordered comparisons (`<`,
   `<=`, `>`, `>=`) with a missing operand return `false`. Test presence with
-  `.is_none()` or `.is_some()`. Enums compare in variant declaration order.
+  `.is_none()` or `.is_some()`. Enums compare in variant declaration order;
+  customize their canonical symbol names (used across `linqr-wire`, `explain`,
+  and storage adapters) with `#[linqr(rename_all = "snake_case")]` and/or
+  per-variant `#[linqr(rename = "...")]` on `#[derive(Queryable)]` unit enums.
+- **Policies: gates vs. audits.** `validate` and `triage` enforce `#[must]`
+  (`RuleSeverity::Must`) rules only. `audit(&policy)` and `audit_slice` push
+  down and explain every rule in the policy (`Must` and `Warn`, preserving
+  `RuleSeverity`); narrow with `policy.only(RuleSeverity::Must)` or
+  `policy.only(RuleSeverity::Warn)` when auditing one severity.
 - **Lazy `Exec`, borrows, and row ownership.** Every terminal returns a lazy
   `Exec`. Call `.run()?` on synchronous sources (`Vec`, slices, `Sqlite`,
   `JsonDoc`, `MongoSync`) or `.await?` on any source. A query with no terminal
@@ -128,10 +139,12 @@ fn main() -> Result<(), linqr::EvalError> {
   `Vec<T>`. Tables and collections borrow implicitly, while `scoped`, `permit`,
   and `guarded` return owned handles that you borrow (`(&tenant).query(..)`) to
   query repeatedly.
-- **Honest engine errors.** Database adapters never silently fetch rows into
-  application memory to finish unsupported work. Out-of-range values, NaN,
-  integer/decimal overflow, or inexact `Decimal` division return `EvalError` or
-  `StorageError`.
+- **Honest engine errors and explicit seams.** Database adapters never silently
+  fetch rows into application memory to finish unsupported work or cross-database
+  joins. Out-of-range values, NaN, integer/decimal overflow, or inexact `Decimal`
+  division return `EvalError` or `StorageError`. To join across different
+  backends (for example SQLite + `Vec` + MongoDB), opt in explicitly with
+  `.seam()` or `.seam_async()`.
 
 ## Choosing an adapter
 

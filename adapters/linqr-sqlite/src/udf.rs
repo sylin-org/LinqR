@@ -1,3 +1,4 @@
+use linqr_store::sql::sqlite_udf;
 use linqr_store::{AggregateAcc, AggregateOp, ArithOp, EvalError, ExprId, Real, Scalar, StorageError};
 use rusqlite::{
     functions::FunctionFlags,
@@ -327,7 +328,7 @@ impl rusqlite::functions::Aggregate<AggregateAcc, SqlValue> for CheckedAvgDecima
 pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), StorageError> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
 
-    conn.create_scalar_function("_linqr_f64", 1, flags, |ctx| match ctx.get_raw(0) {
+    conn.create_scalar_function(sqlite_udf::F64, 1, flags, |ctx| match ctx.get_raw(0) {
         ValueRef::Null => Ok(SqlValue::Null),
         ValueRef::Integer(bits) => {
             let v = f64::from_bits(bits as u64);
@@ -339,13 +340,13 @@ pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), Storag
             Ok(SqlValue::Real(v))
         }
         other => Err(rusqlite::Error::UserFunctionError(
-            format!("expected integer bits in _linqr_f64, got {other:?}").into(),
+            format!("expected integer bits in {}, got {other:?}", sqlite_udf::F64).into(),
         )),
     })
     .map_err(engine)?;
 
     // Full-Unicode case folding matching Rust `str::to_lowercase` / `str::to_uppercase`.
-    for (name, to_upper) in [("_linqr_lower", false), ("_linqr_upper", true)] {
+    for (name, to_upper) in [(sqlite_udf::LOWER, false), (sqlite_udf::UPPER, true)] {
         conn.create_scalar_function(name, 1, flags, move |ctx| match ctx.get_raw(0) {
             ValueRef::Null => Ok(SqlValue::Null),
             ValueRef::Text(bytes) => {
@@ -382,16 +383,16 @@ pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), Storag
         .map_err(engine)
     };
 
-    binop_i64("_linqr_add", |a, b| {
+    binop_i64(sqlite_udf::ADD, |a, b| {
         a.checked_add(b).ok_or(SQLITE_OVERFLOW_MARKER)
     })?;
-    binop_i64("_linqr_sub", |a, b| {
+    binop_i64(sqlite_udf::SUB, |a, b| {
         a.checked_sub(b).ok_or(SQLITE_OVERFLOW_MARKER)
     })?;
-    binop_i64("_linqr_mul", |a, b| {
+    binop_i64(sqlite_udf::MUL, |a, b| {
         a.checked_mul(b).ok_or(SQLITE_OVERFLOW_MARKER)
     })?;
-    binop_i64("_linqr_div", |a, b| {
+    binop_i64(sqlite_udf::DIV, |a, b| {
         if b == 0 {
             return Err(SQLITE_DIV_ZERO_MARKER);
         }
@@ -416,16 +417,16 @@ pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), Storag
         .map_err(engine)
     };
 
-    binop_u64("_linqr_uadd", |a, b| {
+    binop_u64(sqlite_udf::UADD, |a, b| {
         a.checked_add(b).ok_or(SQLITE_OVERFLOW_MARKER)
     })?;
-    binop_u64("_linqr_usub", |a, b| {
+    binop_u64(sqlite_udf::USUB, |a, b| {
         a.checked_sub(b).ok_or(SQLITE_OVERFLOW_MARKER)
     })?;
-    binop_u64("_linqr_umul", |a, b| {
+    binop_u64(sqlite_udf::UMUL, |a, b| {
         a.checked_mul(b).ok_or(SQLITE_OVERFLOW_MARKER)
     })?;
-    binop_u64("_linqr_udiv", |a, b| {
+    binop_u64(sqlite_udf::UDIV, |a, b| {
         if b == 0 {
             return Err(SQLITE_DIV_ZERO_MARKER);
         }
@@ -454,10 +455,10 @@ pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), Storag
         .map_err(engine)
     };
 
-    binop_f64("_linqr_fadd", |a, b| Ok(a + b))?;
-    binop_f64("_linqr_fsub", |a, b| Ok(a - b))?;
-    binop_f64("_linqr_fmul", |a, b| Ok(a * b))?;
-    binop_f64("_linqr_fdiv", |a, b| {
+    binop_f64(sqlite_udf::FADD, |a, b| Ok(a + b))?;
+    binop_f64(sqlite_udf::FSUB, |a, b| Ok(a - b))?;
+    binop_f64(sqlite_udf::FMUL, |a, b| Ok(a * b))?;
+    binop_f64(sqlite_udf::FDIV, |a, b| {
         if b == 0.0 {
             return Err(SQLITE_DIV_ZERO_MARKER);
         }
@@ -466,10 +467,10 @@ pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), Storag
 
     // Checked exact Decimal arithmetic.
     for (name, op) in [
-        ("_linqr_dec_add", ArithOp::Add),
-        ("_linqr_dec_sub", ArithOp::Sub),
-        ("_linqr_dec_mul", ArithOp::Mul),
-        ("_linqr_dec_div", ArithOp::Div),
+        (sqlite_udf::DEC_ADD, ArithOp::Add),
+        (sqlite_udf::DEC_SUB, ArithOp::Sub),
+        (sqlite_udf::DEC_MUL, ArithOp::Mul),
+        (sqlite_udf::DEC_DIV, ArithOp::Div),
     ] {
         conn.create_scalar_function(name, 2, flags, move |ctx| {
             let (Some(a), Some(b)) = (
@@ -485,17 +486,56 @@ pub(crate) fn register_checked_functions(conn: &Connection) -> Result<(), Storag
         .map_err(engine)?;
     }
 
-    conn.create_aggregate_function("_linqr_sum_i64", 1, flags, CheckedSumI64)
+    // Exact vector distance / inner product over packed little-endian f32 blobs.
+    for (name, metric) in [
+        (sqlite_udf::VEC_L2, linqr::VectorMetric::L2),
+        (sqlite_udf::VEC_COSINE, linqr::VectorMetric::Cosine),
+        (sqlite_udf::VEC_INNER, linqr::VectorMetric::InnerProduct),
+    ] {
+        conn.create_scalar_function(name, 2, flags, move |ctx| {
+            let decode_vec = |raw: ValueRef<'_>| -> rusqlite::Result<Option<Vec<f32>>> {
+                match raw {
+                    ValueRef::Null => Ok(None),
+                    ValueRef::Blob(bytes) if bytes.len().is_multiple_of(4) && !bytes.is_empty() => {
+                        let mut out = Vec::with_capacity(bytes.len() / 4);
+                        for chunk in bytes.chunks_exact(4) {
+                            let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            if !f.is_finite() {
+                                return Err(rusqlite::Error::UserFunctionError(
+                                    SQLITE_NON_FINITE_MARKER.into(),
+                                ));
+                            }
+                            out.push(f);
+                        }
+                        Ok(Some(out))
+                    }
+                    other => Err(rusqlite::Error::UserFunctionError(
+                        format!("expected vector f32 blob, got {other:?}").into(),
+                    )),
+                }
+            };
+            let (Some(a), Some(b)) = (decode_vec(ctx.get_raw(0))?, decode_vec(ctx.get_raw(1))?)
+            else {
+                return Ok(SqlValue::Null);
+            };
+            linqr::value::vector_distance(metric, &a, &b)
+                .map(SqlValue::Real)
+                .map_err(eval_err_to_sqlite)
+        })
         .map_err(engine)?;
-    conn.create_aggregate_function("_linqr_sum_u64", 1, flags, CheckedSumU64)
+    }
+
+    conn.create_aggregate_function(sqlite_udf::SUM_I64, 1, flags, CheckedSumI64)
         .map_err(engine)?;
-    conn.create_aggregate_function("_linqr_sum_f64", 1, flags, CheckedSumF64)
+    conn.create_aggregate_function(sqlite_udf::SUM_U64, 1, flags, CheckedSumU64)
         .map_err(engine)?;
-    conn.create_aggregate_function("_linqr_sum_dec", 1, flags, CheckedSumDecimal)
+    conn.create_aggregate_function(sqlite_udf::SUM_F64, 1, flags, CheckedSumF64)
         .map_err(engine)?;
-    conn.create_aggregate_function("_linqr_avg", 1, flags, CheckedAvg)
+    conn.create_aggregate_function(sqlite_udf::SUM_DEC, 1, flags, CheckedSumDecimal)
         .map_err(engine)?;
-    conn.create_aggregate_function("_linqr_avg_dec", 1, flags, CheckedAvgDecimal)
+    conn.create_aggregate_function(sqlite_udf::AVG, 1, flags, CheckedAvg)
+        .map_err(engine)?;
+    conn.create_aggregate_function(sqlite_udf::AVG_DEC, 1, flags, CheckedAvgDecimal)
         .map_err(engine)?;
     Ok(())
 }

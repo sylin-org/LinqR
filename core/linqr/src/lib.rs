@@ -52,12 +52,14 @@ struct Readme;
 #[doc = include_str!("../SKILL.md")]
 struct Skill;
 
+#[doc(hidden)]
 pub mod capture;
 pub mod cardinality;
 pub mod collections;
 mod describe;
 pub mod entity;
 pub mod exec;
+#[doc(hidden)]
 pub mod explicit;
 #[doc(hidden)]
 pub mod expression;
@@ -79,6 +81,7 @@ pub mod question;
 pub mod router;
 pub mod rows;
 pub mod scoped;
+pub mod seam;
 pub mod seek;
 pub mod streaming;
 pub mod value;
@@ -114,8 +117,9 @@ pub mod prelude {
     pub use crate::router::{Router, SubId};
     pub use crate::rows::{PageError, Pages, Rows, RowsExt};
     pub use crate::scoped::{ScopeExt, Scoped};
+    pub use crate::seam::{AsyncSeam, AsyncSeamExt, Seam, SeamError, SeamExt};
     pub use crate::seek::{Cursor, SeekError, SeekPage};
-    pub use crate::value::{Date, Decimal, Timestamp, Uuid};
+    pub use crate::value::{Date, Decimal, Timestamp, Uuid, Vector};
     #[cfg(feature = "verify")]
     pub use crate::verify::{Proof, Satisfiability, Verify};
     pub use linqr_macros::{filter, guard, q, rules, Projection, Queryable, Validatable};
@@ -131,7 +135,7 @@ pub use exec::{
 };
 pub use ir::{
     AggregateOp, CaptureError, Delta, EvalError, Filter, GroupSlot, GroupSpec, Plan, Predicate,
-    Projected, ScalarRow, SortDir, Transition, WholeRow,
+    Projected, ScalarRow, SortDir, Transition, VectorData, VectorMetric, WholeRow,
 };
 pub use join::{FlatJoinExt, HasExt, Rel, RelatedTo};
 pub use linqr_macros::{filter, guard, q, rules, Projection, Queryable, Validatable};
@@ -139,8 +143,9 @@ pub use monitor::{LifecycleMonitor, Monitor, Observe, Progress, RunFacts, RunRep
 pub use query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqSource, PlanAlgebraError, Query};
 pub use question::Question;
 pub use rows::{
-    AsyncCursor, PageError, Pages, ReadyCursor, RowSource, Rows, RowsExt, SyncCursor, SyncRowSource,
+    AsyncCursor, CountMode, Counted, PageError, Pages, ReadyCursor, RowSource, Rows, RowsExt,
+    SyncCursor, SyncRowSource, Uncounted,
 };
 pub use scoped::{ScopeExt, Scoped};
 pub use seek::{Cursor, SeekError, SeekPage};
-pub use value::{Date, Decimal, Timestamp, Uuid};
+pub use value::{Date, Decimal, Timestamp, Uuid, Vector};

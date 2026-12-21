@@ -19,9 +19,12 @@ workspace = true
 all-features = true
 
 [features]
-default = ["sql", "doc"]
+default = ["sql", "doc", "columnar", "kv", "vector"]
 sql = ["dep:linqr-store-macros"]
 doc = []
+columnar = []
+kv = []
+vector = []
 
 [dependencies]
 linqr.workspace = true

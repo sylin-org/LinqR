@@ -77,7 +77,8 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
 #[tokio::test]
 async fn one_predicate_across_every_spelling_and_destination() {
     let dir = tree();
-    let files = || fs.files(dir.path());
+    let files_handle = fs.files(dir.path());
+    let files = || &files_handle;
     assert!(files().exists().run().unwrap());
     assert!(files().exists().await.unwrap());
     assert_eq!(files().count().run().unwrap(), 5);

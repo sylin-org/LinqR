@@ -20,7 +20,9 @@ use std::str::FromStr;
 const CURSOR_MAGIC: u8 = b'L';
 const CURSOR_VERSION: u8 = 1;
 const MAX_CURSOR_KEYS: usize = 32;
-const MAX_CURSOR_LEN: usize = 65_536;
+const MAX_CURSOR_FIELD_LEN: usize = 65_536;
+const MAX_DECODED_CURSOR_LEN: usize = 3 + MAX_CURSOR_KEYS * (7 + MAX_CURSOR_FIELD_LEN);
+const MAX_ENCODED_CURSOR_LEN: usize = (MAX_DECODED_CURSOR_LEN * 4).div_ceil(3);
 
 const TAG_NULL: u8 = 0;
 const TAG_BOOL: u8 = 1;
@@ -170,6 +172,12 @@ fn b64url_val(b: u8) -> Option<u8> {
 
 fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
     let bytes = input.as_bytes();
+    if bytes.len() > MAX_ENCODED_CURSOR_LEN {
+        return Err(format!(
+            "cursor length {} exceeds maximum {MAX_ENCODED_CURSOR_LEN}",
+            bytes.len()
+        ));
+    }
     let rem = bytes.len() % 4;
     if rem == 1 {
         return Err("invalid base64url cursor length".into());
@@ -213,8 +221,8 @@ fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
 }
 
 fn encode_len_bytes(buf: &mut Vec<u8>, bytes: &[u8], what: &str) -> Result<(), String> {
-    if bytes.len() > MAX_CURSOR_LEN {
-        return Err(format!("{what} length {} exceeds {MAX_CURSOR_LEN}", bytes.len()));
+    if bytes.len() > MAX_CURSOR_FIELD_LEN {
+        return Err(format!("{what} length {} exceeds {MAX_CURSOR_FIELD_LEN}", bytes.len()));
     }
     buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     buf.extend_from_slice(bytes);
@@ -277,7 +285,7 @@ fn encode_scalar(buf: &mut Vec<u8>, scalar: &Scalar) -> Result<(), String> {
             buf.push(TAG_DECIMAL);
             buf.extend_from_slice(&d.to_ordered_bytes());
         }
-        Scalar::List(_) | Scalar::Invalid(_) => {
+        Scalar::Vector(_) | Scalar::List(_) | Scalar::Invalid(_) => {
             return Err(format!("unsupported scalar kind {:?} in cursor", scalar.kind()));
         }
     }
@@ -297,8 +305,8 @@ fn take_bytes<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]
 fn read_u32_len_bytes<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
     let raw = take_bytes(bytes, pos, 4)?;
     let len = u32::from_be_bytes(raw.try_into().unwrap()) as usize;
-    if len > MAX_CURSOR_LEN {
-        return Err(format!("cursor field length {len} exceeds {MAX_CURSOR_LEN}"));
+    if len > MAX_CURSOR_FIELD_LEN {
+        return Err(format!("cursor field length {len} exceeds {MAX_CURSOR_FIELD_LEN}"));
     }
     take_bytes(bytes, pos, len)
 }
@@ -780,15 +788,15 @@ impl<T: Queryable> LogicalPlan<T> {
 
         let has_group = self.has_group();
         if !eff.keys_unique {
-            if !has_group {
-                if let Some(pk) = T::KEY {
+            if !has_group && !T::KEY.is_empty() {
+                for &pk in T::KEY {
                     let expr = data.arena.intern(ExprNode::Field(pk));
-                    effective_keys.push(SortSpec {
-                        expr,
-                        dir: SortDir::Asc,
-                    });
-                } else {
-                    return Err(SeekError::RequiresUniqueSortKey);
+                    if !effective_keys.iter().any(|k| k.expr == expr) {
+                        effective_keys.push(SortSpec {
+                            expr,
+                            dir: SortDir::Asc,
+                        });
+                    }
                 }
             } else {
                 return Err(SeekError::RequiresUniqueSortKey);

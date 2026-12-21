@@ -14,13 +14,15 @@
 pub use linqr_fixture as fixture;
 
 use fixture::{
-    Event, LedgerLine, LedgerOrder, Measurement, Priority, Product, Reading, Tier, WorkItem,
-    WorkMeta,
+    EmbeddingDoc, Event, LedgerLine, LedgerOrder, Measurement, Priority, Product, Reading, Tier,
+    WorkItem, WorkMeta,
 };
 use linqr_store::*;
 use linqr::q;
-use linqr::{Date, Decimal, LinqSource, Timestamp, Uuid};
-use std::collections::{BTreeMap, BTreeSet};
+use linqr::{Date, Decimal, LinqSource, Timestamp, Uuid, Vector};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "proptest")]
 mod arbitrary;
@@ -101,6 +103,8 @@ pub enum CapabilityTag {
     OptionOrder,
     /// Multi-column equijoin (`a.k1 == b.k1 && a.k2 == b.k2`) and `left_join` preserving unmatched left rows with `None` right columns.
     CompositeAndLeftJoin,
+    /// Fixed-dimension `Vector<N>` storage, equality, and exact `l2_distance`, `cosine_distance`, and `inner_product` with pre-filtering.
+    VectorDistance,
 }
 
 impl CapabilityTag {
@@ -147,6 +151,7 @@ impl CapabilityTag {
         CapabilityTag::UnsignedAndFloatArith,
         CapabilityTag::OptionOrder,
         CapabilityTag::CompositeAndLeftJoin,
+        CapabilityTag::VectorDistance,
     ];
 }
 
@@ -285,9 +290,173 @@ type Sabotage = fn(&mut PhysicalTemplate);
 /// Alters one value on its way into the driver, as an adapter that changes what it stores or binds.
 type Corruption = fn(&mut Scalar);
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CallKind {
+    Rows,
+    Count,
+    Exists,
+    Aggregate,
+    Projected,
+    MultiProjected,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct CallKey {
+    kind: CallKind,
+    tpl: PhysicalTemplate,
+    left_seed: Vec<Vec<Scalar>>,
+    right_seed: Vec<Vec<Scalar>>,
+    params: Vec<Scalar>,
+}
+
+impl CallKey {
+    fn single<T: TckEntity>(kind: CallKind, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Self {
+        Self {
+            kind,
+            tpl: tpl.clone(),
+            left_seed: seed.iter().map(|r| r.leaf_scalars()).collect(),
+            right_seed: Vec::new(),
+            params: params.to_vec(),
+        }
+    }
+
+    fn multi<L: TckEntity, R: TckEntity>(
+        left_seed: &[L],
+        right_seed: &[R],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Self {
+        Self {
+            kind: CallKind::MultiProjected,
+            tpl: tpl.clone(),
+            left_seed: left_seed.iter().map(|r| r.leaf_scalars()).collect(),
+            right_seed: right_seed.iter().map(|r| r.leaf_scalars()).collect(),
+            params: params.to_vec(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum RecordedError {
+    Unsupported(String),
+    Value(String),
+    Eval(EvalError),
+    Engine(String),
+}
+
+impl RecordedError {
+    fn from_storage(err: &StorageError) -> Self {
+        match err {
+            StorageError::Unsupported(r) => Self::Unsupported(r.to_string()),
+            StorageError::Value(r) => Self::Value(r.to_string()),
+            StorageError::Eval(e) => Self::Eval(e.clone()),
+            StorageError::Engine(r) => Self::Engine(r.to_string()),
+        }
+    }
+
+    fn to_storage(&self) -> StorageError {
+        match self {
+            Self::Unsupported(msg) => StorageError::unsupported(msg.clone()),
+            Self::Value(msg) => StorageError::value(msg.clone()),
+            Self::Eval(e) => StorageError::Eval(e.clone()),
+            Self::Engine(msg) => StorageError::engine(msg.clone()),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum RecordedResult {
+    Rows(Result<Vec<Vec<Scalar>>, RecordedError>),
+    Count(Result<usize, RecordedError>),
+    Exists(Result<bool, RecordedError>),
+    Aggregate(Result<Vec<Scalar>, RecordedError>),
+    Projected(Result<Vec<Vec<Scalar>>, RecordedError>),
+    MultiProjected(Result<Vec<Vec<Scalar>>, RecordedError>),
+}
+
+type HonestCache = HashMap<CallKey, RecordedResult>;
+
+/// Wraps the honest driver during `certify` to record exact per-query outcomes so
+/// mutants that leave a template and its inputs unchanged do not re-run the same
+/// database query 27 times.
+struct RecordingDriver<'a, D> {
+    driver: &'a D,
+    cache: RefCell<HonestCache>,
+}
+
+impl<'a, D> RecordingDriver<'a, D> {
+    fn new(driver: &'a D) -> Self {
+        Self { driver, cache: RefCell::new(HashMap::new()) }
+    }
+
+    fn into_cache(self) -> HonestCache {
+        self.cache.into_inner()
+    }
+}
+
+impl<D: ConformanceTarget> ConformanceTarget for RecordingDriver<'_, D> {
+    const NAME: &'static str = D::NAME;
+
+    fn name(&self) -> &'static str {
+        self.driver.name()
+    }
+
+    fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
+        let res = self.driver.execute_rows(seed, tpl, params);
+        let rec = match &res {
+            Ok(rows) => Ok(rows.iter().map(|r| r.leaf_scalars()).collect()),
+            Err(e) => Err(RecordedError::from_storage(e)),
+        };
+        self.cache.borrow_mut().insert(CallKey::single(CallKind::Rows, seed, tpl, params), RecordedResult::Rows(rec));
+        res
+    }
+
+    fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
+        let res = self.driver.execute_count(seed, tpl, params);
+        let rec = res.as_ref().copied().map_err(RecordedError::from_storage);
+        self.cache.borrow_mut().insert(CallKey::single(CallKind::Count, seed, tpl, params), RecordedResult::Count(rec));
+        res
+    }
+
+    fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
+        let res = self.driver.execute_exists(seed, tpl, params);
+        let rec = res.as_ref().copied().map_err(RecordedError::from_storage);
+        self.cache.borrow_mut().insert(CallKey::single(CallKind::Exists, seed, tpl, params), RecordedResult::Exists(rec));
+        res
+    }
+
+    fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+        let res = self.driver.execute_aggregate(seed, tpl, params);
+        let rec = res.as_ref().cloned().map_err(RecordedError::from_storage);
+        self.cache.borrow_mut().insert(CallKey::single(CallKind::Aggregate, seed, tpl, params), RecordedResult::Aggregate(rec));
+        res
+    }
+
+    fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let res = self.driver.execute_projected(seed, tpl, params);
+        let rec = res.as_ref().cloned().map_err(RecordedError::from_storage);
+        self.cache.borrow_mut().insert(CallKey::single(CallKind::Projected, seed, tpl, params), RecordedResult::Projected(rec));
+        res
+    }
+
+    fn execute_multi_projected<L: TckEntity, R: TckEntity>(
+        &self,
+        left_seed: &[L],
+        right_seed: &[R],
+        tpl: &PhysicalTemplate,
+        params: &[Scalar],
+    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let res = self.driver.execute_multi_projected(left_seed, right_seed, tpl, params);
+        let rec = res.as_ref().cloned().map_err(RecordedError::from_storage);
+        self.cache.borrow_mut().insert(CallKey::multi(left_seed, right_seed, tpl, params), RecordedResult::MultiProjected(rec));
+        res
+    }
+}
+
 /// Reuses the same instantiated test suite for every sabotage of a given driver.
 struct Mutated<'a, D> {
     driver: &'a D,
+    honest: &'a HonestCache,
     name: &'static str,
     sabotage: Sabotage,
     corruption: Option<Corruption>,
@@ -308,6 +477,7 @@ impl<D> Mutated<'_, D> {
             corruption(&mut value);
             value
         };
+        let mut changed = false;
         let rows = seed
             .iter()
             .map(|row| {
@@ -316,10 +486,20 @@ impl<D> Mutated<'_, D> {
                 if altered == stored {
                     return row.duplicate();
                 }
-                T::try_from_row(&mut altered.into_iter()).unwrap_or_else(|_| row.duplicate())
+                match T::try_from_row(&mut altered.into_iter()) {
+                    Ok(corrupted_row) => {
+                        changed = true;
+                        corrupted_row
+                    }
+                    Err(_) => row.duplicate(),
+                }
             })
             .collect();
-        Some((rows, params.iter().cloned().map(alter).collect()))
+        let altered_params: Vec<Scalar> = params.iter().cloned().map(alter).collect();
+        if altered_params != params {
+            changed = true;
+        }
+        changed.then_some((rows, altered_params))
     }
 }
 
@@ -360,37 +540,86 @@ impl<D: ConformanceTarget> ConformanceTarget for Mutated<'_, D> {
     }
 
     fn execute_rows<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<T>, StorageError> {
+        let mutated = self.mutate(tpl);
         match self.corrupt(seed, params) {
-            Some((seed, params)) => self.driver.execute_rows(&seed, &self.mutate(tpl), &params),
-            None => self.driver.execute_rows(seed, &self.mutate(tpl), params),
+            Some((seed, params)) => self.driver.execute_rows(&seed, &mutated, &params),
+            None => {
+                if mutated == *tpl {
+                    if let Some(RecordedResult::Rows(rec)) = self.honest.get(&CallKey::single(CallKind::Rows, seed, tpl, params)) {
+                        return match rec {
+                            Ok(rows) => rows
+                                .iter()
+                                .map(|scalars| {
+                                    T::try_from_row(&mut scalars.iter().cloned())
+                                        .map_err(|e| StorageError::engine(e.to_string()))
+                                })
+                                .collect(),
+                            Err(e) => Err(e.to_storage()),
+                        };
+                    }
+                }
+                self.driver.execute_rows(seed, &mutated, params)
+            }
         }
     }
 
     fn execute_count<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<usize, StorageError> {
+        let mutated = self.mutate(tpl);
         match self.corrupt(seed, params) {
-            Some((seed, params)) => self.driver.execute_count(&seed, &self.mutate(tpl), &params),
-            None => self.driver.execute_count(seed, &self.mutate(tpl), params),
+            Some((seed, params)) => self.driver.execute_count(&seed, &mutated, &params),
+            None => {
+                if mutated == *tpl {
+                    if let Some(RecordedResult::Count(rec)) = self.honest.get(&CallKey::single(CallKind::Count, seed, tpl, params)) {
+                        return rec.as_ref().copied().map_err(RecordedError::to_storage);
+                    }
+                }
+                self.driver.execute_count(seed, &mutated, params)
+            }
         }
     }
 
     fn execute_exists<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<bool, StorageError> {
+        let mutated = self.mutate(tpl);
         match self.corrupt(seed, params) {
-            Some((seed, params)) => self.driver.execute_exists(&seed, &self.mutate(tpl), &params),
-            None => self.driver.execute_exists(seed, &self.mutate(tpl), params),
+            Some((seed, params)) => self.driver.execute_exists(&seed, &mutated, &params),
+            None => {
+                if mutated == *tpl {
+                    if let Some(RecordedResult::Exists(rec)) = self.honest.get(&CallKey::single(CallKind::Exists, seed, tpl, params)) {
+                        return rec.as_ref().copied().map_err(RecordedError::to_storage);
+                    }
+                }
+                self.driver.execute_exists(seed, &mutated, params)
+            }
         }
     }
 
     fn execute_aggregate<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Scalar>, StorageError> {
+        let mutated = self.mutate(tpl);
         match self.corrupt(seed, params) {
-            Some((seed, params)) => self.driver.execute_aggregate(&seed, &self.mutate(tpl), &params),
-            None => self.driver.execute_aggregate(seed, &self.mutate(tpl), params),
+            Some((seed, params)) => self.driver.execute_aggregate(&seed, &mutated, &params),
+            None => {
+                if mutated == *tpl {
+                    if let Some(RecordedResult::Aggregate(rec)) = self.honest.get(&CallKey::single(CallKind::Aggregate, seed, tpl, params)) {
+                        return rec.as_ref().cloned().map_err(RecordedError::to_storage);
+                    }
+                }
+                self.driver.execute_aggregate(seed, &mutated, params)
+            }
         }
     }
 
     fn execute_projected<T: TckEntity>(&self, seed: &[T], tpl: &PhysicalTemplate, params: &[Scalar]) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let mutated = self.mutate(tpl);
         match self.corrupt(seed, params) {
-            Some((seed, params)) => self.driver.execute_projected(&seed, &self.mutate(tpl), &params),
-            None => self.driver.execute_projected(seed, &self.mutate(tpl), params),
+            Some((seed, params)) => self.driver.execute_projected(&seed, &mutated, &params),
+            None => {
+                if mutated == *tpl {
+                    if let Some(RecordedResult::Projected(rec)) = self.honest.get(&CallKey::single(CallKind::Projected, seed, tpl, params)) {
+                        return rec.as_ref().cloned().map_err(RecordedError::to_storage);
+                    }
+                }
+                self.driver.execute_projected(seed, &mutated, params)
+            }
         }
     }
 
@@ -401,11 +630,25 @@ impl<D: ConformanceTarget> ConformanceTarget for Mutated<'_, D> {
         tpl: &PhysicalTemplate,
         params: &[Scalar],
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        let mutated = self.mutate(tpl);
         match (self.corrupt(left_seed, params), self.corrupt(right_seed, &[])) {
             (Some((left, params)), Some((right, _))) => {
-                self.driver.execute_multi_projected(&left, &right, &self.mutate(tpl), &params)
+                self.driver.execute_multi_projected(&left, &right, &mutated, &params)
             }
-            _ => self.driver.execute_multi_projected(left_seed, right_seed, &self.mutate(tpl), params),
+            (Some((left, params)), None) => {
+                self.driver.execute_multi_projected(&left, right_seed, &mutated, &params)
+            }
+            (None, Some((right, _))) => {
+                self.driver.execute_multi_projected(left_seed, &right, &mutated, params)
+            }
+            (None, None) => {
+                if mutated == *tpl {
+                    if let Some(RecordedResult::MultiProjected(rec)) = self.honest.get(&CallKey::multi(left_seed, right_seed, tpl, params)) {
+                        return rec.as_ref().cloned().map_err(RecordedError::to_storage);
+                    }
+                }
+                self.driver.execute_multi_projected(left_seed, right_seed, &mutated, params)
+            }
         }
     }
 }
@@ -489,6 +732,25 @@ fn drop_earlier_count_windows(t: &mut PhysicalTemplate) {
     }
 }
 
+/// Interns sorted variant tables so repeated mutant runs allocate each unique
+/// sorted enum slice at most once per process instead of leaking on every call.
+fn intern_sorted_variants(variants: &[&'static str]) -> &'static [&'static str] {
+    static CACHE: OnceLock<Mutex<HashMap<Vec<&'static str>, &'static [&'static str]>>> =
+        OnceLock::new();
+    let mut sorted = variants.to_vec();
+    sorted.sort_unstable();
+    let mut map = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&interned) = map.get(&sorted) {
+        return interned;
+    }
+    let leaked: &'static [&'static str] = Box::leak(sorted.clone().into_boxed_slice());
+    map.insert(sorted, leaked);
+    leaked
+}
+
 /// Orders enums by their stored name. It hands the wrapped driver a
 /// schema whose variant tables are sorted alphabetically, which is exactly what a provider
 /// does when it sorts the text column (or the JSON string) directly.
@@ -497,9 +759,9 @@ fn sort_enums_lexically(t: &mut PhysicalTemplate) {
     // provider does when it orders the stored text directly.
     for node in &mut t.nodes {
         if let ValueKind::Enum(meta) = node.ty.kind {
-            let mut sorted = meta.variants.to_vec();
-            sorted.sort_unstable();
-            node.ty.kind = ValueKind::Enum(EnumMeta { variants: Box::leak(sorted.into_boxed_slice()) }); // test-only driver
+            node.ty.kind = ValueKind::Enum(EnumMeta {
+                variants: intern_sorted_variants(meta.variants),
+            });
         }
     }
 }
@@ -792,125 +1054,11 @@ fn drop_second_join_key(t: &mut PhysicalTemplate) {
     }
 }
 
-// ============================================================================
-// Internal multi-relation source wrapper over `StorageRelation<()>`
-// ============================================================================
 
-struct TckTable<T: Queryable> {
-    scope: Option<Plan<T>>,
-}
-
-impl<T: Queryable> TckTable<T> {
-    fn new() -> Self {
-        Self { scope: None }
-    }
-
-    fn scoped(scope: Plan<T>) -> Self {
-        Self { scope: Some(scope) }
-    }
-}
-
-impl<T: Queryable> Clone for TckTable<T> {
-    fn clone(&self) -> Self {
-        Self {
-            scope: self.scope.clone(),
-        }
-    }
-}
-
-impl<T: Queryable> LinqSource for TckTable<T> {
-    type Entity = T;
-    type Family = linqr::SyncAdapter;
-}
-
-#[derive(Clone)]
-struct TckJoinBackend(StorageRelation<()>);
-
-impl JoinBackend for TckJoinBackend {
-    type Family = linqr::SyncAdapter;
-    type Source<Shape: Queryable> = JoinedSource<Self, Shape>;
-
-    fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
-        JoinedSource::new(tree)
-    }
-}
-
-impl<T: Queryable> JoinSource for TckTable<T> {
-    type Backend = TckJoinBackend;
-    fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
-        TckJoinBackend(StorageRelation::from_table::<T>((), self.scope.as_deref()).with_plan(&plan))
-    }
-}
-
-impl<T: Queryable> JoinStart for TckTable<T> {}
-
-#[derive(Clone)]
-struct TckRelated<T>(StorageRelation<()>, std::marker::PhantomData<fn() -> T>);
-
-impl<T: Queryable> LinqSource for TckRelated<T> {
-    type Entity = T;
-    type Family = linqr::SyncAdapter;
-}
-
-impl<T: Queryable> JoinSource for TckRelated<T> {
-    type Backend = TckJoinBackend;
-    fn join_leaf(self, plan: LogicalPlan<T>) -> Self::Backend {
-        TckJoinBackend(self.0.with_plan(&plan))
-    }
-}
-
-impl<T: Queryable> JoinStart for TckRelated<T> {}
-
-impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for TckJoinBackend {
-    type Filtered = TckRelated<S::Entity>;
-    fn related(
-        left: S,
-        plan: LogicalPlan<S::Entity>,
-        right: Self,
-        on: Result<JoinExpression, EvalError>,
-        presence: bool,
-    ) -> Self::Filtered {
-        let left_rel = left.join_leaf(plan).0;
-        TckRelated(
-            left_rel.with_semi_join(right.0, on, presence),
-            std::marker::PhantomData,
-        )
-    }
-}
-
-fn map_tck_join_tree(tree: &JoinTree<TckJoinBackend>) -> JoinTree<StorageRelation<()>> {
-    match tree {
-        JoinTree::Source(b) => JoinTree::Source(b.0.clone()),
-        JoinTree::Invalid(e) => JoinTree::Invalid(e.clone()),
-        JoinTree::Filter(inner, expr) => {
-            JoinTree::Filter(Box::new(map_tck_join_tree(inner)), expr.clone())
-        }
-        JoinTree::Inner {
-            left,
-            right,
-            on,
-            left_width,
-        } => JoinTree::Inner {
-            left: Box::new(map_tck_join_tree(left)),
-            right: right.0.clone(),
-            on: on.clone(),
-            left_width: *left_width,
-        },
-        JoinTree::Left {
-            left,
-            right,
-            on,
-            left_width,
-            right_width,
-        } => JoinTree::Left {
-            left: Box::new(map_tck_join_tree(left)),
-            right: right.0.clone(),
-            on: on.clone(),
-            left_width: *left_width,
-            right_width: *right_width,
-        },
-    }
-}
+mod source;
+mod mutants;
+use source::*;
+pub use mutants::*;
 
 // ============================================================================
 // Bag vs. sequence comparison and the suite runner
@@ -1226,8 +1374,8 @@ fn check_multi_projected<D: ConformanceTarget, L: TckEntity, R: TckEntity>(
 
 fn key_ids<T: TckEntity>(rows: &[T]) -> Vec<Scalar> {
     match T::KEY {
-        Some(k) => rows.iter().map(|r| r.field_scalar(k)).collect(),
-        None => Vec::new(),
+        [k] => rows.iter().map(|r| r.field_scalar(*k)).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -1803,7 +1951,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 capability: CapabilityTag::WindowedCount,
                 reason: format!("expected count {expected_cnt}, got {actual_cnt}"),
             }),
-            Err(StorageError::Unsupported(_)) => {
+            Err(e) if e.is_refusal() => {
                 outcomes.push(TckOutcome::Unsupported(CapabilityTag::WindowedCount));
             }
             Err(e) => outcomes.push(TckOutcome::Failed {
@@ -1828,7 +1976,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 capability: CapabilityTag::WindowedExists,
                 reason: format!("expected exists={expected_exists}, got {actual}"),
             }),
-            Err(StorageError::Unsupported(_)) => {
+            Err(e) if e.is_refusal() => {
                 outcomes.push(TckOutcome::Unsupported(CapabilityTag::WindowedExists));
             }
             Err(e) => outcomes.push(TckOutcome::Failed {
@@ -3798,6 +3946,142 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         }
     }
 
+    // 32. VectorDistance: fixed-dimension `Vector<3>` storage, equality, exact `l2_distance`,
+    //     `cosine_distance`, `inner_product`, optional vectors, zero-norm refusal, and pre-filtering.
+    {
+        let docs = vec![
+            EmbeddingDoc {
+                id: 1,
+                tenant_id: 7,
+                embedding: Vector::new([1.0, 0.0, 0.0]),
+                backup: Some(Vector::new([0.0, 1.0, 0.0])),
+            },
+            EmbeddingDoc {
+                id: 2,
+                tenant_id: 7,
+                embedding: Vector::new([0.0, 1.0, 0.0]),
+                backup: None,
+            },
+            EmbeddingDoc {
+                id: 3,
+                tenant_id: 7,
+                embedding: Vector::new([3.0, 4.0, 0.0]),
+                backup: Some(Vector::new([1.0, 0.0, 0.0])),
+            },
+            EmbeddingDoc {
+                id: 4,
+                tenant_id: 9,
+                embedding: Vector::new([0.0, 0.0, 0.0]),
+                backup: None,
+            },
+        ];
+        let target = Vector::new([1.0, 0.0, 0.0]);
+
+        check_rows(
+            driver,
+            &mut outcomes,
+            &docs,
+            "vector_round_trip_and_equality",
+            CapabilityTag::VectorDistance,
+            EmbeddingDoc::plan()
+                .query(|d| d.embedding == target)
+                .order_by(|d| d.id),
+        );
+        check_rows(
+            driver,
+            &mut outcomes,
+            &docs,
+            "vector_equality_explicit_frontend",
+            CapabilityTag::VectorDistance,
+            EmbeddingDoc::plan()
+                .query(q!(|d| d.embedding == target))
+                .order_by(|d| d.id),
+        );
+
+        let l2_closure = EmbeddingDoc::plan()
+            .query(|d| d.tenant_id == 7)
+            .order_by(|d| d.embedding.l2_distance(&target))
+            .take(2)
+            .select(|d| (d.id, d.embedding.l2_distance(&target)));
+        check_projected(
+            driver,
+            &mut outcomes,
+            &docs,
+            "vector_l2_prefiltered_top_k",
+            CapabilityTag::VectorDistance,
+            &l2_closure,
+            OrderState::TotalOrder,
+        );
+        let l2_q = EmbeddingDoc::plan()
+            .query(q!(|d| d.tenant_id == 7))
+            .order_by(q!(|d| d.embedding.l2_distance(&target)))
+            .take(2)
+            .select(q!(|d| (d.id, d.embedding.l2_distance(&target))));
+        check_projected(
+            driver,
+            &mut outcomes,
+            &docs,
+            "vector_l2_prefiltered_top_k_explicit",
+            CapabilityTag::VectorDistance,
+            &l2_q,
+            OrderState::TotalOrder,
+        );
+
+        let cosine_prefiltered = EmbeddingDoc::plan()
+            .query(|d| d.tenant_id == 7)
+            .order_by(|d| d.embedding.cosine_distance(&target))
+            .select(|d| (d.id, d.embedding.cosine_distance(&target)));
+        check_projected(
+            driver,
+            &mut outcomes,
+            &docs,
+            "vector_cosine_prefiltered_skips_zero_norm",
+            CapabilityTag::VectorDistance,
+            &cosine_prefiltered,
+            OrderState::TotalOrder,
+        );
+
+        let inner_desc = EmbeddingDoc::plan()
+            .query(|d| d.tenant_id == 7)
+            .order_by(|d| d.embedding.inner_product(&target).desc())
+            .select(|d| (d.id, d.embedding.inner_product(&target)));
+        check_projected(
+            driver,
+            &mut outcomes,
+            &docs,
+            "vector_inner_product_desc",
+            CapabilityTag::VectorDistance,
+            &inner_desc,
+            OrderState::TotalOrder,
+        );
+
+        let opt_l2 = EmbeddingDoc::plan()
+            .query(|d| d.tenant_id == 7)
+            .order_by(|d| d.id)
+            .select(|d| (d.id, d.backup.l2_distance(&target)));
+        check_projected(
+            driver,
+            &mut outcomes,
+            &docs,
+            "vector_optional_l2_distance",
+            CapabilityTag::VectorDistance,
+            &opt_l2,
+            OrderState::TotalOrder,
+        );
+
+        let zero_norm = EmbeddingDoc::plan()
+            .select(|d| d.embedding.cosine_distance(&target));
+        check_projected_error(
+            driver,
+            &mut outcomes,
+            &docs,
+            "vector_cosine_zero_norm_refusal",
+            CapabilityTag::VectorDistance,
+            &zero_norm,
+            EvalError::NonFiniteFloat,
+        );
+    }
+
     // Compute the verified capability matrix and check the mandatory baseline.
     let mut cap_states: BTreeMap<CapabilityTag, bool> = BTreeMap::new();
     for o in outcomes.iter() {
@@ -3830,242 +4114,3 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
     }
 }
 
-// ============================================================================
-// Certification: the suite, plus proof that the suite can fail for this driver
-// ============================================================================
-
-/// Runs the suite on `driver`, then on every mutant wrapped around it.
-///
-/// `Ok(report)` means the driver is compliant and each mutant was caught on every capability it
-/// sabotages that the honest driver verified. A driver passes nothing by refusing everything
-/// (mandatory baseline) and the suite is shown able to fail against this very driver (mutants).
-pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
-    use CapabilityTag::*;
-
-    let report = run_conformance_suite(driver);
-    if !report.is_compliant() {
-        return Err(format!(
-            "{} is not compliant: missing mandatory {:?}, outcomes {:#?}",
-            report.driver_name, report.missing_mandatory, report.outcomes
-        ));
-    }
-
-    let judged = |mutant: Mutated<'_, D>, sabotaged: &[CapabilityTag], exact: bool| -> Result<(), String> {
-        let mutant = run_conformance_suite(&mutant);
-        let expected: Vec<_> = sabotaged.iter().copied().filter(|c| report.verified_capabilities.contains(c)).collect();
-        if let Some(missed) = expected.iter().find(|c| !mutant.failed(**c)) {
-            return Err(format!("{} around {} was not caught on {missed:?}", mutant.driver_name, report.driver_name));
-        }
-        let failed: BTreeSet<_> = CapabilityTag::ALL.iter().copied().filter(|c| mutant.failed(*c)).collect();
-        let allowed: BTreeSet<_> = sabotaged.iter().copied().collect();
-        if exact && !failed.is_subset(&allowed) {
-            return Err(format!("{} around {} failed {failed:?}, expected subset of {allowed:?} covering {expected:?}", mutant.driver_name, report.driver_name));
-        }
-        Ok(())
-    };
-    let caught = |name: &'static str, sabotage: Sabotage, sabotaged: &[CapabilityTag], exact: bool| {
-        judged(Mutated { driver, name, sabotage, corruption: None }, sabotaged, exact)
-    };
-    let caught_corrupting = |name: &'static str, corruption: Corruption, sabotaged: &[CapabilityTag]| {
-        judged(Mutated { driver, name, sabotage: |_| {}, corruption: Some(corruption) }, sabotaged, true)
-    };
-    caught(
-        "Mutant::FilterDroppingDriver", drop_filters,
-        &[
-            BasicFilter,
-            NullableTwoValuedEq,
-            NestedValuePath,
-            IntegerWidths,
-            CharColumn,
-            BytesEquality,
-            FloatOrder,
-            TimestampOrder,
-            DateOrder,
-            UuidColumn,
-            CheckedSum,
-            WholeQueryExtremesAndAvg,
-            GroupByAggregate,
-            StringContains,
-            TextPattern,
-            DecimalColumnAndArith,
-            ExactDecimalDivision,
-            InnerJoinProjectAndGroup,
-            StringEndsWith,
-            CaseFold,
-            UnsignedAndFloatArith,
-            OptionOrder,
-        ],
-        false,
-    )?;
-    caught(
-        "Mutant::HavingDroppingDriver", drop_having,
-        &[GroupByAggregate, InnerJoinProjectAndGroup],
-        true,
-    )?;
-    caught("Mutant::MembershipIgnoringDriver", ignore_membership, &[InSet], true)?;
-    caught(
-        "Mutant::SortReversingDriver", reverse_sort,
-        &[
-            TotalOrderSort,
-            EnumDeclarationOrderSort,
-            IntegerWidths,
-            CharColumn,
-            BytesOrder,
-            FloatOrder,
-            TimestampOrder,
-            SubMillisecondTimestamps,
-            DateOrder,
-            UuidColumn,
-            CheckedSum,
-            GroupByAggregate,
-            DistinctStage,
-            DecimalColumnAndArith,
-            SemiJoinWithWithout,
-            InnerJoinProjectAndGroup,
-            OptionOrder,
-            CompositeAndLeftJoin,
-        ],
-        false,
-    )?;
-    caught(
-        "Mutant::OffsetIgnoringDriver", ignore_offset,
-        &[
-            WindowTakeOffset,
-            WindowedCount,
-            WindowedExists,
-            CheckedSum,
-            CountAndCheckedSum,
-            GroupByAggregate,
-            DistinctStage,
-        ],
-        false,
-    )?;
-    caught("Mutant::EarlierCountWindowDroppingDriver", drop_earlier_count_windows, &[BoundedCount], false)?;
-    // Evaluate the projection as a sort key on every candidate, before the window.
-    caught("Mutant::PrematureProjection", |t| {
-        let TerminalDemand::Rows(ProjectionShape::Exprs(ids)) = &t.demand else { return; };
-        let Some(block) = t.blocks.last_mut() else { return; };
-        if block.window == PhysicalWindow::Unbounded { return; }
-        if let PhysicalOrdering::By(keys) = &mut block.ordering {
-            for &expr in ids {
-                if expression_is_fallible(&t.nodes, expr) {
-                    keys.push(SortSpec { expr, dir: SortDir::Asc });
-                }
-            }
-        }
-    }, &[CheckedProjection], false)?;
-    // A unique key can make an earlier sort redundant for ordering alone.
-    caught("Mutant::DroppedCheckedSort", |t| {
-        for block in &mut t.blocks {
-            if block.checked_order() {
-                block.order_checks.clear();
-                block.ordering = PhysicalOrdering::Unordered;
-            }
-        }
-    }, &[MultiBlockStageBarrier], false)?;
-    // Simulate an optimizer that prunes a checked division when no row escapes.
-    caught("Mutant::UncheckedGroupCardinality", |t| {
-        if matches!(t.demand, TerminalDemand::Count | TerminalDemand::Exists)
-            && t.groups.iter().any(|g| g.must_evaluate)
-        {
-            for i in 0..t.nodes.len() {
-                if let ExprNode::Arith(ArithOp::Div, lhs, _) = t.nodes[i].op {
-                    t.nodes[i] = t.nodes[lhs.0 as usize].clone();
-                }
-            }
-        }
-    }, &[GroupByAggregate, DistinctStage], true)?;
-    // Ordering enums by stored name breaks enum-order sort/comparison/extremes and nothing else.
-    caught(
-        "Mutant::LexicalEnumSortDriver", sort_enums_lexically,
-        &[
-            EnumDeclarationOrderSort,
-            EnumOrderedComparison,
-            WholeQueryExtremesAndAvg,
-            GroupByAggregate,
-            DistinctStage,
-        ],
-        true,
-    )?;
-    caught("Mutant::BoundaryIgnoringDriver", |template| {
-        for node in &mut template.nodes {
-            if let ExprNode::Matches(_, _, separator) = &mut node.op {
-                *separator = None;
-            }
-        }
-    }, &[TextPattern], true)?;
-    caught(
-        "Mutant::ContainsIgnoringDriver", ignore_contains,
-        &[StringContains, CaseFold],
-        true,
-    )?;
-    caught(
-        "Mutant::DistinctDroppingDriver", drop_distinct,
-        &[DistinctStage],
-        true,
-    )?;
-    caught(
-        "Mutant::SemiJoinInvertingDriver", invert_semi_joins,
-        &[SemiJoinWithWithout],
-        true,
-    )?;
-    caught(
-        "Mutant::JoinFilterDroppingDriver", drop_join_filters,
-        &[InnerJoinProjectAndGroup, CompositeAndLeftJoin],
-        true,
-    )?;
-    caught(
-        "Mutant::InputFilterDroppingDriver", drop_input_filters,
-        &[SemiJoinWithWithout, InnerJoinProjectAndGroup, CompositeAndLeftJoin],
-        true,
-    )?;
-    // These two change only the order in which an engine tests what it was given.
-    caught(
-        "Mutant::GroupKeyFilterSinkingDriver", sink_group_key_filter,
-        &[GroupByAggregate, DistinctStage],
-        true,
-    )?;
-    caught(
-        "Mutant::JoinInputFilterDeferringDriver", defer_join_input_filters,
-        &[InnerJoinProjectAndGroup],
-        true,
-    )?;
-    caught(
-        "Mutant::EndsWithToStartsWithDriver", swap_ends_with_to_starts_with,
-        &[StringEndsWith, CaseFold],
-        true,
-    )?;
-    caught(
-        "Mutant::CaseFoldIgnoringDriver", drop_case_fold,
-        &[CaseFold],
-        true,
-    )?;
-    caught(
-        "Mutant::UnsignedFloatAddSubSwapDriver", swap_u64_f64_add_sub,
-        &[UnsignedAndFloatArith],
-        true,
-    )?;
-    caught(
-        "Mutant::NullableSortDirectionFlipDriver", flip_nullable_sort_dir,
-        &[FloatOrder, TimestampOrder, GroupByAggregate, DistinctStage, OptionOrder],
-        true,
-    )?;
-    caught(
-        "Mutant::LeftJoinToInnerDriver", left_join_to_inner,
-        &[CompositeAndLeftJoin],
-        true,
-    )?;
-    caught(
-        "Mutant::SecondJoinKeyDroppingDriver", drop_second_join_key,
-        &[CompositeAndLeftJoin],
-        true,
-    )?;
-    caught(
-        "Mutant::LengthUnitSwappingDriver", swap_length_units,
-        &[Utf8ByteLen, UnicodeCharCount],
-        true,
-    )?;
-    caught_corrupting("Mutant::NulTruncatingDriver", truncate_text_at_nul, &[NulInText])?;
-    caught_corrupting("Mutant::NonFiniteCoercingDriver", coerce_non_finite_floats, &[NonFiniteFloatGuard])?;
-    Ok(report)
-}

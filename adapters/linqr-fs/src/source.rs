@@ -1,5 +1,6 @@
 //! One-pass plans use incremental traversal. Only a finite sort or group needs
 //! a buffered population. All terminals and cursors operate on the same walker.
+use super::scan::WalkItem;
 use super::{Entries, FileEntry, ScopedEntries};
 use linqr::group::MeasureFold;
 use linqr::ir::LogicalPlan;
@@ -13,7 +14,6 @@ use linqr::{
 };
 use linqr_stream::FeedError;
 use std::future::{ready, Ready};
-use std::path::PathBuf;
 
 type Result<T> = std::result::Result<T, FeedError>;
 type Selection = LogicalPlan<FileEntry>;
@@ -129,50 +129,57 @@ impl Entries {
         validate_inputs(scope, plan)?;
         let effective = effective_plan(scope, plan);
         let Ok(selection) = EntrySelection::from_logical(effective.clone()) else {
-            let rows: Vec<Out> = self.inventory()?.as_slice().exec_fetch(&effective, Fetch::All)?;
+            let inventory = self.inventory()?;
+            let seen_input = inventory.len() as u64;
+            let rows: Vec<Out> = inventory.as_slice().exec_fetch(&effective, Fetch::All)?;
             let total = rows.len() as u64;
             return Ok((
-                RunFacts::output(total),
-                ReadyCursor(FsCursor::Buffered {
+                RunFacts::collection(seen_input, Some(total)),
+                ReadyCursor(FsCursor(FsCursorInner::Buffered {
                     iter: rows.into_iter(),
                     output_total: total,
-                }),
+                    seen_input,
+                })),
             ));
         };
         self.validate_root()?;
         if selection.is_done() {
             return Ok((
                 RunFacts::output(0),
-                ReadyCursor(FsCursor::Buffered {
+                ReadyCursor(FsCursor(FsCursorInner::Buffered {
                     iter: Vec::new().into_iter(),
                     output_total: 0,
-                }),
+                    seen_input: 0,
+                })),
             ));
         }
         let stack = self.initial_stack(&self.root, false)?;
         Ok((
             RunFacts::stream(),
-            ReadyCursor(FsCursor::Streaming {
+            ReadyCursor(FsCursor(FsCursorInner::Streaming {
                 entries: self.clone(),
                 stack,
                 selection,
                 seen_delta: 0,
-            }),
+            })),
         ))
     }
 }
 
 /// Pull-first synchronous cursor over filesystem entries.
-pub enum FsCursor<Out> {
+pub struct FsCursor<Out>(FsCursorInner<Out>);
+
+enum FsCursorInner<Out> {
     Streaming {
         entries: Entries,
-        stack: Vec<(PathBuf, u32, bool)>,
+        stack: Vec<WalkItem>,
         selection: EntrySelection<Out>,
         seen_delta: u64,
     },
     Buffered {
         iter: std::vec::IntoIter<Out>,
         output_total: u64,
+        seen_input: u64,
     },
 }
 
@@ -181,23 +188,23 @@ impl<Out: FromRow> SyncCursor for FsCursor<Out> {
     type Error = FeedError;
 
     fn output_total(&self) -> Option<u64> {
-        match self {
-            Self::Streaming { .. } => None,
-            Self::Buffered { output_total, .. } => Some(*output_total),
+        match &self.0 {
+            FsCursorInner::Streaming { .. } => None,
+            FsCursorInner::Buffered { output_total, .. } => Some(*output_total),
         }
     }
 
     fn take_seen_input(&mut self) -> u64 {
-        match self {
-            Self::Streaming { seen_delta, .. } => std::mem::take(seen_delta),
-            Self::Buffered { .. } => 0,
+        match &mut self.0 {
+            FsCursorInner::Streaming { seen_delta, .. } => std::mem::take(seen_delta),
+            FsCursorInner::Buffered { seen_input, .. } => std::mem::take(seen_input),
         }
     }
 
     fn next_item(&mut self) -> Result<Option<Self::Item>> {
-        match self {
-            Self::Buffered { iter, .. } => Ok(iter.next()),
-            Self::Streaming {
+        match &mut self.0 {
+            FsCursorInner::Buffered { iter, .. } => Ok(iter.next()),
+            FsCursorInner::Streaming {
                 entries,
                 stack,
                 selection,
@@ -308,5 +315,41 @@ macro_rules! impl_fs_source {
 
 impl_fs_source!(Entries, |this| (this, None));
 impl_fs_source!(&Entries, |this| (*this, None));
-impl_fs_source!(ScopedEntries, |this| (&this.entries, Some(&this.mandatory_scope)));
+impl_fs_source!(super::OwnedScopedEntries, |this| (&this.0.entries, Some(&this.0.mandatory_scope)));
 impl_fs_source!(&ScopedEntries, |this| (&this.entries, Some(&this.mandatory_scope)));
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn buffered_sorted_rows_reports_scanned_input_count() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "linqr_fs_buffered_seen_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("b.txt"), "bb").unwrap();
+        std::fs::write(dir.join("c.txt"), "ccc").unwrap();
+
+        let files = fs.files(&dir);
+        let mut rows = files
+            .order_by(|f| f.name)
+            .query(|f| f.size >= 2)
+            .rows();
+        let mut names = Vec::new();
+        while let Some(entry) = rows.next_sync().unwrap() {
+            names.push(entry.name);
+        }
+        assert_eq!(names, vec!["b.txt", "c.txt"]);
+        let report = rows.report().expect("finished run has a report");
+        assert_eq!(report.progress.seen, Some(3));
+        assert_eq!(report.progress.yielded, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

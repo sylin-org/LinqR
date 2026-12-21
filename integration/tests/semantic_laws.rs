@@ -244,7 +244,7 @@ fn lookup_uses_the_computed_key_over_a_same_typed_column() -> anyhow::Result<()>
     }
     impl linqr::HasKey for Label {
         type Key = i64;
-        const KEY_FIELD: FieldId = FieldId(1);
+        const KEY_FIELDS: &'static [FieldId] = &[FieldId(1)];
     }
 
     let rows = tickets();
@@ -567,7 +567,7 @@ fn composed_seek_uses_the_source_key_and_inherited_order() -> anyhow::Result<()>
     }
     impl linqr::HasKey for View {
         type Key = i64;
-        const KEY_FIELD: FieldId = FieldId(1);
+        const KEY_FIELDS: &'static [FieldId] = &[FieldId(1)];
     }
     let mut rows = tickets();
     rows[1].points = 10;
@@ -642,8 +642,9 @@ fn composed_refusal_preserves_terminal_demand() {
     }
     let permit = Permit::from_guard(Guard::allow_unclassified().with(HideTitle), ());
     let rows = tickets();
+    let permitted = rows.permit(&permit);
     let bad = || {
-        rows.permit(&permit).order_by(|t| {
+        permitted.order_by(|t| {
             (
                 t.id,
                 if t.points > 0 {

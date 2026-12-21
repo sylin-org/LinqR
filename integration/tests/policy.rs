@@ -137,6 +137,20 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
         .collect::<Vec<_>>();
     assert_eq!(compliant, [1, 3]);
     assert_eq!(violating, [2, 4]);
+
+    // Multi-severity audits select both `Must` and `Warn` findings across Vec and SQLite.
+    let vec_audited = invoices.audit(&policy).run()?;
+    let sql_audited = sqlite.order_by(|i| i.id).audit(&policy).await?;
+    let ids = |rows: &[(Invoice, Vec<linqr::policy::Violation>)]| {
+        rows.iter().map(|(inv, _)| inv.id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&vec_audited), [2, 3, 4]);
+    assert_eq!(ids(&sql_audited), [2, 3, 4]);
+    assert_eq!(vec_audited[1].1.len(), 1);
+    assert_eq!(vec_audited[1].1[0].code, "receipt");
+    assert_eq!(vec_audited[1].1[0].severity, linqr::policy::RuleSeverity::Warn);
+    assert_eq!(ids(&sqlite.order_by(|i| i.id).audit(&policy.only(linqr::policy::RuleSeverity::Must)).await?), [2, 4]);
+    assert_eq!(ids(&sqlite.order_by(|i| i.id).audit(&policy.only(linqr::policy::RuleSeverity::Warn)).await?), [3, 4]);
     for (plan, expected) in [
         (policy.compliant_plan(), compliant),
         (policy.violating_plan(), violating),
@@ -251,12 +265,21 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
         assert_eq!(&selected, expected);
     }
 
-    // Unified `.audit(&policy).await` pushes down violating filter and returns structured explanations:
+    // Unified `.audit(&policy).await` pushes down any-severity violations (`Must` + `Warn`),
+    // while `policy.only(RuleSeverity::Must)` narrows to required failures:
     let mongo_audited = mongo.query(|_| true).audit(&policy).await?;
     let mut audited_ids: Vec<i64> = mongo_audited.iter().map(|(inv, _)| inv.id).collect();
     audited_ids.sort_unstable();
-    assert_eq!(audited_ids, expected_violating);
+    assert_eq!(audited_ids, [2, 3, 4]);
     assert!(mongo_audited.iter().all(|(_, v)| !v.is_empty()));
+
+    let mongo_must = mongo
+        .query(|_| true)
+        .audit(&policy.only(linqr::policy::RuleSeverity::Must))
+        .await?;
+    let mut must_ids: Vec<i64> = mongo_must.iter().map(|(inv, _)| inv.id).collect();
+    must_ids.sort_unstable();
+    assert_eq!(must_ids, expected_violating);
 
     let visibility = visible_to(7);
     let authorization = visibility_policy(&visibility)?;

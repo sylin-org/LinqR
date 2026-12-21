@@ -27,6 +27,14 @@ fn notes(args: Tokens) -> syn::Result<Vec<Attribute>> {
                 return Err(meta.error("duplicate guard option"));
             }
             let value = meta.value()?.parse::<LitStr>()?;
+            if key == "veil"
+                && !matches!(value.value().as_str(), "redact" | "zero" | "last4" | "email")
+            {
+                return Err(Error::new(
+                    value.span(),
+                    "unknown guard veil mode (expected \"redact\", \"zero\", \"last4\", or \"email\")",
+                ));
+            }
             entries.push((key, value));
             Ok(())
         })

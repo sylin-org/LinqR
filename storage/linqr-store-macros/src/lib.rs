@@ -81,6 +81,9 @@ fn expand(
     let mut table: Option<String> = None;
     let parser = syn::meta::parser(|m| {
         if m.path.is_ident("table") {
+            if table.is_some() {
+                return Err(m.error(format!("duplicate `table` option in #[{attr_name}(..)]")));
+            }
             table = Some(identifier(&m.value()?.parse::<LitStr>()?)?);
             Ok(())
         } else {
@@ -99,6 +102,11 @@ fn expand(
         for a in field.attrs.iter().filter(|a| is_field_attr(a)) {
             a.parse_nested_meta(|m| {
                 if m.path.is_ident("column") {
+                    if column.is_some() {
+                        return Err(m.error(format!(
+                            "duplicate `column` option in #[{attr_name}(..)]"
+                        )));
+                    }
                     column = Some(identifier(&m.value()?.parse::<LitStr>()?)?);
                     Ok(())
                 } else {

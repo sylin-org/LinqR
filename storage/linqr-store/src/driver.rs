@@ -19,7 +19,7 @@ use linqr::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedTreeSource,
     RelationshipBackend,
 };
-use linqr::scoped::{NarrowScope, ScopeExt};
+use linqr::scoped::{NarrowScope, ReusableScope, ScopeExt};
 use linqr::{
     AsyncAdapter, AsyncCursor, AsyncExecutor, BoxFuture, Executor, Fetch, FromRow,
     LinqSource, Queryable, ReadyCursor, RowSource, RunFacts, SyncAdapter, SyncCursor,
@@ -72,6 +72,49 @@ pub trait DriverBase: Clone {
     fn explain_error(error: StorageError) -> Self::Explanation;
 }
 
+/// Synchronous live schema verification contract implemented by relational drivers.
+pub trait SyncVerifySchema: DriverBase {
+    fn verify_schema_sync(
+        &self,
+        schema: &'static Schema,
+        relation: &str,
+    ) -> Result<(), StorageError>;
+}
+
+/// Asynchronous live schema verification contract implemented by relational drivers.
+pub trait AsyncVerifySchema<'a>: DriverBase {
+    fn verify_schema_async(
+        self,
+        schema: &'static Schema,
+        relation: String,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+}
+
+/// Lazy live schema verification handle returned by [`Db::verify`] and [`Dataset::verify`].
+/// Call `.run()` on synchronous drivers or `.await` on any async/hybrid driver.
+pub struct VerifyExec<'a, D> {
+    driver: D,
+    schema: &'static Schema,
+    relation: String,
+    _lt: PhantomData<&'a ()>,
+}
+
+impl<D: SyncVerifySchema> VerifyExec<'_, D> {
+    /// Executes live schema verification synchronously.
+    pub fn run(self) -> Result<(), StorageError> {
+        self.driver.verify_schema_sync(self.schema, &self.relation)
+    }
+}
+
+impl<'a, D: AsyncVerifySchema<'a> + 'a> std::future::IntoFuture for VerifyExec<'a, D> {
+    type Output = Result<(), StorageError>;
+    type IntoFuture = BoxFuture<'a, Result<(), StorageError>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        self.driver.verify_schema_async(self.schema, self.relation)
+    }
+}
+
 /// Synchronous physical execution contract.
 pub trait SyncDriver: DriverBase {
     type Cursor<'a>: SyncCursor<Item = Vec<Scalar>, Error = StorageError>
@@ -79,6 +122,14 @@ pub trait SyncDriver: DriverBase {
         Self: 'a;
 
     fn query_rows_sync(&self, req: PhysicalRequest<'_>) -> Result<Vec<Vec<Scalar>>, StorageError>;
+    /// Decodes rows directly into `Out` without materializing per-row `Vec<Scalar>` buffers.
+    /// Drivers can override this to stream typed cells directly from their native row handle.
+    fn query_decoded_sync<Out: FromRow>(
+        &self,
+        req: PhysicalRequest<'_>,
+    ) -> Result<Vec<Out>, StorageError> {
+        decode_rows(self.query_rows_sync(req)?)
+    }
     fn query_count_sync(&self, req: PhysicalRequest<'_>) -> Result<usize, StorageError>;
     fn query_exists_sync(&self, req: PhysicalRequest<'_>) -> Result<bool, StorageError>;
     fn open_cursor_sync<'a>(
@@ -102,6 +153,22 @@ pub trait AsyncDriver<'a>: DriverBase + Send + Sync {
         relations: Vec<String>,
         exact_output_total: bool,
     ) -> BoxFuture<'a, Result<Vec<Vec<Scalar>>, StorageError>>;
+
+    /// Decodes rows directly into `Out` without materializing per-row `Vec<Scalar>` buffers.
+    /// Drivers can override this to stream typed cells directly from their native row handle.
+    fn query_decoded_async<Out: FromRow>(
+        self,
+        template: PhysicalTemplate,
+        params: Vec<Scalar>,
+        relations: Vec<String>,
+        exact_output_total: bool,
+    ) -> BoxFuture<'a, Result<Vec<Out>, StorageError>>
+    where
+        Self: Sized + 'a,
+    {
+        let fut = self.query_rows_async(template, params, relations, exact_output_total);
+        Box::pin(async move { decode_rows(fut.await?) })
+    }
 
     fn query_count_async(
         self,
@@ -512,6 +579,23 @@ impl<'a, D: DriverBase> Db<'a, D> {
     pub fn collection_named<T: Queryable>(&self, name: impl Into<String>) -> Collection<'a, D, T> {
         self.dataset_named(name)
     }
+
+    /// Returns a lazy verifier checking that the live catalog schema for `T`'s default table
+    /// matches `T`'s columns, types, nullability, collation, and primary/unique key.
+    pub fn verify<T: Queryable>(&self) -> VerifyExec<'a, D> {
+        let relation = self.driver.default_relation_name(T::schema());
+        self.verify_named::<T>(relation)
+    }
+
+    /// Returns a lazy verifier checking that the live catalog schema for `name` matches `T`.
+    pub fn verify_named<T: Queryable>(&self, name: impl Into<String>) -> VerifyExec<'a, D> {
+        VerifyExec {
+            driver: self.driver.clone(),
+            schema: T::schema(),
+            relation: name.into(),
+            _lt: PhantomData,
+        }
+    }
 }
 
 // ============================================================================
@@ -532,12 +616,16 @@ pub struct Sealed;
 #[doc(hidden)]
 pub struct Related;
 
-/// A handle the engine derives from a table: a scoped dataset or a relationship filter.
-/// A derived handle is itself a source. A table is a source through a borrow, so a call on it
-/// never consumes it.
+/// Access marker for an internal by-value owned runnable handle derived from a [`ScopedDataset`].
+#[doc(hidden)]
+pub struct OwnedSealed;
+
+/// A handle the engine derives from a table for an intermediate pipeline step (`Related`, `OwnedSealed`).
+/// Open tables and `Sealed` (`ScopedDataset`) handles intentionally do NOT implement `DerivedAccess`;
+/// instead `&Dataset` implements `LinqSource` so querying a `Table` or `ScopedTable` never consumes it.
 #[doc(hidden)]
 pub trait DerivedAccess {}
-impl DerivedAccess for Sealed {}
+impl DerivedAccess for OwnedSealed {}
 impl DerivedAccess for Related {}
 
 #[doc(hidden)]
@@ -613,6 +701,19 @@ impl<D, T: Queryable> Dataset<'_, D, T, Open> {
         self
     }
 
+    /// Returns a lazy verifier checking that the live catalog schema for this dataset matches `T`.
+    pub fn verify<'a>(&self) -> VerifyExec<'a, D>
+    where
+        D: Clone,
+    {
+        VerifyExec {
+            driver: self.input.driver.clone(),
+            schema: T::schema(),
+            relation: self.input.relation.meta().clone(),
+            _lt: PhantomData,
+        }
+    }
+
     pub fn driver(&self) -> &D {
         &self.input.driver
     }
@@ -632,9 +733,28 @@ impl<'a, D: DriverBase, T: Queryable, A: ScopableAccess> ScopeExt for &Dataset<'
     }
 }
 
-impl<D: DriverBase, T: Queryable> NarrowScope for ScopedDataset<'_, D, T> {
+impl<'a, D: DriverBase, T: Queryable> NarrowScope for ScopedDataset<'a, D, T> {
+    type Entity = T;
+    type OwnedSource = Dataset<'a, D, T, OwnedSealed>;
+
     fn narrow(mut self, filter: &Filter<T>) -> Self {
         Arc::make_mut(&mut self.input.relation).push_mandatory_scope(filter);
+        self
+    }
+
+    fn into_owned_source(self) -> Self::OwnedSource {
+        Dataset::bind(self.input)
+    }
+}
+
+impl<'a, D: DriverBase, T: Queryable> ReusableScope for ScopedDataset<'a, D, T> {
+    type Family = D::Family;
+    type Borrowed<'r>
+        = &'r Self
+    where
+        Self: 'r;
+
+    fn borrow_source(&self) -> &Self {
         self
     }
 }
@@ -664,7 +784,7 @@ impl<D: Clone> Clone for StoreJoin<'_, D> {
 
 /// Multi-relation joined source returned by [`StoreJoin`].
 pub type StoreJoinedSource<'a, D, Shape> =
-    Dataset<'a, D, Shape, Sealed, JoinTree<StoreJoin<'a, D>>>;
+    Dataset<'a, D, Shape, Related, JoinTree<StoreJoin<'a, D>>>;
 
 impl<'a, D, Shape> StoreJoinedSource<'a, D, Shape> {
     pub fn tree(&self) -> &JoinTree<StoreJoin<'a, D>> {
@@ -748,8 +868,7 @@ impl<D> PreparedRequest<D> {
     where
         D: SyncDriver,
     {
-        let rows = self.dispatch(|d, req| d.query_rows_sync(req))?;
-        decode_rows::<Out>(rows)
+        self.dispatch(|d, req| d.query_decoded_sync::<Out>(req))
     }
 
     fn count_sync(self) -> Result<usize, StorageError>
@@ -768,8 +887,14 @@ impl<D> PreparedRequest<D> {
     where
         D: SyncDriver,
     {
-        let rows = self.dispatch(|d, req| d.query_rows_sync(req))?;
-        decode_aggregate_row::<Out>(rows)
+        let mut rows = self.dispatch(|d, req| d.query_decoded_sync::<Out>(req))?;
+        if rows.len() != 1 {
+            return Err(StorageError::engine(format!(
+                "expected 1 aggregate row, got {}",
+                rows.len()
+            )));
+        }
+        Ok(rows.pop().expect("checked single aggregate row"))
     }
 
     fn open_sync<'d, 'c, F, Out: FromRow>(
@@ -790,22 +915,18 @@ impl<D> PreparedRequest<D> {
 
     fn fetch_async<'d, Out: FromRow>(
         res: Result<Self, StorageError>,
-    ) -> DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>
+    ) -> BoxFuture<'d, Result<Vec<Out>, StorageError>>
     where
-        D: AsyncDriver<'d>,
+        D: AsyncDriver<'d> + 'd,
     {
-        let fut = match res {
-            Ok(req) => req.driver.query_rows_async(
+        match res {
+            Ok(req) => req.driver.query_decoded_async::<Out>(
                 req.template,
                 req.params,
                 req.relations,
                 req.exact_output_total,
             ),
-            Err(err) => Box::pin(ready(Err(err))),
-        };
-        DecodeRowsFuture {
-            fut,
-            _out: PhantomData,
+            Err(err) => Box::pin(async move { Err(err) }),
         }
     }
 
@@ -831,22 +952,30 @@ impl<D> PreparedRequest<D> {
 
     fn aggregate_async<'d, Out: FromRow>(
         res: Result<Self, StorageError>,
-    ) -> DecodeAggregateFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>
+    ) -> BoxFuture<'d, Result<Out, StorageError>>
     where
-        D: AsyncDriver<'d>,
+        D: AsyncDriver<'d> + 'd,
     {
-        let fut = match res {
-            Ok(req) => req.driver.query_rows_async(
-                req.template,
-                req.params,
-                req.relations,
-                req.exact_output_total,
-            ),
-            Err(err) => Box::pin(ready(Err(err))),
-        };
-        DecodeAggregateFuture {
-            fut,
-            _out: PhantomData,
+        match res {
+            Ok(req) => {
+                let fut = req.driver.query_decoded_async::<Out>(
+                    req.template,
+                    req.params,
+                    req.relations,
+                    req.exact_output_total,
+                );
+                Box::pin(async move {
+                    let mut rows = fut.await?;
+                    if rows.len() != 1 {
+                        return Err(StorageError::engine(format!(
+                            "expected 1 aggregate row, got {}",
+                            rows.len()
+                        )));
+                    }
+                    Ok(rows.pop().expect("checked single aggregate row"))
+                })
+            }
+            Err(err) => Box::pin(async move { Err(err) }),
         }
     }
 
@@ -1027,15 +1156,13 @@ impl<D: SyncDriver, T: Queryable, A: DerivedAccess, I: Input<D, T>> Executor for
     }
 }
 
-impl<'d, D: AsyncDriver<'d>, T: Queryable, A: DerivedAccess, I: Input<D, T>> AsyncExecutor
+impl<'d, D: AsyncDriver<'d> + 'd, T: Queryable, A: DerivedAccess, I: Input<D, T>> AsyncExecutor
     for Dataset<'d, D, T, A, I>
 {
     type Error = StorageError;
-    type FetchFuture<Out: FromRow> =
-        DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
+    type FetchFuture<Out: FromRow> = BoxFuture<'d, Result<Vec<Out>, StorageError>>;
     type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
-    type AggregateFuture<Out: FromRow> =
-        DecodeAggregateFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
+    type AggregateFuture<Out: FromRow> = BoxFuture<'d, Result<Out, StorageError>>;
 
     fn fetch_async<Out: FromRow>(
         self,
@@ -1057,15 +1184,13 @@ impl<'d, D: AsyncDriver<'d>, T: Queryable, A: DerivedAccess, I: Input<D, T>> Asy
     }
 }
 
-impl<'d, D: AsyncDriver<'d>, T: Queryable, A, I: Input<D, T>> AsyncExecutor
+impl<'d, D: AsyncDriver<'d> + 'd, T: Queryable, A, I: Input<D, T>> AsyncExecutor
     for &Dataset<'d, D, T, A, I>
 {
     type Error = StorageError;
-    type FetchFuture<Out: FromRow> =
-        DecodeRowsFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
+    type FetchFuture<Out: FromRow> = BoxFuture<'d, Result<Vec<Out>, StorageError>>;
     type CountFuture = BoxFuture<'d, Result<usize, StorageError>>;
-    type AggregateFuture<Out: FromRow> =
-        DecodeAggregateFuture<BoxFuture<'d, Result<Vec<Vec<Scalar>>, StorageError>>, Out>;
+    type AggregateFuture<Out: FromRow> = BoxFuture<'d, Result<Out, StorageError>>;
 
     fn fetch_async<Out: FromRow>(
         self,

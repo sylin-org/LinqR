@@ -529,3 +529,99 @@ fn an_integer_in_a_float_column_is_read_exactly_or_refused() -> anyhow::Result<(
     }
     Ok(())
 }
+
+#[test]
+fn complex_ends_with_and_nullable_in_set_execute_on_sqlite() -> anyhow::Result<()> {
+    #[derive(Queryable, Clone, Debug, PartialEq)]
+    struct Tagged {
+        id: i64,
+        tag: Option<String>,
+        alt: Option<String>,
+    }
+
+    let db = Sqlite::in_memory()?;
+    let tbl = db.create_table::<Tagged>()?;
+    db.insert(&[
+        Tagged { id: 1, tag: Some("alpha_fix".into()), alt: Some("z".into()) },
+        Tagged { id: 2, tag: None, alt: Some("a".into()) },
+        Tagged { id: -1, tag: Some("nope".into()), alt: Some("a".into()) },
+        Tagged { id: -2, tag: Some("nope".into()), alt: None },
+    ])?;
+
+    let fallback = "fallback_fix".to_string();
+    let matched_ew: Vec<i64> = (&tbl)
+        .query(|r| r.tag.unwrap_or(fallback.clone()).ends_with("fix"))
+        .order_by(|r| r.id)
+        .select(|r| r.id)
+        .all()
+        .run()?;
+    assert_eq!(matched_ew, vec![1, 2]);
+
+    let targets = [Some("a".to_string()), None];
+    let matched_in: Vec<i64> = (&tbl)
+        .query(q!(|r| (if r.id > 0 { r.tag } else { r.alt }).is_in(targets.as_slice())))
+        .order_by(|r| r.id)
+        .select(|r| r.id)
+        .all()
+        .run()?;
+    assert_eq!(matched_in, vec![-2, -1, 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn table_and_db_verify_detect_all_sqlite_schema_drifts() -> anyhow::Result<()> {
+    use linqr_store::SchemaDrift;
+
+    #[derive(Queryable)]
+    struct Item {
+        id: i64,
+        title: String,
+        score: i64,
+    }
+
+    // 1. Managed create_table passes both sync .run() and async .await.
+    let db = Sqlite::in_memory()?;
+    let tbl = db.create_table::<Item>()?;
+    tbl.verify().run()?;
+    db.verify::<Item>().await?;
+
+    // 2. Missing table.
+    let err = db.verify_named::<Item>("missing_tbl").run().unwrap_err();
+    assert!(matches!(
+        err.reason::<SchemaDrift>(),
+        Some(SchemaDrift::MissingTable { table }) if table == "missing_tbl"
+    ));
+
+    // 3. Missing column, type mismatch, nullability mismatch, collation mismatch, missing unique key.
+    let conn = rusqlite::Connection::open_in_memory()?;
+    conn.execute_batch(
+        "CREATE TABLE missing_col (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+         CREATE TABLE bad_type (id INTEGER PRIMARY KEY, title INTEGER NOT NULL, score INTEGER NOT NULL);
+         CREATE TABLE bad_null (id INTEGER PRIMARY KEY, title TEXT NULL, score INTEGER NOT NULL);
+         CREATE TABLE bad_coll (id INTEGER PRIMARY KEY, title TEXT NOT NULL COLLATE NOCASE, score INTEGER NOT NULL);
+         CREATE TABLE no_pk (id INTEGER NOT NULL, title TEXT NOT NULL, score INTEGER NOT NULL);",
+    )?;
+    let raw = Sqlite::from_connection(conn)?;
+
+    assert!(matches!(
+        raw.verify_named::<Item>("missing_col").run().unwrap_err().reason::<SchemaDrift>(),
+        Some(SchemaDrift::MissingColumn { column, .. }) if column == "score"
+    ));
+    assert!(matches!(
+        raw.verify_named::<Item>("bad_type").run().unwrap_err().reason::<SchemaDrift>(),
+        Some(SchemaDrift::TypeMismatch { column, .. }) if column == "title"
+    ));
+    assert!(matches!(
+        raw.verify_named::<Item>("bad_null").run().unwrap_err().reason::<SchemaDrift>(),
+        Some(SchemaDrift::NullabilityMismatch { column, expected_nullable: false, actual_nullable: true, .. }) if column == "title"
+    ));
+    assert!(matches!(
+        raw.verify_named::<Item>("bad_coll").run().unwrap_err().reason::<SchemaDrift>(),
+        Some(SchemaDrift::CollationMismatch { column, expected, actual, .. }) if column == "title" && expected == "BINARY" && actual == "NOCASE"
+    ));
+    assert!(matches!(
+        raw.verify_named::<Item>("no_pk").run().unwrap_err().reason::<SchemaDrift>(),
+        Some(SchemaDrift::MissingUniqueKey { columns, .. }) if columns == &["id"]
+    ));
+    Ok(())
+}

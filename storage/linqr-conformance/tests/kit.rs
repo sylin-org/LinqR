@@ -8,9 +8,16 @@ use linqr_store::*;
 #[derive(Clone)]
 struct ReferenceDriver;
 
-fn map_eval_err(err: EvalError) -> StorageError {
+fn map_input_err(err: EvalError) -> StorageError {
     match err {
         EvalError::NonFiniteFloat | EvalError::InvalidValue(_) => StorageError::value(err),
+        EvalError::UnsupportedJoin(msg) => StorageError::unsupported(msg),
+        other => StorageError::Eval(other),
+    }
+}
+
+fn map_eval_err(err: EvalError) -> StorageError {
+    match err {
         EvalError::UnsupportedJoin(msg) => StorageError::unsupported(msg),
         other => StorageError::Eval(other),
     }
@@ -19,7 +26,7 @@ fn map_eval_err(err: EvalError) -> StorageError {
 fn validate_seed<T: Queryable>(seed: &[T]) -> Result<(), StorageError> {
     for row in seed {
         for scalar in row.leaf_scalars() {
-            scalar.validate().map_err(map_eval_err)?;
+            scalar.validate().map_err(map_input_err)?;
         }
     }
     Ok(())
@@ -27,7 +34,7 @@ fn validate_seed<T: Queryable>(seed: &[T]) -> Result<(), StorageError> {
 
 fn validate_params(params: &[Scalar]) -> Result<(), StorageError> {
     for param in params {
-        param.validate().map_err(map_eval_err)?;
+        param.validate().map_err(map_input_err)?;
     }
     Ok(())
 }

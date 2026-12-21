@@ -13,12 +13,13 @@ use linqr_store::sql::{
     RelationalValue,
 };
 use linqr_store::{
-    enum_value, ArtifactCache, AsyncDriver, BoxFuture, Db, Decimal, DriverBase, ExecutionPlan,
-    ExplainFuture, PhysicalRequest, PhysicalTemplate, PlanCompiler, PlanStep, Real, Scalar, Schema,
+    canonical_finite_f64, decode_from_access, enum_value, exact_int_to_f64, ArtifactCache,
+    AsyncDriver, BoxFuture, Db, Decimal, DecodeError, DriverBase, ExecutionPlan, ExplainFuture,
+    FromRow, PhysicalRequest, PhysicalTemplate, PlanCompiler, PlanStep, RowAccess, Scalar, Schema,
     StepKind, StorageError, ValueKind, ValueType,
 };
 use sqlx::sqlite::SqliteRow;
-use sqlx::{QueryBuilder, Row, SqliteConnection, SqlitePool};
+use sqlx::{QueryBuilder, Row, SqliteConnection, SqlitePool, TypeInfo, ValueRef};
 use std::fmt;
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -92,11 +93,24 @@ fn decode_sqlite_cell(row: &SqliteRow, idx: usize, ty: ValueType) -> Result<Scal
             }
         }
         ValueKind::F64 => {
-            let v: Option<f64> = row.try_get(idx).map_err(map_sqlx_error)?;
-            match v {
-                None => Ok(Scalar::Null),
-                Some(f) if !f.is_finite() => Err(StorageError::value(SqlxRefusal::NonFiniteFloat)),
-                Some(f) => Ok(Scalar::F64(Real(if f == 0.0 { 0.0 } else { f }))),
+            let raw = row.try_get_raw(idx).map_err(map_sqlx_error)?;
+            if raw.is_null() {
+                return Ok(Scalar::Null);
+            }
+            match raw.type_info().name() {
+                "INTEGER" => {
+                    let v: i64 = row.try_get(idx).map_err(map_sqlx_error)?;
+                    exact_int_to_f64(v)
+                }
+                "REAL" => {
+                    let f: f64 = row.try_get(idx).map_err(map_sqlx_error)?;
+                    canonical_finite_f64(f)
+                        .map(Scalar::F64)
+                        .ok_or_else(|| StorageError::value(SqlxRefusal::NonFiniteFloat))
+                }
+                other => Err(StorageError::engine(format!(
+                    "a stored {other} is not a value of type F64"
+                ))),
             }
         }
         ValueKind::Str => {
@@ -121,14 +135,14 @@ fn decode_sqlite_cell(row: &SqliteRow, idx: usize, ty: ValueType) -> Result<Scal
             }
         }
         ValueKind::Uuid => {
-            let v: Option<Vec<u8>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            let v: Option<&[u8]> = row.try_get(idx).map_err(map_sqlx_error)?;
             match v {
                 None => Ok(Scalar::Null),
                 Some(bytes) => {
-                    let arr: [u8; 16] = bytes.try_into().map_err(|b: Vec<u8>| {
+                    let arr: [u8; 16] = bytes.try_into().map_err(|_| {
                         StorageError::engine(format!(
                             "expected 16-byte UUID blob, got {} bytes",
-                            b.len()
+                            bytes.len()
                         ))
                     })?;
                     Ok(Scalar::Uuid(u128::from_be_bytes(arr)))
@@ -136,14 +150,14 @@ fn decode_sqlite_cell(row: &SqliteRow, idx: usize, ty: ValueType) -> Result<Scal
             }
         }
         ValueKind::Decimal => {
-            let v: Option<Vec<u8>> = row.try_get(idx).map_err(map_sqlx_error)?;
+            let v: Option<&[u8]> = row.try_get(idx).map_err(map_sqlx_error)?;
             match v {
                 None => Ok(Scalar::Null),
                 Some(bytes) => {
-                    let arr: [u8; 24] = bytes.try_into().map_err(|b: Vec<u8>| {
+                    let arr: [u8; 24] = bytes.try_into().map_err(|_| {
                         StorageError::engine(format!(
                             "expected 24-byte decimal blob, got {} bytes",
-                            b.len()
+                            bytes.len()
                         ))
                     })?;
                     Decimal::from_ordered_bytes(arr)
@@ -152,11 +166,37 @@ fn decode_sqlite_cell(row: &SqliteRow, idx: usize, ty: ValueType) -> Result<Scal
                 }
             }
         }
-        ValueKind::Enum(meta) => {
-            let v: Option<String> = row.try_get(idx).map_err(map_sqlx_error)?;
+        ValueKind::Vector(dim) => {
+            let v: Option<&[u8]> = row.try_get(idx).map_err(map_sqlx_error)?;
             match v {
                 None => Ok(Scalar::Null),
-                Some(name) => enum_value(meta, &name).ok_or_else(|| {
+                Some(bytes) => {
+                    let expected = usize::from(dim) * 4;
+                    if bytes.len() != expected {
+                        return Err(StorageError::engine(format!(
+                            "expected {expected}-byte vector blob, got {} bytes",
+                            bytes.len()
+                        )));
+                    }
+                    let mut coords = Vec::with_capacity(usize::from(dim));
+                    for chunk in bytes.chunks_exact(4) {
+                        let f = f32::from_le_bytes(chunk.try_into().expect("4-byte chunk"));
+                        if !f.is_finite() {
+                            return Err(StorageError::engine(
+                                "non-finite float coordinate in stored vector blob",
+                            ));
+                        }
+                        coords.push(if f == 0.0 { 0.0 } else { f });
+                    }
+                    Ok(Scalar::Vector(linqr::VectorData::from_slice(&coords)))
+                }
+            }
+        }
+        ValueKind::Enum(meta) => {
+            let v: Option<&str> = row.try_get(idx).map_err(map_sqlx_error)?;
+            match v {
+                None => Ok(Scalar::Null),
+                Some(name) => enum_value(meta, name).ok_or_else(|| {
                     StorageError::engine(format!("`{name}` is not a variant of the stored enum"))
                 }),
             }
@@ -177,6 +217,48 @@ fn decode_sqlite_row(
     (0..outputs.len())
         .map(|i| decode_sqlite_cell(row, i, outputs[i]))
         .collect()
+}
+
+struct SqlxSqliteRowAccess<'r, 'o> {
+    row: &'r SqliteRow,
+    outputs: &'o [ValueType],
+    col: usize,
+    storage_err: Option<StorageError>,
+}
+
+impl RowAccess for SqlxSqliteRowAccess<'_, '_> {
+    #[inline]
+    fn next_scalar(&mut self) -> Result<Option<Scalar>, DecodeError> {
+        let Some(&ty) = self.outputs.get(self.col) else {
+            return Ok(None);
+        };
+        let idx = self.col;
+        self.col += 1;
+        match decode_sqlite_cell(self.row, idx, ty) {
+            Ok(scalar) => Ok(Some(scalar)),
+            Err(err) => {
+                self.storage_err = Some(err);
+                Err(DecodeError("SQLite cell decode failed".into()))
+            }
+        }
+    }
+}
+
+fn decode_sqlite_row_into<Out: FromRow>(
+    row: &SqliteRow,
+    outputs: &[ValueType],
+) -> Result<Out, StorageError> {
+    let mut access = SqlxSqliteRowAccess {
+        row,
+        outputs,
+        col: 0,
+        storage_err: None,
+    };
+    decode_from_access::<Out, _>(&mut access).map_err(|decode_err| {
+        access
+            .storage_err
+            .unwrap_or_else(|| StorageError::engine(decode_err))
+    })
 }
 
 /// Entrypoint for building LinqR [`Db`] handles backed by a SQLx SQLite pool or transaction.
@@ -226,6 +308,16 @@ enum SqliteTarget<'a> {
     PoolRef(&'a SqlitePool),
     PoolOwned(Arc<SqlitePool>),
     Tx(Arc<Mutex<&'a mut SqliteConnection>>),
+}
+
+impl SqliteTarget<'_> {
+    fn pool(&self) -> Option<&SqlitePool> {
+        match self {
+            Self::PoolRef(p) => Some(p),
+            Self::PoolOwned(p) => Some(p),
+            Self::Tx(_) => None,
+        }
+    }
 }
 
 /// [`linqr_store`] driver executing LinqR queries on SQLx SQLite pools and transactions using
@@ -330,10 +422,11 @@ impl<'a> DriverBase for SqlxSqliteDriver<'a> {
 
     fn same_database(&self, other: &Self) -> bool {
         match (&self.target, &other.target) {
-            (SqliteTarget::PoolRef(a), SqliteTarget::PoolRef(b)) => std::ptr::eq(*a, *b),
-            (SqliteTarget::PoolOwned(a), SqliteTarget::PoolOwned(b)) => Arc::ptr_eq(a, b),
             (SqliteTarget::Tx(a), SqliteTarget::Tx(b)) => Arc::ptr_eq(a, b),
-            _ => false,
+            (a, b) => match (a.pool(), b.pool()) {
+                (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.connect_options(), &pb.connect_options()),
+                _ => false,
+            },
         }
     }
 
@@ -356,10 +449,15 @@ impl<'a> DriverBase for SqlxSqliteDriver<'a> {
             let mut steps = Vec::with_capacity(rows.len());
             for row in rows {
                 let detail: String = row.try_get(3).map_err(map_sqlx_error)?;
-                let kind = if detail.contains("SCAN") {
-                    StepKind::Scan
-                } else if detail.contains("SEARCH") || detail.contains("INDEX") {
+                let kind = if detail.contains("SEARCH")
+                    || detail.contains("USING INDEX")
+                    || detail.contains("USING COVERING INDEX")
+                    || detail.contains("USING INTEGER PRIMARY KEY")
+                    || detail.contains("USING PRIMARY KEY")
+                {
                     StepKind::Index
+                } else if detail.contains("SCAN") {
+                    StepKind::Scan
                 } else if detail.contains("USE TEMP B-TREE") {
                     StepKind::Sort
                 } else {
@@ -397,6 +495,26 @@ impl<'a> AsyncDriver<'a> for SqlxSqliteDriver<'a> {
         Box::pin(async move {
             self.exec_template_projected(&template, &params, &relations)
                 .await
+        })
+    }
+
+    fn query_decoded_async<Out: FromRow>(
+        self,
+        template: PhysicalTemplate,
+        params: Vec<Scalar>,
+        relations: Vec<String>,
+        _exact_output_total: bool,
+    ) -> BoxFuture<'a, Result<Vec<Out>, StorageError>>
+    where
+        Self: Sized + 'a,
+    {
+        Box::pin(async move {
+            let (art, _) = compile_cached_sqlite(&template).map_err(StorageError::unsupported)?;
+            let bound = SqliteBindings::new(&art, &params)?;
+            let rows = self.fetch_all_bound("", &bound, &art, &relations).await?;
+            rows.iter()
+                .map(|r| decode_sqlite_row_into::<Out>(r, &art.outputs))
+                .collect()
         })
     }
 
@@ -529,6 +647,139 @@ impl<'a> AsyncDriver<'a> for SqlxSqliteDriver<'a> {
                 };
                 Ok((facts, SqlxCursor::buffered(rows, total)))
             }
+        })
+    }
+}
+
+impl<'a> linqr_store::AsyncVerifySchema<'a> for SqlxSqliteDriver<'a> {
+    fn verify_schema_async(
+        self,
+        schema: &'static Schema,
+        relation: String,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            use linqr_store::sql::{verify_sqlite_catalog, SqliteColumnInfo};
+            let info_sql = "SELECT name, type, \"notnull\", pk FROM pragma_table_xinfo(?1)";
+            let info_rows = match &self.target {
+                SqliteTarget::PoolRef(p) => sqlx::query(info_sql).bind(&relation).fetch_all(*p).await,
+                SqliteTarget::PoolOwned(p) => {
+                    sqlx::query(info_sql)
+                        .bind(&relation)
+                        .fetch_all(p.as_ref())
+                        .await
+                }
+                SqliteTarget::Tx(tx) => {
+                    let mut conn = tx.lock().await;
+                    sqlx::query(info_sql)
+                        .bind(&relation)
+                        .fetch_all(&mut **conn)
+                        .await
+                }
+            }
+            .map_err(map_sqlx_error)?;
+
+            let mut columns = Vec::with_capacity(info_rows.len());
+            for row in &info_rows {
+                columns.push(SqliteColumnInfo {
+                    name: row.try_get::<String, _>(0).map_err(map_sqlx_error)?,
+                    decl_type: row.try_get::<String, _>(1).map_err(map_sqlx_error)?,
+                    notnull: row.try_get::<i64, _>(2).map_err(map_sqlx_error)? != 0,
+                    pk: row.try_get::<i64, _>(3).map_err(map_sqlx_error)?,
+                });
+            }
+
+            let mut unique_indexes = Vec::new();
+            if !columns.is_empty() && !schema.key.is_empty() {
+                let idx_sql =
+                    "SELECT name FROM pragma_index_list(?1) WHERE \"unique\" != 0 AND partial = 0";
+                let idx_rows = match &self.target {
+                    SqliteTarget::PoolRef(p) => {
+                        sqlx::query(idx_sql).bind(&relation).fetch_all(*p).await
+                    }
+                    SqliteTarget::PoolOwned(p) => {
+                        sqlx::query(idx_sql)
+                            .bind(&relation)
+                            .fetch_all(p.as_ref())
+                            .await
+                    }
+                    SqliteTarget::Tx(tx) => {
+                        let mut conn = tx.lock().await;
+                        sqlx::query(idx_sql)
+                            .bind(&relation)
+                            .fetch_all(&mut **conn)
+                            .await
+                    }
+                }
+                .map_err(map_sqlx_error)?;
+
+                let ii_sql = "SELECT name FROM pragma_index_info(?1)";
+                for row in &idx_rows {
+                    let idx_name: String = row.try_get(0).map_err(map_sqlx_error)?;
+                    let ii_rows = match &self.target {
+                        SqliteTarget::PoolRef(p) => {
+                            sqlx::query(ii_sql).bind(&idx_name).fetch_all(*p).await
+                        }
+                        SqliteTarget::PoolOwned(p) => {
+                            sqlx::query(ii_sql)
+                                .bind(&idx_name)
+                                .fetch_all(p.as_ref())
+                                .await
+                        }
+                        SqliteTarget::Tx(tx) => {
+                            let mut conn = tx.lock().await;
+                            sqlx::query(ii_sql)
+                                .bind(&idx_name)
+                                .fetch_all(&mut **conn)
+                                .await
+                        }
+                    }
+                    .map_err(map_sqlx_error)?;
+                    let mut cols = Vec::new();
+                    for r in &ii_rows {
+                        if let Some(c) =
+                            r.try_get::<Option<String>, _>(0).map_err(map_sqlx_error)?
+                        {
+                            cols.push(c);
+                        }
+                    }
+                    if !cols.is_empty() {
+                        unique_indexes.push(cols);
+                    }
+                }
+            }
+
+            let ddl_sql = "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = lower(?1)";
+            let create_sql: Option<String> = match &self.target {
+                SqliteTarget::PoolRef(p) => {
+                    sqlx::query_scalar(ddl_sql)
+                        .bind(&relation)
+                        .fetch_optional(*p)
+                        .await
+                }
+                SqliteTarget::PoolOwned(p) => {
+                    sqlx::query_scalar(ddl_sql)
+                        .bind(&relation)
+                        .fetch_optional(p.as_ref())
+                        .await
+                }
+                SqliteTarget::Tx(tx) => {
+                    let mut conn = tx.lock().await;
+                    sqlx::query_scalar(ddl_sql)
+                        .bind(&relation)
+                        .fetch_optional(&mut **conn)
+                        .await
+                }
+            }
+            .ok()
+            .flatten();
+
+            verify_sqlite_catalog(
+                &relation,
+                schema,
+                &columns,
+                &unique_indexes,
+                create_sql.as_deref(),
+            )
         })
     }
 }

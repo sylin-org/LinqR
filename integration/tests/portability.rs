@@ -665,8 +665,8 @@ fn nested_struct_is_flat_in_sqlite_and_nested_in_documents() {
         ]
     );
     assert_eq!(schema.columns[5].path, ["meta", "severity"]);
-    assert_eq!(schema.key, Some(Incident::F_ID));
-    assert_eq!(Audit::schema().key, None, "a value struct has no key");
+    assert_eq!(schema.key, &[Incident::F_ID]);
+    assert_eq!(Audit::schema().key, &[], "a value struct has no key");
 
     let docs_db = JsonDoc::new();
     docs_db.replace(&data).unwrap();
@@ -821,4 +821,139 @@ fn document_artifacts_are_value_free_and_cached_by_template() {
     )
     .unwrap();
     assert!(r2.is_empty());
+}
+
+#[test]
+fn composite_keys_work_across_vec_sqlite_and_jsondoc() {
+    #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
+    struct TenantTicket {
+        #[linqr(key)]
+        tenant_id: u64,
+        #[linqr(key)]
+        id: u64,
+        points: i64,
+    }
+
+    assert_eq!(TenantTicket::KEY, &[TenantTicket::F_TENANT_ID, TenantTicket::F_ID]);
+
+    let seed = vec![
+        TenantTicket { tenant_id: 2, id: 10, points: 5 },
+        TenantTicket { tenant_id: 1, id: 10, points: 20 },
+        TenantTicket { tenant_id: 1, id: 20, points: 5 },
+        TenantTicket { tenant_id: 2, id: 20, points: 5 },
+    ];
+
+    let sql_db = Sqlite::in_memory().unwrap();
+    let sql_table = sql_db.create_table::<TenantTicket>().unwrap();
+    sql_db.insert(&seed).unwrap();
+    // Duplicate composite primary key is rejected by SQLite's composite PRIMARY KEY constraint.
+    assert!(sql_db.insert(&[TenantTicket { tenant_id: 1, id: 10, points: 99 }]).is_err());
+
+    let doc_db = JsonDoc::new();
+    doc_db.replace(&seed).unwrap();
+    let doc_coll = doc_db.collection::<TenantTicket>();
+
+    // 1. Composite .find((tenant_id, id)) with integer literal inference
+    assert_eq!(seed.find((2, 10)).run().unwrap(), Some(&seed[0]));
+    assert_eq!(sql_table.find((2, 10)).run().unwrap(), Some(seed[0].clone()));
+    assert_eq!(doc_coll.find((2, 10)).run().unwrap(), Some(seed[0].clone()));
+    assert_eq!(seed.find((99, 10)).run().unwrap(), None);
+
+    // 2. Sorting by partial key (`id`) does NOT discard earlier `points` tie-breaker
+    let by_points_then_id = TenantTicket::plan().order_by(|t| t.points).order_by(|t| t.id);
+    let vec_order: Vec<(u64, u64, i64)> = seed
+        .apply(&by_points_then_id)
+        .select(|t| (t.tenant_id, t.id, t.points))
+        .run()
+        .unwrap();
+    let sql_order: Vec<(u64, u64, i64)> = sql_table
+        .apply(&by_points_then_id)
+        .select(|t| (t.tenant_id, t.id, t.points))
+        .run()
+        .unwrap();
+    let doc_order: Vec<(u64, u64, i64)> = doc_coll
+        .apply(&by_points_then_id)
+        .select(|t| (t.tenant_id, t.id, t.points))
+        .run()
+        .unwrap();
+    // For id=10: tenant 2 (points=5) MUST come before tenant 1 (points=20)!
+    assert_eq!(vec_order[0], (2, 10, 5));
+    assert_eq!(vec_order[1], (1, 10, 20));
+    assert_eq!(sql_order[0], (2, 10, 5));
+    assert_eq!(sql_order[1], (1, 10, 20));
+    assert_eq!(doc_order[0], (2, 10, 5));
+    assert_eq!(doc_order[1], (1, 10, 20));
+
+    // 3. Stateless seek_after pages losslessly across duplicate points and duplicate ids
+    let seek_plan = TenantTicket::plan().order_by(|t| t.points);
+    let mut vec_paged = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = seed.apply(&seek_plan).seek_after(cursor.as_ref(), 2).run().unwrap();
+        vec_paged.extend(page.items);
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    let mut sql_paged = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = sql_table.apply(&seek_plan).seek_after(cursor.as_ref(), 2).run().unwrap();
+        sql_paged.extend(page.items);
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    let mut doc_paged = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = doc_coll.apply(&seek_plan).seek_after(cursor.as_ref(), 2).run().unwrap();
+        doc_paged.extend(page.items);
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    assert_eq!(vec_paged.len(), 4);
+    assert_eq!(sql_paged, vec_paged);
+    assert_eq!(doc_paged, vec_paged);
+}
+
+#[test]
+fn synthetic_column_names_do_not_collide_with_user_fields() {
+    #[derive(Queryable, Clone, Debug, PartialEq, Eq)]
+    struct Tricky {
+        id: u64,
+        __gk0: i64,
+        __checked: i64,
+        __g0_0: i64,
+    }
+
+    let seed = vec![
+        Tricky { id: 1, __gk0: 10, __checked: 2, __g0_0: 100 },
+        Tricky { id: 2, __gk0: 10, __checked: 3, __g0_0: 200 },
+        Tricky { id: 3, __gk0: 20, __checked: 4, __g0_0: 300 },
+    ];
+
+    let sql_db = Sqlite::in_memory().unwrap();
+    let sql_table = sql_db.create_table::<Tricky>().unwrap();
+    sql_db.insert(&seed).unwrap();
+
+    let doc_db = JsonDoc::new();
+    doc_db.replace(&seed).unwrap();
+    let doc_coll = doc_db.collection::<Tricky>();
+
+    let plan = Tricky::plan()
+        .group_by(|r| r.__gk0 + 1)
+        .select(|g| (g.key, g.count(), g.sum(|r| r.__checked + r.__g0_0)))
+        .order_by(|r| r.0);
+
+    let expected = seed.apply(&plan).run().unwrap();
+    let sql_actual = sql_table.apply(&plan).run().unwrap();
+    let doc_actual = doc_coll.apply(&plan).run().unwrap();
+    assert_eq!(expected, vec![(11, 2, 305), (21, 1, 304)]);
+    assert_eq!(sql_actual, expected);
+    assert_eq!(doc_actual, expected);
 }

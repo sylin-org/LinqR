@@ -18,11 +18,13 @@ linqr-live = { workspace = true, features = ["mongo", "postgres"] }
 linqr = { workspace = true, features = ["full"] }
 linqr-cedar.workspace = true
 linqr-garde.workspace = true
-linqr-store = { workspace = true, features = ["sql", "doc"] }
+linqr-store = { workspace = true, features = ["sql", "doc", "columnar", "kv"] }
 linqr-sqlite.workspace = true
 linqr-sqlx.workspace = true
 linqr-jsondoc.workspace = true
 linqr-mongodb.workspace = true
+linqr-parquet.workspace = true
+linqr-redb.workspace = true
 rusqlite.workspace = true
 linqr-stream.workspace = true
 linqr-fs.workspace = true

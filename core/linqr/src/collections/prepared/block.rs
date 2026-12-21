@@ -10,31 +10,28 @@ pub enum Rows<'a, T> {
 }
 pub(super) struct Prefix<'a, T>(pub(super) Rows<'a, T>);
 
+#[inline]
+pub(super) fn cmp_ord<N: Ord>(op: CmpOp, lhs: N, rhs: N) -> bool {
+    match op {
+        CmpOp::Eq => lhs == rhs,
+        CmpOp::Ne => lhs != rhs,
+        CmpOp::Lt => lhs < rhs,
+        CmpOp::Le => lhs <= rhs,
+        CmpOp::Gt => lhs > rhs,
+        CmpOp::Ge => lhs >= rhs,
+    }
+}
+
 /// A native comparison can return either the matching positions or the rejected prefix.
-pub(super) trait MatchRows<T>: Sized {
+#[doc(hidden)]
+pub trait MatchRows<T>: Sized {
     type Output;
     fn matching(self, test: impl Fn(&T) -> bool) -> Self::Output;
+    fn matching_dyn(self, test: &dyn Fn(&T) -> bool) -> Self::Output;
 
     #[inline]
     fn compare<N: Copy + Ord>(self, op: CmpOp, rhs: N, read: impl Fn(&T) -> N) -> Self::Output {
-        self.compare_by(op, read, |_| rhs)
-    }
-
-    #[inline]
-    fn compare_by<N: Ord>(
-        self,
-        op: CmpOp,
-        left: impl Fn(&T) -> N,
-        right: impl Fn(&T) -> N,
-    ) -> Self::Output {
-        match op {
-            CmpOp::Eq => self.matching(|r| left(r) == right(r)),
-            CmpOp::Ne => self.matching(|r| left(r) != right(r)),
-            CmpOp::Lt => self.matching(|r| left(r) < right(r)),
-            CmpOp::Le => self.matching(|r| left(r) <= right(r)),
-            CmpOp::Gt => self.matching(|r| left(r) > right(r)),
-            CmpOp::Ge => self.matching(|r| left(r) >= right(r)),
-        }
+        self.matching(|r| cmp_ord(op, read(r), rhs))
     }
 }
 
@@ -44,6 +41,9 @@ impl<T> MatchRows<T> for Rows<'_, T> {
     fn matching(self, test: impl Fn(&T) -> bool) -> u64 {
         self.mask(test)
     }
+    fn matching_dyn(self, test: &dyn Fn(&T) -> bool) -> u64 {
+        self.mask_dyn(test)
+    }
 }
 
 impl<T> MatchRows<T> for Prefix<'_, T> {
@@ -51,6 +51,9 @@ impl<T> MatchRows<T> for Prefix<'_, T> {
     #[inline]
     fn matching(self, test: impl Fn(&T) -> bool) -> usize {
         self.0.rejected_prefix(test)
+    }
+    fn matching_dyn(self, test: &dyn Fn(&T) -> bool) -> usize {
+        self.0.rejected_prefix_dyn(test)
     }
 }
 
@@ -75,28 +78,11 @@ impl<'a, T> Rows<'a, T> {
         }
     }
 
-    #[inline]
     pub fn mask(self, test: impl Fn(&T) -> bool) -> u64 {
-        #[inline]
-        fn bits<T>(rows: &[T], test: impl Fn(&T) -> bool) -> u64 {
-            // The fixed eight-row loop gives LLVM constant bit positions for the hot path.
-            let mut chunks = rows.chunks_exact(8);
-            let mut mask = 0;
-            for (i, chunk) in chunks.by_ref().enumerate() {
-                let chunk: &[T; 8] = chunk.try_into().unwrap();
-                let byte = chunk
-                    .iter()
-                    .rev()
-                    .fold(0u8, |n, r| (n << 1) | u8::from(test(r)));
-                mask |= u64::from(byte) << (8 * i);
-            }
-            let tail = chunks.remainder();
-            if !tail.is_empty() {
-                let byte = tail
-                    .iter()
-                    .rev()
-                    .fold(0u8, |n, r| (n << 1) | u8::from(test(r)));
-                mask |= u64::from(byte) << (rows.len() - tail.len());
+        fn bits<I>(rows: &[I], test: impl Fn(&I) -> bool) -> u64 {
+            let mut mask = 0u64;
+            for (i, row) in rows.iter().enumerate() {
+                mask |= u64::from(test(row)) << i;
             }
             mask
         }
@@ -106,37 +92,51 @@ impl<'a, T> Rows<'a, T> {
         }
     }
 
+    pub(super) fn mask_dyn(self, test: &dyn Fn(&T) -> bool) -> u64 {
+        let mut mask = 0u64;
+        match self {
+            Self::Values(s) => {
+                for (i, row) in s.iter().enumerate() {
+                    mask |= u64::from(test(row)) << i;
+                }
+            }
+            Self::Refs(s) => {
+                for (i, row) in s.iter().enumerate() {
+                    mask |= u64::from(test(row)) << i;
+                }
+            }
+        }
+        mask
+    }
+
     #[inline]
     pub fn compare<N: Copy + Ord>(self, op: CmpOp, rhs: N, read: impl Fn(&T) -> N) -> u64 {
         MatchRows::compare(self, op, rhs, read)
     }
 
-    /// Length of the prefix rejected by a native predicate. A fixed-size group lets
-    /// the compiler unroll the search while retaining source-order short-circuiting.
-    #[inline]
+    /// Length of the prefix rejected by a native predicate.
     pub(super) fn rejected_prefix(self, test: impl Fn(&T) -> bool) -> usize {
-        #[inline]
         fn prefix<I>(rows: &[I], test: impl Fn(&I) -> bool) -> usize {
-            const GROUP: usize = 16;
-            let Some((first, rest)) = rows.split_first() else {
-                return 0;
-            };
-            if test(first) {
-                return 0;
-            }
-            let mut groups = rest.chunks_exact(GROUP);
-            for (i, group) in groups.by_ref().enumerate() {
-                let group: &[I; GROUP] = group.try_into().unwrap();
-                if let Some(j) = group.iter().position(&test) {
-                    return 1 + i * GROUP + j;
+            let mut i = 0;
+            let len = rows.len();
+            while i < len {
+                if test(&rows[i]) {
+                    return i;
                 }
+                i += 1;
             }
-            let tail = groups.remainder();
-            rows.len() - tail.len() + tail.iter().position(test).unwrap_or(tail.len())
+            len
         }
         match self {
             Self::Values(s) => prefix(s, test),
             Self::Refs(s) => prefix(s, |r| test(r)),
+        }
+    }
+
+    pub(super) fn rejected_prefix_dyn(self, test: &dyn Fn(&T) -> bool) -> usize {
+        match self {
+            Self::Values(s) => s.iter().position(test).unwrap_or(s.len()),
+            Self::Refs(s) => s.iter().position(|r| test(r)).unwrap_or(s.len()),
         }
     }
 
@@ -163,7 +163,6 @@ impl<'a, T> Rows<'a, T> {
     /// Each block holds at most 64 lanes. Their 64-bit values always fit
     /// in the corresponding 128-bit accumulator. Only primitive columns use
     /// this path, so dense blocks can zero rejected lanes before widening.
-    #[inline]
     pub(crate) fn integer_sum<N>(self, mask: u64, read: impl Fn(&T, bool) -> N) -> N
     where
         N: Default + std::ops::AddAssign,
@@ -177,7 +176,6 @@ impl<'a, T> Rows<'a, T> {
             .expect("infallible integer read");
             return total;
         }
-        #[inline]
         fn dense<I, N: Default + std::ops::AddAssign>(
             rows: &[I],
             mut mask: u64,
@@ -202,26 +200,43 @@ impl<'a, T> Rows<'a, T> {
         mask: u64,
         mut f: impl FnMut(&T) -> Result<(), EvalError>,
     ) -> Result<(), EvalError> {
-        #[inline]
-        fn selected<I>(
-            items: &[I],
-            mut mask: u64,
-            mut visit: impl FnMut(&I) -> Result<(), EvalError>,
-        ) -> Result<(), EvalError> {
-            if mask == low_bits(items.len()) {
-                return items.iter().try_for_each(visit);
-            }
-            while mask != 0 {
-                let index = mask.trailing_zeros() as usize;
-                visit(&items[index])?;
-                mask &= mask - 1;
-            }
-            Ok(())
-        }
+        self.visit_dyn(mask, &mut f)
+    }
+
+    pub(crate) fn visit_dyn(
+        self,
+        mut mask: u64,
+        visit: &mut dyn FnMut(&T) -> Result<(), EvalError>,
+    ) -> Result<(), EvalError> {
         match self {
-            Self::Values(s) => selected(s, mask, f),
-            Self::Refs(s) => selected(s, mask, |r| f(*r)),
+            Self::Values(items) => {
+                if mask == low_bits(items.len()) {
+                    for item in items {
+                        visit(item)?;
+                    }
+                    return Ok(());
+                }
+                while mask != 0 {
+                    let index = mask.trailing_zeros() as usize;
+                    visit(&items[index])?;
+                    mask &= mask - 1;
+                }
+            }
+            Self::Refs(items) => {
+                if mask == low_bits(items.len()) {
+                    for item in items {
+                        visit(item)?;
+                    }
+                    return Ok(());
+                }
+                while mask != 0 {
+                    let index = mask.trailing_zeros() as usize;
+                    visit(items[index])?;
+                    mask &= mask - 1;
+                }
+            }
         }
+        Ok(())
     }
 }
 

@@ -18,12 +18,15 @@ can report about progress. Unsupported operations return an [error](#errors).
 | Rust collections | `linqr` | Borrow, move or collect rows synchronously (`.run()?`) or via `.await?`. |
 | SQLite | `linqr-sqlite` | `Sqlite::in_memory()` and `Sqlite::open(path)` run synchronously (`.run()?`) or asynchronously (`.await?`, offloading onto one worker per active async connection with zero Tokio dependency). |
 | SQLite through SQLx | `linqr-sqlx` | `SqlxSqlite::pool(pool)` and `SqlxSqlite::tx(&mut tx)` use an existing connection without LinqR functions. See the [headless limits](#storage-types). |
-| PostgreSQL | `linqr-sqlx` | `Postgres::pool(pool)` and `Postgres::tx(&mut tx)` run asynchronous queries through SQLx. |
+| PostgreSQL | `linqr-sqlx` | `Postgres::pool(pool)` and `Postgres::tx(&mut tx)` run asynchronous queries through SQLx; call `.with_pgvector()` to enable `vector(N)` columns and native `<->`/`<=>`/`<#>` distance pushdown. |
 | JSON documents | `linqr-jsondoc` | `JsonDoc::new()` executes document pipelines in process with `serde_json`. Use `.run()?` or `.await?`. |
 | MongoDB | `linqr-mongodb` | `MongoSync::db(&db)` runs synchronously (`.run()?`); `Mongo::db(&db)` and `Mongo::connect(..)` use the native async driver (`.await?`). |
+| Apache Parquet | `linqr-parquet` | `Parquet::in_memory()` and `Parquet::open_dir(path)` query Parquet files and Arrow `RecordBatch`es in process with `ProjectionMask` column pruning and sound row-group min/max/null skipping. Use `.run()?` or `.await?`. |
+| redb | `linqr-redb` | `Redb::in_memory()` and `Redb::open(path)` query single-file or in-memory pure-Rust key-value tables with order-preserving B-tree `PointGet`, `MultiPointGet`, and `KeyRange` pushdown. Use `.run()?` or `.await?`. |
+| Qdrant | `linqr-qdrant` | `Qdrant::connect(url)` queries live Qdrant vector collections over REST with pre-filtered `/points/query` pushdown, default `SearchMode::Exact`, and opt-in `SearchMode::Approximate { hnsw_ef }`. Use `.run()?` or `.await?`. |
 | Live streams | `linqr-stream` | `Feed` consumes an async stream as rows arrive. |
 | Files | `linqr-fs` | [List entries or follow changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
-| Guarded wire JSON | `linqr-wire` | Exposes `Guard`-filtered JSON Schema / MCP descriptors and executes bounded `ScalarRow` JSON queries: every request has a row limit, a field sorts once, a filter nests at most 64 levels and its `in` lists hold at most 1,024 values together. Comparisons and `in` lists bind JSON numbers to the field’s float width. Values outside the finite range are refused. |
+| Guarded wire JSON | `linqr-wire` | Exposes `Guard`-filtered JSON Schema / MCP descriptors (including operator-discriminated filter branches and `outputSchema`) and executes bounded JSON queries and analytical terminals (`rows`, `distinct`, `count`, `exists`, `summarize`, `group_by`, `istarts_with`, `iends_with`): every request has a row limit, a field sorts once, veiled columns are rejected on `group_by`, a filter nests at most 64 levels and its `in` lists hold at most 1,024 values together. Comparisons and `in` lists bind JSON numbers to the field’s float width. Values outside the finite range are refused. |
 
 ## Try the ticket queries
 
@@ -150,16 +153,17 @@ read and write through the schema without `serde`. Document field renaming is un
 ### Storage types
 
 SQLite uses `INTEGER`, `REAL`, `TEXT` and `BLOB`. A timestamp is microseconds, a date is days,
-and a UUID is 16 bytes. Store `Decimal` as a **24-byte BLOB** using `Decimal::to_ordered_bytes()`.
+a UUID is 16 bytes, and a `Vector<N>` is a `4 * N`-byte `BLOB` of packed little-endian finite `f32`
+coordinates. Store `Decimal` as a **24-byte BLOB** using `Decimal::to_ordered_bytes()`.
 Decode it with `Decimal::from_ordered_bytes`. This encoding preserves numeric order and equality.
 The managed store registers functions for checked integer, float and decimal arithmetic, Unicode
-case folding, and exact float `IN` set membership (encoded via compact binary payloads without
-`serde_json`).
+case folding, exact vector distances (`VEC_L2`, `VEC_COSINE`, `VEC_INNER`), and exact float `IN`
+set membership (encoded via compact binary payloads without `serde_json`).
 
 **Headless SQLite** covers `compile_sqlite`, `compile_sqlite_where` and
 `SqlxSqlite`. These paths cannot assume functions are installed on the target
 connection. They refuse checked arithmetic, checked sums, floating-point set
-membership and Unicode case conversion. This includes `ieq` and `icontains`,
+membership, vector distance operators, and Unicode case conversion. This includes `ieq` and `icontains`,
 even with an ASCII search term. Use managed SQLite for these operations.
 Both SQLite modes store signed 64-bit integers. Choose an explicit unique
 ordering for a stable page.
@@ -176,11 +180,35 @@ precision. Infinite dates and times and values outside the shared finite range r
 `StorageError::Value`.
 
 JsonDoc uses `serde_json` and a typed representation that encodes byte strings, decimals,
-timestamps and UUIDs losslessly. MongoDB uses native double, `Decimal128`, date and binary types.
+timestamps, UUIDs, and `Vector<N>` (as finite JSON float arrays) losslessly, and evaluates
+`l2_distance`, `cosine_distance`, and `inner_product` natively. MongoDB uses native double,
+`Decimal128`, date and binary types.
 MongoDB stores a `Date` as midnight on that date. It orders binary data by length first, so the
 adapter refuses `BytesOrder` and `min` or `max` on `Vec<u8>`. Because MongoDB's `$toLower` and
 `$toUpper` fold ASCII only, `linqr-mongodb` refuses `CaseFold` (`to_lowercase`, `to_uppercase`,
-`icontains`, `istarts_with`, `iends_with`, `ieq`).
+`icontains`, `istarts_with`, `iends_with`, `ieq`). Plain PostgreSQL (`linqr-sqlx`) and
+`linqr-mongodb` refuse `VectorDistance`; enabling `.with_pgvector()` on `linqr-sqlx` maps
+`Vector<N>` to PostgreSQL `vector(N)`, pushes `l2_distance` (`<->`), `cosine_distance` (`<=>`
+with non-finite zero-norm guards), and `inner_product` (`-(a <#> b)` with HNSW-friendly
+`ORDER BY col <#> $1 ASC` for descending Top-K), verifies `vector(N)` dimensions in `verify()`,
+and recommends HNSW indexes via `linqr_store::sql::advise_indexes`.
+
+Parquet (`linqr-parquet`) maps columns to native Arrow/Parquet types: `Boolean`, `Int64`, `UInt64`,
+`Float64`, `Utf8`, `Binary`, `Date32`, `Timestamp(Microsecond, UTC)`, `FixedSizeBinary(16)` for
+`Uuid`, `FixedSizeBinary(24)` (`Decimal::to_ordered_bytes()`) for `Decimal`, and
+`FixedSizeList<Float32>` for `Vector<N>`. `linqr_store::columnar` projects only referenced leaf
+columns via Parquet `ProjectionMask` and prunes row groups using infallible stage-0 and
+mandatory-scope min/max/null statistics.
+
+Redb (`linqr-redb`) stores rows in a compact binary format keyed by order-preserving byte encodings
+(`linqr_store::kv`) of the entity's `#[linqr(key)]` (or `id`) columns, pushing leading infallible
+key predicates directly into B-tree `PointGet`, `MultiPointGet`, and `KeyRange` scans.
+
+Qdrant (`linqr-qdrant`) stores columns as Qdrant point payloads with named `Euclid`, `Cosine`, and
+`Dot` vectors per `Vector<N>` column. `linqr_store::vector` pushes infallible metadata pre-filters
+and Top-K vector rankings directly to `/points/query` (`SearchMode::Exact` by default, or opt-in
+`SearchMode::Approximate { hnsw_ef }`), falling back to pre-filtered `/points/scroll` for arbitrary
+relational, grouped, and joined queries.
 
 A document store holds what any writer put there. On JsonDoc and MongoDB, a comparison is
 false for a document that lacks the compared field, holds null in it, or holds an enum name
@@ -196,17 +224,18 @@ engine evaluates on such a stored integer is not checked.
 
 ## Grouping and joins
 
-Collections, managed SQLite, PostgreSQL, JsonDoc and MongoDB support row queries,
+Collections, managed SQLite, PostgreSQL, JsonDoc, MongoDB, Parquet, Redb and Qdrant support row queries,
 count, existence, bounded cardinality, distinct values, stateless keyset pagination
 (`seek_after`), dynamic `ScalarRow` projection (`select_fields`), projected groups,
 relationship filters (`with` / `without` / `has` / `lacks`), composite-key inner joins,
 `left_join` and [aggregates](QUERY.md#group-members-or-compute-measures).
 
-To run a multi-relation query on SQLite, PostgreSQL, JsonDoc or MongoDB, obtain the input
-`Dataset` handles (`table` or `collection`) from one `Db` binding (`Sqlite`, `Postgres`,
-`JsonDoc`, `MongoSync`, or `Mongo`). Each side's mandatory `.scoped(..)` or `.scoped_permit(..)`
-filter and pre-join stages apply before matching, and cross-database handle combinations are
-refused before sending a command.
+To run a multi-relation query on SQLite, PostgreSQL, JsonDoc, MongoDB, Parquet, Redb or Qdrant, obtain the
+input `Dataset` handles (`table`, `collection`, or `dataset`) from one `Db` binding (`Sqlite`,
+`Postgres`, `JsonDoc`, `MongoSync`, `Mongo`, `Parquet`, `Redb`, or `Qdrant`). Each side's mandatory
+`.scoped(..)` or `.scoped_permit(..)` filter and pre-join stages apply before matching, and
+cross-database handle combinations are refused before sending a command (use `.seam()` /
+`.seam_async()` for explicit cross-source joins).
 
 A filter written after a join or a grouping tests only the rows the earlier filters kept,
 each input's mandatory scope included. A SQL planner may move such a filter down beside the
@@ -317,62 +346,63 @@ assert_eq!(error.reason::<SqliteRefusal>(), Some(&SqliteRefusal::IntegerArithmet
 ```
 
 Use `reason::<T>()` to inspect a nested cause such as `SqliteRefusal`, `SqlxRefusal`,
-`MongoRefusal` or `JsonDocRefusal`.
+`MongoRefusal`, `JsonDocRefusal`, `ParquetRefusal`, `RedbRefusal`, or `QdrantRefusal`.
 
 ## Conformance matrix
 
 Each column below represents an execution mode. `certify` checks its results and
-runs 27 deliberately altered implementations to test the suite itself. Each mode
+runs 28 deliberately altered implementations to test the suite itself. Each mode
 must pass all six mandatory capabilities. A refusal means the mode cannot cover
 the entire capability. Individual queries in that category may still work.
 For instance, a simple distinct projection can work on SQLx SQLite even though
 the full distinct suite includes checked expressions.
 
 The [verification guide](VERIFICATION.md) lists the server versions and commands.
-JsonDoc exercises the shared document compiler in process. Only the MongoDB
-column measures execution on a live MongoDB server.
+JsonDoc, Parquet and Redb run in process. PostgreSQL, PostgreSQL + `pgvector`,
+MongoDB and Qdrant measure execution against live servers.
 
-| Capability | Mandatory | Managed SQLite | SQLx SQLite | PostgreSQL 19 | `linqr-jsondoc` | `linqr-mongodb` (live) |
-| --- | --- | --- | --- | --- | --- | --- |
-| `BasicFilter` | yes | verified | verified | verified | verified | verified |
-| `NullableTwoValuedEq` | yes | verified | verified | verified | verified | verified |
-| `InSet` |  | verified | verified | verified | verified | verified |
-| `TotalOrderSort` | yes | verified | verified | verified | verified | verified |
-| `WindowTakeOffset` | yes | verified | verified | verified | verified | verified |
-| `CheckedProjection` |  | verified | refused | verified | verified | verified |
-| `WindowedCount` | yes | verified | verified | verified | verified | verified |
-| `WindowedExists` | yes | verified | verified | verified | verified | verified |
-| `BoundedCount` |  | verified | verified | verified | verified | verified |
-| `CheckedSum` |  | verified | refused | verified | verified | verified |
-| `CountAndCheckedSum` |  | verified | refused | verified | verified | verified |
-| `WholeQueryExtremesAndAvg` |  | verified | refused | verified | verified | verified |
-| `GroupByAggregate` |  | verified | refused | verified | verified | verified |
-| `MultiBlockStageBarrier` |  | verified | refused | verified | verified | verified |
-| `StringContains` |  | verified | verified | verified | verified | verified |
-| `StringEndsWith` |  | verified | verified | verified | verified | verified |
-| `CaseFold` |  | verified | refused | verified | verified | refused: `$toLower`/`$toUpper` fold ASCII only |
-| `TextPattern` |  | refused | refused | refused | refused | refused |
-| `DistinctStage` |  | verified | refused | verified | verified | verified |
-| `DecimalColumnAndArith` |  | verified | refused | verified | verified | verified |
-| `ExactDecimalDivision` |  | verified | refused | refused | verified | refused |
-| `UnsignedAndFloatArith` |  | verified | refused | verified | verified | verified |
-| `OptionOrder` |  | verified | verified | verified | verified | verified |
-| `SemiJoinWithWithout` |  | verified | verified | verified | verified | verified |
-| `InnerJoinProjectAndGroup` |  | verified | refused | verified | verified | verified |
-| `CompositeAndLeftJoin` |  | verified | verified | verified | verified | verified |
-| `Utf8ByteLen` |  | verified | verified | verified | verified | verified |
-| `UnicodeCharCount` |  | verified | verified | verified | verified | verified |
-| `NulInText` |  | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by executing it | verified by executing it |
-| `EnumDeclarationOrderSort` |  | verified | verified | verified | verified | verified |
-| `EnumOrderedComparison` |  | verified | verified | verified | verified | verified |
-| `NestedValuePath` |  | verified | verified | verified | verified | verified |
-| `IntegerWidths` |  | verified | verified | verified | verified | verified |
-| `CharColumn` |  | verified | verified | verified | verified | verified |
-| `BytesEquality` |  | verified | verified | verified | verified | verified |
-| `BytesOrder` |  | verified | verified | verified | verified | refused: the server orders binary data by length first |
-| `FloatOrder` |  | verified | verified | verified | verified | verified |
-| `NonFiniteFloatGuard` |  | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value |
-| `TimestampOrder` |  | verified | verified | verified | verified | verified |
-| `SubMillisecondTimestamps` |  | verified | verified | verified | verified | refused: a BSON date holds milliseconds |
-| `DateOrder` |  | verified | verified | verified | verified | verified |
-| `UuidColumn` |  | verified | verified | verified | verified | verified |
+| Capability | Mandatory | Managed SQLite | SQLx SQLite | PostgreSQL 19 | PostgreSQL + `pgvector` | `linqr-jsondoc` | `linqr-mongodb` (live) | `linqr-parquet` | `linqr-redb` | `linqr-qdrant` (live) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `BasicFilter` | yes | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `NullableTwoValuedEq` | yes | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `InSet` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `TotalOrderSort` | yes | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `WindowTakeOffset` | yes | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `CheckedProjection` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `WindowedCount` | yes | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `WindowedExists` | yes | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `BoundedCount` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `CheckedSum` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `CountAndCheckedSum` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `WholeQueryExtremesAndAvg` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `GroupByAggregate` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `MultiBlockStageBarrier` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `StringContains` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `StringEndsWith` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `CaseFold` |  | verified | refused | verified | verified | verified | refused: `$toLower`/`$toUpper` fold ASCII only | verified | verified | verified |
+| `TextPattern` |  | refused | refused | refused | refused | refused | refused | verified | verified | verified |
+| `DistinctStage` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `DecimalColumnAndArith` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `ExactDecimalDivision` |  | verified | refused | refused | refused | verified | refused | verified | verified | verified |
+| `UnsignedAndFloatArith` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `OptionOrder` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `SemiJoinWithWithout` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `InnerJoinProjectAndGroup` |  | verified | refused | verified | verified | verified | verified | verified | verified | verified |
+| `CompositeAndLeftJoin` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `Utf8ByteLen` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `UnicodeCharCount` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `NulInText` |  | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by executing it | verified by executing it | verified by executing it | verified by executing it | verified by executing it |
+| `EnumDeclarationOrderSort` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `EnumOrderedComparison` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `NestedValuePath` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `IntegerWidths` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `CharColumn` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `BytesEquality` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `BytesOrder` |  | verified | verified | verified | verified | verified | refused: the server orders binary data by length first | verified | verified | verified |
+| `FloatOrder` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `NonFiniteFloatGuard` |  | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value | verified by rejecting the value |
+| `TimestampOrder` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `SubMillisecondTimestamps` |  | verified | verified | verified | verified | verified | refused: a BSON date holds milliseconds | verified | verified | verified |
+| `DateOrder` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `UuidColumn` |  | verified | verified | verified | verified | verified | verified | verified | verified | verified |
+| `VectorDistance` |  | verified | refused | refused | verified | verified | refused | verified | verified | verified |

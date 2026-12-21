@@ -16,8 +16,8 @@
 //! independently of a database. The logical plan types are re-exported here.
 
 pub use linqr::entity::{
-    ColType, ColumnDef, DecodeError, EncodeError, FromRow, Queryable, QueryableEnum,
-    Schema, SymVal,
+    decode_from_access, ColType, ColumnDef, DecodeError, EncodeError, FromRow, Queryable,
+    QueryableEnum, RowAccess, Schema, SymVal,
 };
 pub use linqr::ir::*;
 pub use linqr::join::*;
@@ -25,127 +25,12 @@ pub use linqr::query::{AsyncExecutor, BoxFuture, Collect, Executor, Fetch, LinqS
 pub use linqr::value::{Date, Decimal, Timestamp, Uuid};
 
 use std::collections::HashSet;
-use std::fmt;
+use std::sync::Arc;
 
-/// An adapter's own account of what went wrong: any error type it defines.
-pub type Reason = Box<dyn std::error::Error + Send + Sync + 'static>;
-
-/// The outcome of an adapter operation that did not succeed. It is one type for every adapter.
-///
-/// Match the variant to handle a failure across providers. Use [`reason`](StorageError::reason)
-/// to inspect an adapter's own error when the caller knows its type.
-///
-/// ```
-/// use linqr_store::StorageError;
-/// use std::io::{Error, ErrorKind};
-///
-/// let error = StorageError::engine(Error::from(ErrorKind::ConnectionReset));
-/// assert_eq!(error.reason::<Error>().unwrap().kind(), ErrorKind::ConnectionReset);
-/// ```
-///
-/// A layer between an adapter and the caller may wrap the adapter's reason in its own error,
-/// keeping the original as that error's source.
-#[derive(Debug)]
-pub enum StorageError {
-    /// The adapter cannot express this query, and says so instead of approximating it.
-    Unsupported(Reason),
-    /// The adapter cannot hold, bind or return this value exactly.
-    Value(Reason),
-    /// The query itself fails, as it would over a Rust collection (overflow, division by zero).
-    Eval(EvalError),
-    /// The engine reported a failure.
-    Engine(Reason),
-}
-
-impl StorageError {
-    pub fn unsupported(reason: impl Into<Reason>) -> Self {
-        StorageError::Unsupported(reason.into())
-    }
-    pub fn value(reason: impl Into<Reason>) -> Self {
-        StorageError::Value(reason.into())
-    }
-    pub fn engine(reason: impl Into<Reason>) -> Self {
-        StorageError::Engine(reason.into())
-    }
-
-    /// True when the adapter declined rather than failed.
-    pub fn is_refusal(&self) -> bool {
-        matches!(self, StorageError::Unsupported(_) | StorageError::Value(_))
-    }
-
-    /// The reason, if it is a `T`. Looks through wrapping errors, so a reason an intermediate
-    /// layer wrapped is still found.
-    pub fn reason<T: std::error::Error + 'static>(&self) -> Option<&T> {
-        let mut next = std::error::Error::source(self);
-        while let Some(error) = next {
-            if let Some(found) = error.downcast_ref::<T>() {
-                return Some(found);
-            }
-            next = error.source();
-        }
-        None
-    }
-}
-
-/// Decode a normalized row after the driver has converted native values to scalars.
-pub fn decode_row<Out: FromRow>(row: Vec<Scalar>) -> Result<Out, StorageError> {
-    Out::try_from_row(&mut row.into_iter()).map_err(StorageError::engine)
-}
-
-/// Decode a result set in order, stopping at the first malformed row.
-pub fn decode_rows<Out: FromRow>(rows: Vec<Vec<Scalar>>) -> Result<Vec<Out>, StorageError> {
-    rows.into_iter().map(decode_row).collect()
-}
-
-impl From<EvalError> for StorageError {
-    fn from(e: EvalError) -> Self {
-        StorageError::Eval(e)
-    }
-}
-impl fmt::Display for StorageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            StorageError::Unsupported(reason) => {
-                write!(f, "the adapter cannot express this query: {reason}")
-            }
-            StorageError::Value(reason) => {
-                write!(f, "the adapter cannot hold this value: {reason}")
-            }
-            StorageError::Eval(error) => write!(f, "the query failed: {error}"),
-            StorageError::Engine(reason) => write!(f, "the engine failed: {reason}"),
-        }
-    }
-}
-impl std::error::Error for StorageError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            StorageError::Unsupported(reason)
-            | StorageError::Value(reason)
-            | StorageError::Engine(reason) => Some(reason.as_ref()),
-            StorageError::Eval(error) => Some(error),
-        }
-    }
-}
-
-/// True if a string value, or a string inside a list, contains a NUL character. Several engines
-/// cannot hold one.
-pub fn contains_nul(value: &Scalar) -> bool {
-    match value {
-        Scalar::Str(s) => s.contains('\0'),
-        Scalar::List(items) => items.iter().any(contains_nul),
-        _ => false,
-    }
-}
-
-/// The value of an enum whose variant is called `name`, or `None` if it has no such variant.
-pub fn enum_value(meta: EnumMeta, name: &str) -> Option<Scalar> {
-    meta.rank(name).map(|ord| {
-        Scalar::Sym(SymVal {
-            ord: ord as u16,
-            variants: meta.variants,
-        })
-    })
-}
+mod error;
+mod eval;
+pub use error::*;
+pub use eval::*;
 
 // ============================================================================
 // Physical template (holds no parameter or relation values) and stage fuser
@@ -704,7 +589,7 @@ fn map_demand<T: Queryable>(
 fn partition_and_fuse_stages(
     arena: &mut PlanArena,
     ordered_stages: Vec<LoweredStage>,
-    unique_key: Option<FieldId>,
+    unique_key: &'static [FieldId],
     final_order_sens: bool,
 ) -> Result<(Vec<GroupSegment>, Vec<QueryBlock>), EvalError> {
     let fuse = |arena: &mut PlanArena, stages, groups: &[GroupSegment], ordered| {
@@ -769,7 +654,7 @@ pub fn lower_to_physical<T: Queryable>(
 #[derive(Clone)]
 enum RelationOp<Meta> {
     Logical {
-        arena: PlanArena,
+        arena: Arc<PlanArena>,
         stage: LogicalStage,
     },
     SemiJoin {
@@ -786,10 +671,10 @@ enum RelationOp<Meta> {
 #[derive(Clone)]
 pub struct StorageRelation<Meta> {
     schema: &'static Schema,
-    unique_key: Option<FieldId>,
+    unique_key: &'static [FieldId],
     leaves: usize,
     meta: Meta,
-    mandatory_scope: Vec<(PlanArena, ExprId)>,
+    mandatory_scope: Vec<(Arc<PlanArena>, ExprId)>,
     capture_error: Option<CaptureError>,
     ops: Vec<RelationOp<Meta>>,
 }
@@ -803,9 +688,10 @@ impl<Meta> StorageRelation<Meta> {
         let capture_error = mandatory_scope.and_then(|scope| scope.capture_error());
         let mut scope_preds = Vec::new();
         if let Some(scope_plan) = mandatory_scope {
+            let shared_arena = Arc::new(scope_plan.arena().clone());
             for st in scope_plan.stages() {
                 if let LogicalStage::Filter(fid) = st {
-                    scope_preds.push((scope_plan.arena().clone(), *fid));
+                    scope_preds.push((Arc::clone(&shared_arena), *fid));
                 }
             }
         }
@@ -840,9 +726,10 @@ impl<Meta> StorageRelation<Meta> {
     pub fn push_mandatory_scope<T: Queryable>(&mut self, scope: &LogicalPlan<T>) {
         debug_assert_eq!(self.schema, T::schema());
         self.capture_error = self.capture_error.or_else(|| scope.capture_error());
+        let shared_arena = Arc::new(scope.arena().clone());
         for st in scope.stages() {
             if let LogicalStage::Filter(fid) = st {
-                self.mandatory_scope.push((scope.arena().clone(), *fid));
+                self.mandatory_scope.push((Arc::clone(&shared_arena), *fid));
             }
         }
     }
@@ -853,9 +740,13 @@ impl<Meta> StorageRelation<Meta> {
         if self.capture_error.is_some() {
             return;
         }
+        if plan.stages().is_empty() {
+            return;
+        }
+        let shared_arena = Arc::new(plan.arena().clone());
         for st in plan.stages() {
             self.ops.push(RelationOp::Logical {
-                arena: plan.arena().clone(),
+                arena: Arc::clone(&shared_arena),
                 stage: st.clone(),
             });
         }
@@ -1237,492 +1128,6 @@ fn lower_join<'a, Shape: Queryable, Leaf, Meta: Clone + 'a, E: From<EvalError>>(
         Some(PhysicalJoinSpec { base, steps }),
     )?;
     Ok((first, template, params, relations))
-}
-
-// ============================================================================
-// Reference evaluators (single-relation & multi-relation)
-// ============================================================================
-
-/// Converts a slice of entities into leaf-scalar rows suitable for [`eval_fused_multi_projected`].
-pub fn relation_rows<T: Queryable>(dataset: &[T]) -> Vec<Vec<Scalar>> {
-    dataset.iter().map(Queryable::leaf_scalars).collect()
-}
-
-/// Select in row order until a block needs its whole input. Only an outer
-/// existence request bounds the final segment. A subquery keeps its own demand.
-fn eval_blocks<R>(
-    blocks: &[QueryBlock],
-    params: &[Scalar],
-    mut rows: Vec<R>,
-    exists: bool,
-    mut predicate: impl FnMut(ExprId, &R) -> Result<Scalar, EvalError>,
-    mut materialize: impl FnMut(&QueryBlock, Vec<R>) -> Result<Vec<R>, EvalError>,
-) -> Result<Vec<R>, EvalError> {
-    let mut selection = linqr::collections::prepared::RowSelection::default();
-    let mut test = |id: &ExprId, row: &R| predicate(*id, row).map(|v| v == Scalar::Bool(true));
-    for block in blocks {
-        if let Some(id) = block.filter {
-            selection.filter(id);
-        }
-        if !block.semi_joins.is_empty() || matches!(block.ordering, PhysicalOrdering::By(_)) {
-            rows = materialize(block, std::mem::take(&mut selection).apply(rows, &mut test)?)?;
-        }
-        let WindowBounds { skip, take } = block.window.resolve(params);
-        if skip > 0 {
-            selection.skip(skip as usize);
-        }
-        if let Some(n) = take {
-            selection.take(n as usize);
-        }
-    }
-    if exists {
-        selection.take(1);
-    }
-    selection.apply(rows, test)
-}
-
-fn eval_field_blocks_multi(
-    nodes: &[TypedNode],
-    params: &[Scalar],
-    blocks: &[QueryBlock],
-    relations: &[Vec<Vec<Scalar>>],
-    rows: Vec<Vec<Scalar>>,
-    exists: bool,
-) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    eval_blocks(
-        blocks,
-        params,
-        rows,
-        exists,
-        |id, row| eval_fields(nodes, params, id, &|f| row[f.0 as usize].clone()),
-        |block, mut rows| {
-            for sj in &block.semi_joins {
-                let right_rows =
-                    eval_subquery_rows(&sj.right, sj.relation_slot, params, relations)?;
-                let key_slots: Vec<(FieldId, usize)> = sj.key_slots().collect();
-                let mut right_keys: HashSet<Vec<Scalar>> =
-                    HashSet::with_capacity(right_rows.len());
-                for rr in &right_rows {
-                    let mut key = Vec::with_capacity(key_slots.len());
-                    let mut has_null = false;
-                    for &(_, rslot) in &key_slots {
-                        let k = rr[rslot].clone().checked()?;
-                        has_null |= k == Scalar::Null;
-                        key.push(k);
-                    }
-                    if !has_null {
-                        right_keys.insert(key);
-                    }
-                }
-                let mut next = Vec::with_capacity(rows.len());
-                for r in rows {
-                    let mut key = Vec::with_capacity(key_slots.len());
-                    let mut has_null = false;
-                    for &(lk, _) in &key_slots {
-                        let k = r[lk.0 as usize].clone().checked()?;
-                        has_null |= k == Scalar::Null;
-                        key.push(k);
-                    }
-                    let matched = !has_null && right_keys.contains(&key);
-                    if matched == sj.presence {
-                        next.push(r);
-                    }
-                }
-                rows = next;
-            }
-            if let PhysicalOrdering::By(keys) = &block.ordering {
-                sort_field_rows_by_keys(&mut rows, nodes, params, keys)?;
-            }
-            Ok(rows)
-        },
-    )
-}
-
-fn eval_group_blocks(
-    nodes: &[TypedNode],
-    params: &[Scalar],
-    generation: u16,
-    blocks: &[QueryBlock],
-    rows: Vec<Vec<Scalar>>,
-    exists: bool,
-) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    eval_blocks(
-        blocks,
-        params,
-        rows,
-        exists,
-        |id, row| eval_group_row(nodes, params, id, generation, row),
-        |block, mut rows| {
-            assert!(block.semi_joins.is_empty(), "semi-join after grouping");
-            if let PhysicalOrdering::By(keys) = &block.ordering {
-                sort_scalar_rows_by_keys(&mut rows, nodes, params, generation, keys)?;
-            }
-            Ok(rows)
-        },
-    )
-}
-
-fn eval_subquery_rows(
-    sub: &PhysicalSubquery,
-    slot: RelationSlot,
-    params: &[Scalar],
-    relations: &[Vec<Vec<Scalar>>],
-) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    let base_rows = relations[slot.0 as usize].clone();
-    if sub.groups.is_empty() {
-        eval_field_blocks_multi(&sub.nodes, params, &sub.blocks, relations, base_rows, false)
-    } else {
-        let first_seg = sub.groups.first().expect("at least one group");
-        let entities = eval_field_blocks_multi(
-            &sub.nodes,
-            params,
-            &first_seg.blocks,
-            relations,
-            base_rows,
-            false,
-        )?;
-        let mut fold = GroupFold::new(&sub.nodes, params, &first_seg.group);
-        for row in &entities {
-            fold.observe_field_row(row)?;
-        }
-        let mut cur_rows = fold.finish()?;
-        let mut cur_gen = first_seg.group.generation;
-        for seg in &sub.groups[1..] {
-            cur_rows =
-                eval_group_blocks(&sub.nodes, params, cur_gen, &seg.blocks, cur_rows, false)?;
-            let mut next_fold = GroupFold::new(&sub.nodes, params, &seg.group);
-            for row in &cur_rows {
-                next_fold.observe_group_row(cur_gen, row)?;
-            }
-            cur_rows = next_fold.finish()?;
-            cur_gen = seg.group.generation;
-        }
-        eval_group_blocks(&sub.nodes, params, cur_gen, &sub.blocks, cur_rows, false)
-    }
-}
-
-fn eval_base_population_multi(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    relations: &[Vec<Vec<Scalar>>],
-) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    match &template.join {
-        None => Ok(relations[0].clone()),
-        Some(join) => {
-            let mut acc = eval_subquery_rows(&join.base, RelationSlot(0), params, relations)?;
-            for step in &join.steps {
-                let right_rows =
-                    eval_subquery_rows(&step.right, step.relation_slot, params, relations)?;
-                let mut joined = Vec::new();
-                // Validate right keys upfront (mirrors MemoryJoin non-finite float validation).
-                for r in &right_rows {
-                    for &(_, rk) in &step.key_pairs {
-                        let _ = r[rk.0 as usize].clone().checked()?;
-                    }
-                }
-                for l in &acc {
-                    let mut lkey = Vec::with_capacity(step.key_pairs.len());
-                    let mut left_has_null = false;
-                    for &(lk, _) in &step.key_pairs {
-                        let v = l[lk.0 as usize].clone().checked()?;
-                        left_has_null |= v == Scalar::Null;
-                        lkey.push(v);
-                    }
-                    let mut matched_any = false;
-                    if !left_has_null {
-                        for r in &right_rows {
-                            let mut rkey = Vec::with_capacity(step.key_pairs.len());
-                            let mut right_has_null = false;
-                            for &(_, rk) in &step.key_pairs {
-                                let v = r[rk.0 as usize].clone();
-                                right_has_null |= v == Scalar::Null;
-                                rkey.push(v);
-                            }
-                            if !right_has_null && lkey == rkey {
-                                matched_any = true;
-                                let mut combined = Vec::with_capacity(l.len() + r.len());
-                                combined.extend_from_slice(l);
-                                combined.extend_from_slice(r);
-                                let mut keep = true;
-                                for &fid in &step.filters {
-                                    if eval_fields(&template.nodes, params, fid, &|f| {
-                                        combined[f.0 as usize].clone()
-                                    })? != Scalar::Bool(true)
-                                    {
-                                        keep = false;
-                                        break;
-                                    }
-                                }
-                                if keep {
-                                    joined.push(combined);
-                                }
-                            }
-                        }
-                    }
-                    if !matched_any && step.kind == PhysicalJoinKind::Left {
-                        let mut combined =
-                            Vec::with_capacity(l.len() + usize::from(step.right_width));
-                        combined.extend_from_slice(l);
-                        combined.resize(l.len() + usize::from(step.right_width), Scalar::Null);
-                        let mut keep = true;
-                        for &fid in &step.filters {
-                            if eval_fields(&template.nodes, params, fid, &|f| {
-                                combined[f.0 as usize].clone()
-                            })? != Scalar::Bool(true)
-                            {
-                                keep = false;
-                                break;
-                            }
-                        }
-                        if keep {
-                            joined.push(combined);
-                        }
-                    }
-                }
-                acc = joined;
-            }
-            Ok(acc)
-        }
-    }
-}
-
-fn eval_grouped_population_multi(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    relations: &[Vec<Vec<Scalar>>],
-) -> Result<(u16, Vec<Vec<Scalar>>), EvalError> {
-    let base_rows = eval_base_population_multi(template, params, relations)?;
-    let first_seg = template
-        .groups
-        .first()
-        .expect("template has at least one group");
-    let entities = eval_field_blocks_multi(
-        &template.nodes,
-        params,
-        &first_seg.blocks,
-        relations,
-        base_rows,
-        false,
-    )?;
-    let mut fold = GroupFold::new(&template.nodes, params, &first_seg.group);
-    for row in &entities {
-        fold.observe_field_row(row)?;
-    }
-    let mut cur_rows = fold.finish()?;
-    let mut cur_gen = first_seg.group.generation;
-    for seg in &template.groups[1..] {
-        cur_rows =
-            eval_group_blocks(&template.nodes, params, cur_gen, &seg.blocks, cur_rows, false)?;
-        let mut next_fold = GroupFold::new(&template.nodes, params, &seg.group);
-        for row in &cur_rows {
-            next_fold.observe_group_row(cur_gen, row)?;
-        }
-        cur_rows = next_fold.finish()?;
-        cur_gen = seg.group.generation;
-    }
-    cur_rows = eval_group_blocks(
-        &template.nodes,
-        params,
-        cur_gen,
-        &template.blocks,
-        cur_rows,
-        template.demand == TerminalDemand::Exists,
-    )?;
-    Ok((cur_gen, cur_rows))
-}
-
-/// Multi-relation Oracle B (projected/grouped/entity scalar rows): evaluates `template` over
-/// `relations` (indexed by [`RelationSlot`]) and returns one `Vec<Scalar>` per output row.
-pub fn eval_fused_multi_projected(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    relations: &[Vec<Vec<Scalar>>],
-) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    let shape = match &template.demand {
-        TerminalDemand::Rows(shape) | TerminalDemand::First(shape) => shape,
-        _ => &ProjectionShape::AllEntityColumns,
-    };
-    if template.groups.is_empty() {
-        let base_rows = eval_base_population_multi(template, params, relations)?;
-        let rows = eval_field_blocks_multi(
-            &template.nodes,
-            params,
-            &template.blocks,
-            relations,
-            base_rows,
-            template.demand == TerminalDemand::Exists,
-        )?;
-        rows.into_iter()
-            .map(|row| match shape {
-                ProjectionShape::AllEntityColumns => row.into_iter().map(Scalar::checked).collect(),
-                ProjectionShape::Exprs(exprs) => exprs
-                    .iter()
-                    .map(|&e| {
-                        eval_fields(&template.nodes, params, e, &|fid| {
-                            row[fid.0 as usize].clone()
-                        })
-                    })
-                    .collect(),
-            })
-            .collect()
-    } else {
-        let (generation, rows) = eval_grouped_population_multi(template, params, relations)?;
-        match shape {
-            ProjectionShape::AllEntityColumns => Ok(rows),
-            ProjectionShape::Exprs(exprs) => {
-                project_group_rows(&template.nodes, params, generation, rows, exprs)
-            }
-        }
-    }
-}
-
-/// Multi-relation Oracle B (count).
-pub fn eval_fused_multi_count(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    relations: &[Vec<Vec<Scalar>>],
-) -> Result<usize, EvalError> {
-    let (generation, rows) = if template.groups.is_empty() {
-        let base_rows = eval_base_population_multi(template, params, relations)?;
-        (
-            None,
-            eval_field_blocks_multi(
-                &template.nodes,
-                params,
-                &template.blocks,
-                relations,
-                base_rows,
-                template.demand == TerminalDemand::Exists,
-            )?,
-        )
-    } else {
-        let (generation, rows) = eval_grouped_population_multi(template, params, relations)?;
-        (Some(generation), rows)
-    };
-    if !template.projection_checks.is_empty() {
-        let limit = if matches!(template.demand, TerminalDemand::Exists) {
-            1
-        } else {
-            rows.len()
-        };
-        for row in rows.iter().take(limit) {
-            for &id in &template.projection_checks {
-                match generation {
-                    Some(g) => eval_group_row(&template.nodes, params, id, g, row)?,
-                    None => eval_fields(&template.nodes, params, id, &|f| {
-                        row[f.0 as usize].clone()
-                    })?,
-                };
-            }
-        }
-    }
-    Ok(rows.len())
-}
-
-/// Multi-relation Oracle B (exists).
-pub fn eval_fused_multi_exists(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    relations: &[Vec<Vec<Scalar>>],
-) -> Result<bool, EvalError> {
-    Ok(eval_fused_multi_count(template, params, relations)? > 0)
-}
-
-/// Multi-relation Oracle B (whole-query aggregates).
-pub fn eval_fused_multi_aggregate(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    relations: &[Vec<Vec<Scalar>>],
-) -> Result<Vec<Scalar>, StorageError> {
-    let TerminalDemand::Aggregate(ops) = &template.demand else {
-        return Err(StorageError::unsupported("expected an aggregate demand"));
-    };
-    let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
-    if template.groups.is_empty() {
-        let base_rows = eval_base_population_multi(template, params, relations)?;
-        let rows = eval_field_blocks_multi(
-            &template.nodes,
-            params,
-            &template.blocks,
-            relations,
-            base_rows,
-            false,
-        )?;
-        for row in &rows {
-            AggregateAcc::step_row(&mut accs, ops, template.projection_checks.iter().copied(), |id| {
-                eval_fields(&template.nodes, params, id, &|fid| row[fid.0 as usize].clone())
-            })?;
-        }
-    } else {
-        let (generation, rows) = eval_grouped_population_multi(template, params, relations)?;
-        for row in &rows {
-            AggregateAcc::step_row(&mut accs, ops, template.projection_checks.iter().copied(), |id| {
-                eval_group_row(&template.nodes, params, id, generation, row)
-            })?;
-        }
-    }
-    Ok(accs
-        .into_iter()
-        .map(AggregateAcc::finish)
-        .collect::<Result<Vec<_>, _>>()?)
-}
-
-/// Oracle B (whole-entity): evaluates an ungrouped single-relation `PhysicalTemplate` + `&[Scalar]` block by block.
-pub fn eval_fused_rows<T: Queryable>(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    dataset: &[T],
-) -> Result<Vec<T>, EvalError> {
-    assert!(
-        template.groups.is_empty() && template.join.is_none(),
-        "grouped or joined templates yield projected scalar rows; call eval_fused_projected or eval_fused_multi_projected"
-    );
-    eval_blocks(
-        &template.blocks,
-        params,
-        dataset.iter().map(T::duplicate).collect(),
-        template.demand == TerminalDemand::Exists,
-        |id, row| eval_expr(&template.nodes, params, id, row),
-        |block, mut rows| {
-            assert!(
-                block.semi_joins.is_empty(),
-                "semi-joins require eval_fused_multi_projected"
-            );
-            if let PhysicalOrdering::By(keys) = &block.ordering {
-                sort_rows_by_keys(&mut rows, &template.nodes, params, keys)?;
-            }
-            Ok(rows)
-        },
-    )
-}
-
-/// Oracle B (count): counts surviving rows of a single-relation `template` across ungrouped and grouped pipelines.
-pub fn eval_fused_count<T: Queryable>(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    dataset: &[T],
-) -> Result<usize, EvalError> {
-    eval_fused_multi_count(template, params, &[relation_rows(dataset)])
-}
-
-/// Oracle B (projected/grouped rows): evaluates a single-relation `template` over `dataset` and returns one
-/// `Vec<Scalar>` per output row according to the template's [`ProjectionShape`].
-pub fn eval_fused_projected<T: Queryable>(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    dataset: &[T],
-) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    eval_fused_multi_projected(template, params, &[relation_rows(dataset)])
-}
-
-/// Oracle B (aggregates): evaluates `TerminalDemand::Aggregate(ops)` over the population left by
-/// the fused blocks (ungrouped or grouped), in its resulting order.
-pub fn eval_fused_aggregate<T: Queryable>(
-    template: &PhysicalTemplate,
-    params: &[Scalar],
-    dataset: &[T],
-) -> Result<Vec<Scalar>, StorageError> {
-    eval_fused_multi_aggregate(template, params, &[relation_rows(dataset)])
 }
 
 // ============================================================================

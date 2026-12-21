@@ -1,10 +1,15 @@
 use crate::plan::PhysicalTemplate;
 pub use crate::plan::PlanCompiler;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// The default maximum number of artifact shapes retained by each cache.
-const DEFAULT_CAPACITY: usize = 256;
+const DEFAULT_CAPACITY: usize = 512;
+
+/// Number of lock-striped shards when capacity is at least `SHARD_COUNT`.
+const SHARD_COUNT: usize = 16;
 
 /// A snapshot of one artifact cache. The counters are cumulative for this cache
 /// instance, including lookups against a cache with zero capacity.
@@ -20,32 +25,54 @@ pub struct ArtifactCacheStats {
 }
 
 struct CacheEntry<A> {
+    hash: u64,
+    template: Arc<PhysicalTemplate>,
     artifact: Arc<A>,
-    last_used: u64,
+    last_used: AtomicU64,
 }
 
-struct CacheState<A> {
-    entries: HashMap<Arc<PhysicalTemplate>, CacheEntry<A>>,
-    stats: ArtifactCacheStats,
-    clock: u64,
+struct ShardState<A> {
+    /// Open-addressed / linear-bucketed entries per shard (typical shard size <= 32).
+    /// Hash equality is checked first with a single `u64` comparison before structural `Eq`,
+    /// and hashing itself is performed once outside the shard lock.
+    entries: Vec<CacheEntry<A>>,
+    capacity: usize,
 }
 
-impl<A> Default for CacheState<A> {
-    fn default() -> Self {
+impl<A> ShardState<A> {
+    fn new(capacity: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            stats: ArtifactCacheStats::default(),
-            clock: 0,
+            entries: Vec::new(),
+            capacity,
         }
+    }
+
+    fn find(&self, hash: u64, tpl: &PhysicalTemplate) -> Option<&CacheEntry<A>> {
+        self.entries
+            .iter()
+            .find(|e| e.hash == hash && *e.template == *tpl)
     }
 }
 
-/// Compiled artifacts keyed on the value-free template. Each instance retains
-/// up to its configured number of shapes and evicts the least recently used
-/// shape when a new one would exceed the capacity.
+fn hash_template(tpl: &PhysicalTemplate) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    tpl.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Compiled artifacts keyed on the value-free template.
+///
+/// Uses lock-striped [`RwLock`] shards with [`AtomicU64`] recency/hit counters and
+/// pre-computed template hashes outside the lock, so concurrent cache hits acquire
+/// only a shared read lock with zero writer contention.
 pub struct ArtifactCache<A> {
     capacity: usize,
-    state: OnceLock<Mutex<CacheState<A>>>,
+    shards: OnceLock<Box<[RwLock<ShardState<A>>]>>,
+    clock: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    compile_failures: AtomicU64,
 }
 
 impl<A> ArtifactCache<A> {
@@ -57,25 +84,55 @@ impl<A> ArtifactCache<A> {
     pub const fn with_capacity(capacity: usize) -> Self {
         Self {
             capacity,
-            state: OnceLock::new(),
+            shards: OnceLock::new(),
+            clock: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            compile_failures: AtomicU64::new(0),
         }
+    }
+
+    fn init_shards(&self) -> &[RwLock<ShardState<A>>] {
+        self.shards.get_or_init(|| {
+            if self.capacity == 0 {
+                return Vec::new().into_boxed_slice();
+            }
+            let n = if self.capacity >= SHARD_COUNT {
+                SHARD_COUNT
+            } else {
+                1
+            };
+            let base = self.capacity / n;
+            let rem = self.capacity % n;
+            (0..n)
+                .map(|i| RwLock::new(ShardState::new(base + usize::from(i < rem))))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
     }
 
     /// Returns the retained shape count and cumulative lookup activity.
     pub fn stats(&self) -> ArtifactCacheStats {
-        let mut stats = ArtifactCacheStats {
+        let entries = self.shards.get().map_or(0, |shards| {
+            shards
+                .iter()
+                .map(|s| {
+                    s.read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entries
+                        .len()
+                })
+                .sum()
+        });
+        ArtifactCacheStats {
             capacity: self.capacity,
-            ..Default::default()
-        };
-        if let Some(state) = self.state.get() {
-            let state = state.lock().unwrap();
-            stats = ArtifactCacheStats {
-                capacity: self.capacity,
-                entries: state.entries.len(),
-                ..state.stats
-            };
+            entries,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            compile_failures: self.compile_failures.load(Ordering::Relaxed),
         }
-        stats
     }
 
     /// Returns the artifact and whether it was present when looked up. A miss
@@ -85,54 +142,68 @@ impl<A> ArtifactCache<A> {
         &self,
         tpl: &PhysicalTemplate,
     ) -> Result<(Arc<A>, bool), C::Refusal> {
-        let state = self.state.get_or_init(Default::default);
-        {
-            let mut state = state.lock().unwrap();
-            state.clock += 1;
-            let last_used = state.clock;
-            if let Some(entry) = state.entries.get_mut(tpl) {
-                entry.last_used = last_used;
-                let artifact = entry.artifact.clone();
-                state.stats.hits += 1;
-                return Ok((artifact, true));
-            }
-            state.stats.misses += 1;
+        if self.capacity == 0 {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return match C::compile(tpl) {
+                Ok(compiled) => Ok((Arc::new(compiled), false)),
+                Err(refusal) => {
+                    self.compile_failures.fetch_add(1, Ordering::Relaxed);
+                    Err(refusal)
+                }
+            };
         }
 
+        // Compute structural hash once outside all locks.
+        let hash = hash_template(tpl);
+        let shards = self.init_shards();
+        let shard = &shards[(hash as usize) % shards.len()];
+
+        // Fast path: shared read lock only.
+        {
+            let guard = shard
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.find(hash, tpl) {
+                let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                entry.last_used.store(tick, Ordering::Relaxed);
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok((Arc::clone(&entry.artifact), true));
+            }
+        }
+
+        self.misses.fetch_add(1, Ordering::Relaxed);
         let compiled = match C::compile(tpl) {
             Ok(compiled) => Arc::new(compiled),
             Err(refusal) => {
-                state.lock().unwrap().stats.compile_failures += 1;
+                self.compile_failures.fetch_add(1, Ordering::Relaxed);
                 return Err(refusal);
             }
         };
-        if self.capacity == 0 {
-            return Ok((compiled, false));
-        }
 
-        let mut state = state.lock().unwrap();
-        if let Some(entry) = state.entries.get(tpl) {
-            return Ok((entry.artifact.clone(), false));
+        let mut guard = shard
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.find(hash, tpl) {
+            return Ok((Arc::clone(&entry.artifact), false));
         }
-        if state.entries.len() == self.capacity {
-            let oldest = state
+        if guard.entries.len() == guard.capacity {
+            if let Some((oldest_idx, _)) = guard
                 .entries
                 .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(tpl, _)| tpl.clone())
-                .expect("a full cache with positive capacity has entries");
-            state.entries.remove(&oldest);
-            state.stats.evictions += 1;
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+            {
+                guard.entries.swap_remove(oldest_idx);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        state.clock += 1;
-        let last_used = state.clock;
-        state.entries.insert(
-            Arc::new(tpl.clone()),
-            CacheEntry {
-                artifact: compiled.clone(),
-                last_used,
-            },
-        );
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        guard.entries.push(CacheEntry {
+            hash,
+            template: Arc::new(tpl.clone()),
+            artifact: Arc::clone(&compiled),
+            last_used: AtomicU64::new(tick),
+        });
         Ok((compiled, false))
     }
 }
@@ -229,5 +300,41 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn sharded_cache_handles_16_concurrent_readers_with_exact_metrics() {
+        let cache = Arc::new(ArtifactCache::with_capacity(64));
+        let templates = Arc::new(vec![
+            template(&Product::plan(), Fetch::All),
+            template(Product::plan().count().plan(), Fetch::All),
+            template(&Product::plan(), Fetch::First),
+        ]);
+        // Warm all 3 templates once.
+        for tpl in templates.iter() {
+            let (_, hit) = cache.get_or_compile::<Compiler>(tpl).unwrap();
+            assert!(!hit);
+        }
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let cache = Arc::clone(&cache);
+            let templates = Arc::clone(&templates);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..100 {
+                    for tpl in templates.iter() {
+                        let (_, hit) = cache.get_or_compile::<Compiler>(tpl).unwrap();
+                        assert!(hit);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 3);
+        assert_eq!(stats.misses, 3);
+        assert_eq!(stats.hits, 16 * 100 * 3);
+        assert_eq!(stats.evictions, 0);
     }
 }

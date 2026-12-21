@@ -120,6 +120,7 @@ pub struct Policy<T: Queryable> {
     entries: Vec<RuleEntry>,
     compliant: OnceLock<Filter<T>>,
     violating: OnceLock<Filter<T>>,
+    any_violating: OnceLock<Filter<T>>,
     _entity: PhantomData<fn() -> T>,
 }
 
@@ -130,6 +131,7 @@ impl<T: Queryable> Clone for Policy<T> {
             entries: self.entries.clone(),
             compliant: self.compliant.clone(),
             violating: self.violating.clone(),
+            any_violating: self.any_violating.clone(),
             _entity: PhantomData,
         }
     }
@@ -176,6 +178,7 @@ impl<T: Queryable> Policy<T> {
             entries: Vec::new(),
             compliant: OnceLock::new(),
             violating: OnceLock::new(),
+            any_violating: OnceLock::new(),
             _entity: PhantomData,
         }
     }
@@ -307,17 +310,6 @@ impl<T: Queryable> Policy<T> {
         {
             return Err(RuleError::DuplicatePredicate);
         }
-        if severity == RuleSeverity::Must {
-            let required = self
-                .entries
-                .iter()
-                .filter(|rule| rule.severity == RuleSeverity::Must)
-                .map(|rule| rule.expr);
-            let (compliant, violating) =
-                Self::policy_filters(&candidate_arena, required.chain([candidate]))?;
-            self.compliant = OnceLock::from(compliant);
-            self.violating = OnceLock::from(violating);
-        }
         self.arena = candidate_arena;
         self.entries.push(RuleEntry {
             code,
@@ -325,6 +317,11 @@ impl<T: Queryable> Policy<T> {
             description: description.into(),
             expr: candidate,
         });
+        if severity == RuleSeverity::Must {
+            self.compliant = OnceLock::new();
+            self.violating = OnceLock::new();
+        }
+        self.any_violating = OnceLock::new();
         Ok(())
     }
 
@@ -354,15 +351,11 @@ impl<T: Queryable> Policy<T> {
                 expr: mapped,
             });
         }
-        let required = combined_entries
-            .iter()
-            .filter(|rule| rule.severity == RuleSeverity::Must)
-            .map(|rule| rule.expr);
-        let (compliant, violating) = Self::policy_filters(&candidate_arena, required)?;
         self.arena = candidate_arena;
         self.entries = combined_entries;
-        self.compliant = OnceLock::from(compliant);
-        self.violating = OnceLock::from(violating);
+        self.compliant = OnceLock::new();
+        self.violating = OnceLock::new();
+        self.any_violating = OnceLock::new();
         Ok(())
     }
 
@@ -372,39 +365,75 @@ impl<T: Queryable> Policy<T> {
         Ok(self)
     }
 
-    fn policy_filters(
-        source: &PlanArena,
-        mut required: impl Iterator<Item = ExprId>,
-    ) -> Result<(Filter<T>, Filter<T>), RuleError> {
-        let Some(first) = required.next() else {
-            return Ok((Filter::empty(), Filter::empty().not()));
-        };
-        let compliant = Filter::from_arena(|arena| {
-            let mut acc = arena.import_expr(source, first);
-            for next in required {
-                let rhs = arena.import_expr(source, next);
-                acc = arena.mk_and(acc, rhs);
-            }
-            Ok::<_, PlanAlgebraError>(acc)
-        })
-        .map_err(|error| match error {
-            PlanAlgebraError::Capture(error) => RuleError::Capture(error),
-            _ => RuleError::ExpectedFilterOnly,
-        })?;
-        let violating = compliant.clone().not();
-        if let Some(error) = violating.capture_error() {
-            return Err(RuleError::Capture(error));
+    /// Returns a narrowed [`Policy`] containing only the rules with the given [`RuleSeverity`].
+    ///
+    /// Pass `policy.only(RuleSeverity::Must)` to `.audit(..)` when you want to push down and
+    /// explain only required invariants, or `policy.only(RuleSeverity::Warn)` for advisories only.
+    pub fn only(&self, severity: RuleSeverity) -> Self {
+        let mut arena = PlanArena::for_schema(T::schema());
+        let entries = self
+            .entries
+            .iter()
+            .filter(|rule| rule.severity == severity)
+            .map(|rule| RuleEntry {
+                code: rule.code.clone(),
+                severity: rule.severity,
+                description: rule.description.clone(),
+                expr: arena.import_expr(&self.arena, rule.expr),
+            })
+            .collect();
+        Self {
+            arena,
+            entries,
+            compliant: OnceLock::new(),
+            violating: OnceLock::new(),
+            any_violating: OnceLock::new(),
+            _entity: PhantomData,
         }
-        Ok((compliant, violating))
+    }
+
+    fn build_conjunction(
+        source: &PlanArena,
+        mut exprs: impl Iterator<Item = ExprId>,
+    ) -> Filter<T> {
+        let Some(first) = exprs.next() else {
+            return Filter::empty();
+        };
+        let mut result = Filter::empty();
+        let data = result.logical.data_mut();
+        let mut acc = data.arena.import_expr(source, first);
+        for next in exprs {
+            let rhs = data.arena.import_expr(source, next);
+            acc = data.arena.mk_and(acc, rhs);
+        }
+        data.stages.push(LogicalStage::Filter(acc));
+        result
     }
 
     fn compliant(&self) -> &Filter<T> {
-        self.compliant.get_or_init(Filter::empty)
+        self.compliant.get_or_init(|| {
+            Self::build_conjunction(
+                &self.arena,
+                self.entries
+                    .iter()
+                    .filter(|rule| rule.severity == RuleSeverity::Must)
+                    .map(|rule| rule.expr),
+            )
+        })
     }
 
     fn violating(&self) -> &Filter<T> {
         self.violating
             .get_or_init(|| self.compliant().clone().not())
+    }
+
+    fn any_violating(&self) -> &Filter<T> {
+        self.any_violating.get_or_init(|| {
+            if self.entries.iter().all(|rule| rule.severity == RuleSeverity::Must) {
+                return self.violating().clone();
+            }
+            Self::build_conjunction(&self.arena, self.entries.iter().map(|rule| rule.expr)).not()
+        })
     }
 
     /// Statically filter-only [`Filter<T>`] selecting rows that satisfy every `Must` rule.
@@ -417,12 +446,24 @@ impl<T: Queryable> Policy<T> {
         self.violating().clone()
     }
 
+    /// Statically filter-only [`Filter<T>`] selecting rows that violate at least one rule of any
+    /// severity (`Must` or `Warn`).
+    pub fn any_violating_filter(&self) -> Filter<T> {
+        self.any_violating().clone()
+    }
+
     pub fn compliant_plan(&self) -> Plan<T> {
         self.compliant_filter().into_plan()
     }
 
     pub fn violating_plan(&self) -> Plan<T> {
         self.violating_filter().into_plan()
+    }
+
+    /// Detached [`Plan<T>`] selecting rows that violate at least one rule of any severity
+    /// (`Must` or `Warn`).
+    pub fn any_violating_plan(&self) -> Plan<T> {
+        self.any_violating_filter().into_plan()
     }
 
     /// Visits every column the rules read. An explanation holds the value of each one.
@@ -468,14 +509,15 @@ impl<T: Queryable> Policy<T> {
             .collect()
     }
 
-    /// Selects violations with the same filter as a source audit. An evaluation
-    /// error aborts selection. Only selected rows receive diagnostic explanations.
+    /// Selects every row violating any rule in this policy (`Must` or `Warn`) with the same
+    /// filter as a source audit. An evaluation error aborts selection. Only selected rows receive
+    /// diagnostic explanations. Narrow first with [`Policy::only`] to audit a single severity.
     pub fn audit_slice<'a>(
         &self,
         rows: &'a [T],
     ) -> Result<Vec<(usize, &'a T, Vec<Violation>)>, EvalError> {
         let mut results = Vec::new();
-        self.visit_failures(rows, |index, violations| {
+        self.visit_failures(self.any_violating(), rows, |index, violations| {
             results.push((index, &rows[index], violations));
         })?;
         Ok(results)
@@ -488,7 +530,7 @@ impl<T: Queryable> Policy<T> {
             violations: Vec::new(),
         };
         let mut start = 0;
-        self.visit_failures(rows, |index, violations| {
+        self.visit_failures(self.violating(), rows, |index, violations| {
             output.accepted.extend(&rows[start..index]);
             output.rejected.push((index, &rows[index]));
             output.violations.extend(violations);
@@ -500,16 +542,23 @@ impl<T: Queryable> Policy<T> {
 
     fn required_failures(&self, rows: &[T]) -> Result<Vec<Violation>, EvalError> {
         let mut failures = Vec::new();
-        self.visit_failures(rows, |_, violations| failures.extend(violations))?;
+        self.visit_failures(self.violating(), rows, |_, violations| {
+            failures.extend(violations)
+        })?;
         Ok(failures)
     }
 
     fn visit_failures(
         &self,
+        filter: &Filter<T>,
         rows: &[T],
         mut visit: impl FnMut(usize, Vec<Violation>),
     ) -> Result<(), EvalError> {
-        let blocks = self.violating().selection_masks(rows).expect("policy contains only filters");
+        let blocks = match filter.selection_masks(rows) {
+            Ok(blocks) => blocks,
+            Err(PlanAlgebraError::Capture(cap)) => return Err(EvalError::Capture(cap)),
+            Err(_) => unreachable!("policy contains only filters"),
+        };
         for (start, result) in blocks {
             let mut rest = result?;
             while rest != 0 {
