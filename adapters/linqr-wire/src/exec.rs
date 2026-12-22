@@ -738,15 +738,17 @@ impl WireQuery {
         let (ids, columns, key_positions) =
             resolve_keyed_projection(schema, self.select.as_deref(), &mut rec, None)?;
         let probe_limit = max_rows.saturating_add(1);
-        let base = filter.into_plan();
-        let projected = project(base.clone(), &ids)?.take(probe_limit);
+        let base = filter.clone().into_plan();
+        let projected = project(base, &ids)?.take(probe_limit);
         Ok(KeyedSelection {
             question: projected.all(),
+            filter,
+            field_ids: ids,
             columns,
             key_positions,
             demands: rec.finish(),
             max_rows,
-            implicit_base: self.select.is_none().then_some(base),
+            implicit_select: self.select.is_none(),
             permit: permit.cloned(),
         })
     }
@@ -997,11 +999,13 @@ pub struct KeyedRow {
 /// projected rows with visible unmasked identity keys and completeness overflow detection.
 pub struct KeyedSelection<T: Queryable> {
     question: Question<T, RowOp>,
+    filter: Filter<T>,
+    field_ids: Vec<FieldId>,
     columns: Vec<&'static ColumnDef>,
     key_positions: Vec<usize>,
     demands: Vec<WireColumnDemand>,
     max_rows: usize,
-    implicit_base: Option<Plan<T>>,
+    implicit_select: bool,
     permit: Option<Permit<T>>,
 }
 
@@ -1026,25 +1030,24 @@ impl<T: Queryable> KeyedSelection<T> {
         let presenter = source.columns().clone();
         let access = &presenter as &dyn ColumnAccess;
         check_wire_demands(&self.demands, access)?;
-        let (columns, key_positions, question) = match &self.implicit_base {
-            Some(base) => {
-                let mut implicit_rec = DemandRecorder::new(None);
-                let (ids, columns, key_positions) =
-                    resolve_keyed_projection(T::schema(), None, &mut implicit_rec, Some(access))?;
-                let question = if columns.len() == self.columns.len() {
-                    self.question.clone()
-                } else {
-                    project(base.clone(), &ids)?
-                        .take(self.max_rows.saturating_add(1))
-                        .all()
-                };
-                (columns, key_positions, question)
-            }
-            None => (
+        let (columns, key_positions, question) = if self.implicit_select {
+            let mut implicit_rec = DemandRecorder::new(None);
+            let (ids, columns, key_positions) =
+                resolve_keyed_projection(T::schema(), None, &mut implicit_rec, Some(access))?;
+            let question = if columns.len() == self.columns.len() {
+                self.question.clone()
+            } else {
+                project(self.filter.clone().into_plan(), &ids)?
+                    .take(self.max_rows.saturating_add(1))
+                    .all()
+            };
+            (columns, key_positions, question)
+        } else {
+            (
                 self.columns.clone(),
                 self.key_positions.clone(),
                 self.question.clone(),
-            ),
+            )
         };
         source
             .validate_rows(question.plan())
@@ -1057,6 +1060,100 @@ impl<T: Queryable> KeyedSelection<T> {
             max_rows: self.max_rows,
             nested: false,
         })
+    }
+
+    /// Registers this selection's authorized filter (with any compiled and `extra_permit` sealed
+    /// row scopes prepended) in `router` and returns its [`linqr::router::SubId`] together with a
+    /// reusable [`KeyedRowPresenter`] for incremental CDC projection and masking.
+    ///
+    /// Replays all recorded filter, projection, and unmasked-key demands against the combined
+    /// authority before registering anything in `router`.
+    pub fn subscribe_router(
+        &self,
+        router: &mut linqr::router::Router<T>,
+        extra_permit: Option<&Permit<T>>,
+    ) -> Result<(linqr::router::SubId, KeyedRowPresenter<T>), WireError> {
+        let combined = match (&self.permit, extra_permit) {
+            (Some(base), Some(extra)) => base.and_permit(extra),
+            (Some(base), None) => base.clone(),
+            (None, Some(extra)) => extra.clone(),
+            (None, None) => Permit::unrestricted(),
+        };
+        let access = combined.presenter() as &dyn ColumnAccess;
+        check_wire_demands(&self.demands, access)?;
+        let (field_ids, columns, key_positions) = if self.implicit_select {
+            let mut implicit_rec = DemandRecorder::new(None);
+            resolve_keyed_projection(T::schema(), None, &mut implicit_rec, Some(access))?
+        } else {
+            (
+                self.field_ids.clone(),
+                self.columns.clone(),
+                self.key_positions.clone(),
+            )
+        };
+        let sub_id = router
+            .subscribe_permitted(&combined, self.filter.clone())
+            .map_err(|err| match err {
+                GuardedError::Denied(denied) => WireError::AccessDenied(denied),
+                GuardedError::Source(eval) => WireError::QueryComplexity(eval.to_string()),
+            })?;
+        Ok((
+            sub_id,
+            KeyedRowPresenter {
+                field_ids,
+                columns,
+                key_positions,
+                permit: combined,
+                nested: false,
+            },
+        ))
+    }
+}
+
+/// Authorized single-row presenter returned by [`KeyedSelection::subscribe_router`].
+///
+/// Projects and masks only the permitted output columns of a matched entity without touching
+/// denied or unselected fields, producing the exact same [`KeyedRow`] representation as
+/// [`BoundKeyedSelection::run`].
+pub struct KeyedRowPresenter<T: Queryable> {
+    field_ids: Vec<FieldId>,
+    columns: Vec<&'static ColumnDef>,
+    key_positions: Vec<usize>,
+    permit: Permit<T>,
+    nested: bool,
+}
+
+impl<T: Queryable> KeyedRowPresenter<T> {
+    /// Returns the projected columns in output order.
+    pub fn columns(&self) -> &[&'static ColumnDef] {
+        &self.columns
+    }
+
+    /// Emit nested JSON objects for multi-segment column paths.
+    pub fn nested(mut self) -> Self {
+        self.nested = true;
+        self
+    }
+
+    /// Projects and veils a single matched `row` into a [`KeyedRow`].
+    pub fn present_row(&self, row: &T) -> Result<KeyedRow, linqr::EvalError> {
+        let mut scalars = Vec::with_capacity(self.field_ids.len());
+        for &fid in &self.field_ids {
+            scalars.push(row.field_scalar(fid).checked()?);
+        }
+        let key = self
+            .key_positions
+            .iter()
+            .map(|&pos| scalars[pos].clone())
+            .collect();
+        let scalar_row = ScalarRow(scalars);
+        let veil = self.permit.presenter().projected();
+        let value = if self.nested {
+            scalar_row_to_nested_json(&self.columns, &scalar_row, Some(&veil))
+        } else {
+            scalar_row_to_json(&self.columns, &scalar_row, Some(&veil))
+        };
+        Ok(KeyedRow { key, value })
     }
 }
 

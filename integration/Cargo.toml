@@ -54,3 +54,7 @@ harness = false
 [[bench]]
 name = "capture_allocations"
 harness = false
+
+[[bench]]
+name = "keyed_subscriptions"
+harness = false

@@ -68,3 +68,5 @@ a record and the code disagree, the code and the architecture document are right
 | [0055](0055-prelude-consolidation-composite-keys-and-explicit-seams.md) | Prelude consolidation: composite keys, zero-copy storage boundaries, schema verification, analytical wire, and explicit seams | Refines 0008, 0013, 0043, and 0046. |
 | [0056](0056-reusable-handles-federated-streaming-columnar-parquet-and-vector-search.md) | Reusable boundary handles, streaming federated seams, pure-Rust Parquet, and exact vector search | Refines 0008, 0013, 0035, 0043, 0048, and 0055. |
 | [0057](0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md) | Complete wire request validation, reusable answers, and keyed snapshot reconciliation | Refines 0046, 0048, 0054, and 0056. |
+| [0058](0058-incremental-keyed-cdc-and-sealed-router-subscriptions.md) | Incremental keyed CDC reconciliation and sealed router subscriptions | Refines 0048 and 0057. |
+| [0059](0059-explicit-time-sliding-windows-and-replay.md) | Explicit-time sliding windows and replay equivalence | Refines 0046 and 0057. |

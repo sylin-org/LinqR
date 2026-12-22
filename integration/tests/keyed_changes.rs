@@ -1,16 +1,18 @@
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, Stream, StreamExt};
 use linqr::entity::ColumnDef;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit};
 use linqr::ir::{Delta, Scalar};
 use linqr::prelude::*;
+use linqr::router::{Router, SubId};
 use linqr_codec::Codec;
 use linqr_sqlite::Sqlite;
 use linqr_stream::{
-    watch_keyed_snapshots, CompleteSnapshot, KeyedChange, KeyedChanges, KeyedError,
+    watch_keyed_snapshots, CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState,
+    KeyedChange, KeyedChanges, KeyedError,
 };
 use linqr_wire::{
-    mcp_keyed_subscription_descriptor, WireDelivery, WireError, WireExecError, WireLimits,
-    WireQuery,
+    mcp_keyed_subscription_descriptor, KeyedRowPresenter, WireDelivery, WireError, WireExecError,
+    WireLimits, WireQuery,
 };
 use proptest::prelude::*;
 use serde_json::{json, Value};
@@ -1104,4 +1106,340 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+#[tokio::test]
+async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_last_drop() {
+    use std::sync::Weak;
+
+    struct HubInner {
+        cached: Mutex<Option<(u64, Arc<Vec<Ticket>>)>>,
+    }
+
+    let slot: Arc<Mutex<Weak<HubInner>>> = Arc::new(Mutex::new(Weak::new()));
+    let subscribe_hub = {
+        let slot = Arc::clone(&slot);
+        move || {
+            let mut g = slot.lock().unwrap();
+            if let Some(existing) = g.upgrade() {
+                existing
+            } else {
+                let created = Arc::new(HubInner {
+                    cached: Mutex::new(None),
+                });
+                *g = Arc::downgrade(&created);
+                created
+            }
+        }
+    };
+
+    let snapshots = Arc::new(Mutex::new((
+        0u64,
+        vec![
+            Ticket {
+                id: 1,
+                tenant_id: 1,
+                open: true,
+                points: 10,
+                assignee: "ada".into(),
+                secret_note: "s1".into(),
+            },
+            Ticket {
+                id: 2,
+                tenant_id: 2,
+                open: true,
+                points: 12,
+                assignee: "grace".into(),
+                secret_note: "s2".into(),
+            },
+        ],
+    )));
+    let reads = Arc::new(AtomicUsize::new(0));
+
+    let wq: WireQuery = serde_json::from_value(json!({
+        "filter": { "field": "open", "op": "eq", "value": true },
+        "select": ["id", "points", "assignee"]
+    }))
+    .unwrap();
+
+    // Subscriber A: tenant 1, assignee unveiled.
+    let permit_a = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 1));
+    let sel_a = Arc::new(wq.compile_keyed_selection(Some(&permit_a), 16).unwrap());
+    // Subscriber B: tenant 2, assignee veiled (`redacted`).
+    let guard_b = Guard::allow_unclassified().with(DenySecretVeilAssignee);
+    let permit_b = Permit::new(Ticket::filter(|t| t.tenant_id == 2), guard_b, ());
+    let sel_b = Arc::new(wq.compile_keyed_selection(Some(&permit_b), 16).unwrap());
+
+    let sig_a = Arc::new(Mutex::new(std::collections::VecDeque::<()>::new()));
+    let sig_b = Arc::new(Mutex::new(std::collections::VecDeque::<()>::new()));
+    let make_stream = |sel: Arc<linqr_wire::KeyedSelection<Ticket>>,
+                       sig_q: Arc<Mutex<std::collections::VecDeque<()>>>| {
+        let hub = subscribe_hub();
+        let snaps = Arc::clone(&snapshots);
+        let reads = Arc::clone(&reads);
+        let signals = stream::poll_fn(move |_| {
+            if let Some(()) = sig_q.lock().unwrap().pop_front() {
+                std::task::Poll::Ready(Some(()))
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        watch_keyed_snapshots(signals, 16, move || {
+            let sel = Arc::clone(&sel);
+            let hub = Arc::clone(&hub);
+            let snaps = Arc::clone(&snaps);
+            let reads = Arc::clone(&reads);
+            async move {
+                let rev = snaps.lock().unwrap().0;
+                let sample = {
+                    let mut c = hub.cached.lock().unwrap();
+                    if let Some((r, s)) = c.as_ref() {
+                        if *r == rev {
+                            Arc::clone(s)
+                        } else {
+                            reads.fetch_add(1, Ordering::SeqCst);
+                            let fresh = Arc::new(snaps.lock().unwrap().1.clone());
+                            *c = Some((rev, Arc::clone(&fresh)));
+                            fresh
+                        }
+                    } else {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        let fresh = Arc::new(snaps.lock().unwrap().1.clone());
+                        *c = Some((rev, Arc::clone(&fresh)));
+                        fresh
+                    }
+                };
+                let rows = sel.bind(sample.as_slice())?.run()?;
+                Ok::<_, WireExecError<linqr::guard::GuardedError<EvalError>>>(
+                    CompleteSnapshot::with_revision(
+                        rows.into_iter().map(|r| (r.key, r.value)).collect(),
+                        rev,
+                    ),
+                )
+            }
+        })
+    };
+
+    let mut sa = make_stream(sel_a, Arc::clone(&sig_a));
+    let mut sb = make_stream(sel_b, Arc::clone(&sig_b));
+    assert!(slot.lock().unwrap().upgrade().is_some());
+
+    // Baseline: both subscribers share ONE source read (`reads == 1`) with distinct grants.
+    let ba = sa.next().await.unwrap().unwrap();
+    let bb = sb.next().await.unwrap().unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ba,
+        KeyedChange::Baseline(vec![(
+            vec![Scalar::U64(1)],
+            json!({ "id": 1, "points": 10, "assignee": "ada" })
+        )])
+    );
+    assert_eq!(
+        bb,
+        KeyedChange::Baseline(vec![(
+            vec![Scalar::U64(2)],
+            json!({ "id": 2, "points": 12, "assignee": "redacted" })
+        )])
+    );
+
+    // Update snapshot at rev 1: still ONE shared read for both subscribers.
+    {
+        let mut g = snapshots.lock().unwrap();
+        g.0 = 1;
+        g.1[0].points = 15;
+        g.1[1].assignee = "linus".into(); // veiled for B -> suppressed!
+    }
+    sig_a.lock().unwrap().push_back(());
+    sig_b.lock().unwrap().push_back(());
+    let ua = sa.next().await.unwrap().unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(matches!(ua, KeyedChange::Batch(ref d) if d.len() == 1));
+    // B's visible output is unchanged (assignee veiled to "redacted"), so polling yields Pending.
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    assert!(std::pin::Pin::new(&mut sb).poll_next(&mut cx).is_pending());
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+    // Last-subscriber teardown: dropping A keeps hub alive; dropping B frees the shared sample.
+    drop(sa);
+    assert!(slot.lock().unwrap().upgrade().is_some());
+    drop(sb);
+    assert!(
+        slot.lock().unwrap().upgrade().is_none(),
+        "shared sample slot must tear down immediately when the last subscriber drops"
+    );
+}
+
+#[test]
+fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_gaps() {
+    let wq: WireQuery = serde_json::from_value(json!({
+        "filter": {
+            "and": [
+                { "field": "open", "op": "eq", "value": true },
+                { "field": "points", "op": "ge", "value": 8 }
+            ]
+        },
+        "select": ["id", "points", "assignee"]
+    }))
+    .unwrap();
+    let guard = Guard::allow_unclassified().with(DenySecretVeilAssignee);
+    let permit = Permit::new(Ticket::filter(|t| t.tenant_id == 1), guard, ());
+    let sel = wq.compile_keyed_selection(Some(&permit), 64).unwrap();
+
+    // Narrower extra permit denying `points` is refused before touching the router.
+    let deny_points = Permit::from_guard(Guard::allow_unclassified().with(DenyColumn("points")), ());
+    let mut router = Router::<Ticket>::new();
+    assert!(matches!(
+        sel.subscribe_router(&mut router, Some(&deny_points)),
+        Err(WireError::AccessDenied(_))
+    ));
+    assert!(router.is_empty());
+
+    let (sub_id, presenter): (SubId, KeyedRowPresenter<Ticket>) =
+        sel.subscribe_router(&mut router, None).unwrap();
+
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases: 96,
+        failure_persistence: None,
+        ..Default::default()
+    });
+    let row_strat = (1u64..=10, 1u64..=2, any::<bool>(), 0i64..=16, 0u8..=3);
+    let history_strat = prop::collection::vec(prop::collection::vec(row_strat, 0..=8), 2..=8);
+
+    runner
+        .run(&history_strat, |raw_snaps| {
+            let mut snapshots: Vec<Vec<Ticket>> = Vec::with_capacity(raw_snaps.len());
+            for rows in raw_snaps {
+                let mut seen = BTreeMap::new();
+                for (id, tenant_id, open, points, who) in rows {
+                    seen.insert(
+                        id,
+                        Ticket {
+                            id,
+                            tenant_id,
+                            open,
+                            points,
+                            assignee: format!("dev-{who}"),
+                            secret_note: format!("sec-{id}-{points}"),
+                        },
+                    );
+                }
+                snapshots.push(seen.into_values().collect());
+            }
+
+            let mut cdc = KeyedCdcState::<Vec<Scalar>, Value>::new(64);
+            let mut cdc_map: BTreeMap<Vec<Scalar>, Value> = BTreeMap::new();
+
+            // Baseline at rev 0.
+            let initial_rows = sel.bind(&snapshots[0]).unwrap().run().unwrap();
+            let base = cdc
+                .reset_baseline(CompleteSnapshot::with_revision(
+                    initial_rows.into_iter().map(|r| (r.key, r.value)).collect(),
+                    0,
+                ))
+                .unwrap();
+            base.apply(&mut cdc_map);
+
+            let mut prev_by_id: BTreeMap<u64, Ticket> =
+                snapshots[0].iter().cloned().map(|t| (t.id, t)).collect();
+            let mut rev = 0u64;
+
+            for (step, snap) in snapshots.iter().enumerate().skip(1) {
+                let next_by_id: BTreeMap<u64, Ticket> =
+                    snap.iter().cloned().map(|t| (t.id, t)).collect();
+
+                // Inject a deliberate revision gap on step 3 to test HistoryLost + baseline recovery.
+                if step == 3 {
+                    let gap_rev = rev + 3;
+                    let outcome = cdc
+                        .apply_cdc_batch(gap_rev, std::iter::empty())
+                        .unwrap();
+                    prop_assert_eq!(
+                        outcome,
+                        KeyedCdcOutcome::HistoryLost {
+                            expected: rev + 1,
+                            observed: gap_rev,
+                        }
+                    );
+                    prop_assert!(!cdc.has_baseline());
+                    let recovered_rows = sel.bind(snap).unwrap().run().unwrap();
+                    let recovered = cdc
+                        .reset_baseline(CompleteSnapshot::with_revision(
+                            recovered_rows.into_iter().map(|r| (r.key, r.value)).collect(),
+                            gap_rev,
+                        ))
+                        .unwrap();
+                    recovered.apply(&mut cdc_map);
+                    rev = gap_rev;
+                } else {
+                    rev += 1;
+                    let mut ops = Vec::new();
+                    let mut before_buf = Vec::new();
+                    let mut after_buf = Vec::new();
+
+                    // All keys in union of prev and next.
+                    let mut all_ids: Vec<u64> =
+                        prev_by_id.keys().chain(next_by_id.keys()).copied().collect();
+                    all_ids.sort_unstable();
+                    all_ids.dedup();
+                    for id in all_ids {
+                        let b = prev_by_id.get(&id);
+                        let a = next_by_id.get(&id);
+                        let was_in = b.is_some_and(|row| {
+                            router.route_into(row, &mut before_buf).unwrap();
+                            before_buf.contains(&sub_id)
+                        });
+                        let now_in = a.is_some_and(|row| {
+                            router.route_into(row, &mut after_buf).unwrap();
+                            after_buf.contains(&sub_id)
+                        });
+                        match (was_in, now_in) {
+                            (true, false) => {
+                                let kr = presenter.present_row(b.unwrap()).unwrap();
+                                ops.push(KeyedCdcOp::Exited(kr.key));
+                            }
+                            (false, true) => {
+                                let kr = presenter.present_row(a.unwrap()).unwrap();
+                                ops.push(KeyedCdcOp::Entered(kr.key, kr.value));
+                            }
+                            (true, true) => {
+                                let kb = presenter.present_row(b.unwrap()).unwrap();
+                                let ka = presenter.present_row(a.unwrap()).unwrap();
+                                ops.push(KeyedCdcOp::Modified {
+                                    before_key: kb.key,
+                                    after_key: ka.key,
+                                    after_value: ka.value,
+                                });
+                            }
+                            (false, false) => {}
+                        }
+                    }
+
+                    match cdc.apply_cdc_batch(rev, ops).unwrap() {
+                        KeyedCdcOutcome::Batch(change) => change.apply(&mut cdc_map),
+                        KeyedCdcOutcome::Unchanged => {}
+                        KeyedCdcOutcome::HistoryLost { .. } => {
+                            return Err(proptest::test_runner::TestCaseError::fail(
+                                "unexpected HistoryLost on contiguous revision",
+                            ));
+                        }
+                    }
+                }
+
+                // Compare CDC-reconstructed state against fresh KeyedSelection query!
+                let expected: BTreeMap<Vec<Scalar>, Value> = sel
+                    .bind(snap)
+                    .unwrap()
+                    .run()
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| (r.key, r.value))
+                    .collect();
+                prop_assert_eq!(&cdc_map, &expected);
+                prev_by_id = next_by_id;
+            }
+            Ok(())
+        })
+        .unwrap();
 }

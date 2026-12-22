@@ -309,6 +309,23 @@ impl<T: Queryable> Router<T> {
         Ok(id)
     }
 
+    /// Validates column permissions on `filter` against `permit`, prepends `permit`'s sealed
+    /// mandatory row scope ahead of `filter`, and indexes the combined subscription in this router.
+    ///
+    /// Out-of-scope rows are rejected by the mandatory scope before `filter` evaluates, so
+    /// fallible user expressions never run on rows hidden by `permit`.
+    #[cfg(feature = "guard")]
+    pub fn subscribe_permitted(
+        &mut self,
+        permit: &crate::guard::Permit<T>,
+        filter: Filter<T>,
+    ) -> Result<SubId, crate::guard::GuardedError<EvalError>> {
+        permit.check(filter.clone().exists().plan())?;
+        let effective = permit.scoped_filter(&filter);
+        self.subscribe(effective)
+            .map_err(crate::guard::GuardedError::Source)
+    }
+
     /// Removes the subscription `id` and all of its inverted index postings.
     pub fn unsubscribe(&mut self, id: SubId) -> bool {
         let Some(entry) = self.subs.remove(&id) else {
@@ -1048,6 +1065,77 @@ mod tests {
         assert_eq!(
             router.route(&Sensor { id: 2, temp: f64::NAN }),
             Err(EvalError::NonFiniteFloat)
+        );
+    }
+
+    #[cfg(feature = "guard")]
+    #[test]
+    fn subscribe_permitted_enforces_column_grants_and_sealed_scope_before_fallible_predicates() {
+        use crate::entity::ColumnDef;
+        use crate::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, GuardedError, Permit};
+
+        #[derive(Clone, Debug, Queryable)]
+        struct Item {
+            tenant: i64,
+            divisor: i64,
+            secret: i64,
+        }
+
+        struct DenySecret;
+        impl GuardContributor<()> for DenySecret {
+            fn check_column(&self, col: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+                if col.path == ["secret"] {
+                    AccessDecision::Deny("secret forbidden".into())
+                } else {
+                    AccessDecision::Abstain
+                }
+            }
+        }
+
+        let guard = Guard::allow_unclassified().with(DenySecret);
+        let permit_a = Permit::new(Item::filter(|i| i.tenant == 1), guard, ());
+        let permit_b = Permit::from_filter(Item::filter(|i| i.divisor >= 0));
+        let narrowed = permit_a.and_permit(&permit_b);
+
+        let mut router = Router::<Item>::new();
+        // Denied column is refused before registering anything.
+        let denied = router.subscribe_permitted(&narrowed, Item::filter(|i| i.secret > 0));
+        assert!(matches!(denied, Err(GuardedError::Denied(_))));
+        assert!(router.is_empty());
+
+        // Fallible user predicate must never run on out-of-scope rows.
+        let sub = router
+            .subscribe_permitted(&narrowed, Item::filter(|i| 100 / i.divisor > 10))
+            .unwrap();
+        assert_eq!(
+            router
+                .route(&Item {
+                    tenant: 2,
+                    divisor: 0,
+                    secret: 99,
+                })
+                .unwrap(),
+            Vec::<SubId>::new(),
+            "out-of-scope row with divisor == 0 must not trigger DivisionByZero"
+        );
+        assert_eq!(
+            router.route(&Item {
+                tenant: 1,
+                divisor: 0,
+                secret: 99,
+            }),
+            Err(EvalError::DivisionByZero),
+            "in-scope row with divisor == 0 must propagate DivisionByZero"
+        );
+        assert_eq!(
+            router
+                .route(&Item {
+                    tenant: 1,
+                    divisor: 5,
+                    secret: 99,
+                })
+                .unwrap(),
+            vec![sub]
         );
     }
 }

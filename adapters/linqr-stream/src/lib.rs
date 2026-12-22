@@ -40,8 +40,11 @@ pub use changes::{transition, watch_on, AllChanges, ChangeKind, Changes, WatchOn
 mod keyed;
 pub use keyed::{
     reconcile_keyed, validate_keyed_snapshot, watch_keyed_on, watch_keyed_snapshots,
-    AllKeyedChanges, CompleteSnapshot, KeyedChange, KeyedChanges, KeyedError,
+    AllKeyedChanges, CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState, KeyedChange,
+    KeyedChanges, KeyedError,
 };
+mod window;
+pub use window::{AllWindowCounts, SlidingWindowCount, TimeWindowError, TimedInput, WindowCount};
 use futures_core::Stream;
 use linqr::exec::AsyncAdapter;
 use linqr::ir::{Filter, LogicalPlan};

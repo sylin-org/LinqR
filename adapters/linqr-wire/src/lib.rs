@@ -639,6 +639,6 @@ pub use schema::*;
 pub use present::*;
 pub use exec::{
     BoundKeyedSelection, BoundKeyedSelectionFuture, BoundSelection, BoundSelectionFuture, Compiled,
-    KeyedRow, KeyedSelection, PreparedAnswer, Selection, Window,
+    KeyedRow, KeyedRowPresenter, KeyedSelection, PreparedAnswer, Selection, Window,
 };
 use compile::ColumnAccess;

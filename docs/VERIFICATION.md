@@ -1,6 +1,6 @@
 # Verification and performance
 
-[Provider conformance](PROVIDERS.md#conformance-matrix) · [Test coverage](#test-coverage) · [Capture](#measured-cost-of-capture) · [Open tickets](#the-open-tickets-benchmark)
+[Provider conformance](PROVIDERS.md#conformance-matrix) · [Test coverage](#test-coverage) · [Capture](#measured-cost-of-capture) · [Open tickets](#the-open-tickets-benchmark) · [Keyed subscriptions](#keyed-subscription-measurements-m4)
 
 ## Build artifacts
 
@@ -306,3 +306,65 @@ machine.
 
 The default and full ranges overlap. These numbers cover library checking,
 excluding application code generation and linking.
+
+## Keyed subscription measurements (M4)
+
+Run `cargo bench --locked -p linqr-integration --bench keyed_subscriptions` (add `-- --quick` for a
+short smoke sweep) to measure full-refresh keyed reconciliation, host-shared immutable snapshot
+acquisition, and incremental `Router` + `KeyedCdcState` maintenance across 1, 10, and 50
+subscriptions.
+
+- **Toolchain & host:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `x86_64-windows`, `bench`
+  (`release`) profile.
+- **Fixture:** `Ticket { id, tenant, open, points, category, assignee, secret_note }` at `1,000`
+  and `100,000` rows with ~5% matching selectivity (`50` / `5,000` matching rows per subscription).
+  Sparse mutations touch 5 rows per refresh; dense mutations touch 10% (`100` / `10,000` rows).
+  Identical grants share tenant 0 and 3 unmasked columns; distinct grants vary point thresholds,
+  tenants, projected columns, and `assignee` veils.
+- **Memory pass:** Retained and peak heap bytes are measured in a separate allocator-tracked pass
+  so latency timings pay no accounting overhead. Every run verifies exact map equivalence against a
+  fresh reference query and verifies last-subscriber teardown on shared sample hubs.
+
+### Selected 100,000-row results (50 subscriptions, `--quick`: 3 refreshes / 5×32 slow-reader bursts)
+
+| Scenario | Preps | Reads | Drop | TTFA | p50 upd | p95 upd | Retained | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `typed-full/sparse/identical` (pre-opt M2) | 50 | 200 | 0 | 87.98 ms | 90.44 ms | 91.21 ms | 30.48 MiB | 39.57 MiB |
+| `typed-full/sparse/identical` (in-place M4) | 50 | 200 | 0 | 76.41 ms | 52.10 ms | 58.78 ms | 30.46 MiB | 39.55 MiB |
+| `typed-cdc/sparse/identical` | 50 | 4 | 0 | 347.30 ms | 3.1 µs | 256.4 µs | 30.66 MiB | 30.91 MiB |
+| `wire-full/sparse/identical` | 50 | 200 | 0 | 1120.62 ms | 748.31 ms | 862.50 ms | 294.46 MiB | 306.27 MiB |
+| `wire-shared/sparse/identical` | 50 | 4 | 0 | 512.80 ms | 300.97 ms | 303.81 ms | 303.55 MiB | 312.64 MiB |
+| `wire-cdc/sparse/identical` | 50 | 4 | 0 | 1028.43 ms | 3.0 µs | 623.3 µs | 294.30 MiB | 297.32 MiB |
+| `wire-full/sparse/distinct` | 50 | 200 | 0 | 885.79 ms | 780.25 ms | 879.88 ms | 210.75 MiB | 222.56 MiB |
+| `wire-cdc/sparse/distinct` | 50 | 4 | 0 | 930.94 ms | 425.0 µs | 471.3 µs | 210.58 MiB | 213.60 MiB |
+| `wire-full/dense/identical` | 50 | 200 | 0 | 1637.99 ms | 1671.44 ms | 2136.79 ms | 595.38 MiB | 610.42 MiB |
+| `wire-cdc/dense/identical` | 50 | 4 | 0 | 816.99 ms | 383.7 µs | 1064.43 ms | 676.76 MiB | 683.38 MiB |
+| `slow-reader/burst32` | 50 | 750 | 7,300 | 543.48 ms | 988.88 ms | 1139.93 ms | 305.60 MiB | 591.99 MiB |
+
+### Selected 1,000-row SQLite & scaling results (5 refreshes)
+
+| Scenario | Subs | Reads | TTFA | p50 upd | p95 upd | Retained | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sqlite-wire-full/sparse/identical` | 1 | 6 | 256.6 µs | 99.6 µs | 112.6 µs | 71.2 KiB | 359.0 KiB |
+| `sqlite-wire-shared/sparse/identical` | 1 | 6 | 387.1 µs | 241.0 µs | 245.0 µs | 118.1 KiB | 405.9 KiB |
+| `sqlite-wire-full/sparse/identical` | 10 | 60 | 1.16 ms | 718.9 µs | 795.1 µs | 709.0 KiB | 996.8 KiB |
+| `sqlite-wire-shared/sparse/identical` | 10 | 6 | 1.17 ms | 687.9 µs | 712.7 µs | 759.6 KiB | 1.02 MiB |
+| `sqlite-wire-full/sparse/identical` | 50 | 300 | 5.74 ms | 3.74 ms | 3.92 ms | 3.46 MiB | 3.74 MiB |
+| `sqlite-wire-shared/sparse/identical` | 50 | 6 | 5.72 ms | 2.87 ms | 3.11 ms | 3.53 MiB | 3.81 MiB |
+
+### Recorded regressions and limits
+
+- **Typed CDC baseline TTFA:** Routing 100,000 rows one-by-one through `Router::route_into` for
+  the initial baseline is `4.5×` slower (`347.3 ms`) than `typed-full`'s vectorized collection scan
+  (`76.4 ms`). Hosts should acquire initial baselines with ordinary plan execution and reserve
+  `Router` for incremental updates.
+- **Shared-sample memory & single-subscriber SQLite:** Retaining one shared `Arc<Vec<Ticket>>` adds
+  `+9.1 MiB` on 100,000 rows while subscribers are live (reclaimed on last-subscriber drop), and
+  materializing the full tenant slice is slower than pushed-down SQLite `WHERE` at 1 subscriber
+  (`241 µs` vs `99.6 µs`), breaking even near 10 subscribers.
+- **Dense CDC staging memory:** On 10% dense updates (`10,000` mutations/tick at 50 wire
+  subscribers), CDC's staging delta map raises peak memory `+13.7%` (`683.4 MiB` vs `610.4 MiB`)
+  while cutting p95 update latency `2.0×`.
+- **Slow-reader coalescing:** Under 5 bursts of 32 signals arriving while refreshes yield
+  `Pending`, `RefreshPolicy::CoalescePending` drops `91.3%` of redundant intermediate refreshes
+  (`7,300` of `8,000` signals across 50 subscribers) and converges to the exact final snapshot.

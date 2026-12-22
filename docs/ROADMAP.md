@@ -89,8 +89,8 @@ Later work depends on evidence from actual workloads.
 | M1 | Reusable checked selections | Implemented ([ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md)) | M0 | One preparation per stable binding, fresh values and grants on rebind |
 | M2 | Keyed changes from complete snapshots | Implemented ([ADR 0057](adr/0057-complete-wire-validation-and-keyed-snapshot-reconciliation.md)) | M0, M1 for external queries | Applying each batch reconstructs the visible result of a fresh query |
 | M3 | Embeddable query example and rule review | Implemented ([`examples/review_queue`](../examples/review_queue/)) | M1, M2 | Rust, text and JSON agree on a shared fixture, including denials |
-| M4 | Incremental maintenance and shared work | Planned | M2, measurements from M3 | Demonstrated savings with the same answers, errors and isolation |
-| M5 | Time windows and replay experiment | Planned | M2, explicit time contract | Live and replayed inputs produce identical results at every boundary |
+| M4 | Incremental maintenance and shared work | Implemented ([ADR 0058](adr/0058-incremental-keyed-cdc-and-sealed-router-subscriptions.md), [measurements](VERIFICATION.md#keyed-subscription-measurements-m4)) | M2, measurements from M3 | Demonstrated savings with the same answers, errors and isolation |
+| M5 | Time windows and replay experiment | Implemented ([ADR 0059](adr/0059-explicit-time-sliding-windows-and-replay.md)) | M2, explicit time contract | Live and replayed inputs produce identical results at every boundary |
 
 ### First three pull requests
 

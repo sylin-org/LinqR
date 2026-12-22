@@ -4,7 +4,7 @@ use linqr::ir::Delta;
 use linqr::prelude::*;
 use linqr_stream::{
     reconcile_keyed, watch_keyed_on, watch_keyed_snapshots, watch_on, CompleteSnapshot,
-    KeyedChange, KeyedChanges, KeyedError, WatchOnExt,
+    KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState, KeyedChange, KeyedChanges, KeyedError, WatchOnExt,
 };
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -751,4 +751,120 @@ async fn revision_semantics_regression_equal_gap_and_mixed_untagged() {
         }))
     );
     assert_eq!(s.next().await, None);
+}
+
+#[test]
+fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits() {
+    let mut cdc = KeyedCdcState::<u64, i64>::new(3);
+    assert!(!cdc.has_baseline());
+    assert_eq!(cdc.last_revision(), None);
+
+    // Calling apply_cdc_batch before any baseline reports HistoryLost explicitly.
+    assert_eq!(
+        cdc.apply_cdc_batch(1, [KeyedCdcOp::Entered(1, 10)]).unwrap(),
+        KeyedCdcOutcome::HistoryLost {
+            expected: 0,
+            observed: 1,
+        }
+    );
+
+    // Install baseline at revision 1.
+    let base = cdc
+        .reset_baseline(CompleteSnapshot::with_revision(vec![(42, 8), (43, 13)], 1))
+        .unwrap();
+    assert_eq!(base, KeyedChange::Baseline(vec![(42, 8), (43, 13)]));
+    assert!(cdc.has_baseline());
+    assert_eq!(cdc.len(), 2);
+
+    // Hidden-field / no-op modification is suppressed while advancing revision.
+    assert_eq!(
+        cdc.apply_cdc_batch(
+            2,
+            [KeyedCdcOp::Modified {
+                before_key: 42,
+                after_key: 42,
+                after_value: 8,
+            }],
+        )
+        .unwrap(),
+        KeyedCdcOutcome::Unchanged
+    );
+    assert_eq!(cdc.last_revision(), Some(2));
+
+    // Enter + exit of same key in one batch cancels cleanly.
+    assert_eq!(
+        cdc.apply_cdc_batch(
+            3,
+            [KeyedCdcOp::Entered(99, 100), KeyedCdcOp::Exited(99)],
+        )
+        .unwrap(),
+        KeyedCdcOutcome::Unchanged
+    );
+
+    // Key change emits Exited(old) before Entered(new) in deterministic order.
+    let batch = cdc
+        .apply_cdc_batch(
+            4,
+            [KeyedCdcOp::Modified {
+                before_key: 42,
+                after_key: 41,
+                after_value: 9,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        batch,
+        KeyedCdcOutcome::Batch(KeyedChange::Batch(vec![
+            Delta::Exited((42, 8)),
+            Delta::Entered((41, 9)),
+        ]))
+    );
+
+    // Revision gap (4 -> 7) discards incremental state and explicitly reports HistoryLost.
+    assert_eq!(
+        cdc.apply_cdc_batch(7, [KeyedCdcOp::Entered(50, 20)]).unwrap(),
+        KeyedCdcOutcome::HistoryLost {
+            expected: 5,
+            observed: 7,
+        }
+    );
+    assert!(!cdc.has_baseline());
+    assert_eq!(cdc.last_revision(), None);
+
+    // Host recovers by installing a fresh complete baseline at revision 7.
+    let recovered = cdc
+        .reset_baseline(CompleteSnapshot::with_revision(vec![(41, 9), (43, 13)], 7))
+        .unwrap();
+    assert_eq!(recovered, KeyedChange::Baseline(vec![(41, 9), (43, 13)]));
+
+    // Stale revision (7 -> 6) fails with StaleRevision and clears state.
+    assert_eq!(
+        cdc.apply_cdc_batch(6, []),
+        Err(KeyedError::StaleRevision {
+            previous: 7,
+            observed: 6,
+        })
+    );
+    assert!(!cdc.has_baseline());
+
+    // Duplicate key refusal is atomic and clears state.
+    cdc.reset_baseline(CompleteSnapshot::with_revision(vec![(1, 10)], 10))
+        .unwrap();
+    assert_eq!(
+        cdc.apply_cdc_batch(11, [KeyedCdcOp::Entered(1, 20)]),
+        Err(KeyedError::DuplicateKey)
+    );
+    assert!(!cdc.has_baseline());
+
+    // Capacity overflow (max_rows = 3) is atomic and clears state.
+    cdc.reset_baseline(CompleteSnapshot::with_revision(vec![(1, 10), (2, 20)], 12))
+        .unwrap();
+    assert_eq!(
+        cdc.apply_cdc_batch(
+            13,
+            [KeyedCdcOp::Entered(3, 30), KeyedCdcOp::Entered(4, 40)],
+        ),
+        Err(KeyedError::CapacityExceeded { max_rows: 3 })
+    );
+    assert!(!cdc.has_baseline());
 }

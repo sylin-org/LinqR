@@ -241,6 +241,32 @@ impl<T: Queryable> Permit<T> {
         narrowed
     }
 
+    /// Combines this grant with `extra`, intersecting both sealed row scopes and keeping all
+    /// column guards and veils from both grants.
+    pub fn and_permit(&self, extra: &Self) -> Self {
+        let mut narrowed = self.clone();
+        if !extra.scope.is_identity() {
+            narrowed.scope = if narrowed.scope.is_identity() {
+                extra.scope.clone()
+            } else {
+                narrowed.scope.then(&extra.scope)
+            };
+            narrowed.parts.extend(extra.parts.iter().cloned());
+        }
+        narrowed.columns.0.extend(extra.columns.0.iter().cloned());
+        narrowed
+    }
+
+    /// Prepends the sealed mandatory row scope ahead of `filter` for core-internal routing.
+    #[cfg(feature = "router")]
+    pub(crate) fn scoped_filter(&self, filter: &Filter<T>) -> Filter<T> {
+        if self.scope.is_identity() {
+            filter.clone()
+        } else {
+            self.scope.clone().then(filter)
+        }
+    }
+
     /// Inspects all explicit filter, sort, and projection references before row execution.
     pub fn check(&self, plan: &LogicalPlan<T>) -> Result<(), Denied> {
         self.columns.check_access(plan, true)

@@ -247,34 +247,379 @@ where
     V: PartialEq + Clone,
 {
     let next = validate_keyed_snapshot(incoming, max_rows)?;
-    let mut deltas = Vec::new();
+    let mut exits = Vec::new();
+    let mut entries_and_mods = Vec::new();
 
-    // Pass 1: exits first in ascending key order.
-    for (key, old_val) in previous {
-        if !next.contains_key(key) {
-            deltas.push(Delta::Exited((key.clone(), old_val.clone())));
+    // Linear two-pointer merge over both ascending key maps (O(M) comparisons, zero BTree lookups).
+    let mut prev_iter = previous.iter().peekable();
+    let mut next_iter = next.iter().peekable();
+    while let (Some(&(pk, pv)), Some(&(nk, nv))) = (prev_iter.peek(), next_iter.peek()) {
+        match pk.cmp(nk) {
+            std::cmp::Ordering::Less => {
+                exits.push(Delta::Exited((pk.clone(), pv.clone())));
+                prev_iter.next();
+            }
+            std::cmp::Ordering::Greater => {
+                entries_and_mods.push(Delta::Entered((nk.clone(), nv.clone())));
+                next_iter.next();
+            }
+            std::cmp::Ordering::Equal => {
+                if let Some(ChangeKind::Updated) = transition(Some(pv), Some(nv)) {
+                    entries_and_mods.push(Delta::Modified {
+                        before: (pk.clone(), pv.clone()),
+                        after: (nk.clone(), nv.clone()),
+                    });
+                }
+                prev_iter.next();
+                next_iter.next();
+            }
+        }
+    }
+    for (pk, pv) in prev_iter {
+        exits.push(Delta::Exited((pk.clone(), pv.clone())));
+    }
+    for (nk, nv) in next_iter {
+        entries_and_mods.push(Delta::Entered((nk.clone(), nv.clone())));
+    }
+
+    exits.extend(entries_and_mods);
+    Ok((next, exits))
+}
+
+/// Validates and reconciles `incoming` directly against `state` without rebuilding the full
+/// `BTreeMap` on unchanged or sparse refreshes.
+fn reconcile_keyed_in_place<K, V>(
+    state: &mut BTreeMap<K, V>,
+    mut incoming: Vec<(K, V)>,
+    max_rows: usize,
+) -> Result<Vec<Delta<(K, V)>>, KeyedError<Infallible>>
+where
+    K: Ord + Clone,
+    V: PartialEq + Clone,
+{
+    if incoming.len() > max_rows {
+        return Err(KeyedError::CapacityExceeded { max_rows });
+    }
+    incoming.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for pair in incoming.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(KeyedError::DuplicateKey);
         }
     }
 
-    // Pass 2: entries and modifications in ascending key order via `transition`.
-    for (key, new_val) in &next {
-        match transition(previous.get(key), Some(new_val)) {
-            Some(ChangeKind::Added) => {
-                deltas.push(Delta::Entered((key.clone(), new_val.clone())));
+    let mut exits = Vec::new();
+    let mut entries_and_mods = Vec::new();
+    let mut remove_keys: Vec<K> = Vec::new();
+    let mut upsert_indices: Vec<usize> = Vec::new();
+
+    {
+        let mut prev_iter = state.iter().peekable();
+        let mut next_idx = 0usize;
+        while let (Some(&(pk, pv)), Some((nk, nv))) = (prev_iter.peek(), incoming.get(next_idx)) {
+            match pk.cmp(nk) {
+                std::cmp::Ordering::Less => {
+                    exits.push(Delta::Exited((pk.clone(), pv.clone())));
+                    remove_keys.push(pk.clone());
+                    prev_iter.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    entries_and_mods.push(Delta::Entered((nk.clone(), nv.clone())));
+                    upsert_indices.push(next_idx);
+                    next_idx += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    if let Some(ChangeKind::Updated) = transition(Some(pv), Some(nv)) {
+                        entries_and_mods.push(Delta::Modified {
+                            before: (pk.clone(), pv.clone()),
+                            after: (nk.clone(), nv.clone()),
+                        });
+                        upsert_indices.push(next_idx);
+                    }
+                    prev_iter.next();
+                    next_idx += 1;
+                }
             }
-            Some(ChangeKind::Updated) => {
-                let old_val = previous.get(key).expect("updated key must exist in previous");
-                deltas.push(Delta::Modified {
-                    before: (key.clone(), old_val.clone()),
-                    after: (key.clone(), new_val.clone()),
+        }
+        for (pk, pv) in prev_iter {
+            exits.push(Delta::Exited((pk.clone(), pv.clone())));
+            remove_keys.push(pk.clone());
+        }
+        while next_idx < incoming.len() {
+            let (nk, nv) = &incoming[next_idx];
+            entries_and_mods.push(Delta::Entered((nk.clone(), nv.clone())));
+            upsert_indices.push(next_idx);
+            next_idx += 1;
+        }
+    }
+
+    let changed = remove_keys.len() + upsert_indices.len();
+    if changed == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Mutate in place when changes are sparse; rebuild when dense.
+    if changed.saturating_mul(4) < state.len().max(1) {
+        for key in remove_keys {
+            state.remove(&key);
+        }
+        // Move only changed entries out of `incoming` (popping in reverse index order avoids shifts).
+        let mut slots: Vec<Option<(K, V)>> = incoming.into_iter().map(Some).collect();
+        for idx in upsert_indices {
+            if let Some((k, v)) = slots[idx].take() {
+                state.insert(k, v);
+            }
+        }
+    } else {
+        *state = incoming.into_iter().collect();
+    }
+
+    exits.extend(entries_and_mods);
+    Ok(exits)
+}
+
+/// One incremental CDC operation against a keyed subscription's visible state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyedCdcOp<K, V> {
+    /// A row entered the authorized visible result with key `K` and visible value `V`.
+    Entered(K, V),
+    /// A row with key `K` left the authorized visible result.
+    Exited(K),
+    /// A row remained in the authorized visible result (possibly changing its key or visible fields).
+    Modified {
+        before_key: K,
+        after_key: K,
+        after_value: V,
+    },
+}
+
+/// Outcome of applying an incremental CDC batch to [`KeyedCdcState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyedCdcOutcome<K, V> {
+    /// Visible keyed state did not change (hidden-field update or self-cancelling batch).
+    Unchanged,
+    /// Atomic visible batch matching the exact M2 full-refresh semantics.
+    Batch(KeyedChange<K, V>),
+    /// Incremental history was missing or out of sequence (`observed > expected`, or no revisioned
+    /// baseline was installed). Incremental state has been discarded; the host must supply a
+    /// fresh complete baseline via [`KeyedCdcState::reset_baseline`].
+    HistoryLost { expected: u64, observed: u64 },
+}
+
+/// Per-subscription incremental keyed reconciler for trusted, ordered CDC batches.
+///
+/// Enforces the exact same visible equality, deterministic delta ordering (exits ascending,
+/// then entries/modifications ascending), duplicate-key detection, capacity cap, and monotonic
+/// revision checks as [`KeyedChanges`]. On any revision gap (`observed > previous + 1`),
+/// incremental state is discarded and [`KeyedCdcOutcome::HistoryLost`] is returned explicitly
+/// so the host requests a fresh complete baseline.
+#[derive(Clone, Debug)]
+pub struct KeyedCdcState<K, V> {
+    state: Option<BTreeMap<K, V>>,
+    last_revision: Option<u64>,
+    max_rows: usize,
+}
+
+impl<K, V> KeyedCdcState<K, V>
+where
+    K: Ord + Clone,
+    V: PartialEq + Clone,
+{
+    /// Creates an uninitialized incremental state bounded by `max_rows`.
+    pub fn new(max_rows: usize) -> Self {
+        Self {
+            state: None,
+            last_revision: None,
+            max_rows,
+        }
+    }
+
+    /// Returns `true` when a validated baseline is currently installed.
+    pub fn has_baseline(&self) -> bool {
+        self.state.is_some()
+    }
+
+    /// Returns the last accepted revision, if a revisioned baseline or batch is active.
+    pub fn last_revision(&self) -> Option<u64> {
+        self.last_revision
+    }
+
+    /// Number of currently tracked visible rows.
+    pub fn len(&self) -> usize {
+        self.state.as_ref().map_or(0, BTreeMap::len)
+    }
+
+    /// Returns `true` when zero visible rows are currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Installs or resets the subscription from an authoritative [`CompleteSnapshot`],
+    /// returning its deterministic [`KeyedChange::Baseline`].
+    pub fn reset_baseline(
+        &mut self,
+        snapshot: CompleteSnapshot<K, V>,
+    ) -> Result<KeyedChange<K, V>, KeyedError<Infallible>> {
+        if let (Some(prev), Some(obs)) = (self.last_revision, snapshot.revision) {
+            if obs < prev {
+                self.state = None;
+                self.last_revision = None;
+                return Err(KeyedError::StaleRevision {
+                    previous: prev,
+                    observed: obs,
                 });
             }
-            None => {}
-            Some(ChangeKind::Removed) => unreachable!("new value is always Some"),
         }
+        let map = match validate_keyed_snapshot(snapshot.rows, self.max_rows) {
+            Ok(map) => map,
+            Err(err) => {
+                self.state = None;
+                self.last_revision = None;
+                return Err(err);
+            }
+        };
+        let baseline: Vec<(K, V)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.state = Some(map);
+        self.last_revision = snapshot.revision;
+        Ok(KeyedChange::Baseline(baseline))
     }
 
-    Ok((next, deltas))
+    /// Applies one atomic, ordered CDC batch at `revision`.
+    ///
+    /// - Rejects `revision < last_revision` with [`KeyedError::StaleRevision`] and clears state.
+    /// - Discards incremental state and returns [`KeyedCdcOutcome::HistoryLost`] on any revision
+    ///   gap (`revision > last_revision + 1`) or if no revisioned baseline is installed.
+    /// - Validates duplicate keys and `max_rows` before mutating committed state; failures emit
+    ///   zero partial deltas and clear incremental state.
+    pub fn apply_cdc_batch(
+        &mut self,
+        revision: u64,
+        ops: impl IntoIterator<Item = KeyedCdcOp<K, V>>,
+    ) -> Result<KeyedCdcOutcome<K, V>, KeyedError<Infallible>> {
+        let (Some(state), Some(prev_rev)) = (&mut self.state, self.last_revision) else {
+            self.state = None;
+            self.last_revision = None;
+            return Ok(KeyedCdcOutcome::HistoryLost {
+                expected: 0,
+                observed: revision,
+            });
+        };
+
+        if revision < prev_rev {
+            self.state = None;
+            self.last_revision = None;
+            return Err(KeyedError::StaleRevision {
+                previous: prev_rev,
+                observed: revision,
+            });
+        }
+        let expected = prev_rev.saturating_add(1);
+        if revision > expected {
+            self.state = None;
+            self.last_revision = None;
+            return Ok(KeyedCdcOutcome::HistoryLost {
+                expected,
+                observed: revision,
+            });
+        }
+
+        let mut staged: BTreeMap<K, Option<V>> = BTreeMap::new();
+        let is_present = |k: &K, staged: &BTreeMap<K, Option<V>>, state: &BTreeMap<K, V>| -> bool {
+            match staged.get(k) {
+                Some(opt) => opt.is_some(),
+                None => state.contains_key(k),
+            }
+        };
+
+        for op in ops {
+            match op {
+                KeyedCdcOp::Exited(key) => {
+                    staged.insert(key, None);
+                }
+                KeyedCdcOp::Entered(key, value) => {
+                    if is_present(&key, &staged, state) {
+                        self.state = None;
+                        self.last_revision = None;
+                        return Err(KeyedError::DuplicateKey);
+                    }
+                    staged.insert(key, Some(value));
+                }
+                KeyedCdcOp::Modified {
+                    before_key,
+                    after_key,
+                    after_value,
+                } => {
+                    if before_key == after_key {
+                        staged.insert(after_key, Some(after_value));
+                    } else {
+                        staged.insert(before_key, None);
+                        if is_present(&after_key, &staged, state) {
+                            self.state = None;
+                            self.last_revision = None;
+                            return Err(KeyedError::DuplicateKey);
+                        }
+                        staged.insert(after_key, Some(after_value));
+                    }
+                }
+            }
+        }
+
+        let mut net_len = state.len() as isize;
+        for (k, next_opt) in &staged {
+            let was = state.contains_key(k);
+            let now = next_opt.is_some();
+            match (was, now) {
+                (false, true) => net_len += 1,
+                (true, false) => net_len -= 1,
+                _ => {}
+            }
+        }
+        if net_len < 0 || (net_len as usize) > self.max_rows {
+            self.state = None;
+            self.last_revision = None;
+            return Err(KeyedError::CapacityExceeded {
+                max_rows: self.max_rows,
+            });
+        }
+
+        let mut exits = Vec::new();
+        let mut entries_and_mods = Vec::new();
+        for (k, next_opt) in &staged {
+            match (state.get(k), next_opt) {
+                (Some(old_v), None) => {
+                    exits.push(Delta::Exited((k.clone(), old_v.clone())));
+                }
+                (None, Some(new_v)) => {
+                    entries_and_mods.push(Delta::Entered((k.clone(), new_v.clone())));
+                }
+                (Some(old_v), Some(new_v)) if old_v != new_v => {
+                    entries_and_mods.push(Delta::Modified {
+                        before: (k.clone(), old_v.clone()),
+                        after: (k.clone(), new_v.clone()),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        for (k, next_opt) in staged {
+            match next_opt {
+                Some(v) => {
+                    state.insert(k, v);
+                }
+                None => {
+                    state.remove(&k);
+                }
+            }
+        }
+        self.last_revision = Some(revision);
+
+        exits.extend(entries_and_mods);
+        if exits.is_empty() {
+            Ok(KeyedCdcOutcome::Unchanged)
+        } else {
+            Ok(KeyedCdcOutcome::Batch(KeyedChange::Batch(exits)))
+        }
+    }
 }
 
 /// Pull-based stream reconciling successive [`CompleteSnapshot`]s into one
@@ -374,7 +719,7 @@ where
                         }
                     }
 
-                    match &this.state {
+                    match &mut this.state {
                         None => {
                             let map = match validate_keyed_snapshot(snapshot.rows, this.max_rows) {
                                 Ok(map) => map,
@@ -402,9 +747,9 @@ where
                             return Poll::Ready(Some(Ok(KeyedChange::Baseline(baseline))));
                         }
                         Some(previous) => {
-                            let (next, deltas) =
-                                match reconcile_keyed(previous, snapshot.rows, this.max_rows) {
-                                    Ok(pair) => pair,
+                            let deltas =
+                                match reconcile_keyed_in_place(previous, snapshot.rows, this.max_rows) {
+                                    Ok(deltas) => deltas,
                                     Err(err) => {
                                         this.input = None;
                                         this.state = None;
@@ -415,7 +760,6 @@ where
                                 this.last_revision = Some(rev);
                             }
                             if deltas.is_empty() {
-                                this.state = Some(next);
                                 continue;
                             }
                             if let Some(left) = &mut this.remaining {
@@ -424,8 +768,6 @@ where
                             if this.remaining == Some(0) {
                                 this.input = None;
                                 this.state = None;
-                            } else {
-                                this.state = Some(next);
                             }
                             return Poll::Ready(Some(Ok(KeyedChange::Batch(deltas))));
                         }
