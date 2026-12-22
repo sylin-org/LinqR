@@ -124,8 +124,8 @@ fn wire_query_compiles_parameterized_plans_enforces_permit_and_veils_json_rows()
     ));
     let tickets = Vec::<Ticket>::new();
     assert!(matches!(
-        denied_q.compile_filter::<Ticket>(None).unwrap().bind((&tickets).permit(&permit)).exists().run(),
-        Err(GuardedError::Denied(_))
+        denied_q.compile_filter::<Ticket>(None).unwrap().bind((&tickets).permit(&permit)),
+        Err(WireError::AccessDenied(_))
     ));
 
     // Out-of-range narrow integer `u8` literal (300 > 255) is refused before touching any store.
@@ -588,6 +588,7 @@ fn layered_permits_keep_user_fields_scopes_and_presentation_separate() {
             result,
             filter
                 .bind(std::slice::from_ref(row))
+                .unwrap()
                 .exists()
                 .run()
                 .unwrap()
@@ -719,7 +720,9 @@ fn every_cursor_consumer_retains_the_implicit_key_until_binding() {
     let cursor = q.execute_seek_sync(&rows, None, limits).unwrap().next_cursor.unwrap();
     let bound = (&rows).permit(&permit);
     q.cursor = Some(cursor.clone());
-    let whole = q.compile_whole_plan::<Row>(None, limits).unwrap();
+    let mut whole_q = q.clone();
+    whole_q.select = None;
+    let whole = whole_q.compile_whole_plan::<Row>(None, limits).unwrap();
     let saved = whole.bind(&bound).unwrap().plan();
     assert!(matches!((&bound).apply(&saved).count().run(),
         Err(GuardedError::Denied(d)) if d.field == "id" && d.usage == ColumnUsage::Project));
@@ -742,7 +745,9 @@ fn every_cursor_consumer_retains_the_implicit_key_until_binding() {
         denied!(q.execute_sync(&bound, None, limits));
         denied!(q.execute_nested_sync((&rows).guarded(&guard, &()), None, limits));
         denied!(q.execute_seek_sync(&bound, None, limits));
-        let compiled = q.compile_whole_plan::<Row>(None, limits).unwrap();
+        let mut whole_q = q.clone();
+        whole_q.select = None;
+        let compiled = whole_q.compile_whole_plan::<Row>(None, limits).unwrap();
         match compiled.bind(&bound) {
             Ok(query) => assert!(matches!(query.count().run(), Err(GuardedError::Denied(d)) if d.field == "id")),
             Err(WireError::AccessDenied(d)) => assert_eq!(d.field, "id"),
@@ -850,7 +855,7 @@ fn binary_literals_decode_complete_ascii_pairs() {
         "filter": {"field": "bytes", "op": "eq", "value": value}
     })).unwrap().compile_filter::<Payload>(None);
     let rows = vec![Payload { bytes: vec![0, 255, 171] }];
-    assert!(query("0x00ffAB").unwrap().bind(&rows).exists().run().unwrap());
+    assert!(query("0x00ffAB").unwrap().bind(&rows).unwrap().exists().run().unwrap());
     for value in ["0x0", "0xGG", "0xé"] {
         assert!(matches!(query(value), Err(WireError::TypeMismatch { .. })));
     }
@@ -984,7 +989,7 @@ fn a_field_sorts_once() {
     );
 
     let tool = mcp_query_tool_descriptor::<Line>("lines", "Query lines", None, limits.max_take);
-    assert_eq!(tool["inputSchema"]["properties"]["order_by"]["maxItems"], json!(2));
+    assert_eq!(tool["inputSchema"]["$defs"]["row_order_by"]["maxItems"], json!(2));
 }
 
 #[test]
@@ -1532,4 +1537,1353 @@ fn vector_columns_schema_filter_and_presentation() {
         q_sort.execute_sync(&rows, None, limits),
         Err(WireExecError::Wire(WireError::TypeMismatch { .. }))
     ));
+}
+
+#[test]
+fn m0_exhaustive_delivery_validation_never_drops_a_field() {
+    use linqr_wire::{mcp_keyed_subscription_descriptor, WireDelivery};
+
+    #[derive(Queryable, Clone)]
+    struct Item {
+        #[linqr(key)]
+        id: u64,
+        open: bool,
+        points: i64,
+        owner: String,
+    }
+
+    let rows = vec![
+        Item { id: 42, open: true, points: 8, owner: "ada".into() },
+        Item { id: 43, open: true, points: 13, owner: "grace".into() },
+    ];
+    let limits = WireLimits::default();
+
+    // 1. A count request sent to row or seek or keyed delivery must be refused, never returning rows.
+    let count_q = WireQuery::from_json_value(json!({
+        "filter": { "field": "open", "op": "eq", "value": true },
+        "terminal": "count"
+    }))
+    .unwrap();
+    assert!(matches!(
+        count_q.execute_sync(&rows, None, limits),
+        Err(WireExecError::Wire(WireError::UnsupportedOperation {
+            operation: "terminal",
+            delivery: WireDelivery::Rows,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        count_q.compile_scalar_plan::<Item>(None, limits),
+        Err(WireError::UnsupportedOperation {
+            operation: "terminal",
+            delivery: WireDelivery::Rows,
+            ..
+        })
+    ));
+    assert!(matches!(
+        count_q.compile_whole_plan::<Item>(None, limits),
+        Err(WireError::UnsupportedOperation {
+            operation: "terminal",
+            delivery: WireDelivery::Rows,
+            ..
+        })
+    ));
+    assert!(matches!(
+        count_q.execute_seek_sync(&rows, None, limits),
+        Err(WireExecError::Wire(WireError::UnsupportedOperation {
+            operation: "terminal",
+            delivery: WireDelivery::SeekPage,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        count_q.compile_keyed_selection::<Item>(None, 16),
+        Err(WireError::UnsupportedOperation {
+            operation: "terminal",
+            delivery: WireDelivery::KeyedSnapshot,
+            ..
+        })
+    ));
+    // And on `answer_sync`, the exact same request returns `WireResponse::Count(2)`.
+    assert_eq!(
+        count_q.answer_sync(&rows, None, limits).unwrap(),
+        WireResponse::Count(2)
+    );
+
+    // 2. Table-driven refusal of every ignored field on `terminal: count` and `summarize` under `Answer`.
+    let bad_count_cases: &[(&str, Value)] = &[
+        ("order_by", json!({ "terminal": "count", "order_by": [{ "field": "id", "dir": "asc" }] })),
+        ("select", json!({ "terminal": "count", "select": ["id"] })),
+        ("distinct", json!({ "terminal": "count", "distinct": true })),
+        ("aggregates", json!({ "terminal": "count", "aggregates": { "n": { "op": "count" } } })),
+        ("skip", json!({ "terminal": "count", "skip": 1 })),
+        ("take", json!({ "terminal": "count", "take": 1 })),
+        ("cursor", json!({ "terminal": "count", "cursor": "abc" })),
+    ];
+    for (op, raw) in bad_count_cases {
+        let q = WireQuery::from_json_value(raw.clone()).unwrap();
+        assert!(
+            matches!(
+                q.answer_sync(&rows, None, limits),
+                Err(WireExecError::Wire(WireError::UnsupportedOperation {
+                    operation,
+                    delivery: WireDelivery::Answer,
+                    ..
+                })) if operation == *op
+            ),
+            "expected UnsupportedOperation({op}) for count with {raw}"
+        );
+    }
+
+    let bad_group_cases: &[(&str, Value)] = &[
+        ("select", json!({ "group_by": ["owner"], "select": ["owner"] })),
+        ("distinct", json!({ "group_by": ["owner"], "distinct": true })),
+        ("cursor", json!({ "group_by": ["owner"], "cursor": "abc" })),
+    ];
+    for (op, raw) in bad_group_cases {
+        let q = WireQuery::from_json_value(raw.clone()).unwrap();
+        assert!(
+            matches!(
+                q.answer_sync(&rows, None, limits),
+                Err(WireExecError::Wire(WireError::UnsupportedOperation {
+                    operation,
+                    delivery: WireDelivery::Answer,
+                    ..
+                })) if operation == *op
+            ),
+            "expected UnsupportedOperation({op}) for group_by with {raw}"
+        );
+    }
+
+    // Aggregates without `group_by` are refused on both `Rows` and `Answer`.
+    let orphan_agg =
+        WireQuery::from_json_value(json!({ "aggregates": { "n": { "op": "count" } } })).unwrap();
+    assert!(matches!(
+        orphan_agg.answer_sync(&rows, None, limits),
+        Err(WireExecError::Wire(WireError::UnsupportedOperation {
+            operation: "aggregates",
+            delivery: WireDelivery::Answer,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        orphan_agg.execute_sync(&rows, None, limits),
+        Err(WireExecError::Wire(WireError::UnsupportedOperation {
+            operation: "aggregates",
+            delivery: WireDelivery::Rows,
+            ..
+        }))
+    ));
+
+    // 3. Table-driven refusal of every non-keyed field under `KeyedSnapshot`.
+    let bad_keyed_cases: &[(&str, Value)] = &[
+        ("order_by", json!({ "order_by": [{ "field": "id", "dir": "asc" }] })),
+        ("distinct", json!({ "distinct": true })),
+        ("terminal", json!({ "terminal": "exists" })),
+        ("summarize", json!({ "summarize": { "n": { "op": "count" } } })),
+        ("group_by", json!({ "group_by": ["owner"] })),
+        ("aggregates", json!({ "aggregates": { "n": { "op": "count" } } })),
+        ("skip", json!({ "skip": 1 })),
+        ("take", json!({ "take": 1 })),
+        ("cursor", json!({ "cursor": "abc" })),
+    ];
+    for (op, raw) in bad_keyed_cases {
+        let q = WireQuery::from_json_value(raw.clone()).unwrap();
+        assert!(
+            matches!(
+                q.compile_keyed_selection::<Item>(None, 16),
+                Err(WireError::UnsupportedOperation {
+                    operation,
+                    delivery: WireDelivery::KeyedSnapshot,
+                    ..
+                }) if operation == *op
+            ),
+            "expected UnsupportedOperation({op}) for KeyedSnapshot with {raw}"
+        );
+    }
+
+    // 4. Discovery agrees with keyed execution: only `filter` and `select` are advertised.
+    let desc = mcp_keyed_subscription_descriptor::<Item>("watch_items", "Watch items", None, 64);
+    let props = desc["inputSchema"]["properties"].as_object().unwrap();
+    assert_eq!(props.len(), 2);
+    assert!(props.contains_key("filter"));
+    assert!(props.contains_key("select"));
+    assert_eq!(desc["inputSchema"]["x-linqr-key-fields"], json!(["id"]));
+    assert_eq!(desc["inputSchema"]["x-linqr-max-rows"], json!(64));
+}
+
+#[test]
+fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and_overflow() {
+    use linqr::ir::Scalar;
+    use linqr_wire::KeyedRow;
+
+    #[derive(Queryable, Clone)]
+    struct Ticket {
+        #[linqr(key)]
+        tenant_id: u64,
+        #[linqr(key)]
+        id: u64,
+        open: bool,
+        points: i64,
+        assignee: String,
+    }
+
+    struct VeilColumn(&'static str);
+    impl GuardContributor<()> for VeilColumn {
+        fn check_column(&self, _: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+            AccessDecision::Abstain
+        }
+        fn veil(&self, col: &ColumnDef, _: &()) -> Option<linqr::guard::Veil<()>> {
+            (col.path == [self.0]).then_some(|_, _| "***".into())
+        }
+    }
+
+    struct DenyColumn(&'static str);
+    impl GuardContributor<()> for DenyColumn {
+        fn check_column(&self, col: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+            if col.path == [self.0] {
+                AccessDecision::Deny("revoked".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+
+    let snap_a = vec![
+        Ticket { tenant_id: 1, id: 42, open: true, points: 8, assignee: "ada".into() },
+        Ticket { tenant_id: 1, id: 43, open: true, points: 13, assignee: "grace".into() },
+        Ticket { tenant_id: 2, id: 99, open: true, points: 21, assignee: "linus".into() },
+    ];
+    let snap_b = vec![
+        Ticket { tenant_id: 1, id: 41, open: true, points: 9, assignee: "ada".into() },
+        Ticket { tenant_id: 1, id: 43, open: true, points: 21, assignee: "grace".into() },
+        Ticket { tenant_id: 1, id: 44, open: true, points: 10, assignee: "ken".into() },
+    ];
+    let limits = WireLimits::default();
+
+    // 1. Compile a `PreparedAnswer` ONCE and run across different snapshots, tenants, and narrower grants.
+    let sum_q = WireQuery::from_json_value(json!({
+        "filter": { "field": "open", "op": "eq", "value": true },
+        "summarize": { "total": { "op": "sum", "field": "points" } }
+    }))
+    .unwrap();
+    let prepared_sum = sum_q.compile_answer::<Ticket>(None, limits).unwrap();
+    let tenant1 = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 1));
+    let tenant2 = Permit::from_filter(Ticket::filter(|t| t.tenant_id == 2));
+
+    assert_eq!(
+        prepared_sum.run_sync((&snap_a).permit(&tenant1)).unwrap(),
+        WireResponse::Summary(serde_json::from_value(json!({ "total": 21 })).unwrap())
+    );
+    assert_eq!(
+        prepared_sum.run_sync((&snap_a).permit(&tenant2)).unwrap(),
+        WireResponse::Summary(serde_json::from_value(json!({ "total": 21 })).unwrap())
+    );
+    assert_eq!(
+        prepared_sum.run_sync((&snap_b).permit(&tenant1)).unwrap(),
+        WireResponse::Summary(serde_json::from_value(json!({ "total": 40 })).unwrap())
+    );
+
+    // Newly added veil on `points` at bind/run time must refuse reuse of the compiled summary.
+    let veil_points = Guard::allow_unclassified().with(VeilColumn("points"));
+    assert!(matches!(
+        prepared_sum.run_sync((&snap_a).guarded(&veil_points, &())),
+        Err(WireExecError::Wire(WireError::AccessDenied(d))) if d.field == "points"
+    ));
+
+    // 2. Compile a `KeyedSelection` ONCE (`max_rows = 2`): composite key `(tenant_id, id)`.
+    let keyed_q = WireQuery::from_json_value(json!({
+        "filter": { "field": "points", "op": "ge", "value": 8 },
+        "select": ["id", "points", "tenant_id"]
+    }))
+    .unwrap();
+    let keyed = keyed_q.compile_keyed_selection::<Ticket>(None, 2).unwrap();
+
+    // Exact 2 rows for tenant 1 succeeds, preserving declared `HasKey` order `(tenant_id, id)`.
+    let got_a = keyed.bind((&snap_a).permit(&tenant1)).unwrap().run().unwrap();
+    assert_eq!(
+        got_a,
+        vec![
+            KeyedRow {
+                key: vec![Scalar::U64(1), Scalar::U64(42)],
+                value: json!({ "id": 42, "points": 8, "tenant_id": 1 }),
+            },
+            KeyedRow {
+                key: vec![Scalar::U64(1), Scalar::U64(43)],
+                value: json!({ "id": 43, "points": 13, "tenant_id": 1 }),
+            },
+        ]
+    );
+
+    // 3 matching rows in `snap_b` exceeds `max_rows = 2` -> refuses with `SnapshotCapacityExceeded`
+    // instead of returning a truncated 2-row snapshot!
+    assert!(matches!(
+        keyed.bind((&snap_b).permit(&tenant1)).unwrap().run(),
+        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded { max_rows: 2 }))
+    ));
+
+    // Missing a composite key column in explicit `select` is refused (never silently injected).
+    let missing_key = WireQuery::from_json_value(json!({
+        "select": ["id", "points"]
+    }))
+    .unwrap();
+    assert!(matches!(
+        missing_key.compile_keyed_selection::<Ticket>(None, 16),
+        Err(WireError::MissingKeyColumn { ref field, .. }) if field == "tenant_id"
+    ));
+
+    // Revoking or veiling a key column dynamically at bind time refuses immediately.
+    let deny_id = Guard::allow_unclassified().with(DenyColumn("id"));
+    assert!(matches!(
+        keyed.bind((&snap_a).guarded(&deny_id, &())),
+        Err(WireError::AccessDenied(d)) if d.field == "id"
+    ));
+    let veil_id = Guard::allow_unclassified().with(VeilColumn("id"));
+    assert!(matches!(
+        keyed.bind((&snap_a).guarded(&veil_id, &())),
+        Err(WireError::MissingKeyColumn { ref field, .. }) if field == "id"
+    ));
+}
+
+#[test]
+fn m3_1_prepared_and_direct_authorization_parity_matrix() {
+    use linqr::exec::SyncAdapter;
+    use linqr::ir::LogicalPlan;
+    use linqr::query::{Executor, Fetch, LinqSource};
+    use linqr::question::{Measures, Question};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Queryable, Clone)]
+    struct Metric {
+        #[linqr(key)]
+        id: u64,
+        tenant: u64,
+        grp: i64,
+        n: i64,
+    }
+
+    /// Instrumented provider counting every execution call at the provider boundary.
+    #[derive(Clone)]
+    struct CountingSource {
+        rows: Vec<Metric>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl CountingSource {
+        fn new(rows: Vec<Metric>) -> (Self, Arc<AtomicUsize>) {
+            let reads = Arc::new(AtomicUsize::new(0));
+            (Self { rows, reads: reads.clone() }, reads)
+        }
+    }
+
+    impl LinqSource for CountingSource {
+        type Entity = Metric;
+        type Family = SyncAdapter;
+    }
+
+    impl Executor for CountingSource {
+        type Error = linqr::EvalError;
+
+        fn exec_fetch<Out: linqr::FromRow>(
+            &self,
+            plan: &LogicalPlan<Metric>,
+            fetch: Fetch,
+        ) -> Result<Vec<Out>, linqr::EvalError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            (&self.rows).exec_fetch(plan, fetch)
+        }
+
+        fn exec_count(&self, plan: &LogicalPlan<Metric>) -> Result<usize, linqr::EvalError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            (&self.rows).exec_count(plan)
+        }
+
+        fn exec_aggregate<Out: linqr::FromRow>(
+            &self,
+            question: &Question<Metric, Measures<Out>>,
+        ) -> Result<Out, linqr::EvalError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            (&self.rows).exec_aggregate(question)
+        }
+    }
+
+    #[derive(Clone)]
+    struct ScopedCounting {
+        inner: CountingSource,
+        scope: linqr::Filter<Metric>,
+    }
+
+    impl LinqSource for ScopedCounting {
+        type Entity = Metric;
+        type Family = SyncAdapter;
+    }
+
+    impl linqr::ScopeExt for CountingSource {
+        type Scoped = ScopedCounting;
+        fn scoped_filter(self, filter: &linqr::Filter<Metric>) -> Self::Scoped {
+            ScopedCounting {
+                inner: self,
+                scope: filter.clone(),
+            }
+        }
+    }
+
+    impl linqr::ScopeExt for ScopedCounting {
+        type Scoped = Self;
+        fn scoped_filter(self, filter: &linqr::Filter<Metric>) -> Self::Scoped {
+            linqr::scoped::NarrowScope::narrow(self, filter)
+        }
+    }
+
+    impl linqr::scoped::NarrowScope for ScopedCounting {
+        type Entity = Metric;
+        type OwnedSource = Self;
+        fn narrow(mut self, filter: &linqr::Filter<Metric>) -> Self {
+            self.scope = self.scope.then(filter);
+            self
+        }
+        fn into_owned_source(self) -> Self {
+            self
+        }
+    }
+
+    impl Executor for ScopedCounting {
+        type Error = linqr::EvalError;
+
+        fn exec_fetch<Out: linqr::FromRow>(
+            &self,
+            plan: &LogicalPlan<Metric>,
+            fetch: Fetch,
+        ) -> Result<Vec<Out>, linqr::EvalError> {
+            self.inner.reads.fetch_add(1, Ordering::SeqCst);
+            let scoped = (&self.inner.rows).scoped_filter(&self.scope);
+            (&scoped).exec_fetch(plan, fetch)
+        }
+
+        fn exec_count(&self, plan: &LogicalPlan<Metric>) -> Result<usize, linqr::EvalError> {
+            self.inner.reads.fetch_add(1, Ordering::SeqCst);
+            let scoped = (&self.inner.rows).scoped_filter(&self.scope);
+            (&scoped).exec_count(plan)
+        }
+
+        fn exec_aggregate<Out: linqr::FromRow>(
+            &self,
+            question: &Question<Metric, Measures<Out>>,
+        ) -> Result<Out, linqr::EvalError> {
+            self.inner.reads.fetch_add(1, Ordering::SeqCst);
+            let scoped = (&self.inner.rows).scoped_filter(&self.scope);
+            (&scoped).exec_aggregate(question)
+        }
+    }
+
+    struct DenyUsage(&'static str, ColumnUsage);
+    impl GuardContributor<()> for DenyUsage {
+        fn check_column(&self, col: &ColumnDef, usage: ColumnUsage, _: &()) -> AccessDecision {
+            if col.path == [self.0] && usage == self.1 {
+                AccessDecision::Deny("usage denied".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+
+    struct VeilCol(&'static str);
+    impl GuardContributor<()> for VeilCol {
+        fn check_column(&self, _: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+            AccessDecision::Abstain
+        }
+        fn veil(&self, col: &ColumnDef, _: &()) -> Option<linqr::guard::Veil<()>> {
+            (col.path == [self.0]).then_some(|_, _| "***".into())
+        }
+    }
+
+    struct AllowAndVeilCol(&'static str);
+    impl GuardContributor<()> for AllowAndVeilCol {
+        fn check_column(&self, col: &ColumnDef, usage: ColumnUsage, _: &()) -> AccessDecision {
+            if col.path == [self.0] && usage != ColumnUsage::Explain {
+                AccessDecision::Permit
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+        fn veil(&self, col: &ColumnDef, _: &()) -> Option<linqr::guard::Veil<()>> {
+            (col.path == [self.0]).then_some(|_, _| "***".into())
+        }
+    }
+
+    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("sync adapter future must be immediately ready"),
+        }
+    }
+
+    let seed = vec![
+        Metric { id: 1, tenant: 1, grp: 10, n: 5 },
+        Metric { id: 2, tenant: 1, grp: 10, n: 15 },
+        Metric { id: 3, tenant: 1, grp: 20, n: 30 },
+        Metric { id: 4, tenant: 2, grp: 10, n: 100 },
+    ];
+    let limits = WireLimits::default();
+
+    // Helper comparing direct vs prepared (both sync and async) under the same source guard,
+    // asserting exact refusal field + usage AND zero provider reads on denial.
+    let assert_parity = |raw: Value,
+                         guard: Option<&Guard<()>>,
+                         permit: Option<&Permit<Metric>>,
+                         expect_denied: Option<(&str, ColumnUsage)>| {
+        let q = WireQuery::from_json_value(raw.clone()).unwrap();
+        let (src, reads) = CountingSource::new(seed.clone());
+
+        let run_direct = |is_async: bool| {
+            let s = src.clone();
+            match guard {
+                Some(g) => {
+                    if is_async {
+                        poll_ready(q.answer_async(s.guarded(g, &()), permit, limits))
+                    } else {
+                        q.answer_sync(s.guarded(g, &()), permit, limits)
+                    }
+                }
+                None => {
+                    if is_async {
+                        poll_ready(q.answer_async(s, permit, limits))
+                    } else {
+                        q.answer_sync(s, permit, limits)
+                    }
+                }
+            }
+        };
+
+        let direct_sync = run_direct(false);
+        let direct_async = run_direct(true);
+        let reads_after_direct = reads.load(Ordering::SeqCst);
+
+        // Compile without source guard (with only `permit`), then execute against current `source`.
+        let prepared_res = q.compile_answer::<Metric>(permit, limits);
+        match (expect_denied, prepared_res) {
+            (Some((exp_field, exp_usage)), Err(WireError::AccessDenied(d))) => {
+                // Permit-only denial happened at prepare time; direct must match identically.
+                assert_eq!((d.field.as_str(), d.usage), (exp_field, exp_usage), "raw={raw}");
+                assert_eq!(reads_after_direct, 0, "denied direct query must not read provider: {raw}");
+                for res in [direct_sync, direct_async] {
+                    assert!(
+                        matches!(res, Err(WireExecError::Wire(WireError::AccessDenied(ref dd)))
+                            if dd.field == exp_field && dd.usage == exp_usage),
+                        "direct mismatch for {raw}: {res:?}"
+                    );
+                }
+            }
+            (Some((exp_field, exp_usage)), Ok(prepared)) => {
+                assert_eq!(reads_after_direct, 0, "denied direct query must not read provider: {raw}");
+                let prep_sync = match guard {
+                    Some(g) => prepared.run_sync(src.clone().guarded(g, &())),
+                    None => prepared.run_sync(src.clone()),
+                };
+                let prep_async = match guard {
+                    Some(g) => poll_ready(prepared.run_async(src.clone().guarded(g, &()))),
+                    None => poll_ready(prepared.run_async(src.clone())),
+                };
+                assert_eq!(
+                    reads.load(Ordering::SeqCst),
+                    0,
+                    "denied prepared query must not read provider: {raw}"
+                );
+                for res in [direct_sync, direct_async, prep_sync, prep_async] {
+                    assert!(
+                        matches!(res, Err(WireExecError::Wire(WireError::AccessDenied(ref d)))
+                            if d.field == exp_field && d.usage == exp_usage),
+                        "expected AccessDenied({exp_field}, {exp_usage:?}) for {raw}, got {res:?}"
+                    );
+                }
+            }
+            (None, Ok(prepared)) => {
+                let d_sync = direct_sync.expect("direct sync allowed");
+                let d_async = direct_async.expect("direct async allowed");
+                let p_sync = match guard {
+                    Some(g) => prepared.run_sync(src.clone().guarded(g, &())).unwrap(),
+                    None => prepared.run_sync(src.clone()).unwrap(),
+                };
+                let p_async = match guard {
+                    Some(g) => poll_ready(prepared.run_async(src.clone().guarded(g, &()))).unwrap(),
+                    None => poll_ready(prepared.run_async(src.clone())).unwrap(),
+                };
+                assert_eq!(d_sync, d_async, "sync vs async mismatch for {raw}");
+                assert_eq!(d_sync, p_sync, "direct vs prepared sync mismatch for {raw}");
+                assert_eq!(d_sync, p_async, "direct vs prepared async mismatch for {raw}");
+                assert_eq!(reads.load(Ordering::SeqCst), 4);
+            }
+            (expected, other) => panic!(
+                "unexpected state expected={expected:?} prep_err={:?} raw={raw}",
+                other.err()
+            ),
+        }
+    };
+
+    let sum_n = json!({ "summarize": { "total": { "op": "sum", "field": "n" } } });
+    let count_only = json!({ "summarize": { "c": { "op": "count" } } });
+    let group_with_agg = json!({
+        "group_by": ["grp"],
+        "aggregates": { "total": { "op": "sum", "field": "n" }, "c": { "op": "count" } },
+        "order_by": [{ "field": "grp", "dir": "asc" }]
+    });
+    let distinct_explicit = json!({ "distinct": true, "select": ["grp", "n"] });
+    let rows_explicit = json!({
+        "filter": { "field": "grp", "op": "eq", "value": 10 },
+        "order_by": [{ "field": "n", "dir": "asc" }],
+        "select": ["id", "n"]
+    });
+    let count_filtered = json!({
+        "filter": { "field": "n", "op": "ge", "value": 10 },
+        "terminal": "count"
+    });
+    let exists_filtered = json!({
+        "filter": { "field": "n", "op": "ge", "value": 10 },
+        "terminal": "exists"
+    });
+
+    // 1. Allowed controls (no guard)
+    for raw in [
+        &sum_n,
+        &count_only,
+        &group_with_agg,
+        &distinct_explicit,
+        &rows_explicit,
+        &count_filtered,
+        &exists_filtered,
+    ] {
+        assert_parity(raw.clone(), None, None, None);
+    }
+
+    // 2. Summarize operand `n`: Filter denied, Project denied, Sort denied (allowed!), veiled
+    let deny_filter_n = Guard::allow_unclassified().with(DenyUsage("n", ColumnUsage::Filter));
+    let deny_project_n = Guard::allow_unclassified().with(DenyUsage("n", ColumnUsage::Project));
+    let deny_sort_n = Guard::allow_unclassified().with(DenyUsage("n", ColumnUsage::Sort));
+    let veil_n = Guard::allow_unclassified().with(VeilCol("n"));
+    let allow_and_veil_n = Guard::allow_unclassified().with(AllowAndVeilCol("n"));
+
+    assert_parity(sum_n.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_parity(sum_n.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
+    assert_parity(sum_n.clone(), Some(&deny_sort_n), None, None); // Sort is not needed for sum(n)
+    assert_parity(sum_n.clone(), Some(&veil_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_parity(sum_n.clone(), Some(&allow_and_veil_n), None, Some(("n", ColumnUsage::Project)));
+
+    // Fieldless count remains allowed even when `n` is denied/veiled.
+    assert_parity(count_only.clone(), Some(&deny_filter_n), None, None);
+    assert_parity(count_only.clone(), Some(&veil_n), None, None);
+    assert_parity(count_only.clone(), Some(&allow_and_veil_n), None, None);
+
+    // 3. Group key `grp` vs grouped aggregate operand `n`, each usage denied independently + veils
+    let deny_filter_grp = Guard::allow_unclassified().with(DenyUsage("grp", ColumnUsage::Filter));
+    let deny_sort_grp = Guard::allow_unclassified().with(DenyUsage("grp", ColumnUsage::Sort));
+    let deny_project_grp = Guard::allow_unclassified().with(DenyUsage("grp", ColumnUsage::Project));
+    let veil_grp = Guard::allow_unclassified().with(VeilCol("grp"));
+    let allow_and_veil_grp = Guard::allow_unclassified().with(AllowAndVeilCol("grp"));
+
+    assert_parity(group_with_agg.clone(), Some(&deny_filter_grp), None, Some(("grp", ColumnUsage::Filter)));
+    assert_parity(group_with_agg.clone(), Some(&deny_sort_grp), None, Some(("grp", ColumnUsage::Sort)));
+    assert_parity(group_with_agg.clone(), Some(&deny_project_grp), None, Some(("grp", ColumnUsage::Project)));
+    assert_parity(group_with_agg.clone(), Some(&veil_grp), None, Some(("grp", ColumnUsage::Filter)));
+    assert_parity(group_with_agg.clone(), Some(&allow_and_veil_grp), None, Some(("grp", ColumnUsage::Filter)));
+
+    // Grouped aggregate operand `n` (separate from key `grp`):
+    assert_parity(group_with_agg.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_parity(group_with_agg.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
+    assert_parity(group_with_agg.clone(), Some(&deny_sort_n), None, None);
+    assert_parity(group_with_agg.clone(), Some(&veil_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_parity(group_with_agg.clone(), Some(&allow_and_veil_n), None, Some(("n", ColumnUsage::Project)));
+
+    // 4. Rows, Count, Exists, and Distinct parity
+    assert_parity(distinct_explicit.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
+    assert_parity(distinct_explicit.clone(), Some(&veil_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_parity(distinct_explicit.clone(), Some(&allow_and_veil_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_parity(rows_explicit.clone(), Some(&deny_filter_grp), None, Some(("grp", ColumnUsage::Filter)));
+    assert_parity(rows_explicit.clone(), Some(&deny_sort_n), None, Some(("n", ColumnUsage::Sort)));
+    assert_parity(rows_explicit.clone(), Some(&deny_project_n), None, Some(("n", ColumnUsage::Project)));
+    assert_parity(count_filtered.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
+    assert_parity(exists_filtered.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
+
+    // 5. Permit-only, source-only, and combined (permit + source) restrictions
+    let tenant1_permit = Permit::from_filter(Metric::filter(|m| m.tenant == 1));
+    let permit_deny_filter_n = Permit::from_guard(deny_filter_n.clone(), ());
+    assert_parity(sum_n.clone(), None, Some(&permit_deny_filter_n), Some(("n", ColumnUsage::Filter)));
+    assert_parity(group_with_agg.clone(), Some(&deny_filter_n), Some(&tenant1_permit), Some(("n", ColumnUsage::Filter)));
+    assert_parity(group_with_agg.clone(), None, Some(&tenant1_permit), None);
+
+    // 6. Reuse ONE prepared answer across allowed -> denied -> allowed AND across changed row scopes!
+    let prepared = WireQuery::from_json_value(group_with_agg.clone())
+        .unwrap()
+        .compile_answer::<Metric>(None, limits)
+        .unwrap();
+    let (src, reads) = CountingSource::new(seed.clone());
+    let tenant2_permit = Permit::from_filter(Metric::filter(|m| m.tenant == 2));
+
+    let r1 = prepared.run_sync(src.clone().permit(&tenant1_permit)).unwrap();
+    assert_eq!(
+        r1,
+        WireResponse::Groups(vec![
+            json!({ "grp": 10, "c": 2, "total": 20 }),
+            json!({ "grp": 20, "c": 1, "total": 30 }),
+        ])
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+    // Denied source: zero provider reads.
+    let r2 = prepared.run_sync(src.clone().guarded(&deny_filter_n, &()));
+    assert!(matches!(
+        r2,
+        Err(WireExecError::Wire(WireError::AccessDenied(d)))
+            if d.field == "n" && d.usage == ColumnUsage::Filter
+    ));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+    // Allowed again with a different row scope (tenant 2): reads once and obeys tenant 2 scope.
+    let r3 = prepared.run_sync(src.clone().permit(&tenant2_permit)).unwrap();
+    assert_eq!(
+        r3,
+        WireResponse::Groups(vec![json!({ "grp": 10, "c": 1, "total": 100 })])
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+    // 7. Implicit projection behavior:
+    //    - Ordinary `Rows` (`select: None`) late-binds and narrows out newly denied `n` (matches direct).
+    //    - `distinct: true` with `select: None` fixes its deduplication keyset at prepare time and
+    //      SAFELY REFUSES if a later source denies or veils a fixed column (never succeeds unauthorized).
+    let implicit_rows = WireQuery::from_json_value(json!({})).unwrap();
+    assert_parity(json!({}), Some(&deny_project_n), None, None);
+    let prep_implicit_rows = implicit_rows.compile_answer::<Metric>(None, limits).unwrap();
+    let WireResponse::Rows(narrowed) = prep_implicit_rows
+        .run_sync(src.clone().guarded(&deny_project_n, &()))
+        .unwrap()
+    else {
+        panic!("expected Rows");
+    };
+    assert!(narrowed.iter().all(|row| row.get("n").is_none() && row.get("id").is_some()));
+
+    let implicit_distinct = WireQuery::from_json_value(json!({ "distinct": true })).unwrap();
+    let prep_implicit_distinct = implicit_distinct.compile_answer::<Metric>(None, limits).unwrap();
+    let before_reads = reads.load(Ordering::SeqCst);
+    assert!(matches!(
+        prep_implicit_distinct.run_sync(src.clone().guarded(&deny_project_n, &())),
+        Err(WireExecError::Wire(WireError::AccessDenied(d)))
+            if d.field == "n" && d.usage == ColumnUsage::Project
+    ));
+    assert!(matches!(
+        prep_implicit_distinct.run_sync(src.clone().guarded(&veil_n, &())),
+        Err(WireExecError::Wire(WireError::AccessDenied(d)))
+            if d.field == "n" && d.usage == ColumnUsage::Filter
+    ));
+    assert_eq!(reads.load(Ordering::SeqCst), before_reads);
+
+    // 8. Simplified-away filter demands (constant-true, constant-false, nested branches) MUST
+    //    survive preparation across all 5 PreparedAnswer modes (sync + async), KeyedSelection,
+    //    compile_scalar_plan, compile_whole_plan, and compile_seek_plan, with 0 provider reads!
+    let simplified_filters = [
+        // `true || (n == 1)` simplifies to constant `true`.
+        json!({ "or": [{ "and": [] }, { "field": "n", "op": "eq", "value": 1 }] }),
+        // `false && (n == 1)` simplifies to constant `false`.
+        json!({ "and": [{ "or": [] }, { "field": "n", "op": "eq", "value": 1 }] }),
+        // Nested dead branch inside `not(false && (id == 1 || n > 0))`.
+        json!({
+            "not": {
+                "and": [
+                    { "or": [] },
+                    { "or": [
+                        { "field": "id", "op": "eq", "value": 1 },
+                        { "field": "n", "op": "gt", "value": 0 }
+                    ]}
+                ]
+            }
+        }),
+        // Ordinary unsimplified control referencing `n`.
+        json!({ "field": "n", "op": "ge", "value": 0 }),
+    ];
+
+    for flt in simplified_filters {
+        // All 5 PreparedAnswer modes (direct vs prepared, sync + async, 0 reads on denial, allowed control):
+        for body in [
+            json!({ "filter": flt, "select": ["id"] }),
+            json!({ "filter": flt, "terminal": "count" }),
+            json!({ "filter": flt, "terminal": "exists" }),
+            json!({ "filter": flt, "summarize": { "c": { "op": "count" } } }),
+            json!({ "filter": flt, "group_by": ["id"], "order_by": [{ "field": "id", "dir": "asc" }] }),
+        ] {
+            assert_parity(body.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
+            assert_parity(body, None, None, None);
+        }
+
+        // KeyedSelection selecting only `id`:
+        let (k_src, k_reads) = CountingSource::new(seed.clone());
+        let keyed_q = WireQuery::from_json_value(json!({ "filter": flt, "select": ["id"] })).unwrap();
+        let keyed = keyed_q.compile_keyed_selection::<Metric>(None, 16).unwrap();
+        assert!(matches!(
+            keyed.bind(k_src.clone().guarded(&deny_filter_n, &())),
+            Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
+        ));
+        assert_eq!(k_reads.load(Ordering::SeqCst), 0);
+        assert!(keyed.bind(k_src.clone()).unwrap().run().is_ok());
+        assert_eq!(k_reads.load(Ordering::SeqCst), 1);
+
+        // Reusable compile_scalar_plan, compile_whole_plan, and compile_seek_plan:
+        let (p_src, p_reads) = CountingSource::new(seed.clone());
+        let scalar_q = WireQuery::from_json_value(json!({ "filter": flt, "select": ["id"] })).unwrap();
+        let scalar = scalar_q.compile_scalar_plan::<Metric>(None, limits).unwrap();
+        assert!(matches!(
+            scalar.bind(p_src.clone().guarded(&deny_filter_n, &())),
+            Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
+        ));
+
+        let whole_q = WireQuery::from_json_value(json!({ "filter": flt })).unwrap();
+        let predicate = whole_q.compile_filter::<Metric>(None).unwrap();
+        assert!(matches!(
+            predicate.bind(p_src.clone().guarded(&deny_filter_n, &())),
+            Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
+        ));
+        assert_eq!(p_reads.load(Ordering::SeqCst), 0);
+        let expected = seed.iter().any(|row| predicate.matches(row).unwrap());
+        assert_eq!(predicate.bind(&seed).unwrap().exists().run().unwrap(), expected);
+
+        let whole = whole_q.compile_whole_plan::<Metric>(None, limits).unwrap();
+        assert!(matches!(
+            whole.bind(p_src.clone().guarded(&deny_filter_n, &())),
+            Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
+        ));
+
+        let seek_q = WireQuery::from_json_value(json!({
+            "filter": flt,
+            "order_by": [{ "field": "id", "dir": "asc" }],
+            "select": ["id"]
+        }))
+        .unwrap();
+        let seek = seek_q.compile_seek_plan::<Metric>(None, limits).unwrap();
+        assert!(matches!(
+            seek.bind(p_src.clone().guarded(&deny_filter_n, &())),
+            Err(WireError::AccessDenied(d)) if d.field == "n" && d.usage == ColumnUsage::Filter
+        ));
+        assert_eq!(p_reads.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn m3_1_whole_plan_select_key_precedence_and_schema_runtime_agreement() {
+    use linqr_wire::{mcp_keyed_subscription_descriptor, WireDelivery};
+
+    #[derive(Queryable, Clone)]
+    struct OnlyId {
+        #[linqr(key)]
+        id: u64,
+    }
+
+    #[derive(Queryable, Clone)]
+    struct Composite {
+        #[linqr(key)]
+        k1: u64,
+        #[linqr(key)]
+        k2: u64,
+        val: i64,
+    }
+
+    #[derive(Queryable, Clone)]
+    struct NoKey {
+        label: String,
+    }
+
+    struct DenyProject(&'static str);
+    impl GuardContributor<()> for DenyProject {
+        fn check_column(&self, col: &ColumnDef, usage: ColumnUsage, _: &()) -> AccessDecision {
+            if col.path == [self.0] && usage == ColumnUsage::Project {
+                AccessDecision::Deny("project denied".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+
+    struct VeilOnly(&'static str);
+    impl GuardContributor<()> for VeilOnly {
+        fn check_column(&self, _: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+            AccessDecision::Abstain
+        }
+        fn veil(&self, col: &ColumnDef, _: &()) -> Option<linqr::guard::Veil<()>> {
+            (col.path == [self.0]).then_some(|_, _| "***".into())
+        }
+    }
+
+    // Minimal JSON Schema Draft 2020-12 structural evaluator for the keywords our descriptors emit
+    // (zero external dependencies).
+    fn schema_accepts(root: &Value, schema: &Value, instance: &Value) -> bool {
+        let Some(obj) = schema.as_object() else {
+            return schema.as_bool().unwrap_or(false);
+        };
+        if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
+            if let Some(def_name) = reference.strip_prefix("#/$defs/") {
+                if let Some(target) = root.get("$defs").and_then(|d| d.get(def_name)) {
+                    return schema_accepts(root, target, instance);
+                }
+            }
+            return false;
+        }
+        if let Some(not_schema) = obj.get("not") {
+            if schema_accepts(root, not_schema, instance) {
+                return false;
+            }
+        }
+        if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+            if !all_of.iter().all(|sub| schema_accepts(root, sub, instance)) {
+                return false;
+            }
+        }
+        if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
+            if !any_of.iter().any(|sub| schema_accepts(root, sub, instance)) {
+                return false;
+            }
+        }
+        if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
+            if one_of.iter().filter(|sub| schema_accepts(root, sub, instance)).count() != 1 {
+                return false;
+            }
+        }
+        if let Some(if_schema) = obj.get("if") {
+            if schema_accepts(root, if_schema, instance) {
+                if let Some(then_schema) = obj.get("then") {
+                    if !schema_accepts(root, then_schema, instance) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(c) = obj.get("const") {
+            if instance != c {
+                return false;
+            }
+        }
+        if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
+            if !enum_vals.contains(instance) {
+                return false;
+            }
+        }
+        if let Some(ty) = obj.get("type") {
+            let matches_type = |t: &str| match t {
+                "object" => instance.is_object(),
+                "array" => instance.is_array(),
+                "string" => instance.is_string(),
+                "boolean" => instance.is_boolean(),
+                "integer" => instance.as_i64().is_some() || instance.as_u64().is_some(),
+                "number" => instance.is_number(),
+                "null" => instance.is_null(),
+                _ => true,
+            };
+            let ty_ok = match ty {
+                Value::String(s) => matches_type(s),
+                Value::Array(arr) => arr.iter().any(|v| v.as_str().is_some_and(matches_type)),
+                _ => true,
+            };
+            if !ty_ok {
+                return false;
+            }
+        }
+        if let Some(min_n) = obj.get("minimum").and_then(Value::as_f64) {
+            if let Some(v) = instance.as_f64() {
+                if v < min_n {
+                    return false;
+                }
+            }
+        }
+        if let Some(max_n) = obj.get("maximum").and_then(Value::as_f64) {
+            if let Some(v) = instance.as_f64() {
+                if v > max_n {
+                    return false;
+                }
+            }
+        }
+        if let Some(s) = instance.as_str() {
+            let len = s.chars().count() as u64;
+            if obj.get("minLength").and_then(Value::as_u64).is_some_and(|min| len < min)
+                || obj.get("maxLength").and_then(Value::as_u64).is_some_and(|max| len > max)
+            {
+                return false;
+            }
+        }
+        if let Some(map) = instance.as_object() {
+            if let Some(req) = obj.get("required").and_then(Value::as_array) {
+                if !req.iter().all(|k| k.as_str().is_some_and(|s| map.contains_key(s))) {
+                    return false;
+                }
+            }
+            if let Some(dep_req) = obj.get("dependentRequired").and_then(Value::as_object) {
+                for (trigger, needed) in dep_req {
+                    if map.contains_key(trigger) {
+                        if let Some(arr) = needed.as_array() {
+                            if !arr.iter().all(|k| k.as_str().is_some_and(|s| map.contains_key(s))) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(min_p) = obj.get("minProperties").and_then(Value::as_u64) {
+                if (map.len() as u64) < min_p {
+                    return false;
+                }
+            }
+            let props = obj.get("properties").and_then(Value::as_object);
+            let addl = obj.get("additionalProperties");
+            for (k, v) in map {
+                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                    if !schema_accepts(root, prop_schema, v) {
+                        return false;
+                    }
+                } else if let Some(addl_schema) = addl {
+                    if !schema_accepts(root, addl_schema, v) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(arr) = instance.as_array() {
+            if let Some(min_i) = obj.get("minItems").and_then(Value::as_u64) {
+                if (arr.len() as u64) < min_i {
+                    return false;
+                }
+            }
+            if let Some(max_i) = obj.get("maxItems").and_then(Value::as_u64) {
+                if (arr.len() as u64) > max_i {
+                    return false;
+                }
+            }
+            if obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
+                for i in 0..arr.len() {
+                    if arr[i + 1..].contains(&arr[i]) {
+                        return false;
+                    }
+                }
+            }
+            if let Some(item_schema) = obj.get("items") {
+                if !arr.iter().all(|el| schema_accepts(root, item_schema, el)) {
+                    return false;
+                }
+            }
+            if let Some(contains_schema) = obj.get("contains") {
+                if !arr.iter().any(|el| schema_accepts(root, contains_schema, el)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    let limits = WireLimits::default();
+
+    // 1. `compile_whole_plan` refuses explicit `select` (including unknown columns) rather than
+    //    silently dropping it!
+    for raw in [
+        json!({ "select": ["k1"] }),
+        json!({ "select": ["nonexistent_column"] }),
+    ] {
+        let q = WireQuery::from_json_value(raw).unwrap();
+        assert!(matches!(
+            q.compile_whole_plan::<Composite>(None, limits),
+            Err(WireError::UnsupportedOperation {
+                operation: "select",
+                delivery: WireDelivery::Rows,
+                ..
+            })
+        ));
+    }
+
+    // 2. Key-only entity (`OnlyId`) with implicit selection and denied `Project` yields
+    //    `AccessDenied("id", Project)` instead of `EmptyProjection` at both compile and bind!
+    let deny_id = Guard::allow_unclassified().with(DenyProject("id"));
+    let deny_id_permit = Permit::from_guard(deny_id.clone(), ());
+    let implicit_q = WireQuery::from_json_value(json!({})).unwrap();
+    assert!(matches!(
+        implicit_q.compile_keyed_selection::<OnlyId>(Some(&deny_id_permit), 8),
+        Err(WireError::AccessDenied(d)) if d.field == "id" && d.usage == ColumnUsage::Project
+    ));
+    let compiled_only_id = implicit_q.compile_keyed_selection::<OnlyId>(None, 8).unwrap();
+    let only_rows = vec![OnlyId { id: 1 }];
+    assert!(matches!(
+        compiled_only_id.bind((&only_rows).guarded(&deny_id, &())),
+        Err(WireError::AccessDenied(d)) if d.field == "id" && d.usage == ColumnUsage::Project
+    ));
+
+    // 3. Composite key precedence: missing `k1` + denied `k2` => `AccessDenied("k2", Project)`;
+    //    veiled `k1` + denied `k2` => `AccessDenied("k2", Project)` at both compile and bind!
+    let deny_k2 = Guard::allow_unclassified().with(DenyProject("k2"));
+    let deny_k2_permit = Permit::from_guard(deny_k2.clone(), ());
+    let veil_k1_deny_k2 = Guard::allow_unclassified()
+        .with(VeilOnly("k1"))
+        .with(DenyProject("k2"));
+    let veil_k1_deny_k2_permit = Permit::from_guard(veil_k1_deny_k2.clone(), ());
+
+    let missing_k1 = WireQuery::from_json_value(json!({ "select": ["k2", "val"] })).unwrap();
+    assert!(matches!(
+        missing_k1.compile_keyed_selection::<Composite>(Some(&deny_k2_permit), 8),
+        Err(WireError::AccessDenied(d)) if d.field == "k2" && d.usage == ColumnUsage::Project
+    ));
+    assert!(matches!(
+        missing_k1.compile_keyed_selection::<Composite>(None, 8),
+        Err(WireError::MissingKeyColumn { ref field, .. }) if field == "k1"
+    ));
+
+    let explicit_all = WireQuery::from_json_value(json!({ "select": ["k1", "k2", "val"] })).unwrap();
+    assert!(matches!(
+        explicit_all.compile_keyed_selection::<Composite>(Some(&veil_k1_deny_k2_permit), 8),
+        Err(WireError::AccessDenied(d)) if d.field == "k2" && d.usage == ColumnUsage::Project
+    ));
+    let prepared_comp = explicit_all.compile_keyed_selection::<Composite>(None, 8).unwrap();
+    let comp_rows = vec![Composite { k1: 1, k2: 2, val: 3 }];
+    assert!(matches!(
+        prepared_comp.bind((&comp_rows).guarded(&veil_k1_deny_k2, &())),
+        Err(WireError::AccessDenied(d)) if d.field == "k2" && d.usage == ColumnUsage::Project
+    ));
+
+    // 4. Keyed discovery refuses unusable identities without disclosing hidden key names.
+    let no_key_desc = mcp_keyed_subscription_descriptor::<NoKey>("watch_nk", "No key", None, 16);
+    assert_eq!(no_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
+    assert_eq!(no_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
+    assert!(!schema_accepts(&no_key_desc["inputSchema"], &no_key_desc["inputSchema"], &json!({})));
+
+    struct DenyAll(&'static str);
+    impl GuardContributor<()> for DenyAll {
+        fn check_column(&self, col: &ColumnDef, _: ColumnUsage, _: &()) -> AccessDecision {
+            if col.path == [self.0] {
+                AccessDecision::Deny("all usages denied".into())
+            } else {
+                AccessDecision::Abstain
+            }
+        }
+    }
+
+    let deny_all_k2_permit = Permit::from_guard(Guard::allow_unclassified().with(DenyAll("k2")), ());
+    let hidden_key_desc = mcp_keyed_subscription_descriptor::<Composite>(
+        "watch_comp",
+        "Watch composite",
+        Some(&deny_all_k2_permit),
+        16,
+    );
+    assert_eq!(hidden_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
+    assert_eq!(hidden_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
+    // Hidden key `k2` must not appear anywhere in the descriptor!
+    assert!(
+        !hidden_key_desc.to_string().contains("\"k2\""),
+        "hidden key name must not be disclosed in descriptor: {hidden_key_desc}"
+    );
+    assert!(!schema_accepts(
+        &hidden_key_desc["inputSchema"],
+        &hidden_key_desc["inputSchema"],
+        &json!({})
+    ));
+
+    let denied_key_desc = mcp_keyed_subscription_descriptor::<Composite>(
+        "watch_comp",
+        "Watch composite",
+        Some(&deny_k2_permit),
+        16,
+    );
+    assert_eq!(denied_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
+    assert_eq!(denied_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
+    assert!(!schema_accepts(
+        &denied_key_desc["inputSchema"],
+        &denied_key_desc["inputSchema"],
+        &json!({})
+    ));
+
+    let veil_k1_permit = Permit::from_guard(Guard::allow_unclassified().with(VeilOnly("k1")), ());
+    let veiled_key_desc = mcp_keyed_subscription_descriptor::<Composite>(
+        "watch_comp",
+        "Watch composite",
+        Some(&veil_k1_permit),
+        16,
+    );
+    assert_eq!(veiled_key_desc["inputSchema"]["x-linqr-keyed-available"], json!(false));
+    assert_eq!(veiled_key_desc["inputSchema"]["x-linqr-key-fields"], json!([]));
+    assert!(!schema_accepts(
+        &veiled_key_desc["inputSchema"],
+        &veiled_key_desc["inputSchema"],
+        &json!({})
+    ));
+
+    // 5. Usable keyed discovery agrees strictly with runtime `compile_keyed_selection`.
+    let keyed_desc = mcp_keyed_subscription_descriptor::<Composite>(
+        "watch_comp",
+        "Watch composite",
+        None,
+        16,
+    );
+    let keyed_schema = &keyed_desc["inputSchema"];
+    assert_eq!(keyed_schema["x-linqr-keyed-available"], json!(true));
+    assert_eq!(keyed_schema["x-linqr-key-fields"], json!(["k1", "k2"]));
+
+    let keyed_cases: &[(Value, bool)] = &[
+        (json!({}), true),                                        // valid implicit selection
+        (json!({ "select": ["k1", "k2"] }), true),                // exact composite key
+        (json!({ "select": ["k2", "val", "k1"] }), true),         // keys in any order
+        (json!({ "select": ["k1"] }), false),                     // missing k2
+        (json!({ "select": ["k2", "val"] }), false),              // missing k1
+        (json!({ "select": ["val"] }), false),                    // missing both keys
+        (json!({ "order_by": [{ "field": "k1" }] }), false),      // unsupported order_by
+        (json!({ "take": 5 }), false),                            // unsupported take
+        (json!({ "terminal": "count" }), false),                  // unsupported terminal
+    ];
+    for (raw, expect_ok) in keyed_cases {
+        let s_ok = schema_accepts(keyed_schema, keyed_schema, raw);
+        let r_ok = WireQuery::from_json_value(raw.clone())
+            .and_then(|q| q.compile_keyed_selection::<Composite>(None, 16).map(|_| ()))
+            .is_ok();
+        assert_eq!(
+            (s_ok, r_ok),
+            (*expect_ok, *expect_ok),
+            "keyed schema vs runtime mismatch for {raw}"
+        );
+    }
+
+    // 6. Query tool descriptor rejects analytical contradictions identically to `answer_sync`.
+    let query_desc = mcp_query_tool_descriptor::<Composite>(
+        "query_comp",
+        "Query composite",
+        None,
+        limits.max_take,
+    );
+    let query_schema = &query_desc["inputSchema"];
+    let query_cases: &[(Value, bool)] = &[
+        (json!({ "take": 0 }), true),
+        (json!({ "select": ["k1"] }), true),
+        (json!({ "order_by": [{ "field": "k1", "dir": "asc" }] }), true),
+        (json!({ "order_by": [{ "field": "nonexistent", "dir": "asc" }] }), false),
+        (json!({ "terminal": "count" }), true),
+        (json!({ "terminal": "count", "take": 1 }), false),
+        (json!({ "terminal": "count", "skip": 1 }), false),
+        (json!({ "terminal": "count", "order_by": [{ "field": "k1" }] }), false),
+        (json!({ "terminal": "count", "select": ["k1"] }), false),
+        (json!({ "terminal": "exists", "summarize": { "n": { "op": "count" } } }), false),
+        (json!({ "summarize": { "n": { "op": "count" } } }), true),
+        (json!({ "summarize": { "n": { "op": "count" } }, "take": 2 }), false),
+        (json!({ "aggregates": { "n": { "op": "count" } } }), false),
+        (json!({ "group_by": ["k1"], "aggregates": { "n": { "op": "count" } } }), true),
+        (
+            json!({
+                "group_by": ["k1"],
+                "aggregates": { "total": { "op": "sum", "field": "val" } },
+                "order_by": [{ "field": "total", "dir": "desc" }]
+            }),
+            true,
+        ),
+        (json!({ "group_by": ["k1"], "select": ["k1"] }), false),
+        (json!({ "group_by": ["k1"], "cursor": "abc" }), false),
+        (json!({ "cursor": "abc", "skip": 1 }), false),
+        (json!({ "cursor": "abc", "distinct": true }), false),
+    ];
+    for (raw, expect_ok) in query_cases {
+        let s_ok = schema_accepts(query_schema, query_schema, raw);
+        let r_ok = WireQuery::from_json_value(raw.clone())
+            .and_then(|q| q.compile_answer::<Composite>(None, limits).map(|_| ()))
+            .is_ok();
+        assert_eq!(
+            (s_ok, r_ok),
+            (*expect_ok, *expect_ok),
+            "query schema vs runtime mismatch for {raw}"
+        );
+    }
+
+    // 7. Verify actual serialized `WireResponse` outputs validate against `outputSchema` under
+    //    full rows, partial projection (`select: ["k1"]`), veiled non-string columns, and
+    //    narrowed project grants!
+    let output_schema = &query_desc["outputSchema"];
+    let sample_rows = vec![
+        Composite { k1: 1, k2: 2, val: 10 },
+        Composite { k1: 3, k2: 4, val: 20 },
+    ];
+    for req in [
+        json!({}),
+        json!({ "select": ["k1"] }),
+        json!({ "take": 0 }),
+        json!({ "terminal": "count" }),
+        json!({ "terminal": "exists" }),
+        json!({ "summarize": { "total": { "op": "sum", "field": "val" } } }),
+        json!({
+            "group_by": ["k1"],
+            "aggregates": { "total": { "op": "sum", "field": "val" } },
+            "order_by": [{ "field": "total", "dir": "desc" }]
+        }),
+    ] {
+        let resp = WireQuery::from_json_value(req.clone())
+            .unwrap()
+            .answer_sync(&sample_rows, None, limits)
+            .unwrap();
+        let resp_json = serde_json::to_value(&resp).unwrap();
+        assert!(
+            schema_accepts(output_schema, output_schema, &resp_json),
+            "outputSchema rejected valid response {resp_json} for request {req}"
+        );
+    }
+
+    // Veiled numeric column (`val` veiled as "***") validates against veiled `outputSchema`:
+    let veil_val_permit = Permit::from_guard(Guard::allow_unclassified().with(VeilOnly("val")), ());
+    let veiled_desc = mcp_query_tool_descriptor::<Composite>(
+        "query_veiled",
+        "Query veiled",
+        Some(&veil_val_permit),
+        limits.max_take,
+    );
+    let veiled_resp = WireQuery::from_json_value(json!({ "select": ["k1", "val"] }))
+        .unwrap()
+        .answer_sync(&sample_rows, Some(&veil_val_permit), limits)
+        .unwrap();
+    let veiled_json = serde_json::to_value(&veiled_resp).unwrap();
+    assert!(
+        schema_accepts(&veiled_desc["outputSchema"], &veiled_desc["outputSchema"], &veiled_json),
+        "veiled outputSchema rejected valid veiled response {veiled_json}"
+    );
+
+    // A character's storage length does not constrain the string returned by a veil.
+    #[derive(Queryable)]
+    struct Letter {
+        id: u64,
+        letter: char,
+    }
+    let letters = vec![Letter { id: 1, letter: 'x' }];
+    let mask = Permit::from_guard(Guard::allow_unclassified().with(VeilOnly("letter")), ());
+    let masked = WireQuery::default().answer_sync(&letters, Some(&mask), limits).unwrap();
+    let payload = serde_json::to_value(masked).unwrap();
+    assert_eq!(payload["data"][0]["letter"], "***");
+    for (permit, valid) in [(Some(&mask), true), (None, false)] {
+        let desc = mcp_query_tool_descriptor::<Letter>("letters", "Letters", permit, limits.max_take);
+        let output = &desc["outputSchema"];
+        assert_eq!(schema_accepts(output, output, &payload), valid);
+    }
+
+    // Narrowed grant denying Project on `k2`: implicit response omits `k2` and validates,
+    // while an illegal response containing `k2` is rejected by `outputSchema`!
+    let narrowed_desc = mcp_query_tool_descriptor::<Composite>(
+        "query_narrow",
+        "Query narrowed",
+        Some(&deny_k2_permit),
+        limits.max_take,
+    );
+    let narrowed_resp = WireQuery::from_json_value(json!({}))
+        .unwrap()
+        .answer_sync(&sample_rows, Some(&deny_k2_permit), limits)
+        .unwrap();
+    let narrowed_json = serde_json::to_value(&narrowed_resp).unwrap();
+    assert!(
+        schema_accepts(
+            &narrowed_desc["outputSchema"],
+            &narrowed_desc["outputSchema"],
+            &narrowed_json
+        ),
+        "narrowed outputSchema rejected valid narrowed response {narrowed_json}"
+    );
+    let leaked_json = json!({ "kind": "rows", "data": [{ "k1": 1, "k2": 2, "val": 10 }] });
+    assert!(
+        !schema_accepts(
+            &narrowed_desc["outputSchema"],
+            &narrowed_desc["outputSchema"],
+            &leaked_json
+        ),
+        "narrowed outputSchema must reject unprojectable column `k2`"
+    );
 }

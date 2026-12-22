@@ -1,8 +1,11 @@
 # Architecture
 
-LinqR is a native query engine for Rust. Follow a [saved question](../README.md)
-from the caller to the result. The same `workload` asks for the sum of points
-on unassigned open tickets. The source determines how LinqR executes it.
+This guide describes the current implementation. See the [architecture
+proposal and delivery plan](ROADMAP.md) for work under consideration.
+
+Follow a [saved question](QUERY.md#plans-filters-and-questions) from the
+caller to the result. Ask for the sum of points on unassigned open tickets.
+The source determines how LinqR executes it.
 
 | Source | Work performed | Result delivered |
 | --- | --- | --- |
@@ -17,12 +20,52 @@ expression. All frontends build the same typed logical plan. A terminal such as 
 `count`, `exists`, `one`, or `all` returns a lazy `Exec` handle.
 
 ```text
-                                   +-- Rust collection -> local bitmask & prepared executor
-Rust expression -> logical plan ---+-- stream -> incremental O(1) evaluation
-                                   +-- database -> PhysicalTemplate (linqr-store)
-                                                   -> cached SQL or DocPipeline artifact
-                                                   -> universal Db<D> / Dataset<D, T> execution
+Rust closure or q! ──────────────────────┐
+text → Codec → WireQuery ← JSON          │
+                   └─ wire compilation ──┤
+                                         ▼
+                          typed operation + source grants
+                                         │
+                           checked binding and execution
+                             ├─ collection → local evaluation
+                             ├─ feed → ordered arrival scan
+                             └─ storage → template + bindings → driver
 ```
+
+A filter can also be evaluated on one entity, compared with a proposed
+replacement or registered with a standing-query router. These operations
+use the captured predicate without opening a source.
+
+## Embedding LinqR
+
+Start with the smallest interface the caller needs.
+
+| Input | Existing path | Responsibility of the application |
+| --- | --- | --- |
+| Rust expression | `Filter`, `Plan` or `Question` bound with `apply` or `ask` | Provide the source and any mandatory scope |
+| Text | [`Codec::decode`](../adapters/linqr-codec/README.md) resolves a registered entity and returns a `DecodedQuery` | Dispatch to the typed source and handle or reject each host clause (`ClauseBag::reject_unhandled`) |
+| JSON or decoded text | [`WireQuery::answer_sync` / `answer_async`](../adapters/linqr-wire/src/exec.rs), `compile_answer`, or `compile_keyed_selection` validate every field for the requested delivery | Authenticate, supply grants and limits, re-bind with current authority, and deliver the presented answer |
+
+A codec description enumerates registered syntax. The permit-aware JSON
+schema describes allowed field uses. A host can combine them for help
+and tool discovery. Execution checks still apply to every submitted request.
+The optional `HotCodecCache` retains decoded input, including literals,
+under an entity, input and epoch. A cache hit reuses parsing. The source
+binding still determines which operations and output fields are available.
+
+### What is changing?
+
+| Observation | Mechanism | State and lifetime |
+| --- | --- | --- |
+| Progress of a single run | `Monitor`, `Observe` | One execution, through finish, error or cancellation |
+| Running answer over arrivals | [`Feed::changes`](../adapters/linqr-stream/README.md) | A fold over the accepted prefix of one feed |
+| Current answer after invalidation | [`watch_on`](SCENARIOS.md#19-render-a-total-and-follow-updates) | Initial run plus one serialized refresh per signal, suppressing consecutive equal answers |
+| Complete keyed snapshot diffs | [`KeyedChanges`, `watch_keyed_on`, `watch_keyed_snapshots`](../adapters/linqr-stream/src/keyed.rs) | Initial `Baseline` followed by atomic `Batch` of `Delta<(K, V)>` (exits first, then entries/modifications in ascending key order), coalescing pending current-state invalidations and bounded by `max_rows` |
+| Membership of an edited entity | `Filter::classify` / `transition` | The caller supplies the previous and current versions |
+| Many filters over the same change | [`Router::route_cdc`](../core/linqr/src/router.rs) | The router indexes standing filters and checks candidate matches |
+| Membership of a directory | [`Entries` and filesystem changes](SCENARIOS.md#16-which-rust-files-change) | The adapter maintains an inventory keyed by relative path |
+
+### Crate boundaries
 
 **Core** (`linqr`) defines the query language, observable semantics, collection execution,
 `Exec` / `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify`,
@@ -56,11 +99,12 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `adapters/linqr-parquet` | adapter | pure-Rust Apache Parquet and Arrow `RecordBatch` adapter (`Parquet::in_memory`, `Parquet::open_dir`) over `linqr_store::columnar` with `ProjectionMask` and row-group pruning |
 | `adapters/linqr-redb` | adapter | pure-Rust embedded single-file and in-memory `redb` key-value adapter (`Redb::in_memory`, `Redb::open`) over `linqr_store::kv` with B-tree key pushdown |
 | `adapters/linqr-qdrant` | adapter | pure-Rust Qdrant REST vector adapter (`Qdrant::connect`) over `linqr_store::vector` with pre-filtered `/points/query`, `SearchMode::Exact` default, and opt-in HNSW `SearchMode::Approximate` |
-| `adapters/linqr-stream` | stream source | `Feed<S>` (`RowStream`), single-pass $O(1)$ aggregates, `Rows` / `Pages` cursors, `changes` live totals, `watch_on` invalidation refresh |
+| `adapters/linqr-stream` | stream source | `Feed<S>` (`RowStream`), single-pass $O(1)$ aggregates, `Rows` / `Pages` cursors, `changes` live totals, `watch_on` invalidation refresh, `KeyedChanges` / `reconcile_keyed` / `watch_keyed_on` / `watch_keyed_snapshots` complete keyed snapshot reconciliation |
 | `adapters/linqr-fs` | filesystem source | `Entries` directory traversal and `notify`-backed `.changes()` live membership feed |
 | `adapters/linqr-garde` | bridge | `validate_garde(&Policy<T>)` mapping structural `&ColumnDef` clause metadata onto `garde` field paths |
 | `adapters/linqr-cedar` | bridge | structured Cedar `when` emission and partial-evaluation `Filter<T>` lifting |
-| `adapters/linqr-wire` | boundary | `Guard`-filtered JSON Schema / MCP tool descriptors (with `outputSchema`) and bounded JSON query + analytical execution (`execute_sync`, `execute_async`, `answer_sync`, `answer_async`) |
+| `adapters/linqr-wire` | boundary | `Guard`-filtered JSON Schema / MCP tool & keyed-subscription descriptors, exhaustive delivery validation (`WireDelivery`), reusable `PreparedAnswer` & completeness-checked `KeyedSelection`, and bounded JSON query + analytical execution (`execute_sync`, `execute_async`, `answer_sync`, `answer_async`) |
+| `adapters/linqr-codec` | boundary | `Codec`, `DecodedQuery`, host clauses (`ClauseBag::reject_unhandled`), canonical formatting, grammar descriptions, `HotCodecCache` and binary row encoders |
 | `integration` | all | cross-adapter tests, 20,000-case live-database multi-oracle property tests, and benchmarks |
 | `integration/live` | test | Private MongoDB and PostgreSQL connections and reusable fixtures for tests and benchmarks |
 | `integration/edition-2021` | test | `linqr-edition-2021` calls every macro from a 2021-edition crate |

@@ -123,6 +123,30 @@ impl fmt::Display for Shown<'_> {
     }
 }
 
+/// Requested delivery mode for a [`WireQuery`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireDelivery {
+    /// Single-answer row query (`execute_*`, `compile_scalar_plan`, `compile_whole_plan`).
+    Rows,
+    /// Stateless keyset-paginated row query (`execute_seek_*`, `compile_seek_plan`).
+    SeekPage,
+    /// Unified single-answer dispatch (`answer_*`, `compile_answer`).
+    Answer,
+    /// Complete keyed-row snapshot for change reconciliation (`compile_keyed_selection`).
+    KeyedSnapshot,
+}
+
+impl fmt::Display for WireDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rows => f.write_str("row"),
+            Self::SeekPage => f.write_str("seek-page"),
+            Self::Answer => f.write_str("answer"),
+            Self::KeyedSnapshot => f.write_str("keyed-snapshot"),
+        }
+    }
+}
+
 /// Errors produced when parsing, validating, authorizing, or compiling a [`WireQuery`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireError {
@@ -151,6 +175,19 @@ pub enum WireError {
     TooManyListValues { field: String, max: usize },
     /// A keyset pagination cursor token or seek configuration was invalid.
     InvalidCursor(String),
+    /// A query clause or mode is not supported by the requested [`WireDelivery`].
+    UnsupportedOperation {
+        operation: &'static str,
+        delivery: WireDelivery,
+        alternative: Option<&'static str>,
+    },
+    /// A required identity key column was missing, undeclared, or veiled for keyed delivery.
+    MissingKeyColumn {
+        field: String,
+        reason: &'static str,
+    },
+    /// A completeness-checked snapshot exceeded the authorized `max_rows` capacity budget.
+    SnapshotCapacityExceeded { max_rows: usize },
     /// The compiled filter exceeded the engine's expression or parameter complexity bounds.
     QueryComplexity(String),
     /// JSON deserialization failed.
@@ -193,6 +230,29 @@ impl fmt::Display for WireError {
                 Shown(field)
             ),
             Self::InvalidCursor(reason) => write!(f, "invalid cursor: {}", Shown(reason)),
+            Self::UnsupportedOperation {
+                operation,
+                delivery,
+                alternative,
+            } => {
+                write!(
+                    f,
+                    "operation `{operation}` is not supported for {delivery} delivery"
+                )?;
+                if let Some(alt) = alternative {
+                    write!(f, "; use {alt}")?;
+                }
+                Ok(())
+            }
+            Self::MissingKeyColumn { field, reason } => {
+                write!(f, "key column `{}` unavailable: {reason}", Shown(field))
+            }
+            Self::SnapshotCapacityExceeded { max_rows } => {
+                write!(
+                    f,
+                    "complete snapshot exceeded authorized capacity of {max_rows} rows"
+                )
+            }
             Self::QueryComplexity(reason) => {
                 write!(f, "query exceeded complexity limits: {}", Shown(reason))
             }
@@ -577,5 +637,8 @@ mod exec;
 
 pub use schema::*;
 pub use present::*;
-pub use exec::{BoundSelection, BoundSelectionFuture, Compiled, Selection, Window};
+pub use exec::{
+    BoundKeyedSelection, BoundKeyedSelectionFuture, BoundSelection, BoundSelectionFuture, Compiled,
+    KeyedRow, KeyedSelection, PreparedAnswer, Selection, Window,
+};
 use compile::ColumnAccess;

@@ -1,86 +1,107 @@
 # linqr-codec
 
-Build a load-once, zero-HTTP, zero-tokio, `#![forbid(unsafe_code)]` query-language codec and host dialect bootloader on top of [`linqr`](https://crates.io/crates/linqr) and [`linqr-wire`](https://crates.io/crates/linqr-wire).
+Give a Rust application a text query language over its own types.
+Register a `Queryable` type once. A command becomes a canonical entity
+name, a [`WireQuery`](https://github.com/sylin-org/LinqR/tree/main/adapters/linqr-wire)
+and any extra clauses declared by your application.
 
-Register your `#[derive(Queryable)]` entities and declarative host clauses **once** at boot into an immutable, `Send + Sync` `Codec` (or `HotCodecCache`), and get:
+The codec checks field names and literal types, reports UTF-8 byte spans
+and suggests nearby field names. It supports `where`, `orderby`, `select`,
+`distinct`, `skip`, `take`, `count` and `exists`. Use `Codec::describe` for
+grammar discovery and `Codec::encode` to format a parsed command.
 
-- **Full LinqR relational text grammar** (`where`, `orderby`, `select`, `distinct`, `skip`, `take`, `count`, `exists`) compiled directly into `linqr_wire::WireQuery` with schema-typed literals, exact UTF-8 byte spans, and closest-field typo suggestions.
-- **Declarative host clauses** (`Flag`, `KeywordValue`, `KeyValue`, `NestedQuery`) checked at boot against reserved LinqR keywords so host dialects expand cleanly without polluting `linqr` core.
-- **Bidirectional canonical formatting** (`encode` / `encode_clauses`) and **self-describing grammar export** (`describe`) for CLI help, Web UI autocomplete, and MCP prompts.
-- **Hot prepared decode cache** (`HotCodecCache`) keyed by `(entity, input, epoch)` with hit/miss/eviction telemetry and instant epoch invalidation on `Permit` or policy changes.
+## A review queue in a support console
 
-## Build your own hot LinqR codec in 25 lines
+The command asks for open tickets worth eight points or more. The host
+also restricts the source to the caller's tenant. Ticket 44 scores highest
+but belongs to a different tenant.
 
 ```rust
-use linqr::guard::Permit;
 use linqr::prelude::*;
-use linqr_codec::{Codec, HotCodecCache};
-use linqr_wire::WireLimits;
+use linqr_codec::Codec;
+use linqr_wire::{WireLimits, WireResponse};
 use serde_json::json;
 
 #[derive(Queryable)]
-struct Process {
-    pid: u64,
-    name: String,
-    working_set_mb: u64,
-    protected: bool,
-}
-
-#[derive(Queryable)]
-struct Handle {
-    pid: u64,
-    kind: String,
+struct Ticket {
+    id: i64,
+    tenant: i64,
+    open: bool,
+    points: i64,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Boot once: register entities + declarative host clauses.
-    let codec = Codec::builder()
-        .entity_with_aliases::<Process>("processes", &["procs"])
-        .entity::<Handle>("handles")
-        .keyword("every", &[])
-        .keyword("as", &[]).clause_values("as", &["json", "table", "ndjson"])
-        .nested_query("having", &[])
-        .build()?;
-
-    // 2. Keep hot in memory with epoch-keyed invalidation.
-    let cache = HotCodecCache::new(codec, HotCodecCache::DEFAULT_CAPACITY);
-    let epoch = 1;
-    let decoded = cache.decode_command_hot(
-        r#"procs where working_set_mb >= 500 and name contains "chrome" orderby working_set_mb desc select pid, name every .5s as json having handles where kind=file"#,
-        epoch,
+    let codec = Codec::builder().entity::<Ticket>("tickets").build()?;
+    let command = codec.decode(
+        "tickets where open = true and points >= 8 orderby points desc select id, points"
     )?;
+    assert_eq!(command.entity, "tickets");
+    assert!(command.clauses.is_empty());
 
-    // 3. Execute the genuine WireQuery against any LinqSource with a Permit.
     let rows = vec![
-        Process { pid: 10, name: "chrome-main".into(), working_set_mb: 720, protected: false },
-        Process { pid: 11, name: "chrome-sys".into(), working_set_mb: 900, protected: true },
+        Ticket { id: 42, tenant: 1, open: true, points: 8 },
+        Ticket { id: 43, tenant: 1, open: true, points: 13 },
+        Ticket { id: 44, tenant: 2, open: true, points: 21 },
     ];
-    let permit = Permit::from_filter(Process::filter(|p| p.protected == false));
-    let out = decoded.query.execute_sync(&rows, Some(&permit), WireLimits::default())?;
+    let permit = Permit::from_filter(Ticket::filter(|t| t.tenant == 1));
+    let limits = WireLimits { default_take: 10, max_take: 50 };
+    let answer = command.query.answer_sync(&rows, Some(&permit), limits)?;
+    assert_eq!(answer, WireResponse::Rows(vec![
+        json!({"id": 43, "points": 13}),
+        json!({"id": 42, "points": 8}),
+    ]));
 
-    assert_eq!(out, [json!({ "pid": 10, "name": "chrome-main" })]);
-    assert_eq!(decoded.clauses.value("every"), Some(".5s"));
-    assert_eq!(decoded.clauses.value("as"), Some("json"));
-    assert_eq!(decoded.clauses.nested("having").unwrap().target, "handles");
-
-    // 4. Round-trip back to canonical text & export grammar manifest.
-    let canonical = cache.codec().encode(&decoded);
-    assert_eq!(*cache.decode_command_hot(&canonical, epoch)?, *decoded);
-    assert_eq!(cache.codec().describe().entities.len(), 2);
-
-    // 5. Emit zero-dependency binary wire output (CBOR, CBOR-Seq, Protobuf v3) + `.proto` schema.
-    let cbor_bytes = cache.codec().encode_rows("processes", &out, linqr_codec::WireFormat::Cbor)?;
-    let pb_bytes = cache.codec().encode_rows("processes", &out, linqr_codec::WireFormat::Protobuf)?;
-    let proto = cache.codec().proto_schema("processes", Some("demo.v1")).unwrap();
-    assert!(!cbor_bytes.is_empty() && !pb_bytes.is_empty());
-    assert!(proto.contains("message ProcessBatch"));
+    let text = codec.encode(&command);
+    assert_eq!(codec.decode(&text)?, command);
     Ok(())
 }
 ```
 
-## Zero-dependency binary wire output (`linqr_codec::wire`)
+Use `answer_sync` or `answer_async` to dispatch the requested terminal.
+For example, `tickets where open = true count` produces a scalar count. The
+example restricts rows. Applications that restrict columns should use
+column grants as well and expose only the permitted fields in help and
+diagnostics. The codec's grammar descriptor describes the registered schema.
 
-Encode query rows directly into **JSON**, **NDJSON**, **RFC 8949 CBOR**, **RFC 8742 CBOR Sequences**, **Protobuf v3** (driven by LinqR's `Schema`, zero `protoc`), or generate a live `.proto` contract via `codec.proto_schema(entity, package)`. Negotiate formats from CLI flags or HTTP headers with `WireFormat::parse` and `WireFormat::from_accept_header`.
+## Add application syntax
+
+The builder accepts flags, keyword values, key-value pairs and nested
+queries. It checks for collisions with the relational grammar. The host
+owns the meaning of every additional clause. In this example the console
+uses the requested format when it renders the result.
+
+```rust
+use linqr::prelude::*;
+use linqr_codec::{Codec, HotCodecCache};
+
+#[derive(Queryable)]
+struct Ticket { id: i64, open: bool }
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let codec = Codec::builder()
+        .entity_with_aliases::<Ticket>("tickets", &["queue"])
+        .keyword("as", &[])
+        .clause_values("as", &["json", "table"])
+        .build()?;
+    let cache = HotCodecCache::new(codec, 64);
+    let request = cache.decode_command_hot("queue where open = true count as table", 1)?;
+    assert_eq!(request.entity, "tickets");
+    assert_eq!(request.clauses.value("as"), Some("table"));
+    assert_eq!(request.query.terminal, Some(linqr_wire::WireTerminal::Count));
+    Ok(())
+}
+```
+
+A cache entry contains the input text and decoded values. Use a bounded
+capacity and choose the cache lifetime accordingly. Changing the caller's
+epoch bypasses older entries. Always apply current permissions at execution.
+
+## Output formats
+
+Use `WireFormat::parse` or `WireFormat::from_accept_header` to select
+JSON, NDJSON, CBOR, CBOR sequences or Protobuf. `encode_rows` encodes
+the result rows and `proto_schema` generates a Protobuf schema without
+running `protoc`. Choose a schema appropriate for the recipient.
 
 ## Versions
 

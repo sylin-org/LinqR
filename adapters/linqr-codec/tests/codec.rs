@@ -661,3 +661,60 @@ fn describe_exports_complete_serializable_manifest() {
     let parsed: linqr_codec::CodecDescriptor = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed, desc);
 }
+
+#[test]
+fn m0_decoded_queries_preserve_all_clauses_and_reject_unhandled_host_clauses() {
+    use linqr_wire::{WireDelivery, WireError};
+
+    let codec = build_test_codec();
+
+    // Unhandled host clauses are surfaced cleanly so hosts never drop them silently.
+    let decoded = codec
+        .decode("services where state=running select id, name details every .5s")
+        .unwrap();
+    assert_eq!(decoded.clauses.unconsumed(&["every"]), vec!["details"]);
+    assert_eq!(
+        decoded.clauses.reject_unhandled(&["every"]),
+        Err("details".to_owned())
+    );
+    assert!(decoded
+        .clauses
+        .reject_unhandled(&["every", "details"])
+        .is_ok());
+
+    // Text commands with `skip` or `count` refuse keyed snapshot delivery cleanly instead of
+    // silently returning rows.
+    let with_skip = codec
+        .decode("services where state=running skip 1 select id")
+        .unwrap();
+    assert!(matches!(
+        with_skip.query.compile_keyed_selection::<Service>(None, 32),
+        Err(WireError::UnsupportedOperation {
+            operation: "skip",
+            delivery: WireDelivery::KeyedSnapshot,
+            ..
+        })
+    ));
+
+    let with_count = codec
+        .decode("services where state=running count")
+        .unwrap();
+    assert!(matches!(
+        with_count.query.compile_keyed_selection::<Service>(None, 32),
+        Err(WireError::UnsupportedOperation {
+            operation: "terminal",
+            delivery: WireDelivery::KeyedSnapshot,
+            ..
+        })
+    ));
+    assert!(matches!(
+        with_count
+            .query
+            .compile_scalar_plan::<Service>(None, WireLimits::default()),
+        Err(WireError::UnsupportedOperation {
+            operation: "terminal",
+            delivery: WireDelivery::Rows,
+            ..
+        })
+    ));
+}

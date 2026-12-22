@@ -1,19 +1,35 @@
 # LinqR
 
-**Write a data rule once in Rust. Run it across memory, SQL, document stores, live streams, and governed agent APIs with identical semantics.**
+**An embeddable query engine for Rust.** Define a rule once. Run it on
+your data, follow the answer as it changes and give your application a
+query language.
 
-Most applications end up writing the same business logic four times: as a Rust predicate in domain code, a `WHERE` clause in SQL, a filter on an event stream, and a validation or authorization check at the API boundary.
+Which tickets need review? The queue, the dashboard and the API all need the
+same definition. When the rule changes, you also want to know who joins the
+queue and who leaves.
 
-**LinqR** turns ordinary Rust closures (and `q!` expressions) into portable, source-free query plans and verifiable rules:
+LinqR turns a Rust expression into a typed value you can inspect, compose and
+run. Start with a slice and a single derive. Add a database, a stream or a
+query language to your application when you need one.
 
-- **One rule, every tier:** Bind the exact same `Filter`, `Plan`, or `Question` to `Vec` / slices, **SQLite**, **PostgreSQL** (`sqlx`), **MongoDB**, **JSON documents**, or **async streams**.
-- **Preserve or refuse:** No silent in-process row fetching and no dialect drift. If a backend cannot preserve a query's exact meaning (checked arithmetic, missing-value logic, Unicode case folding), it returns a typed error upfront.
-- **Zero-bloat core:** `linqr` has **no `tokio` and no `serde` dependency**, requires neither `Clone` nor `Serialize` on your structs, and executes synchronously (`.run()?`) or asynchronously (`.await?`).
-- **Built-in governance & formal proofs:** Seal multi-tenant row scopes, mask sensitive columns, prove whether a policy change widens access before deploying, and expose bounded JSON / MCP query endpoints via `linqr-wire`.
+- **Ask** for rows, projections, joins, groups or totals. A saved question
+  carries the operations in the order you wrote them.
+- **Observe** a running total on a feed, refresh a database answer on a
+  signal, or classify a row entering or leaving a filter.
+- **Check** a batch against domain rules and compare two filters, even when
+  you have no example data.
+- **Expose** selected data through a scoped source. Optional adapters
+  accept text or JSON queries and describe permitted operations to tools.
 
----
+The default core depends directly on its own macro crate. Your row type
+needs neither `Clone` nor `Serialize`. Your application chooses the drivers,
+runtime and transport.
 
-## See it in 60 seconds
+[Try the example](#quick-start) · [Embed a query language](#embed-a-query-language) ·
+[Supported operations](docs/PROVIDERS.md#conformance-matrix) ·
+[Design and roadmap](docs/ROADMAP.md)
+
+## One rule for a review queue
 
 Your team needs to know how many open tickets nobody has picked up.
 
@@ -22,7 +38,8 @@ Your team needs to know how many open tickets nobody has picked up.
 let waiting = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?; // 2
 ```
 
-Simple - and for a one-off `Vec` pass, standard Rust iterators work fine too. But now you need the tickets themselves, and soon that logic will need to run in PostgreSQL, on a live dashboard feed, and behind a tenant boundary. How do you avoid rewriting the condition every time?
+Now the team wants the list of tickets, a count in PostgreSQL and a live
+dashboard. All three can share the same condition.
 
 ### 1. Give the rule a name
 
@@ -34,7 +51,7 @@ let count = tickets.apply(&unassigned).count().run()?; // 2
 let rows = tickets.apply(&unassigned).run()?; // tickets 41 and 43
 ```
 
-Compose ordering and windows onto the rule without mutating or consuming your data:
+Order the matches and ask for the highest-scoring ticket.
 
 <!-- example: readme_first -->
 ```rust
@@ -45,18 +62,21 @@ let first = tickets
     .run()?; // ticket 43
 ```
 
-### 2. Move to SQL or MongoDB, keep the rule untouched
+### 2. Run the same rule on a table
 
 <!-- example: readme_database -->
 ```rust
 let count = table.apply(&unassigned).count().await?; // 2
 ```
 
-SQLite or PostgreSQL executes the count server-side and returns one number. For PostgreSQL, `&unassigned` compiles to `(("open") AND (("assignee" IS NULL)))` - plugging directly into your existing `sqlx` pool or active transaction.
+SQLite or PostgreSQL executes this count and returns one number.
+For PostgreSQL, `&unassigned` compiles to `(("open") AND (("assignee" IS NULL)))`.
+Use an existing SQLx pool or transaction.
 
-### 3. Diff and prove rule changes before they ship
+### 3. Check who enters and leaves the queue
 
-Someone proposes a new triage rule: review every open ticket worth 8 points or more. The total count is `2` either way. Did the actual queue change?
+A reviewer proposes taking every open ticket worth at least eight points.
+Both rules select two tickets. Are they the same two?
 
 <!-- example: readme_change -->
 ```rust
@@ -68,28 +88,49 @@ let joins = tickets.apply(&joining).select(|t| t.id).run()?; // [42]
 let leaves = tickets.apply(&leaving).select(|t| t.id).run()?; // [41]
 ```
 
-Because a rule is a value, you can take set differences across predicates or use the `verify` feature to formally prove subset relationships and [synthesize a concrete `Ticket` counterexample](docs/wiki/Test-a-rule.md) even when your database is empty.
+Ticket 42 joins and 41 leaves. To ask whether the rules *could* disagree
+even with an empty queue, enable `verify`. For supported expressions it can
+[construct a counterexample](docs/wiki/Test-a-rule.md) or prove a relationship.
+An unsupported expression or an exhausted search budget yields `Unknown`.
 
-### 4. Subscribe to live changes
+### 4. Choose what to follow
 
-The team adopts the new rule and wants a live feed to emit updates only when the answer changes:
+Suppose the four tickets arrive once each. Count how many qualify as they
+arrive with `linqr-stream`.
 
 <!-- example: readme_feed -->
 ```rust
-let reviews = proposed.count();
+let reviews = proposed.clone().count();
 let updates = feed.changes(&reviews); // emits 1, then 2
 ```
 
-### 5. Seal tenant boundaries and expose safe API / MCP queries
+If ticket 42 closes, the number of qualifying arrivals stays at two. The
+current queue shrinks to one. Use [`watch_on`](docs/SCENARIOS.md#19-render-a-total-and-follow-updates)
+to refresh the current count when the source signals a change.
 
-When external clients or AI agents query your schema, seal mandatory row scopes ahead of caller stages and attach column `Guard` / `Permit` rules:
+If you have the old and new ticket, ask the filter directly what changed.
+
+<!-- example: readme_transition -->
+```rust
+let before = &tickets[1]; // ticket 42
+let after = Ticket { id: 42, open: false, assignee: Some("Jo".into()), points: 8 };
+assert_eq!(proposed.classify(Some(before), Some(&after))?, Transition::Exited);
+```
+
+### 5. Limit what a caller can ask
+
+For a table whose rows also carry a tenant ID, seal the tenant restriction
+before applying caller-supplied filters and windows.
 
 <!-- example: readme_scope -->
 ```rust
 let tenant_table = table.scoped(|t| t.tenant_id == current_tenant);
 ```
 
-Pair a guarded source with `linqr-wire` to expose bounded JSON queries and MCP tool descriptors - enforcing row limits, masking sensitive fields, and rejecting unpermitted columns before operands are even read.
+Use a `Permit` to control which columns a caller can read, filter or sort.
+[`linqr-wire`](adapters/linqr-wire/README.md) can generate a JSON Schema and
+an MCP tool descriptor from those permissions. Your application authenticates
+the caller and serves the tool.
 
 <details>
 <summary><strong>The four tickets behind examples 1–4</strong></summary>
@@ -105,31 +146,54 @@ Pair a guarded source with `linqr-wire` to expose bounded JSON queries and MCP t
 
 ---
 
+## Embed a query language
+
+A support console can accept a query like this one.
+
+```text
+tickets where open = true and points >= 8 orderby points desc select id, points
+```
+
+Register the ticket type with [`linqr-codec`](adapters/linqr-codec/README.md).
+It resolves fields against the derived schema and produces a `WireQuery`.
+A JSON client can send that same request directly. Bind either request to
+the caller's restricted source and execute it through `linqr-wire`.
+
+The application decides which entities to register, how to interpret custom
+clauses and which grants apply. [See the execution paths](docs/ARCHITECTURE.md#embedding-linqr).
+When using the codec from this branch, take all crates from the
+[same checkout or revision](docs/COMPATIBILITY.md#choose-dependencies).
+
 ## How can a Rust closure do that?
 
-Rust closures compile to opaque machine code - there are no runtime expression trees like C#'s `IQueryable`.
+`#[derive(Queryable)]` generates a typed stand-in for a row. LinqR runs a
+pure closure against that proxy and records the comparisons and branches.
+Rust checks the field names and types. Captured values become parameters.
 
-`#[derive(Queryable)]` generates a typed proxy stand-in for `Ticket`. When you write `|t| t.open && t.assignee.is_none()`, LinqR runs your closure against that stand-in and records the comparisons and branches it takes into an arena-backed query plan:
+A closure may run more than once to explore short-circuit branches. For
+branch-heavy expressions, `q!` lowers syntax in one pass.
+[Capture rules and limits](docs/QUERY.md#capture-a-predicate) explain both forms.
 
-- **Compile-time safety:** Misspelled fields and mismatched types fail at `cargo check`. Captured local variables become bound parameters.
-- **Bounded & deterministic:** Keep closures pure, as LinqR may replay branches to trace short-circuiting `&&` / `||` decisions. For deeply branching logic, `q!` and `filter!` lower expressions into the exact same plan in a single compile-time pass. ([Capture rules and limits](docs/QUERY.md#capture-a-predicate))
-- **Strict backend conformance:** Every database adapter is certified against a 42-capability suite (and mutation-tested against 27 altered drivers). A database adapter **never** silently pulls rows into memory to finish unsupported work in your process - it [returns a typed refusal](docs/PROVIDERS.md#errors).
-
----
+A source must preserve the meaning of each supported operation. A feed,
+for example, refuses an unbounded sort before polling. Execution costs also
+depend on the source. Some adapters evaluate part of a query locally.
+Check the [provider guide](docs/PROVIDERS.md) for execution details and
+the [conformance matrix](docs/PROVIDERS.md#conformance-matrix) for tested behavior.
 
 ## Pick your entry point
 
-| Coming from... | What LinqR gives you | Where to look |
+| Starting point | What LinqR gives you | Where to look |
 | --- | --- | --- |
 | **Rust (`SQLx` / `Itertools`)** | Dynamic filters (`.when`, `.when_some`), stateless keyset pagination (`.seek_after`), index DDL advice, and zero-Tokio core that works inside your existing `sqlx` pools & transactions. | [Operator quicksheet](docs/QUICKSHEET.md) · [Providers & SQLx](docs/PROVIDERS.md) |
 | **.NET (`LINQ` / `EF Core`)** | Detached `Plan` & `Filter` values (`Specification` pattern), direct `left_join` & semi-joins (`has`/`lacks`), single-pass `summarize`, and `#[rules]` domain policies. | [.NET LINQ capability matrix](docs/LINQ-COMPARISON.md) |
+| **Live applications** | A running answer over arrivals, refreshed answers on signals and routing for standing filters. | [Stream examples](adapters/linqr-stream/README.md) · [Choosing an observation](docs/ARCHITECTURE.md#what-is-changing) |
 | **AI Agents & Multi-Tenant APIs** | Sealed `.scoped(..)` tenant handles, deny-by-default `Guard` column permissions, field veiling, Cedar policy lifting, and `linqr-wire` JSON / MCP descriptors. | [Worked scenarios](docs/SCENARIOS.md) · [Choosing a source](docs/PROVIDERS.md) |
 
 ---
 
 ## Quick start
 
-> **Status:** LinqR is currently in **[Prelude](VISION.md#prelude)** (`0.x`). Core semantics are heavily conformance-tested, while public APIs may evolve between releases before `1.0`.
+> **[Prelude](VISION.md#prelude)** covers releases before 1.0. APIs can change between releases. This README describes the checked-out revision.
 
 1. Add `linqr` to your project ([add adapters](docs/COMPATIBILITY.md#choose-dependencies) like `linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, or `linqr-stream` as needed):
 
@@ -167,10 +231,10 @@ npx skills add sylin-org/LinqR
 | --- | --- |
 | Learn step-by-step through one problem | [The Wiki Tour](https://github.com/sylin-org/LinqR/wiki) |
 | Look up an operator or semantic rule | [Operator quicksheet](docs/QUICKSHEET.md) · [Query reference](docs/QUERY.md) |
-| Connect SQLite, Postgres, Mongo, JSON, Feeds, or Wire | [Choosing a source & conformance matrix](docs/PROVIDERS.md) |
+| Choose a database, file, stream or wire adapter | [Choosing a source & conformance matrix](docs/PROVIDERS.md) |
 | Validate batches, audit rows, or bridge Cedar / Garde | [Batch validation](docs/SCENARIOS.md#12-validate-a-batch-and-audit-stored-rows) · [Policy boundary](docs/SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary) |
 | Troubleshoot a trait or macro error | [Reading compiler diagnostics](docs/DIAGNOSTICS.md) |
 | Build and certify a new storage adapter | [Adapter author guide](docs/ADAPTERS.md) · [Verification & benchmarks](docs/VERIFICATION.md) |
-| Understand the architecture, ADRs, and roadmap | [Vision](VISION.md) · [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/adr/README.md) · [Roadmap](docs/ROADMAP.md) |
+| Understand the architecture, ADRs, and roadmap | [Vision](VISION.md) · [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/adr/README.md) · [Architecture proposal and delivery plan](docs/ROADMAP.md) |
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your choice · Development and architecture assisted by AI: [AI declaration and BoM](AI-DECLARATION.md) · [Security policy](SECURITY.md).

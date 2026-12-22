@@ -1,7 +1,8 @@
 # linqr
 
-**Ask your data a question in one line of Rust.** The same question goes to a
-list in memory or, through an adapter crate, to a table in a database.
+**Define a rule once in Rust.** Run it on a collection, check how a
+proposed rule differs, or use adapters to query a database and follow
+changing answers. Your application owns the data and decides who may ask.
 
 Your team needs to know how many open tickets nobody has picked up.
 
@@ -42,25 +43,19 @@ fn main() -> Result<(), linqr::EvalError> {
 }
 ```
 
-An adapter crate takes the same `unassigned` rule to a database or a live
-stream, and the database does the work. A source that cannot preserve the
-meaning of a query returns an error. [The overview](https://github.com/sylin-org/LinqR/blob/main/README.md)
-shows the rule in SQLite and PostgreSQL.
+## What else can the rule do?
 
-## Is this just another query library?
-
-| If you expected | What you get |
+| Question | Start with |
 | --- | --- |
-| Iterator adaptors | The same shape, but the question is a value, so it can leave your process. With an adapter, the database does the counting. |
-| An ORM | LinqR only asks. Writes, migrations and connections stay yours. It asks through the [SQLx pool or transaction](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-sqlx/README.md) you already have, or compiles a rule to a `WHERE` clause for your own statement. |
-| .NET LINQ | The LINQ part without the Entity Framework part. [What carries over](https://github.com/sylin-org/LinqR/blob/main/docs/LINQ-COMPARISON.md) |
+| Which tickets would join a new queue? | `proposed.except(&unassigned)` selects newly eligible rows. The optional `verify` feature can also find a possible counterexample for supported expressions. |
+| Did an edit remove a ticket from the queue? | `unassigned.classify(Some(&before), Some(&after))` compares two versions of one ticket. |
+| How many arrivals have matched so far? | [`linqr-stream`](https://github.com/sylin-org/LinqR/tree/main/adapters/linqr-stream) folds matching arrivals. Use `watch_on` to refresh the current answer from a source on each signal. |
+| Can the database count them? | Use the [SQLx pool or transaction](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-sqlx/README.md) you already have, or compile the filter into a predicate for your own statement. |
+| Can a client ask for a subset? | Seal the row scope as in `triage`. A permit controls column uses. [`linqr-wire`](https://github.com/sylin-org/LinqR/tree/main/adapters/linqr-wire) accepts bounded JSON queries and describes them to tools. |
 
-The rule built into `triage` runs ahead of anything the caller adds, and nothing
-written after it can take it off. A permit adds rules for columns: which ones a
-caller may filter by, sort by and see. Through
-[`linqr-wire`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-wire/README.md), a caller you don't trust,
-such as an AI agent, asks in JSON and stays inside the permit. The
-[security policy](https://github.com/sylin-org/LinqR/blob/main/SECURITY.md) lists what these two promise.
+The [overview](https://github.com/sylin-org/LinqR/blob/main/README.md)
+follows the rule across sources. Plans are typed Rust values within a
+process. External requests are checked at the application boundary.
 
 ## How it works
 

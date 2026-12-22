@@ -58,6 +58,7 @@ linqr-stream = { path = "adapters/linqr-stream", version = "=0.2.0-rc.2" }
 linqr-cedar = { path = "adapters/linqr-cedar", version = "=0.2.0-rc.2" }
 linqr-garde = { path = "adapters/linqr-garde", version = "=0.2.0-rc.2" }
 linqr-wire = { path = "adapters/linqr-wire", version = "=0.2.0-rc.2" }
+linqr-codec = { path = "adapters/linqr-codec", version = "=0.2.0-rc.2" }
 mongodb = { version = "3.11", features = ["sync"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

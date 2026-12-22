@@ -1,6 +1,6 @@
 //! Zero-dependency, `#![forbid(unsafe_code)]` binary and streaming wire output
 //! encoders (RFC 8949 CBOR, RFC 8742 CBOR Sequences, and Protobuf v3 driven
-//! directly by LinqR [`Schema`]).
+//! directly by LinqR [`linqr::entity::Schema`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -530,7 +530,7 @@ pub mod cbor {
 // ============================================================================
 
 /// Pure-Rust, zero-`protoc` Protocol Buffers v3 wire encoder and `.proto`
-/// generator driven directly by LinqR [`Schema`].
+/// generator driven directly by LinqR [`linqr::entity::Schema`].
 pub mod protobuf {
     use crate::{CodecError, Span};
     use linqr::entity::{ColType, ColumnDef, Schema};

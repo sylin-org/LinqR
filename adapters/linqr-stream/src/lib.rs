@@ -37,6 +37,11 @@ struct Readme;
 
 mod changes;
 pub use changes::{transition, watch_on, AllChanges, ChangeKind, Changes, WatchOnExt};
+mod keyed;
+pub use keyed::{
+    reconcile_keyed, validate_keyed_snapshot, watch_keyed_on, watch_keyed_snapshots,
+    AllKeyedChanges, CompleteSnapshot, KeyedChange, KeyedChanges, KeyedError,
+};
 use futures_core::Stream;
 use linqr::exec::AsyncAdapter;
 use linqr::ir::{Filter, LogicalPlan};

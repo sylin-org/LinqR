@@ -252,6 +252,47 @@ fn filter_branches_for_column(col: &ColumnDef, name: &str) -> Vec<Value> {
 /// `filter`, `order_by`, `select`, `distinct`, `terminal`, `summarize`, `group_by`,
 /// `aggregates`, `skip`, `take` (capped at `max_take`), and `cursor` to the columns
 /// and enum variants permitted by `permit`, alongside `outputSchema`.
+fn projected_row_json_schema_inner(
+    entity_name: &'static str,
+    schema: &'static linqr::entity::Schema,
+    access: Option<&dyn ColumnAccess>,
+) -> Value {
+    let mut properties = Map::new();
+    for col in &schema.columns {
+        if access.is_some_and(|p| !p.allows(col, ColumnUsage::Project)) {
+            continue;
+        }
+        let name = field_name(col);
+        let typed = column_type_schema(col, true);
+        let is_veiled = access.is_some_and(|p| p.veils(col));
+        let field_schema = if is_veiled {
+            json!({ "anyOf": [typed, { "type": "string" }] })
+        } else {
+            typed
+        };
+        properties.insert(name, field_schema);
+    }
+
+    json!({
+        "title": format!("{entity_name}Row"),
+        "type": "object",
+        "additionalProperties": false,
+        "properties": properties
+    })
+}
+
+/// Emits an MCP-ready tool descriptor (`name`, `description`, `inputSchema`, `outputSchema`)
+/// for [`WireQuery`] execution over `T` under `permit`.
+///
+/// `inputSchema` models the structural request grammar and delivery-mode compatibility rules
+/// (`dependentRequired` and `allOf`); cross-field output-slot references (such as `order_by`
+/// referencing a `group_by` key, an `aggregates` alias, or a `distinct` projected column) are
+/// validated at runtime by the query compiler.
+///
+/// `outputSchema` uses a projection-aware row schema (`projected_row_json_schema_inner`) that
+/// includes only projectable columns, omits `required` so arbitrary `select` subsets validate,
+/// and permits string presentation values for veiled columns. Full entity metadata remains in
+/// `inputSchema["x-linqr-entity"]`.
 pub fn mcp_query_tool_descriptor<T: Queryable>(
     tool_name: &str,
     description: &str,
@@ -266,6 +307,62 @@ pub fn mcp_query_tool_descriptor<T: Queryable>(
         permit.map(|p| p as &dyn ColumnAccess),
         max_take,
     )
+}
+
+fn build_filter_def(filter_branches: Vec<Value>) -> Value {
+    let mut filter_variants = vec![
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["and"],
+            "properties": {
+                "and": { "type": "array", "items": { "$ref": "#/$defs/filter" } }
+            }
+        }),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["or"],
+            "properties": {
+                "or": { "type": "array", "items": { "$ref": "#/$defs/filter" } }
+            }
+        }),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["not"],
+            "properties": {
+                "not": { "$ref": "#/$defs/filter" }
+            }
+        }),
+    ];
+    filter_variants.extend(filter_branches);
+    json!({
+        "description": format!(
+            "Nests at most {MAX_FILTER_DEPTH} levels. All `in` lists together hold at most {MAX_IN_VALUES} values."
+        ),
+        "anyOf": filter_variants
+    })
+}
+
+fn build_select_schema(project_fields: Vec<Value>) -> Value {
+    if project_fields.is_empty() {
+        json!({
+            "type": "array",
+            "maxItems": 0,
+            "items": false
+        })
+    } else {
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+                "type": "string",
+                "enum": project_fields
+            }
+        })
+    }
 }
 
 fn mcp_query_tool_descriptor_inner(
@@ -321,59 +418,32 @@ fn mcp_query_tool_descriptor_inner(
         }
     }
 
-    let mut filter_variants = vec![
-        json!({
+    let take_schema = json!({
+        "type": "integer",
+        "minimum": 0,
+        "maximum": max_take
+    });
+
+    let select_schema = build_select_schema(project_fields);
+
+    // Row queries constrain `order_by` to permitted entity sort fields (`$defs.row_order_by`).
+    // Grouped queries may also sort by user-defined `aggregates` aliases, so `properties.order_by`
+    // accepts any non-empty string field name and `$defs.row_order_by` is applied via `allOf`
+    // whenever `group_by` is absent.
+    let order_by_schema = json!({
+        "type": "array",
+        "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["and"],
+            "required": ["field"],
             "properties": {
-                "and": { "type": "array", "items": { "$ref": "#/$defs/filter" } }
+                "field": { "type": "string", "minLength": 1 },
+                "dir": { "type": "string", "enum": ["asc", "desc"], "default": "asc" }
             }
-        }),
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["or"],
-            "properties": {
-                "or": { "type": "array", "items": { "$ref": "#/$defs/filter" } }
-            }
-        }),
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["not"],
-            "properties": {
-                "not": { "$ref": "#/$defs/filter" }
-            }
-        }),
-    ];
-    filter_variants.extend(filter_branches);
+        }
+    });
 
-    let take_schema = if max_take == 0 {
-        json!({ "type": "integer", "minimum": 0, "maximum": 0 })
-    } else {
-        json!({ "type": "integer", "minimum": 1, "maximum": max_take })
-    };
-
-    let select_schema = if project_fields.is_empty() {
-        json!({
-            "type": "array",
-            "maxItems": 0,
-            "items": false
-        })
-    } else {
-        json!({
-            "type": "array",
-            "minItems": 1,
-            "uniqueItems": true,
-            "items": {
-                "type": "string",
-                "enum": project_fields
-            }
-        })
-    };
-
-    let order_by_schema = if sort_fields.is_empty() {
+    let row_order_by_def = if sort_fields.is_empty() {
         json!({
             "type": "array",
             "maxItems": 0,
@@ -444,6 +514,64 @@ fn mcp_query_tool_descriptor_inner(
     };
 
     let entity_schema = entity_json_schema_inner(entity_name, schema, access);
+    let projected_row_schema = projected_row_json_schema_inner(entity_name, schema, access);
+
+    // Express runtime delivery compatibility rules in JSON Schema so structural validation agrees
+    // with `validate_answer_delivery` and `validate_seek_delivery`.
+    let forbid_props = |names: &[&str]| -> Value {
+        let branches: Vec<Value> = names
+            .iter()
+            .map(|&name| {
+                if name == "distinct" {
+                    json!({
+                        "required": ["distinct"],
+                        "properties": { "distinct": { "const": true } }
+                    })
+                } else if name == "order_by" {
+                    json!({
+                        "required": ["order_by"],
+                        "properties": { "order_by": { "minItems": 1 } }
+                    })
+                } else {
+                    json!({ "required": [name] })
+                }
+            })
+            .collect();
+        json!({ "not": { "anyOf": branches } })
+    };
+
+    let analytical_constraints = json!([
+        {
+            "if": { "required": ["terminal"] },
+            "then": forbid_props(&[
+                "summarize", "group_by", "aggregates", "order_by",
+                "select", "distinct", "skip", "take", "cursor"
+            ])
+        },
+        {
+            "if": { "required": ["summarize"] },
+            "then": forbid_props(&[
+                "terminal", "group_by", "aggregates", "order_by",
+                "select", "distinct", "skip", "take", "cursor"
+            ])
+        },
+        {
+            "if": { "required": ["group_by"] },
+            "then": forbid_props(&["terminal", "summarize", "select", "distinct", "cursor"])
+        },
+        {
+            "if": { "required": ["cursor"] },
+            "then": forbid_props(&["skip", "distinct"])
+        },
+        {
+            "if": { "not": { "required": ["group_by"] } },
+            "then": {
+                "properties": {
+                    "order_by": { "$ref": "#/$defs/row_order_by" }
+                }
+            }
+        }
+    ]);
 
     json!({
         "name": tool_name,
@@ -452,6 +580,10 @@ fn mcp_query_tool_descriptor_inner(
             "$schema": JSON_SCHEMA_DRAFT_2020_12,
             "type": "object",
             "additionalProperties": false,
+            "dependentRequired": {
+                "aggregates": ["group_by"]
+            },
+            "allOf": analytical_constraints,
             "properties": {
                 "filter": { "$ref": "#/$defs/filter" },
                 "order_by": order_by_schema,
@@ -466,59 +598,171 @@ fn mcp_query_tool_descriptor_inner(
                 "cursor": { "type": "string" }
             },
             "$defs": {
-                "filter": {
-                    "description": format!(
-                        "Nests at most {MAX_FILTER_DEPTH} levels. All `in` lists together hold at most {MAX_IN_VALUES} values."
-                    ),
-                    "anyOf": filter_variants
-                }
+                "filter": build_filter_def(filter_branches),
+                "row_order_by": row_order_by_def
             },
-            "x-linqr-entity": entity_schema.clone()
+            "x-linqr-entity": entity_schema
         },
-        "outputSchema": {
+            "outputSchema": {
+                "$schema": JSON_SCHEMA_DRAFT_2020_12,
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "required": ["kind", "data"],
+                        "properties": {
+                            "kind": { "const": "rows" },
+                            "data": { "type": "array", "items": projected_row_schema }
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "required": ["kind", "data"],
+                        "properties": {
+                            "kind": { "const": "count" },
+                            "data": { "type": "integer", "minimum": 0 }
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "required": ["kind", "data"],
+                        "properties": {
+                            "kind": { "const": "exists" },
+                            "data": { "type": "boolean" }
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "required": ["kind", "data"],
+                        "properties": {
+                            "kind": { "const": "summary" },
+                            "data": { "type": "object" }
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "required": ["kind", "data"],
+                        "properties": {
+                            "kind": { "const": "groups" },
+                            "data": { "type": "array", "items": { "type": "object" } }
+                        }
+                    }
+                ]
+            }
+        })
+}
+
+/// Emits an MCP-ready tool descriptor for keyed snapshot subscriptions representing the
+/// canonical keyed input surface (`filter` and `select`):
+///
+/// - When `T` has no declared keys, or any key column is denied `Project` or veiled under
+///   `permit`, keyed delivery is advertised as unavailable (`"x-linqr-keyed-available": false`,
+///   `"x-linqr-key-fields": []`, and an `inputSchema` that rejects all inputs) without disclosing
+///   hidden key names.
+/// - Otherwise, only `filter` and `select` are advertised (note: Rust `WireQuery` serde defaults
+///   still normalize explicit default values such as `"order_by": []` or `"distinct": false`
+///   identically to omission, whereas this descriptor advertises the canonical minimal subset),
+///   omitting `select` remains valid for implicit selection, and any explicit `select` requires
+///   every visible key component via JSON Schema `allOf` + `contains`.
+pub fn mcp_keyed_subscription_descriptor<T: Queryable>(
+    tool_name: &str,
+    description: &str,
+    permit: Option<&Permit<T>>,
+    max_rows: usize,
+) -> Value {
+    mcp_keyed_subscription_descriptor_inner(
+        T::NAME,
+        T::schema(),
+        tool_name,
+        description,
+        permit.map(|p| p as &dyn ColumnAccess),
+        max_rows,
+    )
+}
+
+fn mcp_keyed_subscription_descriptor_inner(
+    entity_name: &'static str,
+    schema: &'static linqr::entity::Schema,
+    tool_name: &str,
+    description: &str,
+    access: Option<&dyn ColumnAccess>,
+    max_rows: usize,
+) -> Value {
+    let allowed = |col: &ColumnDef, usage: ColumnUsage| {
+        access.is_none_or(|p| p.allows(col, usage))
+    };
+    let veiled = |col: &ColumnDef| access.is_some_and(|p| p.veils(col));
+    let entity_schema = entity_json_schema_inner(entity_name, schema, access);
+
+    let keyed_available = !schema.key.is_empty()
+        && schema.key.iter().all(|&fid| {
+            let col = schema.col(fid);
+            allowed(col, ColumnUsage::Project) && !veiled(col)
+        });
+
+    if !keyed_available {
+        return json!({
+            "name": tool_name,
+            "description": description,
+            "inputSchema": {
+                "$schema": JSON_SCHEMA_DRAFT_2020_12,
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "not": {},
+                "x-linqr-entity": entity_schema,
+                "x-linqr-keyed-available": false,
+                "x-linqr-key-fields": [],
+                "x-linqr-max-rows": max_rows
+            }
+        });
+    }
+
+    let mut filter_branches = Vec::new();
+    let mut project_fields = Vec::new();
+    for col in &schema.columns {
+        let name = field_name(col);
+        if allowed(col, ColumnUsage::Filter) {
+            filter_branches.extend(filter_branches_for_column(col, &name));
+        }
+        if allowed(col, ColumnUsage::Project) {
+            project_fields.push(Value::String(name));
+        }
+    }
+
+    let key_fields: Vec<Value> = schema
+        .key
+        .iter()
+        .map(|&fid| Value::String(field_name(schema.col(fid))))
+        .collect();
+
+    let required_keys: Vec<Value> = key_fields
+        .iter()
+        .map(|k| json!({ "contains": { "const": k } }))
+        .collect();
+    let mut select_schema = build_select_schema(project_fields);
+    if let Some(obj) = select_schema.as_object_mut() {
+        obj.insert("minItems".into(), json!(key_fields.len()));
+        obj.insert("allOf".into(), Value::Array(required_keys));
+    }
+
+    json!({
+        "name": tool_name,
+        "description": description,
+        "inputSchema": {
             "$schema": JSON_SCHEMA_DRAFT_2020_12,
-            "oneOf": [
-                {
-                    "type": "object",
-                    "required": ["kind", "data"],
-                    "properties": {
-                        "kind": { "const": "rows" },
-                        "data": { "type": "array", "items": entity_schema }
-                    }
-                },
-                {
-                    "type": "object",
-                    "required": ["kind", "data"],
-                    "properties": {
-                        "kind": { "const": "count" },
-                        "data": { "type": "integer", "minimum": 0 }
-                    }
-                },
-                {
-                    "type": "object",
-                    "required": ["kind", "data"],
-                    "properties": {
-                        "kind": { "const": "exists" },
-                        "data": { "type": "boolean" }
-                    }
-                },
-                {
-                    "type": "object",
-                    "required": ["kind", "data"],
-                    "properties": {
-                        "kind": { "const": "summary" },
-                        "data": { "type": "object" }
-                    }
-                },
-                {
-                    "type": "object",
-                    "required": ["kind", "data"],
-                    "properties": {
-                        "kind": { "const": "groups" },
-                        "data": { "type": "array", "items": { "type": "object" } }
-                    }
-                }
-            ]
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "filter": { "$ref": "#/$defs/filter" },
+                "select": select_schema
+            },
+            "$defs": {
+                "filter": build_filter_def(filter_branches)
+            },
+            "x-linqr-entity": entity_schema,
+            "x-linqr-keyed-available": true,
+            "x-linqr-key-fields": key_fields,
+            "x-linqr-max-rows": max_rows
         }
     })
 }

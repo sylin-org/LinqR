@@ -28,6 +28,8 @@ linqr-redb.workspace = true
 rusqlite.workspace = true
 linqr-stream.workspace = true
 linqr-fs.workspace = true
+linqr-wire.workspace = true
+linqr-codec.workspace = true
 futures-util = "0.3"
 mongodb.workspace = true
 linqr-conformance = { workspace = true, features = ["proptest"] }

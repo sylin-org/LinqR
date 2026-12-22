@@ -1099,7 +1099,7 @@ proptest! {
             }
         }
         prop_assert_eq!(&filterable, &allowed(ColumnUsage::Filter));
-        prop_assert_eq!(names(&input["properties"]["order_by"]["items"]["properties"]["field"]["enum"]), allowed(ColumnUsage::Sort));
+        prop_assert_eq!(names(&input["$defs"]["row_order_by"]["items"]["properties"]["field"]["enum"]), allowed(ColumnUsage::Sort));
         prop_assert_eq!(names(&input["properties"]["select"]["items"]["enum"]), allowed(ColumnUsage::Project));
         let expected_group: Vec<&str> = (0..COLS.len())
             .filter(|&c| {
@@ -1480,7 +1480,7 @@ fn a_source_grant_refuses_a_field_before_its_operand_is_read() {
     assert!(matches!(wrong.compile_scalar_plan(Some(&stage.permit), stage.limits), Err(WireError::AccessDenied(_))));
     assert!(matches!(wrong.compile_scalar_plan::<Parcel>(None, stage.limits), Err(WireError::TypeMismatch { .. })));
     let unread = refused.compile_scalar_plan::<Parcel>(None, stage.limits).unwrap().bind(rows.permit(&stage.permit));
-    assert!(matches!(unread.map(|bound| bound.run().map(|_| ())), Ok(Err(GuardedError::Denied(_)))));
+    assert!(matches!(unread, Err(WireError::AccessDenied(ref d)) if d.field == "gem" && d.usage == ColumnUsage::Filter));
 }
 
 /// A day or an instant a row returns is one a request can ask for, in any year. A year

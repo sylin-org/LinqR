@@ -24,7 +24,8 @@ can report about progress. Unsupported operations return an [error](#errors).
 | Apache Parquet | `linqr-parquet` | `Parquet::in_memory()` and `Parquet::open_dir(path)` query Parquet files and Arrow `RecordBatch`es in process with `ProjectionMask` column pruning and sound row-group min/max/null skipping. Use `.run()?` or `.await?`. |
 | redb | `linqr-redb` | `Redb::in_memory()` and `Redb::open(path)` query single-file or in-memory pure-Rust key-value tables with order-preserving B-tree `PointGet`, `MultiPointGet`, and `KeyRange` pushdown. Use `.run()?` or `.await?`. |
 | Qdrant | `linqr-qdrant` | `Qdrant::connect(url)` queries live Qdrant vector collections over REST with pre-filtered `/points/query` pushdown, default `SearchMode::Exact`, and opt-in `SearchMode::Approximate { hnsw_ef }`. Use `.run()?` or `.await?`. |
-| Live streams | `linqr-stream` | `Feed` consumes an async stream as rows arrive. |
+| Live streams | `linqr-stream` | `Feed` consumes arrivals. `watch_on` refreshes a question on a cloneable source when the application signals a change. |
+| Text queries | `linqr-codec` | [Decode a console command](../adapters/linqr-codec/README.md) into an entity name, a wire request and host clauses. The host chooses the source. |
 | Files | `linqr-fs` | [List entries or follow changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
 | Guarded wire JSON | `linqr-wire` | Exposes `Guard`-filtered JSON Schema / MCP descriptors (including operator-discriminated filter branches and `outputSchema`) and executes bounded JSON queries and analytical terminals (`rows`, `distinct`, `count`, `exists`, `summarize`, `group_by`, `istarts_with`, `iends_with`): every request has a row limit, a field sorts once, veiled columns are rejected on `group_by`, a filter nests at most 64 levels and its `in` lists hold at most 1,024 values together. Comparisons and `in` lists bind JSON numbers to the field’s float width. Values outside the finite range are refused. |
 
@@ -252,6 +253,14 @@ and joins before polling upstream with `FeedError::UnsupportedSort`, `Unsupporte
 `UnsupportedDistinct` or `UnsupportedJoin`. `Feed::replay(rows)` builds a feed that delivers
 rows already in memory and then ends. `changes` is a stream, and awaiting it on a feed that
 ends collects every answer in order.
+
+A running count over arrivals can only grow. To follow the number of rows
+currently matching in a table that also permits deletions, use
+[`watch_on`](SCENARIOS.md#19-render-a-total-and-follow-updates). It runs the
+saved question on the first poll and again per signal. Equal successive
+answers are suppressed. A refresh can miss a transition that reverses
+between reads. Use `Filter::transition` with a source of before/after pairs
+when each edit matters.
 
 ### MongoDB execution
 

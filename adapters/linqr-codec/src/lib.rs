@@ -448,6 +448,33 @@ impl ClauseBag {
     pub fn is_empty(&self) -> bool {
         self.flags.is_empty() && self.values.is_empty() && self.nested.is_empty()
     }
+
+    /// Returns sorted canonical names of any decoded host clauses not listed in `handled`.
+    ///
+    /// Embedding hosts can call this (or [`ClauseBag::reject_unhandled`]) to guarantee that no
+    /// caller-supplied host clause is silently dropped.
+    pub fn unconsumed(&self, handled: &[&str]) -> Vec<String> {
+        let mut extra = BTreeSet::new();
+        for name in self
+            .flags
+            .iter()
+            .chain(self.values.keys())
+            .chain(self.nested.keys())
+        {
+            if !handled.iter().any(|h| *h == name) {
+                extra.insert(name.clone());
+            }
+        }
+        extra.into_iter().collect()
+    }
+
+    /// Returns `Err(clause_name)` with the first decoded host clause not listed in `handled`.
+    pub fn reject_unhandled(&self, handled: &[&str]) -> Result<(), String> {
+        match self.unconsumed(handled).into_iter().next() {
+            Some(name) => Err(name),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Output of decoding a query string or CLI token slice via [`Codec`].

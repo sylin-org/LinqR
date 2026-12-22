@@ -2,23 +2,29 @@
 
 ## Thesis
 
-LinqR is a native query engine for Rust. Its job is to make a question about data
-as easy to read, test and reuse as a function in your application.
+LinqR makes the rules of a Rust application available as questions that
+people and programs can ask. The developer defines what qualifies. A
+caller chooses which answer it needs. The application decides what the
+caller may see.
 
-Consider [the unassigned tickets](README.md). The rule fits on one line.
-The team can check it on a vector, ask a database for the outstanding points
-and follow that total as tickets arrive. When the team changes what “unassigned”
-means, there should be one predicate to review.
+Consider [a ticket queue](README.md). A reviewer wants the tickets, a
+dashboard wants the count, and a notification worker needs to know when
+a ticket enters the queue. A proposed change can replace half the queue
+without moving the count. With the rule available as a typed value, the
+team can ask both which rows change today and whether the two definitions
+could disagree on an unseen ticket.
 
-A query is a typed, inspectable value. The engine gives each operation a precise
-meaning and can execute the query directly on Rust collections. A database
-adapter can translate the same question into SQL or a document pipeline.
-A feed can update the answer as each row arrives.
+A useful engine makes a question as easy to read, test and reuse as a
+function. It must preserve the order of operations. Taking the ten newest
+tickets and then looking for unassigned work can return fewer than ten
+rows. Filtering first asks for the ten newest *unassigned* tickets.
 
-The hard part is keeping the question intact. Taking the ten newest tickets
-and then looking for unassigned work can return fewer than ten rows. Filtering
-first asks for the ten newest *unassigned* tickets. A faster implementation
-that switches those stages answers a different question.
+The same care applies over time. Counting qualifying arrivals and counting
+the current queue give different answers as soon as a ticket closes.
+The source and the way a caller follows it are part of what the answer means.
+
+[How it works today](docs/ARCHITECTURE.md) ·
+[Architecture proposal and implementation roadmap](docs/ROADMAP.md)
 
 ## The role model is `serde`
 
@@ -27,40 +33,47 @@ the meaning of a query from the source that answers it.
 
 - A domain crate derives `Queryable` and writes queries, policies, guards,
   static filter proofs and standing-query routers using the fields of its own
-  types. `linqr` depends only on its own procedural macros: no database driver,
-  no async runtime and no serialization framework.
-- An adapter uses `linqr-store` (or `linqr` directly for streams) to connect a
-  source through the universal `Db<D>` and `Dataset<D, T>` handles. It can
-  specialize execution wherever it can preserve the required behavior.
+  types. The default core depends directly on its own procedural macros.
+- A database adapter uses `linqr-store` to connect a source through
+  `Db<D>` and `Dataset<D, T>`. Stream adapters can implement the core
+  execution contracts directly. Each specializes execution wherever it
+  can preserve the required behavior.
 - The [conformance kit](docs/PROVIDERS.md#conformance-matrix) checks database
   adapters against the reference behavior. Deliberately faulty implementations
   establish that the checks can detect a wrong answer.
 
 ## One rule, every place it runs
 
-LinqR started as a query language. A captured rule turned out to be useful
-well beyond a query. It is a value that each part of a program can execute in
-its own way. One filter can select rows from a vector, become a `WHERE` clause,
-test a single row, confine a handle to one tenant's rows and be compared with
-the rule that will replace it.
-
-LinqR links those places. Established libraries keep the work they already do
-well, and a bridge crate translates in each direction it can preserve.
+A filter can select rows from a vector, become a database predicate, test
+one row, restrict a handle to a tenant or be compared with a replacement.
+The filter stays in the domain crate. Each integration adds only the work
+specific to that boundary.
 
 - SQLx keeps the pool and the transaction. `linqr-sqlx` runs a question on
   either, or appends a compiled predicate to your own `QueryBuilder`.
 - Cedar keeps the policy. `linqr-cedar` writes a filter as a `when` clause and
-  lifts a partial authorization response into a filter the database can run.
+  lifts a supported partial authorization response into a filter the database can run.
 - Garde keeps validation. `linqr-garde` calls a LinqR policy as a custom rule.
-- A JSON request from a client or an agent becomes a typed plan in
-  `linqr-wire`, limited to the columns a `Permit` allows.
+- A `Feed` folds arrivals into a running answer. `watch_on` asks again on a
+  signal. `Router<T>` finds standing filters affected by an event.
 
-A bridge refuses a condition it cannot translate with the same meaning.
+## Give an application a query language
 
-The same question drives event-driven code. A `Feed` folds each arrival into a
-running answer, `watch_on` asks again when a signal arrives and `Router<T>`
-finds the standing queries an event affects. The program states its intent
-once and reacts to it without plumbing written by hand.
+A console user can type a question. A tool can submit it as JSON. A Rust
+caller can construct it directly. Each path uses the entity's own schema,
+so a developer can expose selected data without writing a separate evaluator
+for each client.
+
+The [codec](adapters/linqr-codec/README.md) translates text to a wire
+request and separates application clauses. The [wire adapter](adapters/linqr-wire/README.md)
+binds the request to typed operations and enforces the supplied restrictions.
+The application supplies identity, sources, grants and transport. It also
+owns the meaning of any additional verbs.
+
+A minimal adoption path matters. A developer who wants a predicate on a
+slice should be able to stop there. Using a wire format, subscribing to a
+feed or querying a database should add dependencies only where that work
+takes place.
 
 ## Core, store and adapters
 
@@ -87,9 +100,9 @@ A reviewer should be able to spot a change in a business rule by reading the
 query. This matters whether a person or a coding agent wrote it. Every extra
 mapping, callback or temporary collection is another place to look for a mistake.
 
-A plan also gives tools something concrete to inspect. They can formally compare
+A plan also gives tools something concrete to inspect. They can compare
 [filters](docs/QUERY.md#bind-and-compare-filters), [govern row and column access](docs/SCENARIOS.md#13-check-a-plan-before-sending-it-to-a-provider),
-expose a Guard-filtered safe query plane (`linqr-wire`) and [inspect a database plan](docs/PROVIDERS.md#inspect-a-run).
+describe permitted queries with `linqr-wire` and [inspect a database plan](docs/PROVIDERS.md#inspect-a-run).
 A scoped or permitted handle applies its mandatory filter before caller stages.
 
 ## Prelude

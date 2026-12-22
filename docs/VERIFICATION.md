@@ -55,9 +55,11 @@ cargo test --locked -p linqr-sqlx --tests -- --include-ignored
 cargo audit
 cargo audit --file examples/tickets/Cargo.lock
 cargo audit --file examples/eligibility/Cargo.lock
+cargo audit --file examples/review_queue/Cargo.lock
 python -B .github/check_rust_versions.py
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
+cargo run --locked --manifest-path examples/review_queue/Cargo.toml
 cargo run --locked --release --manifest-path examples/eligibility/Cargo.toml
 ```
 

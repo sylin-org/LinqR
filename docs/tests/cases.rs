@@ -75,6 +75,8 @@ mod readme {
             assert_eq!(updates.await?, [1, 2]);
         }
 
+        example!(readme_transition);
+
         {
             #[derive(Queryable)]
             struct TenantTicket {

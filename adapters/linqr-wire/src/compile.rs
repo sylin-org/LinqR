@@ -42,24 +42,135 @@ impl<T: Queryable> ColumnAccess for Permit<T> {
     }
 }
 
-/// Resolve a field and ask the grants in force for this use before any operand is read,
-/// so a refused column reports the refusal and nothing about its type or domain.
-pub(crate) fn resolve_column(
+pub(crate) fn lookup_column(
     schema: &'static Schema,
-    grants: Option<&dyn ColumnAccess>,
     path: &str,
-    usage: ColumnUsage,
 ) -> Result<(FieldId, &'static ColumnDef), WireError> {
-    let (idx, col) = schema
+    schema
         .columns
         .iter()
         .enumerate()
         .find(|(_, col)| col.path.join(".") == path)
-        .ok_or_else(|| WireError::UnknownField(path.to_owned()))?;
-    if let Some(grants) = grants {
-        grants.check(col, usage)?;
+        .map(|(idx, col)| (FieldId(idx as u16), col))
+        .ok_or_else(|| WireError::UnknownField(path.to_owned()))
+}
+
+pub(crate) const FILTER_ONLY_USAGES: &[ColumnUsage] = &[ColumnUsage::Filter];
+pub(crate) const SORT_ONLY_USAGES: &[ColumnUsage] = &[ColumnUsage::Sort];
+pub(crate) const PROJECT_ONLY_USAGES: &[ColumnUsage] = &[ColumnUsage::Project];
+pub(crate) const CURSOR_ONLY_USAGES: &[ColumnUsage] = &[ColumnUsage::Cursor];
+pub(crate) const EXPLAIN_ONLY_USAGES: &[ColumnUsage] = &[ColumnUsage::Explain];
+pub(crate) const AGG_OPERAND_USAGES: &[ColumnUsage] = &[ColumnUsage::Filter, ColumnUsage::Project];
+pub(crate) const GROUP_KEY_USAGES: &[ColumnUsage] =
+    &[ColumnUsage::Filter, ColumnUsage::Sort, ColumnUsage::Project];
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum VeilRefusal {
+    AccessDenied(ColumnUsage, &'static str),
+    MissingKey(&'static str),
+}
+
+/// Wire-specific column authorization and veil demand shared verbatim between compilation
+/// and bind/run execution so preparing a query early can never lose a simplified-away filter
+/// reference or widen what a caller can do later.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WireColumnDemand {
+    pub(crate) col: &'static ColumnDef,
+    pub(crate) usages: &'static [ColumnUsage],
+    pub(crate) veil_refusal: Option<VeilRefusal>,
+}
+
+pub(crate) fn check_wire_demand(
+    demand: WireColumnDemand,
+    grants: &dyn ColumnAccess,
+) -> Result<(), WireError> {
+    for &usage in demand.usages {
+        grants.check(demand.col, usage)?;
     }
-    Ok((FieldId(idx as u16), col))
+    if let Some(refusal) = demand.veil_refusal {
+        if grants.veils(demand.col) {
+            return Err(match refusal {
+                VeilRefusal::AccessDenied(usage, reason) => WireError::AccessDenied(Denied {
+                    field: demand.col.path.join("."),
+                    usage,
+                    reason: reason.into(),
+                }),
+                VeilRefusal::MissingKey(reason) => WireError::MissingKeyColumn {
+                    field: demand.col.path.join("."),
+                    reason,
+                },
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_wire_demands(
+    demands: &[WireColumnDemand],
+    grants: &dyn ColumnAccess,
+) -> Result<(), WireError> {
+    for &demand in demands {
+        check_wire_demand(demand, grants)?;
+    }
+    Ok(())
+}
+
+/// Single authorization and demand-recording pipeline used by all wire compilation paths.
+///
+/// Every caller-referenced column use is validated against `grants` (when present) and recorded
+/// in exact original request order before any IR simplification runs. Prepared artifacts replay
+/// the recorded demands against current source grants on every bind/run before touching the source.
+pub(crate) struct DemandRecorder<'a> {
+    grants: Option<&'a dyn ColumnAccess>,
+    demands: Vec<WireColumnDemand>,
+}
+
+impl<'a> DemandRecorder<'a> {
+    pub(crate) fn new(grants: Option<&'a dyn ColumnAccess>) -> Self {
+        Self {
+            grants,
+            demands: Vec::new(),
+        }
+    }
+
+    pub(crate) fn grants(&self) -> Option<&'a dyn ColumnAccess> {
+        self.grants
+    }
+
+    pub(crate) fn require(&mut self, demand: WireColumnDemand) -> Result<(), WireError> {
+        if let Some(grants) = self.grants {
+            check_wire_demand(demand, grants)?;
+        }
+        self.demands.push(demand);
+        Ok(())
+    }
+
+    /// Resolve a field, check `usage` before any operand is read, and record the demand.
+    pub(crate) fn resolve_column(
+        &mut self,
+        schema: &'static Schema,
+        path: &str,
+        usage: ColumnUsage,
+    ) -> Result<(FieldId, &'static ColumnDef), WireError> {
+        let (fid, col) = lookup_column(schema, path)?;
+        let usages = match usage {
+            ColumnUsage::Filter => FILTER_ONLY_USAGES,
+            ColumnUsage::Sort => SORT_ONLY_USAGES,
+            ColumnUsage::Project => PROJECT_ONLY_USAGES,
+            ColumnUsage::Cursor => CURSOR_ONLY_USAGES,
+            ColumnUsage::Explain => EXPLAIN_ONLY_USAGES,
+        };
+        self.require(WireColumnDemand {
+            col,
+            usages,
+            veil_refusal: None,
+        })?;
+        Ok((fid, col))
+    }
+
+    pub(crate) fn finish(self) -> Vec<WireColumnDemand> {
+        self.demands
+    }
 }
 
 
@@ -71,13 +182,13 @@ pub(crate) fn resolve_column(
 fn compile_predicate<'id>(
     schema: &'static Schema,
     arena: &mut PredicateBuilder<'id>,
-    grants: Option<&dyn ColumnAccess>,
+    rec: &mut DemandRecorder<'_>,
     list_values: &mut usize,
     field: &str,
     op: WireOp,
     value: Option<&Value>,
 ) -> Result<PredicateExpr<'id>, WireError> {
-    let (fid, col) = resolve_column(schema, grants, field, ColumnUsage::Filter)?;
+    let (fid, col) = rec.resolve_column(schema, field, ColumnUsage::Filter)?;
 
     let field_expr = arena.intern(ExprNode::Field(fid));
 
@@ -241,7 +352,7 @@ fn compile_predicate<'id>(
 fn compile_filter_node<'id>(
     schema: &'static Schema,
     arena: &mut PredicateBuilder<'id>,
-    grants: Option<&dyn ColumnAccess>,
+    rec: &mut DemandRecorder<'_>,
     list_values: &mut usize,
     node: &WireFilter,
 ) -> Result<PredicateExpr<'id>, WireError> {
@@ -250,9 +361,9 @@ fn compile_filter_node<'id>(
             if and.is_empty() {
                 return Ok(arena.intern(ExprNode::ConstBool(true)));
             }
-            let mut acc = compile_filter_node(schema, arena, grants, list_values, &and[0])?;
+            let mut acc = compile_filter_node(schema, arena, rec, list_values, &and[0])?;
             for child in &and[1..] {
-                let rhs = compile_filter_node(schema, arena, grants, list_values, child)?;
+                let rhs = compile_filter_node(schema, arena, rec, list_values, child)?;
                 acc = arena.mk_and(acc, rhs);
             }
             Ok(acc)
@@ -261,19 +372,19 @@ fn compile_filter_node<'id>(
             if or.is_empty() {
                 return Ok(arena.intern(ExprNode::ConstBool(false)));
             }
-            let mut acc = compile_filter_node(schema, arena, grants, list_values, &or[0])?;
+            let mut acc = compile_filter_node(schema, arena, rec, list_values, &or[0])?;
             for child in &or[1..] {
-                let rhs = compile_filter_node(schema, arena, grants, list_values, child)?;
+                let rhs = compile_filter_node(schema, arena, rec, list_values, child)?;
                 acc = arena.mk_or(acc, rhs);
             }
             Ok(acc)
         }
         WireFilter::Not { not } => {
-            let inner = compile_filter_node(schema, arena, grants, list_values, not)?;
+            let inner = compile_filter_node(schema, arena, rec, list_values, not)?;
             Ok(arena.mk_negated(inner))
         }
         WireFilter::Predicate { field, op, value } => {
-            compile_predicate(schema, arena, grants, list_values, field, *op, value.as_ref())
+            compile_predicate(schema, arena, rec, list_values, field, *op, value.as_ref())
         }
     }
 }
@@ -294,12 +405,12 @@ pub(crate) fn resolve_take(requested: Option<usize>, limits: WireLimits) -> Resu
 pub(crate) fn resolve_sort_specs(
     schema: &'static Schema,
     order_by: &[WireSort],
-    grants: Option<&dyn ColumnAccess>,
+    rec: &mut DemandRecorder<'_>,
 ) -> Result<Vec<(FieldId, SortDir)>, WireError> {
     // A field sorts once, so a request has at most one key per column.
     let mut specs: Vec<(FieldId, SortDir)> = Vec::new();
     for item in order_by {
-        let (fid, col) = resolve_column(schema, grants, &item.field, ColumnUsage::Sort)?;
+        let (fid, col) = rec.resolve_column(schema, &item.field, ColumnUsage::Sort)?;
         if matches!(col.ty, ColType::Vector(_)) {
             return Err(WireError::TypeMismatch {
                 field: item.field.clone(),
@@ -335,13 +446,13 @@ pub(crate) fn map_seek_error<E: fmt::Display>(err: SeekError<E>) -> WireError {
 
 pub(crate) fn compile_user_filter<T: Queryable>(
     wire: &WireQuery,
-    grants: Option<&dyn ColumnAccess>,
+    rec: &mut DemandRecorder<'_>,
 ) -> Result<Filter<T>, WireError> {
     let Some(ref root) = wire.filter else {
         return Ok(Filter::empty());
     };
     let mut list_values = 0;
-    Filter::try_build(|arena| compile_filter_node(T::schema(), arena, grants, &mut list_values, root))
+    Filter::try_build(|arena| compile_filter_node(T::schema(), arena, rec, &mut list_values, root))
 }
 
 impl From<PlanAlgebraError> for WireError {
@@ -362,7 +473,7 @@ impl From<PlanAlgebraError> for WireError {
 pub(crate) fn resolve_projection(
     schema: &'static Schema,
     select: Option<&[String]>,
-    grants: Option<&dyn ColumnAccess>,
+    rec: &mut DemandRecorder<'_>,
     bound: Option<&dyn ColumnAccess>,
 ) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>), WireError> {
     match select {
@@ -373,7 +484,7 @@ pub(crate) fn resolve_projection(
             let mut ids = Vec::with_capacity(fields.len());
             let mut cols = Vec::with_capacity(fields.len());
             for name in fields {
-                let (fid, col) = resolve_column(schema, grants, name, ColumnUsage::Project)?;
+                let (fid, col) = rec.resolve_column(schema, name, ColumnUsage::Project)?;
                 if ids.contains(&fid) {
                     return Err(WireError::DuplicateProjection(name.clone()));
                 }
@@ -400,6 +511,355 @@ pub(crate) fn resolve_projection(
 }
 
 
+fn refuse_op(
+    operation: &'static str,
+    delivery: WireDelivery,
+    alternative: Option<&'static str>,
+) -> WireError {
+    WireError::UnsupportedOperation {
+        operation,
+        delivery,
+        alternative,
+    }
+}
+
+/// Exhaustively validates all [`WireQuery`] fields for [`WireDelivery::Rows`].
+pub(crate) fn validate_rows_delivery(
+    wire: &WireQuery,
+    allow_distinct: bool,
+    allow_select: bool,
+) -> Result<(), WireError> {
+    let WireQuery {
+        filter: _,
+        order_by: _,
+        select,
+        distinct,
+        terminal,
+        summarize,
+        group_by,
+        aggregates,
+        skip: _,
+        take: _,
+        cursor: _,
+    } = wire;
+    if !allow_select && select.is_some() {
+        return Err(refuse_op(
+            "select",
+            WireDelivery::Rows,
+            Some("compile_scalar_plan / execute_sync for projected rows"),
+        ));
+    }
+    if *distinct && !allow_distinct {
+        return Err(refuse_op(
+            "distinct",
+            WireDelivery::Rows,
+            Some("compile_scalar_plan or answer_sync"),
+        ));
+    }
+    if terminal.is_some() {
+        return Err(refuse_op(
+            "terminal",
+            WireDelivery::Rows,
+            Some("answer_sync / answer_async / compile_answer"),
+        ));
+    }
+    if summarize.is_some() {
+        return Err(refuse_op(
+            "summarize",
+            WireDelivery::Rows,
+            Some("answer_sync / answer_async / compile_answer"),
+        ));
+    }
+    if group_by.is_some() {
+        return Err(refuse_op(
+            "group_by",
+            WireDelivery::Rows,
+            Some("answer_sync / answer_async / compile_answer"),
+        ));
+    }
+    if aggregates.is_some() {
+        return Err(refuse_op(
+            "aggregates",
+            WireDelivery::Rows,
+            Some("group_by with answer_sync / answer_async"),
+        ));
+    }
+    Ok(())
+}
+
+/// Exhaustively validates all [`WireQuery`] fields for [`WireDelivery::SeekPage`].
+pub(crate) fn validate_seek_delivery(wire: &WireQuery) -> Result<(), WireError> {
+    let WireQuery {
+        filter: _,
+        order_by: _,
+        select: _,
+        distinct,
+        terminal,
+        summarize,
+        group_by,
+        aggregates,
+        skip: _,
+        take: _,
+        cursor: _,
+    } = wire;
+    if *distinct {
+        return Err(refuse_op(
+            "distinct",
+            WireDelivery::SeekPage,
+            Some("execute_sync / answer_sync without cursor"),
+        ));
+    }
+    if terminal.is_some() {
+        return Err(refuse_op(
+            "terminal",
+            WireDelivery::SeekPage,
+            Some("answer_sync / answer_async"),
+        ));
+    }
+    if summarize.is_some() {
+        return Err(refuse_op(
+            "summarize",
+            WireDelivery::SeekPage,
+            Some("answer_sync / answer_async"),
+        ));
+    }
+    if group_by.is_some() {
+        return Err(refuse_op(
+            "group_by",
+            WireDelivery::SeekPage,
+            Some("answer_sync / answer_async"),
+        ));
+    }
+    if aggregates.is_some() {
+        return Err(refuse_op(
+            "aggregates",
+            WireDelivery::SeekPage,
+            Some("group_by with answer_sync / answer_async"),
+        ));
+    }
+    Ok(())
+}
+
+/// Exhaustively validates all [`WireQuery`] fields for [`WireDelivery::Answer`].
+pub(crate) fn validate_answer_delivery(wire: &WireQuery) -> Result<(), WireError> {
+    validate_analytical_mode(wire)?;
+    let WireQuery {
+        filter: _,
+        order_by,
+        select,
+        distinct,
+        terminal,
+        summarize,
+        group_by,
+        aggregates,
+        skip,
+        take,
+        cursor,
+    } = wire;
+
+    if terminal.is_some() || summarize.is_some() {
+        let alt = Some("a row query without terminal/summarize");
+        if !order_by.is_empty() {
+            return Err(refuse_op("order_by", WireDelivery::Answer, alt));
+        }
+        if select.is_some() {
+            return Err(refuse_op("select", WireDelivery::Answer, alt));
+        }
+        if *distinct {
+            return Err(refuse_op("distinct", WireDelivery::Answer, alt));
+        }
+        if aggregates.is_some() {
+            return Err(refuse_op(
+                "aggregates",
+                WireDelivery::Answer,
+                Some("summarize or group_by"),
+            ));
+        }
+        if skip.is_some() {
+            return Err(refuse_op("skip", WireDelivery::Answer, alt));
+        }
+        if take.is_some() {
+            return Err(refuse_op("take", WireDelivery::Answer, alt));
+        }
+        if cursor.is_some() {
+            return Err(refuse_op("cursor", WireDelivery::Answer, Some("execute_seek_sync")));
+        }
+        return Ok(());
+    }
+
+    if group_by.is_some() {
+        if select.is_some() {
+            return Err(refuse_op(
+                "select",
+                WireDelivery::Answer,
+                Some("group_by keys and aggregates"),
+            ));
+        }
+        if *distinct {
+            return Err(refuse_op(
+                "distinct",
+                WireDelivery::Answer,
+                Some("group_by without distinct"),
+            ));
+        }
+        if cursor.is_some() {
+            return Err(refuse_op(
+                "cursor",
+                WireDelivery::Answer,
+                Some("skip/take with group_by"),
+            ));
+        }
+        return Ok(());
+    }
+
+    if aggregates.is_some() {
+        return Err(refuse_op(
+            "aggregates",
+            WireDelivery::Answer,
+            Some("group_by with aggregates, or summarize"),
+        ));
+    }
+    Ok(())
+}
+
+/// Exhaustively validates all [`WireQuery`] fields for [`WireDelivery::KeyedSnapshot`].
+pub(crate) fn validate_keyed_snapshot_delivery(wire: &WireQuery) -> Result<(), WireError> {
+    let WireQuery {
+        filter: _,
+        order_by,
+        select: _,
+        distinct,
+        terminal,
+        summarize,
+        group_by,
+        aggregates,
+        skip,
+        take,
+        cursor,
+    } = wire;
+    if !order_by.is_empty() {
+        return Err(refuse_op(
+            "order_by",
+            WireDelivery::KeyedSnapshot,
+            Some("execute_sync / answer_sync for ordered snapshots"),
+        ));
+    }
+    if *distinct {
+        return Err(refuse_op(
+            "distinct",
+            WireDelivery::KeyedSnapshot,
+            Some("answer_sync for distinct projections"),
+        ));
+    }
+    if terminal.is_some() {
+        return Err(refuse_op(
+            "terminal",
+            WireDelivery::KeyedSnapshot,
+            Some("watch_on for scalar refreshes, or answer_sync"),
+        ));
+    }
+    if summarize.is_some() {
+        return Err(refuse_op(
+            "summarize",
+            WireDelivery::KeyedSnapshot,
+            Some("watch_on for summary refreshes, or answer_sync"),
+        ));
+    }
+    if group_by.is_some() {
+        return Err(refuse_op(
+            "group_by",
+            WireDelivery::KeyedSnapshot,
+            Some("answer_sync for grouped results"),
+        ));
+    }
+    if aggregates.is_some() {
+        return Err(refuse_op(
+            "aggregates",
+            WireDelivery::KeyedSnapshot,
+            Some("group_by with answer_sync"),
+        ));
+    }
+    if skip.is_some() {
+        return Err(refuse_op(
+            "skip",
+            WireDelivery::KeyedSnapshot,
+            Some("execute_sync for windowed reads"),
+        ));
+    }
+    if take.is_some() {
+        return Err(refuse_op(
+            "take",
+            WireDelivery::KeyedSnapshot,
+            Some("max_rows snapshot capacity budget"),
+        ));
+    }
+    if cursor.is_some() {
+        return Err(refuse_op(
+            "cursor",
+            WireDelivery::KeyedSnapshot,
+            Some("execute_seek_sync for cursor pagination"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that `schema` has declared keys and every key column is selected, permitted, and
+/// unmasked under `rec` / `bound`. Authorizes and records all required key columns before
+/// reporting `EmptyProjection` or `MissingKeyColumn`, and never injects a hidden or unselected
+/// key column.
+pub(crate) fn resolve_keyed_projection(
+    schema: &'static Schema,
+    select: Option<&[String]>,
+    rec: &mut DemandRecorder<'_>,
+    bound: Option<&dyn ColumnAccess>,
+) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>, Vec<usize>), WireError> {
+    if schema.key.is_empty() {
+        return Err(WireError::MissingKeyColumn {
+            field: "<key>".into(),
+            reason: "entity declares no key columns",
+        });
+    }
+    // Preserve grant-denial precedence on all required key columns before checking projection
+    // emptiness or missing explicit key components.
+    for &key_fid in schema.key {
+        let key_col = schema.col(key_fid);
+        let demand = WireColumnDemand {
+            col: key_col,
+            usages: PROJECT_ONLY_USAGES,
+            veil_refusal: None,
+        };
+        if let Some(access) = bound {
+            check_wire_demand(demand, access)?;
+        }
+        rec.require(demand)?;
+    }
+    let (ids, columns) = resolve_projection(schema, select, rec, bound)?;
+    let mut key_positions = Vec::with_capacity(schema.key.len());
+    for &key_fid in schema.key {
+        let key_col = schema.col(key_fid);
+        let key_name = key_col.path.join(".");
+        let Some(pos) = ids.iter().position(|&fid| fid == key_fid) else {
+            return Err(WireError::MissingKeyColumn {
+                field: key_name,
+                reason: "key column must be selected for keyed snapshot delivery",
+            });
+        };
+        let veil_demand = WireColumnDemand {
+            col: key_col,
+            usages: &[],
+            veil_refusal: Some(VeilRefusal::MissingKey(
+                "veiled key column cannot identify keyed rows",
+            )),
+        };
+        if let Some(access) = bound {
+            check_wire_demand(veil_demand, access)?;
+        }
+        rec.require(veil_demand)?;
+        key_positions.push(pos);
+    }
+    Ok((ids, columns, key_positions))
+}
+
 pub(crate) fn validate_analytical_mode(wire: &WireQuery) -> Result<(), WireError> {
     let mode_count = usize::from(wire.terminal.is_some())
         + usize::from(wire.summarize.is_some())
@@ -414,10 +874,11 @@ pub(crate) fn validate_analytical_mode(wire: &WireQuery) -> Result<(), WireError
     Ok(())
 }
 
+#[allow(clippy::type_complexity)]
 pub(crate) fn resolve_distinct_specs(
     schema: &'static Schema,
     wire: &WireQuery,
-    grants: Option<&dyn ColumnAccess>,
+    rec: &mut DemandRecorder<'_>,
     limits: WireLimits,
 ) -> Result<(Vec<FieldId>, Vec<&'static ColumnDef>, Vec<(usize, SortDir)>, usize), WireError> {
     if wire.cursor.is_some() {
@@ -425,22 +886,9 @@ pub(crate) fn resolve_distinct_specs(
             "distinct cannot be combined with cursor pagination".into(),
         ));
     }
+    let grants = rec.grants();
     let (ids, columns) = match wire.select.as_deref() {
-        Some(fields) => {
-            let (ids, columns) = resolve_projection(schema, Some(fields), grants, None)?;
-            if let Some(grants) = grants {
-                for col in &columns {
-                    if grants.veils(col) {
-                        return Err(WireError::AccessDenied(Denied {
-                            field: col.path.join("."),
-                            usage: ColumnUsage::Filter,
-                            reason: "veiled columns cannot be used with distinct".into(),
-                        }));
-                    }
-                }
-            }
-            (ids, columns)
-        }
+        Some(fields) => resolve_projection(schema, Some(fields), rec, None)?,
         None => {
             let mut ids = Vec::new();
             let mut cols = Vec::new();
@@ -456,9 +904,19 @@ pub(crate) fn resolve_distinct_specs(
             (ids, cols)
         }
     };
+    for &col in &columns {
+        rec.require(WireColumnDemand {
+            col,
+            usages: PROJECT_ONLY_USAGES,
+            veil_refusal: Some(VeilRefusal::AccessDenied(
+                ColumnUsage::Filter,
+                "veiled columns cannot be used with distinct",
+            )),
+        })?;
+    }
     let mut order = Vec::with_capacity(wire.order_by.len());
     for sort in &wire.order_by {
-        let (fid, col) = resolve_column(schema, grants, &sort.field, ColumnUsage::Sort)?;
+        let (fid, col) = rec.resolve_column(schema, &sort.field, ColumnUsage::Sort)?;
         if matches!(col.ty, ColType::Vector(_)) {
             return Err(WireError::TypeMismatch {
                 field: sort.field.clone(),
@@ -485,7 +943,7 @@ pub(crate) fn resolve_distinct_specs(
 pub(crate) fn resolve_wire_aggs(
     schema: &'static Schema,
     map: &std::collections::BTreeMap<String, WireAggregate>,
-    grants: &dyn ColumnAccess,
+    rec: &mut DemandRecorder<'_>,
 ) -> Result<(Vec<String>, Vec<FieldAggregate>), WireError> {
     if map.is_empty() {
         return Err(WireError::EmptyProjection);
@@ -510,15 +968,15 @@ pub(crate) fn resolve_wire_aggs(
                     expected: "field name".into(),
                     detail: format!("`{:?}` requires a `field`", spec.op),
                 })?;
-                let (fid, col) = resolve_column(schema, Some(grants), field, ColumnUsage::Filter)?;
-                resolve_column(schema, Some(grants), field, ColumnUsage::Project)?;
-                if grants.veils(col) {
-                    return Err(WireError::AccessDenied(Denied {
-                        field: col.path.join("."),
-                        usage: ColumnUsage::Project,
-                        reason: "veiled columns cannot be aggregated".into(),
-                    }));
-                }
+                let (fid, col) = lookup_column(schema, field)?;
+                rec.require(WireColumnDemand {
+                    col,
+                    usages: AGG_OPERAND_USAGES,
+                    veil_refusal: Some(VeilRefusal::AccessDenied(
+                        ColumnUsage::Project,
+                        "veiled columns cannot be aggregated",
+                    )),
+                })?;
                 if matches!(spec.op, WireAggOp::Min | WireAggOp::Max)
                     && matches!(col.ty, ColType::Vector(_))
                 {
@@ -560,7 +1018,7 @@ pub(crate) fn resolve_group_specs(
     schema: &'static Schema,
     wire: &WireQuery,
     key_names: &[String],
-    grants: &dyn ColumnAccess,
+    rec: &mut DemandRecorder<'_>,
     limits: WireLimits,
 ) -> Result<(Vec<FieldId>, Vec<FieldAggregate>, Vec<(usize, SortDir)>, Vec<String>, usize), WireError>
 {
@@ -574,16 +1032,15 @@ pub(crate) fn resolve_group_specs(
     let mut key_ids = Vec::with_capacity(key_names.len());
     let mut out_names = Vec::with_capacity(key_names.len());
     for name in key_names {
-        let (fid, col) = resolve_column(schema, Some(grants), name, ColumnUsage::Filter)?;
-        resolve_column(schema, Some(grants), name, ColumnUsage::Sort)?;
-        resolve_column(schema, Some(grants), name, ColumnUsage::Project)?;
-        if grants.veils(col) {
-            return Err(WireError::AccessDenied(Denied {
-                field: col.path.join("."),
-                usage: ColumnUsage::Filter,
-                reason: "veiled columns cannot be used as group_by keys".into(),
-            }));
-        }
+        let (fid, col) = lookup_column(schema, name)?;
+        rec.require(WireColumnDemand {
+            col,
+            usages: GROUP_KEY_USAGES,
+            veil_refusal: Some(VeilRefusal::AccessDenied(
+                ColumnUsage::Filter,
+                "veiled columns cannot be used as group_by keys",
+            )),
+        })?;
         if key_ids.contains(&fid) {
             return Err(WireError::DuplicateProjection(name.clone()));
         }
@@ -592,7 +1049,7 @@ pub(crate) fn resolve_group_specs(
     }
 
     let (agg_names, aggs) = match &wire.aggregates {
-        Some(map) => resolve_wire_aggs(schema, map, grants)?,
+        Some(map) => resolve_wire_aggs(schema, map, rec)?,
         None => (Vec::new(), Vec::new()),
     };
     for name in &agg_names {
