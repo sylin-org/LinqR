@@ -16,8 +16,8 @@ three distinct bottlenecks:
 2. **Per-subscription acquisition:** Independent full-refresh subscriptions performed `N` full source
    reads (and `N` SQLite queries or full collection clones) per refresh tick.
 3. **Full-table re-matching on sparse updates:** Even with zero-copy `Arc<Vec<T>>` sharing, 50
-   subscriptions over 100,000 rows scanned 5,000,000 row evaluations per refresh when only 5 rows
-   mutated (`52–90 ms` typed; `300–777 ms` wire).
+   subscriptions over 100,000 rows require 5,000,000 row evaluations per full refresh even
+   when only 10 source rows change.
 
 ## Decisions
 
@@ -68,24 +68,37 @@ three distinct bottlenecks:
 
 ## Trade-offs and measured regressions
 
-Full raw numbers, toolchain, and fixture details are published in
+Selected timings, toolchain, oracle validation, and fixture details for both the balanced
+steady-state churn workload (`--workload steady`) and the historical growth workload
+(`--workload growth`) are published in
 [VERIFICATION.md](../VERIFICATION.md#keyed-subscription-measurements-m4).
 
-- **Shared immutable samples** cut source reads `50×` (`200 -> 4` on 100k rows; `300 -> 6` on
-  SQLite) and reduce 50-subscriber wire update latency `2.5–2.8×`, at the cost of retaining one
-  shared `Arc<Vec<T>>` sample (`+9.1 MiB` on 100k rows) while subscribers are live and adding
-  per-row materialization overhead for single-subscriber SQLite queries where pushed-down `WHERE`
-  is cheaper.
-- **Incremental `Router` CDC** cuts 100k × 50-subscriber sparse update latency from `52.10 ms` to
-  `3.1 µs` p50 / `256.4 µs` p95 (typed) and from `748–780 ms` to `3–425 µs` p50 / `471–623 µs`
-  p95 (wire, identical and distinct grants) while lowering sparse peak memory. Two regressions are
-  recorded alongside those gains:
-  1. Using per-row `Router::route_into` for the initial 100k typed baseline is `4.5×` slower than a
-     vectorized collection scan (`347.3 ms` vs `76.4 ms`); hosts should build initial baselines via
-     ordinary collection/provider execution and switch to `Router` for incremental updates.
-  2. Dense CDC batches (10% of 100k rows mutated in one tick) temporarily retain a larger staging
-     delta map (`+13.7%` peak memory on 50 wire subscribers) even though p95 latency still improves
-     `2.0×`.
+- **Shared immutable samples** (keyed per compatible tenant scope) cut source reads `50×` for
+  identical grants (`400 -> 8` on 100k rows; `800 -> 16` on 1k SQLite) and `25×` for two-tenant
+  distinct grants (`400 -> 16`). On 100k × 50 steady-state wire subscriptions, shared acquisition
+  cuts TTFA `1.6–1.9×`, cuts sparse median latency `2.7–2.9×`, and is the fastest option for 10%
+  dense steady-state updates (`470.7–600.1 ms` vs `929.1–1035.4 ms` unshared full refresh and
+  `969.7–2213.5 ms` CDC), at the cost of `+5.7 MiB` retained per active tenant (`+11.5 MiB` for two
+  tenants, reclaimed on last-subscriber drop). On 1k SQLite it loses at 1 subscriber (`237.4 µs` vs
+  `77.2 µs` pushed-down `WHERE`) and breaks even near 10 subscribers.
+- **Incremental `Router` CDC.** Under balanced steady-state churn (60% visible split equally across
+  entries, modifications, and exits; 40% hidden-only suppression; constant matched cardinality):
+  - **Sparse updates (10 source rows/tick, 100k × 50 subscribers):** Given ready before/after
+    pairs, CDC cuts median latency `437×` on typed (`44.72 ms -> 102.3 µs`, `151.6 µs` max) and
+    `1,344–1,408×` on wire (`688–696 ms -> 489–518 µs`, `638–681 µs` max) while lowering peak
+    memory (`-8.9 to -10.2 MiB`).
+  - **Regressions recorded:**
+    1. **Startup TTFA:** Per-row `Router::route_into` baseline building on 100k typed rows is
+       `3.8×` slower than a vectorized collection scan (`286.7 ms` vs `75.1 ms`), and `wire-shared`
+       (`433–562 ms`) beats `wire-cdc` (`699–854 ms`). Hosts should acquire initial baselines with
+       ordinary vectorized/shared execution and reserve `Router` for incremental updates.
+    2. **Dense steady-state churn (10% of 100k rows/tick at 5% selectivity):** CDC regresses behind
+       full refresh / shared acquisition on both latency and peak memory (`typed-cdc`: `122.85 ms`
+       vs `58.84 ms`, `+56.2%` peak; `wire-cdc`: `969.7–2213.5 ms` vs `470.7–600.1 ms` for
+       `wire-shared`, `+54.3 to +61.7 MiB` peak) because matched modification and hidden-only pairs
+       present both `before` and `after` (`8,000` JSON presentations/subscriber vs `5,000` live
+       rows in `wire-shared`) and stage 4,000 keys per subscriber into a `BTreeMap`. At seven
+       measured samples, nearest-rank p95 equals the maximum observed latency.
 
 ## Consequences
 

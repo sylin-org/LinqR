@@ -309,62 +309,127 @@ excluding application code generation and linking.
 
 ## Keyed subscription measurements (M4)
 
-Run `cargo bench --locked -p linqr-integration --bench keyed_subscriptions` (add `-- --quick` for a
-short smoke sweep) to measure full-refresh keyed reconciliation, host-shared immutable snapshot
-acquisition, and incremental `Router` + `KeyedCdcState` maintenance across 1, 10, and 50
-subscriptions.
+Run `cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --workload steady`
+for the balanced steady-state sweep, `-- --workload growth` for the historical growing-result
+workload, `-- --quick` for a smoke sweep of both workloads plus validation, or `-- --validate` for
+the untimed oracle validation suite alone (`--refreshes-1k`, `--refreshes-100k`, and `--warmup`
+override sample and warm-up counts).
 
 - **Toolchain & host:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `x86_64-windows`, `bench`
   (`release`) profile.
-- **Fixture:** `Ticket { id, tenant, open, points, category, assignee, secret_note }` at `1,000`
-  and `100,000` rows with ~5% matching selectivity (`50` / `5,000` matching rows per subscription).
-  Sparse mutations touch 5 rows per refresh; dense mutations touch 10% (`100` / `10,000` rows).
-  Identical grants share tenant 0 and 3 unmasked columns; distinct grants vary point thresholds,
-  tenants, projected columns, and `assignee` veils.
-- **Memory pass:** Retained and peak heap bytes are measured in a separate allocator-tracked pass
-  so latency timings pay no accounting overhead. Every run verifies exact map equivalence against a
-  fresh reference query and verifies last-subscriber teardown on shared sample hubs.
+- **Balanced steady-state fixture (`--workload steady`):**
+  `Ticket { id, tenant, open, points, category, assignee, secret_note }` at `1,000` and `100,000`
+  rows. Per 1,000 rows per tenant: 40 open rows with `points >= 12`, 10 open rows spread across
+  `8..=11` (stable threshold band giving 50, 47, 44, 42, and 40 matches per 1,000 rows at
+  thresholds `8..=12`), and 450 closed rows. Every refresh rotates disjoint cohorts while keeping
+  every subscriber's matched cardinality constant:
+  - **Write mix (per tenant):** 60% visible deltas split equally across entries (20%),
+    modifications (20%), and exits (20%), plus 40% hidden-only writes (`secret_note` and
+    unselected/constantly-veiled `assignee`) on matching rows.
+  - **Per-refresh counts:** Sparse writes 10 total rows (1 entry, 1 modification, 1 exit, 2
+    hidden-only per tenant = 3 visible deltas/subscriber). Dense writes 10% (100 rows at 1k ->
+    10/10/10/20 per tenant; 10,000 rows at 100k -> 1,000/1,000/1,000/2,000 per tenant).
+- **Validation (`--validate`):** An independent Rust map oracle and fresh authorized
+  `KeyedSelection` queries verify exact `(entries, modifications, exits)` composition, zero
+  hidden-only deltas, deterministic ordering, constant cardinality, and byte-for-byte agreement
+  across full refresh, shared acquisition, and `Router` + `KeyedCdcState` for both sizes, both
+  densities, both tenants, and all thresholds `8..=12`. A 50-tick 1k dense run verifies closed-pool
+  wraparound (50 key re-entries), and a negative check confirms a skewed `0/3/0` batch with the
+  right total delta count (3) and unchanged cardinality (50) is rejected.
+- **Measurement boundaries:** Fixture mutations, synchronized warm-up (`1` tick default), oracle
+  checks, and final reference checks all run outside timed intervals. A separate memory pass tracks
+  net and peak heap allocations from the end of fixture setup and stops tracking **before**
+  constructing reference maps (and pauses tracking around slow-reader burst snapshot setup/drop).
+  CDC consumes already-available before/after pairs; update latency covers the entire subscriber
+  group; at 7 or 15 measured samples, nearest-rank p95 equals the maximum observed latency
+  (`max upd`), so treat maxima as workload-specific observations rather than stable tail estimates.
 
-### Selected 100,000-row results (50 subscriptions, `--quick`: 3 refreshes / 5×32 slow-reader bursts)
+### Steady-state 100,000-row results (50 subscriptions, 1 warm-up + 7 measured ticks / 5×32 slow-reader bursts)
 
-| Scenario | Preps | Reads | Drop | TTFA | p50 upd | p95 upd | Retained | Peak |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `typed-full/sparse/identical` (pre-opt M2) | 50 | 200 | 0 | 87.98 ms | 90.44 ms | 91.21 ms | 30.48 MiB | 39.57 MiB |
-| `typed-full/sparse/identical` (in-place M4) | 50 | 200 | 0 | 76.41 ms | 52.10 ms | 58.78 ms | 30.46 MiB | 39.55 MiB |
-| `typed-cdc/sparse/identical` | 50 | 4 | 0 | 347.30 ms | 3.1 µs | 256.4 µs | 30.66 MiB | 30.91 MiB |
-| `wire-full/sparse/identical` | 50 | 200 | 0 | 1120.62 ms | 748.31 ms | 862.50 ms | 294.46 MiB | 306.27 MiB |
-| `wire-shared/sparse/identical` | 50 | 4 | 0 | 512.80 ms | 300.97 ms | 303.81 ms | 303.55 MiB | 312.64 MiB |
-| `wire-cdc/sparse/identical` | 50 | 4 | 0 | 1028.43 ms | 3.0 µs | 623.3 µs | 294.30 MiB | 297.32 MiB |
-| `wire-full/sparse/distinct` | 50 | 200 | 0 | 885.79 ms | 780.25 ms | 879.88 ms | 210.75 MiB | 222.56 MiB |
-| `wire-cdc/sparse/distinct` | 50 | 4 | 0 | 930.94 ms | 425.0 µs | 471.3 µs | 210.58 MiB | 213.60 MiB |
-| `wire-full/dense/identical` | 50 | 200 | 0 | 1637.99 ms | 1671.44 ms | 2136.79 ms | 595.38 MiB | 610.42 MiB |
-| `wire-cdc/dense/identical` | 50 | 4 | 0 | 816.99 ms | 383.7 µs | 1064.43 ms | 676.76 MiB | 683.38 MiB |
-| `slow-reader/burst32` | 50 | 750 | 7,300 | 543.48 ms | 988.88 ms | 1139.93 ms | 305.60 MiB | 591.99 MiB |
+At 50 subscribers and 7 measured ticks, every non-slow-reader scenario delivers `50` baselines and
+`350` batches (`400` total deliveries), with `350` entries, `350` modifications, and `350` exits
+across sparse subscribers, or `350,000` of each for dense.
 
-### Selected 1,000-row SQLite & scaling results (5 refreshes)
+| Scenario | Reads | Base | Batch | Drop | TTFA | med upd | max upd | Retained | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `steady/typed-full/sparse/identical` | 400 | 50 | 350 | 0 | 75.06 ms | 44.72 ms | 47.60 ms | 30.46 MiB | 39.55 MiB |
+| `steady/typed-cdc/sparse/identical` | 8 | 50 | 350 | 0 | 286.67 ms | 102.3 µs | 151.6 µs | 30.50 MiB | 30.63 MiB |
+| `steady/typed-full/dense/identical` | 400 | 50 | 350 | 0 | 68.37 ms | 58.84 ms | 61.25 ms | 23.69 MiB | 39.60 MiB |
+| `steady/typed-cdc/dense/identical` | 8 | 50 | 350 | 0 | 274.57 ms | 122.85 ms | 130.16 ms | 49.29 MiB | 61.87 MiB |
+| `steady/wire-full/sparse/identical` | 400 | 50 | 350 | 0 | 916.80 ms | 688.34 ms | 738.62 ms | 293.90 MiB | 305.83 MiB |
+| `steady/wire-shared/sparse/identical` | 8 | 50 | 350 | 0 | 561.94 ms | 254.21 ms | 321.14 ms | 299.63 MiB | 308.72 MiB |
+| `steady/wire-cdc/sparse/identical` | 8 | 50 | 350 | 0 | 713.78 ms | 488.8 µs | 637.9 µs | 293.76 MiB | 296.25 MiB |
+| `steady/wire-full/sparse/distinct` | 400 | 50 | 350 | 0 | 840.49 ms | 696.01 ms | 798.82 ms | 262.62 MiB | 274.55 MiB |
+| `steady/wire-shared/sparse/distinct` | 16 | 50 | 350 | 0 | 433.33 ms | 239.99 ms | 247.06 ms | 274.08 MiB | 283.15 MiB |
+| `steady/wire-cdc/sparse/distinct` | 8 | 50 | 350 | 0 | 698.78 ms | 517.7 µs | 681.3 µs | 262.49 MiB | 264.34 MiB |
+| `steady/wire-full/dense/identical` | 400 | 50 | 350 | 0 | 949.99 ms | 1035.38 ms | 1072.41 ms | 274.84 MiB | 395.17 MiB |
+| `steady/wire-shared/dense/identical` | 8 | 50 | 350 | 0 | 628.87 ms | 470.70 ms | 504.20 ms | 280.62 MiB | 394.36 MiB |
+| `steady/wire-cdc/dense/identical` | 8 | 50 | 350 | 0 | 783.35 ms | 2213.48 ms | 2669.79 ms | 340.95 MiB | 456.06 MiB |
+| `steady/wire-full/dense/distinct` | 400 | 50 | 350 | 0 | 891.72 ms | 929.10 ms | 1665.49 ms | 245.70 MiB | 365.63 MiB |
+| `steady/wire-shared/dense/distinct` | 16 | 50 | 350 | 0 | 478.19 ms | 600.07 ms | 716.08 ms | 257.27 MiB | 370.61 MiB |
+| `steady/wire-cdc/dense/distinct` | 8 | 50 | 350 | 0 | 853.55 ms | 969.70 ms | 1446.26 ms | 309.60 MiB | 424.92 MiB |
+| `steady/slow-reader/burst32` | 800 | 50 | 250 | 7,250 | 538.76 ms | 996.35 ms | 1058.34 ms | 291.85 MiB | 296.62 MiB |
 
-| Scenario | Subs | Reads | TTFA | p50 upd | p95 upd | Retained | Peak |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `sqlite-wire-full/sparse/identical` | 1 | 6 | 256.6 µs | 99.6 µs | 112.6 µs | 71.2 KiB | 359.0 KiB |
-| `sqlite-wire-shared/sparse/identical` | 1 | 6 | 387.1 µs | 241.0 µs | 245.0 µs | 118.1 KiB | 405.9 KiB |
-| `sqlite-wire-full/sparse/identical` | 10 | 60 | 1.16 ms | 718.9 µs | 795.1 µs | 709.0 KiB | 996.8 KiB |
-| `sqlite-wire-shared/sparse/identical` | 10 | 6 | 1.17 ms | 687.9 µs | 712.7 µs | 759.6 KiB | 1.02 MiB |
-| `sqlite-wire-full/sparse/identical` | 50 | 300 | 5.74 ms | 3.74 ms | 3.92 ms | 3.46 MiB | 3.74 MiB |
-| `sqlite-wire-shared/sparse/identical` | 50 | 6 | 5.72 ms | 2.87 ms | 3.11 ms | 3.53 MiB | 3.81 MiB |
+### Steady-state 1,000-row SQLite scaling (1 warm-up + 15 measured ticks)
 
-### Recorded regressions and limits
+| Scenario | Subs | Reads | Base | Batch | TTFA | med upd | max upd | Retained | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `steady/sqlite-wire-full/sparse/identical` | 1 | 16 | 1 | 15 | 221.7 µs | 77.2 µs | 95.5 µs | 64.6 KiB | 354.7 KiB |
+| `steady/sqlite-wire-shared/sparse/identical` | 1 | 16 | 1 | 15 | 332.2 µs | 237.4 µs | 278.6 µs | 111.7 KiB | 401.8 KiB |
+| `steady/sqlite-wire-full/sparse/identical` | 10 | 160 | 10 | 150 | 1.16 ms | 683.7 µs | 1.16 ms | 637.5 KiB | 946.5 KiB |
+| `steady/sqlite-wire-shared/sparse/identical` | 10 | 16 | 10 | 150 | 1.13 ms | 671.2 µs | 859.7 µs | 688.3 KiB | 997.2 KiB |
+| `steady/sqlite-wire-full/sparse/identical` | 50 | 800 | 50 | 750 | 5.29 ms | 3.70 ms | 4.47 ms | 3.11 MiB | 3.49 MiB |
+| `steady/sqlite-wire-shared/sparse/identical` | 50 | 16 | 50 | 750 | 4.37 ms | 2.87 ms | 3.48 ms | 3.17 MiB | 3.56 MiB |
+| `steady/sqlite-wire-full/dense/identical` | 50 | 800 | 50 | 750 | 5.00 ms | 4.39 ms | 5.66 ms | 3.11 MiB | 4.28 MiB |
+| `steady/sqlite-wire-shared/dense/identical` | 50 | 16 | 50 | 750 | 4.18 ms | 3.72 ms | 4.46 ms | 3.18 MiB | 4.34 MiB |
 
-- **Typed CDC baseline TTFA:** Routing 100,000 rows one-by-one through `Router::route_into` for
-  the initial baseline is `4.5×` slower (`347.3 ms`) than `typed-full`'s vectorized collection scan
-  (`76.4 ms`). Hosts should acquire initial baselines with ordinary plan execution and reserve
-  `Router` for incremental updates.
-- **Shared-sample memory & single-subscriber SQLite:** Retaining one shared `Arc<Vec<Ticket>>` adds
-  `+9.1 MiB` on 100,000 rows while subscribers are live (reclaimed on last-subscriber drop), and
-  materializing the full tenant slice is slower than pushed-down SQLite `WHERE` at 1 subscriber
-  (`241 µs` vs `99.6 µs`), breaking even near 10 subscribers.
-- **Dense CDC staging memory:** On 10% dense updates (`10,000` mutations/tick at 50 wire
-  subscribers), CDC's staging delta map raises peak memory `+13.7%` (`683.4 MiB` vs `610.4 MiB`)
-  while cutting p95 update latency `2.0×`.
+### Historical growth workload (`--workload growth`, 100,000 rows, 50 subscriptions, 7 refreshes)
+
+Preserved separately from steady-state results. In the seven 100k-row growth refreshes (measured
+before adding warm-up and ending memory tracking prior to CDC/slow-reader reference checks), each
+subscription gained `4, 2, 4, 2, 4, 2, 4` entries in the sparse case and 1,000× those counts in
+the dense case (growing the identical dense result from 5,000 to 27,000 rows per subscription; 1k
+growth runs also exercise modifications and exits).
+
+| Scenario | Preps | Reads | Deliv | Drop | TTFA | med upd | max upd | Retained | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `growth/typed-full/sparse/identical` | 50 | 400 | 400 | 0 | 156.81 ms | 76.07 ms | 95.56 ms | 30.53 MiB | 39.62 MiB |
+| `growth/typed-cdc/sparse/identical` | 50 | 8 | 400 | 0 | 391.54 ms | 130.0 µs | 324.3 µs | 30.73 MiB | 30.98 MiB |
+| `growth/wire-full/sparse/identical` | 50 | 400 | 400 | 0 | 963.24 ms | 743.91 ms | 770.55 ms | 295.42 MiB | 307.23 MiB |
+| `growth/wire-shared/sparse/identical` | 50 | 8 | 400 | 0 | 538.16 ms | 317.49 ms | 381.36 ms | 304.50 MiB | 313.42 MiB |
+| `growth/wire-cdc/sparse/identical` | 50 | 8 | 400 | 0 | 1124.15 ms | 633.3 µs | 957.5 µs | 295.25 MiB | 298.28 MiB |
+| `growth/wire-full/dense/identical` | 50 | 400 | 400 | 0 | 962.82 ms | 1762.59 ms | 2344.82 ms | 1460.00 MiB | 1480.03 MiB |
+| `growth/wire-cdc/dense/identical` | 50 | 8 | 400 | 0 | 821.43 ms | 655.18 ms | 846.81 ms | 1499.13 MiB | 1515.36 MiB |
+
+### Recorded regressions and strategy selection
+
+- **Sparse steady-state churn:** Given ready before/after pairs, `Router` + `KeyedCdcState` keeps
+  its large advantage under balanced churn at 100k × 50 subscribers: `437×` faster median on typed
+  (`44.72 ms -> 102.3 µs`, `-22.6%` peak memory) and `1,344–1,408×` faster median on wire
+  (`688–696 ms -> 489–518 µs`, `-9.6 to -10.2 MiB` lower peak).
+- **Dense steady-state churn (regression for CDC):** When 10% of 100k rows mutate per tick at 5%
+  selectivity (4,000 matching-row touches per tenant, including 2,000 hidden-only writes), CDC
+  regresses sharply behind full refresh / shared acquisition:
+  - `typed-cdc` is `2.09×` slower than `typed-full` (`122.85 ms` vs `58.84 ms`) with `+56.2%`
+    higher peak memory (`61.87 MiB` vs `39.60 MiB`).
+  - `wire-cdc` is `1.62–4.70×` slower than `wire-shared` (`969.70–2213.48 ms` vs
+    `470.70–600.07 ms`, and slower than unshared `wire-full` on identical grants) with
+    `+54.3 to +61.7 MiB` higher peak memory (`424.92–456.06 MiB` vs `370.61–394.36 MiB`), because
+    every matched `before`/`after` modification and hidden-only pair is presented twice (`8,000`
+    presentations/sub vs `5,000` live rows in `wire-shared`) and staged into a `BTreeMap`.
+- **Shared acquisition trade-off:** Sharing one per-tenant immutable sample adds `+5.7 MiB`
+  retained per active tenant (`+5.7 MiB` identical / `+11.5 MiB` distinct across two tenants on
+  100k rows, reclaimed immediately on last-subscriber drop). On 1k SQLite it loses at 1 subscriber
+  (`237.4 µs` vs `77.2 µs` pushed-down `WHERE`), breaks even around 10 subscribers (`671.2 µs` vs
+  `683.7 µs`), and wins clearly at 50 subscribers (`2.87 ms` vs `3.70 ms`, `50×` fewer queries).
+  On 100k in-memory wire subscriptions it cuts TTFA `1.6–1.9×`, cuts sparse latency `2.7–2.9×`, and
+  is the fastest strategy for dense steady-state updates (`1.55–2.20×` faster than unshared full
+  refresh).
+- **Startup baseline TTFA:** Routing 100k rows per-row through `Router::route_into` is `3.8×`
+  slower than `typed-full`'s vectorized scan (`286.67 ms` vs `75.06 ms`), and `wire-shared`
+  (`433–562 ms`) beats both `wire-cdc` (`699–854 ms`) and `wire-full` (`840–950 ms`). Build
+  initial baselines via vectorized collection scans or shared acquisition, not per-row `Router`.
 - **Slow-reader coalescing:** Under 5 bursts of 32 signals arriving while refreshes yield
-  `Pending`, `RefreshPolicy::CoalescePending` drops `91.3%` of redundant intermediate refreshes
-  (`7,300` of `8,000` signals across 50 subscribers) and converges to the exact final snapshot.
+  `Pending`, `RefreshPolicy::CoalescePending` drops `90.6%` of redundant intermediate refreshes
+  (`7,250` of `8,000` signals across 50 subscribers) while keeping retained memory flat
+  (`291.85 MiB` at 50 subs) and converging to the exact final snapshot.
