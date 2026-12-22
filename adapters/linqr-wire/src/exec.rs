@@ -1067,14 +1067,16 @@ impl<T: Queryable> KeyedSelection<T> {
     /// reusable [`KeyedRowPresenter`] for incremental CDC projection and masking.
     ///
     /// Replays all recorded filter, projection, and unmasked-key demands against the combined
-    /// authority before registering anything in `router`.
+    /// authority before registering anything in `router`. When supplied, `extra_permit`
+    /// represents the source restrictions and runs before the selection's compiled permit,
+    /// matching the scope order of `bind(source.permit(extra_permit))`.
     pub fn subscribe_router(
         &self,
         router: &mut linqr::router::Router<T>,
         extra_permit: Option<&Permit<T>>,
     ) -> Result<(linqr::router::SubId, KeyedRowPresenter<T>), WireError> {
         let combined = match (&self.permit, extra_permit) {
-            (Some(base), Some(extra)) => base.and_permit(extra),
+            (Some(base), Some(extra)) => extra.and_permit(base),
             (Some(base), None) => base.clone(),
             (None, Some(extra)) => extra.clone(),
             (None, None) => Permit::unrestricted(),

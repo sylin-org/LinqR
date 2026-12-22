@@ -1846,6 +1846,47 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
 }
 
 #[test]
+fn router_and_full_refresh_apply_source_scope_before_compiled_scope() {
+    use linqr::router::Router;
+
+    #[derive(Queryable)]
+    struct Reading {
+        #[linqr(key)]
+        id: i64,
+        divisor: i64,
+    }
+
+    let rows = vec![Reading { id: 2, divisor: 0 }];
+    let visible = Permit::from_filter(Reading::filter(|r| r.id == 1));
+    let fallible = Permit::from_filter(Reading::filter(|r| 100 / r.divisor > 0));
+    for (source, compiled, expect_error) in [
+        (&visible, &fallible, false),
+        (&fallible, &visible, true),
+    ] {
+        let selection = WireQuery::default()
+            .compile_keyed_selection(Some(compiled), 4)
+            .unwrap();
+        let full = selection.bind((&rows).permit(source)).unwrap().run();
+        let mut router = Router::new();
+        let _subscription = selection.subscribe_router(&mut router, Some(source)).unwrap();
+        let routed = router.route(&rows[0]);
+        let inserted = router.route_cdc(None, Some(&rows[0]));
+        if expect_error {
+            assert!(matches!(
+                full,
+                Err(WireExecError::Source(GuardedError::Source(EvalError::DivisionByZero)))
+            ));
+            assert!(matches!(routed, Err(EvalError::DivisionByZero)));
+            assert!(matches!(inserted, Err(EvalError::DivisionByZero)));
+        } else {
+            assert!(full.unwrap().is_empty());
+            assert!(routed.unwrap().is_empty());
+            assert!(inserted.unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn m3_1_prepared_and_direct_authorization_parity_matrix() {
     use linqr::exec::SyncAdapter;
     use linqr::ir::LogicalPlan;
