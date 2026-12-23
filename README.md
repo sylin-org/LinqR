@@ -23,11 +23,17 @@ let count = tickets          // From my collection of tickets,
 Use the same rule to query a collection, [ask a database](#what-if-the-source-is-async)
 or [follow a stream](#what-if-tickets-arrive-one-at-a-time).
 
+**Add LinqR to your application.** The core has no runtime dependencies with its default features.
+
 ```sh
 cargo add linqr
 ```
 
-The core has no runtime dependencies with its default features.
+**[Teach your agent LinqR](docs/AGENT-SKILL.md)** (optional). Get seven tested playbooks for queries, streams and rules.
+
+```sh
+npx skills add sylin-org/LinqR --skill linqr
+```
 
 [Run your first query](docs/wiki/Run-the-example.md) · [Take the tour](docs/wiki/Home.md) · [Coming from .NET?](docs/LINQ-COMPARISON.md)
 

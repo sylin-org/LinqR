@@ -4,6 +4,13 @@
 //! on a collection. Add adapters to run it on a database, follow changes
 //! or let people and tools write their own queries.
 //!
+//! Working with a coding assistant? [Teach your agent LinqR](https://github.com/sylin-org/LinqR/blob/main/docs/AGENT-SKILL.md)
+//! with seven tested playbooks for queries, providers, streams and rules.
+//!
+//! ```sh
+//! npx skills add sylin-org/LinqR --skill linqr
+//! ```
+//!
 //! # Which tickets need an owner?
 //!
 //! Import the [prelude] and derive `Queryable` on your row type.
@@ -48,7 +55,6 @@
 //!
 //! [Take the ticket tour](https://github.com/sylin-org/LinqR/wiki) to move the
 //! queue to a database, follow events and build a query language.
-//! The crate also ships a coding agent guide in `SKILL.md`.
 
 // Derive output names `::linqr::..`; this alias lets it compile inside this crate and its tests.
 extern crate self as linqr;

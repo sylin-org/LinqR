@@ -6,8 +6,16 @@ Embed a query and rules engine in your application. Start with a filter
 on a collection. Add adapters to run it on a database, follow changes
 or let people and tools write their own queries.
 
+**Add LinqR to your application.**
+
 ```sh
 cargo add linqr
+```
+
+**[Teach your agent LinqR](https://github.com/sylin-org/LinqR/blob/main/docs/AGENT-SKILL.md)** (optional). Get seven tested playbooks for queries, streams and rules.
+
+```sh
+npx skills add sylin-org/LinqR --skill linqr
 ```
 
 [Run the example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Run-the-example.md) · [Take the tour](https://github.com/sylin-org/LinqR/wiki) · [Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md)

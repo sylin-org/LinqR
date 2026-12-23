@@ -30,5 +30,6 @@ the team a console where they can follow the queue themselves.
 6. [Build a query language](Build-a-query-language.md). Let the team ask for a count and add a `watch` command.
 
 For a closer look at execution, [inspect a query](Inspect-a-query.md).
+Working with a coding assistant? [Teach your agent LinqR](../AGENT-SKILL.md).
 If you already have a problem in mind, [browse the recipes](../SCENARIOS.md)
 or [look up an operator](../QUICKSHEET.md).
