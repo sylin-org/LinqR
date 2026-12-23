@@ -26,10 +26,17 @@ mod readme {
         .into()
     }
 
-    fn shown(figure: &str) {
-        // A checkout may hold the page with either newline style.
-        let page = README.replace("\r\n", "\n");
-        assert!(page.contains(figure), "README.md does not show `{figure}`");
+    // Check each answer in its own example, independent of the surrounding prose.
+    fn answers(name: &str, expected: &[&str]) {
+        let marker = format!("<!-- example: {name} -->");
+        let (_, block) = README.split_once(&marker).expect("README example");
+        let comments: Vec<_> = block
+            .lines()
+            .take_while(|line| *line != "```")
+            .filter_map(|line| line.strip_prefix("// "))
+            .filter(|text| text.starts_with("result: ") || text.starts_with("emits: "))
+            .collect();
+        assert_eq!(comments, expected, "{name}");
     }
 
     #[tokio::test]
@@ -112,6 +119,34 @@ mod readme {
         Ok(())
     }
 
+    #[test]
+    fn alert_fires_while_the_feed_is_still_open() -> anyhow::Result<()> {
+        use futures_util::{FutureExt, StreamExt, stream};
+        use linqr_stream::Feed;
+
+        let tickets = backlog();
+        example!(readme_rule);
+        assert_eq!(count, queue.len());
+        example!(readme_proposed);
+        assert_eq!(count, 2);
+
+        // Only tickets 41 through 43 have arrived. The stream never yields 44 or EOF.
+        let incoming = stream::iter(backlog().into_iter().take(3)).chain(stream::pending());
+        let mut received = Vec::new();
+        let send_alert = async |ticket| {
+            received.push(ticket);
+            Ok::<(), linqr_stream::FeedError>(())
+        };
+        example!(readme_alert_query);
+        let run = async {
+            example!(readme_alerts);
+            Ok::<(), anyhow::Error>(())
+        };
+        assert!(run.now_or_never().is_none());
+        assert_eq!(received, [(43, 13)]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn console_and_rust_select_the_same_five_arrivals() -> anyhow::Result<()> {
         use linqr_codec::Codec;
@@ -129,10 +164,16 @@ mod readme {
         let tickets = backlog();
         example!(readme_rule);
         assert_eq!(count, queue.len());
+        example!(readme_proposed);
+        assert_eq!(count, 2);
         let incoming = futures_util::stream::iter(arrivals());
         let mut received = Vec::new();
-        let mut notify = |id, points| received.push((id, points));
-        example!(readme_alerts);
+        let send_alert = async |ticket| {
+            received.push(ticket);
+            Ok::<(), linqr_stream::FeedError>(())
+        };
+        example!(readme_alert_query);
+        example!(readme_five_alerts);
         assert_eq!(received, [(43, 13), (49, 8), (46, 21), (48, 9), (45, 13)]);
 
         let input = README
@@ -163,29 +204,30 @@ mod readme {
             let open = if t.open { "Yes" } else { "No" };
             let assignee = t.assignee.as_deref().unwrap_or("—");
             let row = format!("| {} | {open} | {assignee} | {} |", t.id, t.points);
-            shown(&row);
+            assert!(README.contains(&row));
             assert!(COMPARISON.contains(&row));
         }
         example!(readme_count);
-        shown(&format!("The answer is **{count}**."));
         assert_eq!(count, 2);
         example!(readme_ids);
-        shown(&format!("tickets.select(|t| t.id).run()?; // {ids:?}"));
+        answers("readme_ids", &[&format!("result: {ids:?}")]);
         assert_eq!(ids, [41, 42, 43, 44]);
         example!(readme_open);
-        shown("tickets.query(|t| t.open).run()?; // tickets 41, 42 and 43");
+        answers("readme_open", &["result: tickets 41, 42 and 43"]);
         assert_eq!(open.iter().map(|t| t.id).collect::<Vec<_>>(), [41, 42, 43]);
         example!(readme_waiting);
-        shown("t.assignee.is_none()).run()?; // tickets 41 and 43");
+        answers("readme_waiting", &["result: tickets 41 and 43"]);
         assert_eq!(waiting.iter().map(|t| t.id).collect::<Vec<_>>(), [41, 43]);
 
         example!(readme_rule);
         let ids: Vec<i64> = queue.iter().map(|t| t.id).collect();
-        shown(&format!("tickets.apply(&waiting).count().run()?; // {count}"));
-        shown(&format!(
-            "tickets.apply(&waiting).run()?; // tickets {} and {}",
-            ids[0], ids[1]
-        ));
+        answers(
+            "readme_rule",
+            &[
+                &format!("result: {count}"),
+                &format!("result: tickets {} and {}", ids[0], ids[1]),
+            ],
+        );
         assert_eq!((count, ids), (2, vec![41, 43]));
 
         example!(provider_filter);
@@ -193,7 +235,7 @@ mod readme {
         example!(ticket_table);
         assert_eq!(stored, 2);
         example!(readme_database);
-        shown(&format!("table.apply(&waiting).count().await?; // {count}"));
+        answers("readme_database", &[&format!("result: {count}")]);
         assert_eq!(count, 2);
         example!(readme_rows);
         assert_eq!(rows.position(), 2);
@@ -202,25 +244,37 @@ mod readme {
         assert!(providers.contains(&format!("compiles to `{}`", predicate.sql())));
 
         {
-            let incoming = futures_util::stream::iter(backlog());
+            // Capture both sides of the handoff in the order the reader sees.
+            let trace = &std::cell::RefCell::new(Vec::new());
+            macro_rules! println {
+                ($($arg:tt)*) => { trace.borrow_mut().push(format!($($arg)*)) };
+            }
+            let tickets = backlog();
+            example!(readme_incoming);
+            assert!(trace.borrow().is_empty());
             example!(readme_feed);
-            assert_eq!(updates.await?, [1, 2]);
+            let lines = trace.borrow();
+            assert_eq!(lines.len(), 6);
+            let output = format!("```text\n{}\n```", lines.join("\n"));
+            assert!(README.replace("\r\n", "\n").contains(&output), "{output}");
         }
         let before = backlog().remove(0);
         let after = Ticket { assignee: Some("Jo".into()), ..before };
         example!(readme_transition);
+        answers(
+            "readme_transition",
+            &[&format!("result: Transition::{change:?}")],
+        );
         assert_eq!(change, Transition::Exited);
 
         example!(readme_proposed);
-        shown(&format!("tickets.apply(&proposed).count().run()?; // {count}"));
+        answers("readme_proposed", &[&format!("result: {count}")]);
         assert_eq!(count, 2);
         example!(readme_change);
-        shown(&format!(
-            "tickets.apply(&joining).select(|t| t.id).run()?; // {joins:?}"
-        ));
-        shown(&format!(
-            "tickets.apply(&leaving).select(|t| t.id).run()?; // {leaves:?}"
-        ));
+        answers(
+            "readme_change",
+            &[&format!("result: {joins:?}"), &format!("result: {leaves:?}")],
+        );
         assert_eq!((joins, leaves), (vec![42], vec![41]));
 
         {
@@ -390,13 +444,15 @@ mod wiki {
         assert_eq!(rows.position(), 2);
         example!(wiki_replay);
         assert_eq!(updates, [1, 2]);
-        {
-            let incoming = futures_util::stream::iter(backlog());
-            example!(wiki_live);
-        }
         example!(wiki_refresh);
         assert!(counts.try_next().await?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn follow_each_arrival() {
+        example!(wiki_live);
+        main().unwrap();
     }
 
     #[test]

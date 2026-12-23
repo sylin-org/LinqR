@@ -16,6 +16,7 @@ name = "guides"
 path = "guides.rs"
 
 [dev-dependencies]
+async-stream = "0.3"
 linqr-live = { workspace = true, features = ["mongo"] }
 linqr = { workspace = true, features = ["full"] }
 linqr-cedar.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "artifact_watch"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+async-stream = "0.3"
+futures-util = "0.3"
+linqr = { path = "../../core/linqr", features = ["router"] }
+linqr-stream = { path = "../../adapters/linqr-stream" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+
+# Only the self-contained demo needs an HTTP server.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }

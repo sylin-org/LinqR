@@ -71,8 +71,12 @@ Remove the line that defines `waiting`. Replace the `for` loop with this block.
 <!-- example: wiki_reuse -->
 ```rust
 let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+
 let count = tickets.apply(&waiting).count().run()?;
+// result: 2
+
 let queue = tickets.apply(&waiting).run()?;
+// result: tickets 41 and 43
 
 println!("{count} tickets need owners");
 for ticket in queue {
@@ -80,8 +84,8 @@ for ticket in queue {
 }
 ```
 
-The dashboard says **2**. The queue shows **41 and 43**. Change the
-filter to `|t| t.open` and run it again. Both now include ticket 42.
+Change the filter to `|t| t.open` and run it again. The dashboard now
+says **3** and ticket **42** appears in the queue.
 
 ## Is the queue ready for handoff?
 

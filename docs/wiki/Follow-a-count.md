@@ -24,10 +24,13 @@ available for the list. Neither line reads a ticket.
 <!-- example: wiki_ask -->
 ```rust
 let local = tickets.ask(&reviews).run()?;
+// result: 2
+
 let stored = table.ask(&reviews).await?;
+// result: 2
 ```
 
-Both return **2**. SQLite counts the matches inside the database.
+SQLite counts the matches inside the database and sends back one number.
 [Inspect the query](Inspect-a-query.md) to see what SQLite receives.
 
 ## Show each ticket as it arrives
@@ -48,17 +51,18 @@ when the reader asks for more.
 
 ## Follow new tickets
 
-`Feed::replay` sends the original four tickets through the query one at
-a time. Start with an empty feed and ask for each change to the count.
+`Feed::replay` sends the four tickets through the query one at a time.
+Await the replay to collect each change to the count.
 
 <!-- example: wiki_replay -->
 ```rust
 let feed = Feed::replay(tickets);
 let updates = feed.changes(&reviews).await?;
+// result: [1, 2]
 ```
 
 Ticket 41 makes the answer **1**. Ticket 42 already has an owner.
-Ticket 43 makes the answer **2**. Ticket 44 is closed. You get `[1, 2]`.
+Ticket 43 makes the answer **2**. Ticket 44 is closed.
 
 ## Run all three together
 
@@ -107,19 +111,49 @@ Run `cargo run`. The final line reads `Vec 2, SQLite 2, feed [1, 2]`.
 
 ## What if the stream never ends?
 
-Awaiting the whole replay works because it ends. For an ongoing stream,
-add `futures-util` and replace the replay and the lines that use `updates`
-with this loop. Supply your own `incoming` stream of tickets.
+Read each change as it arrives. You can try this with the four tickets
+from the [README](../../README.md#what-if-tickets-arrive-one-at-a-time)
+before connecting a live source.
+
+Start with [the first program](Run-the-example.md) and add the stream
+adapter, the `stream!` macro, the `try_next()` extension and a runtime.
+
+```sh
+cargo add linqr-stream async-stream futures-util
+cargo add tokio --features rt,macros
+```
+
+Keep the prelude, `Ticket` and `backlog()`. Replace `main` with this block.
 
 <!-- example: wiki_live -->
 ```rust
+use async_stream::stream;
 use futures_util::TryStreamExt;
+use linqr_stream::Feed;
 
-let mut updates = Feed::new(incoming).changes(&reviews);
-while let Some(count) = updates.try_next().await? {
-    println!("Arrivals needing review: {count}");
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let tickets = backlog();
+    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+    let incoming = stream! {
+        for ticket in tickets {
+            println!("Ticket {} arrives", ticket.id);
+            yield ticket;
+        }
+    };
+
+    let reviews = waiting.count();
+    let mut updates = Feed::new(incoming).changes(&reviews);
+    while let Some(count) = updates.try_next().await? {
+        println!("  Count is now {count}");
+    }
+    Ok(())
 }
 ```
+
+Run `cargo run`. You'll see four arrivals and two changes to the count.
+Replace `incoming` with a live stream of tickets and the same loop
+keeps listening.
 
 What happens to that number when someone picks up a ticket?
 

@@ -42,8 +42,8 @@ let ids = open.order_by(|t| t.points.desc()).take(2).select(|t| t.id).run()?;
 ```
 
 **43, then 42.** Ticket 44 has the most points, but it's closed.
-That familiar deferred execution works here too. Neither `Where` nor
-`query` reads a ticket. `ToList()` and `run()` do that.
+You get deferred execution in both versions. `Where` and `query` build
+the query. `ToList()` and `run()` read the tickets.
 
 ## How much work is still open?
 
@@ -85,8 +85,12 @@ that opens when someone clicks it. In C# you can reuse the same `Where`.
 
 ```csharp
 var waiting = tickets.Where(t => t.Open && t.Assignee == null);
+
 var badge = waiting.Count();
+// result: 2
+
 var queue = waiting.ToList();
+// result: tickets 41 and 43
 ```
 
 In Rust, give the rule a name before choosing a collection.
@@ -94,11 +98,15 @@ In Rust, give the rule a name before choosing a collection.
 <!-- example: net_waiting -->
 ```rust
 let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+
 let badge = tickets.apply(&waiting).count().run()?;
+// result: 2
+
 let queue = tickets.apply(&waiting).run()?;
+// result: tickets 41 and 43
 ```
 
-Now, let's take that idea a little further.
+Now let's take that idea a little further.
 
 ## What if you could save the question, too?
 
@@ -114,13 +122,17 @@ You can decide later which source will answer it.
 <!-- example: net_ask -->
 ```rust
 let reviews = waiting.clone().count();
+
 let local = tickets.ask(&reviews).run()?;
+// result: 2
+
 let stored = table.ask(&reviews).await?;
+// result: 2
 ```
 
-The first line reads no tickets. The next two ask a vector and a
-[SQLite table](wiki/Follow-a-count.md) the same question. Both say **2**.
-Cloning the filter keeps `waiting` available for the list.
+The first line saves a question you can ask both a vector and a
+[SQLite table](wiki/Follow-a-count.md). Cloning the filter keeps
+`waiting` available for the list.
 
 ## Can the badge update itself?
 
@@ -149,7 +161,8 @@ filter what happened to that one ticket.
 
 <!-- example: net_exit -->
 ```rust
-let change = waiting.classify(Some(&before), Some(&after))?; // Transition::Exited
+let change = waiting.classify(Some(&before), Some(&after))?;
+// result: Transition::Exited
 ```
 
 Ticket 41 is still open. Giving it an owner took it out of the queue.
@@ -180,8 +193,11 @@ You now have two more filters. Try them on the original backlog.
 
 <!-- example: net_moves -->
 ```rust
-let added = tickets.apply(&joining).select(|t| t.id).run()?;   // [42]
-let removed = tickets.apply(&leaving).select(|t| t.id).run()?; // [41]
+let added = tickets.apply(&joining).select(|t| t.id).run()?;
+// result: [42]
+
+let removed = tickets.apply(&leaving).select(|t| t.id).run()?;
+// result: [41]
 ```
 
 **The badge still says 2.** Ticket 42 comes in, 41 goes out and 43 stays.

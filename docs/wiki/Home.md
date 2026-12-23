@@ -7,7 +7,8 @@ Start with four support tickets and a dashboard that needs one number.
 
 <!-- example: wiki_count -->
 ```rust
-let count = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?; // 2
+let count = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?;
+// result: 2
 ```
 
 | Ticket | Open | Assignee | Points |

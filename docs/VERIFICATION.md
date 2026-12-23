@@ -56,20 +56,23 @@ cargo audit
 cargo audit --file examples/tickets/Cargo.lock
 cargo audit --file examples/eligibility/Cargo.lock
 cargo audit --file examples/review_queue/Cargo.lock
+cargo audit --file examples/artifact_watch/Cargo.lock
 python -B .github/check_rust_versions.py
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --features sqlite
 cargo run --locked --manifest-path examples/tickets/Cargo.toml --example rule_change --features rule-change
 cargo run --locked --manifest-path examples/review_queue/Cargo.toml
+cargo test --locked --manifest-path examples/artifact_watch/Cargo.toml
 cargo run --locked --release --manifest-path examples/eligibility/Cargo.toml
 ```
 
-The last four cover the declared minimum Rust versions and the standalone
-examples, which are separate workspaces with their own lockfiles. The script
+The standalone examples each have their own workspace and lockfile.
+The [artifact watcher](../examples/artifact_watch/README.md) tests both
+subscription modes against a local HTTP server. The Rust version script
 checks each package on the compiler version its manifest declares and installs
 a missing compiler with `rustup`.
 
-[`cargo audit`](https://crates.io/crates/cargo-audit) compares each of the three
-lockfiles with the RustSec advisory database. A known vulnerability fails the
+[`cargo audit`](https://crates.io/crates/cargo-audit) compares each
+lockfile with the RustSec advisory database. A known vulnerability fails the
 check. A notice, such as an unmaintained crate, is printed and does not. To
 report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 

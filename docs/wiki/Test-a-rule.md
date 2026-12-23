@@ -14,7 +14,11 @@ let current = Ticket::filter(|t| t.open && t.assignee.is_none());
 let proposed = Ticket::filter(|t| t.open && t.points >= 8);
 
 let today = tickets.apply(&current).count().run()?;
+// result: 2
+
 let tomorrow = tickets.apply(&proposed).count().run()?;
+// result: 2
+
 println!("Current {today}, proposed {tomorrow}");
 ```
 
@@ -34,7 +38,11 @@ doesn't qualify today.” Both results are filters. Apply them to the backlog.
 <!-- example: wiki_ids -->
 ```rust
 let added = tickets.apply(&entering).select(|t| t.id).run()?;
+// result: [42]
+
 let removed = tickets.apply(&leaving).select(|t| t.id).run()?;
+// result: [41]
+
 println!("Entering {added:?}, leaving {removed:?}");
 ```
 
