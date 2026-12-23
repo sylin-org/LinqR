@@ -1,44 +1,54 @@
-//! LinqR is a native query engine for Rust. Ask your data a question in one line, then run the
-//! same question on a collection, a database or a stream.
+//! LinqR makes Rust domains queryable across sources, interfaces and time.
 //!
-//! Import the [prelude], derive `Queryable` on a row type and query any collection or database
-//! handle directly. Every terminal returns a lazy [`Exec`] handle that supports `.await` across
-//! all sources and `.run()` on synchronous sources. A query with no terminal runs the same way
-//! and returns all its rows.
+//! Embed a query and rules engine in your application. Start with a filter
+//! on a collection. Add adapters to run it on a database, follow changes
+//! or let people and tools write their own queries.
+//!
+//! # Which tickets need an owner?
+//!
+//! Import the [prelude] and derive `Queryable` on your row type.
 //!
 //! ```
 //! use linqr::prelude::*;
 //!
 //! #[derive(Queryable)]
-//! struct Invoice { id: u64, paid: bool, days_overdue: i64 }
+//! struct Ticket { id: i64, open: bool, assignee: Option<String> }
 //!
-//! let overdue = Invoice::plan().query(|i| !i.paid && i.days_overdue > 0).count();
-//! let invoices = vec![
-//!     Invoice { id: 1, paid: false, days_overdue: 7 },
-//!     Invoice { id: 2, paid: true, days_overdue: 3 },
+//! let tickets = vec![
+//!     Ticket { id: 41, open: true, assignee: None },
+//!     Ticket { id: 42, open: true, assignee: Some("Jo".into()) },
+//!     Ticket { id: 43, open: true, assignee: None },
+//!     Ticket { id: 44, open: false, assignee: None },
 //! ];
 //!
-//! assert_eq!(invoices.ask(&overdue).run()?, 1);
+//! let open = tickets.query(|t| t.open).run()?;
+//! assert_eq!(open.len(), 3);
 //!
-//! let unpaid = invoices.query(|i| !i.paid).run()?;
-//! assert_eq!(unpaid[0].id, 1);
+//! let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+//! let count = tickets.apply(&waiting).count().run()?;
+//! let ids = tickets.apply(&waiting).select(|t| t.id).run()?;
+//! assert_eq!(count, 2);
+//! assert_eq!(ids, [41, 43]);
 //! # Ok::<(), linqr::EvalError>(())
 //! ```
 //!
-//! # What the crate contains
+//! # What can I reuse?
 //!
-//! - **Entities & Rules:** `#[derive(Queryable)]` and `#[rules]` declare domain entities and
-//!   first-class `#[must]` / `#[should]` business invariants.
-//! - **Plans & Filters:** [`Plan`] and [`Filter`] (`&`, `|`, `!`) express pure relational algebra.
-//!   [`Query`] binds a plan to a [`LinqSource`]. [`Question`] pairs a plan with a terminal.
-//! - **Execution (`Exec` & `Rows`):** Every terminal returns a lazy [`Exec`] (`.await` everywhere,
-//!   `.run()` on synchronous sources) or pull-first [`Rows`] cursor (`.rows()`, `.pages(n)`,
-//!   `.try_for_each(async |item| ..)`).
-//! - **Observation (`Monitor` & `Observe`):** Runtime progress, per-item hooks, timing reports,
-//!   error hooks, and drop-safe cancellation live in standalone [`Monitor`] objects attached to
-//!   one run with `.monitor(&mut mon)` or `.report()`.
+//! - A [`Filter`] saves the condition shared by the count and the list.
+//! - A [`Plan`] can also save an ordering, a window or a projection.
+//! - A [`Question`] adds the result you want, such as a count or a sum.
+//!   Call `source.ask(&question)` to run it on a [`LinqSource`].
 //!
-//! A coding-agent usage guide ships with this crate as `SKILL.md` (`[package.metadata.ai]`).
+//! # When do I get an answer?
+//!
+//! Building a query reads no rows. A terminal such as `count()` returns a lazy
+//! [`Exec`]. Use `.run()?` on synchronous sources or `.await?` on any source.
+//! With no terminal, the answer is all matching rows. Use [`Rows`] to read one
+//! at a time and [`Monitor`] to follow progress during a run.
+//!
+//! [Take the ticket tour](https://github.com/sylin-org/LinqR/wiki) to move the
+//! queue to a database, follow events and build a query language.
+//! The crate also ships a coding agent guide in `SKILL.md`.
 
 // Derive output names `::linqr::..`; this alias lets it compile inside this crate and its tests.
 extern crate self as linqr;

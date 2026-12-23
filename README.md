@@ -1,240 +1,208 @@
-# LinqR
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/linqr-dark.svg">
+    <img src="docs/brand/linqr-light.svg" alt="LinqR" width="320">
+  </picture>
+</h1>
 
-**An embeddable query engine for Rust.** Define a rule once. Run it on
-your data, follow the answer as it changes and give your application a
-query language.
+<p align="center"><strong>LinqR makes Rust domains queryable across sources, interfaces and time.</strong></p>
 
-Which tickets need review? The queue, the dashboard and the API all need the
-same definition. When the rule changes, you also want to know who joins the
-queue and who leaves.
-
-LinqR turns a Rust expression into a typed value you can inspect, compose and
-run. Start with a slice and a single derive. Add a database, a stream or a
-query language to your application when you need one.
-
-- **Ask** for rows, projections, joins, groups or totals. A saved question
-  carries the operations in the order you wrote them.
-- **Observe** a running total on a feed, refresh a database answer on a
-  signal, or classify a row entering or leaving a filter.
-- **Check** a batch against domain rules and compare two filters, even when
-  you have no example data.
-- **Expose** selected data through a scoped source. Optional adapters
-  accept text or JSON queries and describe permitted operations to tools.
-
-The default core depends directly on its own macro crate. Your row type
-needs neither `Clone` nor `Serialize`. Your application chooses the drivers,
-runtime and transport.
-
-[Try the example](#quick-start) · [Embed a query language](#embed-a-query-language) ·
-[Supported operations](docs/PROVIDERS.md#conformance-matrix) ·
-[Design and roadmap](docs/ROADMAP.md)
-
-## One rule for a review queue
-
-Your team needs to know how many open tickets nobody has picked up.
+How many open tickets need an owner?
 
 <!-- example: readme_count -->
 ```rust
-let waiting = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?; // 2
+let count = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?; // 2
 ```
 
-Now the team wants the list of tickets, a count in PostgreSQL and a live
-dashboard. All three can share the same condition.
+Ask a collection or a database. Let your team ask the same question
+from a console and watch the count drop as they pick up tickets.
 
-### 1. Give the rule a name
+```sh
+cargo add linqr
+```
+
+[Run your first query](docs/wiki/Run-the-example.md) · [Take the tour](docs/wiki/Home.md) · [Look up an operator](docs/QUICKSHEET.md) · [Coming from .NET?](docs/LINQ-COMPARISON.md)
+
+## It starts with a collection
+
+You have a `Vec<Ticket>`. Derive `Queryable` on `Ticket` and ask for the IDs.
+
+<!-- example: readme_ids -->
+```rust
+let ids = tickets.select(|t| t.id).run()?; // [41, 42, 43, 44]
+```
+
+If you've used LINQ in .NET, `select` should feel familiar. It says what
+to return from each ticket. `run()` asks the collection for the result.
+
+<details>
+<summary>Show the ticket type and the four rows</summary>
+
+<!-- example: ticket -->
+```rust
+use linqr::prelude::*;
+
+#[derive(Queryable)]
+struct Ticket {
+    id: i64,
+    open: bool,
+    assignee: Option<String>,
+    points: i64,
+}
+```
+
+| Ticket | Open | Assignee | Points |
+| ---: | :---: | --- | ---: |
+| 41 | Yes | — | 3 |
+| 42 | Yes | Jo | 8 |
+| 43 | Yes | — | 13 |
+| 44 | No | — | 21 |
+
+An unassigned ticket has `assignee: None`. [Copy the complete program](docs/wiki/Run-the-example.md).
+
+</details>
+
+## Which tickets are still open?
+
+<!-- example: readme_open -->
+```rust
+let open = tickets.query(|t| t.open).run()?; // tickets 41, 42 and 43
+```
+
+What about open tickets nobody has picked up?
+
+<!-- example: readme_waiting -->
+```rust
+let waiting = tickets.query(|t| t.open && t.assignee.is_none()).run()?; // tickets 41 and 43
+```
+
+## Now you need that rule in two places
+
+The dashboard needs a count. The support team needs a list. Give the
+filter a name and use it for both.
 
 <!-- example: readme_rule -->
 ```rust
-let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
+let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
 
-let count = tickets.apply(&unassigned).count().run()?; // 2
-let rows = tickets.apply(&unassigned).run()?; // tickets 41 and 43
+let count = tickets.apply(&waiting).count().run()?; // 2
+let queue = tickets.apply(&waiting).run()?; // tickets 41 and 43
 ```
 
-Order the matches and ask for the highest-scoring ticket.
+At shift change, every open ticket should have an owner. The same filter
+can [flag tickets that still need one](docs/wiki/Run-the-example.md#is-the-queue-ready-for-handoff).
+Change what *waiting* means in one place and the count, list and audit stay in sync.
 
-<!-- example: readme_first -->
-```rust
-let first = tickets
-    .apply(&unassigned)
-    .order_by(|t| t.points.desc())
-    .take(1)
-    .run()?; // ticket 43
-```
+## What if the source is async?
 
-### 2. Run the same rule on a table
+The tickets now live in a database. Apply the same filter to a table and
+await the count.
 
 <!-- example: readme_database -->
 ```rust
-let count = table.apply(&unassigned).count().await?; // 2
+let count = table.apply(&waiting).count().await?; // 2
 ```
 
-SQLite or PostgreSQL executes this count and returns one number.
-For PostgreSQL, `&unassigned` compiles to `(("open") AND (("assignee" IS NULL)))`.
-Use an existing SQLx pool or transaction.
+[SQLite](docs/wiki/Follow-a-count.md) or [PostgreSQL](adapters/linqr-sqlx/README.md)
+does the counting. Your application gets one number back.
 
-### 3. Check who enters and leaves the queue
+## Can I do something with each ticket as it arrives?
 
-A reviewer proposes taking every open ticket worth at least eight points.
-Both rules select two tickets. Are they the same two?
+Use `rows()` to start displaying tickets before the whole list is ready.
+
+<!-- example: readme_rows -->
+```rust
+let mut rows = table.apply(&waiting).rows();
+while let Some(ticket) = rows.next().await? {
+    println!("Ticket {} needs a reviewer", ticket.id);
+}
+```
+
+## What if the tickets keep coming?
+
+Give [`linqr-stream`](adapters/linqr-stream/README.md) a stream of incoming
+tickets. Save the count itself as a question and follow its answers.
+
+<!-- example: readme_feed -->
+```rust
+let feed = linqr_stream::Feed::new(incoming);
+let reviews = waiting.clone().count();
+let updates = feed.changes(&reviews);
+```
+
+Replay our four tickets in order. Ticket 41 brings the count to **1**.
+Ticket 42 already has an owner. Ticket 43 brings it to **2**. Ticket 44 is closed.
+
+## Then Jo picks up ticket 41
+
+Two tickets arrived needing review. Only **one** still needs it.
+
+If your stream carries edits, ask the filter what happened to the ticket.
+
+<!-- example: readme_transition -->
+```rust
+let change = waiting.classify(Some(&before), Some(&after))?; // Transition::Exited
+```
+
+If all you have is a signal that the table changed, use
+[`watch_on`](docs/SCENARIOS.md#19-render-a-total-and-follow-updates) to
+refresh the count. [Follow the queue through an edit](docs/wiki/Watch-a-queue.md).
+
+## What if the rule changes instead?
+
+Go back to the original four tickets. The team proposes reviewing every
+open ticket worth at least eight points, whoever owns it.
+
+<!-- example: readme_proposed -->
+```rust
+let proposed = Ticket::filter(|t| t.open && t.points >= 8);
+let count = tickets.apply(&proposed).count().run()?; // 2
+```
+
+The dashboard still says **2**. Would you tell the team nothing changed?
 
 <!-- example: readme_change -->
 ```rust
-let proposed = Ticket::filter(|t| t.open && t.points >= 8);
-let joining = proposed.except(&unassigned);
-let leaving = unassigned.except(&proposed);
+let joining = proposed.except(&waiting);
+let leaving = waiting.except(&proposed);
 
 let joins = tickets.apply(&joining).select(|t| t.id).run()?; // [42]
 let leaves = tickets.apply(&leaving).select(|t| t.id).run()?; // [41]
 ```
 
-Ticket 42 joins and 41 leaves. To ask whether the rules *could* disagree
-even with an empty queue, enable `verify`. For supported expressions it can
-[construct a counterexample](docs/wiki/Test-a-rule.md) or prove a relationship.
-An unsupported expression or an exhausted search budget yields `Unknown`.
+**Ticket 42 joins. Ticket 41 leaves.** You can even
+[look for a ticket that distinguishes the rules](docs/wiki/Test-a-rule.md)
+when your queue is empty.
 
-### 4. Choose what to follow
+## Can the support team write its own queries?
 
-Suppose the four tickets arrive once each. Count how many qualify as they
-arrive with `linqr-stream`.
-
-<!-- example: readme_feed -->
-```rust
-let reviews = proposed.clone().count();
-let updates = feed.changes(&reviews); // emits 1, then 2
-```
-
-If ticket 42 closes, the number of qualifying arrivals stays at two. The
-current queue shrinks to one. Use [`watch_on`](docs/SCENARIOS.md#19-render-a-total-and-follow-updates)
-to refresh the current count when the source signals a change.
-
-If you have the old and new ticket, ask the filter directly what changed.
-
-<!-- example: readme_transition -->
-```rust
-let before = &tickets[1]; // ticket 42
-let after = Ticket { id: 42, open: false, assignee: Some("Jo".into()), points: 8 };
-assert_eq!(proposed.classify(Some(before), Some(&after))?, Transition::Exited);
-```
-
-### 5. Limit what a caller can ask
-
-For a table whose rows also carry a tenant ID, seal the tenant restriction
-before applying caller-supplied filters and windows.
-
-<!-- example: readme_scope -->
-```rust
-let tenant_table = table.scoped(|t| t.tenant_id == current_tenant);
-```
-
-Use a `Permit` to control which columns a caller can read, filter or sort.
-[`linqr-wire`](adapters/linqr-wire/README.md) can generate a JSON Schema and
-an MCP tool descriptor from those permissions. Your application authenticates
-the caller and serves the tool.
-
-<details>
-<summary><strong>The four tickets behind examples 1–4</strong></summary>
-
-| Ticket | Open | Assignee | Points |
-| ---: | :---: | --- | ---: |
-| 41 | Yes |  -  | 3 |
-| 42 | Yes | Jo | 8 |
-| 43 | Yes |  -  | 13 |
-| 44 | No |  -  | 21 |
-
-</details>
-
----
-
-## Embed a query language
-
-A support console can accept a query like this one.
+Give the team a prompt in your application. Now they can ask the
+question we started with.
 
 ```text
-tickets where open = true and points >= 8 orderby points desc select id, points
+tickets where open = true and assignee is null count
 ```
 
-Register the ticket type with [`linqr-codec`](adapters/linqr-codec/README.md).
-It resolves fields against the derived schema and produces a `WireQuery`.
-A JSON client can send that same request directly. Bind either request to
-the caller's restricted source and execute it through `linqr-wire`.
+Want the console to keep that number up to date? Give it a word of your own.
 
-The application decides which entities to register, how to interpret custom
-clauses and which grants apply. [See the execution paths](docs/ARCHITECTURE.md#embedding-linqr).
-When using the codec from this branch, take all crates from the
-[same checkout or revision](docs/COMPATIBILITY.md#choose-dependencies).
-
-## How can a Rust closure do that?
-
-`#[derive(Queryable)]` generates a typed stand-in for a row. LinqR runs a
-pure closure against that proxy and records the comparisons and branches.
-Rust checks the field names and types. Captured values become parameters.
-
-A closure may run more than once to explore short-circuit branches. For
-branch-heavy expressions, `q!` lowers syntax in one pass.
-[Capture rules and limits](docs/QUERY.md#capture-a-predicate) explain both forms.
-
-A source must preserve the meaning of each supported operation. A feed,
-for example, refuses an unbounded sort before polling. Execution costs also
-depend on the source. Some adapters evaluate part of a query locally.
-Check the [provider guide](docs/PROVIDERS.md) for execution details and
-the [conformance matrix](docs/PROVIDERS.md#conformance-matrix) for tested behavior.
-
-## Pick your entry point
-
-| Starting point | What LinqR gives you | Where to look |
-| --- | --- | --- |
-| **Rust (`SQLx` / `Itertools`)** | Dynamic filters (`.when`, `.when_some`), stateless keyset pagination (`.seek_after`), index DDL advice, and zero-Tokio core that works inside your existing `sqlx` pools & transactions. | [Operator quicksheet](docs/QUICKSHEET.md) · [Providers & SQLx](docs/PROVIDERS.md) |
-| **.NET (`LINQ` / `EF Core`)** | Detached `Plan` & `Filter` values (`Specification` pattern), direct `left_join` & semi-joins (`has`/`lacks`), single-pass `summarize`, and `#[rules]` domain policies. | [.NET LINQ capability matrix](docs/LINQ-COMPARISON.md) |
-| **Live applications** | A running answer over arrivals, refreshed answers on signals and routing for standing filters. | [Stream examples](adapters/linqr-stream/README.md) · [Choosing an observation](docs/ARCHITECTURE.md#what-is-changing) |
-| **AI Agents & Multi-Tenant APIs** | Sealed `.scoped(..)` tenant handles, deny-by-default `Guard` column permissions, field veiling, Cedar policy lifting, and `linqr-wire` JSON / MCP descriptors. | [Worked scenarios](docs/SCENARIOS.md) · [Choosing a source](docs/PROVIDERS.md) |
-
----
-
-## Quick start
-
-> **[Prelude](VISION.md#prelude)** covers releases before 1.0. APIs can change between releases. This README describes the checked-out revision.
-
-1. Add `linqr` to your project ([add adapters](docs/COMPATIBILITY.md#choose-dependencies) like `linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, or `linqr-stream` as needed):
-
-   ```sh
-   cargo add linqr
-   ```
-
-2. Import the prelude and derive `Queryable` on your row struct:
-
-   <!-- example: ticket -->
-   ```rust
-   use linqr::prelude::*;
-
-   #[derive(Debug, Queryable)]
-   struct Ticket {
-       id: i64,
-       open: bool,
-       assignee: Option<String>,
-       points: i64,
-   }
-   ```
-
-3. Query a `Vec<Ticket>` right away with `.run()?`, or `.await?` in async code - no database server or async runtime required. ([Build the standalone 4-row example](docs/wiki/Run-the-example.md))
-
-**Using a coding agent?** Point it at [`skills/linqr/SKILL.md`](skills/linqr/SKILL.md) or install the repository skill directly:
-```sh
-npx skills add sylin-org/LinqR
+```text
+tickets where open = true and assignee is null count watch
 ```
 
----
+[Build the console](docs/wiki/Build-a-query-language.md) with `linqr-codec`
+and `linqr-wire`. LinqR parses the command and checks the query against
+the permissions you supply. Your application decides what `watch` does.
 
-## Documentation map
+The same `Ticket` type can also tell a dashboard or coding assistant
+[which fields it can ask about](docs/wiki/Build-a-query-language.md#how-does-a-tool-know-what-to-ask).
 
-| Goal | Start here |
-| --- | --- |
-| Learn step-by-step through one problem | [The Wiki Tour](https://github.com/sylin-org/LinqR/wiki) |
-| Look up an operator or semantic rule | [Operator quicksheet](docs/QUICKSHEET.md) · [Query reference](docs/QUERY.md) |
-| Choose a database, file, stream or wire adapter | [Choosing a source & conformance matrix](docs/PROVIDERS.md) |
-| Validate batches, audit rows, or bridge Cedar / Garde | [Batch validation](docs/SCENARIOS.md#12-validate-a-batch-and-audit-stored-rows) · [Policy boundary](docs/SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary) |
-| Troubleshoot a trait or macro error | [Reading compiler diagnostics](docs/DIAGNOSTICS.md) |
-| Build and certify a new storage adapter | [Adapter author guide](docs/ADAPTERS.md) · [Verification & benchmarks](docs/VERIFICATION.md) |
-| Understand the architecture, ADRs, and roadmap | [Vision](VISION.md) · [Architecture](docs/ARCHITECTURE.md) · [ADRs](docs/adr/README.md) · [Architecture proposal and delivery plan](docs/ROADMAP.md) |
+## Where to go next
 
-Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your choice · Development and architecture assisted by AI: [AI declaration and BoM](AI-DECLARATION.md) · [Security policy](SECURITY.md).
+- [Run the example](docs/wiki/Run-the-example.md) or [work through the tour](docs/wiki/Home.md).
+- [Find a recipe](docs/SCENARIOS.md), [look up query semantics](docs/QUERY.md) or [choose a source](docs/PROVIDERS.md).
+- [Read the API docs](https://docs.rs/linqr) or [use the coding agent guide](skills/linqr/SKILL.md).
+
+This README follows the checkout. Before 1.0, APIs can change between
+releases. [Choose compatible dependencies](docs/COMPATIBILITY.md#choose-dependencies).
+
+[Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Security](SECURITY.md) · [AI declaration and BoM](AI-DECLARATION.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)

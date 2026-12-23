@@ -1,6 +1,6 @@
 # Where did the work happen?
 
-[Home](Home.md) · [Run the example](Run-the-example.md) · [Check a rule](Test-a-rule.md) · [Build a queue](Build-a-queue.md) · [Follow the count](Follow-a-count.md) · **Inspect a query**
+[The LinqR tour](Home.md) · A closer look at [the SQLite example](Follow-a-count.md)
 
 A count of two tells you nothing about how many rows crossed the database
 boundary. Inspect the exact question you plan to run.
@@ -43,8 +43,7 @@ only wants estimates above zero, express that decision before dividing.
 
 <!-- example: wiki_guard -->
 ```rust
-let estimated = queue.query(|t| t.points > 0)
-    .select(|t| 120 / t.points).count().run()?;
+let estimated = queue.query(|t| t.points > 0).select(|t| 120 / t.points).count().run()?;
 assert_eq!(estimated, 4);
 ```
 
@@ -55,4 +54,4 @@ A provider that cannot preserve an operation must return an error.
 [Check the four kinds of storage error](../PROVIDERS.md#errors) and the
 [provider matrix](../PROVIDERS.md#conformance-matrix) before moving a query.
 
-**End of the tour.** Reference: [Read a compiler error](../DIAGNOSTICS.md) · [Worked examples](../SCENARIOS.md) · [Verify an adapter](../ADAPTERS.md#verify-before-claiming-support)
+[Back to the tour](Home.md) · [Read a compiler error](../DIAGNOSTICS.md) · [Find a recipe](../SCENARIOS.md)

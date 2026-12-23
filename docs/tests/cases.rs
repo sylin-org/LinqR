@@ -32,34 +32,57 @@ mod readme {
         let tickets = backlog();
         for t in &tickets {
             let open = if t.open { "Yes" } else { "No" };
-            let assignee = t.assignee.as_deref().unwrap_or(" - ");
+            let assignee = t.assignee.as_deref().unwrap_or("—");
             shown(&format!("| {} | {open} | {assignee} | {} |", t.id, t.points));
         }
         example!(readme_count);
-        shown(&format!("t.assignee.is_none()).count().run()?; // {waiting}"));
-        assert_eq!(waiting, 2);
+        shown(&format!("t.assignee.is_none()).count().run()?; // {count}"));
+        assert_eq!(count, 2);
+        example!(readme_ids);
+        shown(&format!("tickets.select(|t| t.id).run()?; // {ids:?}"));
+        assert_eq!(ids, [41, 42, 43, 44]);
+        example!(readme_open);
+        shown("tickets.query(|t| t.open).run()?; // tickets 41, 42 and 43");
+        assert_eq!(open.iter().map(|t| t.id).collect::<Vec<_>>(), [41, 42, 43]);
+        example!(readme_waiting);
+        shown("t.assignee.is_none()).run()?; // tickets 41 and 43");
+        assert_eq!(waiting.iter().map(|t| t.id).collect::<Vec<_>>(), [41, 43]);
 
         example!(readme_rule);
-        let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
-        shown(&format!("tickets.apply(&unassigned).count().run()?; // {count}"));
+        let ids: Vec<i64> = queue.iter().map(|t| t.id).collect();
+        shown(&format!("tickets.apply(&waiting).count().run()?; // {count}"));
         shown(&format!(
-            "tickets.apply(&unassigned).run()?; // tickets {} and {}",
+            "tickets.apply(&waiting).run()?; // tickets {} and {}",
             ids[0], ids[1]
         ));
         assert_eq!((count, ids), (2, vec![41, 43]));
 
-        example!(readme_first);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].id, 43);
-        shown(&format!(".run()?; // ticket {}", first[0].id));
-
+        example!(provider_filter);
+        assert_eq!(local, 2);
         example!(ticket_table);
+        assert_eq!(stored, 2);
         example!(readme_database);
-        shown(&format!("table.apply(&unassigned).count().await?; // {count}"));
+        shown(&format!("table.apply(&waiting).count().await?; // {count}"));
         assert_eq!(count, 2);
-        let predicate = linqr_sqlx::compile_postgres_where(&unassigned)?;
-        shown(&format!("compiles to `{}`", predicate.sql()));
+        example!(readme_rows);
+        assert_eq!(rows.position(), 2);
+        example!(pg_waiting);
+        let providers = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../PROVIDERS.md"));
+        assert!(providers.contains(&format!("compiles to `{}`", predicate.sql())));
 
+        {
+            let incoming = futures_util::stream::iter(backlog());
+            example!(readme_feed);
+            assert_eq!(updates.await?, [1, 2]);
+        }
+        let before = backlog().remove(0);
+        let after = Ticket { assignee: Some("Jo".into()), ..before };
+        example!(readme_transition);
+        assert_eq!(change, Transition::Exited);
+
+        example!(readme_proposed);
+        shown(&format!("tickets.apply(&proposed).count().run()?; // {count}"));
+        assert_eq!(count, 2);
         example!(readme_change);
         shown(&format!(
             "tickets.apply(&joining).select(|t| t.id).run()?; // {joins:?}"
@@ -68,14 +91,6 @@ mod readme {
             "tickets.apply(&leaving).select(|t| t.id).run()?; // {leaves:?}"
         ));
         assert_eq!((joins, leaves), (vec![42], vec![41]));
-
-        {
-            let feed = linqr_stream::Feed::replay(backlog());
-            example!(readme_feed);
-            assert_eq!(updates.await?, [1, 2]);
-        }
-
-        example!(readme_transition);
 
         {
             #[derive(Queryable)]
@@ -90,7 +105,7 @@ mod readme {
                 TenantTicket { id: 1, tenant_id: 42, open: true },
                 TenantTicket { id: 2, tenant_id: 99, open: true },
             ])?;
-            example!(readme_scope);
+            example!(provider_scope);
             // Nothing written after the scope takes it off.
             let widened = (&tenant_table)
                 .query(|t| t.open)
@@ -103,7 +118,7 @@ mod readme {
         // Three tickets are worth eight points or more.
         assert_eq!(tickets.query(|t| t.points >= 8).count().run()?, 3);
         let widened = table
-            .scoped_filter(&unassigned)
+            .scoped_filter(&waiting)
             .query(|t| t.points >= 8)
             .or(|_| true)
             .count()
@@ -147,8 +162,17 @@ mod wiki {
         let tickets = backlog();
         example!(wiki_count);
         assert_eq!(count, 2);
+        example!(wiki_reuse);
+        assert_eq!(count, 2);
+        example!(wiki_handoff);
+        let flagged: Vec<_> = findings.iter().map(|(t, _)| t.id).collect();
+        assert_eq!(flagged, [41, 43]);
+        assert!(findings.iter().all(|(_, issues)| {
+            issues.len() == 1 && issues[0].description == "Assign an owner"
+        }));
         example!(wiki_rules);
-        assert_eq!(tickets.apply(&proposed).count().run()?, count);
+        assert_eq!((today, tomorrow), (2, 2));
+        assert_eq!(today, count);
         example!(wiki_difference);
         example!(wiki_ids);
         assert_eq!((added, removed), (vec![42], vec![41]));
@@ -160,6 +184,9 @@ mod wiki {
     #[test]
     fn stage_order_and_errors() -> anyhow::Result<()> {
         let tickets = backlog();
+        example!(wiki_first);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, 43);
         example!(wiki_rank);
         example!(wiki_windows);
         assert_eq!(open_in_top_two, [43]);
@@ -172,11 +199,81 @@ mod wiki {
     }
 
     #[test]
+    fn edits() -> anyhow::Result<()> {
+        let tickets = backlog();
+        example!(wiki_edit);
+        example!(wiki_router);
+        assert!(matches!(changes.as_slice(), [
+            (a, Delta::Exited(old)), (b, Delta::Entered(new))
+        ] if *a == queue && *b == jo && old.id == 41 && new.id == 41));
+        Ok(())
+    }
+
+    #[test]
+    fn console() -> Result<(), Box<dyn std::error::Error>> {
+        example!(wiki_codec);
+        example!(wiki_answer);
+        example!(wiki_discovery);
+        let points = &schema["properties"]["points"];
+        assert_eq!(points["type"], "integer");
+        assert!(points["x-linqr-usages"].is_array());
+        assert!(command.clauses.is_empty());
+        let all = codec.decode("tickets count")?;
+        assert_eq!(
+            all.query.answer_sync(&tickets, Some(&permit), limits)?,
+            WireResponse::Count(3)
+        );
+        let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
+        assert!(readme.contains(&format!("{input} watch")));
+        Ok(())
+    }
+
+    #[test]
+    fn watched_command() -> Result<(), Box<dyn std::error::Error>> {
+        example!(wiki_cli);
+        // Replace the test harness arguments with the command a reader sees.
+        drop(input);
+        let page = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
+        let input = page.lines().find(|line| line.ends_with(" count watch")).unwrap().to_owned();
+        example!(wiki_watch);
+        assert!(command.clauses.has_flag("watch"));
+        assert_eq!(
+            command.query.answer_sync(&edited, Some(&permit), limits)?,
+            linqr_wire::WireResponse::Count(1)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn arrivals_and_refresh() -> anyhow::Result<()> {
+        use linqr_sqlite::Sqlite;
+        use linqr_stream::Feed;
+        let tickets = backlog();
+        example!(wiki_question);
+        let db = Sqlite::in_memory()?;
+        let table = db.create_table::<Ticket>()?;
+        db.insert(&tickets)?;
+        example!(wiki_ask);
+        assert_eq!((local, stored), (2, 2));
+        example!(wiki_cursor);
+        assert_eq!(rows.position(), 2);
+        example!(wiki_replay);
+        assert_eq!(updates, [1, 2]);
+        {
+            let incoming = futures_util::stream::iter(backlog());
+            example!(wiki_live);
+        }
+        example!(wiki_refresh);
+        assert!(counts.try_next().await?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn follow_and_inspect() -> anyhow::Result<()> {
         example!(wiki_sources);
         main().unwrap();
         let tickets = backlog();
-        let reviews = Ticket::filter(|t| t.open && t.points >= 8).count();
+        let reviews = Ticket::filter(|t| t.open && t.assignee.is_none()).count();
         let db = Sqlite::in_memory()?;
         let table = db.create_table::<Ticket>()?;
         db.insert(&tickets)?;

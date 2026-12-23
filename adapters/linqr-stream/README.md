@@ -1,48 +1,55 @@
 # linqr-stream
 
-Query a stream of Rust rows with [`linqr`](https://crates.io/crates/linqr) and
-follow changes to a saved answer.
+**How many tickets arrived needing review?** Save the filter you use for
+the queue and follow its count as new tickets arrive.
 
-`Feed` evaluates filters, projections, windows and aggregates in arrival
-order. It stops polling when its input closes, a `take` window fills or the
-consumer drops the reader. It refuses sorting, grouping, distinct rows and
-joins before the first poll. `feed.changes(&question)` folds arrivals into a
-running answer, and `watch_on` re-runs a saved question on a signal.
-
-`Feed::new(stream)` reads any stream of rows. `Feed::replay(rows)` delivers rows
-you already hold and then ends. Read `changes` as a stream, or await it on a
-feed that ends to collect every answer in order.
-
-## Example
+## Replay four tickets
 
 ```rust
 use linqr::prelude::*;
 use linqr_stream::Feed;
 
 #[derive(Queryable)]
-struct Ticket {
-    id: i64,
-    open: bool,
-    points: i64,
-}
+struct Ticket { id: i64, open: bool, assignee: Option<String> }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let reviews = Ticket::plan().query(|t| t.open && t.points >= 8).count();
-
-    // `Feed::new` reads any `Stream`. `Feed::replay` delivers these rows and ends.
+    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+    let reviews = waiting.count();
     let feed = Feed::replay(vec![
-        Ticket { id: 41, open: true, points: 3 },
-        Ticket { id: 42, open: true, points: 8 },
-        Ticket { id: 43, open: true, points: 13 },
+        Ticket { id: 41, open: true, assignee: None },
+        Ticket { id: 42, open: true, assignee: Some("Jo".into()) },
+        Ticket { id: 43, open: true, assignee: None },
+        Ticket { id: 44, open: false, assignee: None },
     ]);
 
-    // One answer each time the count changes.
     let answers = feed.changes(&reviews).await?;
     assert_eq!(answers, [1, 2]);
     Ok(())
 }
 ```
+
+Only tickets 41 and 43 move the count. Awaiting the replay collects both
+answers because the input ends. For a live stream, use `Feed::new(incoming)`
+and [read one update at a time](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md#what-if-the-stream-never-ends).
+
+## What if Jo picks up ticket 41?
+
+Two tickets arrived needing review. Only one still needs an owner.
+
+- To show how many are waiting **now**, refresh a saved question with
+  `table.watch_on(&reviews, signals)` after each change.
+- To find out **which tickets** joined or left, use `watch_keyed_on`
+  with a stable key or pass complete snapshots to `watch_keyed_snapshots`.
+
+[Follow the edit](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md).
+
+## Which queries work on a feed?
+
+A feed evaluates filters, projections, windows and aggregates in arrival
+order. It stops polling when the input closes, a `take` window fills or
+the consumer drops the reader. It refuses sorting, grouping, distinct
+rows and joins before the first poll.
 
 ## Documentation
 

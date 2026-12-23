@@ -51,7 +51,7 @@ linqr-sqlite = { path = "../LinqR/adapters/linqr-sqlite" }
 
 ## Choose dependencies
 
-Start with the [core dependency](../README.md#quick-start) from crates.io. To
+Start with the [core dependency](wiki/Run-the-example.md) from crates.io. To
 build from a checkout or from Git instead, take every LinqR crate from the same place.
 
 - For collections, policies (`policy` default), guards (`guard` default), static

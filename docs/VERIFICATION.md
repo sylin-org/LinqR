@@ -106,8 +106,8 @@ nested decimal SQL size separately from query execution.
 the examples in [its README](../core/linqr/README.md) and bundled [SKILL.md](../core/linqr/SKILL.md).
 Run `cargo test --locked -p linqr-doc-tests` to execute the published Rust examples
 in `README.md`, `docs/*.md` and `docs/wiki/*.md` via `docs/tests/cases.rs`. The same run
-compares each figure the README prints with the result it describes: the ticket rows,
-the answer beside each query and the PostgreSQL predicate. It also checks every
+checks the ticket rows and answers in the README, the PostgreSQL predicate
+in the provider guide and the console command in the tour. It also checks every
 compiler message quoted in [Read a compiler error](DIAGNOSTICS.md) against the
 recorded case the page names. Each adapter's README example compiles with that
 crate's own documentation tests. The SQLx and MongoDB examples need a server

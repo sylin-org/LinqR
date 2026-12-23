@@ -1,23 +1,23 @@
-//! Load-once hot query-language codec, declarative host-clause dialect bootloader,
-//! and prepared decode cache for [`linqr`] and [`linqr_wire`].
+//! Give a Rust application a text query language over its own types.
 //!
-//! Register your `#[derive(Queryable)]` entities and declarative host clauses
-//! **once** at boot into an immutable, `Send + Sync` [`Codec`] (or wrap it in
-//! [`HotCodecCache`]), and immediately get:
+//! A support console can accept `tickets where open = true count`.
+//! Register the ticket type once with [`Codec::builder`]. [`Codec::decode`]
+//! checks field names and literal types, then returns a [`linqr_wire::WireQuery`]
+//! and any clauses the application registered. The application supplies the
+//! caller's permissions when it runs the query.
 //!
-//! - Full LinqR relational text grammar (`where`, `orderby`, `select`,
-//!   `distinct`, `skip`, `take`, `count`, `exists`) compiled into
-//!   [`linqr_wire::WireQuery`] with schema-typed literals, exact UTF-8 byte
-//!   spans, and closest-match typo suggestions.
-//! - Declarative host extension clauses ([`ClauseKind::Flag`],
-//!   [`ClauseKind::KeywordValue`], [`ClauseKind::KeyValue`],
-//!   [`ClauseKind::NestedQuery`]) with boot-time collision checks against
-//!   reserved LinqR keywords.
-//! - Bidirectional formatting ([`Codec::encode`], [`Codec::encode_clauses`])
-//!   and self-describing grammar export ([`Codec::describe`]).
-//! - Hot in-memory prepared decode cache ([`HotCodecCache`]) keyed by
-//!   `(entity, input, epoch)` with hit/miss/eviction telemetry and instant
-//!   epoch invalidation.
+//! # What can a user type?
+//!
+//! The built-in clauses are `where`, `orderby`, `select`, `distinct`, `skip`,
+//! `take`, `count` and `exists`. Add a [`ClauseKind::Flag`] like `watch`,
+//! a [`ClauseKind::KeywordValue`], a [`ClauseKind::KeyValue`] or a
+//! [`ClauseKind::NestedQuery`]. Your application implements their meaning.
+//! Use [`ClauseBag::reject_unhandled`] to catch any it missed.
+//!
+//! [`Codec::describe`] lists the grammar. [`Codec::encode`] formats a decoded
+//! command. Parse errors include UTF-8 byte spans and spelling suggestions.
+//! For repeated input, [`HotCodecCache`] caches decoded commands by entity,
+//! input and epoch.
 
 // The crate README compiles and runs with the documentation tests.
 #[cfg(doctest)]

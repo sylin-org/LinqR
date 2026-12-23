@@ -1,10 +1,21 @@
 # linqr
 
-**Define a rule once in Rust.** Run it on a collection, check how a
-proposed rule differs, or use adapters to query a database and follow
-changing answers. Your application owns the data and decides who may ask.
+**LinqR makes Rust domains queryable across sources, interfaces and time.**
 
-Your team needs to know how many open tickets nobody has picked up.
+Embed a query and rules engine in your application. Start with a filter
+on a collection. Add adapters to run it on a database, follow changes
+or let people and tools write their own queries.
+
+```sh
+cargo add linqr
+```
+
+[Run the example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Run-the-example.md) · [Take the tour](https://github.com/sylin-org/LinqR/wiki) · [Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md)
+
+## Which tickets need an owner?
+
+You have four tickets. Three are open. Jo has already picked up one of
+them. The dashboard needs a count and the support team needs the list.
 
 ```rust
 use linqr::prelude::*;
@@ -25,52 +36,45 @@ fn main() -> Result<(), linqr::EvalError> {
         Ticket { id: 44, open: false, assignee: None, points: 21 },
     ];
 
-    // How many open tickets has nobody picked up?
-    let waiting = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?;
-    assert_eq!(waiting, 2);
+    let ids = tickets.select(|t| t.id).run()?;
+    let open = tickets.query(|t| t.open).run()?;
+    assert_eq!(ids, [41, 42, 43, 44]);
+    assert_eq!(open.len(), 3);
 
-    // Name the rule so you write it once, then ask it for the rows.
-    let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
-    let rows = tickets.apply(&unassigned).run()?;
-    assert_eq!(rows.len(), waiting);
-
-    // Hand someone the tickets with the rule built in. Three tickets are worth
-    // eight points or more. Only ticket 43 is also open and unassigned.
-    let triage = (&tickets).scoped_filter(&unassigned);
-    let heavy = triage.query(|t| t.points >= 8).count().run()?;
-    assert_eq!(heavy, 1);
+    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+    let count = tickets.apply(&waiting).count().run()?;
+    let queue = tickets.apply(&waiting).select(|t| t.id).run()?;
+    assert_eq!(count, 2);
+    assert_eq!(queue, [41, 43]);
     Ok(())
 }
 ```
 
-## What else can the rule do?
+## What happens when Jo takes ticket 41?
 
-| Question | Start with |
-| --- | --- |
-| Which tickets would join a new queue? | `proposed.except(&unassigned)` selects newly eligible rows. The optional `verify` feature can also find a possible counterexample for supported expressions. |
-| Did an edit remove a ticket from the queue? | `unassigned.classify(Some(&before), Some(&after))` compares two versions of one ticket. |
-| How many arrivals have matched so far? | [`linqr-stream`](https://github.com/sylin-org/LinqR/tree/main/adapters/linqr-stream) folds matching arrivals. Use `watch_on` to refresh the current answer from a source on each signal. |
-| Can the database count them? | Use the [SQLx pool or transaction](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-sqlx/README.md) you already have, or compile the filter into a predicate for your own statement. |
-| Can a client ask for a subset? | Seal the row scope as in `triage`. A permit controls column uses. [`linqr-wire`](https://github.com/sylin-org/LinqR/tree/main/adapters/linqr-wire) accepts bounded JSON queries and describes them to tools. |
+The filter can tell you that ticket 41 left the queue. Give
+`waiting.classify(Some(&before), Some(&after))?` both versions of the
+ticket and it returns `Transition::Exited`.
+[Follow the edit](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md).
 
-The [overview](https://github.com/sylin-org/LinqR/blob/main/README.md)
-follows the rule across sources. Plans are typed Rust values within a
-process. External requests are checked at the application boundary.
+## What if the rule changes?
+
+Suppose the team starts reviewing every open ticket worth eight points
+or more. The count stays at two. The queue changes to **42 and 43**.
+[Compare the filters](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Test-a-rule.md)
+to find who joins and who leaves.
 
 ## How it works
 
-`#[derive(Queryable)]` gives `Ticket` a typed stand-in for a row. LinqR runs
-your closure against the stand-in and records the comparisons it makes. A
-misspelled field or a mismatched type is a compile error. Values the closure
-captures become bound parameters.
+`#[derive(Queryable)]` gives LinqR a typed stand-in for a row. Rust checks
+the field names and types. LinqR records the comparisons and turns captured
+values into parameters. Keep closures pure because LinqR can call them
+more than once to follow different branches. The `q!` macro captures
+an expression in one pass.
 
-LinqR runs the closure once for each path through it. If two runs disagree it
-reports an error. It can't catch every impure closure, so keep yours pure, or
-wrap it in `q!(..)`, which is rewritten at compile time and called once.
-
-Every terminal returns a lazy `Exec`. Call `.run()` on a synchronous source or
-`.await` on any source. A query with no terminal returns all its rows. `linqr`
-has one required dependency, its own macro crate.
+Building a query reads no rows. Use `.run()?` on synchronous sources or
+`.await?` on any source. Leave off `count()` to get the matching rows.
+The core has one required dependency, its own macro crate.
 
 ## Features
 
@@ -84,24 +88,18 @@ has one required dependency, its own macro crate.
 
 `full` enables `policy`, `guard`, `verify` and `router`.
 
-## Adapters
+## Where else can the query run?
 
-| Source | Crate |
-| --- | --- |
-| SQLite with a bundled library | `linqr-sqlite` |
-| PostgreSQL and SQLite through SQLx | `linqr-sqlx` |
-| MongoDB | `linqr-mongodb` |
-| JSON documents in memory | `linqr-jsondoc` |
-| Streams of rows | `linqr-stream` |
-| Directory entries and file changes | `linqr-fs` |
-| Cedar policies, Garde validation, JSON requests | `linqr-cedar`, `linqr-garde`, `linqr-wire` |
+Use the same filter with a [database or a stream](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md).
+The [provider guide](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md)
+lists adapters, supported operations and execution limits.
+
+To let users write their own queries, [build a support console](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md).
+Your application decides which rows and fields a caller may use.
 
 ## Documentation
 
-[Overview](https://github.com/sylin-org/LinqR/blob/main/README.md) · [Agent skill](https://github.com/sylin-org/LinqR/blob/main/skills/linqr/SKILL.md) · [Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) ·
-[Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md) · [Worked examples](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) ·
-[Compiler errors](https://github.com/sylin-org/LinqR/blob/main/docs/DIAGNOSTICS.md) ·
-[Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Tests and benchmarks](https://github.com/sylin-org/LinqR/blob/main/docs/VERIFICATION.md)
+[Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) · [Recipes](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) · [Compiler errors](https://github.com/sylin-org/LinqR/blob/main/docs/DIAGNOSTICS.md) · [Agent guide](https://github.com/sylin-org/LinqR/blob/main/skills/linqr/SKILL.md)
 
 ## Versions
 

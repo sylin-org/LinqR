@@ -1,12 +1,54 @@
-# Could anyone qualify under the new rule alone?
+# The count is still two. Who moved?
 
-[Home](Home.md) · [Run the example](Run-the-example.md) · **Check a rule** · [Build a queue](Build-a-queue.md) · [Follow the count](Follow-a-count.md) · [Inspect a query](Inspect-a-query.md)
+[The LinqR tour](Home.md) · 5 of 6
 
-Suppose the queue is empty. Running `proposed.except(&current)` over it
-finds nobody. Would that still be true tomorrow?
+Return to the original four tickets, before Jo picked up ticket 41.
+The team proposes reviewing every open ticket worth at least eight
+points, whoever owns it.
 
+Add these lines before `Ok(())` in [the first program](Run-the-example.md).
+
+<!-- example: wiki_rules -->
+```rust
+let current = Ticket::filter(|t| t.open && t.assignee.is_none());
+let proposed = Ticket::filter(|t| t.open && t.points >= 8);
+
+let today = tickets.apply(&current).count().run()?;
+let tomorrow = tickets.apply(&proposed).count().run()?;
+println!("Current {today}, proposed {tomorrow}");
+```
+
+Both counts are **2**. Would you tell the team nothing changed?
+
+## Ask what changed
+
+<!-- example: wiki_difference -->
+```rust
+let entering = proposed.except(&current);
+let leaving = current.except(&proposed);
+```
+
+`proposed.except(&current)` means “qualifies under the proposal and
+doesn't qualify today.” Both results are filters. Apply them to the backlog.
+
+<!-- example: wiki_ids -->
+```rust
+let added = tickets.apply(&entering).select(|t| t.id).run()?;
+let removed = tickets.apply(&leaving).select(|t| t.id).run()?;
+println!("Entering {added:?}, leaving {removed:?}");
+```
+
+**Ticket 42 enters. Ticket 41 leaves.** Ticket 43 stays. Ticket 44 is
+closed, so even 21 points won't put it in the queue.
+
+Try changing `>= 8` to `> 8`. Ticket 42 sits exactly on the boundary.
+Now nobody enters and ticket 41 still leaves. Restore `>= 8` before continuing.
+
+## What if the queue is empty?
+
+The difference between two empty lists tells you little about tomorrow.
 For supported expressions, LinqR can construct a ticket that distinguishes
-two rules. You can do this before connecting a database or writing a fixture.
+the rules even when you have no data.
 
 ## Ask for a counterexample
 
@@ -40,7 +82,5 @@ Check `change.added` before drawing a conclusion.
 The last two cases can both yield `None` from `materialize`. Check
 `change.removed` for the other direction.
 
-Use `compare` to reason about possible rows. Run [the difference](Home.md#ask-what-changed)
-on your own tickets to find the actual impact.
-
-**Next:** [Build a queue](Build-a-queue.md) · Reference: [Verification semantics](../QUERY.md#bind-and-compare-filters)
+[Read about verification limits](../QUERY.md#bind-and-compare-filters) or
+[let the support team write its own queries →](Build-a-query-language.md)

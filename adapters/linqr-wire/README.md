@@ -1,35 +1,13 @@
 # linqr-wire
 
-Accept a query as JSON from an untrusted client and run it as a typed
-[`linqr`](https://crates.io/crates/linqr) plan.
+Let a client ask for data in JSON. Your application supplies the source,
+the caller's permissions and the result limit. LinqR checks the request
+and returns the permitted answer.
 
-`WireQuery` deserializes a filter, an order, a projection and a window, then
-compiles them against an entity's schema. Values bind as parameters. A
-`Permit` decides which columns a request can filter, sort and return, and a
-refused column reports the refusal and nothing about its type. The `execute_*`
-methods ask the permit and any grant the source carries before they read an
-operand. Rows come back as JSON objects, with veiled columns already replaced.
+## Which tickets can this caller see?
 
-A request is bounded whatever it holds. `WireLimits` gives every request a row
-limit. A field sorts once, a filter nests at most 64 levels, and its `in` lists
-hold at most 1,024 values together. Read from text, a chain of `and` or `or`
-meets the JSON reader's own nesting limit first and reads to 63 levels. An error
-message escapes control characters and shortens long request text. Limit the
-size of the request body where you receive it.
-
-A value a row returns is a literal a request can send back. A byte string is
-hex, with or without `0x`; base64 is read only after `base64:`. A day is
-`YYYY-MM-DD`, and a year outside 0000 to 9999 carries its sign: `-0044-03-15`,
-`+10000-01-01`. Unit enums use their canonical `QueryableEnum::VARIANTS` names
-(customizable with `#[linqr(rename_all = "...")]` / `#[linqr(rename = "...")]`).
-Veiled columns are masked in row projections and refused in `distinct`,
-`group_by`, and `summarize`/`aggregates` so masked values cannot leak through
-grouping or reductions.
-
-`entity_json_schema` and `mcp_query_tool_descriptor` describe the permitted
-surface as JSON Schema and as an MCP tool, for REST endpoints and agents.
-
-## Example
+The client asks for open tickets, biggest first. Ticket 43 has the highest
+score but belongs to a different tenant.
 
 ```rust
 use linqr::guard::Permit;
@@ -68,6 +46,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+The caller gets **42 and 41**. Even a request for every ticket stays
+inside the tenant filter.
+
+## What if the request comes from a console?
+
+[`linqr-codec`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-codec/README.md)
+turns a text command into the same `WireQuery`. Use `answer_sync` or
+`answer_async` to dispatch a request that can also ask for a count or
+another result type.
+
+## Check fields and limits
+
+`WireQuery` deserializes a filter, an order, a projection and a window, then
+compiles them against an entity's schema. Values bind as parameters. A
+`Permit` decides which columns a request can filter, sort and return, and a
+refused column reports the refusal and nothing about its type. The `execute_*`
+methods ask the permit and any grant the source carries before they read an
+operand. Rows come back as JSON objects, with veiled columns already replaced.
+
+A request is bounded whatever it holds. `WireLimits` gives every request a row
+limit. A field sorts once, a filter nests at most 64 levels, and its `in` lists
+hold at most 1,024 values together. Read from text, a chain of `and` or `or`
+meets the JSON reader's own nesting limit first and reads to 63 levels. An error
+message escapes control characters and shortens long request text. Limit the
+size of the request body where you receive it.
+
+A value a row returns is a literal a request can send back. A byte string is
+hex, with or without `0x`; base64 is read only after `base64:`. A day is
+`YYYY-MM-DD`, and a year outside 0000 to 9999 carries its sign: `-0044-03-15`,
+`+10000-01-01`. Unit enums use their canonical `QueryableEnum::VARIANTS` names
+(customizable with `#[linqr(rename_all = "...")]` / `#[linqr(rename = "...")]`).
+Veiled columns are masked in row projections and refused in `distinct`,
+`group_by`, and `summarize`/`aggregates` so masked values cannot leak through
+grouping or reductions.
+
+`entity_json_schema` and `mcp_query_tool_descriptor` describe the permitted
+surface as JSON Schema and as an MCP tool, for REST endpoints and agents.
 
 ## Documentation
 

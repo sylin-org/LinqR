@@ -1,20 +1,13 @@
 # linqr-sqlx
 
-Run [`linqr`](https://crates.io/crates/linqr) queries on PostgreSQL and SQLite
-through [SQLx](https://crates.io/crates/sqlx), on a pool or inside a
-transaction the caller owns.
+Run [LinqR](https://crates.io/crates/linqr) queries through an existing
+SQLx pool or transaction on PostgreSQL or SQLite.
 
-Use `Postgres::pool`, `Postgres::connect` or `Postgres::tx` for PostgreSQL and
-`SqlxSqlite::pool`, `SqlxSqlite::connect` or `SqlxSqlite::tx` for SQLite. To
-add a LinqR question to a statement of your own, compile it and append it to a
-`sqlx::QueryBuilder` with `push_postgres` or `push_sqlite`.
+## Can I keep my SQL?
 
-A SQLx SQLite connection has none of the functions that `linqr-sqlite`
-registers. This crate refuses the expressions that need them. On PostgreSQL an
-evaluation error is a failed statement, which aborts an enclosing transaction
-unless a savepoint holds it.
-
-## Example
+Your dashboard needs a count. Your support team already has a SQL query
+that lists ticket IDs. Share one filter between the LinqR count and the
+`WHERE` clause of your own statement.
 
 ```rust
 use linqr::prelude::*;
@@ -46,6 +39,18 @@ async fn waiting(pool: &PgPool) -> Result<(usize, Vec<i64>), Box<dyn std::error:
     Ok((count, ids))
 }
 ```
+
+## Choose a connection
+
+Use `Postgres::pool`, `Postgres::connect` or `Postgres::tx` for PostgreSQL and
+`SqlxSqlite::pool`, `SqlxSqlite::connect` or `SqlxSqlite::tx` for SQLite. To
+add a LinqR question to a statement of your own, compile it and append it to a
+`sqlx::QueryBuilder` with `push_postgres` or `push_sqlite`.
+
+A SQLx SQLite connection has none of the functions that `linqr-sqlite`
+registers. This crate refuses the expressions that need them. On PostgreSQL an
+evaluation error is a failed statement, which aborts an enclosing transaction
+unless a savepoint holds it.
 
 ## Documentation
 

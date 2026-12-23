@@ -1,12 +1,16 @@
 # LinqR by example
 
-Start with a [yes-or-no question](#1-is-any-ticket-open), [reuse a filter](#4-does-this-rule-apply-to-another-queue),
-[join orders and items](#6-what-is-the-value-of-all-paid-order-items) or
-[follow a changing total](#19-render-a-total-and-follow-updates).
+Looking for a walk-through? [Take the ticket tour](wiki/Home.md).
+The recipes here stand on their own. [Look up an operator](QUICKSHEET.md)
+if you know its name.
 
-Import `linqr::prelude::*` and derive `Queryable` on the row types.
-The ticket examples use this `Vec` in the order shown.
-[Look up an operator](QUICKSHEET.md).
+- **Build a queue** · [First page](#3-which-tickets-go-on-the-first-page) · [Reuse a filter](#4-does-this-rule-apply-to-another-queue) · [Group by owner](#5-how-is-open-work-split-between-owners)
+- **Read live data** · [Process rows](#7-how-do-i-watch-open-tickets-as-they-arrive) · [Pull a page](#8-pull-the-next-page-when-the-caller-asks) · [Refresh a total](#19-render-a-total-and-follow-updates) · [Watch files](#16-which-rust-files-change)
+- **Join data** · [Total paid items](#6-what-is-the-value-of-all-paid-order-items) · [Orders missing items](#10-find-paid-orders-waiting-for-their-first-item) · [Qualifying groups](#20-which-orders-have-enough-qualifying-items)
+- **Check rules** · [Validate a batch](#12-validate-a-batch-and-audit-stored-rows) · [Audit a transaction](#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) · [Apply a policy](#15-reuse-a-filter-at-a-policy-boundary)
+
+Import `linqr::prelude::*` and derive `Queryable` on your row types.
+These recipes group tickets by numeric owner ID and use this separate fixture.
 
 | id | owner | open | points |
 | ---: | ---: | :---: | ---: |
@@ -28,11 +32,10 @@ let any_open = tickets.query(|t| t.open).exists().run()?;
 
 <!-- example: sum -->
 ```rust
-let open = tickets.query(|t| t.open);
-let points = open.sum(|t| t.points).run()?;
+let points = tickets.query(|t| t.open).sum(|t| t.points).run()?;
 ```
 
-**Result** · `21`. Binding `open` describes a query. Call `.run()?` when the caller also needs the rows:
+The three open tickets add up to **21 points**. If you also need the rows, collect them first.
 
 <!-- example: materialized -->
 ```rust
@@ -57,17 +60,17 @@ let first_page = tickets.query(|t| t.open)
 
 <!-- example: queue -->
 ```rust
-let priority_backlog = q!(Ticket => |t| t.open && t.points >= 8);
-let here = tickets.query(&priority_backlog).count().run()?;
-let elsewhere = other_queue.query(&priority_backlog).exists().run()?;
+let priority_backlog = Ticket::filter(|t| t.open && t.points >= 8);
+let here = tickets.apply(&priority_backlog).count().run()?;
+let elsewhere = other_queue.apply(&priority_backlog).exists().run()?;
 ```
 
-To save the ordering and window as well, build a full plan:
+Two tickets qualify here. None qualify in the other queue. Save the ordering
+and window too if you always want the biggest ticket first.
 
 <!-- example: next_id -->
 ```rust
-let top_open = Ticket::plan().query(&priority_backlog)
-    .order_by(|t| (t.points.desc(), t.id)).take(1);
+let top_open = priority_backlog.order_by(|t| (t.points.desc(), t.id)).take(1);
 let next_id = tickets.apply(&top_open).select(|t| t.id).one().run()?;
 ```
 
@@ -105,7 +108,9 @@ let items = db.collection_named::<OrderItem>("items");
 
 ## 7. How do I watch open tickets as they arrive?
 
-Save the projection once and attach a `Monitor` to each execution:
+For a [simple loop](wiki/Follow-a-count.md#show-each-ticket-as-it-arrives), call
+`rows().next().await?` on the query. To display progress alongside each ID,
+save the projection and attach a `Monitor` to each execution.
 
 <!-- example: watch_ids -->
 ```rust
@@ -147,7 +152,7 @@ let remote = collection
     .monitor(
         Monitor::new()
             .on_item(|id: &i64, _| show_id(*id))
-            .on_percent(|p| show_percent(p)),
+            .on_percent(show_percent),
     )
     .try_for_each::<linqr_store::StorageError, _>(async |_| Ok(()))
     .await?;
@@ -174,18 +179,16 @@ assert_eq!(pages.pull_sync(2)?, None);
 <!-- example: backlog -->
 ```rust
 let backlog = Ticket::plan().query(|t| t.open);
-let (count, points) = tickets.apply(&backlog)
-    .summarize(|g| (g.count(), g.sum(|t| t.points)))
-    .run()?;
+let workload = backlog.summarize(|g| (g.count(), g.sum(|t| t.points)));
+let (count, points) = tickets.ask(&workload).run()?;
 assert_eq!((count, points), (3, 21));
 ```
 
-Await the same summary on SQLite, PostgreSQL or MongoDB:
+Ask SQLite, PostgreSQL or MongoDB for the same summary.
 
 <!-- example: totals -->
 ```rust
-let totals = db.apply(&backlog)
-    .summarize(|g| (g.count(), g.sum(|t| t.points))).await?;
+let totals = db.ask(&workload).await?;
 ```
 
 ## 10. Find paid orders waiting for their first item
@@ -226,8 +229,8 @@ let waiting = orders.without(indexed.on(|o, i| o.id == i.order_id)).count().run(
 <!-- example: values -->
 ```rust
 let line_value = |i: &ProxyOf<OrderItem>| i.item_value * i.item_count;
-let values = items.select(&line_value).run()?;
-let total = items.sum(&line_value).run()?;
+let values = items.select(line_value).run()?;
+let total = items.sum(line_value).run()?;
 ```
 
 ## 12. Validate a batch and audit stored rows
@@ -348,6 +351,11 @@ let violations = db.audit(&valid_rate).await?;
 ```
 
 ## 19. Render a total and follow updates
+
+A dashboard needs an initial number, then a new one whenever the total
+changes. Supply a stream of signals from your application. `watch_on`
+refreshes the query after each signal and skips consecutive equal answers.
+For a running count of arrivals, use [a feed](wiki/Follow-a-count.md) instead.
 
 <!-- example: changes -->
 ```rust

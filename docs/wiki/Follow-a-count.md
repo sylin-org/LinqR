@@ -1,23 +1,76 @@
-# How many tickets need review right now?
+# What if the tickets live somewhere else?
 
-[Home](Home.md) · [Run the example](Run-the-example.md) · [Check a rule](Test-a-rule.md) · [Build a queue](Build-a-queue.md) · **Follow the count** · [Inspect a query](Inspect-a-query.md)
+[The LinqR tour](Home.md) · 3 of 6
 
-The team adopts the eight-point rule. You want to test the dashboard count
-locally, ask a database and follow new arrivals. Save the complete question
-before choosing where to run it.
+The dashboard counts open tickets without an owner. You want to check
+that number against a database and follow new tickets as they arrive.
 
-## Try three sources
+## Save the question
 
-Keep the import, `Ticket` and `backlog()` from [the ticket project](Run-the-example.md).
-Add the two adapters and a runtime.
+A filter says which tickets belong. Add `count()` to save **what you
+want back** as well.
+
+<!-- example: wiki_question -->
+```rust
+let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+let reviews = waiting.clone().count();
+```
+
+`count()` takes ownership of the filter. Cloning it keeps `waiting`
+available for the list. Neither line reads a ticket.
+
+## Ask a vector and a table
+
+<!-- example: wiki_ask -->
+```rust
+let local = tickets.ask(&reviews).run()?;
+let stored = table.ask(&reviews).await?;
+```
+
+Both return **2**. SQLite counts the matches inside the database.
+[Inspect the query](Inspect-a-query.md) to see what SQLite receives.
+
+## Show each ticket as it arrives
+
+The queue can display the first match while the database is still
+returning rows. Order by ID so ticket 41 appears before ticket 43.
+
+<!-- example: wiki_cursor -->
+```rust
+let mut rows = table.apply(&waiting).order_by(|t| t.id).rows();
+while let Some(ticket) = rows.next().await? {
+    println!("Waiting: {}", ticket.id);
+}
+```
+
+For a paged interface, [pull a batch of rows](../SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks)
+when the reader asks for more.
+
+## Follow new tickets
+
+`Feed::replay` sends the original four tickets through the query one at
+a time. Start with an empty feed and ask for each change to the count.
+
+<!-- example: wiki_replay -->
+```rust
+let feed = Feed::replay(tickets);
+let updates = feed.changes(&reviews).await?;
+```
+
+Ticket 41 makes the answer **1**. Ticket 42 already has an owner.
+Ticket 43 makes the answer **2**. Ticket 44 is closed. You get `[1, 2]`.
+
+## Run all three together
+
+Keep the prelude, `Ticket` and `backlog()` from [the first program](Run-the-example.md).
+Add the adapters and a runtime.
 
 ```sh
 cargo add linqr-sqlite linqr-stream
 cargo add tokio --features rt,macros
 ```
 
-Replace the original `main` function with this block. The SQLite database
-exists only for this run. The feed replays the four tickets in order.
+Replace the original `main` function with this block.
 
 <!-- example: wiki_sources -->
 ```rust
@@ -27,14 +80,19 @@ use linqr_stream::Feed;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = backlog();
-    let proposed = Ticket::filter(|t| t.open && t.points >= 8);
-    let reviews = proposed.count();
+    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+    let reviews = waiting.clone().count();
     let local = tickets.ask(&reviews).run()?;
 
     let db = Sqlite::in_memory()?;
     let table = db.create_table::<Ticket>()?;
     db.insert(&tickets)?;
     let stored = table.ask(&reviews).await?;
+
+    let mut rows = table.apply(&waiting).order_by(|t| t.id).rows();
+    while let Some(ticket) = rows.next().await? {
+        println!("Waiting: {}", ticket.id);
+    }
 
     let feed = Feed::replay(tickets);
     let updates = feed.changes(&reviews).await?;
@@ -45,40 +103,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Run `cargo run`. You should see `Vec 2, SQLite 2, feed [1, 2]`.
+Run `cargo run`. The final line reads `Vec 2, SQLite 2, feed [1, 2]`.
 
-## What did we reuse?
+## What if the stream never ends?
 
-- **The rule** `proposed` says which tickets qualify.
-- **The question** `reviews` adds what to return. Calling `count()` on the
-  detached rule consumes it and produces a reusable question.
-- **Each run** borrows that question. The vector counts locally. SQLite
-  computes the count in the database and returns one number.
-- **The subscription** starts empty and updates its answer as tickets arrive.
+Awaiting the whole replay works because it ends. For an ongoing stream,
+add `futures-util` and replace the replay and the lines that use `updates`
+with this loop. Supply your own `incoming` stream of tickets.
 
-| Arrival | Effect on the feed |
-| --- | --- |
-| 41 · open, 3 points | No qualifying ticket yet |
-| 42 · open, 8 points | Emit `1` |
-| 43 · open, 13 points | Emit `2` |
-| 44 · closed, 21 points | The count stays at two |
+<!-- example: wiki_live -->
+```rust
+use futures_util::TryStreamExt;
 
-The feed counts qualifying arrivals. It knows nothing about edits to rows
-already in the database. To refresh a database answer on a signal, use
-[`watch_on`](../SCENARIOS.md#19-render-a-total-and-follow-updates).
-Collecting every update works here because the replay ends. Read a live
-subscription one update at a time with `try_next().await?`.
+let mut updates = Feed::new(incoming).changes(&reviews);
+while let Some(count) = updates.try_next().await? {
+    println!("Arrivals needing review: {count}");
+}
+```
 
-## Change the threshold
+What happens to that number when someone picks up a ticket?
 
-Change `>= 8` to `>= 13` in the rule. Predict all three answers and
-update the two assertions before running again.
-
-<details>
-<summary>Check your prediction</summary>
-
-Only ticket 43 qualifies. The result is `Vec 1, SQLite 1, feed [1]`.
-
-</details>
-
-**Next:** [Inspect a query](Inspect-a-query.md) · Reference: [Choose another source](../PROVIDERS.md) · [Follow filesystem changes](../SCENARIOS.md#16-which-rust-files-change)
+[Next, follow an edit →](Watch-a-queue.md)

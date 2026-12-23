@@ -1,17 +1,90 @@
 # Choosing a source
 
-[First query](../README.md) · [Query reference](QUERY.md) · [Worked examples](SCENARIOS.md) · [Conformance matrix](#conformance-matrix)
+Where are the tickets? For a vector, `linqr` is enough. For a database,
+add its adapter. For new arrivals, wrap the stream in a `Feed`.
 
-The LinqR engine runs collection queries directly. Add a provider to use
-the same expressions on another source. A database provider translates the
-request and asks the database for the result. A stream provider processes
-rows as they arrive.
+[Find an adapter](#choose-an-adapter) · [Try three sources](wiki/Follow-a-count.md) · [Use an existing connection](#use-an-existing-connection) · [Check support](#conformance-matrix)
 
-Use `apply` to bind a [saved plan](QUERY.md#plans-filters-and-questions) or
-`ask` to answer a saved question. Every terminal returns a lazy `Exec` handle
-(`.await` across all sources; `.run()` on synchronous sources). The source
-determines which operations it can execute, how it delivers results and what it
-can report about progress. Unsupported operations return an [error](#errors).
+## Try the ticket queries
+
+Start with [four tickets](wiki/Run-the-example.md) in an async function
+that returns `Result`. Save the condition for an open ticket with no owner.
+
+<!-- example: provider_filter -->
+```rust
+let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+let reviews = waiting.clone().count();
+let local = tickets.ask(&reviews).run()?; // 2
+```
+
+Add `linqr-sqlite`. Copy the rows into a temporary table and ask it the same question.
+
+<!-- example: ticket_table -->
+```rust
+let db = linqr_sqlite::Sqlite::in_memory()?;
+let table = db.create_table::<Ticket>()?;
+db.insert(&tickets)?;
+let stored = table.ask(&reviews).await?; // 2
+```
+
+For a feed, add `linqr-stream`. This finite feed replays the same tickets in
+order and stands in for arrivals. Each subscription starts with its own empty input.
+
+<!-- example: ticket_feed -->
+```rust
+let feed = linqr_stream::Feed::replay(tickets);
+```
+
+Ask the feed to follow the count as the tickets arrive.
+
+<!-- example: ticket_changes -->
+```rust
+let updates = feed.changes(&reviews);
+```
+
+Await the answers of this finite feed. Tickets 41 and 43 qualify, so the count
+changes twice. For an unbounded feed,
+[read each answer as it arrives](wiki/Follow-a-count.md#what-if-the-stream-never-ends).
+
+<!-- example: ticket_answers -->
+```rust
+assert_eq!(updates.await?, [1, 2]);
+```
+
+A running sum must fit the output type at every observed prefix.
+For the values `[i64::MAX, 1, -1]`, a final sum fits in `i64` because the
+accumulator is wider. `changes` reports `ArithmeticOverflow` on the second
+arrival, when the running sum first exceeds `i64::MAX`.
+
+## What reaches the database?
+
+For the waiting queue, you can inspect the PostgreSQL predicate without
+opening a connection.
+
+<!-- example: pg_waiting -->
+```rust
+let predicate = linqr_sqlx::compile_postgres_where(&waiting)?;
+```
+
+The filter compiles to `(("open") AND (("assignee" IS NULL)))`.
+
+If every ticket also carries a tenant ID, restrict the table before
+applying a filter supplied by a caller.
+
+<!-- example: provider_scope -->
+```rust
+let tenant_table = table.scoped(|t| t.tenant_id == current_tenant);
+```
+
+The scope stays in effect even if a later filter accepts every row.
+For column permissions, see [the wire adapter](../adapters/linqr-wire/README.md).
+
+## Choose an adapter
+
+Use `apply` to bind a [saved plan](QUERY.md#plans-filters-and-questions)
+or `ask` to answer a saved question. Use `.await?` on any source or
+`.run()?` on a synchronous source. Unsupported operations return an
+[error](#errors).
 
 | Source | Dependency | Execution |
 | --- | --- | --- |
@@ -27,54 +100,20 @@ can report about progress. Unsupported operations return an [error](#errors).
 | Live streams | `linqr-stream` | `Feed` consumes arrivals. `watch_on` refreshes a question on a cloneable source when the application signals a change. |
 | Text queries | `linqr-codec` | [Decode a console command](../adapters/linqr-codec/README.md) into an entity name, a wire request and host clauses. The host chooses the source. |
 | Files | `linqr-fs` | [List entries or follow changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
-| Guarded wire JSON | `linqr-wire` | Exposes `Guard`-filtered JSON Schema / MCP descriptors (including operator-discriminated filter branches and `outputSchema`) and executes bounded JSON queries and analytical terminals (`rows`, `distinct`, `count`, `exists`, `summarize`, `group_by`, `istarts_with`, `iends_with`): every request has a row limit, a field sorts once, veiled columns are rejected on `group_by`, a filter nests at most 64 levels and its `in` lists hold at most 1,024 values together. Comparisons and `in` lists bind JSON numbers to the field’s float width. Values outside the finite range are refused. |
+| JSON queries | `linqr-wire` | [Check fields and permissions](../adapters/linqr-wire/README.md) and describe the permitted queries to clients and tools. |
 
-## Try the ticket queries
+### JSON request limits
 
-Use the [ticket type, rows and rules](../README.md) in an
-async function that returns `Result`. Add [the adapter dependencies](COMPATIBILITY.md#choose-dependencies)
-beside `linqr`.
+`linqr-wire` can describe the permitted fields and operators through
+JSON Schema and MCP tool descriptors. It supports row queries, `distinct`,
+`count`, `exists`, `summarize` and `group_by`, as well as text filters
+such as `istarts_with` and `iends_with`.
 
-For a disposable SQLite table, add `linqr-sqlite` and run this before asking the
-database. The table holds a copy of your vector's rows.
-
-<!-- example: ticket_table -->
-```rust
-let db = linqr_sqlite::Sqlite::in_memory()?;
-let table = db.create_table::<Ticket>()?;
-db.insert(&tickets)?;
-```
-
-For a feed, add `linqr-stream`. This finite feed replays the same tickets in
-order and stands in for arrivals. Each subscription starts with its own empty input.
-
-<!-- example: ticket_feed -->
-```rust
-let feed = linqr_stream::Feed::replay(tickets);
-```
-
-Ask the feed to follow a count. This one counts the open tickets worth eight
-points or more.
-
-<!-- example: ticket_changes -->
-```rust
-let reviews = Ticket::filter(|t| t.open && t.points >= 8).count();
-let updates = feed.changes(&reviews);
-```
-
-Await the answers of this finite feed. Tickets 42 and 43 qualify, so the count
-changes twice. For an unbounded feed,
-[read each answer as it arrives](SCENARIOS.md#19-render-a-total-and-follow-updates).
-
-<!-- example: ticket_answers -->
-```rust
-assert_eq!(updates.await?, [1, 2]);
-```
-
-A running sum must fit the output type at every observed prefix.
-For the values `[i64::MAX, 1, -1]`, a final sum fits in `i64` because the
-accumulator is wider. `changes` reports `ArithmeticOverflow` on the second
-arrival, when the running sum first exceeds `i64::MAX`.
+Each request has a row limit. A field can appear only once in the sort.
+Filters can nest up to 64 levels and contain up to 1,024 values across
+all `in` lists. You cannot group by a veiled column. Comparisons and
+`in` lists bind numbers at the field's float width and reject values
+outside its finite range.
 
 ## Use an existing connection
 

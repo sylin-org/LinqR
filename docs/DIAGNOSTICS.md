@@ -72,12 +72,12 @@ error[E0282]: type annotations needed
 ```
 
 Inside `.query(..)` the row type comes from the source. A `q!` on its own has
-none. Name the type before the closure. The result is a filter you can reuse.
+none. Name the type before the closure. Pass the resulting closure to `query`.
 
 <!-- example: diagnostic_named -->
 ```rust
 let cheap = q!(Product => |p| p.price < 300);
-let count = products.query(&cheap).count().run()?;
+let count = products.query(cheap).count().run()?;
 ```
 
 ## A value has a different type from its column

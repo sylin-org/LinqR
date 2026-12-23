@@ -1,27 +1,14 @@
-# LinqR
+# The LinqR tour
 
-**Ask your data a question in one line of Rust.** Run it on a collection, ask a
-database, or follow the answer as new rows arrive.
+**LinqR makes Rust domains queryable across sources, interfaces and time.**
 
-[Try it in Rust](Run-the-example.md) · [Choose a source](../PROVIDERS.md) · [Look up an operator](../QUICKSHEET.md)
-
-## The count is still two. Who moved?
-
-Your team is changing how it decides which tickets need review. The dashboard
-says two tickets qualify today. With the new rule, it still says two.
-
-**Would you tell the team that nothing changed?**
-
-Today, reviewers pick up open tickets that nobody owns. Given a `Vec<Ticket>`,
-you can ask how many in one line.
+Start with four support tickets and a dashboard that needs one number.
+**How many open tickets are waiting for an owner?**
 
 <!-- example: wiki_count -->
 ```rust
-let count = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?;
+let count = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?; // 2
 ```
-
-The answer is **2**. The closure describes which tickets qualify, `count()`
-says what you want back, and `run()` asks the vector for the answer.
 
 | Ticket | Open | Assignee | Points |
 | ---: | :---: | --- | ---: |
@@ -30,49 +17,17 @@ says what you want back, and `run()` asks the vector for the answer.
 | 43 | Yes | — | 13 |
 | 44 | No | — | 21 |
 
-The proposal is to review every open ticket worth at least eight points,
-whoever owns it. Pick the two tickets you would send for review.
+Tickets **41 and 43** need owners. You’ll ask the same question of
+a database, see what happens when Jo picks up ticket 41 and give
+the team a console where they can follow the queue themselves.
 
-## Ask what changed
+1. [Run your first query](Run-the-example.md). Use one filter for the dashboard, the queue and a handoff check.
+2. [Build a queue](Build-a-queue.md). Choose the next ticket and see why the order of two calls matters.
+3. [Follow the count](Follow-a-count.md). Ask SQLite, read one row at a time, then switch to a stream.
+4. [Watch the queue](Watch-a-queue.md). Jo picks up a ticket. Who needs to know?
+5. [Test a new rule](Test-a-rule.md). The count stays at two, but the people doing the work see a different list.
+6. [Build a query language](Build-a-query-language.md). Let the team ask for a count and add a `watch` command.
 
-Give each rule a name.
-
-<!-- example: wiki_rules -->
-```rust
-let current = Ticket::filter(|t| t.open && t.assignee.is_none());
-let proposed = Ticket::filter(|t| t.open && t.points >= 8);
-```
-
-Now you can ask a question about the rules themselves.
-
-<!-- example: wiki_difference -->
-```rust
-let entering = proposed.except(&current);
-let leaving = current.except(&proposed);
-```
-
-Read `proposed.except(&current)` as “qualifies under the proposal and doesn't
-qualify today.” You have two new filters. Neither has read a ticket yet.
-
-<!-- example: wiki_ids -->
-```rust
-let added = tickets.apply(&entering).select(|t| t.id).run()?;
-let removed = tickets.apply(&leaving).select(|t| t.id).run()?;
-```
-
-**Ticket 42 enters. Ticket 41 leaves.** Ticket 43 stays. Ticket 44 is
-closed, so even 21 points won't put it in the queue.
-
-You can use those filters tomorrow on a larger backlog, on a different
-queue or [against a database](Follow-a-count.md).
-
-## Where to go next
-
-1. [Run the example](Run-the-example.md) and change one character in the rule.
-2. [Check a rule](Test-a-rule.md) without test data and generate a ticket that distinguishes two rules.
-3. [Build a queue](Build-a-queue.md) and see why the order of two calls matters.
-4. [Follow the count](Follow-a-count.md) in memory, in SQLite and on a feed.
-5. [Inspect a query](Inspect-a-query.md) and see what happens when evaluation fails.
-
-**LinqR:Prelude** covers every release before 1.0, and an API can
-[change between releases](../COMPATIBILITY.md#upgrading).
+For a closer look at execution, [inspect a query](Inspect-a-query.md).
+If you already have a problem in mind, [browse the recipes](../SCENARIOS.md)
+or [look up an operator](../QUICKSHEET.md).

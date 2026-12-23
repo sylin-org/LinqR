@@ -1,9 +1,49 @@
-# .NET LINQ and LinqR capability matrix
+# From .NET LINQ to LinqR
 
-LinqR is a native query engine for Rust. This comparison follows a query
-from the expression a developer writes to the work each source performs.
-For a port, start with [one query in both APIs](#one-query-in-both-apis)
-and check the [semantic differences](#semantic-differences-that-matter-in-a-port).
+If you know `Where` and `Select`, start with the same question in Rust.
+Then [compare operators](#sequence-operators) or check
+[what changes when you port a query](#semantic-differences-that-matter-in-a-port).
+
+## One query in both APIs
+
+Is any ticket open?
+
+```csharp
+bool anyOpen = tickets.Any(t => t.Open);
+```
+
+<!-- example: any -->
+```rust
+let any_open = tickets.query(|t| t.open).exists().run()?;
+```
+
+Now take the first ten open tickets in ID order. In C#, a function can
+apply the same chain to different sources.
+
+```csharp
+static IQueryable<long> FirstOpenIds(IQueryable<Ticket> source) =>
+    source.Where(t => t.Open).OrderBy(t => t.Id).Take(10).Select(t => t.Id);
+
+var ids = await FirstOpenIds(db.Tickets).ToListAsync();
+```
+
+In Rust, save the chain as a value. Apply it to a vector for a local
+test and to a table for the application. Attach a monitor to display
+each ID as SQLite returns it.
+
+<!-- example: first_ids -->
+```rust
+let open = Ticket::filter(|t| t.open);
+let first_open_ids = open.order_by(|t| t.id).take(10).select(|t| t.id);
+let ids = tickets.apply(&first_open_ids).run()?;
+sqlite
+    .apply(&first_open_ids)
+    .monitor(Monitor::new().on_item(|id: &i64, _| show_id(*id)))
+    .await?;
+```
+
+For the same tickets, both runs return the same IDs in the same order.
+[Run a complete example](wiki/Follow-a-count.md).
 
 ## Query model and developer experience
 
@@ -28,41 +68,6 @@ and check the [semantic differences](#semantic-differences-that-matter-in-a-port
 | Numeric and multi-measure reduction | `Sum`, `Average`, `Min`, `Max` | Fixed aggregates translate. | `sum` (associative `i128`/`u128` for ints; checked `Decimal` & `f64`), `avg`, `min`, `max`, and single-pass `summarize` across collections, `Feed`, and all database providers. |
 | Group | `GroupBy`, `ToLookup` | Common grouped scalar aggregates translate. | Portable `group_by(..).select(..)` pushes down server-side across SQLite, PostgreSQL, JsonDoc, and MongoDB; member-retaining `Groups` / `g.rows()` run in memory. |
 | Inner, left & semi-joins | `Join`, `LeftJoin`, `Any` subqueries | Equijoins and `LEFT JOIN` translate. | Composite-key `inner_join` / `.join`, `left_join` (`NullableRow<R>`), `.with` / `.without` / `.has` / `.lacks` (plus `Rel<A, B>` `has_rel` / `lacks_rel` and qualified `having`) across collections, SQLite, PostgreSQL, JsonDoc, and MongoDB. |
-
-## One query in both APIs
-
-For a local collection, both APIs can express an open-ticket search in one line.
-
-```csharp
-bool anyOpen = tickets.Any(t => t.Open);
-```
-
-<!-- example: any -->
-```rust
-let any_open = tickets.query(|t| t.open).exists().run()?;
-```
-
-For the first ten open IDs, LinqR makes the reusable shape a typed plan value and observes delivery through `Monitor`:
-
-```csharp
-static IQueryable<long> FirstOpenIds(IQueryable<Ticket> source) =>
-    source.Where(t => t.Open).OrderBy(t => t.Id).Take(10).Select(t => t.Id);
-
-var ids = await FirstOpenIds(db.Tickets).ToListAsync();
-```
-
-<!-- example: first_ids -->
-```rust
-let first_open_ids = Ticket::plan().query(|t| t.open)
-    .order_by(|t| t.id).take(10).select(|t| t.id);
-let ids = tickets.apply(&first_open_ids).run()?;
-sqlite
-    .apply(&first_open_ids)
-    .monitor(Monitor::new().on_item(|id: &i64, _| show_id(*id)))
-    .await?;
-```
-
-The SQLite execution and the Vec collection return the same ordered IDs for equivalent data.
 
 ## Semantic differences that matter in a port
 

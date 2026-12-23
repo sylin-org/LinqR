@@ -1,13 +1,18 @@
 # Query reference
 
-[First query](../README.md) · [Operator quicksheet](QUICKSHEET.md) · [Worked scenarios](SCENARIOS.md) · [Provider support](PROVIDERS.md)
+[Run your first query](wiki/Run-the-example.md) · [Operator quicksheet](QUICKSHEET.md) · [Recipes](SCENARIOS.md) · [Provider support](PROVIDERS.md)
 
-A query describes a sequence of operations on rows. The engine preserves the
-order you write them in. A terminal such as `count`, `one` or `sum` returns a
-lazy `Exec` handle. Use `.await?` on any source or `.run()?` on a synchronous
-source. A query with no terminal runs the same way and returns all its rows, so
-`.run()?` is short for `.all().run()?`. A [detached plan](#plans-filters-and-questions) lets you save the
-work before choosing a source.
+Read a query from left to right. `query` keeps matching rows, `select`
+chooses what to return and `run()` executes the query. Operations run in
+the order you write them. [See why `take(2)` can give you one ticket](wiki/Build-a-queue.md#predict-the-ids).
+
+- [Save a filter, plan or question](#plans-filters-and-questions) and [compare two rules](#bind-and-compare-filters).
+- [Order and page results](#order-windows-and-keyset-pagination), [read rows as they arrive](#reading-rows-and-pages) or [observe progress](#observe-a-run-with-monitor).
+- [Project fields](#project-and-reuse-rows), [group rows](#group-members-or-compute-measures) or [join sources](#joins-and-relationships).
+
+A terminal such as `count`, `one` or `sum` returns a lazy `Exec` handle.
+Use `.await?` on any source or `.run()?` on a synchronous source. With no
+terminal, `.run()?` is short for `.all().run()?`.
 
 ## Declaring entities
 
@@ -121,7 +126,7 @@ let by_closure = tickets.query(|t| t.open && t.points >= min).run()?;
 let by_macro = tickets.query(q!(|t| t.open && t.points >= min)).run()?;
 
 let urgent = q!(Ticket => |t| t.meta.priority >= Priority::High);
-let urgent_open = tickets.query(&urgent).query(|t| t.open).run()?;
+let urgent_open = tickets.query(urgent).query(|t| t.open).run()?;
 ```
 
 ### Differences between the frontends
@@ -144,6 +149,11 @@ Fractional values such as `0.1` round directly at the target width. Nonzero
 values that underflow to zero are refused.
 
 ## Plans, filters and questions
+
+For a count and a list, save the filter. If both lists should start with
+the same ten tickets, save the ordering and window in a plan. If the
+dashboard always needs a count, save the complete question and ask each
+source for its answer. [Try all three](wiki/Follow-a-count.md).
 
 `Ticket::plan()` creates a source-free `Plan<Ticket>`. A `Filter<T>` (`Plan<T, T, Predicate>`)
 supports `&`, `|`, `!`, `.not()`, `.or_plan(&other)`, `.except(&other)`, and single-row `.matches(&row)`,

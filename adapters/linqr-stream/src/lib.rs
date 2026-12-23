@@ -18,11 +18,8 @@
 //! struct Event { id: u64, visible: bool }
 //!
 //! async fn print_visible(stream: impl Stream<Item = Event>) -> Result<(), PageError<FeedError>> {
-//!     let mut rows = Feed::new(stream)
-//!         .query(|event| event.visible)
-//!         .take(10)
-//!         .select(q!(|event| event.id))
-//!         .rows();
+//!     let visible = Feed::new(stream).query(|event| event.visible);
+//!     let mut rows = visible.take(10).select(|event| event.id).rows();
 //!     while let Some(id) = rows.next().await? {
 //!         println!("{id}");
 //!     }

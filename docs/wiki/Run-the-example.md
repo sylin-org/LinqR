@@ -1,11 +1,9 @@
-# Run the ticket example
+# Run your first query
 
-[Home](Home.md) · **Run the example** · [Check a rule](Test-a-rule.md) · [Build a queue](Build-a-queue.md) · [Follow the count](Follow-a-count.md) · [Inspect a query](Inspect-a-query.md)
+[The LinqR tour](Home.md) · 1 of 6
 
-The [review queue](Home.md) takes one crate and four rows. Start with a
-current stable Rust toolchain. No server or async runtime is required.
-
-## Create a project
+You have four tickets in a vector. The support team wants to see which ones
+still need an owner. Start with stable Rust and an empty project.
 
 ```sh
 cargo new ticket-review
@@ -13,8 +11,10 @@ cd ticket-review
 cargo add linqr
 ```
 
-Replace `src/main.rs` with the following program. Import the prelude and
-derive `Queryable` on the row type. An unassigned ticket stores `None`.
+## From four tickets to two
+
+Replace `src/main.rs` with this program. `#[derive(Queryable)]` lets you
+use the fields of a `Ticket` in a query. A ticket without an owner stores `None`.
 
 <!-- example: wiki_program -->
 ```rust
@@ -39,58 +39,83 @@ fn backlog() -> Vec<Ticket> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = backlog();
-    let current = Ticket::filter(|t| t.open && t.assignee.is_none());
-    let proposed = Ticket::filter(|t| t.open && t.points >= 8);
+    let ids = tickets.select(|t| t.id).run()?;
+    let open = tickets.query(|t| t.open).run()?;
+    let waiting = tickets.query(|t| t.open && t.assignee.is_none()).run()?;
 
-    let count = tickets.apply(&current).count().run()?;
-    let next = tickets.apply(&proposed).count().run()?;
-    println!("Current {count}, proposed {next}");
-
-    let entering = proposed.except(&current);
-    let leaving = current.except(&proposed);
-    let added = tickets.apply(&entering).select(|t| t.id).run()?;
-    let removed = tickets.apply(&leaving).select(|t| t.id).run()?;
-    println!("Entering {added:?}, leaving {removed:?}");
-
+    println!("All tickets: {ids:?}");
+    println!("Open: {}", open.len());
+    for ticket in waiting {
+        println!("Waiting: {}", ticket.id);
+    }
     Ok(())
 }
 ```
 
-Run `cargo run` from the project directory.
+Run `cargo run`. You should see the queue shrink with each question.
 
 ```text
-Current 2, proposed 2
-Entering [42], leaving [41]
+All tickets: [41, 42, 43, 44]
+Open: 3
+Waiting: 41
+Waiting: 43
 ```
+
+`select` chooses what to return. `query` chooses which tickets qualify.
+Ticket 44 is closed. Ticket 42 is open, but Jo already owns it.
+
+## The dashboard needs a count too
+
+Remove the line that defines `waiting`. Replace the `for` loop with this block.
+
+<!-- example: wiki_reuse -->
+```rust
+let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+let count = tickets.apply(&waiting).count().run()?;
+let queue = tickets.apply(&waiting).run()?;
+
+println!("{count} tickets need owners");
+for ticket in queue {
+    println!("Waiting: {}", ticket.id);
+}
+```
+
+The dashboard says **2**. The queue shows **41 and 43**. Change the
+filter to `|t| t.open` and run it again. Both now include ticket 42.
+
+## Is the queue ready for handoff?
+
+At the end of a shift, every open ticket must have an owner. Restore the
+original `waiting` filter and add these lines after the loop.
+
+<!-- example: wiki_handoff -->
+```rust
+let ready = !&waiting;
+let handoff = Ticket::policy().must_filter("owner", "Assign an owner", &ready)?;
+let findings = tickets.audit(&handoff).run()?;
+for (ticket, issues) in &findings {
+    println!("Ticket {}: {}", ticket.id, issues[0].description);
+}
+```
+
+A policy describes what should be true. `!&waiting` means a ticket
+should be out of the waiting queue. The audit reports the exceptions.
+
+```text
+Ticket 41: Assign an owner
+Ticket 43: Assign an owner
+```
+
+Ticket 44 has no owner either. It passes because it's closed.
 
 ## When does a query run?
 
-| What you have | What it means |
-| --- | --- |
-| `Ticket::filter(…)` | A rule independent of a particular collection. Keep closures pure because capture can evaluate them more than once. |
-| `tickets.apply(&current)` | The rule bound to these tickets. Use `.query(…)` for an inline closure. |
-| `.count()` on that query | A pending request for a number. No rows have been read. |
-| `.run()?` | Execute synchronously. In async Rust, `.await?` starts execution when first polled. |
-| `.select(…).run()?` | Collect just the selected values. Here those values are ticket IDs. |
+`Ticket::filter` saves a rule. `apply` pairs it with a source. `count()`
+says you want a number. The first call that reads the tickets is `run()`.
+The count and list are two separate executions.
 
-## Change one character
+Keep the closure pure. LinqR can call it more than once while recording
+the branches of your expression. Put work like logging or sending a
+notification in the loop that reads the results.
 
-Change `>= 8` to `> 8`. Predict the two counts and the IDs before you run it again.
-
-<details>
-<summary>Check your prediction</summary>
-
-```text
-Current 2, proposed 1
-Entering [], leaving [41]
-```
-
-Ticket 42 sits exactly on the boundary. Ticket 43 still qualifies under both
-rules. Ticket 41 still leaves.
-
-</details>
-
-Restore `>= 8` before continuing. Each lesson starts with this original program.
-
-**Next:** [Check a rule](Test-a-rule.md). Each later page starts from this program,
-so you can also go straight to [Build a queue](Build-a-queue.md) or [Follow the count](Follow-a-count.md).
+[Next, choose which tickets come first →](Build-a-queue.md)

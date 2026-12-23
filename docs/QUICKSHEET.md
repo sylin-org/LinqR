@@ -1,28 +1,32 @@
 # LinqR operator cheat sheet
 
-Import `linqr::prelude::*` and derive `Queryable` on your row type.
-The examples use `tickets: Vec<Ticket>` and a function returning `Result`.
-The engine applies stages in the order written.
+[First query](wiki/Run-the-example.md) · [Build a query](#build-a-query) · [Execute it](#execute-a-terminal-exec) · [Read rows](QUERY.md#reading-rows-and-pages) · [Recipes](SCENARIOS.md)
 
-[Worked examples](SCENARIOS.md) · [Query semantics](QUERY.md) · [Choose a source](PROVIDERS.md)
+Import `linqr::prelude::*` and derive `Queryable` on your row type.
+The examples use `tickets: Vec<Ticket>` in a function returning `Result`.
 
 ## Save a rule and use it
 
-Here `open` is a saved filter and `points` is the question built from it.
-The last two rows use the `verify` feature.
+Follow the [waiting queue](wiki/Home.md) from a list to a live count.
 
-| Intent | Example |
+| Goal | Example |
 | --- | --- |
-| Name a predicate | `let open = Ticket::filter(\|t\| t.open);` |
-| Test an optional field | `Ticket::filter(\|t\| t.open && t.assignee.is_none())` requires `None`. An empty string inside `Some` is present. |
-| Ask once | `let points = open.sum(\|t\| t.points);` |
-| Ask a vector | `let total = tickets.ask(&points).run()?;` |
-| Create an in-memory SQLite fixture | `let db = linqr_sqlite::Sqlite::in_memory()?; let table = db.create_table::<Ticket>()?; db.insert(&tickets)?;` |
-| Ask SQLite | `let total = table.ask(&points).await?;` Use `db.table::<Ticket>()` to open an existing table. |
-| Follow arrivals | `let feed = linqr_stream::Feed::new(incoming);` Use `Feed::replay(tickets)` for a finite input. |
-| Collect changes on a finite feed | `let values = feed.changes(&points).await?;` Equal consecutive answers are suppressed. `Changes` is also a stream for a feed that does not end. |
-| Find a newly accepted row | `let change = before.compare(&after); let example = change.added.materialize()?;` Use `removed` for the converse. |
-| Replay a witness | `if let Some(t) = example { assert!(!before.matches(&t)? && after.matches(&t)?); }` Both `Unknown` and `Unsatisfiable` return `None`. |
+| List IDs | `let ids = tickets.select(\|t\| t.id).run()?;` |
+| Keep open tickets | `let open = tickets.query(\|t\| t.open).run()?;` |
+| Name a filter | `let waiting = Ticket::filter(\|t\| t.open && t.assignee.is_none());` |
+| Get the list | `let queue = tickets.apply(&waiting).run()?;` |
+| Count the same rows | `let count = tickets.apply(&waiting).count().run()?;` |
+| Save the count as a question | `let reviews = waiting.clone().count();` |
+| Ask a vector | `let count = tickets.ask(&reviews).run()?;` |
+| Ask [a database](PROVIDERS.md#try-the-ticket-queries) | `let count = table.ask(&reviews).await?;` |
+| Follow [arrivals](wiki/Follow-a-count.md) | `let updates = feed.changes(&reviews);` |
+| Refresh after [an edit](wiki/Watch-a-queue.md) | `let counts = table.watch_on(&reviews, signals);` |
+| Classify the edit | `let change = waiting.classify(Some(&before), Some(&after))?;` |
+
+For an optional assignee, `None` means unassigned. An empty string in
+`Some` is still a value. To [compare two filters](wiki/Test-a-rule.md),
+use `proposed.except(&current)` on data or `current.compare(&proposed)` with the
+`verify` feature to look for a possible counterexample.
 
 ## Build a query
 
