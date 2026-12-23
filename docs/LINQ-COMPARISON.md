@@ -224,7 +224,7 @@ picking up the next ticket asked it.
 
 ## Query model and developer experience
 
-| Capability | .NET LINQ 11 | LinqR 0.2.0-rc.2 |
+| Capability | .NET LINQ 11 | LinqR 0.2.0 |
 | --- | --- | --- |
 | Declare a row | Any CLR element type in local LINQ. Providers map supported types and members. | `#[derive(Queryable)]` on row structs (including >128-column structs and `Option<Nested>`) and unit enums. Storage names belong to the adapter. |
 | Author a query | Extension methods or C# query syntax. | Rust method chains with ordinary proxy closures or the explicit `q!` / `filter!` macros, including multi-row `q!(\|a, b\| ..)` joins. |

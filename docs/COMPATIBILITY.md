@@ -65,9 +65,6 @@ build from a checkout or from Git instead, take every LinqR crate from the same 
 - For a console or tool, [`linqr-codec`](../adapters/linqr-codec/README.md)
   turns text into a request and host clauses. [`linqr-wire`](../adapters/linqr-wire/README.md)
   accepts JSON requests and binds typed operations under the supplied grants.
-  Take the codec and its dependencies from the same revision. This branch
-  includes adapters beyond the published RC.2 release even where manifest
-  versions match. Pin a Git revision or use the same checkout for all of them.
 - For a [new database adapter](ADAPTERS.md), depend on `linqr-store` (`features = ["sql"]`,
   `["doc"]`, `["columnar"]`, `["kv"]`, or `["vector"]`) and put `linqr-conformance` under `[dev-dependencies]`.
   The conformance kit is not published to a registry. Take it from the same
