@@ -1,16 +1,13 @@
 # LinqR by example
 
-Looking for a walk-through? [Take the ticket tour](wiki/Home.md).
-The recipes here stand on their own. [Look up an operator](QUICKSHEET.md)
-if you know its name.
+Each recipe below stands on its own. For a step-by-step introduction, see the [ticket tour](wiki/Home.md); for operator signatures, see the [cheat sheet](QUICKSHEET.md).
 
-- **Build a queue** · [First page](#3-which-tickets-go-on-the-first-page) · [Reuse a filter](#4-does-this-rule-apply-to-another-queue) · [Group by owner](#5-how-is-open-work-split-between-owners)
-- **Read live data** · [Process rows](#7-how-do-i-watch-open-tickets-as-they-arrive) · [Pull a page](#8-pull-the-next-page-when-the-caller-asks) · [Refresh a total](#19-render-a-total-and-follow-updates) · [Watch files](#16-which-rust-files-change)
-- **Join data** · [Total paid items](#6-what-is-the-value-of-all-paid-order-items) · [Orders missing items](#10-find-paid-orders-waiting-for-their-first-item) · [Qualifying groups](#20-which-orders-have-enough-qualifying-items)
-- **Check rules** · [Validate a batch](#12-validate-a-batch-and-audit-stored-rows) · [Audit a transaction](#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) · [Apply a policy](#15-reuse-a-filter-at-a-policy-boundary)
+- Basics and queues: [Any open?](#1-is-any-ticket-open) · [Open points](#2-how-many-points-are-open) · [First page](#3-which-tickets-go-on-the-first-page) · [Reuse a filter](#4-does-this-rule-apply-to-another-queue) · [Group by owner](#5-how-is-open-work-split-between-owners) · [Count + sum](#9-count-the-backlog-and-its-points-in-one-result) · [Named calculation](#11-give-a-calculation-a-name)
+- Live data and observation: [Watch arrivals](#7-how-do-i-watch-open-tickets-as-they-arrive) · [Pull pages](#8-pull-the-next-page-when-the-caller-asks) · [Watch files](#16-which-rust-files-change) · [Inspect a plan](#17-will-this-ranked-search-use-an-index) · [Refresh a total](#19-render-a-total-and-follow-updates)
+- Joins and relationships: [Total paid items](#6-what-is-the-value-of-all-paid-order-items) · [Orders missing items](#10-find-paid-orders-waiting-for-their-first-item) · [Qualifying groups](#20-which-orders-have-enough-qualifying-items)
+- Rules, guards, and bridges: [Validate & audit](#12-validate-a-batch-and-audit-stored-rows) · [Check a plan with a guard](#13-check-a-plan-before-sending-it-to-a-provider) · [SQLx transaction](#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) · [Cedar policy](#15-reuse-a-filter-at-a-policy-boundary) · [Division in rules](#18-which-rows-fail-a-rule-with-division)
 
-Import `linqr::prelude::*` and derive `Queryable` on your row types.
-These recipes group tickets by numeric owner ID and use this separate fixture.
+Import `linqr::prelude::*` and derive `Queryable` on your row types. These recipes use a four-ticket fixture with numeric owner IDs:
 
 | id | owner | open | points |
 | ---: | ---: | :---: | ---: |
@@ -26,7 +23,7 @@ These recipes group tickets by numeric owner ID and use this separate fixture.
 let any_open = tickets.query(|t| t.open).exists().run()?;
 ```
 
-**Result** · `true`. The second ticket is the first match. The collection executor stops there.
+Returns `true`, stopping at the second ticket without scanning the rest of the collection.
 
 ## 2. How many points are open?
 
@@ -35,7 +32,7 @@ let any_open = tickets.query(|t| t.open).exists().run()?;
 let points = tickets.query(|t| t.open).sum(|t| t.points).run()?;
 ```
 
-The three open tickets add up to **21 points**. If you also need the rows, collect them first.
+Returns `21`. If you also need the matching rows, collect them once and sum the result:
 
 <!-- example: materialized -->
 ```rust
@@ -54,7 +51,7 @@ let first_page = tickets.query(|t| t.open)
     .run()?;
 ```
 
-**Result** · `[3, 4]`. Descending points put the two 8-point tickets first, and ascending ID breaks the tie.
+Returns `[3, 4]`: descending points put the two 8-point tickets first, and ascending ID breaks the tie.
 
 ## 4. Does this rule apply to another queue?
 
@@ -84,7 +81,7 @@ let workload = tickets.query(|t| t.open)
     .run()?;
 ```
 
-**Result** · `[(7, 2, 13), (9, 1, 8)]`.
+Returns `[(7, 2, 13), (9, 1, 8)]`.
 
 ## 6. What is the value of all paid order items?
 
@@ -97,7 +94,7 @@ let paid_total = orders
     .run()?;
 ```
 
-**Result** · `35`. For synchronous MongoDB, connect with `MongoSync` and bind the two collections; the query above runs unchanged:
+Returns `35`. On synchronous MongoDB, bind both collections with `MongoSync` and run the same query unchanged:
 
 <!-- example: mongo_orders -->
 ```rust
@@ -108,9 +105,7 @@ let items = db.collection_named::<OrderItem>("items");
 
 ## 7. How do I watch open tickets as they arrive?
 
-For a [simple loop](wiki/Follow-a-count.md#show-each-ticket-as-it-arrives), call
-`rows().next().await?` on the query. To display progress alongside each ID,
-save the projection and attach a `Monitor` to each execution.
+For a [basic cursor loop](wiki/Follow-a-count.md#streaming-rows-with-a-cursor), call `rows().next().await?` directly. To report progress alongside each ID, save the projection and attach a `Monitor` to each execution:
 
 <!-- example: watch_ids -->
 ```rust
@@ -140,7 +135,7 @@ let streamed = live
     .await?;
 ```
 
-For asynchronous MongoDB, obtain a `Dataset` from `Mongo::db` and request exact totals on the cursor:
+For asynchronous MongoDB (`linqr-mongodb`), obtain a `Dataset` from `Mongo::db`. By default, `.rows()` computes the exact post-query total in the same aggregation so `on_percent` receives progress updates (pass `.rows().uncounted()` to skip counting):
 
 <!-- example: mongo_watch -->
 ```rust
@@ -151,12 +146,14 @@ let remote = collection
     .rows()
     .monitor(
         Monitor::new()
-            .on_item(|id: &i64, _| show_id(*id))
+            .on_item(show_id)
             .on_percent(show_percent),
     )
     .try_for_each::<linqr_store::StorageError, _>(async |_| Ok(()))
     .await?;
 ```
+
+`try_for_each` takes a closure whose error type must convert from the source's error (`StorageError` or `FeedError`); the turbofish sets that error type when the closure body only returns `Ok(())`.
 
 ## 8. Pull the next page when the caller asks
 
@@ -193,6 +190,8 @@ let totals = db.ask(&workload).await?;
 
 ## 10. Find paid orders waiting for their first item
 
+`lacks(&items, |o, i| ...)` is the inline anti-join shorthand on two bound sources:
+
 <!-- example: waiting -->
 ```rust
 let waiting = orders.query(|o| o.status == Status::Paid)
@@ -201,7 +200,7 @@ let waiting = orders.query(|o| o.status == Status::Paid)
     .run()?;
 ```
 
-Save both inputs in a `MultiPlan` to rebind the same relationship across collections and databases:
+Use `without(items.on(...))` (and `with(...)` for semi-joins) when building a detached `MultiPlan` you want to rebind across collections and databases:
 
 <!-- example: bind -->
 ```rust
@@ -226,6 +225,8 @@ let waiting = orders.without(indexed.on(|o, i| o.id == i.order_id)).count().run(
 
 ## 11. Give a calculation a name
 
+Use `ProxyOf<T>` (re-exported by `linqr::prelude::*`) to type a reusable proxy expression closure:
+
 <!-- example: values -->
 ```rust
 let line_value = |i: &ProxyOf<OrderItem>| i.item_value * i.item_count;
@@ -234,6 +235,8 @@ let total = items.sum(line_value).run()?;
 ```
 
 ## 12. Validate a batch and audit stored rows
+
+Requires `linqr`'s default `policy` feature (`PolicyExt` adds `Policy::triage`, which splits a slice into `accepted` rows and `rejected` rows with violation lists):
 
 <!-- example: rules -->
 ```rust
@@ -248,6 +251,8 @@ let archived = db.apply(&rules.violating_plan()).await?;
 ```
 
 ## 13. Check a plan before sending it to a provider
+
+Requires `linqr`'s default `guard` feature. Given a configured `guard: Guard<Context>` (see [`linqr-wire`'s guard example](../adapters/linqr-wire/README.md#column-grants-and-veiling)) and caller `context`, validate the plan before executing it:
 
 <!-- example: guard -->
 ```rust
@@ -272,6 +277,8 @@ let violations: Vec<i64> = query.build_query_scalar().fetch_all(&mut *transactio
 
 ## 15. Reuse a filter at a policy boundary
 
+Requires `linqr-cedar`. Given a Cedar `Authorizer::is_authorized_partial` response (`partial_response`) for an unknown resource:
+
 <!-- example: cedar -->
 ```rust
 let condition = linqr_cedar::emit_when(&rules.compliant_filter())?;
@@ -282,10 +289,7 @@ let ids = (&scoped).select(|t| t.id).await?;
 
 ## 16. Which Rust files change?
 
-Choose the spelling that reads best in context. These three selectors build the
-same path predicate. A terminal can calculate a total or count, while `changes()`
-delivers the matching inventory followed by updates. A pull on an initially empty
-directory waits for the first matching change.
+Requires `linqr-fs` (`use linqr_fs::prelude::*` brings the `fs` entry point into scope). These three selectors build the same path predicate. Calling a terminal computes an aggregate over the current inventory, while `changes()` yields the matching inventory followed by live updates (pulling on an initially empty directory waits for the first matching change):
 
 <!-- example: inventory -->
 ```rust
@@ -352,10 +356,7 @@ let violations = db.audit(&valid_rate).await?;
 
 ## 19. Render a total and follow updates
 
-A dashboard needs an initial number, then a new one whenever the total
-changes. Supply a stream of signals from your application. `watch_on`
-refreshes the query after each signal and skips consecutive equal answers.
-For a running count of arrivals, use [a feed](wiki/Follow-a-count.md) instead.
+`watch_on` evaluates a saved question on the first poll, re-runs it whenever the application sends a signal, and skips consecutive equal answers (for a running count of arrivals, use a [feed](wiki/Follow-a-count.md) instead):
 
 <!-- example: changes -->
 ```rust

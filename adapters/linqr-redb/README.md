@@ -1,10 +1,16 @@
 # linqr-redb
 
-Pure-Rust embedded key-value adapter for [LinqR](https://github.com/sylin-org/LinqR) backed by [`redb`](https://docs.rs/redb):
+Pure-Rust embedded key-value adapter for [`linqr`](https://crates.io/crates/linqr) backed by [`redb`](https://docs.rs/redb) (`#![forbid(unsafe_code)]`, zero C/C++ build dependencies).
 
-- **Single-file persistence & in-memory mode:** Open a single `.redb` file on disk (`Redb::open(path)`) or run purely in memory (`Redb::in_memory()`) with zero C/C++ build dependencies and `#![forbid(unsafe_code)]`.
-- **Order-preserving key pushdown:** Uses [`linqr_store::kv`] to push leading infallible primary and composite `#[linqr(key)]` predicates directly into B-tree `PointGet`, `MultiPointGet`, and lexicographic `KeyRange` scans without decoding out-of-range keys.
-- **Full conformance:** Certified against `linqr-conformance` (all 43 capabilities) and composable across engines via `.seam()`.
+```sh
+cargo add linqr linqr-redb
+```
+
+Minimum supported Rust version: `1.89` (no async runtime required; supports both `.run()?` and `.await?`).
+
+Open a single `.redb` file with `Redb::open(path)` or run in memory with `Redb::in_memory()`. Built on `linqr_store::kv`, it pushes leading infallible primary and composite `#[linqr(key)]` (or default `id`) predicates directly into B-tree `PointGet`, `MultiPointGet`, and lexicographic `KeyRange` scans without decoding out-of-range keys. It passes all 43 capabilities in `linqr-conformance` and composes across engines via explicit cross-source [`.seam()`](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md#compose-filters-joins-policies-proofs-and-routers) joins.
+
+## Example
 
 ```rust
 use linqr::prelude::*;
@@ -12,6 +18,7 @@ use linqr_redb::Redb;
 
 #[derive(Queryable, Debug, PartialEq)]
 struct Session {
+    #[linqr(key)]
     id: u64,
     user: String,
     active: bool,
@@ -35,3 +42,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Documentation
+
+[API docs](https://docs.rs/linqr-redb) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Conformance matrix](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#conformance-matrix)
+
+## Versions
+
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
+
+## License
+
+Licensed under [MIT](https://github.com/sylin-org/LinqR/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/sylin-org/LinqR/blob/main/LICENSE-APACHE), at your choice.

@@ -1,14 +1,12 @@
 # Choosing a source
 
-Where are the tickets? For a vector, `linqr` is enough. For a database,
-add its adapter. For new arrivals, wrap the stream in a `Feed`.
+Use `linqr` alone for in-memory collections, add a database adapter to run queries against a store, or wrap an async stream in `linqr-stream::Feed` to follow arrivals.
 
-[Find an adapter](#choose-an-adapter) · [Try three sources](wiki/Follow-a-count.md) · [Use an existing connection](#use-an-existing-connection) · [Check support](#conformance-matrix)
+[Choose an adapter](#choose-an-adapter) · [Try three sources](wiki/Follow-a-count.md) · [Use an existing connection](#use-an-existing-connection) · [Conformance matrix](#conformance-matrix)
 
 ## Try the ticket queries
 
-Start with [four tickets](wiki/Run-the-example.md) in an async function
-that returns `Result`. Save the condition for an open ticket with no owner.
+Starting from the [four tickets](wiki/Run-the-example.md) inside an async function returning `Result`, save the filter and count for open, unassigned tickets:
 
 <!-- example: provider_filter -->
 ```rust
@@ -51,15 +49,11 @@ changes twice. For an unbounded feed,
 assert_eq!(updates.await?, [1, 2]);
 ```
 
-A running sum must fit the output type at every observed prefix.
-For the values `[i64::MAX, 1, -1]`, a final sum fits in `i64` because the
-accumulator is wider. `changes` reports `ArithmeticOverflow` on the second
-arrival, when the running sum first exceeds `i64::MAX`.
+A running sum must stay within the output type at every observed prefix. On `[i64::MAX, 1, -1]`, a final `sum()` fits in `i64` because the accumulator uses `i128`, whereas `changes` returns `ArithmeticOverflow` on the second arrival as soon as the prefix exceeds `i64::MAX`.
 
 ## What reaches the database?
 
-For the waiting queue, you can inspect the PostgreSQL predicate without
-opening a connection.
+You can inspect the PostgreSQL predicate for `waiting` without opening a connection:
 
 <!-- example: pg_waiting -->
 ```rust
@@ -81,26 +75,36 @@ For column permissions, see [the wire adapter](../adapters/linqr-wire/README.md)
 
 ## Choose an adapter
 
-Use `apply` to bind a [saved plan](QUERY.md#plans-filters-and-questions)
-or `ask` to answer a saved question. Use `.await?` on any source or
-`.run()?` on a synchronous source. Unsupported operations return an
-[error](#errors).
+Use `apply` to bind a [saved plan](QUERY.md#plans-filters-and-questions) or `ask` to answer a saved question. Call `.await?` on any source or `.run()?` on a synchronous source. Unsupported operations return a typed [`StorageError`](#errors).
 
-| Source | Dependency | Execution |
-| --- | --- | --- |
-| Rust collections | `linqr` | Borrow, move or collect rows synchronously (`.run()?`) or via `.await?`. |
-| SQLite | `linqr-sqlite` | `Sqlite::in_memory()` and `Sqlite::open(path)` run synchronously (`.run()?`) or asynchronously (`.await?`, offloading onto one worker per active async connection with zero Tokio dependency). |
-| SQLite through SQLx | `linqr-sqlx` | `SqlxSqlite::pool(pool)` and `SqlxSqlite::tx(&mut tx)` use an existing connection without LinqR functions. See the [headless limits](#storage-types). |
-| PostgreSQL | `linqr-sqlx` | `Postgres::pool(pool)` and `Postgres::tx(&mut tx)` run asynchronous queries through SQLx; call `.with_pgvector()` to enable `vector(N)` columns and native `<->`/`<=>`/`<#>` distance pushdown. |
-| JSON documents | `linqr-jsondoc` | `JsonDoc::new()` executes document pipelines in process with `serde_json`. Use `.run()?` or `.await?`. |
-| MongoDB | `linqr-mongodb` | `MongoSync::db(&db)` runs synchronously (`.run()?`); `Mongo::db(&db)` and `Mongo::connect(..)` use the native async driver (`.await?`). |
-| Apache Parquet | `linqr-parquet` | `Parquet::in_memory()` and `Parquet::open_dir(path)` query Parquet files and Arrow `RecordBatch`es in process with `ProjectionMask` column pruning and sound row-group min/max/null skipping. Use `.run()?` or `.await?`. |
-| redb | `linqr-redb` | `Redb::in_memory()` and `Redb::open(path)` query single-file or in-memory pure-Rust key-value tables with order-preserving B-tree `PointGet`, `MultiPointGet`, and `KeyRange` pushdown. Use `.run()?` or `.await?`. |
-| Qdrant | `linqr-qdrant` | `Qdrant::connect(url)` queries live Qdrant vector collections over REST with pre-filtered `/points/query` pushdown, default `SearchMode::Exact`, and opt-in `SearchMode::Approximate { hnsw_ef }`. Use `.run()?` or `.await?`. |
-| Live streams | `linqr-stream` | `Feed` consumes arrivals. `watch_on` refreshes a question on a cloneable source when the application signals a change. |
-| Text queries | `linqr-codec` | [Decode a console command](../adapters/linqr-codec/README.md) into an entity name, a wire request and host clauses. The host chooses the source. |
-| Files | `linqr-fs` | [List entries or follow changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
-| JSON queries | `linqr-wire` | [Check fields and permissions](../adapters/linqr-wire/README.md) and describe the permitted queries to clients and tools. |
+### Core collections and relational databases
+
+| Source | Dependency | MSRV / runtime | Execution |
+| --- | --- | --- | --- |
+| Rust collections | `linqr` | `1.89` / none | Borrow, move, or collect rows synchronously (`.run()?`) or via `.await?`. |
+| SQLite (managed) | `linqr-sqlite` | `1.89` / none (bundled SQLite) | `Sqlite::in_memory()` and `Sqlite::open(path)` run sync (`.run()?`) or async (`.await?`, offloading onto one worker per active async connection with zero Tokio dependency). |
+| SQLite through SQLx | `linqr-sqlx` | `1.94` / `tokio` | `SqlxSqlite::pool(pool)` and `SqlxSqlite::tx(&mut tx)` use an existing connection without LinqR's custom SQLite functions. See [headless limits](#storage-types). |
+| PostgreSQL (+ `pgvector`) | `linqr-sqlx` | `1.94` / `tokio` | `Postgres::pool(pool)` and `Postgres::tx(&mut tx)` run async queries through SQLx; call `.with_pgvector()` for `vector(N)` columns and native `<->`/`<=>`/`<#>` pushdown. |
+
+### Document, columnar, key-value, and vector engines
+
+| Source | Dependency | MSRV / runtime | Execution |
+| --- | --- | --- | --- |
+| JSON documents | `linqr-jsondoc` | `1.89` / none | `JsonDoc::new()` runs document pipelines in process with `serde_json` (`.run()?` or `.await?`). |
+| MongoDB | `linqr-mongodb` | `1.94.1` / `tokio` | `MongoSync::db(&db)` runs sync (`.run()?`); `Mongo::db(&db)` and `Mongo::connect(..)` use the async driver (`.await?`). |
+| Apache Parquet | `linqr-parquet` | `1.89` / none | `Parquet::in_memory()` and `Parquet::open_dir(path)` query Parquet files and Arrow `RecordBatch`es in process with `ProjectionMask` column pruning and sound row-group statistics skipping. |
+| redb | `linqr-redb` | `1.89` / none | `Redb::in_memory()` and `Redb::open(path)` query single-file or in-memory pure-Rust key-value tables with B-tree `PointGet`, `MultiPointGet`, and `KeyRange` pushdown. |
+| Qdrant | `linqr-qdrant` | `1.89` / none (`tls` optional) | `Qdrant::connect(url)` queries live Qdrant collections over REST with pre-filtered `/points/query` pushdown, `SearchMode::Exact` default, and opt-in `SearchMode::Approximate { hnsw_ef }`. |
+
+### Streams, files, and wire/policy bridges
+
+| Source / boundary | Dependency | MSRV / runtime | Role |
+| --- | --- | --- | --- |
+| Live streams & watches | `linqr-stream` | `1.89` / none | `Feed` folds arrivals; `watch_on` refreshes scalars on signals; `watch_keyed_on` / `watch_keyed_snapshots` reconcile keyed deltas. |
+| Filesystem | `linqr-fs` | `1.91` / `tokio` | [List entries or follow live changes](SCENARIOS.md#16-which-rust-files-change) from a directory. |
+| JSON queries & MCP | `linqr-wire` | `1.89` / none | [Check fields, permits, veiling, and limits](../adapters/linqr-wire/README.md) and emit JSON Schema / MCP tool descriptors. |
+| Text console & codecs | `linqr-codec` | `1.89` / none | [Decode console commands](../adapters/linqr-codec/README.md) into `WireQuery` + host clauses, and encode rows to JSON/NDJSON/CBOR/Protobuf. |
+| Cedar / Garde bridges | `linqr-cedar`, `linqr-garde` | `1.89` / none | Emit Cedar `when` clauses / lift partial auth into `Filter<T>`, or run `Policy<T>` inside Garde validation. |
 
 ### JSON request limits
 
@@ -109,58 +113,21 @@ JSON Schema and MCP tool descriptors. It supports row queries, `distinct`,
 `count`, `exists`, `summarize` and `group_by`, as well as text filters
 such as `istarts_with` and `iends_with`.
 
-Each request has a row limit. A field can appear only once in the sort.
-Filters can nest up to 64 levels and contain up to 1,024 values across
-all `in` lists. You cannot group by a veiled column. Comparisons and
-`in` lists bind numbers at the field's float width and reject values
-outside its finite range.
+Each request enforces a row limit, allows each sort field at most once, caps filter nesting at 64 levels, and limits total values across all `in` lists to 1,024. Grouping by a veiled column is refused. Comparisons and `in` lists bind numbers at the field's float width and reject out-of-range values.
 
 ## Use an existing connection
 
-Your application owns schema changes, transactions and writes.
-Wrap a PostgreSQL pool with `Postgres::pool(pool)` or an active transaction with
-`Postgres::tx(&mut tx)`. Use `table::<Ticket>()` for the mapped name or
-`table_named::<Ticket>("backlog")` for an existing table.
-`Sqlite::open(path)` opens a file-backed SQLite database; use SQLx for a caller-owned
-SQLx SQLite connection. For MongoDB, [wrap a driver database](#mongodb-execution).
+Your application owns schema changes, transactions, and writes. Wrap a PostgreSQL pool with `Postgres::pool(pool)` or an active transaction with `Postgres::tx(&mut tx)`, calling `table::<Ticket>()` for the mapped name or `table_named::<Ticket>("backlog")` for an existing table. Use `Sqlite::open(path)` for file-backed managed SQLite, `SqlxSqlite` for a caller-owned SQLx SQLite pool or transaction, and `Mongo::db` or `MongoSync::db` for an existing [MongoDB handle](#mongodb-execution).
 
-Managed SQLite cursors keep one statement per reader and deliver one row
-at startup, then up to 32 rows per refill. A paused reader leaves the connection available to other queries.
-Sync reads run on the calling thread. Async reads share a worker that starts on
-demand. A reader can alternate between `pull_sync` and `pull`. Dropping a reader
-cancels pending work and releases its statement at the next opportunity.
-`with_connection` requires exclusive mutable access. Close suspended statements
-first or the call returns an error.
+Managed SQLite cursors keep one statement per reader, delivering one row at startup and up to 32 rows per refill; a paused reader frees the connection for other queries. Sync reads run on the calling thread, async reads share an on-demand worker, and a reader can mix `pull_sync` and `pull`. Dropping a reader cancels pending work and releases its statement. `with_connection` needs exclusive mutable access, so close suspended statements first or it returns an error.
 
-Counted reads may materialize results to determine the output total. `.uncounted()`
-allows an earlier first row. Neither mode promises snapshot isolation from writes
-on the same connection. [SQLite leaves visibility of such writes undefined](https://www.sqlite.org/isolation.html)
-during an active read. Finish the traversal before changing its input on the same
-handle, or use separate connections with appropriate transaction isolation.
+Counted reads may materialize rows to compute the output total; call `.uncounted()` when you want the first row earlier. Neither mode guarantees snapshot isolation from writes on the same connection ([SQLite leaves visibility of concurrent same-connection writes undefined](https://www.sqlite.org/isolation.html)), so finish a traversal before mutating its table on that handle or use separate connections.
 
-PostgreSQL `create_table` and `create_table_named` create ordinary logged tables.
-If a table with that name exists, creation fails and the table stays intact.
-Use `insert_named` to append to an existing table. Temporary tables belong to a
-single database session. Use `create_temp_table_named` with a transaction or a
-dedicated connection. Use an explicit transaction for atomic creation and loading.
+PostgreSQL `create_table` and `create_table_named` create regular logged tables and fail without modifying an existing table of the same name; use `insert_named` to append. Temporary tables live for one session, so call `create_temp_table_named` inside a transaction or on a dedicated connection, and wrap creation and loading in an explicit transaction when they must be atomic.
 
-PostgreSQL reports an evaluation error, such as an overflow or a division by
-zero, as a failed statement. Inside `Postgres::tx(&mut tx)` that failure aborts
-the transaction, and PostgreSQL refuses every later statement until you roll
-back. LinqR opens no savepoint of its own. To keep the earlier work, run the
-query in a savepoint (`tx.begin()`), then roll back the savepoint on error.
+PostgreSQL reports evaluation errors such as overflow or division by zero as statement failures. Inside `Postgres::tx(&mut tx)`, a failed statement aborts the transaction until you roll back, and LinqR does not create savepoints automatically; wrap fallible queries in `tx.begin()` if you want to roll back only the savepoint.
 
-For caller-owned connections, `linqr_store::sql` compiles plans into dialect-aware SQL chunks
-and recommends covering indexes (`advise_indexes`), `linqr-sqlx` binds chunks directly into
-`sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without `rusqlite`, and
-`MongoArtifact` binds a BSON pipeline or emits a filter-only collection validator.
-The Garde bridge maps `Policy<T>` structural clause columns onto `garde::Report` field paths.
-The Cedar bridge emits a `when` clause or lifts a partial authorization response for an unknown
-resource into a typed `Filter<T>`. For nested optional fields, use a presence
-test rooted at the resource, such as `resource has address.city`. Evaluating a
-parent attribute first can produce an error when that attribute is absent.
-LinqR declines to lift that form. See [SQLx transactions](SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction)
-and [Cedar policies](SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary).
+For caller-owned connections, `linqr_store::sql` compiles plans into dialect-aware SQL chunks and recommends covering indexes (`advise_indexes`), `linqr-sqlx` binds chunks into `sqlx::QueryBuilder<Sqlite>` or `sqlx::QueryBuilder<Postgres>` without `rusqlite`, and `MongoArtifact` binds a BSON pipeline or emits a filter-only collection validator. The Garde bridge maps `Policy<T>` clause columns onto `garde::Report` field paths. The Cedar bridge emits `when` clauses and lifts partial authorization responses for unknown resources into typed `Filter<T>` values; for nested optional fields, test presence from the resource (`resource has address.city`) rather than evaluating a potentially absent parent attribute first, which LinqR declines to lift. See [SQLx transactions](SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) and [Cedar policies](SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary).
 
 ## Map existing data
 
@@ -186,27 +153,17 @@ struct Person {
 assert_eq!(table_name(Person::schema()), "people");
 ```
 
+Note on unsigned IDs: SQLite, PostgreSQL, and MongoDB store signed 64-bit integers (`BIGINT` / `INTEGER`), so stored or bound `u64` values above `i64::MAX` return `StorageError::Value`. Use `i64` (or keep `u64` values within `0..=i64::MAX`) for tables targeting SQL or MongoDB.
+
 SQL orders enum variant names by declaration rank with a `CASE` expression.
 Documents use Rust field names and enum variant names. Both document providers
 read and write through the schema without `serde`. Document field renaming is unsupported.
 
 ### Storage types
 
-SQLite uses `INTEGER`, `REAL`, `TEXT` and `BLOB`. A timestamp is microseconds, a date is days,
-a UUID is 16 bytes, and a `Vector<N>` is a `4 * N`-byte `BLOB` of packed little-endian finite `f32`
-coordinates. Store `Decimal` as a **24-byte BLOB** using `Decimal::to_ordered_bytes()`.
-Decode it with `Decimal::from_ordered_bytes`. This encoding preserves numeric order and equality.
-The managed store registers functions for checked integer, float and decimal arithmetic, Unicode
-case folding, exact vector distances (`VEC_L2`, `VEC_COSINE`, `VEC_INNER`), and exact float `IN`
-set membership (encoded via compact binary payloads without `serde_json`).
+SQLite uses `INTEGER`, `REAL`, `TEXT`, and `BLOB`: timestamps are microseconds, dates are days, UUIDs are 16 bytes, `Vector<N>` is a `4 * N`-byte `BLOB` of packed little-endian finite `f32` coordinates, and `Decimal` is stored as a 24-byte `BLOB` via `Decimal::to_ordered_bytes()` (decoded with `Decimal::from_ordered_bytes`), preserving numeric order and equality. Managed SQLite registers custom functions for checked integer, float, and decimal arithmetic, Unicode case folding, exact vector distances (`VEC_L2`, `VEC_COSINE`, `VEC_INNER`), and exact float `IN` membership (using compact binary payloads without `serde_json`).
 
-**Headless SQLite** covers `compile_sqlite`, `compile_sqlite_where` and
-`SqlxSqlite`. These paths cannot assume functions are installed on the target
-connection. They refuse checked arithmetic, checked sums, floating-point set
-membership, vector distance operators, and Unicode case conversion. This includes `ieq` and `icontains`,
-even with an ASCII search term. Use managed SQLite for these operations.
-Both SQLite modes store signed 64-bit integers. Choose an explicit unique
-ordering for a stable page.
+Headless SQLite (`compile_sqlite`, `compile_sqlite_where`, and `SqlxSqlite`) cannot assume those functions are registered on the connection, so it refuses checked arithmetic, checked sums, floating-point `IN` sets, vector distance operators, and Unicode case conversion (including `ieq` and `icontains`, even for ASCII search terms). Both SQLite modes store signed 64-bit integers; add a unique final sort key for stable paging.
 
 PostgreSQL (`linqr-sqlx`) uses `BOOLEAN`, `BIGINT`, `DOUBLE PRECISION`, `NUMERIC` (for `Decimal`),
 `TEXT COLLATE "C"` (with ICU `"und-x-icu"` for Unicode `LOWER`/`UPPER` case folding) and `BYTEA`
@@ -257,10 +214,7 @@ mandatory scope's conjuncts run as query operators ahead of any checked expressi
 scope selects the same documents whatever the caller's query adds. Reading such a field
 into a row is an error.
 
-Managed SQLite and JsonDoc read an integer stored in an `f64` field when it is
-that float exactly, such as 2^53. They return an error for a wider integer such
-as 2^53 + 1. They never round it. This covers the value read. An expression the
-engine evaluates on such a stored integer is not checked.
+Managed SQLite and JsonDoc accept an integer stored in an `f64` field only when it is exactly representable as an `f64` (such as `2^53`), returning an error rather than rounding wider integers such as `2^53 + 1`. That check applies on read; expressions the engine evaluates on a pre-existing stored integer are not checked.
 
 ## Grouping and joins
 
@@ -293,13 +247,7 @@ and joins before polling upstream with `FeedError::UnsupportedSort`, `Unsupporte
 rows already in memory and then ends. `changes` is a stream, and awaiting it on a feed that
 ends collects every answer in order.
 
-A running count over arrivals can only grow. To follow the number of rows
-currently matching in a table that also permits deletions, use
-[`watch_on`](SCENARIOS.md#19-render-a-total-and-follow-updates). It runs the
-saved question on the first poll and again per signal. Equal successive
-answers are suppressed. A refresh can miss a transition that reverses
-between reads. Use `Filter::transition` with a source of before/after pairs
-when each edit matters.
+A running count over arrivals can only grow. To track the current matching count in a table that also allows updates or deletions, use [`watch_on`](SCENARIOS.md#19-render-a-total-and-follow-updates), which evaluates the question on the first poll and after each signal while suppressing unchanged answers. Because a refresh can miss a change that reverses between signals, use `Filter::transition` with before/after row pairs when every edit matters.
 
 ### MongoDB execution
 
@@ -322,20 +270,9 @@ let points = (&tenant).query(|t| t.open).sum(|t| t.points).run()?;
 let open = (&tenant).query(|t| t.open).count().run()?;
 ```
 
-`linqr_store::doc` compiles the pipeline. The server applies the tenant scope, filters and windows
-and returns the rows or scalar. Empty input and all-null inputs total zero. Integer `.sum()`
-accumulates associatively in `Decimal128` and range-checks `i64`/`u64` bounds at completion.
-`Decimal` values bind as native BSON `Decimal128` with 96-bit scale-28 range checks. Floating-point
-sums and selectors with checked arithmetic use an ordered server-side fold to preserve rounding and
-the first arithmetic error. Ordered folds for decimals, floats and checked expressions
-buffer the referenced values for each group on the server. Memory use grows with the
-largest group and the size of those values. Test representative group sizes against
-the server's aggregation limits. An ordered fold can fail before it returns a scalar.
+`linqr_store::doc` compiles the aggregation pipeline so MongoDB applies the tenant scope, filters, and windows on the server. Empty and all-null inputs sum to zero. Integer `.sum()` accumulates associatively in `Decimal128` and range-checks `i64`/`u64` at completion, while `Decimal` binds as native BSON `Decimal128` with 96-bit scale-28 bounds. Floating-point sums and checked arithmetic selectors use an ordered server-side fold to preserve rounding and report the first arithmetic error; because ordered folds buffer the referenced values per group on the server, memory grows with the largest group, so test representative group sizes against MongoDB's aggregation limits.
 
-MongoDB generates missing `_id` values on insert. `insert_ordered` sends rows in batch
-order. Sorting by `_id` does not establish insertion order across writers. Specify an
-explicit unique final key for reproducible windows. A suffix match uses the absolute
-end of the string, so `"notes.rs\n"` does not end with `".rs"`.
+MongoDB generates missing `_id` values on insert (`insert_ordered` sends rows in batch order), and sorting by `_id` does not establish global insertion order across writers; specify a unique final sort key for reproducible windows. Suffix matches anchor to the absolute end of the string, so `"notes.rs\n"` does not match `ends_with(".rs")`.
 
 ## Progress and counts
 
@@ -344,7 +281,8 @@ end of the string, so `"notes.rs\n"` does not end with `".rs"`.
 | Vec / slices | `.run()?` or `.await?` | Exact input length. A projection, sort or window can also preserve a known output count. |
 | `linqr_mongodb::Mongo` (`Dataset`) | `.await?` | `rows()` cursors compute the exact post-query count in the same aggregation (`RunFacts::output(n)`), or skip counting with `.rows().uncounted()`. |
 | `linqr_sqlite::Sqlite` (`Dataset`) | `.run()?` or `.await?` | Streams rows on demand through a 32-row bounded cursor (`COUNT(*) OVER ()` for `rows()`, omitted on `.rows().uncounted()`). Each refill releases the connection before delivering the batch. |
-| `linqr_sqlx::Postgres` (`Dataset`) | `.await?` | Streams rows from SQLx pool cursors with `COUNT(*) OVER ()` exact post-query totals (omitted on `.rows().uncounted()`); active transaction cursors materialize on `&mut Transaction`. |
+| `linqr_sqlx::Postgres` / `SqlxSqlite` (`Dataset`) | `.await?` | Streams rows from SQLx pool cursors with `COUNT(*) OVER ()` exact post-query totals (omitted on `.rows().uncounted()`); active transaction cursors materialize on `&mut Transaction`. |
+| `linqr-jsondoc`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` (`Dataset`) | `.run()?` or `.await?` | Computes exact output totals after filtering/windowing (`RunFacts::output(n)`) and exposes compiled pushdown plans (`ProjectionMask`, row-group pruning, B-tree key ranges, or Qdrant `/points/query` filters) via `explain()`. |
 | `linqr_stream::Feed::new(stream)` | `.await?` | An open stream counts arrivals and yielded rows (`RunFacts::stream()`). Its total stays unknown. |
 
 Attach a `Monitor::new()` via `.monitor(mon)` to any `Exec` or `Rows` cursor to observe startup
@@ -353,10 +291,7 @@ Use `.report()` on `Exec` when you want `(Output, RunReport)` directly.
 
 ## Inspect a run
 
-`plan.describe()` explains intent locally. On SQLite, PostgreSQL and MongoDB `Dataset` handles,
-`let evidence = ranked.explain().await?;` (or `.explain()` synchronously on `Sqlite` / `MongoSync`)
-asks the database to plan the query while keeping `ranked` reusable. The report omits predicate
-values, command text and rejected alternatives.
+`plan.describe()` explains intent locally. On any `Dataset` handle (`Sqlite`, `Postgres`, `SqlxSqlite`, `Mongo`, `MongoSync`, `JsonDoc`, `Parquet`, `Redb`, `Qdrant`), `let evidence = ranked.explain().await?;` (or `.explain()` synchronously on sync drivers) returns the compiled pushdown strategy or native engine query plan while keeping `ranked` reusable. The report omits predicate values, command text, and rejected alternatives.
 
 Use `ranked.report().await?` (or `.monitor(Monitor::new().on_finish(..))`) to measure
 `opened_after`, `first_row_after` and `elapsed` wall-clock delivery times without issuing an extra query.
@@ -407,7 +342,7 @@ the full distinct suite includes checked expressions.
 
 The [verification guide](VERIFICATION.md) lists the server versions and commands.
 JsonDoc, Parquet and Redb run in process. PostgreSQL, PostgreSQL + `pgvector`,
-MongoDB and Qdrant measure execution against live servers.
+MongoDB and Qdrant measure execution against live servers. (`TextPattern` covers glob pattern matching such as `f.path.matches("**/*.rs")`, which SQL and document adapters refuse while `linqr-fs`, `linqr-parquet`, `linqr-redb`, and `linqr-qdrant` evaluate directly.)
 
 | Capability | Mandatory | Managed SQLite | SQLx SQLite | PostgreSQL 19 | PostgreSQL + `pgvector` | `linqr-jsondoc` | `linqr-mongodb` (live) | `linqr-parquet` | `linqr-redb` | `linqr-qdrant` (live) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

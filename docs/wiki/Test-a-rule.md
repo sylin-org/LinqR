@@ -1,12 +1,10 @@
-# The count is still two. Who moved?
+# Test a new rule
 
 [The LinqR tour](Home.md) · 5 of 6
 
-Return to the original four tickets, before Jo picked up ticket 41.
-The team proposes reviewing every open ticket worth at least eight
-points, whoever owns it.
+Back on the original four tickets (before Jo took ticket 41), suppose the team proposes reviewing every open ticket worth at least 8 points, regardless of who owns it.
 
-Add these lines before `Ok(())` in [the first program](Run-the-example.md).
+Add these lines before `Ok(())` in [the first program](Run-the-example.md):
 
 <!-- example: wiki_rules -->
 ```rust
@@ -22,9 +20,9 @@ let tomorrow = tickets.apply(&proposed).count().run()?;
 println!("Current {today}, proposed {tomorrow}");
 ```
 
-Both counts are **2**. Would you tell the team nothing changed?
+Both counts are 2 even though the rules select different tickets.
 
-## Ask what changed
+## Computing the difference
 
 <!-- example: wiki_difference -->
 ```rust
@@ -32,8 +30,7 @@ let entering = proposed.except(&current);
 let leaving = current.except(&proposed);
 ```
 
-`proposed.except(&current)` means “qualifies under the proposal and
-doesn't qualify today.” Both results are filters. Apply them to the backlog.
+`proposed.except(&current)` matches rows that satisfy `proposed` and fail `current`. Both values are ordinary filters that you can run against the backlog:
 
 <!-- example: wiki_ids -->
 ```rust
@@ -46,22 +43,17 @@ let removed = tickets.apply(&leaving).select(|t| t.id).run()?;
 println!("Entering {added:?}, leaving {removed:?}");
 ```
 
-**Ticket 42 enters. Ticket 41 leaves.** Ticket 43 stays. Ticket 44 is
-closed, so even 21 points won't put it in the queue.
+Ticket 42 enters the queue, ticket 41 leaves, and ticket 43 stays. Ticket 44 is closed, so its 21 points do not bring it in.
 
-Try changing `>= 8` to `> 8`. Ticket 42 sits exactly on the boundary.
-Now nobody enters and ticket 41 still leaves. Restore `>= 8` before continuing.
+If you change `>= 8` to `> 8`, ticket 42 drops out because it sits right on the boundary: nobody enters, while ticket 41 still leaves. Restore `>= 8` before continuing.
 
-## What if the queue is empty?
+## Generating a witness without data
 
-The difference between two empty lists tells you little about tomorrow.
-For supported expressions, LinqR can construct a ticket that distinguishes
-the rules even when you have no data.
+Diffing two filters against an empty table tells you nothing about future rows. For supported expressions, LinqR's verifier can synthesize a ticket that satisfies one rule and not the other without needing sample data.
 
-## Ask for a counterexample
+## Asking for a counterexample
 
-In the [ticket project](Run-the-example.md), run `cargo add linqr --features verify`.
-Insert this block just after the definitions of `current` and `proposed`.
+In the [ticket project](Run-the-example.md), enable verification with `cargo add linqr --features verify` and add this block right after defining `current` and `proposed`:
 
 <!-- example: wiki_proof -->
 ```rust
@@ -72,23 +64,18 @@ if let Some(t) = change.added.materialize()? {
 }
 ```
 
-Run `cargo run`. LinqR prints a ticket that only the proposed rule admits,
-such as an **open, assigned ticket worth 8 points**. The assertion tests the generated ticket against
-both original filters. Any ticket passing that assertion establishes that
-the two rules can disagree.
+Running `cargo run` prints a ticket admitted only by `proposed`, such as an open, assigned ticket worth 8 points. The assertion verifies the generated value against both filters.
 
-## What if there is no example?
+## Interpreting `None` from `materialize`
 
-Check `change.added` before drawing a conclusion.
+Check `change.added` before assuming two filters are equivalent:
 
-| Result | What you know |
+| Result | Meaning |
 | --- | --- |
-| `Satisfiable` | A possible ticket qualifies under the proposal alone. |
-| `Unsatisfiable` | No ticket in the modeled domain can qualify under the proposal alone. |
-| `Unknown` | The verifier couldn't decide. |
+| `Satisfiable` | A ticket in the domain satisfies the proposal alone. |
+| `Unsatisfiable` | No ticket in the modeled domain can satisfy the proposal alone. |
+| `Unknown` | The verifier could not decide. |
 
-The last two cases can both yield `None` from `materialize`. Check
-`change.removed` for the other direction.
+Both `Unsatisfiable` and `Unknown` yield `None` from `materialize()`. Check `change.removed` for the opposite direction.
 
-[Read about verification limits](../QUERY.md#bind-and-compare-filters) or
-[let the support team write its own queries →](Build-a-query-language.md)
+See [verification limits](../QUERY.md#bind-and-compare-filters), or continue to [Build a query language](Build-a-query-language.md).

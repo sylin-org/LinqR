@@ -2,27 +2,28 @@
 name: linqr
 description: >-
   Build, review or debug Rust applications using LinqR. Choose reusable queries,
-  providers, live streams, platform snapshots, policies and caller-facing query
-  languages. Use when a task involves LinqR or its adapter crates.
+  providers, live streams, platform snapshots, policies, tenant/column guards,
+  and caller-facing query languages. Use when a task involves LinqR or its
+  adapter crates.
+metadata:
+  linqr-version: "0.2.0"
 ---
 
 # Build with LinqR
 
-Start with the answer the application needs. Check its Cargo manifest,
-resolved LinqR version and feature flags. Open the playbook that fits
-the input and the answer. Follow a second link only if the task needs it.
+These playbooks are CI-tested against `linqr 0.2.0`. Start with the answer the application needs, inspect the workspace's `Cargo.toml`, resolved LinqR version, and enabled features, then open the playbook that fits the input and answer (follow a second link only if the task needs it).
 
-## What are you building?
+## Playbooks
 
-| If you need to... | Start here |
+| Task | Reference |
 | --- | --- |
-| Reuse a predicate for a list, a count or an audit | [Save a filter, plan or question](references/queries.md) |
-| Move a query to a table, file or another backend | [Choose a provider and check execution](references/providers.md) |
+| Reuse a predicate, apply tenant row scopes, or run a policy audit | [Save a filter, plan or question](references/queries.md) |
+| Move a query to a table, file, or another backend (`StorageError`, `.rows()`) | [Choose a provider and check execution](references/providers.md) |
 | Query OS observations across machines with different units and capabilities | [Normalize platform data](references/platform.md) |
 | React to each new item or let several handlers match one event | [Consume and route arrivals](references/arrivals.md) |
-| Follow current state, refresh on signals or detect additions, edits and removals | [Choose a watch and reconcile snapshots](references/snapshots.md) |
-| Compare filters, validate rows or find a counterexample | [Test a rule change](references/rules.md) |
-| Let a CLI, API or agent ask questions under the caller's permissions | [Build a bounded query language](references/console.md) |
+| Follow current state, refresh on signals, or detect additions, edits, and removals | [Choose a watch and reconcile snapshots](references/snapshots.md) |
+| Compare filters, validate rows, or materialize a counterexample witness | [Test a rule change](references/rules.md) |
+| Enforce column grants/veiling or expose a bounded CLI, JSON, or MCP query language | [Build a bounded query language](references/console.md) |
 
 ## Start small
 
@@ -49,8 +50,9 @@ fn main() -> Result<(), EvalError> {
 ## Before implementing
 
 - Keep all LinqR crates on one release and source. For Git dependencies,
-  use the same URL and revision. Verify APIs against the resolved version,
-  especially before 1.0. Enable only the features the task needs.
+  use the same URL and revision. Verify APIs against the resolved local crate
+  (`cargo tree -p linqr` or `cargo doc --no-deps`), especially before 1.0 or
+  in offline environments. Enable only the features the task needs.
 - Keep query closures pure and terminating. LinqR can run a proxy closure
   several times during capture. Use `q!` for branch-heavy expressions or
   explicit multi-row capture. Run side effects in the consumer.

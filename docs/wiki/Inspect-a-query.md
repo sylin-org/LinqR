@@ -1,33 +1,25 @@
-# Where did the work happen?
+# Inspect a query
 
-[The LinqR tour](Home.md) · A closer look at [the SQLite example](Follow-a-count.md)
+[The LinqR tour](Home.md) · Companion to [Follow the count](Follow-a-count.md)
 
-A count of two tells you nothing about how many rows crossed the database
-boundary. Inspect the exact question you plan to run.
+A returned count of 2 does not tell you whether SQLite computed the aggregate or sent rows over the wire. You can inspect the compiled query and engine plan directly.
 
-## Ask SQLite for its plan
+## Reading SQLite's plan
 
-In [the three-source program](Follow-a-count.md), insert this line after
-`db.insert(&tickets)?;` and before running the stored count.
+In [the three-source program](Follow-a-count.md), add this line after `db.insert(&tickets)?;` and before running the stored count:
 
 <!-- example: wiki_explain -->
 ```rust
 println!("{}", table.ask(&reviews).explain()?);
 ```
 
-Look for the count and the selected source. The report describes the request
-and the engine's plan. SQLite computes the aggregate. A scan of the table
-inside SQLite is consistent with delivering just one answer to Rust.
+The output shows the compiled request alongside SQLite's query plan, confirming that SQLite computes the count and returns a single value to Rust (a table scan inside SQLite still transfers only the aggregate).
 
-The layout and access path can vary with the database and indexes. For actual
-delivery times, [attach a monitor to the execution](../PROVIDERS.md#inspect-a-run).
-A plan alone can't tell you how long a run took.
+Access paths vary with table size and indexes. To measure actual row counts and timings, [attach a monitor](../PROVIDERS.md#inspect-a-run); `explain()` shows the plan, not runtime latency.
 
-## What happens when evaluation fails?
+## Handling evaluation errors
 
-Return to [the original vector program](Run-the-example.md). Add this example
-before `Ok(())`. Ticket 45 has no estimate yet. A fixed budget divided by
-that estimate would be undefined.
+Back in [the first program](Run-the-example.md), suppose ticket 45 arrives with `points: 0` and a projection divides a fixed budget by `t.points`:
 
 <!-- example: wiki_failure -->
 ```rust
@@ -38,8 +30,7 @@ let shares = queue.select(|t| 120 / t.points).count().run();
 assert_eq!(shares, Err(EvalError::DivisionByZero));
 ```
 
-Even a count observes an error in the projection it consumes. If the team
-only wants estimates above zero, express that decision before dividing.
+Even `count()` propagates errors from the projection it consumes. If you want to skip unestimated tickets, filter them out before dividing:
 
 <!-- example: wiki_guard -->
 ```rust
@@ -47,11 +38,8 @@ let estimated = queue.query(|t| t.points > 0).select(|t| 120 / t.points).count()
 assert_eq!(estimated, 4);
 ```
 
-That rule belongs to the caller. LinqR has no basis for deciding whether a
-zero estimate means free work, missing information or a mistake.
+LinqR does not guess whether a zero estimate means missing data or an error; the query specifies how to handle it.
 
-A provider that cannot preserve an operation must return an error.
-[Check the four kinds of storage error](../PROVIDERS.md#errors) and the
-[provider matrix](../PROVIDERS.md#conformance-matrix) before moving a query.
+Any provider that cannot preserve an operation's semantics must return an error rather than approximating it. See the [four kinds of storage error](../PROVIDERS.md#errors) and the [provider matrix](../PROVIDERS.md#conformance-matrix).
 
-[Back to the tour](Home.md) · [Read a compiler error](../DIAGNOSTICS.md) · [Find a recipe](../SCENARIOS.md)
+[Back to the tour](Home.md) · [Diagnostics](../DIAGNOSTICS.md) · [Recipes](../SCENARIOS.md)

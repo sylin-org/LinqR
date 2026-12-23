@@ -1,15 +1,12 @@
-# Jo picks up ticket 41
+# Watch the queue
 
 [The LinqR tour](Home.md) · 4 of 6
 
-Two tickets arrived needing review. Jo takes the first one.
-The arrivals counter still reads **2**. The queue should now show
-**1**. Which update can your application send?
+Two unassigned tickets arrived, and Jo picks up ticket 41. The arrival counter still reads 2, while the live waiting queue is now 1. How you update listeners depends on what your source gives you when a row changes.
 
-## You have the ticket before and after the edit
+## When you have the row before and after an edit
 
-Add these lines before `Ok(())` in the [first program](Run-the-example.md).
-The first ticket in the original vector is 41.
+Add these lines before `Ok(())` in the [first program](Run-the-example.md), where `tickets[0]` is ticket 41:
 
 <!-- example: wiki_edit -->
 ```rust
@@ -21,17 +18,13 @@ let change = waiting.classify(Some(before), Some(&after))?;
 assert_eq!(change, Transition::Exited);
 ```
 
-Ticket 41 is still open. It left the waiting queue because it now has an
-owner. Reversing the edit would give `Transition::Entered`. For a creation,
-pass `None` as the previous value. For a deletion, pass `None` as the new one.
+Ticket 41 is still open, so it leaves the waiting queue because it gained an assignee. Reversing the edit returns `Transition::Entered`. Pass `None` as the first argument for an insert, or `None` as the second argument for a delete.
 
-## Several teams follow the same events
+## Routing one edit to multiple subscribers
 
-The review team follows unassigned tickets. Jo follows tickets assigned
-to her. Register each filter once, then send the edit to both with one call.
+Suppose the review team tracks unassigned tickets and Jo tracks tickets assigned to her. `Router` evaluates one edit against all registered filters in a single call.
 
-Enable the router with `cargo add linqr --features router` and continue
-in the same function.
+Enable the `router` feature with `cargo add linqr --features router` and continue in the same function:
 
 <!-- example: wiki_router -->
 ```rust
@@ -44,16 +37,11 @@ assert!(matches!(changes[0], (id, Delta::Exited(_)) if id == queue));
 assert!(matches!(changes[1], (id, Delta::Entered(_)) if id == jo));
 ```
 
-The queue receives an exit. Jo receives an entry. Each pair in `changes`
-contains the subscription ID (`queue` or `jo`) and the change for that
-subscriber.
+Each entry in `changes` pairs a subscription ID (`queue` or `jo`) with its `Delta`: `queue` gets an exit and `jo` gets an entry.
 
 ## You only know that something changed
 
-If the database sends a signal without the old and new rows, ask it again.
-In the [SQLite example](Follow-a-count.md), add `futures-util` with
-`cargo add futures-util`. Insert this block after the cursor loop.
-One signal stands in for a notification after the edit.
+If a database only emits a change notification without the old and new rows, `watch_on` re-runs the query whenever a signal arrives. In the [SQLite example](Follow-a-count.md), add `futures-util` (`cargo add futures-util`) and insert this block after the cursor loop (here a one-item stream stands in for a database notification):
 
 <!-- example: wiki_refresh -->
 ```rust
@@ -70,9 +58,6 @@ db.driver().replace_rows(&edited)?;
 assert_eq!(counts.try_next().await?, Some(1));
 ```
 
-The first answer is the current count. A signal after Jo's edit brings
-it down to **1**. Equal consecutive answers are suppressed. If one ticket
-leaves while another joins, the number can stay the same. To see which
-IDs changed, [compare complete snapshots by key](../../examples/review_queue/src/main.rs).
+`watch_on` yields the initial count first, then re-queries after the signal and yields 1 (here `db.driver().replace_rows(&edited)` is a convenience helper on the in-memory SQLite fixture that stands in for an external `UPDATE`). Consecutive identical answers are suppressed, so if one ticket leaves while another joins, a count watch stays quiet. To track which specific IDs entered or left, use [`watch_keyed_on` / `watch_keyed_snapshots`](../../adapters/linqr-stream/README.md#tracking-mutable-state) or see the full [review queue example](../../examples/review_queue/src/main.rs).
 
-[Next, change the rule and keep the data fixed →](Test-a-rule.md)
+Next: [Test a new rule](Test-a-rule.md)

@@ -1,14 +1,12 @@
-# What if the tickets live somewhere else?
+# Follow the count
 
 [The LinqR tour](Home.md) · 3 of 6
 
-The dashboard counts open tickets without an owner. You want to check
-that number against a database and follow new tickets as they arrive.
+This lesson runs the same unassigned-ticket count against a `Vec`, an in-memory SQLite table, and an arrival stream.
 
-## Save the question
+## Saving a question
 
-A filter says which tickets belong. Add `count()` to save **what you
-want back** as well.
+A filter decides which tickets match. Calling `count()` on it fixes the result shape as well:
 
 <!-- example: wiki_question -->
 ```rust
@@ -16,10 +14,9 @@ let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
 let reviews = waiting.clone().count();
 ```
 
-`count()` takes ownership of the filter. Cloning it keeps `waiting`
-available for the list. Neither line reads a ticket.
+`count()` takes ownership of the filter, so cloning keeps `waiting` around for row queries. Neither line reads any data.
 
-## Ask a vector and a table
+## Querying a vector and a table
 
 <!-- example: wiki_ask -->
 ```rust
@@ -30,13 +27,11 @@ let stored = table.ask(&reviews).await?;
 // result: 2
 ```
 
-SQLite counts the matches inside the database and sends back one number.
-[Inspect the query](Inspect-a-query.md) to see what SQLite receives.
+SQLite computes the count inside the database and returns one integer. See [Inspect a query](Inspect-a-query.md) to check the plan SQLite receives.
 
-## Show each ticket as it arrives
+## Streaming rows with a cursor
 
-The queue can display the first match while the database is still
-returning rows. Order by ID so ticket 41 appears before ticket 43.
+Calling `rows()` lets you read matches as the database yields them rather than buffering the full list. Ordering by `id` ensures ticket 41 arrives before ticket 43:
 
 <!-- example: wiki_cursor -->
 ```rust
@@ -46,13 +41,11 @@ while let Some(ticket) = rows.next().await? {
 }
 ```
 
-For a paged interface, [pull a batch of rows](../SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks)
-when the reader asks for more.
+For paged UIs, you can [pull rows in batches](../SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks).
 
-## Follow new tickets
+## Following arrivals
 
-`Feed::replay` sends the four tickets through the query one at a time.
-Await the replay to collect each change to the count.
+`Feed::replay` sends the four tickets through the query one at a time, and awaiting `changes` collects each distinct value the count moves through:
 
 <!-- example: wiki_replay -->
 ```rust
@@ -61,20 +54,18 @@ let updates = feed.changes(&reviews).await?;
 // result: [1, 2]
 ```
 
-Ticket 41 makes the answer **1**. Ticket 42 already has an owner.
-Ticket 43 makes the answer **2**. Ticket 44 is closed.
+Ticket 41 moves the count to 1, ticket 42 is already assigned, ticket 43 moves the count to 2, and ticket 44 is closed.
 
-## Run all three together
+## Running all three together
 
-Keep the prelude, `Ticket` and `backlog()` from [the first program](Run-the-example.md).
-Add the adapters and a runtime.
+Keep the prelude, `Ticket`, and `backlog()` from [the first program](Run-the-example.md), and add the SQLite adapter, stream adapter, and Tokio:
 
 ```sh
 cargo add linqr-sqlite linqr-stream
 cargo add tokio --features rt,macros
 ```
 
-Replace the original `main` function with this block.
+Replace `main` with:
 
 <!-- example: wiki_sources -->
 ```rust
@@ -107,23 +98,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Run `cargo run`. The final line reads `Vec 2, SQLite 2, feed [1, 2]`.
+Running `cargo run` prints `Vec 2, SQLite 2, feed [1, 2]`.
 
 ## What if the stream never ends?
 
-Read each change as it arrives. You can try this with the four tickets
-from the [README](../../README.md#what-if-tickets-arrive-one-at-a-time)
-before connecting a live source.
+To react to each change as it happens, wrap any async stream in `Feed::new`. This example replays the four tickets from the [README](../../README.md#following-a-stream) using `async-stream`.
 
-Start with [the first program](Run-the-example.md) and add the stream
-adapter, the `stream!` macro, the `try_next()` extension and a runtime.
+Starting from [the first program](Run-the-example.md), add the stream dependencies:
 
 ```sh
 cargo add linqr-stream async-stream futures-util
 cargo add tokio --features rt,macros
 ```
 
-Keep the prelude, `Ticket` and `backlog()`. Replace `main` with this block.
+Keep the prelude, `Ticket`, and `backlog()`, and replace `main` with:
 
 <!-- example: wiki_live -->
 ```rust
@@ -151,10 +139,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Run `cargo run`. You'll see four arrivals and two changes to the count.
-Replace `incoming` with a live stream of tickets and the same loop
-keeps listening.
+Running `cargo run` prints four arrivals and two count updates. Swapping `incoming` for a live stream keeps the same loop running indefinitely.
 
-What happens to that number when someone picks up a ticket?
-
-[Next, follow an edit →](Watch-a-queue.md)
+Next: [Watch the queue](Watch-a-queue.md)

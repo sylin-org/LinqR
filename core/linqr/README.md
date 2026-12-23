@@ -1,29 +1,18 @@
 # linqr
 
-**LinqR makes Rust domains queryable across sources, interfaces and time.**
+Write typed Rust queries once and run them over collections, databases, streams, and consoles.
 
-Embed a query and rules engine in your application. Start with a filter
-on a collection. Add adapters to run it on a database, follow changes
-or let people and tools write their own queries.
-
-**Add LinqR to your application.**
+LinqR is a typed query, verification, and streaming engine, not a change-tracking ORM. Keep your own database pools, transactions, migrations, and writes (`sqlx`, `rusqlite`, `mongodb`), and use `linqr` to express filters, projections, joins, policies, and tenant scopes once as typed IR. With default features, `linqr` has no runtime dependencies (`linqr-macros` only) and targets Rust `1.89+` (pre-1.0 `LinqR:Prelude`).
 
 ```sh
 cargo add linqr
 ```
 
-**[Teach your agent LinqR](https://github.com/sylin-org/LinqR/blob/main/docs/AGENT-SKILL.md)** (optional). Get seven tested playbooks for queries, streams and rules.
+[Run the example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Run-the-example.md) · [Take the tour](https://github.com/sylin-org/LinqR/wiki) · [Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md) · [API docs](https://docs.rs/linqr)
 
-```sh
-npx skills add sylin-org/LinqR --skill linqr
-```
+## Example
 
-[Run the example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Run-the-example.md) · [Take the tour](https://github.com/sylin-org/LinqR/wiki) · [Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md)
-
-## Which tickets need an owner?
-
-You have four tickets. Three are open. Jo has already picked up one of
-them. The dashboard needs a count and the support team needs the list.
+Four tickets, three open and one assigned to Jo. Define one filter and reuse it for both a dashboard count and the support queue:
 
 ```rust
 use linqr::prelude::*;
@@ -58,31 +47,17 @@ fn main() -> Result<(), linqr::EvalError> {
 }
 ```
 
-## What happens when Jo takes ticket 41?
+## Classifying row updates and comparing rules
 
-The filter can tell you that ticket 41 left the queue. Give
-`waiting.classify(Some(&before), Some(&after))?` both versions of the
-ticket and it returns `Transition::Exited`.
-[Follow the edit](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md).
+When Jo picks up ticket 41, `waiting.classify(Some(&before), Some(&after))?` returns `Transition::Exited` ([watch a queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md)).
 
-## What if the rule changes?
-
-Suppose the team starts reviewing every open ticket worth eight points
-or more. The count stays at two. The queue changes to **42 and 43**.
-[Compare the filters](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Test-a-rule.md)
-to find who joins and who leaves.
+If the team proposes switching the queue rule to open tickets worth at least 8 points, the count stays at 2 while the matching IDs change to 42 and 43; `except` and the optional `verify` feature [compare two filters directly](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Test-a-rule.md).
 
 ## How it works
 
-`#[derive(Queryable)]` gives LinqR a typed stand-in for a row. Rust checks
-the field names and types. LinqR records the comparisons and turns captured
-values into parameters. Keep closures pure because LinqR can call them
-more than once to follow different branches. The `q!` macro captures
-an expression in one pass.
+`#[derive(Queryable)]` generates a typed proxy so Rust checks field names and types at compile time. LinqR records the expression and binds captured values as parameters. Keep plain closures pure because LinqR can replay them to explore branches; `q!` lowers an expression in a single pass at compile time.
 
-Building a query reads no rows. Use `.run()?` on synchronous sources or
-`.await?` on any source. Leave off `count()` to get the matching rows.
-The core has one required dependency, its own macro crate.
+Queries are lazy and read no data until you call `.run()?` (on synchronous sources) or `.await?` (on any source). Omitting a terminal returns all matching rows. With default features, `linqr` depends only on its proc-macro crate `linqr-macros`.
 
 ## Features
 
@@ -94,26 +69,19 @@ The core has one required dependency, its own macro crate.
 | `router` | no | `Router<T>` for standing queries over events and row changes |
 | `uuid`, `chrono`, `time`, `rust_decimal` | no | Column types from those crates |
 
-`full` enables `policy`, `guard`, `verify` and `router`.
+`full` enables `policy`, `guard`, `verify`, and `router`.
 
-## Where else can the query run?
+## Databases, streams, and consoles
 
-Use the same filter with a [database or a stream](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md).
-The [provider guide](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md)
-lists adapters, supported operations and execution limits.
-
-To let users write their own queries, [build a support console](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md).
-Your application decides which rows and fields a caller may use.
+The same filters and plans run against [databases and streams](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md); see the [provider guide](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) for adapters, supported operations, and limits. To expose a guarded query console to users or tools, see [Build a query language](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md).
 
 ## Documentation
 
-[Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) · [Recipes](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) · [Compiler errors](https://github.com/sylin-org/LinqR/blob/main/docs/DIAGNOSTICS.md) · [Coding agent playbooks](https://github.com/sylin-org/LinqR/blob/main/skills/linqr/SKILL.md)
+[API docs](https://docs.rs/linqr) · [Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) · [Recipes](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) · [Compiler errors](https://github.com/sylin-org/LinqR/blob/main/docs/DIAGNOSTICS.md) · [Coding agent playbooks](https://github.com/sylin-org/LinqR/blob/main/docs/AGENT-SKILL.md)
 
 ## Versions
 
-Every LinqR crate in a build has the same version. During
-[LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude), which covers every release before
-`1.0.0`, an API can change between releases.
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
 
 ## License
 

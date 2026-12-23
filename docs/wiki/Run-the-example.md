@@ -2,8 +2,7 @@
 
 [The LinqR tour](Home.md) · 1 of 6
 
-You have four tickets in a vector. The support team wants to see which ones
-still need an owner. Start with stable Rust and an empty project.
+This lesson starts with four tickets in a `Vec` and finds the ones that still need an owner. Create a new project on stable Rust and add `linqr`:
 
 ```sh
 cargo new ticket-review
@@ -11,10 +10,9 @@ cd ticket-review
 cargo add linqr
 ```
 
-## From four tickets to two
+## Querying the four tickets
 
-Replace `src/main.rs` with this program. `#[derive(Queryable)]` lets you
-use the fields of a `Ticket` in a query. A ticket without an owner stores `None`.
+Replace `src/main.rs` with the program below. `#[derive(Queryable)]` exposes the fields of `Ticket` to LinqR queries; unassigned tickets store `None`.
 
 <!-- example: wiki_program -->
 ```rust
@@ -52,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Run `cargo run`. You should see the queue shrink with each question.
+Run `cargo run`:
 
 ```text
 All tickets: [41, 42, 43, 44]
@@ -61,12 +59,11 @@ Waiting: 41
 Waiting: 43
 ```
 
-`select` chooses what to return. `query` chooses which tickets qualify.
-Ticket 44 is closed. Ticket 42 is open, but Jo already owns it.
+`select` chooses what to return from each row, and `query` filters which rows match. Ticket 44 is closed, and ticket 42 is already assigned to Jo.
 
-## The dashboard needs a count too
+## Reusing the filter for a count and a list
 
-Remove the line that defines `waiting`. Replace the `for` loop with this block.
+Remove the line that defines `waiting` and replace the `for` loop with the block below:
 
 <!-- example: wiki_reuse -->
 ```rust
@@ -84,13 +81,11 @@ for ticket in queue {
 }
 ```
 
-Change the filter to `|t| t.open` and run it again. The dashboard now
-says **3** and ticket **42** appears in the queue.
+If you change the filter to `|t| t.open` and run again, the count becomes 3 and ticket 42 appears in the queue.
 
 ## Is the queue ready for handoff?
 
-At the end of a shift, every open ticket must have an owner. Restore the
-original `waiting` filter and add these lines after the loop.
+At shift change, every open ticket needs an owner. Restore the original `waiting` filter and add an audit after the loop:
 
 <!-- example: wiki_handoff -->
 ```rust
@@ -102,24 +97,19 @@ for (ticket, issues) in &findings {
 }
 ```
 
-A policy describes what should be true. `!&waiting` means a ticket
-should be out of the waiting queue. The audit reports the exceptions.
+A policy states what should hold for every row. Here `!&waiting` requires tickets to be outside the waiting queue, and `audit` returns the rows that fail:
 
 ```text
 Ticket 41: Assign an owner
 Ticket 43: Assign an owner
 ```
 
-Ticket 44 has no owner either. It passes because it's closed.
+Ticket 44 also has no owner, so it passes only because it is closed.
 
-## When does a query run?
+## When a query executes
 
-`Ticket::filter` saves a rule. `apply` pairs it with a source. `count()`
-says you want a number. The first call that reads the tickets is `run()`.
-The count and list are two separate executions.
+`Ticket::filter` builds a filter, `apply` attaches it to a source, and `count()` selects the return shape. Nothing reads `tickets` until `run()` is called, so the count and the list above run as two separate scans.
 
-Keep the closure pure. LinqR can call it more than once while recording
-the branches of your expression. Put work like logging or sending a
-notification in the loop that reads the results.
+Keep filter and projection closures pure. LinqR may invoke a closure more than once while recording its branches, so logging, metrics, or side effects belong in the code that consumes the results.
 
-[Next, choose which tickets come first →](Build-a-queue.md)
+Next: [Build a queue](Build-a-queue.md)

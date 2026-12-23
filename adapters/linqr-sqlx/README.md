@@ -1,13 +1,16 @@
 # linqr-sqlx
 
-Run [LinqR](https://crates.io/crates/linqr) queries through an existing
-SQLx pool or transaction on PostgreSQL or SQLite.
+Run [`linqr`](https://crates.io/crates/linqr) queries on an existing SQLx pool or transaction for PostgreSQL or SQLite, or append compiled predicates to your own `sqlx::QueryBuilder`.
 
-## Can I keep my SQL?
+```sh
+cargo add linqr linqr-sqlx
+```
 
-Your dashboard needs a count. Your support team already has a SQL query
-that lists ticket IDs. Share one filter between the LinqR count and the
-`WHERE` clause of your own statement.
+Minimum supported Rust version: `1.94` (required by `sqlx`; async execution on `tokio`).
+
+## Example
+
+Share one `Ticket::filter` between a LinqR count and a handwritten SQLx `SELECT`:
 
 ```rust
 use linqr::prelude::*;
@@ -40,29 +43,21 @@ async fn waiting(pool: &PgPool) -> Result<(usize, Vec<i64>), Box<dyn std::error:
 }
 ```
 
-## Choose a connection
+## Connections and limits
 
-Use `Postgres::pool`, `Postgres::connect` or `Postgres::tx` for PostgreSQL and
-`SqlxSqlite::pool`, `SqlxSqlite::connect` or `SqlxSqlite::tx` for SQLite. To
-add a LinqR question to a statement of your own, compile it and append it to a
-`sqlx::QueryBuilder` with `push_postgres` or `push_sqlite`.
+Use `Postgres::pool`, `Postgres::connect`, or `Postgres::tx` for PostgreSQL, and `SqlxSqlite::pool`, `SqlxSqlite::connect`, or `SqlxSqlite::tx` for SQLite. To embed a LinqR predicate in a handwritten statement, compile it and push it onto a `sqlx::QueryBuilder` with `push_postgres` or `push_sqlite`.
 
-A SQLx SQLite connection has none of the functions that `linqr-sqlite`
-registers. This crate refuses the expressions that need them. On PostgreSQL an
-evaluation error is a failed statement, which aborts an enclosing transaction
-unless a savepoint holds it.
+SQLx SQLite connections do not have the custom functions that `linqr-sqlite` registers, so `SqlxSqlite` refuses expressions that require them. On PostgreSQL, an evaluation error fails the SQL statement and aborts an enclosing transaction unless wrapped in a savepoint.
 
 ## Documentation
 
-[Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·
+[API docs](https://docs.rs/linqr-sqlx) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·
 [Conformance matrix](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#conformance-matrix) ·
 [A rule audit in a caller-owned transaction](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction)
 
 ## Versions
 
-Every LinqR crate in a build has the same version. During
-[LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude), which covers every release before
-`1.0.0`, an API can change between releases.
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
 
 ## License
 

@@ -9,14 +9,12 @@ this crate, and the code they generate names `linqr` paths.
 
 ## Documentation
 
-[Overview](https://github.com/sylin-org/LinqR/blob/main/README.md) · [Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) ·
+[API docs](https://docs.rs/linqr-macros) · [Overview](https://github.com/sylin-org/LinqR/blob/main/README.md) · [Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) ·
 [The two query frontends](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md#differences-between-the-frontends)
 
 ## Versions
 
-Every LinqR crate in a build has the same version. During
-[LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude), which covers every release before
-`1.0.0`, an API can change between releases.
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
 
 ## License
 

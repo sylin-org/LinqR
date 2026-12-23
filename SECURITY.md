@@ -2,36 +2,42 @@
 
 ## Reporting a vulnerability
 
-Email **security@sylin.org**. Please do not open a public issue, pull request or
-discussion for a suspected vulnerability.
+Report suspected vulnerabilities privately by email to security@sylin.org or via [GitHub Private Vulnerability Reporting](https://github.com/sylin-org/LinqR/security/advisories/new). Do not open a public issue, pull request, or discussion.
 
 Include what you can of:
 
-- the crate and its version, and the engine and its version if an adapter is involved;
-- the smallest query, plan or request that shows the problem;
+- the crate and version (plus database engine and version if an adapter is involved);
+- the smallest query, plan, or wire/codec request that reproduces the issue;
 - what you expected and what happened;
-- whether the problem is already public.
+- whether the issue is already public.
 
-## What counts
+Maintainers aim to acknowledge private reports within 5 business days and coordinate disclosure and fixes through GitHub Security Advisories (GHSA) and the RustSec advisory database.
 
-A caller relies on LinqR for these. A way to break one is a vulnerability:
+## Trust boundaries and what counts
 
-- A mandatory row scope applies ahead of every stage a caller writes. A query,
-  a cursor or a saved plan that skips it, runs it after a window or evaluates it
-  on the client breaks that. So does an error that a caller's expression raises
-  on a row the scope hides.
-- A guard decides which columns a query can filter, sort and return. A read of a
-  refused column, or a veiled column returned in the clear, breaks that.
-- A value in a query reaches an engine as a bound parameter, never as query text.
-- A `linqr-wire` request stays inside its `WireLimits` and its `Permit`,
-  whatever the JSON holds.
-- No query, row or request leads to memory unsafety.
+LinqR distinguishes three trust boundaries:
 
-A wrong result that crosses none of these is a bug. Open an
-[issue](https://github.com/sylin-org/LinqR/issues).
+1. Trusted Rust callers constructing typed `Filter`, `Plan`, and `Question` values in-process.
+2. Untrusted external callers submitting JSON (`linqr-wire`) or text (`linqr-codec`) queries against an application-supplied `Permit` and `WireLimits`.
+3. External storage engines and drivers executing compiled, parameterized requests.
+
+The following guarantees are security boundaries; bypassing any of them is a vulnerability:
+
+- Mandatory row scopes: a `.scoped(..)`, `.scoped_filter(..)`, `.scoped_permit(..)`, or `.permit(..)` filter applies ahead of every caller stage. Any query, cursor, or saved plan that skips the scope, runs it after a window, or evaluates it on the client breaks this guarantee, as does an error raised by a caller expression on a row the scope hides.
+- Column grants and veiling: a `Guard` or `Permit` controls which columns a query can filter, sort, project, cursor-seek, or explain. Reading a refused column, disclosing a denied column's type on refusal, or returning a veiled column in the clear (or leaking it through `distinct`, `group_by`, or aggregates) breaks this guarantee.
+- Parameterized execution: query values reach storage engines as bound parameters, never interpolated into SQL or command text.
+- Untrusted wire and codec bounds: `linqr-wire` JSON payloads and `linqr-codec` text queries must stay within their `Permit`, `WireLimits` (`default_take`, `max_take`), filter nesting depth (`MAX_FILTER_DEPTH = 64`; 63 from JSON text), and total `in`-list value cap (`MAX_IN_VALUES = 1,024`) regardless of input shape.
+- Memory safety: no query, row, or request causes memory unsafety. The workspace forbids unsafe code (`unsafe_code = "forbid"`) across `linqr`, `linqr-store`, `linqr-wire`, `linqr-codec`, `linqr-stream`, `linqr-parquet`, `linqr-redb`, and `linqr-qdrant`. Adapters that wrap C libraries or external drivers (`linqr-sqlite` via bundled SQLite, `linqr-sqlx`, `linqr-mongodb`, `linqr-fs`) inherit upstream driver security advisories.
+
+### Host responsibilities (out of scope for LinqR)
+
+- Enforcing HTTP/RPC request body size limits, authentication, rate limiting, and query execution timeouts (for example, `tokio::time::timeout` or PostgreSQL `statement_timeout`). `WireLimits` bounds row counts and query shape, not wall-clock CPU or database I/O time.
+- Sanitizing internal `StorageError` or engine errors before returning them to untrusted external clients (`WireError` escapes control characters and truncates long snippets, and `WireError::AccessDenied` omits column types).
+- Restricting `linqr-fs` to directories writable only by trusted processes when symlink containment matters (see [`linqr-fs`](adapters/linqr-fs/README.md)).
+- Avoiding untrusted input in the optional `verify` SAT/interval solver on latency-sensitive request paths.
+
+Wrong results that do not cross these boundaries are ordinary bugs; open an [issue](https://github.com/sylin-org/LinqR/issues).
 
 ## Supported versions
 
-A fix is released as a new version on crates.io. During
-[LinqR:Prelude](VISION.md#prelude), the period before 1.0, only the latest
-release receives fixes.
+Fixes ship as new releases on crates.io. During [LinqR:Prelude](VISION.md#prelude) (all releases before `1.0.0`), only the latest release receives security fixes.

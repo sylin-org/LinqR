@@ -1,16 +1,8 @@
 # Writing a LinqR database adapter
 
-A database adapter connects the LinqR query engine to a database. Start with
-`table.query(|t| t.open).count().await?`. The caller derives `Queryable` on the row.
-LinqR captures the filter and the count. The adapter sends a native request
-and returns the count from the database.
+A database adapter connects LinqR's logical query plans to a storage engine. For a call like `table.query(|t| t.open).count().await?`, `linqr` captures the filter and count from the `Queryable` entity, `linqr-store` lowers the plan into a value-free template, and the adapter sends a native request and decodes the database's response.
 
-The core defines the meaning of each operation. Reuse `linqr-store` to translate it
-and to expose universal `Db<'a, D>` and `Dataset<'a, D, T>` (`Table` / `Collection`)
-handles without duplicating boilerplate traits. The adapter owns the connection,
-storage names, value conversions, native commands and driver errors. When the
-database cannot preserve an operation, report a [typed refusal](#choose-the-error-at-the-boundary).
-A small implementation can certify with [six capabilities](#mandatory-certification-baseline).
+`linqr` defines the semantics of every operator, and `linqr-store` provides lowering plus the shared `Db<'a, D>` and `Dataset<'a, D, T>` (`Table` / `Collection`) handles. Each adapter owns its connection, storage names, value conversions, native commands, and driver errors. If an engine cannot preserve an operation's semantics, return a [typed refusal](#choose-the-error-at-the-boundary). A minimal implementation certifies once it passes the [six baseline capabilities](#mandatory-certification-baseline).
 
 ## Choose the owner before writing code
 
@@ -18,8 +10,9 @@ A small implementation can certify with [six capabilities](#mandatory-certificat
 | --- | --- |
 | Query composition, source slots, checked arithmetic, `Exec`, `Rows`, `Monitor`, `seek_after` | `linqr`. Keep account rules and credentials outside the expression. |
 | Universal `Db<D>` / `Dataset<D, T>` handles, shape lowering, parameter positions, relation order, `ArtifactCache`, scalar decoding | `linqr-store`. Implement `DriverBase` plus `SyncDriver`, `AsyncDriver`, or both. Convert normalized rows through `decode_row` or `decode_rows`. |
-| SQL queries and index DDL advice | `linqr_store::sql` (`features = ["sql"]`). Pass a `RelationalDialect` to `compile_relational`. Use `advise_indexes` with an `IndexDialect` and logical plans. |
+| SQL queries and index DDL advice | `linqr_store::sql` (`default-features = false, features = ["sql"]`). Pass a `RelationalDialect` to `compile_relational`. Use `advise_indexes` with an `IndexDialect` and logical plans. |
 | Document queries | `linqr_store::doc` (`features = ["doc"]`). Read `DocPipeline::result`, `columns()` and `empty_defaults()`. Never infer the result from the spelling of the last stage. |
+| Columnar, KV, and vector engines | `linqr_store::columnar` (`ProjectionMask` & row-group pruning), `linqr_store::kv` (order-preserving key encoding & B-tree ranges), or `linqr_store::vector` (pre-filtered Top-K search). |
 | Driver behavior | The adapter owns connection identity, scheduling, wire encoding, cursor behavior and execution errors. |
 
 Depend on `linqr` with `default-features = false`. Enable only the features
@@ -48,11 +41,13 @@ Report unsupported shapes before execution when the limitation is known during c
 
 | Piece | First implementation | Reference |
 | --- | --- | --- |
-| Adapter crate | Add `adapters/linqr-<engine>` to the workspace. Depend on `linqr` and `linqr-store` (`features = ["sql"]` or `features = ["doc"]`), plus the engine driver. Add `linqr-conformance` as a dev dependency. | [SQLite manifest](../adapters/linqr-sqlite/Cargo.toml) · [MongoDB manifest](../adapters/linqr-mongodb/Cargo.toml) |
-| Driver implementation | Implement `DriverBase` and `SyncDriver`, `AsyncDriver`, or both for your driver type, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`, so a call on a table or collection never consumes it. A handle derived by `scoped` or a relationship is a source by value. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
-| Compiler | Implement `PlanCompiler`. Its input is a `&PhysicalTemplate`. Its output is a native artifact or an adapter-defined refusal. | [Store contract](../storage/linqr-store/src/lib.rs) |
-| Database boundary | Bind this invocation’s values and relation names, execute the native command, and decode its result into canonical `Scalar`s. | [SQLite driver](../adapters/linqr-sqlite/src/lib.rs) · [MongoDB driver](../adapters/linqr-mongodb/src/driver.rs) |
-| Tests | Give the kit a `ConformanceTarget` backed by the actual database with reused table/collection fixtures. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
+| Adapter crate | Depend on `linqr` (`default-features = false`) and `linqr-store` (`default-features = false, features = ["sql" | "doc" | "columnar" | "kv" | "vector"]`), plus your engine driver. Add `linqr-conformance` under `[dev-dependencies]` (see out-of-tree note below). | [SQLite](../adapters/linqr-sqlite/Cargo.toml) · [MongoDB](../adapters/linqr-mongodb/Cargo.toml) · [Parquet](../adapters/linqr-parquet/Cargo.toml) · [Redb](../adapters/linqr-redb/Cargo.toml) · [Qdrant](../adapters/linqr-qdrant/Cargo.toml) |
+| Driver implementation | Implement `DriverBase` (`default_relation_name`, `same_database`, `explain_request`, `explain_error`) plus `SyncDriver` (`query_rows_sync`, `query_count_sync`, `query_exists_sync`, `open_cursor_sync`) and/or `AsyncDriver`, then wrap it in `linqr_store::Db::new(driver)`. A borrowed `Dataset<D, T>` automatically implements `LinqSource`, `Executor` / `AsyncExecutor`, `JoinSource`, `RowSource`, and `ExplainSource`. | [Store driver shell](../storage/linqr-store/src/driver.rs) |
+| Compiler | Implement `PlanCompiler::compile(&PhysicalTemplate) -> Result<Self::Artifact, Self::Error>`. | [Store contract](../storage/linqr-store/src/lib.rs) |
+| Database boundary | Bind this invocation's values and relation names, execute the native command, and decode its result into canonical `Scalar`s. | [SQLite driver](../adapters/linqr-sqlite/src/lib.rs) · [MongoDB driver](../adapters/linqr-mongodb/src/driver.rs) |
+| Tests | Implement `ConformanceTarget` backed by the actual engine with reused table/collection fixtures, then call `linqr_conformance::certify`. | [SQLite target](../adapters/linqr-sqlite/tests/provider.rs) · [PostgreSQL live target](../adapters/linqr-sqlx/tests/live_pg.rs) · [MongoDB live target](../adapters/linqr-mongodb/tests/live.rs) |
+
+Out-of-tree adapters: `linqr-conformance` is not published to crates.io (`publish = false`). For an external adapter crate, either pin `linqr`, `linqr-store`, and `linqr-conformance` together from the same Git tag/revision of `sylin-org/LinqR` (so Cargo resolves a single `linqr` crate), or keep a small workspace test harness targeting the matching checkout.
 
 Use `SyncAdapter` for a synchronous driver. Its async interface runs the
 synchronous answer on first poll. Use `AsyncAdapter` when the driver provides
@@ -93,12 +88,7 @@ scope that costs more to test than the caller's expression.
 Report input facts for the scoped source. Check that reversing the order of
 a column guard and a row permit leaves both results and progress unchanged.
 
-The `guard` feature supplies `.permit(&permit)` and `.guarded(&guard, &ctx)`
-at the base source. Those handles check columns for single-entity queries.
-For a trusted join, `.scoped_permit(&permit)` applies **only the row predicate**.
-Scope each input separately, including both occurrences of a self-join.
-Test a filter followed by a window and a semi-join. Verify that a derived
-relation cannot accept a fresh base scope after the window.
+The `guard` feature provides `.permit(&permit)` and `.guarded(&guard, &ctx)` on base sources to check columns in single-entity queries. For trusted joins, `.scoped_permit(&permit)` applies only the row predicate. Scope each input separately (including both sides of a self-join), test a filter followed by a window and a semi-join, and verify that a derived relation cannot accept a fresh base scope after a window.
 
 ## Preparing an execution
 
@@ -161,12 +151,7 @@ keys. Only the final projection determines which other fields the caller reads.
 
 ### Binding a SQL query
 
-Cache the `CompiledRelational` template. Bind parameters and table names for each
-execution. `render_sql` uses the schema names. `render_sql_with_tables` takes an
-ordered slice with a name for every referenced relation slot. A missing entry
-returns `StorageError::Value`. A query builder can consume the same output through
-`ChunkList::visit`, which checks the mapping before emitting the first fragment.
-Pass raw identifiers. The compiler quotes them, including names such as `index`.
+Cache the `CompiledRelational` template and bind parameters and table names per execution. `render_sql` uses schema names, while `render_sql_with_tables` takes an ordered slice covering every referenced relation slot (returning `StorageError::Value` if any slot is missing). Query builders can consume the same output through `ChunkList::visit`, which checks the mapping before emitting the first fragment. Pass raw identifiers; the compiler quotes them, including reserved words like `index`.
 
 Choose the dialect for the connection that runs the statement. Managed SQLite
 registers checked arithmetic and Unicode functions. A plain SQLx SQLite connection
@@ -176,34 +161,11 @@ the connection an application will use.
 
 ### Binding a wire query
 
-Use the `execute_*` methods for one-off JSON responses. For reusable requests,
-call `compile_scalar_plan` or `compile_seek_plan` once. Run a bound selection with
-`compiled.bind(source)?.run()?` or `compiled.bind(source)?.await?`.
-Add `.nested()` before execution for nested JSON. The binding owns both the
-execution and the presentation rules. Its `.columns()` accessor describes the
-visible fields.
+Use `execute_*` for one-off JSON responses, or call `compile_scalar_plan` / `compile_seek_plan` once for reusable requests and run them with `compiled.bind(source)?.run()?` or `.await?` (add `.nested()` before execution for nested JSON). The binding owns both execution and presentation rules, and `.columns()` describes the visible fields.
 
-Compilation checks names, types and request limits. A `select` names each field
-once, because a JSON row has one entry per name. A filter object is one
-comparison or one of `and`, `or` and `not`. An object with any other key is
-refused. With a permit, compilation checks each named field for its use before
-it reads the operand. A refused field returns `WireError::AccessDenied` and
-reveals neither its type nor its enum variants. Compilation retains the permit.
-Binding combines it with the source's grants. Implicit selection includes only
-columns that every grant permits. The `execute_*` methods ask the permit and the
-source's grants together, before any operand. A request compiled on its own knows
-only its permit, so a column that only a source grant denies is refused at binding,
-after its operand has been read. A page used as a bounded input retains all cursor key
-requirements, even for a later `.count()`. A malformed cursor can fail at binding
-after those requirements have been checked.
+Compilation checks names, types, and request limits. A `select` lists each field at most once (since JSON objects have unique keys), and each filter object must be either one comparison or one of `and`, `or`, and `not`. With a permit, compilation checks field permissions before reading operands so a refused field returns `WireError::AccessDenied` without revealing its type or enum variants. Binding combines the compiled permit with the source's grants, and implicit selections include only columns permitted by every grant. The `execute_*` methods check the permit and source grants together before reading operands; a standalone compiled request checks only its own permit at compile time, so columns denied solely by a source grant fail at bind time. A seek page used as a bounded input keeps its cursor-key requirements even under `.count()`, and malformed cursors fail at bind time after those checks.
 
-Implement `GuardContributor::veil` to return a formatter for a column and context.
-A formatter receives the scalar and context and produces a string. Returning `None`
-from `veil` preserves the JSON type. Conflicting replacements across grants redact
-the value. Filtering or sorting by a veiled column requires an explicit grant.
-`Explain` controls diagnostics separately. `Guard::new()` requires an
-allowlist. Choose `Guard::allow_unclassified()` only when columns without a class
-are public by default. A row-only `Permit::from_filter` adds no column rules.
+Implement `GuardContributor::veil` to return a formatter from scalar and context to `String` (returning `None` preserves the JSON type, and conflicting replacements across grants redact the value). Filtering or sorting on a veiled column needs an explicit grant, and `Explain` governs diagnostics separately. `Guard::new()` uses an allowlist; choose `Guard::allow_unclassified()` only when unclassified columns are public by default. `Permit::from_filter` adds row filtering with no column rules.
 
 Build dynamic predicates with `Filter::try_from_expr`. Use the builder's
 `compare_literal`, `ieq` and `icontains` methods for their shared comparison rules.
@@ -242,13 +204,11 @@ fn prepare<T: Queryable, C: PlanCompiler>(
 }
 ```
 
-For shared compilation, `ArtifactCache::get_or_compile::<C>(&template)` returns an `Arc` and a
-cache-hit flag. The template includes schema, typed expressions, parameter kinds, blocks and demand.
-Parameter **values** and relation **names** travel beside it.
+For shared compilation, `ArtifactCache::get_or_compile::<C>(&template)` returns an `Arc` and a cache-hit flag. The template holds the schema, typed expressions, parameter kinds, blocks, and demand, while parameter values and relation names travel alongside it.
 
 ### A query to trace in the debugger
 
-Seed tenant 7 with three rows in ID order (closed, open, open). Add an open row from another tenant with a smaller ID.
+Seed tenant 7 with three rows in ID order (closed, open, open), plus an open row from another tenant with a smaller ID:
 
 <!-- example: visible -->
 ```rust
@@ -258,7 +218,7 @@ let visible = (&tenant)
     .query(|t| t.open).count().await?;
 ```
 
-The answer is **1**. Inspect the first block for the tenant filter, sort and two-row window. The second filters by open status. Count its output. An answer of **2** can expose a moved filter or a lost window. An answer of **0** can expose a tenant scope applied too late.
+The expected count is 1: the first block applies the tenant filter, sort, and two-row window, and the second filters for `open`. Getting 2 usually means the filter was pushed ahead of the window or the window was dropped; getting 0 usually means the tenant scope ran after the window.
 
 ## Pull cursors and monitoring
 
@@ -279,7 +239,7 @@ and `.pages(n)` work automatically with `Monitor` hooks (`on_start`, `on_item`, 
 | `WindowedExists` | Skip beyond the last match. The underlying collection has rows and the result is false. |
 
 Certification requires every baseline tag to verify and every executed case to avoid failure across
-all 42 capabilities. The kit also runs 27 deliberately altered drivers to check
+all 43 capabilities. The kit also runs 28 deliberately altered drivers to check
 that it detects incorrect results. `WindowTakeOffset` checks pagination.
 `CheckedProjection` also requires the provider to evaluate fallible output only for
 selected rows. Certify each execution mode on its own connection. The
@@ -295,16 +255,20 @@ the managed SQLite functions. See the [capability definitions](../storage/linqr-
 | Evaluating a supported expression fails | `StorageError::Eval` | A checked integer product overflows or divides by zero. |
 | Driver, command or database operation fails | `StorageError::Engine` | A database connection closes mid-query. |
 
-Attach the adapter’s concrete error as the reason. Recover it with `error.reason::<YourError>()`.
+Attach the adapter's concrete error as the reason; callers recover it with `error.reason::<YourError>()`.
 
 ## Verify before claiming support
 
-Run these adapter suites from the repository root:
+Run the adapter conformance suites from the repository root:
 
 ```sh
 cargo test --locked -p linqr-sqlite --test provider
+cargo test --locked -p linqr-jsondoc
+cargo test --locked -p linqr-parquet
+cargo test --locked -p linqr-redb
 cargo test --locked -p linqr-sqlx --test live_pg -- --include-ignored
 cargo test --locked -p linqr-mongodb --test live -- --include-ignored
+cargo test --locked -p linqr-qdrant -- --include-ignored
 ```
 
 [Generated comparisons](../integration/tests/algebra.rs) · [Capability matrix](PROVIDERS.md#conformance-matrix) · [Verification gaps](ROADMAP.md#known-verification-gaps) · [Workspace verification commands](../AGENTS.md#before-you-finish)

@@ -960,7 +960,7 @@ use linqr_mongodb::{MongoSync};
             let open_ids = Ticket::plan().query(|t| t.open).select(|t| t.id);
             let ids = Mutex::new(vec![]);
             let percentages = Mutex::new(vec![]);
-            let show_id = |id| ids.lock().unwrap().push(id);
+            let show_id = |id: &i64, _| ids.lock().unwrap().push(*id);
             let show_percent = |p| percentages.lock().unwrap().push(p);
             example!(mongo_watch);
             assert_eq!(remote.progress.yielded, 3);
@@ -1122,8 +1122,26 @@ mod diagnostics {
         assert_eq!(count, 2);
         example!(diagnostic_value);
         assert_eq!(matching(&at_least)?, 2);
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        struct OpaqueId(i64);
+        impl linqr::entity::ColumnType for OpaqueId {
+            const COL: linqr::entity::ColType = linqr::entity::ColType::I64;
+            const DOMAIN: linqr::entity::ScalarDomain = linqr::entity::ScalarDomain::Signed {
+                min: i64::MIN,
+                max: i64::MAX,
+            };
+            fn to_scalar(&self) -> linqr::ir::Scalar { linqr::ir::Scalar::I64(self.0) }
+            fn dup(&self) -> Self { *self }
+            fn try_from_scalar(s: linqr::ir::Scalar) -> Result<Self, linqr::DecodeError> {
+                i64::try_from_scalar(s).map(OpaqueId)
+            }
+            fn from_scalar(s: linqr::ir::Scalar) -> Self { OpaqueId(i64::from_scalar(s)) }
+        }
+        #[derive(Projection)]
+        struct Record { tag: OpaqueId }
+        let records = vec![Record { tag: OpaqueId(1) }, Record { tag: OpaqueId(2) }];
         example!(diagnostic_flag);
-        assert_eq!(matching(&adults)?, 1);
+        assert_eq!(records.apply(&exact).count().run()?, 1);
         example!(diagnostic_inline);
         assert_eq!((matching(&half_price)?, matching(&above_five)?), (2, 3));
         example!(diagnostic_projection);

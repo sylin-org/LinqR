@@ -2,12 +2,11 @@
 
 [First query](wiki/Run-the-example.md) · [Build a query](#build-a-query) · [Execute it](#execute-a-terminal-exec) · [Read rows](QUERY.md#reading-rows-and-pages) · [Recipes](SCENARIOS.md)
 
-Import `linqr::prelude::*` and derive `Queryable` on your row type.
-The examples use `tickets: Vec<Ticket>` in a function returning `Result`.
+Import `linqr::prelude::*` and derive `Queryable` on your row type. The examples below assume `tickets: Vec<Ticket>` inside a function returning `Result`.
 
 ## Save a rule and use it
 
-Follow the [waiting queue](wiki/Home.md) from a list to a live count.
+These snippets follow the [waiting queue](wiki/Home.md) from an in-memory list to a live count:
 
 | Goal | Example |
 | --- | --- |
@@ -23,26 +22,22 @@ Follow the [waiting queue](wiki/Home.md) from a list to a live count.
 | Refresh after [an edit](wiki/Watch-a-queue.md) | `let counts = table.watch_on(&reviews, signals);` |
 | Classify the edit | `let change = waiting.classify(Some(&before), Some(&after))?;` |
 
-For an optional assignee, `None` means unassigned. An empty string in
-`Some` is still a value. To [compare two filters](wiki/Test-a-rule.md),
-use `proposed.except(&current)` on data or `current.compare(&proposed)` with the
-`verify` feature to look for a possible counterexample.
+For an optional assignee, `None` means unassigned, while `Some("")` is still a present value. To [compare two filters](wiki/Test-a-rule.md), use `proposed.except(&current)` on data or `current.compare(&proposed)` with the `verify` feature to look for a counterexample.
 
 ## Build a query
 
-In the remaining tables, `open` means `tickets.query(|t| t.open)`.
-Read each example independently.
+In the remaining tables, `open` stands for `tickets.query(|t| t.open)` and each row is independent.
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `query` | Keep rows that satisfy an inline closure, `q!`, or named predicate. | `tickets.query(\|t\| t.open)` |
+| `query` | Keep rows that satisfy an inline closure, `q!`, or named predicate. Compare optional columns with `Some(...)` and check list membership with `is_in(&values)`. | `tickets.query(\|t\| t.open && t.id.is_in(&ids))` |
 | `or` / `try_or` | Add an alternative to the last filter. Use `query` to start a filter after a projection or window. | `open.or(\|t\| t.points >= 8)` |
 | `then` / `apply` | Compose two detached plans or bind a plan to a source. | `let work = backlog.then(&ranked);` then `tickets.apply(&work)` |
 | `contains_at_least` | Require a minimum number of matching search terms. | `tickets.query(\|t\| t.title.contains_at_least(terms, 2))` |
 | `l2_distance` / `cosine_distance` / `inner_product` | Compute exact `f64` similarity or distance on `Vector<N>` columns for pre-filtered Top-K ranking. | `docs.query(\|d\| d.tenant_id == 1).order_by(\|d\| (d.embedding.l2_distance(q), d.id)).take(5)` |
 | `unless` | Exclude rows that satisfy a predicate. | `open.unless(\|t\| t.points == 0)` |
 | `when` / `when_some` | Conditionally add a filter when a flag is true or an `Option` is `Some`. | `tickets.when_some(min, \|t, m\| t.points >= m)` |
-| `order_by` | Stable sort (`asc()` default, `desc()` per key; later `order_by` becomes primary). | `open.order_by(\|t\| (t.points.desc(), t.id))` |
+| `order_by` | Stable sort (`asc()` default, `desc()` per key; a second `.order_by` becomes primary, so pass a tuple `(a, b)` for primary-then-secondary). | `open.order_by(\|t\| (t.points.desc(), t.id))` |
 | `skip` / `take` / `skip_opt` / `take_opt` | Apply offset and limit windows in stage order. | `open.skip(10).take(5)` |
 | `select` | Project a field, tuple, computed value, or `#[derive(Projection)]` struct. | `open.select(\|t\| (t.id, t.points))` |
 | `select_fields` | Project a runtime-chosen list of column paths into `ScalarRow`s. | `Ticket::plan().select_fields(&["id", "title"])?` |
@@ -53,13 +48,9 @@ Read each example independently.
 
 ## Execute a terminal (`Exec`)
 
-A terminal on a bound query returns a lazy `Exec`. Call `.await?` on **any** source (collections, sync stores,
-async databases, streams) or `.run()?` on synchronous sources (`Vec`, slices, `Sqlite`, `JsonDoc`,
-`MongoSync`, `Parquet`, `Redb`, `Qdrant`). A query with no terminal runs the same way and returns all its rows.
+Every terminal on a bound query returns a lazy `Exec`. Call `.await?` on any source (collections, sync stores, async databases, or streams) or `.run()?` on synchronous sources (`Vec`, slices, `Sqlite`, `JsonDoc`, `MongoSync`, `Parquet`, `Redb`, `Qdrant`). A query with no terminal runs the same way and returns all matching rows.
 
-A table or collection is used through a borrow, so `table.query(..)` never consumes it. A handle
-derived with `scoped`, `permit` or `guarded` is a value. Borrow it, as in `(&tenant).query(..)`,
-to ask it more than once.
+Tables and collections are queried by borrow, so `table.query(..)` does not consume them. Handles created with `scoped`, `permit`, or `guarded` are values; borrow them (`(&tenant).query(..)`) when reusing them across queries.
 
 | Terminal | What it returns | Example |
 | --- | --- | --- |
@@ -78,14 +69,13 @@ to ask it more than once.
 | `ask(&question)` | Ask any source a saved detached `Question`. | `table.ask(&workload).await?` |
 | `into_source` / `retain_query` | Move owned rows from `Vec`/`VecDeque` or filter collections in place. | `tickets.retain_query(\|t\| t.open)?` |
 
-For vectors of ordered elements, `LinqSource::max(&tickets, |t| t.points)` and
-`LinqSource::min(&tickets, |t| t.points)` select the query methods explicitly.
+On vectors whose elements implement `Ord`, call `LinqSource::max(&tickets, |t| t.points)` and `LinqSource::min(&tickets, |t| t.points)` to disambiguate from `Iterator::max`/`min`.
 
 ## Stream rows (`Rows` / `Pages`) and observe (`Monitor`)
 
 | Operator | What it does | Example |
 | --- | --- | --- |
-| `rows()` | Create a lazy `Rows` cursor over any source. | `let mut cursor = table.apply(&plan).rows();` |
+| `rows()` | Create a lazy `Rows` cursor over any source. Add `.uncounted()` on large database tables when you do not need exact totals (`COUNT(*) OVER ()`). | `let mut cursor = table.apply(&plan).rows().uncounted();` |
 | `next` / `pull` / `pull_sync` | Read one item or up to `n`. [Resume after a timeout](QUERY.md#reading-rows-and-pages). | `while let Some(page) = cursor.pull(20).await? { process(page); }` |
 | `pages(n)` | Adapt a `Rows` cursor into fixed-size `Pages` batches. | `let mut pages = table.apply(&plan).pages(20);` |
 | `try_for_each` | Drain a `Rows` cursor through an async closure and return `RunReport`. | `cursor.try_for_each::<StorageError, _>(async \|row\| Ok(())).await?` |
@@ -94,7 +84,7 @@ For vectors of ordered elements, `LinqSource::max(&tickets, |t| t.points)` and
 | `.monitor(mon)` / `.report()` | Attach a `Monitor` to `Exec` or `Rows`, or return `(Output, RunReport)` from `Exec`. | `let (rows, report) = open.report().run()?;` |
 | `feed.changes(&q)` / `watch_on` | Fold a stream's running answer or refresh a saved `Question` on explicit invalidation signals (`linqr-stream`). | `feed.changes(&points)` or `table.watch_on(&points, signals)` |
 
-## Compose filters, joins, policies, proofs and routers
+## Compose filters, joins, policies, proofs, and routers
 
 | Operator | What it does | Example |
 | --- | --- | --- |
@@ -110,10 +100,9 @@ For vectors of ordered elements, `LinqSource::max(&tickets, |t| t.points)` and
 | `Router<T>` (`feature = "router"`) | Find matching subscriptions for an event or a change to a row. | `router.route(&event)` or `router.route_cdc(Some(&old), Some(&new))` |
 | `sql::advise_indexes` | Suggest indexes from logical plans with the `linqr-store` feature `sql`. | `advise_indexes(IndexDialect::Postgres, [&*plan])` |
 
-## Define a rule and ask for index advice
+## Defining a rule and asking for index advice
 
-The `policy` feature supplies the rule collection. Use the `sql` feature of `linqr-store`
-for index advice. Review the suggested indexes against your workload.
+The `policy` feature enables rule collections, and `linqr-store`'s `sql` feature generates index suggestions to review against your workload:
 
 <!-- example: policy_and_indexes -->
 ```rust

@@ -1,8 +1,6 @@
 # Use one rule for a dashboard, a list and an audit
 
-**Use when** the application asks several questions about the same rows.
-Start with `linqr` and its default features. Keep the caller's tenant
-restriction on the source so every question inherits it.
+Use when an application asks several questions over the same rows. Start with `linqr` and its default features, and attach tenant restrictions at the source so every query inherits them.
 
 ## Choose what to save
 
@@ -78,9 +76,15 @@ fn main() -> Result<(), linqr::EvalError> {
         .run()?;
     assert_eq!(summaries, vec![Summary { id: 3, points: 13 }, Summary { id: 1, points: 3 }]);
 
-    // q! captures multi-branch expressions in one AST pass.
-    let added = (&tenant).apply(&newly_included).select(q!(|t| t.id)).run()?;
-    assert_eq!(added, vec![2]);
+    // q! captures multi-branch expressions and struct literals in one AST pass.
+    let added = (&tenant)
+        .apply(&newly_included)
+        .select(q!(|t| Summary {
+            id: t.id,
+            points: if t.priority == Priority::Critical { t.points * 2 } else { t.points },
+        }))
+        .run()?;
+    assert_eq!(added, vec![Summary { id: 2, points: 8 }]);
 
     assert!(tickets[0].non_negative());
     assert!((&tenant).audit(&Ticket::policy()).run()?.is_empty());

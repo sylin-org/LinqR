@@ -1,23 +1,24 @@
 # linqr-codec
 
-Give your Rust application a query language. A teammate can ask a
-support console for the biggest open tickets in one line.
+Text query parser, formatter, and multi-format row encoder for [`linqr`](https://crates.io/crates/linqr), letting operators query registered entities from a CLI or console:
 
 ```text
 tickets where open = true and points >= 8 orderby points desc select id, points
 ```
 
-Register `Ticket` once. The codec checks the fields and values and returns
-a [`WireQuery`](https://github.com/sylin-org/LinqR/tree/main/adapters/linqr-wire)
-along with the entity name and any clauses your application defines.
+```sh
+cargo add linqr linqr-codec linqr-wire
+```
+
+Minimum supported Rust version: `1.89` (no async runtime required).
+
+Register an entity once with `Codec::builder()`, and `decode` validates field names and literal types and returns a [`WireQuery`](https://github.com/sylin-org/LinqR/tree/main/adapters/linqr-wire) together with the entity name and any host-defined trailing clauses.
 
 [Build a console from scratch](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md) · [Choose compatible crates](https://github.com/sylin-org/LinqR/blob/main/docs/COMPATIBILITY.md#choose-dependencies)
 
-## A review queue in a support console
+## Decoding and answering a console query
 
-The command asks for open tickets worth eight points or more. The host
-also restricts the source to the caller's tenant. Ticket 44 scores highest
-but belongs to a different tenant.
+This example decodes a text query for open tickets worth at least 8 points and executes it under a tenant `Permit` (hiding ticket 44, which belongs to tenant 2):
 
 ```rust
 use linqr::prelude::*;
@@ -60,25 +61,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use `answer_sync` or `answer_async` to dispatch the requested terminal.
-For example, `tickets where open = true count` produces a scalar count. The
-example restricts rows. Applications that restrict columns should use
-column grants as well and expose only the permitted fields in help and
-diagnostics. The codec's grammar descriptor describes the registered schema.
+Use `answer_sync` or `answer_async` to dispatch whichever terminal the command requested (for example, `tickets where open = true count` returns `WireResponse::Count`). For private columns or veiled values, pass a `Permit::new(...)` with column grants (see [`linqr-wire`'s column-grant example](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-wire/README.md#column-grants-and-veiling)) and expose only permitted fields in help and diagnostics.
 
-## Which commands are available?
+## Supported syntax
 
-The codec checks field names and literal types, reports UTF-8 byte spans
-and suggests nearby field names. It supports `where`, `orderby`, `select`,
-`distinct`, `skip`, `take`, `count` and `exists`. Use `Codec::describe` for
-grammar discovery and `Codec::encode` to format a parsed command.
+`Codec` checks field names and literal types, reports UTF-8 byte spans, enforces the same nesting depth (64) and `in`-list value cap (1,024) as `linqr-wire`, and suggests nearby field names on typos. Use `Codec::describe` for grammar discovery and `Codec::encode` to format a parsed command back to text.
 
-## Add application syntax
+| Category | Accepted tokens |
+| --- | --- |
+| Clauses | `where`, `orderby` (`order_by`, `sortby`, `sort_by`), `select` (`fields`), `distinct`, `skip`, `take`, `count`, `exists` |
+| Comparisons | `=` / `==` / `eq`, `!=` / `<>` / `ne`, `<` / `lt`, `<=` / `le` / `lte`, `>` / `gt`, `>=` / `ge` / `gte`, `in (...)` |
+| Text & null checks | `contains` / `~` / `like`, `starts_with`, `ends_with`, `icontains` / `ilike`, `istarts_with`, `iends_with`, `ieq`, `is null` / `is_null`, `is not null` / `is_not_null` |
+| Combinators | `and`, `or`, `not`, parentheses `(...)` |
 
-The builder accepts flags, keyword values, key-value pairs and nested
-queries. It checks for collisions with the relational grammar. The host
-owns the meaning of every additional clause. In this example the console
-uses the requested format when it renders the result.
+## Application-specific clauses
+
+`Codec::builder()` can register custom flags, keyword values, key-value pairs, and nested queries while checking for collisions with the relational grammar. The host interprets those clauses:
 
 ```rust
 use linqr::prelude::*;
@@ -102,22 +100,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A cache entry contains the input text and decoded values. Use a bounded
-capacity and choose the cache lifetime accordingly. Changing the caller's
-epoch bypasses older entries. Always apply current permissions at execution.
+`HotCodecCache` stores input text and decoded literal values up to its configured capacity, so advance the epoch whenever schema or host context changes and always apply current caller permissions at execution time.
 
 ## Output formats
 
-Use `WireFormat::parse` or `WireFormat::from_accept_header` to select
-JSON, NDJSON, CBOR, CBOR sequences or Protobuf. `encode_rows` encodes
-the result rows and `proto_schema` generates a Protobuf schema without
-running `protoc`. Choose a schema appropriate for the recipient.
+This crate also holds multi-format row encoding for wire responses: `WireFormat::parse` and `WireFormat::from_accept_header` select JSON, NDJSON, CBOR, CBOR sequences, or Protobuf; `encode_rows` serializes result rows; and `proto_schema` generates a Protobuf schema without invoking `protoc`.
+
+## Documentation
+
+[API docs](https://docs.rs/linqr-codec) · [Build a query language](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md) · [`linqr-wire`](https://github.com/sylin-org/LinqR/blob/main/adapters/linqr-wire/README.md)
 
 ## Versions
 
-Every LinqR crate in a build has the same version. During
-[LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude), which covers every release before
-`1.0.0`, an API can change between releases.
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
 
 ## License
 

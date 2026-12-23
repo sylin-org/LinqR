@@ -1,10 +1,16 @@
 # linqr-parquet
 
-Pure-Rust Apache Parquet and Arrow `RecordBatch` adapter for [LinqR](https://github.com/sylin-org/LinqR), featuring:
+Pure-Rust Apache Parquet and Arrow `RecordBatch` adapter for [`linqr`](https://crates.io/crates/linqr) (`#![forbid(unsafe_code)]`).
 
-- **Column projection pruning (`ProjectionMask`):** Decodes only the leaf columns referenced by a query's filters, sorts, joins, and projections.
-- **Row-group statistics pruning:** Skips non-matching Parquet row groups using infallible stage-0 and mandatory-scope min/max and null-count statistics while preserving two-valued predicates and observable arithmetic errors.
-- **Full conformance:** Certified against `linqr-conformance` (all 43 capabilities) with zero `unsafe` code (`unsafe_code = "forbid"`).
+```sh
+cargo add linqr linqr-parquet
+```
+
+Minimum supported Rust version: `1.89` (no async runtime required; supports both `.run()?` and `.await?`).
+
+`linqr-parquet` decodes only the leaf columns referenced by a query using Parquet `ProjectionMask`, skips non-matching row groups via infallible stage-0 and mandatory-scope min/max and null-count statistics without changing two-valued predicate or arithmetic-error semantics, and passes all 43 capabilities in `linqr-conformance`. You can join Parquet datasets with other backends using explicit cross-source [`.seam()`](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md#compose-filters-joins-policies-proofs-and-routers) joins.
+
+## Example
 
 ```rust
 use linqr::prelude::*;
@@ -33,3 +39,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Documentation
+
+[API docs](https://docs.rs/linqr-parquet) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Conformance matrix](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#conformance-matrix)
+
+## Versions
+
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
+
+## License
+
+Licensed under [MIT](https://github.com/sylin-org/LinqR/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/sylin-org/LinqR/blob/main/LICENSE-APACHE), at your choice.

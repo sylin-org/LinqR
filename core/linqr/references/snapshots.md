@@ -1,8 +1,6 @@
 # Follow current state across polls
 
-**Use when** the application cares about what is true now. First establish
-what the producer delivers. Replaying the same inventory as new arrivals
-would count a device again on every poll.
+Use when the application tracks current state rather than cumulative arrivals; replaying a full inventory into an arrival `Feed` would count each item again on every poll.
 
 | You receive | You need | Use |
 | --- | --- | --- |
@@ -50,14 +48,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Adapt the collector
+## Adapting the collector
 
-**Need both low-space alerts and unmounts?** Keep every authorized
-mount in the snapshot, including healthy ones. Store the fields needed
-by the [low-space rule](platform.md). On `Delta::Modified`, classify
-the before and after rows and alert on `Transition::Entered`. A recovery
-is another edit. Reserve `Delta::Exited` for disappearance from the
-inventory. Filtering out healthy mounts first would conflate the two.
+When you need both low-space alerts and unmount detection, keep every authorized mount in the snapshot (including healthy ones) along with the fields needed by the [low-space rule](platform.md). On `Delta::Modified`, classify the before and after rows and alert on `Transition::Entered`; a recovery is another modification, while `Delta::Exited` represents disappearance from the inventory. Filtering out healthy mounts beforehand would conflate recovery with unmounting.
 
 - Filter each complete sample to the authorized set. Keep a stable key
   alongside the visible projection even if the caller omits it. Return
@@ -66,13 +59,8 @@ inventory. Filtering out healthy mounts first would conflate the two.
 - Emit the baseline once. For a changes-only consumer, initialize from it
   without forwarding it. Apply each nonempty batch together. An exit
   means a row left the selected set, which can happen without deletion.
-- Supply unique keys and an explicit row budget. The `64` above is a
-  capacity check. Never label a truncated page as complete. Fetch all
-  pages of a consistent view or return an error. Discard stale state
-  when changing tenant, permissions or query identity.
-- A failed poll cannot establish absence. Surface the failure and start
-  a fresh baseline when resubscribing. Two snapshots cannot reconstruct
-  changes between polls. Use an event log when every transition matters.
+- Supply unique keys and an explicit row budget (`64` above). Duplicate keys fail with `KeyedError::DuplicateKey`, and exceeding the budget fails with `KeyedError::CapacityExceeded` (`watch_keyed_on` probes `max_rows + 1` rows so a truncated page is never misread as a complete snapshot). Discard stale state when changing tenant, permissions, or query identity.
+- A failed poll cannot establish absence. `KeyedChanges` surfaces `KeyedError::Source(_)` and terminates without emitting partial exits; start a fresh baseline when resubscribing. Two snapshots cannot reconstruct changes between polls; use an event log when every transition matters.
 
 For a full example with permission changes, see the
 [review queue](https://github.com/sylin-org/LinqR/blob/main/examples/review_queue/src/main.rs).

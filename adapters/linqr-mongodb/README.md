@@ -1,17 +1,16 @@
 # linqr-mongodb
 
-Run [`linqr`](https://crates.io/crates/linqr) queries on MongoDB as
-aggregation pipelines.
+Run [`linqr`](https://crates.io/crates/linqr) queries on MongoDB as aggregation pipelines.
 
-`Mongo` uses the asynchronous driver and `MongoSync` the synchronous one.
-Parameters and foreign collection names bind as BSON values, with decimals as
-`Decimal128`. The adapter refuses what MongoDB cannot answer with LinqR's
-meaning. Sorting by a byte string is one such case, because MongoDB compares
-binary lengths before byte values.
+```sh
+cargo add linqr linqr-mongodb
+```
 
-A collection holds what any writer put there. A comparison is false for a
-document that lacks the compared field, holds null in it, or holds an enum name
-the entity does not declare. Reading such a field into a row is an error.
+Minimum supported Rust version: `1.94.1` (required by `mongodb`; uses `tokio` for async `Mongo`, with synchronous `MongoSync` also available).
+
+`Mongo` wraps the asynchronous MongoDB driver and `MongoSync` wraps the synchronous driver. Parameters and foreign collection names bind as BSON values, with decimals stored as `Decimal128`. The adapter refuses operations MongoDB cannot evaluate with LinqR semantics (for example, sorting byte strings, which MongoDB orders by length before bytes, or full-Unicode case folding).
+
+A collection holds whatever writers inserted. Comparisons evaluate to false on documents missing the compared field or storing an undeclared enum variant, while decoding such a field into a row returns an error.
 
 ## Example
 
@@ -40,14 +39,11 @@ async fn open_points(raw: &mongodb::Database) -> Result<i64, Box<dyn std::error:
 
 ## Documentation
 
-[Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·
-[Conformance matrix](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#conformance-matrix)
+[API docs](https://docs.rs/linqr-mongodb) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Conformance matrix](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#conformance-matrix)
 
 ## Versions
 
-Every LinqR crate in a build has the same version. During
-[LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude), which covers every release before
-`1.0.0`, an API can change between releases.
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
 
 ## License
 

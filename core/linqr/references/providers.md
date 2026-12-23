@@ -1,9 +1,6 @@
 # Move a query to the right source
 
-**Use when** a local rule needs to execute against a database or another
-provider. Keep the entity and query in the domain crate. The application
-owns the connection, mapping and execution mode. Use the same release
-and dependency source for the core and its adapters.
+Use when a local rule needs to run against a database or another backend. Keep the entity and query in the domain crate; the application owns connections, storage mappings, and execution mode. Pin `linqr` and all adapters to the same release and dependency source.
 
 ## Prove the same count on a vector and SQLite
 
@@ -51,17 +48,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Check where the work happens
 
-- For existing SQL tables, use the adapter's mapping mechanism
-  (`#[relational(...)]` from `linqr-store`). Use `table.verify().await?`
-  to check the mapping on a supported connection. The example creates a
-  disposable database. A mapped production table already exists.
-- Apply mandatory scoping, filtering, ordering and projections before
-  fetching. Inspect `table.ask(&count).explain()?` on managed SQLite.
-  An explain plan describes the request. Measure actual delivery separately.
-- A provider can refuse an unsupported shape. Inspect the typed error
-  before changing the query. Avoid falling back to an unrestricted full
-  scan. For joins across distinct backends use an explicit `seam()` or
-  `seam_async()` and preserve each side's scope.
+- For existing SQL tables, map custom table/column names with `#[relational(table = "jobs")]` / `#[relational(column = "is_ready")]` above `#[derive(Queryable)]` (from `linqr_store::sql::relational`), open them via `db.table::<Job>()` or `db.table_named::<Job>("jobs")`, and verify live columns with `table.verify().await?` (or `.run()?` on SQLite).
+- Apply mandatory scoping, filtering, ordering, and projections before fetching. For large tables, stream with `.rows().uncounted()` or `.pages(n)` instead of collecting unbounded rows with `.await?` (default `.rows()` adds `COUNT(*) OVER ()` for progress percentages). Inspect `table.ask(&count).explain()?` on managed SQLite (or `.explain().await?` on async drivers), and measure delivery timings separately with `Monitor`.
+- Database adapters return `linqr_store::StorageError` (`Unsupported`, `Value`, `Eval`, `Engine`). Inspect `err.is_refusal()` or `err.reason::<SqliteRefusal>()` (or `SqlxRefusal` / `MongoRefusal`, etc.) before changing the query; never fall back to an unrestricted full scan. For joins across distinct backends use explicit `seam()` or `seam_async()`, keeping each side's scope sealed.
 - Verify rows, ties, missing values and failure cases on the actual target.
   SQLx SQLite and managed SQLite have different capabilities. Test checked
   arithmetic, collation and column mappings on the chosen connection.

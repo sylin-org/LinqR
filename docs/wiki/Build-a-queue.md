@@ -1,10 +1,8 @@
-# Which ticket comes first?
+# Build a queue
 
 [The LinqR tour](Home.md) · 2 of 6
 
-The team wants to pick up the biggest unassigned ticket first.
-In [your ticket project](Run-the-example.md), add these lines before
-`Ok(())` in `main`. Each lesson starts with the original four tickets.
+To pick the largest unassigned ticket first, add these lines before `Ok(())` in the [ticket project](Run-the-example.md) (each lesson starts from the original four tickets):
 
 <!-- example: wiki_first -->
 ```rust
@@ -13,25 +11,22 @@ let first = tickets.apply(&waiting).order_by(|t| t.points.desc()).take(1).run()?
 println!("Next ticket: {}", first[0].id);
 ```
 
-Ticket **43** has 13 points. Ticket 41 has only three.
+This prints ticket 43 (13 points) ahead of ticket 41 (3 points).
 
-## Save an ordering
+## Saving an ordering
 
-The team also wants to rank tickets that already have owners. Save the
-ordering separately so you can use it on either list.
+If you need the same ranking for assigned tickets too, save it as a detached plan:
 
 <!-- example: wiki_rank -->
 ```rust
 let ranked = Ticket::plan().order_by(|t| (t.points.desc(), t.id));
 ```
 
-The plan puts the biggest estimates first and uses the ID to break ties.
-It holds no tickets. You can apply it to any queue of this type.
+`ranked` sorts by `points` descending and breaks ties by `id`. It holds no data and can be applied to any `Ticket` source.
 
-## Predict the IDs
+## Why stage order matters
 
-You have room for two reviews. Do you want the open tickets among the
-two biggest, or the two biggest open tickets?
+Suppose you have room to review two tickets. Taking the top two first and then filtering for open ones produces a different result than filtering for open tickets first and then taking two:
 
 <!-- example: wiki_windows -->
 ```rust
@@ -47,13 +42,11 @@ println!("{open_in_top_two:?} versus {top_two_open:?}");
 | --- | --- | --- |
 | Ranked IDs | 44, 43, 42, 41 | 44, 43, 42, 41 |
 | First operation | 44, 43 | 43, 42, 41 |
-| Second operation | **43** | **43, 42** |
+| Second operation | 43 | 43, 42 |
 
-Ticket 44 has the biggest estimate and is closed. It uses one of the two
-places only in the first query. LinqR preserves the order you write, even
-when a database has a faster way to answer a slightly different question.
+Ticket 44 has the highest point value (21) and is closed, so it consumes one of the two slots in the first query. LinqR preserves the stage order you write, even when a database could answer a reordered query faster.
 
-## How much work is that?
+## Summarizing a slice of the queue
 
 <!-- example: wiki_workload -->
 ```rust
@@ -62,8 +55,6 @@ let (jobs, points) = next_two.summarize(|g| (g.count(), g.sum(|t| t.points))).ru
 println!("{jobs} tickets, {points} points");
 ```
 
-The two tickets add up to **21 points**. `summarize` returns both numbers
-in one result. For a longer queue, [pull pages on demand](../SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks)
-or [group tickets by owner](../SCENARIOS.md#5-how-is-open-work-split-between-owners).
+`summarize` computes both the count and the 21-point sum in one pass. For larger queues, you can [pull pages on demand](../SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks) or [group tickets by owner](../SCENARIOS.md#5-how-is-open-work-split-between-owners).
 
-[Next, move the count to a database →](Follow-a-count.md)
+Next: [Follow the count](Follow-a-count.md)

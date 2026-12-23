@@ -1,6 +1,6 @@
 [package]
 name = "linqr-store"
-description = "The storage tier of LinqR: value-free plan lowering, the Db and Dataset handles, and the SQL and document compilers that database adapters share."
+description = "The storage tier of LinqR: value-free plan lowering, Db and Dataset handles, and shared SQL, document, columnar, key-value, and vector compilers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

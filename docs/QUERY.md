@@ -2,17 +2,13 @@
 
 [Run your first query](wiki/Run-the-example.md) · [Operator quicksheet](QUICKSHEET.md) · [Recipes](SCENARIOS.md) · [Provider support](PROVIDERS.md)
 
-Read a query from left to right. `query` keeps matching rows, `select`
-chooses what to return and `run()` executes the query. Operations run in
-the order you write them. [See why `take(2)` can give you one ticket](wiki/Build-a-queue.md#predict-the-ids).
+Queries run left to right in the order written: `query` filters rows, `select` projects outputs, and `run()` executes the plan. See [why stage order matters](wiki/Build-a-queue.md#why-stage-order-matters) for an example with `take(2)`.
 
-- [Save a filter, plan or question](#plans-filters-and-questions) and [compare two rules](#bind-and-compare-filters).
-- [Order and page results](#order-windows-and-keyset-pagination), [read rows as they arrive](#reading-rows-and-pages) or [observe progress](#observe-a-run-with-monitor).
-- [Project fields](#project-and-reuse-rows), [group rows](#group-members-or-compute-measures) or [join sources](#joins-and-relationships).
+- [Save a filter, plan, or question](#plans-filters-and-questions) and [compare two rules](#bind-and-compare-filters)
+- [Order and page results](#order-windows-and-keyset-pagination), [stream rows incrementally](#reading-rows-and-pages), or [observe progress](#observe-a-run-with-monitor)
+- [Project fields](#project-and-reuse-rows), [group rows](#group-members-or-compute-measures), or [join sources](#joins-and-relationships)
 
-A terminal such as `count`, `one` or `sum` returns a lazy `Exec` handle.
-Use `.await?` on any source or `.run()?` on a synchronous source. With no
-terminal, `.run()?` is short for `.all().run()?`.
+Terminals such as `count`, `one`, and `sum` return a lazy `Exec` handle. Call `.await?` on any source or `.run()?` on a synchronous source; calling `.run()?` or `.await?` with no terminal is equivalent to `.all()`.
 
 ## Declaring entities
 
@@ -75,13 +71,9 @@ idiomatic `PascalCase` Rust variants and declaration-order comparison. See
 
 ### Missing values and arithmetic
 
-LinqR predicates always yield a Boolean. Equality treats two missing values as equal.
-An ordered comparison needs both operands. For two missing fields, `a == b` is true
-and `a <= b` is false. Rust's own `Option` ordering would make the second test true.
-When sorting, missing values come first in ascending order and last in descending order.
+LinqR predicates are two-valued Booleans. Equality treats two missing values as equal, while ordered comparisons return `false` whenever either operand is missing: for two `None` fields, `a == b` is `true` and `a <= b` is `false` (unlike Rust's `Option::cmp`, where `None <= None` is `true`). In sorts, missing values come first when ascending and last when descending.
 
-For a row with optional fields `have` and `want`, both queries include a row
-where both are missing.
+For a row with optional fields `have` and `want`, both frontends include rows where both fields are `None`:
 
 <!-- example: nullable -->
 ```rust
@@ -89,35 +81,17 @@ let plain = rows.query(|r| r.have == r.want);
 let explicit = rows.query(q!(|r| r.have == r.want));
 ```
 
-Text compares in Unicode scalar order. For example, `t.title >= "M"` works in both a
-closure and `q!`. This comparison is case-sensitive and independent of locale.
+Text compares in Unicode scalar order (`t.title >= "M"` works in both closures and `q!`), case-sensitively and independent of locale.
 
-`Decimal` division must be exact. Dividing 10 by 4 gives 2.5. Dividing 10 by 3
-returns `EvalError::InexactDivision` because no finite decimal represents the result.
-A provider that cannot enforce this rule refuses the operation. See the
-[provider matrix](PROVIDERS.md#conformance-matrix) for arithmetic support.
+`Decimal` division must be exact: `10 / 4` yields `2.5`, whereas `10 / 3` returns `EvalError::InexactDivision` because no finite decimal represents the quotient. Providers that cannot enforce exact decimal division refuse it; see the [provider matrix](PROVIDERS.md#conformance-matrix).
 
 ## Capture a predicate
 
-Use a plain closure for ordinary Rust expressions, `q!` to build an expression in a single
-AST pass, or `filter!(Ticket => |t| ..)` to build a composable `Filter<Ticket>` directly (`&`, `|`, `!`).
-Keep closures pure and terminating. Captured values become bound parameters.
+`#[derive(Queryable)]` generates a proxy struct whose fields are typed `Val<T>` handles rather than plain Rust values, so Rust checks field names and operator types at compile time. Use a plain closure for ordinary expressions (`|t| t.open && t.id.is_in(&ids)`), `q!` to lower an expression in a single compile-time AST pass, or `filter!(Ticket => |t| ..)` to build a composable `Filter<Ticket>` directly (`&`, `|`, `!`). Keep closures pure and terminating; captured Rust values become bound parameters. After a scalar `.select(...)`, dereference the scalar proxy with `*p` (for example, `.query(|p| *p > 6)`). Compare `Option<T>` fields to concrete values with `Some(...)` (for example, `t.assignee == Some("Jo")`).
 
-LinqR may replay a closure to learn which branch it takes. Independent decisions can
-double the number of paths. A probe allows 64 decisions and a capture allows 2,048
-in total. Counting matches with `terms.iter().filter(...).count() >= 2` can fit with
-eight independent terms and hit `CaptureError::TotalDecisions` with nine. Use
-`t.title.contains_at_least(terms, 2)` to express the threshold directly. For a fixed
-Boolean expression, `q!` lowers the syntax in one pass. Both forms still share the
-arena limits of 1,024 nodes and 1,024 parameters. Use `try_filter` or `try_query`
-to inspect a capture error immediately.
+LinqR may replay a plain closure to trace which branches it takes, so independent Boolean decisions can double the number of explored paths (a probe caps at 64 decisions, and a capture caps at 2,048 total). Counting matches with `terms.iter().filter(...).count() >= 2` fits at eight terms and hits `CaptureError::TotalDecisions` at nine; use `t.title.contains_at_least(terms, 2)` to express that threshold directly, or `q!` to lower a fixed Boolean expression in one pass. Both frontends share the arena limits of 1,024 nodes and 1,024 parameters. Call `try_filter` or `try_query` when you want capture errors immediately.
 
-Use the rows supplied to the current closure. A join supplies all its rows
-together, including scalar and tuple inputs. Use the key supplied by the
-current group and create measures with the group or summary that returns
-them. Reusing a proxy, key or measure from another builder causes
-`CaptureError::ForeignCapture`. To reuse work,
-save the filter, plan or question.
+Only reference proxies, group keys, and measures created by the current closure. Reusing a handle from another builder produces `CaptureError::ForeignCapture`; to share logic across queries, save a filter, plan, or question instead.
 
 <!-- example: predicate -->
 ```rust
@@ -137,36 +111,18 @@ common messages.
 | | Unadorned closure | `q!` / `filter!` |
 | --- | --- | --- |
 | How it is captured | Replays the decisions reached by the closure. Unused flags add no paths. | Rewritten at compile time and called once |
-| Control flow | pure Rust over the supported proxy operations | `&&` `\|\|` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals with an `if` guard on any arm but the last, `let`, calls to helper functions |
+| Control flow | pure Rust over the supported proxy operations | `&&` `\|\|` `!`, comparisons, arithmetic, `if`/`else`, `match` on unit enums and literals with an `if` guard on any arm but the last, `let`, calls to predicate helpers taking the row (`#[rules]` methods) |
 | Joined bindings | Flat closures (`\|a, b\| ..`) for `inner_join`, `left_join`, `has`, `lacks`, `select`, `query`, and `sum` | Single- and multi-row `q!(\|a, b\| ..)` across joins and single-source stages |
 | Wide entities | Direct proxy fields allow >128-column structs under default recursion limits | Single-pass AST lowering with zero replay budget |
 | Rebinding values | capture a closure with current values | `q!(Ticket => \|t, min: i64\| t.points >= min)` returns a callable filter factory; `filter!(Ticket => \|t\| ..)` returns a `Filter<Ticket>` |
 
-When `linqr-wire` parses a floating-point parameter, an integer must be
-exactly representable at the field's width. For an `f32`, `16777216` is
-accepted and `16777217` is refused, including `16777217.0` and `1.6777217e7`.
-Fractional values such as `0.1` round directly at the target width. Nonzero
-values that underflow to zero are refused.
-
 ## Plans, filters and questions
 
-For a count and a list, save the filter. If both lists should start with
-the same ten tickets, save the ordering and window in a plan. If the
-dashboard always needs a count, save the complete question and ask each
-source for its answer. [Try all three](wiki/Follow-a-count.md).
+Save a filter when you need both a count and a row list, save a plan when callers share an ordering or window, and save a `Question` when you want to run the same terminal across multiple sources ([see the tour](wiki/Follow-a-count.md)).
 
-`Ticket::plan()` creates a source-free `Plan<Ticket>`. A `Filter<T>` (`Plan<T, T, Predicate>`)
-supports `&`, `|`, `!`, `.not()`, `.or_plan(&other)`, `.except(&other)`, and single-row `.matches(&row)`,
-`.classify(before, after)`, and `.transition(before, after)`. Adding order or a window widens it
-to a whole-row plan. Combine detached stages with `first.then(&second)` and bind a
-saved plan with `source.apply(&plan)`.
+`Ticket::plan()` creates a source-free `Plan<Ticket>`. A `Filter<T>` (`Plan<T, T, Predicate>`) supports `&`, `|`, `!`, `.not()`, `.or_plan(&other)`, `.except(&other)`, and single-row `.matches(&row)`, `.classify(before, after)`, and `.transition(before, after)`. Adding a sort or window widens it to a whole-row plan. Combine detached stages with `first.then(&second)` and bind a plan with `source.apply(&plan)`.
 
-Each `query` adds a filter. The expression `query(a).query(b).or(c)` means
-**a AND (b OR c)**. Only the trailing filter can accept `or`. After a sort, window
-or projection, start a fresh `query`. For example, use
-`tickets.select(|t| t.points).query(|p| *p > 6)`. Use `try_or` for immediate feedback.
-For a whole plan, `try_not` and `try_or_plan` require filter-only inputs. Their
-chainable counterparts record `CaptureError::InvalidComposition` for execution.
+Each `query` adds a filter stage, and `query(a).query(b).or(c)` means `a && (b || c)`. Only a trailing filter stage accepts `or`; after a sort, window, or projection, start a new `query` (for example, `tickets.select(|t| t.points).query(|p| *p > 6)`). Use `try_or` for immediate errors. On a whole plan, `try_not` and `try_or_plan` require filter-only inputs, while their chainable variants defer `CaptureError::InvalidComposition` until execution.
 
 Calling a scalar or aggregate terminal on a detached `Plan` creates a `Question`. Execute it on any
 source with `source.ask(&question)`:
@@ -184,36 +140,19 @@ tickets
 assert_eq!(seen, [(4, 29)]);
 ```
 
-The lazy handle returned by `ask(&summary)` borrows `summary`. Keep the
-question in scope until the handle runs. For a one-off call, chain the terminal
-directly on the query. An execution starts at `.run()` or the first poll of its
-future. Creating a future and dropping it unpolled produces no access or monitor events.
+The lazy handle returned by `ask(&summary)` borrows `summary`, so keep the question in scope until the handle runs (or chain the terminal directly for a one-off query). Execution starts at `.run()` or on the first poll of the future; dropping an unpolled future touches no source and emits no monitor events.
 
-A query can run a saved question over its current output. For example,
-`tickets.select(|t| t.points).ask(&first)` with `first = i64::plan().take(1).all()`
-evaluates the projection for the first result only. The query combines the stages
-before opening the source.
+A query can also apply a saved question to its current output. For instance, `tickets.select(|t| t.points).ask(&first)` with `first = i64::plan().take(1).all()` merges the stages before opening the source and evaluates the projection only for the first row.
 
-`at_least(k)` counts up to `k` selected rows. It observes the same errors as
-`take(k).count()`. A zero bound lets a streaming filter stop without reading
-a row. An earlier sort or group can still require the entire input, and a feed
-still reports an unsupported stage. A known output size describes progress.
-It cannot prove that a query will succeed.
+`at_least(k)` counts up to `k` selected rows and observes the same errors as `take(k).count()`. With `k == 0`, a streaming filter can finish without reading a row, although an earlier sort or group still reads its input and a feed still refuses unsupported stages. A known output length reports progress without guaranteeing the query will succeed.
 
-A count and a summary both evaluate the final projection's fallible expressions
-on the rows they consume. For example, after `.select(|t| 12 / t.points)`,
-both `.count()` and `.summarize(|g| g.count())` report division by zero if a
-selected ticket has zero points. A later projection can discard an unused
-expression. A window can exclude the row that would have failed.
+Both `count()` and `summarize(...)` evaluate fallible expressions in the final projection on every row they consume: after `.select(|t| 12 / t.points)`, both report division by zero if a selected ticket has zero points, unless a later projection drops that expression or a window excludes the failing row.
 
 ## Reading rows and pages
 
-`.rows()` gives you a traversal. Use `rows.next().await?` for one result,
-`rows.pull(n).await?` for up to `n`, or `rows.pages(n)` for fixed-size batches.
-Synchronous sources also support `next_sync()` and `pull_sync(n)`.
+`.rows()` opens a pull cursor. Read one item with `rows.next().await?`, up to `n` items with `rows.pull(n).await?`, or fixed-size batches with `rows.pages(n)`. Synchronous sources also expose `next_sync()` and `pull_sync(n)`.
 
-For a query named `ranked`, this loop delivers each batch to `render`.
-It stops after the last row. A `take` on the query limits the whole traversal.
+This loop passes batches from `ranked` to `render` until exhaustion (a `take` on the query caps the full traversal):
 
 <!-- example: draw -->
 ```rust
@@ -223,22 +162,9 @@ while let Some(page) = pages.pull(20).await? {
 }
 ```
 
-A timeout can drop a pending wait. Keep the traversal and retry to resume the same
-read, even if the first page was only partially filled. You can change the batch size
-or take one buffered item. A monitor observes each materialized item once. Position
-and percentage on the traversal count only items handed to the caller.
-Dropping the traversal cancels it. A pending open retains the monitor. If you
-drop the traversal before startup completes, `on_start` receives the facts known
-so far and `on_cancel` follows. Dropping an unopened traversal emits no events.
+If a timeout drops a pending `next` or `pull` future, keep the `Rows` cursor and call it again to resume the same read (even after a partial page, with a different batch size, or with `next()`). A `Monitor` sees each materialized item once, while `position()` and `percent()` count only items already delivered to the caller. Dropping an opened cursor cancels it (if dropped during startup, `on_start` runs with the facts known so far followed by `on_cancel`); dropping an unopened cursor emits no events.
 
-Only successful exhaustion returns `Ok(None)`. A source failure returns
-`PageError::Source` and subsequent reads return `PageError::Closed`. A zero-sized
-request returns `PageError::ZeroSize` without advancing. If an asynchronous open is
-pending, a synchronous read returns `PageError::Opening`. Resume with an async read.
-`try_for_each` consumes the traversal and also reports callback errors through
-`PageError::Source`. Return `Result<_, PageError<E>>` to propagate traversal
-errors with `?`. Use `.map_err(PageError::map_source)` to widen the source error
-while preserving `Opening`, `Closed` and `ZeroSize`.
+Only normal exhaustion returns `Ok(None)`. A source failure yields `PageError::Source`, after which further reads return `PageError::Closed`. Requesting zero items returns `PageError::ZeroSize` without advancing, and calling a sync read while an async open is still pending returns `PageError::Opening` (resume with an async read). `try_for_each` consumes the cursor and wraps callback errors in `PageError::Source`. Return `Result<_, PageError<E>>` to propagate traversal errors with `?`, or use `.map_err(PageError::map_source)` to convert the source error while preserving `Opening`, `Closed`, and `ZeroSize`.
 
 ## Bind and compare filters
 
@@ -261,23 +187,13 @@ assert!(matches!(urgent.is_subset_of(&critical), Proof::Counterexample(_)));
 floats, `Date`, `Timestamp`, `Uuid`, `char`, `String` prefixes/suffixes and ordering, byte strings,
 field-to-field inequality chains, `Witness::materialize()`, and `policy.audit_rules()`.
 
-To measure a rule change on real data, run `after.except(&before).count()`.
-Reverse the filters to count rows that leave the set. The
-[rule change example](../examples/tickets/examples/rule_change.rs) runs one
-question against Vec, SQLite and a feed.
+To measure a rule change against existing rows, run `after.except(&before).count()` (and reverse the operands for rows leaving the set). The [rule change example](../examples/tickets/examples/rule_change.rs) runs one question across `Vec`, SQLite, and a `Feed`.
 
-To find a possible new match independently of the data, use `before.compare(&after).added`. A witness
-materializes into an entity that passes the new filter and fails the old one. Required
-fields of a present nested object receive type-valid defaults when unconstrained.
-Independent optional fields can remain absent. Inspect the verdict before materializing
-if you need to distinguish `Unsatisfiable` from `Unknown`. Both yield `Ok(None)`.
+To search for a distinguishing row without data, use `before.compare(&after).added`. Calling `materialize()` constructs an entity that satisfies `after` and fails `before`, filling unconstrained required fields of nested structs with valid defaults while leaving independent optional fields `None`. Inspect the verdict before calling `materialize()` if you need to tell `Unsatisfiable` apart from `Unknown`, since both return `Ok(None)`.
 
 ## Order, windows and keyset pagination
 
-The last `order_by` is primary. Earlier keys break ties. When all keys tie, a
-collection retains its input order. SQL can return tied rows in either order, and
-MongoDB uses `_id` as a final key. For repeatable windows across providers, end the
-sort tuple with a unique key such as `id`.
+The last `order_by` is primary and earlier keys break ties. When all sort keys tie, collections keep input order, SQL engines may return tied rows in any order, and MongoDB falls back to `_id`. End the sort tuple with a unique key such as `id` for reproducible windows across providers.
 
 <!-- example: sort -->
 ```rust
@@ -287,33 +203,11 @@ let composite = tickets.order_by(|t| (t.meta.priority.desc(), t.id)).run()?;
 let cheap_then_open = tickets.order_by(|t| t.points).take(2).query(|t| t.open).run()?;
 ```
 
-For stateless keyset pagination over a totally ordered query, call `.seek_after(cursor.as_ref(), limit)`
-to obtain a `SeekPage<Out>` with `items` and `next_cursor: Option<Cursor>`.
-On a detached plan this creates a reusable question for one page. LinqR prepares
-the cursor comparison, any implicit tie-breaker and the extra lookahead row once
-per complete query. With `query.ask(&page)` the page inherits the query's order.
-LinqR determines the unique key after combining the stages, even when a projection
-has hidden the source key.
-Pass the question to `source.ask(&page)`. Each permitted source checks every key,
-including keys omitted from the output, and applies its own row scope. Build a new
-question for the next cursor. Treat the cursor as opaque in application code.
-It encodes the ordering values in reversible form. A guard checks both projection
-and cursor access for each key. Following a cursor asks for nothing more: resuming
-after it is a use of the cursor, so a key that refuses a filter still serves every
-page. A masked key cannot be used in a cursor. Choose a public, unique sort key when
-exposing pages.
+For stateless keyset pagination over a totally ordered query, call `.seek_after(cursor.as_ref(), limit)` to get a `SeekPage<Out>` with `items` and `next_cursor: Option<Cursor>`. On a detached plan this builds a reusable single-page question: LinqR prepares the cursor comparison, any implicit tie-breaker, and the one-row lookahead once per complete query, and `query.ask(&page)` inherits the query's order (resolving the unique key even if a projection hides it). Passing the question to `source.ask(&page)` checks every key, including hidden keys, and applies the source's row scope. Build a fresh question for each subsequent cursor. Treat cursors as opaque in application code, keeping in mind that they encode ordering values reversibly. Guards check both projection and cursor access for every key (following a cursor does not require filter permission on the key), and masked keys cannot be used in cursors, so choose a public unique sort key for paged endpoints.
 
-A malformed page request fails during inspection or execution before a source read.
-A guard checks explicit fields even if a window prevents LinqR from preparing
-the order. Once LinqR can determine the order, the guard also checks implicit
-keys, including for a zero limit or an invalid cursor. A denial takes precedence
-over the page error. A guarded execution reports access failures as
-`GuardedError::Denied` and page errors as
-`GuardedError::Source(SeekError::…)`.
+Malformed page requests fail before reading from the source. Guards check explicit fields even when a window prevents preparing the order, and check implicit keys once the order is known (including for zero limits or invalid cursors), with access denials taking precedence over `SeekError` (`GuardedError::Denied` vs `GuardedError::Source(SeekError::…)`).
 
-On a `Vec<T>` where `T: Ord`, Rust can resolve `tickets.max(...)` to `Ord::max`.
-Use `LinqSource::max(&tickets, |t| t.points)` for the whole vector or
-`tickets.query(|t| t.open).max(|t| t.points)` on a query. The same applies to `min`.
+On a `Vec<T>` where `T: Ord`, Rust resolves `tickets.max(...)` to `Ord::max`. Call `LinqSource::max(&tickets, |t| t.points)` on the vector or `.max(|t| t.points)` after a query stage (the same applies to `min`).
 
 ## Borrow, copy or move
 
@@ -522,38 +416,12 @@ Guard division in the predicate when a zero denominator should fail the rule,
 as in `|t| t.units != 0 && t.price / t.units > 5`. `explain` is diagnostic
 and can report an individual rule's error in `Violation::error`.
 
-At a base single-entity source boundary, `.guarded(&guard, &context)` borrows a `Sync`
-context and `.permit(&permit)` attaches owned column rules and a sealed row filter.
-Combining them checks all applicable rules in one flat binding. Use `(&checked).count().run()?`
-to reuse a cloneable handle. A grant produced by `permit.and_filter(&extra)` shares its
-original checks. A column guard preserves the known length of a collection.
-Adding a row filter makes its input total unknown in either attachment order.
-A collected result counts the rows in scope as its input. A reader opened with
-`.rows()` on a scoped or permitted collection scans the collection underneath,
-so it reports no input count and `Progress::seen` stays `None`.
-`permit.matches(&filter, &row)` validates capture before checking membership.
-It skips the caller's row expression when the scope excludes that row.
+At a base single-entity source boundary, `.guarded(&guard, &context)` borrows a `Sync` context and `.permit(&permit)` attaches owned column rules and a sealed row filter. Combining them merges all rules into one flat binding; borrow cloneable handles as `(&checked).count().run()?` to reuse them. `permit.and_filter(&extra)` retains the original checks. A column guard preserves a collection's known length, while adding a row filter makes the input total unknown regardless of attachment order (collected results report the in-scope count, whereas `.rows()` on a scoped or permitted collection scans underneath and leaves `Progress::seen` as `None`). `permit.matches(&filter, &row)` validates capture first and skips the caller predicate when the scope excludes the row.
 
-For multi-relation joins and semi-joins, attach row visibility per input
-occurrence with `.scoped(..)` or `.scoped_permit(&permit)`. The latter applies only
-the row predicate. Use it for trusted joins. Two inputs of the same Rust type keep
-independent row scopes.
+For multi-relation joins and semi-joins, attach row visibility per input with `.scoped(..)` or `.scoped_permit(&permit)` (which applies only the row predicate, for trusted joins). Two inputs of the same Rust type keep independent row scopes.
 
-`on_access` observes approved column uses once every grant in the binding approves.
-Repeated references with the same usage count once per grant. `Guard::new()` requires
-explicit permission for each column use. `Guard::allow_unclassified()` makes
-unclassified columns available unless a contributor denies access. Classified
-columns still require a permit. A row scope alone leaves columns unrestricted.
+`on_access` fires once per grant for each approved column use after every grant in the binding approves. `Guard::new()` requires explicit grants for all column uses, whereas `Guard::allow_unclassified()` allows unclassified columns unless a contributor denies them (classified columns still need a grant, and a row scope alone does not restrict columns).
 
-`GuardContributor::veil` selects a formatter for a field and context before reading
-any rows. It applies to presented scalars, including wire JSON. A typed Rust value
-keeps its original data. Filtering or sorting on a masked field needs an explicit
-permit. Cursor keys must be unmasked. `ColumnUsage::Explain` covers diagnostics.
-An audit writes the values its rules read into each explanation, so a guarded handle
-asks for `Explain` on those columns and refuses the audit when one of them is masked.
-Explain such a row with `policy.explain_with(&row, handle.columns())`, which writes the
-masked form.
+`GuardContributor::veil` chooses a formatter for a field and context before reading rows, applying to presented scalars including wire JSON while leaving typed Rust values intact. Filtering or sorting on a masked field requires an explicit permit, and cursor keys must be unmasked. `ColumnUsage::Explain` governs diagnostics: because an audit embeds the values its rules read into each explanation, a guarded handle requires `Explain` on those columns and refuses the audit if any is masked. To explain rows with masked values, call `policy.explain_with(&row, handle.columns())`. See [`linqr-wire`'s column-grant and veiling example](../adapters/linqr-wire/README.md#column-grants-and-veiling) for a complete runnable implementation of `GuardContributor` and `Permit::new`.
 
-With `feature = "router"`,
-`Router<T>` indexes saved filters. Use `route` for an incoming event and `route_cdc`
-for a row change.
+With `feature = "router"`, `Router<T>` indexes saved filters; call `route` for incoming events and `route_cdc` for before/after row updates.

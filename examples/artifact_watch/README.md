@@ -1,19 +1,16 @@
-# One build API, two teams
+# Artifact watch example
 
-The signing team wants to hear about unsigned releases. Storage wants
-to know about releases over 100 MB. Both teams care about `desktop.zip`.
-How many times should we fetch it?
+This example polls a build API once and fans matching release artifacts out to two teams: signing (unsigned releases) and storage (releases over 100 MB). An artifact such as `desktop.zip` that matches both rules triggers both handlers from a single fetch.
 
-## Start with the signing team
+## Running with a single subscription
 
-Run this from the repository root. The demo starts a [local HTTP server](src/demo.rs)
-and polls it for five artifacts. You don't need an account or an API key.
+Run from the repository root to start the bundled [local HTTP server](src/demo.rs) and poll five artifacts (no API key required):
 
 ```sh
 cargo run --locked --manifest-path examples/artifact_watch/Cargo.toml -- --signing-only
 ```
 
-Watch what happens between two requests.
+Sample output between polls:
 
 ```text
 Polling after ID 1
@@ -22,15 +19,13 @@ Signing: cli.zip is unsigned
 Polling after ID 2
 ```
 
-The application creates a stream with `poll_artifacts`. The first HTTP
-request waits until the query starts reading. That gives us time to set
-the rule and choose a handler.
+`poll_artifacts` returns a lazy stream so the first HTTP request does not fire until the query starts reading:
 
 ```rust
 let incoming = poll_artifacts(client, url, delay);
 ```
 
-Pass that stream to `watch`. Here's the signing team's query.
+In `--signing-only` mode, the query filters for unsigned releases and hands each match to `check_signature`:
 
 ```rust
 let releases = Feed::new(incoming).query(|a| a.release);
@@ -39,9 +34,7 @@ let unsigned = Artifact::filter(|a| !a.signed);
 releases.apply(&unsigned).rows().try_for_each(check_signature).await?;
 ```
 
-The [poller](src/main.rs) sends a GET request and decodes the JSON into
-`Artifact` values. Here's what happens inside `stream!` for each page
-the API returns.
+Inside the [poller](src/main.rs), `stream!` decodes each JSON page into `Artifact` values and yields unseen IDs one at a time:
 
 ```rust
 for artifact in page {
@@ -53,21 +46,17 @@ for artifact in page {
 }
 ```
 
-Each `yield` hands one artifact to the query. A draft goes by without a
-call. An unsigned release goes straight to `check_signature`. The handler
-finishes before the poller continues.
+Drafts are skipped by the filter, unsigned releases go to `check_signature`, and the poller waits for each handler to finish before yielding the next item.
 
-## Now add storage
+## Routing to both teams
 
-Run the same program without `--signing-only`.
+Run without `--signing-only` to enable both subscriptions:
 
 ```sh
 cargo run --locked --manifest-path examples/artifact_watch/Cargo.toml
 ```
 
-Keep `releases` and `unsigned` from the first example. Replace the final
-line with two subscriptions and one loop. The `router` feature on `linqr`
-provides `Router`.
+Using `Router` from `linqr`'s `router` feature, both rules subscribe to the same `releases` stream:
 
 ```rust
 let mut checks = Router::new();
@@ -86,11 +75,9 @@ while let Some(artifact) = rows.next().await? {
 }
 ```
 
-The shared query lets only releases through. The router returns every
-matching subscription ID. The two independent `if` statements let both
-handlers act on the same artifact.
+The `releases` query filters out drafts, `checks.route(&artifact)` returns every matching subscription ID, and the two `if` blocks let both handlers run on the same artifact:
 
-| Artifact | Release | Signed | Size | Who hears about it? |
+| Artifact | Release | Signed | Size | Notified |
 | --- | --- | --- | ---: | --- |
 | `draft.zip` | No | No | 150 MB | Neither team |
 | `cli.zip` | Yes | No | 12 MB | Signing |
@@ -106,20 +93,17 @@ Signing: desktop.zip is unsigned
 Polling after ID 4
 ```
 
-Both handlers print to the terminal. Replace their bodies with your
-application's actions. They run in sequence, so a slow handler delays
-the next item. No event bus or separate worker is needed.
+Both handlers run sequentially in the loop (a slow handler applies backpressure to the poller).
 
-## Point it at your API
+## Polling an external endpoint
 
-Pass your endpoint in place of the example URL. Press Ctrl+C to stop.
+Pass an endpoint URL instead of using the demo server (Ctrl+C to stop):
 
 ```sh
 cargo run --locked --manifest-path examples/artifact_watch/Cargo.toml -- https://builds.example.com/artifacts
 ```
 
-The first request adds `?after=0`. Return a JSON array with positive,
-increasing IDs in ascending order. An empty array means nothing new.
+The first request appends `?after=0` and expects a JSON array with positive, ascending IDs (an empty array means no new artifacts):
 
 ```json
 [
@@ -128,11 +112,4 @@ increasing IDs in ascending order. An empty array means nothing new.
 ]
 ```
 
-The next request uses `?after=2`. The poller waits five seconds after
-processing each response. It reacts as soon as a match reaches the
-query, so an artifact published between polls waits for the next request.
-
-A failed request or invalid response logs an error and retries with the
-same cursor. The cursor lives in memory. IDs already seen are skipped,
-including changes to existing IDs. Restarting begins again at zero.
-For a source that edits existing rows, [follow changes by key](../review_queue/src/main.rs).
+The next request uses `?after=2`, pausing five seconds after processing each response. Failed requests or invalid responses log an error and retry from the same in-memory cursor. Already-seen IDs are skipped (restarting resets the cursor to 0); for sources that edit existing rows, see [keyed snapshot reconciliation](../review_queue/src/main.rs).

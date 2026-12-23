@@ -1,31 +1,6 @@
 # Verification and performance
 
-[Provider conformance](PROVIDERS.md#conformance-matrix) · [Test coverage](#test-coverage) · [Capture](#measured-cost-of-capture) · [Open tickets](#the-open-tickets-benchmark) · [Keyed subscriptions](#keyed-subscription-measurements-m4)
-
-## Build artifacts
-
-Run Cargo from the checkout. The [Cargo configuration](../.cargo/config.toml)
-shares one ignored `target/` across the workspace and standalone examples.
-Build scripts, tests and examples use it for temporary files. Development and
-test builds omit debug symbols. Set `CARGO_PROFILE_DEV_DEBUG=2` or
-`CARGO_PROFILE_TEST_DEBUG=2` for a debugging session.
-
-Keep logs, probes and disposable datasets in a dedicated subdirectory of
-`target/` or `.tmp/`. For an isolated build, point `CARGO_TARGET_DIR` at a fresh
-subdirectory of `target/` and remove that directory when the run ends, including
-on failure. Leave the shared cache in place between runs. To reclaim it, stop
-active builds and run `cargo clean` from the repository root.
-
-## Release verification
-
-Run `python -B .github/check_packages.py` from a clean checkout. The command
-checks direct dependencies, builds the public crates in a fresh directory under
-`target/` with `cargo publish --dry-run`, compares both license texts in each
-archive with the repository copies and checks the packaged skill and all its
-playbooks against [skills/linqr](../skills/linqr). It removes the temporary registry and build
-files on exit. Add `--allow-dirty` to check uncommitted changes locally.
-
-Tests that use the private fixtures and conformance kit run from the repository.
+[Provider conformance](PROVIDERS.md#conformance-matrix) · [Test coverage](#test-coverage) · [Capture](#measured-cost-of-capture) · [Open tickets](#the-open-tickets-benchmark) · [Keyed subscriptions](#keyed-subscription-measurements-m4) · [Contributor build & release checks](../CONTRIBUTING.md)
 
 ## Test coverage
 
@@ -113,29 +88,11 @@ Edit the agent skill in [skills/linqr](../skills/linqr). Copy `SKILL.md` and
 crate. Register new playbooks in [the doctest suite](tests/src/lib.rs).
 Run `cargo test --locked -p linqr-doc-tests --doc` to test just the playbooks.
 
-Run `cargo test --locked -p linqr-doc-tests` to execute the published Rust examples
-in `README.md`, `docs/*.md` and `docs/wiki/*.md` via `docs/tests/cases.rs`. The same run
-checks the ticket rows and answers in the README, the PostgreSQL predicate
-in the provider guide and the console command in the tour. It also checks every
-compiler message quoted in [Read a compiler error](DIAGNOSTICS.md) against the
-recorded case the page names. Each adapter's README example compiles with that
-crate's own documentation tests. The SQLx and MongoDB examples need a server
-and are not run.
-
-## Wiki examples
-
-Edit [the tour](wiki/Home.md) in `docs/wiki/`. Each Rust block uses the same
-`<!-- example: name -->` marker and `example!(name)` fixture as the other guides.
-Run `cargo test --locked -p linqr-doc-tests --test guides wiki::` for the tour alone.
-Try the setup steps in a fresh Cargo project too. The guide tests use workspace
-dependencies, so they cannot catch a missing feature in a reader's manifest.
-
-Render the pages for the GitHub wiki with
-`python -B .github/render_wiki.py --out target/wiki`. Lesson links become wiki
-URLs, repository links point at the main branch and the example markers
-stay behind. The command warns about a link to a file this checkout lacks. Add
-`--check <wiki checkout>` to list the pages that differ from a clone of the wiki. Copy the rendered pages and `_Sidebar.md` into that clone
-and push them together.
+Run `cargo test --locked -p linqr-doc-tests` to run the published Rust examples
+in `README.md`, `docs/*.md`, and `docs/wiki/*.md`, verify printed figures and tables,
+and check quoted diagnostics in [Read a compiler error](DIAGNOSTICS.md). See
+[CONTRIBUTING.md](../CONTRIBUTING.md#documentation-wiki-and-skill-sync) for wiki
+rendering, skill syncing, and release verification commands.
 
 ## Local checks for reusable questions
 
@@ -188,17 +145,9 @@ streaming selection with buffered execution.
   and 100,000 rows, worker reuse and prompt cancellation of a queued job.
   `checked_stages.rs` interleaves readers and nested queries at 1, 2, 31, 32,
   33, 34, 64, 65 and 97 rows. SQLite may use additional memory for sorting or window functions.
-- The [rule change example](COMPATIBILITY.md#try-it-locally) replays a generated
+- The [rule change example](COMPATIBILITY.md#running-the-local-examples) replays a generated
   ticket through two filters and checks the Vec, SQLite and feed results against
   ordinary Rust. The [quicksheet](QUICKSHEET.md) gives the individual calls.
-
-For a separate usability check, give a fresh reader only the quicksheet and a
-starter manifest with dependencies enabled. Ask for a rule change, a concrete
-newly accepted ticket, one saved sum, two snapshot results and the running answers
-from a finite feed. Check the snapshots against an ordinary Rust loop. Compare
-the feed with the distinct consecutive totals for each prefix. Record which
-calls the reader can discover without opening the reference guide. Test package
-setup separately in a fresh project.
 
 ## Measured cost of capture
 
@@ -206,7 +155,7 @@ Run `cargo bench --locked -p linqr-integration --bench frontends` and
 `cargo bench --locked -p linqr-integration --bench capture_allocations` to measure
 plain-closure and `q!` capture latency and heap allocation counts per plan shape.
 The allocation probe also asserts zero allocations across 1,000 warm Vec calls
-for each of five operations — binding a saved question, applying a saved filter
+for each of five operations: binding a saved question, applying a saved filter
 and testing existence, running a saved existence question, running a saved sum,
 and polling the saved sum to completion. The fixture has one matching row.
 These checks exclude capture, initialization, observers and output collections.
@@ -276,10 +225,10 @@ of open tickets. Every run computes the same sum as its matching Rust loop.
 
 | SQLite sum | Median | Range across processes |
 | --- | ---: | ---: |
-| First artifact lookup and execution | 2.50 ms | 2.50–2.51 ms |
-| Warm saved question | 2.47 ms | 2.41–2.52 ms |
-| Handwritten SQL with `_linqr_sum_i64` | 2.45 ms | 2.43–2.49 ms |
-| Built-in `SUM` on these in-range values | 2.21 ms | 2.20–2.28 ms |
+| First artifact lookup and execution | 2.50 ms | 2.50 to 2.51 ms |
+| Warm saved question | 2.47 ms | 2.41 to 2.52 ms |
+| Handwritten SQL with `_linqr_sum_i64` | 2.45 ms | 2.43 to 2.49 ms |
+| Built-in `SUM` on these in-range values | 2.21 ms | 2.20 to 2.28 ms |
 
 The first invocation asserts an artifact cache miss after seeding SQLite.
 Warm queries assert cache hits. Handwritten queries include statement preparation
@@ -301,8 +250,8 @@ first row. Timings exclude exact totals and long-running statements.
 ### Core feature cost
 
 Run `cargo check --locked --offline -p linqr --lib` with `CARGO_PROFILE_DEV_DEBUG=0`
-and `CARGO_INCREMENTAL=0`. Use an [isolated build](#build-artifacts) for each
-configuration and repeat the command once in that directory before cleanup.
+and `CARGO_INCREMENTAL=0` in an [isolated target directory](../CONTRIBUTING.md#build-artifacts)
+for each configuration, repeating once before cleanup.
 The figures include Cargo startup and locally cached dependencies. They are
 wall-clock medians over three rotations of the configuration order on the same
 machine.
@@ -324,34 +273,12 @@ workload, `-- --quick` for a smoke sweep of both workloads plus validation, or `
 the untimed oracle validation suite alone (`--refreshes-1k`, `--refreshes-100k`, and `--warmup`
 override sample and warm-up counts).
 
-- **Toolchain & host:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `x86_64-windows`, `bench`
-  (`release`) profile.
-- **Balanced steady-state fixture (`--workload steady`):**
-  `Ticket { id, tenant, open, points, category, assignee, secret_note }` at `1,000` and `100,000`
-  rows. Per 1,000 rows per tenant: 40 open rows with `points >= 12`, 10 open rows spread across
-  `8..=11` (stable threshold band giving 50, 47, 44, 42, and 40 matches per 1,000 rows at
-  thresholds `8..=12`), and 450 closed rows. Every refresh rotates disjoint cohorts while keeping
-  every subscriber's matched cardinality constant:
-  - **Write mix (per tenant):** 60% visible deltas split equally across entries (20%),
-    modifications (20%), and exits (20%), plus 40% hidden-only writes (`secret_note` and
-    unselected/constantly-veiled `assignee`) on matching rows.
-  - **Per-refresh counts:** Sparse writes 10 total rows (1 entry, 1 modification, 1 exit, 2
-    hidden-only per tenant = 3 visible deltas/subscriber). Dense writes 10% (100 rows at 1k ->
-    10/10/10/20 per tenant; 10,000 rows at 100k -> 1,000/1,000/1,000/2,000 per tenant).
-- **Validation (`--validate`):** An independent Rust map oracle and fresh authorized
-  `KeyedSelection` queries verify exact `(entries, modifications, exits)` composition, zero
-  hidden-only deltas, deterministic ordering, constant cardinality, and byte-for-byte agreement
-  across full refresh, shared acquisition, and `Router` + `KeyedCdcState` for both sizes, both
-  densities, both tenants, and all thresholds `8..=12`. A 50-tick 1k dense run verifies closed-pool
-  wraparound (50 key re-entries), and a negative check confirms a skewed `0/3/0` batch with the
-  right total delta count (3) and unchanged cardinality (50) is rejected.
-- **Measurement boundaries:** Fixture mutations, synchronized warm-up (`1` tick default), oracle
-  checks, and final reference checks all run outside timed intervals. A separate memory pass tracks
-  net and peak heap allocations from the end of fixture setup and stops tracking **before**
-  constructing reference maps (and pauses tracking around slow-reader burst snapshot setup/drop).
-  CDC consumes already-available before/after pairs; update latency covers the entire subscriber
-  group; at 7 or 15 measured samples, nearest-rank p95 equals the maximum observed latency
-  (`max upd`), so treat maxima as workload-specific observations rather than stable tail estimates.
+- Toolchain and host: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `x86_64-windows`, `bench` (`release`) profile.
+- Balanced steady-state fixture (`--workload steady`): `Ticket { id, tenant, open, points, category, assignee, secret_note }` at `1,000` and `100,000` rows. Per 1,000 rows per tenant: 40 open rows with `points >= 12`, 10 open rows spread across `8..=11` (stable threshold band giving 50, 47, 44, 42, and 40 matches per 1,000 rows at thresholds `8..=12`), and 450 closed rows. Every refresh rotates disjoint cohorts while keeping every subscriber's matched cardinality constant:
+  - Write mix (per tenant): 60% visible deltas split equally across entries (20%), modifications (20%), and exits (20%), plus 40% hidden-only writes (`secret_note` and unselected/constantly-veiled `assignee`) on matching rows.
+  - Per-refresh counts: sparse writes 10 total rows (1 entry, 1 modification, 1 exit, 2 hidden-only per tenant = 3 visible deltas/subscriber). Dense writes 10% (100 rows at 1k -> 10/10/10/20 per tenant; 10,000 rows at 100k -> 1,000/1,000/1,000/2,000 per tenant).
+- Validation (`--validate`): an independent Rust map oracle and fresh authorized `KeyedSelection` queries verify exact `(entries, modifications, exits)` composition, zero hidden-only deltas, deterministic ordering, constant cardinality, and byte-for-byte agreement across full refresh, shared acquisition, and `Router` + `KeyedCdcState` for both sizes, both densities, both tenants, and all thresholds `8..=12`. A 50-tick 1k dense run verifies closed-pool wraparound (50 key re-entries), and a negative check confirms a skewed `0/3/0` batch with the right total delta count (3) and unchanged cardinality (50) is rejected.
+- Measurement boundaries: fixture mutations, synchronized warm-up (`1` tick default), oracle checks, and final reference checks all run outside timed intervals. A separate memory pass tracks net and peak heap allocations from the end of fixture setup and stops tracking before constructing reference maps (and pauses tracking around slow-reader burst snapshot setup/drop). CDC consumes already-available before/after pairs; update latency covers the entire subscriber group; at 7 or 15 measured samples, nearest-rank p95 equals the maximum observed latency (`max upd`), so treat maxima as workload-specific observations rather than stable tail estimates.
 
 ### Steady-state 100,000-row results (50 subscriptions, 1 warm-up + 7 measured ticks / 5×32 slow-reader bursts)
 
@@ -412,33 +339,10 @@ growth runs also exercise modifications and exits).
 
 ### Recorded regressions and strategy selection
 
-- **Sparse steady-state churn:** Given ready before/after pairs, `Router` + `KeyedCdcState` keeps
-  its large advantage under balanced churn at 100k × 50 subscribers: `437×` faster median on typed
-  (`44.72 ms -> 102.3 µs`, `-22.6%` peak memory) and `1,344–1,408×` faster median on wire
-  (`688–696 ms -> 489–518 µs`, `-9.6 to -10.2 MiB` lower peak).
-- **Dense steady-state churn (regression for CDC):** When 10% of 100k rows mutate per tick at 5%
-  selectivity (4,000 matching-row touches per tenant, including 2,000 hidden-only writes), CDC
-  regresses sharply behind full refresh / shared acquisition:
-  - `typed-cdc` is `2.09×` slower than `typed-full` (`122.85 ms` vs `58.84 ms`) with `+56.2%`
-    higher peak memory (`61.87 MiB` vs `39.60 MiB`).
-  - `wire-cdc` is `1.62–4.70×` slower than `wire-shared` (`969.70–2213.48 ms` vs
-    `470.70–600.07 ms`, and slower than unshared `wire-full` on identical grants) with
-    `+54.3 to +61.7 MiB` higher peak memory (`424.92–456.06 MiB` vs `370.61–394.36 MiB`), because
-    every matched `before`/`after` modification and hidden-only pair is presented twice (`8,000`
-    presentations/sub vs `5,000` live rows in `wire-shared`) and staged into a `BTreeMap`.
-- **Shared acquisition trade-off:** Sharing one per-tenant immutable sample adds `+5.7 MiB`
-  retained per active tenant (`+5.7 MiB` identical / `+11.5 MiB` distinct across two tenants on
-  100k rows, reclaimed immediately on last-subscriber drop). On 1k SQLite it loses at 1 subscriber
-  (`237.4 µs` vs `77.2 µs` pushed-down `WHERE`), breaks even around 10 subscribers (`671.2 µs` vs
-  `683.7 µs`), and wins clearly at 50 subscribers (`2.87 ms` vs `3.70 ms`, `50×` fewer queries).
-  On 100k in-memory wire subscriptions it cuts TTFA `1.6–1.9×`, cuts sparse latency `2.7–2.9×`, and
-  is the fastest strategy for dense steady-state updates (`1.55–2.20×` faster than unshared full
-  refresh).
-- **Startup baseline TTFA:** Routing 100k rows per-row through `Router::route_into` is `3.8×`
-  slower than `typed-full`'s vectorized scan (`286.67 ms` vs `75.06 ms`), and `wire-shared`
-  (`433–562 ms`) beats both `wire-cdc` (`699–854 ms`) and `wire-full` (`840–950 ms`). Build
-  initial baselines via vectorized collection scans or shared acquisition, not per-row `Router`.
-- **Slow-reader coalescing:** Under 5 bursts of 32 signals arriving while refreshes yield
-  `Pending`, `RefreshPolicy::CoalescePending` drops `90.6%` of redundant intermediate refreshes
-  (`7,250` of `8,000` signals across 50 subscribers) while keeping retained memory flat
-  (`291.85 MiB` at 50 subs) and converging to the exact final snapshot.
+- Sparse steady-state churn: given ready before/after pairs, `Router` + `KeyedCdcState` keeps its large advantage under balanced churn at 100k x 50 subscribers: `437x` faster median on typed (`44.72 ms -> 102.3 µs`, `-22.6%` peak memory) and `1,344 to 1,408x` faster median on wire (`688 to 696 ms -> 489 to 518 µs`, `-9.6 to -10.2 MiB` lower peak).
+- Dense steady-state churn (regression for CDC): when 10% of 100k rows mutate per tick at 5% selectivity (4,000 matching-row touches per tenant, including 2,000 hidden-only writes), CDC regresses behind full refresh and shared acquisition:
+  - `typed-cdc` is `2.09x` slower than `typed-full` (`122.85 ms` vs `58.84 ms`) with `+56.2%` higher peak memory (`61.87 MiB` vs `39.60 MiB`).
+  - `wire-cdc` is `1.62 to 4.70x` slower than `wire-shared` (`969.70 to 2213.48 ms` vs `470.70 to 600.07 ms`, and slower than unshared `wire-full` on identical grants) with `+54.3 to +61.7 MiB` higher peak memory (`424.92 to 456.06 MiB` vs `370.61 to 394.36 MiB`), because every matched `before`/`after` modification and hidden-only pair is presented twice (`8,000` presentations/sub vs `5,000` live rows in `wire-shared`) and staged into a `BTreeMap`.
+- Shared acquisition trade-off: sharing one per-tenant immutable sample adds `+5.7 MiB` retained per active tenant (`+5.7 MiB` identical / `+11.5 MiB` distinct across two tenants on 100k rows, reclaimed immediately on last-subscriber drop). On 1k SQLite it loses at 1 subscriber (`237.4 µs` vs `77.2 µs` pushed-down `WHERE`), breaks even around 10 subscribers (`671.2 µs` vs `683.7 µs`), and wins at 50 subscribers (`2.87 ms` vs `3.70 ms`, `50x` fewer queries). On 100k in-memory wire subscriptions it cuts TTFA by `1.6 to 1.9x`, cuts sparse latency by `2.7 to 2.9x`, and is the fastest strategy for dense steady-state updates (`1.55 to 2.20x` faster than unshared full refresh).
+- Startup baseline TTFA: routing 100k rows per row through `Router::route_into` is `3.8x` slower than `typed-full`'s vectorized scan (`286.67 ms` vs `75.06 ms`), and `wire-shared` (`433 to 562 ms`) beats both `wire-cdc` (`699 to 854 ms`) and `wire-full` (`840 to 950 ms`). Build initial baselines via vectorized collection scans or shared acquisition rather than per-row `Router`.
+- Slow-reader coalescing: under 5 bursts of 32 signals arriving while refreshes yield `Pending`, `RefreshPolicy::CoalescePending` drops `90.6%` of redundant intermediate refreshes (`7,250` of `8,000` signals across 50 subscribers) while keeping retained memory flat (`291.85 MiB` at 50 subs) and converging to the exact final snapshot.

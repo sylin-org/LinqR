@@ -1,17 +1,16 @@
 # linqr-cedar
 
-Translate between [Cedar](https://www.cedarpolicy.com) policy conditions and
-[`linqr`](https://crates.io/crates/linqr) filters.
+Translate between [Cedar](https://www.cedarpolicy.com) policy conditions and [`linqr`](https://crates.io/crates/linqr) filters.
 
-`emit_when` writes a filter as a Cedar `when` clause. `lift_authorization`
-turns a partial authorization response for an unknown resource into a
-`Filter<T>`, and `lift_permit` into a `Permit<T>`, so the database returns
-only the rows the policy allows. Both directions cover Boolean, integer,
-string and unit-enum attributes, and optional attributes behind a `has` test
-rooted at the resource. A condition outside that set is refused, never
-approximated.
+```sh
+cargo add linqr linqr-cedar
+```
 
-This crate pins `cedar-policy` to one exact version.
+Minimum supported Rust version: `1.89` (no async runtime required).
+
+`emit_when` writes a filter as a Cedar `when` clause. `lift_authorization` turns a partial authorization response for an unknown resource into a `Filter<T>` (and `lift_permit` into a `Permit<T>`), so the database returns only the rows the policy allows. Both directions cover Boolean, integer, string, and unit-enum attributes, plus optional attributes behind a `has` test rooted at the resource. Conditions outside that fragment are refused, never approximated.
+
+Because Cedar's partial evaluation and `cedar-policy-core` can change between minor releases, this crate pins `cedar-policy` to a single minor series (`~4.15.0`, accepting patch releases).
 
 ## Example
 
@@ -53,14 +52,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Documentation
 
-[Reuse a filter at a policy boundary](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary) ·
-[Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md)
+[API docs](https://docs.rs/linqr-cedar) · [Reuse a filter at a policy boundary](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md#15-reuse-a-filter-at-a-policy-boundary) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md)
 
 ## Versions
 
-Every LinqR crate in a build has the same version. During
-[LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude), which covers every release before
-`1.0.0`, an API can change between releases.
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
 
 ## License
 

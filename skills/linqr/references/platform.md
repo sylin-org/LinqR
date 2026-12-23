@@ -1,9 +1,6 @@
 # Query platform data in a common unit
 
-**Use when** several platform adapters report the same thing differently.
-A storage API may return free bytes, a second may report free blocks,
-and a third may lack the measurement. The application owns collection
-and conversion. `linqr` needs only the normalized rows.
+Use when platform adapters report the same metric in different units (for example, free bytes on one OS, free blocks on another, or unavailable on a third). The application owns collection and unit conversion, and `linqr` queries the normalized rows.
 
 ## Find writable volumes with less than 1 GiB free
 
@@ -54,20 +51,12 @@ with `None` return false. If missing telemetry itself deserves an alert,
 give `free_bytes.is_none()` a separate rule. A failed inventory read should
 remain an error, since an empty inventory could remove every volume.
 
-## Choose what happens on the next observation
+## Handling subsequent observations
 
-- **Report every low reading.** Pass normalized values to a [feed](arrivals.md).
-- **Alert once on crossing.** Keep the prior observation for the same
-  identity and handle `Transition::Entered`. A missing reading followed
-  by a low one also enters the set. For a measured drop, require
-  `before.free_bytes.is_some_and(|n| n >= GIB)` as well.
-- **Discover which devices appeared or disappeared.** Compare [complete
-  snapshots](snapshots.md). Include the host in the key for fleet data.
-  For process observations, account for PID reuse with an incarnation
-  identifier such as process start time.
-- **Expose a platform command.** Let a [codec](console.md) describe the
-  available fields. A supported field with an unknown value differs from
-  a capability the platform cannot supply.
+- Report every low reading: pass normalized rows into a [feed](arrivals.md).
+- Alert once on threshold crossing: retain the prior observation per identity and act on `Transition::Entered`. Because a missing reading followed by a low reading also enters the filter, require `before.free_bytes.is_some_and(|n| n >= GIB)` as well when you only want measured drops.
+- Track added and removed devices: compare [complete snapshots](snapshots.md), including host in the key for fleets (and an incarnation identifier such as process start time when tracking PIDs).
+- Expose a platform CLI: let a [codec](console.md) describe available fields, distinguishing a supported field whose current reading is `None` from a capability the platform lacks.
 
 Keep blocking platform reads off the async executor's worker threads.
 Collect once per refresh when several rules use the same observation.

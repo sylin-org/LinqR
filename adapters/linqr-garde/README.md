@@ -1,11 +1,14 @@
 # linqr-garde
 
-Use [`linqr`](https://crates.io/crates/linqr) policies in
-[Garde](https://crates.io/crates/garde) validation.
+Use [`linqr`](https://crates.io/crates/linqr) policies in [Garde](https://crates.io/crates/garde) validation.
 
-`#[garde(custom(policy.as_garde()))]` applies a `Policy<T>` to a field of a
-Garde type. `validate_garde` reports each failed required rule at the column
-paths of its failed clauses, or at the root when the rule reads no column.
+```sh
+cargo add linqr linqr-garde
+```
+
+Minimum supported Rust version: `1.89` (no async runtime required).
+
+`#[garde(custom(policy.as_garde()))]` applies a `Policy<T>` to a field of a Garde struct. `validate_garde` reports each failed required rule at the column paths of its failed clauses, or at the root when the rule reads no column.
 
 ## Example
 
@@ -52,13 +55,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Documentation
 
-[Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md)
+[API docs](https://docs.rs/linqr-garde) · [Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md)
 
 ## Versions
 
-Every LinqR crate in a build has the same version. During
-[LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude), which covers every release before
-`1.0.0`, an API can change between releases.
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
 
 ## License
 

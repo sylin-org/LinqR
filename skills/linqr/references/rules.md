@@ -1,18 +1,14 @@
 # Find out who a rule change affects
 
-**Use when** the application changes a threshold, validates input or
-needs an example that distinguishes two filters. Compare the rules on
-the same data. To compare different observations under the same rule,
-use [snapshots](snapshots.md).
+Use when changing a threshold, validating input, or searching for a witness row that separates two filters. Compare rules against the same data; to compare changing data under one rule, see [snapshots](snapshots.md).
 
-## Would lowering an alarm threshold wake anyone up?
+## Comparing an alarm threshold change
 
-Use `linqr` with `verify` for the counterexample. The first check uses
-only the default features. Neither device in the sample would start
-raising an alarm, yet the change matters.
+Enable `linqr`'s `verify` feature for counterexample synthesis (the `except` check uses default features only). Neither sample reading below triggers the new alarm, yet the rules still differ:
 
 ```rust
 use linqr::prelude::*;
+use linqr::verify::Satisfiability;
 
 #[derive(Queryable)]
 struct Reading { online: bool, temp_c: i64 }
@@ -28,22 +24,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(rows.apply(&joining).run()?.is_empty());
 
     let change = current.compare(&proposed);
-    let witness = change.added.materialize()?.expect("thresholds disagree");
-    assert!(witness.online && (75..80).contains(&witness.temp_c));
-    assert!(!current.matches(&witness)? && proposed.matches(&witness)?);
+    match &change.added {
+        Satisfiability::Satisfiable(w) => {
+            let witness = w.materialize()?;
+            assert!(witness.online && (75..80).contains(&witness.temp_c));
+            assert!(!current.matches(&witness)? && proposed.matches(&witness)?);
+        }
+        Satisfiability::Unsatisfiable => unreachable!("thresholds disagree"),
+        Satisfiability::Unknown => unreachable!("decidable fragment"),
+    }
     Ok(())
 }
 ```
 
-- Check both directions. `current.except(&proposed)` finds actual rows
-  leaving the set. `change.removed` asks if any such row is possible.
-  Equal totals can hide a swap.
-- Replay generated witnesses against both filters. Keep a boundary case
-  in a regression test. When `materialize()` yields `None`, distinguish
-  `Unsatisfiable` in the modeled domain from `Unknown`. The latter
-  leaves the question open.
+- Check both directions: `current.except(&proposed)` finds actual rows
+  leaving the set, and `change.removed` checks whether any such row is possible
+  (equal counts can hide a swap).
+- Always match `Satisfiability::{Satisfiable, Unsatisfiable, Unknown}` rather
+  than treating `materialize() -> Ok(None)` as proof of equivalence, because
+  unsupported expressions (such as arithmetic or `contains`) return `Unknown`.
+- Run `verify` / `materialize()` in CI, admin tools, or rule-review workflows
+  rather than latency-sensitive hot paths exposed to untrusted input.
 
-## Should a violation block the operation?
+## Enforcing vs auditing rules
 
 For named rules, use `#[rules]` on an implementation and give each rule
 a stable code. See the [ticket policy](queries.md). For existing rules,

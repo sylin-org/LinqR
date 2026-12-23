@@ -1,21 +1,12 @@
 # React to new items while the stream stays open
 
-**Use when** an API cursor, event subscription or sensor supplies a
-sequence of new observations. A polling API that returns the entire
-current inventory needs [snapshot reconciliation](snapshots.md) instead.
+Use when an API cursor, event subscription, or sensor supplies a stream of new observations. A polling API that returns the entire current inventory needs [snapshot reconciliation](snapshots.md) instead.
 
-## Choose how many consumers need the item
+## Choosing a consumption pattern
 
-- **One action.** Build the filter before polling. Use
-  `Feed::new(incoming).apply(&filter).rows().try_for_each(handler).await?`.
-  The async handler receives an owned row and returns a `Result` whose
-  error can accept `FeedError`. Each call finishes before the next read.
-- **Several independent actions.** Apply the common condition once.
-  Register each additional condition with `Router`. Route each row once
-  and handle every matching ID. One item may need two actions.
-- **A running total.** Save `let total = filter.clone().count();` and
-  consume `feed.changes(&total)` with `try_next().await?`. An edit to an
-  earlier item cannot subtract it from a count of arrivals.
+- Single handler: build the filter before polling and run `Feed::new(incoming).apply(&filter).rows().try_for_each(handler).await?`. The async handler receives an owned row and returns a `Result` whose error type converts from `FeedError`, completing before the next item is polled.
+- Multiple independent handlers: apply the shared condition once, register each branch with `Router`, route each item once, and run every matching handler (one item may trigger multiple handlers).
+- Running total: save `let total = filter.clone().count();` and read `feed.changes(&total)` with `try_next().await?`. Remember that editing an earlier item cannot subtract from an arrival count.
 
 ## Route one observation to two teams
 

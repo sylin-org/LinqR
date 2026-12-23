@@ -10,13 +10,11 @@ that the SQL compiler in `linqr-store` consumes.
 
 ## Documentation
 
-[Map existing data](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#map-existing-data) · [Adapter guide](https://github.com/sylin-org/LinqR/blob/main/docs/ADAPTERS.md)
+[API docs](https://docs.rs/linqr-store-macros) · [Map existing data](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#map-existing-data) · [Adapter guide](https://github.com/sylin-org/LinqR/blob/main/docs/ADAPTERS.md)
 
 ## Versions
 
-Every LinqR crate in a build has the same version. During
-[LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude), which covers every release before
-`1.0.0`, an API can change between releases.
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
 
 ## License
 

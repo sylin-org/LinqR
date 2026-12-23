@@ -1,11 +1,8 @@
 # Architecture
 
-This guide describes the current implementation. See the [architecture
-proposal and delivery plan](ROADMAP.md) for work under consideration.
+This document describes the current implementation; for planned and exploratory work, see the [roadmap](ROADMAP.md).
 
-Follow a [saved question](QUERY.md#plans-filters-and-questions) from the
-caller to the result. Ask for the sum of points on unassigned open tickets.
-The source determines how LinqR executes it.
+Consider a [saved question](QUERY.md#plans-filters-and-questions) that sums points on open, unassigned tickets. Each source runs the same question differently:
 
 | Source | Work performed | Result delivered |
 | --- | --- | --- |
@@ -15,9 +12,7 @@ The source determines how LinqR executes it.
 
 ## Execution paths
 
-`#[derive(Queryable)]` describes a row. A plain closure, `q!`, or `filter!` supplies an
-expression. All frontends build the same typed logical plan. A terminal such as `sum`,
-`count`, `exists`, `one`, or `all` returns a lazy `Exec` handle.
+`#[derive(Queryable)]` describes a row type, and plain closures, `q!`, and `filter!` all build the same typed logical plan. Calling a terminal such as `sum`, `count`, `exists`, `one`, or `all` returns a lazy `Exec` handle.
 
 ```text
 Rust closure or q! ──────────────────────┐
@@ -46,12 +41,7 @@ Start with the smallest interface the caller needs.
 | Text | [`Codec::decode`](../adapters/linqr-codec/README.md) resolves a registered entity and returns a `DecodedQuery` | Dispatch to the typed source and handle or reject each host clause (`ClauseBag::reject_unhandled`) |
 | JSON or decoded text | [`WireQuery::answer_sync` / `answer_async`](../adapters/linqr-wire/src/exec.rs), `compile_answer`, or `compile_keyed_selection` validate every field for the requested delivery | Authenticate, supply grants and limits, re-bind with current authority, and deliver the presented answer |
 
-A codec description enumerates registered syntax. The permit-aware JSON
-schema describes allowed field uses. A host can combine them for help
-and tool discovery. Execution checks still apply to every submitted request.
-The optional `HotCodecCache` retains decoded input, including literals,
-under an entity, input and epoch. A cache hit reuses parsing. The source
-binding still determines which operations and output fields are available.
+`Codec::describe` lists registered syntax and the permit-aware JSON schema lists permitted field operations, so hosts can combine them for CLI help and tool discovery while still enforcing execution checks on every submitted request. The optional `HotCodecCache` caches decoded input (including literals) keyed by entity, input string, and epoch; cache hits skip parsing, while source binding still enforces which operations and columns are allowed.
 
 ### What is changing?
 
@@ -68,17 +58,7 @@ binding still determines which operations and output fields are available.
 
 ### Crate boundaries
 
-**Core** (`linqr`) defines the query language, observable semantics, collection execution,
-`Exec` / `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify`,
-and `Router<T>`. **Store** (`linqr-store`) translates plans and join DAGs into value-free
-templates, provides the universal `Db<D>` / `Dataset<D, T>` driver shells, compiles SQL
-(`feature = "sql"`, including `pgvector` and `advise_indexes`), document pipelines (`feature = "doc"`),
-columnar projection and row-group pruning plans (`feature = "columnar"`), key-value
-access plans with order-preserving key encoding (`feature = "kv"`), and vector search
-pre-filter / Top-K plans (`feature = "vector"`),
-and pairs with `linqr-conformance`. **Adapters** connect concrete engines, live streams,
-filesystems, policy languages, and wire boundaries. [ADR 0013](adr/0013-an-agnostic-core.md)
-and [ADR 0043](adr/0043-minimalist-ddd-topology-and-unified-execution.md) record these boundaries.
+The core crate (`linqr`) owns the query language, observable semantics, collection execution, `Exec` / `Rows` / `Monitor`, `#[rules]` / `Policy<T>`, `Guard` / `Permit<T>`, `verify`, and `Router<T>`. The store tier (`linqr-store`) lowers plans and join DAGs into value-free templates, provides the shared `Db<D>` / `Dataset<D, T>` driver shells, compiles SQL (`feature = "sql"`, including `pgvector` and `advise_indexes`), document pipelines (`feature = "doc"`), columnar projection and row-group pruning plans (`feature = "columnar"`), key-value access plans with order-preserving key encoding (`feature = "kv"`), and vector search pre-filter / Top-K plans (`feature = "vector"`), and pairs with `linqr-conformance`. Adapters connect concrete engines, live streams, filesystems, policy languages, and wire boundaries. See [ADR 0013](adr/0013-an-agnostic-core.md) and [ADR 0043](adr/0043-minimalist-ddd-topology-and-unified-execution.md).
 
 ## Workspace
 
@@ -176,96 +156,27 @@ share the exact struct name without leaking `*Proj` wrapper types.
 | Binding | One source and question | Check the caller's operations against the source capabilities. Keep mandatory predicates separate until every layer has checked the user operations. Retain output masking through serialization. |
 | Run | One execution | Own dispatch, pending work, observed facts, partial pages and completion. A borrowed wait can be interrupted and resumed. |
 
-- **Execution.** Use `.await` on any supported source and `.run()` on synchronous sources.
-  A query with no terminal builds its `all` question first, so `.run()`, `.await`,
-  `.monitor(..)` and `.report()` on a query execute the same plan as the named form.
-  Converting an execution into a future is inert. First poll starts authorization,
-  monitoring and dispatch. `InMemory` and `SyncAdapter` call `QuestionSync` at that point.
-  A synchronous terminal needs no separate async implementation in those families.
-  `AsyncAdapter` uses the driver's own future and can independently support `.run()`.
-  A saved question stays borrowed through synchronous execution and first-poll
-  execution. An asynchronous driver takes ownership when it needs the plan.
-  [ADR 0045](adr/0045-suspended-sqlite-readers.md) covers SQLite's shared cursor.
-- **Expression ownership.** Each predicate, including `find(key)`, names fields
-  on the current output. A projection can turn a field into a computed expression
-  or a group slot. Composition, seek windows and storage lowering share
-  `LogicalStage`'s expression mapping. A failed capture retains the field uses
-  of every completed stage and the requested reduction. A saved page keeps its
-  input stages, cursor and limit. Composition creates a fresh page over the
-  combined stages before deriving its order or binding the cursor. See [ADR 0049](adr/0049-expression-ownership.md).
-- **Aggregation.** A `Question<T, Measures<Out>>` stores the operations in
-  `LogicalPlan::reduction()`. `Measures<Out>` specifies the result type. A scoped source can change which rows it
-  offers to `MeasureFold` while the fold reads from that original plan.
-  Collections use the same fold for general summaries and grouped results.
-  Counts and summaries consume the final projection's checked expressions
-  in order. Column discovery and physical lowering use this same list.
-  The filesystem streams entries directly when possible. A sort or group runs
-  on the inventory through the collection executor.
-- **Restrictions.** `ScopeExt::scoped_filter` seals a mandatory predicate on a
-  base source. Each input of a join or semi-join owns its row scope. The
-  `guard` feature adds column checks to single-entity sources through
-  `Restricted<'g, S>`. Each distinct predicate narrows the scoped handle at
-  binding through `NarrowScope`. This keeps input totals and observed rows
-  consistent across column guard and row filter attachment orders.
-  Every grant checks the question's distinct field uses before any grant
-  receives an `on_access` notification. A saved page retains its key requirements
-  even when its final output changes. A cursor contains reversible values, so
-  the guard rejects masked keys. A bound wire selection owns both execution
-  and JSON presentation. See [ADR 0048](adr/0048-binding-demands-and-presentation.md)
-  and [ADR 0053](adr/0053-expression-and-result-boundaries.md).
-- **Inspection.** `LogicalPlan::visit_columns` follows stages, group slots,
-  cursor keys and consumed output expressions. Inspection, routing and column
-  checks use that traversal. Row-producing operations, including audits, share
-  `Fetch`. Storage compiles against core with all optional features disabled.
-- **Async execution.** Each source owns pinning for its computations. Core and
-  storage poll movable future handles, including ready results and pinned boxes.
-  A watch combines an initial evaluation with one refresh per signal. `Changes`
-  pins the subscription and suppresses consecutive equal answers.
-  [ADR 0054](adr/0054-movable-future-handles.md) describes the compiler checks
-  and SQLite's separate threading contract.
-- **Traversal.** `Rows` owns one opening operation, cursor and partial page. `next()`,
-  `pull(n)` and `pages(n)` share the [same delivery rules](QUERY.md#reading-rows-and-pages).
-  On a feed, `.all()` and `.one()` drive the same cursor with a shared input
-  budget per poll. The file walker and feed cursor both use `StreamingSelection`
-  to decode each accepted row. Dropping the traversal cancels outstanding work.
-  `ActiveRun` owns the monitor
-  from the first pull through exactly one finish, error or cancellation event.
-- **Standalone observation (`Monitor`):** Observation lives outside `Plan` and attaches at the
-  execution leaf via `.monitor(mon)` or `.report()`, keeping logical plans pure and reusable.
+- Execution: call `.await` on any source and `.run()` on synchronous sources. A query without a terminal builds its `all` question first, so `.run()`, `.await`, `.monitor(..)`, and `.report()` behave identically to the named form. Converting an `Exec` into a future does nothing until first poll, when authorization, monitoring, and dispatch start (`InMemory` and `SyncAdapter` call `QuestionSync` there, while `AsyncAdapter` polls the driver's own future and may also support `.run()`). Saved questions stay borrowed during sync and first-poll runs, whereas async drivers take ownership when needed. See [ADR 0045](adr/0045-suspended-sqlite-readers.md) for SQLite's shared cursor.
+- Expression ownership: every predicate, including `find(key)`, names fields on the current output, which a projection may turn into a computed expression or group slot. Composition, seek windows, and storage lowering share `LogicalStage`'s expression mapping. Failed captures still record field uses from completed stages and the requested reduction. Saved seek pages keep their input stages, cursor, and limit, and composition constructs a fresh page over the combined stages before deriving order or binding the cursor. See [ADR 0049](adr/0049-expression-ownership.md).
+- Aggregation: `Question<T, Measures<Out>>` stores its reduction in `LogicalPlan::reduction()` and carries the Rust output type in `Measures<Out>`. Scoped sources filter which rows reach `MeasureFold` while the fold reads the original plan; collections share the same fold for summaries and groups. Counts and summaries evaluate the final projection's checked expressions in order, and column discovery and physical lowering read the same list. The filesystem adapter streams entries when possible and delegates sorts or groups to the collection executor.
+- Restrictions: `ScopeExt::scoped_filter` seals a mandatory predicate on a base source, and each join or semi-join input keeps its own row scope. With the `guard` feature, `Restricted<'g, S>` adds column checks to single-entity sources, narrowing the scoped handle via `NarrowScope` at bind time so input totals and observed rows stay consistent regardless of attachment order. All grants check distinct field uses before any `on_access` callback fires. Saved seek pages retain their key requirements even if the final output changes, and guards reject masked cursor keys because cursors encode values reversibly. Bound wire selections own both execution and JSON presentation. See [ADR 0048](adr/0048-binding-demands-and-presentation.md) and [ADR 0053](adr/0053-expression-and-result-boundaries.md).
+- Inspection: `LogicalPlan::visit_columns` traverses stages, group slots, cursor keys, and consumed output expressions for inspection, routing, and column checks. Row-producing operations (including audits) share `Fetch`, and `linqr-store` compiles against `linqr` with all optional features disabled.
+- Async execution: sources own pinning for their futures, while core and storage poll movable future handles (`Ready` or pinned boxes). Watches pair an initial run with one refresh per signal, and `Changes` pins the subscription and suppresses equal consecutive answers. See [ADR 0054](adr/0054-movable-future-handles.md).
+- Traversal: `Rows` owns one open operation, cursor, and partial page; `next()`, `pull(n)`, and `pages(n)` follow the [same delivery rules](QUERY.md#reading-rows-and-pages). On feeds, `.all()` and `.one()` drive the same cursor with a shared per-poll input budget, and both `linqr-fs` and `linqr-stream` decode accepted rows through `StreamingSelection`. Dropping a cursor cancels pending work, and `ActiveRun` ensures the monitor receives exactly one terminal event (finish, error, or cancel).
+- Observation (`Monitor`): observers live outside `Plan` and attach at execution via `.monitor(mon)` or `.report()`, keeping logical plans pure and reusable.
 
 ## 3. Lowering, associative sums, and `linqr-store`
 
-A table is a single `StorageRelation` leaf. A relationship extends this leaf,
-and a join tree connects leaves. All three use `Dataset` execution. A single
-`prepare_request` applies the terminal bound and attaches the request for an exact
-total. Fetch, count, existence, aggregates, cursors and explanation dispatch from
-that request. The open table is the only shape that exposes the driver or renaming.
+Tables, relationships, and join trees all execute through `Dataset`: a single `prepare_request` applies terminal bounds and requests exact totals, and fetch, count, existence, aggregates, cursors, and `explain` all dispatch from that request. Only an open table exposes the underlying driver or table renaming.
 
-`lower_to_physical` hands a single leaf to `lower_relation_to_physical`.
-A join binds its branches before entering the same `finish_relation` step.
-This step fuses stages into `QueryBlock`s, normalizes sorts, prunes unused
-columns and produces the value-free, relation-name-free `PhysicalTemplate`
-used by `ArtifactCache`.
+`lower_to_physical` forwards single leaves to `lower_relation_to_physical`, and joins bind their branches before entering the shared `finish_relation` pass, which fuses stages into `QueryBlock`s, normalizes sorts, prunes unused columns, and emits the value-free, relation-name-free `PhysicalTemplate` keyed by `ArtifactCache`.
 
-A question stores up to two measures inline and keeps larger summaries in
-declaration order. Vec borrows these measures. Its integer reductions consume
-the same 64-row masks as other terminals. Sparse blocks visit the set bits.
-Dense blocks zero rejected primitive lanes before widening. Checked expressions
-and custom or nullable fields keep their selected-row evaluation order.
+Questions store up to two measures inline and keep larger summaries in declaration order. On `Vec`, integer reductions share the 64-row filter bitmasks (sparse blocks iterate set bits; dense blocks zero rejected primitive lanes before widening), while checked expressions and custom or nullable fields keep selected-row evaluation order.
 
-Integer `.sum()` accumulates associatively in `i128` / `u128` and checks the target integer range
-at completion, allowing SQL and MongoDB engines to execute native set-based sums without artificial
-window barriers while preserving step-by-step domain checks on per-row expressions, `Decimal` sums,
-and `f64` sums.
+Integer `.sum()` accumulates associatively in `i128` / `u128` and checks the target range at completion, letting SQL and MongoDB run native set-based sums without artificial window barriers while keeping step-by-step domain checks for per-row expressions, `Decimal` sums, and `f64` sums.
 
 ## 4. Conformance and multi-oracle verification
 
-`linqr-conformance` checks each [execution mode](PROVIDERS.md#conformance-matrix)
-against 43 capabilities. A further 28 deliberately altered drivers check whether
-the suite detects wrong answers. Managed SQLite and SQLite through SQLx have
-separate results.
+`linqr-conformance` tests each [execution mode](PROVIDERS.md#conformance-matrix) across 43 capabilities alongside 28 sabotaged drivers that verify the suite catches wrong answers (managed SQLite and SQLx SQLite are certified separately).
 
-`integration/tests/algebra.rs` compares random pipelines, observable error
-ordering, grouped rollups, joins and vector distances across collections, managed SQLite,
-JsonDoc, Parquet, Redb, PostgreSQL 19 and MongoDB 9.0. The [verification guide](VERIFICATION.md)
-explains which checks require live databases.
+`integration/tests/algebra.rs` compares randomized pipelines, observable error ordering, grouped rollups, joins, and vector distances across collections, managed SQLite, JsonDoc, Parquet, Redb, PostgreSQL 19, and MongoDB 9.0. See [Verification and performance](VERIFICATION.md) for the live-database commands.

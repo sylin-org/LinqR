@@ -1,10 +1,16 @@
 # linqr-sqlite
 
-The team wants the IDs of the tickets waiting for an owner and the total
-work they represent. Apply the same [LinqR](https://crates.io/crates/linqr)
-filter to a SQLite table for both answers.
+SQLite adapter for [`linqr`](https://crates.io/crates/linqr), supporting both synchronous (`.run()`) and asynchronous (`.await`) execution with no async runtime dependency.
 
-## Which tickets need an owner?
+```sh
+cargo add linqr linqr-sqlite
+```
+
+Minimum supported Rust version: `1.89` (uses bundled SQLite; zero Tokio dependency).
+
+## Example
+
+Define one filter and reuse it to fetch sorted ticket IDs and sum their points in SQLite:
 
 ```rust
 use linqr::prelude::*;
@@ -36,33 +42,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Tickets **41 and 43** need owners. Together they add up to **16 points**.
-Use `.run()?` on the calling thread, or [await the query](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md)
-in an async application.
+Use `.run()?` on the calling thread or `.await?` in an async context ([async example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md)).
 
-## Use an existing database
+## Managed and headless SQLite
 
-Open a database with `Sqlite::in_memory`, `Sqlite::open` or
-`Sqlite::from_connection`, then query a table handle with `.run()` on the
-calling thread or with `.await`. No async runtime is required. A managed
-connection registers scalar and aggregate functions for checked arithmetic and
-Unicode case conversion, so an overflow or a division by zero is an error and
-never a wrapped or missing value.
+Open a database with `Sqlite::in_memory`, `Sqlite::open`, or `Sqlite::from_connection`. Managed connections register SQLite scalar and aggregate functions for checked arithmetic, exact vector distances, and Unicode case folding, so overflow and division by zero return errors instead of silently wrapping or producing `NULL`.
 
-`compile_sqlite` and `compile_sqlite_where` produce SQL for a connection that
-this crate does not manage. They refuse an expression that needs those
-functions.
+`compile_sqlite` and `compile_sqlite_where` emit SQL for connections this crate does not manage and refuse expressions that depend on those functions.
 
 ## Documentation
 
-[Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·
+[API docs](https://docs.rs/linqr-sqlite) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·
 [Conformance matrix](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md#conformance-matrix) · [Worked examples](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md)
 
 ## Versions
 
-Every LinqR crate in a build has the same version. During
-[LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude), which covers every release before
-`1.0.0`, an API can change between releases.
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
 
 ## License
 

@@ -2,169 +2,80 @@
 
 ## Thesis
 
-LinqR makes the rules of a Rust application available as questions that
-people and programs can ask. The developer defines what qualifies. A
-caller chooses which answer it needs. The application decides what the
-caller may see.
+LinqR turns application rules into typed queries that both callers and programs can inspect and run. The developer writes what qualifies, each caller picks the answer shape it needs, and the application controls what that caller is allowed to see.
 
-Consider [a ticket queue](README.md). A reviewer wants the tickets, a
-dashboard wants the count, and a notification worker needs to know when
-a ticket enters the queue. A proposed change can replace half the queue
-without moving the count. With the rule available as a typed value, the
-team can ask both which rows change today and whether the two definitions
-could disagree on an unseen ticket.
+Take [a ticket queue](README.md). A reviewer wants the matching tickets, a dashboard wants a count, and a notification worker wants to know when a ticket enters the queue. A proposed rule change can swap out half the queue without moving the count. Because the rule is a typed value, you can ask which current rows change and whether the two rules could ever disagree on a ticket you have not seen yet.
 
-A useful engine makes a question as easy to read, test and reuse as a
-function. It must preserve the order of operations. Taking the ten newest
-tickets and then looking for unassigned work can return fewer than ten
-rows. Filtering first asks for the ten newest *unassigned* tickets.
+Queries should be as straightforward to read, test, and reuse as ordinary functions, and they must keep operations in the order written. Taking the ten newest tickets and then filtering for unassigned ones can return fewer than ten rows; filtering first returns the ten newest unassigned tickets.
 
-The same care applies over time. Counting qualifying arrivals and counting
-the current queue give different answers as soon as a ticket closes.
-The source and the way a caller follows it are part of what the answer means.
+The same distinction holds over time. Counting matching arrivals and counting the current queue diverge as soon as a ticket closes, so the source and how a caller follows it are part of what an answer means.
 
 [How it works today](docs/ARCHITECTURE.md) ·
 [Architecture proposal and implementation roadmap](docs/ROADMAP.md)
 
-## The role model is `serde`
+## Following `serde`'s split
 
-`serde` separates a Rust type from the format that encodes it. LinqR separates
-the meaning of a query from the source that answers it.
+`serde` separates a Rust type from the format that encodes it. LinqR separates the meaning of a query from the source that executes it:
 
-- A domain crate derives `Queryable` and writes queries, policies, guards,
-  static filter proofs and standing-query routers using the fields of its own
-  types. The default core depends directly on its own procedural macros.
-- A database adapter uses `linqr-store` to connect a source through
-  `Db<D>` and `Dataset<D, T>`. Stream adapters can implement the core
-  execution contracts directly. Each specializes execution wherever it
-  can preserve the required behavior.
-- The [conformance kit](docs/PROVIDERS.md#conformance-matrix) checks database
-  adapters against the reference behavior. Deliberately faulty implementations
-  establish that the checks can detect a wrong answer.
+- A domain crate derives `Queryable` and writes queries, policies, guards, static filter proofs, and standing-query routers against its own struct fields. With default features, the core depends only on its procedural macro crate.
+- Database adapters build on `linqr-store`, connecting through `Db<D>` and `Dataset<D, T>`. Stream adapters can implement the core execution traits directly. Each adapter pushes down whatever work its engine can execute without changing the semantics.
+- The [conformance kit](docs/PROVIDERS.md#conformance-matrix) checks database adapters against the reference evaluator, using deliberately broken implementations to verify that the test suite catches wrong answers.
 
-## One rule, every place it runs
+## One rule across boundaries
 
-A filter can select rows from a vector, become a database predicate, test
-one row, restrict a handle to a tenant or be compared with a replacement.
-The filter stays in the domain crate. Each integration adds only the work
-specific to that boundary.
+A filter can select rows from a `Vec`, compile to a database predicate, test a single row, scope a handle to a tenant, or be diffed against a replacement. The filter stays in the domain crate while each integration handles only its own boundary:
 
-- SQLx keeps the pool and the transaction. `linqr-sqlx` runs a question on
-  either, or appends a compiled predicate to your own `QueryBuilder`.
-- Cedar keeps the policy. `linqr-cedar` writes a filter as a `when` clause and
-  lifts a supported partial authorization response into a filter the database can run.
-- Garde keeps validation. `linqr-garde` calls a LinqR policy as a custom rule.
-- A `Feed` folds arrivals into a running answer. `watch_on` asks again on a
-  signal. `Router<T>` finds standing filters affected by an event.
+- SQLx keeps the pool and transaction; `linqr-sqlx` runs a query on either or appends a compiled predicate to a `QueryBuilder`.
+- Cedar keeps the policy; `linqr-cedar` writes a filter as a `when` clause and lifts a supported partial authorization response into a filter the database can run.
+- Garde keeps validation; `linqr-garde` invokes a LinqR policy as a custom rule.
+- `Feed` folds arrivals into a running answer, `watch_on` re-queries on a signal, and `Router<T>` finds standing filters affected by an event.
 
-## Give an application a query language
+## Exposing a query syntax
 
-A console user can type a question. A tool can submit it as JSON. A Rust
-caller can construct it directly. Each path uses the entity's own schema,
-so a developer can expose selected data without writing a separate evaluator
-for each client.
+Whether a query comes from a console user typing text, a tool sending JSON, or Rust code building a plan directly, it runs against the entity's schema. That lets an application expose read access without writing a separate evaluator for each client.
 
-The [codec](adapters/linqr-codec/README.md) translates text to a wire
-request and separates application clauses. The [wire adapter](adapters/linqr-wire/README.md)
-binds the request to typed operations and enforces the supplied restrictions.
-The application supplies identity, sources, grants and transport. It also
-owns the meaning of any additional verbs.
+The [codec](adapters/linqr-codec/README.md) parses text into a wire request and strips off application-specific trailing clauses. The [wire adapter](adapters/linqr-wire/README.md) binds that request to typed operations and enforces the configured restrictions. The application supplies identity, sources, grants, transport, and the behavior of any custom verbs.
 
-A minimal adoption path matters. A developer who wants a predicate on a
-slice should be able to stop there. Using a wire format, subscribing to a
-feed or querying a database should add dependencies only where that work
-takes place.
+Adoption stays incremental: a crate that only wants a filter on a slice stops at `linqr`, and wire formats, stream feeds, or database adapters add dependencies only where they are used.
 
-## Core, store and adapters
+## Core, store, and adapters
 
-The core (`linqr`) owns query composition, expression semantics, domain policies,
-column/row guards (`Permit<T>`), formal filter verification, standing-query event
-routing (`Router<T>`), unified lazy execution (`Exec`), pull cursors (`Rows`),
-execution observation (`Monitor`) and in-memory execution.
+`linqr` owns query composition, expression semantics, domain policies, column and row guards (`Permit<T>`), formal filter verification, standing-query routing (`Router<T>`), lazy execution (`Exec`), pull cursors (`Rows`), execution observation (`Monitor`), and in-memory evaluation.
 
-The store tier (`linqr-store`) translates a logical plan or multi-relation join
-DAG into a value-free `PhysicalTemplate` and separates the bound values for this
-run. Relational adapters share `linqr_store::sql` (including index DDL advice).
-Document adapters share `linqr_store::doc`. Neither adds a runtime dependency
-outside the workspace. Each database adapter binds the request, executes it and
-decodes the result. The database chooses indexes, access paths and join
-algorithms. Stream sources use the core directly.
+`linqr-store` lowers a logical plan or multi-relation join DAG into a value-free `PhysicalTemplate` and separates the bound values for each run. Relational adapters share `linqr_store::sql` (including index DDL advice) and document adapters share `linqr_store::doc`, with no runtime dependencies outside the workspace. Each database adapter binds the request, runs it, and decodes the result, leaving index selection, access paths, and join algorithms to the database. Stream sources talk to `linqr` directly.
 
-That division gives third-party adapters the same tools as the providers in
-this repository with the fewest moving parts. See the [architecture](docs/ARCHITECTURE.md)
-and [adapter guide](docs/ADAPTERS.md).
+Third-party adapters get the same lowering and conformance tools as the in-repo providers. See the [architecture](docs/ARCHITECTURE.md) and [adapter guide](docs/ADAPTERS.md).
 
-## Attention is the scarce resource
+## Readability and inspection
 
-A reviewer should be able to spot a change in a business rule by reading the
-query. This matters whether a person or a coding agent wrote it. Every extra
-mapping, callback or temporary collection is another place to look for a mistake.
+A reviewer, human or automated, should be able to spot a business-rule change by reading the query. Extra wrapper mappings, callbacks, and temporary collections create places for bugs to hide.
 
-A plan also gives tools something concrete to inspect. They can compare
-[filters](docs/QUERY.md#bind-and-compare-filters), [govern row and column access](docs/SCENARIOS.md#13-check-a-plan-before-sending-it-to-a-provider),
-describe permitted queries with `linqr-wire` and [inspect a database plan](docs/PROVIDERS.md#inspect-a-run).
-A scoped or permitted handle applies its mandatory filter before caller stages.
+Because queries are data structures, tools can inspect them before execution: compare [filters](docs/QUERY.md#bind-and-compare-filters), [govern row and column access](docs/SCENARIOS.md#13-check-a-plan-before-sending-it-to-a-provider), describe permitted queries with `linqr-wire`, and [inspect a database plan](docs/PROVIDERS.md#inspect-a-run). A scoped or permitted handle always prepends its mandatory filter ahead of caller stages.
 
 ## Prelude
 
-**LinqR:Prelude** spans every release before `1.0.0`. Each verified release
-gives us a baseline for evaluating the next change.
+LinqR:Prelude covers every release before `1.0.0`, with each release serving as a baseline for the next change.
 
-Compare the same question across versions. Is it easier to express? Does it
-still compose with other operations and give the same results and errors
-across sources? Measure the cost of compiling and running it. Removing a
-second implementation of the same rule is progress even when the query
-itself stays exactly the same.
+We evaluate changes by running the same queries across versions: whether they are simpler to express, keep composing cleanly, return identical results and errors across sources, and stay fast to compile and run. Removing a duplicate implementation of a rule counts as progress even if the query syntax itself stays the same.
 
-Our goal for the move to `1.0.0` is a one-line change in `Cargo.toml` for
-an application that uses only `linqr`. Applications that depend on adapters
-update those versions alongside it. In both cases, the same Rust source
-should compile and the same queries should produce the same results and errors.
+For `1.0.0`, an application that depends only on `linqr` should be able to upgrade with a one-line change in `Cargo.toml` (and applications using adapters by bumping those versions alongside it), with existing Rust code compiling and producing the same results and errors.
 
 ## Principles
 
-1. **Separate the query from the run.** A detached plan holds the query.
-   Each `Exec` or `Rows` traversal supplies its data, scope and `Monitor`.
-   A cursor owns its position. A live subscription remembers its last answer.
-   The engine keeps no identity map or history of returned entities.
-2. **One meaning.** Plain closures and `q!` supply operands and control flow.
-   Core defines values, ordering and observable errors once. A source must
-   preserve those semantics or report that it cannot execute the request.
-   [ADR 0032](docs/adr/0032-semantic-authority.md) and [ADR 0033](docs/adr/0033-thin-adapters.md)
-3. **Bind values separately.** Captured inputs become parameters. A cached
-   database artifact describes the query shape. Each execution binds its own values.
-4. **Make execution costs honest.** Preserve stage order and the work required
-   by the requested result. A database adapter must never silently fetch rows
-   to finish an unsupported operation on the client.
-5. **Require evidence.** Check each database capability against the reference
-   evaluator and prove that the test catches a deliberately broken adapter.
-6. **Reuse mechanisms.** Give each responsibility one owner. When two features
-   need the same behavior, share the implementation. `Rows` paging reads the
-   same progress counters that `Monitor` reports.
-7. **Break and rebuild throughout Prelude.** Backward compatibility carries no
-   weight in design decisions. Replace a misaligned design across the workspace
-   in one change. Update the callers, tests and documentation together. Remove
-   obsolete paths and shims.
-8. **One intent, one plan.** A shorthand earns its place when it names a common
-   intent and expands to an ordinary query. Field, row and source spellings
-   preserve the stage position, expression and bound values. They share evaluation,
-   traversal, caching and subscriptions. Optimizing the underlying expression
-   benefits every spelling. [ADR 0029](docs/adr/0029-canonical-predicates-and-filesystem-changes.md)
-9. **Intent without scaffolding.** Every word a caller types should say
-   something about the question. A query with no terminal returns its rows.
-   A table answers without a borrow. A generated witness needs no type argument.
-   A word the engine could have inferred is a defect to remove.
+1. **Separate the query from the run.** A detached plan holds only the query, while each `Exec` or `Rows` traversal supplies its data, scope, and `Monitor`. Cursors own their position and live subscriptions track their last answer, leaving the engine with no identity map or history of returned entities.
+2. **One meaning.** Plain closures and `q!` both produce the same core expressions. Core defines values, ordering, and observable errors once, and every source must either preserve those semantics or refuse the request. See [ADR 0032](docs/adr/0032-semantic-authority.md) and [ADR 0033](docs/adr/0033-thin-adapters.md).
+3. **Bind values separately.** Captured inputs travel as parameters. Cached database artifacts describe query shape, and each execution binds its own values.
+4. **Keep execution costs honest.** Stage order and the work needed for the requested terminal stay explicit. A database adapter never silently pulls rows to finish an unsupported operation on the client.
+5. **Require evidence.** Every database capability is checked against the reference evaluator, and each test proves it catches a deliberately broken adapter.
+6. **Reuse mechanisms.** Give each responsibility one owner and share the implementation when two features need the same behavior. For example, `Rows` paging reads the same progress counters that `Monitor` reports.
+7. **Break and rebuild throughout Prelude.** Backward compatibility carries no weight before `1.0.0`. Replace misaligned designs across the workspace in one change, updating callers, tests, and docs together and deleting old shims.
+8. **One intent, one plan.** A shorthand belongs in the API when it names a common intent and expands to an ordinary query. Field, row, and source spellings preserve stage position, expression, and bound values, so they share evaluation, traversal, caching, subscriptions, and optimizations. See [ADR 0029](docs/adr/0029-canonical-predicates-and-filesystem-changes.md).
+9. **Intent without scaffolding.** Callers should not have to write ceremony the engine can infer: a query with no terminal returns its rows, a table answers without an explicit borrow, and a generated witness needs no type argument.
 
 ## Non-goals
 
-- **Database internals.** LinqR optimizes its own execution and the requests it
-  compiles. Each database owns its query optimizer, storage, indexes and transactions.
-- **Entity lifecycle.** Applications own writes, migrations, change tracking,
-  object relationships and lazy loading.
-- **Replacing established libraries.** SQLx, Cedar, Garde, `notify` and your
-  own stream types keep their roles. LinqR hands each one a question it can run.
-- **Arbitrary code translation.** LinqR captures pure expressions over typed
-  proxies. The [query reference](docs/QUERY.md#differences-between-the-frontends)
-  describes the supported syntax. Raw SQL stays outside a LinqR plan.
-- **Implicit wire trust.** `linqr` plans are in-process Rust values; boundary
-  wire deserialization lives in `linqr-wire` behind explicit `Guard` and window caps.
+- Database internals: LinqR optimizes its own execution and compiled requests, while each database owns its query planner, storage, indexes, and transactions.
+- Entity lifecycle: applications own writes, migrations, change tracking, object relationships, and lazy loading.
+- Replacing existing libraries: SQLx, Cedar, Garde, `notify`, and custom stream types keep their roles; LinqR gives each one a query it can run.
+- Arbitrary code translation: LinqR captures pure expressions over typed proxies (see the [query reference](docs/QUERY.md#differences-between-the-frontends) for supported syntax). Raw SQL stays outside a LinqR plan.
+- Implicit wire trust: `linqr` plans are in-process Rust values; untrusted wire deserialization belongs in `linqr-wire` behind explicit `Guard` rules and window caps.

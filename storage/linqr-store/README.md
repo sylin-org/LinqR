@@ -1,34 +1,30 @@
 # linqr-store
 
-The storage tier of [`linqr`](https://crates.io/crates/linqr). A database
-adapter depends on this crate. An application depends on the adapter.
+Shared compilation and driver layer for [`linqr`](https://crates.io/crates/linqr) database adapters (applications normally depend on a concrete adapter rather than this crate directly).
 
-It lowers a logical plan into a `PhysicalTemplate` that holds no runtime
-value, caches compiled artifacts by template, and provides the `Db` and
-`Dataset` handles that give a driver the LinqR query surface: joins, mandatory
-row scopes, keyset pages, `Rows` cursors and `Monitor` observation. A refusal
-or failure reaches the caller as a `StorageError`, with the adapter's own
-reason as its source.
+`linqr-store` lowers logical plans and multi-relation join DAGs into value-free `PhysicalTemplate`s, caches compiled artifacts by template, and provides `Db` and `Dataset` handles that wire a driver into LinqR's joins, mandatory row scopes, keyset pages, `Rows` cursors, and `Monitor` hooks. Refusals and driver errors surface through `StorageError` with the adapter's own error as its source.
 
-It depends on `linqr` and, with `sql`, on `linqr-store-macros`.
+All five compiler modules are enabled by default; database adapters should depend on `linqr-store` with `default-features = false` and enable only the compiler family they use. Minimum supported Rust version: `1.89` (no async runtime required).
 
 ## Features
 
 | Feature | Default | Adds |
 | --- | --- | --- |
-| `sql` | yes | SQL compilation into dialect-aware chunks, index advice, `#[relational]` and `#[sql]` |
+| `sql` | yes | SQL compilation into dialect-aware chunks, `pgvector` distance pushdown, index advice, `#[relational]` and `#[sql]` |
 | `doc` | yes | Document pipeline compilation for JSON and BSON engines |
+| `columnar` | yes | Columnar leaf-projection masks and sound row-group statistics pruning |
+| `kv` | yes | Order-preserving key encoding and B-tree `PointGet` / `MultiPointGet` / `KeyRange` access plans |
+| `vector` | yes | Pre-filtered Top-K vector search planning (`Exact` and `Approximate`) |
+
+With default features, `linqr-store` depends only on `linqr` and `linqr-store-macros`.
 
 ## Documentation
 
-[Adapter guide](https://github.com/sylin-org/LinqR/blob/main/docs/ADAPTERS.md) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) ·
-[Architecture](https://github.com/sylin-org/LinqR/blob/main/docs/ARCHITECTURE.md)
+[API docs](https://docs.rs/linqr-store) · [Adapter guide](https://github.com/sylin-org/LinqR/blob/main/docs/ADAPTERS.md) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Architecture](https://github.com/sylin-org/LinqR/blob/main/docs/ARCHITECTURE.md)
 
 ## Versions
 
-Every LinqR crate in a build has the same version. During
-[LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude), which covers every release before
-`1.0.0`, an API can change between releases.
+Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https://github.com/sylin-org/LinqR/blob/main/VISION.md#prelude) (all releases before `1.0.0`), APIs may change between releases.
 
 ## License
 
