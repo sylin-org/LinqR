@@ -202,19 +202,29 @@ pub enum JoinTree<B> {
     },
 }
 
-fn collect_expr_fields(expr: &JoinExpression, used: &mut BTreeSet<u16>) {
-    fn walk(arena: &PlanArena, id: ExprId, used: &mut BTreeSet<u16>) {
-        match arena.node(id) {
-            ExprNode::Field(f) => {
-                used.insert(f.0);
-            }
-            node => node.visit_children(|child| walk(arena, child, used)),
-        }
-    }
-    walk(&expr.arena, expr.root, used);
+/// Translate the sorted field demand of a flat join into one input's coordinates.
+pub(crate) fn local_fields(used: &BTreeSet<FieldId>, offset: usize, width: usize) -> Vec<FieldId> {
+    let Ok(first) = u16::try_from(offset) else {
+        return Vec::new();
+    };
+    used.range(FieldId(first)..)
+        .map(|id| usize::from(id.0) - offset)
+        .take_while(|&i| i < width)
+        .map(|i| FieldId(i as u16))
+        .collect()
 }
 
 impl<B> JoinTree<B> {
+    pub(crate) fn visit_fields(&self, visit: &mut impl FnMut(FieldId)) {
+        let (left, expr) = match self {
+            Self::Source(_) | Self::Invalid(_) => return,
+            Self::Filter(left, expr) => (left, expr),
+            Self::Inner { left, on, .. } | Self::Left { left, on, .. } => (left, on),
+        };
+        left.visit_fields(visit);
+        expr.arena.visit_fields(expr.root, visit);
+    }
+
     /// Collects the local `FieldId`s referenced by `on`, `Filter`, or `tail_mentions` for each
     /// branch in encounter order so storage compilers can prune unused columns per branch.
     pub fn needed_branch_fields(
@@ -222,40 +232,24 @@ impl<B> JoinTree<B> {
         branch_widths: &[usize],
         tail_mentions: impl Fn(FieldId) -> bool,
     ) -> Vec<Vec<FieldId>> {
-        let mut used = BTreeSet::new();
-        let total_width: usize = branch_widths.iter().sum();
-        for raw in 0..total_width {
-            if tail_mentions(FieldId(raw as u16)) {
-                used.insert(raw as u16);
-            }
-        }
-        fn walk_tree<B>(tree: &JoinTree<B>, used: &mut BTreeSet<u16>) {
-            match tree {
-                JoinTree::Source(_) | JoinTree::Invalid(_) => {}
-                JoinTree::Filter(inner, cond) => {
-                    walk_tree(inner, used);
-                    collect_expr_fields(cond, used);
-                }
-                JoinTree::Inner { left, on, .. } | JoinTree::Left { left, on, .. } => {
-                    walk_tree(left, used);
-                    collect_expr_fields(on, used);
-                }
-            }
-        }
-        walk_tree(self, &mut used);
+        let total: usize = branch_widths.iter().sum();
+        let mut used: BTreeSet<_> = (0..total)
+            .map(|i| FieldId(i as u16))
+            .filter(|&id| tail_mentions(id))
+            .collect();
+        self.visit_fields(&mut |id| {
+            used.insert(id);
+        });
 
-        let mut out = vec![Vec::new(); branch_widths.len()];
-        for raw in used {
-            let mut idx = raw as usize;
-            for (branch_idx, &width) in branch_widths.iter().enumerate() {
-                if idx < width {
-                    out[branch_idx].push(FieldId(idx as u16));
-                    break;
-                }
-                idx -= width;
-            }
-        }
-        out
+        let mut offset = 0;
+        branch_widths
+            .iter()
+            .map(|&width| {
+                let fields = local_fields(&used, offset, width);
+                offset += width;
+                fields
+            })
+            .collect()
     }
 }
 
@@ -469,7 +463,7 @@ fn predicate<T: Queryable>(f: impl Fn(&T::Proxy) -> bool) -> Result<JoinExpressi
 }
 
 impl JoinExpression {
-    fn evaluate(&self, row: &dyn Fn(FieldId) -> Scalar) -> Result<Scalar, EvalError> {
+    pub(crate) fn evaluate(&self, row: &dyn Fn(FieldId) -> Scalar) -> Result<Scalar, EvalError> {
         eval_fields(&self.arena.nodes, &self.arena.params, self.root, row)
     }
 

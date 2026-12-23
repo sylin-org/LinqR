@@ -1,4 +1,4 @@
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use linqr::entity::ColumnDef;
 use linqr::guard::{AccessDecision, ColumnUsage, Guard, GuardContributor, Permit};
 use linqr::ir::{Delta, Scalar};
@@ -7,15 +7,15 @@ use linqr::router::{Router, SubId};
 use linqr_codec::Codec;
 use linqr_sqlite::Sqlite;
 use linqr_stream::{
-    watch_keyed_snapshots, CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState,
-    KeyedChange, KeyedChanges, KeyedError,
+    CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState, KeyedChange, KeyedChanges,
+    KeyedError, watch_keyed_snapshots,
 };
 use linqr_wire::{
-    mcp_keyed_subscription_descriptor, KeyedRowPresenter, WireDelivery, WireError, WireExecError,
-    WireLimits, WireQuery,
+    KeyedRowPresenter, WireDelivery, WireError, WireExecError, WireLimits, WireQuery,
+    mcp_keyed_subscription_descriptor,
 };
 use proptest::prelude::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -477,7 +477,9 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
         .unwrap();
     assert!(matches!(
         keyed.bind(&rows).unwrap().run(),
-        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded { max_rows: 2 }))
+        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded {
+            max_rows: 2
+        }))
     ));
 
     // 3. Hidden-field change check: mutating `assignee` (not in `select`) produces zero deltas.
@@ -503,13 +505,12 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
         .into_iter()
         .map(|r| (r.key, r.value))
         .collect();
-    let (_, deltas) = linqr_stream::reconcile_keyed(
-        &snap1.into_iter().collect(),
-        snap2,
-        8,
-    )
-    .unwrap();
-    assert!(deltas.is_empty(), "hidden-field mutation must not emit a batch");
+    let (_, deltas) =
+        linqr_stream::reconcile_keyed(&snap1.into_iter().collect(), snap2, 8).unwrap();
+    assert!(
+        deltas.is_empty(),
+        "hidden-field mutation must not emit a batch"
+    );
 
     // 4. Independent oracle sensitivity checks via deliberate fault injection:
     //    Prove our verification oracle actively FAILS on every sabotage class!
@@ -532,10 +533,8 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
             if revoked_gens.contains(generation) {
                 return Err("stale revoked generation delivered to consumer");
             }
-            if let KeyedChange::Batch(deltas) = change {
-                if deltas.is_empty() {
-                    return Err("empty batch emitted");
-                }
+            if matches!(change, KeyedChange::Batch(deltas) if deltas.is_empty()) {
+                return Err("empty batch emitted");
             }
             change.apply(&mut view);
             if &view != *expected {
@@ -553,7 +552,10 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
         (1, KeyedChange::Baseline(vec![(1, 10), (2, 20)])),
         (1, KeyedChange::Batch(vec![Delta::Entered((3, 30))])),
     ];
-    assert_eq!(check_oracle_invariant(&[snap_a.clone(), snap_b.clone()], &good, &[]), Ok(()));
+    assert_eq!(
+        check_oracle_invariant(&[snap_a.clone(), snap_b.clone()], &good, &[]),
+        Ok(())
+    );
 
     // Fault A: Dropped operator (wrong visible snapshot delivered: omitted filter/stage).
     let dropped_op = vec![
@@ -568,7 +570,10 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     // Fault B: Truncation emitting a false exit on cap overflow (row 2 dropped falsely).
     let false_exit = vec![
         (1, KeyedChange::Baseline(vec![(1, 10), (2, 20)])),
-        (1, KeyedChange::Batch(vec![Delta::Exited((2, 20)), Delta::Entered((3, 30))])),
+        (
+            1,
+            KeyedChange::Batch(vec![Delta::Exited((2, 20)), Delta::Entered((3, 30))]),
+        ),
     ];
     assert_eq!(
         check_oracle_invariant(&[snap_a.clone(), snap_b.clone()], &false_exit, &[]),
@@ -578,7 +583,13 @@ fn mutation_checks_catch_dropped_operator_false_exit_and_hidden_leak() {
     // Fault C: Hidden-field leak emitting an extra batch when visible state is unchanged.
     let hidden_leak = vec![
         (1, KeyedChange::Baseline(vec![(1, 10), (2, 20)])),
-        (1, KeyedChange::Batch(vec![Delta::Modified { before: (1, 10), after: (1, 10) }])),
+        (
+            1,
+            KeyedChange::Batch(vec![Delta::Modified {
+                before: (1, 10),
+                after: (1, 10),
+            }]),
+        ),
     ];
     assert_eq!(
         check_oracle_invariant(&[snap_a.clone(), snap_a.clone()], &hidden_leak, &[]),
@@ -886,7 +897,10 @@ async fn deterministic_revocation_races_mid_pending_read_and_in_hand_delivery() 
 
     // --- Race 2: Batch already left the outbound queue (held in-hand) before revocation ---
     let mut host2 = DeliveryHost::new(1);
-    let base = KeyedChange::Baseline(vec![(vec![Scalar::U64(42)], json!({ "id": 42, "points": 8 }))]);
+    let base = KeyedChange::Baseline(vec![(
+        vec![Scalar::U64(42)],
+        json!({ "id": 42, "points": 8 }),
+    )]);
     assert!(host2.deliver(1, base, true));
     host2.queue.push_back((1, late_payload.clone()));
     // Pop the item OUT of the queue so queue-clearing alone cannot stop delivery!
@@ -971,7 +985,8 @@ proptest! {
             let first_overflow = oracle_maps.iter().position(|m| m.len() > max_rows);
 
             // 1. Keyed stream via `linqr-codec` -> `WireQuery::compile_keyed_selection`.
-            let wire_snaps: Vec<Result<CompleteSnapshot<Vec<Scalar>, Value>, WireExecError<linqr::guard::GuardedError<linqr::EvalError>>>> =
+            type SnapshotError = WireExecError<linqr::guard::GuardedError<linqr::EvalError>>;
+            let wire_snaps: Vec<Result<CompleteSnapshot<Vec<Scalar>, Value>, SnapshotError>> =
                 history
                     .iter()
                     .map(|snap| {
@@ -1288,7 +1303,8 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
     let sel = wq.compile_keyed_selection(Some(&permit), 64).unwrap();
 
     // Narrower extra permit denying `points` is refused before touching the router.
-    let deny_points = Permit::from_guard(Guard::allow_unclassified().with(DenyColumn("points")), ());
+    let deny_points =
+        Permit::from_guard(Guard::allow_unclassified().with(DenyColumn("points")), ());
     let mut router = Router::<Ticket>::new();
     assert!(matches!(
         sel.subscribe_router(&mut router, Some(&deny_points)),
@@ -1305,7 +1321,7 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
         ..Default::default()
     });
     let row_strat = (1u64..=10, 1u64..=2, any::<bool>(), 0i64..=16, 0u8..=3);
-    let history_strat = prop::collection::vec(prop::collection::vec(row_strat, 0..=8), 2..=8);
+    let history_strat = prop::collection::vec(prop::collection::vec(row_strat, 0..=8), 6..=9);
 
     runner
         .run(&history_strat, |raw_snaps| {
@@ -1341,6 +1357,11 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                 .unwrap();
             base.apply(&mut cdc_map);
 
+            // A second consumer deliberately alternates inputs. One source revision
+            // produces at most one visible batch, even when changing strategy.
+            let mut mixed = cdc.clone();
+            let mut mixed_map = cdc_map.clone();
+
             let mut prev_by_id: BTreeMap<u64, Ticket> =
                 snapshots[0].iter().cloned().map(|t| (t.id, t)).collect();
             let mut rev = 0u64;
@@ -1349,28 +1370,33 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                 let next_by_id: BTreeMap<u64, Ticket> =
                     snap.iter().cloned().map(|t| (t.id, t)).collect();
 
-                // Inject a deliberate revision gap on step 3 to test HistoryLost + baseline recovery.
-                if step == 3 {
+                // First cover CDC -> snapshot -> CDC. Then lose history and resume.
+                if step == 4 {
                     let gap_rev = rev + 3;
-                    let outcome = cdc
-                        .apply_cdc_batch(gap_rev, std::iter::empty())
-                        .unwrap();
+                    let outcome = cdc.apply_cdc_batch(gap_rev, std::iter::empty()).unwrap();
                     prop_assert_eq!(
-                        outcome,
-                        KeyedCdcOutcome::HistoryLost {
+                        &outcome,
+                        &KeyedCdcOutcome::HistoryLost {
                             expected: rev + 1,
                             observed: gap_rev,
                         }
                     );
-                    prop_assert!(!cdc.has_baseline());
+                    prop_assert_eq!(mixed.apply_cdc_batch(gap_rev, []).unwrap(), outcome);
+                    prop_assert!(!cdc.has_baseline() && !mixed.has_baseline());
                     let recovered_rows = sel.bind(snap).unwrap().run().unwrap();
-                    let recovered = cdc
-                        .reset_baseline(CompleteSnapshot::with_revision(
-                            recovered_rows.into_iter().map(|r| (r.key, r.value)).collect(),
-                            gap_rev,
-                        ))
-                        .unwrap();
-                    recovered.apply(&mut cdc_map);
+                    let snapshot = CompleteSnapshot::with_revision(
+                        recovered_rows
+                            .into_iter()
+                            .map(|r| (r.key, r.value))
+                            .collect(),
+                        gap_rev,
+                    );
+                    cdc.reset_baseline(snapshot.clone())
+                        .unwrap()
+                        .apply(&mut cdc_map);
+                    let replacement = mixed.apply_snapshot(snapshot).unwrap().unwrap();
+                    prop_assert!(replacement.is_baseline());
+                    replacement.apply(&mut mixed_map);
                     rev = gap_rev;
                 } else {
                     rev += 1;
@@ -1379,8 +1405,11 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                     let mut after_buf = Vec::new();
 
                     // All keys in union of prev and next.
-                    let mut all_ids: Vec<u64> =
-                        prev_by_id.keys().chain(next_by_id.keys()).copied().collect();
+                    let mut all_ids: Vec<u64> = prev_by_id
+                        .keys()
+                        .chain(next_by_id.keys())
+                        .copied()
+                        .collect();
                     all_ids.sort_unstable();
                     all_ids.dedup();
                     for id in all_ids {
@@ -1416,7 +1445,23 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                         }
                     }
 
-                    match cdc.apply_cdc_batch(rev, ops).unwrap() {
+                    let observed = if step % 2 == 0 {
+                        let rows = sel.bind(snap).unwrap().run().unwrap();
+                        let pairs = rows.into_iter().map(|r| (r.key, r.value)).collect();
+                        mixed
+                            .apply_snapshot(CompleteSnapshot::with_revision(pairs, rev))
+                            .unwrap()
+                            .map_or(KeyedCdcOutcome::Unchanged, KeyedCdcOutcome::Batch)
+                    } else {
+                        mixed.apply_cdc_batch(rev, ops.clone()).unwrap()
+                    };
+                    let control = cdc.apply_cdc_batch(rev, ops).unwrap();
+                    prop_assert_eq!(&observed, &control);
+                    if let KeyedCdcOutcome::Batch(change) = observed {
+                        prop_assert!(!change.is_baseline());
+                        change.apply(&mut mixed_map);
+                    }
+                    match control {
                         KeyedCdcOutcome::Batch(change) => change.apply(&mut cdc_map),
                         KeyedCdcOutcome::Unchanged => {}
                         KeyedCdcOutcome::HistoryLost { .. } => {
@@ -1437,6 +1482,8 @@ fn m4_wire_router_cdc_reconciles_identically_to_full_refresh_and_recovers_from_g
                     .map(|r| (r.key, r.value))
                     .collect();
                 prop_assert_eq!(&cdc_map, &expected);
+                prop_assert_eq!(&mixed_map, &expected);
+                prop_assert_eq!(mixed.last_revision(), Some(rev));
                 prev_by_id = next_by_id;
             }
             Ok(())

@@ -1,5 +1,5 @@
 //! Bind field operations and current parameters to composable block predicates.
-use super::block::{cmp_ord, MatchRows, Prefix};
+use super::block::{MatchRows, Prefix};
 use super::Rows;
 use crate::entity::{ColumnType, Queryable};
 use crate::ir::{CmpOp, ExprId, ExprNode, FieldId, KnownExpr, PlanArena, Scalar};
@@ -235,7 +235,7 @@ impl Test {
                 if !*nullable && (lhs.is_none() || rhs.is_none()) {
                     return false;
                 }
-                cmp_ord(*op, lhs, rhs)
+                op.test(lhs, rhs)
             }
             Test::InSet(values, has_null) => match lhs {
                 None => *has_null,
@@ -318,10 +318,10 @@ impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for Compare<'_, T, R> {
         let op = self.2;
         match (&self.1, &key) {
             (Left::Signed(a), NativeRead::Signed(b)) => {
-                return self.0.matching_dyn(&|r| cmp_ord(op, a(r), b(read(r))));
+                return self.0.matching_dyn(&|r| op.test(a(r), b(read(r))));
             }
             (Left::Unsigned(a), NativeRead::Unsigned(b)) => {
-                return self.0.matching_dyn(&|r| cmp_ord(op, a(r), b(read(r))));
+                return self.0.matching_dyn(&|r| op.test(a(r), b(read(r))));
             }
             _ => (),
         }
@@ -335,7 +335,7 @@ impl<T: Queryable, R: MatchRows<T>> ColumnVisitor<T> for Compare<'_, T, R> {
             if !self.3 && (a.is_none() || b.is_none()) {
                 return false;
             }
-            cmp_ord(op, a, b)
+            op.test(a, b)
         })
     }
 }
@@ -414,25 +414,35 @@ impl<T: Queryable> Predicate<T> {
                 };
                 Self::Inspect(*f, Box::new(Test::Text(s.clone(), kind)))
             }
-            ExprNode::Cmp(_, l, r) | ExprNode::EqNullable(l, r) | ExprNode::NeNullable(l, r)
-                if matches!(
-                    (arena.node(*l), arena.node(*r)),
-                    (ExprNode::Field(_), ExprNode::Field(_))
-                ) =>
-            {
-                let (ExprNode::Field(a), ExprNode::Field(b)) = (arena.node(*l), arena.node(*r))
-                else {
-                    unreachable!()
-                };
-                if !T::visit_column(*a, Readable) || !T::visit_column(*b, Readable) {
-                    return None;
+            ExprNode::Cmp(_, l, r) | ExprNode::EqNullable(l, r) | ExprNode::NeNullable(l, r) => {
+                if let (ExprNode::Field(a), ExprNode::Field(b)) = (arena.node(*l), arena.node(*r)) {
+                    if !T::visit_column(*a, Readable) || !T::visit_column(*b, Readable) {
+                        return None;
+                    }
+                    let (op, nullable) = match arena.node(id) {
+                        ExprNode::Cmp(op, ..) => (*op, false),
+                        ExprNode::EqNullable(..) => (CmpOp::Eq, true),
+                        _ => (CmpOp::Ne, true),
+                    };
+                    Self::Inspect(*a, Box::new(Test::Pair(op, *b, nullable)))
+                } else {
+                    let cmp = arena.node(id).field_comparison(arena.nodes())?;
+                    let value = arena.param(cmp.param);
+                    if !cmp.null_safe
+                        && let Some(known) = KnownExpr::integer(cmp.field, cmp.op, value)
+                        && let Some(fast) = Self::from_known(known)
+                    {
+                        return Some(fast);
+                    }
+                    if !T::visit_column(cmp.field, Readable) {
+                        return None;
+                    }
+                    let rhs = ScalarKey::from_scalar(value)?;
+                    Self::Inspect(
+                        cmp.field,
+                        Box::new(Test::ConstCmp(cmp.op, rhs, cmp.null_safe)),
+                    )
                 }
-                let (op, nullable) = match arena.node(id) {
-                    ExprNode::Cmp(op, ..) => (*op, false),
-                    ExprNode::EqNullable(..) => (CmpOp::Eq, true),
-                    _ => (CmpOp::Ne, true),
-                };
-                Self::Inspect(*a, Box::new(Test::Pair(op, *b, nullable)))
             }
             ExprNode::InSet(x, slot) => {
                 let ExprNode::Field(f) = arena.node(*x) else {
@@ -454,40 +464,6 @@ impl<T: Queryable> Predicate<T> {
                     }
                 }
                 Self::Inspect(*f, Box::new(Test::InSet(keys, has_null)))
-            }
-            ExprNode::Cmp(op, l, r) => {
-                let (id, slot, op) = match (arena.node(*l), arena.node(*r)) {
-                    (ExprNode::Field(id), ExprNode::Param(slot)) => (*id, *slot, *op),
-                    (ExprNode::Param(slot), ExprNode::Field(id)) => (*id, *slot, reverse(*op)),
-                    _ => return None,
-                };
-                if let Some(known) = KnownExpr::integer(id, op, arena.param(slot)) {
-                    if let Some(fast) = Self::from_known(known) {
-                        return Some(fast);
-                    }
-                }
-                if !T::visit_column(id, Readable) {
-                    return None;
-                }
-                let rhs = ScalarKey::from_scalar(arena.param(slot))?;
-                Self::Inspect(id, Box::new(Test::ConstCmp(op, rhs, false)))
-            }
-            ExprNode::EqNullable(l, r) | ExprNode::NeNullable(l, r) => {
-                let (field_id, slot) = match (arena.node(*l), arena.node(*r)) {
-                    (ExprNode::Field(fid), ExprNode::Param(slot))
-                    | (ExprNode::Param(slot), ExprNode::Field(fid)) => (*fid, *slot),
-                    _ => return None,
-                };
-                if !T::visit_column(field_id, Readable) {
-                    return None;
-                }
-                let rhs = ScalarKey::from_scalar(arena.param(slot))?;
-                let op = if matches!(arena.node(id), ExprNode::EqNullable(..)) {
-                    CmpOp::Eq
-                } else {
-                    CmpOp::Ne
-                };
-                Self::Inspect(field_id, Box::new(Test::ConstCmp(op, rhs, true)))
             }
             _ => return None,
         })
@@ -527,15 +503,5 @@ impl<T: Queryable> Predicate<T> {
                 .iter()
                 .fold(0, |mask, e| mask | e.select(rows, active ^ mask)),
         }
-    }
-}
-
-fn reverse(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Eq | CmpOp::Ne => op,
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
     }
 }

@@ -127,7 +127,7 @@ impl ConformanceTarget for ParquetTarget {
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let left = self.prepare_slot(0, left_seed)?;
         let right = self.prepare_slot(1, right_seed)?;
-        let slots = relation_slot_count(tpl);
+        let slots = tpl.relation_slots();
         let mut relations = Vec::with_capacity(slots);
         relations.push(left);
         for _ in 1..slots {
@@ -228,6 +228,15 @@ fn column_projection_and_row_group_pruning_skip_unused_columns_and_row_groups() 
     let st = store.scan_stats();
     assert_eq!(st.columns_read, 0);
 
+    store.reset_scan_stats();
+    assert!(ds.query(|m| m.latency_ms >= 0).exists().run().unwrap());
+    assert_eq!(store.scan_stats().row_groups_read, 1);
+
+    store.reset_scan_stats();
+    let ids = ds.skip(1).take(3).select(|m| m.id).run().unwrap();
+    assert_eq!(ids, [1, 2, 3]);
+    assert_eq!(store.scan_stats().row_groups_read, 2);
+
     // 4. Explain reports structural steps without leaking column names or literals.
     let plan = ds
         .query(|m| m.latency_ms >= 800)
@@ -259,6 +268,15 @@ fn row_group_pruning_never_suppresses_fallible_arithmetic_errors() {
         .unwrap();
     let ds = store.dataset::<DivRow>();
 
+    // Count must check a fallible projection, but only for rows inside its window.
+    store.reset_scan_stats();
+    assert_eq!(ds.take(1).select(|r| r.num / (r.id - 2)).count().run().unwrap(), 1);
+    assert_eq!(store.scan_stats().row_groups_read, 1);
+    assert!(matches!(
+        ds.select(|r| r.num / (r.id - 2)).count().run(),
+        Err(StorageError::Eval(linqr::ir::EvalError::DivisionByZero))
+    ));
+
     // Fallible expression first -> row 1's division by zero MUST fire, even though id == 2 doesn't match row 1!
     let err = ds
         .query(|r| (r.num / r.den) > 5 && r.id == 2)
@@ -278,14 +296,14 @@ fn row_group_pruning_never_suppresses_fallible_arithmetic_errors() {
     assert_eq!(store.scan_stats().row_groups_skipped, 1);
 }
 
+#[derive(Queryable, Clone, Debug, PartialEq)]
+struct Item {
+    id: i64,
+    label: String,
+}
+
 #[test]
 fn directory_persistence_external_parquet_files_and_record_batches_work() {
-    #[derive(Queryable, Clone, Debug, PartialEq)]
-    struct Item {
-        id: i64,
-        label: String,
-    }
-
     // 1. Directory persistence across store reopen.
     let tmp = tempfile::tempdir().unwrap();
     {
@@ -341,6 +359,149 @@ fn directory_persistence_external_parquet_files_and_record_batches_work() {
         .run()
         .unwrap();
     assert_eq!(batch_hits, vec![(20, "y".into()), (30, "z".into())]);
+}
+
+#[test]
+fn pruning_and_limits_stop_before_unreached_decode_errors() {
+    let mem = Parquet::in_memory();
+    let ids = Int32Array::from(vec![Some(7), None]);
+    let batch =
+        RecordBatch::try_from_iter([("id", Arc::new(ids) as arrow_array::ArrayRef)]).unwrap();
+    // A missing output column only matters if a row group survives pruning.
+    let bytes =
+        codec::batches_to_parquet_bytes(batch.schema(), std::slice::from_ref(&batch), 2).unwrap();
+    mem.register_parquet_bytes("ids_only", bytes);
+    let partial = mem.dataset_named::<Item>("ids_only");
+    mem.reset_scan_stats();
+    assert!(
+        partial
+            .query(|i| i.id == 100)
+            .select(|i| i.label)
+            .run()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(mem.scan_stats().row_groups_skipped, 1);
+    assert_eq!(mem.scan_stats().row_groups_read, 0);
+    assert!(
+        partial
+            .query(|i| i.id == 7)
+            .select(|i| i.label)
+            .run()
+            .is_err()
+    );
+
+    // One Arrow batch, with an invalid value after the requested prefix.
+    mem.register_record_batches("nullable_ids", vec![batch]);
+    let items = mem.dataset_named::<Item>("nullable_ids");
+    assert_eq!(items.take(1).select(|i| i.id).run().unwrap(), vec![7]);
+    assert!(items.select(|i| i.id).run().is_err());
+}
+
+#[test]
+fn rejected_skipped_and_unselected_cells_in_one_batch_are_not_converted() {
+    let db = Parquet::in_memory();
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![2, 1])) as arrow_array::ArrayRef,
+        ),
+        (
+            "label",
+            Arc::new(StringArray::from(vec![None, Some("ok")])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    db.register_record_batches("items", vec![batch]);
+    let items = db.dataset_named::<Item>("items");
+    assert_eq!(
+        items
+            .query(|i| i.id == 1)
+            .select(|i| i.label)
+            .run()
+            .unwrap(),
+        ["ok"]
+    );
+    assert_eq!(items.skip(1).select(|i| i.label).run().unwrap(), ["ok"]);
+    assert_eq!(
+        items
+            .order_by(|i| i.id)
+            .take(1)
+            .select(|i| i.label)
+            .run()
+            .unwrap(),
+        ["ok"]
+    );
+    assert_eq!(
+        items
+            .query(|i| i.id == 2 || i.label == "ok")
+            .count()
+            .run()
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        items
+            .query(|i| i.id != 2 && i.label == "ok")
+            .count()
+            .run()
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        items.query(|i| i.id == 1 || i.label == "ok").count().run(),
+        Err(StorageError::Engine(_))
+    ));
+    // Both sides can contain bad payloads. An unmatched row must never
+    // decode one, and the right side of a left join can be absent.
+    db.replace_named(
+        "wanted",
+        &[
+            Item {
+                id: 1,
+                label: "one".into(),
+            },
+            Item {
+                id: 3,
+                label: "three".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let wanted = &db.dataset_named::<Item>("wanted");
+    let items = &items;
+    assert_eq!(
+        wanted
+            .left_join(items, |a, b| a.id == b.id)
+            .select(|a, b| (a.id, b.label))
+            .run()
+            .unwrap(),
+        [(1, Some("ok".into())), (3, None)]
+    );
+    assert_eq!(
+        items
+            .with(wanted.on(|a, b| a.id == b.id))
+            .select(|i| i.label)
+            .run()
+            .unwrap(),
+        ["ok"]
+    );
+    assert!(matches!(
+        items
+            .inner_join(items, |a, b| a.id == b.id)
+            .select(|_, b| b.label)
+            .run(),
+        Err(StorageError::Engine(_))
+    ));
+    // First error follows expression order even within the same row.
+    assert!(matches!(
+        items.select(|i| (i.id / (i.id - 2), i.label)).run(),
+        Err(StorageError::Eval(linqr::ir::EvalError::DivisionByZero))
+    ));
+    assert!(matches!(
+        items.select(|i| (i.label, i.id / (i.id - 2))).run(),
+        Err(StorageError::Engine(_))
+    ));
 }
 
 #[test]

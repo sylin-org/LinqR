@@ -1,4 +1,5 @@
 use super::*;
+use crate::collections::prepared::RowSelection;
 
 // ============================================================================
 // Expression evaluator and the reference meaning of a plan
@@ -9,7 +10,17 @@ pub fn eval_expr<R: Queryable>(nodes: &[TypedNode], params: &[Scalar], id: ExprI
 }
 
 pub fn eval_fields(nodes: &[TypedNode], params: &[Scalar], id: ExprId, row: &(impl Fn(FieldId) -> Scalar + ?Sized)) -> Result<Scalar, EvalError> {
-    eval_row(nodes, params, id, &|f| row(f), &|_, _| unreachable!("group slot evaluated against base entity row"))
+    try_eval_fields(nodes, params, id, &|f| Ok(row(f)))
+}
+
+/// Resolve a field only when its expression is reached, preserving the reader's errors.
+pub fn try_eval_fields<E: From<EvalError>>(
+    nodes: &[TypedNode],
+    params: &[Scalar],
+    id: ExprId,
+    row: &dyn Fn(FieldId) -> Result<Scalar, E>,
+) -> Result<Scalar, E> {
+    eval_row(nodes, params, id, row, &|_, _| unreachable!("group slot evaluated against base entity row"))
 }
 
 pub fn eval_group_row(
@@ -31,17 +42,17 @@ pub fn eval_group_row(
     )
 }
 
-pub(crate) fn eval_row(
+fn eval_row<E: From<EvalError>>(
     nodes: &[TypedNode],
     params: &[Scalar],
     id: ExprId,
-    row: &dyn Fn(FieldId) -> Scalar,
+    row: &dyn Fn(FieldId) -> Result<Scalar, E>,
     group_slot: &dyn Fn(u16, u16) -> Scalar,
-) -> Result<Scalar, EvalError> {
+) -> Result<Scalar, E> {
     let rec = |child| eval_row(nodes, params, child, row, group_slot);
     // A comparison reads a parameter in place. Copying one for every row would cost the
     // parameter's whole length each time, whatever the row holds.
-    let operand = |child: ExprId| -> Result<std::borrow::Cow<'_, Scalar>, EvalError> {
+    let operand = |child: ExprId| -> Result<std::borrow::Cow<'_, Scalar>, E> {
         match &nodes[child.0 as usize].op {
             ExprNode::Param(pid) => {
                 let param = &params[pid.0 as usize];
@@ -53,7 +64,7 @@ pub(crate) fn eval_row(
     };
     Ok(match &nodes[id.0 as usize].op {
         ExprNode::ConstBool(b) => Scalar::Bool(*b),
-        ExprNode::Field(fid) => row(*fid).checked()?,
+        ExprNode::Field(fid) => row(*fid)?.checked()?,
         ExprNode::GroupSlot { generation, slot, .. } => group_slot(*generation, *slot).checked()?,
         ExprNode::Param(pid) => params[pid.0 as usize].clone().checked()?,
         ExprNode::Not(x) => match rec(*x)? {
@@ -216,27 +227,39 @@ pub struct Mean {
 
 impl Mean {
     pub(crate) fn push(&mut self, value: Scalar) -> Result<(), EvalError> {
+        self.push_repeated(value, 1)
+    }
+
+    fn push_repeated(&mut self, value: Scalar, copies: u64) -> Result<(), EvalError> {
         let add = match value {
             Scalar::Null => return Ok(()),
             Scalar::I64(n) => i128::from(n),
             Scalar::U64(n) => i128::from(n),
-            Scalar::F64(Real(v)) => return self.push_real(v),
-            Scalar::Decimal(d) => return self.push_real(d.to_f64_lossy()),
+            Scalar::F64(Real(v)) => return self.push_real(v, copies),
+            Scalar::Decimal(d) => return self.push_real(d.to_f64_lossy(), copies),
             other => panic!("expected numeric scalar, got {:?}", other.kind()),
         };
-        self.integers = self.integers.checked_add(add).ok_or(EvalError::ArithmeticOverflow)?;
-        self.count += 1;
+        self.integers = add_copies(self.integers, add, copies)?;
+        self.count = self
+            .count
+            .checked_add(copies)
+            .ok_or(EvalError::ArithmeticOverflow)?;
         Ok(())
     }
 
-    fn push_real(&mut self, v: f64) -> Result<(), EvalError> {
+    fn push_real(&mut self, v: f64, copies: u64) -> Result<(), EvalError> {
         if !v.is_finite() {
             return Err(EvalError::NonFiniteFloat);
         }
-        self.count += 1;
-        let n = self.count as f64;
-        self.sum += v;
-        self.running += v / n - self.running / n;
+        for _ in 0..copies {
+            self.count = self
+                .count
+                .checked_add(1)
+                .ok_or(EvalError::ArithmeticOverflow)?;
+            let n = self.count as f64;
+            self.sum += v;
+            self.running += v / n - self.running / n;
+        }
         Ok(())
     }
 
@@ -249,6 +272,13 @@ impl Mean {
             }
         })
     }
+}
+
+fn add_copies(total: i128, value: i128, copies: u64) -> Result<i128, EvalError> {
+    value
+        .checked_mul(i128::from(copies))
+        .and_then(|delta| total.checked_add(delta))
+        .ok_or(EvalError::ArithmeticOverflow)
 }
 
 /// Shared reference accumulator for [`AggregateOp`] across collections, streams, and reference evaluators.
@@ -267,13 +297,48 @@ pub enum AggregateAcc {
 impl AggregateAcc {
     /// Consume a single selected row in output order, then step the measures.
     #[doc(hidden)]
-    pub fn step_row(
-        accs: &mut [Self], ops: &[AggregateOp], checks: impl Iterator<Item = ExprId>,
-        read: impl Fn(ExprId) -> Result<Scalar, EvalError>,
-    ) -> Result<(), EvalError> {
-        for id in checks { read(id)?; }
+    pub fn step_row<E: From<EvalError>>(
+        accs: &mut [Self],
+        ops: &[AggregateOp],
+        checks: impl Iterator<Item = ExprId>,
+        read: impl Fn(ExprId) -> Result<Scalar, E>,
+    ) -> Result<(), E> {
+        Self::step_run(accs, ops, checks, 1, read)
+    }
+
+    /// Consume consecutive rows with identical checks and operands. Every
+    /// expression on the first row precedes overflow on any later copy.
+    #[doc(hidden)]
+    pub fn step_run<E: From<EvalError>>(
+        accs: &mut [Self],
+        ops: &[AggregateOp],
+        checks: impl Iterator<Item = ExprId>,
+        copies: u64,
+        read: impl Fn(ExprId) -> Result<Scalar, E>,
+    ) -> Result<(), E> {
+        if copies == 0 {
+            return Ok(());
+        }
+        for id in checks {
+            read(id)?;
+        }
+        // Only a repeated, multi-measure row needs to hold numeric operands
+        // while the remaining first-row expressions are checked.
+        let mut rest = Vec::new();
         for (acc, op) in accs.iter_mut().zip(ops) {
-            acc.step_scalar(match op.expr() { Some(id) => read(id)?, None => Scalar::Null })?;
+            let value = match op.expr() {
+                Some(id) => read(id)?,
+                None => Scalar::Null,
+            };
+            if copies == 1 || ops.len() == 1 || matches!(acc, Self::Min(_) | Self::Max(_)) {
+                acc.step_copies(value, copies)?;
+            } else {
+                acc.step_scalar(value.clone())?;
+                rest.push((acc, value));
+            }
+        }
+        for (acc, value) in rest {
+            acc.step_copies(value, copies - 1)?;
         }
         Ok(())
     }
@@ -296,10 +361,13 @@ impl AggregateAcc {
 
     #[inline]
     pub fn step_scalar(&mut self, value: Scalar) -> Result<(), EvalError> {
-        if matches!(self, Self::Count(_)) {
-            if let Self::Count(n) = self {
-                *n += 1;
-            }
+        self.step_copies(value, 1)
+    }
+
+    #[inline]
+    fn step_copies(&mut self, value: Scalar, copies: u64) -> Result<(), EvalError> {
+        if let Self::Count(n) = self {
+            *n = n.checked_add(copies).ok_or(EvalError::ArithmeticOverflow)?;
             return Ok(());
         }
         value.validate()?;
@@ -314,31 +382,39 @@ impl AggregateAcc {
                     Scalar::U64(v) => i128::from(v),
                     other => panic!("expected integer scalar, got {:?}", other.kind()),
                 };
-                *acc = acc.checked_add(addend).ok_or(EvalError::ArithmeticOverflow)?;
+                *acc = add_copies(*acc, addend, copies)?;
             }
             Self::SumU64(acc) => {
                 let addend = match value {
                     Scalar::U64(v) => u128::from(v),
-                    Scalar::I64(v) => u128::try_from(v).map_err(|_| EvalError::ArithmeticOverflow)?,
+                    Scalar::I64(v) => {
+                        u128::try_from(v).map_err(|_| EvalError::ArithmeticOverflow)?
+                    }
                     other => panic!("expected unsigned integer scalar, got {:?}", other.kind()),
                 };
-                *acc = acc.checked_add(addend).ok_or(EvalError::ArithmeticOverflow)?;
+                *acc = acc
+                    .checked_add(addend * u128::from(copies))
+                    .ok_or(EvalError::ArithmeticOverflow)?;
             }
             Self::SumF64(acc) => {
                 let Scalar::F64(v) = value else {
                     panic!("expected float scalar, got {:?}", value.kind());
                 };
-                let next = *acc + v.0;
-                if !next.is_finite() {
-                    return Err(EvalError::ArithmeticOverflow);
+                for _ in 0..copies {
+                    let next = *acc + v.0;
+                    if !next.is_finite() {
+                        return Err(EvalError::ArithmeticOverflow);
+                    }
+                    *acc = next;
                 }
-                *acc = next;
             }
             Self::SumDecimal(acc) => {
                 let Scalar::Decimal(v) = value else {
                     panic!("expected decimal scalar, got {:?}", value.kind());
                 };
-                *acc = acc.checked_add(v).ok_or(EvalError::ArithmeticOverflow)?;
+                for _ in 0..copies {
+                    *acc = acc.checked_add(v).ok_or(EvalError::ArithmeticOverflow)?;
+                }
             }
             Self::Min(best) => {
                 if best.as_ref().is_none_or(|b| value < *b) {
@@ -350,7 +426,7 @@ impl AggregateAcc {
                     *best = Some(value);
                 }
             }
-            Self::Avg(mean) => mean.push(value)?,
+            Self::Avg(mean) => mean.push_repeated(value, copies)?,
         }
         Ok(())
     }
@@ -378,8 +454,9 @@ pub struct GroupFold<'a> {
     params: &'a [Scalar],
     spec: &'a GroupSpec,
     agg_ops: Vec<AggregateOp>,
+    key: Vec<Scalar>,
     index: HashMap<Vec<Scalar>, usize>,
-    groups: Vec<(Vec<Scalar>, Vec<AggregateAcc>)>,
+    groups: Vec<Vec<AggregateAcc>>,
 }
 
 impl<'a> GroupFold<'a> {
@@ -390,221 +467,205 @@ impl<'a> GroupFold<'a> {
             params,
             spec,
             agg_ops,
+            key: Vec::with_capacity(spec.keys.len()),
             index: HashMap::new(),
             groups: Vec::new(),
         }
     }
 
     pub fn observe_entity<R: Queryable>(&mut self, row: &R) -> Result<(), EvalError> {
-        self.observe_with(
-            &|fid| row.field_scalar(fid),
-            &|_, _| unreachable!("group slot evaluated against base entity"),
-        )
+        let (nodes, params) = (self.nodes, self.params);
+        self.observe_by(|id| eval_expr(nodes, params, id, row))
     }
 
-    pub fn observe_field_row(&mut self, row: &[Scalar]) -> Result<(), EvalError> {
-        self.observe_with(
-            &|fid| row[fid.0 as usize].clone(),
-            &|_, _| unreachable!("group slot evaluated against base field row"),
-        )
-    }
-
-    pub fn observe_group_row(&mut self, generation: u16, row: &[Scalar]) -> Result<(), EvalError> {
-        self.observe_with(
-            &|_| unreachable!("base field evaluated against grouped row"),
-            &|g, s| {
-                debug_assert_eq!(g, generation);
-                row[s as usize].clone()
-            },
-        )
-    }
-
-    fn observe_with(
+    /// Evaluate keys and measures against the same input as the surrounding scan.
+    pub fn observe_by<E: From<EvalError>>(
         &mut self,
-        field: &dyn Fn(FieldId) -> Scalar,
-        group_slot: &dyn Fn(u16, u16) -> Scalar,
-    ) -> Result<(), EvalError> {
-        let mut key = Vec::with_capacity(self.spec.keys.len());
-        for &k_id in &self.spec.keys {
-            key.push(eval_row(self.nodes, self.params, k_id, field, group_slot)?);
+        eval: impl Fn(ExprId) -> Result<Scalar, E>,
+    ) -> Result<(), E> {
+        self.observe_run(1, eval)
+    }
+
+    /// Consecutive members with identical keys and measure operands.
+    #[doc(hidden)]
+    pub fn observe_run<E: From<EvalError>>(
+        &mut self,
+        copies: u64,
+        eval: impl Fn(ExprId) -> Result<Scalar, E>,
+    ) -> Result<(), E> {
+        if copies == 0 {
+            return Ok(());
         }
-        let at = match self.index.get(&key) {
+        // Only a new group takes ownership of the lookup buffer.
+        let key = &mut self.key;
+        key.clear();
+        for &k_id in &self.spec.keys {
+            key.push(eval(k_id)?);
+        }
+        let at = match self.index.get(key.as_slice()) {
             Some(&at) => at,
             None => {
-                let accs = self.agg_ops.iter().copied().map(AggregateAcc::from_op).collect();
+                let accs = self
+                    .agg_ops
+                    .iter()
+                    .copied()
+                    .map(AggregateAcc::from_op)
+                    .collect();
                 let idx = self.groups.len();
-                self.index.insert(key.clone(), idx);
-                self.groups.push((key, accs));
+                self.index.insert(std::mem::take(key), idx);
+                self.groups.push(accs);
                 idx
             }
         };
-        let accs = &mut self.groups[at].1;
-        for (acc, &op) in accs.iter_mut().zip(&self.agg_ops) {
-            match op.expr() {
-                None => acc.step_scalar(Scalar::Null)?,
-                Some(expr) => {
-                    let val = eval_row(self.nodes, self.params, expr, field, group_slot)?;
-                    acc.step_scalar(val)?;
-                }
-            }
-        }
-        Ok(())
+        AggregateAcc::step_run(
+            &mut self.groups[at],
+            &self.agg_ops,
+            std::iter::empty(),
+            copies,
+            eval,
+        )
     }
 
     pub fn finish(self) -> Result<Vec<Vec<Scalar>>, EvalError> {
-        let slots = &self.spec.slots;
-        self.groups
-            .into_iter()
-            .map(|(key, accs)| {
-                let mut acc_iter = accs.into_iter();
-                let mut out = Vec::with_capacity(slots.len());
-                for slot in slots {
-                    match slot {
-                        GroupSlot::Key(idx) => out.push(key[*idx].clone()),
+        // The index owns each key once. Its insertion position is also the
+        // output position, including when finishing an aggregate can fail.
+        let mut rows = vec![Vec::new(); self.groups.len()];
+        for (key, at) in self.index {
+            rows[at] = key;
+        }
+        if !self.spec.distinct {
+            for (row, accs) in rows.iter_mut().zip(self.groups) {
+                let mut accs = accs.into_iter();
+                *row = self
+                    .spec
+                    .slots
+                    .iter()
+                    .map(|slot| match slot {
+                        GroupSlot::Key(i) => Ok(row[*i].clone()),
                         GroupSlot::Aggregate(_) => {
-                            out.push(acc_iter.next().expect("matching aggregate slot").finish()?);
+                            accs.next().expect("matching aggregate slot").finish()
                         }
-                    }
-                }
-                Ok(out)
-            })
-            .collect()
-    }
-}
-
-pub fn sort_field_rows_by_keys(
-    rows: &mut Vec<Vec<Scalar>>,
-    nodes: &[TypedNode],
-    params: &[Scalar],
-    keys: &[SortSpec],
-) -> Result<(), EvalError> {
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let mut keyed: Vec<(Vec<Scalar>, Vec<Scalar>)> = Vec::with_capacity(rows.len());
-    for r in rows.drain(..) {
-        let mut vals = Vec::with_capacity(keys.len());
-        for k in keys {
-            vals.push(eval_fields(nodes, params, k.expr, &|fid| r[fid.0 as usize].clone())?);
-        }
-        keyed.push((vals, r));
-    }
-    keyed.sort_by(|(va, _), (vb, _)| {
-        for (i, k) in keys.iter().enumerate() {
-            let ord = cmp_for_sort(&va[i], &vb[i]);
-            if ord != Ordering::Equal {
-                return match k.dir {
-                    SortDir::Asc => ord,
-                    SortDir::Desc => ord.reverse(),
-                };
+                    })
+                    .collect::<Result<_, EvalError>>()?;
             }
         }
-        Ordering::Equal
-    });
-    *rows = keyed.into_iter().map(|(_, r)| r).collect();
-    Ok(())
+        Ok(rows)
+    }
 }
 
-pub fn sort_scalar_rows_by_keys(
-    rows: &mut Vec<Vec<Scalar>>,
-    nodes: &[TypedNode],
-    params: &[Scalar],
-    generation: u16,
-    keys: &[SortSpec],
-) -> Result<(), EvalError> {
-    if keys.is_empty() {
-        return Ok(());
+pub(crate) fn scalar_value(
+    arena: &PlanArena,
+    generation: Option<u16>,
+    row: &[Scalar],
+    id: ExprId,
+) -> Result<Scalar, EvalError> {
+    match generation {
+        Some(g) => eval_group_row(&arena.nodes, &arena.params, id, g, row),
+        None => eval_fields(&arena.nodes, &arena.params, id, &|f| {
+            row[usize::from(f.0)].clone()
+        }),
     }
-    let mut keyed: Vec<(Vec<Scalar>, Vec<Scalar>)> = Vec::with_capacity(rows.len());
-    for r in rows.drain(..) {
-        let mut vals = Vec::with_capacity(keys.len());
-        for k in keys {
-            vals.push(eval_group_row(nodes, params, k.expr, generation, &r)?);
-        }
-        keyed.push((vals, r));
-    }
-    keyed.sort_by(|(va, _), (vb, _)| {
-        for (i, k) in keys.iter().enumerate() {
-            let ord = cmp_for_sort(&va[i], &vb[i]);
-            if ord != Ordering::Equal {
-                return match k.dir {
-                    SortDir::Asc => ord,
-                    SortDir::Desc => ord.reverse(),
-                };
+}
+
+impl RowSelection<ExprId> {
+    pub(crate) fn for_stages(stages: &[LogicalStage]) -> Self {
+        let mut selection = Self::default();
+        for stage in stages {
+            match stage {
+                LogicalStage::Filter(id) => selection.filter(*id),
+                LogicalStage::Skip(n) => selection.skip(*n),
+                LogicalStage::Take(n) => selection.take(*n),
+                _ => unreachable!("a selection ends before a sort or group"),
             }
         }
-        Ordering::Equal
-    });
-    *rows = keyed.into_iter().map(|(_, r)| r).collect();
-    Ok(())
+        selection
+    }
 }
 
-/// Evaluates post-group stages (`Filter`, `Sort`, `Skip`, `Take`, or chained `Group`) and optional
-/// final `projections` over grouped scalar tuples. Returns `(active_generation, rows)`.
-pub fn eval_post_group_stages(
-    nodes: &[TypedNode],
-    params: &[Scalar],
-    stages: &[LogicalStage],
-    mut generation: u16,
+/// Joined fields and completed groups differ only in how their slots are read.
+pub(crate) fn select_scalar_rows(
+    arena: &PlanArena,
+    mut stages: &[LogicalStage],
+    mut generation: Option<u16>,
     mut rows: Vec<Vec<Scalar>>,
     limit: usize,
-) -> Result<(u16, Vec<Vec<Scalar>>), EvalError> {
-    let mut selection = crate::collections::prepared::RowSelection::default();
-    let check = |generation| move |id: &ExprId, row: &Vec<Scalar>| {
-        eval_group_row(nodes, params, *id, generation, row).map(|v| v == Scalar::Bool(true))
-    };
-    for stage in stages {
+) -> Result<(Option<u16>, Vec<Vec<Scalar>>), EvalError> {
+    loop {
+        let end = stages
+            .iter()
+            .position(LogicalStage::is_barrier)
+            .unwrap_or(stages.len());
+        let mut selection = RowSelection::for_stages(&stages[..end]);
+        if end == stages.len() && limit != usize::MAX {
+            selection.take(limit);
+        }
+        let value = |id, row: &Vec<Scalar>| scalar_value(arena, generation, row, id);
+        selection.retain(&mut rows, |id, row| {
+            value(*id, row).map(|v| v == Scalar::Bool(true))
+        })?;
+        let Some(stage) = stages.get(end) else {
+            return Ok((generation, rows));
+        };
         match stage {
-            LogicalStage::Filter(id) => selection.filter(*id),
-            LogicalStage::Skip(n) => selection.skip(*n),
-            LogicalStage::Take(n) => selection.take(*n),
-            LogicalStage::Sort(keys) => {
-                rows = std::mem::take(&mut selection).apply(rows, check(generation))?;
-                sort_scalar_rows_by_keys(&mut rows, nodes, params, generation, keys)?;
-            }
+            LogicalStage::Sort(keys) => sort_by_keys(&mut rows, keys, value)?,
             LogicalStage::Group(spec) => {
-                let mut fold = GroupFold::new(nodes, params, spec);
-                for row in std::mem::take(&mut selection).apply(rows, check(generation))? {
-                    fold.observe_group_row(generation, &row)?;
+                let mut fold = GroupFold::new(&arena.nodes, &arena.params, spec);
+                for row in rows {
+                    fold.observe_by(|id| value(id, &row))?;
                 }
                 rows = fold.finish()?;
-                generation = spec.generation;
+                generation = Some(spec.generation);
             }
+            _ => unreachable!(),
         }
+        stages = &stages[end + 1..];
     }
-    if limit != usize::MAX { selection.take(limit); }
-    Ok((generation, selection.apply(rows, check(generation))?))
+}
+
+impl LogicalStage {
+    pub(crate) fn is_barrier(&self) -> bool {
+        matches!(self, Self::Sort(_) | Self::Group(_))
+    }
+}
+
+/// The projection returns the complete fold output in slot order.
+#[doc(hidden)]
+pub fn group_projection_is_identity(
+    nodes: &[TypedNode],
+    generation: u16,
+    width: usize,
+    projections: &[ExprId],
+) -> bool {
+    width == projections.len() && projections.iter().enumerate().all(|(i, &id)| {
+        matches!(
+            nodes[id.0 as usize].op,
+            ExprNode::GroupSlot { generation: g, slot: s, .. }
+                if g == generation && usize::from(s) == i
+        )
+    })
 }
 
 pub fn project_group_rows(
     nodes: &[TypedNode],
     params: &[Scalar],
     generation: u16,
-    rows: Vec<Vec<Scalar>>,
+    mut rows: Vec<Vec<Scalar>>,
     projections: &[ExprId],
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    if projections.is_empty() {
+    if projections.is_empty()
+        || rows
+            .first()
+            .is_none_or(|r| group_projection_is_identity(nodes, generation, r.len(), projections))
+    {
         return Ok(rows);
     }
-    let is_identity = rows.first().is_none_or(|r| r.len() == projections.len())
-        && projections.iter().enumerate().all(|(i, &id)| {
-            matches!(
-                nodes[id.0 as usize].op,
-                ExprNode::GroupSlot { generation: g, slot: s, .. }
-                    if g == generation && usize::from(s) == i
-            )
-        });
-    if is_identity {
-        return Ok(rows);
+    for row in &mut rows {
+        *row = projections
+            .iter()
+            .map(|&p| eval_group_row(nodes, params, p, generation, row))
+            .collect::<Result<_, _>>()?;
     }
-    rows.into_iter()
-        .map(|r| {
-            projections
-                .iter()
-                .map(|&p| eval_group_row(nodes, params, p, generation, &r))
-                .collect()
-        })
-        .collect()
+    Ok(rows)
 }
 
 fn cmp_non_null(a: &Scalar, b: &Scalar) -> Option<Ordering> {
@@ -635,27 +696,37 @@ pub(crate) fn cmp_for_sort(a: &Scalar, b: &Scalar) -> Ordering {
 
 /// Stable sort of `rows` by `keys`, as the reference evaluator orders them.
 pub fn sort_rows_by_keys<R: Queryable, I: std::borrow::Borrow<R>>(
-    rows: &mut Vec<I>,
+    rows: &mut [I],
     nodes: &[TypedNode],
     params: &[Scalar],
     keys: &[SortSpec],
 ) -> Result<(), EvalError> {
+    sort_by_keys(rows, keys, |id, row| eval_expr(nodes, params, id, row.borrow()))
+}
+
+/// Evaluate keys in encounter order, then sort input positions stably.
+/// Only the final permutation moves rows. A failed key leaves the input intact.
+#[doc(hidden)]
+pub fn sort_by_keys<I, E>(
+    rows: &mut [I],
+    keys: &[SortSpec],
+    eval: impl Fn(ExprId, &I) -> Result<Scalar, E>,
+) -> Result<(), E> {
     if keys.is_empty() {
         return Ok(());
     }
-    let mut keyed: Vec<(Vec<Scalar>, I)> = Vec::with_capacity(rows.len());
-    for r in rows.drain(..) {
-        let mut vals = Vec::with_capacity(keys.len());
-        for k in keys {
-            vals.push(eval_expr(nodes, params, k.expr, r.borrow())?);
+    let mut values = Vec::with_capacity(rows.len() * keys.len());
+    for row in rows.iter() {
+        for key in keys {
+            values.push(eval(key.expr, row)?);
         }
-        keyed.push((vals, r));
     }
-    keyed.sort_by(|(va, _), (vb, _)| {
-        for (i, k) in keys.iter().enumerate() {
-            let ord = cmp_for_sort(&va[i], &vb[i]);
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| {
+        for (i, key) in keys.iter().enumerate() {
+            let ord = cmp_for_sort(&values[a * keys.len() + i], &values[b * keys.len() + i]);
             if ord != Ordering::Equal {
-                return match k.dir {
+                return match key.dir {
                     SortDir::Asc => ord,
                     SortDir::Desc => ord.reverse(),
                 };
@@ -663,7 +734,16 @@ pub fn sort_rows_by_keys<R: Queryable, I: std::borrow::Borrow<R>>(
         }
         Ordering::Equal
     });
-    *rows = keyed.into_iter().map(|(_, r)| r).collect();
+    // Each cycle rotates once. A position set to itself is already final.
+    for start in 0..order.len() {
+        let mut at = start;
+        while order[at] != start {
+            let next = std::mem::replace(&mut order[at], at);
+            rows.swap(at, next);
+            at = next;
+        }
+        order[at] = at;
+    }
     Ok(())
 }
 
@@ -705,15 +785,14 @@ pub fn eval_unfused_projected<T: Queryable>(
         for item in items {
             fold.observe_entity(item)?;
         }
-        let (generation, grouped) = eval_post_group_stages(
-            &arena.nodes,
-            &arena.params,
+        let (generation, grouped) = select_scalar_rows(
+            arena,
             &plan.stages()[group_pos + 1..],
-            spec.generation,
+            Some(spec.generation),
             fold.finish()?,
             usize::MAX,
         )?;
-        project_group_rows(&arena.nodes, &arena.params, generation, grouped, plan.projections())
+        project_group_rows(&arena.nodes, &arena.params, generation.expect("grouped input"), grouped, plan.projections())
     } else {
         let mut rows = Vec::new();
         visit_unfused_items(mandatory_scope, plan, dataset.iter().collect::<Vec<&T>>(), |row| {
@@ -759,17 +838,16 @@ pub fn eval_unfused_aggregate<T: Queryable>(
         for item in items {
             fold.observe_entity(item)?;
         }
-        let (generation, grouped) = eval_post_group_stages(
-            &arena.nodes,
-            &arena.params,
+        let (generation, grouped) = select_scalar_rows(
+            arena,
             &plan.stages()[group_pos + 1..],
-            spec.generation,
+            Some(spec.generation),
             fold.finish()?,
             usize::MAX,
         )?;
         for row in &grouped {
             AggregateAcc::step_row(&mut accs, ops, plan.projection_checks(), |id| {
-                eval_group_row(&arena.nodes, &arena.params, id, generation, row)
+                scalar_value(arena, generation, row, id)
             })?;
         }
     } else {
@@ -849,3 +927,144 @@ pub fn visit_unfused_items<T: Queryable, I: std::borrow::Borrow<T>>(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Decimal;
+
+    #[test]
+    fn sort_preserves_ties_and_leaves_rows_intact_on_a_failed_key() {
+        let keys = [
+            SortSpec {
+                expr: ExprId(0),
+                dir: SortDir::Asc,
+            },
+            SortSpec {
+                expr: ExprId(1),
+                dir: SortDir::Desc,
+            },
+        ];
+        // Exhaust every permutation of six identities, including ties on both keys.
+        for mut n in 0..720 {
+            let mut rows = [0u64, 1, 2, 3, 4, 5];
+            for end in (1..rows.len()).rev() {
+                rows.swap(end, n % (end + 1));
+                n /= end + 1;
+            }
+            let mut expected = rows;
+            expected.sort_by_key(|&i| (i % 2, std::cmp::Reverse(i / 3)));
+            sort_by_keys(&mut rows, &keys, |id, &i| {
+                Ok::<_, ()>(Scalar::U64(if id == ExprId(0) { i % 2 } else { i / 3 }))
+            })
+            .unwrap();
+            assert_eq!(rows, expected);
+        }
+
+        let mut rows = [3, 0, 2, 1];
+        let calls = std::cell::Cell::new(0);
+        let result = sort_by_keys(&mut rows, &keys, |id, &i| {
+            calls.set(calls.get() + 1);
+            if i == 0 && id == ExprId(1) {
+                Err(i)
+            } else {
+                Ok(Scalar::U64(i))
+            }
+        });
+        assert_eq!(result, Err(0));
+        assert_eq!(calls.get(), 4);
+        assert_eq!(rows, [3, 0, 2, 1]);
+    }
+
+    #[test]
+    fn repeated_operands_match_individual_steps() {
+        let expr = ExprId(0);
+        let sum = |total| AggregateOp::Sum { expr, total };
+        let avg = AggregateOp::Avg { expr };
+        let real = |v| Scalar::F64(Real(v));
+        let decimal = |v| Scalar::Decimal(Decimal::from(v));
+        let check = |ops: &[AggregateOp], runs: &[(Scalar, u64)]| {
+            let fold = |batch: bool| -> Result<Vec<Scalar>, EvalError> {
+                let mut accs = ops
+                    .iter()
+                    .copied()
+                    .map(AggregateAcc::from_op)
+                    .collect::<Vec<_>>();
+                for (v, n) in runs {
+                    if batch {
+                        AggregateAcc::step_run(&mut accs, ops, std::iter::empty(), *n, |_| {
+                            Ok::<_, EvalError>(v.clone())
+                        })?;
+                    } else {
+                        for _ in 0..*n {
+                            for (acc, op) in accs.iter_mut().zip(ops) {
+                                acc.step_scalar(if op.expr().is_none() {
+                                    Scalar::Null
+                                } else {
+                                    v.clone()
+                                })?;
+                            }
+                        }
+                    }
+                }
+                accs.into_iter().map(AggregateAcc::finish).collect()
+            };
+            assert_eq!(fold(true), fold(false), "{runs:?}");
+        };
+        let i = Scalar::I64;
+        check(
+            &[
+                AggregateOp::Count,
+                sum(ValueKind::I64),
+                avg,
+                AggregateOp::Min { expr },
+                AggregateOp::Max { expr },
+            ],
+            &[
+                (Scalar::Null, 5),
+                (i(i64::MAX), 2),
+                (i(-1), 1),
+                (i(-i64::MAX), 2),
+            ],
+        );
+        check(&[sum(ValueKind::U64)], &[(Scalar::U64(u64::MAX), 2)]);
+        check(
+            &[sum(ValueKind::F64), avg],
+            &[(real(0.1), 10), (real(-1.0), 1)],
+        );
+        check(&[avg], &[(real(f64::MAX), 4)]);
+        check(&[sum(ValueKind::F64)], &[(real(f64::MAX), 2)]);
+        check(
+            &[sum(ValueKind::Decimal), avg],
+            &[(decimal(3i64), 7), (Scalar::Null, 2)],
+        );
+        check(
+            &[sum(ValueKind::Decimal)],
+            &[(Scalar::Decimal(Decimal::MAX), 2)],
+        );
+        check(
+            &[AggregateOp::Min { expr }],
+            &[(real(f64::NAN), 0), (real(3.0), 5)],
+        );
+    }
+
+    #[test]
+    fn first_row_failure_precedes_overflow_on_a_later_copy() {
+        let ops = [AggregateOp::Count, AggregateOp::Max { expr: ExprId(0) }];
+        let run = |start, value: Result<Scalar, EvalError>| {
+            let mut accs = [AggregateAcc::Count(start), AggregateAcc::Max(None)];
+            AggregateAcc::step_run(&mut accs, &ops, std::iter::empty(), 2, |_| value.clone())
+        };
+        assert_eq!(
+            run(u64::MAX - 1, Err(EvalError::DivisionByZero)),
+            Err(EvalError::DivisionByZero)
+        );
+        assert_eq!(
+            run(u64::MAX, Err(EvalError::DivisionByZero)),
+            Err(EvalError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            run(u64::MAX - 1, Ok(Scalar::Null)),
+            Err(EvalError::ArithmeticOverflow)
+        );
+    }
+}

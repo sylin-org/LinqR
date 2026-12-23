@@ -130,6 +130,16 @@ async fn three_way_sqlite_vec_jsondoc_seam_join_sync_and_async() -> anyhow::Resu
         .run()?;
     assert_eq!(windowed_ids, vec![1]);
 
+    // Reverse the inputs to exercise a scoped async driver as the probed branch.
+    let by_tier = (&tiers)
+        .seam_async()
+        .inner_join(scoped_orders.seam_async(), |t, o| t.id == o.tier_id)
+        .select(|t, o| (t.id, o.amount))
+        .rows()
+        .pull(4)
+        .await?;
+    assert_eq!(by_tier, Some(vec![(10, 100), (20, 250)]));
+
     // Empty left short-circuit + count terminal.
     let empty_count = orders_tbl
         .scoped(|o| o.tenant_id == 999)
@@ -318,5 +328,384 @@ async fn seam_phase2_semi_joins_having_composite_pushdown_and_bounded_streaming(
     assert_eq!(page1, vec![1, 2, 3, 4]);
     drop(async_pages);
 
+    Ok(())
+}
+
+fn region(divisor: i64, active: bool) -> Region {
+    Region {
+        code: "US".into(),
+        active,
+        divisor,
+        currency: "USD".into(),
+    }
+}
+
+#[tokio::test]
+async fn rejected_last_place_still_exhausts_the_join_window() -> anyhow::Result<()> {
+    let left = vec![region(1, false), region(0, true)];
+    let right = vec![region(1, true)];
+    macro_rules! joined {
+        ($mode:ident, $n:expr) => {
+            (&left)
+                .$mode()
+                .inner_join((&right).$mode(), |l, r| l.code == r.code)
+                .select(|l, _| (l.divisor, l.active))
+                .query(|row| 10 / row.0 == 10)
+                .take($n)
+                .query(|row| row.1)
+        };
+    }
+
+    // The first row consumes the only place before the final filter rejects it.
+    let expected = (&left)
+        .query(|r| 10 / r.divisor == 10)
+        .take(1)
+        .query(|r| r.active)
+        .select(|r| (r.divisor, r.active))
+        .all()
+        .run()?;
+    assert!(expected.is_empty());
+    assert_eq!(joined!(seam, 1).count().run()?, 0);
+    assert_eq!(joined!(seam_async, 1).all().await?, expected);
+    assert_eq!(joined!(seam, 1).all().run()?, expected);
+    assert_eq!(joined!(seam, 1).rows().pull_sync(2)?, None);
+    assert_eq!(joined!(seam_async, 1).rows().pull(2).await?, None);
+
+    // Widening the window makes the second row's error observable.
+    assert!(matches!(
+        joined!(seam, 2).all().run(),
+        Err(SeamError::Eval(EvalError::DivisionByZero))
+    ));
+    assert!(matches!(
+        joined!(seam_async, 2).rows().pull(2).await,
+        Err(PageError::Source(SeamError::Eval(EvalError::DivisionByZero)))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_windows_span_chunks_and_drain_accepted_rows() -> anyhow::Result<()> {
+    let n = linqr::seam::SEAM_IN_BATCH;
+    let mut left = vec![region(1, true); n + 3];
+    left[n].divisor = 2;
+    left[n + 1].active = false;
+    left[n + 2].divisor = 0;
+    let right = vec![region(1, true)];
+    macro_rules! joined {
+        ($mode:ident) => {
+            (&left)
+                .$mode()
+                .inner_join((&right).$mode(), |l, r| l.code == r.code)
+                .select(|l, _| (l.divisor, l.active))
+                .query(|row| 10 / row.0 > 0)
+                .skip(n - 1)
+                .take(3)
+                .query(|row| row.1)
+                .rows()
+        };
+    }
+    let mut sync = joined!(seam).uncounted();
+    let mut pages = joined!(seam_async).pages(1);
+    for divisor in [1, 2] {
+        let expected = Some(vec![(divisor, true)]);
+        assert_eq!(sync.pull_sync(1)?, expected);
+        assert_eq!(pages.next().await?, expected);
+    }
+    assert_eq!(sync.pull_sync(1)?, None);
+    assert_eq!(pages.next().await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn exhausted_semi_join_does_not_pull_another_chunk() -> anyhow::Result<()> {
+    let n = linqr::seam::SEAM_IN_BATCH;
+    let mut left = vec![region(1, false); n];
+    left.push(region(0, true));
+    let right = vec![region(1, true)];
+    // Put the division on the source. Even fetching the next chunk would fail.
+    macro_rules! joined {
+        ($mode:ident) => {
+            (&left)
+                .query(|l| 10 / l.divisor == 10)
+                .$mode()
+                .has((&right).$mode(), |l, r| l.code == r.code)
+                .take(n)
+                .query(|l| l.active)
+                .inner_join((&right).$mode(), |l, r| l.code == r.code)
+                .select(|l, _| l.divisor)
+                .rows()
+        };
+    }
+    assert_eq!(joined!(seam).pull_sync(1)?, None);
+    assert_eq!(joined!(seam_async).pull(1).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_windows_restart_after_sort_and_group_boundaries() -> anyhow::Result<()> {
+    // Sorting the first four rows puts 6 first. Skipping it leaves group totals
+    // of 4 (inactive) and 3 (active). Sorting before the take would divide by zero.
+    let left = vec![
+        region(1, true),
+        region(2, true),
+        region(4, false),
+        region(6, true),
+        region(0, false),
+    ];
+    let right = vec![region(1, true)];
+    macro_rules! grouped {
+        ($mode:ident) => {
+            (&left)
+                .$mode()
+                .inner_join((&right).$mode(), |l, r| l.code == r.code)
+                .select(|l, _| (l.divisor, l.active))
+                .take(4)
+                .order_by(|row| 12 / row.0)
+                .skip(1)
+                .group_by(|row| row.1)
+                .select(|g| (g.key, g.sum(|row| row.0)))
+                .order_by(|row| row.1)
+                .take(1)
+        };
+    }
+    let expected = vec![(true, 3)];
+    assert_eq!(grouped!(seam).all().run()?, expected);
+    assert_eq!(grouped!(seam_async).rows().pull(2).await?, Some(expected));
+    Ok(())
+}
+
+// Field demand includes join-only keys and filters. Reading the unrelated
+// non-finite column would fail before the result could be projected.
+#[derive(Clone, Queryable)]
+struct Quote {
+    tenant: i64,
+    symbol: String,
+    price: i64,
+    unused: f64,
+}
+
+fn quote(tenant: i64, symbol: &str, price: i64) -> Quote {
+    Quote {
+        tenant,
+        symbol: symbol.into(),
+        price,
+        unused: f64::NAN,
+    }
+}
+
+#[tokio::test]
+async fn windowed_right_preserves_duplicates_and_null_padding_across_chunks() -> anyhow::Result<()>
+{
+    let n = linqr::seam::SEAM_IN_BATCH;
+    let mut left = vec![quote(1, "A", 1); n];
+    left.extend([quote(2, "A", 2), quote(1, "B", 3), quote(1, "A", 4)]);
+    let right = vec![
+        quote(1, "A", 20),
+        quote(1, "A", 10),
+        quote(2, "A", 30),
+        quote(1, "B", 40),
+    ];
+    macro_rules! joined {
+        ($mode:ident) => {
+            (&left)
+                .$mode()
+                .left_join((&right).take(3).$mode(), |l, r| {
+                    l.tenant == r.tenant && l.symbol == r.symbol
+                })
+                .select(|l, r| (l.price, r.price))
+        };
+    }
+    let mut expected = [(1, Some(20)), (1, Some(10))].repeat(n);
+    expected.extend([(2, Some(30)), (3, None), (4, Some(20)), (4, Some(10))]);
+    assert_eq!(joined!(seam).all().run()?, expected);
+    assert_eq!(joined!(seam_async).all().await?, expected);
+    assert_eq!(
+        joined!(seam).rows().pull_sync(expected.len() + 1)?.unwrap(),
+        expected
+    );
+    assert_eq!(
+        joined!(seam_async)
+            .rows()
+            .pull(expected.len() + 1)
+            .await?
+            .unwrap(),
+        expected
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn composite_probes_match_whole_keys_and_preserve_input_order() -> anyhow::Result<()> {
+    let n = linqr::seam::SEAM_IN_BATCH;
+    let left = (0..=n)
+        .map(|i| quote(i as i64, if i == 1 || i == n { "B" } else { "A" }, 1))
+        .collect::<Vec<_>>();
+    let right = vec![
+        quote(n as i64, "B", 3),
+        quote(0, "A", 1),
+        quote(0, "B", 99),
+        quote(0, "A", 2),
+        quote(n as i64, "A", 99),
+    ];
+    macro_rules! joined {
+        ($mode:ident) => {
+            (&left)
+                .$mode()
+                .inner_join((&right).$mode(), |l, r| {
+                    l.tenant == r.tenant && l.symbol == r.symbol
+                })
+                .select(|_, r| r.price)
+        };
+    }
+    assert_eq!(joined!(seam).all().run()?, [1, 2, 3]);
+    assert_eq!(
+        joined!(seam_async).rows().pull(5).await?,
+        Some(vec![1, 2, 3])
+    );
+    assert_eq!(
+        (&left)
+            .seam()
+            .has((&right).seam(), |l, r| l.tenant == r.tenant
+                && l.symbol == r.symbol)
+            .select(|l| l.tenant)
+            .all()
+            .run()?,
+        [0, n as i64]
+    );
+    assert_eq!(
+        (&left)
+            .seam_async()
+            .lacks((&right).seam_async(), |l, r| l.tenant == r.tenant
+                && l.symbol == r.symbol)
+            .select(|l| l.tenant)
+            .count()
+            .await?,
+        n - 1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn predicate_joins_evaluate_pairs_in_order_and_semi_joins_stop_on_a_match()
+-> anyhow::Result<()> {
+    let left = vec![quote(1, "A", 12), quote(2, "B", 6)];
+    let right = vec![quote(3, "A", 2), quote(4, "C", 3)];
+    macro_rules! joined {
+        ($mode:ident) => {
+            (&left)
+                .$mode()
+                .left_join((&right).$mode(), |l, r| l.price / r.price > 3)
+                .select(|l, r| (l.tenant, r.tenant))
+        };
+    }
+    let expected = vec![(1, Some(3)), (1, Some(4)), (2, None)];
+    assert_eq!(joined!(seam).rows().pull_sync(4)?, Some(expected.clone()));
+    assert_eq!(joined!(seam_async).all().await?, expected);
+    let right = vec![quote(3, "A", 2), quote(4, "C", 0)];
+    assert_eq!(
+        (&left)
+            .seam_async()
+            .has((&right).seam_async(), |l, r| l.price / r.price > 1)
+            .select(|l| l.tenant)
+            .all()
+            .await?,
+        [1, 2]
+    );
+    assert!(matches!(
+        (&left)
+            .seam()
+            .inner_join((&right).seam(), |l, r| l.price / r.price > 1)
+            .select(|l, _| l.tenant)
+            .all()
+            .run(),
+        Err(SeamError::Eval(EvalError::DivisionByZero))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn federated_reductions_preserve_checked_projection_demand() -> anyhow::Result<()> {
+    let left = vec![quote(1, "A", 12), quote(1, "B", 6)];
+    let right = vec![quote(1, "A", 2), quote(1, "B", 0)];
+    macro_rules! joined {
+        ($mode:ident) => {
+            (&left)
+                .$mode()
+                .inner_join((&right).$mode(), |l, r| l.symbol == r.symbol)
+                .select(|l, r| (l.price, l.price / r.price))
+        };
+    }
+    assert!(joined!(seam).at_least(1).run()?);
+    assert!(joined!(seam_async).exists().await?);
+    assert_eq!(joined!(seam).take(1).sum(|r| r.0).run()?, 12);
+    assert!(matches!(
+        joined!(seam_async).at_least(2).await,
+        Err(SeamError::Eval(EvalError::DivisionByZero))
+    ));
+    assert!(matches!(
+        joined!(seam).count().run(),
+        Err(SeamError::Eval(EvalError::DivisionByZero))
+    ));
+    assert!(matches!(
+        joined!(seam_async).sum(|r| r.0).await,
+        Err(SeamError::Eval(EvalError::DivisionByZero))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn federated_float_keys_use_numeric_equality_and_checked_values() -> anyhow::Result<()> {
+    let left = vec![-0.0_f64, 2.0];
+    let right = vec![0.0_f64, -0.0];
+    let matched = (&left)
+        .seam_async()
+        .inner_join((&right).seam_async(), |l, r| *l == *r)
+        .select(|l, _| *l)
+        .all()
+        .await?;
+    assert_eq!(matched, [0.0, 0.0]);
+    assert_eq!(
+        (&left)
+            .seam()
+            .lacks((&right).seam(), |l, r| *l == *r)
+            .all()
+            .run()?,
+        [2.0]
+    );
+
+    let invalid = vec![f64::NAN];
+    assert!(
+        (&left)
+            .seam()
+            .inner_join((&invalid).take(1).seam(), |l, r| *l == *r)
+            .select(|l, _| *l)
+            .all()
+            .run()
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_semi_join_window_precedes_an_outer_probe() -> anyhow::Result<()> {
+    let left = vec![quote(1, "B", 10)];
+    let right = vec![quote(1, "A", 1), quote(1, "B", 2)];
+    let eligible = vec![quote(1, "A", 0), quote(1, "B", 0)];
+    macro_rules! joined {
+        ($mode:ident) => {
+            (&left)
+                .$mode()
+                .left_join(
+                    (&right)
+                        .$mode()
+                        .has((&eligible).$mode(), |r, e| r.symbol == e.symbol)
+                        .take(1),
+                    |l, r| l.symbol == r.symbol,
+                )
+                .select(|_, r| r.price)
+        };
+    }
+    assert_eq!(joined!(seam).all().run()?, [None]);
+    assert_eq!(joined!(seam_async).rows().pull(2).await?, Some(vec![None]));
     Ok(())
 }

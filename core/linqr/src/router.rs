@@ -53,29 +53,28 @@ impl TriggerAtom {
     }
 }
 
-#[derive(Clone, Debug)]
-enum PostingReceipt {
-    Always,
-    Eq(u16, Scalar),
-    StartsWith(u16, String),
-    IsNull(u16),
-    IsNotNull(u16),
-    Lt(u16, Scalar),
-    Le(u16, Scalar),
-    Gt(u16, Scalar),
-    Ge(u16, Scalar),
+// Subscription ids are assigned in ascending order. Distinct DNF branches
+// may select the same posting, so both operations must be idempotent.
+fn update_ids(ids: &mut Vec<SubId>, id: SubId, add: bool) {
+    if add {
+        if ids.last() != Some(&id) {
+            ids.push(id);
+        }
+    } else if let Ok(pos) = ids.binary_search(&id) {
+        ids.remove(pos);
+    }
 }
 
 struct SubEntry<T: Queryable> {
     filter: Filter<T>,
-    receipts: Vec<PostingReceipt>,
+    plan: IndexPlan,
 }
 
 impl<T: Queryable> Clone for SubEntry<T> {
     fn clone(&self) -> Self {
         Self {
             filter: self.filter.clone(),
-            receipts: self.receipts.clone(),
+            plan: self.plan.clone(),
         }
     }
 }
@@ -92,9 +91,7 @@ impl BytePrefixNode {
         for &b in bytes {
             cur = cur.children.entry(b).or_default();
         }
-        if cur.subs.last() != Some(&id) {
-            cur.subs.push(id);
-        }
+        update_ids(&mut cur.subs, id, true);
     }
 
     fn remove(&mut self, bytes: &[u8], id: SubId) {
@@ -105,8 +102,8 @@ impl BytePrefixNode {
                     self.children.remove(&first);
                 }
             }
-        } else if let Ok(pos) = self.subs.binary_search(&id) {
-            self.subs.remove(pos);
+        } else {
+            update_ids(&mut self.subs, id, false);
         }
     }
 
@@ -151,17 +148,33 @@ impl FieldIndex {
             || !self.ge.is_empty()
     }
 
-    fn insert_bound(vec: &mut Vec<(Scalar, SubId)>, bound: Scalar, id: SubId) {
-        let item = (bound, id);
-        if let Err(pos) = vec.binary_search(&item) {
-            vec.insert(pos, item);
+    fn update_eq(&mut self, value: &Scalar, id: SubId, add: bool) {
+        if matches!(value, Scalar::Null) {
+            update_ids(&mut self.is_null, id, add);
+        } else if add {
+            update_ids(self.eq.entry(value.clone()).or_default(), id, true);
+        } else if let Some(ids) = self.eq.get_mut(value) {
+            update_ids(ids, id, false);
+            if ids.is_empty() {
+                self.eq.remove(value);
+            }
         }
     }
 
-    fn remove_bound(vec: &mut Vec<(Scalar, SubId)>, bound: &Scalar, id: SubId) {
-        let start = vec.partition_point(|(b, _)| b < bound);
-        if let Some(rel) = vec[start..].iter().take_while(|(b, _)| b == bound).position(|(_, s)| *s == id) {
-            vec.remove(start + rel);
+    fn update_bound(&mut self, op: CmpOp, bound: &Scalar, id: SubId, add: bool) {
+        let postings = match op {
+            CmpOp::Lt => &mut self.lt,
+            CmpOp::Le => &mut self.le,
+            CmpOp::Gt => &mut self.gt,
+            CmpOp::Ge => &mut self.ge,
+            CmpOp::Eq | CmpOp::Ne => unreachable!("ordered comparison required"),
+        };
+        match postings.binary_search_by(|(v, s)| (v, s).cmp(&(bound, &id))) {
+            Err(i) if add => postings.insert(i, (bound.clone(), id)),
+            Ok(i) if !add => {
+                postings.remove(i);
+            }
+            _ => {}
         }
     }
 
@@ -208,10 +221,8 @@ pub struct Router<T: Queryable> {
     subs: BTreeMap<SubId, SubEntry<T>>,
     fields: Vec<FieldIndex>,
     field_subs: Vec<Vec<SubId>>,
-    active_fields: Vec<u16>,
     referenced_fields: Vec<u16>,
     always_candidates: Vec<SubId>,
-    impossible_count: usize,
 }
 
 impl<T: Queryable> Clone for Router<T> {
@@ -221,10 +232,8 @@ impl<T: Queryable> Clone for Router<T> {
             subs: self.subs.clone(),
             fields: self.fields.clone(),
             field_subs: self.field_subs.clone(),
-            active_fields: self.active_fields.clone(),
             referenced_fields: self.referenced_fields.clone(),
             always_candidates: self.always_candidates.clone(),
-            impossible_count: self.impossible_count,
         }
     }
 }
@@ -240,7 +249,10 @@ impl<T: Queryable> fmt::Debug for Router<T> {
         f.debug_struct("Router")
             .field("entity", &T::NAME)
             .field("subscriptions", &self.subs.len())
-            .field("active_fields", &self.active_fields.len())
+            .field(
+                "active_fields",
+                &self.fields.iter().filter(|field| field.is_active()).count(),
+            )
             .field("always_candidates", &self.always_candidates.len())
             .finish()
     }
@@ -255,10 +267,8 @@ impl<T: Queryable> Router<T> {
             subs: BTreeMap::new(),
             fields: vec![FieldIndex::default(); num_cols],
             field_subs: vec![Vec::new(); num_cols],
-            active_fields: Vec::new(),
             referenced_fields: Vec::new(),
             always_candidates: Vec::new(),
-            impossible_count: 0,
         }
     }
 
@@ -283,29 +293,12 @@ impl<T: Queryable> Router<T> {
         let id = SubId(self.next_id);
         self.next_id += 1;
 
-        let plan_result = analyze_subscription(&filter);
-        let mut receipts = Vec::new();
-        match plan_result {
-            IndexPlan::Impossible => {
-                // Static `ConstBool(false)`: never triggers on any event.
-                self.impossible_count += 1;
-            }
-            IndexPlan::Always => {
-                self.always_candidates.push(id);
-                receipts.push(PostingReceipt::Always);
-            }
-            IndexPlan::Triggers(atoms) => {
-                for atom in atoms {
-                    self.install_trigger(id, atom, &mut receipts);
-                }
-            }
-        }
-
-        for field in filter.needed_fields(false) {
-            self.field_subs[usize::from(field.0)].push(id);
-        }
-        self.refresh_active_fields();
-        self.subs.insert(id, SubEntry { filter, receipts });
+        let entry = SubEntry {
+            plan: analyze_subscription(&filter),
+            filter,
+        };
+        self.update_index(id, &entry, true);
+        self.subs.insert(id, entry);
         Ok(id)
     }
 
@@ -331,62 +324,7 @@ impl<T: Queryable> Router<T> {
         let Some(entry) = self.subs.remove(&id) else {
             return false;
         };
-        for field in entry.filter.needed_fields(false) {
-            self.field_subs[usize::from(field.0)].retain(|&s| s != id);
-        }
-        if entry.receipts.is_empty() {
-            self.impossible_count = self.impossible_count.saturating_sub(1);
-        }
-        for receipt in entry.receipts {
-            match receipt {
-                PostingReceipt::Always => {
-                    if let Ok(pos) = self.always_candidates.binary_search(&id) {
-                        self.always_candidates.remove(pos);
-                    }
-                }
-                PostingReceipt::Eq(f, val) => {
-                    let fi = &mut self.fields[f as usize];
-                    if let Some(list) = fi.eq.get_mut(&val) {
-                        if let Ok(pos) = list.binary_search(&id) {
-                            list.remove(pos);
-                        }
-                        if list.is_empty() {
-                            fi.eq.remove(&val);
-                        }
-                    }
-                }
-                PostingReceipt::StartsWith(f, prefix) => {
-                    self.fields[f as usize]
-                        .prefix_trie
-                        .remove(prefix.as_bytes(), id);
-                }
-                PostingReceipt::IsNull(f) => {
-                    let list = &mut self.fields[f as usize].is_null;
-                    if let Ok(pos) = list.binary_search(&id) {
-                        list.remove(pos);
-                    }
-                }
-                PostingReceipt::IsNotNull(f) => {
-                    let list = &mut self.fields[f as usize].is_not_null;
-                    if let Ok(pos) = list.binary_search(&id) {
-                        list.remove(pos);
-                    }
-                }
-                PostingReceipt::Lt(f, b) => {
-                    FieldIndex::remove_bound(&mut self.fields[f as usize].lt, &b, id);
-                }
-                PostingReceipt::Le(f, b) => {
-                    FieldIndex::remove_bound(&mut self.fields[f as usize].le, &b, id);
-                }
-                PostingReceipt::Gt(f, b) => {
-                    FieldIndex::remove_bound(&mut self.fields[f as usize].gt, &b, id);
-                }
-                PostingReceipt::Ge(f, b) => {
-                    FieldIndex::remove_bound(&mut self.fields[f as usize].ge, &b, id);
-                }
-            }
-        }
-        self.refresh_active_fields();
+        self.update_index(id, &entry, false);
         true
     }
 
@@ -401,22 +339,24 @@ impl<T: Queryable> Router<T> {
     /// Routes `event` into a caller-owned buffer `out` (cleared before populating), returning
     /// matching [`SubId`]s in subscription order.
     pub fn route_into(&self, event: &T, out: &mut Vec<SubId>) -> Result<(), EvalError> {
-        out.clear();
-        if self.subs.is_empty() {
-            return Ok(());
-        }
-        let mut candidates = Vec::new();
-        self.collect_candidates(event, &mut candidates);
-        candidates.sort_unstable();
-        candidates.dedup();
-
-        for id in candidates {
-            if let Some(sub) = self.subs.get(&id) {
-                if sub.filter.matches(event)? {
-                    out.push(id);
+        self.candidates([event], out);
+        // Compact in place. On error only the verified prefix may be visible.
+        let mut hits = 0;
+        for i in 0..out.len() {
+            let id = out[i];
+            match self.subs[&id].filter.matches(event) {
+                Ok(true) => {
+                    out[hits] = id;
+                    hits += 1;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    out.truncate(hits);
+                    return Err(err);
                 }
             }
         }
+        out.truncate(hits);
         Ok(())
     }
 
@@ -427,135 +367,84 @@ impl<T: Queryable> Router<T> {
         before: Option<&'a T>,
         after: Option<&'a T>,
     ) -> Result<Vec<(SubId, Delta<&'a T>)>, EvalError> {
-        if self.subs.is_empty() || (before.is_none() && after.is_none()) {
-            return Ok(Vec::new());
-        }
-
         let mut candidates = Vec::new();
-        if let Some(b) = before {
-            self.collect_candidates(b, &mut candidates);
-        }
-        if let Some(a) = after {
-            self.collect_candidates(a, &mut candidates);
-        }
-        candidates.sort_unstable();
-        candidates.dedup();
-
+        self.candidates(before.into_iter().chain(after), &mut candidates);
         let mut out = Vec::new();
         for id in candidates {
-            if let Some(sub) = self.subs.get(&id) {
-                if let Some(delta) = sub.filter.transition(before, after)? {
-                    out.push((id, delta));
-                }
+            if let Some(delta) = self.subs[&id].filter.transition(before, after)? {
+                out.push((id, delta));
             }
         }
         Ok(out)
     }
 
-    fn collect_candidates(&self, event: &T, candidates: &mut Vec<SubId>) {
-        candidates.extend_from_slice(&self.always_candidates);
-        for &f in &self.referenced_fields {
-            match event.field_scalar(FieldId(f)).checked() {
-                Err(_) => {
-                    candidates.extend_from_slice(&self.field_subs[f as usize]);
+    fn candidates<'a>(&self, events: impl IntoIterator<Item = &'a T>, out: &mut Vec<SubId>)
+    where
+        T: 'a,
+    {
+        out.clear();
+        let mut events = events.into_iter().peekable();
+        if self.subs.is_empty() || events.peek().is_none() {
+            return;
+        }
+        out.extend_from_slice(&self.always_candidates);
+        for event in events {
+            for &f in &self.referenced_fields {
+                let field = &self.fields[f as usize];
+                match event.field_scalar(FieldId(f)).checked() {
+                    Err(_) => out.extend_from_slice(&self.field_subs[f as usize]),
+                    Ok(val) if field.is_active() => field.probe(&val, out),
+                    Ok(_) => {}
                 }
-                Ok(val) if self.fields[f as usize].is_active() => {
-                    self.fields[f as usize].probe(&val, candidates);
-                }
-                Ok(_) => {}
             }
         }
+        out.sort_unstable();
+        out.dedup();
     }
 
-    fn refresh_active_fields(&mut self) {
-        self.active_fields.clear();
+    // Registration and removal use the same selected triggers. Neither
+    // re-analyzing a filter nor translating it into a second plan is needed.
+    fn update_index(&mut self, id: SubId, entry: &SubEntry<T>, add: bool) {
+        match &entry.plan {
+            IndexPlan::Impossible => {}
+            IndexPlan::Always => update_ids(&mut self.always_candidates, id, add),
+            IndexPlan::Triggers(atoms) => {
+                for atom in atoms {
+                    match atom {
+                        TriggerAtom::Eq(f, v) => self.fields[f.0 as usize].update_eq(v, id, add),
+                        TriggerAtom::InSet(f, values) => {
+                            for v in values {
+                                self.fields[f.0 as usize].update_eq(v, id, add);
+                            }
+                        }
+                        TriggerAtom::StartsWith(f, prefix) => {
+                            let trie = &mut self.fields[f.0 as usize].prefix_trie;
+                            if add {
+                                trie.insert(prefix.as_bytes(), id);
+                            } else {
+                                trie.remove(prefix.as_bytes(), id);
+                            }
+                        }
+                        TriggerAtom::IsNull(f) => {
+                            update_ids(&mut self.fields[f.0 as usize].is_null, id, add)
+                        }
+                        TriggerAtom::IsNotNull(f) => {
+                            update_ids(&mut self.fields[f.0 as usize].is_not_null, id, add)
+                        }
+                        TriggerAtom::Range(f, op, bound) => {
+                            self.fields[f.0 as usize].update_bound(*op, bound, id, add);
+                        }
+                    }
+                }
+            }
+        }
+        for field in entry.filter.needed_fields(false) {
+            update_ids(&mut self.field_subs[usize::from(field.0)], id, add);
+        }
         self.referenced_fields.clear();
-        for (idx, fi) in self.fields.iter().enumerate() {
-            let active = fi.is_active();
-            if active {
-                self.active_fields.push(idx as u16);
-            }
-            if active || !self.field_subs[idx].is_empty() {
+        for (idx, field) in self.fields.iter().enumerate() {
+            if field.is_active() || !self.field_subs[idx].is_empty() {
                 self.referenced_fields.push(idx as u16);
-            }
-        }
-    }
-
-    fn install_trigger(
-        &mut self,
-        id: SubId,
-        atom: TriggerAtom,
-        receipts: &mut Vec<PostingReceipt>,
-    ) {
-        match atom {
-            TriggerAtom::Eq(fid, val) => {
-                if matches!(val, Scalar::Null) {
-                    let list = &mut self.fields[fid.0 as usize].is_null;
-                    if list.last() != Some(&id) {
-                        list.push(id);
-                        receipts.push(PostingReceipt::IsNull(fid.0));
-                    }
-                } else {
-                    let list = self.fields[fid.0 as usize].eq.entry(val.clone()).or_default();
-                    if list.last() != Some(&id) {
-                        list.push(id);
-                        receipts.push(PostingReceipt::Eq(fid.0, val));
-                    }
-                }
-            }
-            TriggerAtom::InSet(fid, vals) => {
-                for val in vals {
-                    if matches!(val, Scalar::Null) {
-                        continue;
-                    }
-                    let list = self.fields[fid.0 as usize].eq.entry(val.clone()).or_default();
-                    if list.last() != Some(&id) {
-                        list.push(id);
-                        receipts.push(PostingReceipt::Eq(fid.0, val));
-                    }
-                }
-            }
-            TriggerAtom::StartsWith(fid, prefix) => {
-                self.fields[fid.0 as usize]
-                    .prefix_trie
-                    .insert(prefix.as_bytes(), id);
-                receipts.push(PostingReceipt::StartsWith(fid.0, prefix));
-            }
-            TriggerAtom::IsNull(fid) => {
-                let list = &mut self.fields[fid.0 as usize].is_null;
-                if list.last() != Some(&id) {
-                    list.push(id);
-                    receipts.push(PostingReceipt::IsNull(fid.0));
-                }
-            }
-            TriggerAtom::IsNotNull(fid) => {
-                let list = &mut self.fields[fid.0 as usize].is_not_null;
-                if list.last() != Some(&id) {
-                    list.push(id);
-                    receipts.push(PostingReceipt::IsNotNull(fid.0));
-                }
-            }
-            TriggerAtom::Range(fid, op, bound) => {
-                let fi = &mut self.fields[fid.0 as usize];
-                match op {
-                    CmpOp::Lt => {
-                        FieldIndex::insert_bound(&mut fi.lt, bound.clone(), id);
-                        receipts.push(PostingReceipt::Lt(fid.0, bound));
-                    }
-                    CmpOp::Le => {
-                        FieldIndex::insert_bound(&mut fi.le, bound.clone(), id);
-                        receipts.push(PostingReceipt::Le(fid.0, bound));
-                    }
-                    CmpOp::Gt => {
-                        FieldIndex::insert_bound(&mut fi.gt, bound.clone(), id);
-                        receipts.push(PostingReceipt::Gt(fid.0, bound));
-                    }
-                    CmpOp::Ge => {
-                        FieldIndex::insert_bound(&mut fi.ge, bound.clone(), id);
-                        receipts.push(PostingReceipt::Ge(fid.0, bound));
-                    }
-                    CmpOp::Eq | CmpOp::Ne => unreachable!("Range uses ordered CmpOp only"),
-                }
             }
         }
     }
@@ -565,21 +454,11 @@ impl<T: Queryable> Router<T> {
 // Subscription DNF & Trigger Atom Extraction
 // ============================================================================
 
+#[derive(Clone)]
 enum IndexPlan {
     Impossible,
     Always,
     Triggers(Vec<TriggerAtom>),
-}
-
-fn flip_cmp(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Eq => CmpOp::Eq,
-        CmpOp::Ne => CmpOp::Ne,
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
-    }
 }
 
 fn analyze_subscription<T: Queryable>(filter: &Filter<T>) -> IndexPlan {
@@ -616,7 +495,7 @@ fn analyze_subscription<T: Queryable>(filter: &Filter<T>) -> IndexPlan {
         };
         // Checked arithmetic or invalid bound parameters require full evaluation,
         // whereas column validation (e.g. non-finite f64 or out-of-range DateTime) is
-        // already trapped by `collect_candidates` via `field_subs[f]`.
+        // already trapped by `candidates` via `field_subs[f]`.
         if arena.is_fallible(*e) || arena.params().iter().any(|p| p.validate().is_err()) {
             return IndexPlan::Always;
         }
@@ -690,34 +569,20 @@ fn extract_dnf_triggers(arena: &PlanArena, id: ExprId) -> BranchSet {
             ExprNode::Field(fid) => BranchSet::Branches(vec![vec![TriggerAtom::IsNotNull(*fid)]]),
             _ => BranchSet::Unindexed,
         },
-        ExprNode::EqNullable(x, y) => match (arena.node(*x), arena.node(*y)) {
-            (ExprNode::Field(fid), ExprNode::Param(pid))
-            | (ExprNode::Param(pid), ExprNode::Field(fid)) => {
-                let val = arena.params[pid.0 as usize].clone();
-                if matches!(val, Scalar::Invalid(_)) {
-                    BranchSet::Unindexed
-                } else {
-                    BranchSet::Branches(vec![vec![TriggerAtom::Eq(*fid, val)]])
-                }
-            }
-            _ => BranchSet::Unindexed,
-        },
-        ExprNode::Cmp(op, x, y) => {
-            let (fid, norm_op, pid) = match (arena.node(*x), arena.node(*y)) {
-                (ExprNode::Field(fid), ExprNode::Param(pid)) => (*fid, *op, *pid),
-                (ExprNode::Param(pid), ExprNode::Field(fid)) => (*fid, flip_cmp(*op), *pid),
-                _ => return BranchSet::Unindexed,
+        node @ (ExprNode::EqNullable(..) | ExprNode::Cmp(..)) => {
+            let Some(cmp) = node.field_comparison(arena.nodes()) else {
+                return BranchSet::Unindexed;
             };
-            let val = arena.params[pid.0 as usize].clone();
-            if matches!(val, Scalar::Null | Scalar::Invalid(_)) {
-                // Any two-valued comparison with `Null` evaluates to `false`!
-                return if matches!(val, Scalar::Null) {
-                    BranchSet::Impossible
-                } else {
-                    BranchSet::Unindexed
-                };
+            let val = arena.param(cmp.param);
+            if matches!(val, Scalar::Invalid(_)) {
+                return BranchSet::Unindexed;
             }
-            match norm_op {
+            if !cmp.null_safe && matches!(val, Scalar::Null) {
+                return BranchSet::Impossible;
+            }
+            let fid = cmp.field;
+            let val = val.clone();
+            match cmp.op {
                 CmpOp::Eq => BranchSet::Branches(vec![vec![TriggerAtom::Eq(fid, val)]]),
                 CmpOp::Ne => BranchSet::Unindexed,
                 ordered => BranchSet::Branches(vec![vec![TriggerAtom::Range(fid, ordered, val)]]),
@@ -831,6 +696,130 @@ mod tests {
         price: i64,
         urgent: bool,
         tag: Option<String>,
+    }
+
+    #[test]
+    fn raw_comparisons_agree_at_both_sides_and_on_the_boundary() {
+        use CmpOp::*;
+        #[derive(Clone, Debug, PartialEq, Queryable)]
+        struct Row {
+            value: i64,
+        }
+
+        let rows = vec![Row { value: 4 }, Row { value: 5 }, Row { value: 6 }];
+        // Build raw nodes so capture cannot turn a reversed comparison into
+        // a field-first inline predicate before the binders see it.
+        for (op, reverse, expected) in [
+            (Eq, Eq, [false, true, false]),
+            (Ne, Ne, [true, false, true]),
+            (Lt, Gt, [true, false, false]),
+            (Le, Ge, [true, true, false]),
+            (Gt, Lt, [false, false, true]),
+            (Ge, Le, [false, true, true]),
+        ] {
+            assert_eq!(op.reversed(), reverse);
+            for swapped in [false, true] {
+                let filter = Filter::<Row>::try_from_expr(|b| {
+                    let f = b.intern(ExprNode::Field(FieldId(0)));
+                    let p = b.bind_param(Scalar::I64(5));
+                    b.intern(if swapped {
+                        ExprNode::Cmp(reverse, p, f)
+                    } else {
+                        ExprNode::Cmp(op, f, p)
+                    })
+                })
+                .unwrap();
+                let mut router = Router::new();
+                let sub = router.subscribe(filter.clone()).unwrap();
+                let selected = rows.apply(&filter).all().run().unwrap();
+                for (row, hit) in rows.iter().zip(expected) {
+                    assert_eq!(filter.matches(row), Ok(hit));
+                    assert_eq!(selected.contains(&row), hit);
+                    assert_eq!(router.route(row).unwrap().contains(&sub), hit);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn removing_overlapping_plans_clears_every_posting_and_leaves_clones_intact() {
+        let filters = [
+            TradeEvent::filter(|e| e.urgent),
+            TradeEvent::filter(|e| e.price > 9),
+            TradeEvent::filter(|e| e.price >= 10),
+            TradeEvent::filter(|e| e.price < 11),
+            TradeEvent::filter(|e| e.price <= 10),
+            TradeEvent::filter(|e| e.symbol.starts_with("ETH")),
+            TradeEvent::filter(|e| e.tag.is_some()),
+            TradeEvent::filter(|e| e.tag.is_none()),
+            TradeEvent::filter(|e| e.id.is_in([1, 1, 2]) || e.id == 1),
+            TradeEvent::filter(|e| e.price != 42),
+        ];
+        let mut router = Router::new();
+        let ids: Vec<_> = filters
+            .iter()
+            .chain(&filters)
+            .map(|f| router.subscribe(f.clone()).unwrap())
+            .collect();
+        let copy = router.clone();
+        let mut event = TradeEvent {
+            id: 1,
+            tenant_id: 1,
+            symbol: "ETH-USD".into(),
+            price: 10,
+            urgent: true,
+            tag: None,
+        };
+        let mut buffer = vec![SubId(999)];
+        for (i, &id) in ids.iter().enumerate() {
+            assert!(router.unsubscribe(id));
+            assert!(!router.unsubscribe(id));
+            event.tag = (i % 2 == 0).then(|| "vip".to_owned());
+            let expected = |skip| {
+                ids.iter()
+                    .enumerate()
+                    .skip(skip)
+                    .filter(|(n, _)| filters[n % filters.len()].matches(&event).unwrap())
+                    .map(|(_, id)| *id)
+                    .collect::<Vec<_>>()
+            };
+            router.route_into(&event, &mut buffer).unwrap();
+            assert_eq!(buffer, expected(i + 1));
+            assert_eq!(copy.route(&event).unwrap(), expected(0));
+        }
+        assert!(router.fields.iter().all(|f| !f.is_active()));
+        assert!(router.always_candidates.is_empty());
+        assert!(router.referenced_fields.is_empty());
+        assert!(copy.route_cdc(None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reusable_output_never_returns_unchecked_candidates_on_error() {
+        #[derive(Queryable)]
+        struct Sample {
+            id: u64,
+            detail: f64,
+        }
+        let mut router = Router::new();
+        let first = router.subscribe(Sample::filter(|s| s.id == 1)).unwrap();
+        router
+            .subscribe(Sample::filter(|s| s.detail > 0.0))
+            .unwrap();
+        router.subscribe(Sample::filter(|s| s.id == 1)).unwrap();
+        let bad = Sample {
+            id: 1,
+            detail: f64::NAN,
+        };
+        let mut out = vec![SubId(999)];
+        assert_eq!(
+            router.route_into(&bad, &mut out),
+            Err(EvalError::NonFiniteFloat)
+        );
+        assert_eq!(out, [first]);
+        router
+            .route_into(&Sample { id: 2, detail: 0.0 }, &mut out)
+            .unwrap();
+        assert!(out.is_empty());
     }
 
     #[test]

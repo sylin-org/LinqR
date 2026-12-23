@@ -175,7 +175,7 @@ impl ConformanceTarget for QdrantFixture {
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let left = self.load(0, left_seed)?;
         let right = self.load(1, right_seed)?;
-        let slots = relation_slot_count(tpl);
+        let slots = tpl.relation_slots();
         let mut relations = Vec::with_capacity(slots);
         relations.push(left);
         for _ in 1..slots {
@@ -219,6 +219,42 @@ fn qdrant_is_certified_across_all_capabilities_and_every_mutant_is_caught() {
         "{:#?}",
         report.outcomes
     );
+}
+
+#[test]
+fn uncounted_scroll_resumes_at_the_page_boundary_without_prefetching() {
+    let Some(uri) = discover_qdrant_uri() else {
+        return;
+    };
+    let fixture = QdrantFixture::new(&uri);
+    // Two full scroll pages and one point on a third page.
+    let seed: Vec<_> = (1..=513)
+        .map(|id| EmbeddingDoc {
+            id,
+            tenant_id: 42,
+            embedding: Vector::new([1.0, 0.0, 0.0]),
+            backup: None,
+        })
+        .collect();
+    let name = fixture.load(0, &seed).unwrap();
+    let docs = fixture.db.collection_named::<EmbeddingDoc>(&name);
+    fixture.db.reset_scan_stats();
+
+    // Scrolls without payload still carry cardinality across pages.
+    assert_eq!(docs.count().run().unwrap(), seed.len());
+    assert_eq!(fixture.db.scan_stats().scrolls, 3);
+    fixture.db.reset_scan_stats();
+
+    let mut cursor = docs.select(|d| d.id).rows().uncounted();
+    for id in 1..=256 {
+        assert_eq!(cursor.next_sync().unwrap(), Some(id));
+    }
+    assert_eq!(fixture.db.scan_stats().scrolls, 1);
+    assert_eq!(cursor.next_sync().unwrap(), Some(257));
+    drop(cursor);
+    let stats = fixture.db.scan_stats();
+    assert_eq!(stats.scrolls, 2);
+    assert_eq!(stats.points_fetched, 512);
 }
 
 #[test]

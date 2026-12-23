@@ -331,14 +331,11 @@ impl Cx<'_> {
     /// mandatory scope sits there, and then decides the same rows whatever the caller's
     /// filter adds.
     pub(crate) fn safe_prefix(&self, id: ExprId) -> Option<DocVal> {
-        let ExprNode::And(conjuncts) = self.node(id) else {
+        if !matches!(self.node(id), ExprNode::And(_)) {
             return None;
-        };
-        let safe: Vec<DocVal> = conjuncts
-            .iter()
-            .take_while(|&&c| !expression_is_fallible(self.nodes, c))
-            .map(|&c| self.matcher(c))
-            .collect();
+        }
+        let mut safe = Vec::new();
+        crate::plan::visit_infallible_prefix(self.nodes, id, &mut |c| safe.push(self.matcher(c)));
         match safe.len() {
             0 => None,
             1 => safe.into_iter().next(),
@@ -372,14 +369,8 @@ impl Cx<'_> {
             ExprNode::And(v) => many("$and", v),
             ExprNode::Or(v) => many("$or", v),
             ExprNode::Cmp(op, l, r) => {
-                let (name, ordered) = match op {
-                    CmpOp::Eq => ("$eq", false),
-                    CmpOp::Ne => ("$ne", false),
-                    CmpOp::Lt => ("$lt", true),
-                    CmpOp::Le => ("$lte", true),
-                    CmpOp::Gt => ("$gt", true),
-                    CmpOp::Ge => ("$gte", true),
-                };
+                let name = comparison_name(*op);
+                let ordered = op.is_ordered();
                 if ordered
                     && (self.ty(*l).kind == ValueKind::Bytes || self.ty(*r).kind == ValueKind::Bytes)
                 {
@@ -564,7 +555,7 @@ impl Cx<'_> {
                 DocVal::Doc(vec![(Cow::Owned(format!("{}g{generation}_{slot}", self.syn)), lit_bool(true))])
             }
             ExprNode::Cmp(op, l, r) => {
-                let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
+                let ordered = op.is_ordered();
                 if ordered
                     && (self.ty(*l).kind == ValueKind::Bytes || self.ty(*r).kind == ValueKind::Bytes)
                 {
@@ -572,20 +563,16 @@ impl Cx<'_> {
                 }
                 let sides = match (field(*l), param(*r), param(*l), field(*r)) {
                     (Some(path), Some(p), ..) => Some((path, *op, p, *l, *r)),
-                    (_, _, Some(p), Some(path)) => Some((path, flip(*op), p, *r, *l)),
+                    (_, _, Some(p), Some(path)) => Some((path, op.reversed(), p, *r, *l)),
                     _ => None,
                 };
                 if let Some((path, op, p, field_id, param_id)) = sides {
-                    let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
                     let null_param = self.ty(param_id).kind == ValueKind::Null;
                     if !(ordered && self.ty(field_id).is_enum()) && !null_param {
-                        return match op {
-                            CmpOp::Eq => on(path, "$eq", DocVal::Param(p)),
-                            CmpOp::Ne => on(path, "$nin", arr([DocVal::Param(p), null()])),
-                            CmpOp::Lt => on(path, "$lt", DocVal::Param(p)),
-                            CmpOp::Le => on(path, "$lte", DocVal::Param(p)),
-                            CmpOp::Gt => on(path, "$gt", DocVal::Param(p)),
-                            CmpOp::Ge => on(path, "$gte", DocVal::Param(p)),
+                        return if op == CmpOp::Ne {
+                            on(path, "$nin", arr([DocVal::Param(p), null()]))
+                        } else {
+                            on(path, comparison_name(op), DocVal::Param(p))
                         };
                     }
                 }
@@ -917,48 +904,15 @@ fn compile_subquery(
     Ok(())
 }
 
-fn flip(op: CmpOp) -> CmpOp {
+fn comparison_name(op: CmpOp) -> &'static str {
     match op {
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
-        same => same,
+        CmpOp::Eq => "$eq",
+        CmpOp::Ne => "$ne",
+        CmpOp::Lt => "$lt",
+        CmpOp::Le => "$lte",
+        CmpOp::Gt => "$gt",
+        CmpOp::Ge => "$gte",
     }
-}
-
-fn max_subquery_slot(sub: &PhysicalSubquery) -> u16 {
-    sub.groups
-        .iter()
-        .flat_map(|g| &g.blocks)
-        .chain(&sub.blocks)
-        .flat_map(|b| &b.semi_joins)
-        .map(|sj| sj.relation_slot.0.max(max_subquery_slot(&sj.right)))
-        .max()
-        .unwrap_or(0)
-}
-
-fn count_relation_slots(tpl: &PhysicalTemplate) -> usize {
-    let join_max = tpl.join.as_ref().map_or(0, |j| {
-        let base_max = max_subquery_slot(&j.base);
-        let steps_max = j
-            .steps
-            .iter()
-            .map(|s| s.relation_slot.0.max(max_subquery_slot(&s.right)))
-            .max()
-            .unwrap_or(0);
-        base_max.max(steps_max)
-    });
-    let blocks_max = tpl
-        .groups
-        .iter()
-        .flat_map(|g| &g.blocks)
-        .chain(&tpl.blocks)
-        .flat_map(|b| &b.semi_joins)
-        .map(|sj| sj.relation_slot.0.max(max_subquery_slot(&sj.right)))
-        .max()
-        .unwrap_or(0);
-    usize::from(join_max.max(blocks_max)) + 1
 }
 
 /// Engine-agnostic compiler lowering [`PhysicalTemplate`] to [`DocPipeline`].
@@ -1199,7 +1153,7 @@ impl DocumentCompiler {
             result,
             outputs: tpl.output_types(),
             bytes_order_op,
-            relation_slots: count_relation_slots(tpl),
+            relation_slots: tpl.relation_slots(),
         })
     }
 }
@@ -1304,6 +1258,7 @@ mod tests {
             filter: None,
             semi_joins: Vec::new(),
             order_checks: Vec::new(),
+            local_order_len: 0,
             ordering: PhysicalOrdering::Unordered,
             window: PhysicalWindow::Unbounded,
         }
@@ -1418,7 +1373,6 @@ mod tests {
                 (FieldId(2), FieldId(1)),
             ],
             left_width: Line::LEAVES as u16,
-            right_width: SkuInfo::LEAVES as u16,
             filters: vec![is_not_null],
         };
         let tpl = PhysicalTemplate {

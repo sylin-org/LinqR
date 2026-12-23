@@ -10,18 +10,6 @@ pub enum Rows<'a, T> {
 }
 pub(super) struct Prefix<'a, T>(pub(super) Rows<'a, T>);
 
-#[inline]
-pub(super) fn cmp_ord<N: Ord>(op: CmpOp, lhs: N, rhs: N) -> bool {
-    match op {
-        CmpOp::Eq => lhs == rhs,
-        CmpOp::Ne => lhs != rhs,
-        CmpOp::Lt => lhs < rhs,
-        CmpOp::Le => lhs <= rhs,
-        CmpOp::Gt => lhs > rhs,
-        CmpOp::Ge => lhs >= rhs,
-    }
-}
-
 /// A native comparison can return either the matching positions or the rejected prefix.
 #[doc(hidden)]
 pub trait MatchRows<T>: Sized {
@@ -31,7 +19,7 @@ pub trait MatchRows<T>: Sized {
 
     #[inline]
     fn compare<N: Copy + Ord>(self, op: CmpOp, rhs: N, read: impl Fn(&T) -> N) -> Self::Output {
-        self.matching(|r| cmp_ord(op, read(r), rhs))
+        self.matching(|r| op.test(read(r), rhs))
     }
 }
 

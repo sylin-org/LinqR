@@ -121,7 +121,12 @@ pub trait SyncDriver: DriverBase {
     where
         Self: 'a;
 
-    fn query_rows_sync(&self, req: PhysicalRequest<'_>) -> Result<Vec<Vec<Scalar>>, StorageError>;
+    /// Collect a pull cursor unless the driver already has a native batch path.
+    fn query_rows_sync(&self, mut req: PhysicalRequest<'_>) -> Result<Vec<Vec<Scalar>>, StorageError> {
+        req.exact_output_total = false;
+        let (_, mut cursor) = self.clone().open_cursor_sync(req)?;
+        std::iter::from_fn(|| cursor.next_item().transpose()).collect()
+    }
     /// Decodes rows directly into `Out` without materializing per-row `Vec<Scalar>` buffers.
     /// Drivers can override this to stream typed cells directly from their native row handle.
     fn query_decoded_sync<Out: FromRow>(
@@ -131,7 +136,10 @@ pub trait SyncDriver: DriverBase {
         decode_rows(self.query_rows_sync(req)?)
     }
     fn query_count_sync(&self, req: PhysicalRequest<'_>) -> Result<usize, StorageError>;
-    fn query_exists_sync(&self, req: PhysicalRequest<'_>) -> Result<bool, StorageError>;
+    fn query_exists_sync(&self, req: PhysicalRequest<'_>) -> Result<bool, StorageError> {
+        self.query_count_sync(req).map(|count| count != 0)
+    }
+
     fn open_cursor_sync<'a>(
         self,
         req: PhysicalRequest<'_>,

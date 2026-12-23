@@ -125,7 +125,7 @@ impl ConformanceTarget for RedbTarget {
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let left = self.prepare_slot(0, left_seed)?;
         let right = self.prepare_slot(1, right_seed)?;
-        let slots = relation_slot_count(tpl);
+        let slots = tpl.relation_slots();
         let mut relations = Vec::with_capacity(slots);
         relations.push(left);
         for _ in 1..slots {
@@ -158,6 +158,78 @@ fn redb_certifies_all_conformance_capabilities_and_catches_every_mutant() {
         created <= 16,
         "expected bucket fixture reuse, created {created} distinct buckets"
     );
+}
+
+#[test]
+fn a_count_never_opens_a_value_and_only_reached_cells_are_decoded() {
+    #[derive(Queryable)]
+    struct Event {
+        id: u64,
+        body: String,
+        data: Vec<u8>,
+        level: i64,
+        tail: Option<String>,
+    }
+
+    let fixture = |value: &[u8]| {
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        let def: redb::TableDefinition<'_, &[u8], &[u8]> = redb::TableDefinition::new("events");
+        txn.open_table(def)
+            .unwrap()
+            .insert(&[1u8][..], value)
+            .unwrap();
+        txn.commit().unwrap();
+        Redb::from_database(db)
+    };
+    assert_eq!(
+        fixture(&[])
+            .table_named::<Event>("events")
+            .count()
+            .run()
+            .unwrap(),
+        1
+    );
+
+    let mut bytes = codec::encode_entity(&Event {
+        id: 1,
+        body: "marker".into(),
+        data: vec![42; 65536],
+        level: 7,
+        tail: None,
+    })
+    .unwrap();
+    // Keep the length valid, but make conversion to a string fail.
+    let pos = bytes.windows(6).position(|w| w == b"marker").unwrap();
+    bytes[pos] = 0xff;
+    let db = fixture(&bytes);
+    let events = db.table_named::<Event>("events");
+    assert_eq!(
+        events.select(|e| (e.level, e.id, e.level)).run().unwrap(),
+        [(7, 1, 7)]
+    );
+    // The invalid string is statically demanded in both queries.
+    assert!(
+        events
+            .query(|e| e.level < 0)
+            .select(|e| e.body)
+            .run()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        events.query(|e| e.level > 0).select(|e| e.body).run(),
+        Err(StorageError::Engine(_))
+    ));
+
+    // Traversing the damaged frame is necessary to reach level, but not id.
+    bytes.truncate(pos + 1);
+    let db = fixture(&bytes);
+    let events = db.table_named::<Event>("events");
+    assert!(events.select(|e| e.level).run().is_err());
+    assert_eq!(events.select(|e| e.id).run().unwrap(), [1]);
 }
 
 #[test]
@@ -226,6 +298,72 @@ fn btree_point_get_multi_point_and_composite_key_range_avoid_full_scans() {
     assert_eq!(st.point_lookups, 3);
     assert_eq!(st.entries_read, 3);
     assert_eq!(st.full_scans, 0);
+
+    db.reset_scan_stats();
+    assert!(tbl.query(|e| e.seq == -3).exists().run().unwrap());
+    assert_eq!(db.scan_stats().entries_read, 3);
+
+    db.reset_scan_stats();
+    assert!(
+        tbl.query(q!(|e| e.tenant == 4 && e.seq.is_in(targets.as_slice())))
+            .exists()
+            .run()
+            .unwrap()
+    );
+    assert_eq!(db.scan_stats().point_lookups, 1);
+
+    db.reset_scan_stats();
+    let total = tbl
+        .query(|e| e.tenant == 3)
+        .skip(2)
+        .take(3)
+        .sum(|e| e.seq)
+        .run()
+        .unwrap();
+    assert_eq!(total, -6);
+    assert_eq!(db.scan_stats().entries_read, 5);
+
+    db.reset_scan_stats();
+    assert_eq!(tbl.take(0).count().run().unwrap(), 0);
+    assert_eq!(db.scan_stats().entries_read, 0);
+
+    db.reset_scan_stats();
+    assert!(!tbl.take(1).query(|e| e.seq > 0).exists().run().unwrap());
+    assert_eq!(db.scan_stats().entries_read, 1);
+
+    db.reset_scan_stats();
+    let mut cursor = tbl
+        .query(|e| e.seq >= -5)
+        .select(|e| e.seq)
+        .rows()
+        .uncounted();
+    assert_eq!(cursor.next_sync().unwrap(), Some(-5));
+    assert_eq!(cursor.total(), None);
+    drop(cursor);
+    assert_eq!(db.scan_stats().entries_read, 1);
+
+    db.reset_scan_stats();
+    let mut exact = tbl.take(3).select(|e| e.seq).rows();
+    assert_eq!(exact.next_sync().unwrap(), Some(-5));
+    assert_eq!(exact.total(), Some(3));
+    assert_eq!(db.scan_stats().entries_read, 3);
+
+    db.reset_scan_stats();
+    let top = tbl
+        .order_by(|e| e.seq.desc())
+        .take(1)
+        .select(|e| e.seq)
+        .run()
+        .unwrap();
+    assert_eq!(top, vec![14]);
+    assert_eq!(db.scan_stats().entries_read, 100);
+
+    db.reset_scan_stats();
+    assert!(matches!(
+        tbl.select(|e| 1 / (e.seq + 5)).run(),
+        Err(StorageError::Eval(linqr::ir::EvalError::DivisionByZero))
+    ));
+    assert_eq!(db.scan_stats().entries_read, 1);
 
     // 4. Explain reports index access without leaking column names or literals.
     let plan = tbl.query(|e| e.tenant == 3 && e.seq == 1).explain().unwrap();

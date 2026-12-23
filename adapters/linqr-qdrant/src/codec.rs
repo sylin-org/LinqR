@@ -1,7 +1,7 @@
-use linqr::entity::{ColType, ColumnDef, Queryable, Schema, SymVal};
+use linqr::entity::{ColType, ColumnDef, Queryable, Schema};
 use linqr::ir::{EvalError, FieldId, Real, Scalar, VectorData, VectorMetric};
 use linqr::Decimal;
-use linqr_store::StorageError;
+use linqr_store::{enum_value, vector::RelationVectorPlan, StorageError};
 use serde_json::{json, Map, Number, Value};
 use std::fmt::Write as _;
 use std::str::FromStr;
@@ -196,159 +196,155 @@ pub(crate) fn map_runtime_err(err: EvalError) -> StorageError {
     }
 }
 
-/// Decodes a Qdrant point payload back into LinqR [`Scalar`]s aligned with `enum_variants`.
-pub(crate) fn decode_point_payload(
-    schema: &Schema,
-    payload: &Map<String, Value>,
-    enum_variants: &[Option<&'static [&'static str]>],
-) -> Result<Vec<Scalar>, StorageError> {
-    let mut row = Vec::with_capacity(schema.columns.len());
-    for (idx, col) in schema.columns.iter().enumerate() {
-        let key = payload_key(col);
-        let val = payload.get(&key).unwrap_or(&Value::Null);
-
-        if col.ty == ColType::U64 {
-            if let Some(Value::String(s)) = payload.get(&exact_u64_key(col)) {
-                let u = s
-                    .parse::<u64>()
-                    .map_err(|_| StorageError::engine(format!("invalid u64 payload `{s}`")))?;
-                row.push(Scalar::U64(u));
-                continue;
-            }
-            if val.is_null() {
-                row.push(Scalar::Null);
-                continue;
-            }
-            let u = val
-                .as_u64()
-                .ok_or_else(|| StorageError::engine("expected u64 in Qdrant payload"))?;
-            row.push(Scalar::U64(u));
-            continue;
-        }
-
-        if val.is_null() {
-            row.push(Scalar::Null);
-            continue;
-        }
-
-        let scalar = match col.ty {
-            ColType::Bool => Scalar::Bool(
-                val.as_bool()
-                    .ok_or_else(|| StorageError::engine("expected bool in Qdrant payload"))?,
-            ),
-            ColType::I64 => Scalar::I64(
-                val.as_i64()
-                    .ok_or_else(|| StorageError::engine("expected i64 in Qdrant payload"))?,
-            ),
-            ColType::U64 => unreachable!(),
-            ColType::F64 => {
-                if let Some(Value::String(bits_str)) = payload.get(&exact_f64_key(col)) {
-                    let bits = bits_str.parse::<u64>().map_err(|_| {
-                        StorageError::engine("invalid f64 bit pattern in Qdrant payload")
-                    })?;
-                    let f = f64::from_bits(bits);
-                    if !f.is_finite() {
-                        return Err(StorageError::engine("non-finite f64 in Qdrant payload"));
-                    }
-                    Scalar::F64(Real(if f == 0.0 { 0.0 } else { f }))
-                } else {
-                    let f = val
-                        .as_f64()
-                        .ok_or_else(|| StorageError::engine("expected f64 in Qdrant payload"))?;
-                    if !f.is_finite() {
-                        return Err(StorageError::engine("non-finite f64 in Qdrant payload"));
-                    }
-                    Scalar::F64(Real(if f == 0.0 { 0.0 } else { f }))
-                }
-            }
-            ColType::Decimal => {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| StorageError::engine("expected decimal string in Qdrant payload"))?;
-                let d = Decimal::from_str(s)
-                    .map_err(|_| StorageError::engine(format!("invalid decimal `{s}` in Qdrant")))?;
-                Scalar::Decimal(d)
-            }
-            ColType::Text => Scalar::Str(
-                val.as_str()
-                    .ok_or_else(|| StorageError::engine("expected string in Qdrant payload"))?
-                    .to_owned(),
-            ),
-            ColType::Sym => {
-                let name = val
-                    .as_str()
-                    .ok_or_else(|| StorageError::engine("expected enum string in Qdrant payload"))?;
-                let variants = enum_variants
-                    .get(idx)
-                    .copied()
-                    .flatten()
-                    .or(col.variants)
-                    .ok_or_else(|| StorageError::engine("missing enum variants on schema"))?;
-                let ord = variants
-                    .iter()
-                    .position(|&v| v == name)
-                    .ok_or_else(|| {
-                        StorageError::engine(format!("unknown enum variant `{name}` in Qdrant"))
-                    })?;
-                Scalar::Sym(SymVal {
-                    ord: ord as u16,
-                    variants,
-                })
-            }
-            ColType::Bytes => {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| StorageError::engine("expected hex bytes in Qdrant payload"))?;
-                Scalar::Bytes(hex_decode(s)?)
-            }
-            ColType::Date => {
-                let n = val
-                    .as_i64()
-                    .ok_or_else(|| StorageError::engine("expected date int in Qdrant payload"))?;
-                let d = i32::try_from(n)
-                    .map_err(|_| StorageError::engine("date out of i32 range in Qdrant payload"))?;
-                Scalar::Date(d)
-            }
-            ColType::Timestamp => Scalar::Timestamp(
-                val.as_i64()
-                    .ok_or_else(|| StorageError::engine("expected timestamp int in Qdrant payload"))?,
-            ),
-            ColType::Uuid => {
-                let s = val
-                    .as_str()
-                    .ok_or_else(|| StorageError::engine("expected uuid hex in Qdrant payload"))?;
-                let u = u128::from_str_radix(s, 16)
-                    .map_err(|_| StorageError::engine(format!("invalid uuid `{s}` in Qdrant")))?;
-                Scalar::Uuid(u)
-            }
-            ColType::Vector(dim) => {
-                let arr = val
-                    .as_array()
-                    .ok_or_else(|| StorageError::engine("expected vector array in Qdrant payload"))?;
-                if arr.len() != usize::from(dim) {
-                    return Err(StorageError::engine(format!(
-                        "expected vector of length {dim}, got {}",
-                        arr.len()
-                    )));
-                }
-                let mut coords = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let f = item
-                        .as_f64()
-                        .ok_or_else(|| StorageError::engine("expected numeric vector element"))?
-                        as f32;
-                    if !f.is_finite() {
-                        return Err(StorageError::engine("non-finite vector element in Qdrant"));
-                    }
-                    coords.push(if f == 0.0 { 0.0 } else { f });
-                }
-                Scalar::Vector(VectorData::from_slice(&coords))
-            }
-            _ => {
-                return Err(StorageError::engine("unsupported column type in Qdrant payload"));
-            }
-        };
-        row.push(scalar);
+/// Request the stored value and any companion used for lossless round trips.
+pub(crate) fn payload_selector(input: &RelationVectorPlan) -> Value {
+    if input.demanded_columns.is_empty() {
+        return Value::Bool(false);
     }
-    Ok(row)
+    let mut keys = Vec::new();
+    for &idx in &input.demanded_columns {
+        let col = &input.schema.columns[idx];
+        keys.push(Value::String(payload_key(col)));
+        match col.ty {
+            ColType::U64 => keys.push(Value::String(exact_u64_key(col))),
+            ColType::F64 => keys.push(Value::String(exact_f64_key(col))),
+            _ => {}
+        }
+    }
+    Value::Array(keys)
+}
+
+pub(crate) fn decode_field(
+    input: &RelationVectorPlan,
+    point: &Value,
+    idx: usize,
+) -> Result<Scalar, StorageError> {
+    let payload = point.get("payload").and_then(Value::as_object);
+    let col = &input.schema.columns[idx];
+    let payload =
+        payload.ok_or_else(|| StorageError::engine("Qdrant point missing payload object"))?;
+    let key = payload_key(col);
+    let val = payload.get(&key).unwrap_or(&Value::Null);
+
+    if col.ty == ColType::U64
+        && let Some(Value::String(s)) = payload.get(&exact_u64_key(col))
+    {
+        return s
+            .parse::<u64>()
+            .map(Scalar::U64)
+            .map_err(|_| StorageError::engine(format!("invalid u64 payload {s}")));
+    }
+    if val.is_null() {
+        return Ok(Scalar::Null);
+    }
+    Ok(match col.ty {
+        ColType::Bool => Scalar::Bool(
+            val.as_bool()
+                .ok_or_else(|| StorageError::engine("expected bool in Qdrant payload"))?,
+        ),
+        ColType::I64 => Scalar::I64(
+            val.as_i64()
+                .ok_or_else(|| StorageError::engine("expected i64 in Qdrant payload"))?,
+        ),
+        ColType::U64 => Scalar::U64(
+            val.as_u64()
+                .ok_or_else(|| StorageError::engine("expected u64 in Qdrant payload"))?,
+        ),
+        ColType::F64 => {
+            if let Some(Value::String(bits_str)) = payload.get(&exact_f64_key(col)) {
+                let bits = bits_str.parse::<u64>().map_err(|_| {
+                    StorageError::engine("invalid f64 bit pattern in Qdrant payload")
+                })?;
+                let f = f64::from_bits(bits);
+                if !f.is_finite() {
+                    return Err(StorageError::engine("non-finite f64 in Qdrant payload"));
+                }
+                Scalar::F64(Real(if f == 0.0 { 0.0 } else { f }))
+            } else {
+                let f = val
+                    .as_f64()
+                    .ok_or_else(|| StorageError::engine("expected f64 in Qdrant payload"))?;
+                if !f.is_finite() {
+                    return Err(StorageError::engine("non-finite f64 in Qdrant payload"));
+                }
+                Scalar::F64(Real(if f == 0.0 { 0.0 } else { f }))
+            }
+        }
+        ColType::Decimal => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| StorageError::engine("expected decimal string in Qdrant payload"))?;
+            let d = Decimal::from_str(s)
+                .map_err(|_| StorageError::engine(format!("invalid decimal `{s}` in Qdrant")))?;
+            Scalar::Decimal(d)
+        }
+        ColType::Text => Scalar::Str(
+            val.as_str()
+                .ok_or_else(|| StorageError::engine("expected string in Qdrant payload"))?
+                .to_owned(),
+        ),
+        ColType::Sym => {
+            let name = val
+                .as_str()
+                .ok_or_else(|| StorageError::engine("expected enum string in Qdrant payload"))?;
+            let variants = input.variants_for(idx);
+            enum_value(linqr::ir::EnumMeta { variants }, name).ok_or_else(|| {
+                StorageError::engine(format!("unknown enum variant {name} in Qdrant"))
+            })?
+        }
+        ColType::Bytes => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| StorageError::engine("expected hex bytes in Qdrant payload"))?;
+            Scalar::Bytes(hex_decode(s)?)
+        }
+        ColType::Date => {
+            let n = val
+                .as_i64()
+                .ok_or_else(|| StorageError::engine("expected date int in Qdrant payload"))?;
+            let d = i32::try_from(n)
+                .map_err(|_| StorageError::engine("date out of i32 range in Qdrant payload"))?;
+            Scalar::Date(d)
+        }
+        ColType::Timestamp => Scalar::Timestamp(
+            val.as_i64()
+                .ok_or_else(|| StorageError::engine("expected timestamp int in Qdrant payload"))?,
+        ),
+        ColType::Uuid => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| StorageError::engine("expected uuid hex in Qdrant payload"))?;
+            let u = u128::from_str_radix(s, 16)
+                .map_err(|_| StorageError::engine(format!("invalid uuid `{s}` in Qdrant")))?;
+            Scalar::Uuid(u)
+        }
+        ColType::Vector(dim) => {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| StorageError::engine("expected vector array in Qdrant payload"))?;
+            if arr.len() != usize::from(dim) {
+                return Err(StorageError::engine(format!(
+                    "expected vector of length {dim}, got {}",
+                    arr.len()
+                )));
+            }
+            let mut coords = Vec::with_capacity(arr.len());
+            for item in arr {
+                let f = item
+                    .as_f64()
+                    .ok_or_else(|| StorageError::engine("expected numeric vector element"))?
+                    as f32;
+                if !f.is_finite() {
+                    return Err(StorageError::engine("non-finite vector element in Qdrant"));
+                }
+                coords.push(if f == 0.0 { 0.0 } else { f });
+            }
+            Scalar::Vector(VectorData::from_slice(&coords))
+        }
+        _ => {
+            return Err(StorageError::engine(
+                "unsupported column type in Qdrant payload",
+            ));
+        }
+    })
 }

@@ -116,7 +116,7 @@ impl ConformanceTarget for MongoTarget {
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let left = self.left.load(left_seed)?;
         let right = self.right.load(right_seed)?;
-        let slots = relation_slot_count(tpl);
+        let slots = tpl.relation_slots();
         let mut relations = Vec::with_capacity(slots);
         relations.push(left.name().to_owned());
         for _ in 1..slots {

@@ -40,6 +40,7 @@ Jump straight to: [Architecture](docs/ARCHITECTURE.md) · [Providers & conforman
 | SQLite, PostgreSQL (`sqlx` + `pgvector`), MongoDB, Parquet, Redb, Qdrant | `Table` / `Collection` / `Dataset`, `.seam()` | `linqr-sqlite`, `linqr-sqlx`, `linqr-mongodb`, `linqr-parquet`, `linqr-redb`, `linqr-qdrant` |
 | Append-only arrival streams & running counts | `Feed::new`, `.rows()`, `.changes(&q)` | `linqr-stream` |
 | Signal-driven refresh & keyed snapshot diffs | `watch_on`, `watch_keyed_on`, `watch_keyed_snapshots` | `linqr-stream` |
+| Ordered change data capture (CDC) | `Router`, [`KeyedCdcState`](docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) | `linqr` with `router`, `linqr-stream` |
 | Guarded JSON / MCP / operator text consoles | `WireQuery`, `Permit`, `WireLimits`, `Codec` | `linqr-wire`, `linqr-codec` |
 
 ---
@@ -254,7 +255,9 @@ alerts.take(5).rows().try_for_each(send_alert).await?;
 
 ## Exposing a text query syntax
 
-With [`linqr-codec`](adapters/linqr-codec/README.md) and [`linqr-wire`](adapters/linqr-wire/README.md), you can [expose a bounded text or JSON query interface](docs/wiki/Build-a-query-language.md) to operators or tools. Execution always runs under an application-supplied `Permit` (mandatory row scope plus column grants and veiling) and `WireLimits` (row caps, filter nesting depth, and `in`-list caps).
+With [`linqr-codec`](adapters/linqr-codec/README.md) and [`linqr-wire`](adapters/linqr-wire/README.md), you can [expose a bounded text or JSON query interface](docs/wiki/Build-a-query-language.md) to operators or tools. For a caller-facing console, pass the caller's `Permit` when generating the schema and executing the query. Passing `None` preserves existing source restrictions and adds no caller-specific scope. Use `Permit::from_filter` for row scope and `Permit::new` to add column grants and veiling.
+
+`WireLimits` sets the default and maximum row counts. The wire compiler separately limits filter depth to 64 levels and all `in` lists combined to 1,024 values.
 
 The opening count query looks like this:
 

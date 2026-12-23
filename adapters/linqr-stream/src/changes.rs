@@ -25,12 +25,75 @@ pub fn transition<T: PartialEq>(old: Option<&T>, new: Option<&T>) -> Option<Chan
     }
 }
 
+// Snapshot and scalar watches count deliveries, not input polls. Only the
+// comparison and the error conversion differ between them.
+pub(crate) struct Deliveries<S> {
+    input: Option<Pin<Box<S>>>,
+    remaining: Option<usize>,
+}
+
+impl<S: Stream> Deliveries<S> {
+    pub(crate) fn new(input: Option<S>) -> Self {
+        Self {
+            input: input.map(Box::pin),
+            remaining: None,
+        }
+    }
+
+    pub(crate) fn limit(&mut self, n: usize) {
+        self.remaining = Some(self.remaining.map_or(n, |old| old.min(n)));
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.input.is_none()
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.remaining == Some(0)
+    }
+
+    pub(crate) fn poll<T, E>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut compare: impl FnMut(S::Item, bool) -> Result<Option<T>, E>,
+    ) -> Poll<Option<Result<T, E>>> {
+        if self.exhausted() {
+            self.input = None;
+        }
+        let Some(input) = &mut self.input else {
+            return Poll::Ready(None);
+        };
+        let _budget = super::PollBudgetGuard::enter();
+        loop {
+            let item =
+                std::task::ready!(super::poll_budgeted(cx, |cx| input.as_mut().poll_next(cx)));
+            let Some(item) = item else {
+                self.input = None;
+                return Poll::Ready(None);
+            };
+            let result = match compare(item, self.remaining == Some(1)) {
+                Ok(None) => continue,
+                Ok(Some(value)) => {
+                    if let Some(left) = &mut self.remaining {
+                        *left -= 1;
+                    }
+                    Ok(value)
+                }
+                Err(err) => Err(err),
+            };
+            if result.is_err() || self.exhausted() {
+                self.input = None;
+            }
+            return Poll::Ready(Some(result));
+        }
+    }
+}
+
 /// A fallible stream of complete answers. State belongs to this subscription.
 /// Dropping it drops the upstream, including a pending read or refresh.
 pub struct Changes<S, T> {
-    input: Option<Pin<Box<S>>>,
+    deliveries: Deliveries<S>,
     previous: Option<T>,
-    remaining: Option<usize>,
 }
 
 impl<S, T> Unpin for Changes<S, T> {}
@@ -42,15 +105,14 @@ where
 {
     pub fn new(input: S) -> Self {
         Self {
-            input: Some(Box::pin(input)),
+            deliveries: Deliveries::new(Some(input)),
             previous: None,
-            remaining: None,
         }
     }
 
     /// Bound deliveries, including the first answer. Zero never polls upstream.
     pub fn take(mut self, n: usize) -> Self {
-        self.remaining = Some(self.remaining.map_or(n, |old| old.min(n)));
+        self.deliveries.limit(n);
         self
     }
 }
@@ -63,79 +125,20 @@ where
     type Item = Result<T, E>;
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if this.remaining == Some(0) {
-            this.input = None;
+        let result = this.deliveries.poll(cx, |item, last| {
+            let value = item?;
+            if transition(this.previous.as_ref(), Some(&value)).is_none() {
+                return Ok(None);
+            }
+            if !last {
+                this.previous = Some(value.clone());
+            }
+            Ok(Some(value))
+        });
+        if this.deliveries.closed() {
+            this.previous = None;
         }
-        let Some(input) = &mut this.input else {
-            return Poll::Ready(None);
-        };
-        let _budget = super::PollBudgetGuard::enter();
-        // Even an infinite, always-ready sequence of equal answers must yield.
-        while super::remaining_poll_budget() > 0 {
-            let before = super::remaining_poll_budget();
-            let polled = std::task::ready!(input.as_mut().poll_next(cx));
-            if super::remaining_poll_budget() == before {
-                let _ = super::consume_poll_budget();
-            }
-            match polled {
-                Some(Ok(value)) => {
-                    if transition(this.previous.as_ref(), Some(&value)).is_none() {
-                        continue;
-                    }
-                    if let Some(left) = &mut this.remaining {
-                        *left -= 1;
-                    }
-                    if this.remaining == Some(0) {
-                        this.input = None;
-                    } else {
-                        this.previous = Some(value.clone());
-                    }
-                    return Poll::Ready(Some(Ok(value)));
-                }
-                end => {
-                    this.input = None;
-                    return Poll::Ready(end);
-                }
-            }
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-}
-
-/// Every answer of a [`Changes`], in order, once its input ends.
-pub struct AllChanges<S, T> {
-    changes: Changes<S, T>,
-    seen: Vec<T>,
-}
-
-impl<S, T> Unpin for AllChanges<S, T> {}
-
-impl<S, T, E> Future for AllChanges<S, T>
-where
-    S: Stream<Item = Result<T, E>>,
-    T: Clone + PartialEq,
-{
-    type Output = Result<Vec<T>, E>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let _budget = super::PollBudgetGuard::enter();
-        // An input that is always ready with a new answer must still yield.
-        while super::remaining_poll_budget() > 0 {
-            let before = super::remaining_poll_budget();
-            let polled = std::task::ready!(Pin::new(&mut this.changes).poll_next(cx));
-            if super::remaining_poll_budget() == before {
-                let _ = super::consume_poll_budget();
-            }
-            match polled {
-                Some(Ok(value)) => this.seen.push(value),
-                Some(Err(error)) => return Poll::Ready(Err(error)),
-                None => return Poll::Ready(Ok(std::mem::take(&mut this.seen))),
-            }
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        result
     }
 }
 
@@ -147,13 +150,10 @@ where
     T: Clone + PartialEq,
 {
     type Output = Result<Vec<T>, E>;
-    type IntoFuture = AllChanges<S, T>;
+    type IntoFuture = crate::CollectStream<Self, T>;
 
     fn into_future(self) -> Self::IntoFuture {
-        AllChanges {
-            changes: self,
-            seen: Vec::new(),
-        }
+        crate::CollectStream::new(self)
     }
 }
 
@@ -181,7 +181,6 @@ pub(crate) struct SignalRefresh<Sig, Make, Fut> {
     make: Box<Make>,
     in_flight: Option<Pin<Box<Fut>>>,
     policy: RefreshPolicy,
-    start_initial: bool,
     dirty: bool,
 }
 
@@ -199,8 +198,7 @@ where
             make: Box::new(make),
             in_flight: None,
             policy,
-            start_initial: true,
-            dirty: false,
+            dirty: true,
         }
     }
 }
@@ -248,12 +246,6 @@ where
                         return Poll::Pending;
                     }
                 }
-            }
-
-            if this.start_initial {
-                this.start_initial = false;
-                this.in_flight = Some(Box::pin((this.make)()));
-                continue;
             }
 
             if this.dirty {
@@ -396,6 +388,38 @@ mod tests {
                 })))
             }
         }
+    }
+
+    #[test]
+    fn collecting_all_three_streams_yields_and_resumes_at_the_same_boundary() {
+        use crate::{Changes, CompleteSnapshot, Feed, KeyedChanges, ROWS_PER_POLL, TimedInput};
+        use futures_util::stream;
+        use linqr::value::Timestamp;
+        use std::time::Duration;
+
+        fn check<T, E: std::fmt::Debug>(
+            mut future: impl Future<Output = Result<Vec<T>, E>> + Unpin,
+        ) {
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
+            let Poll::Ready(Ok(items)) = Pin::new(&mut future).poll(&mut cx) else {
+                panic!("collector failed to resume");
+            };
+            assert_eq!(items.len(), ROWS_PER_POLL + 1);
+        }
+
+        let inputs = 0..=ROWS_PER_POLL;
+        check(Changes::new(stream::iter(inputs.clone().map(Ok::<_, ()>))).into_future());
+        let snapshots = inputs
+            .clone()
+            .map(|i| Ok::<_, ()>(CompleteSnapshot::new(vec![(1, i)])));
+        check(KeyedChanges::new(stream::iter(snapshots), 1).into_future());
+        let ticks = inputs.map(|i| TimedInput::tick(Timestamp::from_micros(i as i64)));
+        check(
+            Feed::new(stream::iter(ticks))
+                .sliding_window_count(&Tick::filter(|t| t.id >= 0), Duration::from_secs(1), 1)
+                .into_future(),
+        );
     }
 
     #[test]

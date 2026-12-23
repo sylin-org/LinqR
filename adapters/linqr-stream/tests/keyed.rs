@@ -868,3 +868,263 @@ fn keyed_cdc_state_reconciles_suppresses_hidden_detects_gaps_and_enforces_limits
     );
     assert!(!cdc.has_baseline());
 }
+
+#[test]
+fn snapshots_and_cdc_continue_one_ordered_view() {
+    let mut state = KeyedCdcState::new(3);
+    let snapshot = CompleteSnapshot::with_revision;
+    assert_eq!(
+        state.apply_snapshot(snapshot(vec![(3, 30), (1, 10)], 1)),
+        Ok(Some(KeyedChange::Baseline(vec![(1, 10), (3, 30)])))
+    );
+    assert_eq!(
+        state.apply_cdc_batch(2, [KeyedCdcOp::Entered(4, 40)]),
+        Ok(KeyedCdcOutcome::Batch(KeyedChange::Batch(vec![
+            Delta::Entered((4, 40))
+        ])))
+    );
+    // A complete answer bridges revisions 3..6 and sees the preceding log edit.
+    assert_eq!(
+        state.apply_snapshot(snapshot(vec![(3, 33), (2, 20)], 7)),
+        Ok(Some(KeyedChange::Batch(vec![
+            Delta::Exited((1, 10)),
+            Delta::Exited((4, 40)),
+            Delta::Entered((2, 20)),
+            Delta::Modified {
+                before: (3, 30),
+                after: (3, 33)
+            },
+        ])))
+    );
+    for revision in [7, 8] {
+        assert_eq!(
+            state.apply_snapshot(snapshot(vec![(2, 20), (3, 33)], revision)),
+            Ok(None)
+        );
+        assert_eq!(state.last_revision(), Some(revision));
+    }
+    assert_eq!(
+        state.apply_cdc_batch(9, [KeyedCdcOp::Exited(3)]),
+        Ok(KeyedCdcOutcome::Batch(KeyedChange::Batch(vec![
+            Delta::Exited((3, 33))
+        ])))
+    );
+    assert_eq!(
+        state.reset_baseline(snapshot(vec![(2, 20)], 9)),
+        Ok(KeyedChange::Baseline(vec![(2, 20)]))
+    );
+}
+
+#[test]
+fn untagged_refresh_keeps_stale_check_but_cannot_anchor_cdc() {
+    let mut state = KeyedCdcState::new(1);
+    let tagged = |rev| CompleteSnapshot::with_revision(vec![(1, 10)], rev);
+    state.reset_baseline(tagged(7)).unwrap();
+    assert_eq!(
+        state.apply_snapshot(CompleteSnapshot::new(vec![(1, 10)])),
+        Ok(None)
+    );
+    assert!(state.has_baseline());
+    assert_eq!(state.last_revision(), None);
+    let mut stale = state.clone();
+    assert_eq!(
+        stale.apply_snapshot(tagged(6)),
+        Err(KeyedError::StaleRevision {
+            previous: 7,
+            observed: 6
+        })
+    );
+    assert!(!stale.has_baseline());
+    let mut resumed = state.clone();
+    assert_eq!(resumed.apply_snapshot(tagged(10)), Ok(None));
+    assert_eq!(
+        resumed.apply_cdc_batch(11, []),
+        Ok(KeyedCdcOutcome::Unchanged)
+    );
+    for observed in [6, 8] {
+        let mut untagged = state.clone();
+        assert_eq!(
+            untagged.apply_cdc_batch(observed, []),
+            Ok(KeyedCdcOutcome::HistoryLost {
+                expected: 0,
+                observed
+            })
+        );
+        assert!(!untagged.has_baseline());
+    }
+}
+
+#[test]
+fn invalid_complete_answers_after_cdc_discard_state_and_require_a_new_baseline() {
+    let mut state = KeyedCdcState::new(2);
+    let snapshot = CompleteSnapshot::with_revision;
+    for (bad, error) in [
+        (
+            snapshot(vec![(1, 11), (1, 12)], 3),
+            KeyedError::DuplicateKey,
+        ),
+        (
+            snapshot(vec![(1, 11), (2, 20), (3, 30)], 3),
+            KeyedError::CapacityExceeded { max_rows: 2 },
+        ),
+        (
+            snapshot(vec![], 1),
+            KeyedError::StaleRevision {
+                previous: 2,
+                observed: 1,
+            },
+        ),
+    ] {
+        assert_eq!(
+            state.apply_snapshot(snapshot(vec![], 1)),
+            Ok(Some(KeyedChange::Baseline(vec![])))
+        );
+        state
+            .apply_cdc_batch(2, [KeyedCdcOp::Entered(1, 10)])
+            .unwrap();
+        assert_eq!(state.apply_snapshot(bad), Err(error));
+        assert!(!state.has_baseline());
+        assert!(state.is_empty());
+        assert_eq!(state.last_revision(), None);
+        assert_eq!(
+            state.apply_cdc_batch(3, []),
+            Ok(KeyedCdcOutcome::HistoryLost {
+                expected: 0,
+                observed: 3
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_shot_baselines_and_unchanged_refreshes_do_not_clone_values() {
+    #[derive(Debug, PartialEq)]
+    struct Counted<'a>(&'a std::cell::Cell<usize>, u8);
+    impl Clone for Counted<'_> {
+        fn clone(&self) -> Self {
+            self.0.set(self.0.get() + 1);
+            Self(self.0, self.1)
+        }
+    }
+
+    let clones = std::cell::Cell::new(0);
+    let snapshot = |rev| CompleteSnapshot::with_revision(vec![(1, Counted(&clones, 1))], rev);
+    let input = stream::iter([Ok::<_, ()>(snapshot(1))]);
+    let changes = KeyedChanges::new(input, 1).take(1).await.unwrap();
+    assert!(changes[0].is_baseline());
+    assert_eq!(clones.get(), 0);
+    let mut state = KeyedCdcState::new(1);
+    state.reset_baseline(snapshot(1)).unwrap();
+    assert_eq!(clones.get(), 1);
+    assert_eq!(state.apply_snapshot(snapshot(2)), Ok(None));
+    assert_eq!(clones.get(), 1);
+
+    let update = |v| KeyedCdcOp::Modified {
+        before_key: 1,
+        after_key: 1,
+        after_value: Counted(&clones, v),
+    };
+    assert_eq!(
+        state.apply_cdc_batch(3, [update(1)]).unwrap(),
+        KeyedCdcOutcome::Unchanged
+    );
+    assert_eq!(clones.get(), 1);
+    state.apply_cdc_batch(4, [update(2)]).unwrap();
+    assert_eq!(clones.get(), 2, "only the new value needs a second owner");
+    state.apply_cdc_batch(5, [KeyedCdcOp::Exited(1)]).unwrap();
+    assert_eq!(clones.get(), 2, "an exit moves the previous value");
+}
+
+#[test]
+fn sparse_snapshot_moves_multiple_rows_and_keeps_the_next_log_consistent() {
+    // Three upserts interleaved with retained rows, plus a final exit.
+    // Four changes out of 24 exercise the sparse commit path.
+    let rows: Vec<_> = (0..24).map(|k| (k, k)).collect();
+    let mut state = KeyedCdcState::new(24);
+    let mut view = BTreeMap::new();
+    state
+        .reset_baseline(CompleteSnapshot::with_revision(rows, 1))
+        .unwrap()
+        .apply(&mut view);
+    let mut next: Vec<_> = (0..23).map(|k| (k, k)).collect();
+    next[0].1 = 100;
+    next[11].1 = 111;
+    next.push((25, 125));
+    next.reverse();
+    let (expected, deltas) = reconcile_keyed(&view, next.clone(), 24).unwrap();
+    let change = state
+        .apply_snapshot(CompleteSnapshot::with_revision(next, 2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(change, KeyedChange::Batch(deltas));
+    change.apply(&mut view);
+    assert_eq!(view, expected);
+    assert_eq!(
+        state.apply_cdc_batch(3, [25, 11, 0].map(KeyedCdcOp::Exited)),
+        Ok(KeyedCdcOutcome::Batch(KeyedChange::Batch(vec![
+            Delta::Exited((0, 100)),
+            Delta::Exited((11, 111)),
+            Delta::Exited((25, 125)),
+        ])))
+    );
+    assert_eq!(state.len(), 21);
+    assert_eq!(
+        state.apply_snapshot(CompleteSnapshot::with_revision(
+            (1..23).filter(|k| *k != 11).map(|k| (k, k)).collect(),
+            4,
+        )),
+        Ok(None)
+    );
+}
+
+#[test]
+fn cdc_capacity_and_collisions_follow_staged_membership() {
+    use KeyedCdcOp::{Entered, Exited, Modified};
+    let mut state = KeyedCdcState::new(2);
+    state
+        .reset_baseline(CompleteSnapshot::with_revision(vec![(1, 10), (2, 20)], 1))
+        .unwrap();
+    // Temporarily over capacity. A move can enter a key vacated earlier in this batch.
+    let ops = [
+        Entered(3, 30),
+        Exited(2),
+        Modified {
+            before_key: 3,
+            after_key: 2,
+            after_value: 21,
+        },
+        Exited(1),
+        Entered(1, 10),
+    ];
+    assert_eq!(
+        state.apply_cdc_batch(2, ops),
+        Ok(KeyedCdcOutcome::Batch(KeyedChange::Batch(vec![
+            Delta::Modified {
+                before: (2, 20),
+                after: (2, 21)
+            }
+        ])))
+    );
+    let mut overflow = state.clone();
+    assert_eq!(
+        overflow.apply_cdc_batch(3, [Exited(1), Entered(3, 30), Entered(1, 11)]),
+        Err(KeyedError::CapacityExceeded { max_rows: 2 })
+    );
+    assert!(!overflow.has_baseline());
+    assert_eq!(
+        state.apply_cdc_batch(
+            3,
+            [
+                Exited(2),
+                Entered(2, 22),
+                Modified {
+                    before_key: 1,
+                    after_key: 2,
+                    after_value: 11
+                },
+            ]
+        ),
+        Err(KeyedError::DuplicateKey)
+    );
+    assert!(!state.has_baseline());
+}

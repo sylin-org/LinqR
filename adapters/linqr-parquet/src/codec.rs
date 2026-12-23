@@ -328,206 +328,138 @@ pub fn batches_to_parquet_bytes(
     Ok(Bytes::from(buf))
 }
 
-/// Decodes `projected_cols` (indices into `schema.columns`, corresponding 1-to-1 with `batch`'s
-/// columns) into sparse `Vec<Scalar>` rows of width `schema.columns.len()`.
-pub fn decode_projected_batch(
-    schema: &'static Schema,
-    batch: &RecordBatch,
-    projected_cols: &[usize],
-    variants_for: &dyn Fn(usize) -> &'static [&'static str],
-    out: &mut Vec<Vec<Scalar>>,
-) -> Result<(), StorageError> {
-    let num_rows = batch.num_rows();
-    if num_rows == 0 {
-        return Ok(());
-    }
-    let width = schema.columns.len();
-    let start = out.len();
-    out.reserve(num_rows);
-    for _ in 0..num_rows {
-        out.push(vec![Scalar::Null; width]);
-    }
-
-    for (proj_idx, &col_idx) in projected_cols.iter().enumerate() {
-        let col_def = &schema.columns[col_idx];
-        let arr = batch.column(proj_idx);
-        decode_column_into(
-            col_def,
-            col_idx,
-            variants_for(col_idx),
-            arr.as_ref(),
-            &mut out[start..],
-        )?;
-    }
-    Ok(())
-}
-
-/// Decodes a single Arrow [`Array`] cell-by-cell into `rows[row_i][col_idx]`, validating
-/// nullability, finite floats, enum variants, and integer/decimal domains.
-pub fn decode_column_into(
+/// Validate only the cell reached by the scan, even within a single Arrow batch.
+pub(crate) fn decode_cell(
     col_def: &ColumnDef,
-    col_idx: usize,
     enum_variants: &'static [&'static str],
     arr: &dyn Array,
-    rows: &mut [Vec<Scalar>],
-) -> Result<(), StorageError> {
-    if !col_def.nullable && arr.null_count() > 0 {
+    i: usize,
+) -> Result<Scalar, StorageError> {
+    if arr.is_null(i) {
+        if col_def.nullable {
+            return Ok(Scalar::Null);
+        }
         return Err(StorageError::engine(DecodeError(format!(
             "NULL stored in non-nullable Parquet column `{}`",
             col_def.path.join(".")
         ))));
     }
 
-    match col_def.ty {
+    Ok(match col_def.ty {
         ColType::Bool => {
-            let a = arr.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
-                type_mismatch_err(col_def, "Boolean", arr.data_type())
-            })?;
-            for (i, row) in rows.iter_mut().enumerate() {
-                if !a.is_null(i) {
-                    row[col_idx] = Scalar::Bool(a.value(i));
-                }
-            }
+            let a = arr
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| type_mismatch_err(col_def, "Boolean", arr.data_type()))?;
+            Scalar::Bool(a.value(i))
         }
         ColType::I64 => {
             if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::I64(a.value(i));
-                    }
-                }
+                Scalar::I64(a.value(i))
             } else if let Some(a) = arr.as_any().downcast_ref::<Int32Array>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::I64(i64::from(a.value(i)));
-                    }
-                }
+                Scalar::I64(i64::from(a.value(i)))
             } else if let Some(a) = arr.as_any().downcast_ref::<Int16Array>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::I64(i64::from(a.value(i)));
-                    }
-                }
+                Scalar::I64(i64::from(a.value(i)))
             } else if let Some(a) = arr.as_any().downcast_ref::<Int8Array>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::I64(i64::from(a.value(i)));
-                    }
-                }
+                Scalar::I64(i64::from(a.value(i)))
             } else {
-                return Err(type_mismatch_err(col_def, "Int64/Int32/Int16/Int8", arr.data_type()));
+                return Err(type_mismatch_err(
+                    col_def,
+                    "Int64/Int32/Int16/Int8",
+                    arr.data_type(),
+                ));
             }
         }
         ColType::U64 => {
             if let Some(a) = arr.as_any().downcast_ref::<UInt64Array>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::U64(a.value(i));
-                    }
-                }
+                Scalar::U64(a.value(i))
             } else if let Some(a) = arr.as_any().downcast_ref::<UInt32Array>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::U64(u64::from(a.value(i)));
-                    }
-                }
+                Scalar::U64(u64::from(a.value(i)))
             } else if let Some(a) = arr.as_any().downcast_ref::<UInt16Array>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::U64(u64::from(a.value(i)));
-                    }
-                }
+                Scalar::U64(u64::from(a.value(i)))
             } else if let Some(a) = arr.as_any().downcast_ref::<UInt8Array>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::U64(u64::from(a.value(i)));
-                    }
-                }
+                Scalar::U64(u64::from(a.value(i)))
             } else {
-                return Err(type_mismatch_err(col_def, "UInt64/UInt32/UInt16/UInt8", arr.data_type()));
+                return Err(type_mismatch_err(
+                    col_def,
+                    "UInt64/UInt32/UInt16/UInt8",
+                    arr.data_type(),
+                ));
             }
         }
         ColType::F64 => {
             if let Some(a) = arr.as_any().downcast_ref::<Float64Array>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        let v = a.value(i);
-                        if !v.is_finite() {
-                            return Err(StorageError::value(ParquetRefusal::NonFiniteFloat));
-                        }
-                        row[col_idx] = Scalar::F64(Real(if v == 0.0 { 0.0 } else { v }));
-                    }
+                let v = a.value(i);
+                if !v.is_finite() {
+                    return Err(StorageError::value(ParquetRefusal::NonFiniteFloat));
                 }
+                Scalar::F64(Real(if v == 0.0 { 0.0 } else { v }))
             } else if let Some(a) = arr.as_any().downcast_ref::<Float32Array>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        let v = f64::from(a.value(i));
-                        if !v.is_finite() {
-                            return Err(StorageError::value(ParquetRefusal::NonFiniteFloat));
-                        }
-                        row[col_idx] = Scalar::F64(Real(if v == 0.0 { 0.0 } else { v }));
-                    }
+                let v = f64::from(a.value(i));
+                if !v.is_finite() {
+                    return Err(StorageError::value(ParquetRefusal::NonFiniteFloat));
                 }
+                Scalar::F64(Real(if v == 0.0 { 0.0 } else { v }))
             } else {
-                return Err(type_mismatch_err(col_def, "Float64/Float32", arr.data_type()));
+                return Err(type_mismatch_err(
+                    col_def,
+                    "Float64/Float32",
+                    arr.data_type(),
+                ));
             }
         }
         ColType::Decimal => {
             if let Some(a) = arr.as_any().downcast_ref::<FixedSizeBinaryArray>() {
                 if a.value_length() != 24 {
-                    return Err(type_mismatch_err(col_def, "FixedSizeBinary(24)", arr.data_type()));
+                    return Err(type_mismatch_err(
+                        col_def,
+                        "FixedSizeBinary(24)",
+                        arr.data_type(),
+                    ));
                 }
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        let bytes: [u8; 24] = a.value(i).try_into().map_err(|_| {
-                            StorageError::engine(DecodeError("invalid 24-byte decimal".into()))
-                        })?;
-                        let dec = Decimal::from_ordered_bytes(bytes).ok_or_else(|| {
-                            StorageError::engine(DecodeError(
-                                "corrupt ordered-bytes Decimal in Parquet".into(),
-                            ))
-                        })?;
-                        row[col_idx] = Scalar::Decimal(dec);
-                    }
-                }
+                let bytes: [u8; 24] = a.value(i).try_into().map_err(|_| {
+                    StorageError::engine(DecodeError("invalid 24-byte decimal".into()))
+                })?;
+                let dec = Decimal::from_ordered_bytes(bytes).ok_or_else(|| {
+                    StorageError::engine(DecodeError(
+                        "corrupt ordered-bytes Decimal in Parquet".into(),
+                    ))
+                })?;
+                Scalar::Decimal(dec)
             } else if let Some(a) = arr.as_any().downcast_ref::<Decimal128Array>() {
                 let scale = a.scale();
                 if !(0..=28).contains(&scale) {
-                    return Err(StorageError::value(ParquetRefusal::UnsupportedType(format!(
-                        "Decimal128 scale {scale} outside 0..=28"
-                    ))));
+                    return Err(StorageError::value(ParquetRefusal::UnsupportedType(
+                        format!("Decimal128 scale {scale} outside 0..=28"),
+                    )));
                 }
                 let scale_u8 = scale as u8;
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        let raw = a.value(i);
-                        let dec = Decimal::try_new(raw, scale_u8).ok_or_else(|| {
-                            StorageError::value(ParquetRefusal::UnsupportedType(format!(
-                                "Decimal128 value {raw} exceeds 96-bit LinqR Decimal range"
-                            )))
-                        })?;
-                        row[col_idx] = Scalar::Decimal(dec);
-                    }
-                }
+                let raw = a.value(i);
+                let dec = Decimal::try_new(raw, scale_u8).ok_or_else(|| {
+                    StorageError::value(ParquetRefusal::UnsupportedType(format!(
+                        "Decimal128 value {raw} exceeds 96-bit LinqR Decimal range"
+                    )))
+                })?;
+                Scalar::Decimal(dec)
             } else {
-                return Err(type_mismatch_err(col_def, "FixedSizeBinary(24)/Decimal128", arr.data_type()));
+                return Err(type_mismatch_err(
+                    col_def,
+                    "FixedSizeBinary(24)/Decimal128",
+                    arr.data_type(),
+                ));
             }
         }
         ColType::Text => {
             if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::Str(a.value(i).to_owned());
-                    }
-                }
+                Scalar::Str(a.value(i).to_owned())
             } else if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::Str(a.value(i).to_owned());
-                    }
-                }
+                Scalar::Str(a.value(i).to_owned())
             } else {
-                return Err(type_mismatch_err(col_def, "Utf8/LargeUtf8", arr.data_type()));
+                return Err(type_mismatch_err(
+                    col_def,
+                    "Utf8/LargeUtf8",
+                    arr.data_type(),
+                ));
             }
         }
         ColType::Sym => {
@@ -537,112 +469,81 @@ pub fn decode_column_into(
                 enum_variants
             };
             if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        let name = a.value(i);
-                        let sym = enum_value(linqr::ir::EnumMeta { variants }, name).ok_or_else(
-                            || {
-                                StorageError::engine(DecodeError(format!(
-                                    "unknown enum variant `{name}` in column `{}`",
-                                    col_def.path.join(".")
-                                )))
-                            },
-                        )?;
-                        row[col_idx] = sym;
-                    }
-                }
+                let name = a.value(i);
+                enum_value(linqr::ir::EnumMeta { variants }, name).ok_or_else(|| {
+                    StorageError::engine(DecodeError(format!(
+                        "unknown enum variant `{name}` in column `{}`",
+                        col_def.path.join(".")
+                    )))
+                })?
             } else {
                 return Err(type_mismatch_err(col_def, "Utf8", arr.data_type()));
             }
         }
         ColType::Bytes => {
             if let Some(a) = arr.as_any().downcast_ref::<BinaryArray>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::Bytes(a.value(i).to_vec());
-                    }
-                }
+                Scalar::Bytes(a.value(i).to_vec())
             } else if let Some(a) = arr.as_any().downcast_ref::<LargeBinaryArray>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::Bytes(a.value(i).to_vec());
-                    }
-                }
+                Scalar::Bytes(a.value(i).to_vec())
             } else {
-                return Err(type_mismatch_err(col_def, "Binary/LargeBinary", arr.data_type()));
+                return Err(type_mismatch_err(
+                    col_def,
+                    "Binary/LargeBinary",
+                    arr.data_type(),
+                ));
             }
         }
         ColType::Timestamp => {
             if let Some(a) = arr.as_any().downcast_ref::<TimestampMicrosecondArray>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        row[col_idx] = Scalar::Timestamp(a.value(i));
-                    }
-                }
+                Scalar::Timestamp(a.value(i))
             } else if let Some(a) = arr.as_any().downcast_ref::<TimestampMillisecondArray>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        let ms = a.value(i);
-                        let us = ms.checked_mul(1_000).ok_or_else(|| {
-                            StorageError::value(ParquetRefusal::UnsupportedType(
-                                "timestamp millisecond overflow".into(),
-                            ))
-                        })?;
-                        row[col_idx] = Scalar::Timestamp(us);
-                    }
-                }
+                let ms = a.value(i);
+                let us = ms.checked_mul(1_000).ok_or_else(|| {
+                    StorageError::value(ParquetRefusal::UnsupportedType(
+                        "timestamp millisecond overflow".into(),
+                    ))
+                })?;
+                Scalar::Timestamp(us)
             } else if let Some(a) = arr.as_any().downcast_ref::<TimestampSecondArray>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        let s = a.value(i);
-                        let us = s.checked_mul(1_000_000).ok_or_else(|| {
-                            StorageError::value(ParquetRefusal::UnsupportedType(
-                                "timestamp second overflow".into(),
-                            ))
-                        })?;
-                        row[col_idx] = Scalar::Timestamp(us);
-                    }
-                }
+                let s = a.value(i);
+                let us = s.checked_mul(1_000_000).ok_or_else(|| {
+                    StorageError::value(ParquetRefusal::UnsupportedType(
+                        "timestamp second overflow".into(),
+                    ))
+                })?;
+                Scalar::Timestamp(us)
             } else if let Some(a) = arr.as_any().downcast_ref::<TimestampNanosecondArray>() {
-                for (i, row) in rows.iter_mut().enumerate() {
-                    if !a.is_null(i) {
-                        let ns = a.value(i);
-                        if ns % 1_000 != 0 {
-                            return Err(StorageError::value(ParquetRefusal::UnsupportedType(
+                let ns = a.value(i);
+                if ns % 1_000 != 0 {
+                    return Err(StorageError::value(ParquetRefusal::UnsupportedType(
                                 "sub-microsecond nanosecond timestamp cannot be represented without truncation".into(),
                             )));
-                        }
-                        row[col_idx] = Scalar::Timestamp(ns / 1_000);
-                    }
                 }
+                Scalar::Timestamp(ns / 1_000)
             } else {
                 return Err(type_mismatch_err(col_def, "Timestamp", arr.data_type()));
             }
         }
         ColType::Date => {
-            let a = arr.as_any().downcast_ref::<Date32Array>().ok_or_else(|| {
-                type_mismatch_err(col_def, "Date32", arr.data_type())
-            })?;
-            for (i, row) in rows.iter_mut().enumerate() {
-                if !a.is_null(i) {
-                    row[col_idx] = Scalar::Date(a.value(i));
-                }
-            }
+            let a = arr
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .ok_or_else(|| type_mismatch_err(col_def, "Date32", arr.data_type()))?;
+            Scalar::Date(a.value(i))
         }
         ColType::Uuid => {
             let a = arr
                 .as_any()
                 .downcast_ref::<FixedSizeBinaryArray>()
                 .filter(|a| a.value_length() == 16)
-                .ok_or_else(|| type_mismatch_err(col_def, "FixedSizeBinary(16)", arr.data_type()))?;
-            for (i, row) in rows.iter_mut().enumerate() {
-                if !a.is_null(i) {
-                    let bytes: [u8; 16] = a.value(i).try_into().map_err(|_| {
-                        StorageError::engine(DecodeError("invalid 16-byte UUID".into()))
-                    })?;
-                    row[col_idx] = Scalar::Uuid(u128::from_be_bytes(bytes));
-                }
-            }
+                .ok_or_else(|| {
+                    type_mismatch_err(col_def, "FixedSizeBinary(16)", arr.data_type())
+                })?;
+            let bytes: [u8; 16] = a
+                .value(i)
+                .try_into()
+                .map_err(|_| StorageError::engine(DecodeError("invalid 16-byte UUID".into())))?;
+            Scalar::Uuid(u128::from_be_bytes(bytes))
         }
         ColType::Vector(dim) => {
             let a = arr
@@ -650,44 +551,47 @@ pub fn decode_column_into(
                 .downcast_ref::<FixedSizeListArray>()
                 .filter(|a| a.value_length() == i32::from(dim))
                 .ok_or_else(|| {
-                    type_mismatch_err(col_def, &format!("FixedSizeList<Float32>({dim})"), arr.data_type())
+                    type_mismatch_err(
+                        col_def,
+                        &format!("FixedSizeList<Float32>({dim})"),
+                        arr.data_type(),
+                    )
                 })?;
             let values = a
                 .values()
                 .as_any()
                 .downcast_ref::<Float32Array>()
                 .ok_or_else(|| {
-                    type_mismatch_err(col_def, &format!("FixedSizeList<Float32>({dim})"), arr.data_type())
+                    type_mismatch_err(
+                        col_def,
+                        &format!("FixedSizeList<Float32>({dim})"),
+                        arr.data_type(),
+                    )
                 })?;
             let dim_usize = usize::from(dim);
-            for (i, row) in rows.iter_mut().enumerate() {
-                if !a.is_null(i) {
-                    let start = i * dim_usize;
-                    let mut coords = Vec::with_capacity(dim_usize);
-                    for j in start..start + dim_usize {
-                        if values.is_null(j) {
-                            return Err(StorageError::engine(DecodeError(
-                                "NULL coordinate inside Parquet FixedSizeList vector".into(),
-                            )));
-                        }
-                        let f = values.value(j);
-                        if !f.is_finite() {
-                            return Err(StorageError::value(ParquetRefusal::NonFiniteFloat));
-                        }
-                        coords.push(if f == 0.0 { 0.0 } else { f });
-                    }
-                    row[col_idx] = Scalar::Vector(linqr::VectorData::from_slice(&coords));
+            let start = i * dim_usize;
+            let mut coords = Vec::with_capacity(dim_usize);
+            for j in start..start + dim_usize {
+                if values.is_null(j) {
+                    return Err(StorageError::engine(DecodeError(
+                        "NULL coordinate inside Parquet FixedSizeList vector".into(),
+                    )));
                 }
+                let f = values.value(j);
+                if !f.is_finite() {
+                    return Err(StorageError::value(ParquetRefusal::NonFiniteFloat));
+                }
+                coords.push(if f == 0.0 { 0.0 } else { f });
             }
+            Scalar::Vector(linqr::VectorData::from_slice(&coords))
         }
         #[allow(unreachable_patterns)]
         other => {
             return Err(StorageError::unsupported(ParquetRefusal::UnsupportedType(
                 format!("{other:?}"),
-            )))
+            )));
         }
-    }
-    Ok(())
+    })
 }
 
 fn type_mismatch_err(col_def: &ColumnDef, expected: &str, actual: &DataType) -> StorageError {

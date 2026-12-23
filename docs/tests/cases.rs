@@ -388,6 +388,8 @@ mod wiki {
         let tickets = backlog();
         example!(wiki_edit);
         example!(wiki_router);
+        example!(wiki_queue_cdc);
+        assert_eq!(state.last_revision(), Some(11));
         assert!(matches!(changes.as_slice(), [
             (a, Delta::Exited(old)), (b, Delta::Entered(new))
         ] if *a == queue && *b == jo && old.id == 41 && new.id == 41));

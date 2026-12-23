@@ -374,6 +374,49 @@ impl Scalar {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
 
+impl CmpOp {
+    /// Whether comparing these operands requires their relative order.
+    pub const fn is_ordered(self) -> bool {
+        matches!(self, Self::Lt | Self::Le | Self::Gt | Self::Ge)
+    }
+
+    /// The same comparison with its operands exchanged.
+    pub const fn reversed(self) -> Self {
+        match self {
+            Self::Eq | Self::Ne => self,
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
+
+    /// Complement on non-null values. Negating a predicate also needs to
+    /// account for absent operands, as in [PlanArena::mk_negated].
+    pub const fn complement_non_null(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn test<T: Ord>(self, lhs: T, rhs: T) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::Le => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Ge => lhs >= rhs,
+        }
+    }
+}
+
 /// A direct field or bound integer comparison. Expand only when a tree is required.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -795,7 +838,35 @@ pub struct Effects {
     field_mask: u64,
 }
 
+/// A direct comparison viewed with the field on the left. The original
+/// expression, evaluation order and parameter slots stay unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldComparison {
+    pub field: FieldId,
+    pub op: CmpOp,
+    pub param: ParamId,
+    /// Nullable equality and inequality compare nulls as values.
+    /// Ordinary comparisons return false if either operand is null.
+    pub null_safe: bool,
+}
+
 impl ExprNode {
+    /// Recognizes only a bare field and a parameter, in either order.
+    pub fn field_comparison(&self, nodes: &[TypedNode]) -> Option<FieldComparison> {
+        let (op, a, b, null_safe) = match *self {
+            Self::Cmp(op, a, b) => (op, a, b, false),
+            Self::EqNullable(a, b) => (CmpOp::Eq, a, b, true),
+            Self::NeNullable(a, b) => (CmpOp::Ne, a, b, true),
+            _ => return None,
+        };
+        let (field, op, param) = match (&nodes[a.0 as usize].op, &nodes[b.0 as usize].op) {
+            (Self::Field(f), Self::Param(p)) => (*f, op, *p),
+            (Self::Param(p), Self::Field(f)) => (*f, op.reversed(), *p),
+            _ => return None,
+        };
+        Some(FieldComparison { field, op, param, null_safe })
+    }
+
     /// The single definition of operand edges, shared by binding and field discovery.
     pub fn visit_children(&self, mut visit: impl FnMut(ExprId)) {
         use ExprNode::*;
@@ -1393,14 +1464,7 @@ impl PlanArena {
                 if self.is_fallible(id) {
                     return self.intern(ExprNode::Not(id));
                 }
-                let comp = match op {
-                    CmpOp::Eq => CmpOp::Ne,
-                    CmpOp::Ne => CmpOp::Eq,
-                    CmpOp::Ge => CmpOp::Lt,
-                    CmpOp::Lt => CmpOp::Ge,
-                    CmpOp::Gt => CmpOp::Le,
-                    CmpOp::Le => CmpOp::Gt,
-                };
+                let comp = op.complement_non_null();
                 let mut result = self.intern(ExprNode::Cmp(comp, l, r));
                 for operand in [r, l] {
                     if self.ty(operand).nullable {

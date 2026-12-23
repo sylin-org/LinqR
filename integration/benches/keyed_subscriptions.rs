@@ -18,11 +18,19 @@
 //! CLI flags:
 //! - `--workload steady | growth | both` (default: `steady`; `--quick` defaults to `both`)
 //! - `--quick` (smoke sweep: 5 refreshes at 1k, 3 at 100k, 1 warm-up tick)
+//! - `--mixed` (fixed, rebuilding and shared-state strategies, optionally `--quick`, `--rows N`, `--subs N`)
+//! - `--mixed --reference` (blocked and alternating traces at 100k x 50, 5% visible)
+//! - `--policy` (host decision holdouts with ready inputs and SQLite, optionally `--quick`)
+//! - `--ablate` (steady wire comparisons at 100k x 50, or 1k x 10 with `--quick`)
+//! - `--ablate-cdc` (repeat the CDC pair alone in reverse order)
 //! - `--validate` (runs the exhaustive untimed Rust-map & fresh-query oracle validation,
 //!   pool wraparound re-entry proof, and negative mix-skew check)
 //! - `--refreshes-1k <N>` (default: 15)
 //! - `--refreshes-100k <N>` (default: 7)
 //! - `--warmup <N>` (default: 1 synchronized warm-up tick outside measured samples)
+
+#[path = "keyed_subscriptions/mixed.rs"]
+mod mixed;
 
 use futures_util::Stream;
 use linqr::entity::ColumnDef;
@@ -32,11 +40,11 @@ use linqr::prelude::*;
 use linqr::router::{Router, SubId};
 use linqr_sqlite::Sqlite;
 use linqr_stream::{
-    watch_keyed_snapshots, CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState,
-    KeyedChange, KeyedChanges, KeyedError,
+    CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState, KeyedChange, KeyedChanges,
+    KeyedError, watch_keyed_snapshots,
 };
 use linqr_wire::{KeyedRow, KeyedRowPresenter, KeyedSelection, WireQuery};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -249,9 +257,16 @@ fn build_growth_fixture(rows: usize) -> Vec<Ticket> {
 
 /// Applies deterministic growth-workload mutations for tick `step` (1-indexed) and returns
 /// the exact `(before, after)` pairs.
-fn mutate_growth_fixture(rows: &mut [Ticket], step: usize, density: Density) -> Vec<(Ticket, Ticket)> {
+fn mutate_growth_fixture(
+    rows: &mut [Ticket],
+    step: usize,
+    density: Density,
+) -> Vec<(Ticket, Ticket)> {
     let n = rows.len();
-    assert!(n >= 10 && n % 2 == 0, "fixture size must be even and >= 10");
+    assert!(
+        n >= 10 && n.is_multiple_of(2),
+        "fixture size must be even and >= 10"
+    );
     let count = match density {
         Density::Sparse => 10.min(n),
         Density::Dense => ((n / 10) & !1).max(10).min(n),
@@ -312,6 +327,11 @@ struct FixtureDriver {
 
 impl FixtureDriver {
     fn new(workload: Workload, row_count: usize) -> Self {
+        Self::with_band(workload, row_count, 10)
+    }
+
+    // Vary only the stable threshold band. The write cohorts and their sizes stay fixed.
+    fn with_band(workload: Workload, row_count: usize, band_per_thousand: usize) -> Self {
         match workload {
             Workload::Growth => Self {
                 rows: build_growth_fixture(row_count),
@@ -319,14 +339,14 @@ impl FixtureDriver {
             },
             Workload::Steady => {
                 assert!(
-                    row_count >= 1_000 && row_count % 1_000 == 0,
+                    row_count >= 1_000 && row_count.is_multiple_of(1_000),
                     "steady fixture requires a multiple of 1,000 rows"
                 );
                 let scale = row_count / 1_000;
                 let eligible_per_tenant = 40 * scale;
-                let band_per_tenant = 10 * scale;
+                let band_per_tenant = band_per_thousand * scale;
                 let per_tenant = 500 * scale;
-                // Spread 10 band tickets across scores 8..=11 so thresholds 8..=12 produce
+                // By default, spread 10 band tickets across scores 8..=11 so thresholds 8..=12 produce
                 // distinct, stable cardinalities (50, 47, 44, 42, 40 per 1k rows).
                 const BAND_POINTS: [i64; 10] = [8, 8, 8, 9, 9, 9, 10, 10, 11, 11];
 
@@ -378,94 +398,99 @@ impl FixtureDriver {
     }
 
     fn step(&mut self, step: usize, density: Density) -> Vec<(Ticket, Ticket)> {
-        match &mut self.pools {
-            FixturePools::Growth => mutate_growth_fixture(&mut self.rows, step, density),
-            FixturePools::Steady { eligible, closed } => {
-                let scale = self.rows.len() / 1_000;
-                let unit = match density {
-                    Density::Sparse => 1,
-                    Density::Dense => 10 * scale,
+        if matches!(self.pools, FixturePools::Growth) {
+            return mutate_growth_fixture(&mut self.rows, step, density);
+        }
+        let unit = match density {
+            Density::Sparse => 1,
+            Density::Dense => self.rows.len() / 100,
+        };
+        self.steady_step(step, unit)
+    }
+
+    fn steady_step(&mut self, step: usize, unit: usize) -> Vec<(Ticket, Ticket)> {
+        let FixturePools::Steady { eligible, closed } = &mut self.pools else {
+            unreachable!("balanced churn requires steady pools")
+        };
+        assert!((1..=self.rows.len() / 100).contains(&unit));
+        // 5 writes per unit per tenant * 2 tenants = 10 * unit total distinct writes.
+        let mut changes = Vec::with_capacity(10 * unit);
+
+        for tenant in 0..2usize {
+            // Select four disjoint cohorts from the pre-tick pools.
+            let mut exit_cohort = Vec::with_capacity(unit);
+            let mut mod_cohort = Vec::with_capacity(unit);
+            let mut hidden_cohort = Vec::with_capacity(2 * unit);
+            let mut enter_cohort = Vec::with_capacity(unit);
+
+            for _ in 0..unit {
+                exit_cohort.push(eligible[tenant].pop_front().expect("eligible exit"));
+            }
+            for _ in 0..unit {
+                mod_cohort.push(eligible[tenant].pop_front().expect("eligible mod"));
+            }
+            for _ in 0..(2 * unit) {
+                hidden_cohort.push(eligible[tenant].pop_front().expect("eligible hidden"));
+            }
+            for _ in 0..unit {
+                enter_cohort.push(closed[tenant].pop_front().expect("closed enter"));
+            }
+
+            // 1. Entries: reopen closed tickets with points >= 12.
+            for &idx in &enter_cohort {
+                let before = self.rows[idx].clone();
+                self.rows[idx].open = true;
+                self.rows[idx].points = 12 + (((step + idx) % 10) as i64);
+                let after = self.rows[idx].clone();
+                changes.push((before, after));
+            }
+            // 2. Modifications: keep membership and key, change points between distinct values >= 12.
+            for &idx in &mod_cohort {
+                let before = self.rows[idx].clone();
+                let cur = self.rows[idx].points;
+                let next = if cur >= 20 {
+                    12 + ((cur - 12 + 3) % 8)
+                } else {
+                    cur + 3
                 };
-                // 5 writes per unit per tenant * 2 tenants = 10 * unit total distinct writes.
-                let mut changes = Vec::with_capacity(10 * unit);
+                debug_assert!(next >= 12 && next != cur);
+                self.rows[idx].points = next;
+                let after = self.rows[idx].clone();
+                changes.push((before, after));
+            }
+            // 3. Exits: close matching tickets.
+            for &idx in &exit_cohort {
+                let before = self.rows[idx].clone();
+                self.rows[idx].open = false;
+                self.rows[idx].points = 5;
+                let after = self.rows[idx].clone();
+                changes.push((before, after));
+            }
+            // 4. Hidden-only: mutate real values on matching tickets (`secret_note` and
+            //    veiled/unselected `assignee`) while authorized projection stays equal.
+            for &idx in &hidden_cohort {
+                let before = self.rows[idx].clone();
+                self.rows[idx].secret_note = format!("hidden-{step}-{idx}");
+                self.rows[idx].assignee = format!("eng-{step}-{}", idx % 32);
+                let after = self.rows[idx].clone();
+                changes.push((before, after));
+            }
 
-                for tenant in 0..2usize {
-                    // Select four disjoint cohorts from the pre-tick pools.
-                    let mut exit_cohort = Vec::with_capacity(unit);
-                    let mut mod_cohort = Vec::with_capacity(unit);
-                    let mut hidden_cohort = Vec::with_capacity(2 * unit);
-                    let mut enter_cohort = Vec::with_capacity(unit);
-
-                    for _ in 0..unit {
-                        exit_cohort.push(eligible[tenant].pop_front().expect("eligible exit"));
-                    }
-                    for _ in 0..unit {
-                        mod_cohort.push(eligible[tenant].pop_front().expect("eligible mod"));
-                    }
-                    for _ in 0..(2 * unit) {
-                        hidden_cohort.push(eligible[tenant].pop_front().expect("eligible hidden"));
-                    }
-                    for _ in 0..unit {
-                        enter_cohort.push(closed[tenant].pop_front().expect("closed enter"));
-                    }
-
-                    // 1. Entries: reopen closed tickets with points >= 12.
-                    for &idx in &enter_cohort {
-                        let before = self.rows[idx].clone();
-                        self.rows[idx].open = true;
-                        self.rows[idx].points = 12 + (((step + idx) % 10) as i64);
-                        let after = self.rows[idx].clone();
-                        changes.push((before, after));
-                    }
-                    // 2. Modifications: keep membership and key, change points between distinct values >= 12.
-                    for &idx in &mod_cohort {
-                        let before = self.rows[idx].clone();
-                        let cur = self.rows[idx].points;
-                        let next = if cur >= 20 {
-                            12 + ((cur - 12 + 3) % 8)
-                        } else {
-                            cur + 3
-                        };
-                        debug_assert!(next >= 12 && next != cur);
-                        self.rows[idx].points = next;
-                        let after = self.rows[idx].clone();
-                        changes.push((before, after));
-                    }
-                    // 3. Exits: close matching tickets.
-                    for &idx in &exit_cohort {
-                        let before = self.rows[idx].clone();
-                        self.rows[idx].open = false;
-                        self.rows[idx].points = 5;
-                        let after = self.rows[idx].clone();
-                        changes.push((before, after));
-                    }
-                    // 4. Hidden-only: mutate real values on matching tickets (`secret_note` and
-                    //    veiled/unselected `assignee`) while authorized projection stays equal.
-                    for &idx in &hidden_cohort {
-                        let before = self.rows[idx].clone();
-                        self.rows[idx].secret_note = format!("hidden-{step}-{idx}");
-                        self.rows[idx].assignee = format!("eng-{step}-{}", idx % 32);
-                        let after = self.rows[idx].clone();
-                        changes.push((before, after));
-                    }
-
-                    // Rotate cohorts back into pools (preserving constant pool sizes and exercising wraparound).
-                    for idx in mod_cohort {
-                        eligible[tenant].push_back(idx);
-                    }
-                    for idx in hidden_cohort {
-                        eligible[tenant].push_back(idx);
-                    }
-                    for idx in enter_cohort {
-                        eligible[tenant].push_back(idx);
-                    }
-                    for idx in exit_cohort {
-                        closed[tenant].push_back(idx);
-                    }
-                }
-                changes
+            // Rotate cohorts back into pools (preserving constant pool sizes and exercising wraparound).
+            for idx in mod_cohort {
+                eligible[tenant].push_back(idx);
+            }
+            for idx in hidden_cohort {
+                eligible[tenant].push_back(idx);
+            }
+            for idx in enter_cohort {
+                eligible[tenant].push_back(idx);
+            }
+            for idx in exit_cohort {
+                closed[tenant].push_back(idx);
             }
         }
+        changes
     }
 }
 
@@ -796,10 +821,10 @@ impl<S> SharedSampleHandle<S> {
         acquire: impl FnOnce() -> Result<S, E>,
     ) -> Result<Arc<S>, E> {
         let mut guard = self.inner.cached.lock().unwrap();
-        if let Some((cached_rev, sample)) = guard.as_ref() {
-            if *cached_rev == rev {
-                return Ok(Arc::clone(sample));
-            }
+        if let Some((cached_rev, sample)) = guard.as_ref()
+            && *cached_rev == rev
+        {
+            return Ok(Arc::clone(sample));
         }
         let sample = Arc::new(acquire()?);
         *guard = Some((rev, Arc::clone(&sample)));
@@ -835,190 +860,9 @@ impl<S> SharedSampleHub<S> {
     }
 }
 
-// --- Runner 1: Wire full-refresh ---
+// --- Typed full-refresh ---
 
-fn run_wire_full_refresh_once(
-    workload: Workload,
-    rows: usize,
-    subs: usize,
-    warmup: usize,
-    refreshes: usize,
-    density: Density,
-    grant_mode: GrantMode,
-    measure_memory: bool,
-) -> RunMetrics {
-    let mut driver = FixtureDriver::new(workload, rows);
-    let current = Arc::new(Mutex::new((0u64, driver.rows().to_vec())));
-    let reads = Arc::new(AtomicUsize::new(0));
-    let mut preparations = 0usize;
-    let max_rows = rows;
-
-    if measure_memory {
-        begin_memory_tracking();
-    }
-
-    let t0 = Instant::now();
-    let mut senders = Vec::with_capacity(subs);
-    let mut streams = Vec::with_capacity(subs);
-    let mut states: Vec<BTreeMap<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
-
-    for i in 0..subs {
-        let wq = make_wire_query(i, grant_mode);
-        let permit = make_permit(i, grant_mode);
-        let compiled: Arc<KeyedSelection<Ticket>> = Arc::new(
-            wq.compile_keyed_selection(Some(&permit), max_rows)
-                .expect("compile keyed selection"),
-        );
-        preparations += 1;
-
-        let (tx, rx) = signal_channel();
-        let current_ref = Arc::clone(&current);
-        let reads_ref = Arc::clone(&reads);
-        let stream = watch_keyed_snapshots(rx, max_rows, move || {
-            let compiled = Arc::clone(&compiled);
-            let current_ref = Arc::clone(&current_ref);
-            let reads_ref = Arc::clone(&reads_ref);
-            async move {
-                reads_ref.fetch_add(1, Relaxed);
-                let (rev, owned_rows) = {
-                    let g = current_ref.lock().unwrap();
-                    (g.0, g.1.clone())
-                };
-                let keyed_rows: Vec<KeyedRow> = compiled.bind(&owned_rows)?.run()?;
-                let pairs = keyed_rows.into_iter().map(|r| (r.key, r.value)).collect();
-                Ok::<_, linqr_wire::WireExecError<GuardedError<EvalError>>>(
-                    CompleteSnapshot::with_revision(pairs, rev),
-                )
-            }
-        });
-        senders.push(tx);
-        streams.push(stream);
-        states.push(BTreeMap::new());
-    }
-
-    let mut baselines = 0usize;
-    let mut baseline_lens = Vec::with_capacity(subs);
-    for (i, s) in streams.iter_mut().enumerate() {
-        let items = drain_ready(s);
-        assert_eq!(items.len(), 1, "expected exactly 1 baseline");
-        assert!(items[0].is_baseline());
-        items[0].apply(&mut states[i]);
-        baseline_lens.push(states[i].len());
-        baselines += 1;
-    }
-    let ttfa = t0.elapsed();
-    let baseline_reads = reads.load(Relaxed);
-
-    // Synchronized warm-up ticks outside measured samples.
-    let mut rev = 0u64;
-    for _ in 0..warmup {
-        rev += 1;
-        driver.step(rev as usize, density);
-        {
-            let mut g = current.lock().unwrap();
-            g.0 = rev;
-            g.1 = driver.rows().to_vec();
-        }
-        for tx in &senders {
-            tx.notify();
-        }
-        for (i, s) in streams.iter_mut().enumerate() {
-            for item in drain_ready(s) {
-                item.apply(&mut states[i]);
-            }
-        }
-    }
-    let reads_before_measured = reads.load(Relaxed);
-
-    let mut batches = 0usize;
-    let mut batch_totals = BatchCounts::default();
-    let mut update_latencies = Vec::with_capacity(refreshes);
-    for _ in 0..refreshes {
-        rev += 1;
-        driver.step(rev as usize, density);
-        {
-            let mut g = current.lock().unwrap();
-            g.0 = rev;
-            g.1 = driver.rows().to_vec();
-        }
-        let u0 = Instant::now();
-        for tx in &senders {
-            tx.notify();
-        }
-        let mut tick_items = Vec::with_capacity(subs);
-        for (i, s) in streams.iter_mut().enumerate() {
-            let items = drain_ready(s);
-            for item in &items {
-                item.apply(&mut states[i]);
-            }
-            tick_items.push((i, items));
-        }
-        update_latencies.push(u0.elapsed());
-
-        // Check batch invariants outside timed interval.
-        for (i, items) in tick_items {
-            assert_eq!(items.len(), 1, "expected 1 batch per subscriber per tick");
-            if let KeyedChange::Batch(ref deltas) = items[0] {
-                assert_steady_batch(
-                    workload,
-                    rows,
-                    density,
-                    baseline_lens[i],
-                    states[i].len(),
-                    deltas,
-                    &mut batch_totals,
-                );
-                batches += 1;
-            } else {
-                panic!("expected Batch");
-            }
-        }
-    }
-
-    let measured_reads = baseline_reads + (reads.load(Relaxed) - reads_before_measured);
-
-    // End memory tracking BEFORE any final reference check or teardown.
-    let (retained_bytes, peak_bytes) = if measure_memory {
-        finish_memory_tracking()
-    } else {
-        (0, 0)
-    };
-
-    assert_eq!(baselines, subs);
-    assert_eq!(batches, subs * refreshes);
-    assert_steady_totals(workload, rows, density, subs, refreshes, batch_totals);
-
-    for tx in &senders {
-        tx.close();
-    }
-    drop(streams);
-    drop(states);
-
-    update_latencies.sort();
-    RunMetrics {
-        scenario: format!(
-            "{}/wire-full/{}/{}",
-            workload.label(),
-            density.label(),
-            grant_mode.label()
-        ),
-        rows,
-        subs,
-        samples: refreshes,
-        preparations,
-        source_reads: measured_reads,
-        baselines,
-        batches,
-        dropped_inputs: 0,
-        ttfa,
-        median_update: median(&update_latencies),
-        max_update: *update_latencies.last().unwrap_or(&Duration::ZERO),
-        retained_bytes,
-        peak_bytes,
-    }
-}
-
-// --- Runner 2: Typed full-refresh ---
+type TypedValue = (u64, i64, u32);
 
 fn run_typed_full_refresh_once(
     workload: Workload,
@@ -1042,7 +886,7 @@ fn run_typed_full_refresh_once(
     let t0 = Instant::now();
     let mut senders = Vec::with_capacity(subs);
     let mut streams = Vec::with_capacity(subs);
-    let mut states: Vec<BTreeMap<u64, (u64, i64, u32)>> = Vec::with_capacity(subs);
+    let mut states: Vec<BTreeMap<u64, TypedValue>> = Vec::with_capacity(subs);
 
     for _ in 0..subs {
         let plan = Ticket::plan()
@@ -1063,8 +907,12 @@ fn run_typed_full_refresh_once(
                     let g = current_ref.lock().unwrap();
                     (g.0, Arc::clone(&g.1))
                 };
-                let rows: Vec<(u64, i64, u32)> =
-                    sample.as_slice().apply(&plan).take(max_rows + 1).all().run()?;
+                let rows: Vec<TypedValue> = sample
+                    .as_slice()
+                    .apply(&plan)
+                    .take(max_rows + 1)
+                    .all()
+                    .run()?;
                 let pairs = rows.into_iter().map(|r| (r.0, r)).collect();
                 Ok::<_, EvalError>(CompleteSnapshot::with_revision(pairs, rev))
             }
@@ -1170,7 +1018,11 @@ fn run_typed_full_refresh_once(
 
     update_latencies.sort();
     RunMetrics {
-        scenario: format!("{}/typed-full/{}/identical", workload.label(), density.label()),
+        scenario: format!(
+            "{}/typed-full/{}/identical",
+            workload.label(),
+            density.label()
+        ),
         rows,
         subs,
         samples: refreshes,
@@ -1187,7 +1039,7 @@ fn run_typed_full_refresh_once(
     }
 }
 
-// --- Runner 3: SQLite wire full-refresh ---
+// --- SQLite wire full-refresh ---
 
 fn run_sqlite_full_refresh_once(
     workload: Workload,
@@ -1215,7 +1067,7 @@ fn run_sqlite_full_refresh_once(
     let t0 = Instant::now();
     let mut senders = Vec::with_capacity(subs);
     let mut streams = Vec::with_capacity(subs);
-    let mut states: Vec<BTreeMap<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
+    let mut states: Vec<WireMap> = Vec::with_capacity(subs);
 
     for i in 0..subs {
         let wq = make_wire_query(i, GrantMode::Identical);
@@ -1362,9 +1214,113 @@ fn run_sqlite_full_refresh_once(
     }
 }
 
-// --- Runner 4: Wire shared immutable sample (per-tenant scope-compatible hub) ---
+// --- Wire acquisition controls. Every subscriber still binds its own sealed selection. ---
 
-fn run_wire_shared_sample_once(
+#[derive(Clone, Copy, Debug)]
+enum Acquisition {
+    CopyAll,
+    BorrowAll,
+    ShareAll,
+    ShareTenant,
+}
+
+impl Acquisition {
+    const ALL: [Self; 4] = [
+        Self::CopyAll,
+        Self::BorrowAll,
+        Self::ShareAll,
+        Self::ShareTenant,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::CopyAll => "wire-full",
+            Self::BorrowAll => "wire-arc",
+            Self::ShareAll => "wire-shared-all",
+            Self::ShareTenant => "wire-shared",
+        }
+    }
+
+    fn reads(self, subs: usize, grants: GrantMode) -> usize {
+        match self {
+            Self::CopyAll | Self::BorrowAll => subs,
+            Self::ShareAll => 1,
+            Self::ShareTenant => match grants {
+                GrantMode::Identical => 1,
+                GrantMode::Distinct => subs.min(2),
+            },
+        }
+    }
+}
+
+type WireMap = BTreeMap<Vec<Scalar>, Value>;
+type WireOp = KeyedCdcOp<Vec<Scalar>, Value>;
+type WireSource = Arc<Mutex<(u64, Arc<Vec<Ticket>>)>>;
+type WireUpdate = Result<
+    KeyedChange<Vec<Scalar>, Value>,
+    KeyedError<linqr_wire::WireExecError<GuardedError<EvalError>>>,
+>;
+
+fn wire_watch(
+    rx: SignalReceiver,
+    compiled: Arc<KeyedSelection<Ticket>>,
+    current: WireSource,
+    reads: Arc<AtomicUsize>,
+    hubs: &[SharedSampleHub<Vec<Ticket>>; 2],
+    tenant: u32,
+    acquisition: Acquisition,
+) -> impl Stream<Item = WireUpdate> + Unpin + use<> {
+    // The unfiltered cache is private to the trusted host. Only projected rows leave it.
+    let slot = if matches!(acquisition, Acquisition::ShareTenant) {
+        tenant as usize
+    } else {
+        0
+    };
+    let handle = Arc::new(hubs[slot].subscribe());
+    watch_keyed_snapshots(rx, compiled.max_rows(), move || {
+        let compiled = Arc::clone(&compiled);
+        let current = Arc::clone(&current);
+        let reads = Arc::clone(&reads);
+        let handle = Arc::clone(&handle);
+        async move {
+            // Capture the immutable rows and their revision together.
+            let (rev, rows) = current.lock().unwrap().clone();
+            let sample = match acquisition {
+                Acquisition::CopyAll | Acquisition::BorrowAll => {
+                    reads.fetch_add(1, Relaxed);
+                    if matches!(acquisition, Acquisition::CopyAll) {
+                        Arc::new(rows.as_ref().clone())
+                    } else {
+                        rows
+                    }
+                }
+                Acquisition::ShareAll | Acquisition::ShareTenant => handle
+                    .get_or_acquire::<EvalError>(rev, || {
+                        reads.fetch_add(1, Relaxed);
+                        Ok(if matches!(acquisition, Acquisition::ShareAll) {
+                            rows.as_ref().clone()
+                        } else {
+                            rows.iter()
+                                .filter(|t| t.tenant == tenant)
+                                .cloned()
+                                .collect()
+                        })
+                    })
+                    .map_err(|e| linqr_wire::WireExecError::Source(GuardedError::Source(e)))?,
+            };
+            let pairs = compiled
+                .bind(sample.as_slice())?
+                .run()?
+                .into_iter()
+                .map(|r| (r.key, r.value))
+                .collect();
+            Ok(CompleteSnapshot::with_revision(pairs, rev))
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+struct WireCase {
     workload: Workload,
     rows: usize,
     subs: usize,
@@ -1372,16 +1328,26 @@ fn run_wire_shared_sample_once(
     refreshes: usize,
     density: Density,
     grant_mode: GrantMode,
+}
+
+fn run_wire_refresh_once(
+    case: WireCase,
+    acquisition: Acquisition,
     measure_memory: bool,
 ) -> RunMetrics {
+    let WireCase {
+        workload,
+        rows,
+        subs,
+        warmup,
+        refreshes,
+        density,
+        grant_mode,
+    } = case;
     let mut driver = FixtureDriver::new(workload, rows);
-    let current = Arc::new(Mutex::new((0u64, driver.rows().to_vec())));
+    let current = Arc::new(Mutex::new((0u64, Arc::new(driver.rows().to_vec()))));
     let reads = Arc::new(AtomicUsize::new(0));
-    // One compatible immutable sample hub per tenant scope (`tenant == 0` / `tenant == 1`).
-    let hubs = [
-        Arc::new(SharedSampleHub::<Vec<Ticket>>::new()),
-        Arc::new(SharedSampleHub::<Vec<Ticket>>::new()),
-    ];
+    let hubs = [SharedSampleHub::new(), SharedSampleHub::new()];
     let mut preparations = 0usize;
     let max_rows = rows;
 
@@ -1392,7 +1358,7 @@ fn run_wire_shared_sample_once(
     let t0 = Instant::now();
     let mut senders = Vec::with_capacity(subs);
     let mut streams = Vec::with_capacity(subs);
-    let mut states: Vec<BTreeMap<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
+    let mut states: Vec<WireMap> = Vec::with_capacity(subs);
 
     for i in 0..subs {
         let tenant = sub_tenant(i, grant_mode);
@@ -1405,30 +1371,15 @@ fn run_wire_shared_sample_once(
         preparations += 1;
 
         let (tx, rx) = signal_channel();
-        let current_ref = Arc::clone(&current);
-        let reads_ref = Arc::clone(&reads);
-        let handle = Arc::new(hubs[tenant as usize].subscribe());
-        let stream = watch_keyed_snapshots(rx, max_rows, move || {
-            let compiled = Arc::clone(&compiled);
-            let current_ref = Arc::clone(&current_ref);
-            let reads_ref = Arc::clone(&reads_ref);
-            let handle = Arc::clone(&handle);
-            async move {
-                let rev = current_ref.lock().unwrap().0;
-                let sample = handle
-                    .get_or_acquire::<EvalError>(rev, || {
-                        reads_ref.fetch_add(1, Relaxed);
-                        let g = current_ref.lock().unwrap();
-                        Ok(g.1.iter().filter(|t| t.tenant == tenant).cloned().collect())
-                    })
-                    .map_err(|e| linqr_wire::WireExecError::Source(GuardedError::Source(e)))?;
-                let keyed_rows: Vec<KeyedRow> = compiled.bind(sample.as_slice())?.run()?;
-                let pairs = keyed_rows.into_iter().map(|r| (r.key, r.value)).collect();
-                Ok::<_, linqr_wire::WireExecError<GuardedError<EvalError>>>(
-                    CompleteSnapshot::with_revision(pairs, rev),
-                )
-            }
-        });
+        let stream = wire_watch(
+            rx,
+            compiled,
+            Arc::clone(&current),
+            Arc::clone(&reads),
+            &hubs,
+            tenant,
+            acquisition,
+        );
         senders.push(tx);
         streams.push(stream);
         states.push(BTreeMap::new());
@@ -1439,6 +1390,7 @@ fn run_wire_shared_sample_once(
     for (i, s) in streams.iter_mut().enumerate() {
         let items = drain_ready(s);
         assert_eq!(items.len(), 1);
+        assert!(items[0].is_baseline());
         items[0].apply(&mut states[i]);
         baseline_lens.push(states[i].len());
         baselines += 1;
@@ -1453,7 +1405,7 @@ fn run_wire_shared_sample_once(
         {
             let mut g = current.lock().unwrap();
             g.0 = rev;
-            g.1 = driver.rows().to_vec();
+            g.1 = Arc::new(driver.rows().to_vec());
         }
         for tx in &senders {
             tx.notify();
@@ -1475,7 +1427,7 @@ fn run_wire_shared_sample_once(
         {
             let mut g = current.lock().unwrap();
             g.0 = rev;
-            g.1 = driver.rows().to_vec();
+            g.1 = Arc::new(driver.rows().to_vec());
         }
         let u0 = Instant::now();
         for tx in &senders {
@@ -1518,6 +1470,9 @@ fn run_wire_shared_sample_once(
         (0, 0)
     };
 
+    let reads_per_revision = acquisition.reads(subs, grant_mode);
+    assert_eq!(baseline_reads, reads_per_revision);
+    assert_eq!(measured_reads, reads_per_revision * (1 + refreshes));
     assert_eq!(baselines, subs);
     assert_eq!(batches, subs * refreshes);
     assert_steady_totals(workload, rows, density, subs, refreshes, batch_totals);
@@ -1537,8 +1492,9 @@ fn run_wire_shared_sample_once(
     update_latencies.sort();
     RunMetrics {
         scenario: format!(
-            "{}/wire-shared/{}/{}",
+            "{}/{}/{}/{}",
             workload.label(),
+            acquisition.label(),
             density.label(),
             grant_mode.label()
         ),
@@ -1558,7 +1514,7 @@ fn run_wire_shared_sample_once(
     }
 }
 
-// --- Runner 5: SQLite wire shared immutable sample ---
+// --- SQLite wire shared immutable sample ---
 
 fn run_sqlite_shared_sample_once(
     workload: Workload,
@@ -1587,7 +1543,7 @@ fn run_sqlite_shared_sample_once(
     let t0 = Instant::now();
     let mut senders = Vec::with_capacity(subs);
     let mut streams = Vec::with_capacity(subs);
-    let mut states: Vec<BTreeMap<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
+    let mut states: Vec<WireMap> = Vec::with_capacity(subs);
 
     for i in 0..subs {
         let wq = make_wire_query(i, GrantMode::Identical);
@@ -1758,7 +1714,7 @@ fn run_sqlite_shared_sample_once(
     }
 }
 
-// --- Runner 6: Incremental CDC via Router + KeyedSelection::subscribe_router + KeyedCdcState ---
+// --- Incremental CDC via Router + KeyedSelection::subscribe_router + KeyedCdcState ---
 
 fn route_membership_pairs<T: Queryable>(
     router: &Router<T>,
@@ -1819,9 +1775,9 @@ fn run_typed_cdc_once(
     let t0 = Instant::now();
     let mut router = Router::<Ticket>::new();
     let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
-    let mut cdc_states: Vec<KeyedCdcState<u64, (u64, i64, u32)>> = Vec::with_capacity(subs);
-    let mut materialized: Vec<BTreeMap<u64, (u64, i64, u32)>> = Vec::with_capacity(subs);
-    let mut baseline_rows: Vec<Vec<(u64, (u64, i64, u32))>> = vec![Vec::new(); subs];
+    let mut cdc_states: Vec<KeyedCdcState<u64, TypedValue>> = Vec::with_capacity(subs);
+    let mut materialized: Vec<BTreeMap<u64, TypedValue>> = Vec::with_capacity(subs);
+    let mut baseline_rows: Vec<Vec<(u64, TypedValue)>> = vec![Vec::new(); subs];
 
     for i in 0..subs {
         let filter = Ticket::filter(|t| t.tenant == 0 && t.open && t.points >= 8);
@@ -1855,7 +1811,7 @@ fn run_typed_cdc_once(
 
     let mut before_buf = Vec::new();
     let mut after_buf = Vec::new();
-    let mut per_sub_ops: Vec<Vec<KeyedCdcOp<u64, (u64, i64, u32)>>> = vec![Vec::new(); subs];
+    let mut per_sub_ops: Vec<Vec<KeyedCdcOp<u64, TypedValue>>> = vec![Vec::new(); subs];
     let mut touched = Vec::new();
     let mut touched_flag = vec![false; subs];
 
@@ -1899,7 +1855,9 @@ fn run_typed_cdc_once(
         }
         for state in &mut cdc_states {
             if state.last_revision() != Some(step as u64) {
-                let _ = state.apply_cdc_batch(step as u64, std::iter::empty()).unwrap();
+                let _ = state
+                    .apply_cdc_batch(step as u64, std::iter::empty())
+                    .unwrap();
             }
         }
     }
@@ -1986,7 +1944,7 @@ fn run_typed_cdc_once(
     };
 
     // Final exact equivalence check outside memory tracking and timing.
-    let expected: BTreeMap<u64, (u64, i64, u32)> = driver
+    let expected: BTreeMap<u64, TypedValue> = driver
         .rows()
         .iter()
         .filter(|t| t.tenant == 0 && t.open && t.points >= 8)
@@ -2002,7 +1960,11 @@ fn run_typed_cdc_once(
 
     update_latencies.sort();
     RunMetrics {
-        scenario: format!("{}/typed-cdc/{}/identical", workload.label(), density.label()),
+        scenario: format!(
+            "{}/typed-cdc/{}/identical",
+            workload.label(),
+            density.label()
+        ),
         rows,
         subs,
         samples: refreshes,
@@ -2019,16 +1981,51 @@ fn run_typed_cdc_once(
     }
 }
 
-fn run_wire_cdc_once(
-    workload: Workload,
-    rows: usize,
-    subs: usize,
-    warmup: usize,
-    refreshes: usize,
-    density: Density,
-    grant_mode: GrantMode,
-    measure_memory: bool,
-) -> RunMetrics {
+#[derive(Clone, Copy)]
+enum BeforeImage {
+    Full,
+    KeyOnly,
+}
+
+fn wire_op(
+    presenter: &KeyedRowPresenter<Ticket>,
+    before: Option<&Ticket>,
+    after: Option<&Ticket>,
+    image: BeforeImage,
+) -> WireOp {
+    // This experiment only covers the infallible Ticket fixture. Router matched the row,
+    // and subscribe_router already required every key column to be selected and unveiled.
+    let old_key = before.map(|row| match image {
+        BeforeImage::Full => presenter.present_row(row).unwrap().key,
+        BeforeImage::KeyOnly => Ticket::schema()
+            .key
+            .iter()
+            .map(|&id| row.field_scalar(id).checked().unwrap())
+            .collect(),
+    });
+    let new = after.map(|row| presenter.present_row(row).unwrap());
+    match (old_key, new) {
+        (Some(key), None) => KeyedCdcOp::Exited(key),
+        (None, Some(row)) => KeyedCdcOp::Entered(row.key, row.value),
+        (Some(before_key), Some(row)) => KeyedCdcOp::Modified {
+            before_key,
+            after_key: row.key,
+            after_value: row.value,
+        },
+        (None, None) => unreachable!("the router only emits matches"),
+    }
+}
+
+fn run_wire_cdc_once(case: WireCase, image: BeforeImage, measure_memory: bool) -> RunMetrics {
+    let WireCase {
+        workload,
+        rows,
+        subs,
+        warmup,
+        refreshes,
+        density,
+        grant_mode,
+    } = case;
     let mut driver = FixtureDriver::new(workload, rows);
     let max_rows = rows;
     let mut preparations = 0usize;
@@ -2042,7 +2039,7 @@ fn run_wire_cdc_once(
     let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
     let mut presenters: Vec<KeyedRowPresenter<Ticket>> = Vec::with_capacity(subs);
     let mut cdc_states: Vec<KeyedCdcState<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
-    let mut materialized: Vec<BTreeMap<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
+    let mut materialized: Vec<WireMap> = Vec::with_capacity(subs);
     let mut baseline_rows: Vec<Vec<(Vec<Scalar>, Value)>> = vec![Vec::new(); subs];
 
     for i in 0..subs {
@@ -2054,6 +2051,12 @@ fn run_wire_cdc_once(
         let (sid, presenter) = sel
             .subscribe_router(&mut router, None)
             .expect("subscribe router");
+        if matches!(image, BeforeImage::KeyOnly) {
+            assert!(
+                presenter.columns().iter().all(|column| !column.validates),
+                "key-only control cannot skip fallible projected fields"
+            );
+        }
         sub_index.insert(sid, i);
         presenters.push(presenter);
         cdc_states.push(KeyedCdcState::new(max_rows));
@@ -2085,71 +2088,17 @@ fn run_wire_cdc_once(
 
     let mut before_buf = Vec::new();
     let mut after_buf = Vec::new();
-    let mut per_sub_ops: Vec<Vec<KeyedCdcOp<Vec<Scalar>, Value>>> = vec![Vec::new(); subs];
+    let mut per_sub_ops: Vec<Vec<WireOp>> = vec![Vec::new(); subs];
     let mut touched = Vec::new();
     let mut touched_flag = vec![false; subs];
-
-    let mut step = 0usize;
-    for _ in 0..warmup {
-        step += 1;
-        let pairs = driver.step(step, density);
-        route_membership_pairs(
-            &router,
-            &pairs,
-            &mut before_buf,
-            &mut after_buf,
-            |sid, before, after| {
-                let idx = sub_index[&sid];
-                if !touched_flag[idx] {
-                    touched_flag[idx] = true;
-                    touched.push(idx);
-                }
-                match (before, after) {
-                    (Some(b), None) => {
-                        let kr = presenters[idx].present_row(b).expect("present before");
-                        per_sub_ops[idx].push(KeyedCdcOp::Exited(kr.key));
-                    }
-                    (None, Some(a)) => {
-                        let kr = presenters[idx].present_row(a).expect("present after");
-                        per_sub_ops[idx].push(KeyedCdcOp::Entered(kr.key, kr.value));
-                    }
-                    (Some(b), Some(a)) => {
-                        let kb = presenters[idx].present_row(b).expect("present before");
-                        let ka = presenters[idx].present_row(a).expect("present after");
-                        per_sub_ops[idx].push(KeyedCdcOp::Modified {
-                            before_key: kb.key,
-                            after_key: ka.key,
-                            after_value: ka.value,
-                        });
-                    }
-                    (None, None) => {}
-                }
-            },
-        );
-        for idx in touched.drain(..) {
-            touched_flag[idx] = false;
-            if let KeyedCdcOutcome::Batch(change) = cdc_states[idx]
-                .apply_cdc_batch(step as u64, per_sub_ops[idx].drain(..))
-                .expect("warmup cdc batch")
-            {
-                change.apply(&mut materialized[idx]);
-            }
-        }
-        for state in &mut cdc_states {
-            if state.last_revision() != Some(step as u64) {
-                let _ = state.apply_cdc_batch(step as u64, std::iter::empty()).unwrap();
-            }
-        }
-    }
 
     let mut batches = 0usize;
     let mut batch_totals = BatchCounts::default();
     let mut update_latencies = Vec::with_capacity(refreshes);
-    for _ in 0..refreshes {
-        step += 1;
+    for step in 1..=warmup + refreshes {
         let pairs = driver.step(step, density);
         let u0 = Instant::now();
-        source_reads += 1;
+        source_reads += usize::from(step > warmup);
         route_membership_pairs(
             &router,
             &pairs,
@@ -2161,26 +2110,7 @@ fn run_wire_cdc_once(
                     touched_flag[idx] = true;
                     touched.push(idx);
                 }
-                match (before, after) {
-                    (Some(b), None) => {
-                        let kr = presenters[idx].present_row(b).expect("present before");
-                        per_sub_ops[idx].push(KeyedCdcOp::Exited(kr.key));
-                    }
-                    (None, Some(a)) => {
-                        let kr = presenters[idx].present_row(a).expect("present after");
-                        per_sub_ops[idx].push(KeyedCdcOp::Entered(kr.key, kr.value));
-                    }
-                    (Some(b), Some(a)) => {
-                        let kb = presenters[idx].present_row(b).expect("present before");
-                        let ka = presenters[idx].present_row(a).expect("present after");
-                        per_sub_ops[idx].push(KeyedCdcOp::Modified {
-                            before_key: kb.key,
-                            after_key: ka.key,
-                            after_value: ka.value,
-                        });
-                    }
-                    (None, None) => {}
-                }
+                per_sub_ops[idx].push(wire_op(&presenters[idx], before, after, image));
             },
         );
         let mut tick_changes = Vec::with_capacity(touched.len());
@@ -2205,6 +2135,9 @@ fn run_wire_cdc_once(
                     .expect("advance revision");
                 assert_eq!(out, KeyedCdcOutcome::Unchanged);
             }
+        }
+        if step <= warmup {
+            continue;
         }
         update_latencies.push(u0.elapsed());
 
@@ -2256,8 +2189,12 @@ fn run_wire_cdc_once(
     update_latencies.sort();
     RunMetrics {
         scenario: format!(
-            "{}/wire-cdc/{}/{}",
+            "{}/{}/{}/{}",
             workload.label(),
+            match image {
+                BeforeImage::Full => "wire-cdc",
+                BeforeImage::KeyOnly => "wire-cdc-key",
+            },
             density.label(),
             grant_mode.label()
         ),
@@ -2277,7 +2214,7 @@ fn run_wire_cdc_once(
     }
 }
 
-// --- Runner 7: Slow reader (separate coalescing experiment; never imposes 1 batch/signal) ---
+// --- Slow reader (separate coalescing experiment; never imposes 1 batch/signal) ---
 
 fn run_slow_reader_once(
     workload: Workload,
@@ -2300,7 +2237,7 @@ fn run_slow_reader_once(
     let t0 = Instant::now();
     let mut senders = Vec::with_capacity(subs);
     let mut streams: Vec<KeyedChanges<_, Vec<Scalar>, Value>> = Vec::with_capacity(subs);
-    let mut states: Vec<BTreeMap<Vec<Scalar>, Value>> = Vec::with_capacity(subs);
+    let mut states: Vec<WireMap> = Vec::with_capacity(subs);
 
     for i in 0..subs {
         let wq = make_wire_query(i, GrantMode::Identical);
@@ -2560,10 +2497,8 @@ fn check_batch_strict<K: Ord, V>(
                 if seen_non_exit {
                     return Err("Delta::Exited appeared after Entered/Modified".into());
                 }
-                if let Some(prev) = last_exit {
-                    if prev >= k {
-                        return Err("exits are not strictly ascending by key".into());
-                    }
+                if last_exit.is_some_and(|prev| prev >= k) {
+                    return Err("exits are not strictly ascending by key".into());
                 }
                 last_exit = Some(k);
                 if !touched_keys.insert(k) {
@@ -2572,10 +2507,8 @@ fn check_batch_strict<K: Ord, V>(
             }
             Delta::Entered((k, _)) | Delta::Modified { after: (k, _), .. } => {
                 seen_non_exit = true;
-                if let Some(prev) = last_upsert {
-                    if prev >= k {
-                        return Err("entries/modifications are not strictly ascending by key".into());
-                    }
+                if last_upsert.is_some_and(|prev| prev >= k) {
+                    return Err("entries/modifications are not strictly ascending by key".into());
                 }
                 last_upsert = Some(k);
                 if !touched_keys.insert(k) {
@@ -2630,7 +2563,9 @@ fn run_steady_validation() {
         neg_res.is_err(),
         "negative check MUST reject a skewed 0/3/0 mix even when delta count and cardinality match"
     );
-    println!("[1/4] Negative check passed (rejected skewed 0/3/0 batch with matching total=3 and cardinality=50)");
+    println!(
+        "[1/4] Negative check passed (rejected skewed 0/3/0 batch with matching total=3 and cardinality=50)"
+    );
 
     // 2. All 10 `(tenant, threshold 8..=12, projection/veil)` grant profiles (covering both
     //    tenants, all thresholds 8..=12, unselected hidden fields, and constantly veiled assignee).
@@ -2665,28 +2600,20 @@ fn run_steady_validation() {
         };
 
         // Set up full-refresh, shared-sample, and CDC subscribers for all 10 profiles.
-        let current = Arc::new(Mutex::new((0u64, driver.rows().to_vec())));
-        let hubs = [
-            Arc::new(SharedSampleHub::<Vec<Ticket>>::new()),
-            Arc::new(SharedSampleHub::<Vec<Ticket>>::new()),
-        ];
+        let current = Arc::new(Mutex::new((0, Arc::new(driver.rows().to_vec()))));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let hubs = Acquisition::ALL.map(|_| [SharedSampleHub::new(), SharedSampleHub::new()]);
         let mut router = Router::<Ticket>::new();
         let mut sub_index: BTreeMap<SubId, usize> = BTreeMap::new();
         let mut selections: Vec<Arc<KeyedSelection<Ticket>>> = Vec::with_capacity(profiles.len());
         let mut presenters: Vec<KeyedRowPresenter<Ticket>> = Vec::with_capacity(profiles.len());
         let mut cdc_states: Vec<KeyedCdcState<Vec<Scalar>, Value>> =
             Vec::with_capacity(profiles.len());
-        let mut cdc_maps: Vec<BTreeMap<Vec<Scalar>, Value>> = Vec::with_capacity(profiles.len());
+        let mut cdc_maps: Vec<WireMap> = Vec::with_capacity(profiles.len());
 
-        let mut full_txs = Vec::with_capacity(profiles.len());
-        let mut full_streams = Vec::with_capacity(profiles.len());
-        let mut full_maps: Vec<BTreeMap<Vec<Scalar>, Value>> = Vec::with_capacity(profiles.len());
+        let mut watches = Vec::new();
 
-        let mut shared_txs = Vec::with_capacity(profiles.len());
-        let mut shared_streams = Vec::with_capacity(profiles.len());
-        let mut shared_maps: Vec<BTreeMap<Vec<Scalar>, Value>> = Vec::with_capacity(profiles.len());
-
-        let mut oracle_maps: Vec<BTreeMap<Vec<Scalar>, Value>> = Vec::with_capacity(profiles.len());
+        let mut oracle_maps: Vec<WireMap> = Vec::with_capacity(profiles.len());
         let mut baseline_lens = Vec::with_capacity(profiles.len());
 
         for (i, &prof) in profiles.iter().enumerate() {
@@ -2700,61 +2627,21 @@ fn run_steady_validation() {
             cdc_states.push(KeyedCdcState::new(rows));
             cdc_maps.push(BTreeMap::new());
 
-            // Full-refresh stream
-            let (ftx, frx) = signal_channel();
-            let sel_f = Arc::clone(&sel);
-            let cur_f = Arc::clone(&current);
-            let fs = watch_keyed_snapshots(frx, rows, move || {
-                let sel_f = Arc::clone(&sel_f);
-                let cur_f = Arc::clone(&cur_f);
-                async move {
-                    let (rev, snap) = {
-                        let g = cur_f.lock().unwrap();
-                        (g.0, g.1.clone())
-                    };
-                    let kr = sel_f.bind(&snap)?.run()?;
-                    Ok::<_, linqr_wire::WireExecError<GuardedError<EvalError>>>(
-                        CompleteSnapshot::with_revision(
-                            kr.into_iter().map(|r| (r.key, r.value)).collect(),
-                            rev,
-                        ),
-                    )
-                }
-            });
-            full_txs.push(ftx);
-            full_streams.push(fs);
-            full_maps.push(BTreeMap::new());
-
-            // Shared-sample stream
-            let (stx, srx) = signal_channel();
-            let sel_s = Arc::clone(&sel);
-            let cur_s = Arc::clone(&current);
-            let handle = Arc::new(hubs[prof.tenant as usize].subscribe());
-            let tenant = prof.tenant;
-            let ss = watch_keyed_snapshots(srx, rows, move || {
-                let sel_s = Arc::clone(&sel_s);
-                let cur_s = Arc::clone(&cur_s);
-                let handle = Arc::clone(&handle);
-                async move {
-                    let rev = cur_s.lock().unwrap().0;
-                    let sample = handle
-                        .get_or_acquire::<EvalError>(rev, || {
-                            let g = cur_s.lock().unwrap();
-                            Ok(g.1.iter().filter(|t| t.tenant == tenant).cloned().collect())
-                        })
-                        .map_err(|e| linqr_wire::WireExecError::Source(GuardedError::Source(e)))?;
-                    let kr = sel_s.bind(sample.as_slice())?.run()?;
-                    Ok::<_, linqr_wire::WireExecError<GuardedError<EvalError>>>(
-                        CompleteSnapshot::with_revision(
-                            kr.into_iter().map(|r| (r.key, r.value)).collect(),
-                            rev,
-                        ),
-                    )
-                }
-            });
-            shared_txs.push(stx);
-            shared_streams.push(ss);
-            shared_maps.push(BTreeMap::new());
+            let mut variants = Vec::new();
+            for (mode, slots) in Acquisition::ALL.into_iter().zip(&hubs) {
+                let (tx, rx) = signal_channel();
+                let stream = wire_watch(
+                    rx,
+                    Arc::clone(&sel),
+                    Arc::clone(&current),
+                    Arc::clone(&reads),
+                    slots,
+                    prof.tenant,
+                    mode,
+                );
+                variants.push((tx, stream, WireMap::new()));
+            }
+            watches.push(variants);
 
             // Oracle baseline
             let om = oracle_snapshot_map(driver.rows(), prof);
@@ -2762,19 +2649,15 @@ fn run_steady_validation() {
             oracle_maps.push(om);
         }
 
-        // Baseline all three strategies and verify against oracle + fresh query.
+        // The same acquisition and projection paths run in validation and measurement.
         for i in 0..profiles.len() {
-            let fi = drain_ready(&mut full_streams[i]);
-            assert_eq!(fi.len(), 1);
-            assert!(fi[0].is_baseline());
-            fi[0].apply(&mut full_maps[i]);
-            assert_eq!(full_maps[i], oracle_maps[i]);
-
-            let si = drain_ready(&mut shared_streams[i]);
-            assert_eq!(si.len(), 1);
-            assert!(si[0].is_baseline());
-            si[0].apply(&mut shared_maps[i]);
-            assert_eq!(shared_maps[i], oracle_maps[i]);
+            for (_, stream, map) in &mut watches[i] {
+                let items = drain_ready(stream);
+                assert_eq!(items.len(), 1);
+                assert!(items[0].is_baseline());
+                items[0].apply(map);
+                assert_eq!(*map, oracle_maps[i]);
+            }
 
             let fresh: Vec<(Vec<Scalar>, Value)> = selections[i]
                 .bind(driver.rows())
@@ -2797,8 +2680,7 @@ fn run_steady_validation() {
 
         let mut before_buf = Vec::new();
         let mut after_buf = Vec::new();
-        let mut per_sub_ops: Vec<Vec<KeyedCdcOp<Vec<Scalar>, Value>>> =
-            vec![Vec::new(); profiles.len()];
+        let mut per_sub_ops: Vec<Vec<WireOp>> = vec![Vec::new(); profiles.len()];
 
         for step in 1..=ticks {
             let pairs = driver.step(step, density);
@@ -2819,12 +2701,9 @@ fn run_steady_validation() {
             {
                 let mut g = current.lock().unwrap();
                 g.0 = step as u64;
-                g.1 = driver.rows().to_vec();
+                g.1 = Arc::new(driver.rows().to_vec());
             }
-            for tx in &full_txs {
-                tx.notify();
-            }
-            for tx in &shared_txs {
+            for (tx, _, _) in watches.iter().flatten() {
                 tx.notify();
             }
 
@@ -2836,26 +2715,10 @@ fn run_steady_validation() {
                 &mut after_buf,
                 |sid, before, after| {
                     let idx = sub_index[&sid];
-                    match (before, after) {
-                        (Some(b), None) => {
-                            let kr = presenters[idx].present_row(b).unwrap();
-                            per_sub_ops[idx].push(KeyedCdcOp::Exited(kr.key));
-                        }
-                        (None, Some(a)) => {
-                            let kr = presenters[idx].present_row(a).unwrap();
-                            per_sub_ops[idx].push(KeyedCdcOp::Entered(kr.key, kr.value));
-                        }
-                        (Some(b), Some(a)) => {
-                            let kb = presenters[idx].present_row(b).unwrap();
-                            let ka = presenters[idx].present_row(a).unwrap();
-                            per_sub_ops[idx].push(KeyedCdcOp::Modified {
-                                before_key: kb.key,
-                                after_key: ka.key,
-                                after_value: ka.value,
-                            });
-                        }
-                        (None, None) => {}
-                    }
+                    let presenter = &presenters[idx];
+                    let op = wire_op(presenter, before, after, BeforeImage::KeyOnly);
+                    assert_eq!(op, wire_op(presenter, before, after, BeforeImage::Full));
+                    per_sub_ops[idx].push(op);
                 },
             );
 
@@ -2876,25 +2739,16 @@ fn run_steady_validation() {
                     )
                 });
 
-                // Check full-refresh batch matches oracle byte-for-byte.
-                let fi = drain_ready(&mut full_streams[i]);
-                assert_eq!(fi.len(), 1);
-                let KeyedChange::Batch(ref f_deltas) = fi[0] else {
-                    panic!("expected full Batch");
-                };
-                assert_eq!(f_deltas, &expected_deltas);
-                fi[0].apply(&mut full_maps[i]);
-                assert_eq!(full_maps[i], next_oracle);
-
-                // Check shared-sample batch matches oracle byte-for-byte.
-                let si = drain_ready(&mut shared_streams[i]);
-                assert_eq!(si.len(), 1);
-                let KeyedChange::Batch(ref s_deltas) = si[0] else {
-                    panic!("expected shared Batch");
-                };
-                assert_eq!(s_deltas, &expected_deltas);
-                si[0].apply(&mut shared_maps[i]);
-                assert_eq!(shared_maps[i], next_oracle);
+                for (_, stream, map) in &mut watches[i] {
+                    let items = drain_ready(stream);
+                    assert_eq!(items.len(), 1);
+                    let KeyedChange::Batch(deltas) = &items[0] else {
+                        panic!("expected snapshot batch");
+                    };
+                    assert_eq!(deltas, &expected_deltas);
+                    items[0].apply(map);
+                    assert_eq!(*map, next_oracle);
+                }
 
                 // Check CDC batch matches oracle byte-for-byte.
                 let KeyedCdcOutcome::Batch(cdc_change) = cdc_states[i]
@@ -2919,10 +2773,10 @@ fn run_steady_validation() {
                                 }
                             }
                             Delta::Entered((k, _)) => {
-                                if let Scalar::U64(id) = k[0] {
-                                    if exited_ids_sub0.contains(&id) {
-                                        reentered_count_sub0 += 1;
-                                    }
+                                if let Scalar::U64(id) = k[0]
+                                    && exited_ids_sub0.contains(&id)
+                                {
+                                    reentered_count_sub0 += 1;
                                 }
                             }
                             Delta::Modified { .. } => {}
@@ -2957,16 +2811,15 @@ fn run_steady_validation() {
             );
         }
 
-        for tx in &full_txs {
+        for (tx, _, _) in watches.iter().flatten() {
             tx.close();
         }
-        for tx in &shared_txs {
-            tx.close();
-        }
-        drop(full_streams);
-        drop(shared_streams);
-        for hub in &hubs {
-            assert!(!hub.is_live(), "shared hub teardown failed during validation");
+        drop(watches);
+        for hub in hubs.iter().flatten() {
+            assert!(
+                !hub.is_live(),
+                "shared hub teardown failed during validation"
+            );
         }
         println!(
             "  validated steady {rows:>6} rows / {:<6} x {ticks:>2} ticks x 10 profiles (t0+t1, thresh 8..=12): exact {}/{}/{} per sub/tick",
@@ -3000,6 +2853,36 @@ fn measure<F: Fn(bool) -> RunMetrics>(run: F) -> RunMetrics {
     timed
 }
 
+fn run_wire_cases(
+    workload: Workload,
+    rows: usize,
+    subs: usize,
+    warmup: usize,
+    refreshes: usize,
+    acquisitions: &[Acquisition],
+    images: &[BeforeImage],
+) {
+    for density in [Density::Sparse, Density::Dense] {
+        for grant_mode in [GrantMode::Identical, GrantMode::Distinct] {
+            let case = WireCase {
+                workload,
+                rows,
+                subs,
+                warmup,
+                refreshes,
+                density,
+                grant_mode,
+            };
+            for &mode in acquisitions {
+                print_row(&measure(|mem| run_wire_refresh_once(case, mode, mem)));
+            }
+            for &image in images {
+                print_row(&measure(|mem| run_wire_cdc_once(case, image, mem)));
+            }
+        }
+    }
+}
+
 fn run_workload_suite(
     workload: Workload,
     refreshes_1k: usize,
@@ -3008,163 +2891,47 @@ fn run_workload_suite(
 ) {
     println!("--- Workload: {} ---", workload.label());
     print_header();
-
-    // 1,000 rows: 1, 10, 50 subs
-    for &subs in &[1, 10, 50] {
-        // Typed (identical grants, sparse & dense)
-        for density in [Density::Sparse, Density::Dense] {
-            print_row(&measure(|mem| {
-                run_typed_full_refresh_once(
-                    workload,
-                    1_000,
-                    subs,
-                    warmup,
-                    refreshes_1k,
-                    density,
-                    mem,
-                )
-            }));
-            print_row(&measure(|mem| {
-                run_typed_cdc_once(workload, 1_000, subs, warmup, refreshes_1k, density, mem)
-            }));
-        }
-        // Wire (full, shared, CDC across sparse & dense x identical & distinct)
-        for density in [Density::Sparse, Density::Dense] {
-            for grant_mode in [GrantMode::Identical, GrantMode::Distinct] {
+    for (rows, refreshes) in [(1_000, refreshes_1k), (100_000, refreshes_100k)] {
+        for subs in [1, 10, 50] {
+            for density in [Density::Sparse, Density::Dense] {
                 print_row(&measure(|mem| {
-                    run_wire_full_refresh_once(
-                        workload,
-                        1_000,
-                        subs,
-                        warmup,
-                        refreshes_1k,
-                        density,
-                        grant_mode,
-                        mem,
+                    run_typed_full_refresh_once(
+                        workload, rows, subs, warmup, refreshes, density, mem,
                     )
                 }));
                 print_row(&measure(|mem| {
-                    run_wire_shared_sample_once(
-                        workload,
-                        1_000,
-                        subs,
-                        warmup,
-                        refreshes_1k,
-                        density,
-                        grant_mode,
-                        mem,
-                    )
-                }));
-                print_row(&measure(|mem| {
-                    run_wire_cdc_once(
-                        workload,
-                        1_000,
-                        subs,
-                        warmup,
-                        refreshes_1k,
-                        density,
-                        grant_mode,
-                        mem,
-                    )
+                    run_typed_cdc_once(workload, rows, subs, warmup, refreshes, density, mem)
                 }));
             }
-        }
-        // SQLite 1k full vs shared (sparse & dense)
-        for density in [Density::Sparse, Density::Dense] {
-            print_row(&measure(|mem| {
-                run_sqlite_full_refresh_once(
-                    workload,
-                    1_000,
-                    subs,
-                    warmup,
-                    refreshes_1k,
-                    density,
-                    mem,
-                )
-            }));
-            print_row(&measure(|mem| {
-                run_sqlite_shared_sample_once(
-                    workload,
-                    1_000,
-                    subs,
-                    warmup,
-                    refreshes_1k,
-                    density,
-                    mem,
-                )
-            }));
-        }
-        // Separate slow-reader coalescing experiment
-        print_row(&measure(|mem| {
-            run_slow_reader_once(workload, 1_000, subs, 5, 32, mem)
-        }));
-    }
-
-    println!();
-
-    // 100,000 rows: 1, 10, 50 subs
-    for &subs in &[1, 10, 50] {
-        for density in [Density::Sparse, Density::Dense] {
-            print_row(&measure(|mem| {
-                run_typed_full_refresh_once(
-                    workload,
-                    100_000,
-                    subs,
-                    warmup,
-                    refreshes_100k,
-                    density,
-                    mem,
-                )
-            }));
-            print_row(&measure(|mem| {
-                run_typed_cdc_once(workload, 100_000, subs, warmup, refreshes_100k, density, mem)
-            }));
-        }
-        for density in [Density::Sparse, Density::Dense] {
-            for grant_mode in [GrantMode::Identical, GrantMode::Distinct] {
-                print_row(&measure(|mem| {
-                    run_wire_full_refresh_once(
-                        workload,
-                        100_000,
-                        subs,
-                        warmup,
-                        refreshes_100k,
-                        density,
-                        grant_mode,
-                        mem,
-                    )
-                }));
-                print_row(&measure(|mem| {
-                    run_wire_shared_sample_once(
-                        workload,
-                        100_000,
-                        subs,
-                        warmup,
-                        refreshes_100k,
-                        density,
-                        grant_mode,
-                        mem,
-                    )
-                }));
-                print_row(&measure(|mem| {
-                    run_wire_cdc_once(
-                        workload,
-                        100_000,
-                        subs,
-                        warmup,
-                        refreshes_100k,
-                        density,
-                        grant_mode,
-                        mem,
-                    )
-                }));
+            run_wire_cases(
+                workload,
+                rows,
+                subs,
+                warmup,
+                refreshes,
+                &[Acquisition::CopyAll, Acquisition::ShareTenant],
+                &[BeforeImage::Full],
+            );
+            if rows == 1_000 {
+                for density in [Density::Sparse, Density::Dense] {
+                    print_row(&measure(|mem| {
+                        run_sqlite_full_refresh_once(
+                            workload, rows, subs, warmup, refreshes, density, mem,
+                        )
+                    }));
+                    print_row(&measure(|mem| {
+                        run_sqlite_shared_sample_once(
+                            workload, rows, subs, warmup, refreshes, density, mem,
+                        )
+                    }));
+                }
             }
+            print_row(&measure(|mem| {
+                run_slow_reader_once(workload, rows, subs, 5, 32, mem)
+            }));
         }
-        print_row(&measure(|mem| {
-            run_slow_reader_once(workload, 100_000, subs, 5, 32, mem)
-        }));
+        println!();
     }
-    println!();
 }
 
 enum WorkloadChoice {
@@ -3208,15 +2975,62 @@ fn main() {
     let validate_only = args.iter().any(|a| a == "--validate");
     if validate_only {
         run_steady_validation();
+        mixed::validate();
+        mixed::policy::validate();
         return;
     }
 
     let quick = args.iter().any(|a| a == "--quick");
+    if args.iter().any(|a| a == "--policy") {
+        assert!(
+            args.iter()
+                .skip(1)
+                .all(|a| matches!(a.as_str(), "--policy" | "--quick" | "--bench")),
+            "--policy supports only --quick"
+        );
+        mixed::policy::run(quick);
+        return;
+    }
+    if args.iter().any(|a| a == "--mixed") {
+        mixed::run(&args, quick);
+        return;
+    }
     let choice = parse_workload_flag(&args, quick);
-    let refreshes_1k = parse_usize_flag(&args, "--refreshes-1k").unwrap_or(if quick { 5 } else { 15 });
+    let refreshes_1k =
+        parse_usize_flag(&args, "--refreshes-1k").unwrap_or(if quick { 5 } else { 15 });
     let refreshes_100k =
         parse_usize_flag(&args, "--refreshes-100k").unwrap_or(if quick { 3 } else { 7 });
     let warmup = parse_usize_flag(&args, "--warmup").unwrap_or(1);
+
+    let cdc_only = args.iter().any(|a| a == "--ablate-cdc");
+    if cdc_only || args.iter().any(|a| a == "--ablate") {
+        assert!(
+            !args.iter().any(|a| a == "--workload"),
+            "--ablate uses steady only"
+        );
+        let (rows, subs, refreshes) = if quick {
+            (1_000, 10, refreshes_1k)
+        } else {
+            (100_000, 50, refreshes_100k)
+        };
+        assert!(refreshes > 0, "ablation requires measured updates");
+        println!("Steady wire ablations, {warmup} warm-up ticks; group latency");
+        print_header();
+        run_wire_cases(
+            Workload::Steady,
+            rows,
+            subs,
+            warmup,
+            refreshes,
+            if cdc_only { &[] } else { &Acquisition::ALL },
+            if cdc_only {
+                &[BeforeImage::KeyOnly, BeforeImage::Full]
+            } else {
+                &[BeforeImage::Full, BeforeImage::KeyOnly]
+            },
+        );
+        return;
+    }
 
     println!("=== LinqR M4 Keyed Subscription Measurements ===");
     println!(

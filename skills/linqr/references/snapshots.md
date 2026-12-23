@@ -8,6 +8,7 @@ Use when the application tracks current state rather than cumulative arrivals; r
 | A signal and a cloneable source | Membership and projected changes | `watch_keyed_on` with a filter/projection plan and key |
 | A complete inventory on each poll | A baseline and subsequent changes | `KeyedChanges::new` over complete snapshots |
 | A signal and an application-owned async collector | A fresh complete snapshot on demand | `watch_keyed_snapshots` |
+| A complete baseline and ordered, consecutive change batches | Incremental visible membership and values | `KeyedCdcState` with one `apply_cdc_batch` per revision |
 | One row before and after an edit | A single membership transition | `filter.classify` or `filter.transition` |
 | Only newly appended records | Process each matching arrival | [Consume a feed](arrivals.md) |
 
@@ -44,6 +45,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Delta::Modified { before: (b, 800), after: (b, 700) },
     ])));
     assert!(matches!(changes.try_next().await, Err(KeyedError::Source(_))));
+    Ok(())
+}
+```
+
+## Recover from a missing revision
+
+Start from a complete authorized baseline. Pass an empty batch for a known revision with no relevant changes. If a revision is missing, fetch another complete baseline at a known revision and replace the consumer's view. The missing transitions cannot be reconstructed from current state.
+
+```rust
+use linqr_stream::{CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState};
+use std::collections::BTreeMap;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = KeyedCdcState::new(64);
+    let mut view = BTreeMap::new();
+    state.reset_baseline(CompleteSnapshot::with_revision(vec![(7, 900)], 10))?
+        .apply(&mut view);
+    assert_eq!(state.apply_cdc_batch(11, [])?, KeyedCdcOutcome::Unchanged);
+    let gap = state.apply_cdc_batch(13, [KeyedCdcOp::Exited(7)])?;
+    assert_eq!(gap, KeyedCdcOutcome::HistoryLost { expected: 12, observed: 13 });
+    assert!(!state.has_baseline());
+
+    // A successful full inventory at revision 14 replaces the stale view.
+    state.reset_baseline(CompleteSnapshot::with_revision(vec![(8, 700)], 14))?
+        .apply(&mut view);
+    assert_eq!(view, BTreeMap::from([(8, 700)]));
     Ok(())
 }
 ```

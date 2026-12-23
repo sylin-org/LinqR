@@ -15,7 +15,7 @@ use linqr::value::Timestamp;
 use linqr::Queryable;
 use std::collections::VecDeque;
 use std::fmt;
-use std::future::{Future, IntoFuture};
+use std::future::IntoFuture;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -297,18 +297,12 @@ where
         }
 
         let _budget = PollBudgetGuard::enter();
-        while crate::remaining_poll_budget() > 0 {
-            let before = crate::remaining_poll_budget();
-            let polled = {
-                let Some(stream) = &mut this.stream else {
-                    return Poll::Ready(None);
-                };
-                std::task::ready!(stream.as_mut().poll_row(cx))
+        loop {
+            let Some(stream) = &mut this.stream else {
+                return Poll::Ready(None);
             };
-            if crate::remaining_poll_budget() == before {
-                let _ = crate::consume_poll_budget();
-            }
-
+            let polled =
+                std::task::ready!(crate::poll_budgeted(cx, |cx| stream.as_mut().poll_row(cx)));
             match polled {
                 Err(err) => {
                     this.close_state();
@@ -401,43 +395,6 @@ where
                 }
             }
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-}
-
-/// Every [`WindowCount`] of a finite [`SlidingWindowCount`], in tick order, once its input ends.
-pub struct AllWindowCounts<S, T: Queryable> {
-    window: SlidingWindowCount<S, T>,
-    seen: Vec<WindowCount>,
-}
-
-impl<S, T: Queryable> Unpin for AllWindowCounts<S, T> {}
-
-impl<S, T> Future for AllWindowCounts<S, T>
-where
-    S: RowStream<Item = TimedInput<T>>,
-    T: Queryable,
-{
-    type Output = Result<Vec<WindowCount>, TimeWindowError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let _budget = PollBudgetGuard::enter();
-        while crate::remaining_poll_budget() > 0 {
-            let before = crate::remaining_poll_budget();
-            let polled = std::task::ready!(Pin::new(&mut this.window).poll_next(cx));
-            if crate::remaining_poll_budget() == before {
-                let _ = crate::consume_poll_budget();
-            }
-            match polled {
-                Some(Ok(item)) => this.seen.push(item),
-                Some(Err(err)) => return Poll::Ready(Err(err)),
-                None => return Poll::Ready(Ok(std::mem::take(&mut this.seen))),
-            }
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 }
 
@@ -447,12 +404,9 @@ where
     T: Queryable,
 {
     type Output = Result<Vec<WindowCount>, TimeWindowError>;
-    type IntoFuture = AllWindowCounts<S, T>;
+    type IntoFuture = crate::CollectStream<Self, WindowCount>;
 
     fn into_future(self) -> Self::IntoFuture {
-        AllWindowCounts {
-            window: self,
-            seen: Vec::new(),
-        }
+        crate::CollectStream::new(self)
     }
 }

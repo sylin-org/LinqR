@@ -15,6 +15,13 @@ fn drain<T, E: std::fmt::Debug>(page: Result<Option<Vec<T>>, PageError<E>>) -> R
     }
 }
 
+fn seam_eval(err: SeamError) -> EvalError {
+    match err {
+        SeamError::Eval(err) => err,
+        other => panic!("unexpected federated source failure: {other:?}"),
+    }
+}
+
 #[derive(Queryable, Clone, Debug)]
 struct Row {
     id: i64,
@@ -103,6 +110,26 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                         let want = $expected;
                         assert_eq!(rows.apply(&p).$terminal().run(), want, "Vec {p}");
                         assert_eq!(
+                            (&rows)
+                                .seam()
+                                .apply(&p)
+                                .$terminal()
+                                .run()
+                                .map_err(seam_eval),
+                            want,
+                            "sync seam {p}"
+                        );
+                        assert_eq!(
+                            (&rows)
+                                .seam_async()
+                                .apply(&p)
+                                .$terminal()
+                                .await
+                                .map_err(seam_eval),
+                            want,
+                            "async seam {p}"
+                        );
+                        assert_eq!(
                             evaluated(docs.apply(&p).$terminal().run()),
                             want,
                             "JsonDoc {p}"
@@ -132,6 +159,17 @@ async fn short_stage_sequences_preserve_results_and_first_error() -> anyhow::Res
                     evaluated(drain(docs.apply(&p).rows().pull_sync(size))),
                     expected,
                     "JsonDoc cursor {p}"
+                );
+                // A single branch isolates post-join stages from join cardinality.
+                assert_eq!(
+                    drain((&rows).seam().apply(&p).rows().pull_sync(size)).map_err(seam_eval),
+                    expected,
+                    "sync seam cursor {p}"
+                );
+                assert_eq!(
+                    drain((&rows).seam_async().apply(&p).rows().pull(size).await).map_err(seam_eval),
+                    expected,
+                    "async seam cursor {p}"
                 );
                 let sorted = plan
                     .stages()

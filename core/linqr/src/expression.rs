@@ -155,7 +155,7 @@ impl PlanArena {
     // all arrive here. Nullability belongs to the operands, including computed fields.
     pub(crate) fn compare(&mut self, op: CmpOp, left: ExprId, right: ExprId) -> ExprId {
         if let Some(error) = self.capture_error() { return self.refuse(error); }
-        if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+        if op.is_ordered() {
             return self.intern(ExprNode::Cmp(op, left, right));
         }
         let eq = if self.ty(left).nullable || self.ty(right).nullable {

@@ -22,25 +22,25 @@ pub use linqr_store::{
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use codec::{
-    arrow_schema_for, batches_to_parquet_bytes, decode_projected_batch, entities_to_record_batch,
+    arrow_schema_for, batches_to_parquet_bytes, entities_to_record_batch,
     parquet_column_name, validate_params,
 };
-use linqr::{Decimal, Queryable, RunFacts, SyncCursor};
+use linqr::{Decimal, Queryable, RunFacts};
 use linqr_store::{
-    align_enum_params, eval_fused_multi_aggregate, eval_fused_multi_count,
-    eval_fused_multi_exists, eval_fused_multi_projected, restore_output_enums, ColType, EvalError,
-    PhysicalOrdering, Real, Scalar, Schema, TerminalDemand,
+    ColType, EvalError, FieldId, FusedCursor, InputRow, InputRows, PhysicalOrdering, Real, Scalar, Schema,
 };
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::ProjectionMask;
 use parquet::basic::SortOrder;
-use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
+use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::SchemaDescriptor;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+type Rows = InputRows<ArrowRow>;
 
 /// Default number of rows written per Parquet row group.
 pub const DEFAULT_ROW_GROUP_SIZE: usize = 4096;
@@ -318,219 +318,216 @@ impl ParquetDriver {
         None
     }
 
-    fn load_relations(
-        &self,
-        plan: &ColumnarPlan,
-        relation_names: &[String],
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Vec<Scalar>>>, StorageError> {
-        let mut all_rows = Vec::with_capacity(plan.relations.len());
-        let mut delta = ParquetScanStats::default();
-
-        for rel_plan in &plan.relations {
-            let name = relation_names
-                .get(rel_plan.slot.0 as usize)
-                .ok_or_else(|| {
+    fn inputs(&self, req: &mut PhysicalRequest<'_>) -> Result<Vec<Rows>, StorageError> {
+        validate_params(&req.params)?;
+        req.align_enums();
+        let (plan, _) = compile_cached_columnar(&req.template);
+        plan.relations
+            .iter()
+            .map(|rel| {
+                let name = req.relations.get(usize::from(rel.slot.0)).ok_or_else(|| {
                     StorageError::engine(ParquetRefusal::UnknownDataset(format!(
                         "slot {}",
-                        rel_plan.slot.0
+                        rel.slot.0
                     )))
                 })?;
-            let Some(source) = self.resolve_source(name) else {
-                all_rows.push(Vec::new());
-                continue;
-            };
-            let rows = read_dataset_rows(&source, rel_plan, params, &mut delta)?;
-            all_rows.push(rows);
-        }
-
-        let mut guard = self.lock();
-        guard.stats.row_groups_total += delta.row_groups_total;
-        guard.stats.row_groups_read += delta.row_groups_read;
-        guard.stats.row_groups_skipped += delta.row_groups_skipped;
-        guard.stats.columns_total += delta.columns_total;
-        guard.stats.columns_read += delta.columns_read;
-
-        Ok(all_rows)
+                let driver = self.clone();
+                let rel = Arc::new(rel.clone());
+                Ok(match self.resolve_source(name) {
+                    None => Box::new(std::iter::empty()) as Rows,
+                    Some(DatasetSource::RecordBatches(batches)) => {
+                        self.lock().stats.row_groups_total += batches.len() as u64;
+                        Box::new(batches.into_iter().flat_map(move |batch| {
+                            driver.visit(&rel);
+                            rows_or_error(batch_rows(batch, rel.clone()))
+                        }))
+                    }
+                    Some(DatasetSource::MemoryParquet(parts)) => {
+                        let params = req.params.to_vec();
+                        Box::new(parts.into_iter().flat_map(move |bytes| {
+                            rows_or_error(driver.parquet_rows(
+                                move || Ok(bytes.clone()),
+                                rel.clone(),
+                                &params,
+                            ))
+                        }))
+                    }
+                    Some(DatasetSource::File(path)) => {
+                        let file = File::open(path).map_err(io_error)?;
+                        driver.parquet_rows(
+                            move || file.try_clone().map_err(io_error),
+                            rel,
+                            &req.params,
+                        )?
+                    }
+                })
+            })
+            .collect()
     }
-}
 
-fn read_dataset_rows(
-    source: &DatasetSource,
-    rel_plan: &RelationColumnPlan,
-    params: &[Scalar],
-    stats: &mut ParquetScanStats,
-) -> Result<Vec<Vec<Scalar>>, StorageError> {
-    match source {
-        DatasetSource::MemoryParquet(parts) => {
-            let mut out = Vec::new();
-            for bytes in parts {
-                let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).map_err(
-                    |e| StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string())),
-                )?;
-                read_from_builder(builder, rel_plan, params, stats, &mut out)?;
-            }
-            Ok(out)
-        }
-        DatasetSource::File(path) => {
-            let file = File::open(path)
-                .map_err(|e| StorageError::engine(ParquetRefusal::Io(e.to_string())))?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| {
-                StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
-            })?;
-            let mut out = Vec::new();
-            read_from_builder(builder, rel_plan, params, stats, &mut out)?;
-            Ok(out)
-        }
-        DatasetSource::RecordBatches(batches) => {
-            read_record_batches(batches, rel_plan, stats)
-        }
-    }
-}
-
-fn read_record_batches(
-    batches: &[RecordBatch],
-    rel_plan: &RelationColumnPlan,
-    stats: &mut ParquetScanStats,
-) -> Result<Vec<Vec<Scalar>>, StorageError> {
-    let schema = rel_plan.schema;
-    let width = schema.columns.len();
-    let mut out = Vec::new();
-
-    for batch in batches {
-        stats.row_groups_total += 1;
+    fn visit(&self, rel: &RelationColumnPlan) {
+        let stats = &mut self.lock().stats;
         stats.row_groups_read += 1;
-        stats.columns_total += width as u64;
-        stats.columns_read += rel_plan.demanded_columns.len() as u64;
-
-        let num_rows = batch.num_rows();
-        if num_rows == 0 {
-            continue;
-        }
-        let start = out.len();
-        out.reserve(num_rows);
-        for _ in 0..num_rows {
-            out.push(vec![Scalar::Null; width]);
-        }
-        let batch_schema = batch.schema();
-        for &col_idx in &rel_plan.demanded_columns {
-            let col_def = &schema.columns[col_idx];
-            let col_name = parquet_column_name(col_def);
-            let batch_col_idx = batch_schema.index_of(&col_name).map_err(|_| {
-                StorageError::engine(ParquetRefusal::InvalidParquet(format!(
-                    "RecordBatch missing expected column `{col_name}`"
-                )))
-            })?;
-            codec::decode_column_into(
-                col_def,
-                col_idx,
-                rel_plan.variants_for(col_idx),
-                batch.column(batch_col_idx).as_ref(),
-                &mut out[start..],
-            )?;
-        }
+        stats.columns_total += rel.schema.columns.len() as u64;
+        stats.columns_read += rel.demanded_columns.len() as u64;
     }
-    Ok(out)
+
+    fn parquet_rows<R: parquet::file::reader::ChunkReader + 'static>(
+        &self,
+        source: impl Fn() -> Result<R, StorageError> + Send + 'static,
+        rel_plan: Arc<RelationColumnPlan>,
+        params: &[Scalar],
+    ) -> Result<Rows, StorageError> {
+        let footer = ArrowReaderMetadata::load(&source()?, Default::default()).map_err(invalid)?;
+        let metadata = footer.metadata();
+        let schema = rel_plan.schema;
+        let parquet_schema = metadata.file_metadata().schema_descr();
+        let leaf_map = map_schema_leaves(schema, parquet_schema);
+
+        // Evaluate row-group statistics pruning on every row group before reading any data pages.
+        let num_rgs = metadata.num_row_groups();
+        let mut surviving_rgs = Vec::with_capacity(num_rgs);
+        for rg_idx in 0..num_rgs {
+            let rg_meta = metadata.row_group(rg_idx);
+            let keep = match &rel_plan.access {
+                None => rg_meta.num_rows() > 0,
+                Some(filter) => {
+                    let rg_stats = ParquetRowGroupStats {
+                        schema,
+                        rg_meta,
+                        parquet_schema,
+                        leaf_map: &leaf_map,
+                    };
+                    filter.may_match(schema, params, &rg_stats)
+                }
+            };
+            if keep {
+                surviving_rgs.push(rg_idx);
+            }
+        }
+        {
+            let stats = &mut self.lock().stats;
+            stats.row_groups_total += num_rgs as u64;
+            stats.row_groups_skipped += (num_rgs - surviving_rgs.len()) as u64;
+        }
+        let driver = self.clone();
+        if surviving_rgs.is_empty() || rel_plan.demanded_columns.is_empty() {
+            // Count from the footer without opening a page.
+            let batch = Arc::new(InputBatch {
+                plan: rel_plan,
+                columns: Vec::new(),
+            });
+            return Ok(Box::new(surviving_rgs.into_iter().flat_map(move |index| {
+                driver.visit(&batch.plan);
+                let n = footer.metadata().row_group(index).num_rows().max(0) as usize;
+                batch.clone().rows(n)
+            })));
+        }
+        let leaves = rel_plan
+            .demanded_columns
+            .iter()
+            .map(|&idx| {
+                leaf_map[idx].ok_or_else(|| {
+                    invalid(format!(
+                        "Parquet file missing expected column '{}'",
+                        parquet_column_name(&schema.columns[idx])
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mask = ProjectionMask::leaves(parquet_schema, leaves);
+        // Share the footer and projection. Open each reader only if the previous group ran out.
+        Ok(Box::new(surviving_rgs.into_iter().flat_map(move |index| {
+            let read = || -> Result<Rows, StorageError> {
+                let reader =
+                    ParquetRecordBatchReaderBuilder::new_with_metadata(source()?, footer.clone())
+                        .with_projection(mask.clone())
+                        .with_row_groups(vec![index])
+                        .build()
+                        .map_err(invalid)?;
+                driver.visit(&rel_plan);
+                let rel = rel_plan.clone();
+                Ok(Box::new(reader.flat_map(move |batch| {
+                    rows_or_error(
+                        batch
+                            .map_err(invalid)
+                            .and_then(|b| batch_rows(b, rel.clone())),
+                    )
+                })))
+            };
+            rows_or_error(read())
+        })))
+    }
 }
 
-fn read_from_builder<R>(
-    builder: ParquetRecordBatchReaderBuilder<R>,
-    rel_plan: &RelationColumnPlan,
-    params: &[Scalar],
-    stats: &mut ParquetScanStats,
-    out: &mut Vec<Vec<Scalar>>,
-) -> Result<(), StorageError>
-where
-    R: parquet::file::reader::ChunkReader + 'static,
-{
-    let schema = rel_plan.schema;
-    let metadata = Arc::clone(builder.metadata());
-    let parquet_schema = metadata.file_metadata().schema_descr();
-    let leaf_map = map_schema_leaves(schema, parquet_schema);
+fn io_error(e: std::io::Error) -> StorageError {
+    StorageError::engine(ParquetRefusal::Io(e.to_string()))
+}
 
-    // Evaluate row-group statistics pruning on every row group before reading any data pages.
-    let num_rgs = metadata.num_row_groups();
-    stats.row_groups_total += num_rgs as u64;
-    let mut surviving_rgs = Vec::with_capacity(num_rgs);
-    let mut surviving_rows: usize = 0;
+fn invalid(e: impl ToString) -> StorageError {
+    StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string()))
+}
 
-    for rg_idx in 0..num_rgs {
-        let rg_meta = metadata.row_group(rg_idx);
-        let keep = match &rel_plan.row_group_filter {
-            None => rg_meta.num_rows() > 0,
-            Some(filter) => {
-                let rg_stats = ParquetRowGroupStats {
-                    schema,
-                    rg_meta,
-                    parquet_schema,
-                    leaf_map: &leaf_map,
-                };
-                filter.may_match(schema, params, &rg_stats)
-            }
-        };
-        if keep {
-            surviving_rgs.push(rg_idx);
-            surviving_rows += rg_meta.num_rows().max(0) as usize;
-        } else {
-            stats.row_groups_skipped += 1;
-        }
+fn rows_or_error(rows: Result<Rows, StorageError>) -> Rows {
+    rows.unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
+}
+
+fn batch_rows(batch: RecordBatch, rel: Arc<RelationColumnPlan>) -> Result<Rows, StorageError> {
+    let n = batch.num_rows();
+    if n == 0 {
+        return Ok(Box::new(std::iter::empty()));
     }
+    let columns = rel
+        .demanded_columns
+        .iter()
+        .map(|&idx| {
+            let name = parquet_column_name(&rel.schema.columns[idx]);
+            let arr = batch
+                .column_by_name(&name)
+                .ok_or_else(|| invalid(format!("RecordBatch missing expected column '{name}'")))?;
+            Ok(arr.clone())
+        })
+        .collect::<Result<Vec<_>, StorageError>>()?;
+    Ok(Box::new(Arc::new(InputBatch { plan: rel, columns }).rows(n)))
+}
 
-    stats.row_groups_read += surviving_rgs.len() as u64;
-    stats.columns_total += (schema.columns.len() as u64) * (surviving_rgs.len() as u64);
-    stats.columns_read += (rel_plan.demanded_columns.len() as u64) * (surviving_rgs.len() as u64);
+struct InputBatch {
+    plan: Arc<RelationColumnPlan>,
+    columns: Vec<arrow_array::ArrayRef>,
+}
 
-    if surviving_rgs.is_empty() {
-        return Ok(());
+impl InputBatch {
+    fn rows(self: Arc<Self>, n: usize) -> impl Iterator<Item = Result<ArrowRow, StorageError>> {
+        (0..n).map(move |index| {
+            Ok(ArrowRow {
+                batch: self.clone(),
+                index,
+            })
+        })
     }
+}
 
-    // Zero-column fast path (e.g., unfiltered COUNT(*)): do not decode any column pages.
-    if rel_plan.demanded_columns.is_empty() {
-        let width = schema.columns.len();
-        out.reserve(surviving_rows);
-        for _ in 0..surviving_rows {
-            out.push(vec![Scalar::Null; width]);
-        }
-        return Ok(());
+struct ArrowRow {
+    batch: Arc<InputBatch>,
+    index: usize,
+}
+
+impl InputRow for ArrowRow {
+    fn read(&self, field: FieldId) -> Result<Scalar, StorageError> {
+        let plan = &self.batch.plan;
+        let idx = usize::from(field.0);
+        let pos = plan
+            .demanded_columns
+            .binary_search(&idx)
+            .expect("projected Arrow field");
+        let arr = &self.batch.columns[pos];
+        codec::decode_cell(
+            &plan.schema.columns[idx],
+            plan.variants_for(idx),
+            arr.as_ref(),
+            self.index,
+        )
     }
-
-    // Map demanded LinqR column indices to Parquet leaf indices, sorted by leaf index because
-    // `ProjectionMask::leaves` emits columns in Parquet schema order.
-    let mut leaf_and_col: Vec<(usize, usize)> = Vec::with_capacity(rel_plan.demanded_columns.len());
-    for &col_idx in &rel_plan.demanded_columns {
-        let leaf_idx = leaf_map[col_idx].ok_or_else(|| {
-            StorageError::engine(ParquetRefusal::InvalidParquet(format!(
-                "Parquet file missing expected column `{}`",
-                parquet_column_name(&schema.columns[col_idx])
-            )))
-        })?;
-        leaf_and_col.push((leaf_idx, col_idx));
-    }
-    leaf_and_col.sort_unstable_by_key(|&(leaf_idx, _)| leaf_idx);
-
-    let leaf_indices: Vec<usize> = leaf_and_col.iter().map(|&(l, _)| l).collect();
-    let projected_cols: Vec<usize> = leaf_and_col.iter().map(|&(_, c)| c).collect();
-
-    let mask = ProjectionMask::leaves(parquet_schema, leaf_indices);
-    let reader = builder
-        .with_projection(mask)
-        .with_row_groups(surviving_rgs)
-        .build()
-        .map_err(|e| StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string())))?;
-
-    for batch_res in reader {
-        let batch = batch_res
-            .map_err(|e| StorageError::engine(ParquetRefusal::InvalidParquet(e.to_string())))?;
-        decode_projected_batch(
-            schema,
-            &batch,
-            &projected_cols,
-            &|c| rel_plan.variants_for(c),
-            out,
-        )?;
-    }
-
-    Ok(())
 }
 
 fn map_schema_leaves(schema: &Schema, parquet_schema: &SchemaDescriptor) -> Vec<Option<usize>> {
@@ -745,27 +742,8 @@ fn eval_err_to_storage(err: EvalError) -> StorageError {
 }
 
 // ============================================================================
-// SyncCursor & DriverBase / SyncDriver implementations
+// DriverBase / SyncDriver implementations
 // ============================================================================
-
-/// Pull-based row cursor over a Parquet query result.
-pub struct ParquetCursor {
-    rows: std::vec::IntoIter<Vec<Scalar>>,
-    total: Option<u64>,
-}
-
-impl SyncCursor for ParquetCursor {
-    type Item = Vec<Scalar>;
-    type Error = StorageError;
-
-    fn output_total(&self) -> Option<u64> {
-        self.total
-    }
-
-    fn next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
-        Ok(self.rows.next())
-    }
-}
 
 impl DriverBase for ParquetDriver {
     type Family = linqr::SyncAdapter;
@@ -790,7 +768,7 @@ impl DriverBase for ParquetDriver {
         // mandatory scope privacy).
         let mut steps = Vec::new();
         for rel in &plan.relations {
-            if rel.row_group_filter.is_some() {
+            if rel.access.is_some() {
                 steps.push(PlanStep::new("ROW_GROUP_PRUNE", StepKind::Index));
             }
             if rel.demanded_columns.len() < rel.schema.columns.len() {
@@ -825,70 +803,28 @@ impl DriverBase for ParquetDriver {
 }
 
 impl SyncDriver for ParquetDriver {
-    type Cursor<'a> = ParquetCursor;
+    type Cursor<'a> = FusedCursor;
 
-    fn query_rows_sync(&self, req: PhysicalRequest<'_>) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        validate_params(&req.params)?;
-        let (plan, _) = compile_cached_columnar(&req.template);
-        let (params, _) = align_enum_params(&req.template, &req.params);
-        let relations = self.load_relations(&plan, req.relations, &params)?;
-        match &req.template.demand {
-            TerminalDemand::Aggregate(_) => {
-                let row = eval_fused_multi_aggregate(&req.template, &params, &relations)?;
-                let mut rows = vec![row];
-                restore_output_enums(&req.template, &mut rows);
-                Ok(rows)
-            }
-            _ => {
-                let mut rows = eval_fused_multi_projected(&req.template, &params, &relations)
-                    .map_err(eval_err_to_storage)?;
-                restore_output_enums(&req.template, &mut rows);
-                Ok(rows)
-            }
-        }
+    fn query_decoded_sync<Out: linqr_store::FromRow>(
+        &self,
+        req: PhysicalRequest<'_>,
+    ) -> Result<Vec<Out>, StorageError> {
+        self.clone().open_cursor_sync(req)?.1.decode()
     }
 
-    fn query_count_sync(&self, req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
-        validate_params(&req.params)?;
-        let (plan, _) = compile_cached_columnar(&req.template);
-        let (params, _) = align_enum_params(&req.template, &req.params);
-        let relations = self.load_relations(&plan, req.relations, &params)?;
-        eval_fused_multi_count(&req.template, &params, &relations).map_err(eval_err_to_storage)
-    }
-
-    fn query_exists_sync(&self, req: PhysicalRequest<'_>) -> Result<bool, StorageError> {
-        validate_params(&req.params)?;
-        let (plan, _) = compile_cached_columnar(&req.template);
-        let (params, _) = align_enum_params(&req.template, &req.params);
-        let relations = self.load_relations(&plan, req.relations, &params)?;
-        eval_fused_multi_exists(&req.template, &params, &relations)
-            .map_err(eval_err_to_storage)
+    fn query_count_sync(&self, mut req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
+        let inputs = self.inputs(&mut req)?;
+        req.count_inputs(inputs, eval_err_to_storage)
     }
 
     fn open_cursor_sync<'a>(
         self,
-        req: PhysicalRequest<'_>,
+        mut req: PhysicalRequest<'_>,
     ) -> Result<(RunFacts, Self::Cursor<'a>), StorageError>
     where
         Self: 'a,
     {
-        let exact = req.exact_output_total;
-        let rows = self.query_rows_sync(req)?;
-        let total = exact.then_some(rows.len() as u64);
-        let facts = match total {
-            Some(n) => RunFacts::unknown().with_output_total(n),
-            None => RunFacts::unknown(),
-        };
-        Ok((
-            facts,
-            ParquetCursor {
-                rows: rows.into_iter(),
-                total,
-            },
-        ))
+        let inputs = self.inputs(&mut req)?;
+        req.open_inputs(inputs, eval_err_to_storage)
     }
 }
-
-// Keep unused-import-free metadata reference helper for external inspection if needed.
-#[allow(dead_code)]
-fn _assert_metadata_send(_: &ParquetMetaData) {}

@@ -47,12 +47,23 @@ three distinct bottlenecks:
 
 - `KeyedCdcState<K, V>` (`KeyedCdcOp`, `KeyedCdcOutcome::{Unchanged, Batch, HistoryLost}`)
   maintains one subscription's visible keyed map across trusted, ordered `(before, after)` CDC
-  batches.
+  batches and complete answers. `KeyedChanges` uses the same state for snapshot streams.
+  The standalone `reconcile_keyed` and retained state validate and merge complete
+  answers the same way. The standalone call returns a new map. Retained state can
+  move just the changed rows into the existing map. CDC stages only touched keys.
+  `apply_snapshot` reconciles a complete answer against the current view. A tagged answer
+  establishes the revision for further CDC even when the visible result is unchanged.
+  An untagged answer preserves the lower bound for future snapshots and suspends CDC.
+  A change of authority requires a new state and a fresh authorized baseline.
 - Visible-only equality suppresses hidden-field updates and self-cancelling within-batch
   transitions. Key changes emit `Delta::Exited(old)` before `Delta::Entered(new)`.
+- Each staged write updates the visible row count against the previous staged
+  value for that key, or its committed membership on first touch. Only the final
+  count must fit. After validation, deletions and replacements move the previous
+  values into their deltas. A suppressed edit needs no delivery copy.
 - Duplicate keys and `max_rows` overflows fail atomically before mutating committed state and clear
   incremental state.
-- Any revision gap (`observed > previous + 1`) or missing revisioned baseline discards incremental
+- Any CDC revision gap (`observed > previous + 1`) or missing revisioned baseline discards incremental
   state and returns `KeyedCdcOutcome::HistoryLost { expected, observed }` explicitly so the host
   requests a fresh complete baseline via `reset_baseline`.
 - Stale revisions (`observed < previous`) fail with `KeyedError::StaleRevision` and clear state.
@@ -99,6 +110,12 @@ steady-state churn workload (`--workload steady`) and the historical growth work
        present both `before` and `after` (`8,000` JSON presentations/subscriber vs `5,000` live
        rows in `wire-shared`) and stage 4,000 keys per subscriber into a `BTreeMap`. At seven
        measured samples, nearest-rank p95 equals the maximum observed latency.
+
+The [wire ablation study](../VERIFICATION.md#wire-ablation-study) separates per-subscriber
+copies from tenant filtering. When an immutable revision is already available, borrowing
+it removes most of the sparse refresh cost attributed to shared acquisition. Skipping
+old-value JSON presentation reduced sparse CDC latency in both test orders. Dense results
+varied with test order. Both controls stay in the integration benchmark.
 
 ## Consequences
 

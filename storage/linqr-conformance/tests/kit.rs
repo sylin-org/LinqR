@@ -217,7 +217,7 @@ impl ConformanceTarget for ReferenceDriver {
         validate_seed(left_seed)?;
         validate_seed(right_seed)?;
         validate_params(params)?;
-        let count = relation_slot_count(tpl);
+        let count = tpl.relation_slots();
         let mut relations = Vec::with_capacity(count);
         relations.push(rebind_rows_to_template_enums(
             relation_rows(left_seed),

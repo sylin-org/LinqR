@@ -2,7 +2,7 @@
 
 This document tracks what has landed in [LinqR:Prelude](../VISION.md#prelude), what remains open before `1.0.0`, and the verification gaps we want to close. For the current implementation, see [Architecture](ARCHITECTURE.md), [Query reference](QUERY.md), and the [provider matrix](PROVIDERS.md#conformance-matrix).
 
-[Shipped milestones](#shipped-milestones) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
+[Shipped milestones](#shipped-milestones) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Live subscriptions](#live-subscriptions) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
 
 ## Shipped milestones
 
@@ -39,6 +39,22 @@ These open questions will be prioritized as concrete workloads require them:
 | How should queries over group members and related rows compose? | Define per-group windows, residual join predicates, and universal conditions. Cover missing matches, duplicate keys, empty groups, and independent scopes on both inputs. |
 | Which field types merit a portable representation? | For `Duration`, `SystemTime`, and collection-valued fields, specify representable range, precision, missing values, and membership semantics (including empty-list and nested quantifier cases). |
 | Which collection queries can yield earlier? | Compare time to first row and retained memory for incremental traversal, owned sets, and maps while preserving the first observable error on short reads. |
+
+## Live subscriptions
+
+**M6.4 complete. Keep read selection with the host.** The
+[shared-state study](VERIFICATION.md#one-map-for-snapshots-and-cdc-m63)
+supports continuing one authorized view across changes of input. The
+[host policy study](VERIFICATION.md#host-policy-m64) found repeatable
+regressions with both size rules. Subscriber order changed the first
+rule's choices. Averaging removed that dependency but still missed
+acquisition costs. Neither rule belongs in the library.
+
+- Revisit adaptive selection only for a concrete source that can describe the
+  available reads and their costs before fetching them. Compare against that
+  source's best fixed path, including log production when needed, worst
+  update time and peak memory. Keep one reconciliation state per subscription.
+- **Keep the [key-only projection control](VERIFICATION.md#wire-ablation-study) experimental.** Verify composite keys, veils, denied fields, key changes, and fallible projections before generalizing the shortcut.
 
 ## Adapters
 

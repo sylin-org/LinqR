@@ -14,10 +14,8 @@ pub use crate::cache::{ArtifactCache, ArtifactCacheStats, PlanCompiler};
 pub use crate::plan::{PhysicalTemplate, RelationSlot};
 
 use crate::plan::{
-    expression_is_fallible, CmpOp, ColType, ExprId, ExprNode, FieldId, ParamId, PhysicalSubquery,
-    Scalar, Schema, TypedNode, ValueKind,
+    visit_infallible_prefix, CmpOp, ColType, ExprId, ExprNode, ParamId, Scalar, Schema, TypedNode,
 };
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -186,29 +184,8 @@ pub struct KvPlan {
     pub relations: Vec<RelationKvPlan>,
 }
 
-/// Access plan and enum-ranking metadata for one [`RelationSlot`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RelationKvPlan {
-    pub slot: RelationSlot,
-    pub schema: &'static Schema,
-    pub access: KvAccess,
-    /// Authoritative enum variant tables recorded on `Field` nodes in the template.
-    pub enum_variants: Vec<(usize, &'static [&'static str])>,
-}
-
-impl RelationKvPlan {
-    /// Returns the authoritative variant table for `col_idx`.
-    pub fn variants_for(&self, col_idx: usize) -> &'static [&'static str] {
-        if let Ok(pos) = self.enum_variants.binary_search_by_key(&col_idx, |&(c, _)| c) {
-            return self.enum_variants[pos].1;
-        }
-        self.schema
-            .columns
-            .get(col_idx)
-            .and_then(|c| c.variants)
-            .unwrap_or(&[])
-    }
-}
+/// Per-input columns and B-tree access strategy.
+pub type RelationKvPlan = crate::RelationPlan<KvAccess>;
 
 /// Value-free key-access strategy for one relation slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -440,165 +417,10 @@ pub fn kv_cache_stats() -> ArtifactCacheStats {
 
 /// Compiles a [`PhysicalTemplate`] into a [`KvPlan`] without caching.
 pub fn plan_kv(tpl: &PhysicalTemplate) -> KvPlan {
-    let mut builder = KvPlanBuilder::default();
-
-    if let Some(join) = &tpl.join {
-        let mut ranges: Vec<(u16, u16, RelationSlot)> = Vec::with_capacity(1 + join.steps.len());
-        let base_width = join.base.schema.columns.len() as u16;
-        builder.register_subquery(RelationSlot(0), &join.base);
-        ranges.push((0, base_width, RelationSlot(0)));
-        for step in &join.steps {
-            builder.register_subquery(step.relation_slot, &step.right);
-            ranges.push((
-                step.left_width,
-                step.left_width + step.right_width,
-                step.relation_slot,
-            ));
-        }
-        builder.record_enum_variants_joined(&tpl.nodes, &ranges);
-        for seg in &tpl.groups {
-            for block in &seg.blocks {
-                for sj in &block.semi_joins {
-                    builder.register_subquery(sj.relation_slot, &sj.right);
-                }
-            }
-        }
-        for block in &tpl.blocks {
-            for sj in &block.semi_joins {
-                builder.register_subquery(sj.relation_slot, &sj.right);
-            }
-        }
-    } else {
-        let first_block = tpl
-            .groups
-            .first()
-            .and_then(|g| g.blocks.first())
-            .or_else(|| tpl.blocks.first());
-        let access = first_block
-            .and_then(|b| b.filter)
-            .map_or(KvAccess::FullScan, |fid| {
-                extract_kv_access(tpl.schema, &tpl.nodes, fid)
-            });
-        builder.set_slot(RelationSlot(0), tpl.schema, access);
-        builder.record_enum_variants_single(RelationSlot(0), &tpl.nodes);
-        for seg in &tpl.groups {
-            for block in &seg.blocks {
-                for sj in &block.semi_joins {
-                    builder.register_subquery(sj.relation_slot, &sj.right);
-                }
-            }
-        }
-        for block in &tpl.blocks {
-            for sj in &block.semi_joins {
-                builder.register_subquery(sj.relation_slot, &sj.right);
-            }
-        }
-    }
-
-    builder.finish()
-}
-
-#[derive(Default)]
-struct KvPlanBuilder {
-    slots: Vec<Option<KvSlotAcc>>,
-}
-
-struct KvSlotAcc {
-    schema: &'static Schema,
-    access: KvAccess,
-    enum_variants: BTreeMap<usize, &'static [&'static str]>,
-}
-
-impl KvPlanBuilder {
-    fn set_slot(&mut self, slot: RelationSlot, schema: &'static Schema, access: KvAccess) {
-        let idx = slot.0 as usize;
-        if self.slots.len() <= idx {
-            self.slots.resize_with(idx + 1, || None);
-        }
-        self.slots[idx] = Some(KvSlotAcc {
-            schema,
-            access,
-            enum_variants: BTreeMap::new(),
-        });
-    }
-
-    fn record_enum_variants_single(&mut self, slot: RelationSlot, nodes: &[TypedNode]) {
-        let acc = self.slots[slot.0 as usize].as_mut().expect("slot exists");
-        for node in nodes {
-            if let ExprNode::Field(fid) = node.op
-                && let ValueKind::Enum(meta) = node.ty.kind
-            {
-                acc.enum_variants.insert(fid.0 as usize, meta.variants);
-            }
-        }
-    }
-
-    fn record_enum_variants_joined(
-        &mut self,
-        nodes: &[TypedNode],
-        ranges: &[(u16, u16, RelationSlot)],
-    ) {
-        for node in nodes {
-            if let ExprNode::Field(fid) = node.op
-                && let ValueKind::Enum(meta) = node.ty.kind
-            {
-                for &(start, end, slot) in ranges {
-                    if fid.0 >= start && fid.0 < end {
-                        if let Some(acc) = self.slots[slot.0 as usize].as_mut() {
-                            acc.enum_variants
-                                .insert(usize::from(fid.0 - start), meta.variants);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    fn register_subquery(&mut self, slot: RelationSlot, sub: &PhysicalSubquery) {
-        let first_block = sub
-            .groups
-            .first()
-            .and_then(|g| g.blocks.first())
-            .or_else(|| sub.blocks.first());
-        let access = first_block
-            .and_then(|b| b.filter)
-            .map_or(KvAccess::FullScan, |fid| {
-                extract_kv_access(sub.schema, &sub.nodes, fid)
-            });
-        self.set_slot(slot, sub.schema, access);
-        self.record_enum_variants_single(slot, &sub.nodes);
-        for seg in &sub.groups {
-            for block in &seg.blocks {
-                for sj in &block.semi_joins {
-                    self.register_subquery(sj.relation_slot, &sj.right);
-                }
-            }
-        }
-        for block in &sub.blocks {
-            for sj in &block.semi_joins {
-                self.register_subquery(sj.relation_slot, &sj.right);
-            }
-        }
-    }
-
-    fn finish(self) -> KvPlan {
-        let relations = self
-            .slots
-            .into_iter()
-            .enumerate()
-            .map(|(idx, acc)| {
-                let acc = acc.expect("dense relation slots");
-                RelationKvPlan {
-                    slot: RelationSlot(idx as u16),
-                    schema: acc.schema,
-                    access: acc.access,
-                    enum_variants: acc.enum_variants.into_iter().collect(),
-                }
-            })
-            .collect();
-        KvPlan { relations }
-    }
+    let relations = tpl.map_inputs(|schema, nodes, filter| {
+        filter.map_or(KvAccess::FullScan, |id| extract_kv_access(schema, nodes, id))
+    });
+    KvPlan { relations }
 }
 
 #[derive(Default)]
@@ -612,76 +434,44 @@ struct KeyFieldConstraints {
 /// Extracts a sound [`KvAccess`] from the leading infallible prefix of `root`.
 /// Stops at the first fallible conjunct so skipping keys never hides an observable error.
 fn extract_kv_access(schema: &Schema, nodes: &[TypedNode], root: ExprId) -> KvAccess {
-    let mut conjuncts = Vec::new();
-    collect_leading_infallible_conjuncts(nodes, root, &mut conjuncts);
-    if conjuncts.is_empty() {
-        return KvAccess::FullScan;
-    }
-
     let mut per_key: Vec<KeyFieldConstraints> = schema
         .key
         .iter()
         .map(|_| KeyFieldConstraints::default())
         .collect();
 
-    for id in conjuncts {
-        match &nodes[id.0 as usize].op {
-            ExprNode::ConstBool(false) => return KvAccess::AlwaysEmpty,
-            ExprNode::EqNullable(a, b) => {
-                if let Some((f, p, _)) = field_param_pair(nodes, *a, *b)
-                    && let Some(pos) = schema.key.iter().position(|&k| k == f)
-                    && per_key[pos].eq.is_none()
-                {
-                    per_key[pos].eq = Some(p);
+    let mut empty = false;
+    visit_infallible_prefix(nodes, root, &mut |id| {
+        let node = &nodes[id.0 as usize].op;
+        if let Some(cmp) = node.field_comparison(nodes) {
+            let Some(pos) = schema.key.iter().position(|&k| k == cmp.field) else {
+                return;
+            };
+            let key = &mut per_key[pos];
+            match cmp.op {
+                CmpOp::Eq => {
+                    key.eq.get_or_insert(cmp.param);
                 }
-            }
-            ExprNode::Cmp(op, a, b) => {
-                if let Some((f, p, flipped)) = field_param_pair(nodes, *a, *b)
-                    && let Some(pos) = schema.key.iter().position(|&k| k == f)
-                {
-                    let op = if flipped { flip_cmp(*op) } else { *op };
-                    match op {
-                        CmpOp::Eq => {
-                            if per_key[pos].eq.is_none() {
-                                per_key[pos].eq = Some(p);
-                            }
-                        }
-                        CmpOp::Gt => {
-                            if per_key[pos].lower.is_none() {
-                                per_key[pos].lower = Some((p, false));
-                            }
-                        }
-                        CmpOp::Ge => {
-                            if per_key[pos].lower.is_none() {
-                                per_key[pos].lower = Some((p, true));
-                            }
-                        }
-                        CmpOp::Lt => {
-                            if per_key[pos].upper.is_none() {
-                                per_key[pos].upper = Some((p, false));
-                            }
-                        }
-                        CmpOp::Le => {
-                            if per_key[pos].upper.is_none() {
-                                per_key[pos].upper = Some((p, true));
-                            }
-                        }
-                        CmpOp::Ne => {}
-                    }
+                CmpOp::Gt | CmpOp::Ge => {
+                    key.lower.get_or_insert((cmp.param, cmp.op == CmpOp::Ge));
                 }
-            }
-            ExprNode::InSet(a, p) => {
-                if let ExprNode::Field(f) = nodes[a.0 as usize].op
-                    && let Some(pos) = schema.key.iter().position(|&k| k == f)
-                    && per_key[pos].in_set.is_none()
-                {
-                    per_key[pos].in_set = Some(*p);
+                CmpOp::Lt | CmpOp::Le => {
+                    key.upper.get_or_insert((cmp.param, cmp.op == CmpOp::Le));
                 }
+                CmpOp::Ne => {}
             }
-            _ => {}
+        } else if let ExprNode::InSet(a, p) = node
+            && let ExprNode::Field(f) = nodes[a.0 as usize].op
+            && let Some(pos) = schema.key.iter().position(|&k| k == f)
+        {
+            per_key[pos].in_set.get_or_insert(*p);
+        } else if matches!(node, ExprNode::ConstBool(false)) {
+            empty = true;
         }
+    });
+    if empty {
+        return KvAccess::AlwaysEmpty;
     }
-
     if schema.key.is_empty() {
         return KvAccess::FullScan;
     }
@@ -726,45 +516,6 @@ fn extract_kv_access(schema: &Schema, nodes: &[TypedNode], root: ExprId) -> KvAc
     }
 
     KvAccess::FullScan
-}
-
-fn collect_leading_infallible_conjuncts(
-    nodes: &[TypedNode],
-    id: ExprId,
-    out: &mut Vec<ExprId>,
-) -> bool {
-    if let ExprNode::And(xs) = &nodes[id.0 as usize].op {
-        for &child in xs {
-            if !collect_leading_infallible_conjuncts(nodes, child, out) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if expression_is_fallible(nodes, id) {
-        return false;
-    }
-    out.push(id);
-    true
-}
-
-fn field_param_pair(nodes: &[TypedNode], a: ExprId, b: ExprId) -> Option<(FieldId, ParamId, bool)> {
-    match (&nodes[a.0 as usize].op, &nodes[b.0 as usize].op) {
-        (ExprNode::Field(f), ExprNode::Param(p)) => Some((*f, *p, false)),
-        (ExprNode::Param(p), ExprNode::Field(f)) => Some((*f, *p, true)),
-        _ => None,
-    }
-}
-
-fn flip_cmp(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Eq => CmpOp::Eq,
-        CmpOp::Ne => CmpOp::Ne,
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
-    }
 }
 
 #[cfg(test)]

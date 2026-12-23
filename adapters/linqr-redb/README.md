@@ -10,6 +10,10 @@ Minimum supported Rust version: `1.89` (no async runtime required; supports both
 
 Open a single `.redb` file with `Redb::open(path)` or run in memory with `Redb::in_memory()`. Built on `linqr_store::kv`, it pushes leading infallible primary and composite `#[linqr(key)]` (or default `id`) predicates directly into B-tree `PointGet`, `MultiPointGet`, and lexicographic `KeyRange` scans without decoding out-of-range keys. It passes all 43 capabilities in `linqr-conformance` and composes across engines via explicit cross-source [`.seam()`](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md#compose-filters-joins-policies-proofs-and-routers) joins.
 
+Single-table queries pull entries from one read snapshot. A filter followed by `exists()` stops at the first match. Use `.rows().uncounted()` to stop a flat scan when you drop the cursor. A sort before a limit still consumes the sort input.
+
+An unfiltered count advances entries without opening their values. Scans and joins convert each field when the evaluator requests it. A join holds read guards on its surviving inputs. Forward reads continue from the previous frame and earlier fields rewind to the header. It can skip a large string or vector without constructing it. A malformed length before a requested field still fails the read. `scan_stats().entries_read` counts visited entries, including those whose values stay unopened.
+
 ## Example
 
 ```rust

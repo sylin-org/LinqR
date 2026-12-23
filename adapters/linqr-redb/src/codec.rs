@@ -1,9 +1,9 @@
 //! Compact, zero-serde binary row encoding and decoding for `linqr-redb`.
 
-use crate::RedbRefusal;
+use crate::{KvPlan, RedbRefusal};
 use linqr::ir::{ColType, ColumnDef, FieldId};
 use linqr::{Decimal, DecodeError, Queryable};
-use linqr_store::{enum_value, Real, Scalar, Schema, StorageError};
+use linqr_store::{enum_value, InputRow, Real, Scalar, StorageError};
 
 const TAG_NULL: u8 = 0;
 const TAG_BOOL: u8 = 1;
@@ -143,162 +143,153 @@ pub fn encode_entity<T: Queryable>(row: &T) -> Result<Vec<u8>, StorageError> {
     Ok(out)
 }
 
-/// Decodes a stored binary row into `Vec<Scalar>` matching `schema.columns`, validating
-/// nullability, finite floats, and enum variant names (ranked via `variants_for`).
-pub fn decode_row(
-    schema: &'static Schema,
-    bytes: &[u8],
-    variants_for: &dyn Fn(usize) -> &'static [&'static str],
-) -> Result<Vec<Scalar>, StorageError> {
-    let mut cursor = Cursor::new(bytes);
-    let count = usize::from(cursor.read_u16()?);
-    if count != schema.columns.len() {
-        return Err(StorageError::engine(DecodeError(format!(
-            "redb row has {count} columns, expected {}",
-            schema.columns.len()
-        ))));
-    }
-
-    let mut row = Vec::with_capacity(count);
-    for (col_idx, col) in schema.columns.iter().enumerate() {
-        let tag = cursor.read_u8()?;
-        if tag == TAG_NULL {
-            if !col.nullable {
-                return Err(StorageError::engine(DecodeError(format!(
-                    "NULL stored in non-nullable redb column `{}`",
-                    col.path.join(".")
-                ))));
-            }
-            row.push(Scalar::Null);
-            continue;
-        }
-        let val = decode_cell(col, col_idx, tag, variants_for, &mut cursor)?;
-        row.push(val);
-    }
-    Ok(row)
+pub(super) struct Entry {
+    pub plan: std::sync::Arc<KvPlan>,
+    pub slot: usize,
+    pub guard: redb::AccessGuard<'static, &'static [u8]>,
+    // Ordinal and byte offset of the next frame. Rewind for out-of-order reads.
+    pub next: std::cell::Cell<(usize, usize)>,
 }
 
-fn decode_cell(
-    col: &ColumnDef,
-    col_idx: usize,
-    tag: u8,
-    variants_for: &dyn Fn(usize) -> &'static [&'static str],
-    cursor: &mut Cursor<'_>,
-) -> Result<Scalar, StorageError> {
-    match (col.ty, tag) {
-        (ColType::Bool, TAG_BOOL) => Ok(Scalar::Bool(cursor.read_u8()? != 0)),
-        (ColType::I64, TAG_I64) => Ok(Scalar::I64(i64::from_le_bytes(cursor.read_array::<8>()?))),
-        (ColType::U64, TAG_U64) => Ok(Scalar::U64(u64::from_le_bytes(cursor.read_array::<8>()?))),
-        (ColType::F64, TAG_F64) => {
-            let v = f64::from_le_bytes(cursor.read_array::<8>()?);
-            if !v.is_finite() {
-                return Err(StorageError::value(RedbRefusal::NonFiniteFloat));
-            }
-            Ok(Scalar::F64(Real(if v == 0.0 { 0.0 } else { v })))
-        }
-        (ColType::Decimal, TAG_DECIMAL) => {
-            let arr = cursor.read_array::<24>()?;
-            let dec = Decimal::from_ordered_bytes(arr)
-                .ok_or_else(|| StorageError::engine(DecodeError("corrupt redb Decimal".into())))?;
-            Ok(Scalar::Decimal(dec))
-        }
-        (ColType::Text, TAG_STR) => {
-            let len = cursor.read_u32()? as usize;
-            let raw = cursor.read_slice(len)?;
-            let s = std::str::from_utf8(raw)
-                .map_err(|e| StorageError::engine(DecodeError(format!("invalid UTF-8: {e}"))))?;
-            Ok(Scalar::Str(s.to_owned()))
-        }
-        (ColType::Sym, TAG_SYM) => {
-            let len = cursor.read_u32()? as usize;
-            let raw = cursor.read_slice(len)?;
-            let name = std::str::from_utf8(raw)
-                .map_err(|e| StorageError::engine(DecodeError(format!("invalid UTF-8: {e}"))))?;
-            let variants = variants_for(col_idx);
-            enum_value(linqr::ir::EnumMeta { variants }, name).ok_or_else(|| {
-                StorageError::engine(DecodeError(format!(
-                    "unknown enum variant `{name}` in redb column `{}`",
-                    col.path.join(".")
-                )))
-            })
-        }
-        (ColType::Bytes, TAG_BYTES) => {
-            let len = cursor.read_u32()? as usize;
-            Ok(Scalar::Bytes(cursor.read_slice(len)?.to_vec()))
-        }
-        (ColType::Timestamp, TAG_TIMESTAMP) => {
-            Ok(Scalar::Timestamp(i64::from_le_bytes(cursor.read_array::<8>()?)))
-        }
-        (ColType::Date, TAG_DATE) => {
-            Ok(Scalar::Date(i32::from_le_bytes(cursor.read_array::<4>()?)))
-        }
-        (ColType::Uuid, TAG_UUID) => {
-            Ok(Scalar::Uuid(u128::from_le_bytes(cursor.read_array::<16>()?)))
-        }
-        (ColType::Vector(dim), TAG_VECTOR) => {
-            let len = cursor.read_u32()? as usize;
-            if len != usize::from(dim) {
+impl InputRow for Entry {
+    fn read(&self, field: FieldId) -> Result<Scalar, StorageError> {
+        let plan = &self.plan.relations[self.slot];
+        let value = self.guard.value();
+        let idx = usize::from(field.0);
+        let (mut next, offset) = self.next.get();
+        let mut bytes = value;
+        if next == 0 || idx < next {
+            next = 0;
+            let count = usize::from(u16::from_le_bytes(read(&mut bytes)?));
+            if count != plan.schema.columns.len() {
                 return Err(StorageError::engine(DecodeError(format!(
-                    "expected Vector<{dim}>, got length {len}"
+                    "redb row has {count} columns, expected {}",
+                    plan.schema.columns.len()
                 ))));
             }
-            let mut coords = Vec::with_capacity(len);
-            for _ in 0..len {
-                let f = f32::from_le_bytes(cursor.read_array::<4>()?);
-                if !f.is_finite() {
+        } else {
+            bytes = &value[offset..];
+        }
+        for col in &plan.schema.columns[next..idx] {
+            frame(&mut bytes, col)?;
+        }
+        let col = &plan.schema.columns[idx];
+        let raw = frame(&mut bytes, col)?;
+        self.next.set((idx + 1, value.len() - bytes.len()));
+        let Some(raw) = raw else {
+            return if col.nullable {
+                Ok(Scalar::Null)
+            } else {
+                Err(StorageError::engine(DecodeError(format!(
+                    "NULL stored in non-nullable redb column '{}'",
+                    col.path.join(".")
+                ))))
+            };
+        };
+        let mut raw = raw;
+        Ok(match col.ty {
+            ColType::Bool => Scalar::Bool(raw[0] != 0),
+            ColType::I64 => Scalar::I64(i64::from_le_bytes(read(&mut raw)?)),
+            ColType::U64 => Scalar::U64(u64::from_le_bytes(read(&mut raw)?)),
+            ColType::F64 => {
+                let v = f64::from_le_bytes(read(&mut raw)?);
+                if !v.is_finite() {
                     return Err(StorageError::value(RedbRefusal::NonFiniteFloat));
                 }
-                coords.push(if f == 0.0 { 0.0 } else { f });
+                Scalar::F64(Real(if v == 0.0 { 0.0 } else { v }))
             }
-            Ok(Scalar::Vector(linqr::VectorData::from_slice(&coords)))
+            ColType::Decimal => {
+                Scalar::Decimal(Decimal::from_ordered_bytes(read(&mut raw)?).ok_or_else(|| {
+                    StorageError::engine(DecodeError("corrupt redb Decimal".into()))
+                })?)
+            }
+            ColType::Text | ColType::Sym => {
+                let text = std::str::from_utf8(raw).map_err(|e| {
+                    StorageError::engine(DecodeError(format!("invalid UTF-8: {e}")))
+                })?;
+                if col.ty == ColType::Text {
+                    Scalar::Str(text.to_owned())
+                } else {
+                    enum_value(
+                        linqr::ir::EnumMeta {
+                            variants: plan.variants_for(idx),
+                        },
+                        text,
+                    )
+                    .ok_or_else(|| {
+                        StorageError::engine(DecodeError(format!(
+                            "unknown enum variant '{text}' in redb column '{}'",
+                            col.path.join(".")
+                        )))
+                    })?
+                }
+            }
+            ColType::Bytes => Scalar::Bytes(raw.to_vec()),
+            ColType::Timestamp => Scalar::Timestamp(i64::from_le_bytes(read(&mut raw)?)),
+            ColType::Date => Scalar::Date(i32::from_le_bytes(read(&mut raw)?)),
+            ColType::Uuid => Scalar::Uuid(u128::from_le_bytes(read(&mut raw)?)),
+            ColType::Vector(dim) => {
+                let mut coords = Vec::with_capacity(usize::from(dim));
+                while !raw.is_empty() {
+                    let f = f32::from_le_bytes(read(&mut raw)?);
+                    if !f.is_finite() {
+                        return Err(StorageError::value(RedbRefusal::NonFiniteFloat));
+                    }
+                    coords.push(if f == 0.0 { 0.0 } else { f });
+                }
+                Scalar::Vector(linqr::VectorData::from_slice(&coords))
+            }
+            _ => unreachable!("frame rejected unsupported types"),
+        })
+    }
+}
+
+fn eof() -> StorageError {
+    StorageError::engine(RedbRefusal::CorruptValue(
+        "unexpected EOF decoding row".into(),
+    ))
+}
+
+fn read<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], StorageError> {
+    let (head, tail) = bytes.split_first_chunk().ok_or_else(eof)?;
+    *bytes = tail;
+    Ok(*head)
+}
+
+/// The same bounds checks locate a skipped cell and delimit a demanded one.
+fn frame<'a>(bytes: &mut &'a [u8], col: &ColumnDef) -> Result<Option<&'a [u8]>, StorageError> {
+    let [tag] = read(bytes)?;
+    let len = match (col.ty, tag) {
+        (_, TAG_NULL) => return Ok(None),
+        (ColType::Bool, TAG_BOOL) => 1,
+        (ColType::I64, TAG_I64)
+        | (ColType::U64, TAG_U64)
+        | (ColType::F64, TAG_F64)
+        | (ColType::Timestamp, TAG_TIMESTAMP) => 8,
+        (ColType::Date, TAG_DATE) => 4,
+        (ColType::Uuid, TAG_UUID) => 16,
+        (ColType::Decimal, TAG_DECIMAL) => 24,
+        (ColType::Text, TAG_STR) | (ColType::Sym, TAG_SYM) | (ColType::Bytes, TAG_BYTES) => {
+            u32::from_le_bytes(read(bytes)?) as usize
         }
-        _ => Err(StorageError::engine(DecodeError(format!(
-            "redb column `{}` tag {tag} does not match {:?}",
-            col.path.join("."),
-            col.ty
-        )))),
-    }
-}
-
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], StorageError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .filter(|&e| e <= self.bytes.len())
-            .ok_or_else(|| {
-                StorageError::engine(RedbRefusal::CorruptValue("unexpected EOF decoding row".into()))
-            })?;
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, StorageError> {
-        Ok(self.read_slice(1)?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16, StorageError> {
-        Ok(u16::from_le_bytes(self.read_array::<2>()?))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, StorageError> {
-        Ok(u32::from_le_bytes(self.read_array::<4>()?))
-    }
-
-    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], StorageError> {
-        let slice = self.read_slice(N)?;
-        let mut arr = [0u8; N];
-        arr.copy_from_slice(slice);
-        Ok(arr)
-    }
+        (ColType::Vector(dim), TAG_VECTOR) => {
+            let n = u32::from_le_bytes(read(bytes)?);
+            if n != u32::from(dim) {
+                return Err(StorageError::engine(DecodeError(format!(
+                    "expected Vector<{dim}>, got length {n}"
+                ))));
+            }
+            usize::from(dim) * 4
+        }
+        _ => {
+            return Err(StorageError::engine(DecodeError(format!(
+                "redb column '{}' tag {tag} does not match {:?}",
+                col.path.join("."),
+                col.ty
+            ))));
+        }
+    };
+    let (raw, rest) = bytes.split_at_checked(len).ok_or_else(eof)?;
+    *bytes = rest;
+    Ok(Some(raw))
 }

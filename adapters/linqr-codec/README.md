@@ -18,6 +18,12 @@ Register an entity once with `Codec::builder()`, and `decode` validates field na
 
 ## Decoding and answering a console query
 
+The code below uses the `serde_json::json!` macro. Add its crate to the example project.
+
+```sh
+cargo add serde_json
+```
+
 This example decodes a text query for open tickets worth at least 8 points and executes it under a tenant `Permit` (hiding ticket 44, which belongs to tenant 2):
 
 ```rust

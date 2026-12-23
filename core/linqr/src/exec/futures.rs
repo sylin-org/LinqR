@@ -105,25 +105,8 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        match Pin::new(&mut this.fut).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(val)) => {
-                let report = match this.run.take() {
-                    Some(mut run) => {
-                        run.observe_item(&val);
-                        run.complete()
-                    }
-                    None => unmonitored_report(RunFacts::output(1), 1),
-                };
-                Poll::Ready(Ok((val, report)))
-            }
-            Poll::Ready(Err(err)) => {
-                if let Some(run) = this.run.take() {
-                    run.fail(&err);
-                }
-                Poll::Ready(Err(err))
-            }
-        }
+        let result = std::task::ready!(Pin::new(&mut this.fut).poll(cx));
+        Poll::Ready(finish_scalar(this.run.take(), result))
     }
 }
 
@@ -163,42 +146,60 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        match Pin::new(&mut this.fut).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(rows)) => {
-                let map = this.map.take().expect("ObserveRowsFuture polled after completion");
-                let len = rows.len() as u64;
-                if let Some(run) = this.run.as_mut() {
-                    run.report_output_total(len);
-                    for row in &rows {
-                        run.observe_item(row);
-                    }
-                }
-                match map(rows) {
-                    Ok(dest) => {
-                        let report = match this.run.take() {
-                            Some(run) => run.complete(),
-                            None => unmonitored_report(RunFacts::output(len), len),
-                        };
-                        Poll::Ready(Ok((dest, report)))
-                    }
-                    Err(err) => {
-                        if let Some(run) = this.run.take() {
-                            run.fail(&err);
-                        }
-                        Poll::Ready(Err(err))
-                    }
-                }
-            }
-            Poll::Ready(Err(err)) => {
-                this.map = None;
-                if let Some(run) = this.run.take() {
-                    run.fail(&err);
-                }
-                Poll::Ready(Err(err))
-            }
+        let result = std::task::ready!(Pin::new(&mut this.fut).poll(cx));
+        let map = this
+            .map
+            .take()
+            .expect("ObserveRowsFuture polled after completion");
+        Poll::Ready(finish_rows(this.run.take(), result, map))
+    }
+}
+
+// Dispatch owns start and cancellation. Once a result exists, synchronous and
+// asynchronous execution report the same items and exactly one terminal event.
+#[inline]
+fn finish<Item, Out, Err: Display, Mon: Observe<Item>>(
+    run: Option<ActiveRun<Item, Mon>>,
+    result: Result<Out, Err>,
+    yielded: u64,
+) -> Result<(Out, RunReport), Err> {
+    match (run, result) {
+        (Some(run), Ok(value)) => Ok((value, run.complete())),
+        (Some(run), Err(err)) => {
+            run.fail(&err);
+            Err(err)
+        }
+        (None, result) => {
+            result.map(|v| (v, unmonitored_report(RunFacts::output(yielded), yielded)))
         }
     }
+}
+
+#[inline]
+fn finish_scalar<Out, Err: Display, Mon: Observe<Out>>(
+    mut run: Option<ActiveRun<Out, Mon>>,
+    result: Result<Out, Err>,
+) -> Result<(Out, RunReport), Err> {
+    if let (Some(run), Ok(value)) = (&mut run, &result) {
+        run.observe_item(value);
+    }
+    finish(run, result, 1)
+}
+
+#[inline]
+fn finish_rows<Out, Dest, Err: Display, Mon: Observe<Out>>(
+    mut run: Option<ActiveRun<Out, Mon>>,
+    rows: Result<Vec<Out>, Err>,
+    map: impl FnOnce(Vec<Out>) -> Result<Dest, Err>,
+) -> Result<(Dest, RunReport), Err> {
+    let len = rows.as_ref().map_or(0, |rows| rows.len() as u64);
+    if let (Some(run), Ok(rows)) = (&mut run, &rows) {
+        run.report_output_total(len);
+        for row in rows {
+            run.observe_item(row);
+        }
+    }
+    finish(run, rows.and_then(map), len)
 }
 
 #[inline]
@@ -206,22 +207,8 @@ pub(crate) fn run_sync_scalar<Out, Err: Display, Mon: Observe<Out>>(
     monitor: Mon,
     f: impl FnOnce() -> Result<Out, Err>,
 ) -> Result<(Out, RunReport), Err> {
-    if !Mon::ACTIVE {
-        let val = f()?;
-        return Ok((val, unmonitored_report(RunFacts::output(1), 1)));
-    }
-    let mut run = ActiveRun::begin(monitor, Instant::now(), RunFacts::output(1));
-    match f() {
-        Ok(val) => {
-            run.observe_item(&val);
-            let report = run.complete();
-            Ok((val, report))
-        }
-        Err(err) => {
-            run.fail(&err);
-            Err(err)
-        }
-    }
+    let run = Mon::ACTIVE.then(|| ActiveRun::begin(monitor, Instant::now(), RunFacts::output(1)));
+    finish_scalar(run, f())
 }
 
 #[inline]
@@ -230,34 +217,80 @@ pub(crate) fn run_sync_rows<Out, Dest, Err: Display, Mon: Observe<Out>>(
     fetch: impl FnOnce() -> Result<Vec<Out>, Err>,
     map: impl FnOnce(Vec<Out>) -> Result<Dest, Err>,
 ) -> Result<(Dest, RunReport), Err> {
-    if !Mon::ACTIVE {
-        let rows = fetch()?;
-        let len = rows.len() as u64;
-        let dest = map(rows)?;
-        return Ok((dest, unmonitored_report(RunFacts::output(len), len)));
-    }
-    let mut run = ActiveRun::begin(monitor, Instant::now(), RunFacts::unknown());
-    match fetch() {
-        Ok(rows) => {
-            run.report_output_total(rows.len() as u64);
-            for row in &rows {
-                run.observe_item(row);
-            }
-            match map(rows) {
-                Ok(dest) => {
-                    let report = run.complete();
-                    Ok((dest, report))
-                }
-                Err(err) => {
-                    run.fail(&err);
-                    Err(err)
-                }
-            }
-        }
-        Err(err) => {
-            run.fail(&err);
-            Err(err)
-        }
-    }
+    let run = Mon::ACTIVE.then(|| ActiveRun::begin(monitor, Instant::now(), RunFacts::unknown()));
+    finish_rows(run, fetch(), map)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitor::Progress;
+    use std::future::{pending, ready};
+    use std::task::Waker;
+
+    #[derive(Default)]
+    struct Log(Vec<&'static str>);
+
+    impl Observe<u32> for Log {
+        fn on_start(&mut self, _: RunFacts) {
+            self.0.push("start");
+        }
+        fn on_item(&mut self, _: &u32, _: Progress) {
+            self.0.push("row");
+        }
+        fn on_finish(&mut self, _: RunReport) {
+            self.0.push("finish");
+        }
+        fn on_error(&mut self, _: &dyn Display, _: Progress) {
+            self.0.push("error");
+        }
+        fn on_cancel(&mut self, _: Progress) {
+            self.0.push("cancel");
+        }
+    }
+
+    #[test]
+    fn sync_and_async_row_observation_agree_even_when_the_terminal_map_fails() {
+        let mut cx = Context::from_waker(Waker::noop());
+        for input in [Err("fetch"), Ok(vec![1, 2])] {
+            let mut sync = Log::default();
+            let mut native = Log::default();
+            let reject = |_: Vec<u32>| Err::<(), _>("map");
+            let expected = run_sync_rows(&mut sync, || input.clone(), reject).unwrap_err();
+            let mut fut = ObserveRowsFuture::new(
+                ready(input),
+                &mut native,
+                Instant::now(),
+                RunFacts::unknown(),
+                reject,
+            );
+            let Poll::Ready(Err(actual)) = Pin::new(&mut fut).poll(&mut cx) else {
+                panic!("expected terminal error");
+            };
+            drop(fut);
+            assert_eq!(actual, expected);
+            assert_eq!(native.0, sync.0);
+            if expected == "fetch" {
+                assert_eq!(sync.0, ["start", "error"]);
+            } else {
+                assert_eq!(sync.0, ["start", "row", "row", "error"]);
+            }
+        }
+    }
+
+    #[test]
+    fn pending_observation_cancels_once_without_mapping_or_finishing() {
+        let mut log = Log::default();
+        let mut fut = ObserveRowsFuture::new(
+            pending::<Result<Vec<u32>, &str>>(),
+            &mut log,
+            Instant::now(),
+            RunFacts::unknown(),
+            |_: Vec<u32>| -> Result<(), &str> { panic!("unexpected map") },
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+        drop(fut);
+        assert_eq!(log.0, ["start", "cancel"]);
+    }
+}

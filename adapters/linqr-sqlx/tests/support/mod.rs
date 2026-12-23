@@ -1,4 +1,4 @@
-use linqr_conformance::{relation_slot_count, ConformanceTarget, TckEntity};
+use linqr_conformance::{ConformanceTarget, TckEntity};
 use linqr_store::{decode_rows, AsyncDriver, PhysicalTemplate, Scalar, StorageError};
 use tokio::runtime::Runtime;
 
@@ -96,7 +96,7 @@ impl<F: Load> ConformanceTarget for Target<'_, F> {
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let (driver, lhs) = self.fixture.load(0, left)?;
         let (_, rhs) = self.fixture.load(1, right)?;
-        let mut tables = vec![rhs; relation_slot_count(tpl)];
+        let mut tables = vec![rhs; tpl.relation_slots()];
         tables[0] = lhs;
         self.rt
             .block_on(driver.query_rows_async(tpl.clone(), params.to_vec(), tables, false))

@@ -97,6 +97,23 @@ for tables, relationships and joins. The driver receives a `PhysicalRequest` wit
 value-free template and this invocation's arguments and relation names. Keep readers,
 queue state and cancellation handles local to the run.
 
+For a synchronous adapter that uses the fused evaluator, pass one `InputRows<T>`
+per relation to `PhysicalRequest::open_inputs` or `count_inputs`. Implement
+[`InputRow`](../storage/linqr-store/src/plan/eval.rs) on a native candidate
+that keeps its backing data alive through sorting and joins. A candidate can
+own a read guard, an Arrow batch handle or a JSON point. It needs only a
+fallible field reader. Use `RelationPlan::demanded_columns`
+to restrict the fetch. In `read`, convert the requested physical field and
+preserve any codec error. Reads can repeat or arrive out of order. Keep the
+result stable for the lifetime of the candidate. A join can reuse one key
+or predicate result across many matches. After checking keys, the evaluator
+can use match counts to answer a count or advance to an offset without
+requesting any projected fields for skipped combinations. When a fold
+depends only on earlier branches, a single operand read can serve a run
+of consecutive matches. Leave
+short-circuiting, windows, join matches and projection checks to the evaluator. See the
+[Arrow implementation](../adapters/linqr-parquet/src/lib.rs).
+
 Read `LogicalPlan::reduction()` for the terminal operation. One count implementation
 serves `count`, `exists`, `every`, `none`, `at_least` and `is_unique`.
 The plan supplies `count_limit()`. Return the bounded count and let the terminal

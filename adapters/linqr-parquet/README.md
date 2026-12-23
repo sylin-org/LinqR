@@ -10,6 +10,10 @@ Minimum supported Rust version: `1.89` (no async runtime required; supports both
 
 `linqr-parquet` decodes only the leaf columns referenced by a query using Parquet `ProjectionMask`, skips non-matching row groups via infallible stage-0 and mandatory-scope min/max and null-count statistics without changing two-valued predicate or arithmetic-error semantics, and passes all 43 capabilities in `linqr-conformance`. You can join Parquet datasets with other backends using explicit cross-source [`.seam()`](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md#compose-filters-joins-policies-proofs-and-routers) joins.
 
+A single-dataset scan opens surviving row groups as needed. Arrow reads batches, and LinqR converts only the rows the query reaches. An unfiltered count uses footer row counts without decoding column pages. In `scan_stats()`, `row_groups_skipped` counts groups excluded by pruning. An early stop can leave other groups neither read nor pruned.
+
+The physical plan includes fields used by filters, ordering, joins and checked expressions. For example, a count over a fallible division still needs its operands. For a single dataset, a sort followed by `take(1)` evaluates the sort keys on every candidate but converts projection-only cells on just the winning row. A join retains batch handles and row positions so an unmatched row can skip its output cells. Arrow can still read the projected columns for a whole batch.
+
 ## Example
 
 ```rust

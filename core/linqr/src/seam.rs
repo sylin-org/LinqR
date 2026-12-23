@@ -23,12 +23,13 @@
 //!   [`SEAM_IN_BATCH`] rows from a live database cursor and batch-probe right branches per chunk so
 //!   early-stopping reads (`take(k)`, `rows().pull(n)`) never materialize an entire left table.
 
+use crate::collections::prepared::{RowSelection, try_retain};
 use crate::entity::{FromRow, Queryable};
 use crate::exec::{AsyncAdapter, InMemory, SyncAdapter};
 use crate::ir::{
-    eval_fields, eval_post_group_stages, AggregateAcc, DecodeError, EvalError, ExprId, ExprNode,
-    FieldId, GroupFold, LogicalPlan, LogicalStage, Plan, Projected, Scalar, ScalarRow, SortSpec,
-    TypedNode,
+    scalar_value, select_scalar_rows, AggregateAcc, DecodeError,
+    EvalError, ExprId, ExprNode, FieldId, LogicalPlan, LogicalStage, Plan, Projected,
+    Scalar, ScalarRow,
 };
 use crate::join::{
     JoinBackend, JoinExpression, JoinSource, JoinStart, JoinTree, JoinedSource, RelationshipBackend,
@@ -40,7 +41,6 @@ use crate::rows::{AsyncCursor, ReadyCursor, RowSource, SyncCursor, SyncRowSource
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::{ready, Future, Ready};
-use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -92,10 +92,7 @@ impl From<DecodeError> for SeamError {
 }
 
 /// One disjoint key-pushdown batch of conjunctive `col IN (...)` filters for a right branch.
-#[derive(Clone, Debug)]
-struct PushdownBatch {
-    filters: Vec<(FieldId, Vec<Scalar>)>,
-}
+type PushdownBatch = Vec<(FieldId, Vec<Scalar>)>;
 
 type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
@@ -104,7 +101,7 @@ type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 // ============================================================================
 
 type SyncLeafFn<'a> = Arc<
-    dyn Fn(&[FieldId], Option<&[PushdownBatch]>) -> Result<Vec<ScalarRow>, SeamError> + 'a,
+    dyn Fn(&[FieldId], Option<Vec<PushdownBatch>>) -> Result<Vec<ScalarRow>, SeamError> + 'a,
 >;
 
 type SyncChunkPull<'a> = Box<dyn FnMut() -> Result<Option<Vec<ScalarRow>>, SeamError> + 'a>;
@@ -275,18 +272,6 @@ impl<'a, T: Queryable> JoinStart for &AsyncSeam<'a, T> {}
 // Plan inspection, pushdown & `.having()` helpers
 // ============================================================================
 
-fn plan_has_skip_or_take<T: Queryable>(plan: &LogicalPlan<T>) -> bool {
-    plan.stages()
-        .iter()
-        .any(|s| matches!(s, LogicalStage::Skip(_) | LogicalStage::Take(_)))
-}
-
-fn plan_needs_barrier<T: Queryable>(plan: &LogicalPlan<T>) -> bool {
-    plan.stages()
-        .iter()
-        .any(|s| matches!(s, LogicalStage::Sort(_) | LogicalStage::Group(_)))
-}
-
 /// When a right branch was qualified via `.having(..)`, extracts the group key `FieldId`s in
 /// projection order.
 fn group_key_fields<T: Queryable>(plan: &LogicalPlan<T>) -> Option<Vec<FieldId>> {
@@ -308,24 +293,32 @@ fn group_key_fields<T: Queryable>(plan: &LogicalPlan<T>) -> Option<Vec<FieldId>>
     })
 }
 
-fn remap_grouped_rows(
-    rows: Vec<ScalarRow>,
-    group_keys: &[FieldId],
-    needed: &[FieldId],
-) -> Vec<ScalarRow> {
-    rows.into_iter()
-        .map(|row| {
-            let mut mapped = Vec::with_capacity(needed.len());
-            for &want in needed {
-                if let Some(pos) = group_keys.iter().position(|&k| k == want) {
-                    mapped.push(row.0.get(pos).cloned().unwrap_or(Scalar::Null));
-                } else {
-                    mapped.push(Scalar::Null);
-                }
-            }
-            ScalarRow(mapped)
-        })
-        .collect()
+fn append_branch_rows(
+    out: &mut Vec<ScalarRow>,
+    mut rows: Vec<ScalarRow>,
+    group_keys: Option<&[FieldId]>,
+    fields: &[FieldId],
+) {
+    if let Some(keys) = group_keys {
+        // Qualified semi-joins return group keys in grouping order.
+        for row in &mut rows {
+            row.0 = fields
+                .iter()
+                .map(|want| {
+                    keys.iter()
+                        .position(|k| k == want)
+                        .and_then(|pos| row.0.get_mut(pos))
+                        .map(|value| std::mem::replace(value, Scalar::Null))
+                        .unwrap_or(Scalar::Null)
+                })
+                .collect();
+        }
+    }
+    if out.is_empty() {
+        *out = rows;
+    } else {
+        out.extend(rows);
+    }
 }
 
 /// Appends conjunctive `InSet` filters to `base`. When `base` contains a `Group` stage (from
@@ -333,17 +326,14 @@ fn remap_grouped_rows(
 /// filters groups server-side before aggregation.
 fn apply_pushdown_filters<T: Queryable>(
     base: &LogicalPlan<T>,
-    filters: &[(FieldId, Vec<Scalar>)],
+    filters: PushdownBatch,
 ) -> LogicalPlan<T> {
     let mut plan = base.clone();
-    if filters.is_empty() {
-        return plan;
-    }
     let data = plan.data_mut();
     let mut conjuncts = Vec::with_capacity(filters.len());
     for (key_fid, values) in filters {
-        let field = data.arena.intern(ExprNode::Field(*key_fid));
-        let pid = data.arena.alloc_param_id(Scalar::List(values.clone()));
+        let field = data.arena.intern(ExprNode::Field(key_fid));
+        let pid = data.arena.alloc_param_id(Scalar::List(values));
         conjuncts.push(data.arena.intern(ExprNode::InSet(field, pid)));
     }
     let pred = if conjuncts.len() == 1 {
@@ -361,6 +351,31 @@ fn apply_pushdown_filters<T: Queryable>(
         data.stages.push(LogicalStage::Filter(pred));
     }
     plan
+}
+
+// No probe means one complete read. An empty probe has no non-null keys
+// and needs no read. Each batch transfers its values into one request.
+fn branch_plans<'a, T: Queryable>(
+    base: &'a LogicalPlan<T>,
+    batches: Option<Vec<PushdownBatch>>,
+    fields: &'a [FieldId],
+    grouped: bool,
+) -> impl Iterator<Item = Result<LogicalPlan<T>, DecodeError>> + 'a {
+    let full = batches.is_none().then(|| base.clone());
+    full.into_iter()
+        .chain(
+            batches
+                .into_iter()
+                .flatten()
+                .map(|batch| apply_pushdown_filters(base, batch)),
+        )
+        .map(move |plan| {
+            if grouped {
+                Ok(plan)
+            } else {
+                select_branch_fields(plan, fields).map(Into::into)
+            }
+        })
 }
 
 fn select_branch_fields<T: Queryable>(
@@ -435,65 +450,46 @@ impl AsyncChunkStream for VecChunkStream {
     }
 }
 
+fn fetch_sync<S: Executor>(
+    source: &S,
+    base: &LogicalPlan<S::Entity>,
+    fields: &[FieldId],
+    pushdown: Option<Vec<PushdownBatch>>,
+) -> Result<Vec<ScalarRow>, SeamError>
+where
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    let keys = group_key_fields(base);
+    let mut out = Vec::new();
+    for request in branch_plans(base, pushdown, fields, keys.is_some()) {
+        let rows = source
+            .exec_fetch::<ScalarRow>(&request?, Fetch::All)
+            .map_err(|e| SeamError::Branch(Box::new(e)))?;
+        append_branch_rows(&mut out, rows, keys.as_deref(), fields);
+    }
+    Ok(out)
+}
+
 fn build_sync_leaf<'a, S>(source: S, base_plan: LogicalPlan<S::Entity>) -> SeamSyncBackend<'a>
 where
-    S: Executor + SyncRowSource<ScalarRow, Projected, Item = ScalarRow, Error = <S as Executor>::Error> + Clone + 'a,
+    S: Executor
+        + SyncRowSource<ScalarRow, Projected, Item = ScalarRow, Error = <S as Executor>::Error>
+        + Clone
+        + 'a,
     <S as Executor>::Error: std::error::Error + Send + Sync + 'static,
 {
-    let has_skip_or_take = plan_has_skip_or_take(&base_plan);
+    let has_skip_or_take = base_plan.has_window();
     let fetch_source = source.clone();
     let fetch_plan = base_plan.clone();
-    let fetch: SyncLeafFn<'a> = Arc::new(move |needed, pushdown| {
-        let needed_slice = if needed.is_empty() {
-            vec![FieldId(0)]
-        } else {
-            needed.to_vec()
-        };
-        let grouped_keys = group_key_fields(&fetch_plan);
-        let exec_one = |plan: LogicalPlan<S::Entity>| -> Result<Vec<ScalarRow>, SeamError> {
-            if let Some(ref gk) = grouped_keys {
-                let raw = fetch_source
-                    .exec_fetch::<ScalarRow>(&plan, Fetch::All)
-                    .map_err(|e| SeamError::Branch(Box::new(e)))?;
-                Ok(remap_grouped_rows(raw, gk, &needed_slice))
-            } else {
-                let projected = select_branch_fields(plan, &needed_slice)?;
-                fetch_source
-                    .exec_fetch::<ScalarRow>(&projected, Fetch::All)
-                    .map_err(|e| SeamError::Branch(Box::new(e)))
-            }
-        };
-
-        if let Some(batches) = pushdown {
-            if !has_skip_or_take {
-                if batches.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let mut all = Vec::new();
-                for batch in batches {
-                    if batch.filters.iter().any(|(_, vals)| vals.is_empty()) {
-                        continue;
-                    }
-                    let filtered = apply_pushdown_filters(&fetch_plan, &batch.filters);
-                    all.extend(exec_one(filtered)?);
-                }
-                return Ok(all);
-            }
-        }
-        exec_one(fetch_plan.clone())
-    });
+    let fetch: SyncLeafFn<'a> =
+        Arc::new(move |needed, pushdown| fetch_sync(&fetch_source, &fetch_plan, needed, pushdown));
 
     let stream_source = source;
     let stream_plan = base_plan;
     let stream_fetch = Arc::clone(&fetch);
     let stream: SyncStreamFn<'a> = Arc::new(move |needed| {
-        let needed_slice = if needed.is_empty() {
-            vec![FieldId(0)]
-        } else {
-            needed.to_vec()
-        };
         if stream_plan.has_group() {
-            let mut all: VecDeque<ScalarRow> = (stream_fetch)(&needed_slice, None)?.into();
+            let mut all: VecDeque<ScalarRow> = (stream_fetch)(needed, None)?.into();
             return Ok(Box::new(move || {
                 if all.is_empty() {
                     return Ok(None);
@@ -502,7 +498,7 @@ where
                 Ok(Some(all.drain(..take).collect()))
             }));
         }
-        let projected = select_branch_fields(stream_plan.clone(), &needed_slice)?;
+        let projected = select_branch_fields(stream_plan.clone(), needed)?;
         let (_, cursor) = stream_source
             .clone()
             .open_rows_sync_with_options(projected, false)
@@ -555,65 +551,24 @@ where
     <S as AsyncExecutor>::Error: std::error::Error + Send + Sync + 'static,
     S::FetchFuture<ScalarRow>: Send,
 {
-    let has_skip_or_take = plan_has_skip_or_take(&base_plan);
+    let has_skip_or_take = base_plan.has_window();
     let fetch_source = source.clone();
     let fetch_plan = base_plan.clone();
     let fetch: AsyncLeafFn<'a> = Arc::new(move |needed, pushdown| {
         let source = fetch_source.clone();
         let base_plan = fetch_plan.clone();
         Box::pin(async move {
-            let needed_slice = if needed.is_empty() {
-                vec![FieldId(0)]
-            } else {
-                needed
-            };
-            let grouped_keys = group_key_fields(&base_plan);
-
-            if let Some(batches) = pushdown {
-                if !has_skip_or_take {
-                    if batches.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    let mut all = Vec::new();
-                    for batch in batches {
-                        if batch.filters.iter().any(|(_, vals)| vals.is_empty()) {
-                            continue;
-                        }
-                        let filtered = apply_pushdown_filters(&base_plan, &batch.filters);
-                        if let Some(ref gk) = grouped_keys {
-                            let raw = source
-                                .clone()
-                                .fetch_async::<ScalarRow>(filtered, Fetch::All)
-                                .await
-                                .map_err(|e| SeamError::Branch(Box::new(e)))?;
-                            all.extend(remap_grouped_rows(raw, gk, &needed_slice));
-                        } else {
-                            let projected = select_branch_fields(filtered, &needed_slice)?;
-                            let raw = source
-                                .clone()
-                                .fetch_async::<ScalarRow>(projected.into(), Fetch::All)
-                                .await
-                                .map_err(|e| SeamError::Branch(Box::new(e)))?;
-                            all.extend(raw);
-                        }
-                    }
-                    return Ok(all);
-                }
-            }
-
-            if let Some(ref gk) = grouped_keys {
-                let raw = source
-                    .fetch_async::<ScalarRow>(base_plan, Fetch::All)
+            let keys = group_key_fields(&base_plan);
+            let mut out = Vec::new();
+            for request in branch_plans(&base_plan, pushdown, &needed, keys.is_some()) {
+                let rows = source
+                    .clone()
+                    .fetch_async::<ScalarRow>(request?, Fetch::All)
                     .await
                     .map_err(|e| SeamError::Branch(Box::new(e)))?;
-                Ok(remap_grouped_rows(raw, gk, &needed_slice))
-            } else {
-                let projected = select_branch_fields(base_plan, &needed_slice)?;
-                source
-                    .fetch_async::<ScalarRow>(projected.into(), Fetch::All)
-                    .await
-                    .map_err(|e| SeamError::Branch(Box::new(e)))
+                append_branch_rows(&mut out, rows, keys.as_deref(), &needed);
             }
+            Ok(out)
         })
     });
 
@@ -625,19 +580,14 @@ where
         let base_plan = stream_plan.clone();
         let fetch = Arc::clone(&stream_fetch);
         Box::pin(async move {
-            let needed_slice = if needed.is_empty() {
-                vec![FieldId(0)]
-            } else {
-                needed
-            };
             if base_plan.has_group() {
-                let rows = (fetch)(needed_slice, None).await?;
+                let rows = (fetch)(needed, None).await?;
                 let out: Box<dyn AsyncChunkStream + 'a> = Box::new(VecChunkStream {
                     rows: rows.into(),
                 });
                 return Ok(out);
             }
-            let projected = select_branch_fields(base_plan, &needed_slice)?;
+            let projected = select_branch_fields(base_plan, &needed)?;
             let (_, cursor) = source
                 .open_rows_with_options(projected, false)
                 .await
@@ -744,13 +694,16 @@ where
         + 'a,
     <S as Executor>::Error: std::error::Error + Send + Sync + 'static,
 {
-    let has_skip_or_take = plan_has_skip_or_take(&base_plan);
+    let has_skip_or_take = base_plan.has_window();
     let fetch_source = source.clone();
     let fetch_plan = base_plan.clone();
     let fetch: AsyncLeafFn<'a> = Arc::new(move |needed, pushdown| {
-        let sync_leaf = build_sync_leaf(fetch_source.clone(), fetch_plan.clone());
-        let res = (sync_leaf.fetch)(&needed, pushdown.as_deref());
-        Box::pin(ready(res))
+        Box::pin(ready(fetch_sync(
+            &fetch_source,
+            &fetch_plan,
+            &needed,
+            pushdown,
+        )))
     });
 
     let stream_source = source;
@@ -761,19 +714,14 @@ where
         let base_plan = stream_plan.clone();
         let fetch = Arc::clone(&stream_fetch);
         Box::pin(async move {
-            let needed_slice = if needed.is_empty() {
-                vec![FieldId(0)]
-            } else {
-                needed
-            };
             if base_plan.has_group() {
-                let rows = (fetch)(needed_slice, None).await?;
+                let rows = (fetch)(needed, None).await?;
                 let out: Box<dyn AsyncChunkStream + 'a> = Box::new(VecChunkStream {
                     rows: rows.into(),
                 });
                 return Ok(out);
             }
-            let projected = select_branch_fields(base_plan, &needed_slice)?;
+            let projected = select_branch_fields(base_plan, &needed)?;
             let (_, cursor) = source
                 .open_rows_sync_with_options(projected, false)
                 .map_err(|e| SeamError::Branch(Box::new(e)))?;
@@ -906,181 +854,6 @@ where
 // Column pruning, composite pushdown, hash join & semi-join kernels
 // ============================================================================
 
-/// Canonical hash/equality key for join equijoin tuples.
-#[derive(Clone, Debug)]
-struct JoinKey(Scalar);
-
-impl PartialEq for JoinKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl Eq for JoinKey {}
-
-impl Hash for JoinKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(&self.0).hash(state);
-        match &self.0 {
-            Scalar::Null => {}
-            Scalar::Bool(b) => b.hash(state),
-            Scalar::I64(n) => n.hash(state),
-            Scalar::U64(n) => n.hash(state),
-            Scalar::F64(r) => {
-                let f = if r.0 == 0.0 { 0.0f64 } else { r.0 };
-                f.to_bits().hash(state);
-            }
-            Scalar::Str(s) => s.hash(state),
-            Scalar::Sym(s) => s.ord.hash(state),
-            Scalar::Bytes(b) => b.hash(state),
-            Scalar::Date(d) => d.hash(state),
-            Scalar::Timestamp(t) => t.hash(state),
-            Scalar::Uuid(u) => u.hash(state),
-            Scalar::Decimal(d) => d.to_ordered_bytes().hash(state),
-            Scalar::Vector(v) => v.hash(state),
-            Scalar::List(_) | Scalar::Invalid(_) => {}
-        }
-    }
-}
-
-/// Builds disjoint `PushdownBatch` partitions across single or composite equijoin `key_pairs`.
-///
-/// Returns:
-/// - `None` when `key_pairs` is empty (non-equijoin predicate).
-/// - `Some(vec![])` when zero left rows have all non-null equijoin keys (zero right queries needed!).
-/// - `Some(batches)` partitioning the highest-cardinality equijoin column into mutually disjoint
-///   chunks of [`SEAM_IN_BATCH`] and attaching co-occurring `IN (...)` filters on every secondary
-///   composite key column.
-fn build_pushdown_batches(
-    left_rows: &[Vec<Scalar>],
-    key_pairs: &[(FieldId, FieldId)],
-) -> Option<Vec<PushdownBatch>> {
-    if key_pairs.is_empty() {
-        return None;
-    }
-    let valid_rows: Vec<&Vec<Scalar>> = left_rows
-        .iter()
-        .filter(|row| {
-            key_pairs
-                .iter()
-                .all(|&(l_fid, _)| !matches!(row[usize::from(l_fid.0)], Scalar::Null))
-        })
-        .collect();
-    if valid_rows.is_empty() {
-        return Some(Vec::new());
-    }
-
-    // Pick the equijoin column with the most distinct values to partition disjointly.
-    let mut primary_idx = 0usize;
-    let mut best_distinct = 0usize;
-    let mut primary_values_by_col: Vec<Vec<Scalar>> = Vec::with_capacity(key_pairs.len());
-    for &(l_fid, _) in key_pairs {
-        let mut seen = HashSet::<JoinKey>::new();
-        let mut vals = Vec::new();
-        for row in &valid_rows {
-            let v = &row[usize::from(l_fid.0)];
-            if seen.insert(JoinKey(v.clone())) {
-                vals.push(v.clone());
-            }
-        }
-        if vals.len() > best_distinct {
-            best_distinct = vals.len();
-            primary_idx = primary_values_by_col.len();
-        }
-        primary_values_by_col.push(vals);
-    }
-
-    let primary_distinct = &primary_values_by_col[primary_idx];
-    let (l_primary, r_primary) = key_pairs[primary_idx];
-    let mut batches = Vec::with_capacity(primary_distinct.len().div_ceil(SEAM_IN_BATCH));
-
-    for chunk in primary_distinct.chunks(SEAM_IN_BATCH) {
-        let mut filters = Vec::with_capacity(key_pairs.len());
-        filters.push((r_primary, chunk.to_vec()));
-
-        if key_pairs.len() > 1 {
-            let chunk_set: HashSet<JoinKey> =
-                chunk.iter().cloned().map(JoinKey).collect();
-            for (idx, &(l_sec, r_sec)) in key_pairs.iter().enumerate() {
-                if idx == primary_idx {
-                    continue;
-                }
-                let mut sec_seen = HashSet::<JoinKey>::new();
-                let mut sec_vals = Vec::new();
-                for row in &valid_rows {
-                    if chunk_set.contains(&JoinKey(row[usize::from(l_primary.0)].clone())) {
-                        let sv = &row[usize::from(l_sec.0)];
-                        if sec_seen.insert(JoinKey(sv.clone())) {
-                            sec_vals.push(sv.clone());
-                        }
-                    }
-                }
-                if !sec_vals.is_empty() && sec_vals.len() <= SEAM_IN_BATCH {
-                    filters.push((r_sec, sec_vals));
-                }
-            }
-        }
-        batches.push(PushdownBatch { filters });
-    }
-    Some(batches)
-}
-
-fn collect_fields_from_expr(nodes: &[TypedNode], id: ExprId, out: &mut BTreeSet<u16>) {
-    match &nodes[id.0 as usize].op {
-        ExprNode::Field(fid) => {
-            out.insert(fid.0);
-        }
-        other => {
-            other.visit_children(|child| collect_fields_from_expr(nodes, child, out));
-        }
-    }
-}
-
-fn collect_needed_root_fields<T: Queryable>(
-    plan: &LogicalPlan<T>,
-    all_columns_if_unprojected: bool,
-) -> BTreeSet<u16> {
-    let mut fields = BTreeSet::new();
-    let nodes = &plan.arena().nodes;
-    for stage in plan.stages() {
-        match stage {
-            LogicalStage::Filter(id) => collect_fields_from_expr(nodes, *id, &mut fields),
-            LogicalStage::Sort(keys) => {
-                for k in keys {
-                    collect_fields_from_expr(nodes, k.expr, &mut fields);
-                }
-            }
-            LogicalStage::Group(spec) => {
-                for &k in &spec.keys {
-                    collect_fields_from_expr(nodes, k, &mut fields);
-                }
-                for slot in &spec.slots {
-                    if let crate::ir::GroupSlot::Aggregate(op) = slot {
-                        if let Some(expr) = op.expr() {
-                            collect_fields_from_expr(nodes, expr, &mut fields);
-                        }
-                    }
-                }
-            }
-            LogicalStage::Skip(_) | LogicalStage::Take(_) => {}
-        }
-    }
-    for &p in plan.projections() {
-        collect_fields_from_expr(nodes, p, &mut fields);
-    }
-    for op in plan.measures() {
-        if let Some(expr) = op.expr() {
-            collect_fields_from_expr(nodes, expr, &mut fields);
-        }
-    }
-    if all_columns_if_unprojected && plan.projections().is_empty() && plan.measures().is_empty() {
-        for i in 0..T::LEAVES {
-            fields.insert(i as u16);
-        }
-    }
-    fields
-}
-
 fn expand_pruned_row(pruned: ScalarRow, needed: &[FieldId], width: usize) -> Vec<Scalar> {
     let mut full = vec![Scalar::Null; width];
     for (&fid, val) in needed.iter().zip(pruned.0) {
@@ -1091,227 +864,323 @@ fn expand_pruned_row(pruned: ScalarRow, needed: &[FieldId], width: usize) -> Vec
     full
 }
 
-fn shrink_expanded_row(full: &[Scalar], needed: &[FieldId]) -> ScalarRow {
+fn shrink_expanded_row(mut full: Vec<Scalar>, needed: &[FieldId]) -> ScalarRow {
     ScalarRow(
         needed
             .iter()
-            .map(|fid| full.get(usize::from(fid.0)).cloned().unwrap_or(Scalar::Null))
+            .map(|fid| std::mem::replace(&mut full[usize::from(fid.0)], Scalar::Null))
             .collect(),
     )
 }
 
-fn branch_needed_fields(
-    root_needed: &BTreeSet<u16>,
-    offset: usize,
-    width: usize,
-    extra_keys: &[FieldId],
-) -> Vec<FieldId> {
-    let mut set = BTreeSet::new();
-    for &fid in extra_keys {
-        set.insert(fid.0);
-    }
-    for &global_idx in root_needed {
-        let g = usize::from(global_idx);
-        if g >= offset && g < offset + width {
-            set.insert((g - offset) as u16);
+// Push down only non-null keys. Partition on the most selective column,
+// retaining first-seen order for each disjoint batch. Only bound lists need
+// owned values.
+fn build_pushdown_batches(
+    rows: &[Vec<Scalar>],
+    pairs: &[(FieldId, FieldId)],
+) -> Vec<PushdownBatch> {
+    let valid: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            pairs
+                .iter()
+                .all(|(l, _)| row[usize::from(l.0)] != Scalar::Null)
+        })
+        .collect();
+    let mut primary = 0;
+    let mut values = Vec::new();
+    for (i, (l, _)) in pairs.iter().enumerate() {
+        let mut seen = HashSet::new();
+        let distinct: Vec<_> = valid
+            .iter()
+            .map(|r| &r[usize::from(l.0)])
+            .filter(|v| seen.insert(*v))
+            .collect();
+        if distinct.len() > values.len() {
+            primary = i;
+            values = distinct;
         }
     }
-    if set.is_empty() && width > 0 {
-        set.insert(0);
-    }
-    set.into_iter().map(FieldId).collect()
-}
-
-fn hash_join_step(
-    left_rows: Vec<Vec<Scalar>>,
-    right_rows: Vec<Vec<Scalar>>,
-    left_width: usize,
-    right_width: usize,
-    is_left_join: bool,
-    on: &JoinExpression,
-) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    if let Ok(key_pairs) = on.equality_key_pairs(left_width) {
-        let mut right_index: HashMap<Vec<JoinKey>, Vec<usize>> =
-            HashMap::with_capacity(right_rows.len());
-        for (r_idx, r_row) in right_rows.iter().enumerate() {
-            let mut key = Vec::with_capacity(key_pairs.len());
-            let mut valid = true;
-            for &(_, r_fid) in &key_pairs {
-                let v = r_row[usize::from(r_fid.0)].clone().checked()?;
-                if matches!(v, Scalar::Null) {
-                    valid = false;
-                    break;
-                }
-                key.push(JoinKey(v));
-            }
-            if valid {
-                right_index.entry(key).or_default().push(r_idx);
-            }
-        }
-
-        let mut out = Vec::new();
-        for l_row in left_rows {
-            let mut key = Vec::with_capacity(key_pairs.len());
-            let mut valid = true;
-            for &(l_fid, _) in &key_pairs {
-                let v = l_row[usize::from(l_fid.0)].clone().checked()?;
-                if matches!(v, Scalar::Null) {
-                    valid = false;
-                    break;
-                }
-                key.push(JoinKey(v));
-            }
-            if valid {
-                if let Some(matches) = right_index.get(&key) {
-                    for &r_idx in matches {
-                        let mut combined = Vec::with_capacity(left_width + right_width);
-                        combined.extend_from_slice(&l_row);
-                        combined.extend_from_slice(&right_rows[r_idx]);
-                        out.push(combined);
-                    }
+    let (l, r) = pairs[primary];
+    let mut batches = Vec::with_capacity(values.len().div_ceil(SEAM_IN_BATCH));
+    for chunk in values.chunks(SEAM_IN_BATCH) {
+        let mut filters = vec![(r, chunk.iter().copied().cloned().collect())];
+        if pairs.len() > 1 {
+            let included: HashSet<_> = chunk.iter().copied().collect();
+            for (i, (other, target)) in pairs.iter().enumerate() {
+                if i == primary {
                     continue;
                 }
-            }
-            if is_left_join {
-                let mut combined = Vec::with_capacity(left_width + right_width);
-                combined.extend(l_row);
-                combined.resize(left_width + right_width, Scalar::Null);
-                out.push(combined);
+                let mut seen = HashSet::new();
+                let secondary: Vec<_> = valid
+                    .iter()
+                    .filter(|row| included.contains(&row[usize::from(l.0)]))
+                    .map(|row| &row[usize::from(other.0)])
+                    .filter(|v| seen.insert(*v))
+                    .take(SEAM_IN_BATCH + 1)
+                    .collect();
+                if secondary.len() <= SEAM_IN_BATCH {
+                    filters.push((*target, secondary.into_iter().cloned().collect()));
+                }
             }
         }
-        return Ok(out);
+        batches.push(filters);
     }
-
-    // Fallback: general predicate nested-loop join.
-    let mut out = Vec::new();
-    for l_row in left_rows {
-        let mut matched = false;
-        for r_row in &right_rows {
-            let mut combined = Vec::with_capacity(left_width + right_width);
-            combined.extend_from_slice(&l_row);
-            combined.extend_from_slice(r_row);
-            let keep = eval_fields(&on.arena.nodes, &on.arena.params, on.root, &|fid| {
-                combined[usize::from(fid.0)].clone()
-            })? == Scalar::Bool(true);
-            if keep {
-                matched = true;
-                out.push(combined);
-            }
-        }
-        if !matched && is_left_join {
-            let mut combined = Vec::with_capacity(left_width + right_width);
-            combined.extend(l_row);
-            combined.resize(left_width + right_width, Scalar::Null);
-            out.push(combined);
-        }
-    }
-    Ok(out)
+    batches
 }
 
-fn semi_join_step(
-    left_rows: Vec<Vec<Scalar>>,
-    right_rows: Vec<Vec<Scalar>>,
-    left_width: usize,
-    on: &JoinExpression,
-    presence: bool,
+fn join_fields<B, T: Queryable>(
+    tree: &JoinTree<B>,
+    plan: &LogicalPlan<T>,
+    whole: bool,
+) -> BTreeSet<FieldId> {
+    let mut fields = BTreeSet::new();
+    plan.visit_columns(whole, |id, _| {
+        fields.insert(id);
+    });
+    tree.visit_fields(&mut |id| {
+        fields.insert(id);
+    });
+    fields
+}
+
+fn branch_fields(fields: &BTreeSet<FieldId>, offset: usize, width: usize) -> Vec<FieldId> {
+    let mut needed = crate::join::local_fields(fields, offset, width);
+    // A scalar projection must still preserve the branch's multiplicity.
+    if needed.is_empty() && width > 0 {
+        needed.push(FieldId(0));
+    }
+    needed
+}
+
+fn expand_rows(rows: Vec<ScalarRow>, fields: &[FieldId], width: usize) -> Vec<Vec<Scalar>> {
+    rows.into_iter()
+        .map(|row| expand_pruned_row(row, fields, width))
+        .collect()
+}
+
+fn filter_rows(
+    mut rows: Vec<Vec<Scalar>>,
+    expr: &JoinExpression,
 ) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    if let Ok(key_pairs) = on.equality_key_pairs(left_width) {
-        let mut right_keys: HashSet<Vec<JoinKey>> = HashSet::with_capacity(right_rows.len());
-        for r_row in &right_rows {
-            let mut key = Vec::with_capacity(key_pairs.len());
-            let mut valid = true;
-            for &(_, r_fid) in &key_pairs {
-                let v = r_row[usize::from(r_fid.0)].clone().checked()?;
-                if matches!(v, Scalar::Null) {
-                    valid = false;
-                    break;
-                }
-                key.push(JoinKey(v));
-            }
-            if valid {
-                right_keys.insert(key);
-            }
-        }
-
-        let mut out = Vec::with_capacity(left_rows.len());
-        for l_row in left_rows {
-            let mut key = Vec::with_capacity(key_pairs.len());
-            let mut valid = true;
-            for &(l_fid, _) in &key_pairs {
-                let v = l_row[usize::from(l_fid.0)].clone().checked()?;
-                if matches!(v, Scalar::Null) {
-                    valid = false;
-                    break;
-                }
-                key.push(JoinKey(v));
-            }
-            let matched = valid && right_keys.contains(&key);
-            if matched == presence {
-                out.push(l_row);
-            }
-        }
-        return Ok(out);
-    }
-
-    let mut out = Vec::with_capacity(left_rows.len());
-    for l_row in left_rows {
-        let mut matched = false;
-        for r_row in &right_rows {
-            let keep = eval_fields(&on.arena.nodes, &on.arena.params, on.root, &|fid| {
-                let idx = usize::from(fid.0);
-                if idx < left_width {
-                    l_row[idx].clone()
-                } else {
-                    r_row[idx - left_width].clone()
-                }
-            })? == Scalar::Bool(true);
-            if keep {
-                matched = true;
-                break;
-            }
-        }
-        if matched == presence {
-            out.push(l_row);
-        }
-    }
-    Ok(out)
+    try_retain(&mut rows, |row| {
+        Ok::<_, EvalError>(expr.evaluate(&|fid| row[usize::from(fid.0)].clone())? == Scalar::Bool(true))
+    })?;
+    Ok(rows)
 }
 
-// ============================================================================
-// Cross-source RelationshipBackend (`.has`, `.lacks`, `.with`, `.without`, `.having`)
-// ============================================================================
+enum JoinTest {
+    Keys(Vec<(FieldId, FieldId)>),
+    Predicate(JoinExpression),
+}
 
-fn split_semi_needed_fields(
-    left_width: usize,
-    right_width: usize,
-    on: &JoinExpression,
-    caller_needed: &[FieldId],
-    post_needed: &BTreeSet<u16>,
-) -> (Vec<FieldId>, Vec<FieldId>) {
-    let mut on_fields = BTreeSet::new();
-    collect_fields_from_expr(&on.arena.nodes, on.root, &mut on_fields);
+// The same key pairs determine both what can be requested from the right
+// branch and what constitutes an exact match after the rows arrive.
+struct JoinStep {
+    test: JoinTest,
+    fields: Vec<FieldId>,
+    width: usize,
+}
 
-    let mut left_set = BTreeSet::new();
-    for &fid in caller_needed {
-        left_set.insert(fid.0);
-    }
-    for &fid in post_needed {
-        left_set.insert(fid);
-    }
-    for &g in &on_fields {
-        if usize::from(g) < left_width {
-            left_set.insert(g);
+impl JoinStep {
+    fn new(
+        on: &JoinExpression,
+        left_width: usize,
+        width: usize,
+        fields: &BTreeSet<FieldId>,
+    ) -> Self {
+        let test = match on.equality_key_pairs(left_width) {
+            Ok(pairs) => JoinTest::Keys(pairs),
+            Err(_) => JoinTest::Predicate(on.clone()),
+        };
+        Self {
+            test,
+            fields: branch_fields(fields, left_width, width),
+            width,
         }
     }
-    if left_set.is_empty() && left_width > 0 {
-        left_set.insert(0);
+
+    fn semi<T: Queryable>(
+        on: &JoinExpression,
+        left_width: usize,
+        right_width: usize,
+        caller: &[FieldId],
+        post: &LogicalPlan<T>,
+    ) -> (Vec<FieldId>, Self) {
+        let mut fields: BTreeSet<_> = caller.iter().copied().collect();
+        post.visit_columns(false, |id, _| {
+            fields.insert(id);
+        });
+        on.arena.visit_fields(on.root, &mut |id| {
+            fields.insert(id);
+        });
+        (
+            branch_fields(&fields, 0, left_width),
+            Self::new(on, left_width, right_width, &fields),
+        )
     }
 
-    let right_needed = branch_needed_fields(&on_fields, left_width, right_width, &[]);
-    (
-        left_set.into_iter().map(FieldId).collect(),
-        right_needed,
-    )
+    // The branch reports windows across its whole semi-join chain. Decide
+    // here before forwarding a probe through any of those joins.
+    fn probe_keys(&self, windowed: bool) -> Option<&[(FieldId, FieldId)]> {
+        match &self.test {
+            JoinTest::Keys(pairs) if !windowed => Some(pairs),
+            _ => None,
+        }
+    }
+
+    // A probe belongs to one chunk. A windowed branch or general predicate
+    // reads the same right rows for the whole cursor.
+    fn right_slot<'a>(
+        &self,
+        windowed: bool,
+        fixed: &'a mut Option<Vec<Vec<Scalar>>>,
+        batch: &'a mut Option<Vec<Vec<Scalar>>>,
+    ) -> &'a mut Option<Vec<Vec<Scalar>>> {
+        if self.probe_keys(windowed).is_some() {
+            batch
+        } else {
+            fixed
+        }
+    }
+
+    fn fetch(
+        &self,
+        right: &SeamSyncBackend<'_>,
+        left: &[Vec<Scalar>],
+    ) -> Result<Vec<Vec<Scalar>>, SeamError> {
+        let batches = self
+            .probe_keys(right.has_skip_or_take)
+            .map(|pairs| build_pushdown_batches(left, pairs));
+        let rows = (right.fetch)(&self.fields, batches)?;
+        Ok(expand_rows(rows, &self.fields, self.width))
+    }
+
+    async fn fetch_async(
+        &self,
+        right: &SeamAsyncBackend<'_>,
+        left: &[Vec<Scalar>],
+    ) -> Result<Vec<Vec<Scalar>>, SeamError> {
+        let batches = self
+            .probe_keys(right.has_skip_or_take)
+            .map(|pairs| build_pushdown_batches(left, pairs));
+        let rows = (right.fetch)(self.fields.clone(), batches).await?;
+        Ok(expand_rows(rows, &self.fields, self.width))
+    }
+
+    fn join(
+        &self,
+        left: Vec<Vec<Scalar>>,
+        right: &[Vec<Scalar>],
+        outer: bool,
+    ) -> Result<Vec<Vec<Scalar>>, EvalError> {
+        let mut out = Vec::new();
+        match &self.test {
+            JoinTest::Keys(pairs) => {
+                let mut index = HashMap::<_, Vec<_>>::with_capacity(right.len());
+                for row in right {
+                    if let Some(key) = join_key(row, pairs.iter().map(|p| p.1))? {
+                        index.entry(key).or_default().push(row);
+                    }
+                }
+                for row in left {
+                    let key = join_key(&row, pairs.iter().map(|p| p.0))?;
+                    if let Some(matches) = key.and_then(|k| index.get(&k)) {
+                        for other in matches {
+                            out.push(concat_rows(&row, other));
+                        }
+                    } else if outer {
+                        out.push(pad_row(row, self.width));
+                    }
+                }
+            }
+            JoinTest::Predicate(on) => {
+                for row in left {
+                    let start = out.len();
+                    for other in right {
+                        if matches_pair(on, &row, other)? {
+                            out.push(concat_rows(&row, other));
+                        }
+                    }
+                    if outer && out.len() == start {
+                        out.push(pad_row(row, self.width));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn retain(
+        &self,
+        mut left: Vec<Vec<Scalar>>,
+        right: &[Vec<Scalar>],
+        presence: bool,
+    ) -> Result<Vec<Vec<Scalar>>, EvalError> {
+        match &self.test {
+            JoinTest::Keys(pairs) => {
+                let mut keys = HashSet::with_capacity(right.len());
+                for row in right {
+                    if let Some(key) = join_key(row, pairs.iter().map(|p| p.1))? {
+                        keys.insert(key);
+                    }
+                }
+                try_retain(&mut left, |row| {
+                    let key = join_key(row, pairs.iter().map(|p| p.0))?;
+                    Ok::<_, EvalError>(key.is_some_and(|k| keys.contains(&k)) == presence)
+                })?;
+            }
+            JoinTest::Predicate(on) => try_retain(&mut left, |row| {
+                for other in right {
+                    if matches_pair(on, row, other)? {
+                        return Ok::<_, EvalError>(presence);
+                    }
+                }
+                Ok(!presence)
+            })?,
+        }
+        Ok(left)
+    }
+}
+
+fn join_key(
+    row: &[Scalar],
+    fields: impl ExactSizeIterator<Item = FieldId>,
+) -> Result<Option<Vec<&Scalar>>, EvalError> {
+    let mut key = Vec::with_capacity(fields.len());
+    for field in fields {
+        let value = &row[usize::from(field.0)];
+        value.validate()?;
+        if *value == Scalar::Null {
+            return Ok(None);
+        }
+        key.push(value);
+    }
+    Ok(Some(key))
+}
+
+fn matches_pair(on: &JoinExpression, left: &[Scalar], right: &[Scalar]) -> Result<bool, EvalError> {
+    Ok(on.evaluate(&|field| {
+        let index = usize::from(field.0);
+        if index < left.len() {
+            left[index].clone()
+        } else {
+            right[index - left.len()].clone()
+        }
+    })? == Scalar::Bool(true))
+}
+
+fn concat_rows(left: &[Scalar], right: &[Scalar]) -> Vec<Scalar> {
+    let mut row = Vec::with_capacity(left.len() + right.len());
+    row.extend_from_slice(left);
+    row.extend_from_slice(right);
+    row
+}
+
+fn pad_row(mut row: Vec<Scalar>, width: usize) -> Vec<Scalar> {
+    row.resize(row.len() + width, Scalar::Null);
+    row
 }
 
 impl<'a, S> RelationshipBackend<S> for SeamSyncBackend<'a>
@@ -1333,8 +1202,7 @@ where
                 let left_leaf = left_leaf.clone();
                 let right_leaf = right.clone();
                 let on_res = on.clone();
-                let has_skip_or_take =
-                    left_leaf.has_skip_or_take || plan_has_skip_or_take(&post_plan);
+                let has_skip_or_take = left_leaf.has_skip_or_take || post_plan.has_window();
 
                 let fetch_left = left_leaf.clone();
                 let fetch_right = right_leaf.clone();
@@ -1346,56 +1214,25 @@ where
                         Err(err) => return Err(SeamError::Eval(err.clone())),
                     };
                     fetch_post.validate()?;
-                    let post_needed = collect_needed_root_fields(&fetch_post, false);
-                    let (left_needed, right_needed) = split_semi_needed_fields(
+                    let (left_needed, step) = JoinStep::semi(
+                        on_expr,
                         fetch_left.width,
                         fetch_right.width,
-                        on_expr,
                         caller_needed,
-                        &post_needed,
+                        &fetch_post,
                     );
-
-                    let forward_pushdown = if plan_has_skip_or_take(&fetch_post) {
-                        None
-                    } else {
-                        caller_pushdown
-                    };
-                    let left_pruned = (fetch_left.fetch)(&left_needed, forward_pushdown)?;
+                    let left_pruned = (fetch_left.fetch)(&left_needed, caller_pushdown)?;
                     if left_pruned.is_empty() {
                         return Ok(Vec::new());
                     }
-                    let left_rows: Vec<Vec<Scalar>> = left_pruned
-                        .into_iter()
-                        .map(|r| expand_pruned_row(r, &left_needed, fetch_left.width))
-                        .collect();
-
-                    let key_pairs = on_expr.equality_key_pairs(fetch_left.width).ok();
-                    let pushdown = if !fetch_right.has_skip_or_take {
-                        key_pairs
-                            .as_deref()
-                            .and_then(|kp| build_pushdown_batches(&left_rows, kp))
-                    } else {
-                        None
-                    };
-                    let right_pruned =
-                        (fetch_right.fetch)(&right_needed, pushdown.as_deref())?;
-                    let right_rows: Vec<Vec<Scalar>> = right_pruned
-                        .into_iter()
-                        .map(|r| expand_pruned_row(r, &right_needed, fetch_right.width))
-                        .collect();
-
-                    let filtered_left = semi_join_step(
-                        left_rows,
-                        right_rows,
-                        fetch_left.width,
-                        on_expr,
-                        presence,
-                    )?;
+                    let left_rows = expand_rows(left_pruned, &left_needed, fetch_left.width);
+                    let right_rows = step.fetch(&fetch_right, &left_rows)?;
+                    let filtered_left = step.retain(left_rows, &right_rows, presence)?;
                     let (_, post_rows) =
                         eval_scalar_stages(&fetch_post, filtered_left, Fetch::All)?;
                     Ok(post_rows
                         .into_iter()
-                        .map(|r| shrink_expanded_row(&r, caller_needed))
+                        .map(|r| shrink_expanded_row(r, caller_needed))
                         .collect())
                 });
 
@@ -1406,7 +1243,7 @@ where
                 let fallback_fetch = Arc::clone(&fetch);
                 let stream: SyncStreamFn<'a> = Arc::new(move |caller_needed| {
                     let needed_vec = caller_needed.to_vec();
-                    if plan_needs_barrier(&stream_post) {
+                    if stream_post.stages().iter().any(LogicalStage::is_barrier) {
                         let mut rows: VecDeque<ScalarRow> =
                             (fallback_fetch)(&needed_vec, None)?.into();
                         return Ok(Box::new(move || {
@@ -1418,68 +1255,44 @@ where
                         }));
                     }
                     let on_expr = match &stream_on {
-                        Ok(expr) => expr.clone(),
+                        Ok(expr) => expr,
                         Err(err) => return Err(SeamError::Eval(err.clone())),
                     };
                     stream_post.validate()?;
-                    let post_needed = collect_needed_root_fields(&stream_post, false);
-                    let (left_needed, right_needed) = split_semi_needed_fields(
+                    let (left_needed, step) = JoinStep::semi(
+                        on_expr,
                         stream_left.width,
                         stream_right.width,
-                        &on_expr,
                         &needed_vec,
-                        &post_needed,
+                        &stream_post,
                     );
                     let mut left_pull = (stream_left.stream)(&left_needed)?;
                     let right_leaf = stream_right.clone();
                     let left_width = stream_left.width;
-                    let right_width = right_leaf.width;
-                    let mut stage_stepper = StreamingPostStages::new(&stream_post);
+                    let mut selection = RowSelection::for_stages(stream_post.stages());
                     let post_for_chunk = stream_post.clone();
 
                     Ok(Box::new(move || {
-                        if stage_stepper.exhausted() {
+                        if selection.exhausted() {
                             return Ok(None);
                         }
                         loop {
                             let Some(left_chunk) = left_pull()? else {
                                 return Ok(None);
                             };
-                            let left_rows: Vec<Vec<Scalar>> = left_chunk
-                                .into_iter()
-                                .map(|r| expand_pruned_row(r, &left_needed, left_width))
-                                .collect();
-                            let key_pairs = on_expr.equality_key_pairs(left_width).ok();
-                            let pushdown = if !right_leaf.has_skip_or_take {
-                                key_pairs
-                                    .as_deref()
-                                    .and_then(|kp| build_pushdown_batches(&left_rows, kp))
-                            } else {
-                                None
-                            };
-                            let right_pruned =
-                                (right_leaf.fetch)(&right_needed, pushdown.as_deref())?;
-                            let right_rows: Vec<Vec<Scalar>> = right_pruned
-                                .into_iter()
-                                .map(|r| expand_pruned_row(r, &right_needed, right_width))
-                                .collect();
-                            let kept = semi_join_step(
-                                left_rows,
-                                right_rows,
-                                left_width,
-                                &on_expr,
-                                presence,
-                            )?;
-                            let stepped = stage_stepper.step_batch(&post_for_chunk, kept)?;
-                            if !stepped.is_empty() {
+                            let left_rows = expand_rows(left_chunk, &left_needed, left_width);
+                            let right_rows = step.fetch(&right_leaf, &left_rows)?;
+                            let kept = step.retain(left_rows, &right_rows, presence)?;
+                            let selected = selection.apply_joined(&post_for_chunk, kept)?;
+                            if !selected.is_empty() {
                                 return Ok(Some(
-                                    stepped
+                                    selected
                                         .into_iter()
-                                        .map(|r| shrink_expanded_row(&r, &needed_vec))
+                                        .map(|r| shrink_expanded_row(r, &needed_vec))
                                         .collect(),
                                 ));
                             }
-                            if stage_stepper.exhausted() {
+                            if selection.exhausted() {
                                 return Ok(None);
                             }
                         }
@@ -1502,21 +1315,19 @@ struct SemiAsyncChunkStream<'a, T: Queryable> {
     left_stream: Box<dyn AsyncChunkStream + 'a>,
     right_leaf: SeamAsyncBackend<'a>,
     left_width: usize,
-    right_width: usize,
     left_needed: Vec<FieldId>,
-    right_needed: Vec<FieldId>,
     caller_needed: Vec<FieldId>,
-    on_expr: JoinExpression,
+    step: JoinStep,
     presence: bool,
     post_plan: LogicalPlan<T>,
-    stepper: StreamingPostStages,
+    selection: RowSelection<ExprId>,
 }
 
 impl<'a, T: Queryable + 'a> AsyncChunkStream for SemiAsyncChunkStream<'a, T> {
     fn next_chunk<'c>(
         &'c mut self,
     ) -> LocalBoxFuture<'c, Result<Option<Vec<ScalarRow>>, SeamError>> {
-        if self.stepper.exhausted() {
+        if self.selection.exhausted() {
             return Box::pin(ready(Ok(None)));
         }
         Box::pin(async move {
@@ -1524,41 +1335,19 @@ impl<'a, T: Queryable + 'a> AsyncChunkStream for SemiAsyncChunkStream<'a, T> {
                 let Some(left_chunk) = self.left_stream.next_chunk().await? else {
                     return Ok(None);
                 };
-                let left_rows: Vec<Vec<Scalar>> = left_chunk
-                    .into_iter()
-                    .map(|r| expand_pruned_row(r, &self.left_needed, self.left_width))
-                    .collect();
-                let key_pairs = self.on_expr.equality_key_pairs(self.left_width).ok();
-                let pushdown = if !self.right_leaf.has_skip_or_take {
-                    key_pairs
-                        .as_deref()
-                        .and_then(|kp| build_pushdown_batches(&left_rows, kp))
-                } else {
-                    None
-                };
-                let right_pruned =
-                    (self.right_leaf.fetch)(self.right_needed.clone(), pushdown).await?;
-                let right_rows: Vec<Vec<Scalar>> = right_pruned
-                    .into_iter()
-                    .map(|r| expand_pruned_row(r, &self.right_needed, self.right_width))
-                    .collect();
-                let kept = semi_join_step(
-                    left_rows,
-                    right_rows,
-                    self.left_width,
-                    &self.on_expr,
-                    self.presence,
-                )?;
-                let stepped = self.stepper.step_batch(&self.post_plan, kept)?;
-                if !stepped.is_empty() {
+                let left_rows = expand_rows(left_chunk, &self.left_needed, self.left_width);
+                let right_rows = self.step.fetch_async(&self.right_leaf, &left_rows).await?;
+                let kept = self.step.retain(left_rows, &right_rows, self.presence)?;
+                let selected = self.selection.apply_joined(&self.post_plan, kept)?;
+                if !selected.is_empty() {
                     return Ok(Some(
-                        stepped
+                        selected
                             .into_iter()
-                            .map(|r| shrink_expanded_row(&r, &self.caller_needed))
+                            .map(|r| shrink_expanded_row(r, &self.caller_needed))
                             .collect(),
                     ));
                 }
-                if self.stepper.exhausted() {
+                if self.selection.exhausted() {
                     return Ok(None);
                 }
             }
@@ -1586,8 +1375,7 @@ where
                 let left_leaf = left_leaf.clone();
                 let right_leaf = right.clone();
                 let on_res = on.clone();
-                let has_skip_or_take =
-                    left_leaf.has_skip_or_take || plan_has_skip_or_take(&post_plan);
+                let has_skip_or_take = left_leaf.has_skip_or_take || post_plan.has_window();
 
                 let fetch_left = left_leaf.clone();
                 let fetch_right = right_leaf.clone();
@@ -1604,56 +1392,26 @@ where
                             Err(err) => return Err(SeamError::Eval(err.clone())),
                         };
                         post_plan.validate()?;
-                        let post_needed = collect_needed_root_fields(&post_plan, false);
-                        let (left_needed, right_needed) = split_semi_needed_fields(
+                        let (left_needed, step) = JoinStep::semi(
+                            on_expr,
                             left_leaf.width,
                             right_leaf.width,
-                            on_expr,
                             &caller_needed,
-                            &post_needed,
+                            &post_plan,
                         );
-                        let forward_pushdown = if plan_has_skip_or_take(&post_plan) {
-                            None
-                        } else {
-                            caller_pushdown
-                        };
                         let left_pruned =
-                            (left_leaf.fetch)(left_needed.clone(), forward_pushdown).await?;
+                            (left_leaf.fetch)(left_needed.clone(), caller_pushdown).await?;
                         if left_pruned.is_empty() {
                             return Ok(Vec::new());
                         }
-                        let left_rows: Vec<Vec<Scalar>> = left_pruned
-                            .into_iter()
-                            .map(|r| expand_pruned_row(r, &left_needed, left_leaf.width))
-                            .collect();
-
-                        let key_pairs = on_expr.equality_key_pairs(left_leaf.width).ok();
-                        let pushdown = if !right_leaf.has_skip_or_take {
-                            key_pairs
-                                .as_deref()
-                                .and_then(|kp| build_pushdown_batches(&left_rows, kp))
-                        } else {
-                            None
-                        };
-                        let right_pruned =
-                            (right_leaf.fetch)(right_needed.clone(), pushdown).await?;
-                        let right_rows: Vec<Vec<Scalar>> = right_pruned
-                            .into_iter()
-                            .map(|r| expand_pruned_row(r, &right_needed, right_leaf.width))
-                            .collect();
-
-                        let filtered_left = semi_join_step(
-                            left_rows,
-                            right_rows,
-                            left_leaf.width,
-                            on_expr,
-                            presence,
-                        )?;
+                        let left_rows = expand_rows(left_pruned, &left_needed, left_leaf.width);
+                        let right_rows = step.fetch_async(&right_leaf, &left_rows).await?;
+                        let filtered_left = step.retain(left_rows, &right_rows, presence)?;
                         let (_, post_rows) =
                             eval_scalar_stages(&post_plan, filtered_left, Fetch::All)?;
                         Ok(post_rows
                             .into_iter()
-                            .map(|r| shrink_expanded_row(&r, &caller_needed))
+                            .map(|r| shrink_expanded_row(r, &caller_needed))
                             .collect())
                     })
                 });
@@ -1670,7 +1428,7 @@ where
                     let post_plan = stream_post.clone();
                     let fallback = Arc::clone(&fallback_fetch);
                     Box::pin(async move {
-                        if plan_needs_barrier(&post_plan) {
+                        if post_plan.stages().iter().any(LogicalStage::is_barrier) {
                             let rows = (fallback)(caller_needed, None).await?;
                             let out: Box<dyn AsyncChunkStream + 'a> =
                                 Box::new(VecChunkStream { rows: rows.into() });
@@ -1681,30 +1439,26 @@ where
                             Err(err) => return Err(SeamError::Eval(err)),
                         };
                         post_plan.validate()?;
-                        let post_needed = collect_needed_root_fields(&post_plan, false);
-                        let (left_needed, right_needed) = split_semi_needed_fields(
+                        let (left_needed, step) = JoinStep::semi(
+                            &on_expr,
                             left_leaf.width,
                             right_leaf.width,
-                            &on_expr,
                             &caller_needed,
-                            &post_needed,
+                            &post_plan,
                         );
                         let left_stream = (left_leaf.stream)(left_needed.clone()).await?;
-                        let stepper = StreamingPostStages::new(&post_plan);
-                        let out: Box<dyn AsyncChunkStream + 'a> =
-                            Box::new(SemiAsyncChunkStream {
-                                left_stream,
-                                left_width: left_leaf.width,
-                                right_width: right_leaf.width,
-                                right_leaf,
-                                left_needed,
-                                right_needed,
-                                caller_needed,
-                                on_expr,
-                                presence,
-                                post_plan,
-                                stepper,
-                            });
+                        let selection = RowSelection::for_stages(post_plan.stages());
+                        let out: Box<dyn AsyncChunkStream + 'a> = Box::new(SemiAsyncChunkStream {
+                            left_stream,
+                            left_width: left_leaf.width,
+                            right_leaf,
+                            left_needed,
+                            caller_needed,
+                            step,
+                            presence,
+                            post_plan,
+                            selection,
+                        });
                         Ok(out)
                     })
                 });
@@ -1725,47 +1479,19 @@ where
 // JoinTree evaluation (eager & chunk-streamed)
 // ============================================================================
 
-fn collect_tree_needed_fields<B>(tree: &JoinTree<B>, root_needed: &mut BTreeSet<u16>) {
-    match tree {
-        JoinTree::Source(_) | JoinTree::Invalid(_) => {}
-        JoinTree::Filter(inner, expr) => {
-            collect_tree_needed_fields(inner, root_needed);
-            collect_fields_from_expr(&expr.arena.nodes, expr.root, root_needed);
-        }
-        JoinTree::Inner { left, on, .. } | JoinTree::Left { left, on, .. } => {
-            collect_tree_needed_fields(left, root_needed);
-            collect_fields_from_expr(&on.arena.nodes, on.root, root_needed);
-        }
-    }
-}
-
 fn eval_tree_sync(
     tree: &JoinTree<SeamSyncBackend<'_>>,
-    root_needed: &BTreeSet<u16>,
-) -> Result<(Vec<Vec<Scalar>>, usize), SeamError> {
+    root_needed: &BTreeSet<FieldId>,
+) -> Result<Vec<Vec<Scalar>>, SeamError> {
     match tree {
         JoinTree::Invalid(err) => Err(SeamError::Eval(err.clone())),
         JoinTree::Source(leaf) => {
-            let needed = branch_needed_fields(root_needed, 0, leaf.width, &[]);
+            let needed = branch_fields(root_needed, 0, leaf.width);
             let pruned = (leaf.fetch)(&needed, None)?;
-            let rows = pruned
-                .into_iter()
-                .map(|r| expand_pruned_row(r, &needed, leaf.width))
-                .collect();
-            Ok((rows, leaf.width))
+            Ok(expand_rows(pruned, &needed, leaf.width))
         }
         JoinTree::Filter(inner, expr) => {
-            let (rows, width) = eval_tree_sync(inner, root_needed)?;
-            let mut kept = Vec::with_capacity(rows.len());
-            for row in rows {
-                let ok = eval_fields(&expr.arena.nodes, &expr.arena.params, expr.root, &|fid| {
-                    row[usize::from(fid.0)].clone()
-                })? == Scalar::Bool(true);
-                if ok {
-                    kept.push(row);
-                }
-            }
-            Ok((kept, width))
+            Ok(filter_rows(eval_tree_sync(inner, root_needed)?, expr)?)
         }
         JoinTree::Inner {
             left,
@@ -1781,78 +1507,33 @@ fn eval_tree_sync(
             ..
         } => {
             let is_left_join = matches!(tree, JoinTree::Left { .. });
-            let (left_rows, _) = eval_tree_sync(left, root_needed)?;
-            let right_width = right.width;
-
-            if left_rows.is_empty() && !is_left_join {
-                return Ok((Vec::new(), left_width + right_width));
+            let rows = eval_tree_sync(left, root_needed)?;
+            if rows.is_empty() && !is_left_join {
+                return Ok(rows);
             }
-
-            let key_pairs = on.equality_key_pairs(*left_width).ok();
-            let extra_right_keys: Vec<FieldId> = key_pairs
-                .as_ref()
-                .map(|kp| kp.iter().map(|&(_, r)| r).collect())
-                .unwrap_or_default();
-            let needed_right =
-                branch_needed_fields(root_needed, *left_width, right_width, &extra_right_keys);
-
-            let pushdown = if !right.has_skip_or_take {
-                key_pairs
-                    .as_deref()
-                    .and_then(|kp| build_pushdown_batches(&left_rows, kp))
-            } else {
-                None
-            };
-
-            let right_pruned = (right.fetch)(&needed_right, pushdown.as_deref())?;
-            let right_rows: Vec<Vec<Scalar>> = right_pruned
-                .into_iter()
-                .map(|r| expand_pruned_row(r, &needed_right, right_width))
-                .collect();
-
-            let joined = hash_join_step(
-                left_rows,
-                right_rows,
-                *left_width,
-                right_width,
-                is_left_join,
-                on,
-            )?;
-            Ok((joined, left_width + right_width))
+            let step = JoinStep::new(on, *left_width, right.width, root_needed);
+            let other = step.fetch(right, &rows)?;
+            Ok(step.join(rows, &other, is_left_join)?)
         }
     }
 }
 
-fn eval_tree_async_checked<'a>(
-    tree: JoinTree<SeamAsyncBackend<'a>>,
-    root_needed: Arc<BTreeSet<u16>>,
-) -> BoxFuture<'a, Result<(Vec<Vec<Scalar>>, usize), SeamError>> {
+fn eval_tree_async_checked<'a, 'b: 'a>(
+    tree: JoinTree<SeamAsyncBackend<'b>>,
+    root_needed: &'a BTreeSet<FieldId>,
+) -> BoxFuture<'a, Result<Vec<Vec<Scalar>>, SeamError>> {
     Box::pin(async move {
         let is_left_join = matches!(tree, JoinTree::Left { .. });
         match tree {
             JoinTree::Invalid(err) => Err(SeamError::Eval(err)),
             JoinTree::Source(leaf) => {
-                let needed = branch_needed_fields(&root_needed, 0, leaf.width, &[]);
+                let needed = branch_fields(root_needed, 0, leaf.width);
                 let pruned = (leaf.fetch)(needed.clone(), None).await?;
-                let rows = pruned
-                    .into_iter()
-                    .map(|r| expand_pruned_row(r, &needed, leaf.width))
-                    .collect();
-                Ok((rows, leaf.width))
+                Ok(expand_rows(pruned, &needed, leaf.width))
             }
             JoinTree::Filter(inner, expr) => {
-                let (rows, width) = eval_tree_async_checked(*inner, root_needed).await?;
-                let mut kept = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let ok =
-                        eval_fields(&expr.arena.nodes, &expr.arena.params, expr.root, &|fid| {
-                            row[usize::from(fid.0)].clone()
-                        })? == Scalar::Bool(true);
-                    if ok {
-                        kept.push(row);
-                    }
-                }
-                Ok((kept, width))
+                let rows = eval_tree_async_checked(*inner, root_needed).await?;
+                Ok(filter_rows(rows, &expr)?)
             }
             JoinTree::Inner {
                 left,
@@ -1867,49 +1548,13 @@ fn eval_tree_async_checked<'a>(
                 left_width,
                 ..
             } => {
-                let (left_rows, _) =
-                    eval_tree_async_checked(*left, Arc::clone(&root_needed)).await?;
-                let right_width = right.width;
-
-                if left_rows.is_empty() && !is_left_join {
-                    return Ok((Vec::new(), left_width + right_width));
+                let rows = eval_tree_async_checked(*left, root_needed).await?;
+                if rows.is_empty() && !is_left_join {
+                    return Ok(rows);
                 }
-
-                let key_pairs = on.equality_key_pairs(left_width).ok();
-                let extra_right_keys: Vec<FieldId> = key_pairs
-                    .as_ref()
-                    .map(|kp| kp.iter().map(|&(_, r)| r).collect())
-                    .unwrap_or_default();
-                let needed_right = branch_needed_fields(
-                    &root_needed,
-                    left_width,
-                    right_width,
-                    &extra_right_keys,
-                );
-
-                let pushdown = if !right.has_skip_or_take {
-                    key_pairs
-                        .as_deref()
-                        .and_then(|kp| build_pushdown_batches(&left_rows, kp))
-                } else {
-                    None
-                };
-
-                let right_pruned = (right.fetch)(needed_right.clone(), pushdown).await?;
-                let right_rows: Vec<Vec<Scalar>> = right_pruned
-                    .into_iter()
-                    .map(|r| expand_pruned_row(r, &needed_right, right_width))
-                    .collect();
-
-                let joined = hash_join_step(
-                    left_rows,
-                    right_rows,
-                    left_width,
-                    right_width,
-                    is_left_join,
-                    &on,
-                )?;
-                Ok((joined, left_width + right_width))
+                let step = JoinStep::new(&on, left_width, right.width, root_needed);
+                let other = step.fetch_async(&right, &rows).await?;
+                Ok(step.join(rows, &other, is_left_join)?)
             }
         }
     })
@@ -1919,51 +1564,38 @@ fn eval_tree_async_checked<'a>(
 // Chunk-streamed JoinTree execution (`Rows` / `Pages` bounded-memory cursors)
 // ============================================================================
 
-type SyncExpandedChunkPull<'a> = Box<dyn FnMut() -> Result<Option<Vec<Vec<Scalar>>>, SeamError> + 'a>;
+type SyncExpandedChunkPull<'a> =
+    Box<dyn FnMut() -> Result<Option<Vec<Vec<Scalar>>>, SeamError> + 'a>;
 
 fn open_tree_stream_sync<'a>(
     tree: &JoinTree<SeamSyncBackend<'a>>,
-    root_needed: &BTreeSet<u16>,
+    root_needed: &BTreeSet<FieldId>,
 ) -> Result<SyncExpandedChunkPull<'a>, SeamError> {
     match tree {
         JoinTree::Invalid(err) => Err(SeamError::Eval(err.clone())),
         JoinTree::Source(leaf) => {
-            let needed = branch_needed_fields(root_needed, 0, leaf.width, &[]);
+            let needed = branch_fields(root_needed, 0, leaf.width);
             let width = leaf.width;
             let mut pull = (leaf.stream)(&needed)?;
             Ok(Box::new(move || {
                 let Some(chunk) = pull()? else {
                     return Ok(None);
                 };
-                Ok(Some(
-                    chunk
-                        .into_iter()
-                        .map(|r| expand_pruned_row(r, &needed, width))
-                        .collect(),
-                ))
+                Ok(Some(expand_rows(chunk, &needed, width)))
             }))
         }
         JoinTree::Filter(inner, expr) => {
             let mut inner_pull = open_tree_stream_sync(inner, root_needed)?;
             let expr = expr.clone();
-            Ok(Box::new(move || loop {
-                let Some(chunk) = inner_pull()? else {
-                    return Ok(None);
-                };
-                let mut kept = Vec::with_capacity(chunk.len());
-                for row in chunk {
-                    let ok = eval_fields(
-                        &expr.arena.nodes,
-                        &expr.arena.params,
-                        expr.root,
-                        &|fid| row[usize::from(fid.0)].clone(),
-                    )? == Scalar::Bool(true);
-                    if ok {
-                        kept.push(row);
+            Ok(Box::new(move || {
+                loop {
+                    let Some(chunk) = inner_pull()? else {
+                        return Ok(None);
+                    };
+                    let kept = filter_rows(chunk, &expr)?;
+                    if !kept.is_empty() {
+                        return Ok(Some(kept));
                     }
-                }
-                if !kept.is_empty() {
-                    return Ok(Some(kept));
                 }
             }))
         }
@@ -1983,70 +1615,26 @@ fn open_tree_stream_sync<'a>(
             let is_left_join = matches!(tree, JoinTree::Left { .. });
             let mut left_pull = open_tree_stream_sync(left, root_needed)?;
             let right = right.clone();
-            let on = on.clone();
-            let left_width = *left_width;
-            let right_width = right.width;
-            let key_pairs = on.equality_key_pairs(left_width).ok();
-            let extra_right_keys: Vec<FieldId> = key_pairs
-                .as_ref()
-                .map(|kp| kp.iter().map(|&(_, r)| r).collect())
-                .unwrap_or_default();
-            let needed_right =
-                branch_needed_fields(root_needed, left_width, right_width, &extra_right_keys);
-
-            // If right has a pre-join Skip/Take window or non-equijoin predicate, cache right once
-            // across chunks; otherwise batch-probe right per left chunk via `IN (...)`!
-            let can_probe_per_chunk = !right.has_skip_or_take && key_pairs.is_some();
-            let mut cached_right: Option<Vec<Vec<Scalar>>> = None;
-
-            Ok(Box::new(move || loop {
-                let Some(left_chunk) = left_pull()? else {
-                    return Ok(None);
-                };
-                if left_chunk.is_empty() {
-                    continue;
-                }
-                let joined = if can_probe_per_chunk {
-                    let pushdown = key_pairs
-                        .as_deref()
-                        .and_then(|kp| build_pushdown_batches(&left_chunk, kp));
-                    let right_pruned = (right.fetch)(&needed_right, pushdown.as_deref())?;
-                    let right_rows: Vec<Vec<Scalar>> = right_pruned
-                        .into_iter()
-                        .map(|r| expand_pruned_row(r, &needed_right, right_width))
-                        .collect();
-                    hash_join_step(
-                        left_chunk,
-                        right_rows,
-                        left_width,
-                        right_width,
-                        is_left_join,
-                        &on,
-                    )?
-                } else {
-                    let right_rows = match &cached_right {
-                        Some(r) => r.clone(),
-                        None => {
-                            let pruned = (right.fetch)(&needed_right, None)?;
-                            let rows: Vec<Vec<Scalar>> = pruned
-                                .into_iter()
-                                .map(|r| expand_pruned_row(r, &needed_right, right_width))
-                                .collect();
-                            cached_right = Some(rows.clone());
-                            rows
-                        }
+            let step = JoinStep::new(on, *left_width, right.width, root_needed);
+            let mut fixed = None;
+            Ok(Box::new(move || {
+                loop {
+                    let Some(left_chunk) = left_pull()? else {
+                        return Ok(None);
                     };
-                    hash_join_step(
-                        left_chunk,
-                        right_rows,
-                        left_width,
-                        right_width,
-                        is_left_join,
-                        &on,
-                    )?
-                };
-                if !joined.is_empty() {
-                    return Ok(Some(joined));
+                    if left_chunk.is_empty() {
+                        continue;
+                    }
+                    let mut batch = None;
+                    let slot = step.right_slot(right.has_skip_or_take, &mut fixed, &mut batch);
+                    let rows = match slot {
+                        Some(rows) => rows,
+                        None => slot.insert(step.fetch(&right, &left_chunk)?),
+                    };
+                    let joined = step.join(left_chunk, rows, is_left_join)?;
+                    if !joined.is_empty() {
+                        return Ok(Some(joined));
+                    }
                 }
             }))
         }
@@ -2073,12 +1661,7 @@ impl<'a> AsyncExpandedChunkStream for LeafExpandedAsyncStream<'a> {
             let Some(chunk) = self.inner.next_chunk().await? else {
                 return Ok(None);
             };
-            Ok(Some(
-                chunk
-                    .into_iter()
-                    .map(|r| expand_pruned_row(r, &self.needed, self.width))
-                    .collect(),
-            ))
+            Ok(Some(expand_rows(chunk, &self.needed, self.width)))
         })
     }
 }
@@ -2097,18 +1680,7 @@ impl<'a> AsyncExpandedChunkStream for FilterExpandedAsyncStream<'a> {
                 let Some(chunk) = self.inner.next_expanded().await? else {
                     return Ok(None);
                 };
-                let mut kept = Vec::with_capacity(chunk.len());
-                for row in chunk {
-                    let ok = eval_fields(
-                        &self.expr.arena.nodes,
-                        &self.expr.arena.params,
-                        self.expr.root,
-                        &|fid| row[usize::from(fid.0)].clone(),
-                    )? == Scalar::Bool(true);
-                    if ok {
-                        kept.push(row);
-                    }
-                }
+                let kept = filter_rows(chunk, &self.expr)?;
                 if !kept.is_empty() {
                     return Ok(Some(kept));
                 }
@@ -2120,14 +1692,9 @@ impl<'a> AsyncExpandedChunkStream for FilterExpandedAsyncStream<'a> {
 struct JoinExpandedAsyncStream<'a> {
     left: Box<dyn AsyncExpandedChunkStream + 'a>,
     right: SeamAsyncBackend<'a>,
-    on: JoinExpression,
-    left_width: usize,
-    right_width: usize,
+    step: JoinStep,
     is_left_join: bool,
-    key_pairs: Option<Vec<(FieldId, FieldId)>>,
-    needed_right: Vec<FieldId>,
-    can_probe_per_chunk: bool,
-    cached_right: Option<Vec<Vec<Scalar>>>,
+    fixed: Option<Vec<Vec<Scalar>>>,
 }
 
 impl<'a> AsyncExpandedChunkStream for JoinExpandedAsyncStream<'a> {
@@ -2142,48 +1709,15 @@ impl<'a> AsyncExpandedChunkStream for JoinExpandedAsyncStream<'a> {
                 if left_chunk.is_empty() {
                     continue;
                 }
-                let joined = if self.can_probe_per_chunk {
-                    let pushdown = self
-                        .key_pairs
-                        .as_deref()
-                        .and_then(|kp| build_pushdown_batches(&left_chunk, kp));
-                    let right_pruned =
-                        (self.right.fetch)(self.needed_right.clone(), pushdown).await?;
-                    let right_rows: Vec<Vec<Scalar>> = right_pruned
-                        .into_iter()
-                        .map(|r| expand_pruned_row(r, &self.needed_right, self.right_width))
-                        .collect();
-                    hash_join_step(
-                        left_chunk,
-                        right_rows,
-                        self.left_width,
-                        self.right_width,
-                        self.is_left_join,
-                        &self.on,
-                    )?
-                } else {
-                    let right_rows = match &self.cached_right {
-                        Some(r) => r.clone(),
-                        None => {
-                            let pruned =
-                                (self.right.fetch)(self.needed_right.clone(), None).await?;
-                            let rows: Vec<Vec<Scalar>> = pruned
-                                .into_iter()
-                                .map(|r| expand_pruned_row(r, &self.needed_right, self.right_width))
-                                .collect();
-                            self.cached_right = Some(rows.clone());
-                            rows
-                        }
-                    };
-                    hash_join_step(
-                        left_chunk,
-                        right_rows,
-                        self.left_width,
-                        self.right_width,
-                        self.is_left_join,
-                        &self.on,
-                    )?
+                let mut batch = None;
+                let slot =
+                    self.step
+                        .right_slot(self.right.has_skip_or_take, &mut self.fixed, &mut batch);
+                let rows = match slot {
+                    Some(rows) => rows,
+                    None => slot.insert(self.step.fetch_async(&self.right, &left_chunk).await?),
                 };
+                let joined = self.step.join(left_chunk, rows, self.is_left_join)?;
                 if !joined.is_empty() {
                     return Ok(Some(joined));
                 }
@@ -2192,18 +1726,18 @@ impl<'a> AsyncExpandedChunkStream for JoinExpandedAsyncStream<'a> {
     }
 }
 
-fn open_tree_stream_async<'a>(
-    tree: JoinTree<SeamAsyncBackend<'a>>,
-    root_needed: Arc<BTreeSet<u16>>,
-) -> LocalBoxFuture<'a, Result<Box<dyn AsyncExpandedChunkStream + 'a>, SeamError>> {
+fn open_tree_stream_async<'a, 'b: 'a>(
+    tree: JoinTree<SeamAsyncBackend<'b>>,
+    root_needed: &'a BTreeSet<FieldId>,
+) -> LocalBoxFuture<'a, Result<Box<dyn AsyncExpandedChunkStream + 'b>, SeamError>> {
     Box::pin(async move {
         let is_left_join = matches!(tree, JoinTree::Left { .. });
         match tree {
             JoinTree::Invalid(err) => Err(SeamError::Eval(err)),
             JoinTree::Source(leaf) => {
-                let needed = branch_needed_fields(&root_needed, 0, leaf.width, &[]);
+                let needed = branch_fields(root_needed, 0, leaf.width);
                 let inner = (leaf.stream)(needed.clone()).await?;
-                let out: Box<dyn AsyncExpandedChunkStream + 'a> =
+                let out: Box<dyn AsyncExpandedChunkStream + 'b> =
                     Box::new(LeafExpandedAsyncStream {
                         inner,
                         needed,
@@ -2213,7 +1747,7 @@ fn open_tree_stream_async<'a>(
             }
             JoinTree::Filter(inner, expr) => {
                 let inner_stream = open_tree_stream_async(*inner, root_needed).await?;
-                let out: Box<dyn AsyncExpandedChunkStream + 'a> =
+                let out: Box<dyn AsyncExpandedChunkStream + 'b> =
                     Box::new(FilterExpandedAsyncStream {
                         inner: inner_stream,
                         expr,
@@ -2233,33 +1767,15 @@ fn open_tree_stream_async<'a>(
                 left_width,
                 ..
             } => {
-                let left_stream =
-                    open_tree_stream_async(*left, Arc::clone(&root_needed)).await?;
-                let right_width = right.width;
-                let key_pairs = on.equality_key_pairs(left_width).ok();
-                let extra_right_keys: Vec<FieldId> = key_pairs
-                    .as_ref()
-                    .map(|kp| kp.iter().map(|&(_, r)| r).collect())
-                    .unwrap_or_default();
-                let needed_right = branch_needed_fields(
-                    &root_needed,
-                    left_width,
-                    right_width,
-                    &extra_right_keys,
-                );
-                let can_probe_per_chunk = !right.has_skip_or_take && key_pairs.is_some();
-                let out: Box<dyn AsyncExpandedChunkStream + 'a> =
+                let left_stream = open_tree_stream_async(*left, root_needed).await?;
+                let step = JoinStep::new(&on, left_width, right.width, root_needed);
+                let out: Box<dyn AsyncExpandedChunkStream + 'b> =
                     Box::new(JoinExpandedAsyncStream {
                         left: left_stream,
                         right,
-                        on,
-                        left_width,
-                        right_width,
+                        step,
                         is_left_join,
-                        key_pairs,
-                        needed_right,
-                        can_probe_per_chunk,
-                        cached_right: None,
+                        fixed: None,
                     });
                 Ok(out)
             }
@@ -2267,208 +1783,32 @@ fn open_tree_stream_async<'a>(
     })
 }
 
-/// Stateful row-by-row evaluator for barrier-free post-join stages (`Filter`, `Skip`, `Take`).
-enum StreamStepOp {
-    Filter(ExprId),
-    Skip(usize),
-    Take(usize),
-}
-
-struct StreamingPostStages {
-    ops: Vec<StreamStepOp>,
-    done: bool,
-}
-
-impl StreamingPostStages {
-    fn new<T: Queryable>(plan: &LogicalPlan<T>) -> Self {
-        let mut ops = Vec::with_capacity(plan.stages().len());
-        let mut done = false;
-        for stage in plan.stages() {
-            match stage {
-                LogicalStage::Filter(id) => ops.push(StreamStepOp::Filter(*id)),
-                LogicalStage::Skip(n) => ops.push(StreamStepOp::Skip(*n)),
-                LogicalStage::Take(n) => {
-                    if *n == 0 {
-                        done = true;
-                    }
-                    ops.push(StreamStepOp::Take(*n));
-                }
-                LogicalStage::Sort(_) | LogicalStage::Group(_) => {
-                    unreachable!("StreamingPostStages requires !plan_needs_barrier")
-                }
-            }
-        }
-        Self { ops, done }
-    }
-
-    fn exhausted(&self) -> bool {
-        self.done
-    }
-
-    fn step_batch<T: Queryable>(
+// A cursor keeps one selection across chunks. A materialized join starts a new
+// selection after each sort. Both use the same field expressions and windows.
+impl RowSelection<ExprId> {
+    fn apply_joined<T: Queryable>(
         &mut self,
         plan: &LogicalPlan<T>,
-        rows: Vec<Vec<Scalar>>,
+        mut rows: Vec<Vec<Scalar>>,
     ) -> Result<Vec<Vec<Scalar>>, EvalError> {
-        if self.done {
-            return Ok(Vec::new());
-        }
-        let nodes = &plan.arena().nodes;
-        let params = &plan.arena().params;
-        let mut out = Vec::new();
-
-        'rows: for row in rows {
-            for idx in 0..self.ops.len() {
-                match &mut self.ops[idx] {
-                    StreamStepOp::Filter(id) => {
-                        let keep =
-                            eval_fields(nodes, params, *id, &|fid| row[usize::from(fid.0)].clone())?
-                                == Scalar::Bool(true);
-                        if !keep {
-                            continue 'rows;
-                        }
-                    }
-                    StreamStepOp::Skip(rem) => {
-                        if *rem > 0 {
-                            *rem -= 1;
-                            continue 'rows;
-                        }
-                    }
-                    StreamStepOp::Take(rem) => {
-                        if *rem == 0 {
-                            self.done = true;
-                            continue 'rows;
-                        }
-                        *rem -= 1;
-                        if *rem == 0 {
-                            // Check whether all earlier stages are purely Take(0) or whether this
-                            // was the final row allowed through this Take stage.
-                            let no_earlier_changeable = true;
-                            if no_earlier_changeable && idx + 1 == self.ops.len() {
-                                out.push(row);
-                                self.done = true;
-                                break 'rows;
-                            }
-                        }
-                    }
-                }
-            }
-            out.push(row);
-            if self.ops.iter().any(|op| matches!(op, StreamStepOp::Take(0))) {
-                self.done = true;
-                break;
-            }
-        }
-        Ok(out)
+        self.retain(&mut rows, |id, row| {
+            scalar_value(plan.arena(), None, row, *id).map(|v| v == Scalar::Bool(true))
+        })?;
+        Ok(rows)
     }
 }
-
-// ============================================================================
-// Post-join eager stage evaluation & projection decoding
-// ============================================================================
 
 fn eval_scalar_stages<T: Queryable>(
     plan: &LogicalPlan<T>,
-    mut rows: Vec<Vec<Scalar>>,
+    rows: Vec<Vec<Scalar>>,
     fetch: Fetch,
 ) -> Result<(Option<u16>, Vec<Vec<Scalar>>), EvalError> {
     plan.validate()?;
-    let nodes = &plan.arena().nodes;
-    let params = &plan.arena().params;
-    let stages = plan.stages();
     let limit = match fetch {
         Fetch::First => 1,
-        Fetch::All => usize::MAX,
+        Fetch::All => plan.count_limit().unwrap_or(usize::MAX),
     };
-
-    if let Some(first_group_idx) = stages
-        .iter()
-        .position(|s| matches!(s, LogicalStage::Group(_)))
-    {
-        rows = eval_ungrouped_stages(nodes, params, &stages[..first_group_idx], rows, usize::MAX)?;
-        let LogicalStage::Group(spec) = &stages[first_group_idx] else {
-            unreachable!()
-        };
-        let mut fold = GroupFold::new(nodes, params, spec);
-        for row in &rows {
-            fold.observe_field_row(row)?;
-        }
-        let grouped = fold.finish()?;
-        let (active_gen, out) = eval_post_group_stages(
-            nodes,
-            params,
-            &stages[first_group_idx + 1..],
-            spec.generation,
-            grouped,
-            limit,
-        )?;
-        Ok((Some(active_gen), out))
-    } else {
-        let out = eval_ungrouped_stages(nodes, params, stages, rows, limit)?;
-        Ok((None, out))
-    }
-}
-
-fn eval_ungrouped_stages(
-    nodes: &[TypedNode],
-    params: &[Scalar],
-    stages: &[LogicalStage],
-    mut rows: Vec<Vec<Scalar>>,
-    limit: usize,
-) -> Result<Vec<Vec<Scalar>>, EvalError> {
-    let mut selection = crate::collections::prepared::RowSelection::default();
-    let check = |id: &ExprId, row: &Vec<Scalar>| {
-        eval_fields(nodes, params, *id, &|fid| row[usize::from(fid.0)].clone())
-            .map(|v| v == Scalar::Bool(true))
-    };
-    for stage in stages {
-        match stage {
-            LogicalStage::Filter(id) => selection.filter(*id),
-            LogicalStage::Skip(n) => selection.skip(*n),
-            LogicalStage::Take(n) => selection.take(*n),
-            LogicalStage::Sort(keys) => {
-                rows = std::mem::take(&mut selection).apply(rows, check)?;
-                sort_ungrouped_rows(&mut rows, nodes, params, keys)?;
-            }
-            LogicalStage::Group(_) => unreachable!("handled by eval_scalar_stages"),
-        }
-    }
-    if limit != usize::MAX {
-        selection.take(limit);
-    }
-    selection.apply(rows, check)
-}
-
-fn sort_ungrouped_rows(
-    rows: &mut Vec<Vec<Scalar>>,
-    nodes: &[TypedNode],
-    params: &[Scalar],
-    keys: &[SortSpec],
-) -> Result<(), EvalError> {
-    let mut keyed: Vec<(Vec<Scalar>, Vec<Scalar>)> = Vec::with_capacity(rows.len());
-    for row in rows.drain(..) {
-        let mut ks = Vec::with_capacity(keys.len());
-        for k in keys {
-            ks.push(eval_fields(nodes, params, k.expr, &|fid| {
-                row[usize::from(fid.0)].clone()
-            })?);
-        }
-        keyed.push((ks, row));
-    }
-    keyed.sort_by(|(ka, _), (kb, _)| {
-        for (idx, k) in keys.iter().enumerate() {
-            let ord = crate::ir::cmp_for_sort(&ka[idx], &kb[idx]);
-            if ord != std::cmp::Ordering::Equal {
-                return match k.dir {
-                    crate::ir::SortDir::Asc => ord,
-                    crate::ir::SortDir::Desc => ord.reverse(),
-                };
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
-    rows.extend(keyed.into_iter().map(|(_, r)| r));
-    Ok(())
+    select_scalar_rows(plan.arena(), plan.stages(), None, rows, limit)
 }
 
 fn decode_one_projected<T: Queryable, Out: FromRow>(
@@ -2476,21 +1816,14 @@ fn decode_one_projected<T: Queryable, Out: FromRow>(
     active_gen: Option<u16>,
     row: Vec<Scalar>,
 ) -> Result<Out, SeamError> {
-    let nodes = &plan.arena().nodes;
-    let params = &plan.arena().params;
-    let projections = plan.projections();
-    let scalars = if projections.is_empty() {
+    let scalars = if plan.projections().is_empty() {
         row
     } else {
-        let mut vals = Vec::with_capacity(projections.len());
-        for &expr in projections {
-            let val = match active_gen {
-                Some(g) => crate::ir::eval_group_row(nodes, params, expr, g, &row)?,
-                None => eval_fields(nodes, params, expr, &|fid| row[usize::from(fid.0)].clone())?,
-            };
-            vals.push(val);
+        let mut values = Vec::with_capacity(plan.projections().len());
+        for &id in plan.projections() {
+            values.push(scalar_value(plan.arena(), active_gen, &row, id)?);
         }
-        vals
+        values
     };
     Ok(Out::try_from_row(&mut scalars.into_iter())?)
 }
@@ -2507,34 +1840,38 @@ fn project_and_decode<T: Queryable, Out: FromRow>(
     Ok(out)
 }
 
+fn count_joined<T: Queryable>(
+    plan: &LogicalPlan<T>,
+    rows: Vec<Vec<Scalar>>,
+) -> Result<usize, SeamError> {
+    let (generation, selected) = eval_scalar_stages(plan, rows, Fetch::All)?;
+    let checks: Vec<_> = plan.projection_checks().collect();
+    if !checks.is_empty() {
+        for row in &selected {
+            for &id in &checks {
+                scalar_value(plan.arena(), generation, row, id)?;
+            }
+        }
+    }
+    Ok(selected.len())
+}
+
 fn eval_aggregates_and_decode<T: Queryable, Out: FromRow>(
     plan: &LogicalPlan<T>,
     active_gen: Option<u16>,
     rows: Vec<Vec<Scalar>>,
 ) -> Result<Out, SeamError> {
-    let nodes = &plan.arena().nodes;
-    let params = &plan.arena().params;
     let ops = plan.measures();
-    let mut accs: Vec<AggregateAcc> = ops.iter().copied().map(AggregateAcc::from_op).collect();
+    let mut accs: Vec<_> = ops.iter().copied().map(AggregateAcc::from_op).collect();
     for row in &rows {
-        for (acc, op) in accs.iter_mut().zip(ops) {
-            if let Some(expr) = op.expr() {
-                let val = match active_gen {
-                    Some(g) => crate::ir::eval_group_row(nodes, params, expr, g, row)?,
-                    None => {
-                        eval_fields(nodes, params, expr, &|fid| row[usize::from(fid.0)].clone())?
-                    }
-                };
-                acc.step_scalar(val)?;
-            } else {
-                acc.step_scalar(Scalar::Null)?;
-            }
-        }
+        AggregateAcc::step_row(&mut accs, ops, plan.projection_checks(), |id| {
+            scalar_value(plan.arena(), active_gen, row, id)
+        })?;
     }
-    let mut vals = Vec::with_capacity(accs.len());
-    for acc in accs {
-        vals.push(acc.finish()?);
-    }
+    let vals = accs
+        .into_iter()
+        .map(AggregateAcc::finish)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Out::try_from_row(&mut vals.into_iter())?)
 }
 
@@ -2550,7 +1887,7 @@ enum SyncSeamMode<'a, Shape: Queryable, Out> {
     Stream {
         pull: SyncExpandedChunkPull<'a>,
         plan: LogicalPlan<Shape>,
-        stepper: StreamingPostStages,
+        selection: RowSelection<ExprId>,
         buffer: VecDeque<Out>,
         seen_delta: u64,
     },
@@ -2594,21 +1931,21 @@ impl<'a, Shape: Queryable, Out: FromRow> SyncCursor for SyncSeamCursor<'a, Shape
                 SyncSeamMode::Stream {
                     pull,
                     plan,
-                    stepper,
+                    selection,
                     buffer,
                     seen_delta,
                 } => {
                     if let Some(item) = buffer.pop_front() {
                         return Ok(Some(item));
                     }
-                    if stepper.exhausted() {
+                    if selection.exhausted() {
                         self.mode = SyncSeamMode::Closed;
                         return Ok(None);
                     }
                     match pull() {
                         Ok(Some(chunk)) => {
                             *seen_delta += chunk.len() as u64;
-                            match stepper.step_batch(plan, chunk) {
+                            match selection.apply_joined(plan, chunk) {
                                 Ok(kept) => {
                                     for row in kept {
                                         match decode_one_projected(plan, None, row) {
@@ -2644,21 +1981,14 @@ impl<'a, Shape: Queryable, Out: FromRow> SyncCursor for SyncSeamCursor<'a, Shape
 fn open_sync_seam_cursor<'a, Shape: Queryable, Out: FromRow>(
     tree: &JoinTree<SeamSyncBackend<'a>>,
     plan: LogicalPlan<Shape>,
-    exact_output_total: bool,
 ) -> Result<(RunFacts, ReadyCursor<SyncSeamCursor<'a, Shape, Out>>), SeamError> {
     plan.validate()?;
-    let mut needed = collect_needed_root_fields(&plan, true);
-    collect_tree_needed_fields(tree, &mut needed);
+    let needed = join_fields(tree, &plan, true);
 
-    // When the post-join plan has no Sort/Group barrier and the caller opted into uncounted
-    // streaming (`!exact_output_total`) OR has a streaming pipeline, stream chunks lazily when
-    // `!exact_output_total`; when `exact_output_total` is requested AND there is no Take(0),
-    // note that `RunFacts::unknown()` is always sound for joins whose exact total is unknown
-    // upfront without scanning! So we ALWAYS stream lazily whenever `!plan_needs_barrier(&plan)`!
-    let _ = exact_output_total;
-    if !plan_needs_barrier(&plan) {
-        let stepper = StreamingPostStages::new(&plan);
-        if stepper.exhausted() {
+    // A streaming join has no exact total until the input is drained.
+    if !plan.stages().iter().any(LogicalStage::is_barrier) {
+        let selection = RowSelection::for_stages(plan.stages());
+        if selection.exhausted() {
             return Ok((
                 RunFacts::output(0),
                 ReadyCursor(SyncSeamCursor {
@@ -2676,7 +2006,7 @@ fn open_sync_seam_cursor<'a, Shape: Queryable, Out: FromRow>(
                 mode: SyncSeamMode::Stream {
                     pull,
                     plan,
-                    stepper,
+                    selection,
                     buffer: VecDeque::new(),
                     seen_delta: 0,
                 },
@@ -2684,7 +2014,7 @@ fn open_sync_seam_cursor<'a, Shape: Queryable, Out: FromRow>(
         ));
     }
 
-    let (rows, _) = eval_tree_sync(tree, &needed)?;
+    let rows = eval_tree_sync(tree, &needed)?;
     let (active_gen, final_rows) = eval_scalar_stages(&plan, rows, Fetch::All)?;
     let decoded: Vec<Out> = project_and_decode(&plan, active_gen, final_rows)?;
     let total = decoded.len() as u64;
@@ -2702,7 +2032,7 @@ fn open_sync_seam_cursor<'a, Shape: Queryable, Out: FromRow>(
 struct AsyncSeamStreamDriver<'a, Shape: Queryable, Out> {
     stream: Box<dyn AsyncExpandedChunkStream + 'a>,
     plan: LogicalPlan<Shape>,
-    stepper: StreamingPostStages,
+    selection: RowSelection<ExprId>,
     buffer: VecDeque<Out>,
 }
 
@@ -2764,19 +2094,19 @@ impl<'c, 'a, Shape: Queryable + 'a, Out: FromRow + 'a> Future
                         cursor.inner = AsyncSeamInner::Idle(driver);
                         return Poll::Ready(Ok(Some(item)));
                     }
-                    if driver.stepper.exhausted() {
+                    if driver.selection.exhausted() {
                         return Poll::Ready(Ok(None));
                     }
                     let fut: LocalBoxFuture<'a, _> = Box::pin(async move {
                         let mut seen = 0u64;
                         loop {
-                            if driver.stepper.exhausted() {
+                            if driver.selection.exhausted() {
                                 return (driver, seen, Ok(None));
                             }
                             match driver.stream.next_expanded().await {
                                 Ok(Some(chunk)) => {
                                     seen += chunk.len() as u64;
-                                    match driver.stepper.step_batch(&driver.plan, chunk) {
+                                    match driver.selection.apply_joined(&driver.plan, chunk) {
                                         Ok(kept) => {
                                             for row in kept {
                                                 match decode_one_projected(&driver.plan, None, row)
@@ -2856,12 +2186,11 @@ where
 {
     Box::pin(async move {
         plan.validate()?;
-        let mut needed = collect_needed_root_fields(&plan, true);
-        collect_tree_needed_fields(&tree, &mut needed);
+        let needed = join_fields(&tree, &plan, true);
 
-        if !plan_needs_barrier(&plan) {
-            let stepper = StreamingPostStages::new(&plan);
-            if stepper.exhausted() {
+        if !plan.stages().iter().any(LogicalStage::is_barrier) {
+            let selection = RowSelection::for_stages(plan.stages());
+            if selection.exhausted() {
                 return Ok((
                     RunFacts::output(0),
                     AsyncSeamCursor {
@@ -2874,7 +2203,7 @@ where
                 ));
             }
             let stream: Box<dyn AsyncExpandedChunkStream + 'b> =
-                open_tree_stream_async(tree, Arc::new(needed)).await?;
+                open_tree_stream_async(tree, &needed).await?;
             let stream: Box<dyn AsyncExpandedChunkStream + 'a> = stream;
             return Ok((
                 RunFacts::unknown(),
@@ -2882,7 +2211,7 @@ where
                     inner: AsyncSeamInner::Idle(Box::new(AsyncSeamStreamDriver {
                         stream,
                         plan,
-                        stepper,
+                        selection,
                         buffer: VecDeque::new(),
                     })),
                     seen_delta: 0,
@@ -2890,7 +2219,7 @@ where
             ));
         }
 
-        let (rows, _) = eval_tree_async_checked(tree, Arc::new(needed)).await?;
+        let rows = eval_tree_async_checked(tree, &needed).await?;
         let (active_gen, final_rows) = eval_scalar_stages(&plan, rows, Fetch::All)?;
         let decoded: Vec<Out> = project_and_decode(&plan, active_gen, final_rows)?;
         let total = decoded.len() as u64;
@@ -2919,9 +2248,8 @@ impl<'a, Shape: Queryable> Executor for JoinedSource<SeamSyncBackend<'a>, Shape>
         plan: &LogicalPlan<Shape>,
         fetch: Fetch,
     ) -> Result<Vec<Out>, Self::Error> {
-        // Use bounded-memory streaming when fetching the first row (`one()` / `exists()`) or
-        // an unbarriered `Take(k)` plan!
-        if !plan_needs_barrier(plan)
+        // Stream a bounded result when no sort or group needs the complete input.
+        if !plan.stages().iter().any(LogicalStage::is_barrier)
             && (fetch == Fetch::First
                 || plan
                     .stages()
@@ -2932,26 +2260,23 @@ impl<'a, Shape: Queryable> Executor for JoinedSource<SeamSyncBackend<'a>, Shape>
             if fetch == Fetch::First {
                 effective.data_mut().stages.push(LogicalStage::Take(1));
             }
-            let (_, mut cursor) = open_sync_seam_cursor::<Shape, Out>(self.tree(), effective, false)?;
+            let (_, mut cursor) = open_sync_seam_cursor::<Shape, Out>(self.tree(), effective)?;
             let mut out = Vec::new();
             while let Some(item) = SyncCursor::next_item(&mut cursor)? {
                 out.push(item);
             }
             return Ok(out);
         }
-        let mut needed = collect_needed_root_fields(plan, true);
-        collect_tree_needed_fields(self.tree(), &mut needed);
-        let (rows, _) = eval_tree_sync(self.tree(), &needed)?;
+        let needed = join_fields(self.tree(), plan, true);
+        let rows = eval_tree_sync(self.tree(), &needed)?;
         let (active_gen, final_rows) = eval_scalar_stages(plan, rows, fetch)?;
         project_and_decode(plan, active_gen, final_rows)
     }
 
     fn exec_count(&self, plan: &LogicalPlan<Shape>) -> Result<usize, Self::Error> {
-        let mut needed = collect_needed_root_fields(plan, false);
-        collect_tree_needed_fields(self.tree(), &mut needed);
-        let (rows, _) = eval_tree_sync(self.tree(), &needed)?;
-        let (_, final_rows) = eval_scalar_stages(plan, rows, Fetch::All)?;
-        Ok(final_rows.len())
+        let needed = join_fields(self.tree(), plan, false);
+        let rows = eval_tree_sync(self.tree(), &needed)?;
+        count_joined(plan, rows)
     }
 
     fn exec_aggregate<Out: FromRow>(
@@ -2959,9 +2284,8 @@ impl<'a, Shape: Queryable> Executor for JoinedSource<SeamSyncBackend<'a>, Shape>
         question: &Question<Shape, Measures<Out>>,
     ) -> Result<Out, Self::Error> {
         let plan = question.plan();
-        let mut needed = collect_needed_root_fields(plan, false);
-        collect_tree_needed_fields(self.tree(), &mut needed);
-        let (rows, _) = eval_tree_sync(self.tree(), &needed)?;
+        let needed = join_fields(self.tree(), plan, false);
+        let rows = eval_tree_sync(self.tree(), &needed)?;
         let (active_gen, final_rows) = eval_scalar_stages(plan, rows, Fetch::All)?;
         eval_aggregates_and_decode(plan, active_gen, final_rows)
     }
@@ -3046,20 +2370,7 @@ impl<'b, Shape: Queryable, Out: FromRow, Mode> RowSource<Out, Mode>
         Out: 'a,
         Mode: 'a,
     {
-        ready(self.open_rows_sync_with_options(plan, true))
-    }
-
-    fn open_rows_with_options<'a>(
-        self,
-        plan: Plan<Shape, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        ready(self.open_rows_sync_with_options(plan, exact_output_total))
+        ready(self.open_rows_sync(plan))
     }
 }
 
@@ -3075,20 +2386,7 @@ impl<'b, Shape: Queryable, Out: FromRow, Mode> SyncRowSource<Out, Mode>
         Out: 'a,
         Mode: 'a,
     {
-        self.open_rows_sync_with_options(plan, true)
-    }
-
-    fn open_rows_sync_with_options<'a>(
-        self,
-        plan: Plan<Shape, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), SeamError>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        open_sync_seam_cursor(self.tree(), plan.into(), exact_output_total)
+        open_sync_seam_cursor(self.tree(), plan.into())
     }
 
     fn next_row_sync<'a>(cursor: &mut Self::Cursor<'a>) -> Result<Option<Out>, SeamError>
@@ -3123,20 +2421,7 @@ impl<'b, T: Queryable, Out: FromRow, Mode> RowSource<Out, Mode> for Seam<'b, T> 
         Out: 'a,
         Mode: 'a,
     {
-        ready(self.open_rows_sync_with_options(plan, true))
-    }
-
-    fn open_rows_with_options<'a>(
-        self,
-        plan: Plan<T, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        ready(self.open_rows_sync_with_options(plan, exact_output_total))
+        ready(self.open_rows_sync(plan))
     }
 }
 
@@ -3150,21 +2435,8 @@ impl<'b, T: Queryable, Out: FromRow, Mode> SyncRowSource<Out, Mode> for Seam<'b,
         Out: 'a,
         Mode: 'a,
     {
-        self.open_rows_sync_with_options(plan, true)
-    }
-
-    fn open_rows_sync_with_options<'a>(
-        self,
-        plan: Plan<T, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), SeamError>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
         let tree = JoinTree::Source(self.join_leaf(T::plan().into()));
-        open_sync_seam_cursor(&tree, plan.into(), exact_output_total)
+        open_sync_seam_cursor(&tree, plan.into())
     }
 
     fn next_row_sync<'a>(cursor: &mut Self::Cursor<'a>) -> Result<Option<Out>, SeamError>
@@ -3201,19 +2473,6 @@ impl<'b, T: Queryable, Out: FromRow, Mode> RowSource<Out, Mode> for &Seam<'b, T>
     {
         self.clone().open_rows(plan)
     }
-
-    fn open_rows_with_options<'a>(
-        self,
-        plan: Plan<T, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.clone().open_rows_with_options(plan, exact_output_total)
-    }
 }
 
 impl<'b, T: Queryable, Out: FromRow, Mode> SyncRowSource<Out, Mode> for &Seam<'b, T> {
@@ -3227,20 +2486,6 @@ impl<'b, T: Queryable, Out: FromRow, Mode> SyncRowSource<Out, Mode> for &Seam<'b
         Mode: 'a,
     {
         self.clone().open_rows_sync(plan)
-    }
-
-    fn open_rows_sync_with_options<'a>(
-        self,
-        plan: Plan<T, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Result<(RunFacts, Self::Cursor<'a>), SeamError>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.clone()
-            .open_rows_sync_with_options(plan, exact_output_total)
     }
 
     fn next_row_sync<'a>(cursor: &mut Self::Cursor<'a>) -> Result<Option<Out>, SeamError>
@@ -3265,9 +2510,8 @@ impl<'a, Shape: Queryable> AsyncExecutor for JoinedSource<SeamAsyncBackend<'a>, 
         fetch: Fetch,
     ) -> Self::FetchFuture<Out> {
         Box::pin(async move {
-            let mut needed = collect_needed_root_fields(&plan, true);
-            collect_tree_needed_fields(self.tree(), &mut needed);
-            let (rows, _) = eval_tree_async_checked(self.into_tree(), Arc::new(needed)).await?;
+            let needed = join_fields(self.tree(), &plan, true);
+            let rows = eval_tree_async_checked(self.into_tree(), &needed).await?;
             let (active_gen, final_rows) = eval_scalar_stages(&plan, rows, fetch)?;
             project_and_decode(&plan, active_gen, final_rows)
         })
@@ -3275,11 +2519,9 @@ impl<'a, Shape: Queryable> AsyncExecutor for JoinedSource<SeamAsyncBackend<'a>, 
 
     fn count_async(self, plan: LogicalPlan<Shape>) -> Self::CountFuture {
         Box::pin(async move {
-            let mut needed = collect_needed_root_fields(&plan, false);
-            collect_tree_needed_fields(self.tree(), &mut needed);
-            let (rows, _) = eval_tree_async_checked(self.into_tree(), Arc::new(needed)).await?;
-            let (_, final_rows) = eval_scalar_stages(&plan, rows, Fetch::All)?;
-            Ok(final_rows.len())
+            let needed = join_fields(self.tree(), &plan, false);
+            let rows = eval_tree_async_checked(self.into_tree(), &needed).await?;
+            count_joined(&plan, rows)
         })
     }
 
@@ -3288,12 +2530,11 @@ impl<'a, Shape: Queryable> AsyncExecutor for JoinedSource<SeamAsyncBackend<'a>, 
         question: Question<Shape, Measures<Out>>,
     ) -> Self::AggregateFuture<Out> {
         Box::pin(async move {
-            let plan = question.plan().clone();
-            let mut needed = collect_needed_root_fields(&plan, false);
-            collect_tree_needed_fields(self.tree(), &mut needed);
-            let (rows, _) = eval_tree_async_checked(self.into_tree(), Arc::new(needed)).await?;
-            let (active_gen, final_rows) = eval_scalar_stages(&plan, rows, Fetch::All)?;
-            eval_aggregates_and_decode(&plan, active_gen, final_rows)
+            let plan = question.plan();
+            let needed = join_fields(self.tree(), plan, false);
+            let rows = eval_tree_async_checked(self.into_tree(), &needed).await?;
+            let (active_gen, final_rows) = eval_scalar_stages(plan, rows, Fetch::All)?;
+            eval_aggregates_and_decode(plan, active_gen, final_rows)
         })
     }
 }
@@ -3385,19 +2626,6 @@ impl<'b, Shape: Queryable, Out: FromRow, Mode> RowSource<Out, Mode>
     {
         open_async_seam_cursor(self.into_tree(), plan.into())
     }
-
-    fn open_rows_with_options<'a>(
-        self,
-        plan: Plan<Shape, Out, Mode>,
-        _exact_output_total: bool,
-    ) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        open_async_seam_cursor(self.into_tree(), plan.into())
-    }
 }
 
 impl<'b, T: Queryable, Out: FromRow, Mode> RowSource<Out, Mode> for AsyncSeam<'b, T> {
@@ -3417,20 +2645,6 @@ impl<'b, T: Queryable, Out: FromRow, Mode> RowSource<Out, Mode> for AsyncSeam<'b
         Mode: 'a;
 
     fn open_rows<'a>(self, plan: Plan<T, Out, Mode>) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        let tree = JoinTree::Source(self.join_leaf(T::plan().into()));
-        open_async_seam_cursor(tree, plan.into())
-    }
-
-    fn open_rows_with_options<'a>(
-        self,
-        plan: Plan<T, Out, Mode>,
-        _exact_output_total: bool,
-    ) -> Self::OpenFuture<'a>
     where
         Self: 'a,
         Out: 'a,
@@ -3464,18 +2678,5 @@ impl<'b, T: Queryable, Out: FromRow, Mode> RowSource<Out, Mode> for &AsyncSeam<'
         Mode: 'a,
     {
         self.clone().open_rows(plan)
-    }
-
-    fn open_rows_with_options<'a>(
-        self,
-        plan: Plan<T, Out, Mode>,
-        exact_output_total: bool,
-    ) -> Self::OpenFuture<'a>
-    where
-        Self: 'a,
-        Out: 'a,
-        Mode: 'a,
-    {
-        self.clone().open_rows_with_options(plan, exact_output_total)
     }
 }

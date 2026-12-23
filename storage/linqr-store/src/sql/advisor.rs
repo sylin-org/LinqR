@@ -388,17 +388,6 @@ impl<'a> PlanCollector<'a> {
         });
     }
 
-    fn bool_constant(&self, expr: ExprId) -> Option<bool> {
-        match self.arena.node(expr) {
-            ExprNode::Param(pid) => match self.arena.param(*pid) {
-                Scalar::Bool(b) => Some(*b),
-                _ => None,
-            },
-            ExprNode::ConstBool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
     fn is_non_null_bool_field(&self, fid: FieldId) -> bool {
         let vt = self.schema.col(fid).value_type();
         vt.kind == ValueKind::Bool && !vt.nullable
@@ -452,59 +441,36 @@ impl<'a> PlanCollector<'a> {
                 }
                 _ => self.scan_warnings_only(*inner),
             },
-            ExprNode::Cmp(op, l, r) => {
-                let pair = match (self.arena.node(*l), self.arena.node(*r)) {
-                    (ExprNode::Field(f), _) if self.bool_constant(*r).is_some() => {
-                        Some((*f, *op, *r, false))
+            node @ (ExprNode::Cmp(_, l, r) | ExprNode::EqNullable(l, r)) => {
+                let (fid, op, flag) = if let Some(cmp) = node.field_comparison(self.arena.nodes()) {
+                    let flag = match self.arena.param(cmp.param) {
+                        Scalar::Bool(b) if !cmp.null_safe => Some(*b),
+                        _ => None,
+                    };
+                    (cmp.field, cmp.op, flag)
+                } else {
+                    // A literal Boolean can be embedded directly in the expression.
+                    match (node, self.arena.node(*l), self.arena.node(*r)) {
+                        (_, ExprNode::Field(_), ExprNode::Field(_)) => return,
+                        (ExprNode::Cmp(op, ..), ExprNode::Field(f), ExprNode::ConstBool(b))
+                        | (ExprNode::Cmp(op, ..), ExprNode::ConstBool(b), ExprNode::Field(f)) => {
+                            // Range advice is independent of direction.
+                            (*f, *op, Some(*b))
+                        }
+                        _ => return self.warn_expr_filter(expr),
                     }
-                    (_, ExprNode::Field(f)) if self.bool_constant(*l).is_some() => {
-                        Some((*f, *op, *l, true))
-                    }
-                    (ExprNode::Field(f), ExprNode::Param(_)) => Some((*f, *op, *r, false)),
-                    (ExprNode::Param(_), ExprNode::Field(f)) => Some((*f, *op, *l, true)),
-                    _ => None,
                 };
-                if let Some((fid, op, other, flipped)) = pair {
-                    let effective_op = if flipped { flip_cmp(op) } else { op };
-                    match effective_op {
-                        CmpOp::Eq => {
-                            if self.is_non_null_bool_field(fid) {
-                                if let Some(b) = self.bool_constant(other) {
-                                    self.bool_flags.push((fid, b));
-                                    return;
-                                }
-                            }
-                            self.equality.push(fid);
-                        }
-                        CmpOp::Ne => {
-                            if self.is_non_null_bool_field(fid) {
-                                if let Some(b) = self.bool_constant(other) {
-                                    self.bool_flags.push((fid, !b));
-                                }
-                            }
-                        }
-                        CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
-                            self.range.push(fid);
-                        }
-                    }
-                } else if !matches!(
-                    (self.arena.node(*l), self.arena.node(*r)),
-                    (ExprNode::Field(_), ExprNode::Field(_))
-                ) {
-                    self.warn_expr_filter(expr);
-                }
-            }
-            ExprNode::EqNullable(l, r) => {
-                if let (ExprNode::Field(f), ExprNode::Param(_))
-                | (ExprNode::Param(_), ExprNode::Field(f)) =
-                    (self.arena.node(*l), self.arena.node(*r))
+                if let Some(b) = flag
+                    && self.is_non_null_bool_field(fid)
+                    && !op.is_ordered()
                 {
-                    self.equality.push(*f);
-                } else if !matches!(
-                    (self.arena.node(*l), self.arena.node(*r)),
-                    (ExprNode::Field(_), ExprNode::Field(_))
-                ) {
-                    self.warn_expr_filter(expr);
+                    self.bool_flags.push((fid, if op == CmpOp::Eq { b } else { !b }));
+                } else {
+                    match op {
+                        CmpOp::Eq => self.equality.push(fid),
+                        CmpOp::Ne => {}
+                        _ => self.range.push(fid),
+                    }
                 }
             }
             ExprNode::NeNullable(..) => {}
@@ -523,20 +489,8 @@ impl<'a> PlanCollector<'a> {
                     self.warn_expr_filter(*inner);
                 }
             }
-            ExprNode::Contains(inner, _)
-            | ExprNode::EndsWith(inner, _)
-            | ExprNode::Matches(inner, _, _) => {
-                let fields = self.field_list(*inner);
-                if !fields.is_empty() {
-                    let cols = self.field_names_csv(&fields);
-                    self.warn(
-                        WarningKind::LeadingWildcardScan,
-                        format!(
-                            "leading-wildcard or pattern predicate on `{cols}` in `{}` requires a scan (not served by a standard B-tree index)",
-                            self.table
-                        ),
-                    );
-                }
+            ExprNode::Contains(..) | ExprNode::EndsWith(..) | ExprNode::Matches(..) => {
+                self.scan_warnings_only(expr);
             }
             _ => self.warn_expr_filter(expr),
         }
@@ -587,45 +541,31 @@ impl<'a> PlanCollector<'a> {
 
     fn visit_sort_expr(&mut self, expr: ExprId, dir: SortDir) {
         match self.arena.node(expr) {
-            ExprNode::Field(fid) => self.sort.push((*fid, dir)),
-            ExprNode::GroupSlot { .. } => {}
+            ExprNode::Field(fid) => return self.sort.push((*fid, dir)),
+            ExprNode::GroupSlot { .. } => return,
             ExprNode::VectorDistance { metric, lhs, rhs }
                 if self.dialect == IndexDialect::Postgres =>
             {
-                let vec_field = match (self.arena.node(*lhs), self.arena.node(*rhs)) {
-                    (ExprNode::Field(fid), ExprNode::Param(_))
-                    | (ExprNode::Param(_), ExprNode::Field(fid)) => Some(*fid),
-                    _ => None,
-                };
-                if let Some(fid) = vec_field {
-                    self.vector_sorts.push((fid, *metric));
-                } else {
-                    let fields = self.field_list(expr);
-                    if !fields.is_empty() {
-                        let cols = self.field_names_csv(&fields);
-                        self.warn(
-                            WarningKind::ExpressionSort,
-                            format!(
-                                "expression sort/group key on `{cols}` in `{}` cannot use a plain column B-tree index",
-                                self.table
-                            ),
-                        );
-                    }
+                if let (ExprNode::Field(fid), ExprNode::Param(_))
+                | (ExprNode::Param(_), ExprNode::Field(fid)) =
+                    (self.arena.node(*lhs), self.arena.node(*rhs))
+                {
+                    self.vector_sorts.push((*fid, *metric));
+                    return;
                 }
             }
-            _ => {
-                let fields = self.field_list(expr);
-                if !fields.is_empty() {
-                    let cols = self.field_names_csv(&fields);
-                    self.warn(
-                        WarningKind::ExpressionSort,
-                        format!(
-                            "expression sort/group key on `{cols}` in `{}` cannot use a plain column B-tree index",
-                            self.table
-                        ),
-                    );
-                }
-            }
+            _ => {}
+        }
+        let fields = self.field_list(expr);
+        if !fields.is_empty() {
+            let cols = self.field_names_csv(&fields);
+            self.warn(
+                WarningKind::ExpressionSort,
+                format!(
+                    "expression sort/group key on `{cols}` in `{}` cannot use a plain column B-tree index",
+                    self.table
+                ),
+            );
         }
     }
 
@@ -753,17 +693,6 @@ impl<'a> PlanCollector<'a> {
             reason: reason_parts.join("; "),
             from_join_key: false,
         })
-    }
-}
-
-fn flip_cmp(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Eq => CmpOp::Eq,
-        CmpOp::Ne => CmpOp::Ne,
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
     }
 }
 

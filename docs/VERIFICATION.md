@@ -1,6 +1,6 @@
 # Verification and performance
 
-[Provider conformance](PROVIDERS.md#conformance-matrix) · [Test coverage](#test-coverage) · [Capture](#measured-cost-of-capture) · [Open tickets](#the-open-tickets-benchmark) · [Keyed subscriptions](#keyed-subscription-measurements-m4) · [Contributor build & release checks](../CONTRIBUTING.md)
+[Provider conformance](PROVIDERS.md#conformance-matrix) · [Test coverage](#test-coverage) · [Capture](#measured-cost-of-capture) · [Open tickets](#the-open-tickets-benchmark) · [Keyed subscriptions](#keyed-subscription-measurements-m4) · [Mixed traces](#mixed-subscription-traces-m62) · [Shared state](#one-map-for-snapshots-and-cdc-m63) · [Host policy](#host-policy-m64) · [Contributor build & release checks](../CONTRIBUTING.md)
 
 ## Test coverage
 
@@ -10,7 +10,11 @@ observable errors. A database adapter must match that behavior for every
 [capability it claims](PROVIDERS.md#conformance-matrix).
 
 Run these commands from the repository root. Point `LINQR_TEST_POSTGRES_URI`
-and `LINQR_TEST_MONGODB_URI` at isolated test instances.
+and `LINQR_TEST_MONGODB_URI` at isolated test instances. For vector tests,
+set `LINQR_TEST_QDRANT_URI` to the HTTP endpoint of a disposable Qdrant
+server and `LINQR_TEST_PGVECTOR_URI` to a PostgreSQL database with the
+`vector` extension available. Set `LINQR_REQUIRE_PGVECTOR=1` to fail the
+SQLx reachability test if the pgvector URI is missing.
 
 ```sh
 cargo tree -p linqr -e normal
@@ -27,6 +31,7 @@ RUSTDOCFLAGS=-Dwarnings cargo doc --locked --workspace --no-deps
 RUSTDOCFLAGS=-Dwarnings cargo doc --locked -p linqr -p linqr-store --all-features --no-deps
 cargo test --locked -p linqr-mongodb --test live -- --include-ignored
 cargo test --locked -p linqr-sqlx --tests -- --include-ignored
+cargo test --locked -p linqr-qdrant --tests -- --include-ignored
 cargo audit
 cargo audit --file examples/tickets/Cargo.lock
 cargo audit --file examples/eligibility/Cargo.lock
@@ -56,13 +61,33 @@ report a vulnerability in LinqR, see the [security policy](../SECURITY.md).
 | Capture, >128-column proxies, canonical form, replay drift and compile diagnostics | `core/linqr/tests/capture.rs`, `core/linqr/tests/ui` |
 | Unified `Exec`, pull-based `Rows`/`Pages`, `Monitor` lifecycle hooks and cancellation | `core/linqr/src/exec.rs`, `core/linqr/tests/terminals.rs`, `integration/tests/questions.rs` |
 | A query run, awaited, monitored or reported without a terminal equals its `all` form; a table is asked repeatedly without a borrow | `core/linqr/tests/terminals.rs`, `storage/linqr-store/src/driver.rs`, `adapters/linqr-sqlite/tests/provider.rs`, `core/linqr/tests/ui/sync_run_without_terminal_on_async_only_source.rs` |
-| A replayed feed and awaited `changes` collect the answers the stream yields | `adapters/linqr-stream/tests/feed.rs` |
+| Sync and async observation agree on fetch errors, mapping errors and cancellation | `core/linqr/src/exec/futures.rs`, `core/linqr/tests/terminals.rs` |
+| All six raw comparisons in both operand orders, below, at and above the boundary, checked against explicit answers for single rows, prepared scans and routing | [Router tests](../core/linqr/src/router.rs) |
+| A nested conjunction puts an indexable guard before or after division by zero. Row evaluation, prepared execution and routing check the result or error. Key-value, columnar and vector planners check the allowed scan restriction. | [Storage plan tests](../storage/linqr-store/src/plan/mod.rs) |
+| A six-input join checks slot order, column demand, enum order and filter placement across storage planners. Separate cases cover canceled branches, membership before grouping and nested scalar and list parameters. Plain and wrapped leaves must produce identical templates, bindings and errors. | [Physical plan tests](../storage/linqr-store/src/plan/mod.rs) |
+| A plain count reads no fields and existence stops at the first match. Competing filter and output errors check the order of evaluation with and without sorting and after grouping. | [Read counters](../storage/linqr-store/src/plan/eval.rs), [terminal tests](../storage/linqr-store/src/plan/mod.rs) |
+| All 720 permutations of six identities must match a stable two-key sort with ties. A failed second key leaves the input unchanged. Sorting 65,536 wide candidates by rank, skipping three and sorting by bucket must read 65,536 ranks, 65,533 buckets and just three projected payloads. | [Permutation checks](../core/linqr/src/ir/eval.rs), [read counters](../storage/linqr-store/src/plan/eval.rs) |
+| A sorted window excludes a duplicate membership key, takes five rows, groups them and projects a repeated key slot. Two groups of equal size must keep their first encounter order. | [Membership and grouping](../storage/linqr-store/src/plan/mod.rs) |
+| A cursor filters 1,000 candidates to 100 rows, then chooses one of two fields. The four read counters must be 1,000, 100, 50 and 50. Projecting one field twice must issue two reads. A null in a required Arrow column tests both skipped and reached reads within one batch. | [Field counters](../storage/linqr-store/src/plan/eval.rs), [Arrow checks](../adapters/linqr-parquet/tests/provider.rs) |
+| A 2,048 × 2,048 join on one shared key skips 2,047 pairs and takes three across a left-row boundary. Each input must report 2,048 key reads and three payload reads. Separate tests check right-before-left key errors, nested membership slots, null extension through another join and invalid Arrow payloads. | [Join tests](../storage/linqr-store/src/plan/mod.rs), [Arrow checks](../adapters/linqr-parquet/tests/provider.rs) |
+| Three inputs of 1,024 rows share one key. Joining A to B and B to C, then skipping 1,023 and taking three, requires 1,024, 2,048 and 1,024 key reads respectively and three payload reads per input. A four-way join adds a sibling on A and rejects one B row. Its intermediate predicate runs 1,024 times and only 1,023 B rows supply the later key. A separate four-way case compares ordered results, counts, pages, summaries and grouped results with nested loops for all 4,096 subsets of twelve input rows. | [Branch read counts, error order and composite keys](../storage/linqr-store/src/plan/mod.rs) |
+| A four-way join counts 1,099,511,627,776 results on a 64-bit target, checks existence at the last offset and just beyond it, and reads a two-row page across the last list boundary. A join with `usize::MAX + 1` results rejects an exact count but returns valid bounded and offset counts. Separate cases exercise checked projections, filters on both sides of a window and sorting before an offset. A left join followed by a cross-branch filter and a composite key checks that missing rows and duplicate matches survive both correlations in the correct order, count and summary. | [Joined counts and windows](../storage/linqr-store/src/plan/mod.rs) |
+| On a 64-bit target a window selects 1,097,364,144,131 combinations across 1,024 root rows. Count, sum, mean, minimum and maximum require exactly 4,096 operand reads, including two partial runs. Separate tests compare repeated operands with individual steps, including rounding, nullable values, integer cancellation and the first error. | [Join summaries](../storage/linqr-store/src/plan/mod.rs), [Accumulator checks](../core/linqr/src/ir/eval.rs) |
+| A count never opens a Redb value. Narrow reads skip malformed text but reject truncation before a required field. A composite left join compares shortened inputs with full rows. Qdrant requests carry the precise payload selectors for existence, projection and vector ranking. | [Redb codec checks](../adapters/linqr-redb/tests/provider.rs), [join and field tests](../storage/linqr-store/src/plan/mod.rs), [Qdrant requests](../adapters/linqr-qdrant/tests/scroll.rs) |
+| Bounded reads, cursor cancellation, exact totals, errors and sort barriers. Tests count B-tree entries, Parquet row groups and Qdrant HTTP requests. A loopback fixture checks offsets and a malformed suffix. A live 513-point collection checks that crossing the first page boundary and dropping the cursor leaves the third page unread. | [Redb](../adapters/linqr-redb/tests/provider.rs), [Parquet](../adapters/linqr-parquet/tests/provider.rs), [Qdrant fixture](../adapters/linqr-qdrant/tests/scroll.rs), [live Qdrant](../adapters/linqr-qdrant/tests/live.rs) |
+| Null on either side of a negated comparison, nullable equality and disjunctions with an unsupported branch | [Columnar pruning tests](../storage/linqr-store/src/columnar/mod.rs) |
+| A distance predicate blocks native ranking. A partially supported metadata filter keeps its remaining work visible on the relation. | [Vector planning tests](../storage/linqr-store/src/vector/mod.rs) |
+| Removing overlapping subscriptions preserves other filters and cloned routers. A routing error leaves only verified matches in the output buffer. | `core/linqr/src/router.rs` |
+| Scalar, keyed and window streams share a finite collector and yield at the same poll budget | `adapters/linqr-stream/src/changes.rs`, `adapters/linqr-stream/tests/{feed,keyed,window}.rs` |
+| Key moves, repeated edits, duplicate detection, final batch capacity and clone counts | `adapters/linqr-stream/tests/keyed.rs`, `integration/tests/keyed_changes.rs` |
 | `#[rules]` (`#[must]` / `#[should]`), `Policy<T>`, `Guard`, `Permit<T>`, `verify` and `Router<T>` | `core/linqr/src/{policy.rs, guard.rs, verify.rs, router.rs}`, `integration/tests/{guard.rs, policy.rs, nullable_algebra.rs}` |
+| Federated field pruning, checked projections for bounded counts and sums, duplicate and composite keys, signed zero, predicate short-circuiting, and windowed right inputs | [`integration/tests/seam.rs`](../integration/tests/seam.rs), [`core/linqr/tests/join_api.rs`](../core/linqr/tests/join_api.rs) |
+| Federated joins and semi-joins stop after the last window row even if a filter rejects it. Tests cover chunk boundaries, sorting and grouping. | [`integration/tests/seam.rs`](../integration/tests/seam.rs) |
 | Dynamic `ScalarRow`, backward column pruning, `seek_after`, composite & `left_join`, `Rel<A, B>` | `core/linqr/tests/join_api.rs`, `storage/linqr-store/tests/*`, `adapters/linqr-wire/tests/wire.rs` |
 | 43 capabilities and 28 deliberately altered drivers across managed SQLite, SQLx SQLite, PostgreSQL 19, PostgreSQL + `pgvector`, JsonDoc, MongoDB 9.0, Parquet, Redb and Qdrant | `storage/linqr-conformance/tests/kit.rs`, adapter test suites |
 | A `linqr-wire` request of any JSON shape and a cursor of any bytes stay inside the `WireLimits` and the `Permit`, compared with a reference answer written in plain Rust | `adapters/linqr-wire/tests/properties.rs` |
 | A caller's expression that can fail never runs on a row a mandatory scope hides: 30 query shapes under three scopes across Vec, SQLite, JsonDoc, PostgreSQL and MongoDB | `integration/tests/scope_oracle.rs`, `adapters/linqr-sqlite/tests/checked_stages.rs` |
-| All 6,174 sequences of one to three stages from 18 operations across Vec, SQLite and JsonDoc | `integration/tests/algebra/stage_sequences.rs` |
+| Results and first errors for all 6,174 sequences of one to three stages from 18 operations across Vec, SQLite, JsonDoc and single-branch sync and async federated reads (`all`, `count`, `exists` and cursors) | `integration/tests/algebra/stage_sequences.rs` |
 | Independent Rust expectations and multi-oracle property tests across Vec, SQLite, JsonDoc, PostgreSQL and MongoDB | `integration/tests/algebra.rs`, `integration/tests/algebra/observable.rs`, `integration/tests/algebra/composed.rs` |
 | File selection, live membership and startup | `adapters/linqr-fs/tests/files.rs` |
 
@@ -270,15 +295,17 @@ excluding application code generation and linking.
 Run `cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --workload steady`
 for the balanced steady-state sweep, `-- --workload growth` for the historical growing-result
 workload, `-- --quick` for a smoke sweep of both workloads plus validation, or `-- --validate` for
-the untimed oracle validation suite alone (`--refreshes-1k`, `--refreshes-100k`, and `--warmup`
-override sample and warm-up counts).
+the untimed oracle validation suite alone. The timing flags `--refreshes-1k`, `--refreshes-100k`
+and `--warmup` leave the validation schedule unchanged.
 
 - Toolchain and host: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `x86_64-windows`, `bench` (`release`) profile.
 - Balanced steady-state fixture (`--workload steady`): `Ticket { id, tenant, open, points, category, assignee, secret_note }` at `1,000` and `100,000` rows. Per 1,000 rows per tenant: 40 open rows with `points >= 12`, 10 open rows spread across `8..=11` (stable threshold band giving 50, 47, 44, 42, and 40 matches per 1,000 rows at thresholds `8..=12`), and 450 closed rows. Every refresh rotates disjoint cohorts while keeping every subscriber's matched cardinality constant:
   - Write mix (per tenant): 60% visible deltas split equally across entries (20%), modifications (20%), and exits (20%), plus 40% hidden-only writes (`secret_note` and unselected/constantly-veiled `assignee`) on matching rows.
   - Per-refresh counts: sparse writes 10 total rows (1 entry, 1 modification, 1 exit, 2 hidden-only per tenant = 3 visible deltas/subscriber). Dense writes 10% (100 rows at 1k -> 10/10/10/20 per tenant; 10,000 rows at 100k -> 1,000/1,000/1,000/2,000 per tenant).
-- Validation (`--validate`): an independent Rust map oracle and fresh authorized `KeyedSelection` queries verify exact `(entries, modifications, exits)` composition, zero hidden-only deltas, deterministic ordering, constant cardinality, and byte-for-byte agreement across full refresh, shared acquisition, and `Router` + `KeyedCdcState` for both sizes, both densities, both tenants, and all thresholds `8..=12`. A 50-tick 1k dense run verifies closed-pool wraparound (50 key re-entries), and a negative check confirms a skewed `0/3/0` batch with the right total delta count (3) and unchanged cardinality (50) is rejected.
+- Validation (`--validate`) compares the ordered wire deltas and reconstructed maps from full refresh, shared acquisition, and `Router` + `KeyedCdcState` against an independent Rust map on each validation tick. The ten profiles cover both tenants and all thresholds `8..=12`. At 1k rows the validator runs 15 sparse and 50 dense ticks. At 100k it runs seven sparse and three dense ticks. Fresh authorized `KeyedSelection` queries cross-check each 1k tick and the final tick of each 100k run. The typed smoke checks exercise two subscribers at 1k rows and check the batch mix and cardinality. SQLite runs in the measurement sweep. A 50-tick 1k dense run verifies closed-pool wraparound (50 key re-entries), and a negative check confirms a skewed `0/3/0` batch with the right total delta count (3) and unchanged cardinality (50) is rejected.
 - Measurement boundaries: fixture mutations, synchronized warm-up (`1` tick default), oracle checks, and final reference checks all run outside timed intervals. A separate memory pass tracks net and peak heap allocations from the end of fixture setup and stops tracking before constructing reference maps (and pauses tracking around slow-reader burst snapshot setup/drop). CDC consumes already-available before/after pairs; update latency covers the entire subscriber group; at 7 or 15 measured samples, nearest-rank p95 equals the maximum observed latency (`max upd`), so treat maxima as workload-specific observations rather than stable tail estimates.
+
+For the in-memory wire comparison, `wire-full` clones the entire input per subscriber. `wire-shared` filters by tenant once per revision and shares that tenant's immutable sample. Each subscriber still applies its own authorized query. The timing difference includes the cost of copying rows and the reduction in rows scanned. It does not isolate the effect of sharing alone.
 
 ### Steady-state 100,000-row results (50 subscriptions, 1 warm-up + 7 measured ticks / 5×32 slow-reader bursts)
 
@@ -319,6 +346,55 @@ across sparse subscribers, or `350,000` of each for dense.
 | `steady/sqlite-wire-full/dense/identical` | 50 | 800 | 50 | 750 | 5.00 ms | 4.39 ms | 5.66 ms | 3.11 MiB | 4.28 MiB |
 | `steady/sqlite-wire-shared/dense/identical` | 50 | 16 | 50 | 750 | 4.18 ms | 3.72 ms | 4.46 ms | 3.18 MiB | 4.34 MiB |
 
+### Wire ablation study
+
+Run `cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --ablate`.
+Use `--ablate --quick` for a 1,000-row, 10-subscriber smoke check. The full run below
+uses 100,000 rows, 50 subscribers, one warm-up and seven measured revisions.
+Each cell is median update time for the whole group. Every case delivered 50 baselines
+and 350 measured batches. All four snapshot paths use the same watcher and authorized
+selection. The validator also compares every key-only operation with its full presentation.
+
+| Input strategy | Sparse, identical | Sparse, distinct | Dense, identical | Dense, distinct |
+| --- | ---: | ---: | ---: | ---: |
+| `wire-full` | 726.26 ms | 718.20 ms | 890.73 ms | 1027.45 ms |
+| `wire-arc` | 285.42 ms | 268.34 ms | 446.20 ms | 509.51 ms |
+| `wire-shared-all` | 291.18 ms | 281.91 ms | 463.21 ms | 448.98 ms |
+| `wire-shared` | 260.53 ms | 250.45 ms | 427.18 ms | 408.40 ms |
+| `wire-cdc` | 539.6 µs | 576.8 µs | 850.05 ms | 910.10 ms |
+| `wire-cdc-key` | 430.4 µs | 489.3 µs | 1245.62 ms | 729.85 ms |
+
+- **Copy cost.** `wire-full` copies all rows on each subscriber read. `wire-arc` borrows the same
+  immutable revision through an `Arc`. Both record 400 reads and scan the same input. With
+  identical grants, removing the copies accounts for 441 ms of the 466 ms difference between
+  full and tenant-shared sparse refreshes.
+- **Cache cost.** `wire-shared-all` materializes one unfiltered copy per revision inside the
+  trusted host. It records eight acquisitions and retains about 9 MiB more than `wire-arc`.
+  With identical grants the borrowed input was faster for both densities. Each subscriber
+  still binds its own selection. A shared input never grants access to another tenant.
+- **Tenant filtering.** `wire-shared` materializes only the relevant tenant's rows, halving the
+  input each subscriber scans. With distinct grants the host builds two samples per revision.
+  The read counter measures sample acquisitions, excluding warm-up, and says nothing about
+  per-subscriber projection cost.
+- **Previous values.** `wire-cdc-key` extracts only the checked schema key from an already
+  matched old row. The fixture has infallible projected fields and a validated, unveiled key.
+  New rows still undergo full presentation. This benchmark shortcut skips 4,000 old JSON
+  projections per subscriber on a dense tick. It cannot establish equivalence for arbitrary
+  fallible fields or application-defined veils.
+
+Repeat just the CDC pair in reverse order with `--ablate-cdc`. Sparse medians were
+467.9 µs versus 542.0 µs with identical grants and 466.2 µs versus 542.2 µs with
+distinct grants (key-only first). Dense medians were 765.73 versus 845.06 ms
+and 777.73 versus 820.69 ms, respectively. The identical-grant dense result
+reversed between runs. With just seven samples, the data supports a consistent
+sparse improvement on this fixture and leaves the dense benefit uncertain.
+Tenant-shared refresh beat both CDC variants on both dense grant sets.
+
+The [mixed-input property test](../integration/tests/keyed_changes.rs) switches from CDC
+to a complete snapshot and back, then injects a gap. It checks the ordered batches
+against continuous CDC and the materialized view against a fresh authorized query.
+It measures correctness only. The table above excludes switching and reseeding costs.
+
 ### Historical growth workload (`--workload growth`, 100,000 rows, 50 subscriptions, 7 refreshes)
 
 Preserved separately from steady-state results. In the seven 100k-row growth refreshes (measured
@@ -346,3 +422,260 @@ growth runs also exercise modifications and exits).
 - Shared acquisition trade-off: sharing one per-tenant immutable sample adds `+5.7 MiB` retained per active tenant (`+5.7 MiB` identical / `+11.5 MiB` distinct across two tenants on 100k rows, reclaimed immediately on last-subscriber drop). On 1k SQLite it loses at 1 subscriber (`237.4 µs` vs `77.2 µs` pushed-down `WHERE`), breaks even around 10 subscribers (`671.2 µs` vs `683.7 µs`), and wins at 50 subscribers (`2.87 ms` vs `3.70 ms`, `50x` fewer queries). On 100k in-memory wire subscriptions it cuts TTFA by `1.6 to 1.9x`, cuts sparse latency by `2.7 to 2.9x`, and is the fastest strategy for dense steady-state updates (`1.55 to 2.20x` faster than unshared full refresh).
 - Startup baseline TTFA: routing 100k rows per row through `Router::route_into` is `3.8x` slower than `typed-full`'s vectorized scan (`286.67 ms` vs `75.06 ms`), and `wire-shared` (`433 to 562 ms`) beats both `wire-cdc` (`699 to 854 ms`) and `wire-full` (`840 to 950 ms`). Build initial baselines via vectorized collection scans or shared acquisition rather than per-row `Router`.
 - Slow-reader coalescing: under 5 bursts of 32 signals arriving while refreshes yield `Pending`, `RefreshPolicy::CoalescePending` drops `90.6%` of redundant intermediate refreshes (`7,250` of `8,000` signals across 50 subscribers) while keeping retained memory flat (`291.85 MiB` at 50 subs) and converging to the exact final snapshot.
+
+## Mixed subscription traces (M6.2)
+
+How much does it cost to change inputs? The [shared-state comparison](#one-map-for-snapshots-and-cdc-m63)
+runs the same switching rule with and without a private baseline rebuild
+alongside three fixed approaches.
+
+### Reproducing the comparison
+
+```sh
+cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --mixed
+cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --mixed --reference
+```
+
+Use `--mixed --quick` for 1,000 rows and two subscribers. The default sweep uses
+10,000 rows and 1, 10 and 50 subscribers. Override those dimensions with
+`--rows` (a positive multiple of 1,000) and `--subs`. The reference run uses
+100,000 rows, 50 subscribers and 5% visible. These measurements use
+`rustc 1.100.1` on x86-64 Windows in the release benchmark profile.
+
+The [host experiment](../integration/benches/keyed_subscriptions/mixed.rs)
+runs five strategies over the same deterministic revisions. Both commands
+print the individual trial totals. The M6.3 timings below include a stream
+wrapper for snapshot-only reads. The harness now calls the same state directly
+for all strategies. Compare strategies within a run.
+
+| Strategy | Work per update |
+| --- | --- |
+| Borrow | Bind each authorized selection to the same borrowed slice and reconcile the complete answer. |
+| Tenant | Copy one sample per active tenant, then run the same authorized selections and reconciliation. |
+| CDC | Route the supplied row pairs and update `KeyedCdcState`. Use the key-only control from the [wire study](#wire-ablation-study) on this infallible fixture. |
+| Switch | Start with CDC. Use CDC when the current source write count is smaller than the previous visible row count per subscriber. Otherwise use Borrow. Rebuild the visible map on a switch. |
+| Unified | Make the same choice as Switch. Keep one `KeyedCdcState` and feed complete answers to `apply_snapshot`. |
+
+The host makes one decision for the group using the current batch length and
+the first subscriber's last delivered cardinality. All subscribers have equal
+cardinality in this experiment. The decision cannot see future ticks, timing
+results, or how many writes will survive authorization. On each change of
+strategy, Switch copies each subscriber's own delivered map into a private
+baseline at the previous revision, validates it and replaces the old map.
+Both switching strategies keep the router registered while using snapshots.
+The consumer sees only the next visible change.
+
+Each trace starts with a fresh vectorized baseline. Sparse revisions change ten
+rows and dense revisions change 10% of the source. The mixed traces have six of
+each. Blocks runs three sparse, six dense and three sparse revisions (two switches).
+Alternating starts sparse and switches eleven times. The all-sparse and all-dense
+controls run twelve updates each. The stable threshold band sets visibility at
+5% or 10% without changing the churn cohorts. Subscribers alternate between two
+tenants, one projecting category and one projecting a veiled assignee.
+
+Each strategy first replays the entire trace against an independent Rust map.
+This checks the baseline, exact ordered deltas, suppression and reconstructed
+views. A separate validation trace includes a hidden-only update and a missing
+revision. A gap requires an authorized replacement baseline. The CI
+`--validate` run also exercises that trace.
+
+### Measured work
+
+Trial totals include startup through initial delivery, followed by twelve
+group updates. Timers include policy selection, in-memory acquisition, routing,
+presentation, validation, reconciliation, switching and application to the
+consumer maps. Both the immutable revision and its before/after pairs are ready
+when timing starts. Fixture mutation, external I/O, log production, oracle
+checks and final teardown are outside these totals. A separate allocator pass
+measures peak live bytes above fixture setup.
+
+Five timed trials rotate the order so each strategy occupies every position
+once. Each metric is a median across trials. Component medians need not sum to
+the median total. The two runs cover 26 cases and 650 timed replays.
+
+### One map for snapshots and CDC (M6.3)
+
+Reusing the view reduced median total time in all 14 mixed comparisons
+against rebuilding. It beat the fastest fixed strategy in 11 of those cases. At 100,000
+rows the advantage over fixed strategies held across all five trials in
+both orders. Smaller inputs give a clear counterexample to the host rule.
+
+The only decision that differs between Switch and Unified is how to carry
+state across a change of input. Switch rebuilds the comparison map from the
+listener's map. Unified calls `apply_snapshot` or `apply_cdc_batch` on the same
+state. Both still pay for validation, delivery and application to a separate
+listener map. A dense snapshot can rebuild the map during reconciliation.
+Unified removes the extra copy on a switch.
+
+#### Mixed traces at 10,000 rows
+
+Group totals in milliseconds include the initial delivery. The last column
+compares Unified with the fastest fixed median in that row. Positive means slower.
+
+| Subs | Visible | Order | Borrow | Tenant | CDC | Switch | Unified | Difference |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 5% | blocks | 9.31 | 13.40 | 6.45 | 6.83 | 6.10 | -5.5% |
+| 1 | 5% | alternating | 9.07 | 12.59 | 6.05 | 9.75 | 5.98 | -1.1% |
+| 1 | 10% | blocks | 13.21 | 16.63 | 6.54 | 9.97 | 8.15 | +24.6% |
+| 1 | 10% | alternating | 13.00 | 16.70 | 6.51 | 16.93 | 8.15 | +25.1% |
+| 10 | 5% | blocks | 92.68 | 91.43 | 63.08 | 66.34 | 60.19 | -4.6% |
+| 10 | 5% | alternating | 91.88 | 92.79 | 63.62 | 105.46 | 58.27 | -8.4% |
+| 10 | 10% | blocks | 158.95 | 155.75 | 102.00 | 118.96 | 92.88 | -8.9% |
+| 10 | 10% | alternating | 207.45 | 160.51 | 93.82 | 266.15 | 112.31 | +19.7% |
+| 50 | 5% | blocks | 558.74 | 504.75 | 446.70 | 430.15 | 370.05 | -17.2% |
+| 50 | 5% | alternating | 499.89 | 524.48 | 491.48 | 779.57 | 382.59 | -22.2% |
+| 50 | 10% | blocks | 1184.42 | 1018.50 | 694.15 | 662.99 | 499.35 | -28.1% |
+| 50 | 10% | alternating | 811.11 | 834.04 | 810.01 | 1179.60 | 561.46 | -30.7% |
+
+CDC was the fastest fixed strategy in all twelve rows. Unified led it by
+median in nine, but eight of those nine trial ranges overlapped. In the
+50-subscriber alternating case at 10% visibility, for example, CDC took
+513 to 1,925 ms and Unified took 463 to 1,623 ms. In the all-sparse control, CDC, Switch and Unified all follow the same path.
+The spread in their totals gives a sense of run-to-run variation.
+
+With one subscriber and 10% visible, fixed CDC beat Unified in every trial
+in both orders. Unified took about 25% longer and peaked at 2.03 to 2.04
+MiB against CDC's 1.74 MiB. Avoiding the transfer removes one cost, but
+the host can still choose the more expensive input.
+
+#### Reference traces at 100,000 rows
+
+50 subscribers, each seeing 5% of the rows. All times are milliseconds.
+Reseed is part of Updates. Worst is the median slowest group update.
+
+| Order | Strategy | Switches | Startup | Updates | Reseed | Worst | Total | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| blocks | Borrow | 0 | 505.51 | 4476.96 | 0.00 | 493.39 | 4965.04 | 299.69 |
+| blocks | Tenant | 0 | 506.60 | 4265.74 | 0.00 | 476.50 | 4774.41 | 310.79 |
+| blocks | CDC | 0 | 502.63 | 4251.67 | 0.00 | 746.47 | 4793.25 | 437.07 |
+| blocks | Switch | 2 | 514.05 | 3402.58 | 525.66 | 735.70 | 3921.54 | 300.05 |
+| blocks | Unified | 2 | 500.25 | 2702.34 | 0.00 | 468.08 | 3211.55 | 299.87 |
+| alternating | Borrow | 0 | 478.87 | 4512.66 | 0.00 | 530.76 | 4984.80 | 299.69 |
+| alternating | Tenant | 0 | 494.40 | 4312.00 | 0.00 | 512.58 | 4821.57 | 310.79 |
+| alternating | CDC | 0 | 506.14 | 4224.64 | 0.00 | 770.60 | 4829.51 | 437.07 |
+| alternating | Switch | 11 | 498.14 | 5633.69 | 2731.53 | 804.80 | 6131.82 | 300.38 |
+| alternating | Unified | 11 | 486.42 | 2824.61 | 0.00 | 535.41 | 3300.07 | 299.87 |
+
+Unified cut total time by 32.7% for blocks and 31.6% for alternating
+against Tenant, the fastest fixed median in both cases. Across both orders,
+the slowest Unified trial took 3.55 s and the fastest fixed trial took 4.55 s.
+Against Switch, Unified saved 18.1% with two switches and 46.2% with eleven.
+Peak heap stayed near 300 MiB for both switching strategies. Fixed CDC
+peaked at 437 MiB.
+
+A shorter total does not guarantee the fastest individual refresh. On the
+alternating trace, Tenant had a lower median worst update than Unified
+(513 versus 535 ms). These are synthetic, in-memory traces on one host
+with both inputs already available. The results support sharing state
+when inputs change. They do not establish a general switching threshold.
+
+## Host policy (M6.4)
+
+**Keep input selection with the host.** Two hosts can have the same update count
+and visible result size yet face very different read costs. A complete answer may
+already be in memory, require a full database read or come from an indexed subset.
+
+```sh
+cargo bench --locked -p linqr-integration --bench keyed_subscriptions -- --policy
+```
+
+The [experiment](../integration/benches/keyed_subscriptions/policy.rs) replays
+two new traces over 10,000 tickets with 2 and 16 subscribers. Both traces have
+the same write histogram. The first changes 10 rows, then 8%, 9%, 2%, 5%,
+10%, 8%, 9%, 10%, 3%, 6% and finally 10 rows. The second changes 8%, 9%, 10%,
+8%, 9%, 10 rows, 2%, 5%, 3%, 10%, 6% and 10 rows. At an 8% threshold the
+snapshot runs last two and four revisions or five and one. Each revision uses
+the same balanced entries, modifications, exits and hidden writes as the
+[steady workload](#keyed-subscription-measurements-m4).
+
+The fixed choices are a shared complete read (Borrow), one read per active
+tenant (Tenant), and ordered changes (CDC). All use the same keyed state.
+The host receives the current revision and write count before acquisition.
+Two rules choose CDC below a threshold and Borrow otherwise.
+
+- **First** (`Unified` in the output) uses the previous visible row count of
+  the first subscriber, as in M6.3.
+- **Mean** uses the average across the group. It compares total visible rows
+  with writes times subscribers, without rounding.
+
+Equal-size results expose 6% of the source to each subscriber. The asymmetric
+cases pair a 4% result with a 12% result, then reverse registration order.
+Each subscriber keeps its own tenant filter and projection. Reversing the
+same group changes First from 4 to 12 CDC reads out of 12. Mean always uses
+6. The equal-size control gives both rules the same 5 CDC reads.
+
+### What the host pays for
+
+| Mode | Snapshot acquisition | CDC acquisition |
+| --- | --- | --- |
+| Ready | Borrow the source slice or copy tenant samples | Borrow ready pairs |
+| Full | Read the full revision or the two tenant partitions from SQLite | Read ordered before and after images from SQLite |
+| Filtered | Use a partial SQLite index for the common predicate `open AND points >= 8`, then apply each authorized selection | Same log read as Full |
+
+SQLite runs in memory. The fixture stores the same revisions and changes once
+per independent input. Timed trials fetch and decode only the chosen input.
+Startup includes the first read and delivery. Update time includes acquisition,
+decision, routing, validation, reconciliation, application and disposal of the
+read buffers. Read time below is the acquisition portion of updates. Source
+writes, notification production, external I/O and final teardown are excluded.
+Peak measures Rust heap above the fixture in a separate pass. SQLite's native
+allocations are outside that counter.
+
+Each case has an untimed rehearsal against the independent Rust map and five
+timed trials per strategy in rotated order. `--validate` checks the decisions,
+selected source sizes, exact log pairs, ordered changes and resulting views.
+`--policy --quick` runs at 1,000 rows and two subscribers.
+
+### Results
+
+The release run covered 36 cases and 900 timed replays on one Windows
+x86-64 host with Rust 1.100.1. CDC had the lowest fixed median in every
+case. First beat that median 13 times and Mean did so five times. All
+those trial ranges overlapped. First had 10 regressions and Mean had 12.
+Wide-first groups always use CDC under First, so a difference there
+measures run-to-run variation and decision overhead.
+
+Each row summarizes 12 cases. The comparison for each case is the fixed
+strategy with the lowest median total in that case. Wins count lower median
+totals. Clear wins require all five totals below every trial of that fixed
+strategy. A regression requires a median over 10% higher with non-overlapping
+ranges. A single such regression rules out a default. Percentage columns
+are medians of the per-case differences against that same fixed strategy.
+Worst compares the median slowest update per trial. Negative values favor
+switching.
+
+| Source | Rule | Wins | Clear wins | Regressions | Total | Worst | Peak |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ready | First | 3 | 0 | 2 | +6.5% | -0.5% | -3.9% |
+| ready | Mean | 1 | 0 | 2 | +12.2% | +13.1% | -8.1% |
+| full | First | 2 | 0 | 7 | +56.7% | +59.6% | 0.0% |
+| full | Mean | 0 | 0 | 9 | +37.4% | +58.3% | +1.1% |
+| filtered | First | 8 | 0 | 1 | -0.2% | -6.0% | -3.8% |
+| filtered | Mean | 4 | 0 | 1 | +4.8% | +0.7% | -8.4% |
+
+### One decision with three acquisition costs
+
+Two subscribers, narrow result first, two then four dense revisions. Times
+are milliseconds for the group. Peak is MiB.
+
+| Source | Strategy | CDC reads | Read | Total | Worst | Peak | Total range |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ready | CDC | 12 | 0.00 | 21.50 | 2.75 | 2.61 | 19.38 to 24.16 |
+| ready | First | 4 | 0.00 | 31.13 | 3.71 | 2.77 | 29.35 to 32.50 |
+| ready | Mean | 6 | 0.00 | 30.34 | 3.82 | 2.80 | 19.37 to 30.87 |
+| full | CDC | 12 | 4.74 | 27.62 | 3.35 | 3.78 | 20.55 to 35.73 |
+| full | First | 4 | 24.52 | 54.93 | 7.52 | 4.16 | 50.71 to 70.31 |
+| full | Mean | 6 | 16.86 | 43.11 | 6.40 | 4.19 | 37.40 to 47.39 |
+| filtered | CDC | 12 | 3.63 | 18.53 | 2.34 | 2.79 | 18.20 to 19.15 |
+| filtered | First | 4 | 9.22 | 26.20 | 2.92 | 3.12 | 25.95 to 28.50 |
+| filtered | Mean | 6 | 7.72 | 24.07 | 3.03 | 3.15 | 23.34 to 24.31 |
+
+Mean makes the same six snapshot choices across all three sources.
+Its update reads cost less than 0.01 ms with ready inputs, 16.86 ms
+with full SQLite reads and 7.72 ms with the indexed predicate. Neither
+the write count nor the previous result sizes distinguish those costs.
+
+These holdouts use smaller groups and different write densities than the
+100,000-row M6.3 reference. They show why that result alone cannot justify
+an automatic threshold. They do not establish CDC as the best choice for
+a source that has to produce the log on demand.

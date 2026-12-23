@@ -84,6 +84,25 @@ pub(crate) struct Recipe<T> {
     last: Segment<T>,
 }
 
+/// Compact survivors in encounter order. Stop at the first failed predicate.
+#[doc(hidden)]
+pub fn try_retain<R, E>(
+    rows: &mut Vec<R>,
+    mut keep: impl FnMut(&R) -> Result<bool, E>,
+) -> Result<(), E> {
+    let mut kept = 0;
+    for i in 0..rows.len() {
+        if keep(&rows[i])? {
+            if kept != i {
+                rows.swap(kept, i);
+            }
+            kept += 1;
+        }
+    }
+    rows.truncate(kept);
+    Ok(())
+}
+
 /// Ordered operations between materialization boundaries. A provider that
 /// interprets its own scalar expressions can reuse the same row demand rules.
 #[doc(hidden)]
@@ -113,18 +132,46 @@ impl<F> RowSelection<F> {
         self.start.done |= n == 0;
     }
 
-    /// Consume one segment using the caller's row representation and predicate.
-    pub fn apply<R, E>(mut self, rows: Vec<R>, mut test: impl FnMut(&F, &R) -> Result<bool, E>)
-        -> Result<Vec<R>, E> {
-        if self.stages.is_empty() { return Ok(rows); }
-        let mut output = Vec::new();
-        for row in rows {
-            if self.start.done { break; }
-            if self.start.refine(&self.stages, 1, |f, _| test(f, &row).map(u64::from))? != 0 {
-                output.push(row);
+    pub(crate) fn exhausted(&self) -> bool { self.start.done }
+
+    /// Carry window positions across batches. A take can finish even when a later
+    /// filter or skip discards the last row it accepted.
+    pub fn retain<R, E>(
+        &mut self,
+        rows: &mut Vec<R>,
+        mut test: impl FnMut(&F, &R) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        if !self.stages.is_empty() {
+            try_retain(rows, |row| self.accept(row, &mut test))?;
+        }
+        Ok(())
+    }
+
+    fn accept<R, E>(
+        &mut self,
+        row: &R,
+        test: &mut impl FnMut(&F, &R) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        Ok(!self.start.done
+            && self
+                .start
+                .refine(&self.stages, 1, |f, _| test(f, row).map(u64::from))?
+                != 0)
+    }
+
+    /// Pull one selected row. A source error belongs to the pull that reached it.
+    pub fn try_next<R, E>(
+        &mut self,
+        rows: &mut (impl Iterator<Item = Result<R, E>> + ?Sized),
+        mut test: impl FnMut(&F, &R) -> Result<bool, E>,
+    ) -> Result<Option<R>, E> {
+        while !self.start.done {
+            let Some(row) = rows.next().transpose()? else { break };
+            if self.stages.is_empty() || self.accept(&row, &mut test)? {
+                return Ok(Some(row));
             }
         }
-        Ok(output)
+        Ok(None)
     }
 }
 

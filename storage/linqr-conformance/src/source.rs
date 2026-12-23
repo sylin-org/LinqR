@@ -31,7 +31,6 @@ impl<T: Queryable> LinqSource for TckTable<T> {
     type Family = linqr::SyncAdapter;
 }
 
-#[derive(Clone)]
 pub(super) struct TckJoinBackend(pub(super) StorageRelation<()>);
 
 impl JoinBackend for TckJoinBackend {
@@ -86,37 +85,8 @@ impl<S: JoinSource<Backend = Self>> RelationshipBackend<S> for TckJoinBackend {
     }
 }
 
-pub(super) fn map_tck_join_tree(tree: &JoinTree<TckJoinBackend>) -> JoinTree<StorageRelation<()>> {
-    match tree {
-        JoinTree::Source(b) => JoinTree::Source(b.0.clone()),
-        JoinTree::Invalid(e) => JoinTree::Invalid(e.clone()),
-        JoinTree::Filter(inner, expr) => {
-            JoinTree::Filter(Box::new(map_tck_join_tree(inner)), expr.clone())
-        }
-        JoinTree::Inner {
-            left,
-            right,
-            on,
-            left_width,
-        } => JoinTree::Inner {
-            left: Box::new(map_tck_join_tree(left)),
-            right: right.0.clone(),
-            on: on.clone(),
-            left_width: *left_width,
-        },
-        JoinTree::Left {
-            left,
-            right,
-            on,
-            left_width,
-            right_width,
-        } => JoinTree::Left {
-            left: Box::new(map_tck_join_tree(left)),
-            right: right.0.clone(),
-            on: on.clone(),
-            left_width: *left_width,
-            right_width: *right_width,
-        },
+impl std::borrow::Borrow<StorageRelation<()>> for TckJoinBackend {
+    fn borrow(&self) -> &StorageRelation<()> {
+        &self.0
     }
 }
-

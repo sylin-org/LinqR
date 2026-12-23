@@ -2107,7 +2107,7 @@ fn emit_expr(
                 CmpOp::Gt => " > ",
                 CmpOp::Ge => " >= ",
             };
-            let ordered = !matches!(op, CmpOp::Eq | CmpOp::Ne);
+            let ordered = op.is_ordered();
             let nullable = ctx.ty(*l).nullable || ctx.ty(*r).nullable;
             if nullable {
                 out.push_raw("COALESCE((");

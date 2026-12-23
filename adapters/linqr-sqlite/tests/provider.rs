@@ -334,7 +334,7 @@ impl ConformanceTarget for SqliteTarget {
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let left = self.prepare_slot(0, left_seed)?;
         let right = self.prepare_slot(1, right_seed)?;
-        let slots = relation_slot_count(tpl);
+        let slots = tpl.relation_slots();
         let mut relations = Vec::with_capacity(slots);
         relations.push(left);
         for _ in 1..slots {

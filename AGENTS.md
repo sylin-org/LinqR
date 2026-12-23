@@ -110,10 +110,17 @@ bridge can use `linqr` directly. The core is what the project is measured by.
   give backward compatibility no weight in public or internal changes. Remove obsolete
   APIs, duplicate representations and compatibility shims. Update all affected tiers, examples,
   tests and documentation in the same change.
-- Apply the [mechanism reuse principle](VISION.md#principles) when designing a feature.
-  In `Rows` paging, the source supplies the exact selected total when known, the active monitor
-  counts delivered rows, and `Rows::pull` / `Pages` control how many rows the caller receives
-  per pull.
+- **Share the mechanics. Give each semantic decision a single owner.**
+  Before adding a path, name the decision, the tier that has the facts to make it,
+  and which existing mechanism can do the work. Try removing a duplicate path first.
+  When two paths promise the same behavior, test them against the same answers
+  and errors. Keep a separate fast path only when measurements justify its cost.
+  Where meanings differ, test an input that distinguishes them. A whole-row router
+  can report a modification while a keyed watch advances its revision silently
+  because the permitted projection stayed equal. The watch owns visible equality.
+  In `Rows` paging, the source supplies the exact selected total when known, the
+  monitor counts delivered rows, and `Rows::pull` and `Pages` control batch size.
+  See the [mechanism reuse principle](VISION.md#principles).
 - **One intent, one plan.** Express a convenience method through the canonical predicate at
   the caller's stage. Test plan structure and bound values, then test execution. Keep shorthand
   out of the evaluator and the provider. See [ADR 0029](docs/adr/0029-canonical-predicates-and-filesystem-changes.md).

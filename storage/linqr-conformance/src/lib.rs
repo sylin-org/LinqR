@@ -198,10 +198,6 @@ impl TckReport {
 pub trait TckEntity: Queryable + std::fmt::Debug {}
 impl<T: Queryable + std::fmt::Debug> TckEntity for T {}
 
-fn column_values<T: Queryable>(rows: &[T]) -> Vec<Vec<Scalar>> {
-    rows.iter().map(Queryable::leaf_scalars).collect()
-}
-
 /// Abstract driver under test by `linqr-conformance`.
 pub trait ConformanceTarget {
     const NAME: &'static str;
@@ -230,42 +226,6 @@ pub trait ConformanceTarget {
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         Err(StorageError::unsupported("multi-relation query"))
     }
-}
-
-fn max_subquery_slot(sub: &PhysicalSubquery) -> u16 {
-    sub.groups
-        .iter()
-        .flat_map(|g| &g.blocks)
-        .chain(&sub.blocks)
-        .flat_map(|b| &b.semi_joins)
-        .map(|sj| sj.relation_slot.0.max(max_subquery_slot(&sj.right)))
-        .max()
-        .unwrap_or(0)
-}
-
-/// Number of `RelationSlot` entries referenced by `tpl` (`>= 1`; `RelationSlot(0)` is the base
-/// relation and `RelationSlot(1..count)` are foreign semi-joined or inner-joined relations).
-pub fn relation_slot_count(tpl: &PhysicalTemplate) -> usize {
-    let join_max = tpl.join.as_ref().map_or(0, |j| {
-        let base_max = max_subquery_slot(&j.base);
-        let steps_max = j
-            .steps
-            .iter()
-            .map(|s| s.relation_slot.0.max(max_subquery_slot(&s.right)))
-            .max()
-            .unwrap_or(0);
-        base_max.max(steps_max)
-    });
-    let blocks_max = tpl
-        .groups
-        .iter()
-        .flat_map(|g| &g.blocks)
-        .chain(&tpl.blocks)
-        .flat_map(|b| &b.semi_joins)
-        .map(|sj| sj.relation_slot.0.max(max_subquery_slot(&sj.right)))
-        .max()
-        .unwrap_or(0);
-    usize::from(join_max.max(blocks_max)) + 1
 }
 
 // --- Mutant 1: `RejectAllDriver` rejects everything (exercises the mandatory baseline) ---
@@ -1341,7 +1301,7 @@ fn check_multi_projected<D: ConformanceTarget, L: TckEntity, R: TckEntity>(
     order_state: OrderState,
     mem_expected: Option<&[Vec<Scalar>]>,
 ) {
-    assert_eq!(slot_count, relation_slot_count(tpl));
+    assert_eq!(slot_count, tpl.relation_slots());
     let mut relations_vec = Vec::with_capacity(slot_count);
     relations_vec.push(relation_rows(left_seed));
     for _ in 1..slot_count {
@@ -1392,7 +1352,7 @@ fn check_rows<D: ConformanceTarget, T: TckEntity>(
     let order_state = plan.order_state(OrderState::UnorderedBag);
     let (tpl, params) = lower_to_physical(None, &plan, Fetch::All).unwrap();
     outcomes.push(match driver.execute_rows(seed, &tpl, &params) {
-        Ok(actual) if rows_match_by_order_state(&column_values(&expected), &column_values(&actual), order_state) => TckOutcome::Verified(cap),
+        Ok(actual) if rows_match_by_order_state(&relation_rows(&expected), &relation_rows(&actual), order_state) => TckOutcome::Verified(cap),
         Ok(actual) => TckOutcome::Failed {
             case_name,
             capability: cap,
@@ -2035,7 +1995,7 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
         ).unwrap();
         match driver.execute_rows(&nul_seed, &tpl, &params) {
             Ok(actual) => {
-                if rows_match_by_order_state(&column_values(&expected), &column_values(&actual), OrderState::UnorderedBag) {
+                if rows_match_by_order_state(&relation_rows(&expected), &relation_rows(&actual), OrderState::UnorderedBag) {
                     outcomes.push(TckOutcome::Verified(CapabilityTag::NulInText));
                 } else {
                     outcomes.push(TckOutcome::Failed {
@@ -3199,12 +3159,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|o, l| (o.customer.clone(), l.sku.clone(), l.unit_price * l.qty))
                 .order_by(|r| (r.0.clone(), r.1.clone(), r.2));
             let (src1, plan1) = q1.into_parts();
-            let (tpl1, params1, rels1) = lower_join_to_physical(
-                &map_tck_join_tree(src1.tree()),
-                &plan1,
-                Fetch::All,
-            )
-            .expect("valid inner join projection lowering");
+            let (tpl1, params1, rels1) = lower_join_to_physical(src1.tree(), &plan1, Fetch::All)
+                .expect("valid inner join projection lowering");
             let mem1: Vec<(String, String, Decimal)> = (&orders_seed)
                 .join((&lines_seed).on(|o, l| o.id == l.order_id))
                 .query(move |o, l| o.tenant_id == 7 && l.qty >= two)
@@ -3249,12 +3205,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
             let (src2, plan2) = q2.into_parts();
             let order_state2 = plan2.order_state(OrderState::UnorderedBag);
             assert_eq!(order_state2, OrderState::TotalOrder);
-            let (tpl2, params2, rels2) = lower_join_to_physical(
-                &map_tck_join_tree(src2.tree()),
-                &plan2,
-                Fetch::All,
-            )
-            .expect("valid joined rollup lowering");
+            let (tpl2, params2, rels2) = lower_join_to_physical(src2.tree(), &plan2, Fetch::All)
+                .expect("valid joined rollup lowering");
             let mem_orders = (&orders_seed).scoped(|o| o.tenant_id == 7);
             let mem2: Vec<(String, u64, Decimal)> = mem_orders
                 .join(
@@ -3311,12 +3263,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|o, l| (o.id, l.id))
                 .order_by(|r| r.1);
             let (src3, plan3) = q3.into_parts();
-            let (tpl3, params3, rels3) = lower_join_to_physical(
-                &map_tck_join_tree(src3.tree()),
-                &plan3,
-                Fetch::All,
-            )
-            .expect("valid scoped join lowering");
+            let (tpl3, params3, rels3) = lower_join_to_physical(src3.tree(), &plan3, Fetch::All)
+                .expect("valid scoped join lowering");
             let mem_orders = (&orders_seed).scoped(|o| o.tenant_id == 7);
             let mem_lines = (&lines_seed)
                 .scoped(|l| l.line_no == 1 || l.line_no == 2 || l.line_no == 3 || l.line_no == 4);
@@ -3782,12 +3730,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|o, l| (o.id, l.id, l.sku.clone()))
                 .order_by(|r| r.0);
             let (src, plan) = q.into_parts();
-            let (tpl, params, rels) = lower_join_to_physical(
-                &map_tck_join_tree(src.tree()),
-                &plan,
-                Fetch::All,
-            )
-            .expect("valid composite inner join lowering");
+            let (tpl, params, rels) = lower_join_to_physical(src.tree(), &plan, Fetch::All)
+                .expect("valid composite inner join lowering");
             let mem: Vec<(u64, u64, String)> = (&comp_orders)
                 .inner_join(&comp_lines, |o, l| o.id == l.order_id && o.customer == l.sku)
                 .select(|o, l| (o.id, l.id, l.sku.clone()))
@@ -3822,12 +3766,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|o, l| (o.id, l.id, l.sku.clone()))
                 .order_by(|r| r.0);
             let (src, plan) = q.into_parts();
-            let (tpl, params, rels) = lower_join_to_physical(
-                &map_tck_join_tree(src.tree()),
-                &plan,
-                Fetch::All,
-            )
-            .expect("valid composite left join lowering");
+            let (tpl, params, rels) = lower_join_to_physical(src.tree(), &plan, Fetch::All)
+                .expect("valid composite left join lowering");
             let mem: Vec<(u64, Option<u64>, Option<String>)> = (&comp_orders)
                 .left_join(&comp_lines, |o, l| o.id == l.order_id && o.customer == l.sku)
                 .select(|o, l| (o.id, l.id, l.sku.clone()))
@@ -3868,12 +3808,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(q!(|o, l| (o.id, l.id, l.sku)))
                 .order_by(|r| r.0);
             let (src, plan) = q.into_parts();
-            let (tpl, params, rels) = lower_join_to_physical(
-                &map_tck_join_tree(src.tree()),
-                &plan,
-                Fetch::All,
-            )
-            .expect("valid composite left join explicit lowering");
+            let (tpl, params, rels) = lower_join_to_physical(src.tree(), &plan, Fetch::All)
+                .expect("valid composite left join explicit lowering");
             let mem: Vec<(u64, Option<u64>, Option<String>)> = (&comp_orders)
                 .left_join(&comp_lines, q!(|o, l| o.id == l.order_id && o.customer == l.sku))
                 .select(q!(|o, l| (o.id, l.id, l.sku)))
@@ -3910,12 +3846,8 @@ pub fn run_conformance_suite<D: ConformanceTarget>(driver: &D) -> TckReport {
                 .select(|o, l| (o.id, l.id))
                 .order_by(|r| r.0);
             let (src, plan) = q.into_parts();
-            let (tpl, params, rels) = lower_join_to_physical(
-                &map_tck_join_tree(src.tree()),
-                &plan,
-                Fetch::All,
-            )
-            .expect("valid scoped filtered left join lowering");
+            let (tpl, params, rels) = lower_join_to_physical(src.tree(), &plan, Fetch::All)
+                .expect("valid scoped filtered left join lowering");
             let mem_orders = (&comp_orders).scoped(|o| o.tenant_id == 7);
             let mem: Vec<(u64, Option<u64>)> = mem_orders
                 .left_join(

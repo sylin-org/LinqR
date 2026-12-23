@@ -14,11 +14,9 @@ pub use crate::cache::{ArtifactCache, ArtifactCacheStats, PlanCompiler};
 pub use crate::plan::{PhysicalTemplate, RelationSlot};
 
 use crate::plan::{
-    expression_is_fallible, CmpOp, ColType, ExprId, ExprNode, FieldId, GroupSegment,
-    GroupSlot, ParamId, PhysicalOrdering, PhysicalSemiJoin, PhysicalSubquery, ProjectionShape,
-    QueryBlock, Scalar, Schema, TerminalDemand, TypedNode,
+    visit_infallible_prefix, CmpOp, ColType, ExprId, ExprNode, FieldComparison, FieldId,
+    ParamId, Scalar, Schema, TypedNode,
 };
-use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -48,34 +46,8 @@ pub struct ColumnarPlan {
     pub relations: Vec<RelationColumnPlan>,
 }
 
-/// Column demand and sound row-group filter for one [`RelationSlot`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RelationColumnPlan {
-    pub slot: RelationSlot,
-    pub schema: &'static Schema,
-    /// Sorted, deduplicated indices into `schema.columns` referenced by the query.
-    pub demanded_columns: Vec<usize>,
-    /// Authoritative enum variant tables recorded on `Field` nodes in the template (used to rank
-    /// `ColType::Sym` values consistently with the template's `ValueKind::Enum`).
-    pub enum_variants: Vec<(usize, &'static [&'static str])>,
-    /// Sound row-group pruning filter extracted from the leading infallible stage-0 predicate.
-    pub row_group_filter: Option<RowGroupFilter>,
-}
-
-impl RelationColumnPlan {
-    /// Returns the authoritative variant table for `col_idx`, preferring the template node's
-    /// `ValueKind::Enum` table and falling back to `schema.columns[col_idx].variants`.
-    pub fn variants_for(&self, col_idx: usize) -> &'static [&'static str] {
-        if let Ok(pos) = self.enum_variants.binary_search_by_key(&col_idx, |&(c, _)| c) {
-            return self.enum_variants[pos].1;
-        }
-        self.schema
-            .columns
-            .get(col_idx)
-            .and_then(|c| c.variants)
-            .unwrap_or(&[])
-    }
-}
+/// Per-input columns and optional row-group pruning predicate.
+pub type RelationColumnPlan = crate::RelationPlan<Option<RowGroupFilter>>;
 
 /// Value-free, sound predicate tree for skipping columnar blocks or row groups using column
 /// min/max and null-count statistics.
@@ -384,438 +356,10 @@ pub fn columnar_cache_stats() -> ArtifactCacheStats {
 
 /// Compiles a [`PhysicalTemplate`] into a [`ColumnarPlan`] without caching.
 pub fn plan_columnar(tpl: &PhysicalTemplate) -> ColumnarPlan {
-    let mut builder = PlanBuilder::default();
-
-    if let Some(join) = &tpl.join {
-        // Register base (slot 0) and each join step relation slot in exact layout order.
-        let mut ranges: Vec<(u16, u16, RelationSlot)> = Vec::with_capacity(1 + join.steps.len());
-        let base_width = join.base.schema.columns.len() as u16;
-        builder.ensure_slot(RelationSlot(0), join.base.schema);
-        ranges.push((0, base_width, RelationSlot(0)));
-        builder.analyze_subquery(RelationSlot(0), &join.base);
-
-        for step in &join.steps {
-            builder.ensure_slot(step.relation_slot, step.right.schema);
-            ranges.push((step.left_width, step.left_width + step.right_width, step.relation_slot));
-            builder.analyze_subquery(step.relation_slot, &step.right);
-            for &(lk, rk) in &step.key_pairs {
-                builder.demand_joined_field(&ranges, lk);
-                builder.demand_col(step.relation_slot, rk.0 as usize);
-            }
-            for &fid in &step.filters {
-                builder.demand_expr_joined(&tpl.nodes, &ranges, fid);
-            }
-        }
-
-        // Root template groups, blocks, projection checks, and demand reference joined field indices.
-        builder.analyze_root_joined(tpl, &ranges);
-    } else {
-        builder.ensure_slot(RelationSlot(0), tpl.schema);
-        let first_block = tpl
-            .groups
-            .first()
-            .and_then(|g| g.blocks.first())
-            .or_else(|| tpl.blocks.first());
-        if let Some(block) = first_block
-            && let Some(filter_id) = block.filter
-        {
-            let rg = extract_row_group_filter(tpl.schema, &tpl.nodes, filter_id);
-            builder.set_filter(RelationSlot(0), rg);
-        }
-        builder.analyze_root_single(tpl);
-    }
-
-    builder.finish()
-}
-
-#[derive(Default)]
-struct PlanBuilder {
-    slots: Vec<Option<SlotAcc>>,
-}
-
-struct SlotAcc {
-    schema: &'static Schema,
-    demanded: BTreeSet<usize>,
-    enum_variants: std::collections::BTreeMap<usize, &'static [&'static str]>,
-    all_columns: bool,
-    filter: Option<RowGroupFilter>,
-}
-
-impl PlanBuilder {
-    fn ensure_slot(&mut self, slot: RelationSlot, schema: &'static Schema) {
-        let idx = slot.0 as usize;
-        if self.slots.len() <= idx {
-            self.slots.resize_with(idx + 1, || None);
-        }
-        if self.slots[idx].is_none() {
-            self.slots[idx] = Some(SlotAcc {
-                schema,
-                demanded: BTreeSet::new(),
-                enum_variants: std::collections::BTreeMap::new(),
-                all_columns: false,
-                filter: None,
-            });
-        }
-    }
-
-    fn slot_mut(&mut self, slot: RelationSlot) -> &mut SlotAcc {
-        self.slots[slot.0 as usize]
-            .as_mut()
-            .expect("relation slot registered before use")
-    }
-
-    fn demand_col(&mut self, slot: RelationSlot, col: usize) {
-        let acc = self.slot_mut(slot);
-        if col < acc.schema.columns.len() {
-            acc.demanded.insert(col);
-        }
-    }
-
-    fn demand_all(&mut self, slot: RelationSlot) {
-        self.slot_mut(slot).all_columns = true;
-    }
-
-    fn set_filter(&mut self, slot: RelationSlot, filter: Option<RowGroupFilter>) {
-        if let Some(f) = filter {
-            let acc = self.slot_mut(slot);
-            acc.filter = Some(match acc.filter.take() {
-                None => f,
-                Some(prev) => RowGroupFilter::And(vec![prev, f]),
-            });
-        }
-    }
-
-    fn demand_joined_field(&mut self, ranges: &[(u16, u16, RelationSlot)], field: FieldId) {
-        for &(start, end, slot) in ranges {
-            if field.0 >= start && field.0 < end {
-                self.demand_col(slot, usize::from(field.0 - start));
-                return;
-            }
-        }
-    }
-
-    fn demand_expr_single(&mut self, slot: RelationSlot, nodes: &[TypedNode], id: ExprId) {
-        let mut fields = BTreeSet::new();
-        if !collect_expr_fields(nodes, id, &mut fields) {
-            self.demand_all(slot);
-            return;
-        }
-        for f in fields {
-            self.demand_col(slot, f.0 as usize);
-        }
-    }
-
-    fn demand_expr_joined(
-        &mut self,
-        nodes: &[TypedNode],
-        ranges: &[(u16, u16, RelationSlot)],
-        id: ExprId,
-    ) {
-        let mut fields = BTreeSet::new();
-        if !collect_expr_fields(nodes, id, &mut fields) {
-            for &(_, _, slot) in ranges {
-                self.demand_all(slot);
-            }
-            return;
-        }
-        for f in fields {
-            self.demand_joined_field(ranges, f);
-        }
-    }
-
-    fn record_enum_variants_single(&mut self, slot: RelationSlot, nodes: &[TypedNode]) {
-        for node in nodes {
-            if let ExprNode::Field(fid) = node.op
-                && let crate::plan::ValueKind::Enum(meta) = node.ty.kind
-            {
-                self.slot_mut(slot)
-                    .enum_variants
-                    .insert(fid.0 as usize, meta.variants);
-            }
-        }
-    }
-
-    fn record_enum_variants_joined(
-        &mut self,
-        nodes: &[TypedNode],
-        ranges: &[(u16, u16, RelationSlot)],
-    ) {
-        for node in nodes {
-            if let ExprNode::Field(fid) = node.op
-                && let crate::plan::ValueKind::Enum(meta) = node.ty.kind
-            {
-                for &(start, end, slot) in ranges {
-                    if fid.0 >= start && fid.0 < end {
-                        self.slot_mut(slot)
-                            .enum_variants
-                            .insert(usize::from(fid.0 - start), meta.variants);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    fn analyze_subquery(&mut self, slot: RelationSlot, sub: &PhysicalSubquery) {
-        self.record_enum_variants_single(slot, &sub.nodes);
-        let first_block = sub
-            .groups
-            .first()
-            .and_then(|g| g.blocks.first())
-            .or_else(|| sub.blocks.first());
-        if let Some(block) = first_block
-            && let Some(filter_id) = block.filter
-        {
-            let rg = extract_row_group_filter(sub.schema, &sub.nodes, filter_id);
-            self.set_filter(slot, rg);
-        }
-        for seg in &sub.groups {
-            self.analyze_group_segment_single(slot, &sub.nodes, seg);
-        }
-        for block in &sub.blocks {
-            self.analyze_block_single(slot, &sub.nodes, block);
-        }
-    }
-
-    fn analyze_root_single(&mut self, tpl: &PhysicalTemplate) {
-        let slot = RelationSlot(0);
-        self.record_enum_variants_single(slot, &tpl.nodes);
-        for seg in &tpl.groups {
-            self.analyze_group_segment_single(slot, &tpl.nodes, seg);
-        }
-        for block in &tpl.blocks {
-            self.analyze_block_single(slot, &tpl.nodes, block);
-        }
-        for &id in &tpl.projection_checks {
-            self.demand_expr_single(slot, &tpl.nodes, id);
-        }
-        match &tpl.demand {
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns)
-            | TerminalDemand::First(ProjectionShape::AllEntityColumns) => {
-                if tpl.groups.is_empty() {
-                    self.demand_all(slot);
-                }
-            }
-            TerminalDemand::Rows(ProjectionShape::Exprs(exprs))
-            | TerminalDemand::First(ProjectionShape::Exprs(exprs)) => {
-                for &e in exprs {
-                    self.demand_expr_single(slot, &tpl.nodes, e);
-                }
-            }
-            TerminalDemand::Aggregate(ops) => {
-                for op in ops {
-                    if let Some(e) = op.expr() {
-                        self.demand_expr_single(slot, &tpl.nodes, e);
-                    }
-                }
-            }
-            TerminalDemand::Count | TerminalDemand::Exists => {}
-        }
-    }
-
-    fn analyze_root_joined(
-        &mut self,
-        tpl: &PhysicalTemplate,
-        ranges: &[(u16, u16, RelationSlot)],
-    ) {
-        self.record_enum_variants_joined(&tpl.nodes, ranges);
-        for seg in &tpl.groups {
-            for block in &seg.blocks {
-                self.analyze_block_joined(&tpl.nodes, ranges, block);
-            }
-            for &k in &seg.group.keys {
-                self.demand_expr_joined(&tpl.nodes, ranges, k);
-            }
-            for slot in &seg.group.slots {
-                if let GroupSlot::Aggregate(op) = slot
-                    && let Some(e) = op.expr()
-                {
-                    self.demand_expr_joined(&tpl.nodes, ranges, e);
-                }
-            }
-        }
-        for block in &tpl.blocks {
-            self.analyze_block_joined(&tpl.nodes, ranges, block);
-        }
-        for &id in &tpl.projection_checks {
-            self.demand_expr_joined(&tpl.nodes, ranges, id);
-        }
-        match &tpl.demand {
-            TerminalDemand::Rows(ProjectionShape::AllEntityColumns)
-            | TerminalDemand::First(ProjectionShape::AllEntityColumns) => {
-                if tpl.groups.is_empty() {
-                    for &(_, _, slot) in ranges {
-                        self.demand_all(slot);
-                    }
-                }
-            }
-            TerminalDemand::Rows(ProjectionShape::Exprs(exprs))
-            | TerminalDemand::First(ProjectionShape::Exprs(exprs)) => {
-                for &e in exprs {
-                    self.demand_expr_joined(&tpl.nodes, ranges, e);
-                }
-            }
-            TerminalDemand::Aggregate(ops) => {
-                for op in ops {
-                    if let Some(e) = op.expr() {
-                        self.demand_expr_joined(&tpl.nodes, ranges, e);
-                    }
-                }
-            }
-            TerminalDemand::Count | TerminalDemand::Exists => {}
-        }
-    }
-
-    fn analyze_group_segment_single(
-        &mut self,
-        slot: RelationSlot,
-        nodes: &[TypedNode],
-        seg: &GroupSegment,
-    ) {
-        for block in &seg.blocks {
-            self.analyze_block_single(slot, nodes, block);
-        }
-        for &k in &seg.group.keys {
-            self.demand_expr_single(slot, nodes, k);
-        }
-        for gslot in &seg.group.slots {
-            if let GroupSlot::Aggregate(op) = gslot
-                && let Some(e) = op.expr()
-            {
-                self.demand_expr_single(slot, nodes, e);
-            }
-        }
-    }
-
-    fn analyze_block_single(
-        &mut self,
-        slot: RelationSlot,
-        nodes: &[TypedNode],
-        block: &QueryBlock,
-    ) {
-        if let Some(id) = block.filter {
-            self.demand_expr_single(slot, nodes, id);
-        }
-        for &id in &block.order_checks {
-            self.demand_expr_single(slot, nodes, id);
-        }
-        if let PhysicalOrdering::By(keys) = &block.ordering {
-            for k in keys {
-                self.demand_expr_single(slot, nodes, k.expr);
-            }
-        }
-        for sj in &block.semi_joins {
-            self.analyze_semi_join_single(slot, sj);
-        }
-    }
-
-    fn analyze_block_joined(
-        &mut self,
-        nodes: &[TypedNode],
-        ranges: &[(u16, u16, RelationSlot)],
-        block: &QueryBlock,
-    ) {
-        if let Some(id) = block.filter {
-            self.demand_expr_joined(nodes, ranges, id);
-        }
-        for &id in &block.order_checks {
-            self.demand_expr_joined(nodes, ranges, id);
-        }
-        if let PhysicalOrdering::By(keys) = &block.ordering {
-            for k in keys {
-                self.demand_expr_joined(nodes, ranges, k.expr);
-            }
-        }
-        for sj in &block.semi_joins {
-            self.ensure_slot(sj.relation_slot, sj.right.schema);
-            self.analyze_subquery(sj.relation_slot, &sj.right);
-            for &(lk, rk) in &sj.key_pairs {
-                self.demand_joined_field(ranges, lk);
-                if sj.right.groups.is_empty() {
-                    self.demand_col(sj.relation_slot, rk.0 as usize);
-                }
-            }
-        }
-    }
-
-    fn analyze_semi_join_single(&mut self, left_slot: RelationSlot, sj: &PhysicalSemiJoin) {
-        self.ensure_slot(sj.relation_slot, sj.right.schema);
-        self.analyze_subquery(sj.relation_slot, &sj.right);
-        for &(lk, rk) in &sj.key_pairs {
-            self.demand_col(left_slot, lk.0 as usize);
-            if sj.right.groups.is_empty() {
-                self.demand_col(sj.relation_slot, rk.0 as usize);
-            }
-        }
-    }
-
-    fn finish(self) -> ColumnarPlan {
-        let relations = self
-            .slots
-            .into_iter()
-            .enumerate()
-            .map(|(idx, acc)| {
-                let acc = acc.expect("dense relation slots in PhysicalTemplate");
-                let demanded_columns = if acc.all_columns {
-                    (0..acc.schema.columns.len()).collect()
-                } else {
-                    acc.demanded.into_iter().collect()
-                };
-                RelationColumnPlan {
-                    slot: RelationSlot(idx as u16),
-                    schema: acc.schema,
-                    demanded_columns,
-                    enum_variants: acc.enum_variants.into_iter().collect(),
-                    row_group_filter: acc.filter,
-                }
-            })
-            .collect();
-        ColumnarPlan { relations }
-    }
-}
-
-fn collect_expr_fields(nodes: &[TypedNode], id: ExprId, out: &mut BTreeSet<FieldId>) -> bool {
-    let mut stack = vec![id];
-    while let Some(cur) = stack.pop() {
-        match &nodes[cur.0 as usize].op {
-            ExprNode::Field(f) => {
-                out.insert(*f);
-            }
-            ExprNode::ConstBool(_) | ExprNode::Param(_) | ExprNode::GroupSlot { .. } => {}
-            ExprNode::Not(a)
-            | ExprNode::IsNull(a)
-            | ExprNode::IsNotNull(a)
-            | ExprNode::Trim(a)
-            | ExprNode::Lower(a)
-            | ExprNode::Upper(a)
-            | ExprNode::ByteLen(a)
-            | ExprNode::CharCount(a)
-            | ExprNode::StartsWith(a, _)
-            | ExprNode::EndsWith(a, _)
-            | ExprNode::Contains(a, _)
-            | ExprNode::Matches(a, _, _)
-            | ExprNode::InSet(a, _) => stack.push(*a),
-            ExprNode::And(xs) | ExprNode::Or(xs) => stack.extend(xs.iter().copied()),
-            ExprNode::Cmp(_, a, b)
-            | ExprNode::Arith(_, a, b)
-            | ExprNode::EqNullable(a, b)
-            | ExprNode::NeNullable(a, b)
-            | ExprNode::Coalesce(a, b)
-            | ExprNode::VectorDistance { lhs: a, rhs: b, .. } => {
-                stack.push(*a);
-                stack.push(*b);
-            }
-            ExprNode::CaseWhen { arms, else_expr } => {
-                for &(c, t) in arms {
-                    stack.push(c);
-                    stack.push(t);
-                }
-                stack.push(*else_expr);
-            }
-            _ => return false,
-        }
-    }
-    true
+    let relations = tpl.map_inputs(|schema, nodes, filter| {
+        filter.and_then(|id| extract_row_group_filter(schema, nodes, id))
+    });
+    ColumnarPlan { relations }
 }
 
 // ============================================================================
@@ -831,233 +375,95 @@ fn extract_row_group_filter(
     nodes: &[TypedNode],
     root: ExprId,
 ) -> Option<RowGroupFilter> {
-    if let ExprNode::And(xs) = &nodes[root.0 as usize].op {
-        let mut parts = Vec::new();
-        for &child in xs {
-            if expression_is_fallible(nodes, child) {
-                // Stop at the first fallible conjunct; later conjuncts cannot prune ahead of it.
-                break;
-            }
-            if let Some(f) = extract_infallible(schema, nodes, child) {
-                parts.push(f);
-            }
-        }
-        return match parts.len() {
-            0 => None,
-            1 => parts.pop(),
-            _ => Some(RowGroupFilter::And(parts)),
-        };
+    let mut parts = Vec::new();
+    visit_infallible_prefix(nodes, root, &mut |id| {
+        parts.extend(extract_infallible(schema, nodes, id, false));
+    });
+    conjunction(parts)
+}
+
+fn conjunction(mut parts: Vec<RowGroupFilter>) -> Option<RowGroupFilter> {
+    match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(RowGroupFilter::And(parts)),
     }
-    if expression_is_fallible(nodes, root) {
-        return None;
-    }
-    extract_infallible(schema, nodes, root)
 }
 
 fn extract_infallible(
     schema: &Schema,
     nodes: &[TypedNode],
     id: ExprId,
+    negated: bool,
 ) -> Option<RowGroupFilter> {
-    match &nodes[id.0 as usize].op {
-        ExprNode::ConstBool(false) => Some(RowGroupFilter::AlwaysFalse),
-        ExprNode::ConstBool(true) => None,
-        ExprNode::And(xs) => {
-            let mut parts = Vec::new();
-            for &c in xs {
-                if let Some(f) = extract_infallible(schema, nodes, c) {
-                    parts.push(f);
-                }
-            }
-            match parts.len() {
-                0 => None,
-                1 => parts.pop(),
-                _ => Some(RowGroupFilter::And(parts)),
-            }
-        }
-        ExprNode::Or(xs) => {
-            let mut parts = Vec::with_capacity(xs.len());
-            for &c in xs {
-                // In a disjunction, every branch must be prunable to skip a block.
-                parts.push(extract_infallible(schema, nodes, c)?);
-            }
-            match parts.len() {
-                0 => Some(RowGroupFilter::AlwaysFalse),
-                1 => parts.pop(),
-                _ => Some(RowGroupFilter::Or(parts)),
-            }
-        }
-        ExprNode::Not(inner) => extract_negated(schema, nodes, *inner),
-        ExprNode::IsNull(a) => match nodes[a.0 as usize].op {
-            ExprNode::Field(f) => Some(RowGroupFilter::IsNull(f)),
-            _ => None,
-        },
-        ExprNode::IsNotNull(a) => match nodes[a.0 as usize].op {
-            ExprNode::Field(f) => Some(RowGroupFilter::IsNotNull(f)),
-            _ => None,
-        },
-        ExprNode::EqNullable(a, b) => field_param_pair(nodes, *a, *b).map(|(field, param, _)| {
-            RowGroupFilter::Eq {
-                field,
-                param,
-                nullable_eq: true,
-            }
-        }),
-        ExprNode::NeNullable(a, b) => field_param_pair(nodes, *a, *b).map(|(field, param, _)| {
-            RowGroupFilter::Ne {
-                field,
-                param,
-                nullable_ne: true,
-            }
-        }),
-        ExprNode::Cmp(op, a, b) => {
-            let (field, param, flipped) = field_param_pair(nodes, *a, *b)?;
-            let op = if flipped { flip_cmp(*op) } else { *op };
-            let col = schema.columns.get(field.0 as usize)?;
-            match op {
-                CmpOp::Eq => Some(RowGroupFilter::Eq {
-                    field,
-                    param,
-                    nullable_eq: false,
-                }),
-                CmpOp::Ne => Some(RowGroupFilter::Ne {
-                    field,
-                    param,
-                    nullable_ne: false,
-                }),
-                CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
-                    if col.ty == ColType::Sym {
-                        // Never prune ordered enum comparisons on stored string bounds.
-                        None
-                    } else {
-                        Some(RowGroupFilter::Cmp { field, op, param })
-                    }
+    use RowGroupFilter as Filter;
+    let node = &nodes[id.0 as usize].op;
+    match node {
+        ExprNode::ConstBool(value) => (*value == negated).then_some(Filter::AlwaysFalse),
+        ExprNode::Not(inner) => extract_infallible(schema, nodes, *inner, !negated),
+        ExprNode::And(xs) | ExprNode::Or(xs) => {
+            let child = |&c| extract_infallible(schema, nodes, c, negated);
+            // After De Morgan, any usable conjunct helps. Every disjunct must be covered.
+            if matches!(node, ExprNode::And(_)) != negated {
+                conjunction(xs.iter().filter_map(child).collect())
+            } else {
+                let mut parts = xs.iter().map(child).collect::<Option<Vec<_>>>()?;
+                match parts.len() {
+                    0 => Some(Filter::AlwaysFalse),
+                    1 => parts.pop(),
+                    _ => Some(Filter::Or(parts)),
                 }
             }
         }
-        ExprNode::InSet(a, p) => match nodes[a.0 as usize].op {
-            ExprNode::Field(field) => Some(RowGroupFilter::InSet { field, param: *p }),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn extract_negated(
-    schema: &Schema,
-    nodes: &[TypedNode],
-    inner: ExprId,
-) -> Option<RowGroupFilter> {
-    match &nodes[inner.0 as usize].op {
-        ExprNode::ConstBool(true) => Some(RowGroupFilter::AlwaysFalse),
-        ExprNode::ConstBool(false) => None,
-        ExprNode::Not(x) => extract_infallible(schema, nodes, *x),
-        ExprNode::IsNull(a) => match nodes[a.0 as usize].op {
-            ExprNode::Field(f) => Some(RowGroupFilter::IsNotNull(f)),
-            _ => None,
-        },
-        ExprNode::IsNotNull(a) => match nodes[a.0 as usize].op {
-            ExprNode::Field(f) => Some(RowGroupFilter::IsNull(f)),
-            _ => None,
-        },
-        ExprNode::EqNullable(a, b) => field_param_pair(nodes, *a, *b).map(|(field, param, _)| {
-            RowGroupFilter::Ne {
-                field,
-                param,
-                nullable_ne: true,
-            }
-        }),
-        ExprNode::NeNullable(a, b) => field_param_pair(nodes, *a, *b).map(|(field, param, _)| {
-            RowGroupFilter::Eq {
-                field,
-                param,
-                nullable_eq: true,
-            }
-        }),
-        // De Morgan over infallible boolean connectives:
-        ExprNode::Or(xs) => {
-            let mut parts = Vec::new();
-            for &c in xs {
-                if let Some(f) = extract_negated(schema, nodes, c) {
-                    parts.push(f);
-                }
-            }
-            match parts.len() {
-                0 => None,
-                1 => parts.pop(),
-                _ => Some(RowGroupFilter::And(parts)),
-            }
-        }
-        ExprNode::And(xs) => {
-            let mut parts = Vec::with_capacity(xs.len());
-            for &c in xs {
-                parts.push(extract_negated(schema, nodes, c)?);
-            }
-            match parts.len() {
-                0 => None,
-                1 => parts.pop(),
-                _ => Some(RowGroupFilter::Or(parts)),
-            }
-        }
-        // Only invert Cmp on non-nullable columns (on nullable columns `!(NULL < 5)` is `true`!).
-        ExprNode::Cmp(op, a, b) => {
-            let (field, param, flipped) = field_param_pair(nodes, *a, *b)?;
-            let col = schema.columns.get(field.0 as usize)?;
-            if col.nullable {
+        ExprNode::IsNull(a) | ExprNode::IsNotNull(a) => {
+            let ExprNode::Field(f) = nodes[a.0 as usize].op else {
                 return None;
-            }
-            let op = invert_cmp(if flipped { flip_cmp(*op) } else { *op });
+            };
+            Some(if matches!(node, ExprNode::IsNull(_)) != negated {
+                Filter::IsNull(f)
+            } else {
+                Filter::IsNotNull(f)
+            })
+        }
+        ExprNode::InSet(a, p) if !negated => match nodes[a.0 as usize].op {
+            ExprNode::Field(field) => Some(Filter::InSet { field, param: *p }),
+            _ => None,
+        },
+        // An ordinary comparison with either operand absent is false. Its
+        // negation accepts that row, which the complementary operator would skip.
+        ExprNode::Cmp(_, a, b)
+            if negated && (nodes[a.0 as usize].ty.nullable || nodes[b.0 as usize].ty.nullable) =>
+        {
+            None
+        }
+        _ => {
+            let FieldComparison {
+                field,
+                op,
+                param,
+                null_safe,
+            } = node.field_comparison(nodes)?;
+            let op = if negated {
+                op.complement_non_null()
+            } else {
+                op
+            };
             match op {
-                CmpOp::Eq => Some(RowGroupFilter::Eq {
+                CmpOp::Eq => Some(Filter::Eq {
                     field,
                     param,
-                    nullable_eq: false,
+                    nullable_eq: null_safe,
                 }),
-                CmpOp::Ne => Some(RowGroupFilter::Ne {
+                CmpOp::Ne => Some(Filter::Ne {
                     field,
                     param,
-                    nullable_ne: false,
+                    nullable_ne: null_safe,
                 }),
-                CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
-                    if col.ty == ColType::Sym {
-                        None
-                    } else {
-                        Some(RowGroupFilter::Cmp { field, op, param })
-                    }
-                }
+                // Variant names in statistics need not sort in declaration order.
+                _ if schema.columns.get(field.0 as usize)?.ty == ColType::Sym => None,
+                _ => Some(Filter::Cmp { field, op, param }),
             }
         }
-        _ => None,
-    }
-}
-
-fn field_param_pair(nodes: &[TypedNode], a: ExprId, b: ExprId) -> Option<(FieldId, ParamId, bool)> {
-    match (&nodes[a.0 as usize].op, &nodes[b.0 as usize].op) {
-        (ExprNode::Field(f), ExprNode::Param(p)) => Some((*f, *p, false)),
-        (ExprNode::Param(p), ExprNode::Field(f)) => Some((*f, *p, true)),
-        _ => None,
-    }
-}
-
-fn flip_cmp(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Eq => CmpOp::Eq,
-        CmpOp::Ne => CmpOp::Ne,
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
-    }
-}
-
-fn invert_cmp(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Eq => CmpOp::Ne,
-        CmpOp::Ne => CmpOp::Eq,
-        CmpOp::Lt => CmpOp::Ge,
-        CmpOp::Le => CmpOp::Gt,
-        CmpOp::Gt => CmpOp::Le,
-        CmpOp::Ge => CmpOp::Lt,
     }
 }
 
@@ -1108,7 +514,7 @@ mod tests {
 
         let count_plan = Product::plan();
         let (mut count_tpl, _) = lower_to_physical(None, &count_plan, Fetch::All).unwrap();
-        count_tpl.demand = TerminalDemand::Count;
+        count_tpl.demand = crate::TerminalDemand::Count;
         let count_cp = plan_columnar(&count_tpl);
         assert!(count_cp.relations[0].demanded_columns.is_empty());
     }
@@ -1120,14 +526,14 @@ mod tests {
             .query(|p| (p.price / 2) > 10 && p.id == 5);
         let (tpl, _) = lower_to_physical(None, &fallible_first, Fetch::All).unwrap();
         let cp = plan_columnar(&tpl);
-        assert!(cp.relations[0].row_group_filter.is_none());
+        assert!(cp.relations[0].access.is_none());
 
         // Infallible conjunct first, fallible second: safe to prune on leading infallible conjunct!
         let guard_first = Product::plan()
             .query(|p| p.id == 5 && (p.price / 2) > 10);
         let (tpl, params) = lower_to_physical(None, &guard_first, Fetch::All).unwrap();
         let cp = plan_columnar(&tpl);
-        let filter = cp.relations[0].row_group_filter.as_ref().expect("prunable prefix");
+        let filter = cp.relations[0].access.as_ref().expect("prunable prefix");
         let id_col = col_index(Product::schema(), "id");
         let stats_miss = FakeStats {
             rows: 10,
@@ -1148,13 +554,13 @@ mod tests {
         let enum_ord = Product::plan().query(|p| p.tier < Tier::Vip);
         let (tpl, _) = lower_to_physical(None, &enum_ord, Fetch::All).unwrap();
         let cp = plan_columnar(&tpl);
-        assert!(cp.relations[0].row_group_filter.is_none());
+        assert!(cp.relations[0].access.is_none());
 
         // Enum equality CAN prune using string bounds.
         let enum_eq = Product::plan().query(|p| p.tier == Tier::Vip);
         let (tpl, params) = lower_to_physical(None, &enum_eq, Fetch::All).unwrap();
         let cp = plan_columnar(&tpl);
-        let filter = cp.relations[0].row_group_filter.as_ref().expect("enum eq prunable");
+        let filter = cp.relations[0].access.as_ref().expect("enum eq prunable");
         let tier_col = col_index(Product::schema(), "tier");
         let stats_only_clearance = FakeStats {
             rows: 4,
@@ -1170,6 +576,51 @@ mod tests {
             )]),
         };
         assert!(!filter.may_match(Product::schema(), &params, &stats_only_clearance));
+    }
+
+    #[test]
+    fn negating_an_ordered_comparison_with_a_null_parameter_keeps_every_row() {
+        // Raw Not is legal even when the frontend usually simplifies it.
+        let schema = Product::schema();
+        let mut arena = crate::plan::PlanArena::for_schema(schema);
+        let price = arena.intern(ExprNode::Field(FieldId(col_index(schema, "price") as u16)));
+        let null = arena.bind_param(Scalar::Null);
+        let cmp = arena.intern(ExprNode::Cmp(CmpOp::Lt, null, price));
+        let root = arena.intern(ExprNode::Not(cmp));
+        let stats = FakeStats {
+            rows: 1,
+            cols: HashMap::new(),
+        };
+        let filter = extract_row_group_filter(schema, arena.nodes(), root);
+        assert!(filter.is_none_or(|f| f.may_match(schema, arena.params(), &stats)));
+    }
+
+    #[test]
+    fn pruning_needs_every_disjunct_including_after_negation() {
+        let schema = Product::schema();
+        let mut arena = crate::plan::PlanArena::for_schema(schema);
+        let id = arena.intern(ExprNode::Field(FieldId(col_index(schema, "id") as u16)));
+        let tenant = arena.intern(ExprNode::Field(FieldId(
+            col_index(schema, "tenant_id") as u16
+        )));
+        let zero = arena.bind_param(Scalar::U64(0));
+        let usable = arena.intern(ExprNode::Cmp(CmpOp::Lt, zero, id));
+        let pair = arena.intern(ExprNode::Cmp(CmpOp::Eq, id, tenant));
+        let either = arena.intern(ExprNode::Or(vec![usable, pair]));
+        let both = arena.intern(ExprNode::And(vec![usable, pair]));
+        let neither = arena.intern(ExprNode::Not(either));
+        let not_both = arena.intern(ExprNode::Not(both));
+        let extract = |root| extract_row_group_filter(schema, arena.nodes(), root);
+        assert_eq!(extract(either), None);
+        assert_eq!(extract(not_both), None);
+        assert!(matches!(
+            extract(both),
+            Some(RowGroupFilter::Cmp { op: CmpOp::Gt, .. })
+        ));
+        assert!(matches!(
+            extract(neither),
+            Some(RowGroupFilter::Cmp { op: CmpOp::Le, .. })
+        ));
     }
 
     #[test]
@@ -1192,7 +643,7 @@ mod tests {
                 },
             )]),
         };
-        if let Some(f) = &cp.relations[0].row_group_filter {
+        if let Some(f) = &cp.relations[0].access {
             assert!(f.may_match(Product::schema(), &params, &all_null));
         }
 
@@ -1200,7 +651,7 @@ mod tests {
         let eq_none = Product::plan().query(|p| p.discount == None);
         let (tpl, params) = lower_to_physical(None, &eq_none, Fetch::All).unwrap();
         let cp = plan_columnar(&tpl);
-        let f = cp.relations[0].row_group_filter.as_ref().expect("eq None prunable");
+        let f = cp.relations[0].access.as_ref().expect("eq None prunable");
         let no_nulls = FakeStats {
             rows: 5,
             cols: HashMap::from([(
@@ -1216,5 +667,25 @@ mod tests {
         };
         assert!(!f.may_match(Product::schema(), &params, &no_nulls));
         assert!(f.may_match(Product::schema(), &params, &all_null));
+
+        // A raw nullable comparison retains its two-valued meaning in either direction.
+        let schema = Product::schema();
+        let mut arena = crate::plan::PlanArena::for_schema(schema);
+        let field = arena.intern(ExprNode::Field(FieldId(disc_col as u16)));
+        let null = arena.bind_param(Scalar::Null);
+        for (l, r) in [(field, null), (null, field)] {
+            for (node, matches_null) in [
+                (ExprNode::EqNullable(l, r), true),
+                (ExprNode::NeNullable(l, r), false),
+            ] {
+                let root = arena.intern(node);
+                let neg = arena.intern(ExprNode::Not(root));
+                for (id, hit) in [(root, matches_null), (neg, !matches_null)] {
+                    let f = extract_row_group_filter(schema, arena.nodes(), id).unwrap();
+                    assert_eq!(f.may_match(schema, arena.params(), &all_null), hit);
+                    assert_eq!(f.may_match(schema, arena.params(), &no_nulls), !hit);
+                }
+            }
+        }
     }
 }

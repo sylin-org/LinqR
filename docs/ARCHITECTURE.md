@@ -50,11 +50,34 @@ Start with the smallest interface the caller needs.
 | Progress of a single run | `Monitor`, `Observe` | One execution, through finish, error or cancellation |
 | Running answer over arrivals | [`Feed::changes`](../adapters/linqr-stream/README.md) | A fold over the accepted prefix of one feed |
 | Current answer after invalidation | [`watch_on`](SCENARIOS.md#19-render-a-total-and-follow-updates) | Initial run plus one serialized refresh per signal, suppressing consecutive equal answers |
-| Complete keyed snapshot diffs | [`KeyedChanges`, `watch_keyed_on`, `watch_keyed_snapshots`, `KeyedCdcState`](../adapters/linqr-stream/src/keyed.rs) | Initial `Baseline` followed by atomic `Batch` of `Delta<(K, V)>` (exits first, then entries/modifications in ascending key order), coalescing pending current-state invalidations, bounded by `max_rows`, with optional incremental CDC maintenance reporting `HistoryLost` on gaps |
+| Keyed snapshots and ordered changes | [`KeyedChanges`, `watch_keyed_on`, `watch_keyed_snapshots`, `KeyedCdcState`](../adapters/linqr-stream/src/keyed.rs) | One visible map per subscription, bounded by `max_rows`. An initial `Baseline` precedes atomic batches (exits first, then entries and modifications in key order). Watches coalesce pending invalidations. Hosts can [alternate complete answers and CDC](../adapters/linqr-stream/README.md#continuing-a-change-log-with-a-complete-answer). A CDC gap reports `HistoryLost`. |
 | Explicit-time sliding window counts | [`Feed::sliding_window_count`](../adapters/linqr-stream/src/window.rs) | Caller-supplied UTC `Timestamp` arrivals and monotonic ticks over `(t - window, t]`, identical across `Feed::new` and `Feed::replay`, refusing late arrivals, clock regression, budget overflow, and missing final ticks |
 | Membership of an edited entity | `Filter::classify` / `transition` | The caller supplies the previous and current versions |
 | Many filters over the same change | [`Router::route_cdc`](../core/linqr/src/router.rs) | The router indexes standing filters and checks candidate matches |
 | Membership of a directory | [`Entries` and filesystem changes](SCENARIOS.md#16-which-rust-files-change) | The adapter maintains an inventory keyed by relative path |
+
+These operations have different meanings for the same edit. Suppose an open
+ticket changes only in a field hidden from a listener. A monitored query
+reports each row it yields. A whole-row filter can report a modification.
+The listener's visible value stays equal, so its keyed watch sends nothing.
+The watch still records the new revision.
+
+The router keeps the selected index triggers for each filter and uses them
+both to register and to remove it. Single rows and change pairs share candidate
+selection. Exact matching still checks the filter. `route_cdc` compares whole
+entities. For a projected subscription, route membership for each side and
+compare only the permitted values after projection.
+
+For a keyed subscription the host chooses the read **before acquisition**. Only the
+host knows whether a complete answer is already available, whether the log covers
+the next revision and what either read costs. Each path must enforce the same
+row scope and projection before passing visible values to `linqr-stream`.
+
+The stream adapter owns the visible map, revision checks and ordered deltas.
+A complete answer proves that absent keys have left. A change batch says
+nothing about untouched keys. Both inputs can continue one subscription,
+but a missing log revision requires recovery. [Host policy measurements](VERIFICATION.md#host-policy-m64)
+show how source costs affect that choice.
 
 ### Crate boundaries
 
@@ -142,6 +165,30 @@ share the exact struct name without leaking `*Proj` wrapper types.
 | `Vector(u16)` | `Vector(VectorData)` | `linqr::Vector<N>` (`1 <= N <= 65535`, finite `f32`, `-0.0 == 0.0`, exact `l2_distance`, `cosine_distance`, `inner_product`) |
 | `Sym` | `Sym` | unit enums with `#[derive(Queryable)]` (ordered by declaration position) |
 
+### What a predicate tells its consumers
+
+The [expression model](../core/linqr/src/ir/mod.rs) owns operand order, null
+semantics and child references. `ExprNode::field_comparison` reads `5 < price`
+as `price > 5` for a consumer that needs the field first. It keeps the parameter
+slot and records whether equality treats null as a value. The plan stays in
+evaluation order. Prepared scans, the router, verification and storage planners
+can use that view without rewriting the predicate.
+
+Swapping operands preserves the answer. Negation has a different rule. When
+`price` is absent, both `price < 5` and `price >= 5` are false, so
+`!(price < 5)` is true. A planner using the complementary operator must also
+cover missing values on either side.
+
+The [storage planner](../storage/linqr-store/src/plan/mod.rs) uses the checked
+operations recorded on each expression to find the leading conditions that
+can safely restrict a scan. In `id > 0 && 10 / id > 1`, a source can skip
+`id == 0`. With the operands of `&&` exchanged, that same row must raise
+division by zero. The walk stops at the first checked condition and treats
+each disjunction as a unit. Each provider decides which of the eligible
+conditions it can represent. For example, a columnar reader can use exact
+bounds on an integer column, while alphabetical bounds on enum names cannot
+establish declaration order.
+
 ## 2. Unified execution (`Exec`), cursors (`Rows`), and observation (`Monitor`)
 
 [ADR 0046](adr/0046-question-binding-run.md) and
@@ -165,11 +212,110 @@ share the exact struct name without leaking `*Proj` wrapper types.
 - Traversal: `Rows` owns one open operation, cursor, and partial page; `next()`, `pull(n)`, and `pages(n)` follow the [same delivery rules](QUERY.md#reading-rows-and-pages). On feeds, `.all()` and `.one()` drive the same cursor with a shared per-poll input budget, and both `linqr-fs` and `linqr-stream` decode accepted rows through `StreamingSelection`. Dropping a cursor cancels pending work, and `ActiveRun` ensures the monitor receives exactly one terminal event (finish, error, or cancel).
 - Observation (`Monitor`): observers live outside `Plan` and attach at execution via `.monitor(mon)` or `.report()`, keeping logical plans pure and reusable.
 
+### Federated joins
+
+A federated read combines the columns used by the logical plan with the fields
+used by join predicates and filters. Each branch receives its own local field
+IDs. A count or aggregate can omit unused output columns, but still evaluates
+checked projections on the rows it consumes.
+
+For each join, [`JoinStep`](../core/linqr/src/seam.rs) extracts equality keys
+once. It uses the same pairs to narrow the right read and to check matches.
+For example, separate lists of tenant IDs and product IDs can admit a product
+from the wrong tenant. The complete pair must match before the row is emitted.
+
+A streaming equijoin can request right rows for each left chunk. When the
+right side has a window, filtering it by the current chunk's keys could change
+which rows survive `skip` or `take`. The cursor reads that side once and borrows
+the rows across chunks. It does the same for a general join predicate, evaluating
+each candidate pair before building a combined row. Hash tables borrow key
+values and live only for the current join step over a batch.
+
+Federated joins and semi-joins apply filters, `skip` and `take` in order through
+[`RowSelection`](../core/linqr/src/collections/prepared.rs). A cursor retains
+the remaining window across chunks. The first row reaching `take(1)` consumes
+its place even if a later filter drops it. The cursor drains accepted rows and
+stops before requesting another chunk. Sorts and groups consume their input
+before later stages begin.
+
+### Ordering and selecting buffered rows
+
+The [stable sorter](../core/linqr/src/ir/eval.rs) evaluates keys in encounter
+order into one flat vector. It sorts the input positions, then follows the
+cycles of that permutation to reorder the original slice. Ties preserve the
+order at the start of this sort. If a key fails, the slice is still intact.
+
+Filters, windows and membership checks compact buffered survivors in place,
+preserving their order. Joined scalar rows and group results share one logical
+stage evaluator. Before grouping it reads fields. After grouping it reads
+slots from the current group generation.
+
+The group index owns each distinct key and records its first encounter
+position. The fold places keys in those positions before finishing measures,
+so hash iteration order cannot change the result or the first error.
+`distinct()` returns those keys directly. A projection of all group slots in
+order can pass the completed rows through unchanged.
+
 ## 3. Lowering, associative sums, and `linqr-store`
 
 Tables, relationships, and join trees all execute through `Dataset`: a single `prepare_request` applies terminal bounds and requests exact totals, and fetch, count, existence, aggregates, cursors, and `explain` all dispatch from that request. Only an open table exposes the underlying driver or table renaming.
 
-`lower_to_physical` forwards single leaves to `lower_relation_to_physical`, and joins bind their branches before entering the shared `finish_relation` pass, which fuses stages into `QueryBlock`s, normalizes sorts, prunes unused columns, and emits the value-free, relation-name-free `PhysicalTemplate` keyed by `ArtifactCache`.
+`lower_to_physical` forwards single leaves to `lower_relation_to_physical`, and `lower_join_to_physical` reads a join tree whose leaves are storage relations or wrappers implementing `Borrow<StorageRelation<Meta>>`. Drivers use `lower_bound_join` to check that the leaves share an execution context. Both single inputs and joins reach `finish_relation`, which fuses stages into `QueryBlock`s, normalizes sorts, prunes unused columns, and emits the value-free, relation-name-free `PhysicalTemplate` keyed by `ArtifactCache`.
+
+The physical plan distinguishes input slots from fields in a joined row. For example, if A tests membership in B before joining C, the inputs occupy slots 0, 1 and 2. C’s fields start just after A’s fields because B contributes only a membership test. Adapters use `PhysicalTemplate::relation_slots()` to size their input tables. Each join step records the width on its left and the slot of its right input. Column selection, enum ordering and joined field reads use that mapping.
+
+The plan visits each input with its own expression arena, including semi-joins inside group segments. Parameter slots are global. The key-value, columnar and vector planners compile scan restrictions from the first block of each input. Intermediate join predicates run before the next branch. Lowering moves the last join’s predicates into the ordinary result pipeline. When `take(0)` discards a semi-join, lowering releases the corresponding input slots and names together.
+
+The [physical input plan](../storage/linqr-store/src/plan/inputs.rs) pairs each adapter's access strategy with the columns its evaluator needs. It marks expressions used by the surviving stages and terminal, then walks each expression arena backwards. Shared expressions contribute their fields once. A discarded sort adds no fields. A sort that determines the first observable arithmetic error still contributes its keys. Join and membership keys, mandatory scopes and checked projections participate even when absent from the result.
+
+Each input’s `demanded_columns` bounds what the adapter fetches. The [expression evaluator](../core/linqr/src/ir/eval.rs) decides which of those fields to convert for each row. For example, a query that filters on `active` and selects `if preferred { email } else { phone }` may fetch all four columns. A rejected row needs only `active`. An accepted row reads `preferred` and one contact field. Repeated field references can repeat conversion. The evaluator keeps no decoded field cache.
+
+The fused evaluator can borrow typed entities and scalar rows or consume rows as an adapter decodes them. Filters and windows feed each selected row directly to the projection, count, aggregate or first group fold. A plain count reads no fields. A count over a checked projection evaluates `projection_checks` before adding the contribution of a row or a run of identical operands. An existence request stops after its first accepted row, subject to earlier operations that must finish.
+
+Redb, Parquet and Qdrant supply native candidates through one fallible iterator per input to the [physical evaluator](../storage/linqr-store/src/plan/eval.rs). The same `RowSelection` that applies filters and windows decides when to pull again. For example, `skip(2).take(3).sum(...)` needs five qualifying rows. A limit on raw entries would be wrong whenever a filter rejects a candidate.
+
+A block's effective ordering includes inherited tie breakers for database
+compilers. Its `local_order_len` records how many leading keys this block
+introduces. For example, after `order_by(rank).skip(3).order_by(bucket)`,
+the surviving input is already in rank order. The fused evaluator stably
+sorts by bucket alone. A block that only inherits order needs no sort.
+The first sort or membership check buffers native candidates. Later checks
+reuse that buffer, and a fold replaces it with scalar rows whose size is
+independent of the native candidate type.
+
+Redb advances keys within one read snapshot. It skips intervening values by length and rewinds for earlier fields. Parquet projects the required leaves and uses footer counts for a zero-column scan. Qdrant requests just the required payload keys and their lossless numeric companions for both scrolls and native vector searches. With no required fields, it requests `with_payload: false` and still pages through point IDs.
+
+A flat typed query decodes straight into its result vector. With `.rows().uncounted()`, dropping the cursor also stops upstream reads. An exact cursor total requires completing the selected output before the first delivery. A sort retains native candidates and evaluates sort keys before the window. A rejected or skipped row can avoid an invalid projected value. Schema checks, framing needed to reach a field, Arrow batch construction and HTTP response parsing can still fail earlier.
+
+### Joining native rows
+
+The fused evaluator runs each branch’s filters, windows and groups before using its rows. A membership check keeps the qualifying right keys in a set. An ordinary join retains each surviving input row once and indexes the right rows by key in encounter order. It checks all right keys before probing the left keys in order. Null keys never match. A left join with no match supplies one absent right row whose fields read as null. Filtering out a match never creates a replacement row.
+
+The [join evaluator](../storage/linqr-store/src/plan/eval/joins.rs) uses the physical column mapping to find which earlier row supplies a key. Suppose A joins B, then B joins C. Each reachable B row points to its list of C matches even if thousands of A rows match that B. A sibling that joins on A can use A directly. The evaluator checks keys in first encounter order. Intermediate predicates that read just one branch run once per reachable row at that stage. When a list loses its last match, the evaluator removes the parent row from consideration before checking later keys.
+
+Match lists hold indices into the original inputs. The evaluator follows the parent links to visit each reachable list once when checking a later key or predicate. To produce results it walks the lists in join order, varying the last branch fastest. After key checks, `take(3)` can finish after three combinations. Skipped rows can leave malformed projection fields unread.
+
+A composite key or intermediate predicate that needs rows from separate branches forces the evaluator to enumerate the prefix so far. Only these correlated combinations need an extra mapping back to the original input indices. Subsequent joins can share match lists again. This prefix can be large. A final sort can buffer every result and joined cursors buffer selected output before delivery.
+
+### Counting and skipping join results
+
+After key checks and pruning, each remaining root has at least one complete result. This can settle `exists()` and bounded counts immediately. For an exact count, the evaluator starts with the lengths of the final match lists. Alternatives in one list add. Independent branches multiply. For example, if one A row has two B matches with three and five D matches respectively, plus four independent C matches, that A contributes `(3 + 5) × 4 = 32` results.
+
+A join can consume a leading offset and limit directly, including before the first group fold, when the block has no filter, sort, membership test or pending order check. The iterator skips whole sets of combinations using the same list sizes. It includes later siblings whose parents are already bound, so the order stays the same even when C is visited between B and D. The last list supports direct indexing. An ordinary projection starting at the first row needs no size table.
+
+Counts and aggregates consume the same runs of consecutive results. When a count needs no fields, the entire selected window can form one run. Checked projections keep the branches needed to evaluate them. Remaining filters, sorts or membership checks require individual rows.
+
+Leaf lists supply their own lengths. The evaluator computes totals for parent lists only when needed, using saturating `u128` arithmetic. It applies the window before emitting a run. A run larger than `u64::MAX` splits into smaller runs along the join branches. The count adds their lengths with checked arithmetic and returns `EvalError::ArithmeticOverflow` if the selected count exceeds `usize::MAX`.
+
+### Aggregating repeated join results
+
+In the example above, a summary of A’s fields sees 32 consecutive copies of the same values. The join iterator can supply A once with multiplicity 32. If a measure also needs B, it supplies the two A–B pairs with multiplicities 12 and 20. An offset and limit can shorten either run. Results keep their original order.
+
+The evaluator finds the last branch required by the aggregate operands and checked projections, or by the keys and operands of the first group. It uses the same expression walk that determines which fields an adapter fetches. Any intervening filter, sort or membership check keeps the ordinary row scan. Each completed group contributes one row to the next stage.
+
+The [shared accumulator](../core/linqr/src/ir/eval.rs) adds the multiplicity to counts, scales integer contributions to sums and means, and compares a repeated minimum or maximum once. Null operands contribute only to the row count. Floating-point and Decimal sums and non-integer means still perform each arithmetic step in order. For multiple measures, the accumulator checks the first row before applying the remaining copies, so a later overflow cannot hide an earlier expression error.
+
+Error order determines where buffering matters. If the first selected row overflows in a projection and the next row fails its filter, the projection error wins. A sort between the filter and projection must finish consuming its input first, so the filter error wins. Filters on completed group slots finish before the next fold or projection.
 
 Questions store up to two measures inline and keep larger summaries in declaration order. On `Vec`, integer reductions share the 64-row filter bitmasks (sparse blocks iterate set bits; dense blocks zero rejected primitive lanes before widening), while checked expressions and custom or nullable fields keep selected-row evaluation order.
 

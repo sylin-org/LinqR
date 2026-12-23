@@ -13,7 +13,7 @@
 //! monotonic revision numbers. Incomplete, duplicate-key, overflowing, stale-revision, or failed
 //! refreshes terminate with a single [`KeyedError`] and never emit partial deltas or false exits.
 
-use crate::changes::{transition, ChangeKind, RefreshPolicy, SignalRefresh};
+use crate::changes::{Deliveries, RefreshPolicy, SignalRefresh, transition};
 use futures_core::Stream;
 use futures_util::TryFutureExt;
 use linqr::exec::{AllOp, ExecAsync};
@@ -218,16 +218,21 @@ pub fn validate_keyed_snapshot<K, V>(
 where
     K: Ord,
 {
+    Ok(ordered_snapshot(incoming, max_rows)?.into_iter().collect())
+}
+
+fn ordered_snapshot<K: Ord, V>(
+    mut incoming: Vec<(K, V)>,
+    max_rows: usize,
+) -> Result<Vec<(K, V)>, KeyedError<Infallible>> {
     if incoming.len() > max_rows {
         return Err(KeyedError::CapacityExceeded { max_rows });
     }
-    let mut next = BTreeMap::new();
-    for (key, value) in incoming {
-        if next.insert(key, value).is_some() {
-            return Err(KeyedError::DuplicateKey);
-        }
+    incoming.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if incoming.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(KeyedError::DuplicateKey);
     }
-    Ok(next)
+    Ok(incoming)
 }
 
 /// Pure synchronous reconciler comparing a previous complete keyed state against a new complete
@@ -246,135 +251,70 @@ where
     K: Ord + Clone,
     V: PartialEq + Clone,
 {
-    let next = validate_keyed_snapshot(incoming, max_rows)?;
-    let mut exits = Vec::new();
-    let mut entries_and_mods = Vec::new();
-
-    // Linear two-pointer merge over both ascending key maps (O(M) comparisons, zero BTree lookups).
-    let mut prev_iter = previous.iter().peekable();
-    let mut next_iter = next.iter().peekable();
-    while let (Some(&(pk, pv)), Some(&(nk, nv))) = (prev_iter.peek(), next_iter.peek()) {
-        match pk.cmp(nk) {
-            std::cmp::Ordering::Less => {
-                exits.push(Delta::Exited((pk.clone(), pv.clone())));
-                prev_iter.next();
-            }
-            std::cmp::Ordering::Greater => {
-                entries_and_mods.push(Delta::Entered((nk.clone(), nv.clone())));
-                next_iter.next();
-            }
-            std::cmp::Ordering::Equal => {
-                if let Some(ChangeKind::Updated) = transition(Some(pv), Some(nv)) {
-                    entries_and_mods.push(Delta::Modified {
-                        before: (pk.clone(), pv.clone()),
-                        after: (nk.clone(), nv.clone()),
-                    });
-                }
-                prev_iter.next();
-                next_iter.next();
-            }
-        }
-    }
-    for (pk, pv) in prev_iter {
-        exits.push(Delta::Exited((pk.clone(), pv.clone())));
-    }
-    for (nk, nv) in next_iter {
-        entries_and_mods.push(Delta::Entered((nk.clone(), nv.clone())));
-    }
-
-    exits.extend(entries_and_mods);
-    Ok((next, exits))
+    let rows = ordered_snapshot(incoming, max_rows)?;
+    let deltas = snapshot_deltas(previous, &rows, |_| {});
+    Ok((rows.into_iter().collect(), deltas))
 }
 
-/// Validates and reconciles `incoming` directly against `state` without rebuilding the full
-/// `BTreeMap` on unchanged or sparse refreshes.
-fn reconcile_keyed_in_place<K, V>(
-    state: &mut BTreeMap<K, V>,
-    mut incoming: Vec<(K, V)>,
-    max_rows: usize,
-) -> Result<Vec<Delta<(K, V)>>, KeyedError<Infallible>>
-where
-    K: Ord + Clone,
-    V: PartialEq + Clone,
-{
-    if incoming.len() > max_rows {
-        return Err(KeyedError::CapacityExceeded { max_rows });
-    }
-    incoming.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for pair in incoming.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(KeyedError::DuplicateKey);
-        }
-    }
-
+// One linear merge for both APIs. The stateful caller also needs the positions
+// of changed rows so it can move their values into the retained map.
+fn snapshot_deltas<K: Ord + Clone, V: PartialEq + Clone>(
+    previous: &BTreeMap<K, V>,
+    rows: &[(K, V)],
+    mut upsert: impl FnMut(usize),
+) -> Vec<Delta<(K, V)>> {
+    let mut old = previous.iter().peekable();
     let mut exits = Vec::new();
-    let mut entries_and_mods = Vec::new();
-    let mut remove_keys: Vec<K> = Vec::new();
-    let mut upsert_indices: Vec<usize> = Vec::new();
-
-    {
-        let mut prev_iter = state.iter().peekable();
-        let mut next_idx = 0usize;
-        while let (Some(&(pk, pv)), Some((nk, nv))) = (prev_iter.peek(), incoming.get(next_idx)) {
-            match pk.cmp(nk) {
-                std::cmp::Ordering::Less => {
-                    exits.push(Delta::Exited((pk.clone(), pv.clone())));
-                    remove_keys.push(pk.clone());
-                    prev_iter.next();
-                }
-                std::cmp::Ordering::Greater => {
-                    entries_and_mods.push(Delta::Entered((nk.clone(), nv.clone())));
-                    upsert_indices.push(next_idx);
-                    next_idx += 1;
-                }
-                std::cmp::Ordering::Equal => {
-                    if let Some(ChangeKind::Updated) = transition(Some(pv), Some(nv)) {
-                        entries_and_mods.push(Delta::Modified {
-                            before: (pk.clone(), pv.clone()),
-                            after: (nk.clone(), nv.clone()),
-                        });
-                        upsert_indices.push(next_idx);
-                    }
-                    prev_iter.next();
-                    next_idx += 1;
-                }
+    let mut changes = Vec::new();
+    for (i, (key, value)) in rows.iter().enumerate() {
+        while let Some((k, v)) = old.next_if(|(k, _)| *k < key) {
+            exits.push(Delta::Exited((k.clone(), v.clone())));
+        }
+        if let Some((k, v)) = old.next_if(|(k, _)| *k == key) {
+            if transition(Some(v), Some(value)).is_none() {
+                continue;
             }
+            changes.push(Delta::Modified {
+                before: (k.clone(), v.clone()),
+                after: (key.clone(), value.clone()),
+            });
+        } else {
+            changes.push(Delta::Entered((key.clone(), value.clone())));
         }
-        for (pk, pv) in prev_iter {
-            exits.push(Delta::Exited((pk.clone(), pv.clone())));
-            remove_keys.push(pk.clone());
-        }
-        while next_idx < incoming.len() {
-            let (nk, nv) = &incoming[next_idx];
-            entries_and_mods.push(Delta::Entered((nk.clone(), nv.clone())));
-            upsert_indices.push(next_idx);
-            next_idx += 1;
-        }
+        upsert(i);
     }
+    exits.extend(old.map(|(k, v)| Delta::Exited((k.clone(), v.clone()))));
+    exits.extend(changes);
+    exits
+}
 
-    let changed = remove_keys.len() + upsert_indices.len();
-    if changed == 0 {
-        return Ok(Vec::new());
+fn reconcile_keyed_in_place<K: Ord + Clone, V: PartialEq + Clone>(
+    state: &mut BTreeMap<K, V>,
+    incoming: Vec<(K, V)>,
+    max_rows: usize,
+) -> Result<Vec<Delta<(K, V)>>, KeyedError<Infallible>> {
+    let mut rows = ordered_snapshot(incoming, max_rows)?;
+    let mut upserts = Vec::new();
+    let deltas = snapshot_deltas(state, &rows, |i| upserts.push(i));
+    if deltas.is_empty() {
+        return Ok(deltas);
     }
-
-    // Mutate in place when changes are sparse; rebuild when dense.
-    if changed.saturating_mul(4) < state.len().max(1) {
-        for key in remove_keys {
-            state.remove(&key);
+    if deltas.len().saturating_mul(4) < state.len() {
+        for change in &deltas {
+            let Delta::Exited((key, _)) = change else {
+                break;
+            };
+            state.remove(key);
         }
-        // Move only changed entries out of `incoming` (popping in reverse index order avoids shifts).
-        let mut slots: Vec<Option<(K, V)>> = incoming.into_iter().map(Some).collect();
-        for idx in upsert_indices {
-            if let Some((k, v)) = slots[idx].take() {
-                state.insert(k, v);
-            }
+        // Taking higher positions first keeps all remaining positions valid.
+        for i in upserts.into_iter().rev() {
+            let (key, value) = rows.swap_remove(i);
+            state.insert(key, value);
         }
     } else {
-        *state = incoming.into_iter().collect();
+        *state = rows.into_iter().collect();
     }
-
-    exits.extend(entries_and_mods);
-    Ok(exits)
+    Ok(deltas)
 }
 
 /// One incremental CDC operation against a keyed subscription's visible state.
@@ -405,17 +345,18 @@ pub enum KeyedCdcOutcome<K, V> {
     HistoryLost { expected: u64, observed: u64 },
 }
 
-/// Per-subscription incremental keyed reconciler for trusted, ordered CDC batches.
+/// Per-subscription state for complete snapshots and trusted, ordered CDC batches.
 ///
-/// Enforces the exact same visible equality, deterministic delta ordering (exits ascending,
-/// then entries/modifications ascending), duplicate-key detection, capacity cap, and monotonic
-/// revision checks as [`KeyedChanges`]. On any revision gap (`observed > previous + 1`),
-/// incremental state is discarded and [`KeyedCdcOutcome::HistoryLost`] is returned explicitly
-/// so the host requests a fresh complete baseline.
+/// Both inputs update one visible map. Use [`Self::apply_snapshot`] for complete
+/// answers and [`Self::apply_cdc_batch`] for consecutive revisions. Changing
+/// inputs preserves the listener's baseline. Start a new state when the query,
+/// projection or authority changes. Never compare across permission boundaries.
 #[derive(Clone, Debug)]
 pub struct KeyedCdcState<K, V> {
     state: Option<BTreeMap<K, V>>,
-    last_revision: Option<u64>,
+    // An untagged snapshot preserves the stale-read check, but cannot anchor CDC.
+    watermark: Option<u64>,
+    tagged: bool,
     max_rows: usize,
 }
 
@@ -424,11 +365,12 @@ where
     K: Ord + Clone,
     V: PartialEq + Clone,
 {
-    /// Creates an uninitialized incremental state bounded by `max_rows`.
+    /// Creates an uninitialized subscription bounded by `max_rows`.
     pub fn new(max_rows: usize) -> Self {
         Self {
             state: None,
-            last_revision: None,
+            watermark: None,
+            tagged: false,
             max_rows,
         }
     }
@@ -438,9 +380,10 @@ where
         self.state.is_some()
     }
 
-    /// Returns the last accepted revision, if a revisioned baseline or batch is active.
+    /// Revision of the current view. An untagged snapshot returns this to `None`
+    /// but retains the previous revision as a lower bound on future snapshots.
     pub fn last_revision(&self) -> Option<u64> {
-        self.last_revision
+        self.watermark.filter(|_| self.tagged)
     }
 
     /// Number of currently tracked visible rows.
@@ -453,34 +396,72 @@ where
         self.len() == 0
     }
 
-    /// Installs or resets the subscription from an authoritative [`CompleteSnapshot`],
-    /// returning its deterministic [`KeyedChange::Baseline`].
+    fn clear(&mut self) {
+        *self = Self::new(self.max_rows);
+    }
+
+    fn check_revision(&mut self, revision: Option<u64>) -> Result<(), KeyedError<Infallible>> {
+        if let (Some(previous), Some(observed)) = (self.watermark, revision)
+            && observed < previous
+        {
+            self.clear();
+            return Err(KeyedError::StaleRevision { previous, observed });
+        }
+        Ok(())
+    }
+
+    fn accept_revision(&mut self, revision: Option<u64>) {
+        self.watermark = revision.or(self.watermark);
+        self.tagged = revision.is_some();
+    }
+
+    /// Installs an authoritative [`CompleteSnapshot`] and always emits a replacement
+    /// baseline. Use [`Self::apply_snapshot`] to continue an existing view.
     pub fn reset_baseline(
         &mut self,
         snapshot: CompleteSnapshot<K, V>,
     ) -> Result<KeyedChange<K, V>, KeyedError<Infallible>> {
-        if let (Some(prev), Some(obs)) = (self.last_revision, snapshot.revision) {
-            if obs < prev {
-                self.state = None;
-                self.last_revision = None;
-                return Err(KeyedError::StaleRevision {
-                    previous: prev,
-                    observed: obs,
-                });
-            }
-        }
-        let map = match validate_keyed_snapshot(snapshot.rows, self.max_rows) {
-            Ok(map) => map,
-            Err(err) => {
-                self.state = None;
-                self.last_revision = None;
-                return Err(err);
-            }
+        self.check_revision(snapshot.revision)?;
+        self.install(snapshot, true)
+    }
+
+    fn install(
+        &mut self,
+        snapshot: CompleteSnapshot<K, V>,
+        retain: bool,
+    ) -> Result<KeyedChange<K, V>, KeyedError<Infallible>> {
+        let map =
+            validate_keyed_snapshot(snapshot.rows, self.max_rows).inspect_err(|_| self.clear())?;
+        // A stream ending at its baseline can move the rows out without cloning.
+        let baseline = if retain {
+            let rows = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            self.state = Some(map);
+            self.accept_revision(snapshot.revision);
+            rows
+        } else {
+            map.into_iter().collect()
         };
-        let baseline: Vec<(K, V)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        self.state = Some(map);
-        self.last_revision = snapshot.revision;
         Ok(KeyedChange::Baseline(baseline))
+    }
+
+    /// Reconciles a complete answer against the same map used by CDC.
+    ///
+    /// Returns a baseline if uninitialized, one ordered batch on a visible
+    /// change, or `None` when unchanged. A complete tagged answer can advance
+    /// across a gap. An untagged answer cannot anchor subsequent CDC, even
+    /// when its values are unchanged. Invalid input clears the entire state.
+    pub fn apply_snapshot(
+        &mut self,
+        snapshot: CompleteSnapshot<K, V>,
+    ) -> Result<Option<KeyedChange<K, V>>, KeyedError<Infallible>> {
+        self.check_revision(snapshot.revision)?;
+        let Some(state) = self.state.as_mut() else {
+            return self.install(snapshot, true).map(Some);
+        };
+        let deltas = reconcile_keyed_in_place(state, snapshot.rows, self.max_rows)
+            .inspect_err(|_| self.clear())?;
+        self.accept_revision(snapshot.revision);
+        Ok((!deltas.is_empty()).then_some(KeyedChange::Batch(deltas)))
     }
 
     /// Applies one atomic, ordered CDC batch at `revision`.
@@ -495,87 +476,69 @@ where
         revision: u64,
         ops: impl IntoIterator<Item = KeyedCdcOp<K, V>>,
     ) -> Result<KeyedCdcOutcome<K, V>, KeyedError<Infallible>> {
-        let (Some(state), Some(prev_rev)) = (&mut self.state, self.last_revision) else {
-            self.state = None;
-            self.last_revision = None;
+        // Without a tagged view, CDC reports missing history even if the
+        // supplied revision is older than a previous complete answer.
+        self.check_revision(self.tagged.then_some(revision))?;
+        let (Some(prev_rev), Some(state)) = (self.last_revision(), &mut self.state) else {
+            self.clear();
             return Ok(KeyedCdcOutcome::HistoryLost {
                 expected: 0,
                 observed: revision,
             });
         };
-
-        if revision < prev_rev {
-            self.state = None;
-            self.last_revision = None;
-            return Err(KeyedError::StaleRevision {
-                previous: prev_rev,
-                observed: revision,
-            });
-        }
         let expected = prev_rev.saturating_add(1);
         if revision > expected {
-            self.state = None;
-            self.last_revision = None;
+            self.clear();
             return Ok(KeyedCdcOutcome::HistoryLost {
                 expected,
                 observed: revision,
             });
         }
 
+        // Only the first write to each key consults committed membership.
+        // Later writes replace its staged value. Capacity applies to the net
+        // batch, so an entry can precede an exit even at the limit.
         let mut staged: BTreeMap<K, Option<V>> = BTreeMap::new();
-        let is_present = |k: &K, staged: &BTreeMap<K, Option<V>>, state: &BTreeMap<K, V>| -> bool {
-            match staged.get(k) {
-                Some(opt) => opt.is_some(),
-                None => state.contains_key(k),
-            }
+        let mut len = state.len();
+        let mut stage = |key, value: Option<V>| {
+            use std::collections::btree_map::Entry;
+            let slot = staged.entry(key);
+            let present = match &slot {
+                Entry::Occupied(e) => e.get().is_some(),
+                Entry::Vacant(e) => state.contains_key(e.key()),
+            };
+            len = len - usize::from(present) + usize::from(value.is_some());
+            *slot.or_insert(None) = value;
+            present
         };
-
         for op in ops {
-            match op {
+            let duplicate = match op {
                 KeyedCdcOp::Exited(key) => {
-                    staged.insert(key, None);
+                    stage(key, None);
+                    continue;
                 }
-                KeyedCdcOp::Entered(key, value) => {
-                    if is_present(&key, &staged, state) {
-                        self.state = None;
-                        self.last_revision = None;
-                        return Err(KeyedError::DuplicateKey);
-                    }
-                    staged.insert(key, Some(value));
-                }
+                KeyedCdcOp::Entered(key, value) => stage(key, Some(value)),
                 KeyedCdcOp::Modified {
                     before_key,
                     after_key,
                     after_value,
                 } => {
-                    if before_key == after_key {
-                        staged.insert(after_key, Some(after_value));
-                    } else {
-                        staged.insert(before_key, None);
-                        if is_present(&after_key, &staged, state) {
-                            self.state = None;
-                            self.last_revision = None;
-                            return Err(KeyedError::DuplicateKey);
-                        }
-                        staged.insert(after_key, Some(after_value));
+                    let moved = before_key != after_key;
+                    if moved {
+                        stage(before_key, None);
                     }
+                    let occupied = stage(after_key, Some(after_value));
+                    moved && occupied
                 }
+            };
+            if duplicate {
+                self.clear();
+                return Err(KeyedError::DuplicateKey);
             }
         }
 
-        let mut net_len = state.len() as isize;
-        for (k, next_opt) in &staged {
-            let was = state.contains_key(k);
-            let now = next_opt.is_some();
-            match (was, now) {
-                (false, true) => net_len += 1,
-                (true, false) => net_len -= 1,
-                _ => {}
-            }
-        }
-        if net_len < 0 || (net_len as usize) > self.max_rows {
-            self.state = None;
-            self.last_revision = None;
+        if len > self.max_rows {
+            self.clear();
             return Err(KeyedError::CapacityExceeded {
                 max_rows: self.max_rows,
             });
@@ -583,35 +546,29 @@ where
 
         let mut exits = Vec::new();
         let mut entries_and_mods = Vec::new();
-        for (k, next_opt) in &staged {
-            match (state.get(k), next_opt) {
-                (Some(old_v), None) => {
-                    exits.push(Delta::Exited((k.clone(), old_v.clone())));
+        // All checks have passed. Move previous values straight into the
+        // delivery and keep one copy of each new value in the map.
+        for (key, next) in staged {
+            let Some(value) = next else {
+                if let Some(old) = state.remove(&key) {
+                    exits.push(Delta::Exited((key, old)));
                 }
-                (None, Some(new_v)) => {
-                    entries_and_mods.push(Delta::Entered((k.clone(), new_v.clone())));
-                }
-                (Some(old_v), Some(new_v)) if old_v != new_v => {
+                continue;
+            };
+            if let Some(current) = state.get_mut(&key) {
+                let old = std::mem::replace(current, value);
+                if transition(Some(&old), Some(current)).is_some() {
                     entries_and_mods.push(Delta::Modified {
-                        before: (k.clone(), old_v.clone()),
-                        after: (k.clone(), new_v.clone()),
+                        before: (key.clone(), old),
+                        after: (key, current.clone()),
                     });
                 }
-                _ => {}
+            } else {
+                state.insert(key.clone(), value.clone());
+                entries_and_mods.push(Delta::Entered((key, value)));
             }
         }
-
-        for (k, next_opt) in staged {
-            match next_opt {
-                Some(v) => {
-                    state.insert(k, v);
-                }
-                None => {
-                    state.remove(&k);
-                }
-            }
-        }
-        self.last_revision = Some(revision);
+        self.accept_revision(Some(revision));
 
         exits.extend(entries_and_mods);
         if exits.is_empty() {
@@ -628,12 +585,9 @@ where
 /// State belongs to this subscription. Dropping it immediately drops the upstream stream,
 /// any pending refresh, and the retained keyed map.
 pub struct KeyedChanges<S, K, V> {
-    input: Option<Pin<Box<S>>>,
+    deliveries: Deliveries<S>,
     unsupported_plan: Option<&'static str>,
-    state: Option<BTreeMap<K, V>>,
-    last_revision: Option<u64>,
-    max_rows: usize,
-    remaining: Option<usize>,
+    state: KeyedCdcState<K, V>,
 }
 
 impl<S, K, V> Unpin for KeyedChanges<S, K, V> {}
@@ -647,30 +601,24 @@ where
     /// Creates a new keyed snapshot reconciler bounded by `max_rows`.
     pub fn new(input: S, max_rows: usize) -> Self {
         Self {
-            input: Some(Box::pin(input)),
+            deliveries: Deliveries::new(Some(input)),
             unsupported_plan: None,
-            state: None,
-            last_revision: None,
-            max_rows,
-            remaining: None,
+            state: KeyedCdcState::new(max_rows),
         }
     }
 
     fn refused(stage: &'static str, max_rows: usize) -> Self {
         Self {
-            input: None,
+            deliveries: Deliveries::new(None),
             unsupported_plan: Some(stage),
-            state: None,
-            last_revision: None,
-            max_rows,
-            remaining: None,
+            state: KeyedCdcState::new(max_rows),
         }
     }
 
     /// Bounds the number of delivered [`KeyedChange`] items, including the initial baseline.
     /// Zero completes immediately without polling upstream.
     pub fn take(mut self, n: usize) -> Self {
-        self.remaining = Some(self.remaining.map_or(n, |old| old.min(n)));
+        self.deliveries.limit(n);
         self
     }
 }
@@ -685,143 +633,24 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if this.remaining == Some(0) {
-            this.input = None;
-            this.unsupported_plan = None;
-            this.state = None;
-            return Poll::Ready(None);
-        }
         if let Some(stage) = this.unsupported_plan.take() {
-            return Poll::Ready(Some(Err(KeyedError::UnsupportedPlan(stage))));
+            return Poll::Ready(
+                (!this.deliveries.exhausted()).then_some(Err(KeyedError::UnsupportedPlan(stage))),
+            );
         }
-        let Some(input) = &mut this.input else {
-            return Poll::Ready(None);
-        };
-        let _budget = super::PollBudgetGuard::enter();
-        // Even an infinite, always-ready sequence of unchanged snapshots must yield.
-        while super::remaining_poll_budget() > 0 {
-            let before = super::remaining_poll_budget();
-            let polled = std::task::ready!(input.as_mut().poll_next(cx));
-            if super::remaining_poll_budget() == before {
-                let _ = super::consume_poll_budget();
+        let result = this.deliveries.poll(cx, |item, last| {
+            let snapshot = item.map_err(KeyedError::Source)?;
+            if last && !this.state.has_baseline() {
+                this.state.install(snapshot, false).map(Some)
+            } else {
+                this.state.apply_snapshot(snapshot)
             }
-            match polled {
-                Some(Ok(snapshot)) => {
-                    if let (Some(prev_rev), Some(obs_rev)) = (this.last_revision, snapshot.revision)
-                    {
-                        if obs_rev < prev_rev {
-                            this.input = None;
-                            this.state = None;
-                            return Poll::Ready(Some(Err(KeyedError::StaleRevision {
-                                previous: prev_rev,
-                                observed: obs_rev,
-                            })));
-                        }
-                    }
-
-                    match &mut this.state {
-                        None => {
-                            let map = match validate_keyed_snapshot(snapshot.rows, this.max_rows) {
-                                Ok(map) => map,
-                                Err(err) => {
-                                    this.input = None;
-                                    this.state = None;
-                                    return Poll::Ready(Some(Err(err.into_error())));
-                                }
-                            };
-                            if let Some(rev) = snapshot.revision {
-                                this.last_revision = Some(rev);
-                            }
-                            if let Some(left) = &mut this.remaining {
-                                *left -= 1;
-                            }
-                            let baseline = if this.remaining == Some(0) {
-                                this.input = None;
-                                map.into_iter().collect()
-                            } else {
-                                let rows: Vec<(K, V)> =
-                                    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                                this.state = Some(map);
-                                rows
-                            };
-                            return Poll::Ready(Some(Ok(KeyedChange::Baseline(baseline))));
-                        }
-                        Some(previous) => {
-                            let deltas =
-                                match reconcile_keyed_in_place(previous, snapshot.rows, this.max_rows) {
-                                    Ok(deltas) => deltas,
-                                    Err(err) => {
-                                        this.input = None;
-                                        this.state = None;
-                                        return Poll::Ready(Some(Err(err.into_error())));
-                                    }
-                                };
-                            if let Some(rev) = snapshot.revision {
-                                this.last_revision = Some(rev);
-                            }
-                            if deltas.is_empty() {
-                                continue;
-                            }
-                            if let Some(left) = &mut this.remaining {
-                                *left -= 1;
-                            }
-                            if this.remaining == Some(0) {
-                                this.input = None;
-                                this.state = None;
-                            }
-                            return Poll::Ready(Some(Ok(KeyedChange::Batch(deltas))));
-                        }
-                    }
-                }
-                Some(Err(err)) => {
-                    this.input = None;
-                    this.state = None;
-                    return Poll::Ready(Some(Err(KeyedError::Source(err))));
-                }
-                None => {
-                    this.input = None;
-                    return Poll::Ready(None);
-                }
-            }
+            .map_err(KeyedError::into_error)
+        });
+        if this.deliveries.closed() {
+            this.state.clear();
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-}
-
-/// Every [`KeyedChange`] of a finite [`KeyedChanges`], in order, once its input ends.
-pub struct AllKeyedChanges<S, K, V> {
-    changes: KeyedChanges<S, K, V>,
-    seen: Vec<KeyedChange<K, V>>,
-}
-
-impl<S, K, V> Unpin for AllKeyedChanges<S, K, V> {}
-
-impl<S, K, V, E> Future for AllKeyedChanges<S, K, V>
-where
-    S: Stream<Item = Result<CompleteSnapshot<K, V>, E>>,
-    K: Ord + Clone,
-    V: PartialEq + Clone,
-{
-    type Output = Result<Vec<KeyedChange<K, V>>, KeyedError<E>>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let _budget = super::PollBudgetGuard::enter();
-        while super::remaining_poll_budget() > 0 {
-            let before = super::remaining_poll_budget();
-            let polled = std::task::ready!(Pin::new(&mut this.changes).poll_next(cx));
-            if super::remaining_poll_budget() == before {
-                let _ = super::consume_poll_budget();
-            }
-            match polled {
-                Some(Ok(item)) => this.seen.push(item),
-                Some(Err(err)) => return Poll::Ready(Err(err)),
-                None => return Poll::Ready(Ok(std::mem::take(&mut this.seen))),
-            }
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        result
     }
 }
 
@@ -832,13 +661,10 @@ where
     V: PartialEq + Clone,
 {
     type Output = Result<Vec<KeyedChange<K, V>>, KeyedError<E>>;
-    type IntoFuture = AllKeyedChanges<S, K, V>;
+    type IntoFuture = crate::CollectStream<Self, KeyedChange<K, V>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        AllKeyedChanges {
-            changes: self,
-            seen: Vec::new(),
-        }
+        crate::CollectStream::new(self)
     }
 }
 

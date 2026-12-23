@@ -10,7 +10,7 @@ mod observable;
 #[path = "algebra/stage_sequences.rs"]
 mod stage_sequences;
 
-use linqr::join::{JoinBackend, JoinSource, JoinStart, JoinTree, JoinedTreeSource};
+use linqr::join::{JoinBackend, JoinSource, JoinStart, JoinTree, JoinedSource};
 use linqr::prelude::*;
 use linqr_conformance::fixture::*;
 use linqr_conformance::rows_match_by_order_state;
@@ -1226,13 +1226,13 @@ fn arb_ledger_line(id: u64) -> impl Strategy<Value = LedgerLine> {
 #[derive(Clone)]
 struct SlotTable<T>(usize, std::marker::PhantomData<fn() -> T>);
 
-#[derive(Clone)]
 struct SlotJoin(StorageRelation<usize>);
 
-struct SlotJoinedSource<Shape: Queryable>(
-    JoinTree<SlotJoin>,
-    std::marker::PhantomData<fn() -> Shape>,
-);
+impl std::borrow::Borrow<StorageRelation<usize>> for SlotJoin {
+    fn borrow(&self) -> &StorageRelation<usize> {
+        &self.0
+    }
+}
 
 impl<T: Queryable> linqr::LinqSource for SlotTable<T> {
     type Entity = T;
@@ -1248,57 +1248,11 @@ impl<T: Queryable> JoinSource for SlotTable<T> {
 
 impl<T: Queryable> JoinStart for SlotTable<T> {}
 
-impl<Shape: Queryable> linqr::LinqSource for SlotJoinedSource<Shape> {
-    type Entity = Shape;
-    type Family = linqr::SyncAdapter;
-}
-
-impl<Shape: Queryable> JoinedTreeSource for SlotJoinedSource<Shape> {
-    type Backend = SlotJoin;
-    fn join_tree(&self) -> Option<&JoinTree<SlotJoin>> {
-        Some(&self.0)
-    }
-}
-
 impl JoinBackend for SlotJoin {
     type Family = linqr::SyncAdapter;
-    type Source<Shape: Queryable> = SlotJoinedSource<Shape>;
+    type Source<Shape: Queryable> = JoinedSource<Self, Shape>;
     fn into_source<Shape: Queryable>(tree: JoinTree<Self>) -> Self::Source<Shape> {
-        SlotJoinedSource(tree, std::marker::PhantomData)
-    }
-}
-
-fn map_slot_tree(tree: &JoinTree<SlotJoin>) -> JoinTree<StorageRelation<usize>> {
-    match tree {
-        JoinTree::Source(s) => JoinTree::Source(s.0.clone()),
-        JoinTree::Invalid(e) => JoinTree::Invalid(e.clone()),
-        JoinTree::Filter(inner, expr) => {
-            JoinTree::Filter(Box::new(map_slot_tree(inner)), expr.clone())
-        }
-        JoinTree::Inner {
-            left,
-            right,
-            on,
-            left_width,
-        } => JoinTree::Inner {
-            left: Box::new(map_slot_tree(left)),
-            right: right.0.clone(),
-            on: on.clone(),
-            left_width: *left_width,
-        },
-        JoinTree::Left {
-            left,
-            right,
-            on,
-            left_width,
-            right_width,
-        } => JoinTree::Left {
-            left: Box::new(map_slot_tree(left)),
-            right: right.0.clone(),
-            on: on.clone(),
-            left_width: *left_width,
-            right_width: *right_width,
-        },
+        JoinedSource::new(tree)
     }
 }
 
@@ -1427,12 +1381,8 @@ proptest! {
             .select(|g| (g.key, g.count(), g.sum(|row| row.1)))
             .order_by(|r| r.0);
         let (slot_src, post_plan) = slot_q.into_parts();
-        let (tpl, params, slots) = lower_join_to_physical(
-            &map_slot_tree(&slot_src.0),
-            &post_plan,
-            Fetch::All,
-        )
-        .unwrap();
+        let (tpl, params, slots) =
+            lower_join_to_physical(slot_src.tree(), &post_plan, Fetch::All).unwrap();
         prop_assert_eq!(slots, vec![0usize, 1usize]);
         let fused_rows = eval_fused_multi_projected(
             &tpl,

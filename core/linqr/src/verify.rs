@@ -551,12 +551,21 @@ fn collect_expr(a: &PlanArena, id: ExprId, out: &mut Collected) -> Option<()> {
                 collect_expr(a, *e, out)?;
             }
         }
-        N::Cmp(op, x, y) => {
-            let is_order = !matches!(op, crate::ir::CmpOp::Eq | crate::ir::CmpOp::Ne);
-            collect_binary_cmp(a, *x, *y, is_order, out)?;
-        }
-        N::EqNullable(x, y) | N::NeNullable(x, y) => {
-            collect_binary_cmp(a, *x, *y, false, out)?;
+        node @ (N::Cmp(_, x, y) | N::EqNullable(x, y) | N::NeNullable(x, y)) => {
+            if let Some(cmp) = node.field_comparison(a.nodes()) {
+                let fc = out.touch(cmp.field);
+                fc.uses_order |= cmp.op.is_ordered();
+                insert_scalar_cuts(a.param(cmp.param), &mut fc.cuts)?;
+            } else if let (N::Field(f1), N::Field(f2)) = (a.node(*x), a.node(*y)) {
+                let ordered = matches!(node, N::Cmp(op, ..) if op.is_ordered());
+                out.touch(*f1).uses_order |= ordered;
+                out.touch(*f2).uses_order |= ordered;
+                if f1 != f2 {
+                    out.links.push((*f1, *f2));
+                }
+            } else {
+                return None;
+            }
         }
         N::InSet(x, pid) => {
             let N::Field(f) = a.node(*x) else {
@@ -599,31 +608,6 @@ fn insert_scalar_cuts(scalar: &Scalar, cuts: &mut BTreeSet<Scalar>) -> Option<()
         other => {
             cuts.insert(other.clone());
         }
-    }
-    Some(())
-}
-
-fn collect_binary_cmp(
-    a: &PlanArena,
-    x: ExprId,
-    y: ExprId,
-    is_order: bool,
-    out: &mut Collected,
-) -> Option<()> {
-    match (a.node(x), a.node(y)) {
-        (N::Field(f), N::Param(p)) | (N::Param(p), N::Field(f)) => {
-            let fc = out.touch(*f);
-            fc.uses_order |= is_order;
-            insert_scalar_cuts(&a.params[p.0 as usize], &mut fc.cuts)?;
-        }
-        (N::Field(f1), N::Field(f2)) => {
-            out.touch(*f1).uses_order |= is_order;
-            out.touch(*f2).uses_order |= is_order;
-            if f1 != f2 {
-                out.links.push((*f1, *f2));
-            }
-        }
-        _ => return None,
     }
     Some(())
 }
@@ -1312,22 +1296,14 @@ fn sample_bytes_order(raw_cuts: &[Vec<u8>], k: usize) -> BTreeSet<Vec<u8>> {
 
 fn evaluate_filter_row<T: Queryable>(plan: &Filter<T>, row: &[Scalar]) -> Option<bool> {
     if let Some(known) = plan.known_filter() {
-        let cmp = |ord: std::cmp::Ordering, op: crate::ir::CmpOp| match op {
-            crate::ir::CmpOp::Eq => ord.is_eq(),
-            crate::ir::CmpOp::Ne => ord.is_ne(),
-            crate::ir::CmpOp::Lt => ord.is_lt(),
-            crate::ir::CmpOp::Le => ord.is_le(),
-            crate::ir::CmpOp::Gt => ord.is_gt(),
-            crate::ir::CmpOp::Ge => ord.is_ge(),
-        };
         return Some(match known {
             crate::ir::KnownExpr::Field(f) => row[f.0 as usize] == Scalar::Bool(true),
             crate::ir::KnownExpr::Signed(f, op, rhs) => match &row[f.0 as usize] {
-                Scalar::I64(lhs) => cmp(lhs.cmp(&rhs), op),
+                Scalar::I64(lhs) => op.test(*lhs, rhs),
                 _ => false,
             },
             crate::ir::KnownExpr::Unsigned(f, op, rhs) => match &row[f.0 as usize] {
-                Scalar::U64(lhs) => cmp(lhs.cmp(&rhs), op),
+                Scalar::U64(lhs) => op.test(*lhs, rhs),
                 _ => false,
             },
         });

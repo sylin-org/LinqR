@@ -314,7 +314,7 @@ pub(crate) fn grouped_population<S: MemSource>(
 ) -> Result<(u16, Vec<Vec<Scalar>>), EvalError> {
     source.validate_input()?;
     plan.validate()?;
-    use crate::ir::{eval_post_group_stages, GroupFold, LogicalStage};
+    use crate::ir::{select_scalar_rows, GroupFold, LogicalStage};
     let group_pos = plan.stages().iter().position(|s| matches!(s, LogicalStage::Group(_)))
         .expect("grouped plan");
     let LogicalStage::Group(spec) = &plan.stages()[group_pos] else { unreachable!() };
@@ -335,10 +335,10 @@ pub(crate) fn grouped_population<S: MemSource>(
         let prefix = prefix_before_group(plan, group_pos);
         visit_selected(source, &prefix, |item| fold.observe_entity(item.borrow()))?;
     }
-    eval_post_group_stages(
-        &arena.nodes, &arena.params, &plan.stages()[group_pos + 1..],
-        spec.generation, fold.finish()?, limit,
-    )
+    let (generation, rows) = select_scalar_rows(
+        arena, &plan.stages()[group_pos + 1..], Some(spec.generation), fold.finish()?, limit,
+    )?;
+    Ok((generation.expect("grouped input"), rows))
 }
 
 pub(crate) fn try_eval_grouped_scalars<S: MemSource>(

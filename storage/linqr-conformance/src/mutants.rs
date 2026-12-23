@@ -121,7 +121,9 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         if let PhysicalOrdering::By(keys) = &mut block.ordering {
             for &expr in ids {
                 if expression_is_fallible(&t.nodes, expr) {
-                    keys.push(SortSpec { expr, dir: SortDir::Asc });
+                    // Force this block to evaluate the extra key even on stable inputs.
+                    keys.insert(block.local_order_len, SortSpec { expr, dir: SortDir::Asc });
+                    block.local_order_len += 1;
                 }
             }
         }
@@ -131,6 +133,7 @@ pub fn certify<D: ConformanceTarget>(driver: &D) -> Result<TckReport, String> {
         for block in &mut t.blocks {
             if block.checked_order() {
                 block.order_checks.clear();
+                block.local_order_len = 0;
                 block.ordering = PhysicalOrdering::Unordered;
             }
         }

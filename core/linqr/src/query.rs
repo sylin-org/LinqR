@@ -730,23 +730,11 @@ impl<T: Queryable> Filter<T> {
 
     /// Classifies how a row's membership in this filter changed between `before` and `after`.
     pub fn classify(&self, before: Option<&T>, after: Option<&T>) -> Result<Transition, EvalError> {
-        let matches = self.matcher()?;
-        let was = before.map(&matches).transpose()?.unwrap_or(false);
-        let now = after.map(matches).transpose()?.unwrap_or(false);
-        Ok(match (was, now) {
-            (false, false) => Transition::Unmatched,
-            (false, true) => Transition::Entered,
-            (true, false) => Transition::Exited,
-            (true, true) => {
-                let (Some(b), Some(a)) = (before, after) else {
-                    unreachable!();
-                };
-                if b.try_leaf_scalars()? != a.try_leaf_scalars()? {
-                    Transition::Modified
-                } else {
-                    Transition::Unmatched
-                }
-            }
+        Ok(match self.transition(before, after)? {
+            None => Transition::Unmatched,
+            Some(Delta::Entered(_)) => Transition::Entered,
+            Some(Delta::Modified { .. }) => Transition::Modified,
+            Some(Delta::Exited(_)) => Transition::Exited,
         })
     }
 
@@ -756,18 +744,22 @@ impl<T: Queryable> Filter<T> {
         before: Option<R>,
         after: Option<R>,
     ) -> Result<Option<Delta<R>>, EvalError> {
-        let tr = self.classify(
-            before.as_ref().map(std::borrow::Borrow::borrow),
-            after.as_ref().map(std::borrow::Borrow::borrow),
-        )?;
-        Ok(match tr {
-            Transition::Unmatched => None,
-            Transition::Entered => Some(Delta::Entered(after.expect("Entered requires after"))),
-            Transition::Modified => Some(Delta::Modified {
-                before: before.expect("Modified requires before"),
-                after: after.expect("Modified requires after"),
-            }),
-            Transition::Exited => Some(Delta::Exited(before.expect("Exited requires before"))),
+        let matches = self.matcher()?;
+        let member = |row: Option<R>| -> Result<_, EvalError> {
+            match row {
+                Some(row) if matches(row.borrow())? => Ok(Some(row)),
+                _ => Ok(None),
+            }
+        };
+        Ok(match (member(before)?, member(after)?) {
+            (None, Some(row)) => Some(Delta::Entered(row)),
+            (Some(row), None) => Some(Delta::Exited(row)),
+            (Some(before), Some(after))
+                if before.borrow().try_leaf_scalars()? != after.borrow().try_leaf_scalars()? =>
+            {
+                Some(Delta::Modified { before, after })
+            }
+            _ => None,
         })
     }
 }
@@ -779,27 +771,13 @@ fn eval_known<T: Queryable>(known: KnownExpr, row: &T) -> Result<bool, EvalError
             let Scalar::I64(a) = row.field_scalar(fid).checked()? else {
                 unreachable!("signed known filter requires i64 scalar");
             };
-            Ok(match op {
-                CmpOp::Eq => a == n,
-                CmpOp::Ne => a != n,
-                CmpOp::Lt => a < n,
-                CmpOp::Le => a <= n,
-                CmpOp::Gt => a > n,
-                CmpOp::Ge => a >= n,
-            })
+            Ok(op.test(a, n))
         }
         KnownExpr::Unsigned(fid, op, n) => {
             let Scalar::U64(a) = row.field_scalar(fid).checked()? else {
                 unreachable!("unsigned known filter requires u64 scalar");
             };
-            Ok(match op {
-                CmpOp::Eq => a == n,
-                CmpOp::Ne => a != n,
-                CmpOp::Lt => a < n,
-                CmpOp::Le => a <= n,
-                CmpOp::Gt => a > n,
-                CmpOp::Ge => a >= n,
-            })
+            Ok(op.test(a, n))
         }
     }
 }

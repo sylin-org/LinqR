@@ -126,7 +126,7 @@ impl ConformanceTarget for JsonDocTarget {
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let db = JsonDoc::new();
         db.insert_named("r0", left_seed)?;
-        let slots = relation_slot_count(tpl);
+        let slots = tpl.relation_slots();
         let mut relations = vec![String::from("r0")];
         if slots > 1 {
             db.insert_named("r1", right_seed)?;

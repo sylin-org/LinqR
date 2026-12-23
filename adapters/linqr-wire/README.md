@@ -10,6 +10,12 @@ Minimum supported Rust version: `1.89` (no async runtime required; supports both
 
 ## Executing a guarded JSON query
 
+The code below uses the `serde_json::json!` macro. Add its crate to the example project.
+
+```sh
+cargo add serde_json
+```
+
 In this example, a client requests open tickets sorted by points descending, while the application restricts execution to tenant 42 (hiding ticket 43):
 
 ```rust

@@ -19,18 +19,18 @@ pub use linqr_store::{
     SyncDriver, Table,
 };
 
-use codec::{decode_row, encode_entity, validate_params};
-use linqr::{Queryable, RunFacts, SyncCursor};
+use codec::{encode_entity, validate_params, Entry};
+use linqr::{Queryable, RunFacts};
 use linqr_store::{
-    align_enum_params, eval_fused_multi_aggregate, eval_fused_multi_count,
-    eval_fused_multi_exists, eval_fused_multi_projected, restore_output_enums, EvalError,
-    PhysicalOrdering, Scalar, Schema, TerminalDemand,
+    EvalError, FusedCursor, InputRows, PhysicalOrdering, Scalar, Schema,
 };
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, TableDefinition};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+type Rows = InputRows<Entry>;
 
 /// Why this adapter declined a query, value, or storage operation. Travels inside a
 /// [`StorageError`] as its source: `error.reason::<RedbRefusal>()`.
@@ -79,7 +79,10 @@ pub struct RedbScanStats {
 struct RedbInner {
     db: Database,
     next_seq: AtomicU64,
-    stats: Mutex<RedbScanStats>,
+    point_lookups: AtomicU64,
+    range_scans: AtomicU64,
+    full_scans: AtomicU64,
+    entries_read: AtomicU64,
 }
 
 /// Pure-Rust embedded [`redb`] driver implementing [`SyncDriver`].
@@ -115,7 +118,10 @@ impl Redb {
             inner: Arc::new(RedbInner {
                 db,
                 next_seq: AtomicU64::new(1),
-                stats: Mutex::new(RedbScanStats::default()),
+                point_lookups: AtomicU64::new(0),
+                range_scans: AtomicU64::new(0),
+                full_scans: AtomicU64::new(0),
+                entries_read: AtomicU64::new(0),
             }),
         })
     }
@@ -160,20 +166,20 @@ impl RedbDriver {
 
     /// Returns cumulative B-tree access statistics recorded by this database.
     pub fn scan_stats(&self) -> RedbScanStats {
-        *self
-            .inner
-            .stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        RedbScanStats {
+            point_lookups: self.inner.point_lookups.load(Ordering::Relaxed),
+            range_scans: self.inner.range_scans.load(Ordering::Relaxed),
+            full_scans: self.inner.full_scans.load(Ordering::Relaxed),
+            entries_read: self.inner.entries_read.load(Ordering::Relaxed),
+        }
     }
 
     /// Resets cumulative B-tree access statistics to zero.
     pub fn reset_scan_stats(&self) {
-        *self
-            .inner
-            .stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = RedbScanStats::default();
+        self.inner.point_lookups.store(0, Ordering::Relaxed);
+        self.inner.range_scans.store(0, Ordering::Relaxed);
+        self.inner.full_scans.store(0, Ordering::Relaxed);
+        self.inner.entries_read.store(0, Ordering::Relaxed);
     }
 
     fn write_rows<T: Queryable>(
@@ -217,85 +223,70 @@ impl RedbDriver {
         Ok(())
     }
 
-    fn load_relations(
-        &self,
-        plan: &KvPlan,
-        relation_names: &[String],
-        params: &[Scalar],
-    ) -> Result<Vec<Vec<Vec<Scalar>>>, StorageError> {
-        let read_txn = self.inner.db.begin_read().map_err(redb_err)?;
-        let mut all_rows = Vec::with_capacity(plan.relations.len());
-        let mut delta = RedbScanStats::default();
-
-        for rel in &plan.relations {
-            let name = relation_names
-                .get(rel.slot.0 as usize)
-                .ok_or_else(|| StorageError::engine(RedbRefusal::Storage("missing relation slot".into())))?;
-            let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(name);
-            let table = match read_txn.open_table(def) {
-                Ok(t) => t,
-                Err(redb::TableError::TableDoesNotExist(_)) => {
-                    all_rows.push(Vec::new());
-                    continue;
-                }
-                Err(e) => return Err(redb_err(e)),
-            };
-
-            let mut rows = Vec::new();
-            match rel.resolve(params) {
-                ResolvedKvAccess::Empty => {}
-                ResolvedKvAccess::Points(keys) => {
-                    for key in keys {
-                        delta.point_lookups += 1;
-                        if let Some(guard) = table.get(key.as_slice()).map_err(redb_err)? {
-                            delta.entries_read += 1;
-                            rows.push(decode_row(rel.schema, guard.value(), &|c| rel.variants_for(c))?);
-                        }
+    fn inputs(&self, req: &mut PhysicalRequest<'_>) -> Result<Vec<Rows>, StorageError> {
+        validate_params(&req.params)?;
+        req.align_enums();
+        let (plan, _) = compile_cached_kv(&req.template);
+        // Every table and range owns a guard on the same read snapshot.
+        let txn = self.inner.db.begin_read().map_err(redb_err)?;
+        plan.relations
+            .iter()
+            .map(|rel| -> Result<Rows, StorageError> {
+                let name = req.relations.get(usize::from(rel.slot.0)).ok_or_else(|| {
+                    StorageError::engine(RedbRefusal::Storage("missing relation slot".into()))
+                })?;
+                let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(name);
+                let table = match txn.open_table(def) {
+                    Ok(t) => t,
+                    Err(redb::TableError::TableDoesNotExist(_)) => {
+                        return Ok(Box::new(std::iter::empty()));
                     }
-                }
-                ResolvedKvAccess::Range { start, end } => {
-                    delta.range_scans += 1;
-                    let start_ref = bound_as_slice(&start);
-                    let end_ref = bound_as_slice(&end);
-                    let iter = table.range::<&[u8]>((start_ref, end_ref)).map_err(redb_err)?;
-                    for entry in iter {
-                        let (_, val_guard) = entry.map_err(redb_err)?;
-                        delta.entries_read += 1;
-                        rows.push(decode_row(
-                            rel.schema,
-                            val_guard.value(),
-                            &|c| rel.variants_for(c),
-                        )?);
+                    Err(e) => return Err(redb_err(e)),
+                };
+                let plan = plan.clone();
+                let slot = usize::from(rel.slot.0);
+                let access = rel.resolve(&req.params);
+                let inner = Arc::clone(&self.inner);
+                let entry = move |guard| {
+                    inner.entries_read.fetch_add(1, Ordering::Relaxed);
+                    Entry {
+                        plan: plan.clone(),
+                        slot,
+                        guard,
+                        next: Default::default(),
                     }
-                }
-                ResolvedKvAccess::FullScan => {
-                    delta.full_scans += 1;
-                    let iter = table.iter().map_err(redb_err)?;
-                    for entry in iter {
-                        let (_, val_guard) = entry.map_err(redb_err)?;
-                        delta.entries_read += 1;
-                        rows.push(decode_row(
-                            rel.schema,
-                            val_guard.value(),
-                            &|c| rel.variants_for(c),
-                        )?);
+                };
+                let (start, end) = match access {
+                    ResolvedKvAccess::Empty => return Ok(Box::new(std::iter::empty())),
+                    ResolvedKvAccess::Points(keys) => {
+                        let inner = Arc::clone(&self.inner);
+                        return Ok(Box::new(keys.into_iter().filter_map(move |key| {
+                            inner.point_lookups.fetch_add(1, Ordering::Relaxed);
+                            table
+                                .get(key.as_slice())
+                                .map_err(redb_err)
+                                .transpose()
+                                .map(|v| v.map(&entry))
+                        })));
                     }
-                }
-            }
-            all_rows.push(rows);
-        }
-
-        let mut st = self
-            .inner
-            .stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.point_lookups += delta.point_lookups;
-        st.range_scans += delta.range_scans;
-        st.full_scans += delta.full_scans;
-        st.entries_read += delta.entries_read;
-
-        Ok(all_rows)
+                    ResolvedKvAccess::Range { start, end } => {
+                        self.inner.range_scans.fetch_add(1, Ordering::Relaxed);
+                        (start, end)
+                    }
+                    ResolvedKvAccess::FullScan => {
+                        self.inner.full_scans.fetch_add(1, Ordering::Relaxed);
+                        (Bound::Unbounded, Bound::Unbounded)
+                    }
+                };
+                let range = table
+                    .range::<&[u8]>((bound_as_slice(&start), bound_as_slice(&end)))
+                    .map_err(redb_err)?;
+                Ok(Box::new(range.map(move |pair| {
+                    let (_, value) = pair.map_err(redb_err)?;
+                    Ok(entry(value))
+                })))
+            })
+            .collect()
     }
 }
 
@@ -319,27 +310,8 @@ fn eval_err_to_storage(err: EvalError) -> StorageError {
 }
 
 // ============================================================================
-// SyncCursor & DriverBase / SyncDriver implementations
+// DriverBase / SyncDriver implementations
 // ============================================================================
-
-/// Pull-based row cursor over a `redb` query result.
-pub struct RedbCursor {
-    rows: std::vec::IntoIter<Vec<Scalar>>,
-    total: Option<u64>,
-}
-
-impl SyncCursor for RedbCursor {
-    type Item = Vec<Scalar>;
-    type Error = StorageError;
-
-    fn output_total(&self) -> Option<u64> {
-        self.total
-    }
-
-    fn next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
-        Ok(self.rows.next())
-    }
-}
 
 impl DriverBase for RedbDriver {
     type Family = linqr::SyncAdapter;
@@ -405,65 +377,28 @@ impl DriverBase for RedbDriver {
 }
 
 impl SyncDriver for RedbDriver {
-    type Cursor<'a> = RedbCursor;
+    type Cursor<'a> = FusedCursor;
 
-    fn query_rows_sync(&self, req: PhysicalRequest<'_>) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        validate_params(&req.params)?;
-        let (plan, _) = compile_cached_kv(&req.template);
-        let (params, _) = align_enum_params(&req.template, &req.params);
-        let relations = self.load_relations(&plan, req.relations, &params)?;
-        match &req.template.demand {
-            TerminalDemand::Aggregate(_) => {
-                let row = eval_fused_multi_aggregate(&req.template, &params, &relations)?;
-                let mut rows = vec![row];
-                restore_output_enums(&req.template, &mut rows);
-                Ok(rows)
-            }
-            _ => {
-                let mut rows = eval_fused_multi_projected(&req.template, &params, &relations)
-                    .map_err(eval_err_to_storage)?;
-                restore_output_enums(&req.template, &mut rows);
-                Ok(rows)
-            }
-        }
+    fn query_decoded_sync<Out: linqr_store::FromRow>(
+        &self,
+        req: PhysicalRequest<'_>,
+    ) -> Result<Vec<Out>, StorageError> {
+        self.clone().open_cursor_sync(req)?.1.decode()
     }
 
-    fn query_count_sync(&self, req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
-        validate_params(&req.params)?;
-        let (plan, _) = compile_cached_kv(&req.template);
-        let (params, _) = align_enum_params(&req.template, &req.params);
-        let relations = self.load_relations(&plan, req.relations, &params)?;
-        eval_fused_multi_count(&req.template, &params, &relations).map_err(eval_err_to_storage)
-    }
-
-    fn query_exists_sync(&self, req: PhysicalRequest<'_>) -> Result<bool, StorageError> {
-        validate_params(&req.params)?;
-        let (plan, _) = compile_cached_kv(&req.template);
-        let (params, _) = align_enum_params(&req.template, &req.params);
-        let relations = self.load_relations(&plan, req.relations, &params)?;
-        eval_fused_multi_exists(&req.template, &params, &relations).map_err(eval_err_to_storage)
+    fn query_count_sync(&self, mut req: PhysicalRequest<'_>) -> Result<usize, StorageError> {
+        let inputs = self.inputs(&mut req)?;
+        req.count_inputs(inputs, eval_err_to_storage)
     }
 
     fn open_cursor_sync<'a>(
         self,
-        req: PhysicalRequest<'_>,
+        mut req: PhysicalRequest<'_>,
     ) -> Result<(RunFacts, Self::Cursor<'a>), StorageError>
     where
         Self: 'a,
     {
-        let exact = req.exact_output_total;
-        let rows = self.query_rows_sync(req)?;
-        let total = exact.then_some(rows.len() as u64);
-        let facts = match total {
-            Some(n) => RunFacts::unknown().with_output_total(n),
-            None => RunFacts::unknown(),
-        };
-        Ok((
-            facts,
-            RedbCursor {
-                rows: rows.into_iter(),
-                total,
-            },
-        ))
+        let inputs = self.inputs(&mut req)?;
+        req.open_inputs(inputs, eval_err_to_storage)
     }
 }

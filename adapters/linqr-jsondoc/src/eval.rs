@@ -1461,7 +1461,7 @@ fn run_stages(
                     stages = &stages[1..];
                     current = (name, value);
                 }
-                cur = selection.apply(cur, |&(kind, spec), doc| {
+                selection.retain(&mut cur, |&(kind, spec), doc| {
                     if kind == "$match" { return eval_match(spec, doc, env); }
                     match eval_agg(spec, doc, env)? {
                         JVal::Str(action) if action == "$$KEEP" => Ok(true),

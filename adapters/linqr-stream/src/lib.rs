@@ -33,15 +33,15 @@
 struct Readme;
 
 mod changes;
-pub use changes::{transition, watch_on, AllChanges, ChangeKind, Changes, WatchOnExt};
+pub use changes::{transition, watch_on, ChangeKind, Changes, WatchOnExt};
 mod keyed;
 pub use keyed::{
     reconcile_keyed, validate_keyed_snapshot, watch_keyed_on, watch_keyed_snapshots,
-    AllKeyedChanges, CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState, KeyedChange,
+    CompleteSnapshot, KeyedCdcOp, KeyedCdcOutcome, KeyedCdcState, KeyedChange,
     KeyedChanges, KeyedError,
 };
 mod window;
-pub use window::{AllWindowCounts, SlidingWindowCount, TimeWindowError, TimedInput, WindowCount};
+pub use window::{SlidingWindowCount, TimeWindowError, TimedInput, WindowCount};
 use futures_core::Stream;
 use linqr::exec::AsyncAdapter;
 use linqr::ir::{Filter, LogicalPlan};
@@ -106,6 +106,58 @@ pub(crate) fn consume_poll_budget() -> bool {
         }
         None => true,
     })
+}
+
+// Charge one ready item unless a nested stream already charged its input.
+// Exhaustion schedules a wake. An upstream Pending supplies its own wake.
+fn poll_budgeted<T>(
+    cx: &mut Context<'_>,
+    poll: impl FnOnce(&mut Context<'_>) -> Poll<T>,
+) -> Poll<T> {
+    let before = remaining_poll_budget();
+    if before == 0 {
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+    }
+    let value = std::task::ready!(poll(cx));
+    if remaining_poll_budget() == before {
+        consume_poll_budget();
+    }
+    Poll::Ready(value)
+}
+
+/// Collects a finite stream of scalar changes, keyed changes or window counts.
+/// Awaiting shares one poll budget across all deliveries in the same poll.
+pub struct CollectStream<S, T> {
+    stream: S,
+    seen: Vec<T>,
+}
+
+impl<S: Unpin, T> Unpin for CollectStream<S, T> {}
+
+impl<S, T> CollectStream<S, T> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            seen: Vec::new(),
+        }
+    }
+}
+
+impl<S, T, E> Future for CollectStream<S, T>
+where
+    S: Stream<Item = Result<T, E>> + Unpin,
+{
+    type Output = Result<Vec<T>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _budget = PollBudgetGuard::enter();
+        while let Some(item) = std::task::ready!(Pin::new(&mut this.stream).poll_next(cx)) {
+            this.seen.push(item?);
+        }
+        Poll::Ready(Ok(std::mem::take(&mut this.seen)))
+    }
 }
 
 /// A fallible sequence. Ordinary streams need no wrapper. A source with startup
