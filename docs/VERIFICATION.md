@@ -21,8 +21,8 @@ active builds and run `cargo clean` from the repository root.
 Run `python -B .github/check_packages.py` from a clean checkout. The command
 checks direct dependencies, builds the public crates in a fresh directory under
 `target/` with `cargo publish --dry-run`, compares both license texts in each
-archive with the repository copies and checks `linqr`'s packaged `SKILL.md`
-against [skills/linqr/SKILL.md](../skills/linqr/SKILL.md). It removes the temporary registry and build
+archive with the repository copies and checks the packaged skill and all its
+playbooks against [skills/linqr](../skills/linqr). It removes the temporary registry and build
 files on exit. Add `--allow-dirty` to check uncommitted changes locally.
 
 Tests that use the private fixtures and conformance kit run from the repository.
@@ -107,6 +107,12 @@ nested decimal SQL size separately from query execution.
 `cargo doc --locked --workspace --no-deps` builds the public API reference.
 `cargo test --locked --doc -p linqr` runs the core crate's Rustdoc examples and
 the examples in [its README](../core/linqr/README.md) and bundled [SKILL.md](../core/linqr/SKILL.md).
+
+Edit the agent skill in [skills/linqr](../skills/linqr). Copy `SKILL.md` and
+`references/` into `core/linqr/` so the same relative links work in the
+crate. Register new playbooks in [the doctest suite](tests/src/lib.rs).
+Run `cargo test --locked -p linqr-doc-tests --doc` to test just the playbooks.
+
 Run `cargo test --locked -p linqr-doc-tests` to execute the published Rust examples
 in `README.md`, `docs/*.md` and `docs/wiki/*.md` via `docs/tests/cases.rs`. The same run
 checks the ticket rows and answers in the README, the PostgreSQL predicate

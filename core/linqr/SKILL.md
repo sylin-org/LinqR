@@ -1,166 +1,69 @@
 ---
 name: linqr
 description: >-
-  Use when writing, reviewing, or refactoring Rust code that queries collections,
-  databases, or live streams with LinqR, or defines domain entities, filters,
-  policies, row/column guards, static filter proofs, and standing-query routers.
+  Build, review or debug Rust applications using LinqR. Choose reusable queries,
+  providers, live streams, platform snapshots, policies and caller-facing query
+  languages. Use when a task involves LinqR or its adapter crates.
 ---
 
-# Using LinqR
+# Build with LinqR
 
-LinqR separates the meaning of a query from the source that executes it. Import
-`linqr::prelude::*`, derive `Queryable` on domain structs and unit enums, and
-run the same `Filter<T>`, `Plan`, or `Question` against Rust collections,
-relational or document databases, and live streams.
+Start with the answer the application needs. Check its Cargo manifest,
+resolved LinqR version and feature flags. Open the playbook that fits
+the input and the answer. Follow a second link only if the task needs it.
 
-## Manifest and crate layout
+## What are you building?
 
-Add `linqr` and the adapter crates you use. Each adapter requires the core
-release it was built with, so Cargo keeps every LinqR crate on one version.
+| If you need to... | Start here |
+| --- | --- |
+| Reuse a predicate for a list, a count or an audit | [Save a filter, plan or question](references/queries.md) |
+| Move a query to a table, file or another backend | [Choose a provider and check execution](references/providers.md) |
+| Query OS observations across machines with different units and capabilities | [Normalize platform data](references/platform.md) |
+| React to each new item or let several handlers match one event | [Consume and route arrivals](references/arrivals.md) |
+| Follow current state, refresh on signals or detect additions, edits and removals | [Choose a watch and reconcile snapshots](references/snapshots.md) |
+| Compare filters, validate rows or find a counterexample | [Test a rule change](references/rules.md) |
+| Let a CLI, API or agent ask questions under the caller's permissions | [Build a bounded query language](references/console.md) |
 
-```sh
-cargo add linqr linqr-sqlite
-```
+## Start small
 
-An API can change between releases before `1.0.0`. To build from the
-repository instead, give every LinqR crate the same `git` URL and `rev`.
-
-- Keep domain crates on `linqr` alone. It pulls in no database driver, no async
-  runtime, and no `serde`.
-- Default features enable `policy` (`#[rules]`, `Policy<T>`) and `guard`
-  (`Guard`, `Permit<T>`). Optional features add `verify` (static filter proofs
-  and counterexample witnesses), `router` (`Router<T>` standing-query matching),
-  `full`, and external column types (`uuid`, `chrono`, `time`, `rust_decimal`).
-
-## Core pattern
+For a single collection, `cargo add linqr` is enough. Derive `Queryable`
+on the application's row type. Keep storage names in the adapter.
+Default features include `policy` and `guard`. Add `router` for standing
+queries or `verify` to reason about a filter without data.
 
 ```rust
 use linqr::prelude::*;
 
-#[derive(Queryable, Clone, Copy, Debug, PartialEq)]
-enum Priority { Low, High, Critical }
+#[derive(Queryable)]
+struct Ticket { id: i64, open: bool, assignee: Option<String> }
 
-#[derive(Queryable, Debug, PartialEq)]
-struct Ticket {
-    id: u64,
-    tenant_id: u64,
-    open: bool,
-    assignee: Option<String>,
-    points: i64,
-    priority: Priority,
-}
-
-#[derive(Projection, Debug, PartialEq)]
-struct Summary {
-    id: u64,
-    points: i64,
-}
-
-#[rules]
-impl Ticket {
-    #[must("POINTS")]
-    fn non_negative(&self) -> bool { self.points >= 0 }
-}
-
-fn main() -> Result<(), linqr::EvalError> {
-    let tickets = vec![
-        Ticket { id: 1, tenant_id: 42, open: true, assignee: None, points: 3, priority: Priority::Low },
-        Ticket { id: 2, tenant_id: 42, open: true, assignee: Some("Jo".into()), points: 8, priority: Priority::High },
-        Ticket { id: 3, tenant_id: 42, open: true, assignee: None, points: 13, priority: Priority::Critical },
-        Ticket { id: 4, tenant_id: 99, open: true, assignee: None, points: 21, priority: Priority::Critical },
-    ];
-
-    // Name reusable predicates and combine them with &, |, !, or .except(..).
-    let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
-    let urgent = Ticket::filter(|t| t.open && t.priority >= Priority::High);
-    let newly_included = urgent.except(&unassigned);
-
-    // Save a detached question once; ask collections, databases, or feeds.
-    let workload = Ticket::plan()
-        .query(|t| t.open)
-        .summarize(|g| (g.count(), g.sum(|t| t.points)));
-
-    // Seal a mandatory tenant scope before caller stages; borrow to reuse it.
-    let tenant = (&tickets).scoped(|t| t.tenant_id == 42);
-    assert_eq!((&tenant).ask(&workload).run()?, (3, 24));
-
-    let summaries = (&tenant)
-        .apply(&unassigned)
-        .order_by(|t| t.points.desc())
-        .select(|t| Summary(t.id, t.points))
-        .run()?;
-    assert_eq!(summaries, vec![Summary { id: 3, points: 13 }, Summary { id: 1, points: 3 }]);
-
-    // q! captures multi-branch expressions in one AST pass.
-    let joined = (&tenant).apply(&newly_included).select(q!(|t| t.id)).run()?;
-    assert_eq!(joined, vec![2]);
-
-    assert!(tickets.audit(&Ticket::policy()).run()?.is_empty());
+fn main() -> Result<(), EvalError> {
+    let tickets = vec![Ticket { id: 41, open: true, assignee: None }];
+    let waiting = Ticket::filter(|t| t.open && t.assignee.is_none());
+    let count = tickets.apply(&waiting).count().run()?;
+    assert_eq!(count, 1);
     Ok(())
 }
 ```
 
-## Semantic rules and common traps
+## Before implementing
 
-- **Pure closures vs. `q!`.** Query closures run against a typed proxy and may
-  run more than once to trace branches. Keep closures pure and terminating (no
-  I/O or state mutation). Use `q!(|t| ..)` for single-pass AST capture on
-  branch-heavy expressions or multi-row joins (`q!(|a, b| ..)`).
-- **Minimal entity derives.** `#[derive(Queryable)]` works on structs (including
-  nested structs and `Option<Nested>`) and unit enums without `Clone` or
-  `serde`. A non-nullable field named `id` provides `HasKey` for `.find(key)`
-  (override with `#[linqr(key)]` on one to eight fields for custom or composite
-  keys). Custom output structs use `#[derive(Projection)]`, which generates
-  `Summary(..)` for closures and accepts `Summary { .. }` inside `q!`. Optional
-  SQL table/column renames use `#[relational(..)]` from `linqr-store`. Call
-  `table.verify().await?` (or `db.verify::<T>().run()?`) on SQLite or PostgreSQL
-  to check live table columns, nullability, unique keys, and `COLLATE "C"`.
-- **Stage order stays as written.** `tickets.take(10).query(|t| t.open)` filters
-  the first 10 rows; `tickets.query(|t| t.open).take(10)` takes the first 10
-  open rows. Never assume a later filter moves ahead of `take` or `skip`.
-- **Two-valued missing values and enum ordering.** Predicates return `bool`.
-  `None == None` and `None != Some(x)` are `true`; ordered comparisons (`<`,
-  `<=`, `>`, `>=`) with a missing operand return `false`. Test presence with
-  `.is_none()` or `.is_some()`. Enums compare in variant declaration order;
-  customize their canonical symbol names (used across `linqr-wire`, `explain`,
-  and storage adapters) with `#[linqr(rename_all = "snake_case")]` and/or
-  per-variant `#[linqr(rename = "...")]` on `#[derive(Queryable)]` unit enums.
-- **Policies: gates vs. audits.** `validate` and `triage` enforce `#[must]`
-  (`RuleSeverity::Must`) rules only. `audit(&policy)` and `audit_slice` push
-  down and explain every rule in the policy (`Must` and `Warn`, preserving
-  `RuleSeverity`); narrow with `policy.only(RuleSeverity::Must)` or
-  `policy.only(RuleSeverity::Warn)` when auditing one severity.
-- **Lazy `Exec`, borrows, and row ownership.** Every terminal returns a lazy
-  `Exec`. Call `.run()?` on synchronous sources (`Vec`, slices, `Sqlite`,
-  `JsonDoc`, `MongoSync`) or `.await?` on any source. A query with no terminal
-  runs the same way and returns all its rows, so `.all()` is optional.
-  Unprojected queries on a borrowed slice or `Vec` return `Vec<&T>` (use
-  `.into_source()` to move owned `T`s); database `Dataset`s and `Feed` return
-  `Vec<T>`. Tables and collections borrow implicitly, while `scoped`, `permit`,
-  and `guarded` return owned handles that you borrow (`(&tenant).query(..)`) to
-  query repeatedly.
-- **Honest engine errors and explicit seams.** Database adapters never silently
-  fetch rows into application memory to finish unsupported work or cross-database
-  joins. Out-of-range values, NaN, integer/decimal overflow, or inexact `Decimal`
-  division return `EvalError` or `StorageError`. To join across different
-  backends (for example SQLite + `Vec` + MongoDB), opt in explicitly with
-  `.seam()` or `.seam_async()`.
+- Keep all LinqR crates on one release and source. For Git dependencies,
+  use the same URL and revision. Verify APIs against the resolved version,
+  especially before 1.0. Enable only the features the task needs.
+- Keep query closures pure and terminating. LinqR can run a proxy closure
+  several times during capture. Use `q!` for branch-heavy expressions or
+  explicit multi-row capture. Run side effects in the consumer.
+- Decide what an item means. A new event, an edit and a complete list of
+  current rows call for different handling. Ask if this changes the answer
+  and the source contract is unclear.
+- Use `.run()?` on sync sources or `.await?` for a finite async result.
+  For an open stream, drive `.rows()` or read changes incrementally.
+- Test the answer on a small fixture and the intended provider. Check
+  membership as well as counts. If a stage is refused, surface the error
+  or agree on a different execution strategy with the caller.
 
-## Choosing an adapter
-
-| Source | Crate | Entry point |
-| --- | --- | --- |
-| Bundled SQLite (sync & async, zero Tokio) | `linqr-sqlite` | `Sqlite::in_memory()?`, `Sqlite::open(path)?` |
-| PostgreSQL or SQLx SQLite | `linqr-sqlx` | `Postgres::pool(pool)`, `Postgres::tx(&mut tx)`, `SqlxSqlite::pool(pool)` |
-| MongoDB (async & sync) | `linqr-mongodb` | `Mongo::db(&db)`, `MongoSync::db(&db)` |
-| In-memory JSON documents | `linqr-jsondoc` | `JsonDoc::new()` |
-| Live row streams & invalidation | `linqr-stream` | `Feed::new(stream)`, `feed.changes(&question)`, `table.watch_on(&question, signals)` |
-| Filesystem entries & live changes | `linqr-fs` | `Entries` |
-| Cedar policies, Garde validation, JSON/MCP wire | `linqr-cedar`, `linqr-garde`, `linqr-wire` | Policy lifting, struct validation, `Guard`-filtered JSON/MCP query execution |
-
-## Further reference
-
-- Operator cheat sheet (`Exec`, `Rows`, `Pages`, `Monitor`, joins, `verify`, `Router`): https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md
-- Query semantics, column types, capture limits, and grouping: https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md
-- Database providers, existing connections, and conformance matrix: https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md
-- End-to-end worked scenarios: https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md
+[Operator lookup](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md) ·
+[Compiler diagnostics](https://github.com/sylin-org/LinqR/blob/main/docs/DIAGNOSTICS.md) ·
+[Query semantics](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) ·
+[Worked examples](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md)

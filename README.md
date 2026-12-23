@@ -293,6 +293,6 @@ with a local server or your own API.
 ## Where to go next
 
 - [Find a recipe](docs/SCENARIOS.md) · [Look up an operator](docs/QUICKSHEET.md) · [Explore the API](https://docs.rs/linqr)
-- [Choose a source](docs/PROVIDERS.md) · [Check compatibility](docs/COMPATIBILITY.md#choose-dependencies) · [Read the query guide](docs/QUERY.md) · [Coding agent guide](skills/linqr/SKILL.md)
+- [Choose a source](docs/PROVIDERS.md) · [Check compatibility](docs/COMPATIBILITY.md#choose-dependencies) · [Read the query guide](docs/QUERY.md) · [Coding agent playbooks](skills/linqr/SKILL.md)
 
 [Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Security](SECURITY.md) · [AI declaration and BoM](AI-DECLARATION.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)

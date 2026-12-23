@@ -1,0 +1,114 @@
+# Use one rule for a dashboard, a list and an audit
+
+**Use when** the application asks several questions about the same rows.
+Start with `linqr` and its default features. Keep the caller's tenant
+restriction on the source so every question inherits it.
+
+## Choose what to save
+
+| If the caller changes... | Save | Bind |
+| --- | --- | --- |
+| The answer (count, list, audit) | `Ticket::filter(...)` | `source.apply(&filter)` |
+| The source of an ordered or projected list | `Ticket::plan()` followed by stages | `source.apply(&plan)` |
+| The source of a total or summary | A terminal on a detached filter or plan | `source.ask(&question)` |
+
+For a one-off list, `tickets.query(|t| t.open).run()?` suffices. Save
+the definition when another caller needs it. A saved question holds
+no results. Each execution reads the source again.
+
+## How to keep the tenant boundary intact
+
+The fourth ticket would be first by points. The caller should never see
+it. The scope applies before sorting, paging or combining predicates.
+
+```rust
+use linqr::prelude::*;
+
+#[derive(Queryable, Clone, Copy, Debug, PartialEq)]
+enum Priority { Low, High, Critical }
+
+#[derive(Queryable, Debug, PartialEq)]
+struct Ticket {
+    id: u64,
+    tenant_id: u64,
+    open: bool,
+    assignee: Option<String>,
+    points: i64,
+    priority: Priority,
+}
+
+#[derive(Projection, Debug, PartialEq)]
+struct Summary {
+    id: u64,
+    points: i64,
+}
+
+#[rules]
+impl Ticket {
+    #[must("POINTS")]
+    fn non_negative(&self) -> bool { self.points >= 0 }
+}
+
+fn main() -> Result<(), linqr::EvalError> {
+    let tickets = vec![
+        Ticket { id: 1, tenant_id: 42, open: true, assignee: None, points: 3, priority: Priority::Low },
+        Ticket { id: 2, tenant_id: 42, open: true, assignee: Some("Jo".into()), points: 8, priority: Priority::High },
+        Ticket { id: 3, tenant_id: 42, open: true, assignee: None, points: 13, priority: Priority::Critical },
+        Ticket { id: 4, tenant_id: 99, open: true, assignee: None, points: 21, priority: Priority::Critical },
+    ];
+
+    // Name reusable predicates and combine them with &, |, !, or .except(..).
+    let unassigned = Ticket::filter(|t| t.open && t.assignee.is_none());
+    let urgent = Ticket::filter(|t| t.open && t.priority >= Priority::High);
+    let newly_included = urgent.except(&unassigned);
+
+    // Ask the same question on different sources.
+    let workload = Ticket::plan()
+        .query(|t| t.open)
+        .summarize(|g| (g.count(), g.sum(|t| t.points)));
+
+    // Apply the tenant scope before any caller stages.
+    let tenant = (&tickets).scoped(|t| t.tenant_id == 42);
+    assert_eq!((&tenant).ask(&workload).run()?, (3, 24));
+
+    let summaries = (&tenant)
+        .apply(&unassigned)
+        .order_by(|t| t.points.desc())
+        .select(|t| Summary(t.id, t.points))
+        .run()?;
+    assert_eq!(summaries, vec![Summary { id: 3, points: 13 }, Summary { id: 1, points: 3 }]);
+
+    // q! captures multi-branch expressions in one AST pass.
+    let added = (&tenant).apply(&newly_included).select(q!(|t| t.id)).run()?;
+    assert_eq!(added, vec![2]);
+
+    assert!(tickets[0].non_negative());
+    assert!((&tenant).audit(&Ticket::policy()).run()?.is_empty());
+    Ok(())
+}
+```
+
+## What to verify
+
+- Exercise a caller predicate that matches everything. The out-of-scope
+  row must stay out even after `or`. Use [a permit](console.md) when
+  access to columns must also be restricted.
+- An ordinary row needs only `Queryable`. The extra derives above
+  support assertions and enum use. A named `Projection` generates a
+  constructor like `Summary(t.id, t.points)`. Inside `q!`, a struct literal
+  also works.
+- A non-nullable `id` supplies the key for `find(key)`. Mark custom or
+  composite key fields with `#[linqr(key)]`. Enable `uuid`, `chrono`,
+  `time` or `rust_decimal` when using those column types.
+- Check stage order with a closed ticket at the front. `take(2).query(...)`
+  can yield fewer than two open tickets. `query(...).take(2)` fills the page
+  if enough qualify. Add an ID tiebreaker when ordering affects membership.
+- Unprojected rows from a borrowed vector or slice are references. Use
+  `into_source()` for owned items. Borrow a scoped handle as `(&tenant)`
+  when running several queries.
+- `one()` gives the first match if present. `is_unique()` asks whether
+  exactly one row qualifies. `None == None` is true. Ordered comparisons
+  with either operand missing are false. Enum ordering follows declaration
+  order even when canonical symbols use `#[linqr(rename_all = "snake_case")]`.
+
+For differences between filters and counterexamples, use [rule changes](rules.md).

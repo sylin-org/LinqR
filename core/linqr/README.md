@@ -99,7 +99,7 @@ Your application decides which rows and fields a caller may use.
 
 ## Documentation
 
-[Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) · [Recipes](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) · [Compiler errors](https://github.com/sylin-org/LinqR/blob/main/docs/DIAGNOSTICS.md) · [Agent guide](https://github.com/sylin-org/LinqR/blob/main/skills/linqr/SKILL.md)
+[Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) · [Recipes](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) · [Compiler errors](https://github.com/sylin-org/LinqR/blob/main/docs/DIAGNOSTICS.md) · [Coding agent playbooks](https://github.com/sylin-org/LinqR/blob/main/skills/linqr/SKILL.md)
 
 ## Versions
 

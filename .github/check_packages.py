@@ -28,6 +28,24 @@ def verify_dependencies():
             raise SystemExit(f"Unexpected runtime dependencies for {crate} {direct}")
 
 
+def verify_skill(archive, stem):
+    source = ROOT / "skills/linqr"
+    expected = {"SKILL.md"}
+    expected.update(p.relative_to(source).as_posix() for p in (source / "references").rglob("*.md"))
+    bundled = {
+        member.name.removeprefix(f"{stem}/")
+        for member in archive
+        if member.isfile() and (
+            member.name == f"{stem}/SKILL.md" or member.name.startswith(f"{stem}/references/")
+        )
+    }
+    if expected != bundled:
+        raise SystemExit(f"Skill files differ in {stem}: {sorted(expected ^ bundled)}")
+    for name in sorted(expected):
+        if archive.extractfile(f"{stem}/{name}").read() != (source / name).read_bytes():
+            raise SystemExit(f"Wrong {name} in {stem}")
+
+
 def verify_archives(target):
     meta = json.loads(cargo("metadata", "--locked", "--no-deps", "--format-version", "1"))
     packages = target / "package" / "tmp-crate"
@@ -41,9 +59,7 @@ def verify_archives(target):
                 if content != (ROOT / name).read_bytes():
                     raise SystemExit(f"Wrong {name} in {stem}")
             if crate["name"] == "linqr":
-                skill = archive.extractfile(f"{stem}/SKILL.md").read()
-                if skill != (ROOT / "skills/linqr/SKILL.md").read_bytes():
-                    raise SystemExit(f"Wrong SKILL.md in {stem}")
+                verify_skill(archive, stem)
             print(f"Verified {stem}")
 
 
