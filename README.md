@@ -5,17 +5,23 @@
   </picture>
 </h1>
 
-<p align="center"><strong>LinqR makes Rust domains queryable across sources, interfaces and time.</strong></p>
+<p align="center"><strong>Make Rust domains queryable across sources, interfaces and time.</strong></p>
 
-How many open tickets need an owner?
+**How many open tickets need an owner?** Read the query like a sentence.
 
 <!-- example: readme_count -->
 ```rust
-let count = tickets.query(|t| t.open && t.assignee.is_none()).count().run()?; // 2
+let count = tickets          // From my collection of tickets,
+    .query(|t|               // find the ones that
+        t.open &&            // are open and
+        t.assignee.is_none() // have no owner.
+    )
+    .count()                 // Just give me the total.
+    .run()?;                 // Do it!
 ```
 
-Ask a collection or a database. Let your team ask the same question
-from a console and watch the count drop as they pick up tickets.
+The answer is **2**. You can ask a collection or a database, then let
+your team follow the count from a console as they pick up tickets.
 
 ```sh
 cargo add linqr
@@ -118,14 +124,16 @@ while let Some(ticket) = rows.next().await? {
 }
 ```
 
-## What if the tickets keep coming?
+## How many tickets have arrived needing review?
 
 Give [`linqr-stream`](adapters/linqr-stream/README.md) a stream of incoming
 tickets. Save the count itself as a question and follow its answers.
 
 <!-- example: readme_feed -->
 ```rust
-let feed = linqr_stream::Feed::new(incoming);
+use linqr_stream::Feed;
+
+let feed = Feed::new(incoming);
 let reviews = waiting.clone().count();
 let updates = feed.changes(&reviews);
 ```
@@ -174,10 +182,34 @@ let leaves = tickets.apply(&leaving).select(|t| t.id).run()?; // [41]
 [look for a ticket that distinguishes the rules](docs/wiki/Test-a-rule.md)
 when your queue is empty.
 
+## What if the tickets never stop coming?
+
+The team wants an alert for the next five open, unassigned tickets worth
+at least eight points. Start with the original `waiting` filter and a live
+stream of tickets. Your application supplies `notify`.
+
+<!-- example: readme_alerts -->
+```rust
+let mut alerts = Feed::new(incoming) // As tickets arrive,
+    .apply(&waiting)                 // keep those waiting for an owner
+    .query(|t| t.points >= 8)        // that are worth at least eight points.
+    .select(|t| (t.id, t.points))    // Give me the ID and estimate
+    .take(5)                         // for the first five matches,
+    .rows();                         // one at a time.
+
+while let Some((id, points)) = alerts.next().await? {
+    notify(id, points);
+}
+```
+
+Still reads like a sentence. Of our four tickets, only **43** qualifies.
+The team hears about it right away, while the query waits for four more.
+
 ## Can the support team write its own queries?
 
-Give the team a prompt in your application. Now they can ask the
-question we started with.
+[Give your application a query language](docs/wiki/Build-a-query-language.md)
+with `linqr-codec` and `linqr-wire`. Now the team can type the question
+we started with.
 
 ```text
 tickets where open = true and assignee is null count
@@ -189,12 +221,15 @@ Want the console to keep that number up to date? Give it a word of your own.
 tickets where open = true and assignee is null count watch
 ```
 
-[Build the console](docs/wiki/Build-a-query-language.md) with `linqr-codec`
-and `linqr-wire`. LinqR parses the command and checks the query against
-the permissions you supply. Your application decides what `watch` does.
+Your application decides what `watch` does and which data a caller can
+see. Tools can [discover the fields they can use](docs/wiki/Build-a-query-language.md#how-does-a-tool-know-what-to-ask).
 
-The same `Ticket` type can also tell a dashboard or coding assistant
-[which fields it can ask about](docs/wiki/Build-a-query-language.md#how-does-a-tool-know-what-to-ask).
+And those five alerts? Connect `tickets` to the incoming stream and the
+team can type the same request you just wrote in Rust.
+
+```text
+tickets where open = true and assignee is null and points >= 8 select id, points take 5
+```
 
 ## Where to go next
 

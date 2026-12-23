@@ -5,6 +5,11 @@ mod readme {
     /// The page the reader sees. Each figure it prints is checked against this run.
     const README: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
 
+    const COMPARISON: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../LINQ-COMPARISON.md"
+    ));
+
     fn backlog() -> Vec<Ticket> {
         [
             (41, true, None, 3),
@@ -28,15 +33,141 @@ mod readme {
     }
 
     #[tokio::test]
+    async fn coming_from_dotnet() -> anyhow::Result<()> {
+        use linqr_codec::Codec;
+        use linqr_wire::{WireLimits, WireResponse};
+
+        let tickets = backlog();
+        example!(net_count);
+        assert_eq!(count, 2);
+        example!(net_ids);
+        assert_eq!(ids, [43, 42]);
+        example!(net_totals);
+        assert_eq!(totals.len(), 2);
+        assert!(totals.contains(&(true, 24)) && totals.contains(&(false, 21)));
+
+        #[derive(Queryable)]
+        struct Reply {
+            ticket_id: i64,
+        }
+        let replies = [41, 41, 44].map(|ticket_id| Reply { ticket_id });
+        example!(net_replies);
+        assert_eq!(replies_to_open, 2);
+
+        example!(net_waiting);
+        assert_eq!(badge, count);
+        assert_eq!(queue.iter().map(|t| t.id).collect::<Vec<_>>(), [41, 43]);
+
+        let db = linqr_sqlite::Sqlite::in_memory()?;
+        let table = db.create_table_named::<Ticket>("tickets")?;
+        db.insert_named("tickets", &tickets)?;
+        example!(net_ask);
+        assert_eq!((local, stored), (count, count));
+
+        let mut badges = vec![];
+        let mut show_badge = |n| badges.push(n);
+        let edits = [
+            "UPDATE tickets SET assignee = 'Jo' WHERE id = 41",
+            "UPDATE tickets SET points = 5 WHERE id = 41",
+        ];
+        let signals = futures_util::stream::iter(edits.into_iter().map(|sql| {
+            db.execute_batch(sql).unwrap();
+        }));
+        example!(net_watch);
+        assert_eq!(badges, [2, 1]);
+
+        let before = backlog().remove(0);
+        let after = Ticket {
+            assignee: Some("Jo".into()),
+            ..before
+        };
+        example!(net_exit);
+        assert_eq!(change, Transition::Exited);
+        assert_eq!(
+            waiting.classify(Some(&after), Some(&before))?,
+            Transition::Entered
+        );
+
+        example!(net_diff);
+        assert_eq!(tickets.apply(&proposed).count().run()?, count);
+        example!(net_moves);
+        assert_eq!((added, removed), (vec![42], vec![41]));
+        example!(net_witness);
+        let witness = difference.added.materialize()?.expect("a seven-point ticket");
+        assert!(!proposed.matches(&witness)? && broader.matches(&witness)?);
+        for t in &tickets {
+            assert_eq!(proposed.matches(t)?, broader.matches(t)?);
+        }
+
+        let input = COMPARISON
+            .lines()
+            .find(|line| line.starts_with("tickets where "))
+            .expect("the support team's console query");
+        let codec = Codec::builder().entity::<Ticket>("tickets").build()?;
+        let command = codec.decode(input)?;
+        let answer = command
+            .query
+            .answer_sync(&tickets, None, WireLimits::default())?;
+        assert_eq!(answer, WireResponse::Count(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn console_and_rust_select_the_same_five_arrivals() -> anyhow::Result<()> {
+        use linqr_codec::Codec;
+        use linqr_stream::Feed;
+        use linqr_wire::WireLimits;
+
+        // IDs arrive out of order. A sixth match tests the limit.
+        let arrivals = || {
+            let mut tickets = backlog();
+            tickets.extend([(49, 8), (46, 21), (47, 7), (48, 9), (45, 13), (50, 8)].map(
+                |(id, points)| Ticket { id, open: true, assignee: None, points },
+            ));
+            tickets
+        };
+        let tickets = backlog();
+        example!(readme_rule);
+        assert_eq!(count, queue.len());
+        let incoming = futures_util::stream::iter(arrivals());
+        let mut received = Vec::new();
+        let mut notify = |id, points| received.push((id, points));
+        example!(readme_alerts);
+        assert_eq!(received, [(43, 13), (49, 8), (46, 21), (48, 9), (45, 13)]);
+
+        let input = README
+            .lines()
+            .find(|line| line.ends_with(" take 5"))
+            .expect("the closing console query");
+        let codec = Codec::builder().entity::<Ticket>("tickets").build()?;
+        let command = codec.decode(input)?;
+        assert_eq!(command.entity, "tickets");
+        assert!(command.clauses.is_empty());
+        let rows = command
+            .query
+            .execute_async(Feed::replay(arrivals()), None, WireLimits::default())
+            .await?;
+        assert_eq!(rows.len(), received.len());
+        for (row, (id, points)) in rows.iter().zip(received) {
+            assert_eq!(row.as_object().unwrap().len(), 2);
+            assert_eq!(row["id"], id);
+            assert_eq!(row["points"], points);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn each_step_of_the_story_gives_the_answer_shown() -> anyhow::Result<()> {
         let tickets = backlog();
         for t in &tickets {
             let open = if t.open { "Yes" } else { "No" };
             let assignee = t.assignee.as_deref().unwrap_or("—");
-            shown(&format!("| {} | {open} | {assignee} | {} |", t.id, t.points));
+            let row = format!("| {} | {open} | {assignee} | {} |", t.id, t.points);
+            shown(&row);
+            assert!(COMPARISON.contains(&row));
         }
         example!(readme_count);
-        shown(&format!("t.assignee.is_none()).count().run()?; // {count}"));
+        shown(&format!("The answer is **{count}**."));
         assert_eq!(count, 2);
         example!(readme_ids);
         shown(&format!("tickets.select(|t| t.id).run()?; // {ids:?}"));
@@ -545,13 +676,6 @@ mod scenarios {
             ),
             (3, 3, 3)
         );
-        example!(any);
-        assert!(any_open);
-        let observed = Mutex::new(vec![]);
-        let show_id = |id| observed.lock().unwrap().push(id);
-        example!(first_ids);
-        assert_eq!(ids, [2, 3, 4]);
-        assert_eq!(observed.into_inner().unwrap(), ids);
         let ranked = (&db).order_by(|t| t.id).select(|t| t.id);
         let mut rendered = vec![];
         let mut render = |page: Vec<i64>| rendered.extend(page);
