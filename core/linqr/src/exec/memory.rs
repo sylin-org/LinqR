@@ -183,7 +183,7 @@ where
 }
 
 #[cfg(feature = "policy")]
-impl<S, Mon> QuestionSync<S, Mon, InMemory> for AuditOp<S::Entity>
+impl<S, Mon> QuestionSync<S, Mon, InMemory> for Policy<S::Entity>
 where
     S: MemSource<Family = InMemory>,
     S::Entity: FromRow,
@@ -200,7 +200,7 @@ where
     where
         Mon: Observe<Self::Item>,
     {
-        let policy = &question.terminal().policy;
+        let policy = question.terminal();
         run_sync_rows(
             monitor,
             || {

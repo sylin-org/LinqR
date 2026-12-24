@@ -473,6 +473,30 @@ async fn zero_bound_keeps_group_column_requirements() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn explaining_a_rejection_precedes_the_next_rows_arithmetic() -> anyhow::Result<()> {
+    use linqr::policy::Rejected;
+    let mut rows = tickets();
+    rows[1].points = i64::MAX;
+    let policy = Ticket::policy()
+        .must("eligible", "First row is ineligible", |t| t.id > 2)?
+        .must("ratio", "Check ratio independently", |t| 10 / (t.id - 2) > 0)?
+        .must("increase", "Can increase", q!(|t| t.points + 1 > 0))?;
+
+    // The Boolean decision short-circuits. The first row's explanation still
+    // reaches the division before the second row can overflow.
+    assert!(!policy.passing().matches(&rows[0])?);
+    assert_eq!(policy.passing().matches(&rows[1]), Err(EvalError::ArithmeticOverflow));
+    assert!(matches!(policy.validate(&rows[0]), Err(Rejected::Evaluation {
+        error: EvalError::DivisionByZero, ..
+    })));
+    assert!(matches!(policy.validate_batch(&rows), Err(Rejected::Evaluation {
+        error: EvalError::DivisionByZero, ..
+    })));
+    assert!(matches!(policy.triage(&rows), Err(EvalError::DivisionByZero)));
+    Ok(())
+}
+
 #[tokio::test]
 async fn policy_decisions_propagate_the_same_first_error() -> anyhow::Result<()> {
     use linqr::policy::{Policy, Rejected};

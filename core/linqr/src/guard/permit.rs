@@ -7,7 +7,7 @@ use super::*;
 pub(super) trait ColumnRule: Send + Sync {
     fn check(&self, column: &ColumnDef, usage: ColumnUsage) -> Result<(), Denied>;
     fn publish(&self, column: &ColumnDef, usage: ColumnUsage);
-    fn replacement(&self, column: &ColumnDef, value: &Scalar, diagnostic: bool) -> Option<String>;
+    fn replacement(&self, column: &ColumnDef, value: &Scalar) -> Option<String>;
     fn veils(&self, column: &ColumnDef) -> bool;
     fn identity(&self) -> (usize, usize);
 }
@@ -29,9 +29,9 @@ where
         self.guard.publish_column(column, usage, self.context.borrow());
     }
 
-    fn replacement(&self, column: &ColumnDef, value: &Scalar, diagnostic: bool) -> Option<String> {
-        self.guard
-            .replacement(column, value, self.context.borrow(), diagnostic)
+    fn replacement(&self, column: &ColumnDef, value: &Scalar) -> Option<String> {
+        let context = self.context.borrow();
+        self.guard.veil(column, context).map(|render| render(value, context))
     }
 
     fn veils(&self, column: &ColumnDef) -> bool {
@@ -68,41 +68,32 @@ impl<'g, T: Queryable> Columns<'g, T> {
         if self.0.is_empty() {
             return Ok(());
         }
-        self.check_touches(&collect_plan_touches(plan), &BTreeSet::new(), true)
+        self.check_touches(&collect_plan_touches(plan), true)
     }
 
-    /// The question's plan, and the columns its terminal writes into the answer as text.
-    /// That text is written without this handle's presentation, so each such column needs
-    /// `Explain` access and must not be veiled for the caller.
     pub(super) fn check_question<K: Terminal>(&self, question: &Question<T, K>, notify: bool) -> Result<(), Denied> {
         if self.0.is_empty() {
             return Ok(());
         }
         let mut touches = collect_plan_touches(question.plan());
-        let mut explained = BTreeSet::new();
-        question.terminal().explained(&mut |field| {
-            explained.insert(field.0);
+        question.terminal().visit_columns(&mut |field, usage| {
+            touches.insert((field.0, usage));
         });
-        touches.extend(explained.iter().map(|&fid| (fid, ColumnUsage::Explain)));
-        self.check_touches(&touches, &explained, notify)
+        self.check_touches(&touches, notify)
     }
 
-    fn check_touches(
-        &self,
-        touches: &BTreeSet<(u16, ColumnUsage)>,
-        explained: &BTreeSet<u16>,
-        notify: bool,
-    ) -> Result<(), Denied> {
+    fn check_touches(&self, touches: &BTreeSet<(u16, ColumnUsage)>, notify: bool) -> Result<(), Denied> {
         let schema = T::schema();
         for rule in &self.0 {
             for &(fid, usage) in touches {
                 rule.check(schema.col(FieldId(fid)), usage)?;
             }
         }
-        for rule in &self.0 {
-            for &fid in explained {
+        // Explanations embed cleartext, outside projected presentation.
+        for &(fid, usage) in touches {
+            if usage == ColumnUsage::Explain {
                 let column = schema.col(FieldId(fid));
-                if rule.veils(column) {
+                if self.veils(column) {
                     return Err(Denied {
                         field: column.path.join("."),
                         usage: ColumnUsage::Explain,
@@ -145,9 +136,17 @@ impl<'g, T: Queryable> Columns<'g, T> {
         let Some(column) = column else {
             return Some("[REDACTED]".into());
         };
+        if diagnostic {
+            if !self.allows(column, ColumnUsage::Explain) {
+                return Some("[REDACTED]".into());
+            }
+            for guard in &self.0 {
+                guard.publish(column, ColumnUsage::Explain);
+            }
+        }
         let mut masked = None;
         for guard in &self.0 {
-            if let Some(text) = guard.replacement(column, value, diagnostic) {
+            if let Some(text) = guard.replacement(column, value) {
                 if masked.as_ref().is_some_and(|prior| *prior != text) {
                     return Some("[REDACTED]".into());
                 }
@@ -250,14 +249,29 @@ impl<'g, T: Queryable> Grant<'g, T> {
     /// Intersect both grants, keeping each shared restriction once.
     pub fn and(&self, extra: &Self) -> Self {
         let mut narrowed = self.clone();
-        for part in &extra.parts {
-            if !narrowed.parts.iter().any(|p| Arc::ptr_eq(p, part)) {
-                narrowed.scope = narrowed.scope.then(part.as_ref());
-                narrowed.parts.push(part.clone());
+        narrowed.scope = extra.narrow(
+            narrowed.scope, &mut narrowed.parts, &mut narrowed.columns, |rule, part| rule & part,
+        );
+        narrowed
+    }
+
+    /// Intersection has the same order and identity before and after binding.
+    /// Only the owner of the sealed scope knows how to add a row rule.
+    pub(super) fn narrow<S>(
+        &self,
+        mut scope: S,
+        parts: &mut Vec<Arc<Rule<T>>>,
+        columns: &mut Columns<'g, T>,
+        apply: impl Fn(S, &Rule<T>) -> S,
+    ) -> S {
+        for part in &self.parts {
+            if !parts.iter().any(|p| Arc::ptr_eq(p, part)) {
+                scope = apply(scope, part);
+                parts.push(part.clone());
             }
         }
-        narrowed.columns.extend(&extra.columns);
-        narrowed
+        columns.extend(&self.columns);
+        scope
     }
 
     /// Prepends the sealed mandatory row scope ahead of `filter` for core-internal routing.

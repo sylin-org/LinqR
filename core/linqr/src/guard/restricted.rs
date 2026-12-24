@@ -189,13 +189,7 @@ impl<'g, S: NarrowScope> Restricted<'g, S> {
     }
 
     pub(crate) fn add_permit(mut self, permit: &Grant<'g, S::Entity>) -> Self {
-        for part in &permit.parts {
-            if !self.parts.iter().any(|p| Arc::ptr_eq(p, part)) {
-                self.source = self.source.narrow(part);
-                self.parts.push(part.clone());
-            }
-        }
-        self.columns.extend(&permit.columns);
+        self.source = permit.narrow(self.source, &mut self.parts, &mut self.columns, S::narrow);
         self
     }
 

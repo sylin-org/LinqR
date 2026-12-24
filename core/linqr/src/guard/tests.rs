@@ -636,6 +636,53 @@
         assert_eq!(shown[0].clauses[0].actual, [("budget".to_owned(), "0".to_owned())]);
     }
 
+    #[cfg(feature = "policy")]
+    #[test]
+    fn audit_checks_each_diagnostic_even_when_selection_stops_at_a_constant() {
+        struct Block(ColumnUsage);
+        impl GuardContributor<Ctx> for Block {
+            fn check_column(&self, column: &ColumnDef, usage: ColumnUsage, _: &Ctx) -> AccessDecision {
+                if column.path == ["budget"] && usage == self.0 {
+                    AccessDecision::Deny("blocked".into())
+                } else {
+                    AccessDecision::Permit
+                }
+            }
+        }
+
+        let policy = Order::policy()
+            .must("hold", "Review all orders", |_| false).unwrap()
+            .warn("budget", "Review cost", |o| o.budget < Decimal::new(200, 0)).unwrap();
+        let audit = Order::plan().take(1).audit(&policy);
+        assert!(audit.plan().needed_fields(false).is_empty());
+        let ctx = Ctx { allow_budget: true, allow_pii: true, ..Ctx::default() };
+        let reviewer = Guard::allow_unclassified().with(OrderPolicy).on(&ctx)
+            .and(&Permit::from(Order::rule(|o| o.region == "EU")));
+        let checked = audit.under(&reviewer).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        for usage in [ColumnUsage::Filter, ColumnUsage::Explain] {
+            let limited = Guard::new().with(Block(usage)).on(&ctx);
+            assert!(matches!(audit.under(&limited), Err(d) if d.usage == usage));
+            let db = AsyncMockSource::new(sample_orders(), calls.clone()).under(&limited);
+            let result = block_on_ready(db.ask(&checked).into_future());
+            assert!(matches!(result, Err(GuardedError::Denied(d)) if d.usage == usage));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(ctx.order_audits.load(Ordering::SeqCst), 0);
+
+            // Removing the warning removes that field's filter and explanation demand.
+            let required = policy.only(RuleSeverity::Must);
+            assert!(Order::plan().audit(&required).under(&limited).is_ok());
+        }
+
+        let orders = sample_orders();
+        let found = orders.ask(&checked).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.id, 2);
+        assert_eq!(found[0].1.iter().map(|v| v.code.as_str()).collect::<Vec<_>>(), ["hold", "budget"]);
+        assert_eq!(ctx.order_audits.load(Ordering::SeqCst), 4);
+    }
+
     #[test]
     fn reviewed_questions_keep_their_scope_and_recheck_the_source_before_reading() {
         let orders = sample_orders();

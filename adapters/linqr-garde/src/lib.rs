@@ -117,10 +117,7 @@ fn required_violations<T: Queryable>(
 ) -> impl Iterator<Item = Violation> + use<T> {
     // A validation decision preserves the input and first error. Forms also
     // need the failing columns, including when a calculation overflowed.
-    policy
-        .explain(row)
-        .into_iter()
-        .filter(|violation| violation.severity == RuleSeverity::Must)
+    policy.only(RuleSeverity::Must).explain(row).into_iter()
 }
 
 fn rule_message(violation: &Violation) -> String {

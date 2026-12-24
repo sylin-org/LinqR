@@ -31,6 +31,7 @@ The records below link each milestone to its implementation or measurements.
 | M10.9 | Permission-aware discovery, parsing and keyed updates | Implemented | [Integration](#m109--integration), [review queue](../examples/review_queue/examples/follow.rs) |
 | M11.0 | Smallest vocabulary across 79 consumer scenarios | Design study | [Name what travels](#m110--name-what-travels) |
 | M11.1 | Reuse conditions, ask reviewed questions and compare visible edits directly | Implemented | [Semantic continuity](#m111--semantic-continuity) |
+| M11.2 | Reuse named rules for selection, evidence and verification under sealed grants | Implemented | [Rules and authority](#m112--rules-and-authority) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -796,11 +797,61 @@ builds without the router feature.
 | `subscription.present_change(before, after)?` | `selection.change(before, after)?` | Advance even a silent revision. Both `change` and `present` report `WireExecError<EvalError>` so authorization and row errors remain distinct. |
 | `subscription.id()` and `subscription.present(&row)?` | `let id = selection.subscribe(&mut router)?; selection.present(&row)?` | Enable `linqr-wire/router` only for routing. Direct core registration borrows the filter with `router.subscribe_permitted(&permit, &rule)?`. |
 
+### M11.2 — Rules and authority
+
+**Implemented.** A finding gives the caller a code. Ask which other
+eligible tickets have the same problem. The [handoff example](../README.md#checking-a-queue-handoff)
+finds ticket 43. It passes every requirement and still needs attention.
+
+```text
+let size     = rules.rule("large").expect("declared above");
+let review   = size.failing().select(|t| t.id).all();
+let eligible = tickets.under(&permit);
+let flagged  = eligible.ask(&review)?;
+```
+
+**What the policy adds.** A [declaration](../core/linqr/src/policy.rs)
+gives an ordinary rule a code, severity and explanation. Composition and
+severity selection share the declarations. Structural comparison reads
+each rule’s own bindings, so thresholds of five and eight remain distinct.
+[Static verification](../core/linqr/src/verify.rs) borrows the same rules.
+Required checks combine with `&`. An audit combines all selected checks
+and uses the policy itself to explain the rows. This removes the policy
+arena, both cached predicates, the custom conjunction builder and `AuditOp`.
+Save the resulting rule or question for repeated execution.
+
+**What the rule cannot decide.** A warning does not reject a submission.
+One failed requirement can settle membership. An independent requirement
+can still raise an error while explaining that rejection. [Checked scans](../core/linqr/src/collections/prepared.rs)
+yield a row before inspecting the next one. [A first-row division by zero](../integration/tests/semantic_laws.rs)
+therefore reaches batch validation and triage before a second-row overflow.
+Infallible scans keep their 64-row blocks.
+
+**What stays sealed.** The host can use a rule to narrow a source. A
+caller can change their own condition, never that restriction. Grant
+intersection applies the same restrictions in the same order before and
+after binding. A [constant failure](../core/linqr/src/guard/tests.rs)
+can select every row with no field reads, yet the remaining diagnostics
+can test a protected field. Check all plan and terminal uses before
+publishing access or opening the source. An [explicitly presented diagnostic](../integration/tests/guard.rs)
+also checks all grants before reporting access to a value.
+
+| Before | Now | Meaning |
+| --- | --- | --- |
+| Recreate a predicate from a finding’s code | `policy.rule(&finding.code)` | Borrow the captured condition for passing. A missing code returns `None`. |
+| `Question<T, AuditOp<T>>` and `audit.terminal().policy()` | `Question<T, Policy<T>>` and `audit.terminal()` | The terminal owns the declarations used for explanations. |
+| `policy.visit_fields(visit)` or `terminal.explained(visit)` | `terminal.visit_columns(&mut visit)` with `linqr::question::Terminal` in scope | The callback receives a field and its use. Review the complete question with `under`. |
+| `arena.cmp_structural(a, b)` | `arena.cmp_canonical(a, b)` | Compare expressions in one arena by canonical order. Cross-capture structural comparison is internal. |
+| Assume a full mask before the next input block | Use the start index yielded by `selection_masks` | A fallible filter yields one row at a time. |
+
+Each declaration must capture successfully. The combined rule has its
+own expression budget. Check `rule.prepare()?` before distributing a
+large rule. A refused rule remains a refusal, including as a scope.
+
 ### Next experiments
 
 | Milestone | Question to settle |
 | --- | --- |
-| M11.2 · Rules and authority | Which combinations can share an operation while keeping mandatory scope, field use and diagnostics intact? |
 | M11.3 · Time | Can one visible selection handle single edits, routed edits, refreshes and recovery with one decision about equality? |
 | M11.4 · External questions | Can the same allowed question describe itself, accept text or JSON and present an answer without a second declaration? |
 | M11.5 · Independent use | Give a human and an agent the [reading exercise](#delivery-order) and an unfamiliar domain. Record wrong predictions and what they had to look up. |

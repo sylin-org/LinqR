@@ -13,6 +13,8 @@ use crate::query::{
     AsyncExecutor, Collect, Executor, Fetch, IntoFilter, IntoOrder, IntoSelect, LinqSource, Query,
     StagedMode,
 };
+#[cfg(feature = "policy")]
+use crate::policy::Policy;
 use crate::question::{Cardinality, CountAnswer, Exists, Measures, NotExists, Question, RowCount, Terminal};
 use crate::seek::{Cursor, SeekError, SeekLayout, SeekPage};
 use std::fmt::Display;
@@ -242,7 +244,7 @@ where
 }
 
 // ============================================================================
-// Terminal Operations (`AllOp`, `FirstOp`, `CollectOp`, `SeekOp`, `AuditOp`, Scalars)
+// Terminal Operations (`AllOp`, `FirstOp`, `CollectOp`, `SeekOp`, `Policy`, Scalars)
 // ============================================================================
 
 /// Terminal fetching all matching rows (`Vec<Item>`).
@@ -343,43 +345,6 @@ impl<Out> Clone for SeekOp<Out> {
 impl<Out> Terminal for SeekOp<Out> {
     fn describe<T: Queryable>(&self, _: &LogicalPlan<T>) -> String { "seek_after".into() }
 }
-
-#[cfg(feature = "policy")]
-pub struct AuditOp<T: Queryable> {
-    policy: crate::policy::Policy<T>,
-}
-
-#[cfg(feature = "policy")]
-impl<T: Queryable> Clone for AuditOp<T> {
-    fn clone(&self) -> Self {
-        Self {
-            policy: self.policy.clone(),
-        }
-    }
-}
-
-#[cfg(feature = "policy")]
-impl<T: Queryable> AuditOp<T> {
-    pub(crate) fn new(policy: crate::policy::Policy<T>) -> Self {
-        Self { policy }
-    }
-
-    pub fn policy(&self) -> &crate::policy::Policy<T> {
-        &self.policy
-    }
-}
-
-#[cfg(feature = "policy")]
-impl<T: Queryable> Terminal for AuditOp<T> {
-    fn describe<E: Queryable>(&self, _plan: &LogicalPlan<E>) -> String {
-        "audit".into()
-    }
-
-    fn explained(&self, visit: &mut dyn FnMut(crate::ir::FieldId)) {
-        self.policy.visit_fields(visit);
-    }
-}
-
 
 mod futures;
 mod memory;

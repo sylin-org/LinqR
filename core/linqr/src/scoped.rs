@@ -114,7 +114,7 @@ impl<S: LinqSource> NarrowScope for Scoped<S> {
     type OwnedSource = OwnedScoped<S>;
 
     fn narrow(self, filter: &Rule<Self::Entity>) -> Self {
-        Self::new(self.source, self.filter.then(filter))
+        Self::new(self.source, self.filter & filter)
     }
 
     fn into_owned_source(self) -> Self::OwnedSource {

@@ -339,16 +339,10 @@ impl<T: Queryable> Policy<T> {
         let mut unchecked_codes = Vec::new();
         let mut acc_must = Rule::<T>::empty();
         let mut prior_must_codes: Vec<String> = Vec::new();
-        let mut prior_warns: Vec<(String, Rule<T>)> = Vec::new();
+        let mut prior_warns: Vec<(&str, &Rule<T>)> = Vec::new();
 
-        let source_arena = self.arena();
-        for entry in self.entries() {
-            let expr_id = entry.expr;
-            let Ok(rule_filter) = Rule::<T>::from_arena::<crate::PlanAlgebraError>(|dest| Ok(dest.import_expr(source_arena, expr_id))) else {
-                unchecked_codes.push(entry.code.clone());
-                continue;
-            };
-
+        for entry in &self.entries {
+            let rule_filter = &entry.rule;
             match rule_filter.is_satisfiable() {
                 Satisfiability::Unknown => {
                     unchecked_codes.push(entry.code.clone());
@@ -367,7 +361,7 @@ impl<T: Queryable> Policy<T> {
 
             // One undecided check leaves the rule unchecked, whatever the other checks found.
             let mut undecided = false;
-            match (!&rule_filter).is_satisfiable() {
+            match (!rule_filter).is_satisfiable() {
                 Satisfiability::Unsatisfiable => {
                     issues.push(RuleAuditIssue {
                         code: entry.code.clone(),
@@ -383,7 +377,7 @@ impl<T: Queryable> Policy<T> {
             let mut redundant = false;
             let mut implied_by_musts = false;
             if !prior_must_codes.is_empty() {
-                match acc_must.implies(&rule_filter) {
+                match acc_must.implies(rule_filter) {
                     Proof::Proven => implied_by_musts = true,
                     Proof::Unknown => undecided = true,
                     Proof::Counterexample(_) => {}
@@ -400,8 +394,8 @@ impl<T: Queryable> Policy<T> {
                 redundant = true;
             } else if entry.severity == RuleSeverity::Warn {
                 let mut implied_by = None;
-                for (prior_code, warn) in &prior_warns {
-                    match warn.implies(&rule_filter) {
+                for &(prior_code, warn) in &prior_warns {
+                    match warn.implies(rule_filter) {
                         Proof::Proven => {
                             implied_by = Some(prior_code);
                             break;
@@ -415,7 +409,7 @@ impl<T: Queryable> Policy<T> {
                         code: entry.code.clone(),
                         severity: entry.severity,
                         kind: RuleAuditIssueKind::RedundantWithPrior {
-                            implied_by_codes: vec![prior_code.clone()],
+                            implied_by_codes: vec![prior_code.to_owned()],
                         },
                     });
                     redundant = true;
@@ -424,7 +418,7 @@ impl<T: Queryable> Policy<T> {
 
             match entry.severity {
                 RuleSeverity::Must => {
-                    let combined = &acc_must & &rule_filter;
+                    let combined = &acc_must & rule_filter;
                     match combined.is_satisfiable() {
                         Satisfiability::Unsatisfiable => {
                             issues.push(RuleAuditIssue {
@@ -446,7 +440,7 @@ impl<T: Queryable> Policy<T> {
                 }
                 RuleSeverity::Warn => {
                     if !redundant {
-                        prior_warns.push((entry.code.clone(), rule_filter));
+                        prior_warns.push((&entry.code, rule_filter));
                     }
                 }
             }

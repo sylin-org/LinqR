@@ -243,6 +243,9 @@ mod readme {
         example!(readme_checked);
         answers("readme_checked", &[&format!("result: {eligible:?}")]);
         assert_eq!(eligible, [41, 43]);
+        example!(readme_warning);
+        answers("readme_warning", &[&format!("result: {flagged:?}")]);
+        assert_eq!(flagged, [43]);
 
         example!(provider_filter);
         assert_eq!(local, 2);

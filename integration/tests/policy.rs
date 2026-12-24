@@ -172,9 +172,26 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
         assert_eq!(streamed, expected);
     }
 
+    // Reuse an advisory condition without promoting it to a requirement.
+    // Widening a caller rule cannot admit invoice 1 across the tenant boundary.
+    let receipt = policy.rule("receipt").unwrap();
+    let reminder = policy.passing().except(receipt);
     let visibility = visible_to(7);
     let authorization = visibility_policy(&visibility)?;
-    let scoped = sqlite.scoped(visibility.test());
+    let scoped = sqlite.under(&visibility);
+    let member = Permit::from(visibility.clone());
+    let eligible = Permit::from(policy.passing());
+    let permit = member.and(&eligible);
+    let all = (reminder | receipt).order_by(|i| i.id).take(1).select(|i| i.id).all();
+    let checked = all.under(&permit)?;
+    assert_eq!(invoices.ask(&checked)?, [3]);
+    assert_eq!(sqlite.ask(&checked).await?, [3]);
+    assert_eq!(sqlite.under(&member).under(&eligible).ask(&all).await?, [3]);
+    let audit = Invoice::plan().order_by(|i| i.id).take(1).audit(&policy);
+    let checked = audit.under(&permit)?;
+    let findings = sqlite.ask(&checked).await?;
+    assert_eq!(ids(&findings), [3]);
+    assert_eq!(findings[0].1[0].code, "receipt");
     let expected = invoices
         .iter()
         .filter(|invoice| authorization.validate(*invoice).is_ok())
@@ -273,7 +290,7 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
 
     let visibility = visible_to(7);
     let authorization = visibility_policy(&visibility)?;
-    let scope = mongo.scoped(visibility.test());
+    let scope = mongo.under(&visibility);
     let expected = invoices
         .iter()
         .filter(|invoice| authorization.validate(*invoice).is_ok())

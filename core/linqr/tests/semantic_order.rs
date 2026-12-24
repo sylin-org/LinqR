@@ -31,6 +31,32 @@ fn masks_cannot_open_a_refused_plan_even_on_empty_input() {
     assert!(matches!(f.selection_masks(&[]), Err(linqr::query::PlanAlgebraError::Capture(CaptureError::DecisionsPerProbe))));
 }
 
+#[cfg(all(feature = "policy", feature = "guard"))]
+#[test]
+fn a_refused_combination_never_becomes_an_unrestricted_scope() {
+    use linqr::guard::GuardedError;
+
+    // Each declaration fits. Each distinct bound contributes a parameter
+    // and a comparison, sharing one field in the combined rule.
+    let mut policy = Row::policy();
+    for n in 0..linqr::ir::MAX_ARENA_NODES / 2 {
+        policy = policy.must(n.to_string(), "Minimum", |r| r.x >= n as i64).unwrap();
+    }
+    let rows = [Row { id: 1, x: i64::MAX, y: 1 }];
+    assert!(policy.validate(&rows[0]).is_ok());
+    let required = policy.passing();
+    assert_eq!(required.capture_error(), Some(CaptureError::ArenaNodes));
+    let permit = Permit::from(required);
+    let count = Row::plan().count();
+    let checked = count.under(&permit).unwrap();
+    for source in [&rows[..], &rows[..0]] {
+        assert!(matches!(source.ask(&checked),
+            Err(GuardedError::Source(EvalError::Capture(CaptureError::ArenaNodes)))));
+        assert!(matches!(source.under(&permit).under(&Permit::<Row>::unrestricted()).count(),
+            Err(GuardedError::Source(EvalError::Capture(CaptureError::ArenaNodes)))));
+    }
+}
+
 #[test]
 fn order_is_observable_by_a_later_checked_operation() {
     let rows = vec![Row { id: 2, x: 1, y: 0 }, Row { id: 1, x: i64::MAX, y: 1 }];
@@ -64,6 +90,9 @@ fn a_decision_does_not_depend_on_the_block_containing_the_next_error() {
         let mut rows: Vec<_> = (0..131).map(|id| Row { id, x: 1, y: 1 }).collect();
         rows[bad].y = 0;
         for checked in [Row::rule(|r| r.x / r.y > 0), Row::rule(q!(|r| r.x / r.y > 0))] {
+            let mut masks = checked.selection_masks(&rows).unwrap();
+            assert_eq!(masks.next(), Some((0, Ok(1))));
+            assert_eq!(masks.nth(bad - 1), Some((bad, Err(EvalError::DivisionByZero))));
             let scoped = rows.under(&checked);
             let demand = Row::plan().query(|r| r.id >= 0);
             assert_eq!(checked.on(&rows).exists(), Ok(true));

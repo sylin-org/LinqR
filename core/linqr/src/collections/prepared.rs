@@ -215,6 +215,7 @@ impl<T: Queryable> Recipe<T> {
 impl<T: Queryable> LogicalPlan<T> {
     /// Evaluates a filter-only plan in source-order blocks of at most 64 rows.
     /// Each item contains the starting row index and a mask with one bit per selected row.
+    /// A checked expression yields one row at a time so the consumer can fail first.
     pub fn selection_masks<'a>(
         &'a self,
         rows: &'a [T],
@@ -223,11 +224,10 @@ impl<T: Queryable> LogicalPlan<T> {
         if !self.is_filter_only() {
             return Err(crate::PlanAlgebraError::ExpectedFilterOnly);
         }
-        let segment = &ready.recipe().last;
-        let arena = self.arena();
-        Ok(rows.chunks(WIDTH).enumerate().map(move |(block, rows)| {
-            let mut selection = Selection::start(arena, segment);
-            (block * WIDTH, selection.mask(Rows::Values(rows)))
+        let mut selection = filters(ready);
+        let width = selection.width();
+        Ok(rows.chunks(width).enumerate().map(move |(block, rows)| {
+            (block * width, selection.mask(Rows::Values(rows)))
         }))
     }
 }
@@ -487,15 +487,7 @@ impl<'a, T: Queryable> Selection<'a, T> {
 
     pub(super) fn mask(&mut self, rows: Rows<'_, T>) -> Result<u64, EvalError> {
         if self.position.done { return Ok(0); }
-        if self.checked && rows.len() > 1 {
-            // The public selection_masks API requests a whole block at once.
-            let mut mask = 0;
-            for i in 0..rows.len() {
-                mask |= self.refine::<0>(rows.slice(i, i + 1), 1)? << i;
-                if self.position.done { break; }
-            }
-            return Ok(mask);
-        }
+        debug_assert!(rows.len() <= self.width());
         self.refine::<0>(rows, low_bits(rows.len()))
     }
 

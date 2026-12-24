@@ -75,7 +75,8 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
         ColumnUsage::Project
     );
     assert_eq!(context.audited.load(Ordering::Relaxed), 0);
-    let denied_report = policy.explain_with(&row, &denied.on::<Record>(&context));
+    let low = denied.on::<Record>(&context);
+    let denied_report = policy.explain_with(&row, &low);
     assert_eq!(denied_report[0].clauses[0].actual[0].1, "[REDACTED]");
 
     let context = Context {
@@ -83,7 +84,14 @@ fn contributors_check_usage_and_share_one_presenter_with_rules() -> anyhow::Resu
         audited: AtomicUsize::new(0),
     };
     let masked = Guard::allow_unclassified().with(Access).with(Mask);
-    masked.on(&context).check(&filtered)?;
+    let high = masked.on::<Record>(&context);
+    for grant in [high.and(&low), low.and(&high)] {
+        let report = policy.explain_with(&row, &grant);
+        assert_eq!(report[0].clauses[0].actual[0].1, "[REDACTED]");
+        assert!(!report[0].clauses[0].expression.contains("3333"));
+        assert_eq!(context.audited.load(Ordering::Relaxed), 0);
+    }
+    high.check(&filtered)?;
     assert_eq!(context.audited.load(Ordering::Relaxed), 1);
     assert!(filtered
         .describe_presented(&masked.on::<Record>(&context))

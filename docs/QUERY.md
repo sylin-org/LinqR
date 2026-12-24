@@ -496,6 +496,17 @@ redundant or contradictory rules (`policy.audit_rules()`). The report lists a ru
 not decide in `unchecked_codes`, and `is_clean()` is true only when that list and the issues
 are both empty.
 
+`policy.rule(code)` borrows the ordinary `Rule<T>` behind a declaration.
+It returns `None` for an unknown code. A finding names a condition that
+**failed**. Given that condition, `rule.failing()` selects other rows
+with the same problem. This also works for warnings. A warning never
+changes which rows pass the policy.
+
+Declarations are checked individually. Combining their predicates has
+the same expression limit as ordinary rule composition. To check a large
+scope before sharing it, use `let scope = policy.passing(); scope.prepare()?;`.
+A refused scope fails even on empty input.
+
 Save an audit with `Ticket::plan().audit(&policy)` and run it on multiple sources
 with `source.ask(&audit)`. The audit pushes down a single condition, selecting
 every row for which `policy.explain(&row)` is non-empty (both `Must` and `Warn` rules,
@@ -506,8 +517,10 @@ preserving `RuleSeverity`). Narrow with `policy.only(RuleSeverity::Must)` or
 `rule.failing()` also works on a single rule. Use `policy.validate(value)`
 for one submission, `policy.validate_batch(batch)` for all-or-nothing
 acceptance, and `policy.triage(&rows)` to separate accepted and rejected rows.
-Validation, triage and source audits stop on the first evaluation error
-in any evaluated predicate. `validate` preserves the input in either
+Validation and triage finish each rejected row’s required checks before
+evaluating the next row. A source audit first fetches the selected rows,
+then explains each of them. Either step can fail. A failed check can
+short-circuit selection, but independent checks still run for a diagnosis. `validate` preserves the input in either
 `Rejected::Violations { value, violations }` or `Rejected::Evaluation { value, error }`.
 Guard division in the predicate when a zero denominator should fail the rule,
 as in `|t| t.units != 0 && t.price / t.units > 5`. `explain` is diagnostic
@@ -524,6 +537,11 @@ the input total. Collected results report the in-scope count, while `rows()`
 leaves `Progress::seen` unset on scoped collections. `permit.matches(&rule, &row)`
 checks column access and skips the caller predicate on excluded rows.
 
+A reusable business rule becomes a mandatory restriction only when the
+host seals it on a source or in a grant. `tickets.under(&policy.passing())`
+restricts rows. `policy.passing().on(&tickets)` is a caller selection.
+Keep the unrestricted source with the host.
+
 To review a saved question, use `let checked = question.under(&permit)?;`.
 `checked.describe()` redacts parameters. `table.ask(&checked).await?` runs
 with the same permit, checking current grants before reading. Review alone
@@ -532,6 +550,6 @@ publishes no access events. For joins, `orders.under(&buyer)` and
 
 At execution, `on_access` fires once per grant for each approved column use after every grant in the binding approves. `Guard::new()` requires explicit grants for all column uses, whereas `Guard::allow_unclassified()` allows unclassified columns unless a contributor denies them (classified columns still need a grant, and a row scope alone does not restrict columns).
 
-`GuardContributor::veil` chooses a formatter for a field and context before reading rows, applying to presented scalars including wire JSON while leaving typed Rust values intact. Filtering or sorting on a masked field requires an explicit permit, and cursor keys must be unmasked. `ColumnUsage::Explain` governs diagnostics: because an audit embeds the values its rules read into each explanation, a guarded handle requires `Explain` on those columns and refuses the audit if any is masked. To explain rows with masked values, call `policy.explain_with(&row, handle.columns())`. See [`linqr-wire`'s column-grant and veiling example](../adapters/linqr-wire/README.md#column-grants-and-veiling) for a complete runnable implementation of `GuardContributor` and `Permit::new`.
+`GuardContributor::veil` chooses a formatter for a field and context before reading rows, applying to presented scalars including wire JSON while leaving typed Rust values intact. Filtering or sorting on a masked field requires an explicit permit, and cursor keys must be unmasked. `ColumnUsage::Explain` governs diagnostics: because an audit embeds the values its rules read into each explanation, a guarded handle requires both `Filter` and `Explain` for each tested field, even when an earlier check selects every row. A masked field cannot appear in a cleartext audit. To explain rows with masked values, call `policy.explain_with(&row, handle.columns())`. See [`linqr-wire`'s column-grant and veiling example](../adapters/linqr-wire/README.md#column-grants-and-veiling) for a complete runnable implementation of `GuardContributor` and `Permit::new`.
 
 With `feature = "router"`, `Router<T>` indexes saved rules. Call `route` for incoming events and `route_cdc` for before/after row updates.

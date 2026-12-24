@@ -84,7 +84,10 @@ fn main() -> Result<(), linqr::EvalError> {
     assert_eq!(added, vec![Summary { id: 2, points: 8 }]);
 
     assert!(tickets[0].non_negative());
-    assert!((&tenant).audit(&Ticket::policy())?.is_empty());
+    let policy = Ticket::policy();
+    let points = policy.rule("POINTS").expect("declared above");
+    assert!(!points.failing().on(&tenant).exists()?);
+    assert!((&tenant).audit(&policy)?.is_empty());
     Ok(())
 }
 ```

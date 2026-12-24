@@ -143,6 +143,18 @@ let eligible = tickets.ask(&checked)?;
 // result: [41, 43]
 ```
 
+To show only **eligible tickets with a size warning**, borrow the condition
+by its code. A policy rule names what passes, so its complement finds the
+tickets that triggered the warning.
+
+<!-- example: readme_warning -->
+```rust
+let size = rules.rule("large").expect("declared above");
+let review = size.failing().select(|t| t.id).all();
+let flagged = tickets.under(&permit).ask(&review)?;
+// result: [43]
+```
+
 For column restrictions, [bind a guard to the permit](docs/QUERY.md#domain-rules-permit-guards-and-standing-query-routing).
 Execution also enforces any narrower restrictions on the source.
 

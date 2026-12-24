@@ -158,6 +158,21 @@ field mapping. Each referenced field is shifted to its row in a join or
 replaced by its expression after a projection. `T::value` supplies selector
 type inference and leaves the closure itself unchanged.
 
+A [policy](../core/linqr/src/policy.rs) names ordinary rules. Its declarations
+share their captures across policy composition, severity selection and saved
+audits. Each rule keeps its own bound values. Duplicate detection compares
+expression structure and values across captures. Verification borrows the
+same rules. `passing()` conjoins required checks in declaration order and
+`failing()` negates that rule. The audit question carries the policy as its
+terminal and pushes the complement of **all** checks to the source.
+
+A terminal can still need a field absent from the selection. If the first
+check always fails, selection needs no further tests, yet an independent
+warning may still need to read and describe a classified value. The
+[grant](../core/linqr/src/guard/permit.rs) checks the union of plan and
+terminal uses before publishing access. A host can seal any row rule
+before the caller’s stages. Only the host chooses which rules are mandatory.
+
 The `summarize` and group `select` builders issue their own keys and measures.
 They check the returned shape once, including nested tuples and derived
 projections, before lowering slots or retaining group members. A completed

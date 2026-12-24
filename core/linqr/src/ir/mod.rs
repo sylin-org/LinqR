@@ -1306,7 +1306,7 @@ impl PlanArena {
         }
         self.canonical_prefix(a)
             .cmp(&self.canonical_prefix(b))
-            .then_with(|| self.cmp_structural(a, b))
+            .then_with(|| self.cmp_structural(a, self, b))
     }
 
     fn variant_rank(n: &ExprNode) -> u8 {
@@ -1340,9 +1340,9 @@ impl PlanArena {
         }
     }
 
-    fn cmp_list(&self, x: &[ExprId], y: &[ExprId]) -> Ordering {
+    fn cmp_list(&self, x: &[ExprId], other: &Self, y: &[ExprId]) -> Ordering {
         for (&i, &j) in x.iter().zip(y) {
-            let o = self.cmp_structural(i, j);
+            let o = self.cmp_structural(i, other, j);
             if o != Ordering::Equal {
                 return o;
             }
@@ -1350,21 +1350,27 @@ impl PlanArena {
         x.len().cmp(&y.len())
     }
 
-    pub fn cmp_structural(&self, a: ExprId, b: ExprId) -> Ordering {
-        if a == b {
+    /// Node and parameter IDs are local to a capture. Compare independent
+    /// rules in place without importing either into the other's arena.
+    pub(crate) fn cmp_structural(&self, a: ExprId, other: &Self, b: ExprId) -> Ordering {
+        if a == b && std::ptr::eq(self, other) {
             return Ordering::Equal;
         }
         use ExprNode as N;
-        let (na, nb) = (self.node(a), self.node(b));
+        let (na, nb) = (self.node(a), other.node(b));
         let by_variant = Self::variant_rank(na).cmp(&Self::variant_rank(nb));
         if by_variant != Ordering::Equal {
             return by_variant;
         }
+        let compare = |x, y| self.cmp_structural(x, other, y);
         match (na, nb) {
             (N::ConstBool(x), N::ConstBool(y)) => x.cmp(y),
             (N::Field(x), N::Field(y)) => x.cmp(y),
-            (N::Param(x), N::Param(y)) if usize::from(x.0.min(y.0)) < self.arguments => x.cmp(y),
-            (N::Param(x), N::Param(y)) => self.param(*x).cmp(self.param(*y)),
+            (N::Param(x), N::Param(y)) => match (usize::from(x.0) < self.arguments, usize::from(y.0) < other.arguments) {
+                (true, true) => x.cmp(y),
+                (false, false) => self.param(*x).cmp(other.param(*y)),
+                (a, b) => b.cmp(&a),
+            },
             (N::Not(x), N::Not(y))
             | (N::IsNull(x), N::IsNull(y))
             | (N::IsNotNull(x), N::IsNotNull(y))
@@ -1372,16 +1378,16 @@ impl PlanArena {
             | (N::Lower(x), N::Lower(y))
             | (N::Upper(x), N::Upper(y))
             | (N::ByteLen(x), N::ByteLen(y))
-            | (N::CharCount(x), N::CharCount(y)) => self.cmp_structural(*x, *y),
-            (N::And(x), N::And(y)) | (N::Or(x), N::Or(y)) => self.cmp_list(x, y),
+            | (N::CharCount(x), N::CharCount(y)) => compare(*x, *y),
+            (N::And(x), N::And(y)) | (N::Or(x), N::Or(y)) => self.cmp_list(x, other, y),
             (N::Cmp(o1, l1, r1), N::Cmp(o2, l2, r2)) => o1
                 .cmp(o2)
-                .then_with(|| self.cmp_structural(*l1, *l2))
-                .then_with(|| self.cmp_structural(*r1, *r2)),
+                .then_with(|| compare(*l1, *l2))
+                .then_with(|| compare(*r1, *r2)),
             (N::Arith(o1, l1, r1), N::Arith(o2, l2, r2)) => o1
                 .cmp(o2)
-                .then_with(|| self.cmp_structural(*l1, *l2))
-                .then_with(|| self.cmp_structural(*r1, *r2)),
+                .then_with(|| compare(*l1, *l2))
+                .then_with(|| compare(*r1, *r2)),
             (
                 N::VectorDistance {
                     metric: m1,
@@ -1395,30 +1401,30 @@ impl PlanArena {
                 },
             ) => m1
                 .cmp(m2)
-                .then_with(|| self.cmp_structural(*l1, *l2))
-                .then_with(|| self.cmp_structural(*r1, *r2)),
+                .then_with(|| compare(*l1, *l2))
+                .then_with(|| compare(*r1, *r2)),
             (N::EqNullable(l1, r1), N::EqNullable(l2, r2))
             | (N::NeNullable(l1, r1), N::NeNullable(l2, r2))
             | (N::Coalesce(l1, r1), N::Coalesce(l2, r2)) => {
-                self.cmp_structural(*l1, *l2).then_with(|| self.cmp_structural(*r1, *r2))
+                compare(*l1, *l2).then_with(|| compare(*r1, *r2))
             }
             (N::StartsWith(x, p), N::StartsWith(y, q))
             | (N::EndsWith(x, p), N::EndsWith(y, q))
             | (N::Contains(x, p), N::Contains(y, q)) => {
-                self.cmp_structural(*x, *y).then_with(|| self.param(*p).cmp(self.param(*q)))
+                compare(*x, *y).then_with(|| self.param(*p).cmp(other.param(*q)))
             }
             (N::Matches(x, p, a), N::Matches(y, q, b)) => a.cmp(b)
-                .then_with(|| self.cmp_structural(*x, *y))
-                .then_with(|| self.param(*p).cmp(self.param(*q))),
-            (N::InSet(f, p), N::InSet(g, q)) => self.cmp_structural(*f, *g).then_with(|| self.param(*p).cmp(self.param(*q))),
+                .then_with(|| compare(*x, *y))
+                .then_with(|| self.param(*p).cmp(other.param(*q))),
+            (N::InSet(f, p), N::InSet(g, q)) => compare(*f, *g).then_with(|| self.param(*p).cmp(other.param(*q))),
             (N::CaseWhen { arms: a1, else_expr: e1 }, N::CaseWhen { arms: a2, else_expr: e2 }) => {
                 for (&(c1, v1), &(c2, v2)) in a1.iter().zip(a2) {
-                    let o = self.cmp_structural(c1, c2).then_with(|| self.cmp_structural(v1, v2));
+                    let o = compare(c1, c2).then_with(|| compare(v1, v2));
                     if o != Ordering::Equal {
                         return o;
                     }
                 }
-                a1.len().cmp(&a2.len()).then_with(|| self.cmp_structural(*e1, *e2))
+                a1.len().cmp(&a2.len()).then_with(|| compare(*e1, *e2))
             }
             (
                 N::GroupSlot { generation: g1, slot: s1, .. },

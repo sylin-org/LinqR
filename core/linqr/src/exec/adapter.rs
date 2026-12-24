@@ -152,7 +152,7 @@ where
 }
 
 #[cfg(feature = "policy")]
-impl<S, Mon> QuestionSync<S, Mon, SyncAdapter> for AuditOp<S::Entity>
+impl<S, Mon> QuestionSync<S, Mon, SyncAdapter> for Policy<S::Entity>
 where
     S::Error: From<crate::EvalError>,
     S: Executor<Family = SyncAdapter>,
@@ -170,7 +170,7 @@ where
     where
         Mon: Observe<Self::Item>,
     {
-        let policy = &question.terminal().policy;
+        let policy = question.terminal();
         run_sync_rows(
             monitor,
             || {
@@ -248,7 +248,7 @@ where
 #[cfg(feature = "policy")]
 pub struct ExplainAuditFuture<Fut, T: Queryable> {
     fut: Fut,
-    policy: Option<crate::policy::Policy<T>>,
+    policy: Policy<T>,
 }
 
 #[cfg(feature = "policy")]
@@ -261,21 +261,8 @@ where
     type Output = Result<Vec<(T, Vec<crate::policy::Violation>)>, Err>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        match Pin::new(&mut this.fut).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => {
-                this.policy = None;
-                Poll::Ready(Err(err))
-            }
-            Poll::Ready(Ok(rows)) => {
-                let policy = this
-                    .policy
-                    .take()
-                    .expect("ExplainAuditFuture polled after completion");
-                Poll::Ready(policy.audit_rows(rows).map_err(Into::into))
-            }
-        }
+        let Self { fut, policy } = self.get_mut();
+        Pin::new(fut).poll(cx).map(|result| policy.audit_rows(result?).map_err(Into::into))
     }
 }
 
@@ -466,7 +453,7 @@ where
 }
 
 #[cfg(feature = "policy")]
-impl<S, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for AuditOp<S::Entity>
+impl<S, Mon, Q> QuestionAsync<S, Mon, AsyncAdapter, Q> for Policy<S::Entity>
 where
     S::Error: From<crate::EvalError>,
     S: AsyncExecutor<Family = AsyncAdapter>,
@@ -488,12 +475,11 @@ where
     >;
 
     fn answer_async(binding: Q, source: S, monitor: Mon) -> Self::Fut {
-        let (plan, _op) = binding.detach().into_parts();
+        let (plan, policy) = binding.detach().into_parts();
         let start = Instant::now();
-        let policy = _op.policy;
         let fut = ExplainAuditFuture {
             fut: source.fetch_async::<S::Entity>(plan, Fetch::All),
-            policy: Some(policy),
+            policy,
         };
         ObserveRowsFuture::new(fut, monitor, start, RunFacts::unknown(), Ok)
     }

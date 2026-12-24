@@ -199,22 +199,6 @@ impl<Ctx> Guard<Ctx> {
             contributor.on_access(column, usage, context);
         }
     }
-
-    fn replacement(
-        &self,
-        column: &ColumnDef,
-        value: &Scalar,
-        context: &Ctx,
-        diagnostic: bool,
-    ) -> Option<String> {
-        if diagnostic {
-            if self.allowed_column(column, ColumnUsage::Explain, context).is_err() {
-                return Some("[REDACTED]".into());
-            }
-            self.publish_column(column, ColumnUsage::Explain, context);
-        }
-        self.veil(column, context).map(|render| render(value, context))
-    }
 }
 
 /// Redacts values of classified columns, even for contexts allowed to inspect them.

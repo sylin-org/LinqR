@@ -72,6 +72,7 @@ Tables and collections are queried by borrow, so `table.query(..)` does not cons
 | `sum` / `avg` / `min` / `max` | Checked single-measure reductions (associative `i128`/`u128` for integer `sum`). | `open.sum(\|t\| t.points)?` |
 | `summarize` | Fold multiple measures (`count`, `sum`, `min`, `max`, `avg`) in one pass or server query. | `open.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` |
 | `seek_after(cursor, n)` | Return `SeekPage<Out>`. The next cursor encodes order keys and requires unmasked fields. | `ranked.seek_after(cursor.as_ref(), 20).await?` |
+| `policy.rule(code)` | Borrow the condition that passes a named check. A missing code gives `None`. | `policy.rule("size").map(|rule| rule.failing())` |
 | `passing` / `failing` | Select rows meeting all required checks or failing at least one. | `policy.failing().on(&tickets).count()?` |
 | `validate` / `validate_batch` | Accept the original input or return it with violations or an evaluation error. | `policy.validate(ticket)?` |
 | `triage` | Split a batch into accepted and rejected rows with rejection indices. | `policy.triage(&tickets)?` |
@@ -130,6 +131,7 @@ impl Ticket {
 }
 
 let policy = Ticket::policy();
-let plan = Ticket::rule(|t| t.estimated()).order_by(|t| t.id);
+let estimated = policy.rule("ESTIMATE").expect("declared above");
+let plan = estimated.order_by(|t| t.id);
 let advice = IndexDialect::Postgres.advise_indexes([&plan]);
 ```

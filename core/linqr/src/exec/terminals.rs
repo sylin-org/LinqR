@@ -80,15 +80,15 @@ fn append_top_order<T: Queryable, O: Queryable, M: StagedMode, K: IntoOrder<O>, 
 
 impl<T: Queryable, Out, M> Plan<T, Out, M> {
     /// A saved audit selects every row violating any rule in `policy` (`Must` or `Warn`) and
-    /// attaches [`Policy::explain`](crate::policy::Policy::explain) diagnostics. Narrow with
-    /// [`Policy::only`](crate::policy::Policy::only) to audit a single severity.
+    /// attaches [`Policy::explain`] diagnostics. Narrow with
+    /// [`Policy::only`] to audit a single severity.
     #[cfg(feature = "policy")]
-    pub fn audit(&self, policy: &crate::policy::Policy<T>) -> Question<T, AuditOp<T>>
+    pub fn audit(&self, policy: &Policy<T>) -> Question<T, Policy<T>>
     where
         M: WholeRowMode,
     {
         let violations = Plan::<T>::from_logical(self.logical.clone()).then(&policy.audit_filter());
-        Question::new(violations.logical, AuditOp::new(policy.clone()))
+        Question::new(violations.logical, policy.clone())
     }
 
     /// Detached question fetching all selected rows.
@@ -219,7 +219,7 @@ impl<M, O> After<M> for SeekOp<O> {
     fn after(&self) -> Self { self.clone() }
 }
 #[cfg(feature = "policy")]
-impl<M: WholeRowMode, T: Queryable> After<M> for AuditOp<T> {
+impl<M: WholeRowMode, T: Queryable> After<M> for Policy<T> {
     type Decoder = Self;
     fn after(&self) -> Self {
         self.clone()
@@ -428,18 +428,18 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
         self.delivery.answer(self.source.resolve(), self.plan.reduce(build))
     }
 
-    /// Pushes a [`Policy`](crate::policy::Policy)'s negated rules (`Must` and `Warn`) down to
-    /// the source and attaches [`Policy::explain`](crate::policy::Policy::explain) diagnostics
+    /// Pushes a [`Policy`]'s negated rules (`Must` and `Warn`) down to
+    /// the source and attaches [`Policy::explain`] diagnostics
     /// to every row with at least one violation. Narrow with
-    /// [`Policy::only`](crate::policy::Policy::only) to audit a single severity.
+    /// [`Policy::only`] to audit a single severity.
     #[cfg(feature = "policy")]
     pub fn audit(
         self,
-        policy: &crate::policy::Policy<S::Entity>,
-    ) -> AnswerOf<S, Question<S::Entity, AuditOp<S::Entity>>, D>
+        policy: &Policy<S::Entity>,
+    ) -> AnswerOf<S, Question<S::Entity, Policy<S::Entity>>, D>
     where
         M: WholeRowMode,
-        D: Answer<S, Question<S::Entity, AuditOp<S::Entity>>>,
+        D: Answer<S, Question<S::Entity, Policy<S::Entity>>>,
     {
         self.delivery.answer(self.source.resolve(), self.plan.audit(policy))
     }

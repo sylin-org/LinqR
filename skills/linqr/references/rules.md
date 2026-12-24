@@ -52,6 +52,9 @@ For named rules, use `#[rules]` on an implementation and give each rule
 a stable code. See the [ticket policy](queries.md). For existing rules,
 check `linqr-garde` for struct validation and `linqr-cedar` for policy lifting.
 
+- `policy.rule(&finding.code)` borrows the condition for passing that
+  check. Handle an unknown code explicitly. Use `rule.failing()` to
+  select rows with the same problem under the caller’s existing grant.
 - Use `validate` or `triage` to enforce `#[must]` rules.
 - Use `audit(&policy)` to report both mandatory violations and warnings.
   Narrow the audit with `policy.only(RuleSeverity::Warn)` for warnings alone.

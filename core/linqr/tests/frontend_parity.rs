@@ -346,6 +346,9 @@ mod policy_tests {
         assert_eq!(warnings[0].code, "ORD_LARGE");
         assert_eq!(warnings[0].severity, RuleSeverity::Warn);
         assert_eq!(warnings[0].description, "Large order requires review");
+        let size = policy.rule(&warnings[0].code).unwrap();
+        assert!(!size.matches(&large).unwrap());
+        assert!(policy.rule("unknown").is_none());
         assert!(!warnings[0].clauses.is_empty());
 
         let linqr::policy::Rejected::Violations {
@@ -396,6 +399,10 @@ mod policy_tests {
         assert_eq!(must_audited[0].1[0].severity, RuleSeverity::Must);
 
         let warn_only = policy.only(RuleSeverity::Warn);
+        assert!(warn_only.rule("ORD_POS").is_none());
+        assert!(std::ptr::eq(warn_only.rule("ORD_LARGE").unwrap(), size));
+        let review = policy.passing().except(size);
+        assert_eq!(review.on(&orders).select(|o| o.id).all().unwrap(), [2]);
         let warn_audited = orders.audit(&warn_only).unwrap();
         assert_eq!(warn_audited.len(), 1);
         assert_eq!(warn_audited[0].0.id, 2);
@@ -1131,6 +1138,49 @@ fn enum_rename_all_and_per_variant_rename_preserve_declaration_order() {
     let by_q: Vec<u64> = ports.order_by(q!(|p| p.kind)).select(q!(|p| p.id)).all().unwrap();
     assert_eq!(by_closure, vec![2, 3, 1]);
     assert_eq!(by_q, vec![2, 3, 1]);
+}
+
+#[cfg(feature = "policy")]
+#[test]
+fn policy_composition_is_ordinary_rule_composition_with_independent_bindings() {
+    use linqr::policy::RuleError;
+    let min = Ticket::policy().must("min", "Minimum", |t| t.points >= 5).unwrap();
+    let large = Ticket::policy().warn("large", "Large", q!(|t| t.points >= 8)).unwrap();
+    let open = Ticket::rule(|t| t.open);
+    let rules = min.clone().and(&large).unwrap().must("open", "Open", open.test()).unwrap();
+    let five = rules.rule("min").unwrap();
+    let eight = rules.rule("large").unwrap();
+    let direct = five & &open;
+    let passing = rules.passing();
+    assert_eq!(passing.to_string(), direct.to_string());
+    assert_eq!(passing.params_unredacted(), direct.params_unredacted());
+    assert_eq!(passing.stages(), direct.stages());
+    assert_eq!(passing.params_unredacted(), [Scalar::I64(5)]);
+    assert_eq!(eight.params_unredacted(), [Scalar::I64(8)]);
+
+    let same = Ticket::policy().warn("again", "Another code", q!(|t| t.points >= 5)).unwrap();
+    assert!(matches!(rules.clone().and(&same), Err(RuleError::DuplicatePredicate)));
+    assert!(matches!(rules.clone().and(&min), Err(RuleError::DuplicateCode)));
+
+    let rows = (0..131).map(|id| Ticket { id, points: (id % 10) as i64, open: id % 3 != 0 })
+        .collect::<Vec<_>>();
+    let triage = rules.triage(&rows).unwrap();
+    let mut rejected = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let allowed = row.open && row.points >= 5;
+        assert_eq!(passing.matches(row).unwrap(), allowed);
+        assert_eq!(rules.validate(row).is_ok(), allowed);
+        if !allowed { rejected.push(i); }
+    }
+    assert_eq!(triage.rejected.iter().map(|(i, _)| *i).collect::<Vec<_>>(), rejected);
+    assert!(matches!(rules.validate_batch(&rows), Err(Rejected::Violations { violations, .. })
+        if violations == triage.violations));
+    assert_eq!(rules.failing().on(&rows).count().unwrap(), rejected.len());
+    for advisory in [large, Ticket::policy()] {
+        assert_eq!(advisory.passing().on(&rows).count().unwrap(), rows.len());
+        assert!(!advisory.failing().on(&rows).exists().unwrap());
+        assert!(advisory.validate_batch(&rows).is_ok());
+    }
 }
 
 #[cfg(feature = "policy")]

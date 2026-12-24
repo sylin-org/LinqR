@@ -1221,9 +1221,9 @@ pub trait LinqSource: Sized {
     fn audit(
         self,
         policy: &crate::policy::Policy<Self::Entity>,
-    ) -> AnswerOf<Self, Question<Self::Entity, crate::exec::AuditOp<Self::Entity>>>
+    ) -> AnswerOf<Self, Question<Self::Entity, crate::policy::Policy<Self::Entity>>>
     where
-        (): Answer<Self, Question<Self::Entity, crate::exec::AuditOp<Self::Entity>>>,
+        (): Answer<Self, Question<Self::Entity, crate::policy::Policy<Self::Entity>>>,
     {
         Query::start(self, Plan::new()).audit(policy)
     }
