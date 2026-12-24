@@ -37,6 +37,7 @@ The records below link each milestone to its implementation or measurements.
 | M11.5 | Predict answers and write questions in an unfamiliar domain | Agent pass complete | [Independent use](#m115--independent-use), [observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-answers) |
 | M11.6 | Remove duplicate ways to express limits, authority, JSON input and console clauses | Implemented | [Ablation](#m116--ablation), [quicksheet](QUICKSHEET.md) |
 | M12.0 | Teach rules, questions and answers through a changing queue | Implemented | [Public documentation](#m120--public-documentation), [ticket tour](wiki/Home.md) |
+| M12.1 | Give each operation one owner across totals, edits and rule differences | Implemented | [Semantic ownership](#m121--semantic-ownership), [reader study](#what-the-parcel-exercise-revealed) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -177,7 +178,7 @@ to capture local choices, change sources or test a whole group of children.
 Membership preserves each qualifying parent occurrence. `every` checks for the
 absence of a failing child. Count and sum use the existing grouped right input.
 When zero meets a threshold, the plan excludes failing groups so missing keys
-still qualify. Grouping and `summarize` keep their existing answer shapes.
+still qualify. Grouping and `aggregate` keep their existing answer shapes.
 
 `let ids = paid.without(&lines).select(|o| o.id).all();` saves both roles.
 `(&orders, &items).ask(&ids)?` supplies their handles and scopes in order.
@@ -262,7 +263,7 @@ count equal. A keyed view delivers the exit and entry together.
 | `feed.changes(&count)` | `feed.running().ask(&count)` | The same fold answers inline questions such as `feed.running().query(open.test()).count()`. |
 | `feed.sliding_window_count(&open, minute, capacity)` | `feed.window(minute, capacity).ask(&count)` | Explicit ticks count matches in `(t − minute, t]`. Capacity limits retained timestamps. A page cannot define membership. |
 | `table.watch_on(&points, signals)` | `table.follow(signals).ask(&points)` | One initial read plus one serialized read per signal. Suppress equal answers after reading. |
-| `rule.classify(before, after)` or `rule.transition(before, after)` | `rule.change(before, after)?` | Match `Some(Delta::Entered(row))`, `Modified`, `Exited` or `None` directly. The router uses the same operation. |
+| `rule.classify(before, after)` or `rule.transition(before, after)` | `Delta::matching(&rule, before, after)?` | Match `Some(Delta::Entered(row))`, `Modified`, `Exited` or `None` directly. The router uses the same operation. |
 | `watch_keyed_on(table, &plan, key, signals, n)` | `plan.on(table.follow(signals)).changes(n)?` | Whole entities use `HasKey::key` in declaration order. Implement it for manual keys. For projections use `changes_by(n, key)`. Incomplete plans fail at construction. |
 | `KeyedChanges::new(input, n)` or `watch_keyed_snapshots(signals, n, read)` | `KeyedView::new(n).snapshots(input)` or `view.follow(signals, read)` | One subscription owns its visible state. Ready invalidations during a pending keyed read coalesce into one follow-up. |
 | `reconcile_keyed`, `validate_keyed_snapshot` and `KeyedCdcState::apply_snapshot` | `view.refresh(snapshot)?` | Validate and reconcile a complete answer. Use `view.reset(snapshot)?` to force replacement. |
@@ -474,7 +475,7 @@ before relying on a particular first row.
 | 04 | Same priority rule elsewhere | `urgent.on(&other).exists()?` | False there. Here, `urgent.on(&tickets).count()?` gives 2. Neither read consumes the rule. |
 | 05 | Work per owner | `queue.group_by(\|t\| t.owner).select(\|g\| (g.key, g.count(), g.sum(\|t\| t.points))).all()?` | Owner 7 has two tickets worth 13. Owner 9 has one worth 8. |
 | 06 | Paid item value | `paid.join(items.on(\|o, i\| o.id == i.order_id)).sum(\|_, i\| i.item_value * i.item_count)?` | 35. Every matching pair contributes, including duplicate items. |
-| 09 | One consistent total | `queue.summarize(\|g\| (g.count(), g.sum(\|t\| t.points)))?` | (3, 21) in one answer. No second read. |
+| 09 | One consistent total | `queue.aggregate(\|g\| (g.count(), g.sum(\|t\| t.points)))?` | (3, 21) in one answer. No second read. |
 | 10 | Paid orders awaiting items | `paid.without(items.on(\|o, i\| o.id == i.order_id)).select(\|o\| o.id).all()?` | Each qualifying parent ID once per parent, regardless of other parents’ item counts. |
 | 11 | Name a calculation | `let value = OrderItem::value(\|i\| i.item_value * i.item_count);` | Use `items.select(&value).all()?` or `items.sum(&value)?`. No proxy type. |
 | 20 | Shipped value above 30 | `orders.with(lines.on(&items).query(shipped.test()).sum(&value).above(30)).all()?` | Only shipped value counts. Exactly 30 and no items both fail. Group by the declared relationship. |
@@ -522,7 +523,7 @@ before relying on a particular first row.
 | A4 | Different owners | `queue.select(\|t\| t.owner).distinct().all()?` | 7 and 9. Duplicate values disappear after projection. |
 | A5 | Look up an entity | `tenant_tickets.find((tenant, id)).await?` | Optional row by the declared composite key. A hidden row is absent. |
 | A6 | Are all items ready? | `orders.with(lines.on(&items).every(\|i\| i.ready)).all()?` | An empty set satisfies every. Also require `with(lines.on(&items))` for nonempty orders. |
-| A7 | No measurements | `samples.summarize(\|g\| (g.min(read), g.max(read), g.avg(read)))?` | Three absent values on empty input. No fabricated zero. |
+| A7 | No measurements | `samples.aggregate(\|g\| (g.min(read), g.max(read), g.avg(read)))?` | Three absent values on empty input. No fabricated zero. |
 | A8 | Keep rows or move them | `let rows = open.on(&tickets).all()?;` | Borrowed tickets stay borrowed. `open.on(tickets.into_source()).all()?` moves owned matches. |
 | A9 | Edit this collection | `tickets.retain_matching(open.test())?;` | An explicit mutation. The caller keeps the same collection. On error leave it unchanged. |
 | A10 | Collect a set | `queue.select(\|t\| t.owner).collect::<BTreeSet<_>>()?` | The caller chooses the destination and its ordering. Choose a map for the last value per key in the requested order, or groups to retain all members. |
@@ -551,7 +552,7 @@ before relying on a particular first row.
 | E4 | Observe without retaining | `open.on(&table).observe(&mut observer).for_each(send).await?` | One lifecycle per execution. Observe progress and the final outcome without collecting rows. |
 | L1 | Count arrivals so far | `feed.running().query(open.test()).count()` | A repeated match increments twice. No rescan or assumed initial table. |
 | L2 | Count the last minute | `feed.window(minute, capacity).count()` | At time t include (t − minute, t]. Replay uses the same supplied time. Refuse a backwards clock. |
-| L3 | Classify a change | `urgent.change(Some(&old), Some(&new))?` | An edit from 5 to 8 on an open ticket enters. Closing it exits. |
+| L3 | Classify a change | `Delta::matching(&urgent, Some(&old), Some(&new))?` | An edit from 5 to 8 on an open ticket enters. Closing it exits. |
 | L4 | Find interested subscribers | `router.route(&event)?` | Return matching subscriptions. A routed insert is still subject to its checked presentation. |
 | L5 | Observe a complete selection | `table.follow(signals).query(urgent.test()).changes(capacity)?` | Initial keyed baseline, then visible differences after each refresh. Require a stable key and a complete result. |
 | L6 | Compare complete snapshots | `view.refresh(snapshot)?` | A missing key exits. An unchanged projected value stays silent. A page cannot stand in for a snapshot. |
@@ -985,8 +986,8 @@ redeclared the two supplied versions and expressed uncertainty about
 whether `answers` consumed the permit. It borrows the permit. These are
 qualitative observations.
 
-**What changed.** Keep `summarize` as the single multi-measure terminal.
-Index it under aggregates. Keep tool discovery and JSON checking on the
+**Decision at M11.5.** We kept `summarize` and indexed it under aggregates.
+[The parcel exercise](#what-the-parcel-exercise-revealed) led us to revisit that choice. Keep tool discovery and JSON checking on the
 same questions. A second tool builder would duplicate authority and limits.
 Remove the separate keyed constructor and the unlabelled integer that
 represented a complete snapshot. One `answers` method accepts either
@@ -1054,6 +1055,70 @@ Use the [observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-ans
 to test whether a new reader can transfer those choices to another domain.
 Running the examples verifies the answers. It cannot establish how easily
 someone will find them.
+
+### What the parcel exercise revealed
+
+At `8545bcf`, three independent agents (Codex, Claude Haiku 5.5 and GLM 5.3)
+worked through a parcel depot with two docks. They predicted an ordered
+result, an empty answer and the read at `ask` correctly. All three guessed
+`aggregate` for count and weight, as the readers at M11.5 had. None got
+both measures from the README alone.
+
+With public guides and no compiler feedback, 10 of 15 first attempts met
+the full request. Each reader tried all five tasks.
+
+| Task | Passed | What mattered |
+| --- | ---: | --- |
+| Reuse one question for the depot and dock 1 | 3/3 | The answers were `(3, 150)` and `(2, 60)`. |
+| Consume arrivals and leave a SQLite watch unpolled | 1/3 | Two readers drained the finite watch. A live watch could keep them waiting. |
+| Describe and run a bounded JSON tool | 3/3 | A one-row limit let the caller count four rows and refused a request for two rows. |
+| Refuse a partial snapshot and compare visible IDs | 2/3 | A whole-row comparison reported a weight change even though the ID stayed the same. |
+| Find new matches and generate a possible example | 1/3 | One reader queried a proof result. Another asked a rule for a witness directly. |
+
+The most revealing mistake compiled. A reader fixed the weight edit by
+matching and projecting each row manually. Moving the fixture to dock 2
+exposed a false exit for a listener confined to dock 1. The permitted
+selection stayed silent on both versions of that test.
+
+Six fresh sessions tried two README edits. Naming the method in a link
+helped one of three write the aggregate. A worked expression gave all
+three the right measures, but only one reused the question across scopes.
+The other two tried to combine rules with `local.and(&bulky)`. The README
+now shows the same question asked twice. These small, agent-only trials
+suggest where to look. They do not measure human usability or establish
+that the revised API is easier to discover.
+
+## M12.1 — Semantic ownership
+
+A question names the measures. The source supplies the scope. A selection
+knows what the listener can see. A rule describes a set of possible rows,
+so one difference works both on stored data and in the verifier.
+
+| Before | Now |
+| --- | --- |
+| `plan.summarize(build)`, `summarize_fields` | `plan.aggregate(build)`, `aggregate_fields`. Use the same verb on bound sources and joins. |
+| JSON `summarize` or grouped `aggregates` | One `aggregate` map. Add `group_by` to get one answer per key. Without measures, `group_by` still returns the keys. |
+| `rule.change(before, after)?` | For a listener, call `selection.change(before, after)?`. For complete source rows, use `Delta::matching(&rule, before, after)?`. |
+| `current.compare(&proposed).added` | `let added = proposed.except(&current);` then `added.is_satisfiable()`. Ask `added.count()` to measure actual impact. Reverse the operands for removals. |
+
+The [README tests](tests/cases.rs) check both totals under different
+scopes. The [wire tests](../adapters/linqr-wire/tests/wire.rs) add keys
+to the same measures and check discovery against execution. The
+[listener test](../integration/tests/keyed_changes.rs) distinguishes an
+invisible edit, a visible exit and a row outside the grant. The
+[ticket example](../examples/tickets/examples/rule_change.rs) generates
+a newly eligible ticket and runs the same rule against three sources.
+
+**Replay.** All three original cold attempts still failed to compile.
+Two tried to read fields from the group. One called `sum()` without a
+selector after projecting a weight. The verb alone solves only part of
+the problem. The README shows both closure arguments and reuses the
+question under a different scope.
+
+The original whole-row listener mistake now fails at compile time.
+After applying the changes above to the readers’ code for totals, visible
+edits and rule differences, all nine cases passed the parcel assertions.
+That checks the migration. Discoverability still needs a fresh trial.
 
 ## Path to 1.0.0
 

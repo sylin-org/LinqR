@@ -28,7 +28,7 @@ On the execution side, sources split one query lifecycle across seven traits (`E
 
 3. **Composable tap observers and unified async/stream materializers.**
    - Allow `on_start`, `on_each`, and `on_percent` taps to attach to flows that materialize into containers (`Vec`, `Option`, sets, maps), `Pager`, or `.watch()` (`Discard -> Progress`), pre-allocating container capacity when `RunFacts::output_total` is known.
-   - Back async sources (`AsyncMongoCollection`, `AsyncSqliteDb`, `Feed`) with real `core::future::Future` execution over cursor opening and scalar demands (`linqr` remains free of async-runtime dependencies), giving `AsyncMongoCollection`, `AsyncSqliteDb`, and `Feed` full terminal parity (`.all()`, `.one()`, `.count()`, `.exists()`, `.at_least()`, `.is_unique()`, `.sum()`, `.summarize()`, `.paging()`, `.watch()`).
+   - Back async sources (`AsyncMongoCollection`, `AsyncSqliteDb`, `Feed`) with real `core::future::Future` execution over cursor opening and scalar demands (`linqr` remains free of async-runtime dependencies), giving `AsyncMongoCollection`, `AsyncSqliteDb`, and `Feed` full terminal parity (`.all()`, `.one()`, `.count()`, `.exists()`, `.at_least()`, `.is_unique()`, `.sum()`, `.aggregate()`, `.paging()`, `.watch()`).
 
 4. **Shared-arena `Policy<T>` and streaming `audit`.**
    - Store all rules of a `Policy<T>` in one shared `PlanArena` so common subexpressions hash-cons once, add `Policy::merge`, retain `&'static ColumnDef` references on traced `Clause`s with human scalar formatting, and trace all non-fallible-guarded `And` conjuncts so multi-field validation (`explain` and `linqr-garde`) reports every broken field in one pass.

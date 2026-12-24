@@ -91,7 +91,7 @@ mod readme {
         example!(net_exit);
         assert!(matches!(change, Some(Delta::Exited(_))));
         assert!(matches!(
-            waiting.change(Some(&after), Some(&before))?,
+            Delta::matching(&waiting, Some(&after), Some(&before))?,
             Some(Delta::Entered(row)) if std::ptr::eq(row, &before)
         ));
 
@@ -100,7 +100,7 @@ mod readme {
         example!(net_moves);
         assert_eq!((added, removed), (vec![42], vec![41]));
         example!(net_witness);
-        let witness = difference.added.materialize()?.expect("a seven-point ticket");
+        let witness = difference.is_satisfiable().materialize()?.expect("a seven-point ticket");
         assert!(!proposed.matches(&witness)? && broader.matches(&witness)?);
         for t in &tickets {
             assert_eq!(proposed.matches(t)?, broader.matches(t)?);
@@ -228,10 +228,11 @@ mod readme {
         }
         example!(readme_rule);
         answers("readme_rule", &[&format!("result: {now}")]);
-        assert_eq!(tickets.query(|t| t.open).count()?, 3);
         example!(readme_queue);
         answers("readme_queue", &[&format!("result: {queue:?}")]);
         assert_eq!((now, queue), (2, vec![41, 43]));
+        example!(readme_totals);
+        assert_eq!((overall, visible), ((2, 16), (1, 13)));
 
         let db = linqr_sqlite::Sqlite::in_memory()?;
         let table = db.create_table::<Ticket>()?;
@@ -372,7 +373,7 @@ mod wiki {
         example!(wiki_ids);
         assert_eq!((added, removed), (vec![42], vec![41]));
         example!(wiki_proof);
-        assert!(change.added.witness().is_some());
+        assert!(possible.witness().is_some());
         Ok(())
     }
 

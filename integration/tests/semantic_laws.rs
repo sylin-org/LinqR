@@ -188,7 +188,7 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
     // A stale expression ID could produce a panic or a plausible, wrong total.
     let base = Ticket::plan().query(|t| t.points < 30);
     let question = base
-        .summarize(|g| (g.count(), g.sum(|t| t.points * 3), g.sum(|t| t.id + 7)));
+        .aggregate(|g| (g.count(), g.sum(|t| t.points * 3), g.sum(|t| t.id + 7)));
     let feed = || Feed::new(stream::iter(tickets()));
     for cutoff in [0, 5, 12] {
         let scope = Ticket::rule(|t| t.title.starts_with("item") && t.id >= cutoff);
@@ -225,7 +225,7 @@ async fn scoped_summaries_keep_their_original_expressions() -> anyhow::Result<()
         assert_eq!(answers, prefixes);
         let grouped = base
             .distinct()
-            .summarize(|g| (g.count(), g.sum(|t| t.points * 3), g.sum(|t| t.id + 7)));
+            .aggregate(|g| (g.count(), g.sum(|t| t.points * 3), g.sum(|t| t.id + 7)));
         assert_eq!(rows.under(&scope).ask(&grouped)?, expected);
         assert_eq!(table.under(&scope).ask(&grouped).await?, expected);
     }
@@ -692,8 +692,8 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
     let feed = || Feed::new(stream::iter(rows.clone()));
     let projected = Ticket::plan().select(|t| (t.points, 12 / (t.id - 5)));
     let count = projected.count();
-    let summary = projected.summarize(|g| g.count());
-    let pair = projected.summarize(|g| (g.count(), g.sum(|x| x.0)));
+    let summary = projected.aggregate(|g| g.count());
+    let pair = projected.aggregate(|g| (g.count(), g.sum(|x| x.0)));
     let sum = projected.sum(|x| x.0);
     macro_rules! check {
         ($q:expr) => {{
@@ -725,12 +725,12 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
     check!(summary);
     check!(pair);
     check!(sum);
-    check!(projected.summarize(|g| g.min(|x| x.0)));
+    check!(projected.aggregate(|g| g.min(|x| x.0)));
     let grouped = Ticket::plan()
         .group_by(|t| t.id)
         .select(|g| g.key)
         .select(|id| 12 / (*id - 5))
-        .summarize(|g| g.count());
+        .aggregate(|g| g.count());
     assert_eq!(rows.ask(&grouped), Err(EvalError::DivisionByZero));
     assert!(matches!(
         (&table).ask(&grouped).await,
@@ -742,10 +742,10 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
     ));
     check!(Ticket::plan()
         .select(|t| (12 / (t.id - 2), t.id + i64::MAX))
-        .summarize(|g| g.count()));
+        .aggregate(|g| g.count()));
     let last = projected
         .skip(2)
-        .summarize(|g| (g.count(), g.sum(|x| x.0)));
+        .aggregate(|g| (g.count(), g.sum(|x| x.0)));
     assert_eq!(rows.ask(&last)?, (1, 30));
     assert_eq!((&table).ask(&last).await?, (1, 30));
     assert_eq!((&json).ask(&last)?, (1, 30));
@@ -753,13 +753,13 @@ async fn composed_reductions_observe_checked_output_in_order() -> anyhow::Result
     assert_eq!(
         projected.on(&rows)
             .take(1)
-            .summarize(|g| g.count())?,
+            .aggregate(|g| g.count())?,
         1
     );
     assert_eq!(
         projected.on(&rows)
             .select(|v| v.0)
-            .summarize(|g| g.count())?,
+            .aggregate(|g| g.count())?,
         3
     );
     Ok(())

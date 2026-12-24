@@ -105,13 +105,13 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
     assert_eq!(entries.order_by(|r| r.seq.desc()).sum(|r| r.amount), Ok(i64::MAX));
 
     assert_eq!(
-        entries.order_by(|r| r.seq).summarize(|g| (g.count(), g.sum(|r| r.amount))),
+        entries.order_by(|r| r.seq).aggregate(|g| (g.count(), g.sum(|r| r.amount))),
         Ok((3, i64::MAX))
     );
     assert_eq!(
         entries
             .order_by(|r| r.seq.desc())
-            .summarize(|g| (g.count(), g.sum(|r| r.amount))),
+            .aggregate(|g| (g.count(), g.sum(|r| r.amount))),
         Ok((3, i64::MAX))
     );
 
@@ -152,7 +152,7 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
     ];
     assert_eq!(signed_overflow.sum(|r| r.amount), Err(EvalError::ArithmeticOverflow));
     assert_eq!(
-        signed_overflow.summarize(|g| (g.count(), g.sum(|r| r.amount))),
+        signed_overflow.aggregate(|g| (g.count(), g.sum(|r| r.amount))),
         Err(EvalError::ArithmeticOverflow)
     );
     assert_eq!(
@@ -175,7 +175,7 @@ fn associative_integer_sum_is_order_independent_and_checks_final_bounds() {
     ];
     assert_eq!(unsigned_overflow.sum(|r| r.amount), Err(EvalError::ArithmeticOverflow));
     assert_eq!(
-        unsigned_overflow.summarize(|g| (g.count(), g.sum(|r| r.amount))),
+        unsigned_overflow.aggregate(|g| (g.count(), g.sum(|r| r.amount))),
         Err(EvalError::ArithmeticOverflow)
     );
 }
@@ -601,5 +601,5 @@ fn related_queries_keep_their_inputs_across_filters_and_terminals() {
     let page = chosen.query(|o| o.id == 10).order_by(|o| o.tenant).skip(1).take(1);
     assert_eq!(sources.ask(&page.select(|o| o.tenant).first()).unwrap(), Some(2));
     assert_eq!(sources.ask(&chosen.sum(|o| o.id)).unwrap(), 20);
-    assert_eq!(sources.ask(&chosen.summarize(|g| (g.count(), g.sum(|o| o.id)))).unwrap(), (2, 20));
+    assert_eq!(sources.ask(&chosen.aggregate(|g| (g.count(), g.sum(|o| o.id)))).unwrap(), (2, 20));
 }

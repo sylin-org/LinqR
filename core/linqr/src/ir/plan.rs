@@ -112,7 +112,7 @@ impl WholeRowMode for WholeRow {}
 /// A statically guaranteed filter-only plan over `T`.
 pub type Rule<T> = Plan<T, T, Predicate>;
 
-/// A change between two visible answers. See [`Rule::change`] and [`Delta::between`].
+/// A change between two visible answers. See [`Delta::matching`] and [`Delta::between`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta<R> {
     Entered(R),
@@ -131,7 +131,24 @@ impl<R> Delta<R> {
             .unwrap_or_else(|never| match never {})
     }
 
-    pub(crate) fn try_between<E>(
+    /// Compare whole rows that match `rule`, including every queryable field.
+    /// For a permitted projection, use the selection's `change` instead. Only
+    /// the selection knows which fields and rows this listener can see.
+    pub fn matching<T: Queryable>(
+        rule: &Rule<T>,
+        before: Option<R>,
+        after: Option<R>,
+    ) -> Result<Option<Self>, EvalError>
+    where
+        R: std::borrow::Borrow<T>,
+    {
+        let (before, after) = rule.members(before, after)?;
+        Self::try_between(before, after, |a, b| {
+            Ok(a.borrow().try_leaf_scalars()? == b.borrow().try_leaf_scalars()?)
+        })
+    }
+
+    fn try_between<E>(
         before: Option<R>,
         after: Option<R>,
         equal: impl FnOnce(&R, &R) -> Result<bool, E>,
@@ -391,13 +408,13 @@ impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
     }
 
     /// Computes runtime-selected whole-query aggregate measures into a single [`ScalarRow`].
-    pub fn summarize_fields(
+    pub fn aggregate_fields(
         mut self,
         aggs: &[FieldAggregate],
     ) -> Result<crate::Question<T, crate::question::Measures<ScalarRow>>, DecodeError> {
         if aggs.is_empty() {
             return Err(DecodeError::new(
-                "summarize_fields requires at least one aggregate",
+                "aggregate_fields requires at least one aggregate",
             ));
         }
         let mut built = Vec::with_capacity(aggs.len());

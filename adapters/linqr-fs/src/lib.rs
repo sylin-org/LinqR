@@ -323,7 +323,7 @@ pub trait FileChanges {
 }
 
 /// Existing matches arrive as `Delta::Entered`. Subsequent OS events classify transitions
-/// with [`Rule::change`] into [`Delta::Entered`],
+/// with [`Delta::matching`] into [`Delta::Entered`],
 /// [`Delta::Modified`], and [`Delta::Exited`].
 pub trait Deltas {
     fn deltas(self) -> DeltaStream;

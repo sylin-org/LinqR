@@ -134,8 +134,8 @@ eight. Does it enter or leave?
 ```rust
 let before = Some(&tickets[1]);
 let after = Some(&revised[1]);
-let queue_change = priority_backlog.change(before, after)?;
-let impact_change = added.change(before, after)?;
+let queue_change = Delta::matching(&priority_backlog, before, after)?;
+let impact_change = Delta::matching(&added, before, after)?;
 ```
 
 Ticket 2 enters the current queue. It leaves `added` because it now qualifies under both rules.
@@ -255,7 +255,7 @@ assert_eq!(pages.next()?, None);
 <!-- example: backlog -->
 ```rust
 let backlog = Ticket::rule(|t| t.open);
-let workload = backlog.summarize(|g| (g.count(), g.sum(|t| t.points)));
+let workload = backlog.aggregate(|g| (g.count(), g.sum(|t| t.points)));
 let (count, points) = tickets.ask(&workload)?;
 assert_eq!((count, points), (3, 21));
 ```
@@ -543,7 +543,7 @@ To request an optional ID, finish with `first()` instead.
 
 <!-- example: exposure_totals -->
 ```rust
-let totals = long.summarize(|g| (g.count(), g.sum(|f| f.seconds)));
+let totals = long.aggregate(|g| (g.count(), g.sum(|f| f.seconds)));
 let overall = frames.ask(&totals)?;
 let western = frames.under(&west).ask(&totals)?;
 ```

@@ -283,7 +283,7 @@
         let summary = (&orders)
             .scoped(|o| o.region == "NA")
             .under(&guard.on(&finance))
-            .summarize(|g| (
+            .aggregate(|g| (
                 g.count(),
                 g.sum(|o| o.budget),
                 g.min(|o| o.budget),
@@ -308,7 +308,7 @@
         let err = block_on_ready(
             mock_denied_op
                 .under(&guard.on(&low))
-                .summarize(|g| (g.count(), g.sum(|o| o.budget)))
+                .aggregate(|g| (g.count(), g.sum(|o| o.budget)))
                 .into_future(),
         )
         .unwrap_err();

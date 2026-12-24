@@ -163,7 +163,7 @@ fn explicit_query_translates_decimal_division_with_a_field_divisor() {
 }
 
 #[test]
-fn joined_streams_feed_group_by_summarize_distinct_watch_paging_and_zero_copy_pairs() {
+fn joined_streams_feed_group_by_aggregate_distinct_watch_paging_and_zero_copy_pairs() {
     let accounts = vec![
         LedgerAccount {
             id: 1,
@@ -278,12 +278,12 @@ fn joined_streams_feed_group_by_summarize_distinct_watch_paging_and_zero_copy_pa
         ]
     );
 
-    // 4. Join -> `.select(..)` -> `.summarize(..)` + `.paging()` + `BTreeMap`:
+    // 4. Join -> `.select(..)` -> `.aggregate(..)` + `.paging()` + `BTreeMap`:
     let summary = t10_accounts
         .clone()
         .join(t10_entries.clone().on(|a, e| a.id == e.account_id))
         .select(|_, e| e.unit_price * e.quantity)
-        .summarize(|g| (g.count(), g.sum(|v| *v), g.min(|v| *v), g.max(|v| *v)))
+        .aggregate(|g| (g.count(), g.sum(|v| *v), g.min(|v| *v), g.max(|v| *v)))
         .unwrap();
     assert_eq!(
         summary,

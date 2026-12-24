@@ -77,7 +77,7 @@ fn direct_answers_on_collections_and_saved_questions() -> Result<(), EvalError> 
     assert_eq!(set.len(), 4);
     assert!(items.query(|i| !i.active).exists()?);
     assert_eq!(active.on(&items).sum(|i| i.price * i.qty)?, 250);
-    let summary = active.summarize(|g| (g.count(), g.sum(|i| i.score), g.max(|i| i.price)));
+    let summary = active.aggregate(|g| (g.count(), g.sum(|i| i.score), g.max(|i| i.price)));
     assert_eq!(items.as_slice().ask(&summary)?, (4, 220, Some(40)));
     let page = items.order_by(|i| (i.score.desc(), i.id)).seek_after(None, 2).unwrap();
     assert_eq!(page.items.iter().map(|i| i.id).collect::<Vec<_>>(), [42, 50]);

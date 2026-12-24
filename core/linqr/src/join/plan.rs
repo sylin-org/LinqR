@@ -138,10 +138,10 @@ impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
         self.map(|p| p.sum(f))
     }
 
-    pub fn summarize<Sh: SummaryShape>(&self, build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh)
+    pub fn aggregate<Sh: SummaryShape>(&self, build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh)
         -> MultiPlan<P, Question<T, Measures<Sh::Out>>>
     where O: Queryable {
-        self.map(|p| p.summarize(build))
+        self.map(|p| p.aggregate(build))
     }
 
     pub fn select<V: IntoSelect<O>>(&self, f: impl Fn(&O::Proxy) -> V)

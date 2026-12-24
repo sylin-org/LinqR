@@ -411,14 +411,14 @@ fn merge_delta(
     let mut upserts = BTreeMap::new();
     for (key, file) in current {
         let prev = old.remove(&key);
-        if let Some(delta) = filter.change(prev, Some(file.clone()))? {
+        if let Some(delta) = Delta::matching(filter, prev, Some(file.clone()))? {
             upserts.insert(key.clone(), delta);
         }
         remaining.insert(key, file);
     }
     let mut removed = Vec::with_capacity(old.len());
     for (_, prev) in old {
-        if let Some(delta) = filter.change(Some(prev), None)? {
+        if let Some(delta) = Delta::matching(filter, Some(prev), None)? {
             removed.push(delta);
         }
     }

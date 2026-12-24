@@ -234,12 +234,6 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
                 WireTerminal::Count => Intent::Count(plan.count()),
                 WireTerminal::Exists => Intent::Exists(plan.exists()),
             }
-        } else if let Some(summary) = &request.summarize {
-            let (names, aggs) = resolve_wire_aggs(schema, summary, &mut rec)?;
-            Intent::Summary(
-                plan.summarize_fields(&aggs).map_err(|e| WireError::QueryComplexity(e.to_string()))?,
-                names,
-            )
         } else if let Some(keys) = &request.group_by {
             let (ids, aggs, order, names, take) =
                 resolve_group_specs(schema, request, keys, &mut rec, self.limit)?;
@@ -249,6 +243,12 @@ impl<T: Queryable> Questions for Requests<T, WireLimits> {
                     .skip(request.skip)
                     .take(take)
                     .all(),
+                names,
+            )
+        } else if let Some(summary) = &request.aggregate {
+            let (names, aggs) = resolve_wire_aggs(schema, summary, &mut rec)?;
+            Intent::Summary(
+                plan.aggregate_fields(&aggs).map_err(|e| WireError::QueryComplexity(e.to_string()))?,
                 names,
             )
         } else if request.distinct {

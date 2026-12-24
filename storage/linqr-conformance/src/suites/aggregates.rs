@@ -69,7 +69,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         .skip(1)
         .take(2)
         .select(|w| w.points);
-    let summary = selection.summarize(|g| (g.count(), g.sum(|points| *points)));
+    let summary = selection.aggregate(|g| (g.count(), g.sum(|points| *points)));
     let (tpl, params) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
     let want = eval_fused_aggregate(&tpl, &params, work).expect("valid summary fixture");
     outcomes.push(match driver.execute_aggregate(work, &tpl, &params) {
@@ -83,7 +83,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
     });
 
     let summary_sel = WorkItem::plan().order_by(|w| w.id).select(|w| w.points);
-    let summary = summary_sel.summarize(|g| (g.count(), g.sum(|points| *points)));
+    let summary = summary_sel.aggregate(|g| (g.count(), g.sum(|points| *points)));
     let (tpl, params) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
     let want = eval_fused_aggregate(&tpl, &params, &extremes).expect("valid associative summary");
     assert_eq!(want, vec![Scalar::U64(3), Scalar::I64(i64::MAX)]);
@@ -109,7 +109,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
     });
 
     // WholeQueryExtremesAndAvg: `min`, `max` (including declaration-order enums & empty/null populations),
-    // `avg`, and multi-measure `summarize`.
+    // `avg`, and multi-measure `aggregate`.
     {
         let check_agg = |outcomes: &mut Vec<TckOutcome>,
                          case_name: &'static str,
@@ -142,7 +142,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
             item.points = points;
         }
         let pair = WorkItem::plan().order_by(|w| w.id).select(|w| (w.points, w.points + 0));
-        let means = pair.summarize(|g| (g.avg(|w| w.0), g.avg(|w| w.1)));
+        let means = pair.aggregate(|g| (g.avg(|w| w.0), g.avg(|w| w.1)));
         check_agg(outcomes, "equivalent_integer_means", &cancellation, means.plan());
 
         // A mean is finite even when neither the naive total nor the raw
@@ -150,7 +150,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         let values = [(1, f64::MAX), (2, f64::MAX), (3, -f64::MAX)]
             .map(|(id, ratio)| Measurement { id, ratio, level: 0.0, drift: None });
         let plan = Measurement::plan().order_by(|m| m.id).select(|m| m.ratio);
-        let mean = plan.summarize(|g| g.avg(|v| *v));
+        let mean = plan.aggregate(|g| g.avg(|v| *v));
         let (tpl, params) = lower_to_physical(None, mean.plan(), Fetch::All).unwrap();
         let target = f64::MAX / 3.0;
         let capability = CapabilityTag::WholeQueryExtremesAndAvg;
@@ -169,7 +169,7 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         let open_proj = WorkItem::plan()
             .query(|w| !w.done)
             .select(|w| (w.points, w.meta.priority, w.meta.reviewer));
-        let open = open_proj.summarize(|g| (
+        let open = open_proj.aggregate(|g| (
             g.count(), (g.min(|w| w.0), g.max(|w| w.0), g.avg(|w| w.0)),
             (g.min(|w| w.1), g.max(|w| w.1)), (g.min(|w| w.2), g.max(|w| w.2)),
         ));
@@ -179,14 +179,14 @@ pub(crate) fn aggregates<D: ConformanceTarget>(
         let empty_proj = WorkItem::plan()
             .query(|w| w.id > 9_999)
             .select(|w| (w.points, w.meta.priority));
-        let empty = empty_proj.summarize(|g| (
+        let empty = empty_proj.aggregate(|g| (
             g.count(), g.min(|w| w.0), g.max(|w| w.0), g.avg(|w| w.0), g.min(|w| w.1),
         ));
         check_agg(outcomes, "whole_query_empty_extremes_and_avg", work, empty.plan());
 
         // 3. Non-empty population where the nullable measure is all-null (`count = 3`, `min/max = Null`).
         let all_null_rev = WorkItem::plan().query(|w| w.meta.reviewer.is_none())
-            .summarize(|g| (g.count(), g.min(|w| w.meta.reviewer), g.max(|w| w.meta.reviewer)));
+            .aggregate(|g| (g.count(), g.min(|w| w.meta.reviewer), g.max(|w| w.meta.reviewer)));
         check_agg(outcomes, "whole_query_all_null_measure_extremes", work, all_null_rev.plan());
     }
 

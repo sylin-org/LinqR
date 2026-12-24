@@ -1,7 +1,7 @@
 //! Save a complete question and execute it against any compatible source.
 //!
 //! A [`Question`] combines a detached [`LogicalPlan`] over `T` with a terminal `K`
-//! (`all`, `first`, `count`, `exists`, `every`, `none`, `sum`, `summarize`, `seek_after`, etc.).
+//! (`all`, `first`, `count`, `exists`, `every`, `none`, `sum`, `aggregate`, `seek_after`, etc.).
 //! Call `source.ask(&question)` to get a result on sync sources or a future on async sources.
 
 use crate::ir::{AggregateOp, LogicalPlan, Plan};

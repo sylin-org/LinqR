@@ -272,7 +272,7 @@ pub(crate) fn decimal<D: ConformanceTarget>(
             .query(|l| l.id == 2 || l.id == 4 || l.id == 7 || l.id == 9)
             .order_by(|l| l.id)
             .select(|l| (l.unit_price, l.rebate));
-        let summary = dyadic_sel.summarize(|g| (
+        let summary = dyadic_sel.aggregate(|g| (
             g.count(), g.sum(|v| v.0), (g.min(|v| v.0), g.max(|v| v.0), g.avg(|v| v.0)),
             (g.min(|v| v.1), g.max(|v| v.1)),
         ));
@@ -303,7 +303,7 @@ pub(crate) fn decimal<D: ConformanceTarget>(
         let empty_dec_sel = LedgerLine::plan()
             .query(|l| l.id > 9_999)
             .select(|l| l.unit_price);
-        let empty = empty_dec_sel.summarize(|g| (
+        let empty = empty_dec_sel.aggregate(|g| (
             g.count(), g.sum(|v| *v), g.min(|v| *v), g.max(|v| *v), g.avg(|v| *v),
         ));
         let expected_empty_dec = eval_unfused_aggregate(None, empty.plan(), &dec_lines).unwrap();

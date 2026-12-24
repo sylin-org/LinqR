@@ -453,11 +453,11 @@ fn proptest_pipeline_equivalence() {
         prop_assert_eq!(bound.on(&dataset).sum(|p| p.price), Ok(total));
         let population = dataset.iter().filter(|p| p.available && p.price < threshold).skip(1).take(5);
         let expected_summary = (population.clone().count() as u64, population.filter_map(|p| p.discount).sum::<i64>());
-        prop_assert_eq!(bound.on(&dataset).summarize(|g| (g.count(), g.sum(|p| p.discount))), Ok(expected_summary));
+        prop_assert_eq!(bound.on(&dataset).aggregate(|g| (g.count(), g.sum(|p| p.discount))), Ok(expected_summary));
         prop_assert_eq!(dataset.query(q!(|p| p.available && p.price < threshold)).skip(1).take(5)
-            .summarize(|g| (g.count(), g.sum(q!(|p| p.discount)))), Ok(expected_summary));
+            .aggregate(|g| (g.count(), g.sum(q!(|p| p.discount)))), Ok(expected_summary));
 
-        let summary = bound.summarize(|g| (g.count(), g.sum(|p| p.discount)));
+        let summary = bound.aggregate(|g| (g.count(), g.sum(|p| p.discount)));
         let (template, params) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
         let expected_agg = vec![Scalar::U64(expected_summary.0), Scalar::I64(expected_summary.1)];
         prop_assert_eq!(eval_fused_aggregate(&template, &params, &dataset).unwrap(), expected_agg.clone());
@@ -1054,7 +1054,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         prop_assert_eq!(base.on(&dataset).min(|w| w.meta.priority).unwrap(), expected_min_pri);
         prop_assert_eq!(base_q.on(slice).max(q!(|w| w.meta.priority)).unwrap(), expected_max_pri);
         prop_assert_eq!(
-            base.on(&dataset).summarize(|g| (
+            base.on(&dataset).aggregate(|g| (
                 g.count(),
                 g.sum(|w| w.points),
                 g.min(|w| w.points),
@@ -1065,7 +1065,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             expected_summary,
         );
         prop_assert_eq!(
-            base_q.on(slice).summarize(|g| (
+            base_q.on(slice).aggregate(|g| (
                 g.count(),
                 g.sum(q!(|w| w.points)),
                 g.min(q!(|w| w.points)),
@@ -1078,7 +1078,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
 
         let feed_summary = rt.block_on(async {
             base.on(linqr_stream::Feed::new(futures_util::stream::iter(dataset.clone())))
-                .summarize(|g| (
+                .aggregate(|g| (
                     g.count(),
                     g.sum(|w| w.points),
                     g.min(|w| w.points),
@@ -1092,7 +1092,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
 
         prop_assert_eq!(
             rt.block_on(async {
-                base.on(sqlite_tbl).summarize(|g| (
+                base.on(sqlite_tbl).aggregate(|g| (
                     g.count(),
                     g.sum(|w| w.points),
                     g.min(|w| w.points),
@@ -1104,7 +1104,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             expected_summary,
         );
         prop_assert_eq!(
-            base_q.on(docs).summarize(|g| (
+            base_q.on(docs).aggregate(|g| (
                 g.count(),
                 g.sum(q!(|w| w.points)),
                 g.min(q!(|w| w.points)),
@@ -1198,7 +1198,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
         prop_assert_eq!(by_reviewer_q.on(docs).all().unwrap(), expected_reviewers.clone());
 
         check_inputs!([parquet, redb], table: WorkItem = dataset => {
-            let summary = base.on(table).summarize(|g| (
+            let summary = base.on(table).aggregate(|g| (
                 g.count(), g.sum(|w| w.points), g.min(|w| w.points), g.max(|w| w.points),
                 g.min(|w| w.meta.priority), g.max(|w| w.meta.priority),
             )).unwrap();
@@ -1214,7 +1214,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
 
         if let Some(pg) = &pg {
             let table = &pg.load(0, &dataset).unwrap();
-            let summary = rt.block_on(async { base.on(table).summarize(|g| (
+            let summary = rt.block_on(async { base.on(table).aggregate(|g| (
                 g.count(), g.sum(|w| w.points), g.min(|w| w.points), g.max(|w| w.points),
                 g.min(|w| w.meta.priority), g.max(|w| w.meta.priority),
             )).await }).unwrap();
@@ -1233,7 +1233,7 @@ fn proptest_grouped_and_aggregate_oracle_equivalence() {
             let mongo = scratch.load(&dataset).unwrap();
             let mongo = &mongo;
             prop_assert_eq!(
-                base.on(mongo).summarize(|g| (
+                base.on(mongo).aggregate(|g| (
                     g.count(),
                     g.sum(|w| w.points),
                     g.min(|w| w.points),

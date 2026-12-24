@@ -50,7 +50,7 @@ fn narrowing_a_source_preserves_each_handle() {
     let restricted = rust.under(&Permit::unrestricted()).under(&filter);
     assert_eq!((&restricted).sum(|f| f.size).unwrap(), 6);
     let summary = restricted
-        .summarize(|g| (g.count(), g.sum(|f| f.size + 4), g.sum(|f| f.depth)))
+        .aggregate(|g| (g.count(), g.sum(|f| f.size + 4), g.sum(|f| f.depth)))
         .unwrap();
     assert_eq!(summary, (2, 14, 5));
     assert_eq!(rust.count().unwrap(), 3);
@@ -65,7 +65,7 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     let memory = rows.under(&scope);
     let files = (&entries).under(&scope);
     let plan = FileEntry::plan().order_by(|f| f.path).skip(1);
-    let summary = plan.summarize(|g| (g.count(), g.sum(|f| f.size), g.sum(|f| f.depth)));
+    let summary = plan.aggregate(|g| (g.count(), g.sum(|f| f.size), g.sum(|f| f.depth)));
     assert_eq!((&files).ask(&summary).unwrap(), (&memory).ask(&summary).unwrap());
     let selected = plan.select(|f| f.size);
     let expected = selected.on(&memory).all().unwrap();
@@ -429,7 +429,7 @@ async fn notify_deltas_and_follow_observe_filesystem_events_without_polling() {
     let root = dir.path();
     disk::write(root.join("a.rs"), "one").unwrap();
 
-    // 1. Typed `Delta<FileEntry>` stream via `Rule::change`:
+    // 1. Typed `Delta<FileEntry>` stream via `Delta::matching`:
     let mut deltas = fs
         .files(root)
         .matching("**/*.rs")

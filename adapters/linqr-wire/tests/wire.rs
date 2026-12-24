@@ -7,7 +7,7 @@ use linqr::ir::ColumnDef;
 use linqr::prelude::*;
 use linqr_wire::{
     AllOrError, SelectFields, Questions, WireError, WireExecError, WireLimits, WireQuery,
-    WireResponse, MAX_FILTER_DEPTH, MAX_IN_VALUES,
+    WireResponse, WireSort, WireSortDir, MAX_FILTER_DEPTH, MAX_IN_VALUES,
 };
 use serde_json::{json, Value};
 
@@ -1006,7 +1006,7 @@ fn an_error_message_escapes_and_shortens_request_text() {
 }
 
 #[test]
-fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema() {
+fn analytical_wire_terminals_distinct_aggregate_group_by_and_mcp_output_schema() {
     let mk = |id, tenant_id, title: &str, priority, state| Ticket {
         id,
         tenant_id,
@@ -1067,9 +1067,9 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
         vec![json!({"state": "Closed"}), json!({"state": "Open"})]
     );
 
-    // 3. summarize under Permit row scope (tenant_id == 42 has priority 10, 20, 30 -> sum 60).
+    // 3. aggregate under Permit row scope (tenant_id == 42 has priority 10, 20, 30 -> sum 60).
     let q_sum = WireQuery::try_from(json!({
-        "summarize": {
+        "aggregate": {
             "n": {"op": "count"},
             "total": {"op": "sum", "field": "priority"},
             "hi": {"op": "max", "field": "priority"}
@@ -1085,16 +1085,10 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
     assert_eq!(summary["total"], json!(60));
     assert_eq!(summary["hi"], json!(30));
 
-    // 4. group_by + aggregates + post-group order_by.
-    let q_grp = WireQuery::try_from(json!({
-        "group_by": ["state"],
-        "aggregates": {
-            "n": {"op": "count"},
-            "pts": {"op": "sum", "field": "priority"}
-        },
-        "order_by": [{"field": "pts", "dir": "desc"}]
-    }))
-    .unwrap();
+    // The same measures become per-state answers when the caller adds keys.
+    let mut q_grp = q_sum.clone();
+    q_grp.group_by = Some(vec!["state".into()]);
+    q_grp.order_by.push(WireSort { field: "total".into(), dir: WireSortDir::Desc });
     let WireResponse::Groups(groups) =
         rows.ask(&permit.answers(limits).compile(&q_grp).unwrap()).unwrap()
     else {
@@ -1102,22 +1096,22 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
     };
     assert_eq!(groups.len(), 2);
     assert_eq!(groups[0]["state"], json!("Open"));
-    assert_eq!(groups[0]["pts"], json!(40));
+    assert_eq!(groups[0]["total"], json!(40));
     assert_eq!(groups[1]["state"], json!("Closed"));
-    assert_eq!(groups[1]["pts"], json!(20));
+    assert_eq!(groups[1]["total"], json!(20));
 
     let mut duplicate = q_grp.clone();
     duplicate.order_by.push(duplicate.order_by[0].clone());
     assert!(matches!(
         permit.answers(limits).compile(&duplicate),
-        Err(WireError::DuplicateSort(field)) if field == "pts"
+        Err(WireError::DuplicateSort(field)) if field == "total"
     ));
 
     // 5. Unpermitted column AND veiled column in group_by are denied.
     for col in ["secret_token", "customer_email"] {
         let q_denied = WireQuery::try_from(json!({
             "group_by": [col],
-            "aggregates": {"n": {"op": "count"}}
+            "aggregate": {"n": {"op": "count"}}
         }))
         .unwrap();
         assert!(matches!(
@@ -1130,7 +1124,7 @@ fn analytical_wire_terminals_distinct_summarize_group_by_and_mcp_output_schema()
     let tool = permit.answers(WireLimits { max_take: 50, ..Default::default() }).describe_tool("tickets");
     assert!(tool.get("outputSchema").is_some());
     assert!(tool["inputSchema"]["properties"].get("group_by").is_some());
-    assert!(tool["inputSchema"]["properties"].get("summarize").is_some());
+    assert!(tool["inputSchema"]["properties"].get("aggregate").is_some());
     assert!(tool["inputSchema"]["properties"].get("terminal").is_some());
     assert!(tool["inputSchema"]["properties"].get("distinct").is_some());
 }
@@ -1188,7 +1182,7 @@ fn renamed_queryable_enum_flows_through_wire_schema_filters_and_output() {
 }
 
 #[test]
-fn veiled_columns_are_rejected_in_summarize_distinct_and_group_by_without_spurious_explain_access() {
+fn veiled_columns_are_rejected_in_aggregate_distinct_and_group_by_without_spurious_explain_access() {
     use std::sync::{Arc, Mutex};
 
     struct AuditGuard {
@@ -1261,7 +1255,7 @@ fn veiled_columns_are_rejected_in_summarize_distinct_and_group_by_without_spurio
     // spurious `on_access(ColumnUsage::Explain)` callbacks.
     let grp = WireQuery::try_from(json!({
         "group_by": ["state"],
-        "aggregates": { "n": { "op": "count" } }
+        "aggregate": { "n": { "op": "count" } }
     }))
     .unwrap();
     let WireResponse::Groups(groups) = rows.ask(&permit.answers(limits).compile(&grp).unwrap()).unwrap() else {
@@ -1277,9 +1271,9 @@ fn veiled_columns_are_rejected_in_summarize_distinct_and_group_by_without_spurio
         "group_by must not probe Explain access"
     );
 
-    // 2. `summarize` on a veiled column is refused even when Filter + Project are permitted.
+    // 2. `aggregate` on a veiled column is refused even when Filter + Project are permitted.
     let sum_leak = WireQuery::try_from(json!({
-        "summarize": { "leak": { "op": "min", "field": "customer_email" } }
+        "aggregate": { "leak": { "op": "min", "field": "customer_email" } }
     }))
     .unwrap();
     assert!(matches!(
@@ -1467,12 +1461,11 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
         WireResponse::Count(2)
     );
 
-    // 2. Table-driven refusal of every ignored field on `terminal: count` and `summarize` under `Answer`.
+    // 2. Table-driven refusal of every ignored field on `terminal: count` and `aggregate` under `Answer`.
     let bad_count_cases: &[(&str, Value)] = &[
         ("order_by", json!({ "terminal": "count", "order_by": [{ "field": "id", "dir": "asc" }] })),
         ("select", json!({ "terminal": "count", "select": ["id"] })),
         ("distinct", json!({ "terminal": "count", "distinct": true })),
-        ("aggregates", json!({ "terminal": "count", "aggregates": { "n": { "op": "count" } } })),
         ("skip", json!({ "terminal": "count", "skip": 1 })),
         ("take", json!({ "terminal": "count", "take": 1 })),
         ("cursor", json!({ "terminal": "count", "cursor": "abc" })),
@@ -1512,26 +1505,22 @@ fn m0_exhaustive_delivery_validation_never_drops_a_field() {
         );
     }
 
-    // Aggregates without `group_by` are refused on both `Rows` and `Answer`.
-    let orphan_agg =
-        WireQuery::try_from(json!({ "aggregates": { "n": { "op": "count" } } })).unwrap();
-    assert!(matches!(
-        Permit::<Item>::unrestricted().answers(limits).compile(&orphan_agg),
-        Err(WireError::UnsupportedOperation {
-            operation: "aggregates",
-            delivery: WireDelivery::Answer,
-            ..
-        })
-    ));
+    for mut raw in [json!({"aggregate": {"n": {"op": "count"}}}), json!({"group_by": ["owner"]})] {
+        raw["terminal"] = json!("count");
+        let query = WireQuery::try_from(raw).unwrap();
+        assert!(matches!(
+            Permit::<Item>::unrestricted().answers(limits).compile(&query),
+            Err(WireError::TypeMismatch { .. })
+        ));
+    }
 
     // 3. Table-driven refusal of every non-keyed field under `KeyedSnapshot`.
     let bad_keyed_cases: &[(&str, Value)] = &[
         ("order_by", json!({ "order_by": [{ "field": "id", "dir": "asc" }] })),
         ("distinct", json!({ "distinct": true })),
         ("terminal", json!({ "terminal": "exists" })),
-        ("summarize", json!({ "summarize": { "n": { "op": "count" } } })),
         ("group_by", json!({ "group_by": ["owner"] })),
-        ("aggregates", json!({ "aggregates": { "n": { "op": "count" } } })),
+        ("aggregate", json!({ "aggregate": { "n": { "op": "count" } } })),
         ("skip", json!({ "skip": 1 })),
         ("take", json!({ "take": 1 })),
         ("page", json!({ "page": true })),
@@ -1618,7 +1607,7 @@ fn m1_reusable_prepared_answer_and_keyed_selection_enforce_current_authority_and
     // 1. Compile a `PreparedAnswer` ONCE and run across different snapshots, tenants, and narrower grants.
     let sum_q = WireQuery::try_from(json!({
         "filter": { "field": "open", "op": "eq", "value": true },
-        "summarize": { "total": { "op": "sum", "field": "points" } }
+        "aggregate": { "total": { "op": "sum", "field": "points" } }
     }))
     .unwrap();
     let prepared_sum = Permit::<Ticket>::unrestricted().answers(limits).compile(&sum_q).unwrap();
@@ -1966,11 +1955,11 @@ fn every_terminal_rechecks_authority_before_provider_reads() {
         }
     };
 
-    let sum_n = json!({ "summarize": { "total": { "op": "sum", "field": "n" } } });
-    let count_only = json!({ "summarize": { "c": { "op": "count" } } });
+    let sum_n = json!({ "aggregate": { "total": { "op": "sum", "field": "n" } } });
+    let count_only = json!({ "aggregate": { "c": { "op": "count" } } });
     let group_with_agg = json!({
         "group_by": ["grp"],
-        "aggregates": { "total": { "op": "sum", "field": "n" }, "c": { "op": "count" } },
+        "aggregate": { "total": { "op": "sum", "field": "n" }, "c": { "op": "count" } },
         "order_by": [{ "field": "grp", "dir": "asc" }]
     });
     let distinct_explicit = json!({ "distinct": true, "select": ["grp", "n"] });
@@ -2001,7 +1990,7 @@ fn every_terminal_rechecks_authority_before_provider_reads() {
         assert_access(raw.clone(), None, None, None);
     }
 
-    // 2. Summarize operand `n`: Filter denied, Project denied, Sort denied (allowed!), veiled
+    // 2. Aggregate operand `n`: Filter denied, Project denied, Sort denied (allowed!), veiled
     let deny_filter_n = Guard::allow_unclassified().with(DenyUsage("n", ColumnUsage::Filter));
     let deny_project_n = Guard::allow_unclassified().with(DenyUsage("n", ColumnUsage::Project));
     let deny_sort_n = Guard::allow_unclassified().with(DenyUsage("n", ColumnUsage::Sort));
@@ -2148,7 +2137,7 @@ fn every_terminal_rechecks_authority_before_provider_reads() {
             json!({ "filter": flt, "terminal": "count" }),
             json!({ "filter": flt, "terminal": "exists" }),
             json!({ "filter": flt, "page": true, "order_by": [{"field":"id"}], "select":["id"] }),
-            json!({ "filter": flt, "summarize": { "c": { "op": "count" } } }),
+            json!({ "filter": flt, "aggregate": { "c": { "op": "count" } } }),
             json!({ "filter": flt, "group_by": ["id"], "order_by": [{ "field": "id", "dir": "asc" }] }),
         ] {
             assert_access(body.clone(), Some(&deny_filter_n), None, Some(("n", ColumnUsage::Filter)));
@@ -2561,15 +2550,18 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
         (json!({ "terminal": "count", "skip": 1 }), false),
         (json!({ "terminal": "count", "order_by": [{ "field": "k1" }] }), false),
         (json!({ "terminal": "count", "select": ["k1"] }), false),
-        (json!({ "terminal": "exists", "summarize": { "n": { "op": "count" } } }), false),
-        (json!({ "summarize": { "n": { "op": "count" } } }), true),
-        (json!({ "summarize": { "n": { "op": "count" } }, "take": 2 }), false),
-        (json!({ "aggregates": { "n": { "op": "count" } } }), false),
-        (json!({ "group_by": ["k1"], "aggregates": { "n": { "op": "count" } } }), true),
+        (json!({ "terminal": "exists", "aggregate": { "n": { "op": "count" } } }), false),
+        (json!({ "aggregate": { "n": { "op": "count" } } }), true),
+        (json!({ "aggregate": { "n": { "op": "count" } }, "take": 2 }), false),
+        (json!({ "aggregate": {} }), false),
+        (json!({ "group_by": [], "aggregate": { "n": { "op": "count" } } }), false),
+        (json!({ "group_by": ["k1"], "aggregate": {} }), false),
+        (json!({ "group_by": ["k1"], "aggregate": { "n": { "op": "count" } } }), true),
+        (json!({ "group_by": ["k1"], "aggregate": { "n": { "op": "count" } }, "take": 2 }), true),
         (
             json!({
                 "group_by": ["k1"],
-                "aggregates": { "total": { "op": "sum", "field": "val" } },
+                "aggregate": { "total": { "op": "sum", "field": "val" } },
                 "order_by": [{ "field": "total", "dir": "desc" }]
             }),
             true,
@@ -2606,10 +2598,10 @@ fn rule_key_precedence_and_schema_runtime_agreement() {
         json!({ "take": 0 }),
         json!({ "terminal": "count" }),
         json!({ "terminal": "exists" }),
-        json!({ "summarize": { "total": { "op": "sum", "field": "val" } } }),
+        json!({ "aggregate": { "total": { "op": "sum", "field": "val" } } }),
         json!({
             "group_by": ["k1"],
-            "aggregates": { "total": { "op": "sum", "field": "val" } },
+            "aggregate": { "total": { "op": "sum", "field": "val" } },
             "order_by": [{ "field": "total", "dir": "desc" }]
         }),
     ] {

@@ -51,10 +51,10 @@ Ticket 44 has the highest estimate at 21 points. It's closed, so filtering first
 <!-- example: wiki_workload -->
 ```rust
 let next_two = ranked.on(&tickets).query(|t| t.open).take(2);
-let (jobs, points) = next_two.summarize(|g| (g.count(), g.sum(|t| t.points)))?;
+let (jobs, points) = next_two.aggregate(|g| (g.count(), g.sum(|t| t.points)))?;
 println!("{jobs} tickets, {points} points");
 ```
 
-`summarize` computes both the count and the 21-point sum in one pass. For larger queues, you can [pull pages on demand](../SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks) or [group tickets by owner](../SCENARIOS.md#5-how-is-open-work-split-between-owners).
+`aggregate` computes both the count and the 21-point sum in one pass. For larger queues, you can [pull pages on demand](../SCENARIOS.md#8-pull-the-next-page-when-the-caller-asks) or [group tickets by owner](../SCENARIOS.md#5-how-is-open-work-split-between-owners).
 
 [Next lesson: Follow the count](Follow-a-count.md)

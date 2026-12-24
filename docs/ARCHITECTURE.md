@@ -68,7 +68,7 @@ effective source grant, including veils, before the host selects a format.
 | Current answer after invalidation | [`follow`](SCENARIOS.md#19-render-a-total-and-follow-updates) | Initial run plus one serialized refresh per signal, suppressing consecutive equal answers |
 | Keyed snapshots and ordered changes | [`Changes`, `changes(capacity)?`, `KeyedView::follow`, `KeyedView`](../adapters/linqr-stream/src/keyed.rs) | One visible map per subscription, bounded by `max_rows`. An initial `Baseline` precedes atomic batches (exits first, then entries and modifications in key order). Watches coalesce pending invalidations. Hosts can [alternate complete answers and CDC](../adapters/linqr-stream/README.md#continuing-a-change-log-with-a-complete-answer). A CDC gap reports `HistoryLost`. |
 | Explicit-time sliding window counts | [`Feed::window`](../adapters/linqr-stream/src/window.rs) | Caller-supplied UTC `Timestamp` arrivals and monotonic ticks over `(t - window, t]`, identical across `Feed::new` and `Feed::replay`, refusing late arrivals, clock regression, budget overflow, and missing final ticks |
-| Membership of an edited entity | `rule.change(before, after)?` or `selection.change(before, after)?` | A rule compares whole rows. A keyed wire selection compares visible keys and presented values. |
+| Membership of an edited entity | `Delta::matching(&rule, before, after)?` or `selection.change(before, after)?` | `Delta::matching` compares whole rows under the rule. A keyed wire selection compares visible keys and presented values. |
 | Many filters over the same change | [`Router::route_pair`](../core/linqr/src/router.rs) | Get the matching sides per subscription. Use `route_cdc` for whole-row changes. |
 | Membership of a directory | [`Entries` and filesystem changes](SCENARIOS.md#16-which-rust-files-change) | The adapter maintains an inventory keyed by relative path |
 
@@ -155,9 +155,9 @@ by default, and `linqr-store` depends only on `linqr` and optional `linqr-store-
 | `entity` | `Queryable`, `QueryableEnum`, `HasKey` (1..=8 `#[linqr(key)]` fields or `id`), `Field`, `OptionalField`, `ColumnType`, `FromRow`, `RowAccess`, `Schema`, `ColumnDef`, `ProxyOf` |
 | `capture`, `explicit`, `expression` | unadorned-closure probe driver & MDD reducer, `q!` single- and multi-row AST lowering, typed `Ex<T>` operators |
 | `ir` | `#[non_exhaustive]` `Scalar`, `ScalarRow`, `PlanArena`, `ExprNode`, `Plan`, `LogicalStage`, backward `needed_fields`, reference evaluator |
-| `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`, `change`), `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
+| `query`, `seek` | `Query`, `LinqSource`, `Rule<T>` (`&`, `\|`, `!`, `matches`), `Delta::matching`, `IntoFilter` / `IntoOrder` / `IntoSelect`, stateless keyset `Cursor` / `SeekPage` (`seek_after`) |
 | `exec`, `rows`, `monitor` | source-directed terminal answers, pull-based `Rows` / `Pages`, `Monitor` / `Observe` / `RunFacts` / `Progress` / `RunReport` |
-| `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `summarize`, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, bounded cross-source joins with `locally((left, right), max_rows)` |
+| `group`, `join`, `seam` | `GroupBy` (`group_by`), `Summary` measures for `aggregate`, server-pushed `GroupSpec`, `Rel<A, B>`, `join` and `left_join` for pairs, `with` and `without` for parent rows, bounded cross-source joins with `locally((left, right), max_rows)` |
 | `collections` | 64-row bitmask scans, prefix first-hit seeking, associative `i128`/`u128` `.sum()`, zero-copy borrows and `retain_matching` |
 | `policy`, `guard`, `verify`, `router` | `#[rules]` / `Policy<T>` (`audit`, `Policy::only`, `passing`, `failing`), `Guard` / `Permit<'_, T>`, interval & string/enum/field-chain `verify` (`Witness::materialize`, `audit_rules`), sub-linear `Router<T>` standing-query & CDC router |
 
@@ -198,7 +198,7 @@ warning may still need to read and describe a classified value. The
 terminal uses before publishing access. A host can seal any row rule
 before the caller’s stages. Only the host chooses which rules are mandatory.
 
-The `summarize` and group `select` builders issue their own keys and measures.
+The `aggregate` and group `select` builders issue their own keys and measures.
 They check the returned shape once, including nested tuples and derived
 projections, before lowering slots or retaining group members. A completed
 plan can be shared across threads without repeating these checks per row.

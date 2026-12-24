@@ -561,7 +561,7 @@ fn joined_summary_consumes_whole_and_partial_runs() {
         .skip(copies - 2)
         .take((N - 2) * copies + 3)
         .into_parts();
-    let summary = plan.summarize(|g| {
+    let summary = plan.aggregate(|g| {
         (
             g.count(),
             g.sum(|x| *x),
@@ -642,7 +642,7 @@ fn joined_folds_keep_row_checks_and_windows_in_order() {
         .group_by(|x| *x)
         .select(|g| (g.key, g.count()))
         .into_parts();
-    let summary = plan.summarize(|g| (g.count(), g.sum(|r| r.1)));
+    let summary = plan.aggregate(|g| (g.count(), g.sum(|r| r.1)));
     let (tpl, params, _) =
         lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     assert_eq!(
@@ -797,7 +797,7 @@ fn branching_join_matches_nested_loops_on_every_input_subset() {
     let page_plan = plan.skip(2).take(3);
     let (page, pp, _) = lower_join_to_physical(src.tree(), &page_plan, Fetch::All).unwrap();
     let summary = page_plan
-        .summarize(|g| (g.count(), g.sum(|r| r.0 + r.1), g.avg(|r| r.2)));
+        .aggregate(|g| (g.count(), g.sum(|r| r.0 + r.1), g.avg(|r| r.2)));
     let (measures, mp, _) =
         lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     let grouped = page_plan
@@ -987,7 +987,7 @@ fn repeated_correlations_preserve_missing_rows_and_counts() {
     let (tpl, params, _) =
         lower_join_to_physical(src.tree(), count.plan(), Fetch::All).unwrap();
     assert_eq!(eval_fused_multi_count(&tpl, &params, &inputs), Ok(2));
-    let summary = plan.summarize(|g| (g.count(), g.sum(|r| r.1), g.sum(|r| r.2)));
+    let summary = plan.aggregate(|g| (g.count(), g.sum(|r| r.1), g.sum(|r| r.2)));
     let (tpl, params, _) =
         lower_join_to_physical(src.tree(), summary.plan(), Fetch::All).unwrap();
     assert_eq!(

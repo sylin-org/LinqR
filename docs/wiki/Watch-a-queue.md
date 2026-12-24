@@ -21,11 +21,16 @@ let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
 let before = &tickets[0];
 let after = Ticket { id: 41, open: true, assignee: Some("Jo".into()), points: 3 };
 
-let change = waiting.change(Some(before), Some(&after))?;
+let change = Delta::matching(&waiting, Some(before), Some(&after))?;
 assert!(matches!(change, Some(Delta::Exited(_))));
 ```
 
-Ticket 41 is still open, so it leaves the waiting queue because it gained an assignee. Reversing the edit returns `Some(Delta::Entered(_))`. Pass `None` as the first argument for an insert, or `None` as the second argument for a delete.
+Ticket 41 is still open, so it leaves the waiting queue because it gained an assignee. Reversing the edit returns `Some(Delta::Entered(_))`. Pass `None` for `before` on insert or for `after` on delete.
+
+This compares every queryable field. If the caller can see only the ticket ID,
+use `selection.change(Some(before), Some(&after))?` on their permitted
+selection. Rebuilding the projection by hand can report an exit for a ticket
+the caller could never see.
 
 ## Routing one edit to multiple subscribers
 

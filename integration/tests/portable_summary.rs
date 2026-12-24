@@ -68,12 +68,12 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
     for (plan, expected) in &cases {
         assert_eq!(
             plan.on(&rows)
-                .summarize(|g| (g.count(), g.sum(|t| t.points)))?,
+                .aggregate(|g| (g.count(), g.sum(|t| t.points)))?,
             *expected
         );
         assert_eq!(
             plan.on(sqlite)
-                .summarize(|g| (g.count(), g.sum(|t| t.points)))
+                .aggregate(|g| (g.count(), g.sum(|t| t.points)))
                 .await?,
             *expected
         );
@@ -81,13 +81,13 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
     let true_overflow = backlog.skip(2).take(2);
     assert!(matches!(
         true_overflow.on(sqlite)
-            .summarize(|g| (g.count(), g.sum(|t| t.points)))
+            .aggregate(|g| (g.count(), g.sum(|t| t.points)))
             .await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     assert_eq!(
         backlog.on(&sqlite.scoped(|t| t.id < 4))
-            .summarize(|g| (g.count(), g.sum(q!(|t| t.points))))
+            .aggregate(|g| (g.count(), g.sum(q!(|t| t.points))))
             .await?,
         (2, 8)
     );
@@ -103,20 +103,20 @@ async fn open_ticket_summary_is_portable() -> anyhow::Result<()> {
     for (plan, expected) in cases {
         assert_eq!(
             plan.on(mongo)
-                .summarize(|g| (g.count(), g.sum(|t| t.points)))
+                .aggregate(|g| (g.count(), g.sum(|t| t.points)))
                 .await?,
             expected
         );
     }
     assert!(matches!(
         true_overflow.on(mongo)
-            .summarize(|g| (g.count(), g.sum(|t| t.points)))
+            .aggregate(|g| (g.count(), g.sum(|t| t.points)))
             .await,
         Err(StorageError::Eval(linqr::EvalError::ArithmeticOverflow))
     ));
     assert_eq!(
         backlog.on(&mongo.scoped(|t| t.id < 4))
-            .summarize(|g| (g.count(), g.sum(q!(|t| t.points))))
+            .aggregate(|g| (g.count(), g.sum(q!(|t| t.points))))
             .await?,
         (2, 8)
     );
@@ -135,7 +135,7 @@ async fn mongo_summary_yields_while_waiting_for_server_handshake() -> anyhow::Re
     let coll = &coll_owned;
     let plan = Ticket::plan().query(|t| t.open);
     let result = plan.on(coll)
-        .summarize(|g| (g.count(), g.sum(|t| t.points)))
+        .aggregate(|g| (g.count(), g.sum(|t| t.points)))
         .into_future();
     tokio::pin!(result);
     tokio::select! {

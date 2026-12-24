@@ -67,15 +67,15 @@ fn foreign<T: std::fmt::Debug>(result: Result<T, EvalError>) {
 #[test]
 fn a_measure_cannot_alias_a_local_expression_or_a_missing_slot() {
     let data = tickets();
-    let valid = Ticket::plan().summarize(|outer| {
+    let valid = Ticket::plan().aggregate(|outer| {
         let sum = outer.sum(|t| t.id + 1);
-        let other = Ticket::plan().query(|t| t.points + 500 > 0).summarize(|_| sum);
+        let other = Ticket::plan().query(|t| t.points + 500 > 0).aggregate(|_| sum);
         foreign(data.ask(&other));
         let sum = outer.sum(|t| t.id + 1);
-        let missing = Ticket::plan().summarize(|_| sum);
+        let missing = Ticket::plan().aggregate(|_| sum);
         foreign(data.ask(&missing));
         foreign(Vec::<Ticket>::new().ask(&missing));
-        let nested = Ticket::plan().summarize(|s| (s.count(), outer.avg(|t| t.id + 1)));
+        let nested = Ticket::plan().aggregate(|s| (s.count(), outer.avg(|t| t.id + 1)));
         foreign(data.ask(&nested));
         outer.sum(|t| t.id + 1)
     });
@@ -87,9 +87,9 @@ fn a_direct_measure_cannot_alias_the_same_field_number_on_another_type() {
     #[derive(Queryable, Clone, Debug)]
     struct Swapped { points: i64, id: i64 }
     let other = vec![Swapped { points: 900, id: 10 }];
-    let _ = Ticket::plan().summarize(|outer| {
+    let _ = Ticket::plan().aggregate(|outer| {
         let sum = outer.sum(|t| t.id);
-        let inner = Swapped::plan().summarize(|_| sum);
+        let inner = Swapped::plan().aggregate(|_| sum);
         foreign(other.ask(&inner));
         outer.sum(|t| t.id + 1)
     });
@@ -127,7 +127,7 @@ fn valid_summary_and_group_measures_agree_with_rust_arithmetic() {
     let data = tickets();
     let sum: i64 = data.iter().map(|t| t.points + 1).sum();
     let mean = sum as f64 / data.len() as f64;
-    let totals = data.summarize(|s| (s.sum(|t| t.points + 1), s.avg(q!(|t| t.points + 1))));
+    let totals = data.aggregate(|s| (s.sum(|t| t.points + 1), s.avg(q!(|t| t.points + 1))));
     assert_eq!(totals, Ok((sum, Some(mean))));
     let groups = data.group_by(|t| t.id > 0)
         .select(|g| (g.key, g.sum(q!(|t| t.points + 1)), g.avg(|t| t.points + 1))).all();
@@ -176,9 +176,9 @@ struct Totals {
 #[test]
 fn derived_shapes_validate_every_leaf_before_projection_mapping() {
     let data = tickets();
-    let valid = Ticket::plan().summarize(|s| {
+    let valid = Ticket::plan().aggregate(|s| {
         let invalid = Ticket::plan().select(|t| t.points)
-            .summarize(|local| Totals(local.count(), s.sum(|t| t.id)));
+            .aggregate(|local| Totals(local.count(), s.sum(|t| t.id)));
         foreign(data.ask(&invalid));
         let by_points = Ticket::plan().select(|t| t.points).group_by(|p| *p)
             .select(|g| Totals(g.count(), s.sum(|t| t.id)));
@@ -198,13 +198,13 @@ fn slots_remain_distinct_across_builders_and_threads() {
     send_sync(&grouped);
     let slot = std::thread::spawn(|| {
         let mut slot = None;
-        let _ = Ticket::plan().summarize(|s| {
+        let _ = Ticket::plan().aggregate(|s| {
             slot = Some(s.sum(|t| t.id));
             s.count()
         });
         slot.unwrap()
     }).join().unwrap();
-    let invalid = Ticket::plan().summarize(|_| slot);
+    let invalid = Ticket::plan().aggregate(|_| slot);
     send_sync(&invalid);
     foreign(data.ask(&invalid));
 }

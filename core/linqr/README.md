@@ -32,20 +32,25 @@ fn main() -> Result<(), linqr::EvalError> {
 
     assert_eq!(tickets.ask(&count)?, 2);
     assert_eq!(tickets.ask(&ids)?, [41, 43]);
+
+    let workload = waiting.aggregate(|g| (g.count(), g.sum(|t| t.points)));
+    let large = Ticket::rule(|t| t.points >= 8);
+    assert_eq!(tickets.ask(&workload)?, (2, 16));
+    assert_eq!(tickets.under(&large).ask(&workload)?, (1, 13));
     Ok(())
 }
 ```
 
-`waiting` decides which tickets qualify. `count` and `ids` are questions.
-Each `ask` reads the current tickets. For a one-off count of *all* open
-tickets, `tickets.query(|t| t.open).count()?` returns three.
+`waiting` decides which tickets qualify. Each `ask` reads the current tickets.
+The same `workload` question counts and sums both waiting tickets first,
+then just the one worth at least eight points.
 
 [Run the example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Run-the-example.md) · [Take the tour](https://github.com/sylin-org/LinqR/wiki) · [Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md)
 
 ## What if Jo takes ticket 41?
 
 Only 43 still needs an owner. The arrival count stays at two. A [live queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md)
-can report that 41 left with `waiting.change(Some(&before), Some(&after))?`.
+can report that 41 left with `Delta::matching(&waiting, Some(&before), Some(&after))?`.
 
 | To ask | Use |
 | --- | --- |

@@ -262,7 +262,7 @@ pub trait PortableGroupShape: SlotKind<Kind = PortableKind> {
     );
 }
 
-/// Whole-query measure or tuple of measures lowerable into [`AggregateOp`]s for `.summarize(..)`.
+/// Whole-query measure or tuple of measures lowerable into [`AggregateOp`]s for `.aggregate(..)`.
 pub trait SummaryShape: SlotKind<Kind = PortableKind> {
     type Out: FromRow;
     #[doc(hidden)]

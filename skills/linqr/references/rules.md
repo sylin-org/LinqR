@@ -1,10 +1,12 @@
 # Find out who a rule change affects
 
-Use when changing a threshold, validating input, or searching for a witness row that separates two filters. Compare rules against the same data; to compare changing data under one rule, see [snapshots](snapshots.md).
+Use when changing a threshold, validating input, or searching for a witness row that separates two filters. Compare rules against the same data. For changing data under one rule, see [snapshots](snapshots.md).
 
 ## Comparing an alarm threshold change
 
-Enable `linqr`'s `verify` feature for counterexample synthesis (the `except` check uses default features only). Neither sample reading below triggers the new alarm, yet the rules still differ:
+With default features, `except` finds readings that would start triggering the alarm.
+The 80°C reading already qualifies and the 76°C sensor is offline. Enable `verify`
+to generate a reading that would qualify only under the new threshold.
 
 ```rust
 use linqr::prelude::*;
@@ -23,8 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     assert!(joining.on(&rows).all()?.is_empty());
 
-    let change = current.compare(&proposed);
-    match &change.added {
+    match joining.is_satisfiable() {
         Satisfiability::Satisfiable(w) => {
             let witness = w.materialize()?;
             assert!(witness.online && (75..80).contains(&witness.temp_c));
@@ -37,12 +38,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- Check both directions: `current.except(&proposed)` finds actual rows
-  leaving the set, and `change.removed` checks whether any such row is possible
-  (equal counts can hide a swap).
-- Always match `Satisfiability::{Satisfiable, Unsatisfiable, Unknown}` rather
-  than treating `materialize() -> Ok(None)` as proof of equivalence, because
-  unsupported expressions (such as arithmetic or `contains`) return `Unknown`.
+- Reverse the operands for departures. Run `current.except(&proposed)` on
+  the readings or ask `is_satisfiable()` about the same rule.
+- Check the verdict. `materialize()` returns `Ok(None)` for both
+  `Unsatisfiable` and `Unknown`. Arithmetic and `contains` can produce `Unknown`.
 - Run `verify` / `materialize()` in CI, admin tools, or rule-review workflows
   rather than latency-sensitive hot paths exposed to untrusted input.
 

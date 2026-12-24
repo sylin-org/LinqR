@@ -171,7 +171,7 @@ fn composed_results_and_demand() -> anyhow::Result<()> {
         .take(4)
         .query(|r| r.id != 4)
         .take(2)
-        .summarize(|g| {
+        .aggregate(|g| {
             (
                 g.count(),
                 g.sum(|r| r.id),

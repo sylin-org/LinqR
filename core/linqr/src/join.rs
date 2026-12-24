@@ -825,7 +825,7 @@ macro_rules! joined_scope {
         impl<Backend: JoinBackend, Ps: JoinLeaves<H,Backend=Backend>, H, $($ty: Queryable),+> Joined<Backend, $shape, $arity, Ps,H> {
             /// Projects each matching joined tuple into a [`Queryable`] output `P::Out` (a value,
             /// tuple of up to eight columns, or `#[derive(Projection)]` struct), returning an
-            /// ordinary [`Query`] stream supporting `.query(..)`, `.group_by(..)`, `.summarize(..)`,
+            /// ordinary [`Query`] stream supporting `.query(..)`, `.group_by(..)`, `.aggregate(..)`,
             /// `.order_by(..)`, `.skip(..)`, `.take(..)`, `.distinct()`, `.rows()`, and `.pages(..)`.
             pub fn select<P, F>(
                 self,

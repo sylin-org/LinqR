@@ -1522,7 +1522,7 @@ fn the_model_names_the_schema() {
 
 // ----------------------------------------------------------------------------
 // Analytical wire surface (`ask`, `terminal`,
-// `summarize`, `group_by`, `distinct`): exactness, veil safety, non-interference
+// `aggregate`, `group_by`, `distinct`): exactness, veil safety, non-interference
 // ----------------------------------------------------------------------------
 
 fn is_numeric_kind(kind: Kind) -> bool {
@@ -1545,7 +1545,7 @@ enum AnalyticalSpec {
         skip: Option<usize>,
         take: Option<usize>,
     },
-    Summarize {
+    Aggregate {
         filter: Option<MFilter>,
         measures: Vec<(String, &'static str, Option<usize>)>,
     },
@@ -1599,7 +1599,7 @@ fn arb_analytical() -> BoxedStrategy<AnalyticalSpec> {
                     .enumerate()
                     .map(|(i, (op, col))| (format!("m{i}"), op, col))
                     .collect();
-                AnalyticalSpec::Summarize { filter, measures }
+                AnalyticalSpec::Aggregate { filter, measures }
             }
         ),
         3 => (
@@ -1672,16 +1672,16 @@ fn analytical_to_wire(spec: &AnalyticalSpec) -> WireQuery {
             if let Some(s) = skip { map.insert("skip".into(), json!(s)); }
             if let Some(t) = take { map.insert("take".into(), json!(t)); }
         }
-        AnalyticalSpec::Summarize { filter, measures } => {
+        AnalyticalSpec::Aggregate { filter, measures } => {
             put_filter(&mut map, filter);
-            map.insert("summarize".into(), build_aggs(measures));
+            map.insert("aggregate".into(), build_aggs(measures));
         }
         AnalyticalSpec::GroupBy { filter, keys, measures, order_slot, skip, take } => {
             put_filter(&mut map, filter);
             let key_names: Vec<&str> = keys.iter().map(|&c| COLS[c].name).collect();
             map.insert("group_by".into(), json!(key_names));
             if !measures.is_empty() {
-                map.insert("aggregates".into(), build_aggs(measures));
+                map.insert("aggregate".into(), build_aggs(measures));
             }
             if let Some((slot, desc)) = order_slot {
                 let mut names: Vec<String> = keys.iter().map(|&c| COLS[c].name.to_owned()).collect();
@@ -1698,7 +1698,7 @@ fn analytical_to_wire(spec: &AnalyticalSpec) -> WireQuery {
         }
         AnalyticalSpec::ConflictingModes => {
             map.insert("terminal".into(), json!("count"));
-            map.insert("summarize".into(), json!({ "n": { "op": "count" } }));
+            map.insert("aggregate".into(), json!({ "n": { "op": "count" } }));
         }
     }
     WireQuery::try_from(Value::Object(map)).expect("analytical spec builds valid WireQuery")
@@ -1707,7 +1707,7 @@ fn analytical_to_wire(spec: &AnalyticalSpec) -> WireQuery {
 proptest! {
     #![proptest_config(cases(250))]
 
-    /// Every analytical mode (`terminal`, `distinct`, `summarize`, `group_by`) agrees between
+    /// Every analytical mode (`terminal`, `distinct`, `aggregate`, `group_by`) agrees between
     /// sync and async, obeys `WireLimits`, refuses denied/veiled aggregation and grouping
     /// columns, never leaks out-of-scope or unobservable data, and matches the plain-Rust
     /// reference oracle on valid count/exists queries.
@@ -1790,13 +1790,13 @@ proptest! {
                         prop_assert!(policy.allows(c, ColumnUsage::Sort));
                     }
                 }
-                (AnalyticalSpec::Summarize { measures, .. }, Ok(WireResponse::Summary(map))) => {
+                (AnalyticalSpec::Aggregate { measures, .. }, Ok(WireResponse::Summary(map))) => {
                     prop_assert_eq!(map.len(), measures.len());
                     for (_, op, col) in measures {
                         if let Some(c) = col {
                             prop_assert!(policy.allows(*c, ColumnUsage::Filter));
                             prop_assert!(policy.allows(*c, ColumnUsage::Project));
-                            prop_assert!(!policy.veils(*c), "summarize accepted veiled `{}`", COLS[*c].name);
+                            prop_assert!(!policy.veils(*c), "aggregate accepted veiled `{}`", COLS[*c].name);
                             if matches!(*op, "sum" | "avg") {
                                 prop_assert!(is_numeric_kind(COLS[*c].kind));
                             }

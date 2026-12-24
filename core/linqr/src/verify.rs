@@ -170,14 +170,6 @@ impl<T: Queryable> Proof<T> {
     }
 }
 
-/// How the rows of `T` a filter accepts differ from another filter's.
-pub struct Comparison<T> {
-    /// Accepted by the new filter only.
-    pub added: Satisfiability<T>,
-    /// Accepted by the original filter only.
-    pub removed: Satisfiability<T>,
-}
-
 // The entity type is a marker here, so these hold for every `T`. A derive would require
 // the entity itself to be `Clone`, `Debug` and `Eq`.
 impl<T> Clone for Satisfiability<T> {
@@ -244,34 +236,9 @@ impl<T> PartialEq for Proof<T> {
 
 impl<T> Eq for Proof<T> {}
 
-impl<T> Clone for Comparison<T> {
-    fn clone(&self) -> Self {
-        Self {
-            added: self.added.clone(),
-            removed: self.removed.clone(),
-        }
-    }
-}
-
-impl<T> fmt::Debug for Comparison<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Comparison")
-            .field("added", &self.added)
-            .field("removed", &self.removed)
-            .finish()
-    }
-}
-
-impl<T> PartialEq for Comparison<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.added == other.added && self.removed == other.removed
-    }
-}
-
-impl<T> Eq for Comparison<T> {}
-
 impl<T: Queryable> Rule<T> {
-    /// Find a witness or report that the question is undecided.
+    /// Search for a possible match without reading a source. The verdict
+    /// distinguishes a witness, a proof of impossibility and an undecided search.
     pub fn is_satisfiable(&self) -> Satisfiability<T> {
         search(self, &Rule::empty(), |a, _| a)
     }
@@ -280,12 +247,6 @@ impl<T: Queryable> Rule<T> {
     }
     pub fn is_disjoint(&self, other: &Self) -> Proof<T> {
         search(self, other, |a, b| a && b).absence()
-    }
-    pub fn compare(&self, new: &Self) -> Comparison<T> {
-        Comparison {
-            added: search(self, new, |a, b| b && !a),
-            removed: search(self, new, |a, b| a && !b),
-        }
     }
     pub fn equivalent(&self, other: &Self) -> Proof<T> {
         search(self, other, |a, b| a != b).absence()
@@ -1548,9 +1509,9 @@ mod tests {
         let impossible = Event::rule(|e| e.audit.is_none() && e.audit.score == Some(5));
         assert_eq!(impossible.is_satisfiable(), Satisfiability::Unsatisfiable);
         assert_eq!(absent.is_disjoint(&scored), Proof::Proven);
-        let row = absent
-            .compare(&scored)
-            .added
+        let row = scored
+            .except(&absent)
+            .is_satisfiable()
             .materialize()
             .unwrap()
             .unwrap();
@@ -1663,7 +1624,7 @@ mod tests {
             assert!(admits(&rule, 0, 1));
             let found = rule.is_satisfiable().materialize().unwrap().expect("a row the rule admits");
             assert!(admits(&rule, found.min_price, found.quota));
-            assert!(nothing.compare(&rule).added.witness().is_some());
+            assert!(rule.except(&nothing).is_satisfiable().witness().is_some());
             assert!(matches!(rule.implies(&nothing), Proof::Counterexample(_)));
         }
 

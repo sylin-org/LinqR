@@ -19,7 +19,7 @@ Minimum supported Rust version: `1.89` (no async runtime dependency; works with 
 | Append-only stream with explicit UTC timestamps | Rolling count over `(t - window, t]` | `feed.window(duration, capacity).ask(&count)` |
 | Mutable table/source + invalidation signals | Current answer, suppressing equal results | `source.follow(signals).ask(&question)` |
 | Mutable source or snapshots + signals | Entered / modified / exited row deltas | `changes(capacity)?` / `KeyedView::follow` / `KeyedView::snapshots` |
-| Single before/after row pair (or many rules) | Per-edit membership transition | `rule.change(before, after)?` or `Router::route_cdc` for whole rows. Use `Router::route_pair` before comparing a projection. |
+| Single before/after row pair (or many rules) | Per-edit membership transition | `Delta::matching(&rule, before, after)?` or `Router::route_cdc` for whole rows. Use `Router::route_pair` before comparing a projection. |
 | Complete reads interleaved with ordered changes | Continue one view across input changes | [`KeyedView::refresh`](#continuing-a-change-log-with-a-complete-answer) |
 | Ordered change log with consecutive revisions | Maintain a keyed view from a baseline and atomic updates | [`KeyedView`](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md#following-a-versioned-change-log) |
 

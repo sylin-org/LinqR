@@ -8,7 +8,7 @@ use super::shapes::*;
 /// The widened accumulator type for a numeric column or an optional numeric column.
 pub type TotalOf<C> = <<C as Measure>::Base as Summable>::Total;
 
-/// Measures available to a whole-query `summarize` closure.
+/// Measures available to a whole-query `aggregate` closure.
 pub struct Summary<'a, T: Queryable, O = T, M = WholeRow> {
     owner: BuilderId,
     plan: RefCell<&'a mut Plan<T, O, M>>,
@@ -96,7 +96,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         <P::Out as Measure>::Base: Summable,
         F: Fn(&O::Proxy) -> P,
     {
-        self.summarize(|g| g.sum(f))
+        self.aggregate(|g| g.sum(f))
     }
 
     pub fn avg<P, F>(&self, f: F) -> Question<T, Measures<Option<f64>>>
@@ -106,7 +106,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         <P::Out as Measure>::Base: Summable,
         F: Fn(&O::Proxy) -> P,
     {
-        self.summarize(|g| g.avg(f))
+        self.aggregate(|g| g.avg(f))
     }
 
     pub fn min<P, F>(&self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
@@ -115,7 +115,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         P::Out: Measure,
         F: Fn(&O::Proxy) -> P,
     {
-        self.summarize(|g| g.min(f))
+        self.aggregate(|g| g.min(f))
     }
 
     pub fn max<P, F>(&self, f: F) -> Question<T, Measures<Option<<P::Out as Measure>::Base>>>
@@ -124,10 +124,12 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         P::Out: Measure,
         F: Fn(&O::Proxy) -> P,
     {
-        self.summarize(|g| g.max(f))
+        self.aggregate(|g| g.max(f))
     }
 
-    pub fn summarize<Sh: SummaryShape>(
+    /// Ask for measures together, for example `open.aggregate(|g| (g.count(), g.sum(|t| t.points)))`.
+    /// The question can be reused under different source scopes.
+    pub fn aggregate<Sh: SummaryShape>(
         &self,
         build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh,
     ) -> Question<T, Measures<Sh::Out>> {

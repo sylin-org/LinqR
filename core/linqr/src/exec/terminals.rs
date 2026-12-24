@@ -418,7 +418,7 @@ impl<S: LinqSource, O: Queryable, M, I: crate::join::QueryInput<S>, D> Query<S, 
     }
 
     /// Computes multiple aggregate measures in a single pass.
-    pub fn summarize<Sh: crate::group::SummaryShape>(
+    pub fn aggregate<Sh: crate::group::SummaryShape>(
         self,
         build: impl FnOnce(&Summary<'_, S::Entity, O, M>) -> Sh,
     ) -> AnswerOf<S, Question<S::Entity, Measures<Sh::Out>>, D>

@@ -383,7 +383,7 @@ pub(crate) fn describe_answers(
     let select_schema = build_select_schema(project_fields);
 
     // Row queries constrain `order_by` to permitted entity sort fields (`$defs.row_order_by`).
-    // Grouped queries may also sort by user-defined `aggregates` aliases, so `properties.order_by`
+    // Grouped queries may also sort by user-defined `aggregate` aliases, so `properties.order_by`
     // accepts any non-empty string field name and `$defs.row_order_by` is applied via `allOf`
     // whenever `group_by` is absent.
     let order_by_schema = json!({
@@ -458,7 +458,7 @@ pub(crate) fn describe_answers(
     });
 
     let group_by_schema = if group_fields.is_empty() {
-        json!({ "type": "array", "maxItems": 0, "items": false })
+        json!(false)
     } else {
         json!({
             "type": "array",
@@ -497,20 +497,20 @@ pub(crate) fn describe_answers(
         {
             "if": { "required": ["terminal"] },
             "then": forbid_props(&[
-                "summarize", "group_by", "aggregates", "order_by",
+                "aggregate", "group_by", "order_by",
                 "select", "distinct", "skip", "take", "page", "cursor"
             ])
         },
         {
-            "if": { "required": ["summarize"] },
+            "if": { "required": ["aggregate"], "not": { "required": ["group_by"] } },
             "then": forbid_props(&[
-                "terminal", "group_by", "aggregates", "order_by",
+                "order_by",
                 "select", "distinct", "skip", "take", "page", "cursor"
             ])
         },
         {
             "if": { "required": ["group_by"] },
-            "then": forbid_props(&["terminal", "summarize", "select", "distinct", "page", "cursor"])
+            "then": forbid_props(&["select", "distinct", "page", "cursor"])
         },
         {
             "if": { "anyOf": [{ "required": ["cursor"] }, {
@@ -539,9 +539,6 @@ pub(crate) fn describe_answers(
             "$schema": JSON_SCHEMA_DRAFT_2020_12,
             "type": "object",
             "additionalProperties": false,
-            "dependentRequired": {
-                "aggregates": ["group_by"]
-            },
             "allOf": analytical_constraints,
             "properties": {
                 "filter": { "$ref": "#/$defs/filter" },
@@ -549,9 +546,8 @@ pub(crate) fn describe_answers(
                 "select": select_schema,
                 "distinct": { "type": "boolean", "default": false },
                 "terminal": { "type": "string", "enum": ["count", "exists"] },
-                "summarize": agg_map_schema.clone(),
                 "group_by": group_by_schema,
-                "aggregates": agg_map_schema,
+                "aggregate": agg_map_schema,
                 "skip": { "type": "integer", "minimum": 0 },
                 "take": take_schema,
                 "page": { "type": "boolean", "default": false },

@@ -16,7 +16,7 @@ Evaluating the workspace as a whole exposed five connected pre-1.0 structural se
 1. **Joins live outside the plan and storage pipeline.** `linqr::join` (`JoinTree`, `JoinBackend`)
    terminates only in `.sum(..)` (plus left-preserving `.with(..)` / `.without(..)` filters) and
    runs only on `Vec` and `MongoDB`. A caller cannot join two `Vec`s (or database tables) and
-   project the joined rows into `.group_by(..)`, `.summarize(..)`, `.order_by(..)`, `.paging()`, or
+   project the joined rows into `.group_by(..)`, `.aggregate(..)`, `.order_by(..)`, `.paging()`, or
    `linqr-guard`. Worse, `linqr-mongodb/src/join.rs` consumes `JoinTree` directly from `core/`,
    bypassing `linqr-storage`, `PhysicalTemplate`, and `ArtifactCache` memoization, while relational
    engines (`linqr-relational`, `linqr-sqlite`, `linqr-sqlx`) have no join or `EXISTS` lowering at
@@ -33,9 +33,9 @@ Evaluating the workspace as a whole exposed five connected pre-1.0 structural se
    `SqliteChecked` and lack a live `linqr_conformance::certify` suite against a real PostgreSQL
    server.
 4. **Minor sync/async terminal asymmetry and `Guarded` aggregate gap.** Synchronous
-   `MongoCollection` exposes sync `.to_vec()?` and `.summarize(..)?` alongside async-shaped
+   `MongoCollection` exposes sync `.to_vec()?` and `.aggregate(..)?` alongside async-shaped
    `.count().await?` / `.exists().await?`, and `Guarded<S, Ctx>` requires a separate
-   `Guard::check_aggregate` call for whole-query `.sum(..)` / `.summarize(..)`.
+   `Guard::check_aggregate` call for whole-query `.sum(..)` / `.aggregate(..)`.
 5. **Missing domain primitives for business rules.** Financial and operational rules require exact
    base-10 fixed-point `Decimal` arithmetic (where `f64` rounding is unacceptable and raw `i64`
    cents lose scale safety), substring `.contains(..)`, and projected `.distinct()`.
@@ -82,7 +82,7 @@ Model joins with the same capability-based split established for `group_by` in
   relations on non-null compatible equality keys (with optional multi-binding `.query(..)` filters)
   and projecting into a `Queryable` output `Out` (scalar, tuple up to arity 6, or
   `#[derive(Projection)]` struct) produces a typed stream over `Out` that composes directly into
-  `.query(..)`, `.group_by(..)`, `.summarize(..)` / `AggregateSource`, `.order_by(..)`,
+  `.query(..)`, `.group_by(..)`, `.aggregate(..)` / `AggregateSource`, `.order_by(..)`,
   `.skip(..).take(..)`, `.distinct()`, `.count()`, `.exists()`, `.watch()`, `.paging()`, and
   `linqr-guard` checks across every joined input schema.
 - **Zero-copy in-memory joined pairs (`MemSource`):** Local collections can both project joined rows
@@ -125,11 +125,11 @@ Model joins with the same capability-based split established for `group_by` in
 
 - **Pure sync vs. pure async handles:** Synchronous handles (`Vec`, slices, `Scoped<S>`,
   `JsonDocStore`, `MongoCollection`) expose synchronous terminals everywhere (`.count()?`,
-  `.exists()?`, `.at_least(n)?`, `.is_unique()?`, `.to_vec()?`, `.summarize(..)?`); asynchronous
+  `.exists()?`, `.at_least(n)?`, `.is_unique()?`, `.to_vec()?`, `.aggregate(..)?`); asynchronous
   handles (`AsyncSqliteDb`, `AsyncMongoCollection`, `AsyncJsonDocDb`, `Feed`, and `AsyncPgDb` /
   `Sqlx`) expose `.await?` terminals everywhere.
 - **In-flow `Guarded` `AggregateSource`:** `Guarded<'g, S, Ctx>` implements `AggregateSource` so
-  `.guarded(&guard, &ctx).sum(..)` / `.summarize(..)` checks `Guard` permissions and fires
+  `.guarded(&guard, &ctx).sum(..)` / `.aggregate(..)` checks `Guard` permissions and fires
   `on_access` audit hooks directly inside the pipeline.
 - **Full live adapter conformance:** Implement pure-SQL checked `NUMERIC` window sums in
   `linqr-relational` (`RelationalDialect::Postgres`) and certify a live PostgreSQL target in
@@ -144,7 +144,7 @@ Model joins with the same capability-based split established for `group_by` in
   `storage/linqr-document`, substantially reducing `linqr-mongodb`'s footprint while caching joined
   and semi-joined artifacts in `ArtifactCache`.
 - Callers can join collections or database tables and continue seamlessly into `group_by`,
-  `summarize`, `order_by`, `distinct`, `watch`, `paging`, and `Guard` using one golden API surface.
+  `aggregate`, `order_by`, `distinct`, `watch`, `paging`, and `Guard` using one golden API surface.
 - `linqr-conformance` expands with capabilities and sabotage mutants for projected joins,
   `with`/`without` semi-joins, `Decimal` column & checked arithmetic, `StringContains`, and
   `Distinct`, certified across SQLite, PostgreSQL, JsonDoc, and MongoDB.

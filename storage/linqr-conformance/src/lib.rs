@@ -122,7 +122,7 @@ pub enum CapabilityTag {
     UuidColumn,
     CheckedSum,
     CountAndCheckedSum,
-    /// Whole-query `min`, `max` (including declaration-order enums), `avg`, and multi-measure `summarize`.
+    /// Whole-query `min`, `max` (including declaration-order enums), `avg`, and multi-measure `aggregate`.
     WholeQueryExtremesAndAvg,
     /// Server-side `group_by` with single, nullable, enum, and composite keys, measures, and post-group `HAVING` / `ORDER BY` / windows.
     GroupByAggregate,

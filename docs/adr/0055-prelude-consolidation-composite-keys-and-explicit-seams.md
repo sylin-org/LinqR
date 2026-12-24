@@ -26,7 +26,7 @@ Auditing the workspace at `0.2.0-rc.2` exposed seven architectural and semantic 
 5. **Fallibility-accurate bitmask scans and standing-query routing.** Gate 1-row scan stepping and sort-elision suppression strictly on `PlanArena::can_error` for fallible arithmetic rather than `NativeRead` availability, extend `NativeRead` to unit enums, temporal types, UUIDs, decimals, and nested structs, and allow `Router<T>` to index predicates over float and validating temporal columns while routing invalid inputs through `field_subs`.
 6. **Live schema verification and analytical `linqr-wire`.**
    - Call `table.verify()?` on a direct handle or `table.verify().await?` on a worker or SQLx handle to inspect live database catalogs for missing columns, type or nullability mismatches, key drift, and non-`"C"` PostgreSQL text collations.
-   - Extend `linqr-wire` with `Permit`-governed `count`, `exists`, `distinct`, `summarize`, and `group_by` queries alongside operator-discriminated MCP input schemas and `outputSchema` descriptors.
+   - Extend `linqr-wire` with `Permit`-governed `count`, `exists`, `distinct`, `aggregate`, and `group_by` queries alongside operator-discriminated MCP input schemas and `outputSchema` descriptors.
 7. **Explicit local joins.** Cross-engine and cross-database joins are refused by default. Bind the inputs once with `locally((&orders, &tiers), max_rows)`. Each source executes its mandatory scope, pre-join stages, pruned projections and eligible batched key probes before local matching.
 
 ## Consequences

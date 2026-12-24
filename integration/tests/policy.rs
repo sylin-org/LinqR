@@ -95,12 +95,12 @@ async fn rules_partition_vec_feed_and_sqlite_and_seal_the_scope() -> anyhow::Res
     for filter in [&plain, &explicit] {
         assert_eq!(
             filter.on(&invoices)
-                .summarize(|group| (group.count(), group.sum(|invoice| invoice.charge())))?,
+                .aggregate(|group| (group.count(), group.sum(|invoice| invoice.charge())))?,
             (2, 350)
         );
         assert_eq!(
             filter.on(sqlite)
-                .summarize(|group| (group.count(), group.sum(q!(|invoice| invoice.charge()))))
+                .aggregate(|group| (group.count(), group.sum(q!(|invoice| invoice.charge()))))
                 .await?,
             (2, 350)
         );
@@ -243,7 +243,7 @@ async fn live_mongo_matches_policy_audits_and_enforces_validator_and_scope() -> 
     for filter in [&plain, &explicit] {
         assert_eq!(
             filter.on(mongo)
-                .summarize(|group| (group.count(), group.sum(q!(|invoice| invoice.charge()))))
+                .aggregate(|group| (group.count(), group.sum(q!(|invoice| invoice.charge()))))
                 .await?,
             (2, 350)
         );

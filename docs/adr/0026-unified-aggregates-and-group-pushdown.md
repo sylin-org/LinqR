@@ -16,7 +16,7 @@ Under our pre-1.0 reductive architecture ([VISION.md](../../VISION.md#principles
 `SumSource`, `SummarySource`, in-memory `min` / `max` / `avg`, and `MemSource`-only `Grouped<S, K>`
 as parallel mechanisms leaves unnecessary seams:
 
-1. Whole-query `sum`, `min`, `max`, `avg`, and multi-measure `summarize` are all keyless
+1. Whole-query `sum`, `min`, `max`, `avg`, and multi-measure `aggregate` are all keyless
    (`keys = []`) instances of the same aggregate fold.
 2. `group_by(keys).select(|g| ..)` over portable aggregate slots (`g.key`, `g.count()`, `g.sum(..)`,
    `g.min(..)`, `g.max(..)`, `g.avg(..)`) is a stage transition in the query pipeline: pre-group
@@ -35,7 +35,7 @@ as parallel mechanisms leaves unnecessary seams:
    - Replace `SumSource` and `SummarySource` (and `TerminalDemand::Sum` / `TerminalDemand::Summary`)
      with a single `AggregateSource` trait (`TerminalDemand::Aggregate(Vec<AggregateOp>)`)
      supporting `.sum(..)`, `.min(..)`, `.max(..)`, `.avg(..)`, and arbitrary tuple
-     `.summarize(|g| ..)` across `Vec`, slices, `Scoped<S>`, `Feed`, `AsyncSqliteDb`,
+     `.aggregate(|g| ..)` across `Vec`, slices, `Scoped<S>`, `Feed`, `AsyncSqliteDb`,
      `MongoCollection`, `AsyncMongoCollection`, and `JsonDocStore`, while preserving `MemSource`'s
      direct register-level `SumRead` fast path for single-field sums.
 
@@ -54,7 +54,7 @@ as parallel mechanisms leaves unnecessary seams:
 
 3. **Honest costs and semantic parity across all engines.**
    - No database adapter silently pulls ungrouped rows to the client to group in memory.
-   - `Feed` streams whole-query `count`, `sum`, `min`, `max`, `avg`, and multi-measure `summarize`
+   - `Feed` streams whole-query `count`, `sum`, `min`, `max`, `avg`, and multi-measure `aggregate`
      in $O(1)$ memory, and refuses buffering `group_by` with `FeedError::UnsupportedGroup` before
      polling upstream (matching `UnsupportedSort`).
    - Group order follows `OrderState`: grouping an ordered in-memory `TotalOrder` sequence keeps

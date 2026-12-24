@@ -665,7 +665,9 @@ impl<T: Queryable> Rule<T> {
         !self
     }
 
-    /// Rows accepted by this filter and rejected by `other`.
+    /// Rows accepted by this rule and rejected by `other`.
+    /// Ask `proposed.except(&current).count()` for actual additions. With
+    /// `verify`, `is_satisfiable()` on the same difference checks for possible additions.
     pub fn except(&self, other: &Self) -> Self {
         self & !other
     }
@@ -710,18 +712,6 @@ impl<T: Queryable> Rule<T> {
             }
         }
         Ok(true)
-    }
-
-    /// Produces a [`Delta`] event for a row change, or `None` when the row is unchanged or unmatched.
-    pub fn change<R: std::borrow::Borrow<T>>(
-        &self,
-        before: Option<R>,
-        after: Option<R>,
-    ) -> Result<Option<Delta<R>>, EvalError> {
-        let (before, after) = self.members(before, after)?;
-        Delta::try_between(before, after, |a, b| {
-            Ok(a.borrow().try_leaf_scalars()? == b.borrow().try_leaf_scalars()?)
-        })
     }
 
     pub(crate) fn members<R: std::borrow::Borrow<T>>(
@@ -1173,14 +1163,14 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).max(f)
     }
 
-    fn summarize<Sh: crate::group::SummaryShape>(
+    fn aggregate<Sh: crate::group::SummaryShape>(
         self,
         build: impl FnOnce(&crate::group::Summary<'_, Self::Entity, Self::Entity, WholeRow>) -> Sh,
     ) -> AnswerOf<Self, Question<Self::Entity, Measures<Sh::Out>>>
     where
         (): Answer<Self, Question<Self::Entity, Measures<Sh::Out>>>,
     {
-        Query::start(self, Plan::new()).summarize(build)
+        Query::start(self, Plan::new()).aggregate(build)
     }
 
     fn seek_after(

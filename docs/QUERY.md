@@ -168,7 +168,7 @@ Neither a rule nor a question caches results.
 <!-- example: summary -->
 ```rust
 let summary = Ticket::rule(|t| t.open)
-    .summarize(|g| (g.count(), g.sum(|t| t.points)));
+    .aggregate(|g| (g.count(), g.sum(|t| t.points)));
 assert_eq!(tickets.ask(&summary)?, (4, 29));
 let mut seen = Vec::new();
 tickets
@@ -185,7 +185,7 @@ A query can also apply a saved question to its current output. For instance, `ti
 
 `at_least(k)` counts up to `k` selected rows and observes the same errors as `take(k).count()`. With `k == 0`, a streaming filter can finish without reading a row, although an earlier sort or group still reads its input and a feed still refuses unsupported stages. A known output length reports progress without guaranteeing the query will succeed.
 
-Both `count()` and `summarize(...)` evaluate fallible expressions in the final projection on every row they consume: after `.select(|t| 12 / t.points)`, both report division by zero if a selected ticket has zero points, unless a later projection drops that expression or a window excludes the failing row.
+Both `count()` and `aggregate(...)` evaluate fallible expressions in the final projection on every row they consume: after `.select(|t| 12 / t.points)`, both report division by zero if a selected ticket has zero points, unless a later projection drops that expression or a window excludes the failing row.
 
 ## Reading rows and pages
 
@@ -250,9 +250,9 @@ The verifier supports Booleans, unit enums, `InSet`, signed and unsigned integer
 floats, `Date`, `Timestamp`, `Uuid`, `char`, `String` prefixes/suffixes and ordering, byte strings,
 field-to-field inequality chains, `Witness::materialize()`, and `policy.audit_rules()`.
 
-Count newly admitted rows with `after.except(&before).on(&tickets).count()?`. Reverse the operands for rows leaving the set. To save the question for several sources, use `let added = after.except(&before).count();` and `tickets.ask(&added)?`. The [rule change example](../examples/tickets/examples/rule_change.rs) runs one question across `Vec`, SQLite, and a `Feed`.
+Define `let added = after.except(&before);` once. Count newly admitted rows with `tickets.ask(&added.count())?`. Reverse the operands for rows leaving the set. The [rule change example](../examples/tickets/examples/rule_change.rs) runs one question across `Vec`, SQLite, and a `Feed`.
 
-To search for a distinguishing row without data, use `before.compare(&after).added`. Calling `materialize()` constructs an entity that satisfies `after` and fails `before`, filling unconstrained required fields of nested structs with valid defaults while leaving independent optional fields `None`. Inspect the verdict before calling `materialize()` if you need to tell `Unsatisfiable` apart from `Unknown`, since both return `Ok(None)`.
+To search for a distinguishing row without data, use `added.is_satisfiable()`. Calling `materialize()` constructs an entity that satisfies `after` and fails `before`, filling unconstrained required fields of nested structs with valid defaults while leaving independent optional fields `None`. Inspect the verdict before calling `materialize()` if you need to tell `Unsatisfiable` apart from `Unknown`, since both return `Ok(None)`.
 
 ## Order, windows and keyset pagination
 

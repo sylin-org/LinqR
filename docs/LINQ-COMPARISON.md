@@ -156,11 +156,11 @@ The stream emits 2 initially, emits 1 after Jo picks up ticket 41, and stays qui
 
 ## Classifying a single row edit
 
-When an update carries both the old and new versions of a row, `change` reports whether the edit moved the row into or out of a rule:
+When an update carries both the old and new versions of a row, `Delta::matching` reports whether the edit moved the row into or out of a rule:
 
 <!-- example: net_exit -->
 ```rust
-let change = waiting.change(Some(&before), Some(&after))?;
+let change = Delta::matching(&waiting, Some(&before), Some(&after))?;
 // result: Some(Delta::Exited(&before))
 ```
 
@@ -204,8 +204,8 @@ If you lower the threshold from 8 points to 7, both rules select tickets 42 and 
 <!-- example: net_witness -->
 ```rust
 let broader = Ticket::rule(|t| t.open && t.points >= 7);
-let difference = proposed.compare(&broader);
-if let Some(t) = difference.added.materialize()? {
+let difference = broader.except(&proposed);
+if let Some(t) = difference.is_satisfiable().materialize()? {
     assert!(t.open && t.points == 7);
 }
 ```
@@ -237,14 +237,14 @@ Evaluated against the four tickets, this returns `Count(2)`.
 
 | Capability | `Enumerable` / `AsyncEnumerable` | `Queryable` / EF Core | LinqR |
 | --- | --- | --- | --- |
-| Filter & Boolean algebra | `Where` | `Where` | `query`, `unless`, `when`, `when_some`, plus `Rule<T>` `and`, `or`, `&`, `\|`, `!` and single-row `matches` / `change`. |
+| Filter & Boolean algebra | `Where` | `Where` | `query`, `unless`, `when`, `when_some`, plus `Rule<T>` `and`, `or`, `&`, `\|`, `!` and single-row `matches`. Use `Delta::matching` for a pair. |
 | Set membership (`IN`) & case-insensitive text | `ids.Contains(t.Id)`, `OrdinalIgnoreCase` | SQL `IN (...)`, `ILike` | `t.id.is_in(&ids)`, plus `ieq`, `icontains`, `istarts_with`, `iends_with`. |
 | Project fields, calculations or dynamic subsets | `Select` | Scalar, tuple and record projections | `select` into fields, tuples, computed scalars, `#[derive(Projection)]` structs (replacing anonymous types), or runtime `ScalarRow` (`select_fields`). |
 | Sort, windows & keyset seek | `OrderBy`, `ThenBy`, `Skip`, `Take` | Basic paging | `order_by(\|t\| (t.a, t.b.desc()))` (see multi-sort warning below), `skip`, `take`, `top(n, ..)`, `bottom(n, ..)`, and stateless keyset `.seek_after(cursor, limit)`. |
 | Distinct | `Distinct`, `DistinctBy` | SQL/MongoDB distinct | `.distinct()` across collections, SQLite, PostgreSQL, JsonDoc, MongoDB, Parquet, Redb, and Qdrant (`Feed` refuses upfront). |
 | Materialize into maps & sets | `ToList`, `ToDictionary`, `ToHashSet` | `ToListAsync`, `ToDictionaryAsync` | `all` and `.collect::<Dest>()` into `Vec`, `VecDeque`, `HashSet`, `BTreeSet`, `HashMap`, `BTreeMap`, or `Groups`. |
 | Quantifiers & key lookup | `Any`, `All`, `Count`, `FirstOrDefault`, `Find` | Translate subject to provider | `exists`, `every(pred)`, `none`, `at_least(n)`, `exactly(n)`, `count`, `first`, and `HasKey` `.find(key)`. (Unlike C#, `exists`/`none`/`count` take no predicate; chain `.query(pred)` first.) |
-| Numeric and multi-measure reduction | `Sum`, `Average`, `Min`, `Max` | Fixed aggregates | `sum` (associative `i128`/`u128` for ints; checked `Decimal` & `f64`), `avg`, `min`, `max`, and single-pass `summarize` across collections, `Feed`, and all database providers. |
+| Numeric and multi-measure reduction | `Sum`, `Average`, `Min`, `Max` | Fixed aggregates | `sum` (associative `i128`/`u128` for ints; checked `Decimal` & `f64`), `avg`, `min`, `max`, and single-pass `aggregate` across collections, `Feed`, and all database providers. |
 | Group | `GroupBy`, `ToLookup` | Grouped scalar aggregates | Portable `group_by(..).select(..)` pushes down server-side across SQLite, PostgreSQL, JsonDoc, and MongoDB; member-retaining `Groups` / `g.rows()` run in memory. |
 | Inner, left & semi-joins | `Join`, `LeftJoin`, `Any` subqueries | Equijoins and `LEFT JOIN` | Composite-key `join`, `left_join` (`NullableRow<R>`), `.with` / `.without` and per-parent `at_least`, `every` and `sum(value).above(n)` on a named `Rel<A, B>`. No `SelectMany` or EF `Include` graph loading; use explicit joins or separate queries. |
 

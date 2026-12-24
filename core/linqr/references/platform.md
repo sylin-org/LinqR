@@ -39,9 +39,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let before = &volumes[0];
     let after = Volume { free_bytes: Some(GIB - 1), ..*before };
-    assert!(matches!(low.change(Some(before), Some(&after))?, Some(Delta::Entered(_))));
+    assert!(matches!(Delta::matching(&low, Some(before), Some(&after))?, Some(Delta::Entered(_))));
     let lower = Volume { free_bytes: Some(0), ..after };
-    assert!(matches!(low.change(Some(&after), Some(&lower))?, Some(Delta::Modified { .. })));
+    assert!(matches!(Delta::matching(&low, Some(&after), Some(&lower))?, Some(Delta::Modified { .. })));
     Ok(())
 }
 ```

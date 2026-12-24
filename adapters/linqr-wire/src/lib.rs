@@ -336,7 +336,7 @@ pub enum WireTerminal {
     Exists,
 }
 
-/// Aggregate operation in [`WireQuery::summarize`] or [`WireQuery::aggregates`].
+/// Aggregate operation in [`WireQuery::aggregate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireAggOp {
@@ -382,12 +382,11 @@ pub struct WireQuery {
     pub distinct: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal: Option<WireTerminal>,
+    /// Named measures over all matching rows, or per key with `group_by`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub summarize: Option<std::collections::BTreeMap<String, WireAggregate>>,
+    pub aggregate: Option<std::collections::BTreeMap<String, WireAggregate>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_by: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub aggregates: Option<std::collections::BTreeMap<String, WireAggregate>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]

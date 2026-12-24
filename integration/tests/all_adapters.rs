@@ -411,7 +411,7 @@ async fn cross_topology_decimal_contains_distinct_semi_joins_and_projected_join_
     let (feed_lines, line_polls) = counting_feed(&t1_lines);
     let feed_summary: (u64, Decimal, Option<Decimal>, Option<Decimal>) = feed_lines
         .query(|l| !l.sku.contains("B200"))
-        .summarize(move |g| {
+        .aggregate(move |g| {
             (
                 g.count(),
                 g.sum(move |l| l.qty * l.unit_price - l.rebate.unwrap_or(zero)),

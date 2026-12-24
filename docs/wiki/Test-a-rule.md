@@ -53,12 +53,12 @@ If the queue were empty, both ID lists would be empty too. For supported express
 
 ## Asking for a counterexample
 
-In the [ticket project](Run-the-example.md), enable verification with `cargo add linqr --features verify` and add this block right after defining `current` and `proposed`.
+In the [ticket project](Run-the-example.md), enable verification with `cargo add linqr --features verify` and add this block after defining `entering` and `leaving`.
 
 <!-- example: wiki_proof -->
 ```rust
-let change = current.compare(&proposed);
-if let Some(t) = change.added.materialize()? {
+let possible = entering.is_satisfiable();
+if let Some(t) = possible.materialize()? {
     assert!(!current.matches(&t)? && proposed.matches(&t)?);
     println!("An assigned, open ticket worth {} points qualifies.", t.points);
 }
@@ -68,7 +68,7 @@ Running `cargo run` prints a ticket admitted only by `proposed`, such as an open
 
 ## Interpreting `None` from `materialize`
 
-Check `change.added` before drawing a conclusion.
+Check `possible` before drawing a conclusion.
 
 | Result | Meaning |
 | --- | --- |
@@ -76,6 +76,6 @@ Check `change.added` before drawing a conclusion.
 | `Unsatisfiable` | No ticket in the modeled domain can satisfy the proposal alone. |
 | `Unknown` | The verifier could not decide. |
 
-Both `Unsatisfiable` and `Unknown` yield `None` from `materialize()`. Check `change.removed` for the opposite direction.
+Both `Unsatisfiable` and `Unknown` yield `None` from `materialize()`. Check `leaving.is_satisfiable()` for the opposite direction.
 
 See [verification limits](../QUERY.md#bind-and-compare-rules), or continue to [Build a query language](Build-a-query-language.md).

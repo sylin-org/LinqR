@@ -4,6 +4,18 @@
 
 ## Test coverage
 
+The [parcel study](ROADMAP.md#what-the-parcel-exercise-revealed) separates
+first attempts from corrected code. Three regression checks carry its
+findings forward.
+
+- The [README fixture](tests/cases.rs) asks one question twice. The count
+  and sum change from `(2, 16)` to `(1, 13)` under a narrower scope.
+- The [listener test](../integration/tests/keyed_changes.rs) distinguishes
+  a whole-row edit from a visible exit and checks an out-of-scope row.
+- The [verification test](../core/linqr/tests/frontend_parity.rs) finds a
+  possible match when the stored count is zero. It also checks that an
+  undecided search stays distinct from a proof of impossibility.
+
 The [observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-answers)
 runs as `cargo test --locked -p linqr-doc-tests --test guides observatory`.
 Two West exposures match. A bounded one-row request returns a single ID,

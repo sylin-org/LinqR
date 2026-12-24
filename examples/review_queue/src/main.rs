@@ -865,10 +865,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let before = Ticket::rule(|t| t.open && t.points >= 8);
     let after = Ticket::rule(|t| t.open && (t.points >= 8 || t.priority >= 9));
 
-    let diff = before.compare(&after);
-    assert_eq!(diff.removed, Satisfiability::Unsatisfiable);
-    let witness = diff
-        .added
+    let added = after.except(&before);
+    assert_eq!(before.except(&after).is_satisfiable(), Satisfiability::Unsatisfiable);
+    let witness = added
+        .is_satisfiable()
         .materialize()?
         .expect("a ticket newly admitted by priority >= 9");
     assert!(!before.matches(&witness)? && after.matches(&witness)?);
@@ -878,7 +878,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ticket(41, 1, true, 5, 4, "Normal", "linus"),
         ticket(42, 1, true, 8, 5, "Existing", "ada"),
     ];
-    let newly_admitted = impact_rows.ask(&after.except(&before).count())?;
+    let newly_admitted = impact_rows.ask(&added.count())?;
     assert_eq!(newly_admitted, 1);
 
     // Keep `Satisfiability::Unknown` distinct from `Unsatisfiable` or `Satisfiable` on an

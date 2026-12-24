@@ -199,7 +199,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     );
     assert_eq!(
         open_plan.on(&t1_vec)
-            .summarize(|g| (
+            .aggregate(|g| (
                 g.count(),
                 g.sum(|d| d.amount),
                 g.min(|d| d.amount),
@@ -213,7 +213,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     let scoped_slice = slice.scoped(|d| d.tenant_id == 1);
     assert_eq!(
         open_plan.on(&scoped_slice.clone())
-            .summarize(|g| (
+            .aggregate(|g| (
                 g.count(),
                 g.sum(q!(|d| d.amount)),
                 g.min(q!(|d| d.amount)),
@@ -224,12 +224,12 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     );
     assert_eq!(
         open_plan.on(&scoped_slice.clone())
-            .summarize(|g| (g.min(|d| d.stage), g.max(|d| d.stage)))?,
+            .aggregate(|g| (g.min(|d| d.stage), g.max(|d| d.stage)))?,
         expected_stages
     );
     assert_eq!(
         open_plan.on(&scoped_slice)
-            .summarize(|g| (
+            .aggregate(|g| (
                 g.count(),
                 g.sum(|d| d.bonus),
                 g.min(|d| d.bonus),
@@ -242,7 +242,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     // 3. linqr_stream::Feed & ScopedFeed
     let (feed, polls) = counting_feed(&data);
     let feed_five = open_plan.on(feed.scoped(|d| d.tenant_id == 1))
-        .summarize(|g| {
+        .aggregate(|g| {
             (
                 g.count(),
                 g.sum(|d| d.amount),
@@ -259,7 +259,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     let (feed2, _) = counting_feed(&data);
     assert_eq!(
         open_plan.on(feed2.scoped(q!(|d| d.tenant_id == 1)))
-            .summarize(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
+            .aggregate(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
             .await
             .unwrap(),
         expected_stages
@@ -270,7 +270,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     let scoped_sql = &scoped_sql_owned;
     assert_eq!(
         open_plan.on(scoped_sql)
-            .summarize(|g| (
+            .aggregate(|g| (
                 g.count(),
                 g.sum(|d| d.amount),
                 g.min(|d| d.amount),
@@ -282,13 +282,13 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     );
     assert_eq!(
         open_plan.on(scoped_sql)
-            .summarize(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
+            .aggregate(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
             .await?,
         expected_stages
     );
     assert_eq!(
         open_plan.on(scoped_sql)
-            .summarize(|g| (
+            .aggregate(|g| (
                 g.count(),
                 g.sum(|d| d.bonus),
                 g.min(|d| d.bonus),
@@ -307,7 +307,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
     for (plan, want) in [(&apac, expected_all_null), (&empty, expected_empty)] {
         assert_eq!(
             plan.on(&data)
-                .summarize(|g| (
+                .aggregate(|g| (
                     g.count(),
                     g.sum(|d| d.bonus),
                     g.min(|d| d.bonus),
@@ -318,7 +318,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         );
         assert_eq!(
             plan.on(slice)
-                .summarize(|g| (
+                .aggregate(|g| (
                     g.count(),
                     g.sum(|d| d.bonus),
                     g.min(|d| d.bonus),
@@ -330,7 +330,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         let (f, _) = counting_feed(&data);
         assert_eq!(
             plan.on(f)
-                .summarize(|g| (
+                .aggregate(|g| (
                     g.count(),
                     g.sum(|d| d.bonus),
                     g.min(|d| d.bonus),
@@ -343,7 +343,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         );
         assert_eq!(
             plan.on(sqlite)
-                .summarize(|g| (
+                .aggregate(|g| (
                     g.count(),
                     g.sum(|d| d.bonus),
                     g.min(|d| d.bonus),
@@ -442,7 +442,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
 
         assert_eq!(
             open_plan.on(&sync_mongo.scoped(|d| d.tenant_id == 1))
-                .summarize(|g| (
+                .aggregate(|g| (
                     g.count(),
                     g.sum(|d| d.amount),
                     g.min(|d| d.amount),
@@ -453,13 +453,13 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         );
         assert_eq!(
             open_plan.on(&async_mongo.scoped(q!(|d| d.tenant_id == 1)))
-                .summarize(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
+                .aggregate(|g| (g.min(q!(|d| d.stage)), g.max(q!(|d| d.stage))))
                 .await?,
             expected_stages
         );
         assert_eq!(
             open_plan.on(&async_mongo.scoped(|d| d.tenant_id == 1))
-                .summarize(|g| (
+                .aggregate(|g| (
                     g.count(),
                     g.sum(|d| d.bonus),
                     g.min(|d| d.bonus),
@@ -472,7 +472,7 @@ async fn unified_whole_query_aggregates_agree_across_all_five_surfaces() -> anyh
         for (plan, want) in [(&apac, expected_all_null), (&empty, expected_empty)] {
             assert_eq!(
                 plan.on(async_mongo)
-                    .summarize(|g| (
+                    .aggregate(|g| (
                         g.count(),
                         g.sum(|d| d.bonus),
                         g.min(|d| d.bonus),

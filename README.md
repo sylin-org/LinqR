@@ -62,7 +62,17 @@ let queue = waiting.on(&tickets).select(|t| t.id).all()?;
 // result: [41, 43]
 ```
 
-For a one-off count of *all* open tickets, `tickets.query(|t| t.open).count()?` returns three.
+Ask for the count and points together. `g` represents the waiting tickets. `sum` takes the points from each ticket `t`.
+
+<!-- example: readme_totals -->
+```rust
+let workload = waiting.aggregate(|g| (g.count(), g.sum(|t| t.points)));
+let overall = tickets.ask(&workload)?;
+let large = Ticket::rule(|t| t.points >= 8);
+let visible = tickets.under(&large).ask(&workload)?;
+```
+
+`overall` is `(2, 16)`. Only ticket 43 meets the minimum, so `visible` is `(1, 13)`.
 
 [Rank tickets](docs/wiki/Build-a-queue.md) · [Group by owner](docs/SCENARIOS.md#5-how-is-open-work-split-between-owners) · [Count and sum together](docs/SCENARIOS.md#9-count-the-backlog-and-its-points-in-one-result)
 
@@ -74,7 +84,7 @@ Jo takes ticket 41. Two unassigned tickets arrived. Only one is still waiting.
 | --- | --- | --- |
 | How many arrived? | [`feed.running().ask(&count)`](docs/wiki/Follow-a-count.md#following-arrivals) | `1`, then `2` |
 | How many are waiting now? | [`table.follow(signals).ask(&count)`](docs/wiki/Watch-a-queue.md#you-only-know-that-something-changed) | `2`, then `1` |
-| Which ticket left? | [`waiting.change(Some(&before), Some(&after))?`](docs/wiki/Watch-a-queue.md) | `Delta::Exited` for 41 |
+| Which ticket left? | [`Delta::matching(&waiting, Some(&before), Some(&after))?`](docs/wiki/Watch-a-queue.md) | `Delta::Exited` for 41 |
 
 A [keyed queue](examples/review_queue/examples/follow.rs) reports a swap even when the count stays the same. An edit to a private note advances the revision without notifying listeners who can't see it. A gap in the log requires a fresh, complete answer.
 

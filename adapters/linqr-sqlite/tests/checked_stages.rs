@@ -49,7 +49,7 @@ fn infallible_count_and_exists_keep_direct_indexable_predicates() {
 fn summary_checks_the_selected_rows_after_one_window() {
     let summary = Reading::plan().order_by(|r| r.id).take(2)
         .select(|r| r.numerator / r.denominator)
-        .summarize(|g| g.count());
+        .aggregate(|g| g.count());
     let (template, _) = lower_to_physical(None, summary.plan(), Fetch::All).unwrap();
     assert_eq!(template.projection_checks.len(), 1);
     for dialect in [RelationalDialect::SqliteChecked, RelationalDialect::Postgres] {

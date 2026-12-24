@@ -169,8 +169,8 @@ for baseline, direct edits and recovery.
 | `page` | `true` | Request the first ordered page with a positive limit |
 | `cursor` | `string` | Continue a page with its opaque token |
 | `terminal` | `"count"` \| `"exists"` | Whole-query scalar terminal |
-| `summarize` | `{"alias": {"op": "count"\|"sum"\|"avg"\|"min"\|"max", "field": "..."}}` | Whole-query multi-measure summary |
-| `group_by` / `aggregates` | `["key"]` + `{"alias": {"op": ..., "field": ...}}` | Grouped aggregation |
+| `aggregate` | `{"alias": {"op": "count"\|"sum"\|"avg"\|"min"\|"max", "field": "..."}}` | One summary over matching rows, or one per group |
+| `group_by` | `["key"]` | Return each distinct key with its requested measures. Order and window the groups. |
 
 Supported filter `op` values: `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`, `contains`, `starts_with`, `ends_with`, `icontains`, `istarts_with`, `iends_with`, `ieq`, `is_null`, `is_not_null`.
 
@@ -200,7 +200,7 @@ The compiling permit checks a field before its operand is parsed. Use the caller
 
 Every request runs under `WireLimits`. Each field may appear at most once in `order_by`, filters nest up to 64 levels (63 levels when parsed from JSON text because of the JSON reader's own nesting limit), and `in` lists hold at most 1,024 values in total. Error messages escape control characters and truncate long snippets; enforce request body size limits and execution timeouts at your HTTP or RPC layer.
 
-Output values round-trip as valid request literals: byte strings use hex (with or without `0x`) or `base64:`-prefixed base64; dates use `YYYY-MM-DD` (signed outside 0000 to 9999, such as `-0044-03-15` or `+10000-01-01`); unit enums use their canonical `QueryableEnum::VARIANTS` names (customizable via `#[linqr(rename_all = "...")]` / `#[linqr(rename = "...")]`). For floating-point parameters, integer literals must be exactly representable at the field's width (for `f32`, `16777216` is accepted while `16777217`, `16777217.0`, and `1.6777217e7` are rejected), fractional values round at the target width, and nonzero values that underflow to zero are rejected. Veiled columns are masked in row projections and rejected in `distinct`, `group_by`, and `summarize`/`aggregates` so raw values cannot leak through grouping or reductions.
+Output values round-trip as valid request literals: byte strings use hex (with or without `0x`) or `base64:`-prefixed base64; dates use `YYYY-MM-DD` (signed outside 0000 to 9999, such as `-0044-03-15` or `+10000-01-01`); unit enums use their canonical `QueryableEnum::VARIANTS` names (customizable via `#[linqr(rename_all = "...")]` / `#[linqr(rename = "...")]`). For floating-point parameters, integer literals must be exactly representable at the field's width (for `f32`, `16777216` is accepted while `16777217`, `16777217.0`, and `1.6777217e7` are rejected), fractional values round at the target width, and nonzero values that underflow to zero are rejected. Veiled columns are masked in row projections and rejected in `distinct`, `group_by`, and `aggregate` so raw values cannot leak through grouping or reductions.
 
 `permit.schema()` reports the general column grant. Use `permit.describe_tool("match")` for a predicate, `permit.answers(limits).describe_tool("search")` for bounded answers and `permit.answers(AllOrError { max_rows }).describe_tool("watch")` for complete membership. Each tool offers only the uses available to that kind of question. A watch with an unavailable key offers no fields.
 

@@ -9,8 +9,12 @@ Use when the application tracks current state rather than cumulative arrivals; r
 | A complete inventory on each poll | A baseline and subsequent changes | `KeyedView::snapshots` over complete snapshots |
 | A signal and an application-owned async collector | A fresh complete snapshot on demand | `KeyedView::follow` |
 | A complete baseline and ordered, consecutive change batches | Incremental visible membership and values | `KeyedView` with one `advance` per revision |
-| One row before and after an edit | A single membership transition | `filter.change(before, after)?` |
+| One row before and after an edit | Changes to the whole matching row | `Delta::matching(&filter, before, after)?` |
+| The same edit and a permitted keyed selection | Changes visible to this listener | `selection.change(before, after)?` |
 | Only newly appended records | Process each matching arrival | [Consume a feed](arrivals.md) |
+
+Return the stream from `follow` unpolled if the caller will drive it. The first
+poll reads the source. Collecting the stream waits for the signals to end.
 
 ## Detect a device swap that leaves the count unchanged
 

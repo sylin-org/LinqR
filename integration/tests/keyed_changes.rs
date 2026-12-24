@@ -296,8 +296,8 @@ async fn four_surface_equivalence_and_refusals_across_memory_and_sqlite() {
     for request in [
         json!({ "terminal": "count" }),
         json!({ "terminal": "exists" }),
-        json!({ "summarize": {"sum":{"op":"sum","field":"points"}} }),
-        json!({ "group_by": ["open"], "aggregates":{"n":{"op":"count"}} }),
+        json!({ "aggregate": {"sum":{"op":"sum","field":"points"}} }),
+        json!({ "group_by": ["open"], "aggregate":{"n":{"op":"count"}} }),
         json!({ "select": ["assignee"] }),
     ] {
         let question = answers.json(request).unwrap();
@@ -1431,6 +1431,39 @@ async fn m4_shared_sample_hub_reduces_reads_isolates_grants_and_tears_down_on_la
         slot.lock().unwrap().upgrade().is_none(),
         "shared sample slot must tear down immediately when the last subscriber drops"
     );
+}
+
+#[test]
+fn an_edit_is_relative_to_the_selected_fields_and_grant_even_after_a_refused_snapshot() {
+    let eligible = Ticket::rule(|t| t.points >= 30);
+    let permit = Permit::from(Ticket::rule(|t| t.tenant_id == 1));
+    let questions = permit.answers(AllOrError { max_rows: 1 });
+    let selection = Console::new("tickets", &questions).unwrap()
+        .parse("tickets where points >= 30 select id").unwrap();
+    let ticket = |id, tenant_id, points| Ticket {
+        id, tenant_id, points, open: true, assignee: "Jo".into(), secret_note: "private".into(),
+    };
+    let rows = vec![ticket(7, 1, 30), ticket(3, 1, 30)];
+    assert!(matches!(
+        rows.ask(&selection),
+        Err(WireExecError::Wire(WireError::SnapshotCapacityExceeded { max_rows: 1 }))
+    ));
+
+    let before = &rows[0];
+    let higher = ticket(7, 1, 31);
+    assert!(matches!(
+        Delta::matching(&eligible, Some(before), Some(&higher)).unwrap(),
+        Some(Delta::Modified { .. })
+    ));
+    assert_eq!(selection.change(Some(before), Some(&higher)).unwrap(), None);
+    let lower = ticket(7, 1, 29);
+    let visible = rows[..1].ask(&selection).unwrap();
+    assert_eq!(visible[0].1, json!({"id": 7}));
+    assert_eq!(
+        selection.change(Some(before), Some(&lower)).unwrap(),
+        Some(Delta::Exited(visible[0].clone()))
+    );
+    assert_eq!(selection.change(Some(&ticket(7, 2, 30)), Some(&ticket(7, 2, 29))).unwrap(), None);
 }
 
 #[test]

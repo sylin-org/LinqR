@@ -555,7 +555,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
         .unwrap();
     assert_eq!(total, 50);
 
-    // 1. Scoped `.all()`, `.query(|_| true)` isolation, `.count()`, `.sum()`, `.summarize()`:
+    // 1. Scoped `.all()`, `.query(|_| true)` isolation, `.count()`, `.sum()`, `.aggregate()`:
     let scoped_ids: Vec<u64> = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .query(|_| true)
@@ -589,7 +589,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
 
     let summary = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
-        .summarize(|g| (g.count(), g.sum(|e| e.amount)))
+        .aggregate(|g| (g.count(), g.sum(|e| e.amount)))
         .into_future()
         .now_or_never()
         .unwrap()
@@ -643,7 +643,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
     assert_eq!(pages.position(), 3);
     assert_eq!(pages.next().now_or_never().unwrap().unwrap(), None);
 
-    // 4. Unified whole-stream aggregates (`min`, `max`, `avg`, 5-measure `summarize`) and zero-poll `UnsupportedGroup` refusal:
+    // 4. Unified whole-stream aggregates (`min`, `max`, `avg`, 5-measure `aggregate`) and zero-poll `UnsupportedGroup` refusal:
     let min_amt = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
         .min(|e| e.amount)
@@ -671,7 +671,7 @@ fn feed_supports_scoped_async_terminals_sums_and_micro_batch_paging() {
 
     let five = Feed::new(make_stream())
         .scoped(|e| e.tenant == 42)
-        .summarize(|g| {
+        .aggregate(|g| {
             (
                 g.count(),
                 g.sum(|e| e.amount),
@@ -878,7 +878,7 @@ fn distinct_and_joins_refuse_without_polling_upstream() {
     );
     assert_eq!(
         make_joined()
-            .summarize(|g| (g.count(), g.sum(|row| row.1)))
+            .aggregate(|g| (g.count(), g.sum(|row| row.1)))
             .into_future()
             .now_or_never()
             .unwrap(),
@@ -1034,7 +1034,7 @@ fn feed_supports_decimal_aggregates_overflow_and_string_contains() {
         .unwrap();
     assert_eq!(contains_proj, vec![(1, true), (2, false), (3, false)]);
 
-    // Single-pass O(1)-memory Decimal aggregates: sum, min, max, avg, summarize
+    // Single-pass O(1)-memory Decimal aggregates: sum, min, max, avg, aggregate
     let total = Feed::new(make_stream())
         .sum(|e| e.amount)
         .into_future()
@@ -1068,7 +1068,7 @@ fn feed_supports_decimal_aggregates_overflow_and_string_contains() {
 
     let summary = Feed::new(make_stream())
         .scoped(|e| e.memo.contains("RUSH"))
-        .summarize(|g| {
+        .aggregate(|g| {
             (
                 g.count(),
                 g.sum(|e| e.amount),

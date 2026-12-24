@@ -122,7 +122,7 @@ Use `plan.on(source)` to bind a [saved plan](QUERY.md#rules-plans-and-questions)
 
 `linqr-wire` can describe the permitted fields and operators through
 JSON Schema and MCP tool descriptors. It supports row queries, `distinct`,
-`count`, `exists`, `summarize` and `group_by`, as well as text filters
+`count`, `exists`, `aggregate` and `group_by`, as well as text filters
 such as `istarts_with` and `iends_with`.
 
 Each request enforces a row limit, allows each sort field at most once, caps filter nesting at 64 levels, and limits total values across all `in` lists to 1,024. Grouping by a veiled column is refused. Comparisons and `in` lists bind numbers at the field's float width and reject out-of-range values.
@@ -266,7 +266,7 @@ and joins before polling upstream with `FeedError::UnsupportedSort`, `Unsupporte
 rows already in memory and then ends. A running answer is a stream, and awaiting it on a feed that
 ends collects every answer in order.
 
-A running count over arrivals can only grow. To track the current matching count in a table that also allows updates or deletions, use [`follow`](SCENARIOS.md#19-render-a-total-and-follow-updates), which evaluates the question on the first poll and after each signal while suppressing unchanged answers. Because a refresh can miss a change that reverses between signals, use `Rule::change` with before/after row pairs when every edit matters.
+A running count over arrivals can only grow. To track the current matching count in a table that also allows updates or deletions, use [`follow`](SCENARIOS.md#19-render-a-total-and-follow-updates), which evaluates the question on the first poll and after each signal while suppressing unchanged answers. Because a refresh can miss a change that reverses between signals, use `Delta::matching` with before/after row pairs when every edit matters.
 
 ### Joining different sources
 

@@ -82,22 +82,22 @@ fn whole_query_summary_scans_once_and_counts_nulls() {
     let visits = Cell::new(0);
     let source = Visited { posts: &posts, passes: &passes, visits: &visits };
     let result = source.query(|p| p.words >= 100).skip(1).take(2)
-        .summarize(|g| (g.count(), g.sum(|p| p.score)));
+        .aggregate(|g| (g.count(), g.sum(|p| p.score)));
     assert_eq!(result, Ok((2, -2)));
     assert_eq!(passes.get(), 1);
     assert_eq!(visits.get(), 3);
-    assert_eq!(Vec::<Post>::new().summarize(|g| (g.count(), g.sum(|p| p.score))), Ok((0, 0)));
-    assert_eq!(posts.query(|p| p.id == 2).summarize(|g| (g.count(), g.sum(|p| p.score))), Ok((1, 0)));
+    assert_eq!(Vec::<Post>::new().aggregate(|g| (g.count(), g.sum(|p| p.score))), Ok((0, 0)));
+    assert_eq!(posts.query(|p| p.id == 2).aggregate(|g| (g.count(), g.sum(|p| p.score))), Ok((1, 0)));
 
     assert_eq!(
-        posts.query(|p| p.pinned).select(|p| p.words).summarize(|g| (g.count(), g.sum(|p| *p + 1))),
+        posts.query(|p| p.pinned).select(|p| p.words).aggregate(|g| (g.count(), g.sum(|p| *p + 1))),
         Ok((2, 1442)),
     );
     let plan = Post::plan().query(|p| p.pinned).select(|p| p.words);
-    assert_eq!(plan.on(&posts).summarize(|g| (g.count(), g.sum(|p| *p))), Ok((2, 1440)));
+    assert_eq!(plan.on(&posts).aggregate(|g| (g.count(), g.sum(|p| *p))), Ok((2, 1440)));
     let mut changed = seed();
     changed[2].words = -8;
-    assert_eq!(plan.on(&changed).summarize(|g| (g.count(), g.sum(|p| *p))), Ok((2, 632)));
+    assert_eq!(plan.on(&changed).aggregate(|g| (g.count(), g.sum(|p| *p))), Ok((2, 632)));
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn direct_sums_preserve_the_selected_population_and_wide_integer_domain() {
     posts[1].author = 1;
     let selected = Post::plan().query(|p| p.pinned);
     let summary = selected
-        .summarize(|g| (g.count(), g.sum(|p| p.words)));
+        .aggregate(|g| (g.count(), g.sum(|p| p.words)));
     let refs: Vec<_> = posts.iter().collect();
     assert_eq!(posts.ask(&summary), Ok((3, i64::MAX)));
     assert_eq!(refs.ask(&summary), Ok((3, i64::MAX)));
@@ -150,19 +150,19 @@ fn whole_query_summary_uses_associative_integer_sum() {
         post.score = Some(score);
     }
     assert_eq!(
-        (&*posts).order_by(|p| p.id).summarize(|g| (g.count(), g.sum(q!(|p| p.score)))),
+        (&*posts).order_by(|p| p.id).aggregate(|g| (g.count(), g.sum(q!(|p| p.score)))),
         Ok((3, i64::MAX)),
     );
     assert_eq!(
-        (&*posts).order_by(|p| (p.id, SortDir::Desc)).summarize(|g| (g.count(), g.sum(q!(|p| p.score)))),
+        (&*posts).order_by(|p| (p.id, SortDir::Desc)).aggregate(|g| (g.count(), g.sum(q!(|p| p.score)))),
         Ok((3, i64::MAX)),
     );
     assert_eq!(
-        (&posts[..2]).order_by(|p| p.id).summarize(|g| (g.count(), g.sum(q!(|p| p.score)))),
+        (&posts[..2]).order_by(|p| p.id).aggregate(|g| (g.count(), g.sum(q!(|p| p.score)))),
         Err(EvalError::ArithmeticOverflow),
     );
     assert_eq!(
-        (&posts[..2]).order_by(|p| (p.id, SortDir::Desc)).summarize(|g| (g.count(), g.sum(q!(|p| p.score)))),
+        (&posts[..2]).order_by(|p| (p.id, SortDir::Desc)).aggregate(|g| (g.count(), g.sum(q!(|p| p.score)))),
         Err(EvalError::ArithmeticOverflow),
     );
 }
@@ -172,7 +172,7 @@ fn whole_query_arithmetic_binds_current_parameters_and_preserves_operand_order()
     let posts = seed();
     let plan = Post::plan().query(|p| p.pinned);
     let summary = |base| plan.on(&posts)
-        .summarize(|g| (g.count(), g.sum(q!(|p| base - p.words))));
+        .aggregate(|g| (g.count(), g.sum(q!(|p| base - p.words))));
     assert_eq!(summary(1_000i64), Ok((2, 560)));
     assert_eq!(summary(25), Ok((2, -1_390)));
     assert_eq!(summary(i64::MIN), Err(EvalError::ArithmeticOverflow));
@@ -395,7 +395,7 @@ fn a_sum_that_overflows_is_an_error() {
 }
 
 #[test]
-fn whole_query_extremes_avg_and_multi_measure_summarize_across_vec_and_slices() {
+fn whole_query_extremes_avg_and_multi_measure_aggregate_across_vec_and_slices() {
     let posts = seed();
     let slice: &[Post] = &posts[..];
 
@@ -410,11 +410,11 @@ fn whole_query_extremes_avg_and_multi_measure_summarize_across_vec_and_slices() 
     // Empty population and all-null measure population:
     let empty: &[Post] = &[];
     assert_eq!(
-        empty.summarize(|g| (g.count(), g.sum(|p| p.words), g.min(|p| p.words), g.max(|p| p.words), g.avg(|p| p.words))),
+        empty.aggregate(|g| (g.count(), g.sum(|p| p.words), g.min(|p| p.words), g.max(|p| p.words), g.avg(|p| p.words))),
         Ok((0, 0, None, None, None)),
     );
     assert_eq!(
-        slice.query(|p| p.author == 9).summarize(|g| (
+        slice.query(|p| p.author == 9).aggregate(|g| (
             g.count(),
             g.sum(|p| p.score),
             g.min(|p| p.score),
@@ -424,7 +424,7 @@ fn whole_query_extremes_avg_and_multi_measure_summarize_across_vec_and_slices() 
         Ok((1, 0, None, None, None)),
     );
 
-    let full = slice.summarize(|g| (
+    let full = slice.aggregate(|g| (
         g.count(),
         g.sum(|p| p.words),
         g.min(|p| p.words),
@@ -498,7 +498,7 @@ fn means_preserve_integer_cancellation_and_finite_real_results() {
     let third = Some(1.0 / 3.0);
     assert_eq!(rows.avg(|v| *v), Ok(third));
     assert_eq!(rows.avg(q!(|v| *v + 0)), Ok(third));
-    assert_eq!(rows.summarize(|g| (g.avg(|v| *v), g.avg(|v| *v + 0))), Ok((third, third)));
+    assert_eq!(rows.aggregate(|g| (g.avg(|v| *v), g.avg(|v| *v + 0))), Ok((third, third)));
     assert_eq!(rows.group_by(|v| *v > i64::MIN).select(|g| g.avg(|v| *v)).all(), Ok(vec![third]));
     let extremes = vec![f64::MAX, f64::MAX, -f64::MAX];
     let result = extremes.avg(|v| *v).unwrap().unwrap();

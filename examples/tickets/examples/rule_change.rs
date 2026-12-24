@@ -16,10 +16,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let before = Ticket::rule(|t| t.open && t.assignee.is_none());
     let after = Ticket::rule(|t| t.open && (t.assignee.is_none() || t.points >= 8));
 
-    let change = before.compare(&after);
-    assert_eq!(change.removed, Satisfiability::Unsatisfiable);
-    let example = change
-        .added
+    let added = after.except(&before);
+    assert_eq!(before.except(&after).is_satisfiable(), Satisfiability::Unsatisfiable);
+    let example = added
+        .is_satisfiable()
         .materialize()?
         .expect("a newly eligible ticket");
     assert!(!before.matches(&example)? && after.matches(&example)?);
@@ -68,7 +68,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     db.insert(&tickets)?;
 
     // How many real tickets would the new rule admit?
-    let added = after.except(&before);
     let impact = added.count();
     let local_count = tickets.ask(&impact)?;
     let stored_count = table.ask(&impact).await?;

@@ -38,7 +38,7 @@ async fn detached_questions_reuse_native_terminals() -> anyhow::Result<()> {
 
     let open = Ticket::rule(|t| t.open);
     let dashboard = open
-        .summarize(|g| (g.count(), g.sum(|t| t.points), g.avg(|t| t.points)));
+        .aggregate(|g| (g.count(), g.sum(|t| t.points), g.avg(|t| t.points)));
     let cost = open.sum(q!(|t| t.points));
     let threshold = q!(Ticket => |t, n: i64| t.points >= n);
     let amount = Ticket::value(|t| t.points + 1);
@@ -457,7 +457,7 @@ async fn running_cardinality_obeys_the_same_decisive_bounds() -> anyhow::Result<
             .await?,
         [false]
     );
-    let summary = Ticket::plan().summarize(|g| (g.count(), g.sum(|t| t.points)));
+    let summary = Ticket::plan().aggregate(|g| (g.count(), g.sum(|t| t.points)));
     assert_eq!(
         feed()
             .running().ask(&summary)

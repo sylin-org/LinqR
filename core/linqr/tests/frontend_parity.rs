@@ -244,7 +244,7 @@ fn named_rules_and_boolean_algebra_compose_cleanly() {
 }
 
 // ============================================================================
-// 3. Rule::matches & Rule::change (A7 / S4) without PartialEq on entity
+// 3. Rule::matches & Delta::matching (A7 / S4) without PartialEq on entity
 // ============================================================================
 
 // Intentionally does NOT derive PartialEq: transition compares column scalars.
@@ -270,30 +270,30 @@ fn filter_matches_and_transition_classify_deltas_without_partial_eq() {
     assert_eq!(urgent.matches(&hot_1), Ok(true));
 
     // Unmatched -> None
-    assert!(matches!(urgent.change(Some(&cold), Some(&cold_2)), Ok(None)));
+    assert!(matches!(Delta::matching(&urgent, Some(&cold), Some(&cold_2)), Ok(None)));
     // Unchanged -> None
-    assert!(matches!(urgent.change(Some(&hot_1), Some(&hot_same)), Ok(None)));
+    assert!(matches!(Delta::matching(&urgent, Some(&hot_1), Some(&hot_same)), Ok(None)));
     // Entered
     assert!(matches!(
-        urgent.change(Some(&cold), Some(&hot_1)),
+        Delta::matching(&urgent, Some(&cold), Some(&hot_1)),
         Ok(Some(Delta::Entered(r))) if r.id == 1 && r.severity == 5
     ));
     assert!(matches!(
-        urgent.change(None::<&AlertRow>, Some(&hot_1)),
+        Delta::matching(&urgent, None::<&AlertRow>, Some(&hot_1)),
         Ok(Some(Delta::Entered(r))) if r.id == 1
     ));
     // Modified
     assert!(matches!(
-        urgent.change(Some(&hot_1), Some(&hot_2)),
+        Delta::matching(&urgent, Some(&hot_1), Some(&hot_2)),
         Ok(Some(Delta::Modified { before, after })) if before.severity == 5 && after.severity == 9
     ));
     // Exited
     assert!(matches!(
-        urgent.change(Some(&hot_2), Some(&cold)),
+        Delta::matching(&urgent, Some(&hot_2), Some(&cold)),
         Ok(Some(Delta::Exited(r))) if r.severity == 9
     ));
     assert!(matches!(
-        urgent.change(Some(&hot_2), None::<&AlertRow>),
+        Delta::matching(&urgent, Some(&hot_2), None::<&AlertRow>),
         Ok(Some(Delta::Exited(r))) if r.id == 1
     ));
 }
@@ -812,6 +812,25 @@ mod guard_tests {
 mod verify_tests {
     use super::*;
     use linqr::verify::{Proof, Satisfiability};
+
+    #[test]
+    fn no_new_rows_can_still_leave_a_witness() {
+        let current = Ticket::rule(|t| t.open && t.points >= 30);
+        let proposed = Ticket::rule(|t| t.open && t.points >= 29);
+        let added = proposed.except(&current);
+        let rows = vec![
+            Ticket { id: 7, open: true, points: 30 },
+            Ticket { id: 3, open: false, points: 29 },
+        ];
+        assert_eq!(rows.ask(&added.count()), Ok(0));
+        let witness = added.is_satisfiable().materialize().unwrap().unwrap();
+        assert!(witness.open && witness.points == 29);
+        assert_eq!(added.matches(&witness), Ok(true));
+        assert_eq!(current.except(&proposed).is_satisfiable(), Satisfiability::Unsatisfiable);
+
+        let computed = Ticket::rule(|t| t.points + 1 >= 30);
+        assert_eq!(computed.except(&current).is_satisfiable(), Satisfiability::Unknown);
+    }
 
     #[test]
     fn verify_checks_equivalence_implication_and_satisfiability() {

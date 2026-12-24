@@ -40,7 +40,7 @@ impl<I: JoinInput, P, F> Relationship<I, P, F> {
 
     /// Require at least `n` matching children. Zero admits every parent.
     pub fn at_least(self, n: usize) -> Relationship<I, P, F, Test<I::Row>> {
-        let (plan, _) = I::Row::plan().summarize(|g| g.count()).into_parts();
+        let (plan, _) = I::Row::plan().aggregate(|g| g.count()).into_parts();
         self.require(Test::Compare(plan, CmpOp::Ge, Scalar::U64(n as u64)))
     }
 

@@ -35,7 +35,7 @@ pub fn derive_queryable(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// A named output row usable in `.select(..)`, `.group_by(..).select(..)`, and `.summarize(..)`.
+/// A named output row usable in `.select(..)`, `.group_by(..).select(..)`, and `.aggregate(..)`.
 #[proc_macro_derive(Projection, attributes(linqr))]
 pub fn derive_projection(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);

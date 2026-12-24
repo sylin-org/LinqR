@@ -494,24 +494,26 @@ pub(crate) fn resolve_projection(
 /// Each accepted clause must have one consumer. Destructure exhaustively so a
 /// new wire operation cannot disappear into a less expressive delivery.
 pub(crate) fn validate(wire: &WireQuery, delivery: WireDelivery) -> Result<(), WireError> {
-    let WireQuery { filter: _, order_by, select, distinct, terminal, summarize, group_by,
-        aggregates, skip, take, page, cursor } = wire;
+    let WireQuery { filter: _, order_by, select, distinct, terminal, aggregate, group_by,
+        skip, take, page, cursor } = wire;
     let answer = delivery == WireDelivery::Answer;
-    if answer {
-        validate_analytical_mode(wire)?;
-    }
-    let scalar = terminal.is_some() || summarize.is_some();
     let grouped = group_by.is_some();
-    let window = answer && !scalar;
+    if answer && terminal.is_some() && (aggregate.is_some() || grouped) {
+        return Err(WireError::TypeMismatch {
+            field: "query".into(),
+            expected: "terminal alone or measures with optional grouping".into(),
+            detail: "terminal excludes aggregate and group_by".into(),
+        });
+    }
+    let window = answer && terminal.is_none() && (grouped || aggregate.is_none());
     let rows = window && !grouped;
     for (operation, refused) in [
         ("order_by", !order_by.is_empty() && !window),
         ("select", select.is_some() && !(rows || delivery == WireDelivery::KeyedSnapshot)),
         ("distinct", *distinct && !rows),
         ("terminal", terminal.is_some() && !answer),
-        ("summarize", summarize.is_some() && !answer),
+        ("aggregate", aggregate.is_some() && !answer),
         ("group_by", grouped && !answer),
-        ("aggregates", aggregates.is_some() && !(answer && grouped)),
         ("skip", skip.is_some() && !window),
         ("take", take.is_some() && !window),
         ("page", *page && !rows),
@@ -575,20 +577,6 @@ pub(crate) fn resolve_keyed_projection(
         key_positions.push(pos);
     }
     Ok((ids, columns, key_positions))
-}
-
-pub(crate) fn validate_analytical_mode(wire: &WireQuery) -> Result<(), WireError> {
-    let mode_count = usize::from(wire.terminal.is_some())
-        + usize::from(wire.summarize.is_some())
-        + usize::from(wire.group_by.is_some());
-    if mode_count > 1 {
-        return Err(WireError::TypeMismatch {
-            field: "query".into(),
-            expected: "at most one of terminal, summarize, or group_by".into(),
-            detail: "multiple analytical modes specified".into(),
-        });
-    }
-    Ok(())
 }
 
 #[allow(clippy::type_complexity)]
@@ -743,7 +731,7 @@ pub(crate) fn resolve_group_specs(
         out_names.push(name.clone());
     }
 
-    let (agg_names, aggs) = match &wire.aggregates {
+    let (agg_names, aggs) = match &wire.aggregate {
         Some(map) => resolve_wire_aggs(schema, map, rec)?,
         None => (Vec::new(), Vec::new()),
     };
