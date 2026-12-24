@@ -113,6 +113,14 @@ pub struct ParquetDriver {
     state: Arc<Mutex<StoreState>>,
 }
 
+impl std::fmt::Debug for ParquetDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParquetDriver")
+            .field("datasets", &self.state.try_lock().ok().map(|state| state.datasets.len()))
+            .finish_non_exhaustive()
+    }
+}
+
 /// [`Db`] handle backed by [`ParquetDriver`].
 pub type ParquetDb = Db<'static, ParquetDriver>;
 

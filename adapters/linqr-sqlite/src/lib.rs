@@ -96,6 +96,7 @@ impl Sqlite {
 /// Why this adapter declines a query or a value. These are facts about this engine. One travels
 /// inside a [`StorageError`] as its source: `error.reason::<SqliteRefusal>()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SqliteRefusal {
     CheckedSum,
     SummaryShape,

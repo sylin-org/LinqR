@@ -41,7 +41,7 @@ pub use source::FsCursor;
 
 pub mod prelude {
     pub use crate::{
-        fs, Change, ChangeKind, Changes, DeltaStream, Deltas, Entries, EntryKind,
+        fs, Change, ChangeKind, FileChanges, DeltaStream, Deltas, Entries, EntryKind,
         ExplicitPathMatches, FileEntry, FileSystem, FsSignals, Matching, PathMatches,
         ScopedEntries,
     };
@@ -310,7 +310,7 @@ pub type ChangeFeed = Feed<Input<Change>>;
 
 /// Existing matches arrive as additions. The stages before changes describe set membership. Stages after changes
 /// operate on the stream of transitions in arrival order.
-pub trait Changes {
+pub trait FileChanges {
     fn changes(self) -> ChangeFeed;
 }
 
@@ -350,7 +350,7 @@ impl WatchInput for &ScopedEntries {
     }
 }
 
-impl<S: WatchInput> Changes for S {
+impl<S: WatchInput> FileChanges for S {
     fn changes(self) -> ChangeFeed {
         FileEntry::plan().on(self).changes()
     }
@@ -362,7 +362,7 @@ impl<S: WatchInput> Deltas for S {
     }
 }
 
-impl<S: WatchInput, M: WholeRowMode + Send + 'static> Changes for Query<S, FileEntry, M> {
+impl<S: WatchInput, M: WholeRowMode + Send + 'static> FileChanges for Query<S, FileEntry, M> {
     fn changes(self) -> ChangeFeed {
         let (source, plan) = self.into_parts();
         let (entries, plan) = source.watch_input(plan);

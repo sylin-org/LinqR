@@ -605,3 +605,12 @@ async fn owned_watchers_keep_the_sealed_input() {
     let item = timeout(Duration::from_secs(5), delta.next()).await.unwrap().unwrap().unwrap();
     assert!(matches!(item, Delta::Entered(f) if f.name == "main.rs"));
 }
+
+#[test]
+fn file_and_stream_imports_keep_both_change_apis_in_scope() {
+    use linqr_fs::prelude::*;
+    use linqr_stream::*;
+    fn accepts_files(_: impl FileChanges) {}
+    accepts_files(fs.files("."));
+    let _: Option<Changes<(), ()>> = None;
+}

@@ -69,6 +69,7 @@ use std::sync::{Arc, Mutex};
 /// Why this adapter declines a query or a value. Travels inside a [`StorageError`] as its
 /// source: `error.reason::<JsonDocRefusal>()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JsonDocRefusal {
     /// JSON has no NaN and no infinity.
     NonFiniteFloat,

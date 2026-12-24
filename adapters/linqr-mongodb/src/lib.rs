@@ -65,6 +65,7 @@ use std::sync::Arc;
 /// Why this adapter declines a query or a value. Travels inside [`StorageError`] as its source:
 /// `error.reason::<MongoRefusal>()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MongoRefusal {
     /// An operator this adapter does not translate or whose semantics MongoDB does not preserve.
     Operator(&'static str),
@@ -168,7 +169,7 @@ pub(crate) fn bind_scalar(s: &Scalar) -> Result<Bson, StorageError> {
             Bson::Decimal128(d128)
         }
         Scalar::Vector(_) => {
-            return Err(StorageError::unsupported(DocShapeRefusal::Operator(
+            return Err(StorageError::unsupported(MongoRefusal::Operator(
                 "vector column",
             )));
         }
@@ -290,7 +291,7 @@ impl MongoArtifact {
     }
 
     /// Binds a filter-only plan as the `validator` document in MongoDB collection options.
-    pub fn validator<T: MongoEntity>(plan: &LogicalPlan<T>) -> Result<Document, StorageError> {
+    pub fn validator<T: Queryable>(plan: &LogicalPlan<T>) -> Result<Document, StorageError> {
         plan.validate()?;
         if !plan.is_filter_only() {
             return Err(StorageError::unsupported(MongoRefusal::FilterPlanRequired));
@@ -394,10 +395,6 @@ pub(crate) fn prepare_pipeline(
 // Error mapping and BSON encoding / decoding
 // ============================================================================
 
-/// Every `Queryable` entity is a MongoDB entity: the document shape comes from the schema.
-pub trait MongoEntity: Queryable {}
-impl<T: Queryable> MongoEntity for T {}
-
 pub(crate) fn engine(e: impl std::fmt::Display) -> StorageError {
     StorageError::engine(e.to_string())
 }
@@ -436,14 +433,16 @@ pub(crate) fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 /// Offloads a `'static` synchronous MongoDB operation onto a persistent worker thread when
 /// called from inside a Tokio runtime, avoiding per-query OS thread creation.
 pub(crate) fn off_runtime_static<R: Send + 'static>(
-    f: impl FnOnce() -> R + Send + 'static,
-) -> R {
+    f: impl FnOnce() -> Result<R, StorageError> + Send + 'static,
+) -> Result<R, StorageError> {
     if tokio::runtime::Handle::try_current().is_err() {
         return f();
     }
     use std::sync::{mpsc, OnceLock};
     static WORKER: OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>> = OnceLock::new();
-    let tx = WORKER.get_or_init(|| {
+    let tx = if let Some(tx) = WORKER.get() {
+        tx
+    } else {
         let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
         std::thread::Builder::new()
             .name("linqr-mongo-sync-worker".to_owned())
@@ -452,19 +451,19 @@ pub(crate) fn off_runtime_static<R: Send + 'static>(
                     job();
                 }
             })
-            .expect("spawn linqr-mongo-sync-worker");
-        tx
-    });
+            .map_err(engine)?;
+        // If a concurrent caller installed the worker first, dropping this
+        // sender closes the extra receiver before it gets any jobs.
+        WORKER.get_or_init(|| tx)
+    };
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     tx.send(Box::new(move || {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        let _ = reply_tx.send(res);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .unwrap_or_else(|_| Err(engine("MongoDB worker operation panicked")));
+        let _ = reply_tx.send(result);
     }))
-    .expect("linqr-mongo-sync-worker channel open");
-    match reply_rx.recv().expect("linqr-mongo-sync-worker replied") {
-        Ok(value) => value,
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
+    .map_err(|_| engine("MongoDB worker disconnected"))?;
+    reply_rx.recv().map_err(engine)?
 }
 
 pub(crate) fn decode(ty: ValueType, v: Option<&Bson>) -> Result<Scalar, StorageError> {
@@ -538,7 +537,7 @@ fn scalar_of(v: Option<&Bson>) -> Result<Scalar, StorageError> {
 }
 
 /// Encodes an entity as a BSON document: one value per column at its schema path.
-pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, StorageError> {
+pub fn to_document<T: Queryable>(row: &T) -> Result<Document, StorageError> {
     fn put(doc: &mut Document, path: &[&'static str], value: Bson) {
         match path {
             [last] => {
@@ -563,7 +562,7 @@ pub fn to_document<T: MongoEntity>(row: &T) -> Result<Document, StorageError> {
 }
 
 /// Hydrates an entity from a BSON document, column by column.
-pub fn from_document<T: MongoEntity>(doc: &Document) -> Result<T, StorageError> {
+pub fn from_document<T: Queryable>(doc: &Document) -> Result<T, StorageError> {
     T::try_from_row(&mut document_values_by_schema(T::schema(), doc)?.into_iter())
         .map_err(StorageError::engine)
 }
@@ -597,4 +596,19 @@ pub(crate) fn decode_count_docs(docs: &[Document]) -> Result<usize, StorageError
         Some(Some(Bson::Int64(n))) => usize::try_from(*n).map_err(engine),
         Some(other) => Err(engine(format!("unexpected count result {other:?}"))),
     }
+}
+
+#[test]
+fn vector_binding_reports_the_mongo_refusal() {
+    let value = Scalar::Vector(linqr::VectorData(vec![1.0].into()));
+    let err = bind_scalar(&value).unwrap_err();
+    assert!(matches!(err.reason::<MongoRefusal>(), Some(MongoRefusal::Operator("vector column"))));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_failed_worker_operation_returns_an_error_and_the_next_job_runs() {
+    let failed = off_runtime_static::<()>(|| panic!("failed test job"));
+    assert!(matches!(failed, Err(StorageError::Engine(_))));
+    assert_eq!(off_runtime_static(|| Ok(42)).unwrap(), 42);
 }

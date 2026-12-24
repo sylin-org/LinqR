@@ -694,92 +694,43 @@ impl<'a> PostgresDriver<'a> {
         Ok(())
     }
 
-    pub async fn exec_template_projected(
+    async fn exec_projected(
         &self,
         tpl: &PhysicalTemplate,
         params: &[Scalar],
         tables: &[String],
     ) -> Result<Vec<Vec<Scalar>>, StorageError> {
         let (art, _) = compile_cached_pg(tpl, self.pgvector).map_err(StorageError::unsupported)?;
-        self.exec_artifact_projected(&art, params, tables).await
-    }
-
-    pub async fn exec_template_rows<T: FromRow>(
-        &self,
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-        tables: &[String],
-    ) -> Result<Vec<T>, StorageError> {
-        let rows = self.exec_template_projected(tpl, params, tables).await?;
-        linqr_store::decode_rows(rows)
-    }
-
-    pub async fn exec_template_count(
-        &self,
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-        tables: &[String],
-    ) -> Result<usize, StorageError> {
-        let (art, _) = compile_cached_pg(tpl, self.pgvector).map_err(StorageError::unsupported)?;
-        self.exec_artifact_count(&art, params, tables).await
-    }
-
-    pub async fn exec_template_exists(
-        &self,
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-        tables: &[String],
-    ) -> Result<bool, StorageError> {
-        let (art, _) = compile_cached_pg(tpl, self.pgvector).map_err(StorageError::unsupported)?;
-        self.exec_artifact_exists(&art, params, tables).await
-    }
-
-    pub async fn exec_template_aggregate(
-        &self,
-        tpl: &PhysicalTemplate,
-        params: &[Scalar],
-        tables: &[String],
-    ) -> Result<Vec<Scalar>, StorageError> {
-        let (art, _) = compile_cached_pg(tpl, self.pgvector).map_err(StorageError::unsupported)?;
-        let mut rows = self.exec_artifact_projected(&art, params, tables).await?;
-        rows.pop()
-            .ok_or_else(|| StorageError::engine("PostgreSQL aggregate query returned zero rows"))
-    }
-
-    async fn exec_artifact_projected(
-        &self,
-        art: &CompiledRelational,
-        params: &[Scalar],
-        tables: &[String],
-    ) -> Result<Vec<Vec<Scalar>>, StorageError> {
-        let bound = PgBindings::new(art, params, self.pgvector)?;
-        let pg_rows = self.fetch_all_bound("", &bound, art, tables).await?;
+        let bound = PgBindings::new(&art, params, self.pgvector)?;
+        let pg_rows = self.fetch_all_bound("", &bound, &art, tables).await?;
         pg_rows
             .iter()
             .map(|r| decode_pg_row(r, &art.outputs))
             .collect()
     }
 
-    async fn exec_artifact_count(
+    async fn exec_count(
         &self,
-        art: &CompiledRelational,
+        tpl: &PhysicalTemplate,
         params: &[Scalar],
         tables: &[String],
     ) -> Result<usize, StorageError> {
-        let bound = PgBindings::new(art, params, self.pgvector)?;
-        let row = self.fetch_one_bound("", &bound, art, tables).await?;
+        let (art, _) = compile_cached_pg(tpl, self.pgvector).map_err(StorageError::unsupported)?;
+        let bound = PgBindings::new(&art, params, self.pgvector)?;
+        let row = self.fetch_one_bound("", &bound, &art, tables).await?;
         let n: i64 = row.try_get(0).map_err(map_sqlx_error)?;
         usize::try_from(n).map_err(StorageError::engine)
     }
 
-    async fn exec_artifact_exists(
+    async fn exec_exists(
         &self,
-        art: &CompiledRelational,
+        tpl: &PhysicalTemplate,
         params: &[Scalar],
         tables: &[String],
     ) -> Result<bool, StorageError> {
-        let bound = PgBindings::new(art, params, self.pgvector)?;
-        let row = self.fetch_one_bound("", &bound, art, tables).await?;
+        let (art, _) = compile_cached_pg(tpl, self.pgvector).map_err(StorageError::unsupported)?;
+        let bound = PgBindings::new(&art, params, self.pgvector)?;
+        let row = self.fetch_one_bound("", &bound, &art, tables).await?;
         row.try_get::<bool, _>(0).map_err(map_sqlx_error)
     }
 }
@@ -849,7 +800,7 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
         _exact_output_total: bool,
     ) -> BoxFuture<'a, Result<Vec<Vec<Scalar>>, StorageError>> {
         Box::pin(async move {
-            self.exec_template_projected(&template, &params, &relations)
+            self.exec_projected(&template, &params, &relations)
                 .await
         })
     }
@@ -883,7 +834,7 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
         relations: Vec<String>,
     ) -> BoxFuture<'a, Result<usize, StorageError>> {
         Box::pin(async move {
-            self.exec_template_count(&template, &params, &relations)
+            self.exec_count(&template, &params, &relations)
                 .await
         })
     }
@@ -895,7 +846,7 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
         relations: Vec<String>,
     ) -> BoxFuture<'a, Result<bool, StorageError>> {
         Box::pin(async move {
-            self.exec_template_exists(&template, &params, &relations)
+            self.exec_exists(&template, &params, &relations)
                 .await
         })
     }
@@ -994,7 +945,7 @@ impl<'a> AsyncDriver<'a> for PostgresDriver<'a> {
                 }
             } else {
                 let rows = self
-                    .exec_template_projected(&template, &params, &relations)
+                    .exec_projected(&template, &params, &relations)
                     .await?;
                 let total = exact_output_total.then_some(rows.len() as u64);
                 let facts = match total {

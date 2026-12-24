@@ -30,6 +30,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The prelude includes `FileChanges`. Call `fs.files(root).changes()` to
+receive existing matches as additions and then follow filesystem events.
+You can import `linqr_stream::Changes` alongside it.
+
 ## Documentation
 
 [API docs](https://docs.rs/linqr-fs) · [Sources and adapters](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) · [Worked examples](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md#16-which-rust-files-change)

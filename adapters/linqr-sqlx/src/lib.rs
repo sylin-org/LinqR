@@ -78,6 +78,7 @@ pub use sqlite::{SqlxSqlite, SqlxSqliteDriver};
 
 /// Why the SQLx adapter declines a plan shape or bound parameter value.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SqlxRefusal {
     TextPattern,
     UncheckedIntegerArithmetic,

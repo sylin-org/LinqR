@@ -89,6 +89,14 @@ pub struct RedbDriver {
     inner: Arc<RedbInner>,
 }
 
+impl std::fmt::Debug for RedbDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedbDriver")
+            .field("entries_read", &self.inner.entries_read.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 /// [`Db`] handle backed by [`RedbDriver`].
 pub type RedbDb = Db<'static, RedbDriver>;
 

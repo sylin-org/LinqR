@@ -1987,6 +1987,7 @@ dependencies = [
 name = "linqr-live"
 version = "0.2.0"
 dependencies = [
+ "linqr",
  "linqr-mongodb",
  "linqr-sqlx",
  "linqr-store",

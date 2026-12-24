@@ -5,7 +5,7 @@ use crate::inspect::{explain_async, explain_sync};
 use crate::{
     compile_cached_counted_mongo, decode, decode_count_docs,
     document_values_by_schema, engine, mongo_error, off_runtime_static, prepare_pipeline,
-    simple_collation, to_document, MongoArtifact, MongoEntity, MongoRefusal,
+    simple_collation, to_document, MongoArtifact, MongoRefusal,
 };
 use linqr::{AsyncAdapter, BoxFuture, Queryable, SyncAdapter};
 use linqr_store::doc::{
@@ -94,7 +94,7 @@ impl MongoSync {
         })
     }
 
-    /// Connects to `uri` on a scoped helper thread and returns an owned [`Db`] handle to `db_name`.
+    /// Connects to `uri` outside the calling runtime and returns an owned [`Db`] handle to `db_name`.
     pub fn connect(
         uri: &str,
         db_name: &str,
@@ -185,13 +185,13 @@ impl<'a> MongoDriver<'a> {
     }
 
     /// Appends `rows` into the default collection for `T`. MongoDB generates missing `_id` values.
-    pub async fn insert_ordered<T: MongoEntity>(&self, rows: &[T]) -> Result<(), StorageError> {
+    pub async fn insert_ordered<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
         let name = collection_name(T::schema());
         self.insert_ordered_named(&name, rows).await
     }
 
     /// Appends `rows` into collection `name`. MongoDB generates missing `_id` values.
-    pub async fn insert_ordered_named<T: MongoEntity>(
+    pub async fn insert_ordered_named<T: Queryable>(
         &self,
         name: &str,
         rows: &[T],
@@ -205,13 +205,13 @@ impl<'a> MongoDriver<'a> {
     }
 
     /// Replaces all documents in the default collection for `T` with `rows` (reusing the collection).
-    pub async fn replace_ordered<T: MongoEntity>(&self, rows: &[T]) -> Result<(), StorageError> {
+    pub async fn replace_ordered<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
         let name = collection_name(T::schema());
         self.replace_ordered_named(&name, rows).await
     }
 
     /// Replaces all documents in collection `name` with `rows` without dropping the collection.
-    pub async fn replace_ordered_named<T: MongoEntity>(
+    pub async fn replace_ordered_named<T: Queryable>(
         &self,
         name: &str,
         rows: &[T],
@@ -465,12 +465,12 @@ impl<'a> MongoSyncDriver<'a> {
         self.db.collection(name)
     }
 
-    pub fn insert_ordered<T: MongoEntity>(&self, rows: &[T]) -> Result<(), StorageError> {
+    pub fn insert_ordered<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
         let name = collection_name(T::schema());
         self.insert_ordered_named(&name, rows)
     }
 
-    pub fn insert_ordered_named<T: MongoEntity>(
+    pub fn insert_ordered_named<T: Queryable>(
         &self,
         name: &str,
         rows: &[T],
@@ -485,12 +485,12 @@ impl<'a> MongoSyncDriver<'a> {
         })
     }
 
-    pub fn replace_ordered<T: MongoEntity>(&self, rows: &[T]) -> Result<(), StorageError> {
+    pub fn replace_ordered<T: Queryable>(&self, rows: &[T]) -> Result<(), StorageError> {
         let name = collection_name(T::schema());
         self.replace_ordered_named(&name, rows)
     }
 
-    pub fn replace_ordered_named<T: MongoEntity>(
+    pub fn replace_ordered_named<T: Queryable>(
         &self,
         name: &str,
         rows: &[T],

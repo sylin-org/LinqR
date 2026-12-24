@@ -11,9 +11,10 @@ workspace = true
 
 [features]
 postgres = ["dep:linqr-sqlx", "dep:sqlx", "dep:tokio", "dep:linqr-store"]
-mongo = ["dep:linqr-mongodb", "dep:mongodb"]
+mongo = ["dep:linqr", "dep:linqr-mongodb", "dep:mongodb"]
 
 [dependencies]
+linqr = { workspace = true, optional = true }
 linqr-sqlx = { workspace = true, optional = true }
 linqr-store = { workspace = true, features = ["sql"], optional = true }
 linqr-mongodb = { workspace = true, optional = true }

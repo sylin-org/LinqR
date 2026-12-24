@@ -1,4 +1,5 @@
-use linqr_mongodb::{Collection, Db, MongoEntity, MongoSync, MongoSyncDriver, StorageError};
+use linqr::Queryable;
+use linqr_mongodb::{Collection, Db, MongoSync, MongoSyncDriver, StorageError};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
@@ -60,7 +61,7 @@ impl Fixture {
         &self.db
     }
 
-    pub fn load<T: MongoEntity>(
+    pub fn load<T: Queryable>(
         &self,
         rows: &[T],
     ) -> Result<Collection<'static, MongoSyncDriver<'static>, T>, StorageError> {
@@ -76,12 +77,12 @@ impl Drop for Fixture {
     }
 }
 
-pub struct Scratch<T: MongoEntity>(
+pub struct Scratch<T: Queryable>(
     pub Collection<'static, MongoSyncDriver<'static>, T>,
     pub Fixture,
 );
 
-impl<T: MongoEntity> Scratch<T> {
+impl<T: Queryable> Scratch<T> {
     pub fn seeded(raw_db: &mongodb::sync::Database, rows: &[T]) -> Result<Self, StorageError> {
         let db = MongoSync::from_db(raw_db.clone());
         let fixture = Fixture::new(&db);
