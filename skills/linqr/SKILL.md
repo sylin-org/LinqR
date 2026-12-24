@@ -11,26 +11,9 @@ metadata:
 
 # Build with LinqR
 
-These playbooks are CI-tested against `linqr 0.2.0`. Start with the answer the application needs, inspect the workspace's `Cargo.toml`, resolved LinqR version, and enabled features, then open the playbook that fits the input and answer (follow a second link only if the task needs it).
-
-## Playbooks
-
-| Task | Reference |
-| --- | --- |
-| Reuse a predicate, apply tenant row scopes, or run a policy audit | [Save a rule, plan or question](references/queries.md) |
-| Move a query to a table, file, or another backend (`StorageError`, `.rows()`) | [Choose a provider and check execution](references/providers.md) |
-| Query OS observations across machines with different units and capabilities | [Normalize platform data](references/platform.md) |
-| React to each new item or let several handlers match one event | [Consume and route arrivals](references/arrivals.md) |
-| Follow current state, refresh on signals, or detect additions, edits, and removals | [Choose a watch and reconcile snapshots](references/snapshots.md) |
-| Compare rules, validate rows, or materialize a counterexample witness | [Test a rule change](references/rules.md) |
-| Enforce column grants/veiling or expose a bounded CLI, JSON, or MCP query language | [Build a bounded query language](references/console.md) |
-
-## Start small
-
-For a single collection, `cargo add linqr` is enough. Derive `Queryable`
-on the application's row type. Keep storage names in the adapter.
-Default features include `policy` and `guard`. Add `router` for standing
-queries or `verify` to reason about a rule without data.
+Start with the answer. A `Rule` decides which rows qualify. A saved
+question fixes what to return. Ask once for the current answer or follow it
+over time.
 
 ```rust
 use linqr::prelude::*;
@@ -41,29 +24,46 @@ struct Ticket { id: i64, open: bool, assignee: Option<String> }
 fn main() -> Result<(), EvalError> {
     let tickets = vec![Ticket { id: 41, open: true, assignee: None }];
     let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-    let count = waiting.on(&tickets).count()?;
-    assert_eq!(count, 1);
+    let count = waiting.count();
+    assert_eq!(tickets.ask(&count)?, 1);
     Ok(())
 }
 ```
 
-## Before implementing
+For a collection, `cargo add linqr` includes `policy` and `guard` by
+default. Keep storage names in the adapter. Open the playbook that
+matches the task. CI runs the examples against `linqr 0.2.0`.
 
-- Keep all LinqR crates on one release and source. For Git dependencies,
-  use the same URL and revision. Verify APIs against the resolved local crate
-  (`cargo tree -p linqr` or `cargo doc --no-deps`), especially before 1.0 or
-  in offline environments. Enable only the features the task needs.
-- Keep query closures pure and terminating. LinqR can run a proxy closure
-  several times during capture. Use `q!` for branch-heavy expressions or
-  explicit multi-row capture. Run side effects in the consumer.
-- Decide what an item means. A new event, an edit and a complete list of
-  current rows call for different handling. Ask if this changes the answer
-  and the source contract is unclear.
-- Use `?` directly on synchronous answers and `.await?` for asynchronous answers. Choose `.all()` to materialize the selection.
-  For an open stream, drive `.rows()` or read changes incrementally.
-- Test the answer on a small fixture and the intended provider. Check
-  membership as well as counts. If a stage is refused, surface the error
-  or agree on a different execution strategy with the caller.
+## Playbooks
+
+| Task | Reference |
+| --- | --- |
+| Reuse a predicate, apply tenant row scopes, or run a policy audit | [Save a rule, plan or question](references/queries.md) |
+| Move a query to a table, file, or another backend (`StorageError`, `.rows()`) | [Choose a provider and check execution](references/providers.md) |
+| Query OS observations across machines with different units and capabilities | [Normalize platform data](references/platform.md) |
+| Handle arrivals or route one event to several listeners with `router` | [Consume and route arrivals](references/arrivals.md) |
+| Follow current state, refresh on signals, or detect additions, edits, and removals | [Choose a watch and reconcile snapshots](references/snapshots.md) |
+| Compare rules or generate a counterexample with `verify` | [Test a rule change](references/rules.md) |
+| Enforce column grants/veiling or expose a bounded CLI, JSON, or MCP query language | [Build a bounded query language](references/console.md) |
+
+## Before you write code
+
+- Check the resolved version and features with `cargo tree -p linqr`.
+  Keep all LinqR dependencies on one source and release or Git revision.
+  Use `cargo doc --no-deps` for the local API.
+- Use `tickets.ask(&count)?` on a collection or `table.ask(&count).await?`
+  on an async table. Use `summarize` for several measures together.
+  Keep closures pure and terminating. Capture can replay them. Use `q!`
+  for branch-heavy expressions or explicit multi-row capture.
+- Count arrivals with `feed.running().ask(&count)`. For a current total
+  use `table.follow(signals).ask(&count)`. Follow keys when a swap matters.
+  If the input could mean an event, an edit or a full snapshot, check
+  the source contract first.
+- Derive the permit from the authenticated session. Use the same
+  `permit.answers(limits)` for tool discovery and input checks. A complete
+  keyed read needs `AllOrError { max_rows }` and visible keys.
+- Check IDs as well as counts on a small fixture and the target provider.
+  Surface unsupported operations. Keep side effects in the consumer.
 
 [Operator lookup](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md) ·
 [Compiler diagnostics](https://github.com/sylin-org/LinqR/blob/main/docs/DIAGNOSTICS.md) ·

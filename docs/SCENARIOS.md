@@ -1,29 +1,11 @@
 # LinqR by example
 
-Try the [observatory exercise](#can-you-predict-the-observatorys-answers) to test your intuition.
-
-Each recipe below stands on its own. For a step-by-step introduction, see the [ticket tour](wiki/Home.md); for operator signatures, see the [cheat sheet](QUICKSHEET.md).
-
-- Basics and queues: [Any open?](#1-is-any-ticket-open) · [Open points](#2-how-many-points-are-open) · [First page](#3-which-tickets-go-on-the-first-page) · [Reuse a rule](#4-does-this-rule-apply-to-another-queue) · [Group by owner](#5-how-is-open-work-split-between-owners) · [Count + sum](#9-count-the-backlog-and-its-points-in-one-result) · [Named calculation](#11-give-a-calculation-a-name)
-- Live data and observation: [Watch arrivals](#7-how-do-i-watch-open-tickets-as-they-arrive) · [Pull pages](#8-pull-the-next-page-when-the-caller-asks) · [Watch files](#16-which-rust-files-change) · [Inspect a plan](#17-will-this-ranked-search-use-an-index) · [Refresh a total](#19-render-a-total-and-follow-updates)
-- Joins and relationships: [Total paid items](#6-what-is-the-value-of-all-paid-order-items) · [Orders missing items](#10-find-paid-orders-waiting-for-their-first-item) · [Qualifying groups](#20-which-orders-have-enough-qualifying-items)
-- Rules, guards, and bridges: [Validate & audit](#12-validate-a-batch-and-audit-stored-rows) · [Check a plan with a guard](#13-check-a-plan-before-sending-it-to-a-provider) · [SQLx transaction](#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) · [Cedar policy](#15-reuse-a-rule-at-a-policy-boundary) · [Division in rules](#18-which-rows-fail-a-rule-with-division)
-
-Import `linqr::prelude::*` and derive `Queryable` on your row types. These recipes use a four-ticket fixture with numeric owner IDs:
-
-| id | owner | open | points |
-| ---: | ---: | :---: | ---: |
-| 1 | 7 | false | 13 |
-| 2 | 7 | true | 5 |
-| 3 | 9 | true | 8 |
-| 4 | 7 | true | 8 |
+[Run the ticket tour](wiki/Home.md) · [Look up an operator](QUICKSHEET.md) · [Predict the observatory's answers](#can-you-predict-the-observatorys-answers)
 
 ## Rules, Questions and Answers
 
-Which open tickets need attention? Say eight points is the cutoff. The
-**rule** decides whether a ticket qualifies. The **question** asks how many
-qualify. Ask a collection for the **answer** now, or follow that same
-question on a table as the application signals edits.
+Which open tickets are worth at least eight points? Save that rule and
+ask for a count. Here the vector and the table start with the same rows.
 
 <!-- example: rule_question_answers -->
 ```rust
@@ -38,12 +20,33 @@ let mut updates = db.follow(signals).ask(&count);
 let first = updates.try_next().await?;
 ```
 
-With the same four tickets in both sources, `now` is `2` and `first` is
-`Some(2)`. The first poll reads the table. Each signal requests another
-read. Raise ticket 2 to eight points and the next total is three. Now
-close ticket 3 and reopen ticket 1 before the next signal. The total
-stays at three and the stream stays silent. To see **which** tickets
-changed, [follow the queue by key](wiki/Watch-a-queue.md).
+| id | owner | open | points |
+| ---: | ---: | :---: | ---: |
+| 1 | 7 | false | 13 |
+| 2 | 7 | true | 5 |
+| 3 | 9 | true | 8 |
+| 4 | 7 | true | 8 |
+
+Tickets 3 and 4 qualify. `now` is `2` and `first` is `Some(2)`. The first
+poll reads the table. Each signal requests another read.
+
+Raise ticket 2 to eight points and the stream sends `3`. Close ticket 3
+and reopen ticket 1 before the next signal. The total stays at three,
+so the stream stays quiet. [Follow the keys](wiki/Watch-a-queue.md)
+to see the swap.
+
+## Find a recipe
+
+Each recipe stands alone. Import `linqr::prelude::*` and derive
+`Queryable` on your row types. Ticket examples use the numeric owners above.
+
+| Task | Recipes |
+| --- | --- |
+| Choose rows or totals | [Any open?](#1-is-any-ticket-open) · [Open points](#2-how-many-points-are-open) · [First page](#3-which-tickets-go-on-the-first-page) · [Reuse a rule](#4-does-this-rule-apply-to-another-queue) · [Group by owner](#5-how-is-open-work-split-between-owners) · [Count + sum](#9-count-the-backlog-and-its-points-in-one-result) · [Named calculation](#11-give-a-calculation-a-name) |
+| Follow a changing source | [Watch arrivals](#7-how-do-i-watch-open-tickets-as-they-arrive) · [Pull pages](#8-pull-the-next-page-when-the-caller-asks) · [Watch files](#16-which-rust-files-change) · [Inspect a plan](#17-will-this-ranked-search-use-an-index) · [Refresh a total](#19-render-a-total-and-follow-updates) |
+| Relate orders and items | [Total paid items](#6-what-is-the-value-of-all-paid-order-items) · [Orders missing items](#10-find-paid-orders-waiting-for-their-first-item) · [Qualifying groups](#20-which-orders-have-enough-qualifying-items) |
+| Check rules and access | [Validate & audit](#12-validate-a-batch-and-audit-stored-rows) · [Review a question with a guard](#13-check-a-plan-before-sending-it-to-a-provider) · [SQLx transaction](#14-add-a-rule-audit-to-a-caller-owned-sqlx-transaction) · [Cedar policy](#15-reuse-a-rule-at-a-policy-boundary) · [Division in rules](#18-which-rows-fail-a-rule-with-division) |
+| Offer a query to a caller | [Console and JSON](wiki/Build-a-query-language.md) · [Row limits and complete snapshots](QUICKSHEET.md#accept-external-questions) |
 
 ## 1. Is any ticket open?
 
@@ -52,7 +55,7 @@ changed, [follow the queue by key](wiki/Watch-a-queue.md).
 let any_open = tickets.query(|t| t.open).exists()?;
 ```
 
-Returns `true`, stopping at the second ticket without scanning the rest of the collection.
+Ticket 2 is open, so `exists` returns `true` and stops there.
 
 ## 2. How many points are open?
 
@@ -61,7 +64,7 @@ Returns `true`, stopping at the second ticket without scanning the rest of the c
 let points = tickets.query(|t| t.open).sum(|t| t.points)?;
 ```
 
-Returns `21`. If you also need the matching rows, collect them once and sum the result:
+The total is `21`. If you also need the rows, collect them once and sum the result.
 
 <!-- example: materialized -->
 ```rust
@@ -79,7 +82,7 @@ let first_page = tickets.query(|t| t.open)
     .select(|t| t.id).all()?;
 ```
 
-Returns `[3, 4]`: descending points put the two 8-point tickets first, and ascending ID breaks the tie.
+Tickets 3 and 4 tie at eight points. Ascending ID breaks the tie, giving `[3, 4]`.
 
 ## 4. Does this rule apply to another queue?
 
@@ -118,7 +121,7 @@ let owner_nine = Ticket::rule(|t| t.owner == 9);
 let visible = tickets.under(&owner_nine).ask(&count)?;
 ```
 
-The difference between two rules is itself a rule. Here `possible` holds
+The difference is itself a rule. `possible` holds
 a [witness](wiki/Test-a-rule.md#interpreting-none-from-materialize) even
 without stored tickets. In the backlog only ticket 2 qualifies, so `here`
 is 1. It belongs to owner 7, so `visible` is 0. A zero in either count
@@ -135,8 +138,7 @@ let queue_change = priority_backlog.change(before, after)?;
 let impact_change = added.change(before, after)?;
 ```
 
-It **enters** the current queue and **leaves** the set that needs a lower
-cutoff. It qualifies under both rules now.
+Ticket 2 enters the current queue. It leaves `added` because it now qualifies under both rules.
 
 Use the same count over time. Suppose a feed delivers the five-point
 version twice, then the eight-point version. The table holds one row per
@@ -175,7 +177,7 @@ let paid_total = orders
     .sum(|_, i| i.item_value * i.item_count)?;
 ```
 
-Returns `35`. On synchronous MongoDB, bind both collections with `MongoSync` and run the same query unchanged:
+The items total `35`. For synchronous MongoDB, bind both collections with `MongoSync` before running the same query.
 
 <!-- example: mongo_orders -->
 ```rust
@@ -290,7 +292,7 @@ let local = (&orders, &items).ask(&ids)?;
 let remote = (&db_orders, &db_items).ask(&ids).await?;
 ```
 
-Reuse a shared in-memory key index across repeated checks:
+For repeated checks in memory, index the items once.
 
 <!-- example: index -->
 ```rust
@@ -358,7 +360,7 @@ let violations: Vec<i64> = query.build_query_scalar().fetch_all(&mut *transactio
 
 ## 15. Reuse a rule at a policy boundary
 
-Requires `linqr-cedar`. Given a Cedar `Authorizer::is_authorized_partial` response (`partial_response`) for an unknown resource:
+With `linqr-cedar`, pass the result of `Authorizer::is_authorized_partial` for an unknown resource as `partial_response`.
 
 <!-- example: cedar -->
 ```rust
@@ -369,7 +371,10 @@ let ids = db.under(&authorized).select(|t| t.id).all().await?;
 
 ## 16. Which Rust files change?
 
-Requires `linqr-fs` (`use linqr_fs::prelude::*` brings the `fs` entry point into scope). These three selectors build the same path predicate. Calling a terminal computes an aggregate over the current inventory, while `changes()` yields the matching inventory followed by live updates (pulling on an initially empty directory waits for the first matching change):
+Add `linqr-fs`. Each selector below matches the same paths. `sum` and
+`count` read the current inventory. `changes` starts with that inventory
+and then follows edits. If the directory is empty, the first pull waits
+for a match.
 
 <!-- example: inventory -->
 ```rust
@@ -385,8 +390,7 @@ let mut changes = rust.changes().rows();
 let next = changes.pull(1).await?;
 ```
 
-To reuse the selection, save it as a plan. The consumer below prints the first
-ten changes involving nonempty Rust files.
+Save the plan to total the bytes and print the first ten changes to nonempty Rust files.
 
 <!-- example: files -->
 ```rust
@@ -471,8 +475,7 @@ fails the rule. `packed` also requires at least one item.
 
 ## Can you predict the observatory's answers?
 
-Read the calls first. Try writing the two missing questions before opening
-the answers. [The quicksheet](QUICKSHEET.md) is the only reference you need.
+Predict the results and write the two missing questions before opening the answers. Use the [quicksheet](QUICKSHEET.md) if you get stuck.
 
 <!-- example: observatory -->
 ```rust
@@ -533,7 +536,7 @@ for a count of long exposures. Both the default and maximum row limits are one.
 <details>
 <summary>Check your answers</summary>
 
-**Pick.** `ask` reads the vector. West excludes frame 9 before ranking.
+`ask` reads the vector. West excludes frame 9 before ranking.
 The tie goes to the lower ID, so `result` is `vec![3]`. With no match it is
 an empty vector. `take(1)` bounds the length. `all()` chooses a vector.
 To request an optional ID, finish with `first()` instead.
@@ -548,7 +551,7 @@ let western = frames.under(&west).ask(&totals)?;
 The answers are `(3, 210)` and `(2, 120)`. An empty selection gives `(0, 0)`.
 Each `ask` obtains both measures together.
 
-**Complete snapshot.** The command parses. The question carries West's
+The command parses. The question carries West's
 restriction even to `frames.ask(&q)`. Two West frames qualify, so `visible`
 is an error (`SnapshotCapacityExceeded`). No partial snapshot escapes.
 A single read starts no subscription.
@@ -573,8 +576,8 @@ let question = answers.json(request)?;
 let answer = frames.ask(&question)?;
 ```
 
-**Bounded read.** The tool describes permitted requests. `json` checks
+The tool describes permitted requests. `json` checks
 the actual request. A request for two rows would fail here, before reading.
-The count is `2` because the limit applies to rows returned, not rows counted.
+The count is `2` because the limit caps the rows returned to the caller.
 
 </details>

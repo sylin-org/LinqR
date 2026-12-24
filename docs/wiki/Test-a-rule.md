@@ -2,9 +2,9 @@
 
 [The LinqR tour](Home.md) · 5 of 6
 
-Back on the original four tickets (before Jo took ticket 41), suppose the team proposes reviewing every open ticket worth at least 8 points, regardless of who owns it.
+The team wants to review every open ticket worth at least eight points, whoever owns it. Would anyone gain or lose a place in the queue?
 
-Add these lines before `Ok(())` in [the first program](Run-the-example.md):
+Add these lines before `Ok(())` in [the first program](Run-the-example.md), using the original four tickets.
 
 <!-- example: wiki_rules -->
 ```rust
@@ -20,7 +20,7 @@ let tomorrow = proposed.on(&tickets).count()?;
 println!("Current {today}, proposed {tomorrow}");
 ```
 
-Both counts are 2 even though the rules select different tickets.
+Both counts are 2. Check the IDs before approving the change.
 
 ## Computing the difference
 
@@ -30,7 +30,7 @@ let entering = proposed.except(&current);
 let leaving = current.except(&proposed);
 ```
 
-`proposed.except(&current)` matches rows that satisfy `proposed` and fail `current`. Both values are rules that you can run against the backlog:
+`proposed.except(&current)` matches rows that satisfy `proposed` and fail `current`. Run both rules against the backlog.
 
 <!-- example: wiki_ids -->
 ```rust
@@ -49,11 +49,11 @@ If you change `>= 8` to `> 8`, ticket 42 drops out because it sits right on the 
 
 ## Generating a witness without data
 
-Diffing two rules against an empty table tells you nothing about future rows. For supported expressions, LinqR's verifier can synthesize a ticket that satisfies one rule and not the other without needing sample data.
+If the queue were empty, both ID lists would be empty too. For supported expressions the verifier can generate a ticket that would enter under the proposal.
 
 ## Asking for a counterexample
 
-In the [ticket project](Run-the-example.md), enable verification with `cargo add linqr --features verify` and add this block right after defining `current` and `proposed`:
+In the [ticket project](Run-the-example.md), enable verification with `cargo add linqr --features verify` and add this block right after defining `current` and `proposed`.
 
 <!-- example: wiki_proof -->
 ```rust
@@ -68,7 +68,7 @@ Running `cargo run` prints a ticket admitted only by `proposed`, such as an open
 
 ## Interpreting `None` from `materialize`
 
-Check `change.added` before assuming two rules are equivalent:
+Check `change.added` before drawing a conclusion.
 
 | Result | Meaning |
 | --- | --- |

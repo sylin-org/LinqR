@@ -2,7 +2,7 @@
 
 This document tracks what has landed in [LinqR:Prelude](../VISION.md#prelude), what remains open before `1.0.0`, and the verification gaps we want to close. For the current implementation, see [Architecture](ARCHITECTURE.md), [Query reference](QUERY.md), and the [provider matrix](PROVIDERS.md#conformance-matrix).
 
-[Shipped milestones](#shipped-milestones) · [Execution and integration](#execution-and-integration) · [M10 consumer design](#m10--rules-questions-and-answers) · [M11 discovery](#m110--name-what-travels) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Live subscriptions](#live-subscriptions) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
+[Shipped milestones](#shipped-milestones) · [Execution and integration](#execution-and-integration) · [M10 consumer design](#m10--rules-questions-and-answers) · [M11 discovery](#m110--name-what-travels) · [M12 documentation](#m120--public-documentation) · [Path to 1.0.0](#path-to-100) · [Open core questions](#core) · [Live subscriptions](#live-subscriptions) · [Adapters](#adapters) · [Known verification gaps](#known-verification-gaps)
 
 ## Shipped milestones
 
@@ -36,6 +36,7 @@ The records below link each milestone to its implementation or measurements.
 | M11.4 | Describe, parse and present the same permitted questions | Implemented | [External questions](#m114--external-questions), [console](wiki/Build-a-query-language.md) |
 | M11.5 | Predict answers and write questions in an unfamiliar domain | Agent pass complete | [Independent use](#m115--independent-use), [observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-answers) |
 | M11.6 | Remove duplicate ways to express limits, authority, JSON input and console clauses | Implemented | [Ablation](#m116--ablation), [quicksheet](QUICKSHEET.md) |
+| M12.0 | Teach rules, questions and answers through a changing queue | Implemented | [Public documentation](#m120--public-documentation), [ticket tour](wiki/Home.md) |
 
 <a id="m5-give-time-an-explicit-meaning"></a>
 
@@ -1036,6 +1037,23 @@ same `Under` trait for closures and rule references made
 on `scoped` and use `under` for a rule or permit. Likewise `rule.test()`
 lends a predicate to a closure position. Keep `AllOrError { max_rows }`
 explicit because truncation changes the meaning of an exit.
+
+## M12.0 — Public documentation
+
+The [README](../README.md), [crate guide](../core/linqr/README.md)
+and [tour](wiki/Home.md) start with tickets 41 and 43. A dashboard needs
+their count. A reviewer needs their IDs. Both questions use the same rule.
+
+The [guide tests](tests/cases.rs) check what happens when Jo takes 41
+and when a second edit swaps the remaining ticket. The count changes
+only once. The [agent playbooks](AGENT-SKILL.md) and
+[quicksheet](QUICKSHEET.md) distinguish arrivals, current totals and
+membership changes.
+
+Use the [observatory exercise](SCENARIOS.md#can-you-predict-the-observatorys-answers)
+to test whether a new reader can transfer those choices to another domain.
+Running the examples verifies the answers. It cannot establish how easily
+someone will find them.
 
 ## Path to 1.0.0
 

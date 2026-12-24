@@ -2,7 +2,8 @@
 
 [The LinqR tour](Home.md) · 1 of 6
 
-This lesson starts with four tickets in a `Vec` and finds the ones that still need an owner. Create a new project on stable Rust and add `linqr`:
+Two open tickets need owners. Put their count on a dashboard and their
+IDs in a queue. Start a project on stable Rust.
 
 ```sh
 cargo new ticket-review
@@ -12,7 +13,8 @@ cargo add linqr
 
 ## Querying the four tickets
 
-Replace `src/main.rs` with the program below. `#[derive(Queryable)]` exposes the fields of `Ticket` to LinqR queries; unassigned tickets store `None`.
+Replace `src/main.rs` with this program. `Queryable` makes the fields
+available to LinqR. An unassigned ticket has `assignee: None`.
 
 <!-- example: wiki_program -->
 ```rust
@@ -37,55 +39,42 @@ fn backlog() -> Vec<Ticket> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tickets = backlog();
-    let ids = tickets.select(|t| t.id).all()?;
-    let open = tickets.query(|t| t.open).all()?;
-    let waiting = tickets.query(|t| t.open && t.assignee.is_none()).all()?;
+    let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+    let count = waiting.count();
+    let ids = waiting.select(|t| t.id).all();
 
-    println!("All tickets: {ids:?}");
-    println!("Open: {}", open.len());
-    for ticket in waiting {
-        println!("Waiting: {}", ticket.id);
-    }
+    println!("Waiting: {}", tickets.ask(&count)?);
+    println!("Queue: {:?}", tickets.ask(&ids)?);
     Ok(())
 }
 ```
 
-Run `cargo run`:
+Run `cargo run`.
 
 ```text
-All tickets: [41, 42, 43, 44]
-Open: 3
-Waiting: 41
-Waiting: 43
+Waiting: 2
+Queue: [41, 43]
 ```
-
-`select` chooses what to return from each row, and `query` filters which rows match. Ticket 44 is closed, and ticket 42 is already assigned to Jo.
 
 ## Reusing the rule for a count and a list
 
-Remove the line that defines `waiting` and replace the `for` loop with the block below:
+`waiting` decides which rows qualify. `count` and `ids` save two questions.
+Each `ask` reads the vector. To try a handoff, insert these lines before `Ok(())`.
 
 <!-- example: wiki_reuse -->
 ```rust
-let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-
-let count = waiting.on(&tickets).count()?;
-// result: 2
-
-let queue = waiting.on(&tickets).all()?;
-// result: tickets 41 and 43
-
-println!("{count} tickets need owners");
-for ticket in queue {
-    println!("Waiting: {}", ticket.id);
-}
+let mut edited = backlog();
+edited[0].assignee = Some("Jo".into());
+assert_eq!(edited.ask(&count)?, 1);
+assert_eq!(edited.ask(&ids)?, [43]);
 ```
 
-If you change the rule to `|t| t.open` and run again, the count becomes 3 and ticket 42 appears in the queue.
+Only ticket 43 still needs an owner. The original `tickets` vector hasn't changed.
 
 ## Is the queue ready for handoff?
 
-At shift change, every open ticket needs an owner. Restore the original `waiting` rule and add an audit after the loop:
+At shift change, every open ticket needs an owner. Add an audit of the
+original tickets before `Ok(())`.
 
 <!-- example: wiki_handoff -->
 ```rust
@@ -97,19 +86,23 @@ for (ticket, issues) in &findings {
 }
 ```
 
-A policy states what should hold for every row. Here `!&waiting` requires tickets to be outside the waiting queue, and `audit` returns the rows that fail:
+`!&waiting` passes when a ticket has an owner or is closed. The audit
+reports each failure.
 
 ```text
 Ticket 41: Assign an owner
 Ticket 43: Assign an owner
 ```
 
-Ticket 44 also has no owner, so it passes only because it is closed.
+Ticket 44 also has no owner. It passes because it's closed.
 
 ## When a query executes
 
-`Ticket::rule` captures a condition. `waiting.on(&tickets)` chooses the source. The terminals `count()?` and `all()?` each read the collection once. A later read sees any changes made in between.
+For a one-off answer, `tickets.query(|t| t.open).count()?` counts all
+three open tickets immediately. To reuse just the rule, start with
+`waiting.on(&tickets)` and add `.all()?` to collect the matching tickets.
 
-Keep filter and projection closures pure. LinqR may invoke a closure more than once while recording its branches, so logging, metrics, or side effects belong in the code that consumes the results.
+Keep query closures pure. LinqR can replay them while recording branches.
+Log results in the code that reads them.
 
-Next: [Build a queue](Build-a-queue.md)
+[Next lesson: Build a queue](Build-a-queue.md)

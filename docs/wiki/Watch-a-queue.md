@@ -2,11 +2,18 @@
 
 [The LinqR tour](Home.md) · 4 of 6
 
-Two unassigned tickets arrived, and Jo picks up ticket 41. The arrival counter still reads 2, while the live waiting queue is now 1. How you update listeners depends on what your source gives you when a row changes.
+Jo takes ticket 41. The queue shrinks to one, but the arrival count
+stays at two. What does your source tell you about the edit?
+
+| Input | How to update the queue |
+| --- | --- |
+| Old and new rows | [Check the change](#when-you-have-the-row-before-and-after-an-edit) or [route it](#routing-one-edit-to-multiple-subscribers) |
+| Ordered revisions | [Advance by key](#following-a-versioned-change-log) |
+| A notification | [Read again](#you-only-know-that-something-changed) |
 
 ## When you have the row before and after an edit
 
-Add these lines before `Ok(())` in the [first program](Run-the-example.md), where `tickets[0]` is ticket 41:
+Add these lines before `Ok(())` in the [first program](Run-the-example.md), where `tickets[0]` is ticket 41.
 
 <!-- example: wiki_edit -->
 ```rust
@@ -24,7 +31,7 @@ Ticket 41 is still open, so it leaves the waiting queue because it gained an ass
 
 Suppose the review team tracks unassigned tickets and Jo tracks tickets assigned to her. `Router` evaluates one edit against all registered rules in a single call.
 
-Enable the `router` feature with `cargo add linqr --features router` and continue in the same function:
+Enable the `router` feature with `cargo add linqr --features router` and continue in the same function.
 
 <!-- example: wiki_router -->
 ```rust
@@ -84,7 +91,10 @@ If the source also supplies complete reads, [`refresh`](../../adapters/linqr-str
 
 ## You only know that something changed
 
-If a database only emits a change notification without the old and new rows, `follow` re-runs the query whenever a signal arrives. In the [SQLite example](Follow-a-count.md), add `futures-util` (`cargo add futures-util`) and insert this block after the cursor loop (here a one-item stream stands in for a database notification):
+When all you have is a notification, `follow` reads the table again.
+In the [SQLite program](Follow-a-count.md), run `cargo add futures-util`
+and insert this block after the cursor loop. One signal stands in for
+a database notification.
 
 <!-- example: wiki_refresh -->
 ```rust
@@ -101,6 +111,10 @@ db.driver().replace_rows(&edited)?;
 assert_eq!(counts.try_next().await?, Some(1));
 ```
 
-`follow` yields the initial count first, then re-queries after the signal and yields 1 (here `db.driver().replace_rows(&edited)` is a convenience helper on the in-memory SQLite fixture that stands in for an external `UPDATE`). Consecutive identical answers are suppressed, so if one ticket leaves while another joins, a count watch stays quiet. To track which specific IDs entered or left, use [`changes(capacity)?` / `KeyedView::follow`](../../adapters/linqr-stream/README.md#tracking-mutable-state) or see the full [review queue example](../../examples/review_queue/src/main.rs).
+The first poll gives `2`. After Jo takes 41, the next poll gives `1`.
+Here `replace_rows` simulates an external update. If one ticket replaces
+another between reads, the count stays quiet. To see the swap,
+[track changes by key](../../adapters/linqr-stream/README.md#tracking-mutable-state)
+or run the [review queue](../../examples/review_queue/src/main.rs).
 
-Next: [Test a new rule](Test-a-rule.md)
+[Next lesson: Test a new rule](Test-a-rule.md)

@@ -1,18 +1,11 @@
 # linqr
 
-Write typed Rust queries once and run them over collections, databases, streams, and consoles.
-
-LinqR is a typed query, verification, and streaming engine, not a change-tracking ORM. Keep your own database pools, transactions, migrations, and writes (`sqlx`, `rusqlite`, `mongodb`), and use `linqr` to express filters, projections, joins, policies, and tenant scopes once as typed IR. With default features, `linqr` has no runtime dependencies (`linqr-macros` only) and targets Rust `1.89+` (pre-1.0 `LinqR:Prelude`).
+How many open tickets need an owner? A dashboard wants the count.
+The support team wants the IDs. In LinqR both answers come from one Rust rule.
 
 ```sh
 cargo add linqr
 ```
-
-[Run the example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Run-the-example.md) · [Take the tour](https://github.com/sylin-org/LinqR/wiki) · [Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md) · [API docs](https://docs.rs/linqr)
-
-## Example
-
-Four tickets, three open and one assigned to Jo. Define one rule and reuse it for both a dashboard count and the support queue:
 
 ```rust
 use linqr::prelude::*;
@@ -33,33 +26,51 @@ fn main() -> Result<(), linqr::EvalError> {
         Ticket { id: 44, open: false, assignee: None, points: 21 },
     ];
 
-    let ids = tickets.select(|t| t.id).all()?;
-    let open = tickets.query(|t| t.open).all()?;
-    assert_eq!(ids, [41, 42, 43, 44]);
-    assert_eq!(open.len(), 3);
-
     let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-    let count = waiting.on(&tickets).count()?;
-    let queue = waiting.on(&tickets).select(|t| t.id).all()?;
-    assert_eq!(count, 2);
-    assert_eq!(queue, [41, 43]);
+    let count = waiting.count();
+    let ids = waiting.select(|t| t.id).all();
+
+    assert_eq!(tickets.ask(&count)?, 2);
+    assert_eq!(tickets.ask(&ids)?, [41, 43]);
     Ok(())
 }
 ```
 
-## Classifying row updates and comparing rules
+`waiting` decides which tickets qualify. `count` and `ids` are questions.
+Each `ask` reads the current tickets. For a one-off count of *all* open
+tickets, `tickets.query(|t| t.open).count()?` returns three.
 
-When Jo picks up ticket 41, `waiting.change(Some(&before), Some(&after))?` returns `Some(Delta::Exited(&before))` ([watch a queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md)).
+[Run the example](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Run-the-example.md) · [Take the tour](https://github.com/sylin-org/LinqR/wiki) · [Operator quicksheet](https://github.com/sylin-org/LinqR/blob/main/docs/QUICKSHEET.md)
 
-If the team proposes switching the queue rule to open tickets worth at least 8 points, the count stays at 2 while the matching IDs change to 42 and 43; `except` and the optional `verify` feature [compare two filters directly](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Test-a-rule.md).
+## What if Jo takes ticket 41?
 
-## How it works
+Only 43 still needs an owner. The arrival count stays at two. A [live queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md)
+can report that 41 left with `waiting.change(Some(&before), Some(&after))?`.
 
-`#[derive(Queryable)]` generates a typed proxy so Rust checks field names and types at compile time. LinqR records the expression and binds captured values as parameters. Keep plain closures pure because LinqR can replay them to explore branches; `q!` lowers an expression in a single pass at compile time.
+| To ask | Use |
+| --- | --- |
+| How many are waiting in the database? | `table.ask(&count).await?` on an [async table](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md) |
+| How many can this caller see? | `tickets.under(&permit).ask(&count)?` |
+| Has the count changed? | `table.follow(signals).ask(&count)` with [linqr-stream](https://github.com/sylin-org/LinqR/tree/main/adapters/linqr-stream) |
+| Which tickets would the new rule add? | [Compare rules](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Test-a-rule.md) with `proposed.except(&waiting)` |
 
-A query reads nothing until you ask for an answer. Use `.count()?` on a collection, `.count().await?` on an async source and `.all()` for rows. With default features, `linqr` depends only on its proc-macro crate `linqr-macros`.
+## How queries run
+
+Rust checks fields and types against the proxy that `Queryable` generates.
+LinqR binds captured values as parameters. Keep closures pure because
+LinqR may replay them to trace branches. For branch-heavy expressions,
+`q!` captures the expression in one pass at compile time.
+
+Your application manages writes, pools, transactions and migrations.
+[Check provider support](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md)
+before moving a query. A provider returns an error if it can't run the
+requested operations. A [console or JSON tool](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md)
+can offer questions under the same permit.
 
 ## Features
+
+The core requires Rust 1.89+. With default features its only dependency
+is the `linqr-macros` proc macro.
 
 | Feature | Default | Adds |
 | --- | --- | --- |
@@ -71,10 +82,6 @@ A query reads nothing until you ask for an answer. Use `.count()?` on a collecti
 
 `full` enables `policy`, `guard`, `verify`, and `router`.
 
-## Databases, streams, and consoles
-
-The same rules and plans run against [databases and streams](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md); see the [provider guide](https://github.com/sylin-org/LinqR/blob/main/docs/PROVIDERS.md) for adapters, supported operations, and limits. To expose a guarded query console to users or tools, see [Build a query language](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md).
-
 ## Documentation
 
 [API docs](https://docs.rs/linqr) · [Query reference](https://github.com/sylin-org/LinqR/blob/main/docs/QUERY.md) · [Recipes](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) · [Compiler errors](https://github.com/sylin-org/LinqR/blob/main/docs/DIAGNOSTICS.md) · [Coding agent playbooks](https://github.com/sylin-org/LinqR/blob/main/docs/AGENT-SKILL.md)
@@ -85,4 +92,4 @@ Every LinqR crate in a build uses the same version. During [LinqR:Prelude](https
 
 ## License
 
-Licensed under [MIT](https://github.com/sylin-org/LinqR/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/sylin-org/LinqR/blob/main/LICENSE-APACHE), at your choice · Development and architecture assisted by AI: [AI declaration and BoM](https://github.com/sylin-org/LinqR/blob/main/AI-DECLARATION.md).
+Choose [MIT](https://github.com/sylin-org/LinqR/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/sylin-org/LinqR/blob/main/LICENSE-APACHE). See the [AI declaration and BoM](https://github.com/sylin-org/LinqR/blob/main/AI-DECLARATION.md).

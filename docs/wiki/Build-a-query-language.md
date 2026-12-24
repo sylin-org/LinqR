@@ -2,7 +2,7 @@
 
 [The LinqR tour](Home.md) · 6 of 6
 
-This lesson exposes a text console so operators can run the dashboard count themselves:
+Give an operator a console and an agent a JSON tool. Both can count the tickets they're allowed to see. The operator types this command.
 
 ```text
 tickets where open = true and assignee is null count
@@ -10,7 +10,9 @@ tickets where open = true and assignee is null count
 
 ## Registering an entity
 
-Create a new project and add `linqr`, `linqr-codec`, and `linqr-wire` (if you are working from a local `LinqR` checkout rather than crates.io, use `--path ../LinqR/...` for all three so they share the same revision; see [choosing dependencies](../COMPATIBILITY.md#choose-dependencies)):
+Use the same release of `linqr`, `linqr-codec` and `linqr-wire`. For a
+local checkout, [use path dependencies](../COMPATIBILITY.md#choose-dependencies)
+for all three.
 
 ```sh
 cargo new ticket-console
@@ -18,7 +20,7 @@ cd ticket-console
 cargo add linqr linqr-codec linqr-wire
 ```
 
-Copy the [first program](Run-the-example.md) into `src/main.rs`, keeping the prelude, `Ticket`, and `backlog()`. Replace the body of `main` before `Ok(())` with the next two blocks:
+Copy the [first program](Run-the-example.md) to `src/main.rs`. In `main`, replace everything before `Ok(())` with the next two blocks.
 
 <!-- example: wiki_codec -->
 ```rust
@@ -31,7 +33,7 @@ let answers = permit.answers(limits);
 let console = Console::new("tickets", &answers)?;
 ```
 
-The application restricts the console to open tickets. Its field names and spelling suggestions come from the same permitted questions.
+The permit restricts the console to open tickets. It also determines which fields the console can suggest.
 
 ## Running the command under a permit
 
@@ -47,20 +49,31 @@ assert_eq!(answer, WireResponse::Count(2));
 println!("{answer:?}");
 ```
 
-If you change the query to `tickets count` (and adjust the assertion to `Count(3)`), the closed ticket still stays hidden. A row filter leaves all columns on matching rows readable; use [column grants](../../adapters/linqr-wire/README.md) to restrict individual fields.
+The command finds 41 and 43. The permit allows every column on open tickets. Use [column grants](../../adapters/linqr-wire/README.md) to restrict individual fields.
 
 ## Inspecting permitted fields for autocomplete
 
-To tell a UI or CLI which fields a caller may filter, sort, or select, generate a JSON schema from the same `Permit`:
+Append this block to describe the agent's tool and check its first request. It asks for the total without a filter.
 
 <!-- example: wiki_discovery -->
 ```rust
 let tool = answers.describe_tool("tickets");
 let schema = &tool["inputSchema"]["x-linqr-entity"];
 println!("{}", schema["properties"]["points"]);
+
+let all = answers.json(r#"{"terminal":"count"}"#)?;
+assert_eq!(tickets.ask(&all)?, WireResponse::Count(3));
 ```
 
-The schema reports `points` as an integer along with its allowed operations. Call `console.describe()` for CLI help. For JSON text (`&str`) or a `serde_json::Value`, `answers.json(input)?` returns a question you can pass to the same `tickets.ask(&question)?`. Use `console.parse_tokens(&args)?` for a shell argument vector.
+The answer includes Jo's ticket, 42. The permit still excludes 44. Try
+`tickets count` in the console and you'll get the same three.
+
+The tool lists `points` as an integer with its allowed operations.
+`answers.json` accepts either `&str` or `serde_json::Value`. For CLI help
+use `console.describe()`. Pass shell arguments to `console.parse_tokens(&args)?`.
+
+A [wire filter](../../adapters/linqr-wire/README.md) may nest up to 64 levels
+and contain up to 1,024 values across all `in` lists.
 
 ## Adding a custom verb
 
@@ -68,7 +81,8 @@ The schema reports `points` as an integer along with its allowed operations. Cal
 tickets where open = true and assignee is null count watch
 ```
 
-Here `watch` tells the CLI to print the current answer and keep printing after each update. Replace the body of `main` before `Ok(())` with the two blocks below to read a command from CLI arguments and run it across two snapshots (before and after Jo takes ticket 41):
+Make `watch` print the count again after Jo takes ticket 41. Replace
+the body of `main` before `Ok(())` with the next two blocks.
 
 <!-- example: wiki_cli -->
 ```rust
@@ -85,7 +99,7 @@ let codec = Codec::builder()
 let input = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
 ```
 
-Decode the command once, reject any unknown trailing flags, and stop after the first snapshot unless `watch` was set:
+`parse` rejects unhandled host clauses. Use `decode` to claim `watch` and reject anything else.
 
 <!-- example: wiki_watch -->
 ```rust
@@ -106,15 +120,15 @@ for snapshot in [&tickets, &edited] {
 }
 ```
 
-Run both commands from the project directory:
+Run both commands from the project directory.
 
 ```sh
 cargo run -- "tickets where open = true and assignee is null count"
 cargo run -- "tickets where open = true and assignee is null count watch"
 ```
 
-The first command prints `Count(2)` and exits; the second prints `Count(2)` followed by `Count(1)`. Changing `count` to `select id` shows which ticket left the queue.
+The first command prints `Count(2)` and exits. The second prints `Count(2)` followed by `Count(1)`. Changing `count` to `select id` shows which ticket left the queue.
 
-The codec only parses the flag, while your loop decides when to re-run the query. A live console would read snapshots from an event source and pass the caller's current permissions on every run.
+Your loop decides when to run the query again. Rebuild the console and tool when the caller's permissions change.
 
 [Review queue example](../../examples/review_queue/src/main.rs) · [Codec syntax](../../adapters/linqr-codec/README.md) · [Back to the tour](Home.md)

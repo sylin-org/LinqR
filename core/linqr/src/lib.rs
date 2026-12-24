@@ -1,19 +1,9 @@
-//! LinqR makes Rust domains queryable across sources, interfaces and time.
-//!
-//! Embed a query and rules engine in your application. Start with a filter
-//! on a collection. Add adapters to run it on a database, follow changes
-//! or let people and tools write their own queries.
-//!
-//! Working with a coding assistant? [Teach your agent LinqR](https://github.com/sylin-org/LinqR/blob/main/docs/AGENT-SKILL.md)
-//! with seven tested playbooks for queries, providers, streams and rules.
-//!
-//! ```sh
-//! npx skills add sylin-org/LinqR --skill linqr
-//! ```
+//! Reuse a Rust rule across collections and databases. Follow the answer as it changes.
 //!
 //! # Which tickets need an owner?
 //!
-//! Import the [prelude] and derive `Queryable` on your row type.
+//! A [`Rule`] decides which tickets qualify. Save two [questions](Question)
+//! so the dashboard can show a count and the queue can show ticket IDs.
 //!
 //! ```
 //! use linqr::prelude::*;
@@ -21,40 +11,43 @@
 //! #[derive(Queryable)]
 //! struct Ticket { id: i64, open: bool, assignee: Option<String> }
 //!
-//! let tickets = vec![
+//! let mut tickets = vec![
 //!     Ticket { id: 41, open: true, assignee: None },
 //!     Ticket { id: 42, open: true, assignee: Some("Jo".into()) },
 //!     Ticket { id: 43, open: true, assignee: None },
 //!     Ticket { id: 44, open: false, assignee: None },
 //! ];
 //!
-//! let open = tickets.query(|t| t.open).all()?;
-//! assert_eq!(open.len(), 3);
-//!
 //! let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
-//! let count = waiting.on(&tickets).count()?;
-//! let ids = waiting.on(&tickets).select(|t| t.id).all()?;
-//! assert_eq!(count, 2);
-//! assert_eq!(ids, [41, 43]);
+//! let count = waiting.count();
+//! let ids = waiting.select(|t| t.id).all();
+//!
+//! assert_eq!(tickets.ask(&count)?, 2);
+//! assert_eq!(tickets.ask(&ids)?, [41, 43]);
+//!
+//! tickets[0].assignee = Some("Jo".into());
+//! assert_eq!(tickets.ask(&ids)?, [43]);
 //! # Ok::<(), linqr::EvalError>(())
 //! ```
 //!
-//! # What can I reuse?
+//! # When does a question read rows?
 //!
-//! - A [`Rule`] saves the condition shared by the count and the list.
-//! - A [`Plan`] can also save an ordering, a window or a projection.
-//! - A [`Question`] adds the result you want, such as a count or a sum.
-//!   Call `source.ask(&question)` to run it on a [`LinqSource`].
+//! `waiting.count()` saves a question. Each `tickets.ask(&count)?` reads
+//! the collection as it is now. A [`Plan`] saves stages such as sorting,
+//! a window or a projection while leaving the choice of answer open.
 //!
-//! # When do I get an answer?
+//! For a single read, `tickets.query(|t| t.open).count()?` counts all open
+//! tickets. Use `.first()` for an optional first match, `.all()` for every
+//! match or [`Rows`] to pull results in batches. Attach `.measure()` or
+//! `.observe(monitor)` before asking for the answer.
 //!
-//! A query reads no rows until you ask for an answer. Use `.count()?` on a
-//! collection or `.count().await?` on an async store. Use `.all()` to fetch
-//! every match, `.first()` for an optional first row and [`Rows`] to pull
-//! incrementally. Call `.measure()` or `.observe(monitor)` before the terminal.
+//! # Where else can I ask?
 //!
-//! [Take the ticket tour](https://github.com/sylin-org/LinqR/wiki) to move the
-//! queue to a database, follow events and build a query language.
+//! - [Ask SQLite](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Follow-a-count.md) with `table.ask(&count).await?`.
+//! - [Follow the queue](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Watch-a-queue.md) to see ticket 41 leave even if another ticket takes its place.
+//! - [Offer a console or JSON tool](https://github.com/sylin-org/LinqR/blob/main/docs/wiki/Build-a-query-language.md) under the caller's permit.
+//!
+//! [Prelude](prelude) · [Ticket tour](https://github.com/sylin-org/LinqR/wiki) · [Recipes](https://github.com/sylin-org/LinqR/blob/main/docs/SCENARIOS.md) · [Coding agent playbooks](https://github.com/sylin-org/LinqR/blob/main/docs/AGENT-SKILL.md)
 
 // Derive output names `::linqr::..`; this alias lets it compile inside this crate and its tests.
 extern crate self as linqr;

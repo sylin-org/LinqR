@@ -2,7 +2,7 @@
 
 [The LinqR tour](Home.md) · 3 of 6
 
-This lesson runs the same unassigned-ticket count against a `Vec`, an in-memory SQLite table, and an arrival stream.
+The vector and SQLite each return `2`. A feed reports `1` as ticket 41 arrives and `2` when ticket 43 arrives. All three use the same question.
 
 ## Saving a question
 
@@ -31,7 +31,7 @@ SQLite computes the count inside the database and returns one integer. See [Insp
 
 ## Streaming rows with a cursor
 
-Calling `rows()` lets you read matches as the database yields them rather than buffering the full list. Ordering by `id` ensures ticket 41 arrives before ticket 43:
+Read matches one at a time with `rows()`. Order by ID to get ticket 41 before 43.
 
 <!-- example: wiki_cursor -->
 ```rust
@@ -45,7 +45,7 @@ For paged UIs, you can [pull rows in batches](../SCENARIOS.md#8-pull-the-next-pa
 
 ## Following arrivals
 
-`Feed::replay` sends the four tickets through the query one at a time, and awaiting the running count collects each distinct value the count moves through:
+Replay the four arrivals and collect each change to the running count.
 
 <!-- example: wiki_replay -->
 ```rust
@@ -54,18 +54,18 @@ let updates = feed.running().ask(&reviews).await?;
 // result: [1, 2]
 ```
 
-Ticket 41 moves the count to 1, ticket 42 is already assigned, ticket 43 moves the count to 2, and ticket 44 is closed.
+A repeated delivery counts again. To follow the current backlog, [refresh the table](Watch-a-queue.md#you-only-know-that-something-changed).
 
 ## Running all three together
 
-Keep the prelude, `Ticket`, and `backlog()` from [the first program](Run-the-example.md), and add the SQLite adapter, stream adapter, and Tokio:
+Keep the prelude, `Ticket`, and `backlog()` from [the first program](Run-the-example.md), and add these dependencies.
 
 ```sh
 cargo add linqr-sqlite linqr-stream
 cargo add tokio --features rt,macros
 ```
 
-Replace `main` with:
+Use this `main`.
 
 <!-- example: wiki_sources -->
 ```rust
@@ -102,16 +102,15 @@ Running `cargo run` prints `Vec 2, SQLite 2, feed [1, 2]`.
 
 ## What if the stream never ends?
 
-To react to each change as it happens, wrap any async stream in `Feed::new`. This example replays the four tickets from the [README](../../README.md#following-a-stream) using `async-stream`.
-
-Starting from [the first program](Run-the-example.md), add the stream dependencies:
+An alert can go out as soon as a ticket arrives. Start from
+[the first program](Run-the-example.md) and add the stream dependencies.
 
 ```sh
 cargo add linqr-stream async-stream futures-util
 cargo add tokio --features rt,macros
 ```
 
-Keep the prelude, `Ticket`, and `backlog()`, and replace `main` with:
+Keep `Ticket` and `backlog()`. Replace `main` with the following program.
 
 <!-- example: wiki_live -->
 ```rust
@@ -139,6 +138,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Running `cargo run` prints four arrivals and two count updates. Swapping `incoming` for a live stream keeps the same loop running indefinitely.
+The stream starts when you poll it. Each `yield` waits for the next poll.
 
-Next: [Watch the queue](Watch-a-queue.md)
+```text
+Ticket 41 arrives
+  Count is now 1
+Ticket 42 arrives
+Ticket 43 arrives
+  Count is now 2
+Ticket 44 arrives
+```
+
+Ticket 42 already has an owner. Ticket 44 is closed. Neither moves the count.
+
+## Send an alert before the stream ends
+
+To flag unassigned tickets worth at least eight points, remove the
+`futures_util::TryStreamExt` import. Replace `let reviews` through the
+end of the loop with the next four blocks.
+
+<!-- example: alert_rule -->
+```rust
+let proposed = Ticket::rule(|t| t.open && t.points >= 8);
+```
+
+<!-- example: wiki_alert_query -->
+```rust
+let urgent = &waiting & &proposed;
+
+let alerts = urgent.on(Feed::new(incoming)).select(|t| (t.id, t.points));
+```
+
+Supply a handler for each match. This one prints the ticket ID and estimate.
+
+<!-- example: wiki_send_alert -->
+```rust
+let send_alert = async |(id, points): (i64, i64)| {
+    println!("Ticket {id} needs review ({points} points)");
+    Ok::<(), linqr_stream::FeedError>(())
+};
+```
+
+<!-- example: wiki_alerts -->
+```rust
+alerts.try_for_each(send_alert).await?;
+```
+
+Ticket 43 triggers `send_alert((43, 13))` even if 44 is an hour away.
+The feed waits for the handler before polling again. To stop after five
+alerts, replace the last line with this one.
+
+<!-- example: wiki_five_alerts -->
+```rust
+alerts.take(5).try_for_each(send_alert).await?;
+```
+
+A [console](Build-a-query-language.md) can request the same five rows.
+
+```text
+tickets where open = true and assignee is null and points >= 8 select id, points take 5
+```
+
+[Next lesson: Watch the queue](Watch-a-queue.md)

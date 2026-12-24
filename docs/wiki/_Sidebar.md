@@ -7,10 +7,13 @@
 5. [Test a new rule](Test-a-rule.md)
 6. [Build a query language](Build-a-query-language.md)
 
-**Explore**
+**By task**
 
+- [Check a policy](Run-the-example.md#is-the-queue-ready-for-handoff)
+- [Offer a tool](Build-a-query-language.md#inspecting-permitted-fields-for-autocomplete)
 - [Inspect a query](Inspect-a-query.md)
 - [Find a recipe](../SCENARIOS.md)
+- [Work with a coding agent](../AGENT-SKILL.md)
 - [Compare with .NET LINQ](../LINQ-COMPARISON.md)
 - [Read a compiler error](../DIAGNOSTICS.md)
 

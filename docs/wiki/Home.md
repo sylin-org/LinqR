@@ -1,29 +1,32 @@
 # The LinqR tour
 
-LinqR runs typed Rust queries over collections, databases, streams, and consoles.
-
-The tour follows a small set of four support tickets, starting with a dashboard count of open tickets that have no owner:
-
-<!-- example: wiki_count -->
-```rust
-let count = tickets.query(|t| t.open && t.assignee.is_none()).count()?;
-// result: 2
-```
+A support team has four tickets. Which ones still need an owner?
 
 | Ticket | Open | Assignee | Points |
 | ---: | :---: | --- | ---: |
-| 41 | Yes | — | 3 |
+| 41 | Yes | None | 3 |
 | 42 | Yes | Jo | 8 |
-| 43 | Yes | — | 13 |
-| 44 | No | — | 21 |
+| 43 | Yes | None | 13 |
+| 44 | No | None | 21 |
 
-Tickets 41 and 43 need owners. Across the six lessons below, you will run the same query against a database, track changes when Jo picks up ticket 41, compare rule changes, and expose a text console for the support team.
+<!-- example: wiki_count -->
+```rust
+let waiting = Ticket::rule(|t| t.open && t.assignee.is_none());
+let ids = waiting.select(|t| t.id).all();
+let queue = tickets.ask(&ids)?;
+```
 
-1. [Run your first query](Run-the-example.md): use one rule for the dashboard, the queue, and a handoff audit.
-2. [Build a queue](Build-a-queue.md): rank tickets and see how stage order changes results.
-3. [Follow the count](Follow-a-count.md): query SQLite, stream rows incrementally, and follow an arrival stream.
-4. [Watch the queue](Watch-a-queue.md): classify row edits, route changes to multiple subscribers, and refresh on signals.
-5. [Test a new rule](Test-a-rule.md): compare two rules against existing tickets and generate witness rows when you have no data.
-6. [Build a query language](Build-a-query-language.md): parse console commands and add a custom `watch` flag.
+The answer is `[41, 43]`. Jo already owns 42 and ticket 44 is closed.
+[Run the program](Run-the-example.md) or pick a question.
 
-For execution plans and error behavior, see [Inspect a query](Inspect-a-query.md). If you use a coding assistant, see [Teach your agent LinqR](../AGENT-SKILL.md). For direct lookups, browse the [recipes](../SCENARIOS.md) or the [operator quicksheet](../QUICKSHEET.md).
+| What do you need to know? | Try it |
+| --- | --- |
+| Can we hand off the queue? | [Audit open tickets](Run-the-example.md#is-the-queue-ready-for-handoff) |
+| Which two should we tackle first? | [Rank the queue](Build-a-queue.md) |
+| How many have arrived? | [Ask a vector, SQLite and a feed](Follow-a-count.md) |
+| Jo takes 41. Who needs an update? | [Watch the queue](Watch-a-queue.md) |
+| Would a different rule pick different tickets? | [Compare rules, even on an empty database](Test-a-rule.md) |
+| What may an operator or an agent see? | [Offer a console and JSON tool](Build-a-query-language.md) |
+| Does SQLite compute the count? | [Inspect the query](Inspect-a-query.md) |
+
+[Recipes](../SCENARIOS.md) · [Operator quicksheet](../QUICKSHEET.md) · [Coding agent playbooks](../AGENT-SKILL.md)
