@@ -432,12 +432,15 @@ proxy_comparison!(OrdSem, OrdSem, T, other, Cap(other));
 proxy_comparison!(ColumnType, Ordered, Val<T>, other, *other);
 
 macro_rules! reversed_comparison {
-    ($($t:ty),+) => {$(
-        impl PartialEq<crate::capture::Val<$t>> for $t {
+    ($($t:ty),+) => { $(
+        $crate::capture::reversed_comparison!(@pair [] $t => $t);
+    )+ };
+    (@pair [$($generics:tt)*] $literal:ty => $t:ty) => {
+        impl $($generics)* PartialEq<crate::capture::Val<$t>> for $literal {
             fn eq(&self, other: &crate::capture::Val<$t>) -> bool { other.eq(self) }
             fn ne(&self, other: &crate::capture::Val<$t>) -> bool { other.ne(self) }
         }
-        impl PartialOrd<crate::capture::Val<$t>> for $t {
+        impl $($generics)* PartialOrd<crate::capture::Val<$t>> for $literal {
             fn partial_cmp(&self, other: &crate::capture::Val<$t>) -> Option<std::cmp::Ordering> {
                 other.partial_cmp(self).map(std::cmp::Ordering::reverse)
             }
@@ -446,10 +449,13 @@ macro_rules! reversed_comparison {
             fn gt(&self, other: &crate::capture::Val<$t>) -> bool { other.lt(self) }
             fn ge(&self, other: &crate::capture::Val<$t>) -> bool { other.le(self) }
         }
-    )+};
+    };
 }
 pub(crate) use reversed_comparison;
-reversed_comparison!(bool, i64, u64, usize, i8, i16, i32, u8, u16, u32, f32, f64);
+reversed_comparison!(bool, i64, u64, usize, i8, i16, i32, u8, u16, u32, f32, f64, char, String, Vec<u8>);
+reversed_comparison!(@pair [] &str => String);
+reversed_comparison!(@pair [] &[u8] => Vec<u8>);
+reversed_comparison!(@pair [<const N: usize>] &[u8; N] => Vec<u8>);
 
 macro_rules! scalar_proxy {
     ($($t:ty),+) => {$(
@@ -593,7 +599,10 @@ impl<T: ColumnType> Val<Option<T>> {
     }
 }
 impl<T: ColumnType> Val<Option<T>> {
-    pub fn unwrap_or(self, fallback: T) -> Val<T> {
+    pub fn unwrap_or<V>(self, fallback: V) -> Val<T>
+    where
+        for<'c> Cap<'c, V>: Operand<T>,
+    {
         build(|a| self.expr(a).unwrap_or(a, fallback))
     }
 }

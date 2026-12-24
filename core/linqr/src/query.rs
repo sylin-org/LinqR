@@ -1052,6 +1052,17 @@ pub trait LinqSource: Sized {
         Query::start(self, Plan::new()).all()
     }
 
+    /// Ask for the first row. A slice retains its inherent `slice.first()`.
+    /// With this trait in scope `vec.first()` asks LinqR before deref to a slice.
+    /// Use `vec.as_slice().first()` for the plain option, or `LinqSource::first(slice)`
+    /// for a fallible question on a slice.
+    fn first(self) -> AnswerOf<Self, Question<Self::Entity, FirstOp<Self::Entity, WholeRow>>>
+    where
+        (): Answer<Self, Question<Self::Entity, FirstOp<Self::Entity, WholeRow>>>,
+    {
+        Query::start(self, Plan::new()).first()
+    }
+
     fn collect<Dest>(
         self,
     ) -> AnswerOf<Self, Question<Self::Entity, CollectOp<Self::Entity, Dest, WholeRow>>>

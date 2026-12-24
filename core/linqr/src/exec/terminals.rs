@@ -83,11 +83,11 @@ impl<T: Queryable, Out, M> Plan<T, Out, M> {
     /// attaches [`Policy::explain`](crate::policy::Policy::explain) diagnostics. Narrow with
     /// [`Policy::only`](crate::policy::Policy::only) to audit a single severity.
     #[cfg(feature = "policy")]
-    pub fn audit(self, policy: &crate::policy::Policy<T>) -> Question<T, AuditOp<T>>
+    pub fn audit(&self, policy: &crate::policy::Policy<T>) -> Question<T, AuditOp<T>>
     where
         M: WholeRowMode,
     {
-        let violations = Plan::<T>::from_logical(self.logical).then(&policy.audit_filter());
+        let violations = Plan::<T>::from_logical(self.logical.clone()).then(&policy.audit_filter());
         Question::new(violations.logical, AuditOp::new(policy.clone()))
     }
 
@@ -117,7 +117,7 @@ impl<T: Queryable, Out, M> Plan<T, Out, M> {
 
 impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     /// Detached question fetching a single row by its primary key (`O::KEY_FIELDS`).
-    pub fn find<K: KeyArg<O::Key>>(self, key: K) -> Question<T, FirstOp<O, M>>
+    pub fn find<K: KeyArg<O::Key>>(&self, key: K) -> Question<T, FirstOp<O, M>>
     where
         O: HasKey,
     {
@@ -134,11 +134,11 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
         }
         let mut values = Vec::with_capacity(O::KEY_FIELDS.len());
         key.push_key_scalars(&mut values);
-        self.filter_key(values).first()
+        self.clone().filter_key(values).first()
     }
 
     /// Detached universal quantifier: `true` iff every surviving row satisfies `f` (vacuously `true` on empty).
-    pub fn every<R, F>(self, f: F) -> Question<T, NotExists>
+    pub fn every<R, F>(&self, f: F) -> Question<T, NotExists>
     where
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
@@ -147,7 +147,7 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     }
 
     /// Detached negated existential quantifier: `true` iff zero surviving rows satisfy `f`.
-    pub fn none<R, F>(self, f: F) -> Question<T, NotExists>
+    pub fn none<R, F>(&self, f: F) -> Question<T, NotExists>
     where
         R: IntoFilter<O>,
         F: Fn(&O::Proxy) -> R,
@@ -156,23 +156,23 @@ impl<T: Queryable, O: Queryable, M> Plan<T, O, M> {
     }
 
     /// Detached top-`n` question (descending order on `f` followed by `take(n)`).
-    pub fn top<K, F>(self, n: usize, f: F) -> Question<T, AllOp<O, M::Staged>>
+    pub fn top<K, F>(&self, n: usize, f: F) -> Question<T, AllOp<O, M::Staged>>
     where
         M: StagedMode,
         K: IntoOrder<O>,
         F: Fn(&O::Proxy) -> K,
     {
-        append_top_order(self, n, f).all()
+        append_top_order(self.clone(), n, f).all()
     }
 
     /// Detached bottom-`n` question (ascending order on `f` followed by `take(n)`).
-    pub fn bottom<K, F>(self, n: usize, f: F) -> Question<T, AllOp<O, M::Staged>>
+    pub fn bottom<K, F>(&self, n: usize, f: F) -> Question<T, AllOp<O, M::Staged>>
     where
         M: StagedMode,
         K: IntoOrder<O>,
         F: Fn(&O::Proxy) -> K,
     {
-        self.sort(f).take(n).all()
+        self.clone().sort(f).take(n).all()
     }
 
 }

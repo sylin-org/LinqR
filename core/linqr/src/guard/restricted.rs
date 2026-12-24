@@ -193,6 +193,11 @@ impl<'g, S: NarrowScope> Restricted<'g, S> {
         self
     }
 
+    fn add_rule(mut self, rule: &Rule<S::Entity>) -> Self {
+        self.source = self.source.narrow(rule);
+        self
+    }
+
     /// Access to column decisions and presentation, never to mandatory predicates.
     pub fn columns(&self) -> &Columns<'g, S::Entity> {
         &self.columns
@@ -227,6 +232,22 @@ impl<'a: 'g, 'g, S: ReusableScope> Under<&Grant<'g, S::Entity>> for &Restricted<
 
     fn under(self, permit: &Grant<'g, S::Entity>) -> Self::Output {
         self.clone().add_permit(permit)
+    }
+}
+
+impl<'g, S: OneShotSource> Under<&Rule<<S as NarrowScope>::Entity>> for Restricted<'g, S> {
+    type Output = Self;
+
+    fn under(self, rule: &Rule<<S as NarrowScope>::Entity>) -> Self {
+        self.add_rule(rule)
+    }
+}
+
+impl<'g, S: ReusableScope> Under<&Rule<S::Entity>> for &Restricted<'g, S> {
+    type Output = Restricted<'g, S>;
+
+    fn under(self, rule: &Rule<S::Entity>) -> Self::Output {
+        self.clone().add_rule(rule)
     }
 }
 

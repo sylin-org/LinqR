@@ -468,3 +468,28 @@ fn all_materializes_the_final_selection() {
     let counts = items.group_by(|x| x.active).select(|g| (g.key, g.count())).all().unwrap();
     assert_eq!(counts, groups.iter().map(|(k, v)| (*k, v.len() as u64)).collect::<Vec<_>>());
 }
+
+#[test]
+fn questions_and_groupings_can_share_a_plan() {
+    let plan = Item::plan().query(|i| i.active);
+    let _ = plan.every(|i| i.price > 0);
+    let _ = plan.none(|i| i.price < 0);
+    let _ = plan.top(2, |i| i.score);
+    let _ = plan.bottom(2, |i| i.score);
+    let _ = plan.group_by(|i| i.name);
+    #[cfg(feature = "policy")]
+    let _ = plan.audit(&Item::policy());
+    let items = sample_items();
+    assert_eq!(items.ask(&plan.count()).unwrap(), items.iter().filter(|i| i.active).count());
+}
+
+#[test]
+fn source_first_and_slice_first_have_explicit_result_types() {
+    let rows = sample_items();
+    let slice = rows.as_slice();
+    let borrowed: Option<&Item> = slice.first();
+    let asked: Option<&Item> = LinqSource::first(slice).unwrap();
+    assert_eq!(asked, borrowed);
+    let direct: Option<&Item> = rows.first().unwrap();
+    assert_eq!(direct, asked);
+}

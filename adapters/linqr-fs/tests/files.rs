@@ -62,7 +62,7 @@ async fn buffered_questions_match_the_same_inventory_in_memory() {
     let selected = plan.select(|f| f.size);
     let expected = selected.on(&memory).all().unwrap();
     assert_eq!(selected.on(&files).all().unwrap(), expected);
-    assert_eq!(selected.on(&files).first().unwrap(), expected.first().copied());
+    assert_eq!(selected.on(&files).first().unwrap(), expected.as_slice().first().copied());
     assert_eq!(selected.on(&files).count().unwrap(), expected.len());
     assert_eq!(selected.on(&files).exists().unwrap(), !expected.is_empty());
     assert_eq!(selected.on(&files).exactly(1).unwrap(), expected.len() == 1);

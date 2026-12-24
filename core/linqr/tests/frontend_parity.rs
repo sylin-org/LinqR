@@ -1160,3 +1160,33 @@ fn block_local_binding_does_not_escape_to_the_other_branch() {
         }
     }
 }
+
+#[test]
+fn reversed_text_char_bytes_and_borrowed_defaults_match_the_macro() {
+    #[derive(Queryable)]
+    struct Entry {
+        name: String,
+        ch: char,
+        bytes: Vec<u8>,
+        tag: Option<String>,
+    }
+    let rows = vec![Entry { name: "foo".into(), ch: 'a', bytes: b"abc".to_vec(), tag: None }];
+    let name = String::from("foo");
+    let bytes = b"abc".to_vec();
+    let slice = &bytes[..];
+    macro_rules! both {
+        ($e:ident, $predicate:expr) => {{
+            let plain = Entry::rule(|$e| $predicate);
+            let explicit = Entry::rule(q!(|$e| $predicate));
+            assert_eq!(plain.on(&rows).count().unwrap(), 1);
+            assert_eq!(explicit.on(&rows).count().unwrap(), 1);
+        }};
+    }
+    both!(e, "foo" == e.name);
+    both!(e, name == e.name);
+    both!(e, 'a' == e.ch);
+    both!(e, b"abc" == e.bytes);
+    both!(e, bytes == e.bytes);
+    both!(e, slice <= e.bytes);
+    both!(e, e.tag.unwrap_or("none") == "none");
+}

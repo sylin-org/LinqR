@@ -2,9 +2,10 @@
 //! Only the latter needs storage for an input description. No database handles,
 //! collection borrows or execution state enter a saved plan.
 use super::*;
-use crate::exec::AllOp;
-use crate::query::IntoSelect;
-use crate::question::{Exists, Question, RowCount};
+use crate::exec::{AllOp, FirstOp};
+use crate::group::{Measure, Summary, SummaryShape, TotalOf};
+use crate::query::{IntoFilter, IntoOrder, IntoSelect, StagedMode};
+use crate::question::{Exists, Measures, Question, RowCount};
 
 #[doc(hidden)]
 pub trait InputPlan: Clone {
@@ -104,6 +105,43 @@ pub trait AskInputs: Sized {
 impl<P: InputPlan, T: Queryable, O, M> MultiPlan<P, Plan<T, O, M>> {
     fn map<Q>(&self, f: impl FnOnce(&Plan<T, O, M>) -> Q) -> MultiPlan<P, Q> {
         MultiPlan { inputs: self.inputs.clone(), tail: f(&self.tail) }
+    }
+
+    pub fn query<R: IntoFilter<O>>(&self, f: impl Fn(&O::Proxy) -> R) -> Self
+    where O: Queryable {
+        self.map(|p| p.query(f))
+    }
+
+    pub fn order_by<K: IntoOrder<O>>(&self, f: impl Fn(&O::Proxy) -> K)
+        -> MultiPlan<P, Plan<T, O, M::Staged>>
+    where O: Queryable, M: StagedMode {
+        self.map(|p| p.order_by(f))
+    }
+
+    pub fn skip(&self, n: usize) -> MultiPlan<P, Plan<T, O, M::Staged>>
+    where M: StagedMode {
+        self.map(|p| p.skip(n))
+    }
+
+    pub fn take(&self, n: usize) -> MultiPlan<P, Plan<T, O, M::Staged>>
+    where M: StagedMode {
+        self.map(|p| p.take(n))
+    }
+
+    pub fn first(&self) -> MultiPlan<P, Question<T, FirstOp<O, M>>> {
+        self.map(Plan::first)
+    }
+
+    pub fn sum<V: IntoSelect<O>>(&self, f: impl Fn(&O::Proxy) -> V)
+        -> MultiPlan<P, Question<T, Measures<TotalOf<V::Out>>>>
+    where O: Queryable, V::Out: Measure, <V::Out as Measure>::Base: Summable {
+        self.map(|p| p.sum(f))
+    }
+
+    pub fn summarize<Sh: SummaryShape>(&self, build: impl FnOnce(&Summary<'_, T, O, M>) -> Sh)
+        -> MultiPlan<P, Question<T, Measures<Sh::Out>>>
+    where O: Queryable {
+        self.map(|p| p.summarize(build))
     }
 
     pub fn select<V: IntoSelect<O>>(&self, f: impl Fn(&O::Proxy) -> V)

@@ -243,6 +243,22 @@
     }
 
     #[test]
+    fn restricting_again_keeps_column_checks_and_scopes_before_windows() {
+        let orders = sample_orders();
+        let low = Ctx::default();
+        let grant = Guard::allow_unclassified().with(OrderPolicy).on(&low);
+        let eu = Order::rule(|o| o.region == "EU");
+        let source = orders.under(&grant);
+        let narrowed = source.under(&eu);
+        assert_eq!(narrowed.take(1).select(|o| o.id).all().unwrap(), [2]);
+        assert!(narrowed.sum(|o| o.budget).is_err());
+        assert_eq!(source.count().unwrap(), 2);
+        let once = AsyncMockSource::new(orders.clone(), Arc::new(AtomicUsize::new(0)));
+        let sum = once.under(&grant).under(&eu).sum(|o| o.id);
+        assert_eq!(block_on_ready(sum.into_future()).unwrap(), 2);
+    }
+
+    #[test]
     fn boundary_guarded_aggregates_work_for_sync_and_async_and_short_circuit_on_denial() {
         let orders = sample_orders();
         let guard = Guard::allow_unclassified().with(OrderPolicy);

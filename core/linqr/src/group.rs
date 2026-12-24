@@ -76,12 +76,12 @@ pub struct PlanGrouped<T: Queryable, K> {
 impl<T: Queryable, M: WholeRowMode> Plan<T, T, M> {
     /// Partitions the rows surviving preceding stages by `f`. Follow with `.select(|g| ..)` to
     /// produce a reusable grouped [`Plan<T, Out, Projected>`].
-    pub fn group_by<P, F>(self, f: F) -> PlanGrouped<T, P::Out>
+    pub fn group_by<P, F>(&self, f: F) -> PlanGrouped<T, P::Out>
     where
         P: IntoSelect<T>,
         F: Fn(&T::Proxy) -> P,
     {
-        let mut plan: Plan<T> = Plan::from_logical(self.logical);
+        let mut plan: Plan<T> = Plan::from_logical(self.logical.clone());
         let key = P::lower(&mut plan.logical.data_mut().arena, f);
         PlanGrouped {
             plan,
@@ -114,13 +114,13 @@ pub struct ProjectedPlanGrouped<T: Queryable, O: Queryable, K> {
 impl<T: Queryable, O: Queryable> Plan<T, O, Projected> {
     /// Partitions projected rows `O` by `f`, rewriting keys and subsequent group measures through
     /// the current projection into one fused [`Plan`].
-    pub fn group_by<P, F>(self, f: F) -> ProjectedPlanGrouped<T, O, P::Out>
+    pub fn group_by<P, F>(&self, f: F) -> ProjectedPlanGrouped<T, O, P::Out>
     where
         P: IntoSelect<O>,
         F: Fn(&O::Proxy) -> P,
     {
         ProjectedPlanGrouped {
-            base: self,
+            base: self.clone(),
             inner: O::plan().group_by(f),
         }
     }

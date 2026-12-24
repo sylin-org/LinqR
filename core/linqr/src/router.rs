@@ -310,7 +310,7 @@ impl<T: Queryable> Router<T> {
     #[cfg(feature = "guard")]
     pub fn subscribe_permitted(
         &mut self,
-        permit: &crate::guard::Permit<T>,
+        permit: &crate::guard::Grant<'_, T>,
         filter: Rule<T>,
     ) -> Result<SubId, crate::guard::GuardedError<EvalError>> {
         permit.check(filter.exists().plan())?;
@@ -1055,6 +1055,21 @@ mod tests {
             router.route(&Sensor { id: 2, temp: f64::NAN }),
             Err(EvalError::NonFiniteFloat)
         );
+    }
+
+    #[cfg(feature = "guard")]
+    #[test]
+    fn permitted_route_outlives_the_borrowed_review_context() {
+        use crate::guard::Guard;
+        #[derive(Queryable)]
+        struct Item { id: u64 }
+        let mut router = Router::<Item>::new();
+        let sub = {
+            let context = String::from("reviewer");
+            let grant = Guard::allow_unclassified().on(&context);
+            router.subscribe_permitted(&grant, Item::rule(|i| i.id == 7)).unwrap()
+        };
+        assert_eq!(router.route(&Item { id: 7 }).unwrap(), vec![sub]);
     }
 
     #[cfg(feature = "guard")]
